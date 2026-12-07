@@ -29,6 +29,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -207,10 +208,28 @@ func (m *manager) acquireFixture(ctx context.Context, exclusive bool) (*Lease, e
 	return lease, err
 }
 
-// acquireExclusive takes the runner-wide exclusive guard. Multi-slot holders
-// take a shared guard on the same file, so mixed slot configurations cannot
-// bypass exclusive execution.
+// acquireExclusive publishes its pending request before waiting for the
+// runner-wide guard. New slot requests wait for existing holders to drain;
+// in-flight and reentrant acquisitions keep their existing semantics.
 func (m *manager) acquireExclusive(ctx context.Context) (*Lease, error) {
+	intent, err := m.acquireExclusiveIntent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := m.acquireExclusiveGuard(ctx)
+	if closeErr := intent.Close(); closeErr != nil {
+		closeErr = errors.Join(moerr.NewInternalErrorNoCtxf("release exclusive test cluster intent %s", m.path), closeErr)
+		if lease != nil {
+			m.cleanupPending = true
+			closeErr = errors.Join(closeErr, m.finishRelease())
+			lease = nil
+		}
+		err = errors.Join(err, closeErr)
+	}
+	return lease, err
+}
+
+func (m *manager) acquireExclusiveGuard(ctx context.Context) (*Lease, error) {
 	ticker := time.NewTicker(m.retryDelay)
 	defer ticker.Stop()
 	for {
@@ -255,6 +274,18 @@ func (m *manager) acquireSlot(ctx context.Context) (*Lease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		pending, err := m.exclusiveIntentPending()
+		if err != nil {
+			return nil, err
+		}
+		if pending {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+				continue
+			}
 		}
 		guard := flock.New(m.path)
 		shared, err := guard.TryRLock()
@@ -361,4 +392,48 @@ func (m *manager) finishRelease() error {
 	m.generation++
 	m.cleanupPending = false
 	return nil
+}
+
+// acquireExclusiveIntent publishes a waiting exclusive request through an
+// open-file-description lock. Slot requests can inspect it without taking a
+// competing lock. Closing its descriptor or process exit releases it.
+func (m *manager) acquireExclusiveIntent(ctx context.Context) (*os.File, error) {
+	path := m.path + ".intent"
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, errors.Join(moerr.NewInternalErrorNoCtxf("open exclusive test cluster intent %s", path), err)
+	}
+	ticker := time.NewTicker(m.retryDelay)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		lock := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0}
+		err := unix.FcntlFlock(file.Fd(), ofdSetLock, &lock)
+		if err == nil {
+			return file, nil
+		}
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
+			return nil, errors.Join(moerr.NewInternalErrorNoCtxf("acquire exclusive test cluster intent %s", path), err, file.Close())
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ctx.Err(), file.Close())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *manager) exclusiveIntentPending() (bool, error) {
+	file, err := os.OpenFile(m.path+".intent", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, errors.Join(moerr.NewInternalErrorNoCtxf("open exclusive test cluster intent %s", m.path), err)
+	}
+	lock := unix.Flock_t{Type: unix.F_RDLCK, Whence: 0}
+	err = unix.FcntlFlock(file.Fd(), ofdGetLock, &lock)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return false, errors.Join(moerr.NewInternalErrorNoCtxf("inspect exclusive test cluster intent %s", m.path), err)
+	}
+	return lock.Type != unix.F_UNLCK, nil
 }
