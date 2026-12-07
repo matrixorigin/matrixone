@@ -1260,8 +1260,28 @@ func TestCDCRejectedRangeEndpointEquality(t *testing.T) {
 		"the typed witness must reject a commit strictly past the end")
 }
 
+// These replay witnesses need real task discovery and durable watermark
+// transitions, not the production detector's 15-second scan cadence. Keep
+// the shorter cadence on an exclusively owned CN generation: resetting the
+// shared detector would discard another fixture's subscriptions.
+func runCDCGeneratedReplayFixture(t *testing.T, fn func(Cluster)) {
+	t.Helper()
+	runCDCGenerationContract(t, 1, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cdc.ResetTableDetectorForTest(cn.ServiceID(), time.Second)
+		detector := cdc.GetTableDetector(cn.ServiceID())
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			require.NoError(t, detector.CloseAndWait(ctx))
+		}()
+		fn(cluster)
+	})
+}
+
 func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
-	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+	runCDCGeneratedReplayFixture(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
@@ -1671,7 +1691,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 // and a fixed, warning-free TIME recomputation. The sink watermark must cover
 // the exact source transaction, not merely an arbitrary later read.
 func TestCDCGeneratedValueDomainReview(t *testing.T) {
-	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+	runCDCGeneratedReplayFixture(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
