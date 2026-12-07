@@ -16,9 +16,9 @@ package bloomfilter
 
 import (
 	"math/bits"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -91,10 +91,11 @@ func NewBlockedFilter(keys int64) (*BlockedFilter, bool) {
 		}
 		return nil, false
 	}
-	off := -uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & (blockedFilterAlign - 1)
+	// size has blockedFilterAlign bytes to spare for the offset.
+	off := -uintptr(util.UnsafePointer(&buf[0])) & (blockedFilterAlign - 1)
 	n := blockedFilterBlocks(keys)
 	return &BlockedFilter{
-		blocks:  unsafe.Slice((*[8]uint32)(unsafe.Pointer(&buf[off])), n),
+		blocks:  util.UnsafeSliceCastToLength[[8]uint32](buf[off:], int(n)),
 		dealloc: dealloc,
 	}, true
 }
@@ -207,7 +208,7 @@ type blockedFilterInt interface {
 }
 
 func blockedFilterKeys[T blockedFilterInt](data []byte, n int) []T {
-	return unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(data))), n)
+	return util.UnsafeSliceCastToLength[T](data, n)
 }
 
 // blockedFilterHash is murmur3's 64-bit finalizer: a bijection that spreads
