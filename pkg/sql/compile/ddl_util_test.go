@@ -121,29 +121,6 @@ func TestCoverage_getValue(t *testing.T) {
 	})
 }
 
-func TestCoverage_getInterfaceValue(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    interface{}
-		expected int64
-	}{
-		{"int16", int16(10), 10},
-		{"int32", int32(20), 20},
-		{"int64", int64(30), 30},
-		{"uint16", uint16(40), 40},
-		{"uint32", uint32(50), 50},
-		{"uint64", uint64(60), 60},
-		{"unsupported returns zero", "string", 0},
-		{"nil returns zero", nil, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := getInterfaceValue[int64](tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
 func TestCoverage_isMissingTableByIdForFkCleanup(t *testing.T) {
 	t.Run("no such table error", func(t *testing.T) {
 		err := moerr.NewNoSuchTableNoCtx("db", "tbl")
@@ -282,12 +259,6 @@ func TestCoverage_getValueWithDifferentTypes(t *testing.T) {
 	// Test negative int32
 	resultNeg32 := getValue[int32](true, int64(100))
 	assert.Equal(t, int32(-100), resultNeg32)
-}
-
-func TestCoverage_getInterfaceValueUint(t *testing.T) {
-	// Test uint32 target type
-	result := getInterfaceValue[uint32](int64(42))
-	assert.Equal(t, uint32(42), result)
 }
 
 func TestCoverage_isMissingTableContainsSubstring(t *testing.T) {

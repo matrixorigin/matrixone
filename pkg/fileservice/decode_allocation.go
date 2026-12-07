@@ -141,6 +141,11 @@ func (m *MemCache) prepareDecodeAllocation(v *IOVector) {
 	if v.Policy.Any(SkipMemoryCacheWrites) {
 		mode = cacheAllocationTransient
 	}
+	m.setDecodeAllocation(v, mode)
+}
+
+// setDecodeAllocation makes the entries of v not done allocate their decoded data under mode.
+func (m *MemCache) setDecodeAllocation(v *IOVector, mode cacheAllocationMode) {
 	if mode == cacheAllocationNormal {
 		return
 	}
