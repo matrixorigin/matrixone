@@ -2726,6 +2726,17 @@ func Test_transfer(t *testing.T) {
 	err = tun.transfer(ctx, transferByRebalance)
 	assert.NoError(t, err)
 
+	// transfer returns once it has restarted the pipes. On the canceled
+	// tunnel context they fail and close the tunnel from their own
+	// goroutines, so wait for them before reading what they publish.
+	done := make(chan struct{})
+	go func() { tun.workers.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restarted pipes did not stop")
+	}
+
 	// The canceled restart closed the tunnel and released its reservation.
 	require.True(t, tun.mu.closed)
 	require.NoError(t, tun.transferSync(ctx))

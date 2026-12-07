@@ -2020,6 +2020,10 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 }
 
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
+	if s.skipSelectiveInBackfill(c) {
+		s.NodeInfo.Data = nil
+		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
+	}
 	if s.DataSource != nil && s.DataSource.markGuard != nil {
 		// The scan template can survive a retry while workers reset separately.
 		if scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {

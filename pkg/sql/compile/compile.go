@@ -4175,6 +4175,8 @@ func (c *Compile) compileExternScanArrowRecordBatchFanout(
 
 type icebergExternalScanRuntime struct {
 	dataTasks            []*pipeline.IcebergDataFileTask
+	fileList             []string
+	physicalFileSizes    []int64
 	deleteTasks          []*pipeline.IcebergDeleteFileTask
 	columns              []*pipeline.IcebergColumnMapping
 	snapshot             *pipeline.IcebergSnapshotRuntime
@@ -4389,8 +4391,6 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	runtime icebergExternalScanRuntime,
 	strictSqlMode bool,
 ) ([]*Scope, error) {
-	runtime.dataTasks = compactIcebergDataTasks(runtime.dataTasks)
-	fileList, fileSize := icebergDataTaskFiles(runtime.dataTasks)
 	shardParam := new(tree.ExternParam)
 	*shardParam = *param
 	shardParam.Parallel = false
@@ -4403,12 +4403,12 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	currentFirstFlag := c.anal.isFirst
 	op := constructExternal(
 		node, shardParam, c.proc.Ctx,
-		fileList, fileSize,
-		makeWholeFileOffsets(len(fileList)),
+		runtime.fileList, runtime.physicalFileSizes,
+		makeWholeFileOffsets(len(runtime.fileList)),
 		strictSqlMode,
 		c.arrowExecutionScope(node, shardParam),
 	)
-	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime, runtime.dataTasks); err != nil {
+	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime); err != nil {
 		return nil, err
 	}
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -4790,45 +4790,18 @@ func splitHiveFileShards(fileList []string, fileSize []int64, nodes []engine.Nod
 	return nonEmpty
 }
 
-func compactIcebergDataTasks(tasks []*pipeline.IcebergDataFileTask) []*pipeline.IcebergDataFileTask {
-	if len(tasks) == 0 {
-		return nil
-	}
-	out := tasks[:0]
-	for _, task := range tasks {
-		if task != nil {
-			out = append(out, task)
-		}
-	}
-	return out
-}
-
-func icebergDataTaskFiles(tasks []*pipeline.IcebergDataFileTask) ([]string, []int64) {
-	fileList := make([]string, 0, len(tasks))
-	fileSize := make([]int64, 0, len(tasks))
-	for _, task := range tasks {
-		if task == nil {
-			continue
-		}
-		fileList = append(fileList, task.FilePath)
-		fileSize = append(fileSize, task.FileSize)
-	}
-	return fileList, fileSize
-}
-
 func attachIcebergRuntimeToExternal(
 	ctx context.Context,
 	op *external.External,
 	runtime icebergExternalScanRuntime,
-	dataTasks []*pipeline.IcebergDataFileTask,
 ) error {
 	if ref := strings.TrimSpace(runtime.objectIORef); ref != "" && !icebergio.RetainObjectIORef(ref) {
 		return moerr.NewInternalError(ctx, "Iceberg object IO ref is not registered or expired")
 	}
 	ensureIcebergHiddenReadColumns(op.Es, runtime.columns)
 	op.Es.Attrs = icebergProjectedAttrs(op.Es.Attrs, runtime.columns, runtime.hiddenReadCols)
-	op.Es.IcebergDataTasks = dataTasks
-	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, dataTasks)
+	op.Es.IcebergDataTasks = runtime.dataTasks
+	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, runtime.dataTasks)
 	op.Es.IcebergColumns = runtime.columns
 	op.Es.IcebergSnapshot = runtime.snapshot
 	op.Es.IcebergObjectIORef = runtime.objectIORef
@@ -4837,7 +4810,7 @@ func attachIcebergRuntimeToExternal(
 	op.Es.NeedRowOrdinal = runtime.needRowOrdinal
 	op.Es.IcebergDeleteMaxMemoryBytes = runtime.deleteMaxMemoryBytes
 	op.Es.IcebergDeleteSpillEnabled = runtime.deleteSpillEnabled
-	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(dataTasks)
+	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(runtime.dataTasks)
 	return nil
 }
 
@@ -6895,7 +6868,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
-	return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	c.projectSelectiveInBackfill(node, left, right, rs)
+	return rs
 }
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
