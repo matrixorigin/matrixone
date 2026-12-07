@@ -16,7 +16,6 @@ package function
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -377,42 +377,78 @@ func jsonValueApplyResponse(
 // Format the SQL/JSON diagnostic from the input syntax. The JSON parser's
 // internal error can embed the source text, so do not expose it as a warning.
 func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
-	var syntax *json.SyntaxError
 	reason, pos := "Invalid value.", 0
-	if err := json.Unmarshal(doc, new(struct{})); errors.As(err, &syntax) {
+	if syntax := json.StandardSyntaxError(doc); syntax != nil {
 		pos = max(0, int(syntax.Offset)-1)
+		message := syntax.Error()
 		switch {
 		case len(strings.Trim(util.UnsafeBytesToString(doc), " \t\r\n")) == 0:
 			reason, pos = "The document is empty.", len(doc)
-		case syntax.Error() == "unexpected end of JSON input":
+		case message == "unexpected end of JSON input":
 			pos = len(doc)
-			if len(doc) != 0 && doc[pos-1] == '{' {
+			if jsonValueEndsInsideString(doc) {
+				reason = "Missing a closing quotation mark in string."
+			} else if len(doc) != 0 && doc[pos-1] == '{' {
 				reason = "Missing a name for object member."
+			} else if missing := jsonValueMissingNumberPart(doc); missing != "" {
+				reason = missing
 			}
-		case strings.Contains(syntax.Error(), "numeric literal") && pos > 0 && pos <= len(doc):
-			// Newer encoding/json versions give one diagnostic for both
-			// numeric states. The preceding token byte distinguishes them.
-			marker := doc[pos-1]
-			if pos > 1 && (marker == '+' || marker == '-') {
-				marker = doc[pos-2]
-			}
-			switch marker {
-			case 'e', 'E':
-				reason = "Miss exponent in number."
-			case '.':
-				reason = "Miss fraction part in number."
-			}
-		case strings.Contains(syntax.Error(), "after top-level value"):
+		case strings.Contains(message, "after top-level value"):
 			reason = "The document root must not be followed by other values."
-		case strings.Contains(syntax.Error(), "looking for beginning of object key"):
+		case strings.Contains(message, "looking for beginning of object key"):
 			reason = "Missing a name for object member."
-		case strings.Contains(syntax.Error(), "after object key:value pair"):
+		case strings.Contains(message, "after object key:value pair"):
 			reason = "Missing a comma or '}' after an object member."
-		case strings.Contains(syntax.Error(), "after array element"):
+		case strings.Contains(message, "after array element"):
 			reason = "Missing a comma or ']' after an array element."
+		case strings.Contains(message, "numeric literal"):
+			// Older standard scanners detect a missing digit by probing a
+			// synthetic space at EOF while their offset still points at the
+			// last byte. Go 1.27 can report a plain unexpected EOF instead.
+			if pos == len(doc)-1 && doc[pos] != ' ' && strings.HasPrefix(message, "invalid character ' '") {
+				pos = len(doc)
+			}
+			if missing := jsonValueMissingNumberPart(doc[:pos]); missing != "" {
+				reason = missing
+			}
 		}
 	}
 	return moerr.NewJSONValueInvalidDocument(moerr.Context(), reason, pos)
+}
+
+// Once a syntax error has been located, the bytes already consumed distinguish
+// an unfinished exponent from a missing fractional digit.
+func jsonValueMissingNumberPart(prefix []byte) string {
+	i := len(prefix) - 1
+	if i > 0 && (prefix[i] == '+' || prefix[i] == '-') {
+		i--
+		if prefix[i] != 'e' && prefix[i] != 'E' {
+			return ""
+		}
+	}
+	if i < 1 || prefix[i-1] < '0' || prefix[i-1] > '9' {
+		return ""
+	}
+	switch prefix[i] {
+	case 'e', 'E':
+		return "Miss exponent in number."
+	case '.':
+		return "Miss fraction part in number."
+	default:
+		return ""
+	}
+}
+
+func jsonValueEndsInsideString(doc []byte) bool {
+	quoted := false
+	for i := 0; i < len(doc); i++ {
+		if doc[i] == '"' {
+			quoted = !quoted
+		} else if quoted && doc[i] == '\\' {
+			i++
+		}
+	}
+	return quoted
 }
 
 func appendJSONValueWarning(proc *process.Process, err error) {
@@ -736,25 +772,44 @@ func parseJSONValueFloat64(e jsonValueExtracted, _ types.Type) (float64, error) 
 		// Use the value decoded from the document before any result formatting.
 		return e.value.GetFloat64(), nil
 	}
-	s, err := jsonValueNumericText(e)
-	if err != nil {
+	if err := jsonValueRequireScalar(e); err != nil {
 		return 0, err
 	}
-	if e.value.Type == bytejson.TpCodeString {
-		// The JSON string parser permits leading whitespace and requires
-		// that conversion consume the final byte.
-		s = strings.TrimLeft(e.text, " \t\n\r\v\f")
+	if e.text == "" {
+		return 0, nil
 	}
-	return jsonValueFloatText(s)
+	text := strings.TrimLeft(e.text, jsonValueRealWhitespace)
+	if e.value.Type == bytejson.TpCodeLiteral {
+		text = jsonValueNumberText(text, true)
+	}
+	value, ok := parseJSONValueRealText(text)
+	if !ok {
+		return 0, moerr.NewOutOfRangeNoCtxf("DOUBLE", "JSON_VALUE value %q", e.text)
+	}
+	return value, nil
 }
 
-func jsonValueFloatText(s string) (float64, error) {
-	v, err := strconv.ParseFloat(s, 64)
-	_, valid := jsonValueDecimalLayout(s)
-	if !valid || err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, moerr.NewOutOfRangeNoCtxf("DOUBLE", "JSON_VALUE value %q", s)
+const jsonValueRealWhitespace = " \t\r\n\v\f"
+
+func parseJSONValueRealText(text string) (float64, bool) {
+	_, valid := jsonValueDecimalLayout(text)
+	if !valid {
+		return 0, false
 	}
-	return v, nil
+	value, err := strconv.ParseFloat(text, 64)
+	return value, err == nil
+}
+
+func parseJSONValueRealDefault(ctx context.Context, input string) (float64, error) {
+	text := strings.Trim(input, jsonValueRealWhitespace)
+	if text == "" {
+		return 0, nil
+	}
+	value, ok := parseJSONValueRealText(text)
+	if !ok {
+		return 0, moerr.NewTruncatedWrongValue(ctx, "DOUBLE", input)
+	}
+	return value, nil
 }
 
 func parseJSONValueDecimal[T types.Decimal64 | types.Decimal128 | types.Decimal256](
@@ -822,14 +877,18 @@ func parseJSONValueDate(e jsonValueExtracted, _ types.Type) (types.Date, error) 
 	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
 		s = wall
 	}
-	if len(s) == 6 && strings.Trim(s, "0123456789") == "" {
-		s = jsonValueExpandShortYear(s)
-	}
-	value, err := types.ParseDateCast(s)
+	value, err := types.ParseDateCast(jsonValueCompactDate(s))
 	if err == nil && value == types.ZeroDate {
 		err = moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", s)
 	}
 	return value, err
+}
+
+func jsonValueCompactDate(text string) string {
+	if len(text) == 6 && strings.Trim(text, "0123456789") == "" {
+		return jsonValueExpandShortYear(text)
+	}
+	return text
 }
 
 // Compact YYMMDD and YYMMDDHHMMSS use the MySQL 00–69 / 70–99 year split.
@@ -901,27 +960,7 @@ func parseJSONValueDatetime(e jsonValueExtracted, target types.Type) (types.Date
 	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
 		s = wall
 	}
-	return jsonValueDatetime(s, target.Scale, false, false)
-}
-
-// Expand the compact calendar before applying any source-specific scale
-// policy. Separation from conversion keeps SQL literal rounding independent
-// of JSON string truncation.
-func jsonValueCompactDatetime(text string) string {
-	whole, fraction, fractional := strings.Cut(text, ".")
-	if strings.Trim(whole, "0123456789") != "" {
-		return text
-	}
-	if len(whole) == 6 || len(whole) == 12 {
-		whole = jsonValueExpandShortYear(whole)
-	}
-	if len(whole) == 8 && !fractional {
-		return whole + "000000"
-	}
-	if fractional {
-		return whole + "." + fraction
-	}
-	return whole
+	return jsonValueDatetime(s, target.Scale, true, false)
 }
 
 func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
@@ -933,10 +972,21 @@ func jsonValueTemporalText(e jsonValueExtracted) (string, error) {
 	}
 }
 
-func jsonValueDatetime(text string, scale int32, allowDate, roundFraction bool) (types.Datetime, error) {
-	text = jsonValueCompactDatetime(text)
-	if !allowDate && !strings.ContainsAny(text, " T") && len(text) < 14 {
-		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", text)
+func jsonValueDatetime(text string, scale int32, allowCompactDate, roundFraction bool) (types.Datetime, error) {
+	original := text
+	whole, fraction, fractional := strings.Cut(text, ".")
+	if strings.Trim(whole, "0123456789") == "" {
+		if len(whole) == 12 {
+			text = jsonValueExpandShortYear(whole)
+			if fractional {
+				text += "." + fraction
+			}
+		} else if allowCompactDate && !fractional && (len(whole) == 6 || len(whole) == 8) {
+			text = jsonValueCompactDate(whole) + "000000"
+		}
+	}
+	if !strings.ContainsAny(text, " T") && len(text) < 14 {
+		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "datetime", original)
 	}
 	if !roundFraction {
 		text = types.TruncateTemporalFractionForParse(text, scale)
@@ -986,7 +1036,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 	case types.T_int64, types.T_uint64, types.T_year:
 		return jsonValueIntegerDefault(ctx, text, target.Oid)
 	case types.T_float32:
-		value, err := jsonValueFloatText(strings.TrimSpace(text))
+		value, err := parseJSONValueRealDefault(ctx, text)
 		if err != nil {
 			return nil, err
 		}
@@ -995,7 +1045,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		}
 		return float32(value), nil
 	case types.T_float64:
-		return jsonValueFloatText(strings.TrimSpace(text))
+		return parseJSONValueRealDefault(ctx, text)
 	case types.T_decimal64:
 		return convertJSONValueDecimal(text, target, true, types.ParseDecimal64)
 	case types.T_decimal128:
@@ -1005,13 +1055,36 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 	case types.T_date:
 		return parseJSONValueDate(e, target)
 	case types.T_time, types.T_datetime:
+		if wall, offset, ok := jsonValueDatetimeOffset(strings.TrimSpace(text)); ok {
+			if !jsonValueTemporalDefaultScaleFits(wall, target.Scale) {
+				return nil, moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
+			}
+			value, err := jsonValueDatetime(wall, target.Scale, false, false)
+			if err != nil {
+				return nil, err
+			}
+			value = normalizeJSONValueDefaultOffset(value, offset, jsonValueDefaultTimeZone(proc))
+			if target.Oid == types.T_time {
+				// Keep the wall-clock portion of the normalized DATETIME.
+				const microsPerDay = types.SecsPerDay * types.MicroSecsPerSec
+				clock := int64(value) % microsPerDay
+				if clock < 0 {
+					clock += microsPerDay
+				}
+				return types.Time(clock), nil
+			}
+			if value.Year() > types.MaxDatetimeYear {
+				return nil, moerr.NewTruncatedWrongValue(ctx, "datetime", text)
+			}
+			return value, nil
+		}
 		if !jsonValueTemporalDefaultScaleFits(text, target.Scale) {
 			return nil, moerr.NewPreparedParamOutOfRange(ctx, jsonValueTargetName(target.Oid)+" DEFAULT", "json_value")
 		}
 		if target.Oid == types.T_time {
 			return parseJSONValueTime(e, target)
 		}
-		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, temporal == "date", false)
+		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, true, false)
 	case types.T_json:
 		value, err := bytejson.ParseJSONValueDocument(ctx, util.UnsafeStringToBytes(text))
 		if err != nil {
@@ -1073,17 +1146,10 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	var wall types.Datetime
 	var clock types.Time
 	var rendered string
-	loc := time.UTC
-	if proc != nil && proc.GetSessionInfo().TimeZone != nil {
-		loc = proc.GetSessionInfo().TimeZone
-	}
+	loc := jsonValueDefaultTimeZone(proc)
 	switch temporal {
 	case "date":
-		calendar := strings.TrimSpace(text)
-		if len(calendar) == 6 && strings.Trim(calendar, "0123456789") == "" {
-			calendar = jsonValueExpandShortYear(calendar)
-		}
-		v, err := types.ParseDateCastWithoutTime(calendar)
+		v, err := types.ParseDateCastWithoutTime(jsonValueCompactDate(strings.TrimSpace(text)))
 		if err != nil || v == types.ZeroDate {
 			return nil, "", moerr.NewJSONValueTemporalLiteral(ctx, "DATE", text)
 		}
@@ -1116,8 +1182,7 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 		}
 		wall = v
 		if hasOffset {
-			ts := v.ConvertToGoTime(time.FixedZone("", offset))
-			wall = types.DatetimeFromUnixWithNsec(loc, ts.Unix(), int64(ts.Nanosecond()))
+			wall = normalizeJSONValueDefaultOffset(v, offset, loc)
 		}
 		clock = wall.ToTime(6)
 		rendered = wall.String2(jsonValueTemporalLiteralScale(local))
@@ -1140,6 +1205,18 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	default:
 		return nil, rendered, nil
 	}
+}
+
+func jsonValueDefaultTimeZone(proc *process.Process) *time.Location {
+	if proc != nil && proc.GetSessionInfo().TimeZone != nil {
+		return proc.GetSessionInfo().TimeZone
+	}
+	return time.UTC
+}
+
+func normalizeJSONValueDefaultOffset(wall types.Datetime, offset int, loc *time.Location) types.Datetime {
+	ts := wall.ConvertToGoTime(time.FixedZone("", offset))
+	return types.DatetimeFromUnixWithNsec(loc, ts.Unix(), int64(ts.Nanosecond()))
 }
 
 func jsonValueTemporalLiteralScale(text string) int32 {

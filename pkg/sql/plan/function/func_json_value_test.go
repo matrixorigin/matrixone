@@ -20,6 +20,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -268,6 +269,28 @@ func TestJSONValueMySQLTimestampLiteralRounding(t *testing.T) {
 	require.Equal(t, "2020-12-31 23:59:59.999999", extracted.String2(6))
 }
 
+func TestJSONValueOffsetStringDefaultBoundaries(t *testing.T) {
+	t.Run("time uses the normalized wall clock", func(t *testing.T) {
+		// Relative to the actual UTC date so the old duration conversion
+		// treats the normalized value as tomorrow.
+		text := time.Now().UTC().Format(time.DateOnly) + " 23:30:00.125-01:00"
+		value, err := ConvertJSONValueDefault(t.Context(), text, "", types.New(types.T_time, 0, 3), nil)
+		require.NoError(t, err)
+		require.Equal(t, "00:30:00.125", value.(types.Time).String2(3))
+	})
+	t.Run("datetime checks the normalized year", func(t *testing.T) {
+		target := types.New(types.T_datetime, 0, 3)
+		value, err := ConvertJSONValueDefault(t.Context(), "9999-12-31 22:59:59.999-01:00", "", target, nil)
+		require.NoError(t, err)
+		require.Equal(t, "9999-12-31 23:59:59.999", value.(types.Datetime).String2(3))
+
+		_, err = ConvertJSONValueDefault(t.Context(), "9999-12-31 23:30:00-01:00", "", target, nil)
+		var diagnostic *moerr.Error
+		require.ErrorAs(t, err, &diagnostic)
+		require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
+	})
+}
+
 func TestJSONValueMySQLPathMatches(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -331,6 +354,54 @@ func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
 			require.ErrorContains(t, extracted.err, `Missing a colon after a name of object member." at position `+tc.position+".")
 		})
 	}
+}
+
+func TestJSONValueMalformedDocumentDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ doc, message string }{
+		{`{"a":1e}`, `Miss exponent in number." at position 7.`},
+		{`1e+`, `Miss exponent in number." at position 3.`},
+		{`{"a":1.}`, `Miss fraction part in number." at position 7.`},
+		{`1.`, `Miss fraction part in number." at position 2.`},
+		{`"1e+`, `Missing a closing quotation mark in string." at position 4.`},
+		{`{"a":"{`, `Missing a closing quotation mark in string." at position 7.`},
+	} {
+		t.Run(tc.doc, func(t *testing.T) {
+			require.ErrorContains(t, jsonValueDocumentSyntaxError([]byte(tc.doc)), tc.message)
+		})
+	}
+}
+
+func TestJSONValueDocumentSurrogates(t *testing.T) {
+	path, err := ParseJSONValuePath(t.Context(), "$")
+	require.NoError(t, err)
+	for _, tc := range []struct{ doc, position string }{
+		{`"\uD800"`, "1"},
+		{`"\uDC00"`, "1"},
+		{`"\uD800\u0041"`, "1"},
+		{`{"x": 1, "\uD800":2}`, "10"},
+		{`{"x": [0, "abc\uDC00"]}`, "14"},
+	} {
+		t.Run(tc.doc, func(t *testing.T) {
+			matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+			require.Equal(t, jsonValueSourceParseError, matched.state)
+			require.True(t, moerr.IsMoErrCode(matched.err, moerr.ErrJSONValueInvalidDocument))
+			require.ErrorContains(t, matched.err, `The surrogate pair in string is invalid." at position `+tc.position+".")
+		})
+	}
+	for _, tc := range []struct{ doc, text string }{
+		{`"\uD83D\uDE00"`, "😀"},
+		{`"\\uD800"`, `\uD800`},
+		{`"�"`, "�"},
+	} {
+		matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+		require.Equal(t, jsonValueOneValue, matched.state)
+		require.Equal(t, tc.text, matched.text)
+	}
+	legacy, err := types.ParseStringToByteJson(`"\uD800"`)
+	require.NoError(t, err)
+	text, err := legacy.Unquote()
+	require.NoError(t, err)
+	require.Equal(t, "�", text)
 }
 
 func TestJSONValueTextAndScalarBoundaries(t *testing.T) {

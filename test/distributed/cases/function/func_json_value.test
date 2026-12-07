@@ -310,13 +310,46 @@ select json_value('{"a" 3}', '$' returning signed default 7 on error) as missing
 show warnings;
 select json_value('{"a" 3}', '$' returning signed error on error) as missing_colon_error;
 
--- Preserve fixed-point SQL literals through binding and materialize both policies.
-select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_default, json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_error;
-select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty);
-select json_value('{}', '$.x' returning signed default 1.0 on empty);
-select json_value('"1 "', '$' returning double default 17 on error) as double_trim, json_value('"1 "', '$' returning float default 17 on error) as float_trim, json_value('" 1"', '$' returning double default 17 on error) as leading_space, json_value('{}', '$.x' returning double default '1 ' on empty) as string_default;
-select json_value('{}', '$.x' returning date default date '200102' on empty) as compact_date, json_value('{}', '$.x' returning datetime default '20200102' on empty) as compact_midnight;
-select json_value('{}', '$.x' returning datetime(6) default timestamp '200102123456.9999999' on empty) as compact_typed, json_value('"200102123456.9999999"', '$' returning datetime(6)) as compact_extracted;
+-- Exact SQL DEFAULT tokens, source-specific real conversion and compact temporal values.
+select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_decimal_default;
+select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty) as surplus_scale;
+select json_value('{}', '$.x' returning signed default 1.0 on empty) as decimal_to_signed;
+select json_value('"1 "', '$' returning double default 17 on error) as extracted_trailing, json_value('" 1"', '$' returning float default 17 on error) as extracted_leading, json_value('{}', '$.x' returning double default '1 ' on empty) as default_trailing;
+select date_format(json_value('{}', '$.x' returning datetime(6) default timestamp '200102123456.9999999' on empty), '%Y-%m-%d %H:%i:%s.%f') as compact_typed_timestamp, date_format(json_value('"200102123456.9999999"', '$' returning datetime(6)), '%Y-%m-%d %H:%i:%s.%f') as compact_extraction;
+select json_value('{}', '$.x' returning date default date '200102' on empty) as compact_date_default, json_value('{}', '$.x' returning datetime default '20200102' on empty) as compact_datetime_default;
 select json_value('{"a":1e}', '$' returning signed default 7 on error) as missing_exponent;
 show warnings;
-select json_value('{"a":1.}', '$' returning signed error on error);
+select json_value('1e+', '$' returning signed default 7 on error) as missing_exponent_eof;
+show warnings;
+select json_value('{"a":1.}', '$' returning signed error on error) as missing_fraction;
+
+-- Offset-bearing string DEFAULTs normalize at binding, including date rollover and fractional seconds.
+set time_zone = '+00:00';
+select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
+select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
+set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock');
+prepare json_value_offset_default from @json_value_offset_sql;
+execute json_value_offset_default;
+deallocate prepare json_value_offset_default;
+select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01:00' on empty) as overflow_datetime;
+set time_zone = '+08:00';
+select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
+set time_zone = default;
+
+-- A JSON DEFAULT keeps the SQL literal's source charset and numeric domain.
+select json_value('{}', '$.x' returning json default x'3132' on empty) as binary_default;
+select json_value('{}', '$.x' returning json default 1e0 on empty) as approximate_default;
+select json_value('{}', '$.x' returning json default 1 on empty) as integer_json, json_value('{}', '$.x' returning json default '12' on empty) as text_json;
+select json_value('{}', '$.x' returning unsigned default -0 on empty) as numeric_zero;
+select json_value('{}', '$.x' returning unsigned default '-00' on empty) as text_zero;
+
+-- String escapes are validated before decoding keys and values.
+select json_value('"\\uD800"', '$' default 'ERR' on error) as high_surrogate;
+show warnings;
+select json_value('"\\uDC00"', '$' default 'ERR' on error) as low_surrogate;
+show warnings;
+select json_value('{"\\uD800":1}', '$' returning json error on error) as surrogate_key;
+select json_value('"\\uD83D\\uDE00"', '$' returning char) as paired_surrogates;
+show count(*) warnings;
+select json_value('"1e+', '$' default 'ERR' on error) as open_string;
+show warnings;

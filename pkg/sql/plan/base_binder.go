@@ -4096,7 +4096,7 @@ func setJSONValueStringTarget(ctx context.Context, target *types.Type, astType t
 }
 
 func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type, typ plan.Type, proc *process.Process) (*Expr, error) {
-	text, temporal, err := jsonValueDefaultLiteralText(ctx, expr)
+	text, temporal, err := jsonValueDefaultLiteralText(ctx, expr, target.Oid)
 	if err != nil {
 		return nil, err
 	}
@@ -4143,7 +4143,7 @@ func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target typ
 	}
 }
 
-func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, temporal string, err error) {
+func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr, target types.T) (text, temporal string, err error) {
 	var sign string
 	if unary, ok := expr.(*tree.UnaryExpr); ok {
 		if unary.Op == tree.UNARY_MINUS {
@@ -4160,17 +4160,30 @@ func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, tem
 		return "", "", moerr.NewInvalidInput(ctx, "JSON_VALUE DEFAULT requires a non-NULL literal")
 	}
 	text = num.String()
+	approximate := num.ValType == tree.P_float64 && strings.ContainsAny(text, "eE")
+	if target == types.T_json {
+		// MySQL parses the SQL literal's string representation as JSON.
+		// Approximate numerics and binary literals have a binary charset.
+		switch {
+		case approximate, num.ValType == tree.P_hexnum, num.ValType == tree.P_bit,
+			num.ValType == tree.P_ScoreBinary, num.ValType == tree.P_ScoreBinaryHexnum:
+			return "", "", moerr.NewInvalidJSONCharset(ctx, "binary")
+		}
+	}
 	switch num.ValType {
 	case tree.P_int64, tree.P_uint64:
 		text = strings.TrimLeft(text, "0")
 		if text == "" {
 			text = "0"
+			if target == types.T_uint64 {
+				sign = ""
+			}
 		}
 	case tree.P_float64:
-		// The scanner also uses FLOAT for SQL fixed-point literals. Keep
-		// their exact spelling and scale; only exponent notation represents
-		// an approximate SQL literal.
-		if strings.ContainsAny(text, "eE") {
+		// The shared scanner also classifies ordinary fractional literals
+		// as FLOAT. Only exponent notation denotes an approximate SQL
+		// literal for JSON_VALUE DEFAULT; preserve the decimal spelling.
+		if approximate {
 			v, _ := num.Float64()
 			if (math.Abs(v) < 1e15 && math.Abs(v) >= 1e-15) || v == 0 {
 				text = strconv.FormatFloat(v, 'f', -1, 64)
@@ -4183,14 +4196,17 @@ func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr) (text, tem
 		}
 		fallthrough
 	case tree.P_decimal:
-		integer, suffix, hasPoint := strings.Cut(text, ".")
+		integer, fraction, hasPoint := strings.Cut(text, ".")
 		integer = strings.TrimLeft(integer, "0")
 		if integer == "" {
 			integer = "0"
 		}
 		text = integer
+		if target == types.T_uint64 && integer == "0" && strings.TrimRight(fraction, "0") == "" {
+			sign = ""
+		}
 		if hasPoint {
-			text += "." + suffix
+			text += "." + fraction
 		}
 	case tree.P_bool:
 		if strings.EqualFold(text, "true") {
