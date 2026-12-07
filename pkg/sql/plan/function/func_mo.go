@@ -1565,19 +1565,29 @@ func preparedEnumSetNumber(input string, kind vector.PrepareParamKind) (uint64, 
 		if err != nil {
 			return 0, err
 		}
-		const signedLimit = 1 << 63
-		switch {
-		case math.IsNaN(number):
+		bits, ok := EnumSetFloatToUint64(number)
+		if !ok {
 			return 0, moerr.NewInvalidInputNoCtxf("invalid numeric ENUM or SET assignment %q", input)
-		case number >= signedLimit:
-			return math.MaxInt64, nil
-		case number <= -signedLimit:
-			return signedLimit, nil
-		default:
-			return uint64(int64(number)), nil
 		}
+		return bits, nil
 	default:
 		return 0, moerr.NewInvalidInputNoCtx("unsupported numeric ENUM or SET parameter kind")
+	}
+}
+
+// EnumSetFloatToUint64 truncates a numeric ENUM/SET value to the signed
+// 64-bit range and retains its bits; NaN has no valid integer representation.
+func EnumSetFloatToUint64(number float64) (uint64, bool) {
+	const signedLimit = 1 << 63
+	switch {
+	case math.IsNaN(number):
+		return 0, false
+	case number >= signedLimit:
+		return math.MaxInt64, true
+	case number <= -signedLimit:
+		return signedLimit, true
+	default:
+		return uint64(int64(number)), true
 	}
 }
 

@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -678,16 +677,11 @@ func setDefaultBitmap(proc *process.Process, expr *plan.Expr) (uint64, error) {
 		return vector.GetFixedAtWithTypeCheck[uint64](value, 0), nil
 	case types.T_float64:
 		f := vector.GetFixedAtWithTypeCheck[float64](value, 0)
-		if math.IsNaN(f) {
+		bits, ok := function.EnumSetFloatToUint64(f)
+		if !ok {
 			return 0, moerr.NewInvalidInput(proc.Ctx, "NaN SET bitmap literal")
 		}
-		if f >= float64(math.MaxInt64) {
-			return uint64(math.MaxInt64), nil
-		}
-		if f <= float64(math.MinInt64) {
-			return uint64(1) << 63, nil
-		}
-		return uint64(int64(f)), nil
+		return bits, nil
 	default:
 		return uint64(vector.GetFixedAtWithTypeCheck[int64](value, 0)), nil
 	}
