@@ -75,6 +75,28 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 	}
 }
 
+func TestQueryDrainsPendingObjectOps(t *testing.T) {
+	table := newObjectOpsTestTable(1, 1001)
+	sched := newObjectOpsTestScheduler(table)
+	for i := 0; i < 6; i++ {
+		sched.OnCreateNonAppendObject(table)
+	}
+	require.NotEmpty(t, sched.pendingObjectOps)
+
+	answer := make(chan *QueryAnswer, 1)
+	sched.dispatchMsg(nil, &MMsg{
+		Kind: MMsgKindQuery,
+		Value: MMsgQuery{
+			Table:  table,
+			Answer: answer,
+		},
+	})
+
+	// The old dispatch path answered before applying pending operations.
+	require.Empty(t, sched.pendingObjectOps)
+	require.NotNil(t, <-answer)
+}
+
 func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 	first := newObjectOpsTestTable(1, 1001)
 	second := newObjectOpsTestTable(1, 1002)

@@ -1111,6 +1111,10 @@ func (a *MergeScheduler) dispatchMsg(
 	case MMsgKindSwitch:
 		a.handleSwitch(msg.Value.(MMsgSwitch))
 	case MMsgKindQuery:
+		// Producers register object operations before signaling objectWake.
+		// Apply them on the main loop before answering, so a Query submitted
+		// after OnCreateNonAppendObject cannot observe the older schedule.
+		a.drainPendingObjectOps()
 		a.handleQuery(msg.Value.(MMsgQuery))
 	case MMsgKindTrigger:
 		a.handleTaskTrigger(generation, msg.Value.(*MMsgTaskTrigger))
