@@ -46,7 +46,19 @@ func preparePrefixInArgs(ctx context.Context, args []*Expr) ([]*Expr, error) {
 		if !function.IsRuntimeConstant(item) {
 			rowArgs := make([]*Expr, 0, len(list.List)+1)
 			rowArgs = append(rowArgs, args[0])
-			rowArgs = append(rowArgs, list.List...)
+			for _, candidate := range list.List {
+				// Match fixed-list constant coercion without casting row-varying
+				// values or changing the caller's expression list.
+				if function.IsRuntimeConstant(candidate) && !candidate.GetLit().GetIsnull() &&
+					!types.T(candidate.Typ.Id).IsMySQLString() {
+					cast, err := appendCastBeforeExpr(ctx, candidate, pb.Type{Id: int32(types.T_varchar), Width: -1})
+					if err != nil {
+						return nil, err
+					}
+					candidate = cast
+				}
+				rowArgs = append(rowArgs, candidate)
+			}
 			return rowArgs, nil
 		}
 	}

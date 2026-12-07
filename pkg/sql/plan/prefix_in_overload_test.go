@@ -88,6 +88,30 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
 	})
 
+	t.Run("row_list_coerces_literal_without_mutating_input", func(t *testing.T) {
+		numeric := makePlan2Int64ConstExprWithType(1)
+		rhs := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_tuple)},
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{candidate, numeric}}},
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
+		require.Equal(t, int32(types.T_varchar), expr.GetF().Args[2].Typ.Id)
+		require.Same(t, numeric, rhs.GetList().List[1])
+		require.Equal(t, int32(types.T_int64), numeric.Typ.Id)
+	})
+
+	t.Run("row_list_rejects_dynamic_numeric", func(t *testing.T) {
+		numeric := GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 2)
+		rhs := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_tuple)},
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{candidate, numeric}}},
+		}
+		_, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
+		require.Error(t, err)
+	})
+
 	t.Run("single_element_uses_row_function", func(t *testing.T) {
 		rhs := &planpb.Expr{
 			Typ:  left.Typ,

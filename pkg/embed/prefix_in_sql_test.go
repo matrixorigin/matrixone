@@ -206,6 +206,24 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 				require.Equal(t, tc.want, got, tc.expr)
 			}
 		})
+		t.Run("row_list_numeric_literals", func(t *testing.T) {
+			for _, tc := range []struct {
+				expr string
+				want sql.NullBool
+			}{
+				{expr: "prefix_in('123',(p,1))", want: sql.NullBool{Bool: true, Valid: true}},
+				{expr: "prefix_in('123',(1,p))", want: sql.NullBool{Bool: true, Valid: true}},
+				{expr: "prefix_in('abc',(p,1))", want: sql.NullBool{Valid: true}},
+				{expr: "prefix_in('-123',(p,-1))", want: sql.NullBool{Bool: true, Valid: true}},
+				{expr: "prefix_in('123',(p,abs(-1)))", want: sql.NullBool{Bool: true, Valid: true}},
+				{expr: "prefix_in('abc',(p,cast(NULL as signed)))"},
+				{expr: "prefix_in('abc',(p,1,NULL))"},
+			} {
+				var got sql.NullBool
+				require.NoError(t, db.QueryRowContext(ctx, "select "+tc.expr+" from prefix_row_scalar.t where id=3").Scan(&got), tc.expr)
+				require.Equal(t, tc.want, got, tc.expr)
+			}
+		})
 		rows, err := db.QueryContext(ctx, "select id,prefix_in(k,p),k like concat(p,'%') from prefix_row_scalar.t order by id")
 		require.NoError(t, err)
 		defer rows.Close()
