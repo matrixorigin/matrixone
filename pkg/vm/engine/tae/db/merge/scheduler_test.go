@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"context"
 	"iter"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -140,7 +141,7 @@ func TestHandleTaskTriggerNilPointerFixed(t *testing.T) {
 	// After the fix: This should NOT panic
 	// The early nil check should return gracefully
 	require.NotPanics(t, func() {
-		scheduler.handleTaskTrigger(nil, msg)
+		scheduler.handleTaskTrigger(msg)
 	}, "Should not panic after moving nil check before vacuum check")
 }
 
@@ -193,6 +194,7 @@ func TestScheduler(t *testing.T) {
 		NewStdClock(),
 	)
 
+	sched.PatchTestRscController(newSimRscController(16 * common.Const1GBytes))
 	sched.Start()
 	defer sched.Stop()
 
@@ -279,12 +281,12 @@ func TestScheduler(t *testing.T) {
 			opts.testInject = &vacuumTestInject{
 				err: moerr.NewInternalError(context.Background(), "test"),
 			}
-			trigger := NewMMsgTaskTrigger(tables[0]).WithVacuumCheck(opts)
+			trigger := NewMMsgTaskTrigger(tables[0]).WithByUser(true).WithVacuumCheck(opts)
 			sched.SendTrigger(trigger)
 		}
 
 		opts2 := NewVacuumOpts()
-		opts2.HollowTopK = 1
+		opts2.HollowTopK = 2
 		opts2.testInject = &vacuumTestInject{
 			compactTask: []mergeTask{
 				{
@@ -297,7 +299,7 @@ func TestScheduler(t *testing.T) {
 			},
 			tombstoneVacPercent: 0.6,
 		}
-		trigger := NewMMsgTaskTrigger(tables[0]).WithVacuumCheck(opts2)
+		trigger := NewMMsgTaskTrigger(tables[0]).WithByUser(true).WithVacuumCheck(opts2)
 		sched.SendTrigger(trigger)
 
 		// assert: answer.DataMergeCnt == 1
@@ -369,6 +371,204 @@ func TestScheduler(t *testing.T) {
 
 }
 
+// takeVacuumScan consumes only the I/O handoff, without advancing the main
+// loop. Tests can independently control scan completion and result admission.
+func takeVacuumScan(t *testing.T, sched *MergeScheduler, generation *mergeSchedulerGeneration) *vacuumScan {
+	t.Helper()
+	select {
+	case msg := <-generation.ioChan:
+		require.Equal(t, MMsgKindVacuumCheck, msg.Kind)
+		scan := msg.Value.(*vacuumScan)
+		require.Same(t, scan, sched.vacuumInFlight.Load())
+		return scan
+	default:
+		t.Fatal("a vacuum scan must have been admitted")
+		return nil
+	}
+}
+
+func TestVacuumBackpressure(t *testing.T) {
+	clock := newFakeClock()
+	table, other := reservationProbeBaseTable(9010), reservationProbeBaseTable(9011)
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 2)}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table, other}}, executor, clock)
+	rc := newSimRscController(0)
+	sched.PatchTestRscController(rc)
+	gen := newMergeSchedulerGeneration()
+	supp, otherSupp := sched.supps[table.ID()], sched.supps[other.ID()]
+	opts := NewVacuumOpts()
+	opts.HollowTopK = 1
+	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+		newTestObjectStats(t, 1, 2, 30*common.Const1MBytes, 1000, 1, nil, 0),
+	}}}}
+	request := NewMMsgTaskTrigger(table).WithVacuumCheck(opts)
+	// A prolonged shortage repeatedly receives notifications, but there is
+	// exactly one lightweight intent and no object list or I/O work.
+	for range 3600 {
+		sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts))
+		sched.doSched(gen, supp.todo)
+		clock.Advance(time.Second)
+	}
+	require.Len(t, supp.triggers, 1)
+	require.Empty(t, supp.triggers[0].assigns)
+	require.Empty(t, gen.ioChan)
+	require.Nil(t, sched.vacuumInFlight.Load())
+
+	rc.limit.Store(6 * common.Const1GBytes)
+	// Even a full I/O queue must not block the main loop or retain a slot.
+	for range cap(gen.ioChan) {
+		gen.ioChan <- &MMsg{}
+	}
+	sched.doSched(gen, supp.todo)
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.Len(t, supp.triggers, 1)
+	for range cap(gen.ioChan) {
+		<-gen.ioChan
+	}
+	sched.doSched(gen, supp.todo)
+	scan := takeVacuumScan(t, sched, gen)
+	for range 100 {
+		sched.handleTaskTrigger(request)
+	}
+	require.Len(t, supp.triggers, 1)
+	ordinary := NewMMsgTaskTrigger(other).WithAssignedTasks([]mergeTask{{objs: []*objectio.ObjectStats{
+		newTestObjectStats(t, 1, 2, 30*common.Const1MBytes, 1000, 1, nil, 0),
+	}}})
+	sched.handleTaskTrigger(ordinary)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(other).WithVacuumCheck(NewVacuumOpts()))
+	sched.doSched(gen, otherSupp.todo)
+	require.Empty(t, gen.ioChan, "one in-flight scan globally")
+	require.Len(t, executor.tasks, 1, "an occupied scan slot must not suppress normal merge work")
+	ordinaryTask := <-executor.tasks
+	ordinaryTask.doneCB.OnExecDone(nil)
+
+	sched.ioVacuumCheck(scan)
+	require.Len(t, scan.result, 1)
+	sched.doSched(gen, otherSupp.todo)
+	require.Empty(t, gen.ioChan, "an unread result still owns the slot")
+	sched.handleVacuumResult(gen, <-scan.result)
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.Len(t, supp.triggers, 1, "a full batch requests another scan")
+	require.Empty(t, supp.triggers[0].assigns)
+	require.Len(t, executor.tasks, 1)
+	task := <-executor.tasks
+	t.Cleanup(func() { task.doneCB.OnExecDone(nil) })
+	sched.doSched(gen, supp.todo)
+	require.Empty(t, gen.ioChan, "cannot rescan a table before its merges complete")
+
+	// Other tables can scan while this table's merge runs.
+	sched.doSched(gen, otherSupp.todo)
+	otherScan := takeVacuumScan(t, sched, gen)
+	sched.ioVacuumCheck(otherScan)
+	sched.handleVacuumResult(gen, <-otherScan.result)
+	require.Empty(t, otherSupp.triggers)
+	require.Nil(t, sched.vacuumInFlight.Load())
+
+	task.doneCB.OnExecDone(nil)
+	sched.handleReservationReleased()
+	require.Zero(t, rc.reserved.Load())
+	clock.Advance(max(0, supp.triggers[0].vacuumAfter.Sub(clock.Now())))
+	sched.doSched(gen, supp.todo)
+	scan = takeVacuumScan(t, sched, gen)
+	// This time a scan completes after the memory gate closes. The generated
+	// result is discarded and the lightweight request is preserved.
+	rc.limit.Store(0)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(gen, <-scan.result)
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.Len(t, supp.triggers, 1)
+	require.Empty(t, supp.triggers[0].assigns)
+	require.Empty(t, executor.tasks)
+	require.Zero(t, rc.reserved.Load())
+
+	rc.limit.Store(6 * common.Const1GBytes)
+	sched.doSched(gen, supp.todo)
+	scan = takeVacuumScan(t, sched, gen)
+	sched.ioVacuumCheck(scan)
+	// The table drops before the result is consumed.
+	sched.handleAddTable(&droppedMergeTable{MergeTable: table})
+	sched.handleVacuumResult(gen, <-scan.result)
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.Empty(t, executor.tasks)
+	sched.doSched(gen, supp.todo)
+	require.NotContains(t, sched.supps, table.ID())
+}
+
+func TestBusyVacuumSlotAllowsNormalPolicy(t *testing.T) {
+	clock := newFakeClock()
+	first := reservationProbeBaseTable(9012)
+	other := &reservationProbeTable{MergeTable: reservationProbeBaseTable(9013), stats: []*objectio.ObjectStats{
+		newTestObjectStats(t, 1, 2, 1*common.Const1MBytes, 1000, 0, nil, 0),
+		newTestObjectStats(t, 2, 3, 1*common.Const1MBytes, 1000, 0, nil, 0),
+	}}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{first, other}}, executor, clock)
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+	generation := newMergeSchedulerGeneration()
+	otherSupp := sched.supps[other.ID()]
+	otherSupp.baseTrigger = NewMMsgTaskTrigger(other).
+		WithL0(NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Minute, [4]float64{}))
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(first).WithVacuumCheck(NewVacuumOpts()))
+	sched.doSched(generation, sched.supps[first.ID()].todo)
+	scan := takeVacuumScan(t, sched, generation)
+	t.Cleanup(func() { sched.finishVacuum(scan) })
+
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(other).WithVacuumCheck(NewVacuumOpts()))
+	sched.doSched(generation, otherSupp.todo)
+	require.Same(t, scan, sched.vacuumInFlight.Load())
+	require.Empty(t, generation.ioChan)
+	require.Len(t, otherSupp.triggers, 1)
+	require.Len(t, executor.tasks, 1, "normal policy must progress while vacuum is busy")
+	task := <-executor.tasks
+	require.Len(t, task.objs, 2)
+	task.doneCB.OnExecDone(nil)
+}
+
+func TestVacuumBatchLimit(t *testing.T) {
+	clock := newFakeClock()
+	table := reservationProbeBaseTable(9014)
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+	for _, byUser := range []bool{false, true} {
+		opts := NewVacuumOpts().WithHollowTopK(20)
+		sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts).WithByUser(byUser))
+		sched.doSched(generation, supp.todo)
+		scan := takeVacuumScan(t, sched, generation)
+		want := maxVacuumBatchCandidates
+		if byUser {
+			want = opts.HollowTopK
+		}
+		require.Equal(t, want, scan.opts.HollowTopK)
+		require.Equal(t, 20, opts.HollowTopK, "do not mutate the configured options")
+		sched.ioVacuumCheck(scan)
+		sched.handleVacuumResult(generation, <-scan.result)
+		require.Empty(t, supp.triggers)
+	}
+}
+
+func TestVacuumPolicyRequestExpiresBeforeScan(t *testing.T) {
+	clock := newFakeClock()
+	table := reservationProbeBaseTable(9014)
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).
+		WithExpire(clock.Now().Add(time.Second)).WithVacuumCheck(NewVacuumOpts()))
+	require.Len(t, supp.triggers, 2, "policy patch and its deferred scan intent")
+	clock.Advance(2 * time.Second)
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, generation.ioChan)
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.Empty(t, supp.triggers)
+}
+
 type blockingMergeTable struct {
 	catalog.MergeTable
 	item catalog.MergeTombstoneItem
@@ -385,6 +585,7 @@ type blockingMergeTombstoneItem struct {
 	createdAt   types.TS
 	enteredOnce sync.Once
 	entered     chan struct{}
+	starts      chan struct{}
 	release     chan struct{}
 }
 
@@ -404,6 +605,9 @@ func (i *blockingMergeTombstoneItem) ForeachRowid(
 	i.enteredOnce.Do(func() {
 		close(i.entered)
 	})
+	if i.starts != nil {
+		i.starts <- struct{}{}
+	}
 	<-i.release
 	return nil
 }
@@ -412,95 +616,70 @@ func (i *blockingMergeTombstoneItem) MakeBufferBatch() (any, func()) {
 	return struct{}{}, func() {}
 }
 
-func TestQueryAndStopBoundedWhenIOQueueFull(t *testing.T) {
+func TestVacuumScanDoesNotBlockQueryOrStop(t *testing.T) {
 	db := catalog.MockDBEntryWithAccInfo(1, 1001)
 	baseTable := catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))
 	item := &blockingMergeTombstoneItem{
-		stats: newTestObjectStats(
-			t,
-			1,
-			2,
-			2*common.DefaultMaxOsizeObjBytes,
-			1,
-			0,
-			nil,
-			0,
-		),
+		stats:     newTestObjectStats(t, 1, 2, 2*common.DefaultMaxOsizeObjBytes, 1, 0, nil, 0),
 		createdAt: types.BuildTS(time.Now().Add(-time.Hour).UnixNano(), 0),
 		entered:   make(chan struct{}),
+		starts:    make(chan struct{}, 2),
 		release:   make(chan struct{}),
 	}
-	table := &blockingMergeTable{
-		MergeTable: baseTable,
-		item:       item,
-	}
-	source := &dummyCatalogSource{initTables: []catalog.MergeTable{table}}
-	sched := NewMergeScheduler(
-		time.Hour,
-		source,
-		&dummyExecutor{},
-		NewStdClock(),
-	)
+	table := &blockingMergeTable{MergeTable: baseTable, item: item}
+	sched := NewMergeScheduler(time.Hour,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}},
+		&dummyExecutor{}, NewStdClock())
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
 	sched.Start()
-	generation := sched.generation.Load()
-
 	var releaseOnce sync.Once
-	releaseIO := func() {
-		releaseOnce.Do(func() {
-			close(item.release)
-		})
-	}
-	t.Cleanup(func() {
-		releaseIO()
-		sched.Stop()
-	})
+	releaseIO := func() { releaseOnce.Do(func() { close(item.release) }) }
+	t.Cleanup(func() { releaseIO(); sched.Stop() })
 
-	require.NoError(t, sched.SendTrigger(
-		NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts),
-	))
+	require.NoError(t, sched.SendTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts)))
 	select {
-	case <-item.entered:
-	case <-time.After(time.Second):
+	case <-item.starts:
+	case <-time.After(2 * time.Second):
 		t.Fatal("vacuum I/O did not start")
 	}
+	generation := sched.generation.Load()
+	oldScan := sched.vacuumInFlight.Load()
+	require.NotNil(t, oldScan)
 
-	for i := 0; i <= cap(generation.ioChan); i++ {
-		require.NoError(t, sched.SendTrigger(
-			NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts),
-		))
+	// The previous implementation queued every notification into ioChan and
+	// blocked the main loop when it filled. The new scan slot prevents that.
+	for range cap(generation.ioChan) * 2 {
+		require.NoError(t, sched.SendTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts)))
 	}
-	require.Eventually(t, func() bool {
-		return len(generation.ioChan) == cap(generation.ioChan)
-	}, time.Second, time.Millisecond)
-
-	queryCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, err := sched.Query(queryCtx, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	for len(sched.msgChan) < cap(sched.msgChan) {
-		sched.msgChan <- &MMsg{
-			Kind: MMsgKindTrigger,
-			Value: NewMMsgTaskTrigger(table).
-				WithVacuumCheck(DefaultVacuumOpts),
-		}
-	}
-	sendCtx, cancelSend := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancelSend()
-	_, err = sched.Query(sendCtx, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	answer := requireQuery(t, sched, table)
+	require.Equal(t, 1, strings.Count(answer.Triggers, "VacuumOpts{"))
+	require.Empty(t, generation.ioChan)
+	require.Same(t, oldScan, sched.vacuumInFlight.Load())
 
 	stopDone := make(chan struct{})
-	go func() {
-		sched.Stop()
-		close(stopDone)
-	}()
+	go func() { sched.Stop(); close(stopDone) }()
 	select {
 	case <-stopDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("scheduler stop blocked behind the full I/O queue")
+		t.Fatal("scheduler stop must not wait for a blocked I/O scan")
 	}
+	require.ErrorIs(t, oldScan.ctx.Err(), context.Canceled)
+
+	// The old I/O mock deliberately ignores cancellation. The slot remains
+	// occupied until the old worker actually exits, even across restart.
+	sched.Start()
+	newGeneration := sched.generation.Load()
+	require.NotSame(t, generation, newGeneration)
+	answer = requireQuery(t, sched, table)
+	require.Equal(t, 1, strings.Count(answer.Triggers, "VacuumOpts{"))
+	require.Same(t, oldScan, sched.vacuumInFlight.Load())
+	require.Empty(t, newGeneration.ioChan)
 	releaseIO()
+	select {
+	case <-item.starts:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the preserved request must resume after the old scan exits")
+	}
 }
 
 func TestStoppedGenerationIOCannotCrossRestart(t *testing.T) {
@@ -732,4 +911,359 @@ func TestLaunchPad(t *testing.T) {
 func TestXxx(t *testing.T) {
 	now := time.Now().AddDate(0, 0, 3)
 	t.Log(now.UnixNano(), " // ", now)
+}
+
+func TestVacuumPausedTableManualRequestProgress(t *testing.T) {
+	for _, when := range []string{"before-request", "before-schedule", "after-busy"} {
+		t.Run(when, func(t *testing.T) {
+			clock := newFakeClock()
+			first, table := reservationProbeBaseTable(9951), reservationProbeBaseTable(9952)
+			sched := NewMergeScheduler(time.Second,
+				&dummyCatalogSource{initTables: []catalog.MergeTable{first, table}}, &dummyExecutor{}, clock)
+			sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+			generation := newMergeSchedulerGeneration()
+			firstSupp, supp := sched.supps[first.ID()], sched.supps[table.ID()]
+
+			sched.handleTaskTrigger(NewMMsgTaskTrigger(first).WithVacuumCheck(NewVacuumOpts()))
+			sched.doSched(generation, firstSupp.todo)
+			busy := takeVacuumScan(t, sched, generation)
+
+			if when == "before-request" {
+				sched.handleSwitch(MMsgSwitch{Table: table, On: false})
+			}
+			auto := NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts())
+			manual := NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts()).WithByUser(true)
+			sched.handleTaskTrigger(auto)
+			sched.handleTaskTrigger(manual)
+			if when == "before-schedule" {
+				sched.handleSwitch(MMsgSwitch{Table: table, On: false})
+				require.False(t, supp.todo.readyAt.After(clock.Now()))
+			}
+			sched.doSched(generation, supp.todo)
+			require.Empty(t, generation.ioChan)
+			require.Len(t, supp.triggers, 2)
+			if when == "after-busy" {
+				sched.handleSwitch(MMsgSwitch{Table: table, On: false})
+			}
+			require.LessOrEqual(t, supp.todo.readyAt.Sub(clock.Now()), 10*time.Second)
+
+			sched.ioVacuumCheck(busy)
+			sched.handleVacuumResult(generation, <-busy.result)
+			clock.Advance(supp.todo.readyAt.Sub(clock.Now()))
+			sched.doSched(generation, supp.todo)
+			scan := takeVacuumScan(t, sched, generation)
+			require.Same(t, manual, scan.trigger, "a paused auto request cannot hide runnable manual work")
+			sched.ioVacuumCheck(scan)
+			sched.handleVacuumResult(generation, <-scan.result)
+			require.Equal(t, []*MMsgTaskTrigger{auto}, supp.triggers)
+			sched.doSched(generation, supp.todo)
+			require.Empty(t, generation.ioChan)
+			require.Nil(t, sched.vacuumInFlight.Load())
+		})
+	}
+}
+
+func TestVacuumPolicyPatchDeadlineAndOptions(t *testing.T) {
+	clock := newFakeClock()
+	table := reservationProbeBaseTable(9953)
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+
+	expires := clock.Now().Add(10 * time.Minute)
+	opts := NewVacuumOpts().WithCheckBigOnly(false).WithStartScore(25)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(expires).WithVacuumCheck(opts))
+	sched.doSched(generation, supp.todo)
+	scan := takeVacuumScan(t, sched, generation)
+	require.Equal(t, *opts, scan.opts)
+	require.Equal(t, expires, scan.trigger.retryUntil)
+
+	// Renewal/shortening of a live patch updates the scan deadline without
+	// discarding work if its captured options have not changed.
+	shorter := clock.Now().Add(2 * time.Second)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(shorter).WithTombstone(NewTombstoneOpts()))
+	require.NoError(t, scan.ctx.Err())
+	require.Same(t, scan.trigger, supp.triggers[1])
+	require.Equal(t, shorter, scan.trigger.retryUntil)
+	require.Equal(t, *opts, *scan.trigger.vacuum)
+
+	// A change to actual scan options invalidates the captured result.
+	changed := opts.Clone().WithStartScore(30)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(shorter).WithVacuumCheck(changed))
+	require.ErrorIs(t, scan.ctx.Err(), context.Canceled)
+	require.Same(t, scan.trigger, supp.triggers[1])
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	sched.doSched(generation, supp.todo)
+	scan = takeVacuumScan(t, sched, generation)
+	require.Equal(t, *changed, scan.opts)
+	require.Equal(t, shorter, scan.trigger.retryUntil)
+
+	clock.Advance(3 * time.Second)
+	sched.pruneExpiredManualRetries(clock.Now())
+	require.ErrorIs(t, scan.ctx.Err(), context.Canceled)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, supp.triggers)
+	require.Nil(t, sched.vacuumInFlight.Load())
+}
+
+func TestVacuumAdmissionBackoffAllowsSameTableMerge(t *testing.T) {
+	clock := newFakeClock()
+	table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(9954), stats: []*objectio.ObjectStats{
+		newTestObjectStats(t, 1, 2, common.Const1MBytes, 1000, 0, nil, 0),
+		newTestObjectStats(t, 2, 3, common.Const1MBytes, 1000, 0, nil, 0),
+	}}
+	rc := &manualMergeAdmissionProbe{
+		simRscController: newSimRscController(600 * common.Const1MBytes),
+		budget:           400 * common.Const1MBytes, decisions: make(chan reservationProbeDecision, 8),
+	}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 2)}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+	sched.PatchTestRscController(rc)
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+	supp.baseTrigger = NewMMsgTaskTrigger(table).
+		WithL0(NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Minute, [4]float64{}))
+	opts := NewVacuumOpts().WithHollowTopK(2)
+	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+		newTestObjectStats(t, 3, 4, 200*common.Const1MBytes, 8192, 1, nil, 0),
+	}}}}
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts))
+	sched.doSched(generation, supp.todo)
+	scan := takeVacuumScan(t, sched, generation)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	decision := <-rc.decisions
+	require.False(t, decision.granted)
+	require.Greater(t, decision.ask, rc.budget)
+	require.Empty(t, executor.tasks)
+	require.Len(t, supp.triggers, 1)
+	cooldown := supp.triggers[0].vacuumAfter
+	require.GreaterOrEqual(t, cooldown.Sub(clock.Now()), minVacuumDenialBackoff)
+	require.Empty(t, supp.triggers[0].assigns)
+	require.False(t, supp.todo.readyAt.After(clock.Now()), "ordinary merge gets an immediate turn")
+
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, generation.ioChan)
+	require.Len(t, executor.tasks, 1, "same table L0 must be admitted despite the denied scan")
+	require.True(t, (<-rc.decisions).granted)
+	task := <-executor.tasks
+	table.stats = nil // the fake executor does not update catalog objects
+	task.doneCB.OnExecDone(nil)
+	require.Zero(t, rc.reserved.Load())
+
+	// Merge completion and changed background options cannot bypass cooldown.
+	due := supp.todo.readyAt
+	sched.handleReservationReleased()
+	require.Equal(t, due, supp.todo.readyAt)
+	changed := *opts
+	changed.CheckBigOnly = !changed.CheckBigOnly
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(&changed))
+	require.Equal(t, cooldown, supp.triggers[0].vacuumAfter)
+	require.Equal(t, due, supp.todo.readyAt)
+	for clock.Now().Before(cooldown) {
+		sched.handleReservationReleased()
+		if !supp.todo.readyAt.After(clock.Now()) {
+			sched.doSched(generation, supp.todo)
+		}
+		require.Empty(t, generation.ioChan, "no repeated detailed scan during backoff")
+		require.Nil(t, sched.vacuumInFlight.Load())
+		clock.Advance(min(10*time.Second, cooldown.Sub(clock.Now())))
+	}
+	require.False(t, supp.todo.readyAt.After(clock.Now()), "cooldown must not lose the retry")
+	sched.doSched(generation, supp.todo)
+	scan = takeVacuumScan(t, sched, generation)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.False(t, (<-rc.decisions).granted)
+	require.True(t, supp.triggers[0].vacuumAfter.After(clock.Now()))
+	require.Empty(t, supp.triggers[0].assigns)
+}
+
+func TestManualVacuumRetryMayFinishAfterWaitingDeadline(t *testing.T) {
+	clock := newFakeClock()
+	table := reservationProbeBaseTable(9955)
+	rc := &manualMergeAdmissionProbe{
+		simRscController: newSimRscController(6 * common.Const1GBytes),
+		decisions:        make(chan reservationProbeDecision, 2),
+	}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+	sched.PatchTestRscController(rc)
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+	opts := NewVacuumOpts().WithHollowTopK(2)
+	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+		newTestObjectStats(t, 3, 4, 100*common.Const1MBytes, 8192, 1, nil, 0),
+	}}}}
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts).WithByUser(true))
+	sched.doSched(generation, supp.todo)
+	scan := takeVacuumScan(t, sched, generation)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.False(t, (<-rc.decisions).granted)
+	retry := supp.triggers[0]
+	require.False(t, retry.retryUntil.IsZero())
+
+	rc.budget = 6 * common.Const1GBytes
+	clock.Advance(retry.vacuumAfter.Sub(clock.Now()))
+	sched.doSched(generation, supp.todo)
+	scan = takeVacuumScan(t, sched, generation)
+	require.Same(t, retry, scan.trigger)
+	// The scan started within the waiting window, but reading a large table
+	// can itself take longer than that window.
+	clock.Advance(2 * time.Minute)
+	sched.pruneExpiredManualRetries(clock.Now())
+	require.NoError(t, scan.ctx.Err())
+	require.Contains(t, supp.triggers, retry)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.True(t, (<-rc.decisions).granted)
+	require.Len(t, executor.tasks, 1)
+	(<-executor.tasks).doneCB.OnExecDone(nil)
+	require.Empty(t, supp.triggers)
+	require.Zero(t, rc.reserved.Load())
+}
+
+func TestVacuumResultDoesNotHideOrdinaryTrigger(t *testing.T) {
+	for _, reason := range []string{"empty-trigger", "short-policy-patch"} {
+		t.Run(reason, func(t *testing.T) {
+			clock := newFakeClock()
+			table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(9956), stats: []*objectio.ObjectStats{
+				newTestObjectStats(t, 1, 2, common.Const1MBytes, 1000, 0, nil, 0),
+				newTestObjectStats(t, 2, 3, common.Const1MBytes, 1000, 0, nil, 0),
+			}}
+			executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+			sched := NewMergeScheduler(time.Second,
+				&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+			sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+			generation := newMergeSchedulerGeneration()
+			supp := sched.supps[table.ID()]
+			supp.nextDue = time.Hour
+			l0 := NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Minute, [4]float64{})
+			if reason == "empty-trigger" {
+				supp.baseTrigger = NewMMsgTaskTrigger(table).WithL0(l0)
+			}
+			sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts()))
+			sched.doSched(generation, supp.todo)
+			scan := takeVacuumScan(t, sched, generation)
+			if reason == "empty-trigger" {
+				sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithByUser(true))
+			} else {
+				sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(clock.Now().Add(10 * time.Second)).WithL0(l0))
+			}
+			sched.doSched(generation, supp.todo)
+			require.Empty(t, executor.tasks, "same table cannot merge during its scan")
+			sched.ioVacuumCheck(scan)
+			sched.handleVacuumResult(generation, <-scan.result)
+			require.False(t, supp.todo.readyAt.After(clock.Now()), "do not overwrite a normal scheduling request with idle backoff")
+			sched.doSched(generation, supp.todo)
+			require.Len(t, executor.tasks, 1)
+			task := <-executor.tasks
+			require.Len(t, task.objs, 2)
+			task.doneCB.OnExecDone(nil)
+		})
+	}
+}
+
+func TestOrdinaryVacuumFallbackSurvivesUnrelatedPatch(t *testing.T) {
+	clock := newFakeClock()
+	table := reservationProbeBaseTable(9957)
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, &dummyExecutor{}, clock)
+	rc := newSimRscController(0)
+	sched.PatchTestRscController(rc)
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts))
+	expires := clock.Now().Add(2 * time.Second)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(expires).WithL0(NewLayerZeroOpts()))
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts))
+	require.Len(t, supp.triggers, 2)
+	require.True(t, supp.triggers[1].retryUntil.IsZero(), "ordinary fallback must not inherit an unrelated patch deadline")
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, generation.ioChan)
+
+	clock.Advance(3 * time.Second)
+	sched.pruneExpiredManualRetries(clock.Now())
+	require.Len(t, supp.triggers, 2)
+	rc.limit.Store(6 * common.Const1GBytes)
+	sched.doSched(generation, supp.todo)
+	scan := takeVacuumScan(t, sched, generation)
+	require.Equal(t, *DefaultVacuumOpts, scan.opts)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, supp.triggers)
+}
+
+func TestOrdinaryVacuumFallbackOutlivesExplicitPatch(t *testing.T) {
+	for _, order := range []string{"ordinary-first", "patch-first", "fallback-during-scan", "large-merge"} {
+		t.Run(order, func(t *testing.T) {
+			clock := newFakeClock()
+			table := reservationProbeBaseTable(9958)
+			sched := NewMergeScheduler(time.Second,
+				&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, &dummyExecutor{}, clock)
+			sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+			generation := newMergeSchedulerGeneration()
+			supp := sched.supps[table.ID()]
+			fallback := func() {
+				sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts))
+			}
+
+			if order == "ordinary-first" {
+				fallback()
+			}
+			expires := clock.Now().Add(2 * time.Second)
+			opts := NewVacuumOpts().WithCheckBigOnly(false).WithStartScore(25)
+			sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithExpire(expires).WithVacuumCheck(opts))
+			if order == "patch-first" {
+				fallback()
+			}
+			if order == "large-merge" {
+				supp.vaccumTrigCount = bigDataTaskCntThreshold
+				supp.lastVacuumCheckTime = clock.Now().Add(-3 * time.Minute)
+				sched.maybeRequestVacuum(supp, opts)
+			}
+			sched.doSched(generation, supp.todo)
+			scan := takeVacuumScan(t, sched, generation)
+			require.Equal(t, *opts, scan.opts, "live policy still controls effective scan options")
+			if order == "fallback-during-scan" {
+				require.Equal(t, expires, scan.trigger.retryUntil)
+				fallback()
+				require.NoError(t, scan.ctx.Err(), "unchanged effective options must not cancel the scan")
+			}
+			require.Len(t, supp.triggers, 2, "one coalesced automatic intent")
+			require.True(t, scan.trigger.retryUntil.IsZero(), "ordinary request wins the lifetime")
+			require.Equal(t, *DefaultVacuumOpts, *scan.trigger.vacuum, "keep the underlying ordinary options")
+
+			clock.Advance(3 * time.Second)
+			sched.pruneExpiredManualRetries(clock.Now())
+			require.Contains(t, supp.triggers, scan.trigger)
+			if order == "ordinary-first" {
+				sched.doSched(generation, supp.todo)
+				require.ErrorIs(t, scan.ctx.Err(), context.Canceled)
+			}
+			// A result captured with expired custom options must not consume
+			// the ordinary intent or admit stale work.
+			sched.ioVacuumCheck(scan)
+			sched.handleVacuumResult(generation, <-scan.result)
+			require.Contains(t, supp.triggers, scan.trigger)
+			sched.doSched(generation, supp.todo)
+			resumed := takeVacuumScan(t, sched, generation)
+			require.Equal(t, *DefaultVacuumOpts, resumed.opts)
+			require.True(t, resumed.trigger.retryUntil.IsZero())
+			sched.ioVacuumCheck(resumed)
+			sched.handleVacuumResult(generation, <-resumed.result)
+			sched.doSched(generation, supp.todo)
+			require.Empty(t, supp.triggers)
+		})
+	}
 }
