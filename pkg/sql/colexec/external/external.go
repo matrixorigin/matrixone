@@ -658,7 +658,7 @@ func readFile(param *ExternalParam, proc *process.Process) (io.ReadCloser, error
 	return crt.GetIOReadCloser(proc, param.Extern, param.Fileparam.Filepath, fileOffsets, fileSizeMax)
 }
 
-func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef) ([]int64, error) {
+func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef, adjustEnum bool) ([]int64, error) {
 	if crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
 		ctx := param.Ctx
 		if ctx == nil {
@@ -698,7 +698,7 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		if err = fs.Read(param.Ctx, &vec); err != nil {
 			return nil, err
 		}
-		tailSize, err := getTailSize(param, visibleCols, r)
+		tailSize, err := getTailSize(param, visibleCols, r, adjustEnum)
 		if err != nil {
 			break
 		}
@@ -717,9 +717,9 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	return arr, nil
 }
 
-func getTailSize(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser) (int64, error) {
+func getTailSize(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser, adjustEnum bool) (int64, error) {
 	if param.Strict {
-		return getTailSizeStrict(param, cols, r)
+		return getTailSizeStrict(param, cols, r, adjustEnum)
 	} else {
 		return getTailSizeNoStrict(r), nil
 	}
@@ -731,7 +731,7 @@ func getTailSizeNoStrict(r io.ReadCloser) int64 {
 	return int64(len(line))
 }
 
-func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser) (int64, error) {
+func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser, adjustEnum bool) (int64, error) {
 	enumMembers, err := decodeExternalEnumMembers(cols)
 	if err != nil {
 		return 0, err
@@ -772,7 +772,7 @@ func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCl
 		if len(fields) < len(cols) {
 			continue
 		}
-		if isLegalLineWithEnums(param, cols, fields, enumMembers) {
+		if isLegalLineWithEnums(param, cols, fields, enumMembers, adjustEnum) {
 			return csvReader.Pos() + skipCount, nil
 		}
 	}
@@ -780,10 +780,10 @@ func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCl
 
 func isLegalLine(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparser.Field) bool {
 	members, err := decodeExternalEnumMembers(cols)
-	return err == nil && isLegalLineWithEnums(param, cols, fields, members)
+	return err == nil && isLegalLineWithEnums(param, cols, fields, members, false)
 }
 
-func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparser.Field, enumMembers []types.EnumMembers) bool {
+func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparser.Field, enumMembers []types.EnumMembers, adjustEnum bool) bool {
 	for idx, col := range cols {
 		field := fields[idx]
 		id := types.T(col.Typ.Id)
@@ -1008,7 +1008,7 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 				return false
 			}
 		case types.T_enum:
-			if _, err := parseExternalEnum(enumMembers[idx], field.Val, col.Typ.EnumCollation, param.EnumAsOrdinal); err != nil {
+			if _, err := parseExternalEnum(enumMembers[idx], field.Val, col.Typ.EnumCollation, param.EnumAsOrdinal); err != nil && !adjustEnum {
 				return false
 			}
 		case types.T_decimal64:
@@ -1999,7 +1999,14 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 		}
 		value, err := parseExternalEnum(param.enumMembers[colIdx], field.Val, param.Cols[colIdx].Typ.EnumCollation, param.Extern.EnumAsOrdinal)
 		if err != nil {
-			return err
+			if param.Extern.ExternType != int32(plan.ExternType_LOAD) || param.Extern.EnumAsOrdinal {
+				return err
+			}
+			adjust := param.Extern.Local || !param.StrictSqlMode
+			if err := function.RecordEnumTruncation(proc, proc.GetWarningDiagnosticBatch(), adjust, field.Val); err != nil {
+				return err
+			}
+			value = 0
 		}
 		return vector.AppendFixed(vec, value, false, mp)
 
@@ -2145,23 +2152,5 @@ func parseExternalEnum(members types.EnumMembers, value string, identity uint32,
 		}
 		return types.Enum(number), nil
 	}
-	if identity != types.EnumCollationLegacy {
-		return members.ParseCollated(value, identity)
-	}
-	// Released CSV imports try decimal ordinals first and accept zero for
-	// the error member. A declared label still takes precedence.
-	if ordinal, _ := members.ParseName(value); ordinal != 0 {
-		return ordinal, nil
-	}
-	number, err := strconv.ParseUint(value, 10, 16)
-	if errors.Is(err, strconv.ErrSyntax) {
-		number, err = strconv.ParseUint(value, 0, 16)
-	}
-	if err != nil {
-		return 0, moerr.NewInvalidInputNoCtxf("invalid ENUM input %q", value)
-	}
-	if number == 0 {
-		return 0, nil
-	}
-	return members.ParseValue(uint16(number))
+	return members.ParseCollated(value, identity)
 }

@@ -1,0 +1,99 @@
+drop database if exists enum_parameter_comparison;
+create database enum_parameter_comparison;
+use enum_parameter_comparison;
+set @enum_saved_mode=@@sql_mode;
+set sql_mode='';
+create table t(id int primary key,e enum('Red','Green','') collate utf8mb4_general_ci,key ix(e));
+insert into t values(1,'Red'),(2,'Green'),(3,''),(4,null);
+insert ignore into t values(5,'invalid');
+prepare p from 'select id from t where e=? order by id';
+prepare q from 'select id from (select id,e from t) d where e=? order by id';
+prepare i from 'select id from t where e in (?,''Green'') order by id';
+prepare n from 'select id from t where e not in (?,''Green'') order by id';
+prepare z from 'select id from t where e <=> ? order by id';
+set @p=1;
+execute p using @p;
+➤ id[4,32,0]  𝄀
+1
+execute q using @p;
+➤ id[4,32,0]  𝄀
+1
+execute i using @p;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+execute n using @p;
+➤ id[4,32,0]  𝄀
+3  𝄀
+5
+set @p='1';
+execute p using @p;
+➤ id[4,32,0]
+execute i using @p;
+➤ id[4,32,0]  𝄀
+2
+set @p='red';
+execute p using @p;
+➤ id[4,32,0]  𝄀
+1
+execute q using @p;
+➤ id[4,32,0]  𝄀
+1
+set @p=1.00000000000000000001;
+execute p using @p;
+➤ id[4,32,0]  𝄀
+1
+set @p=1.5;
+execute p using @p;
+➤ id[4,32,0]
+set @p=0;
+execute p using @p;
+➤ id[4,32,0]  𝄀
+5
+set @p='';
+execute p using @p;
+➤ id[4,32,0]  𝄀
+3  𝄀
+5
+set @p=null;
+execute z using @p;
+➤ id[4,32,0]  𝄀
+4
+execute i using @p;
+➤ id[4,32,0]  𝄀
+2
+execute n using @p;
+➤ id[4,32,0]
+set @p=binary 'RED';
+select id from t where e=@p order by id;
+➤ id[4,32,0]
+select id from t where e like @p order by id;
+➤ id[4,32,0]
+execute p using @p;
+➤ id[4,32,0]  𝄀
+1
+execute q using @p;
+➤ id[4,32,0]  𝄀
+1
+set @p=binary 'Red';
+select id from t where e=@p order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from t where e like @p order by id;
+➤ id[4,32,0]  𝄀
+1
+set @p='RED';
+select id from t where e=@p order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from t where e like @p order by id;
+➤ id[4,32,0]  𝄀
+1
+deallocate prepare p;
+deallocate prepare q;
+deallocate prepare i;
+deallocate prepare n;
+deallocate prepare z;
+set @p=null;
+set sql_mode=@enum_saved_mode;
+drop database enum_parameter_comparison;

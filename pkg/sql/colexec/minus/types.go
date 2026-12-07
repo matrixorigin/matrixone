@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -32,7 +33,8 @@ const (
 )
 
 type Minus struct {
-	ctr container
+	ctr     container
+	HashKey []int32
 
 	vm.OperatorBase
 }
@@ -69,6 +71,7 @@ func (minus *Minus) Release() {
 }
 
 type container struct {
+	hashKeyVecs []*vector.Vector
 
 	// operator execution stage.
 	state int
@@ -81,6 +84,7 @@ type container struct {
 }
 
 func (minus *Minus) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	clear(minus.ctr.hashKeyVecs)
 	minus.ctr.state = buildingHashMap
 	if minus.ctr.bat != nil {
 		minus.ctr.bat.CleanOnlyData()
@@ -89,6 +93,7 @@ func (minus *Minus) Reset(proc *process.Process, pipelineFailed bool, err error)
 }
 
 func (minus *Minus) Free(proc *process.Process, pipelineFailed bool, err error) {
+	clear(minus.ctr.hashKeyVecs)
 	mp := proc.Mp()
 	minus.ctr.cleanBatch(mp)
 	minus.ctr.cleanHashMap()

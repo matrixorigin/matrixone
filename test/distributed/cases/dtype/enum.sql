@@ -1,3 +1,5 @@
+set @enum_suite_saved_sql_mode=@@sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
 CREATE TABLE shirts (
                         name VARCHAR(40),
                         size ENUM('x-small', 'small', 'medium', 'large', 'x-large')
@@ -234,7 +236,6 @@ create table mysql_compat_special_ignore (
     e enum('a', 'b', ''),
     s set('x', 'y', 'z')
 );
-set session sql_mode = 'STRICT_TRANS_TABLES';
 insert ignore into mysql_compat_special_ignore values (1, 2156, b'11111', 'bad', 'x,bad');
 select id, y, y + 0, bin(b + 0), e, e + 0, s, s + 0
 from mysql_compat_special_ignore order by id;
@@ -257,7 +258,6 @@ from mysql_compat_special_ignore order by id;
 -- and must not add a row.
 insert into mysql_compat_special_ignore values (5, 2156, b'11111', 'bad', 'x,bad');
 select count(*) from mysql_compat_special_ignore;
-set session sql_mode = '';
 drop table mysql_compat_special_ignore;
 
 
@@ -425,3 +425,5 @@ select id, cast(val as char) as lexical_val
 from (select id, val from test_enum_order) d
 order by lexical_val, id;
 drop table test_enum_order;
+
+set session sql_mode=@enum_suite_saved_sql_mode;

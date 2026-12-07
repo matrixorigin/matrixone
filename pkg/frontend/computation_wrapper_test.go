@@ -326,6 +326,9 @@ func TestSQLVariablePrepareParamKind(t *testing.T) {
 		{types.T_float64, vector.PrepareParamFloat},
 		{types.T_decimal128, vector.PrepareParamDecimal},
 		{types.T_varchar, vector.PrepareParamNone},
+		{types.T_binary, vector.PrepareParamBinaryString},
+		{types.T_varbinary, vector.PrepareParamBinaryString},
+		{types.T_blob, vector.PrepareParamBinaryString},
 	} {
 		require.Equal(t, test.want, prepareParamKindFromType(test.oid), "type %v", test.oid)
 	}
@@ -419,7 +422,7 @@ func TestResolveVariableIsBinHonorsStoredProcedureScope(t *testing.T) {
 	require.True(t, isBin)
 	kind, err = ses.txnCompileCtx.ResolveVariablePrepareParamKind("session_only", false, false)
 	require.NoError(t, err)
-	require.Equal(t, vector.PrepareParamNone, kind)
+	require.Equal(t, vector.PrepareParamBinaryString, kind)
 }
 
 func TestResolveVariableSystemScopeIgnoresStoredProcedureLocal(t *testing.T) {

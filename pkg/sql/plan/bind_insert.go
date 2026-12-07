@@ -3398,6 +3398,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	}
 
 	var astSelect *tree.Select
+	var selectBindCtx *BindContext
 	switch selectImpl := astRows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -3435,6 +3436,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		astSelect = astRows
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3446,6 +3448,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		astSelect = selectImpl.Select
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3507,12 +3510,17 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 				},
 			},
 		}
-		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) {
+		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) &&
+			(selectBindCtx == nil || selectBindCtx.mysqlSpecialOrderTypeForProject(int32(i)) != nil) {
 			if distinctInputs == nil {
 				distinctInputs = builder.distinctInputNodes(lastNodeID)
 			}
 			var sourceDomain *plan.Type
 			compatibleSource := func(display *Expr) bool {
+				display = unwrapSpecialDisplayWidening(display)
+				if isNullLiteralExpr(display) {
+					return true
+				}
 				if !isEnumDisplayValueExpr(display) {
 					return false
 				}
@@ -3525,26 +3533,28 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 			}
 			// DISTINCT groups the whole input projection. A hidden ordinal can
 			// cross it only when the source display uniquely determines storage.
-			// Set operations other than UNION ALL keep their existing barrier.
+			// A SQL set operation retains the ENUM type only for one ENUM
+			// input and NULL inputs; the bind context proves that boundary.
 			crossesDistinct := false
 			acceptNode := func(node *plan.Node, _ int32) bool {
 				if _, isDistinctInput := distinctInputs[node.NodeId]; isDistinctInput {
 					crossesDistinct = true
 				}
 				switch node.NodeType {
-				case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL,
-					plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+				case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 					return false
+				case plan.Node_UNION:
+					return selectBindCtx != nil
 				default:
 					return true
 				}
 			}
-			if builder.isProjectedDisplayValueExpr(projExpr, compatibleSource, true, acceptNode, nil) {
+			if builder.projectedExprMatches(projExpr, compatibleSource, true, acceptNode, nil) && sourceDomain != nil {
 				var boundary *distinctSpecialStorage
 				if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
 					boundary = &distinctSpecialStorage{inputs: distinctInputs, enumType: sourceDomain}
 				}
-				raw, ok, materializeErr := builder.materializeProjectedMySQLSpecialStorage(projExpr, nil, boundary)
+				raw, ok, materializeErr := builder.materializeProjectedMySQLSpecialStorage(projExpr, nil, boundary, sourceDomain)
 				if materializeErr != nil {
 					return 0, nil, nil, materializeErr
 				}

@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -286,6 +287,12 @@ type QueryBuilder struct {
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
+	// A statement's string literals use the connection collation at bind time.
+	connectionCollation           uint8
+	connectionCollationResolved   bool
+	bindingSetExpression          bool
+	hasCorrelatedSet              bool
+	hasUntrackedSessionDependency bool
 
 	ctxByNode                        []*BindContext
 	nameByColRef                     map[[2]int32]string
@@ -396,6 +403,16 @@ type QueryBuilder struct {
 	// populated lazily so unused CTE bodies retain their existing lazy-binding
 	// semantics.
 	cteRefs []*CTERef
+}
+
+// userVariableTypeResolver gives the planner the session variable's type at
+// the statement boundary. Execution still reads the current value.
+type userVariableTypeResolver interface {
+	ResolveUserVariableType(name string) (vector.PrepareParamKind, uint8, bool, error)
+}
+
+type connectionCollationResolver interface {
+	ResolveConnectionCollation() (uint8, bool, error)
 }
 
 type indexOwnerProbe struct {
@@ -537,6 +554,9 @@ type BindContext struct {
 	// Positions of bare ENUM group keys whose labels are rendered on read.
 	enumOrdinalGroups map[int32]bool
 
+	// Visible DISTINCT columns and their representative ENUM storage slots.
+	mysqlSpecialRawProjectPositions map[int32]int32
+
 	groupByAst      map[string]int32
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
@@ -652,14 +672,6 @@ type Binder interface {
 	GetContext() context.Context
 }
 
-type mysqlSpecialRawMode uint8
-
-const (
-	mysqlSpecialDisplay mysqlSpecialRawMode = iota
-	mysqlSpecialRawAll
-	mysqlSpecialRawSet
-)
-
 type baseBinder struct {
 	sysCtx                           context.Context
 	builder                          *QueryBuilder
@@ -670,7 +682,7 @@ type baseBinder struct {
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
-	bindRawMySQLSpecialType          mysqlSpecialRawMode
+	bindRawMySQLSpecialType          bool
 }
 
 type DefaultBinder struct {
@@ -736,8 +748,9 @@ type ProjectionBinder struct {
 
 type OrderBinder struct {
 	*ProjectionBinder
-	selectList     tree.SelectExprs
-	distinctBinder *distinctOrderBinder
+	selectList      tree.SelectExprs
+	distinctBinder  *distinctOrderBinder
+	visibleProjects int
 }
 
 type LimitBinder struct {

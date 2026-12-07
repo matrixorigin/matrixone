@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/bytedance/sonic"
@@ -244,6 +245,12 @@ func constructCreateTableSQLWithFormat(
 					defaultSQL = formatDefaultExpr(col.Default.OriginString)
 				} else if noBackslashEscapes && strings.Contains(defaultSQL, "\\") {
 					defaultSQL, err = formatDefaultWithoutBackslashEscapes(defaultSQL)
+					if err != nil {
+						return "", nil, err
+					}
+				}
+				if !legacySchemaHash {
+					defaultSQL, err = renderReleasedEnumDefault(col, defaultSQL, noBackslashEscapes)
 					if err != nil {
 						return "", nil, err
 					}
@@ -1282,6 +1289,62 @@ func formatDDLString(value string, noBackslashEscapes bool) string {
 		return sqlquote.StringWithMode(value, true)
 	}
 	return formatStrLit(value)
+}
+
+// renderReleasedEnumDefault makes a 4.2.9 persisted assignment replayable.
+// Literal defaults can be written as ordinals; dynamic defaults must retain
+// the released conversion because their value is not known at DDL time.
+func renderReleasedEnumDefault(col *plan.ColDef, origin string, noBackslashEscapes bool) (string, error) {
+	if col.Typ.Id != int32(types.T_enum) || col.Default == nil || col.Default.Expr == nil {
+		return origin, nil
+	}
+	f := col.Default.Expr.GetF()
+	if f == nil || f.Func == nil || f.Func.ObjName != moEnumCastValueToIndexFun || (len(f.Args) != 2 && len(f.Args) != 3) {
+		return origin, nil
+	}
+	domain := f.Args[0].GetLit()
+	if domain == nil || domain.Isnull {
+		return "", moerr.NewInternalErrorNoCtx("invalid released ENUM default domain")
+	}
+	payload, ok := domain.Value.(*plan.Literal_Sval)
+	if !ok {
+		return "", moerr.NewInternalErrorNoCtx("invalid released ENUM default domain")
+	}
+	var encoding int64
+	if len(f.Args) == 3 {
+		tag := f.Args[2].GetLit()
+		if tag == nil || tag.Isnull {
+			return "", moerr.NewInternalErrorNoCtx("invalid released ENUM default encoding")
+		}
+		value, ok := tag.Value.(*plan.Literal_I64Val)
+		if !ok || value.I64Val < 0 || value.I64Val > int64(types.EnumEncodingFramed) {
+			return "", moerr.NewInternalErrorNoCtx("invalid released ENUM default encoding")
+		}
+		encoding = value.I64Val
+	}
+	members, err := types.DecodeEnumMembers(payload.Sval, uint32(encoding))
+	if err != nil {
+		return "", err
+	}
+	if literal := f.Args[1].GetLit(); literal != nil && !literal.Isnull {
+		if value, ok := literal.Value.(*plan.Literal_Sval); ok {
+			lookup, err := types.NewEnumLookup(members, types.EnumCollationLegacy, false)
+			if err != nil {
+				return "", err
+			}
+			if ordinal, ok := lookup.TryParseReleased(value.Sval); ok {
+				if members[int(ordinal)-1] == value.Sval {
+					return origin, nil
+				}
+				return strconv.Itoa(int(ordinal)), nil
+			}
+		}
+	}
+	args := formatDDLString(payload.Sval, noBackslashEscapes) + ", " + origin
+	if len(f.Args) == 3 {
+		args += ", " + strconv.FormatInt(encoding, 10)
+	}
+	return "(" + moEnumCastValueToIndexFun + "(" + args + "))", nil
 }
 
 // Preserve ordinary-mode ENGINE WITH spelling (also used by the 4.2 schema

@@ -747,8 +747,13 @@ var predefinedFunids = map[int]int{
 	UNCOMPRESS_V2:               640,
 	IVF_F32_L2_SCORE:            641,
 	INDEX_PREFIX_FREQUENCIES:    642,
+	ENUM_GENERAL_CI_KEY:         653,
+	ENUM_GENERAL_CI_COMPARE:     654,
 	PREFIX_IN_ROW:               655,
-	FUNCTION_END_NUMBER:         656,
+	ENUM_PARAM_COMPARE:          656,
+	COLLATION_UTF8_BIN_KEY:      657,
+	COLLATION_UTF8_BIN_COMPARE:  658,
+	FUNCTION_END_NUMBER:         659,
 }
 
 func Test_funids(t *testing.T) {

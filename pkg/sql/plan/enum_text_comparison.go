@@ -1,0 +1,655 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
+
+// bindEnumVariableTypes resolves the comparison collation for session values
+// consumed with an ENUM value or its collated text result.
+func (b *baseBinder) bindEnumVariableTypes(args []*Expr) {
+	if b.builder == nil || b.builder.compCtx == nil {
+		return
+	}
+	resolver, ok := b.builder.compCtx.(userVariableTypeResolver)
+	if !ok {
+		return
+	}
+	relevant := false
+	for _, arg := range args {
+		if arg == nil {
+			continue
+		}
+		if isEnumPlanType(&arg.Typ) {
+			relevant = true
+		} else if raw, exists := storedMySQLSpecialTypeExpr(arg); exists && isEnumPlanType(&raw.Typ) {
+			relevant = true
+		} else if b.ctx != nil && isEnumPlanType(b.ctx.mysqlSpecialNumericTypeForExpr(arg)) {
+			relevant = true
+		} else if arg.GetV() == nil && arg.GetLit() == nil && arg.Typ.CollationCoercibilitySet &&
+			(arg.Typ.EnumEncoding == types.EnumCollationGeneralCI || arg.Typ.EnumEncoding == types.EnumCollationUTF8Bin) {
+			relevant = true
+		}
+		if relevant {
+			break
+		}
+	}
+	if !relevant {
+		return
+	}
+
+	var bind func(*Expr) bool
+	bind = func(expr *Expr) bool {
+		if expr == nil {
+			return false
+		}
+		if variable := b.builder.sourceUserVariable(expr); variable != nil {
+			kind, identity, tracked, err := resolver.ResolveUserVariableType(variable.Name)
+			if !tracked {
+				b.builder.hasUntrackedSessionDependency = true
+			}
+			if err != nil {
+				return false // An undefined variable still fails at execution.
+			}
+			if variable.ValueKindBound {
+				kind = vector.PrepareParamKind(variable.ValueKind)
+			} else if direct := expr.GetV(); direct != nil {
+				direct.ValueKind, direct.ValueKindBound = uint32(kind), true
+			}
+			domain := userVariableStringCollation(identity)
+			if !kind.IsString() {
+				domain = stringCollation{identity: uint32(b.connectionStringCollation()), rank: 5}
+			}
+			domain.apply(&expr.Typ)
+			return true
+		}
+		changed := false
+		if list := expr.GetList(); list != nil {
+			for _, item := range list.List {
+				changed = bind(item) || changed
+			}
+		}
+		if fn := expr.GetF(); fn != nil {
+			for _, arg := range fn.Args {
+				changed = bind(arg) || changed
+			}
+			if changed && fn.Func != nil && types.T(expr.Typ.Id).IsMySQLString() &&
+				len(stringResultValueIndexes(strings.ToLower(fn.Func.ObjName), len(fn.Args))) != 0 {
+				result := Type{Id: expr.Typ.Id}
+				stringResultCollation(strings.ToLower(fn.Func.ObjName), fn.Args, &result)
+				expr.Typ.EnumEncoding = result.EnumEncoding
+				expr.Typ.CollationCoercibility = result.CollationCoercibility
+				expr.Typ.CollationCoercibilitySet = result.CollationCoercibilitySet
+			}
+		}
+		return changed
+	}
+	for _, arg := range args {
+		bind(arg)
+	}
+}
+
+// Only a pass-through column or scalar query still reads the variable's
+// value. A cast, aggregate, or set operation supplies its own domain.
+func (builder *QueryBuilder) sourceUserVariable(expr *Expr) *plan.VarRef {
+	for expr != nil {
+		if variable := expr.GetV(); variable != nil && !variable.System {
+			return variable
+		}
+		if builder == nil {
+			break
+		}
+		if sub := expr.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.RowSize == 1 {
+			ctx := builder.ctxByNode[sub.NodeId]
+			if ctx == nil || len(ctx.projects) != 1 {
+				break
+			}
+			expr = ctx.projects[0]
+			continue
+		}
+		if col := expr.GetCol(); col != nil {
+			if id, ok := builder.tag2NodeID[col.RelPos]; ok {
+				node := builder.qry.Nodes[id]
+				if node.NodeType == plan.Node_PROJECT && len(node.BindingTags) == 1 &&
+					node.BindingTags[0] == col.RelPos && col.ColPos >= 0 && int(col.ColPos) < len(node.ProjectList) {
+					expr = node.ProjectList[col.ColPos]
+					continue
+				}
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func (b *baseBinder) bindOrdinaryVariableStringComparison(name string, args []*Expr) error {
+	if len(args) != 2 {
+		return nil
+	}
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=":
+	default:
+		return nil
+	}
+	for i, arg := range args {
+		if !makeTypeByPlan2Expr(arg).IsNumeric() || !types.T(args[1-i].Typ.Id).IsMySQLString() {
+			continue
+		}
+		variable := b.builder.sourceUserVariable(arg)
+		if variable == nil || variable.ValueKindBound {
+			continue
+		}
+		if _, enum := enumComparisonIdentity(args, b.ctx); enum {
+			continue
+		}
+		text, err := appendCastBeforeExpr(b.GetContext(), arg, makeSimplePlan2Type(types.T_text))
+		if err != nil {
+			return err
+		}
+		args[i] = text
+	}
+	return nil
+}
+
+// enumComparisonIdentity resolves result domains rather than walking function
+// inputs: conditions and conversion sources do not necessarily define a
+// function's output collation.
+func enumComparisonIdentity(args []*Expr, bindCtx *BindContext) (uint32, bool) {
+	selected, found := stringComparisonCollation(args, bindCtx)
+	return selected.identity, found
+}
+
+func stringComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
+	return stringComparisonCollationWithConnection(args, bindCtx, 0)
+}
+
+// Connection collation is consulted only when an ENUM comparison has an
+// equally strong value whose own result collation depends on the connection.
+// This leaves unrelated 4.2 string comparisons on their existing path.
+func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext, connection uint32) (stringCollation, bool) {
+	var selected stringCollation
+	found, selectedSet := false, false
+	var visit func(*Expr)
+	visit = func(expr *Expr) {
+		if expr == nil {
+			return
+		}
+		if list := expr.GetList(); list != nil {
+			for _, item := range list.List {
+				visit(item)
+			}
+			return
+		}
+		// Parameters and variables retain their runtime source kind. They are
+		// resolved by the execution contract rather than guessed at binding.
+		if expr.GetP() != nil || (expr.GetV() != nil && !expr.GetV().ValueKindBound) {
+			return
+		}
+		var source *plan.Type
+		if bindCtx != nil {
+			source = bindCtx.mysqlSpecialNumericTypeForExpr(expr)
+		} else if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
+			source = &raw.Typ
+		}
+		candidate, ok := expressionStringCollationForComparison(expr, bindCtx, connection)
+		if isEnumPlanType(source) {
+			found = true
+			candidate, ok = stringCollation{identity: source.EnumCollation, rank: 2}, true
+		}
+		if !ok {
+			return
+		}
+		if candidate.identity == types.EnumCollationGeneralCI || candidate.identity == types.EnumCollationUTF8Bin {
+			found = true
+		}
+		if !selectedSet {
+			selected, selectedSet = candidate, true
+		} else {
+			selected = mergeStringCollation(selected, candidate)
+		}
+	}
+	for _, arg := range args {
+		visit(arg)
+	}
+	return selected, found
+}
+
+func expressionStringCollationForComparison(expr *Expr, bindCtx *BindContext, connection uint32) (stringCollation, bool) {
+	candidate, ok := expressionStringCollation(expr)
+	if !ok || connection == 0 || candidate.identity != types.EnumCollationLegacy {
+		return candidate, ok
+	}
+	if isEnumPlanType(&expr.Typ) {
+		return candidate, true
+	}
+	if raw, exists := storedMySQLSpecialTypeExpr(expr); exists && isEnumPlanType(&raw.Typ) {
+		return candidate, true
+	}
+	if bindCtx != nil && isEnumPlanType(bindCtx.mysqlSpecialNumericTypeForExpr(expr)) {
+		return candidate, true
+	}
+	if expr.GetLit() != nil {
+		candidate.identity = connection
+		return candidate, true
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		name := strings.ToLower(fn.Func.ObjName)
+		if name == "cast" || name == "convert" {
+			candidate.identity = connection
+			return candidate, true
+		}
+		indexes := stringResultValueIndexes(name, len(fn.Args))
+		var merged stringCollation
+		found := false
+		for _, index := range indexes {
+			if value, exists := expressionStringCollationForComparison(fn.Args[index], bindCtx, connection); exists {
+				if found {
+					merged = mergeStringCollation(merged, value)
+				} else {
+					merged, found = value, true
+				}
+			}
+		}
+		if found {
+			return merged, true
+		}
+		if stringResultUsesConnectionCollation(name) {
+			candidate.identity = connection
+		}
+	}
+	return candidate, true
+}
+
+func needsConnectionCollation(expr *Expr, rank uint32) bool {
+	if expr == nil {
+		return false
+	}
+	if list := expr.GetList(); list != nil {
+		for _, item := range list.List {
+			if needsConnectionCollation(item, rank) {
+				return true
+			}
+		}
+		return false
+	}
+	candidate, ok := expressionStringCollation(expr)
+	if !ok || candidate.identity != types.EnumCollationLegacy || candidate.rank > rank || isEnumPlanType(&expr.Typ) {
+		return false
+	}
+	if raw, exists := storedMySQLSpecialTypeExpr(expr); exists && isEnumPlanType(&raw.Typ) {
+		return false
+	}
+	if expr.GetLit() != nil {
+		return true
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		name := strings.ToLower(fn.Func.ObjName)
+		if name == "cast" || name == "convert" || stringResultUsesConnectionCollation(name) {
+			return true
+		}
+		for _, index := range stringResultValueIndexes(name, len(fn.Args)) {
+			if needsConnectionCollation(fn.Args[index], rank) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
+	selected, found := stringComparisonCollation(args, bindCtx)
+	if !found || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
+		return selected, found
+	}
+	resolver, ok := bindCtx.binder.(interface{ connectionStringCollation() uint8 })
+	if !ok {
+		return selected, found
+	}
+	for _, arg := range args {
+		if needsConnectionCollation(arg, selected.rank) {
+			return stringComparisonCollationWithConnection(args, bindCtx, uint32(resolver.connectionStringCollation()))
+		}
+	}
+	return selected, found
+}
+
+// A binary value whose weaker derivation loses to a text collation must be
+// converted as text. The cast validates its bytes and preserves NULL/selection
+// semantics; simply clearing a binary flag would accept malformed UTF-8.
+func coerceWeakerBinaryStrings(ctx context.Context, args []*Expr, selected stringCollation) ([]*Expr, error) {
+	if selected.identity != types.EnumCollationGeneralCI && selected.identity != types.EnumCollationUTF8Bin {
+		return args, nil
+	}
+	var convert func(*Expr) (*Expr, error)
+	convert = func(expr *Expr) (*Expr, error) {
+		if list := expr.GetList(); list != nil {
+			copy := *expr
+			items := make([]*Expr, len(list.List))
+			for i, item := range list.List {
+				var err error
+				items[i], err = convert(item)
+				if err != nil {
+					return nil, err
+				}
+			}
+			copy.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+			return &copy, nil
+		}
+		candidate, ok := expressionStringCollation(expr)
+		if !ok || candidate.identity != uint32(types.CharsetBinary) || candidate.rank <= selected.rank {
+			return expr, nil
+		}
+		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+		(stringCollation{identity: selected.identity, rank: candidate.rank}).apply(&target)
+		return appendCastBeforeExpr(ctx, expr, target)
+	}
+	result := make([]*Expr, len(args))
+	for i, expr := range args {
+		var err error
+		result[i], err = convert(expr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func enumTextOperand(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if list := expr.GetList(); list != nil {
+		for _, item := range list.List {
+			if !enumTextOperand(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return types.T(expr.Typ.Id).IsMySQLString() || (types.T(expr.Typ.Id) == types.T_any && isNullLiteralExpr(expr))
+}
+
+// The text charset is plan field 8 on main. Mark only the LIKE subject, so
+// existing LIKE execution can select the resolved text or byte semantics.
+func enumLikeWithCharset(ctx context.Context, args []*Expr, charset uint32) ([]*Expr, error) {
+	var value *Expr
+	if isEnumOrSetDisplayValueExpr(args[0]) || enumRuntimeParameter(args[0]) {
+		value = DeepCopyExpr(args[0])
+		value.Typ.Id = int32(types.T_varchar)
+		value.Typ.EnumEncoding = charset
+	} else {
+		target := plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen, EnumEncoding: charset}
+		var err error
+		value, err = appendCastBeforeExpr(ctx, args[0], target)
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := append([]*Expr(nil), args...)
+	result[0] = value
+	for i := 1; i < len(args); i++ {
+		if !enumRuntimeParameter(args[i]) {
+			continue
+		}
+		// Runtime inputs are carried as text. A cast would discard their
+		// binary domain and turn a statement-constant escape into a vector.
+		result[i] = DeepCopyExpr(args[i])
+		result[i].Typ.Id = int32(types.T_varchar)
+	}
+	return result, nil
+}
+
+// Literal equality can use the physical ordinal only when the selected
+// collation maps the literal to exactly one stored value (including zero).
+func enumLiteralEquality(args []*Expr, identity uint32) ([]*Expr, bool, error) {
+	for column := range 2 {
+		raw, ok := storedMySQLSpecialTypeExpr(args[column])
+		if !ok || !isEnumPlanType(&raw.Typ) || (raw.GetCol() == nil && raw.GetCorr() == nil) {
+			continue
+		}
+		lit := args[1-column].GetLit()
+		if lit == nil || lit.Isnull || lit.Src != nil {
+			continue
+		}
+		text, ok := lit.Value.(*plan.Literal_Sval)
+		if !ok {
+			continue
+		}
+		members, err := types.DecodeEnumMembers(raw.Typ.Enumvalues, raw.Typ.EnumEncoding)
+		if err != nil {
+			return nil, false, err
+		}
+		equal := func(a, b string) bool {
+			a, b = strings.TrimRight(a, " "), strings.TrimRight(b, " ")
+			return a == b || (identity == types.EnumCollationGeneralCI && collation.EqualGeneralCI(a, b))
+		}
+		matches := 0
+		var ordinal uint32
+		if equal("", text.Sval) {
+			matches++
+		}
+		for i, member := range members {
+			if equal(member, text.Sval) {
+				matches++
+				ordinal = uint32(i + 1)
+			}
+		}
+		if matches != 1 {
+			continue
+		}
+		typ := *DeepCopyType(&raw.Typ)
+		typ.NotNullable = true
+		constant := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_EnumVal{EnumVal: ordinal}}}}
+		result := append([]*Expr(nil), args...)
+		result[column], result[1-column] = raw, constant
+		return result, true, nil
+	}
+	return nil, false, nil
+}
+
+func enumRuntimeParameter(expr *Expr) bool {
+	return expr != nil && (expr.GetP() != nil || expr.GetV() != nil)
+}
+
+func enumParameterOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (*Expr, bool, error) {
+	if isEnumPlanType(&expr.Typ) {
+		return expr, true, nil
+	}
+	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
+		return raw, true, nil
+	}
+	if bindCtx == nil || builder == nil || expr.GetCol() == nil ||
+		!isEnumPlanType(bindCtx.mysqlSpecialNumericTypeForExpr(expr)) {
+		return nil, false, nil
+	}
+	return builder.projectedEnumOrdinal(expr, bindCtx.mysqlSpecialNumericTypeForExpr(expr))
+}
+
+// A parameter is transported as text, but its runtime kind determines
+// whether ENUM comparison consumes an ordinal or a displayed label.
+func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder, binary bool) ([]*Expr, bool, error) {
+	if len(args) != 2 {
+		return nil, false, nil
+	}
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=":
+	default:
+		return nil, false, nil
+	}
+	for column := range 2 {
+		if !enumRuntimeParameter(args[1-column]) {
+			continue
+		}
+		raw, ok, err := enumParameterOrdinal(args[column], bindCtx, builder)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			continue
+		}
+		identity, found := enumComparisonIdentity(args, bindCtx)
+		if !found {
+			continue
+		}
+		collationID := int64(identity)
+		if binary {
+			collationID = -1
+		}
+		param := DeepCopyExpr(args[1-column])
+		// Do not insert a cast: the direct parameter vector carries its
+		// runtime numeric and binary metadata.
+		param.Typ.Id = int32(types.T_varchar)
+		boundKind := int64(-1)
+		var warningID int64
+		if variable := param.GetV(); variable != nil && variable.ValueKindBound {
+			boundKind = int64(variable.ValueKind)
+			if builder != nil && builder.isPrepareStatement && !vector.PrepareParamKind(boundKind).IsString() {
+				builder.qry.WarningExpressionCount++
+				warningID = int64(builder.qry.WarningExpressionCount)
+			}
+		}
+		cmp, err := BindFuncExprImplByPlanExpr(ctx, "_enum_param_compare", []*Expr{
+			raw, param, makePlan2StringConstExprWithType(raw.Typ.Enumvalues),
+			makePlan2Int64ConstExprWithType(int64(raw.Typ.EnumEncoding)),
+			makePlan2Int64ConstExprWithType(collationID),
+			makePlan2BoolConstExprWithType(name == "<=>"),
+			makePlan2Int64ConstExprWithType(boundKind),
+			makePlan2Int64ConstExprWithType(warningID),
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		zero := makePlan2Int64ConstExprWithType(0)
+		if column == 0 {
+			return []*Expr{cmp, zero}, true, nil
+		}
+		return []*Expr{zero, cmp}, true, nil
+	}
+	return nil, false, nil
+}
+
+func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
+	if result, ok, err := rewriteEnumParameterComparison(ctx, name, args, bindCtx, builder, false); ok || err != nil {
+		return result, err
+	}
+	if (name == "in" || name == "not_in") && len(args) == 2 {
+		if list := args[1].GetList(); list != nil {
+			if _, found := enumComparisonIdentity(args, bindCtx); found {
+				for _, item := range list.List {
+					if enumRuntimeParameter(item) {
+						// Keep the operands intact; the IN binder expands runtime
+						// parameters into individually typed comparisons.
+						if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct && !isEnumPlanType(&args[0].Typ) {
+							raw, ok, err := enumParameterOrdinal(args[0], bindCtx, builder)
+							if err != nil {
+								return nil, err
+							}
+							if ok {
+								wrapped, err := makeEnumOrSetDisplayValue(ctx, raw)
+								if err != nil {
+									return nil, err
+								}
+								args = append([]*Expr(nil), args...)
+								args[0] = wrapped
+							}
+						}
+						return args, nil
+					}
+				}
+			}
+		}
+	}
+	if name == "like" && (len(args) == 2 || len(args) == 3) && enumTextOperand(args[0]) && enumTextOperand(args[1]) {
+		selected, found := enumComparisonCollation(args, bindCtx)
+		if found && selected.identity != types.EnumCollationLegacy {
+			converted, err := coerceWeakerBinaryStrings(ctx, args, selected)
+			if err != nil {
+				return nil, err
+			}
+			return enumLikeWithCharset(ctx, converted, selected.identity)
+		}
+		return args, nil
+	}
+	if len(args) != 2 {
+		return args, nil
+	}
+	switch name {
+	case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in":
+	default:
+		return args, nil
+	}
+	if !enumTextOperand(args[0]) || !enumTextOperand(args[1]) {
+		return args, nil
+	}
+	selected, found := enumComparisonCollation(args, bindCtx)
+	if !found || selected.identity == types.EnumCollationLegacy {
+		return args, nil
+	}
+	var err error
+	args, err = coerceWeakerBinaryStrings(ctx, args, selected)
+	if err != nil {
+		return nil, err
+	}
+	identity := selected.identity
+	if identity != uint32(types.CharsetBinary) && (name == "=" || name == "<=>" || name == "!=" || name == "<>") {
+		if result, ok, err := enumLiteralEquality(args, identity); ok || err != nil {
+			return result, err
+		}
+	}
+	if identity != types.EnumCollationGeneralCI && identity != types.EnumCollationUTF8Bin {
+		return args, nil
+	}
+	keyName, compareName := "_enum_general_ci_key", "_enum_general_ci_compare"
+	if identity == types.EnumCollationUTF8Bin {
+		keyName, compareName = "_collation_utf8_bin_key", "_collation_utf8_bin_compare"
+	}
+	if name == "<" || name == "<=" || name == ">" || name == ">=" {
+		cmp, err := BindFuncExprImplByPlanExpr(ctx, compareName, args)
+		if err != nil {
+			return nil, err
+		}
+		return []*Expr{cmp, makePlan2Int64ConstExprWithType(0)}, nil
+	}
+	var key func(*Expr) (*Expr, error)
+	key = func(expr *Expr) (*Expr, error) {
+		if list := expr.GetList(); list != nil {
+			copy := *expr
+			items := make([]*Expr, len(list.List))
+			for i, item := range list.List {
+				var err error
+				items[i], err = key(item)
+				if err != nil {
+					return nil, err
+				}
+			}
+			copy.Expr = &plan.Expr_List{List: &plan.ExprList{List: items}}
+			return &copy, nil
+		}
+		return BindFuncExprImplByPlanExpr(ctx, keyName, []*Expr{expr})
+	}
+	result := make([]*Expr, len(args))
+	for i, arg := range args {
+		var err error
+		result[i], err = key(arg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}

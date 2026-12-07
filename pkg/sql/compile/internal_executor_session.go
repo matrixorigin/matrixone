@@ -23,6 +23,7 @@ import (
 
 type internalExecutorSessionKey struct{}
 type internalExecutorRewriteOptionKey struct{}
+type internalExecutorWarningsKey struct{}
 
 // internalExecutorPrivilegeCheckKey toggles internal SQL auth behavior:
 // absent -> bypass as internal executor; present -> run normal auth checks.
@@ -52,6 +53,23 @@ func getInternalExecutorSession(ctx context.Context) process.Session {
 		}
 	}
 	return nil
+}
+
+// Synchronous internal SQL contributes diagnostics to its owning statement;
+// the nested Compile creates and commits its own attempt within this parent.
+func attachInternalExecutorWarnings(ctx context.Context, warnings *process.WarningDiagnosticBatch) context.Context {
+	if warnings == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, internalExecutorWarningsKey{}, warnings)
+}
+
+func getInternalExecutorWarnings(ctx context.Context) *process.WarningDiagnosticBatch {
+	if ctx == nil {
+		return nil
+	}
+	warnings, _ := ctx.Value(internalExecutorWarningsKey{}).(*process.WarningDiagnosticBatch)
+	return warnings
 }
 
 // 规则 AST 由调用方持有，只在本次 CTAS 的同步内部执行中传递，

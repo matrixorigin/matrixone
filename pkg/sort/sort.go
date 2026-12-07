@@ -17,6 +17,7 @@ package sort
 import (
 	"math/bits"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -308,7 +309,19 @@ func sortByVector(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector,
 			data []types.Varlena
 			area []byte
 		}{data: data, area: area}
-		if !desc {
+		if sqlOrder && vec.GetType().Charset == types.CharsetUTF8 && vec.GetType().Oid.IsMySQLString() {
+			if desc {
+				genericSort(col, os, generalCIDescLess)
+			} else {
+				genericSort(col, os, generalCIAscLess)
+			}
+		} else if sqlOrder && vec.GetType().Charset == types.CharsetUTF8MB4Bin && vec.GetType().Oid.IsMySQLString() {
+			if desc {
+				genericSort(col, os, utf8BinDescLess)
+			} else {
+				genericSort(col, os, utf8BinAscLess)
+			}
+		} else if !desc {
 			genericSort(col, os, varlenaLess)
 		} else {
 			genericSort(col, os, varlenaGreater)
@@ -551,6 +564,34 @@ func varlenaLess(vs struct {
 	area []byte
 }, i, j int64) bool {
 	return vs.data[i].UnsafeGetString(vs.area) < vs.data[j].UnsafeGetString(vs.area)
+}
+
+func generalCIAscLess(vs struct {
+	data []types.Varlena
+	area []byte
+}, i, j int64) bool {
+	return collation.CompareGeneralCI(vs.data[i].UnsafeGetString(vs.area), vs.data[j].UnsafeGetString(vs.area)) < 0
+}
+
+func generalCIDescLess(vs struct {
+	data []types.Varlena
+	area []byte
+}, i, j int64) bool {
+	return collation.CompareGeneralCI(vs.data[i].UnsafeGetString(vs.area), vs.data[j].UnsafeGetString(vs.area)) > 0
+}
+
+func utf8BinAscLess(vs struct {
+	data []types.Varlena
+	area []byte
+}, i, j int64) bool {
+	return collation.CompareUTF8Bin(vs.data[i].UnsafeGetString(vs.area), vs.data[j].UnsafeGetString(vs.area)) < 0
+}
+
+func utf8BinDescLess(vs struct {
+	data []types.Varlena
+	area []byte
+}, i, j int64) bool {
+	return collation.CompareUTF8Bin(vs.data[i].UnsafeGetString(vs.area), vs.data[j].UnsafeGetString(vs.area)) > 0
 }
 
 func jsonLess(vs struct {

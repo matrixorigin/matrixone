@@ -28,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -197,6 +198,13 @@ func (exec *groupConcatExec) BatchFill(offset int, groups []uint64, vectors []*v
 	}
 
 	if exec.distinct && exec.orderArgCnt == 0 {
+		var keyVector *vector.Vector
+		var keyVectors [1]*vector.Vector
+		if hasCollatedGroupConcatValue(exec.concatTypes()) {
+			keyVector = vector.NewVec(types.T_varbinary.ToType())
+			keyVectors[0] = keyVector
+			defer keyVector.Free(exec.mp)
+		}
 		for i, grp := range groups {
 			if grp == GroupNotMatched {
 				continue
@@ -209,7 +217,20 @@ func (exec *groupConcatExec) BatchFill(offset int, groups []uint64, vectors []*v
 			if payload == nil {
 				continue
 			}
-			need, err := exec.distinctHash.fill(int(grp-1), vectors, row)
+			var need bool
+			if keyVector == nil {
+				need, err = exec.distinctHash.fill(int(grp-1), vectors, row)
+			} else {
+				key, keyErr := groupConcatDistinctKey(payload, exec.concatTypes())
+				if keyErr != nil {
+					return keyErr
+				}
+				keyVector.ResetWithSameType()
+				if err = vector.AppendBytes(keyVector, util.UnsafeStringToBytes(key), false, exec.mp); err != nil {
+					return err
+				}
+				need, err = exec.distinctHash.fill(int(grp-1), keyVectors[:], 0)
+			}
 			if err != nil {
 				return err
 			}
@@ -313,7 +334,10 @@ func (exec *groupConcatExec) fillOrderedDistinct(
 			return err
 		}
 		group := int(grp - 1)
-		key := string(concatPayload)
+		key, err := groupConcatDistinctKey(concatPayload, exec.concatTypes())
+		if err != nil {
+			return err
+		}
 		touchKey := string(binary.BigEndian.AppendUint64(nil, uint64(group))) + key
 		if _, ok := touched[touchKey]; !ok {
 			touched[touchKey] = struct{}{}
@@ -649,7 +673,10 @@ func (exec *groupConcatExec) flushSpilledGroup(
 				break
 			}
 			if exec.distinct {
-				key := string(entry.concatPayload)
+				key, keyErr := groupConcatDistinctKey(entry.concatPayload, exec.concatTypes())
+				if keyErr != nil {
+					return nil, keyErr
+				}
 				if _, ok := seen[key]; ok {
 					continue
 				}
@@ -715,7 +742,10 @@ func (exec *groupConcatExec) flushSpilledGroup(
 		run := heap.Pop(runHeap).(int)
 		entry := heads[run]
 		if exec.distinct {
-			key := string(entry.concatPayload)
+			key, keyErr := groupConcatDistinctKey(entry.concatPayload, exec.concatTypes())
+			if keyErr != nil {
+				return nil, keyErr
+			}
 			if _, ok := seen[key]; ok {
 				heads[run], err = readGroupConcatRunEntry(exec.h0SpillData, &runs[run])
 				if err != nil {
@@ -1234,7 +1264,10 @@ func (exec *groupConcatExec) flushOrderedEntries(
 		}
 		entry := entries[selector]
 		if deduplicate {
-			key := string(entry.concatPayload)
+			key, keyErr := groupConcatDistinctKey(entry.concatPayload, exec.concatTypes())
+			if keyErr != nil {
+				return nil, keyErr
+			}
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -1671,9 +1704,13 @@ func (exec *groupConcatExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPo
 				if err != nil {
 					return err
 				}
+				canonical, err := groupConcatDistinctKey(concatPayload, exec.concatTypes())
+				if err != nil {
+					return err
+				}
 				candidates = append(candidates, groupConcatDistinctCandidate{
 					group:   globalGroup,
-					key:     string(concatPayload),
+					key:     canonical,
 					payload: payload,
 				})
 				return nil

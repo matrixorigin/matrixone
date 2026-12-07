@@ -17,7 +17,9 @@ package partition
 import (
 	"bytes"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -121,7 +123,7 @@ func floatOrderPartition[T types.FixedSizeT](
 	return partitions
 }
 
-func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector) []int64 {
+func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector, charset uint8) []int64 {
 	partitions = partitions[:0]
 	if len(sels) == 0 {
 		return partitions
@@ -136,14 +138,16 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 
 		vs, area := vector.MustVarlenaRawData(vec)
 		nsp := vec.GetNulls()
-		if nsp.Any() {
+		if charset == types.CharsetUTF8 || charset == types.CharsetUTF8MB4Bin {
+			collatedBytesDiffs(sels, diffs, vs, area, nsp, charset)
+		} else if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
 				isNull := nulls.Contains(nsp, uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull {
-					diffs[i] = diffs[i] || !(bytes.Equal(v, w))
+					diffs[i] = diffs[i] || !bytes.Equal(v, w)
 				}
 				// else: both NULL → equal, preserve diffs[i]
 				n = isNull
@@ -152,7 +156,7 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 		} else {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
-				diffs[i] = diffs[i] || !(bytes.Equal(v, w))
+				diffs[i] = diffs[i] || !bytes.Equal(v, w)
 				v = w
 			}
 		}
@@ -165,6 +169,33 @@ func bytesPartition(sels []int64, diffs []bool, partitions []int64, vec *vector.
 	}
 
 	return partitions
+}
+
+func collatedBytesDiffs(sels []int64, diffs []bool, values []types.Varlena, area []byte, nsp *nulls.Nulls, charset uint8) {
+	equal := generalCIBytesEqual
+	if charset == types.CharsetUTF8MB4Bin {
+		equal = utf8BinBytesEqual
+	}
+	var previous []byte
+	var previousNull bool
+	if nsp.Any() {
+		for i, sel := range sels {
+			current := values[sel].GetByteSlice(area)
+			isNull := nulls.Contains(nsp, uint64(sel))
+			if previousNull != isNull {
+				diffs[i] = true
+			} else if !isNull {
+				diffs[i] = diffs[i] || !equal(previous, current)
+			}
+			previous, previousNull = current, isNull
+		}
+		return
+	}
+	for i, sel := range sels {
+		current := values[sel].GetByteSlice(area)
+		diffs[i] = diffs[i] || !equal(previous, current)
+		previous = current
+	}
 }
 
 // Partitions will return the rowSels; vs[rowSel] != vs[last_rowSel].
@@ -227,13 +258,31 @@ func Partition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vecto
 		types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
 		types.T_datalink:
-		return bytesPartition(sels, diffs, partitions, vec)
+		var charset uint8
+		if vec.GetType().Oid.IsMySQLString() {
+			charset = vec.GetType().Charset
+		}
+		return bytesPartition(sels, diffs, partitions, vec, charset)
 		//Used by ORDER_BY SQL clause.
 		//Byte partition logic doesn't use byte.Compare or Str.
 		//Hence, we can use bytesPartition here.
 	default:
 		panic(moerr.NewNotSupportedNoCtx(vec.GetType().Oid.String()))
 	}
+}
+
+func generalCIBytesEqual(left, right []byte) bool {
+	return collation.CompareGeneralCI(util.UnsafeBytesToString(left), util.UnsafeBytesToString(right)) == 0
+}
+
+func utf8BinBytesEqual(left, right []byte) bool {
+	for len(left) != 0 && left[len(left)-1] == ' ' {
+		left = left[:len(left)-1]
+	}
+	for len(right) != 0 && right[len(right)-1] == ' ' {
+		right = right[:len(right)-1]
+	}
+	return bytes.Equal(left, right)
 }
 
 // PartitionForOrder returns peer-group boundaries for SQL ORDER BY. Generic

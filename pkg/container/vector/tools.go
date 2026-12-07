@@ -16,6 +16,7 @@ package vector
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -273,6 +274,8 @@ func ProtoVectorToVector(vec api.Vector) (*Vector, error) {
 		}
 	} else if vec.Type.EnumCollation != 0 {
 		return nil, moerr.NewInvalidInputNoCtx("ENUM collation on non-ENUM vector")
+	} else if types.T(vec.Type.Id).IsMySQLString() && vec.Type.EnumEncoding > uint32(types.CharsetUTF8) {
+		return nil, moerr.NewInvalidInputNoCtx("unsupported text collation on vector")
 	}
 	rvec := NewVecFromReuse()
 	rvec.area = vec.Area
@@ -297,16 +300,30 @@ func ProtoVectorToVector(vec api.Vector) (*Vector, error) {
 }
 
 func TypeToProtoType(typ types.Type) plan.Type {
-	return plan.Type{
-		Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale,
-		EnumEncoding: typ.GetEnumEncoding(), EnumCollation: typ.GetEnumCollation(),
+	result := plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}
+	if typ.Oid == types.T_enum {
+		result.EnumEncoding = typ.GetEnumEncoding()
+		result.EnumCollation = typ.GetEnumCollation()
+	} else if typ.Oid.IsMySQLString() && typ.Charset != types.CharsetType(typ.Oid) {
+		result.EnumEncoding = uint32(typ.Charset)
 	}
+	return result
 }
 
 func ProtoTypeToType(typ plan.Type) types.Type {
 	t := types.New(types.T(typ.Id), typ.Width, typ.Scale)
-	t.SetEnumEncoding(typ.EnumEncoding)
-	t.SetEnumCollation(typ.EnumCollation)
+	if t.Oid == types.T_enum {
+		t.SetEnumEncoding(typ.EnumEncoding)
+		t.SetEnumCollation(typ.EnumCollation)
+	} else if t.Oid.IsMySQLString() && typ.EnumEncoding != 0 {
+		// Field 8 identifies a text collation for character expressions and
+		// an ENUM member encoding for ENUM; the native fields are distinct.
+		if typ.EnumEncoding > math.MaxUint8 {
+			t.Charset = math.MaxUint8
+		} else {
+			t.Charset = uint8(typ.EnumEncoding)
+		}
+	}
 	return t
 }
 

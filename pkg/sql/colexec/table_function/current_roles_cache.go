@@ -189,13 +189,13 @@ func (c *CurrentRolesExecutionCache) get(ctx context.Context, key currentRolesCa
 
 func getCurrentRoles(proc *process.Process) ([]int64, error) {
 	load := func(ctx context.Context) ([]int64, error) {
-		copyProc := *proc
-		copyProc.Ctx, copyProc.Cancel = ctx, nil
-		roots, err := loadCurrentRoleRoots(&copyProc)
+		child := proc.NewNoContextChildProc(0)
+		child.Ctx = ctx
+		roots, err := loadCurrentRoleRoots(child)
 		if err != nil {
 			return nil, err
 		}
-		return currentRoleClosure(&copyProc, roots, expandCurrentRoleFrontier)
+		return currentRoleClosure(child, roots, expandCurrentRoleFrontier)
 	}
 	cache, _ := proc.Ctx.Value(currentRolesCacheContextKey{}).(*CurrentRolesExecutionCache)
 	if cache == nil {

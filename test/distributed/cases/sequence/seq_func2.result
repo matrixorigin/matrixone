@@ -1,7 +1,7 @@
 set @b_var1 = 1 = 0,@b_var2 = 0 = 0;
 select @b_var1,@b_var2;
-➤ @b_var1[12,0,0]  ¦  @b_var2[12,0,0]  𝄀
-false  ¦  true
+➤ @b_var1[-7,1,0]  ¦  @b_var2[-7,1,0]  𝄀
+0  ¦  1
 set @i8_var1 = 127,@i8_var2 = -128;
 select @i8_var1,@i8_var2;
 ➤ @i8_var1[12,0,0]  ¦  @i8_var2[12,0,0]  𝄀

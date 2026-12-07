@@ -20,6 +20,7 @@ package collation
 
 import (
 	"encoding/binary"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -37,6 +38,22 @@ func EqualGeneralCI(a, b string) bool {
 	return len(a) == 0 && len(b) == 0
 }
 
+// HasPrefixGeneralCI compares whole characters without applying PAD SPACE.
+func HasPrefixGeneralCI(value, prefix string) bool {
+	for len(prefix) > 0 {
+		if len(value) == 0 {
+			return false
+		}
+		wv, nv := nextGeneralCIWeight(value)
+		wp, np := nextGeneralCIWeight(prefix)
+		if wv != wp {
+			return false
+		}
+		value, prefix = value[nv:], prefix[np:]
+	}
+	return true
+}
+
 // AppendGeneralCIKey uses the same weights for indexed lookup and DDL duplicate checks.
 func AppendGeneralCIKey(dst []byte, value string) []byte {
 	for len(value) > 0 {
@@ -45,6 +62,46 @@ func AppendGeneralCIKey(dst []byte, value string) []byte {
 		value = value[size:]
 	}
 	return dst
+}
+
+// CompareGeneralCI compares using the collation's PAD SPACE ordering.
+func CompareGeneralCI(a, b string) int {
+	a = strings.TrimRight(a, " ")
+	b = strings.TrimRight(b, " ")
+	for len(a) > 0 && len(b) > 0 {
+		wa, na := nextGeneralCIWeight(a)
+		wb, nb := nextGeneralCIWeight(b)
+		if wa < wb {
+			return -1
+		}
+		if wa > wb {
+			return 1
+		}
+		a, b = a[na:], b[nb:]
+	}
+	// The exhausted operand compares as if padded by spaces. In particular,
+	// a trailing control character sorts before an absent character.
+	for len(a) > 0 {
+		weight, size := nextGeneralCIWeight(a)
+		if weight < ' ' {
+			return -1
+		}
+		if weight > ' ' {
+			return 1
+		}
+		a = a[size:]
+	}
+	for len(b) > 0 {
+		weight, size := nextGeneralCIWeight(b)
+		if weight < ' ' {
+			return 1
+		}
+		if weight > ' ' {
+			return -1
+		}
+		b = b[size:]
+	}
+	return 0
 }
 
 func nextGeneralCIWeight(value string) (uint32, int) {
@@ -68,6 +125,11 @@ func utf8mb4GeneralCIWeight(r rune) uint32 {
 		return uint32(r)
 	}
 	return uint32(plane[r&0xFF])
+}
+
+// GeneralCIWeightRune returns the collation weight of one character.
+func GeneralCIWeightRune(r rune) uint32 {
+	return utf8mb4GeneralCIWeight(r)
 }
 
 var (

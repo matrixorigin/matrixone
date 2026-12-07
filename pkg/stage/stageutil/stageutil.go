@@ -434,10 +434,10 @@ func DeleteStageFiles(ctx context.Context, proc *process.Process, stagePath stri
 	}
 
 	ctx = process.SQLFileAccessContext(ctx, proc)
-	procCtx := *proc
+	procCtx := proc.NewNoContextChildProc(0)
 	procCtx.Ctx = ctx
 
-	s, err := UrlToStageDef(stagePath, &procCtx)
+	s, err := UrlToStageDef(stagePath, procCtx)
 	if err != nil {
 		return 0, err
 	}
@@ -470,7 +470,7 @@ func DeleteStageFiles(ctx context.Context, proc *process.Process, stagePath stri
 		return 0, moerr.NewInvalidInput(ctx, "stage file path is empty")
 	}
 	if strings.ContainsAny(filePattern, "*?[") {
-		fileList, err := StageListWithPattern(service, filePattern, &procCtx)
+		fileList, err := StageListWithPattern(service, filePattern, procCtx)
 		if err != nil {
 			return 0, err
 		}
@@ -480,10 +480,10 @@ func DeleteStageFiles(ctx context.Context, proc *process.Process, stagePath stri
 			}
 			return 0, moerr.NewFileNotFound(ctx, stagePath)
 		}
-		return deleteStageFileList(ctx, &procCtx, service, fileList, ifExists)
+		return deleteStageFileList(ctx, procCtx, service, fileList, ifExists)
 	}
 
-	return deleteStageFile(ctx, &procCtx, service, filePattern, ifExists)
+	return deleteStageFile(ctx, procCtx, service, filePattern, ifExists)
 }
 
 func deleteStageFileList(ctx context.Context, proc *process.Process, service string, fileList []string, ifExists bool) (int, error) {

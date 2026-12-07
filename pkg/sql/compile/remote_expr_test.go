@@ -15,13 +15,17 @@
 package compile
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
@@ -137,6 +141,34 @@ func TestFoldVarExprsInScope(t *testing.T) {
 	lit, ok := scope.DataSource.FilterList[0].Expr.(*plan.Expr_Lit)
 	require.True(t, ok)
 	require.Equal(t, "STRICT_TRANS_TABLES", lit.Lit.GetSval())
+}
+
+func TestFoldVarExprPreservesRuntimeKindAcrossRemotePlan(t *testing.T) {
+	for _, kind := range []vector.PrepareParamKind{
+		vector.PrepareParamNone, vector.PrepareParamInteger, vector.PrepareParamBinaryString,
+	} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			proc := newResolveVariableProcess(t, "1")
+			defer proc.Free()
+			proc.SetResolveVariablePrepareParamKindFunc(func(string, bool, bool) (vector.PrepareParamKind, error) {
+				return kind, nil
+			})
+			expr, folded, err := foldVarExprsInExpr(makeTestVarExpr("sql_mode"), proc)
+			require.NoError(t, err)
+			require.True(t, folded)
+			wire, err := expr.Marshal()
+			require.NoError(t, err)
+			var remote plan.Expr
+			require.NoError(t, remote.Unmarshal(wire))
+			executor, err := colexec.NewExpressionExecutor(proc, plan2.DeepCopyExpr(&remote))
+			require.NoError(t, err)
+			defer executor.Free()
+			got, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, "1", got.GetStringAt(0))
+			require.Equal(t, kind, got.GetPrepareParamKind())
+		})
+	}
 }
 
 func TestFoldVarExprsInScopeUsesPrivateExprCopies(t *testing.T) {

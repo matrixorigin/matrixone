@@ -1,0 +1,172 @@
+drop database if exists correlated_union_semantics;
+create database correlated_union_semantics;
+use correlated_union_semantics;
+create table outer_t(id int, b int);
+create table inner_t(k int, b int, v int, e enum('zero','one','two'));
+insert into outer_t values (1,1),(2,1),(3,1),(4,1),(null,1);
+insert into inner_t values (1,1,1,'one'),(1,1,2,'two'),(1,2,3,'one'),(2,1,2,'two'),(3,1,null,'zero');
+select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, o.id in (select i.v from inner_t i where i.k=o.id union select i.k from inner_t i where i.k=o.id) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, o.id in (select max(i.v) from inner_t i where i.k=o.id group by i.b union select sum(i.v) from inner_t i where i.k=o.id group by i.b) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  null  𝄀
+4  ¦  0
+select o.id, o.id in (select count(*) from inner_t i where i.k=o.id group by i.b union all select min(i.v) from inner_t i where i.k=o.id group by i.b) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  null  𝄀
+4  ¦  0
+select o.id, exists ((select i.e from inner_t i where i.k=o.id and i.b=o.b) union (select i.e from inner_t i where i.k=o.id and i.b=o.b)) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, o.id in (select distinct i.v from inner_t i where i.k=o.id union select distinct i.k from inner_t i where i.k=o.id) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, exists ((select distinct i.v from inner_t i where i.k<o.id) union (select distinct i.v from inner_t i where i.k<o.id)) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1
+select o.id, o.id in (select distinct i.v from inner_t i where i.k<o.id union select distinct i.v from inner_t i where i.k<o.id) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  null
+select o.id, exists ((select distinct i.e from inner_t i where i.k=o.id) union (select distinct i.e from inner_t i where i.k=o.id)) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, 'one' in (select distinct i.e from inner_t i where i.k=o.id union select distinct i.e from inner_t i where i.k=o.id) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  0  𝄀
+4  ¦  0
+select o.id, 'one' in (select distinct i.e from inner_t i where i.k<o.id union select distinct i.e from inner_t i where i.k<o.id) as hit from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  1
+select o.id, (select count(*) from inner_t i where i.k=o.id union select count(*) from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  3  𝄀
+2  ¦  1  𝄀
+3  ¦  1  𝄀
+4  ¦  0
+select o.id, (select count(i.e)+1 from inner_t i where i.k=o.id union select count(i.e)+1 from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  1  𝄀
+1  ¦  4  𝄀
+2  ¦  2  𝄀
+3  ¦  2  𝄀
+4  ¦  1
+select o.id, (select count(distinct i.v) from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  3  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0
+select o.id, (select count(distinct i.v) from inner_t i where i.k=o.id union select count(distinct i.v) from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  3  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0
+select o.id, (select count(distinct i.v,i.e)+1 from inner_t i where i.k=o.id union select count(distinct i.v,i.e)+1 from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
+➤ id[4,32,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  1  𝄀
+1  ¦  4  𝄀
+2  ¦  2  𝄀
+3  ¦  1  𝄀
+4  ¦  1
+select o.id, (select sum(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id is null or o.id>=2 order by o.id;
+➤ id[4,32,0]  ¦  value[-5,64,0]  𝄀
+null  ¦  null  𝄀
+2  ¦  2  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select (select sum(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id=1;
+Subquery returns more than 1 row
+prepare p from 'select o.id, o.id in (select ? from inner_t i where i.k=o.id union select ? from inner_t i where i.k=o.id) as hit from outer_t o order by o.id';
+set @enum_correlated_p1=1;
+set @enum_correlated_p2=2;
+execute p using @enum_correlated_p1,@enum_correlated_p2;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0
+deallocate prepare p;
+create table outer_string(k varchar(20), v int);
+create table inner_string(k varchar(20), v int);
+insert into outer_string values ('a',1),('b',2),('c',3),(null,4);
+insert into inner_string values ('a',1),('a',2),('b',2),('c',null),(null,4);
+select o.k, o.v in (select max(i.v) from inner_string i where i.k=o.k group by i.k union select min(i.v) from inner_string i where o.k=i.k group by i.k) as hit from outer_string o order by o.v;
+➤ k[12,-1,0]  ¦  hit[-7,1,0]  𝄀
+a  ¦  1  𝄀
+b  ¦  1  𝄀
+c  ¦  null  𝄀
+null  ¦  0
+select n from (select v+1 as n from inner_t where k<=2 union select v+1 as n from inner_t where k<=2) q order by n;
+➤ n[-5,64,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select k,v from (select k,v from inner_t where b=1 union select k,v from inner_t where b=1) q order by k,v;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+2  ¦  2  𝄀
+3  ¦  null
+prepare p from 'select k from inner_t where k=? union select k from inner_t where k=? order by k';
+set @enum_union_p1=1;
+set @enum_union_p2=2;
+execute p using @enum_union_p1,@enum_union_p2;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2
+deallocate prepare p;
+create sequence enum_union_seq start with 1;
+select count(*) from (select nextval('enum_union_seq') from inner_t where k<=2 union select nextval('enum_union_seq') from inner_t where k<=2) q;
+➤ count(*)[-5,64,0]  𝄀
+8
+drop database correlated_union_semantics;

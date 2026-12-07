@@ -67,6 +67,13 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	// before preparing aggregate executors so the first execution behaves the
 	// same as a reused prepared operator.
 	group.ctr.setSpillMem(group.SpillMem, group.Aggs)
+	group.ctr.setGroupByHashKey(group.GroupByHashKey)
+	if len(group.GroupByHashKey) > 0 && len(group.GroupingFlag) > 0 && len(group.GroupingFlag) != len(group.GroupBy) {
+		return moerr.NewInternalErrorNoCtx("grouping flags do not match group-by columns")
+	}
+	if err = group.ctr.validateGroupByHashKey(len(group.GroupBy)); err != nil {
+		return err
+	}
 
 	if err = group.prepareGroupAndAggArg(proc); err != nil {
 		return err
@@ -86,8 +93,24 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		// calculate the key width and key nullable, and hash table type.
 		group.ctr.keyWidth, group.ctr.keyNullable = 0, false
 		compactHashKey := true
-		for _, expr := range group.GroupBy {
-			group.ctr.keyNullable = group.ctr.keyNullable || (!expr.Typ.NotNullable)
+		keyCount := len(group.GroupBy)
+		if len(group.GroupByHashKey) > 0 {
+			keyCount = len(group.GroupByHashKey)
+		}
+		for i := 0; i < keyCount; i++ {
+			index := i
+			if len(group.GroupByHashKey) > 0 {
+				index = int(group.GroupByHashKey[i])
+			}
+			group.ctr.keyNullable = group.ctr.keyNullable || !group.GroupBy[index].Typ.NotNullable ||
+				(index < len(group.GroupingFlag) && !group.GroupingFlag[index])
+		}
+		for i := 0; i < keyCount; i++ {
+			index := i
+			if len(group.GroupByHashKey) > 0 {
+				index = int(group.GroupByHashKey[i])
+			}
+			expr := group.GroupBy[index]
 			if expr.Typ.Id == int32(types.T_tuple) {
 				return moerr.NewInternalErrorNoCtx("tuple is not supported as group by column")
 			}
@@ -347,6 +370,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			}
 		}
 		hashBytesBefore := group.ctr.hr.Hash.Size()
+		hashKeyVecs := group.ctr.hashKeyVectors(group.ctr.groupByEvaluate.Vec)
 
 		// here is a strange loop.   our hash table exposed something called
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
@@ -357,7 +381,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			originGroupCount := group.ctr.hr.Hash.GroupCount()
 
 			// insert the mini batch into the hash table.
-			vals, _, err := group.ctr.hr.Itr.Insert(i, n, group.ctr.groupByEvaluate.Vec)
+			vals, _, err := group.ctr.hr.Itr.Insert(i, n, hashKeyVecs)
 			if err != nil {
 				return false, err
 			}

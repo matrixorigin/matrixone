@@ -168,6 +168,33 @@ func TestSortByVectors(t *testing.T) {
 	require.Equal(t, []int64{2, 0, 1, 3, 4, 5}, selectors)
 }
 
+func TestSQLStringCollationOrderAndPeers(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.T_varchar.ToType()
+	typ.Charset = uint8(types.EnumCollationGeneralCI)
+	first := vector.NewVec(typ)
+	second := vector.NewVec(types.T_int64.ToType())
+	defer first.Free(mp)
+	defer second.Free(mp)
+	require.NoError(t, vector.AppendStringList(first, []string{"a", "A", "B", "a\x01", "a ", ""}, []bool{false, false, false, false, false, true}, mp))
+	require.NoError(t, vector.AppendFixedList(second, []int64{9, 1, 2, 5, 3, 0}, nil, mp))
+	for _, tc := range []struct {
+		desc bool
+		want []int64
+	}{
+		{want: []int64{5, 3, 1, 4, 0, 2}},
+		{desc: true, want: []int64{2, 1, 4, 0, 3, 5}},
+	} {
+		selectors := []int64{0, 1, 2, 3, 4, 5}
+		SortByVectors(selectors, []*vector.Vector{first, second}, []bool{tc.desc, false}, []bool{tc.desc, false})
+		require.Equal(t, tc.want, selectors)
+	}
+	// Physical storage order remains bytewise even when SQL uses a collation.
+	selectors := []int64{0, 1, 2, 3, 4, 5}
+	Sort(false, false, true, selectors, first)
+	require.Equal(t, []int64{5, 1, 2, 0, 3, 4}, selectors)
+}
+
 func TestSortByVectorsSortsNonNullPartitionWhenVectorHasNullElsewhere(t *testing.T) {
 	mp := mpool.MustNewZero()
 	first := vector.NewVec(types.T_bool.ToType())

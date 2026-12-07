@@ -1,0 +1,10 @@
+-- ENUM ordinals and uint16 operands must use compatible physical types.
+drop database if exists enum_numeric_mixed;
+create database enum_numeric_mixed;
+use enum_numeric_mixed;
+create table t(id int primary key,e enum('a','b'),u smallint unsigned);
+insert into t values (1,'a',1),(2,'b',1),(3,null,1),(4,'a',null);
+select id,e=u,u=e,e<=>u,u<=>e,e<u,u>e,e+u,u+e,e*u,e%u from t order by id;
+select id,e=1.00000000000000000001,e<=>cast(1.00000000000000000001 as decimal(65,20)),e<1.00000000000000000001 from t order by id;
+select a.id,b.id from t a join t b on a.e=b.u order by a.id,b.id;
+drop database enum_numeric_mixed;

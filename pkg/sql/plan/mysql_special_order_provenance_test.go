@@ -139,21 +139,23 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 	}{
 		{name: "direct enum", sql: "select id, e from enum_order_t order by e", typ: types.T_enum},
 		{name: "cte enum", sql: "with c as (select id, e from enum_order_t) select id, e from c order by e", typ: types.T_enum},
-		{name: "recursive cte enum", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select e, n + 1 from r where n < 2) select e from r order by e", typ: types.T_enum},
-		{name: "recursive cte null member", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select null, n + 1 from r where n < 2) select e from r order by e", typ: types.T_enum},
+		{name: "recursive cte enum", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select e, n + 1 from r where n < 2) select e from r order by e", typ: types.T_varchar},
+		{name: "recursive cte null member", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select null, n + 1 from r where n < 2) select e from r order by e", typ: types.T_varchar},
 		{name: "recursive cte literal clears provenance", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select 'bogus', n + 1 from r where n < 2) select e from r order by e", typ: types.T_varchar},
 		{name: "recursive cte cast clears provenance", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select cast(e as char), n + 1 from r where n < 2) select e from r order by e", typ: types.T_varchar},
 		{name: "recursive cte different enum clears provenance", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select o.e, r.n + 1 from r, enum_other_order_t o where r.n < 2) select e from r order by e", typ: types.T_varchar},
-		{name: "recursive cte set", sql: "with recursive r(s, n) as (select s, 1 from enum_order_t union all select s, n + 1 from r where n < 2) select s from r order by s", typ: types.T_uint64},
+		{name: "recursive cte set", sql: "with recursive r(s, n) as (select s, 1 from enum_order_t union all select s, n + 1 from r where n < 2) select s from r order by s", typ: types.T_varchar},
 		{name: "recursive cte set literal clears provenance", sql: "with recursive r(s, n) as (select s, 1 from enum_order_t union all select 'bogus', n + 1 from r where n < 2) select s from r order by s", typ: types.T_varchar},
 		{name: "derived enum", sql: "select id, e from (select id, e from enum_order_t) d order by e", typ: types.T_enum},
 		{name: "nested derived enum", sql: "select e from (select e from (select e from enum_order_t) d1) d2 order by e", typ: types.T_enum},
 		{name: "cte alias desc nullable", sql: "with c(x, severity) as (select id, e from enum_order_t) select severity as level from c order by level desc", typ: types.T_enum},
 		{name: "unselected enum key", sql: "select id from (select id, e from enum_order_t) d order by e", typ: types.T_enum},
 		{name: "positional enum key", sql: "select e from (select e from enum_order_t) d order by 1 desc", typ: types.T_enum},
-		{name: "union all enum", sql: "select e from enum_order_t union all select e from enum_order_t order by e", typ: types.T_enum},
-		{name: "union distinct enum", sql: "select e from enum_order_t union select e from enum_order_t order by e", typ: types.T_enum},
-		{name: "derived union enum", sql: "select e from (select e from enum_order_t union all select e from enum_order_t) u order by e", typ: types.T_enum},
+		{name: "union all enum", sql: "select e from enum_order_t union all select e from enum_order_t order by e", typ: types.T_varchar},
+		{name: "union distinct enum", sql: "select e from enum_order_t union select e from enum_order_t order by e", typ: types.T_varchar},
+		{name: "derived union enum", sql: "select e from (select e from enum_order_t union all select e from enum_order_t) u order by e", typ: types.T_varchar},
+		{name: "union enum plus empty enum", sql: "select e from enum_order_t union all select e from enum_order_t where 0 order by e", typ: types.T_varchar},
+		{name: "union enum and two nulls", sql: "select e from enum_order_t union all select null union all select null order by e", typ: types.T_enum},
 		{name: "union enum then null", sql: "select e from enum_order_t union all select null order by e", typ: types.T_enum},
 		{name: "union null then enum", sql: "select null as e union all select e from enum_order_t order by e", typ: types.T_enum},
 		{name: "derived union enum and null", sql: "select e from (select e from enum_order_t union all select null) u order by e", typ: types.T_enum},
@@ -171,8 +173,8 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 		{name: "cte set", sql: "with c as (select s from enum_order_t) select s from c order by s", typ: types.T_uint64},
 		{name: "derived set", sql: "select s from (select s from enum_order_t) d order by s", typ: types.T_uint64},
 		{name: "nested set desc nullable", sql: "select s from (select s from (select s from enum_order_t) d1) d2 order by s desc", typ: types.T_uint64},
-		{name: "union set", sql: "select s from enum_order_t union all select s from enum_order_t order by s", typ: types.T_uint64},
-		{name: "derived union set", sql: "select s from (select s from enum_order_t union all select s from enum_order_t) u order by s", typ: types.T_uint64},
+		{name: "union set", sql: "select s from enum_order_t union all select s from enum_order_t order by s", typ: types.T_varchar},
+		{name: "derived union set", sql: "select s from (select s from enum_order_t union all select s from enum_order_t) u order by s", typ: types.T_varchar},
 		{name: "explicit enum cast stays lexical", sql: "select cast(e as char) as value from (select e from enum_order_t) d order by value", typ: types.T_varchar},
 		{name: "explicit set cast stays lexical", sql: "select cast(s as char) as value from (select s from enum_order_t) d order by value", typ: types.T_varchar},
 		{name: "inner enum cast stays lexical", sql: "select e from (select cast(e as char) as e from enum_order_t) d order by e", typ: types.T_varchar},
@@ -195,15 +197,15 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 		{name: "direct enum window", sql: "select row_number() over (order by e desc) from enum_order_t", typ: types.T_enum},
 		{name: "derived enum window", sql: "select row_number() over (order by e) from (select e from enum_order_t) d", typ: types.T_enum},
 		{name: "cte enum window", sql: "with c as (select e from enum_order_t) select row_number() over (order by e desc) from c", typ: types.T_enum},
-		{name: "derived union enum window", sql: "select row_number() over (order by e) from (select e from enum_order_t union all select e from enum_order_t) u", typ: types.T_enum},
-		{name: "recursive cte enum window", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select e, n + 1 from r where n < 2) select row_number() over (order by e) from r", typ: types.T_enum},
+		{name: "derived union enum window", sql: "select row_number() over (order by e) from (select e from enum_order_t union all select e from enum_order_t) u", typ: types.T_varchar},
+		{name: "recursive cte enum window", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select e, n + 1 from r where n < 2) select row_number() over (order by e) from r", typ: types.T_varchar},
 		{name: "recursive cte literal window stays lexical", sql: "with recursive r(e, n) as (select e, 1 from enum_order_t union all select 'bogus', n + 1 from r where n < 2) select row_number() over (order by e) from r", typ: types.T_varchar},
 		{name: "grouped enum window", sql: "select row_number() over (order by e) from enum_order_t group by e", typ: types.T_enum},
 		{name: "derived grouped enum window", sql: "select row_number() over (order by e) from (select e from enum_order_t group by e) d", typ: types.T_enum},
 		{name: "direct set window", sql: "select row_number() over (order by s) from enum_order_t", typ: types.T_uint64},
 		{name: "cte set window", sql: "with c as (select s from enum_order_t) select row_number() over (order by s desc) from c", typ: types.T_uint64},
 		{name: "derived set window", sql: "select row_number() over (order by s) from (select s from enum_order_t) d", typ: types.T_uint64},
-		{name: "derived union set window", sql: "select row_number() over (order by s) from (select s from enum_order_t union all select s from enum_order_t) u", typ: types.T_uint64},
+		{name: "derived union set window", sql: "select row_number() over (order by s) from (select s from enum_order_t union all select s from enum_order_t) u", typ: types.T_varchar},
 		{name: "explicit cast window stays lexical", sql: "select row_number() over (order by cast(e as char)) from (select e from enum_order_t) d", typ: types.T_varchar},
 	}
 	for _, tc := range windowCases {
@@ -215,7 +217,7 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 	}
 }
 
-func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
+func TestMySQLSpecialOrderProvenanceForNonReversibleEnum(t *testing.T) {
 	t.Run("DDL planning preserves duplicate domains for execution-time SQL mode", func(t *testing.T) {
 		_, err := runOneStmt(newMySQLSpecialOrderMock(), t, "create table enum_duplicate_ddl (e enum('same', 'same', 'other'))")
 		require.NoError(t, err)
@@ -232,19 +234,32 @@ func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
 			require.NoError(t, err)
 			requireSingleSortKeyType(t, logicPlan, types.T_enum)
 		})
+		t.Run(table+" distinct keeps representative ordinal", func(t *testing.T) {
+			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+				"select distinct e from "+table+" order by e")
+			require.NoError(t, err)
+			requireSingleSortKeyType(t, logicPlan, types.T_enum)
+		})
 
-		for _, sql := range []string{
-			"select distinct e from " + table + " order by e",
-			"select e from (select e from " + table + ") d order by e",
-			"with c as (select e from " + table + ") select row_number() over (order by e) from c",
-			"select e from " + table + " union all select e from " + table + " order by e",
-		} {
-			t.Run(sql, func(t *testing.T) {
-				_, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
-				require.Error(t, err)
-				require.Contains(t, err.Error(), "non-unique display labels")
-			})
-		}
+		t.Run(table+" union orders display as text", func(t *testing.T) {
+			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+				"select e from "+table+" union all select e from "+table+" order by e")
+			require.NoError(t, err)
+			requireSingleSortKeyType(t, logicPlan, types.T_varchar)
+		})
+
+		t.Run(table+" derived keeps raw ordinal", func(t *testing.T) {
+			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+				"select e from (select e from "+table+") d order by e")
+			require.NoError(t, err)
+			requireSingleSortKeyType(t, logicPlan, types.T_enum)
+		})
+		t.Run(table+" cte window keeps raw ordinal", func(t *testing.T) {
+			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+				"with c as (select e from "+table+") select row_number() over (order by e) from c")
+			require.NoError(t, err)
+			requireSingleWindowOrderKeyType(t, logicPlan, types.T_enum)
+		})
 	}
 }
 
@@ -268,6 +283,7 @@ func TestMySQLSpecialOrderProvenanceInGroupConcat(t *testing.T) {
 	}{
 		{name: "direct enum", sql: "select group_concat(e order by e) from enum_order_t", typ: types.T_enum},
 		{name: "direct non-reversible enum keeps raw ordinal", sql: "select group_concat(e order by e) from enum_duplicate_t", typ: types.T_enum},
+		{name: "derived non-reversible enum keeps raw ordinal", sql: "select group_concat(e order by e) from (select e from enum_duplicate_t) d", typ: types.T_enum},
 		{name: "derived enum", sql: "select group_concat(e order by e) from (select e from enum_order_t) d", typ: types.T_enum},
 		{name: "derived enum ordinal", sql: "select group_concat(e order by 1) from (select e from enum_order_t) d", typ: types.T_enum},
 		{name: "cte set", sql: "with c as (select s from enum_order_t) select group_concat(s order by s) from c", typ: types.T_uint64},
@@ -280,9 +296,4 @@ func TestMySQLSpecialOrderProvenanceInGroupConcat(t *testing.T) {
 			requireSingleGroupConcatOrderKeyType(t, logicPlan, tc.typ)
 		})
 	}
-
-	_, err := runOneStmt(newMySQLSpecialOrderMock(), t,
-		"select group_concat(e order by e) from (select e from enum_duplicate_t) d")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "non-unique display labels")
 }
