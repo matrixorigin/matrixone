@@ -671,21 +671,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	if err != nil {
 		return 0, err
 	}
-	// An explicit POST query normally keeps its approximate, single-round
-	// behavior. When its predicate is covered by an INCLUDE column, however,
-	// an empty first-round page is ambiguous: the matching row may be in a
-	// later centroid. Build a subtree-local exact fallback for that narrow
-	// case. The prepared context prevents the POST candidate from recursively
-	// rebuilding the fallback while it is being materialized.
-	coveredFilters, _ := splitFiltersByVectorIndexCoverage(
-		newFilterList, scanNode, includeColumns, ivfCtx.partPos)
-	if prepared == nil && len(includeColumns) > 0 && vecCtx.rankOption != nil &&
-		vecCtx.rankOption.Mode == "post" && len(coveredFilters) > 0 &&
-		hasVectorIndexIncludedColumnFilter(coveredFilters, scanNode, includeColumns) &&
-		builder.adaptiveVectorTopSupported(nodeID, vecCtx, true) {
-		return builder.buildAdaptiveIvfTopWithPolicy(
-			nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx, true)
-	}
 	includeAwareColumns := includeColumns
 	// The local POST candidate is annotated as explicit POST to prevent nested
 	// adaptive construction, but it still owns the AUTO resolution semantics.
@@ -1062,6 +1047,8 @@ func (builder *QueryBuilder) forceAdaptiveVectorRegion(vecCtx *vectorSortContext
 	}
 }
 
+// buildAdaptiveIvfTop builds the ivfflat ADAPTIVE_TOP region. Both AUTO index branches
+// keep the resolved probe budget after rewriting their rank modes.
 func (builder *QueryBuilder) buildAdaptiveIvfTop(
 	nodeID int32,
 	vecCtx *vectorSortContext,
@@ -1069,21 +1056,6 @@ func (builder *QueryBuilder) buildAdaptiveIvfTop(
 	colRefCnt map[[2]int32]int,
 	idxColMap map[[2]int32]*plan.Expr,
 	autoCtx *ivfIndexContext,
-) (int32, error) {
-	return builder.buildAdaptiveIvfTopWithPolicy(
-		nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, autoCtx, false)
-}
-
-// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. Both AUTO
-// index branches keep the resolved probe budget after rewriting their rank modes.
-func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
-	nodeID int32,
-	vecCtx *vectorSortContext,
-	multiTableIndex *MultiTableIndex,
-	colRefCnt map[[2]int32]int,
-	idxColMap map[[2]int32]*plan.Expr,
-	autoCtx *ivfIndexContext,
-	fallbackOnEmpty bool,
 ) (int32, error) {
 	return builder.buildAdaptiveVectorTop(nodeID, vecCtx, idxColMap, adaptiveVectorBranches{
 		post: func(root int32, postCtx *vectorSortContext, postMap map[[2]int32]*plan.Expr) (int32, error) {
@@ -1098,7 +1070,7 @@ func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 			prepared.nProbe = autoCtx.nProbe
 			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
 		},
-	}, fallbackOnEmpty)
+	})
 }
 
 func rebindIvfPreFilters(filters []*plan.Expr, scanNode *plan.Node, includeColumns []string) []*plan.Expr {

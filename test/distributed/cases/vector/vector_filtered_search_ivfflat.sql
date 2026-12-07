@@ -156,10 +156,10 @@ explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]')
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
--- post with a filter on an INCLUDE column falls back to force when its page is short
+-- post is one index search: a filter on an INCLUDE column runs after it, with no force fallback
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", false)
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 -- @separator:table

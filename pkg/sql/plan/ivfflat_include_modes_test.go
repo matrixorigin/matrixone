@@ -200,7 +200,7 @@ func findIvfTableFunctionNode(builder *QueryBuilder, nodeID int32) *plan.Node {
 	return nil
 }
 
-func TestApplyIndicesForSortUsingIvfflat_PostModeBuildsEmptyFallback(t *testing.T) {
+func TestApplyIndicesForSortUsingIvfflat_PostModeWithIncludeFilterIsOneSearch(t *testing.T) {
 	builder, ctx, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 	for _, def := range multiTableIndex.IndexDefs {
 		scanNode.TableDef.Indexes = append(scanNode.TableDef.Indexes, def)
@@ -261,13 +261,11 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeBuildsEmptyFallback(t *testing.
 	root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
 	require.NoError(t, err)
 
-	adaptive := builder.qry.Nodes[root]
-	require.Equal(t, plan.Node_ADAPTIVE_TOP, adaptive.NodeType)
-	require.True(t, adaptive.GetAdaptiveTopFallbackOnEmpty())
-	require.Len(t, adaptive.Children, 2)
+	for _, node := range builder.qry.Nodes {
+		require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
+	}
 
-	postRoot := adaptive.Children[0]
-	tableFuncNode := findIvfTableFunctionNode(builder, postRoot)
+	tableFuncNode := findIvfTableFunctionNode(builder, root)
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tableFuncNode.NodeType)
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)

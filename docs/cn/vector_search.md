@@ -26,8 +26,8 @@ BY RANK WITH OPTION 'mode=auto';
 只读索引而不回原表。读取实现背景见 [INCLUDE Top-K RFC](../rfcs/20260904_ivfflat_filtered_include_topk.md)，
 多轮探测与未覆盖条件示例见 [`vector_ivfflat_include_rounds.sql`](../../test/distributed/cases/vector/vector_ivfflat_include_rounds.sql)。
 
-显式 `mode=post` 若含可由 INCLUDE 列覆盖的过滤条件，且查询形状支持安全重放，
-首轮结果为空时会在该 Top-K 子树内回退到精确扫描；非空但不足 `LIMIT` 的页保留 POST 结果。
+显式 `mode=post` 只做一次索引搜索，不扩大搜索，也不回退到精确扫描：结果为空或不足 `LIMIT`
+的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
 
 AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `LIMIT` 的页。
 不适合安全重放的查询形状会直接使用精确路径。没有 `OFFSET` 时，若只有

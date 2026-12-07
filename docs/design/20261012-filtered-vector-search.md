@@ -76,7 +76,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 
 | mode | meaning |
 |---|---|
-| `post` | one index search; filters on the primary-key column run inside it, every other filter (INCLUDE columns too) after it; on ivfflat a filter on an INCLUDE column adds a `force` fallback for an empty page |
+| `post` | one index search; filters on the primary-key column run inside it, every other filter (INCLUDE columns too) after it |
 | no option (default) | `post`, except that filters on INCLUDE columns also run inside the index search |
 | `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
@@ -285,9 +285,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   membership producer scan applies every filter, those the index search evaluates included, so
   the key set holds only rows that pass all of them. A membership set of 100 keys or fewer
   (`exactPkFilterThreshold`) scans those keys in every list.
-- `pre`, `post` and the default mode search one round of `nprobe` lists. `post` with a filter on
-  an INCLUDE column builds `ADAPTIVE_TOP [post, force]` where a non-empty `post` page wins, so an
-  empty page runs the exact sort.
+- `pre`, `post` and the default mode search one round of `nprobe` lists.
 - `auto`: the `post` and `pre` index branches each use one round with the same probe budget.
   The budget is `ceil(nprobe × sqrt(1 / selectivity))`, clamped to `[nprobe, n_lists]`, using
   the scan's estimated filter selectivity. The base is the `nprobe` option when set, or
@@ -326,7 +324,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 | hnsw | the filter rejects more candidates than the one search returned | the one search misses qualifying nearest rows | `max_itopk` reached first | never | never |
 | cagra | as hnsw | the one search misses qualifying rows | `max_itopk` reached | as hnsw | never |
 | ivfpq | as hnsw, over `nprobe` lists | the `nprobe` lists hold too few qualifying rows | `max_nprobe < n_lists` reached | as hnsw | never |
-| ivfflat | as ivfpq; with a filter on an INCLUDE column, never empty in a bare top-k | the `nprobe` lists hold too few qualifying rows, also when only a few rows pass a filter on INCLUDE columns and the primary key (it runs in the search; no exact membership set); never for 100 keys or fewer through membership | `max_nprobe < n_lists` reached, or the search split across readers; never for 100 keys or fewer | as hnsw | never |
+| ivfflat | as ivfpq | the `nprobe` lists hold too few qualifying rows, also when only a few rows pass a filter on INCLUDE columns and the primary key (it runs in the search; no exact membership set); never for 100 keys or fewer through membership | `max_nprobe < n_lists` reached, or the search split across readers; never for 100 keys or fewer | as hnsw | never |
 
 `auto` runs `force` after a short `pre` (or a short `post` when it has no pre branch), and
 `force` is never short. Qualifying rows exclude rows whose vector is NULL (NULL vectors, above).
@@ -548,6 +546,10 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   not. The NULL-candidate scan of #33597 is reverted (#33768). Without `BY RANK` the rule keys on
   the index existing for the column and metric, not on the plan the optimizer picks, so the
   rows do not depend on statistics. A query that no index can serve keeps SQL semantics.
+- 2026-12-07 (#28988, #31111, #34027, #34029): only `auto` promises a full page; the
+  default stays `post` on every vector index. `post` is one index search on every index,
+  IVF-Flat included: the IVF-Flat empty-page `force` fallback of explicit `post` with a
+  filter on an INCLUDE column (#29204) is removed, so an empty `post` page is returned as is.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

@@ -473,39 +473,22 @@ Project  𝄀
               Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 1)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 -- @regex("Index Filter: [^\n]*category", false)
--- @regex("Adaptive Top", true)
-➤ AP QUERY PLAN ON MULTICN(8 core)[12,-1,0]  𝄀
-Adaptive Top  𝄀
-  Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: #[0,0] INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (#[0,0] = t_inc.id)  𝄀
-                    ->  Vector Index Scan on i_inc [l2_distance]  𝄀
-                          Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5  𝄀
-                    ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                          Filter Cond: (t_inc.category = 1)  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: l2_distance(t_inc.v, 0x0000000000000000) INTERNAL, t_inc.id INTERNAL  𝄀
-              Limit: 10  𝄀
+-- @regex("Adaptive Top", false)
+➤ AP QUERY PLAN ON MULTICN(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,0] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = t_inc.id)  𝄀
+              ->  Vector Index Scan on i_inc [l2_distance]  𝄀
+                    Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                    Filter Cond: (t_inc.category = 1)
+                    Filter Cond: (t_inc.category = 1)  𝄀
+                    Block Filter Cond: (t_inc.category = 1)
 select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
-➤ id[-5,64,0]  𝄀
-501  𝄀
-502  𝄀
-503  𝄀
-504  𝄀
-505  𝄀
-506  𝄀
-507  𝄀
-508  𝄀
-509  𝄀
-510
+➤ id[-5,64,0]
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre';
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)
@@ -559,27 +542,19 @@ select group_concat(id order by id) from (select id from t_inc where category = 
 explain select id from t_inc where category = 1 and id > 500 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 -- @regex("Index Filter: [^\n]*__mo_index_pri_col > 500", true)
 -- @regex("Index Filter: [^\n]*category", false)
-➤ AP QUERY PLAN ON MULTICN(8 core)[12,-1,0]  𝄀
-Adaptive Top  𝄀
-  Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: #[0,0] INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (#[0,0] = t_inc.id)  𝄀
-                    ->  Vector Index Scan on i_inc [l2_distance]  𝄀
-                          Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_pri_col > 500)  𝄀
-                    ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                          Filter Cond: (t_inc.category = 1)  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: l2_distance(t_inc.v, 0x0000000000000000) INTERNAL, t_inc.id INTERNAL  𝄀
-              Limit: 10  𝄀
+➤ AP QUERY PLAN ON MULTICN(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,0] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (#[0,0] = t_inc.id)  𝄀
+              ->  Vector Index Scan on i_inc [l2_distance]  𝄀
+                    Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_pri_col > 500)  𝄀
               ->  Table Scan on vector_filtered_search_ivfflat.t_inc  𝄀
-                    Filter Cond: (t_inc.category = 1), (t_inc.id > 500)  𝄀
-                    Block Filter Cond: (t_inc.id > 500)
+                    Filter Cond: (t_inc.category = 1)  𝄀
+                    Block Filter Cond: (t_inc.category = 1)
 select group_concat(id order by id) from (select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 501,502,503,504,505,506,507,508,509,510
