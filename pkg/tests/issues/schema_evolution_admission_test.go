@@ -438,6 +438,44 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				break
 			}
 		}
+
+		t.Run("alter comment rejects publication dropped during admission wait", func(t *testing.T) {
+			holder, err := writer.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer holder.Rollback()
+			var relID uint64
+			require.NoError(t, holder.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+
+			queryCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+			defer stop()
+			done := make(chan error, 1)
+			go func() {
+				_, err := publisher.ExecContext(queryCtx, "alter publication evo_admit_pub comment 'after drop'")
+				done <- err
+			}()
+			require.Eventually(t, func() bool {
+				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+			}, 15*time.Second, 10*time.Millisecond)
+
+			// DROP PUBLICATION does not take the schema-evolution admission row and
+			// deletes both mo_pubs and unused mo_subs grants while ALTER is queued.
+			execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
+			require.NoError(t, holder.Commit())
+
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "publication 'evo_admit_pub' does not exist")
+			case <-queryCtx.Done():
+				t.Fatal("comment-only ALTER did not finish after exclusive admission lock released")
+			}
+
+			var pubs, subs int
+			require.NoError(t, publisher.QueryRowContext(ctx, "select "+
+				"(select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'evo_admit_pub'), "+
+				"(select count(*) from mo_catalog.mo_subs where pub_name = 'evo_admit_pub')").Scan(&pubs, &subs))
+			require.Zero(t, pubs)
+			require.Zero(t, subs, "comment-only ALTER must not recreate mo_subs grant after DROP")
+		})
 	})
 }
 
@@ -707,4 +745,58 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 		require.Zero(t, marker)
 		require.Zero(t, daemon)
 	})
+
+	for _, tc := range []struct {
+		name, taskName, sql string
+	}{
+		{
+			name:     "pitr reduced during wait frontend",
+			taskName: "cdc_admission_pitr_shrunk_frontend",
+			sql: fmt.Sprintf("create cdc cdc_admission_pitr_shrunk_frontend '%s' 'matrixone' '%s' 'cdc_admission_src.t:cdc_admission_dst.t_pitr_fe' {'Level'='table','NoFull'='true'}",
+				uri, uri),
+		},
+		{
+			name:     "pitr reduced during wait internal",
+			taskName: "cdc_admission_pitr_shrunk_internal",
+			sql: fmt.Sprintf("create cdc cdc_admission_pitr_shrunk_internal '%s' 'matrixone' '%s' 'cdc_admission_src.t:cdc_admission_dst.t_pitr_int' {'Level'='table','NoFull'='true'} internal",
+				uri, uri),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
+			execSQLRequire(t, ctx, db, "create pitr cdc_admission_pitr for database cdc_admission_src range 3 'h' internal")
+			beforeCovered, beforeRegistered := readTasks(t)
+			release := holdAdmission(t)
+			released := false
+			defer func() {
+				if !released {
+					release()
+				}
+			}()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := db.ExecContext(ctx, tc.sql)
+				done <- err
+			}()
+			require.Eventually(t, func() bool {
+				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+			}, 15*time.Second, 10*time.Millisecond)
+
+			execSQLRequire(t, ctx, db, "alter pitr cdc_admission_pitr range 1 'h'")
+			released = true
+			release()
+
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "PITR config")
+			case <-time.After(15 * time.Second):
+				t.Fatal("CREATE CDC did not finish after exclusive admission lock released")
+			}
+
+			afterCovered, afterRegistered := readTasks(t)
+			require.Equal(t, beforeCovered, afterCovered)
+			require.Equal(t, beforeRegistered, afterRegistered)
+		})
+	}
 }

@@ -137,6 +137,11 @@ func (t *CDCDao) CreateTask(
 		if err := cdc.ValidateTaskCreationCatalog(ctx, tx); err != nil {
 			return 0, err
 		}
+		if err := cdc.ValidateTaskSourceEligibility(
+			ctx, tx, opts.UserInfo.AccountId, "", opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+		); err != nil {
+			return 0, err
+		}
 		insert, err := opts.ToInsertTaskSQL(ctx, tx, t.ses.GetService())
 		if err != nil {
 			return 0, err

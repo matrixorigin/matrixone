@@ -906,6 +906,10 @@ func Test_doAlterPublication(t *testing.T) {
 		bh.EXPECT().GetExecResultSet().Return([]interface{}{
 			newMrsForRestoreStringRows([]string{"rel_id"}, [][]interface{}{{uint64(1)}}),
 		})
+		// lockAndRevalidatePublicationForAlter -> getPubInfo
+		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl))
+		bh.EXPECT().GetExecResultSet().Return(mockedPubInfoResults(ctrl))
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))

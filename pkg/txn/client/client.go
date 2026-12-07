@@ -637,7 +637,7 @@ func (client *txnClient) doCreateTxn(
 	}
 	if op.opts.unlockWait > 0 && op.needUnlockLocked() {
 		waitCtx, cancelOnClose := client.withCloseContext(ctx)
-		err = lockservice.WaitDeferredUnlockCapacity(waitCtx, op.lockService)
+		op.reset.boundedUnlock, err = lockservice.AcquireBoundedUnlock(waitCtx, op.lockService)
 		cancelOnClose()
 		if err != nil {
 			if client.isClosed() {

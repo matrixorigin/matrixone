@@ -532,6 +532,42 @@ func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) erro
 	return nil
 }
 
+// lockAndRevalidatePublicationForAlter locks the target mo_pubs row and
+// re-reads it after the schema-evolution admission wait (which can advance the
+// RC snapshot). A concurrent DROP or ALTER during the wait must not leave
+// orphaned mo_subs grants or overwrite newer publication fields.
+func lockAndRevalidatePublicationForAlter(ctx context.Context, bh BackgroundExec, expected *pubsub.PubInfo) error {
+	accountId, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	lockSQL := fmt.Sprintf(
+		"select pub_name from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s' for update",
+		accountId, sanitizeSQLInput(expected.PubName),
+	)
+	bh.ClearExecResultSet()
+	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), lockSQL); err != nil {
+		return err
+	}
+	bh.ClearExecResultSet()
+
+	current, err := getPubInfo(ctx, bh, expected.PubName)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return moerr.NewInternalErrorf(ctx, "publication '%s' does not exist", expected.PubName)
+	}
+	if current.DbName != expected.DbName ||
+		current.DbId != expected.DbId ||
+		current.TablesStr != expected.TablesStr ||
+		current.SubAccountsStr != expected.SubAccountsStr ||
+		current.Comment != expected.Comment {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
 func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublication) (err error) {
 	start := time.Now()
 	defer func() {
@@ -768,6 +804,9 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	// ALTER also writes the source fields when it inherits them from the
 	// previous publication, so it uses the same admission lock as CREATE.
 	if err = lockPublicationSchemaEvolution(databaseCtx, bh); err != nil {
+		return err
+	}
+	if err = lockAndRevalidatePublicationForAlter(ctx, bh, pub); err != nil {
 		return err
 	}
 	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {

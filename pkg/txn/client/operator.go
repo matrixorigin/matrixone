@@ -316,6 +316,7 @@ type txnOperator struct {
 		internalUnknownCommitAdmissionHeld bool
 		tryAcquireUnknownCommit            func() bool
 		unknownCommitResolved              func()
+		boundedUnlock                      *lockservice.BoundedUnlockToken
 		cache                              sync.Map
 	}
 
@@ -761,6 +762,7 @@ func (tc *txnOperator) initReset(sealRunSQL bool) {
 	tc.reset.internalUnknownCommitAdmissionHeld = false
 	tc.reset.tryAcquireUnknownCommit = nil
 	tc.reset.unknownCommitResolved = nil
+	tc.reset.boundedUnlock = nil
 	tc.reset.cache = sync.Map{}
 }
 
@@ -2026,10 +2028,11 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 	}
 
 	var err error
-	if tc.opts.unlockWait > 0 {
+	if token := tc.reset.boundedUnlock; token != nil {
+		tc.reset.boundedUnlock = nil
 		unlockCtx, cancel := context.WithTimeout(ctx, tc.opts.unlockWait)
 		defer cancel()
-		err = lockservice.UnlockBounded(unlockCtx, tc.lockService, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+		err = token.Unlock(unlockCtx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	} else {
 		err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	}
@@ -2068,6 +2071,10 @@ func (tc *txnOperator) closeLocked(ctx context.Context) {
 	if !tc.mu.closed {
 		tc.reset.runSQLTracker.seal()
 		tc.mu.closed = true
+		if token := tc.reset.boundedUnlock; token != nil {
+			token.Release()
+			tc.reset.boundedUnlock = nil
+		}
 		// A missing Commit response only describes the CN's observation. TN may
 		// already have committed, so do not rewrite the status to Aborted.
 		if tc.reset.commitErr != nil &&
@@ -2121,6 +2128,10 @@ func (tc *txnOperator) closeUnadmitted(err error) {
 	tc.reset.commitErr = err
 	tc.mu.txn.Status = txn.TxnStatus_Aborted
 	tc.mu.closed = true
+	if token := tc.reset.boundedUnlock; token != nil {
+		token.Release()
+		tc.reset.boundedUnlock = nil
+	}
 }
 
 // scheduleRollbackAfterRunningSQL preserves the transaction's cleanup owner when

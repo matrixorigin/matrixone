@@ -7406,6 +7406,11 @@ func (s *Scope) CreateCDC(c *Compile) error {
 		if err := cdc.ValidateTaskCreationCatalog(ctx, tx); err != nil {
 			return 0, err
 		}
+		if err := cdc.ValidateTaskSourceEligibility(
+			ctx, tx, opts.UserInfo.AccountId, c.db, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+		); err != nil {
+			return 0, err
+		}
 		insert, err := opts.ToInsertTaskSQL(ctx, tx)
 		if err != nil {
 			return 0, err

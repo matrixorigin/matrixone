@@ -153,8 +153,8 @@ func TestBoundedTxnUnlockDegradedWaitCancelAndRecover(t *testing.T) {
 			defer cancel()
 
 			const (
-				tableID    = uint64(2510802)
-				maxPending = 64
+				tableID   = uint64(2510802)
+				inflightN = 80 // > 64 internal transactions (bypassing maxActiveTxn) in flight at transition
 			)
 			bind := allocator.Get(owner.GetServiceID(), 0, tableID, tableID, lock.Sharding_None)
 			require.True(t, bind.Valid)
@@ -166,13 +166,15 @@ func TestBoundedTxnUnlockDegradedWaitCancelAndRecover(t *testing.T) {
 				sender,
 				WithTimestampWaiter(immediateTimestampWaiter{}),
 				WithLockService(origin),
-				WithMaxActiveTxn(256),
+				// Deliberately keep user maxActiveTxn tiny so internal transactions
+				// (like CDC registration) exercise lockservice's own admission bound.
+				WithMaxActiveTxn(4),
 			).(*txnClient)
 			c.Resume()
 			defer func() { require.NoError(t, c.Close()) }()
 
-			ops := make([]TxnOperator, maxPending)
-			for i := range maxPending {
+			ops := make([]TxnOperator, inflightN)
+			for i := range inflightN {
 				op, err := c.New(
 					ctx,
 					timestamp.Timestamp{},
@@ -194,7 +196,7 @@ func TestBoundedTxnUnlockDegradedWaitCancelAndRecover(t *testing.T) {
 
 			blocked.Store(true)
 			var wg sync.WaitGroup
-			wg.Add(maxPending)
+			wg.Add(inflightN)
 			for _, op := range ops {
 				go func() {
 					defer wg.Done()
