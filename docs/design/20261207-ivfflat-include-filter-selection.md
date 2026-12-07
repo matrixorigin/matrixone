@@ -48,12 +48,41 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
 The entries table's current index version is scanned in parallel over blocks. The scan reads only
 the INCLUDE and key columns, and evaluates the filter.
 
+It reads the INCLUDE, key and centroid-id columns. It also requests the vector column, marked
+unused, so that:
+- **flushed blocks** do not load the vector column;
+- **in-memory batches**, which are read with every requested column before the filter runs,
+  already carry the vectors.
+
+```go
+// SelectionResult is a filter's complete result over the entries table.
+type SelectionResult struct {
+	Blocks   []BlockSelection // flushed blocks with at least one passing row
+	InMemory *batch.Batch     // passing unflushed rows: key, centroid id, vector
+	Count    uint64           // set bits across Blocks + rows of InMemory
+}
+
+// BlockSelection is the passing rows of one flushed block.
+type BlockSelection struct {
+	Block objectio.BlockInfo // the block id and its location
+	Rows  *bitmap.Bitmap     // passing rows, by offset (1 bit per row)
+	Lists []ListRange        // the block's rows per centroid, in offset order
+}
+
+// ListRange is the rows of one centroid in a block: offsets [Start, End).
+type ListRange struct {
+	CentroidID int64
+	Start, End uint32
+}
+```
+
 | Data | Output of stage 1 |
 |---|---|
-| Flushed block (committed object, or an object the transaction has already written to storage) | A bitmap of the passing rows, with the block's `BlockInfo`. A block with no passing row produces nothing. |
-| Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys and vectors, kept directly. These rows are read in mixed batches with no `BlockInfo` and cannot be read again by position. |
+| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. Entries are ordered by (version, centroid, key), so the rows of one centroid are contiguous in a block, and `Lists` records their offset ranges. A block with no passing row produces nothing. |
+| Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys, centroid ids and vectors, kept in `InMemory`. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
 
-The **exact count** is the number of set bits plus the unflushed passing rows.
+The **exact count** is the number of set bits plus the unflushed passing rows. The count of one
+list is the set bits within its ranges.
 
 ### Decision
 
@@ -61,13 +90,26 @@ The **exact count** is the number of set bits plus the unflushed passing rows.
 - A count of at most `vector_auto_exact_selectivity` × the table's rows takes the exact search.
 - Otherwise the index search runs.
 
-### Stage 2: consume the selection
+### Stage 2: consume the selection (block reads, not SQL)
 
-- **Exact search:** one task per block that has set bits. The task reads that block's vector
-  column for the set rows only, computes their distances and keeps a local top-k. The unflushed
-  rows from stage 1 join that top-k, and the local top-ks are merged.
-- **Index search:** the probed lists' blocks are read with the same bitmaps instead of the filter.
-  The unflushed rows from stage 1 join the candidates.
+```go
+// SearchSelection reads the vectors of the selected rows and returns the k nearest.
+// centroidIDs restricts the search to those lists; nil searches every list (exact).
+func SearchSelection(ctx, sel *SelectionResult, centroidIDs []int64, query, metric, k, …) (keys, distances)
+```
+
+- For each `BlockSelection`, the rows to read are a bitmap operation over at most 8192 bits:
+  - **exact:** `selected = Rows`;
+  - **index:** `selected = Rows AND (OR of the [Start, End) ranges of the probed centroids)`.
+- A block whose `selected` is empty is skipped unread.
+- Otherwise one task per block reads that block's vector column for `selected` and keeps a local
+  top-k (`blockio.BlockDataReadInner` with `selectRows`, then `objectio.TopNVector`). Tasks run in
+  parallel.
+- `InMemory` is filtered by centroid id the same way, and its rows join the candidates.
+- The local top-ks are merged.
+
+The filter is not evaluated again, the centroid column is not read again, and no SQL or relation
+scan runs.
 
 ## Invariants
 
@@ -99,9 +141,9 @@ The **exact count** is the number of set bits plus the unflushed passing rows.
 | A filter result as a bitmap (`engine.ReaderFilterResult.Mask`) | exists |
 | An early-column filter read (`LateMaterializationReader.ReadWithFilter`) | exists |
 | The current block's `BlockInfo` passed with each filter result | missing |
-| A reader capability that reads the selected rows of given blocks over a given `RelData` | missing |
-| The unflushed-row path that keeps passing rows' vectors in stage 1 | missing |
-| The index search consuming per-block bitmaps instead of the filter | missing |
+| A late column marked `ReaderColumnUnused` left unloaded for flushed blocks (today `ColumnUses` applies only to early columns) | missing |
+| `SearchSelection`: block reads of selected rows with top-N, over stage 1's `RelData` | missing |
+| The index search consuming the selection instead of the filter | missing |
 
 ## Alternatives rejected
 
