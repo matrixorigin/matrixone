@@ -1,0 +1,34 @@
+select '2020-01-02' + interval 1 SQL_TSI_DAY as next_day,
+'2020-01-02' + interval 3 SQL_TSI_QUARTER as three_quarters_later,
+'2020-01-02' + interval 1 sql_tsi_hour as next_hour;
+➤ next_day[12,65535,0]  ¦  three_quarters_later[12,65535,0]  ¦  next_hour[12,65535,0]  𝄀
+2020-01-03  ¦  2020-10-02  ¦  2020-01-02 01:00:00
+select timestampadd(SQL_TSI_DAY, 1, '2020-01-02') as next_day,
+timestampadd(sQl_TsI_sEcOnD, 1.5, '2020-01-02 00:00:00') as alias_seconds,
+timestampadd(SECOND, 1.5, '2020-01-02 00:00:00') as canonical_seconds;
+➤ next_day[12,65535,0]  ¦  alias_seconds[12,65535,0]  ¦  canonical_seconds[12,65535,0]  𝄀
+2020-01-03  ¦  2020-01-02 00:00:01.500000  ¦  2020-01-02 00:00:01.500000
+select timestampdiff(SQL_TSI_DAY, '2020-01-02', '2020-01-05') as days,
+timestampdiff(SQL_TSI_WEEK, '2020-01-02', '2021-07-05') as alias_weeks,
+timestampdiff(WEEK, '2020-01-02', '2021-07-05') as canonical_weeks;
+➤ days[-5,64,0]  ¦  alias_weeks[-5,64,0]  ¦  canonical_weeks[-5,64,0]  𝄀
+3  ¦  78  ¦  78
+select timestampadd(SQL_TSI_MICROSECOND, 1, '2020-01-02 00:00:00') as unsupported_alias;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 39 near "SQL_TSI_MICROSECOND, 1, '2020-01-02 00:00:00') as unsupported_alias;";
+select timestampdiff('sql_tsi_day', '2020-01-02', '2020-01-05') as quoted_unit;
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 34 near "'sql_tsi_day', '2020-01-02', '2020-01-05') as quoted_unit;";
+drop database if exists sql_tsi_units_30566;
+create database sql_tsi_units_30566;
+use sql_tsi_units_30566;
+create table source_dates (d date);
+create table target_dates (d date);
+insert into source_dates values ('2020-01-02'), ('2020-01-05');
+select d from source_dates where d + interval 1 SQL_TSI_DAY = date '2020-01-03';
+➤ d[91,10,0]  𝄀
+2020-01-02
+insert into target_dates select d + interval 1 SQL_TSI_DAY from source_dates;
+select d from target_dates order by d;
+➤ d[91,10,0]  𝄀
+2020-01-03  𝄀
+2020-01-06
+drop database sql_tsi_units_30566;
