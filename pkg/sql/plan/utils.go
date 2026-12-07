@@ -1772,6 +1772,41 @@ func decimal256IsZero(value types.Decimal256) bool {
 		value.B128_191 == 0 && value.B192_255 == 0
 }
 
+// losslessIntegerCastInput proves that every cast in a chain preserves the
+// full domain of its original integer input, including round-trip casts.
+func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
+	var targets []types.T
+	current := expr
+	for current != nil {
+		fn := current.GetF()
+		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" {
+			break
+		}
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if id != function.CAST || len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil ||
+			fn.Args[1].GetT() == nil || fn.Args[1].Typ.Id != current.Typ.Id {
+			return nil, false
+		}
+		targets = append(targets, types.T(current.Typ.Id))
+		current = fn.Args[0]
+	}
+	if current == nil || len(targets) == 0 {
+		return nil, false
+	}
+	sourceWidth, sourceSigned, sourceOK := integerTypeWidth(types.T(current.Typ.Id))
+	if !sourceOK {
+		return nil, false
+	}
+	for _, target := range targets {
+		width, signed, ok := integerTypeWidth(target)
+		if !ok || (signed == sourceSigned && width < sourceWidth) ||
+			(signed != sourceSigned && (!signed || width <= sourceWidth)) {
+			return nil, false
+		}
+	}
+	return current, true
+}
+
 // decimalDomainContains proves that every source value can be represented
 // exactly by the target, including both fractional and integer digits.
 func decimalDomainContains(target, source types.Type) bool {

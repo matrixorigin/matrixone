@@ -955,7 +955,7 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 
 func paginationBooleanOperator(name string) bool {
 	switch name {
-	case "coalesce", "ifnull", "case", "isnull", "istrue", "isfalse", "not",
+	case "coalesce", "ifnull", "case", "isnull", "isnotnull", "istrue", "isnottrue", "isfalse", "isnotfalse", "not",
 		"and", "or", "=", "<=>", "<>", "!=", "<", "<=", ">", ">=":
 		return true
 	default:
