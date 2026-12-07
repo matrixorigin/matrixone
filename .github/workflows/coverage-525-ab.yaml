@@ -17,10 +17,10 @@ jobs:
     runs-on: cs-node-cache-7c14g
     timeout-minutes: 225
     strategy:
-      max-parallel: 1
+      max-parallel: 2
       fail-fast: false
       matrix:
-        group: [0]
+        group: [0, 1]
         slots: [2]
     steps:
     - name: Load trusted Coverage helpers
