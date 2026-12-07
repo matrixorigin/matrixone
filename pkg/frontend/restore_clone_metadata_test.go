@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -146,6 +147,62 @@ func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[restoreBranchFork]uint64{f1: 0, f2: 202}, roots)
 	require.Equal(t, []string{parentSQL(snapshot), parentSQL(forked), parentSQL(created), priorSQL}, bh.executedSQLs)
+}
+
+func TestRestoreForkCreationReplayProbesRetentionBoundary(t *testing.T) {
+	snapshot := types.BuildTS(100, 0)
+	old, first, middle, last := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0), types.BuildTS(40, 0)
+	after := map[uint64]types.TS{1: old, 2: first, 3: first, 4: middle, 5: last}
+	stale := moerr.NewErrStaleReadNoCtx(first.ToString(), old.ToString())
+	failure := moerr.NewInternalErrorNoCtx("unexpected replay error")
+
+	for _, tc := range []struct {
+		name      string
+		middleErr error
+		lastErr   error
+		firstErr  error
+		wantErr   error
+	}{
+		{name: "scan earliest readable range once"},
+		{name: "no retained fork", middleErr: stale, lastErr: stale},
+		{name: "propagate probe error and close unread handle", firstErr: failure, wantErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ses := newValidateSession(t)
+			ctrl := gomock.NewController(t)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			rel := mock_frontend.NewMockRelation(ctrl)
+			ses.txnHandler = &TxnHandler{txnOp: txn, storage: storage}
+			mp := ses.proc.Mp()
+			ses.SetMemPool(mp)
+			storage.EXPECT().GetRelationById(gomock.Any(), txn, uint64(catalog.MO_TABLES_ID)).
+				Return(catalog.MO_CATALOG, catalog.MO_TABLES, rel, nil)
+			open := func(fork types.TS) *gomock.Call {
+				return rel.EXPECT().CollectChanges(gomock.Any(), fork.Next(), snapshot, true, mp)
+			}
+			oldCall := open(old).Return(nil, stale)
+			if tc.middleErr != nil {
+				gomock.InOrder(oldCall, open(middle).Return(nil, tc.middleErr), open(last).Return(nil, tc.lastErr))
+			} else {
+				middleHandle := mock_frontend.NewMockChangesHandle(ctrl)
+				middleCall := open(middle).Return(middleHandle, nil)
+				middleClosed := middleHandle.EXPECT().Close().Return(nil)
+				if tc.firstErr != nil {
+					gomock.InOrder(oldCall, middleCall, open(first).Return(nil, tc.firstErr), middleClosed)
+				} else {
+					firstHandle := mock_frontend.NewMockChangesHandle(ctrl)
+					gomock.InOrder(oldCall, middleCall, open(first).Return(firstHandle, nil), middleClosed,
+						firstHandle.EXPECT().Next(gomock.Any(), mp).Return(nil, nil, engine.ChangesHandle_Snapshot, nil),
+						firstHandle.EXPECT().Close().Return(nil))
+				}
+			}
+			found, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, after)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Empty(t, found)
+		})
+	}
 }
 
 func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {

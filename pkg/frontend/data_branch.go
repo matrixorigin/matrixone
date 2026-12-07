@@ -47,6 +47,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -3968,8 +3969,8 @@ func getTableCreationCommitTSByCollectChanges(
 	)
 }
 
-// collectRestoreForkCreationTimes resolves all catalog generations that were
-// absent in both point-in-time views with one shared logtail traversal.
+// collectRestoreForkCreationTimes replays the shared catalog history for forks
+// absent in both point-in-time views. Forks before the retained range stay unknown.
 func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapshot types.TS,
 	after map[uint64]types.TS,
 ) (map[uint64]types.TS, error) {
@@ -3987,11 +3988,65 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 	ctx = engine.WithCollectChangesDebugLabel(ctx, "restore-branch-creation")
 	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 	mp := ses.GetMemPool()
-	handle, err := rel.CollectChanges(ctx, earliest.Next(), snapshot, true, mp)
-	if err != nil {
-		return nil, err
+	open := func(fork types.TS) (engine.ChangesHandle, error) {
+		from := fork.Next()
+		// Let the SQL regression set a retention boundary without waiting for GC.
+		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-cutoff"); enabled {
+			min := types.BuildTS(cutoff, 0)
+			if from.LT(&min) {
+				return nil, moerr.NewErrStaleReadNoCtx(min.ToString(), from.ToString())
+			}
+		}
+		return rel.CollectChanges(ctx, from, snapshot, true, mp)
 	}
-	defer handle.Close()
+	handle, err := open(earliest)
+	defer func() {
+		if handle != nil {
+			_ = handle.Close()
+		}
+	}()
+	if err != nil {
+		if !moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
+			return nil, err
+		}
+
+		forks := make([]types.TS, 0, len(after))
+		for _, fork := range after {
+			forks = append(forks, fork)
+		}
+		slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
+		forks = slices.Compact(forks)
+		// With a fixed snapshot end, a retention cutoff excludes a prefix
+		// of the fork times. Probe handle construction and retain the best
+		// successful handle so only the selected range is drained.
+		lo, hi := 1, len(forks)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			candidate, err := open(forks[mid])
+			if moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
+				lo = mid + 1
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if handle != nil {
+				_ = handle.Close()
+			}
+			handle = candidate
+			hi = mid
+		}
+		if handle == nil {
+			return nil, nil
+		}
+		readable := make(map[uint64]types.TS)
+		for id, fork := range after {
+			if !fork.LT(&forks[lo]) {
+				readable[id] = fork
+			}
+		}
+		after = readable
+	}
 	times, _, err := scanCatalogCreationTimes(ctx, handle, mp, after, true)
 	return times, err
 }

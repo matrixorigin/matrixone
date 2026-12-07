@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +112,75 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 		checkRows("pick_restored.dst", "1:10,2:52,3:80")
 		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
 			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
+	})
+}
+
+func TestBoundedPickRestoreWithMixedCatalogHistory(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		ctx := t.Context()
+		exec, query := branchClearSQL(t, db)
+		exec("create database pick_mixed_restore")
+
+		createFork := func(prefix string) (root uint64, fork int64) {
+			t.Helper()
+			// A parent created in the fork transaction is absent at the fork's
+			// read timestamp. Drop it before the restore snapshot as well, so
+			// provenance for the child requires catalog creation replay.
+			parent := "pick_mixed_restore." + prefix + "_root"
+			child := "pick_mixed_restore." + prefix + "_src"
+			exec("begin")
+			exec("create table " + parent + "(k int primary key,v int)")
+			exec("insert into " + parent + " values(1,10),(2,20)")
+			exec("data branch create table " + child + " from " + parent)
+			exec("commit")
+			require.NoError(t, db.QueryRowContext(ctx, "select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_mixed_restore' and relname=?", prefix+"_root").Scan(&root))
+			require.NoError(t, db.QueryRowContext(ctx, "select b.clone_ts from mo_catalog.mo_branch_metadata b join mo_catalog.mo_tables t on b.table_id=t.rel_id where t.account_id=0 and t.reldatabase='pick_mixed_restore' and t.relname=?", prefix+"_src").Scan(&fork))
+			exec("drop table " + parent)
+			return root, fork
+		}
+		_, oldFork := createFork("old")
+		newRoot, newFork := createFork("new")
+		require.Less(t, oldFork, newFork)
+		exec("create snapshot pick_mixed_state for database pick_mixed_restore")
+		exec("drop database pick_mixed_restore")
+		func() {
+			// Make only the older lower bound stale, independent of GC timing.
+			if fault.Enable() {
+				defer fault.Disable()
+			}
+			const point = "restore-branch-creation-cutoff"
+			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", newFork, "", false))
+			defer fault.RemoveFaultPoint(ctx, point)
+			exec("restore database pick_mixed_restore {snapshot=pick_mixed_state}")
+		}()
+		require.Equal(t, [][]string{{"new_src", fmt.Sprint(newRoot)}, {"old_src", "0"}}, query(
+			"select t.relname,o.root_logical_id from mo_catalog.mo_tables t join mo_catalog."+catalog.MO_BRANCH_ORIGIN+" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_mixed_restore' order by t.relname", 2))
+
+		exec("create table pick_mixed_restore.new_dst(k int primary key,v int)")
+		exec("create table pick_mixed_restore.old_dst(k int primary key,v int)")
+		exec("insert into pick_mixed_restore.new_dst values(9,90)")
+		exec("insert into pick_mixed_restore.old_dst values(9,90)")
+		exec("create snapshot pick_mixed_lo for account sys")
+		exec("update pick_mixed_restore.new_src set v=52 where k=2")
+		exec("update pick_mixed_restore.old_src set v=62 where k=2")
+		exec("insert into pick_mixed_restore.new_src values(3,80)")
+		exec("insert into pick_mixed_restore.old_src values(3,81)")
+		exec("create snapshot pick_mixed_hi for account sys")
+		const window = " between snapshot pick_mixed_lo and pick_mixed_hi when conflict skip"
+		exec("data branch pick pick_mixed_restore.new_src into pick_mixed_restore.new_dst" + window)
+		require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
+			query("select k,v from pick_mixed_restore.new_dst order by k", 2))
+		_, err = db.ExecContext(ctx, "data branch pick pick_mixed_restore.old_src into pick_mixed_restore.old_dst"+window)
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		require.Equal(t, [][]string{{"9", "90"}}, query("select k,v from pick_mixed_restore.old_dst order by k", 2))
+		exec("drop snapshot pick_mixed_hi")
+		exec("drop snapshot pick_mixed_lo")
+		exec("drop snapshot pick_mixed_state")
+		exec("drop database pick_mixed_restore")
 	})
 }
 
