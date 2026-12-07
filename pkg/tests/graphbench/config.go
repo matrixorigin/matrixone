@@ -15,7 +15,7 @@
 package graphbench
 
 import (
-	"fmt"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"os"
 	"regexp"
 	"strconv"
@@ -49,7 +49,7 @@ func envInt(name string, fallback int64) (int64, error) {
 	v := envOr(name, strconv.FormatInt(fallback, 10))
 	n, err := strconv.ParseInt(strings.ReplaceAll(v, "_", ""), 10, 64)
 	if err != nil || n < 0 {
-		return 0, fmt.Errorf("%s=%q: want a non-negative integer", name, v)
+		return 0, moerr.NewInternalErrorNoCtxf("%s=%q: want a non-negative integer", name, v)
 	}
 	return n, nil
 }
@@ -65,10 +65,10 @@ func LoadConfig() (Config, error) {
 	case "synthetic", "ldbc-fixture":
 	case "ldbc":
 		if c.LDBCDir == "" {
-			return c, fmt.Errorf("GRAPHBENCH_DATASET=ldbc needs GRAPHBENCH_LDBC_DIR")
+			return c, moerr.NewInternalErrorNoCtx("GRAPHBENCH_DATASET=ldbc needs GRAPHBENCH_LDBC_DIR")
 		}
 	default:
-		return c, fmt.Errorf("GRAPHBENCH_DATASET=%q: want synthetic, ldbc or ldbc-fixture", c.Dataset)
+		return c, moerr.NewInternalErrorNoCtxf("GRAPHBENCH_DATASET=%q: want synthetic, ldbc or ldbc-fixture", c.Dataset)
 	}
 	var err error
 	ints := []struct {
@@ -88,13 +88,13 @@ func LoadConfig() (Config, error) {
 		*f.dst = int(n)
 	}
 	if c.Runs == 0 || c.PlanRuns == 0 {
-		return c, fmt.Errorf("GRAPHBENCH_RUNS and GRAPHBENCH_PLAN_RUNS must be positive")
+		return c, moerr.NewInternalErrorNoCtx("GRAPHBENCH_RUNS and GRAPHBENCH_PLAN_RUNS must be positive")
 	}
 	if c.Scale, err = envInt("GRAPHBENCH_SCALE", 3000); err != nil {
 		return c, err
 	}
 	if c.Scale < 3000 {
-		return c, fmt.Errorf("GRAPHBENCH_SCALE=%d: want at least 3000 vertices", c.Scale)
+		return c, moerr.NewInternalErrorNoCtxf("GRAPHBENCH_SCALE=%d: want at least 3000 vertices", c.Scale)
 	}
 	timeout, err := envInt("GRAPHBENCH_QUERY_TIMEOUT_SECONDS", 1800)
 	if err != nil {
@@ -104,12 +104,12 @@ func LoadConfig() (Config, error) {
 	for _, part := range strings.Split(envOr("GRAPHBENCH_CNS", "1"), ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(part))
 		if err != nil || n < 1 {
-			return c, fmt.Errorf("GRAPHBENCH_CNS=%q: want a comma-separated list of positive counts", part)
+			return c, moerr.NewInternalErrorNoCtxf("GRAPHBENCH_CNS=%q: want a comma-separated list of positive counts", part)
 		}
 		c.CNCounts = append(c.CNCounts, n)
 	}
 	if c.Cases, err = regexp.Compile(envOr("GRAPHBENCH_CASES", ".")); err != nil {
-		return c, fmt.Errorf("GRAPHBENCH_CASES: %w", err)
+		return c, moerr.NewInternalErrorNoCtxf("GRAPHBENCH_CASES: %v", err)
 	}
 	return c, nil
 }

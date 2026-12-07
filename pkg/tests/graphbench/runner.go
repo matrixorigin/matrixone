@@ -17,7 +17,7 @@ package graphbench
 import (
 	"context"
 	"database/sql"
-	"fmt"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"strings"
 	"time"
 )
@@ -85,7 +85,7 @@ func (r *caseRun) query(ctx context.Context, query string, visit func(string)) (
 	defer cancel()
 	d, err := scanRows(ctx, r.q, query, visit)
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w\n%s", r.c.Name, err, query)
+		return 0, moerr.NewInternalErrorNoCtxf("%s: %v\n%s", r.c.Name, err, query)
 	}
 	return d, nil
 }
@@ -115,7 +115,7 @@ func RunCase(ctx context.Context, q Querier, cfg Config, cns int, c Case) ([]Mea
 			return nil, err
 		}
 		if i > 0 && ms[i].Digest != ms[0].Digest {
-			return nil, fmt.Errorf("%s: %s returns %d rows %+v, the graph query %d rows %+v",
+			return nil, moerr.NewInternalErrorNoCtxf("%s: %s returns %d rows %+v, the graph query %d rows %+v",
 				c.Name, query.Name, ms[i].Digest.Rows, ms[i].Digest, ms[0].Digest.Rows, ms[0].Digest)
 		}
 	}

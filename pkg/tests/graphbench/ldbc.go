@@ -16,6 +16,7 @@ package graphbench
 
 import (
 	"fmt"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,7 +99,7 @@ func LDBCDataset(dir string) (Dataset, error) {
 		ds.Tables = append(ds.Tables, t.table)
 	}
 	if len(missing) > 0 {
-		return Dataset{}, fmt.Errorf("%s is not an LDBC SNB Interactive v1 CsvComposite dataset; missing %s",
+		return Dataset{}, moerr.NewInternalErrorNoCtxf("%s is not an LDBC SNB Interactive v1 CsvComposite dataset; missing %s",
 			root, strings.Join(missing, ", "))
 	}
 	ds.Params = ldbcParams
