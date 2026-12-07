@@ -16,6 +16,7 @@ package service
 
 import (
 	"context"
+	"flag"
 	"os"
 	"os/exec"
 	"testing"
@@ -35,8 +36,11 @@ func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
 		// This test starts no services. The manager is initialized at process
 		// startup, so use a private directory in a child process to avoid
 		// blocking real clusters while testing its in-process lifecycle.
-		cmd := exec.CommandContext(t.Context(), os.Args[0],
-			"-test.run=^TestClusterAdmissionCoversServiceClusterLifecycle$", "-test.timeout=45s")
+		args := []string{"-test.run=^TestClusterAdmissionCoversServiceClusterLifecycle$", "-test.timeout=45s"}
+		if coverDir := flag.Lookup("test.gocoverdir"); coverDir != nil && coverDir.Value.String() != "" {
+			args = append(args, "-test.gocoverdir="+coverDir.Value.String())
+		}
+		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 		cmd.Env = append(os.Environ(), childEnv+"=1", "TMPDIR="+t.TempDir())
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", output)
