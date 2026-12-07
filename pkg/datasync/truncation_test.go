@@ -27,19 +27,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// blockingTruncateClient exposes the point where the worker enters the client.
-// The underlying call still runs with the canceled context after the barrier.
+// blockingTruncateClient holds the worker until the test releases the call.
 type blockingTruncateClient struct {
 	logservice.StandbyClient
-	entered chan logservice.Lsn
+	entered chan truncateCall
+	release chan struct{}
+}
+
+type truncateCall struct {
+	ctx context.Context
+	lsn logservice.Lsn
 }
 
 func (c *blockingTruncateClient) Truncate(ctx context.Context, lsn logservice.Lsn) error {
 	select {
-	case c.entered <- lsn:
+	case c.entered <- truncateCall{ctx: ctx, lsn: lsn}:
 	default:
 	}
-	<-ctx.Done()
+	<-c.release
 	return c.StandbyClient.Truncate(ctx, lsn)
 }
 
@@ -106,7 +111,8 @@ func TestTruncation_Start(t *testing.T) {
 			syncedLsn.Store(uint64(lsn))
 			blocked := &blockingTruncateClient{
 				StandbyClient: c.(logservice.StandbyClient),
-				entered:       make(chan logservice.Lsn, 1),
+				entered:       make(chan truncateCall, 1),
+				release:       make(chan struct{}),
 			}
 			tr.(*truncation).client.client = blocked
 			done := make(chan struct{})
@@ -116,20 +122,20 @@ func TestTruncation_Start(t *testing.T) {
 			}()
 			defer func() {
 				cancel()
-				select {
-				case <-done:
-					tr.Close()
-				case <-time.After(10 * time.Second):
-					t.Error("truncation worker did not stop")
-				}
+				close(blocked.release)
+				// RunClientTest owns the same client and closes it on return.
+				// Never return to it while the worker can still use the client.
+				<-done
+				tr.Close()
 			}()
 			select {
-			case got := <-blocked.entered:
-				require.Equal(t, lsn, got)
+			case call := <-blocked.entered:
+				require.Equal(t, lsn, call.lsn)
+				cancel()
+				require.ErrorIs(t, call.ctx.Err(), context.Canceled)
 			case <-ctx.Done():
 				t.Fatal("truncation worker did not enter the client")
 			}
-			cancel()
 		}
 		logservice.RunClientTest(t, false, nil, fn)
 	})
