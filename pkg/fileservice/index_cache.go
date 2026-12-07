@@ -1890,7 +1890,7 @@ func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error
 		}
 		diskPath, remove, err := s.indexFileCache.clearEntry(IndexObjectEntry(p.File))
 		if err != nil {
-			errs = append(errs, err)
+			// An object the index-file cache cannot name has no entry.
 			continue
 		}
 		diskPaths = append(diskPaths, diskPath)

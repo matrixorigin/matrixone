@@ -1910,3 +1910,26 @@ func TestIsWholeObjectCachedCoversTheObject(t *testing.T) {
 		})
 	}
 }
+
+// A stream entry's Data, which the stream does not read into, is not cached.
+func TestStreamEntryDataIsNotCached(t *testing.T) {
+	ctx := context.Background()
+	for _, data := range [][]byte{nil, []byte("XXXX")} {
+		fs, _, _ := newIndexObjectFS(t, false)
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: "s", Entries: []IOEntry{{Size: 8, Data: []byte("ABCDEFGH")}}, Policy: SkipAllCache}))
+		var r io.ReadCloser
+		v := &IOVector{FilePath: "s", Policy: SkipFullFilePreloads | SkipMemoryCache,
+			Entries: []IOEntry{{Size: 4, Data: data, ReadCloserForRead: &r}}}
+		require.NoError(t, fs.Read(ctx, v))
+		got, err := io.ReadAll(r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		require.Equal(t, "ABCD", string(got))
+		v.Release()
+		flushPublishers(fs)
+		c := &IOVector{FilePath: "s", Policy: SkipMemoryCache, Entries: []IOEntry{{Size: 4}}}
+		require.NoError(t, fs.Read(ctx, c))
+		require.Equal(t, "ABCD", string(c.Entries[0].Data), "data=%q", data)
+		c.Release()
+	}
+}

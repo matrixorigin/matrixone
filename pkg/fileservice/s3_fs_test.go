@@ -7478,9 +7478,9 @@ func TestWriterForReadFreesItsStreamOnPanic(t *testing.T) {
 	}
 }
 
-// A streamed entry with ToCacheData gets its cached data from its Data, as main does, as
-// an entry that does not stream does.
-func TestStreamedEntrySetsCachedData(t *testing.T) {
+// An entry that does not stream gets its cached data; a streamed entry does not, since
+// the stream does not read into its Data.
+func TestStreamedEntrySetsNoCachedData(t *testing.T) {
 	for _, tc := range []string{"ordinary", "writer", "reader"} {
 		t.Run(tc, func(t *testing.T) {
 			fs, _, data := newPrefetchRangeFS(t, 0, 16)
@@ -7499,8 +7499,12 @@ func TestStreamedEntrySetsCachedData(t *testing.T) {
 			if r != nil {
 				require.NoError(t, r.Close())
 			}
-			require.NotNil(t, vector.Entries[0].CachedData)
-			require.Equal(t, data[2:6], vector.Entries[0].CachedData.Bytes())
+			if tc == "ordinary" {
+				require.NotNil(t, vector.Entries[0].CachedData)
+				require.Equal(t, data[2:6], vector.Entries[0].CachedData.Bytes())
+				return
+			}
+			require.Nil(t, vector.Entries[0].CachedData)
 		})
 	}
 }

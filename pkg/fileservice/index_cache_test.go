@@ -1523,6 +1523,14 @@ func TestDeleteRemovesIndexObject(t *testing.T) {
 	}
 	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(recreated)), Data: recreated}}, Policy: SkipAllCache}))
 	require.Equal(t, recreated[2000:2010], readIndexObjectRange(t, fs, IndexFileObject, 2000, 10))
+
+	// An object whose name the index-file cache cannot use deletes without an error.
+	for _, name := range []string{"plain.data", "report" + cacheDirSuffix} {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Entries: []IOEntry{{Size: 4, Data: []byte("ABCD")}}}))
+		require.NoError(t, fs.Delete(ctx, name), name)
+		_, err := fs.StatFile(ctx, name)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), name)
+	}
 }
 
 // A whole-object fill of an IndexFileObject read publishes the object into the index-file

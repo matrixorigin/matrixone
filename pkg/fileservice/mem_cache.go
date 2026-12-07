@@ -736,7 +736,8 @@ func (m *MemCache) Read(
 	path.File = cleanObjectPath(path.File)
 
 	for i, entry := range vector.Entries {
-		if entry.done {
+		// A stream entry takes its bytes as a stream, which the memory cache does not give.
+		if entry.done || entry.streams() {
 			continue
 		}
 		key := fscache.CacheKey{

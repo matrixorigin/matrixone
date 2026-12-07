@@ -1771,7 +1771,8 @@ func (s *S3FS) readStream(ctx context.Context, vector *IOVector, later bool, gra
 		held = false
 		*ptr = r
 	}
-	return entry.setCachedData(ctx, s)
+	// The stream fills no entry.Data, so no cache data is made from it.
+	return nil
 }
 
 func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {

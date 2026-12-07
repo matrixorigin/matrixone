@@ -884,8 +884,8 @@ func (d *DiskCache) Update(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(entry.Data) == 0 {
-			// no data
+		if len(entry.Data) == 0 || entry.streams() {
+			// no data, or data a stream entry did not read
 			continue
 		}
 		if entry.Size < 0 {
