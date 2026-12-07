@@ -148,6 +148,16 @@ select count(*), count(distinct id) from (select c.id from t_cos c where c.id in
 create table t_inc(id bigint primary key, category int not null, tag int, v vecf32(2));
 insert into t_inc select id, category, tag, v from t;
 create index i_inc using ivfflat on t_inc(v) lists = 10 op_type 'vector_l2_ops' include(category);
+-- The default counts the entries that pass a filter on INCLUDE columns and the primary
+-- key, then searches every list exactly when they are at most
+-- vector_auto_exact_selectivity of the rows, the index lists otherwise.
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=500 decision=index", true)
+explain analyze select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=10 decision=exact", true)
+explain analyze select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10;
+select group_concat(id order by id) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10) x;
 set enable_vector_auto_mode_by_default = 0;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", true)

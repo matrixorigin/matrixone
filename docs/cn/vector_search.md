@@ -29,9 +29,11 @@ BY RANK WITH OPTION 'mode=auto';
 显式 `mode=post` 只做一次索引搜索，不扩大搜索，也不回退到精确扫描：结果为空或不足 `LIMIT`
 的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
 
-IVFFLAT 的 `mode=auto` 在规划时按过滤条件和估算选择率选定一种搜索：无过滤条件时 `post`；
-选择率不超过 `vector_auto_exact_selectivity`（默认 0.01）时精确扫描（`force`）；不低于
-`vector_auto_post_selectivity`（默认 0.8）时 `post`；其余 `iterative`。
+IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
+用 `iterative`，运行时先统计通过过滤的索引条目数，不超过表行数的 `vector_auto_exact_selectivity`
+（默认 0.01）时一次扫描全部列表做精确搜索，否则按索引轮次搜索；其他过滤条件在规划时按估算选择率：
+不超过 0.01 时精确扫描（`force`），不低于 `vector_auto_post_selectivity`（默认 0.8）时 `post`，
+其余 `iterative`。
 `enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。
 
 AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `LIMIT` 的页。

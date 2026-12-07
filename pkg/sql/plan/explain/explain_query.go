@@ -322,6 +322,17 @@ func explainIvfSearchDiagnostics(
 		}
 	}
 	buffer.PushNewLine(summarizeIvfSearchDiagnostics(rounds), false, 0)
+	for _, round := range rounds {
+		if round.AutoCounted {
+			decision := "index"
+			if round.AutoExact {
+				decision = "exact"
+			}
+			buffer.PushNewLine(fmt.Sprintf("Vector Index Auto Decision: counted_rows=%d decision=%s",
+				round.AutoCount, decision), false, 0)
+			break
+		}
+	}
 }
 
 func formatIvfSearchRound(round vectorindex.IvfSearchRoundDiagnostic) string {

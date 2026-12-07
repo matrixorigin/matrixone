@@ -512,6 +512,101 @@ func ivfCentroidPrefixFilter(
 	return ivfFuncExpr(ctx, function.PrefixInFunctionName, left, right)
 }
 
+// countEntriesInDomain returns the number of entries of the index version that pass
+// filters, which address the columns of entryScanColumns. It reads the entries' key and
+// INCLUDE columns, not their vectors, and keeps no rows. counted is false when a filter
+// reads the vector column.
+func (idx *IvfflatSearchIndex[T]) countEntriesInDomain(
+	sqlproc *sqlexec.SqlProcess, tblcfg vectorindex.IndexTableConfig, version int64, filters []*plan.Expr,
+) (count uint64, counted bool, err error) {
+	full := entryScanColumns(tblcfg.IncludeColumns)
+	columns := make([]string, 0, len(full))
+	columns = append(columns, full[:3]...)
+	columns = append(columns, full[4:]...)
+	countFilters := make([]*plan.Expr, 0, len(filters)+1)
+	for _, f := range filters {
+		remapped, ok, copyErr := withoutEntryColumn(f)
+		if copyErr != nil {
+			return 0, false, copyErr
+		}
+		if !ok {
+			return 0, false, nil
+		}
+		countFilters = append(countFilters, remapped)
+	}
+	cpkeyPos := int32(len(columns))
+	columns = append(columns, catalog.CPrimaryKeyColName)
+	prefixFilter, err := ivfVersionPrefixFilter(sqlproc.GetContext(), sqlproc.Proc.Mp(), version, cpkeyPos)
+	if err != nil {
+		return 0, false, err
+	}
+	filter, err := ivfAndExpr(sqlproc.GetContext(), append([]*plan.Expr{prefixFilter}, countFilters...)...)
+	if err != nil {
+		return 0, false, err
+	}
+	res, err := sqlproc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
+		ReadPolicy:   fileservice.SkipFullFilePreloads,
+		Schema:       tblcfg.DbName,
+		Table:        tblcfg.EntriesTable,
+		Columns:      columns,
+		Filter:       filter,
+		BlockFilters: []*plan.Expr{prefixFilter},
+		BatchTransform: func(bat *batch.Batch) error {
+			count += uint64(bat.RowCount())
+			bat.SetRowCount(0)
+			return nil
+		},
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	res.Close()
+	return count, true, nil
+}
+
+// withoutEntryColumn returns a copy of expr whose columns address entryScanColumns without
+// the vector column; ok is false when expr reads the vector column or a column it cannot
+// remap.
+func withoutEntryColumn(expr *plan.Expr) (*plan.Expr, bool, error) {
+	data, err := expr.Marshal()
+	if err != nil {
+		return nil, false, err
+	}
+	out := &plan.Expr{}
+	if err = out.Unmarshal(data); err != nil {
+		return nil, false, err
+	}
+	ok := true
+	var walk func(*plan.Expr)
+	walk = func(e *plan.Expr) {
+		if e == nil || !ok {
+			return
+		}
+		switch impl := e.Expr.(type) {
+		case *plan.Expr_Col:
+			switch {
+			case impl.Col.ColPos == 3:
+				ok = false
+			case impl.Col.ColPos > 3:
+				impl.Col.ColPos--
+			}
+		case *plan.Expr_F:
+			for _, arg := range impl.F.Args {
+				walk(arg)
+			}
+		case *plan.Expr_List:
+			for _, item := range impl.List.List {
+				walk(item)
+			}
+		case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Fold:
+		default:
+			ok = false
+		}
+	}
+	walk(out)
+	return out, ok, nil
+}
+
 func entryScanColumns(includeColumns []string) []string {
 	columns := make([]string, 0, 4+len(includeColumns))
 	columns = append(columns,

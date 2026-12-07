@@ -557,6 +557,14 @@ func searchPlanReader[T types.RealNumbers](
 		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
+	var autoExact *vectorindex.IvfAutoExact
+	if r.opts.AutoExactSelectivity > 0 && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+		r.req.Identity.PartitionCount <= 1 && (r.generation == nil || r.generation.parallelism == 1) {
+		autoExact = &vectorindex.IvfAutoExact{
+			Selectivity: r.opts.AutoExactSelectivity,
+			TableRows:   r.opts.AutoExactTableRows,
+		}
+	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
 	r.includeNulls = make(map[string][]bool, len(r.spec.IncludedColumns))
 	for _, name := range r.spec.IncludedColumns {
@@ -577,6 +585,7 @@ func searchPlanReader[T types.RealNumbers](
 			SearchRoundLimit:        uint(round.ITopK),
 			SearchCursor:            cursor,
 			IvfRoutePrepared:        r.generation != nil,
+			AutoExact:               autoExact,
 		}
 		keys, distances, err := cache.Cache.Search(sqlproc, key, algo, query, rt)
 		if err != nil {
@@ -586,7 +595,10 @@ func searchPlanReader[T types.RealNumbers](
 		if !ok {
 			return moerr.NewInternalErrorNoCtx("ivfflat keys are not []any")
 		}
-		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice))
+		if autoExact != nil && autoExact.Counted {
+			stats.Members = autoExact.Count
+		}
+		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice), autoExact)
 		r.keys = append(r.keys, keySlice...)
 		r.distances = append(r.distances, distances...)
 		for _, name := range r.spec.IncludedColumns {
@@ -639,6 +651,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 	configuredRoundLimit uint,
 	resultLimit uint,
 	outputRows int,
+	autoExact *vectorindex.IvfAutoExact,
 ) {
 	if r == nil || !r.recordExplainDiagnostics || cursor == nil ||
 		cursor.Round == 0 || cursor.CurrentBucketCount == 0 {
@@ -658,16 +671,22 @@ func (r *planReader) recordSearchRoundDiagnostic(
 		}
 		rows = generation.outputRows.Load()
 	}
+	diagnostic := vectorindex.IvfSearchRoundDiagnostic{
+		Round:        uint64(cursor.Round),
+		BucketOffset: uint64(cursor.NextBucketOffset),
+		BucketCount:  uint64(cursor.CurrentBucketCount),
+		RowLimit:     uint64(rowLimit),
+		OutputRows:   rows,
+		Exhausted:    cursor.Exhausted,
+		Partitioned:  r.req.Identity.PartitionCount > 1,
+	}
+	if autoExact != nil && autoExact.Counted && cursor.Round == 1 {
+		diagnostic.AutoCounted = true
+		diagnostic.AutoCount = autoExact.Count
+		diagnostic.AutoExact = autoExact.Exact
+	}
 	r.explainDiagnostics = append(r.explainDiagnostics,
-		vectorindex.EncodeIvfSearchRoundDiagnostic(vectorindex.IvfSearchRoundDiagnostic{
-			Round:        uint64(cursor.Round),
-			BucketOffset: uint64(cursor.NextBucketOffset),
-			BucketCount:  uint64(cursor.CurrentBucketCount),
-			RowLimit:     uint64(rowLimit),
-			OutputRows:   rows,
-			Exhausted:    cursor.Exhausted,
-			Partitioned:  r.req.Identity.PartitionCount > 1,
-		}))
+		vectorindex.EncodeIvfSearchRoundDiagnostic(diagnostic))
 }
 
 // advancePlanCursor moves cursor past the lists it probed to the next lists, or marks

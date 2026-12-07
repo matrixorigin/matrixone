@@ -884,3 +884,74 @@ func TestIvfflatSearchExactAllListsReadsEveryList(t *testing.T) {
 	require.Equal(t, uint(5), cursor.CurrentBucketCount)
 	require.True(t, cursor.Exhausted)
 }
+
+// With AutoExact, the first round counts the entries that pass the pushed-down filters,
+// reading no vector column, then searches every list exactly when the count is at most
+// Selectivity × TableRows, runs the index rounds otherwise, and returns no rows for a
+// count of 0 without searching.
+func TestIvfflatSearchAutoExactCountsThenDecides(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		count    int
+		requests int
+		exact    bool
+	}{
+		{"few entries search every list", 3, 2, true},
+		{"many entries search the probed lists", 50, 2, false},
+		{"no entries return no rows", 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			scanner := &scriptedRelationScanner{}
+			scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
+				if len(scanner.requests) == 1 {
+					require.NotContains(t, req.Columns, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
+					require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
+					if tc.count == 0 {
+						return executor.Result{Mp: proc.Mp()}
+					}
+					bat := batch.NewWithSize(1)
+					bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+					for i := 0; i < tc.count; i++ {
+						require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, proc.Mp()))
+					}
+					bat.SetRowCount(tc.count)
+					return executor.Result{Batches: []*batch.Batch{bat}, Mp: proc.Mp()}
+				}
+				prefix := req.BlockFilters[0].GetF().Func.ObjName
+				if tc.exact {
+					require.Equal(t, function.PrefixEqualFunctionName, prefix)
+				} else {
+					require.Equal(t, function.PrefixInFunctionName, prefix)
+				}
+				return executor.Result{Mp: proc.Mp()}
+			}
+			sqlproc := sqlexec.NewSqlProcess(proc)
+			sqlproc.RelationScanner = scanner
+			sqlproc.IndexReaderParam = &plan.IndexReaderParam{
+				OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}},
+			}
+			include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+			require.NoError(t, err)
+			idxcfg := vectorindex.IndexConfig{}
+			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
+			idxcfg.Ivfflat.Version = 9
+			idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+			tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1", IncludeColumns: []string{"category"}}
+			cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40, 50}}
+			auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: 1000}
+			idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+			_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{
+				Limit: 4, Probe: 2, SearchCursor: cursor, IvfRoutePrepared: true,
+				PushdownFilters: []*plan.Expr{include}, AutoExact: auto,
+			}, 1)
+			require.NoError(t, err)
+			require.Len(t, scanner.requests, tc.requests)
+			require.True(t, auto.Decided)
+			require.True(t, auto.Counted)
+			require.Equal(t, uint64(tc.count), auto.Count)
+			require.Equal(t, tc.exact && tc.count > 0, auto.Exact)
+			require.Equal(t, tc.exact, cursor.Exhausted)
+		})
+	}
+}

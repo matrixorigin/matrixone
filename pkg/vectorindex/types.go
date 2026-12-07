@@ -316,6 +316,19 @@ type IndexConfig struct {
 	CuvsIvfpq     CuvsIvfpqIndexConfig
 }
 
+// IvfAutoExact is the run-time exact decision of an IVF-Flat search: an exact search over
+// the entries that pass the filters when Count is at most Selectivity × TableRows.
+type IvfAutoExact struct {
+	Selectivity float64
+	TableRows   float64
+	// Decided is set once the first round counted; Counted is false when the filters
+	// could not be counted, and the search runs its rounds.
+	Decided bool
+	Counted bool
+	Count   uint64
+	Exact   bool
+}
+
 type RuntimeConfig struct {
 	Limit             uint
 	Probe             uint
@@ -336,10 +349,15 @@ type RuntimeConfig struct {
 	// scanner, reads every list of the index version in one round with the pushed-down
 	// filters: an exact search over the entries that pass them.
 	ExactAllLists bool
-	Iterative     bool
-	ResultLimit   uint
-	MaxLimit      uint
-	MaxProbe      uint
+	// AutoExact, when non-nil on an IVF-Flat search, makes the first round count the
+	// entries that pass the pushed-down filters and decide between an exact search over
+	// them and the rounds of the index search. The search records the count and the
+	// decision in it, so later rounds of the same search see them.
+	AutoExact   *IvfAutoExact
+	Iterative   bool
+	ResultLimit uint
+	MaxLimit    uint
+	MaxProbe    uint
 
 	// FilterJSON is a JSON predicate array forwarded verbatim to CGo
 	// (gpu_<idx>_search_with_filter). Empty → unfiltered search path.

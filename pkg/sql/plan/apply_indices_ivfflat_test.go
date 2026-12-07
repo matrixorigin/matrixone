@@ -852,6 +852,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 				vecCtx,
 				tt.enablePrefilterByDefault,
 				tt.enableAutoModeByDefault,
+				nil,
 			)
 			require.NoError(t, err)
 
@@ -896,6 +897,7 @@ func TestResolveVectorSearchMode_AutoModeTriggersForce(t *testing.T) {
 			vecCtx,
 			false, // enablePrefilterByDefault
 			false, // enableAutoModeByDefault
+			nil,
 		)
 		require.NoError(t, err)
 		assert.True(t, isAutoMode)

@@ -37,6 +37,11 @@ type IvfSearchRoundDiagnostic struct {
 	OutputRows   uint64
 	Exhausted    bool
 	Partitioned  bool // The round covers one CN partition of a scalar scan.
+	// AutoCounted is set on the round of a run-time exact decision: AutoCount entries
+	// passed the filters, and AutoExact is the decision.
+	AutoCounted bool
+	AutoCount   uint64
+	AutoExact   bool
 }
 
 // EncodeIvfSearchRoundDiagnostic creates a plan-protobuf-safe diagnostic. It
@@ -52,7 +57,7 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 	if d.Partitioned {
 		heading = ivfPartitionRoundDiagnosticHeading
 	}
-	return &plan.Query{Headings: []string{
+	headings := []string{
 		heading,
 		strconv.FormatUint(d.Round, 10),
 		strconv.FormatUint(d.BucketOffset, 10),
@@ -60,7 +65,15 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 		strconv.FormatUint(d.RowLimit, 10),
 		strconv.FormatUint(d.OutputRows, 10),
 		exhausted,
-	}}
+	}
+	if d.AutoCounted {
+		decision := "index"
+		if d.AutoExact {
+			decision = "exact"
+		}
+		headings = append(headings, strconv.FormatUint(d.AutoCount, 10), decision)
+	}
+	return &plan.Query{Headings: headings}
 }
 
 // DecodeIvfSearchRoundDiagnostic recognizes diagnostics emitted by
@@ -68,7 +81,7 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 // to the ordinary background-query path instead of being partially rendered.
 func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bool) {
 	var d IvfSearchRoundDiagnostic
-	if q == nil || len(q.Headings) != 7 {
+	if q == nil || (len(q.Headings) != 7 && len(q.Headings) != 9) {
 		return d, false
 	}
 	switch q.Headings[0] {
@@ -95,6 +108,21 @@ func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bo
 	}
 	if d.Round == 0 || d.BucketCount == 0 {
 		return IvfSearchRoundDiagnostic{}, false
+	}
+	if len(q.Headings) == 9 {
+		count, err := strconv.ParseUint(q.Headings[7], 10, 64)
+		if err != nil {
+			return IvfSearchRoundDiagnostic{}, false
+		}
+		switch q.Headings[8] {
+		case "exact":
+			d.AutoExact = true
+		case "index":
+		default:
+			return IvfSearchRoundDiagnostic{}, false
+		}
+		d.AutoCounted = true
+		d.AutoCount = count
 	}
 	return d, true
 }

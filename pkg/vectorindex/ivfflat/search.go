@@ -861,8 +861,26 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			// an absent filter and scan the index unrestricted.
 			return []any{}, []float64{}, nil
 		}
+		if auto := rt.AutoExact; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
+			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
+			auto.Decided = true
+			count, counted, countErr := idx.countEntriesInDomain(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
+			if countErr != nil {
+				return nil, nil, countErr
+			}
+			if counted {
+				auto.Counted = true
+				auto.Count = count
+				if count == 0 {
+					searchAllLists(cursor)
+					return []any{}, []float64{}, nil
+				}
+				auto.Exact = float64(count) <= auto.Selectivity*auto.TableRows
+			}
+		}
 		exactAllLists := directExactMembership ||
-			rt.ExactAllLists && sqlproc != nil && sqlproc.RelationScanner != nil
+			(rt.ExactAllLists || rt.AutoExact != nil && rt.AutoExact.Exact) &&
+				sqlproc != nil && sqlproc.RelationScanner != nil
 		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
 			if err = idx.getBloomFilter(sqlproc); err != nil {
 				return nil, nil, err

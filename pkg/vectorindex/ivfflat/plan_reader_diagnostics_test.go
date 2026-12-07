@@ -32,7 +32,7 @@ func TestPlanReaderRecordsAndDrainsAdaptiveSearchRounds(t *testing.T) {
 		Round:              3,
 		Exhausted:          false,
 	}
-	reader.recordSearchRoundDiagnostic(cursor, 25, 2, 0)
+	reader.recordSearchRoundDiagnostic(cursor, 25, 2, 0, nil)
 
 	diagnostics := reader.TakeExplainDiagnostics()
 	require.Len(t, diagnostics, 1)

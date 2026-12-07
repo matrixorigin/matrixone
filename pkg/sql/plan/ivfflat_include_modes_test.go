@@ -904,26 +904,30 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 	}
 }
 
-// An auto query runs one search, selected from its filter and estimated selectivity: post
-// without a filter, iterative above 1%, the exact sort at 1% or below. No mode runs auto
-// when enable_vector_auto_mode_by_default is on. No region builds ADAPTIVE_TOP.
+// An auto query runs one search: post without a filter; with a filter on INCLUDE columns,
+// iterative, deciding at run time from the counted entries; with another filter, from its
+// estimated selectivity: the exact sort at 1% or below, post at 80% or above, iterative
+// otherwise. No mode runs auto when enable_vector_auto_mode_by_default is on. No region
+// builds ADAPTIVE_TOP.
 func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		mode        string
 		autoDefault int8
-		filter      string // "", "category" or "distance"
+		filter      string // "", "category" (INCLUDE), "note" (not INCLUDE) or "distance"
 		selectivity float64
 		exact, post float64 // vector_auto_exact_selectivity, vector_auto_post_selectivity
 		want        string  // "post", "iterative" or "force"
 	}{
 		{"no filter", "auto", 0, "", 0.005, 0.01, 0.8, "post"},
 		{"distance range only", "auto", 0, "distance", 0.005, 0.01, 0.8, "post"},
-		{"selectivity above 1%", "auto", 0, "category", 0.25, 0.01, 0.8, "iterative"},
-		{"selectivity at most 1%", "auto", 0, "category", 0.005, 0.01, 0.8, "force"},
-		{"selectivity at least 80%", "auto", 0, "category", 0.9, 0.01, 0.8, "post"},
-		{"session exact threshold", "auto", 0, "category", 0.25, 0.3, 0.8, "force"},
-		{"session post threshold", "auto", 0, "category", 0.25, 0.01, 0.2, "post"},
+		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.005, 0.01, 0.8, "iterative"},
+		{"INCLUDE filter, session exact threshold", "auto", 0, "category", 0.9, 0.3, 0.8, "iterative"},
+		{"other filter above 1%", "auto", 0, "note", 0.25, 0.01, 0.8, "iterative"},
+		{"other filter at most 1%", "auto", 0, "note", 0.005, 0.01, 0.8, "force"},
+		{"other filter at least 80%", "auto", 0, "note", 0.9, 0.01, 0.8, "post"},
+		{"other filter, session exact threshold", "auto", 0, "note", 0.25, 0.3, 0.8, "force"},
+		{"other filter, session post threshold", "auto", 0, "note", 0.25, 0.01, 0.2, "post"},
 		{"default runs auto", "", 1, "category", 0.25, 0.01, 0.8, "iterative"},
 		{"default without auto", "", 0, "category", 0.25, 0.01, 0.8, "post"},
 	} {
@@ -958,6 +962,17 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 						Args: []*plan.Expr{
 							{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: DeepCopyExpr(&plan.Expr{Expr: &plan.Expr_F{F: vecCtx.distFnExpr}}).Expr},
 							MakePlan2Float64ConstExprWithType(5),
+						},
+					}},
+				}}
+			case "note":
+				scanNode.FilterList = []*plan.Expr{{
+					Typ: plan.Type{Id: int32(types.T_bool)},
+					Expr: &plan.Expr_F{F: &plan.Function{
+						Func: &plan.ObjectRef{ObjName: "="},
+						Args: []*plan.Expr{
+							{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+							makePlan2StringConstExprWithType("n2"),
 						},
 					}},
 				}}
@@ -1008,13 +1023,19 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 			require.NotNil(t, search)
 			multiRound, err := ivfflatplan.MultiRound(search.IndexSearchScan)
 			require.NoError(t, err)
-			require.Equal(t, tc.want == "iterative", multiRound)
+			opts := testIvfScanOptions(t, search.IndexSearchScan)
+			// Rounds widen the lists (multiRound), or a membership search widens (Iterative).
+			require.Equal(t, tc.want == "iterative", multiRound || opts.Iterative)
 			if tc.want == "iterative" {
 				require.Equal(t, "iterative", builder.qry.Nodes[sortID].RankOption.GetMode())
 			}
-			if tc.want == "post" && tc.filter == "category" && tc.mode == "auto" {
-				// The filter on the INCLUDE column category runs in the index search.
+			if tc.filter == "category" && (tc.mode == "auto" || tc.autoDefault == 1) {
+				// The INCLUDE filter runs in the index search, which counts it and decides.
 				require.NotEmpty(t, search.IndexSearchScan.PreFilters)
+				require.Equal(t, tc.exact, opts.AutoExactSelectivity)
+				require.Equal(t, 1e6, opts.AutoExactTableRows)
+			} else {
+				require.Zero(t, opts.AutoExactSelectivity)
 			}
 		})
 	}

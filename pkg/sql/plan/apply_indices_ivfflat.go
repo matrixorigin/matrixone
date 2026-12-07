@@ -122,6 +122,7 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 	vecCtx *vectorSortContext,
 	enableVectorPrefilterByDefault bool,
 	enableVectorAutoModeByDefault bool,
+	includeColumns []string,
 ) (mode string, isAutoMode bool, shouldDisableIndex bool, err error) {
 
 	// 1. Parse user-specified mode
@@ -137,7 +138,7 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 
 	// 3. Handle auto mode: the filter and its selectivity select one search.
 	if userMode == "auto" || (userMode == "" && enableVectorAutoModeByDefault) {
-		auto, err := builder.ivfAutoSearchMode(vecCtx)
+		auto, err := builder.ivfAutoSearchMode(vecCtx, includeColumns)
 		switch {
 		case err != nil:
 			return "", true, false, err
@@ -173,10 +174,13 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 // filter's estimated selectivity is at most vector_auto_exact_selectivity, or when
 // shouldUseForceMode holds; post when it is at least vector_auto_post_selectivity;
 // iterative otherwise.
-func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext) (string, error) {
+func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includeColumns []string) (string, error) {
 	scan := vecCtx.scanNode
 	if !builder.ivfAutoHasFilter(vecCtx) {
 		return "post", nil
+	}
+	if builder.ivfAutoCovered(vecCtx, includeColumns) {
+		return "iterative", nil
 	}
 	if builder.shouldUseForceMode(vecCtx) {
 		return "force", nil
@@ -204,9 +208,27 @@ func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext) (strin
 // `v IS NOT NULL` and the distance ranges on the sort's distance function, which the index
 // search applies.
 func (builder *QueryBuilder) ivfAutoHasFilter(vecCtx *vectorSortContext) bool {
+	return len(builder.ivfAutoFilters(vecCtx)) > 0
+}
+
+// ivfAutoCovered reports whether the scan of vecCtx has filters other than `v IS NOT NULL`
+// and distance ranges, all of which read only INCLUDE columns and the primary key, so the
+// index search evaluates them.
+func (builder *QueryBuilder) ivfAutoCovered(vecCtx *vectorSortContext, includeColumns []string) bool {
+	rest := builder.ivfAutoFilters(vecCtx)
+	if len(rest) == 0 {
+		return false
+	}
+	_, remaining := splitFiltersByVectorIndexCoverage(rest, vecCtx.scanNode, includeColumns, vectorSortColumnPos(vecCtx))
+	return len(remaining) == 0
+}
+
+// ivfAutoFilters returns the filters of the scan of vecCtx but `v IS NOT NULL` and the
+// distance ranges on the sort's distance function, which the index search applies.
+func (builder *QueryBuilder) ivfAutoFilters(vecCtx *vectorSortContext) []*plan.Expr {
 	scan := vecCtx.scanNode
 	if len(scan.FilterList) == 0 || len(scan.BindingTags) == 0 {
-		return false
+		return nil
 	}
 	partPos := vectorSortColumnPos(vecCtx)
 	filters := scan.FilterList
@@ -224,7 +246,7 @@ func (builder *QueryBuilder) ivfAutoHasFilter(vecCtx *vectorSortContext) bool {
 		}
 	}
 	rest, _ := splitVectorNotNull(filters, scan.BindingTags[0], partPos)
-	return len(rest) > 0
+	return rest
 }
 
 // ivfAutoRequested reports whether vecCtx runs auto: mode=auto, or no mode while
@@ -470,10 +492,15 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	enableVectorAutoModeByDefault := builder.sessionFlag("enable_vector_auto_mode_by_default")
 
 	// Resolve vector search mode
+	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
+	if err != nil {
+		return nil, err
+	}
 	mode, isAutoMode, shouldDisableIndex, err := builder.resolveVectorSearchMode(
 		vecCtx,
 		enableVectorPrefilterByDefault,
 		enableVectorAutoModeByDefault,
+		includeColumns,
 	)
 	if err != nil {
 		return nil, err
@@ -599,10 +626,20 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	// An auto query runs one search, selected here from its filter and selectivity.
 	autoQuery := builder.ivfAutoRequested(vecCtx)
+	var autoExactSelectivity float64
 	if autoQuery {
-		auto, err := builder.ivfAutoSearchMode(vecCtx)
+		autoIncludeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 		if err != nil {
 			return nodeID, err
+		}
+		auto, err := builder.ivfAutoSearchMode(vecCtx, autoIncludeColumns)
+		if err != nil {
+			return nodeID, err
+		}
+		if auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns) {
+			if autoExactSelectivity, err = builder.resolveFloat64Variable("vector_auto_exact_selectivity", 0.01); err != nil {
+				return nodeID, err
+			}
 		}
 		switch auto {
 		case "force":
@@ -752,12 +789,18 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
-	algoOptions, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
+	scanOptions := ivfflatplan.ScanOptions{
 		InitialProbeCount: uint32(ivfCtx.nProbe),
 		BucketExpandStep:  uint32(bucketExpandStep),
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
-	})
+	}
+	if autoExactSelectivity > 0 && iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 &&
+		scanNode.Stats != nil {
+		scanOptions.AutoExactSelectivity = autoExactSelectivity
+		scanOptions.AutoExactTableRows = scanNode.Stats.TableCnt
+	}
+	algoOptions, err := ivfflatplan.EncodeScanOptions(scanOptions)
 	if err != nil {
 		return 0, err
 	}

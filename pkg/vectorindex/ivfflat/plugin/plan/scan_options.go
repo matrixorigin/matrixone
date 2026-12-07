@@ -37,6 +37,11 @@ type ScanOptions struct {
 	// the whole search widens in rounds.
 	Iterative     bool  `json:"iterative,omitempty"`
 	ThreadsSearch int64 `json:"threads_search,omitempty"`
+	// AutoExactSelectivity, when nonzero, asks the search to count the entries that pass
+	// its pushed-down filters before the first round, and to search every list exactly
+	// when the count is at most AutoExactSelectivity × AutoExactTableRows.
+	AutoExactSelectivity float64 `json:"auto_exact_selectivity,omitempty"`
+	AutoExactTableRows   float64 `json:"auto_exact_table_rows,omitempty"`
 }
 
 // EncodeScanOptions returns the algo_options bytes of opts.
