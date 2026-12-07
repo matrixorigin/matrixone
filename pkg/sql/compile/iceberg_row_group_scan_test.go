@@ -37,10 +37,20 @@ import (
 )
 
 func TestIcebergParquetRowGroupScan(t *testing.T) {
+	testIcebergParquetRowGroupScan(t, false)
+}
+
+func TestIcebergParquetMixedRowGroupScan(t *testing.T) {
+	testIcebergParquetRowGroupScan(t, true)
+}
+
+func testIcebergParquetRowGroupScan(t *testing.T, mixed bool) {
+	t.Helper()
 	ctx := t.Context()
 	const (
 		tablePath     = "s3://warehouse/orders/"
 		dataPath      = tablePath + "data/rows.parquet"
+		wholePath     = tablePath + "data/whole.parquet"
 		manifestPath  = tablePath + "metadata/manifest.avro"
 		listPath      = tablePath + "metadata/snap-1.avro"
 		tableMetadata = `{
@@ -71,22 +81,41 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 
 	table, err := metadata.ParseTableMetadata([]byte(tableMetadata), tablePath+"metadata/v1.json")
 	require.NoError(t, err)
-	manifest, err := metadata.EncodeManifest([]api.ManifestEntry{{
+	entries := []api.ManifestEntry{{
 		Status: api.ManifestEntryAdded, SnapshotID: 1,
 		DataFile: api.DataFile{
 			FilePath: dataPath, FileFormat: "parquet", FileSizeInBytes: size, RecordCount: int64(len(rows)),
 		},
-	}}, metadata.ManifestWriteOptions{FormatVersion: 2, Schema: table.Schemas[0], Content: api.ManifestContentData})
+	}}
+	payloads := map[string][]byte{dataPath: data.Bytes()}
+	wholeRow := row{301, 2}
+	totalRows := int64(len(rows))
+	if mixed {
+		var whole bytes.Buffer
+		require.NoError(t, parquet.Write(&whole, []row{wholeRow}))
+		payloads[wholePath] = whole.Bytes()
+		entries = append(entries, api.ManifestEntry{
+			Status: api.ManifestEntryAdded, SnapshotID: 1,
+			DataFile: api.DataFile{
+				FilePath: wholePath, FileFormat: "parquet", FileSizeInBytes: int64(whole.Len()), RecordCount: 1,
+			},
+		})
+		totalRows++
+	}
+	manifest, err := metadata.EncodeManifest(entries, metadata.ManifestWriteOptions{
+		FormatVersion: 2, Schema: table.Schemas[0], Content: api.ManifestContentData,
+	})
 	require.NoError(t, err)
 	list, err := metadata.EncodeManifestList([]api.ManifestFile{{
 		Path: manifestPath, Length: int64(len(manifest)), AddedSnapshotID: 1, Content: api.ManifestContentData,
-		SequenceNumber: 1, AddedFilesCount: 1, AddedRowsCount: int64(len(rows)),
+		SequenceNumber: 1, AddedFilesCount: len(entries), AddedRowsCount: totalRows,
 	}}, metadata.ManifestListWriteOptions{FormatVersion: 2, SnapshotID: 1, SequenceNumber: 1})
 	require.NoError(t, err)
 	fs, err := fileservice.NewMemoryFS("iceberg-row-group-scan", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer fs.Close(ctx)
-	for location, payload := range map[string][]byte{dataPath: data.Bytes(), manifestPath: manifest, listPath: list} {
+	payloads[manifestPath], payloads[listPath] = manifest, list
+	for location, payload := range payloads {
 		require.NoError(t, fs.Write(ctx, fileservice.IOVector{
 			FilePath: strings.TrimPrefix(location, tablePath),
 			Entries:  []fileservice.IOEntry{{Size: int64(len(payload)), Data: payload}},
@@ -112,7 +141,7 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 		ObjectReader: reader,
 	}
 
-	for _, tt := range []struct {
+	type scanCase struct {
 		name          string
 		op            api.PruneOp
 		predicateCol  int
@@ -120,7 +149,8 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 		pruned        int
 		projectAmount bool
 		want          []row
-	}{
+	}
+	cases := []scanCase{
 		{name: "full_scan", projectAmount: true, want: rows},
 		{name: "predicate_keeps_all_groups", op: api.PruneOpGT, projectAmount: true, want: rows},
 		{name: "predicate_selects_first_group", op: api.PruneOpEQ, value: 1, pruned: 2, projectAmount: true, want: rows[:1]},
@@ -128,7 +158,14 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 		{name: "predicate_projects_id", op: api.PruneOpEQ, value: 1, pruned: 2, want: []row{{ID: 1}}},
 		{name: "predicate_selects_nonadjacent_groups", op: api.PruneOpEQ, predicateCol: 2, value: 2, pruned: 1, projectAmount: true, want: []row{rows[0], rows[2]}},
 		{name: "predicate_prunes_all_groups", op: api.PruneOpEQ, value: 2, pruned: 3},
-	} {
+	}
+	if mixed {
+		cases = []scanCase{
+			{name: "full_scan", projectAmount: true, want: []row{rows[0], rows[1], rows[2], wholeRow}},
+			{name: "predicate_selects_nonadjacent_groups", op: api.PruneOpEQ, predicateCol: 2, value: 2, pruned: 1, projectAmount: true, want: []row{rows[0], rows[2], wholeRow}},
+		}
+	}
+	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			req := api.ScanPlanRequest{
 				Namespace: api.Namespace{"sales"}, Table: "orders", Ref: "main", ProjectionIDs: []int{1},
@@ -155,13 +192,31 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 			scan, err := planner.PlanScan(ctx, req)
 			require.NoError(t, err)
 			require.Equal(t, tt.pruned, scan.Profile.RowGroupsPruned)
+			wantDataTasks := 1
 			if tt.pruned > 0 {
-				require.Len(t, scan.DataTasks, len(rows)-tt.pruned)
-				for _, task := range scan.DataTasks {
-					require.Equal(t, dataPath, task.DataFile.FilePath)
+				wantDataTasks = len(rows) - tt.pruned
+			}
+			var dataTasks, wholeTasks int
+			for _, task := range scan.DataTasks {
+				if task.DataFile.FilePath == wholePath {
+					require.Empty(t, task.RowGroups)
+					wholeTasks++
+					continue
+				}
+				require.Equal(t, dataPath, task.DataFile.FilePath)
+				dataTasks++
+				if tt.pruned > 0 {
 					require.Len(t, task.RowGroups, 1)
 					t.Logf("physical file size %d, row-group %d estimated bytes %d", size, task.RowGroups[0].Ordinal, task.RowGroups[0].Bytes)
+				} else {
+					require.Empty(t, task.RowGroups)
 				}
+			}
+			require.Equal(t, wantDataTasks, dataTasks)
+			if mixed {
+				require.Equal(t, 1, wholeTasks)
+			} else {
+				require.Zero(t, wholeTasks)
 			}
 
 			ref, err := icebergio.RegisterObjectIOProvider(ctx, reader.Provider, reader.ScopeForLocation, time.Minute)
@@ -201,7 +256,11 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 					got = append(got, value)
 				}
 			}
-			require.Equal(t, tt.want, got)
+			if mixed {
+				require.ElementsMatch(t, tt.want, got)
+			} else {
+				require.Equal(t, tt.want, got)
+			}
 		})
 	}
 }
