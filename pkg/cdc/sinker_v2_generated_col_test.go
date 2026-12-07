@@ -204,13 +204,28 @@ func TestBuildAtomicInsertSQLOmitsGeneratedColumnsMiddleAlignment(t *testing.T) 
 	require.Equal(t, want, unpaddedSQL(sqls[0]))
 }
 
-func TestNewCDCStatementBuilderReplaceOmitsGeneratedColumns(t *testing.T) {
-	def := generatedMiddleTableDef()
-	def.Indexes = []*plan.IndexDef{{IndexName: "uk_a", Parts: []string{"a"}, Unique: true}}
-	builder, err := NewCDCStatementBuilder("gen_db", "gen_t", def, 1024*1024, false, omitGeneratedContractFor(def))
-	require.NoError(t, err)
-	require.Equal(t, []byte("REPLACE INTO `gen_db`.`gen_t` (`id`,`a`) VALUES "), builder.insertStem)
-	require.Equal(t, []byte(";"), builder.insertSuffix)
+func TestNewCDCStatementBuilderRejectsGeneratedTargetReplace(t *testing.T) {
+	for _, isMO := range []bool{false, true} {
+		for _, col := range []string{"a", "g"} {
+			def := generatedMiddleTableDef()
+			def.Indexes = []*plan.IndexDef{{IndexName: "uk", Parts: []string{col}, Unique: true}}
+			builder, err := NewCDCStatementBuilder("gen_db", "gen_t", def, 1024*1024, isMO, omitGeneratedContractFor(def))
+			require.ErrorContains(t, err, "cannot safely replay generated target columns with REPLACE")
+			require.Nil(t, builder)
+
+			// The materialized generated source values still copy into a
+			// completely ordinary writable target, with the legacy strategy.
+			builder, err = NewCDCStatementBuilder("gen_db", "gen_t", def, 1024*1024, isMO, &CDCTargetGenerationContract{Copy: []bool{true, true, true, true}})
+			require.NoError(t, err)
+			require.Equal(t, []byte("REPLACE INTO `gen_db`.`gen_t` (`id`,`g`,`a`,`h`) VALUES "), builder.insertStem)
+			require.Equal(t, []byte(";"), builder.insertSuffix)
+		}
+		def := generatedMiddleTableDef()
+		def.Indexes = []*plan.IndexDef{{IndexName: "idx_a", Parts: []string{"a"}}}
+		builder, err := NewCDCStatementBuilder("gen_db", "gen_t", def, 1024*1024, isMO, omitGeneratedContractFor(def))
+		require.NoError(t, err)
+		require.Contains(t, string(builder.insertSuffix), "ON DUPLICATE KEY UPDATE")
+	}
 }
 
 func TestNewCDCStatementBuilderAllVisibleColumnsGenerated(t *testing.T) {

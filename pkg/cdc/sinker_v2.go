@@ -1034,6 +1034,13 @@ func verifyCDCTargetTableWithQuery(
 			}
 		}
 	}
+	// Even with a writable primary key, a source secondary UNIQUE index
+	// selects REPLACE. The old projection rejected generated target values;
+	// omission must not newly enable that destructive write strategy.
+	// Guard this before publishing the contract or acknowledging the target.
+	if _, err = cdcTargetInsertUsesReplace(tableDef, contract.Copy); err != nil {
+		return err
+	}
 	info.GenerationContract = contract
 
 	indexRows, err := queryer.QueryContext(ctx,

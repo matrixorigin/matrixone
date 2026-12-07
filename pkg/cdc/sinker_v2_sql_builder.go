@@ -86,6 +86,23 @@ type cdcEnumColumn struct {
 	count int
 }
 
+// cdcTargetInsertUsesReplace is shared by guarded admission and the SQL
+// builder so a newly admitted generated target cannot reach a destructive
+// REPLACE path. A fully writable target keeps the original index policy.
+func cdcTargetInsertUsesReplace(tableDef *plan.TableDef, copyColumns []bool) (bool, error) {
+	useReplace := false
+	for i, indexDef := range tableDef.Indexes {
+		if indexDef == nil {
+			return false, moerr.NewInternalErrorNoCtx(fmt.Sprintf("index %d is nil", i))
+		}
+		useReplace = useReplace || indexDef.Unique
+	}
+	if useReplace && slices.Contains(copyColumns, false) {
+		return false, moerr.NewNotSupportedNoCtx("CDC cannot safely replay generated target columns with REPLACE; pre-create an ordinary writable target")
+	}
+	return useReplace, nil
+}
+
 // NewCDCStatementBuilder creates a new SQL statement builder for a specific table
 func NewCDCStatementBuilder(
 	dbName, tableName string,
@@ -213,16 +230,15 @@ func NewCDCStatementBuilder(
 		}
 	}
 
-	useReplace := false
+	useReplace, err := cdcTargetInsertUsesReplace(tableDef, contract.Copy[:visibleCols])
+	if err != nil {
+		return nil, err
+	}
 	keyColumns := make(map[string]struct{}, len(pkColNames))
 	for _, name := range pkColNames {
 		keyColumns[name] = struct{}{}
 	}
-	for i, indexDef := range tableDef.Indexes {
-		if indexDef == nil {
-			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("index %d is nil", i))
-		}
-		useReplace = useReplace || indexDef.Unique
+	for _, indexDef := range tableDef.Indexes {
 		if indexDef.Unique {
 			for _, name := range indexDef.Parts {
 				keyColumns[catalog.ResolveAlias(name)] = struct{}{}

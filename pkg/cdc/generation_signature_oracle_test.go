@@ -1211,3 +1211,66 @@ func TestCDCGeneratedEnumZeroAdmission(t *testing.T) {
 		})
 	}
 }
+
+// Guarded admission must reject a recomputed non-key target before exposing
+// its projection or entering the legacy unique-index REPLACE writer.
+func TestVerifyCDCTargetGeneratedReplaceStrategy(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		generated, unique, reject bool
+	}{
+		{"generated-unique", true, true, true},
+		{"generated-nonunique", true, false, false},
+		{"copied-unique", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			int32ID := int32(types.T_int32)
+			g := genSigGeneratedStored("g", genSigPersistedAPlusOne(1), int32ID)
+			def := &plan.TableDef{
+				Cols:          genSigVisible(genSigOrdinary("id", int32ID), genSigOrdinary("a", int32ID), g),
+				Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
+				Name2ColIndex: map[string]int32{"id": 0, "a": 1, "g": 2},
+				Indexes:       []*plan.IndexDef{{IndexName: "idx_a", Unique: tc.unique, Parts: []string{"a"}}},
+			}
+			columns := sqlmock.NewRows([]string{"column_name", "column_type", "collation_name", "numeric_scale"})
+			for _, col := range def.Cols {
+				columns.AddRow(col.Name, "int", nil, nil)
+			}
+			mock.ExpectQuery("SELECT column_name, column_type, collation_name, numeric_scale FROM information_schema.columns").WillReturnRows(columns)
+			signature := sqlmock.NewRows([]string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"})
+			signature.AddRow(int64(0), "id", string(CDCColumnOrdinary), int64(1), int64(0))
+			signature.AddRow(int64(1), "a", string(CDCColumnOrdinary), int64(1), int64(0))
+			if tc.generated {
+				digest, complete := CDCColumnTypedDigestFromColDef(g, 2)
+				require.True(t, complete)
+				signature.AddRow(int64(2), "g", string(CDCColumnGeneratedStored), int64(1), int64(digest))
+			} else {
+				signature.AddRow(int64(2), "g", string(CDCColumnOrdinary), int64(1), int64(0))
+			}
+			mock.ExpectQuery("CALL mo_cdc_target_generation_signature").WillReturnRows(signature)
+			if !tc.reject {
+				indices := sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}).
+					AddRow("PRIMARY", 0, 1, "id", nil)
+				nonUnique := 1
+				if tc.unique {
+					nonUnique = 0
+				}
+				indices.AddRow("idx_a", nonUnique, 1, "a", nil)
+				mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WillReturnRows(indices)
+			}
+			info := &DbTableInfo{SinkDbName: "sdb", SinkTblName: "t"}
+			err = verifyCDCTargetTableWithQuery(t.Context(), db, info, def, CDCSinkType_MO)
+			if tc.reject {
+				require.ErrorContains(t, err, "cannot safely replay generated target columns with REPLACE")
+				require.Nil(t, info.GenerationContract)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []bool{true, true, !tc.generated}, info.GenerationContract.Copy)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

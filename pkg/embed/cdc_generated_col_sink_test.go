@@ -1512,9 +1512,10 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 
 		// ---------- (2) generated VARBINARY byte-exact copy, nontrivial hex plus NULL ------
 		require.NoError(t, execSQL(ctx, db,
-			"CREATE TABLE cdc_rp_src.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16) GENERATED ALWAYS AS (INET6_ATON(ip)) STORED)"))
+			"CREATE TABLE cdc_rp_src.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16) GENERATED ALWAYS AS (INET6_ATON(ip)) STORED, UNIQUE KEY uk_ip(ip))"))
 		require.NoError(t, execSQL(ctx, db,
-			"CREATE TABLE cdc_rp_sink.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16))"))
+			"CREATE TABLE cdc_rp_sink.vb (id INT PRIMARY KEY, ip VARCHAR(64), g VARBINARY(16), UNIQUE KEY uk_ip(ip))"))
+		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_sink.vb (id,ip,g) VALUES (1,'1.2.3.4',NULL)"))
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_vb '%s' 'matrixone' '%s' 'cdc_rp_src.vb:cdc_rp_sink.vb' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
@@ -1569,7 +1570,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		// A full task creates a matching target and omits the generated ABS
 		// column from both snapshot and incremental sink DML.
 		require.NoError(t, execSQL(ctx, db,
-			"CREATE TABLE cdc_rp_src.ga (id INT PRIMARY KEY, a INT, g INT GENERATED ALWAYS AS (ABS(a)) STORED)"))
+			"CREATE TABLE cdc_rp_src.ga (id INT PRIMARY KEY, a INT, g INT GENERATED ALWAYS AS (ABS(a)) STORED, INDEX idx_a(a))"))
 		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_src.ga (id, a) VALUES (1, -7)"))
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_ga '%s' 'matrixone' '%s' 'cdc_rp_src.ga:cdc_rp_sink.ga' {'Level'='table'}",
@@ -1615,20 +1616,20 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 
 		// ---------- (3b) a recomputed target primary key cannot use the
 		// non-destructive ODKU contract. Reject before data or acknowledgement.
-		awaitRejectedKey := func(task string, fence types.TS) {
+		awaitRejectedMapping := func(task string, fence types.TS, expectedReason string) {
 			t.Helper()
 			var wm, reason string
 			require.Eventually(t, func() bool {
 				err := db.QueryRowContext(ctx,
 					"SELECT IFNULL(w.watermark,''), IFNULL(w.err_msg,'') FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=?", task).Scan(&wm, &reason)
-				return err == nil && strings.Contains(reason, "cannot safely replay generated target primary key")
-			}, 90*time.Second, 300*time.Millisecond, "generated-key mapping must fail at guarded admission")
+				return err == nil && strings.Contains(reason, expectedReason)
+			}, 90*time.Second, 300*time.Millisecond, "unsupported generated-target mapping must fail at guarded admission")
 			if wm != "" && wm != "0-0" {
 				ts, ok := parseFenceTS(wm)
 				require.True(t, ok)
 				require.True(t, ts.LT(&fence), "rejected mapping must not acknowledge a source write; watermark=%s commit=%s", wm, fence.ToString())
 			}
-			t.Logf("generated-key admission rejected: task=%s watermark=%q commit=%s error=%q", task, wm, fence.ToString(), reason)
+			t.Logf("generated-target admission rejected: task=%s watermark=%q commit=%s error=%q", task, wm, fence.ToString(), reason)
 		}
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_src.pkg (a INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
@@ -1638,7 +1639,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 			uri, uri)))
 		defer bestEffortDrop("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
 		pkgTaskID := awaitTaskReady("cdc_rp_task_pkg")
-		awaitRejectedKey("cdc_rp_task_pkg", pkgFence)
+		awaitRejectedMapping("cdc_rp_task_pkg", pkgFence, "cannot safely replay generated target primary key")
 		var rows int
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rows))
 		require.Zero(t, rows, "task-created target must not receive snapshot rows")
@@ -1667,7 +1668,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		defer bestEffortDrop("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
 		pkdTaskID := awaitTaskReady("cdc_rp_task_pkd")
 		pkdFence := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkd (a, v) VALUES (1, 888)")
-		awaitRejectedKey("cdc_rp_task_pkd", pkdFence)
+		awaitRejectedMapping("cdc_rp_task_pkd", pkdFence, "cannot safely replay generated target primary key")
 		var seedA, seedV, seedG int
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT a,v,g FROM cdc_rp_sink.pkd").Scan(&seedA, &seedV, &seedG))
 		require.Equal(t, []int{1, 777, 2}, []int{seedA, seedV, seedG}, "the rejected duplicate must not mutate the parent")
@@ -1680,6 +1681,59 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		}
 		cleanupExec("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
 		awaitTaskGone("cdc_rp_task_pkd", pkdTaskID)
+
+		// A generated non-key column plus a secondary UNIQUE index still
+		// selects REPLACE, even when the primary key is fully writable.
+		// Refuse the newly enabled mapping before DML or acknowledgement.
+		const replaceRejection = "cannot safely replay generated target columns with REPLACE"
+		const uniqueGeneratedDef = " (id INT PRIMARY KEY,u INT,a INT,g INT GENERATED ALWAYS AS (a+1) STORED, UNIQUE KEY uk_u(u))"
+		for _, table := range []string{"cdc_rp_src.ukd", "cdc_rp_sink.ukd"} {
+			require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+table+uniqueGeneratedDef))
+		}
+		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_sink.ukd (id,u,a) VALUES (1,10,777)"))
+		for _, child := range []struct{ name, action string }{
+			{"ukd_child", "CASCADE"},
+			{"ukd_restrict", "RESTRICT"},
+		} {
+			name := "cdc_rp_sink." + child.name
+			require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+name+" (id INT PRIMARY KEY,parent_id INT,FOREIGN KEY(parent_id) REFERENCES cdc_rp_sink.ukd(id) ON DELETE "+child.action+")"))
+			defer bestEffortDrop("drop unique-target child", "DROP TABLE "+name)()
+			require.NoError(t, execSQL(ctx, db, "INSERT INTO "+name+" VALUES (1,1)"))
+		}
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_ukd '%s' 'matrixone' '%s' 'cdc_rp_src.ukd:cdc_rp_sink.ukd' {'Level'='table','NoFull'='true'}",
+			uri, uri)))
+		defer bestEffortDrop("drop ukd cdc task", "DROP CDC TASK cdc_rp_task_ukd")()
+		ukdTaskID := awaitTaskReady("cdc_rp_task_ukd")
+		ukdFence := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.ukd (id,u,a) VALUES (1,10,888)")
+		awaitRejectedMapping("cdc_rp_task_ukd", ukdFence, replaceRejection)
+		var ukdID, ukdU, ukdA, ukdG int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT id,u,a,g FROM cdc_rp_sink.ukd").Scan(&ukdID, &ukdU, &ukdA, &ukdG))
+		require.Equal(t, []int{1, 10, 777, 778}, []int{ukdID, ukdU, ukdA, ukdG}, "the rejected mapping must preserve the seeded parent")
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.ukd").Scan(&rows))
+		require.Equal(t, 1, rows)
+		for _, name := range []string{"ukd_child", "ukd_restrict"} {
+			var children int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink."+name+" WHERE parent_id=1").Scan(&children))
+			require.Equal(t, 1, children, "target-only child must survive the rejected generated non-key mapping")
+		}
+		cleanupExec("drop ukd cdc task", "DROP CDC TASK cdc_rp_task_ukd")()
+		awaitTaskGone("cdc_rp_task_ukd", ukdTaskID)
+
+		// Task-created full targets must enforce the same restriction before
+		// writing the snapshot, even without a pre-existing FK dependency.
+		require.NoError(t, execSQL(ctx, db, "CREATE TABLE cdc_rp_src.ukf"+uniqueGeneratedDef))
+		ukfFence := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.ukf (id,u,a) VALUES (1,10,888)")
+		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
+			"CREATE CDC cdc_rp_task_ukf '%s' 'matrixone' '%s' 'cdc_rp_src.ukf:cdc_rp_sink.ukf' {'Level'='table'}",
+			uri, uri)))
+		defer bestEffortDrop("drop ukf cdc task", "DROP CDC TASK cdc_rp_task_ukf")()
+		ukfTaskID := awaitTaskReady("cdc_rp_task_ukf")
+		awaitRejectedMapping("cdc_rp_task_ukf", ukfFence, replaceRejection)
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.ukf").Scan(&rows))
+		require.Zero(t, rows, "the rejected full target must not receive snapshot rows")
+		cleanupExec("drop ukf cdc task", "DROP CDC TASK cdc_rp_task_ukf")()
+		awaitTaskGone("cdc_rp_task_ukf", ukfTaskID)
 
 		// ---------- (4) a forward reference to a later ordinary column admits ------
 		require.NoError(t, execSQL(ctx, db,

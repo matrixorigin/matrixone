@@ -790,6 +790,9 @@ func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
 	require.Nil(t, update)
 	def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"stamp"}}}
 	replace, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.ErrorContains(t, err, "cannot safely replay generated target columns with REPLACE")
+	require.Nil(t, replace)
+	replace, err = NewCDCStatementBuilder("db", "t", def, 4096, true, &CDCTargetGenerationContract{Copy: []bool{true, true, true, true, true, true}})
 	require.NoError(t, err)
 	sqls, err = replace.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
