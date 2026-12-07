@@ -141,11 +141,17 @@ func newPathGenerator(path string) *pathGenerator {
 	}
 }
 
-func (pg *pathGenerator) trimSpace() {
-	for ; pg.pos < len(pg.pathStr); pg.pos++ {
-		if !unicode.IsSpace(rune(pg.pathStr[pg.pos])) {
-			break
-		}
+func isJSONPathSpace(b byte, search bool) bool {
+	if !search {
+		// Keep the byte-based whitespace classification of persisted paths.
+		return unicode.IsSpace(rune(b))
+	}
+	return b == ' ' || b >= '\t' && b <= '\r'
+}
+
+func (pg *pathGenerator) trimSpace(search bool) {
+	for pg.hasNext() && isJSONPathSpace(pg.front(), search) {
+		pg.next()
 	}
 }
 
@@ -198,18 +204,18 @@ func (pg *pathGenerator) generateDoubleStar(legs []subPath) ([]subPath, bool) {
 	return legs, true
 }
 
-func (pg *pathGenerator) tryIndices(rs *subPathIndices) bool {
+func (pg *pathGenerator) tryIndices(rs *subPathIndices, search bool) bool {
 	rs.num = 0
 	if pg.tryNext(lastKeyLen) == lastKey {
 		rs.tp = lastIndices
 		pg.skip(lastKeyLen)
-		pg.trimSpace()
+		pg.trimSpace(search)
 		if !pg.hasNext() {
 			return false
 		}
 		if pg.front() == '-' {
 			pg.next()
-			pg.trimSpace()
+			pg.trimSpace(search)
 			if !pg.hasNext() {
 				return false
 			}
@@ -243,9 +249,9 @@ func (pg *pathGenerator) tryNumberIndex() (int, bool) {
 	return index, true
 }
 
-func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
+func (pg *pathGenerator) generateIndex(legs []subPath, search bool) ([]subPath, bool) {
 	pg.next()
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() {
 		return nil, false
 	}
@@ -258,35 +264,35 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 				num: subPathIdxALL,
 			},
 		})
-		pg.trimSpace()
+		pg.trimSpace(search)
 		if !pg.hasNext() || pg.next() != ']' {
 			return nil, false
 		}
 		return legs, true
 	}
 	i1 := &subPathIndices{}
-	ok := pg.tryIndices(i1)
+	ok := pg.tryIndices(i1, search)
 	if !ok {
 		return nil, false
 	}
 	if !pg.hasNext() {
 		return nil, false
 	}
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if pg.tryNext(toKeyLen) == toKey {
-		if !unicode.IsSpace(rune(pg.pathStr[pg.pos-1])) {
+		if !isJSONPathSpace(pg.pathStr[pg.pos-1], search) {
 			return nil, false
 		}
 		pg.skip(toKeyLen)
 		if !pg.hasNext() {
 			return nil, false
 		}
-		if !unicode.IsSpace(rune(pg.front())) {
+		if !isJSONPathSpace(pg.front(), search) {
 			return nil, false
 		}
-		pg.trimSpace()
+		pg.trimSpace(search)
 		i2 := &subPathIndices{}
-		ok = pg.tryIndices(i2)
+		ok = pg.tryIndices(i2, search)
 		if !ok {
 			return nil, false
 		}
@@ -308,16 +314,16 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 		})
 	}
 
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() || pg.next() != ']' {
 		return nil, false
 	}
 	return legs, true
 }
 
-func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
+func (pg *pathGenerator) generateKey(legs []subPath, search bool) ([]subPath, bool) {
 	pg.next()
-	pg.trimSpace()
+	pg.trimSpace(search)
 	if !pg.hasNext() {
 		return nil, false
 	}
@@ -332,34 +338,42 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 		var key string
 		if pg.front() == '"' {
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
+			start := pg.pos
+			for pg.hasNext() && pg.front() != '"' {
+				if pg.next() == '\\' && pg.hasNext() {
 					pg.next()
-					return true
 				}
-				return b != '"'
-			})
-			if isEnd {
+			}
+			if !pg.hasNext() {
 				return nil, false
 			}
+			key = pg.pathStr[start:pg.pos]
 			pg.next()
-			key = str
 			quoted = true
 		} else {
 			key, _ = pg.nextUtil(func(b byte) bool {
-				return !(unicode.IsSpace(rune(b)) || b == '.' || b == '[' || b == '*')
+				return !isJSONPathSpace(b, search) && b != '.' && b != '[' && b != '*'
 			})
 		}
 		key = "\"" + key + "\""
-		if !json.Valid(util.UnsafeStringToBytes(key)) {
-			return nil, false
-		}
-		key, err := strconv.Unquote(key)
-		if err != nil {
-			return nil, false
-		}
-		if !quoted && !isIdentifier(key) {
-			return nil, false
+		if search {
+			var err error
+			key, err = json.UnquoteUnicodeString(key)
+			if err != nil {
+				return nil, false
+			}
+			if !quoted && !isSearchPathIdentifier(key) {
+				return nil, false
+			}
+		} else {
+			if !json.Valid(util.UnsafeStringToBytes(key)) {
+				return nil, false
+			}
+			var err error
+			key, err = strconv.Unquote(key)
+			if err != nil || !quoted && !isIdentifier(key) {
+				return nil, false
+			}
 		}
 		legs = append(legs, subPath{
 			tp:  subPathKey,

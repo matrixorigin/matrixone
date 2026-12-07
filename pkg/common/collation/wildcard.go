@@ -15,11 +15,13 @@
 package collation
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -234,7 +236,8 @@ type likeSearchBudget struct {
 	// limit, when nonzero, caps total: the anchor fallback sets it to its
 	// entry total plus the segment's total-work bound and clears it on
 	// exit. limitErr is the pre-built resource-limit error charge returns
-	// at the cap, so the charged count never crosses the bound.
+	// at the cap, so the charged count never crosses the bound. A nil
+	// limitErr selects the rune matcher's value error on the slow path.
 	limit    int64
 	limitErr error
 }
@@ -242,6 +245,9 @@ type likeSearchBudget struct {
 // charge accounts one weight comparison against the shared budget.
 func (b *likeSearchBudget) charge() error {
 	if b.limit > 0 && b.total >= b.limit {
+		if b.limitErr == nil {
+			return runeLikeResourceLimitError(b.limit)
+		}
 		return b.limitErr
 	}
 	b.total++
@@ -249,6 +255,365 @@ func (b *likeSearchBudget) charge() error {
 		return b.ctx.Err()
 	}
 	return nil
+}
+
+type runeLikeResourceLimitError int64
+
+func (limit runeLikeResourceLimitError) Error() string {
+	return fmt.Sprintf("LIKE pattern resource limit exceeded: rune match work bound of %d steps", int64(limit))
+}
+
+// MatchRuneLike reports whether value matches a LIKE pattern under a
+// collation with one comparison rune per character. A nil fold compares
+// code points directly.
+//
+// Anchored segments need no scratch. Unanchored literal segments use KMP,
+// and segments containing '_' use Shift-And. Both decode the subject in
+// place and may reserve pattern-sized scratch through reserve.
+func MatchRuneLike(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, fold func(rune) rune, reserve func(uint64) (func(), error)) (bool, error) {
+	return matchRuneLike(ctx, value, pattern, escape, escapeEnabled, func(r rune) rune {
+		// This matcher has always treated malformed bytes as U+FFFD.
+		if r == malformedLikeRune {
+			r = utf8.RuneError
+		}
+		if fold != nil {
+			return fold(r)
+		}
+		return r
+	}, reserve)
+}
+
+// MatchUCA400Like matches UTF-8 text using UCA 4.0.0 weights. Each literal
+// consumes one character even when that character has several weights.
+// The scratch reservation follows the same rules as MatchRuneLike.
+func MatchUCA400Like(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, reserve func(uint64) (func(), error)) (bool, error) {
+	return matchRuneLike(ctx, value, pattern, escape, escapeEnabled, uca400LikeKey, reserve)
+}
+
+func uca400LikeKey(r rune) rune {
+	if uint32(r) <= 0xFFFF {
+		if class := uca400LikeClasses()[r]; class != 0 {
+			return utf8.MaxRune + rune(class)
+		}
+	}
+	return r
+}
+
+// Like comparisons use the full weight sequence of one character. Build
+// immutable equivalence classes from the pinned backend once, so matching
+// needs neither per-character iterators nor input-sized scratch. The table
+// retains 128 KiB per process, independent of queries and their input sizes.
+var uca400LikeClasses = sync.OnceValue(func() *[1 << 16]uint16 {
+	classes := new([1 << 16]uint16)
+	ids := make(map[string]uint16)
+	var raw [utf8.UTFMax]byte
+	var scratch [32]byte
+	for i := range classes {
+		r := rune(i)
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		width := utf8.EncodeRune(raw[:], r)
+		weights := uca400Weights(scratch[:0], raw[:width])
+		if bytes.Equal(weights, []byte{0xFF, 0xFD}) {
+			continue // An unweighted scalar compares by identity.
+		}
+		id := ids[string(weights)]
+		if id == 0 {
+			id = uint16(len(ids) + 1)
+			ids[string(weights)] = id
+		}
+		classes[i] = id
+	}
+	return classes
+})
+
+const malformedLikeRune rune = -1
+
+func decodeLikeRune(value []byte) (rune, int) {
+	r, width := utf8.DecodeRune(value)
+	if r == utf8.RuneError && width == 1 {
+		return malformedLikeRune, width
+	}
+	return r, width
+}
+
+func matchRuneLike(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, key func(rune) rune, reserve func(uint64) (func(), error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	budget := likeSearchBudget{ctx: ctx, limit: max(int64(1<<20), 8*(int64(len(value))+int64(len(pattern))))}
+	equal := func(left, right rune) bool { return left == right || key(left) == key(right) }
+	tailAnchored := false
+	for len(pattern) > 0 {
+		if err := budget.charge(); err != nil {
+			return false, err
+		}
+		token, kind, width := nextRuneLikeToken(pattern, escape, escapeEnabled)
+		pattern = pattern[width:]
+		if kind != LikeTokenAnySeq {
+			if len(value) == 0 {
+				return false, nil
+			}
+			r, valueWidth := decodeLikeRune(value)
+			if !runeLikeTokenMatches(token, kind, r, equal) {
+				return false, nil
+			}
+			value = value[valueWidth:]
+			continue
+		}
+
+		if !tailAnchored {
+			tailAnchored = true
+			// Anchor the last fixed-width segment to the end before
+			// allowing any wildcard to consume subject characters.
+			prefix, tail, ok, err := anchorRuneLikeTail(&budget, value, pattern, escape, escapeEnabled, equal)
+			if err != nil || !ok {
+				return false, err
+			}
+			value = value[:prefix]
+			pattern = pattern[:tail]
+		}
+		if len(pattern) == 0 {
+			return true, nil
+		}
+		segmentEnd, chars, wildcards, err := runeLikeSegment(&budget, pattern, escape, escapeEnabled)
+		if err != nil {
+			return false, err
+		}
+		if chars == 0 {
+			continue // Consecutive percent wildcards.
+		}
+		var end int
+		var found bool
+		switch wildcards {
+		case 0:
+			end, found, err = searchRuneLikeLiteral(&budget, value, pattern[:segmentEnd], chars, escape, escapeEnabled, equal, reserve)
+		case chars:
+			end, found, err = consumeRuneLikeWildcards(&budget, value, chars)
+		default:
+			end, found, err = searchRuneLikeMixed(&budget, value, pattern[:segmentEnd], chars, escape, escapeEnabled, key, reserve)
+		}
+		if err != nil || !found {
+			return false, err
+		}
+		// A leftmost match leaves the most room for later segments.
+		value = value[end:]
+		pattern = pattern[segmentEnd:]
+	}
+	return len(value) == 0, nil
+}
+
+func runeLikeSegment(b *likeSearchBudget, pattern []byte, escape rune, escapeEnabled bool) (int, int, int, error) {
+	pos, chars, wildcards := 0, 0, 0
+	for pos < len(pattern) {
+		if err := b.charge(); err != nil {
+			return 0, 0, 0, err
+		}
+		_, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		if kind == LikeTokenAnySeq {
+			break
+		}
+		if kind == LikeTokenAnyOne {
+			wildcards++
+		}
+		pos += width
+		chars++
+	}
+	return pos, chars, wildcards, nil
+}
+
+// A segment made entirely of '_' matches at the current subject position
+// whenever enough characters remain.
+func consumeRuneLikeWildcards(b *likeSearchBudget, value []byte, count int) (int, bool, error) {
+	pos := 0
+	for range count {
+		if pos == len(value) {
+			return 0, false, nil
+		}
+		if err := b.charge(); err != nil {
+			return 0, false, err
+		}
+		_, width := decodeLikeRune(value[pos:])
+		pos += width
+	}
+	return pos, true, nil
+}
+
+// searchRuneLikeMixed streams the subject through Shift-And. One state bit
+// represents each matching prefix of the segment. Store only nonempty
+// literal masks so scratch is proportional to the pattern, even with many
+// distinct runes. The work guard counts each state word processed.
+func searchRuneLikeMixed(b *likeSearchBudget, value, pattern []byte, chars int, escape rune, escapeEnabled bool, key func(rune) rune, reserve func(uint64) (func(), error)) (int, bool, error) {
+	if chars > len(value) {
+		return 0, false, nil
+	}
+	words := (chars-1)/64 + 1
+	if reserve != nil {
+		// Allow for a map entry per literal, plus the state and wildcard masks.
+		release, err := reserve(64*uint64(chars) + 16*uint64(words))
+		if err != nil {
+			return 0, false, err
+		}
+		defer release()
+	}
+	type maskKey struct {
+		character rune
+		word      int
+	}
+	masks := make(map[maskKey]uint64)
+	bits := make([]uint64, 2*words)
+	state, wild := bits[:words], bits[words:]
+	for i, pos := 0, 0; pos < len(pattern); i++ {
+		if err := b.charge(); err != nil {
+			return 0, false, err
+		}
+		r, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		pos += width
+		word, bit := i/64, uint64(1)<<(i%64)
+		if kind == LikeTokenAnyOne {
+			wild[word] |= bit
+		} else {
+			masks[maskKey{key(r), word}] |= bit
+		}
+	}
+	lastBit := uint64(1) << ((chars - 1) % 64)
+	activeWords := 1
+	for pos := 0; pos < len(value); {
+		r, width := decodeLikeRune(value[pos:])
+		pos += width
+		character := key(r)
+		carry := uint64(1)
+		nextWords := 1
+		for word, old := range state[:activeWords] {
+			if err := b.charge(); err != nil {
+				return 0, false, err
+			}
+			state[word] = ((old << 1) | carry) & (wild[word] | masks[maskKey{character, word}])
+			carry = old >> 63
+			if state[word] != 0 {
+				// Include the next word when a live prefix can reach it.
+				nextWords = word + 1 + int(state[word]>>63)
+			}
+		}
+		activeWords = min(words, nextWords)
+		if state[words-1]&lastBit != 0 {
+			return pos, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// searchRuneLikeLiteral finds the end byte of the first match while
+// streaming the subject. The pattern table stores one rune per character,
+// including characters that expand to multiple collation weights.
+func searchRuneLikeLiteral(b *likeSearchBudget, value, pattern []byte, chars int, escape rune, escapeEnabled bool, equal func(rune, rune) bool, reserve func(uint64) (func(), error)) (int, bool, error) {
+	if chars > len(value) {
+		return 0, false, nil
+	}
+	var localRunes [32]rune
+	var localFailure [32]int
+	runes, failure := localRunes[:], localFailure[:]
+	if chars > len(runes) {
+		if reserve != nil {
+			// A rune is four bytes and an int uses at most eight.
+			release, err := reserve(uint64(chars) * 12)
+			if err != nil {
+				return 0, false, err
+			}
+			defer release()
+		}
+		runes, failure = make([]rune, chars), make([]int, chars)
+	}
+	runes, failure = runes[:chars], failure[:chars]
+	for i := range runes {
+		if err := b.charge(); err != nil {
+			return 0, false, err
+		}
+		token, _, width := nextRuneLikeToken(pattern, escape, escapeEnabled)
+		runes[i] = token
+		pattern = pattern[width:]
+	}
+	if err := buildLikeKMPFailure(b, failure, func(i, j int) bool { return equal(runes[i], runes[j]) }); err != nil {
+		return 0, false, err
+	}
+	matched := 0
+	for pos := 0; pos < len(value); {
+		actual, width := decodeLikeRune(value[pos:])
+		pos += width
+		next, err := advanceLikeKMP(b, failure, matched, func(i int) bool { return equal(actual, runes[i]) })
+		if err != nil {
+			return 0, false, err
+		}
+		matched = next
+		if matched == chars {
+			return pos, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+func nextRuneLikeToken(pattern []byte, escape rune, escapeEnabled bool) (rune, LikeTokenKind, int) {
+	token, width := decodeLikeRune(pattern)
+	switch {
+	case escapeEnabled && token == escape:
+		if width < len(pattern) {
+			next, nextWidth := decodeLikeRune(pattern[width:])
+			return next, LikeTokenLiteral, width + nextWidth
+		}
+	case token == '%':
+		return token, LikeTokenAnySeq, width
+	case token == '_':
+		return token, LikeTokenAnyOne, width
+	}
+	return token, LikeTokenLiteral, width
+}
+
+func runeLikeTokenMatches(token rune, kind LikeTokenKind, value rune, equal func(rune, rune) bool) bool {
+	return kind == LikeTokenAnyOne || equal(token, value)
+}
+
+// anchorRuneLikeTail checks the tokens following the last '%' against the
+// subject suffix and returns the byte lengths of the prefixes to match.
+func anchorRuneLikeTail(budget *likeSearchBudget, value, pattern []byte, escape rune, escapeEnabled bool, equal func(rune, rune) bool) (valuePrefix, patternPrefix int, ok bool, err error) {
+	suffixChars := 0
+	for pos := 0; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		_, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		pos += width
+		if kind == LikeTokenAnySeq {
+			patternPrefix, suffixChars = pos, 0
+		} else {
+			suffixChars++
+		}
+	}
+	valuePrefix = len(value)
+	for i := 0; i < suffixChars; i++ {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		if valuePrefix == 0 {
+			return 0, 0, false, nil
+		}
+		_, width := utf8.DecodeLastRune(value[:valuePrefix])
+		valuePrefix -= width
+	}
+	valuePos := valuePrefix
+	for pos := patternPrefix; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		token, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		r, valueWidth := decodeLikeRune(value[valuePos:])
+		if !runeLikeTokenMatches(token, kind, r, equal) {
+			return 0, 0, false, nil
+		}
+		pos += width
+		valuePos += valueWidth
+	}
+	return valuePrefix, patternPrefix, true, nil
 }
 
 // MatchLikePattern reports whether value matches the tokenized pattern:
@@ -462,45 +827,48 @@ func searchLikeSegment(b *likeSearchBudget, seg likeSegment, chars [][]uint32, f
 // chars[from:limit]. Every weight comparison charges the shared search
 // budget (issue #31175 design, invariant 7).
 func kmpLikeLiteral(b *likeSearchBudget, pat [][]uint32, chars [][]uint32, from, limit int) (int, bool, error) {
-	m := len(pat)
-	fail := make([]int, m)
-	for i := 1; i < m; i++ {
-		j := fail[i-1]
-		for {
-			if err := b.charge(); err != nil {
-				return 0, false, err
-			}
-			if slices.Equal(pat[i], pat[j]) {
-				j++
-				break
-			}
-			if j == 0 {
-				break
-			}
-			j = fail[j-1]
-		}
-		fail[i] = j
+	failure := make([]int, len(pat))
+	if err := buildLikeKMPFailure(b, failure, func(i, j int) bool { return slices.Equal(pat[i], pat[j]) }); err != nil {
+		return 0, false, err
 	}
-	j := 0
+	matched := 0
 	for i := from; i < limit; i++ {
-		for {
-			if err := b.charge(); err != nil {
-				return 0, false, err
-			}
-			if slices.Equal(chars[i], pat[j]) {
-				j++
-				break
-			}
-			if j == 0 {
-				break
-			}
-			j = fail[j-1]
+		next, err := advanceLikeKMP(b, failure, matched, func(j int) bool { return slices.Equal(chars[i], pat[j]) })
+		if err != nil {
+			return 0, false, err
 		}
-		if j == m {
+		matched = next
+		if matched == len(pat) {
 			return i + 1, true, nil
 		}
 	}
 	return 0, false, nil
+}
+
+func buildLikeKMPFailure(b *likeSearchBudget, failure []int, equal func(int, int) bool) error {
+	for i := 1; i < len(failure); i++ {
+		next, err := advanceLikeKMP(b, failure, failure[i-1], func(j int) bool { return equal(i, j) })
+		if err != nil {
+			return err
+		}
+		failure[i] = next
+	}
+	return nil
+}
+
+func advanceLikeKMP(b *likeSearchBudget, failure []int, matched int, equal func(int) bool) (int, error) {
+	for {
+		if err := b.charge(); err != nil {
+			return 0, err
+		}
+		if equal(matched) {
+			return matched + 1, nil
+		}
+		if matched == 0 {
+			return 0, nil
+		}
+		matched = failure[matched-1]
+	}
 }
 
 // likeShiftAndMaxMaskWords bounds the total Shift-And mask memory per
