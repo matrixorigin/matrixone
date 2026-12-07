@@ -4005,7 +4005,8 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 	scan := func(handle engine.ChangesHandle, fork types.TS, wanted map[uint64]types.TS) (map[uint64]types.TS, error) {
 		// Inject after CollectChanges succeeds, as when opening an old object
 		// is deferred until the handle is drained.
-		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-read-cutoff"); enabled {
+		cutoff, mode, inject := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-read-cutoff")
+		if inject {
 			min := types.BuildTS(cutoff, 0)
 			from := fork.Next()
 			if from.LT(&min) {
@@ -4013,8 +4014,11 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 			}
 		}
 		times, _, err := scanCatalogCreationTimes(ctx, handle, mp, wanted, true)
-		if err == nil {
-			err = ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err == nil && inject && mode == "after-creation" && len(times) > 0 {
+			return times, moerr.NewFileNotFound(ctx, "restore catalog history")
 		}
 		return times, err
 	}
@@ -4068,14 +4072,22 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 	if handle != nil {
 		_ = handle.Close()
 	}
+	if err == nil {
+		return times, nil
+	}
 	if !restoreBranchHistoryUnavailable(err) {
-		return times, err
+		return nil, err
 	}
 
-	// File loss can create gaps within retained history. Retry in disjoint
-	// intervals delimited by fork times. A fork whose creation is still
-	// unproven when it crosses a gap stays unknown. Forks beginning after
-	// that gap can still use a complete replay of their own interval.
+	// A version-zero row identifies the original creation of that physical
+	// table even if a later batch cannot be read. Keep those timestamps so
+	// the restore can verify the parent and its origin at the creation point.
+	if len(times) == len(after) {
+		return times, nil
+	}
+	// Retry unresolved forks in disjoint intervals. A fork still unproven
+	// when it crosses a gap stays unknown. Forks beginning after the gap
+	// can use evidence from their own interval.
 	byFork := make(map[types.TS][]uint64)
 	for id, fork := range after {
 		byFork[fork] = append(byFork[fork], id)
@@ -4085,17 +4097,24 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 		forks = append(forks, fork)
 	}
 	if len(forks) == 1 {
-		return nil, nil
+		return times, nil
 	}
 	slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
 	pending := make(map[uint64]types.TS)
-	times = make(map[uint64]types.TS)
+	if times == nil {
+		times = make(map[uint64]types.TS)
+	}
 	for i, fork := range forks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		for _, id := range byFork[fork] {
-			pending[id] = fork
+			if _, found := times[id]; !found {
+				pending[id] = fork
+			}
+		}
+		if len(pending) == 0 {
+			continue
 		}
 		end := snapshot
 		if i+1 < len(forks) {
@@ -4109,16 +4128,16 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 		if h != nil {
 			_ = h.Close()
 		}
-		if restoreBranchHistoryUnavailable(err) {
-			clear(pending)
-			continue
-		}
-		if err != nil {
+		unavailable := restoreBranchHistoryUnavailable(err)
+		if err != nil && !unavailable {
 			return nil, err
 		}
 		for id, ts := range found {
 			times[id] = ts
 			delete(pending, id)
+		}
+		if unavailable {
+			clear(pending)
 		}
 	}
 	return times, nil
@@ -4144,7 +4163,7 @@ func scanCatalogCreationTimes(ctx context.Context, handle engine.ChangesHandle, 
 			if data != nil {
 				data.Clean(mp)
 			}
-			return nil, stats, err
+			return times, stats, err
 		}
 		if data == nil {
 			if tombstone == nil {

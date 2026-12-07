@@ -116,14 +116,18 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 }
 
 func TestBoundedPickRestoreWithMixedCatalogHistory(t *testing.T) {
-	for _, faultPoint := range []string{"restore-branch-creation-cutoff", "restore-branch-creation-read-cutoff"} {
-		t.Run(faultPoint, func(t *testing.T) {
-			testBoundedPickRestoreWithMixedCatalogHistory(t, faultPoint)
+	for _, tc := range []struct{ name, faultPoint, mode string }{
+		{"stale-at-open", "restore-branch-creation-cutoff", ""},
+		{"missing-before-creation", "restore-branch-creation-read-cutoff", ""},
+		{"missing-after-creation", "restore-branch-creation-read-cutoff", "after-creation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testBoundedPickRestoreWithMixedCatalogHistory(t, tc.faultPoint, tc.mode)
 		})
 	}
 }
 
-func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint string) {
+func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mode string) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
@@ -156,11 +160,12 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint stri
 		exec("create snapshot pick_mixed_state for database pick_mixed_restore")
 		exec("drop database pick_mixed_restore")
 		func() {
-			// Simulate loss of the older range either at open or at read time.
+			// Leave the older creation unavailable. In the late-loss case,
+			// read the newer creation before reporting another missing file.
 			if fault.Enable() {
 				defer fault.Disable()
 			}
-			require.NoError(t, fault.AddFaultPoint(ctx, faultPoint, ":::", "echo", newFork, "", false))
+			require.NoError(t, fault.AddFaultPoint(ctx, faultPoint, ":::", "echo", newFork, mode, false))
 			defer fault.RemoveFaultPoint(ctx, faultPoint)
 			exec("restore database pick_mixed_restore {snapshot=pick_mixed_state}")
 		}()

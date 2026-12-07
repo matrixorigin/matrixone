@@ -232,7 +232,6 @@ func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
 	}
 	firstCreated, middleCreated, lastCreated := first.Next(), middle.Next(), last.Next()
 	firstReplay := mock_frontend.NewMockChangesHandle(ctrl)
-	firstRange := mock_frontend.NewMockChangesHandle(ctrl)
 	middleRange := mock_frontend.NewMockChangesHandle(ctrl)
 	lastRange := mock_frontend.NewMockChangesHandle(ctrl)
 	open := func(start, end types.TS, handle engine.ChangesHandle) *gomock.Call {
@@ -246,10 +245,6 @@ func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
 		next(firstReplay, newBatch(1, firstCreated), nil),
 		next(firstReplay, nil, missing),
 		firstReplay.EXPECT().Close().Return(nil),
-		open(first, middle, firstRange),
-		next(firstRange, newBatch(1, firstCreated), nil),
-		next(firstRange, nil, nil),
-		firstRange.EXPECT().Close().Return(nil),
 		open(middle, last, middleRange),
 		next(middleRange, newBatch(2, middleCreated), nil),
 		next(middleRange, nil, missing),
@@ -259,9 +254,10 @@ func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
 		next(lastRange, nil, nil),
 		lastRange.EXPECT().Close().Return(nil),
 	)
-	times, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: middle, 3: last})
+	// Child 4 shares the missing range but has no readable creation row.
+	times, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: middle, 3: last, 4: middle})
 	require.NoError(t, err)
-	require.Equal(t, map[uint64]types.TS{1: firstCreated, 3: lastCreated}, times)
+	require.Equal(t, map[uint64]types.TS{1: firstCreated, 2: middleCreated, 3: lastCreated}, times)
 }
 
 func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {
