@@ -2297,8 +2297,8 @@ func TestLocalE2EParquetCodecCase(t *testing.T) {
 
 func TestLocalE2ETableSpecs(t *testing.T) {
 	specs := e2eTableSpecs("ns")
-	if len(specs) != 7 {
-		t.Fatalf("expected 7 specs, got %d", len(specs))
+	if len(specs) != 8 {
+		t.Fatalf("expected 8 specs, got %d", len(specs))
 	}
 	if specs[1].partitionSpec.Fields[0].Name != "region" {
 		t.Fatalf("partition spec did not preserve region identity: %+v", specs[1].partitionSpec.Fields)
@@ -2349,7 +2349,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/main/namespaces/ci_ns/tables"):
 			data, _ := io.ReadAll(r.Body)
 			body := string(data)
-			for _, name := range []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts"} {
+			for _, name := range []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4"} {
 				if strings.Contains(body, `"name":"`+name+`"`) {
 					created = append(created, name)
 				}
@@ -2369,7 +2369,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 	if err := seedRESTTables(context.Background(), cfg); err != nil {
 		t.Fatalf("seedRESTTables failed: %v", err)
 	}
-	if !sameLines(created, []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts"}) {
+	if !sameLines(created, []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts", "ins4"}) {
 		t.Fatalf("unexpected created tables: %v", created)
 	}
 }
