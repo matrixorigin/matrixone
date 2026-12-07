@@ -1929,14 +1929,18 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 	}
 	columns := []*pipeline.IcebergColumnMapping{{MoColIndex: 0, IcebergFieldId: 1, CurrentFieldName: "order_id"}}
 	snapshot := &pipeline.IcebergSnapshotRuntime{SnapshotId: 42, SchemaId: 7}
+	fileList := []string{dataTasks[0].FilePath, dataTasks[1].FilePath, dataTasks[2].FilePath}
+	physicalFileSizes := []int64{500, 310, 270}
 	runtime := icebergExternalScanRuntime{
-		dataTasks:      dataTasks,
-		deleteTasks:    deleteTasks,
-		columns:        columns,
-		snapshot:       snapshot,
-		objectIORef:    registerCompileTestObjectIO(t),
-		hiddenReadCols: []int32{3},
-		needRowOrdinal: true,
+		dataTasks:         dataTasks,
+		fileList:          fileList,
+		physicalFileSizes: physicalFileSizes,
+		deleteTasks:       deleteTasks,
+		columns:           columns,
+		snapshot:          snapshot,
+		objectIORef:       registerCompileTestObjectIO(t),
+		hiddenReadCols:    []int32{3},
+		needRowOrdinal:    true,
 	}
 
 	ss, err := testCompile.compileExternScanIcebergCoordinator(n, param, runtime, true)
@@ -1954,9 +1958,11 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 		require.True(t, ok)
 		require.False(t, ext.Es.Extern.Parallel)
 		require.Equal(t, int32(plan.ExternType_ICEBERG_TB), ext.Es.Extern.ExternType)
-		require.Len(t, ext.Es.FileList, len(ext.Es.IcebergDataTasks))
-		require.Len(t, ext.Es.FileSize, len(ext.Es.IcebergDataTasks))
+		require.Equal(t, dataTasks, ext.Es.IcebergDataTasks)
+		require.Equal(t, fileList, ext.Es.FileList)
+		require.Equal(t, physicalFileSizes, ext.Es.FileSize)
 		require.Len(t, ext.Es.FileOffsetTotal, len(ext.Es.IcebergDataTasks))
+		require.Len(t, ext.Es.ParquetRowGroupShards, len(dataTasks))
 		require.Equal(t, columns, ext.Es.IcebergColumns)
 		require.Equal(t, snapshot, ext.Es.IcebergSnapshot)
 		require.Equal(t, runtime.objectIORef, ext.Es.IcebergObjectIORef)
@@ -1964,7 +1970,8 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 		require.True(t, ext.Es.NeedRowOrdinal)
 		for i, task := range ext.Es.IcebergDataTasks {
 			require.Equal(t, task.FilePath, ext.Es.FileList[i])
-			require.Equal(t, task.FileSize, ext.Es.FileSize[i])
+			require.Equal(t, int32(i), ext.Es.ParquetRowGroupShards[i].FileIndex)
+			require.Equal(t, task.FileSize, ext.Es.ParquetRowGroupShards[i].Bytes)
 			require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[i].Offset)
 			require.True(t, task.HasResidualFilter)
 			require.NotEmpty(t, task.ResidualFilterHash)
