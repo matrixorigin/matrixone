@@ -189,4 +189,5 @@ select id from filtered_t
 where file_id = 'file1' and l2_distance(v,'[0,0,0]') <= 3
 order by l2_distance(v,'[0,0,0]') limit 10 by rank with option 'mode=force';
 
+set enable_vector_auto_mode_by_default = 1;
 drop database ivf_prep_range;

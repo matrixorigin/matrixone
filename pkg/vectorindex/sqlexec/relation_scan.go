@@ -15,8 +15,11 @@
 package sqlexec
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -57,4 +60,39 @@ type RelationScanRequest struct {
 
 type RelationScanExecutor interface {
 	ScanRelation(RelationScanRequest) (executor.Result, error)
+}
+
+// RelationSelectRequest reads every row of a relation that passes Filter.
+type RelationSelectRequest struct {
+	ReadPolicy   fileservice.Policy
+	Schema       string
+	Table        string
+	Columns      []string
+	Filter       *plan.Expr
+	BlockFilters []*plan.Expr
+	// MemoryColumns are read, after Columns, only for rows that are not in a
+	// persisted block.
+	MemoryColumns []string
+	// Parallel is the number of readers of the persisted blocks.
+	Parallel int
+	// Consume receives the rows that pass Filter. Rows of a persisted block
+	// arrive with that block and the columns Columns and the row id. Other rows
+	// arrive with a nil block and the columns Columns, MemoryColumns and the row
+	// id. worker is in [0, Parallel]; calls with the same worker are sequential.
+	// bat is valid until Consume returns.
+	Consume func(worker int, block *objectio.BlockInfo, bat *batch.Batch) error
+}
+
+// RelationSelection reads rows of the persisted blocks a RelationSelectRequest
+// returned, until Close.
+type RelationSelection interface {
+	// ReadRows returns columns for the rows of block in rows. It is safe for
+	// concurrent use.
+	ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error)
+	Close()
+}
+
+// RelationSelectExecutor is an optional RelationScanExecutor capability.
+type RelationSelectExecutor interface {
+	SelectRelation(RelationSelectRequest) (RelationSelection, error)
 }

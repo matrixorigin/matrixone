@@ -83,4 +83,5 @@ select id, category from t_ivf_inc where category = 1 order by l2_distance(v, '[
 select id from t_hnsw order by l2_distance(v, '[0,0]') limit 1 by rank with option 'itopk=18446744073709551615';
 select id from t_hnsw where category = 1 order by l2_distance(v, '[0,0]') limit 1 by rank with option 'mode=pre', 'itopk=18446744073709551615';
 
+set enable_vector_auto_mode_by_default = 1;
 drop database vector_filtered_search_knobs;

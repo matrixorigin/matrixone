@@ -564,6 +564,7 @@ func searchPlanReader[T types.RealNumbers](
 			Selectivity: r.opts.AutoExactSelectivity,
 			TableRows:   r.opts.AutoExactTableRows,
 		}
+		defer autoExact.Release()
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
 	r.includeNulls = make(map[string][]bool, len(r.spec.IncludedColumns))
@@ -765,14 +766,14 @@ type relationScanner struct {
 
 var _ sqlexec.RelationScanExecutor = (*relationScanner)(nil)
 
-func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
-	res = executor.NewResult(s.proc.Mp())
-	if req.FilterHint.BF != nil {
-		defer req.FilterHint.BF.Free()
-	}
+// openRelation opens table of schema in the scan's transaction, with policy added to the
+// read policy of the scan's context.
+func (s *relationScanner) openRelation(policy fileservice.Policy, schema, table string) (
+	context.Context, client.TxnOperator, engine.Relation, *plan.TableDef, error,
+) {
 	ctx := s.proc.Ctx
-	if req.ReadPolicy != 0 {
-		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|req.ReadPolicy)
+	if policy != 0 {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|policy)
 	}
 	if s.accountID != nil {
 		ctx = defines.AttachAccountId(ctx, *s.accountID)
@@ -788,16 +789,27 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 		}
 		txn = s.snapshotTxn
 	}
-	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, req.Schema, txn)
+	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, schema, txn)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
-	rel, err := db.Relation(ctx, req.Table, s.proc)
+	rel, err := db.Relation(ctx, table, s.proc)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
 	rel = engine.NewRelationHandle(rel)
-	tableDef := rel.GetTableDef(ctx)
+	return ctx, txn, rel, rel.GetTableDef(ctx), nil
+}
+
+func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
+	res = executor.NewResult(s.proc.Mp())
+	if req.FilterHint.BF != nil {
+		defer req.FilterHint.BF.Free()
+	}
+	ctx, _, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
+	if err != nil {
+		return res, err
+	}
 	if tableDef == nil {
 		return res, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
 	}

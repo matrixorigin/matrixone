@@ -46,11 +46,12 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
 ### Stage 1: the selection (complete, with a barrier)
 
 The entries table's current index version is scanned in parallel over blocks, and the filter is
-evaluated. The scan reads the INCLUDE, key and centroid-id columns. It also requests the vector column, marked
-unused, so that:
-- **flushed blocks** do not load the vector column;
-- **in-memory batches**, which are read with every requested column before the filter runs,
-  already carry the vectors.
+evaluated. The scan splits its ranges into the in-memory part and the persisted blocks:
+- **persisted blocks** are read by several readers, which read the filter's columns, then the
+  centroid id and the row id of the passing rows only. The row id gives each passing row's block
+  and offset. The vector column is not read.
+- **the in-memory part** is read by one reader, which also reads the vector column, since those
+  rows cannot be read again by position.
 
 ```go
 // SelectionResult is a filter's complete result over the entries table.
@@ -64,10 +65,10 @@ type SelectionResult struct {
 type BlockSelection struct {
 	Block objectio.BlockInfo // the block id and its location
 	Rows  *bitmap.Bitmap     // passing rows, by offset (1 bit per row)
-	Lists []ListRange        // the block's rows per centroid, in offset order
+	Lists []ListRange        // runs of passing rows of one centroid, in offset order
 }
 
-// ListRange is the rows of one centroid in a block: offsets [Start, End).
+// ListRange is a run of consecutive passing rows of one centroid: offsets [Start, End).
 type ListRange struct {
 	CentroidID int64
 	Start, End uint32
@@ -76,7 +77,7 @@ type ListRange struct {
 
 | Data | Output of stage 1 |
 |---|---|
-| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. In a sorted block the rows of one centroid are contiguous, and `Lists` records their offset ranges. An appendable (unsorted) block keeps one bitmap per centroid instead. A block with no passing row produces nothing. |
+| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. A run ends where the next passing row has another centroid. In a sorted block that is one run per centroid; an appendable (unsorted) block can have more. A block with no passing row produces nothing. |
 | Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys, centroid ids and vectors, kept in `InMemory`. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
 
 The **exact count** is the number of set bits plus the unflushed passing rows. The count of one
@@ -114,15 +115,15 @@ scan runs.
 - **Where list rows are contiguous.** A block is sorted by `__mo_cpkey_col` when its object's
   sorted flag is set (`BlockInfo.IsSorted()`). The flag is set on TN-merged objects, on
   non-appendable objects from TN flushes, and on CN-written objects of a table with a sort key.
-  In a sorted block the rows of one (version, centroid) share a key prefix, so they are
-  contiguous and `ListRange` applies. Appendable blocks are in append order, so their
-  `BlockSelection` keeps one bitmap per centroid instead of ranges. Stage 2's
-  `Rows AND (OR of the probed centroids)` works on either form.
-- **Scan ownership.** Today the IVF-Flat relation scanner computes its ranges, holds the entries
-  objects and builds one reader within a single call. Stage 1 gets its own entry point that keeps
-  the `RelData` and the object holds until stage 2 ends, and builds several readers over the
-  same `RelData`. Their blocks are disjoint, so their results are concatenated. Only one reader
-  owns the in-memory part.
+  In a sorted block the rows of one (version, centroid) share a key prefix and form one run.
+  Appendable blocks are in append order and can have several runs per centroid, at most one per
+  passing row. A run contains no passing row of another centroid, so
+  `Rows AND (OR of the probed centroids' runs)` is exact for either kind.
+- **Scan ownership.** Stage 1 is a scanner entry point of its own. It holds the entries objects
+  in the index-file cache until stage 2 ends, and builds several readers over the persisted
+  blocks of one `RelData` and one over its in-memory part. Their rows are disjoint, so their
+  results are concatenated. Stage 2 needs only the blocks' `BlockInfo`: flushed blocks are
+  immutable, and the in-memory rows were copied in stage 1.
 - **Top-N.** `objectio.TopNVector` supports float32, float64, bf16, f16, int8 and uint8 entries,
   and the L2 (ranked by its square), L2-squared, inner-product (negative), cosine and L1 metrics.
   It is ascending only, and it applies the distance range before the heap. Each stage 2 task uses
@@ -162,18 +163,10 @@ scan runs.
 - **Row positions:** they are valid only within the statement and the snapshot. They are never
   stored.
 
-## What exists and what is missing
+## Remaining gaps
 
-| Piece | State |
-|---|---|
-| A per-block read of selected rows, and top-N over them (`blockio.BlockDataReadInner` with `selectRows`; `HandleOrderByLimitOnIVFFlatIndex` / `objectio.TopNVector`) | exists, reachable only inside the block reader |
-| A filter result as a bitmap (`engine.ReaderFilterResult.Mask`) | exists |
-| An early-column filter read (`LateMaterializationReader.ReadWithFilter`) | exists |
-| The current block's `BlockInfo` passed with each filter result | missing |
-| A late column marked `ReaderColumnUnused` left unloaded for flushed blocks (today `ColumnUses` applies only to early columns) | missing |
-| A stage 1 scan entry point that keeps the `RelData` and object holds, with several readers | missing |
-| `SearchSelection`: block reads of selected rows with top-N, over stage 1's `RelData` | missing |
-| The index search consuming the selection instead of the filter | missing |
+- Stage 1's bitmaps and in-memory rows are not yet reserved through CN memory admission.
+- `EXPLAIN ANALYZE`'s execution line does not count the blocks and rows stage 2 reads.
 
 ## Alternatives rejected
 

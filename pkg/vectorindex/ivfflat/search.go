@@ -864,19 +864,24 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		if auto := rt.AutoExact; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
 			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
 			auto.Decided = true
-			count, counted, countErr := idx.countEntriesInDomain(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
-			if countErr != nil {
-				return nil, nil, countErr
+			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
+			if selectErr != nil {
+				return nil, nil, selectErr
 			}
-			if counted {
+			if selected {
+				auto.Selection = selection
 				auto.Counted = true
-				auto.Count = count
-				if count == 0 {
+				auto.Count = selection.count
+				if selection.count == 0 {
 					searchAllLists(cursor)
 					return []any{}, []float64{}, nil
 				}
-				auto.Exact = float64(count) <= auto.Selectivity*auto.TableRows
+				auto.Exact = float64(selection.count) <= auto.Selectivity*auto.TableRows
 			}
+		}
+		var selection *entrySelection
+		if rt.AutoExact != nil {
+			selection, _ = rt.AutoExact.Selection.(*entrySelection)
 		}
 		exactAllLists := directExactMembership ||
 			(rt.ExactAllLists || rt.AutoExact != nil && rt.AutoExact.Exact) &&
@@ -889,7 +894,14 @@ func (idx *IvfflatSearchIndex[T]) Search(
 
 		var sql string
 		var res executor.Result
-		if sqlproc != nil && sqlproc.RelationScanner != nil {
+		if selection != nil {
+			scanCentroidIDs := activeCentroidIDs
+			if exactAllLists {
+				scanCentroidIDs = nil
+				searchAllLists(cursor)
+			}
+			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, scanCentroidIDs, includeCols, roundLimit)
+		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
 			if exactAllLists {
 				scanCentroidIDs = nil

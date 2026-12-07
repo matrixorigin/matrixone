@@ -327,6 +327,16 @@ type IvfAutoExact struct {
 	Counted bool
 	Count   uint64
 	Exact   bool
+	// Selection is the entries that pass the filters, which every round searches.
+	Selection interface{ Close() }
+}
+
+// Release closes the selection.
+func (a *IvfAutoExact) Release() {
+	if a != nil && a.Selection != nil {
+		a.Selection.Close()
+		a.Selection = nil
+	}
 }
 
 type RuntimeConfig struct {

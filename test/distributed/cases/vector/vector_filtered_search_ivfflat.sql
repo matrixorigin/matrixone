@@ -198,6 +198,34 @@ select group_concat(id order by id) from (select id from t_inc where category = 
 explain select id from t_inc where category = 1 and id > 500 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 select group_concat(id order by id) from (select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
 
+-- The default evaluates a filter on INCLUDE columns once, over flushed blocks, rows not yet
+-- flushed, deleted rows and the transaction's own writes, and matches force in each case
+create table t_sel(id bigint primary key, category int not null, v vecf32(2));
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(1, 4000) g;
+create index i_sel using ivfflat on t_sel(v) lists = 8 op_type 'vector_l2_ops' include(category);
+-- @ignore:0
+select mo_ctl('dn', 'checkpoint', '');
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
+delete from t_sel where id % 7 = 0;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=189 decision=index", true)
+explain analyze select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=5 decision=exact", true)
+explain analyze select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+begin;
+insert into t_sel values (5001, 3, '[0.3,0.7]'), (5002, 3, '[0.4,0.7]'), (5003, 4, '[0.3,0.7]');
+delete from t_sel where id = 4323;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+rollback;
+
 -- A sequence filter in pre and iterative is evaluated once per row: the query runs the
 -- exact sort. Each mode uses its own sequence; force is the control.
 create table t_seq(id bigint primary key, v vecf32(2));

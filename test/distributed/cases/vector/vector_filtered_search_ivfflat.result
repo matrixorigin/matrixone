@@ -537,6 +537,80 @@ Project  𝄀
 select group_concat(id order by id) from (select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 501,502,503,504,505,506,507,508,509,510
+create table t_sel(id bigint primary key, category int not null, v vecf32(2));
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(1, 4000) g;
+create index i_sel using ivfflat on t_sel(v) lists = 8 op_type 'vector_l2_ops' include(category);
+select mo_ctl('dn', 'checkpoint', '');
+➤ mo_ctl(dn, checkpoint, )[12,65535,0]  𝄀
+{
+  "method": "Checkpoint",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
+delete from t_sel where id % 7 = 0;
+explain analyze select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
+-- @regex("Vector Index Auto Decision: counted_rows=189 decision=index", true)
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Vector Index Scan on i_sel [l2_distance]  𝄀
+              Analyze: timeConsumed=0ms waitTime=1ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
+              Vector Index: i_sel, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 3)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=5 bucket_windows=0:5 row_limits=10 empty_rounds=0  𝄀
+  Vector Index Auto Decision: counted_rows=189 decision=index  𝄀
+  Vector Index Execution: search_count=1 readers=0 metadata_blocks=2 metadata_rows=1 metadata_time_ns=76208 centroid_blocks=2 centroid_rows=8 centroid_time_ns=47166 entry_blocks_selected=0 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=0 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=10
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,103,983,1263,2143,2243,3123,3303,4183,4283
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,103,983,1263,2143,2243,3123,3303,4183,4283
+explain analyze select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10;
+-- @regex("Vector Index Auto Decision: counted_rows=5 decision=exact", true)
+➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=5 outputRows=5 (min=5, max=5) InputSize=40 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=40 bytes (min=40 bytes, max=40 bytes)  𝄀
+  ->  Sort  𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=5 outputRows=5 (min=5, max=5) InputSize=80 bytes OutputSize=40 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=40 bytes (min=40 bytes, max=40 bytes)  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Vector Index Scan on i_sel [l2_distance]  𝄀
+              Analyze: timeConsumed=0ms waitTime=0ms inputRows=5 outputRows=5 (min=5, max=5) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=160 bytes (min=160 bytes, max=160 bytes)  𝄀
+              Vector Index: i_sel, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_pri_col > 4300), (__mo_index_include_category = 3)  𝄀
+  Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=8 bucket_windows=0:8 row_limits=10 empty_rounds=0  𝄀
+  Vector Index Auto Decision: counted_rows=5 decision=exact  𝄀
+  Vector Index Execution: search_count=1 readers=0 metadata_blocks=2 metadata_rows=1 metadata_time_ns=61917 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=0 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=0 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=5
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4303,4323,4343,4363,4383
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4303,4323,4343,4363,4383
+begin;
+insert into t_sel values (5001, 3, '[0.3,0.7]'), (5002, 3, '[0.4,0.7]'), (5003, 4, '[0.3,0.7]');
+delete from t_sel where id = 4323;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4303,4343,4363,4383,5001,5002
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4303,4343,4363,4383,5001,5002
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,103,983,1263,2143,3303,4183,4283,5001,5002
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,103,983,1263,2143,3303,4183,4283,5001,5002
+rollback;
 create table t_seq(id bigint primary key, v vecf32(2));
 insert into t_seq values (1, '[1,0]');
 create index i_seq using ivfflat on t_seq(v) lists = 1 op_type 'vector_l2_ops';

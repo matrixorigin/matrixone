@@ -222,4 +222,5 @@ order by l2_distance(v,'[0,0,0]') limit 10 by rank with option 'mode=force';
 1  𝄀
 2  𝄀
 3
+set enable_vector_auto_mode_by_default = 1;
 drop database ivf_prep_range;

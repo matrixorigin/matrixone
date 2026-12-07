@@ -18,15 +18,18 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -889,69 +892,203 @@ func TestIvfflatSearchExactAllListsReadsEveryList(t *testing.T) {
 // reading no vector column, then searches every list exactly when the count is at most
 // Selectivity × TableRows, runs the index rounds otherwise, and returns no rows for a
 // count of 0 without searching.
-func TestIvfflatSearchAutoExactCountsThenDecides(t *testing.T) {
+// selectEntry is one entries row of a selectingScanner: its centroid, primary key and
+// vector, and whether it passes the filters.
+type selectEntry struct {
+	centroid, pk int64
+	vec          []float32
+	pass         bool
+}
+
+// selectingScanner serves SelectRelation from entries it holds, in blocks and in memory,
+// and fails any ScanRelation.
+type selectingScanner struct {
+	t        *testing.T
+	mp       *mpool.MPool
+	blocks   [][]selectEntry
+	memory   []selectEntry
+	infos    []objectio.BlockInfo
+	requests []sqlexec.RelationSelectRequest
+	mu       sync.Mutex
+	reads    int
+	closed   bool
+}
+
+func (s *selectingScanner) ScanRelation(sqlexec.RelationScanRequest) (executor.Result, error) {
+	s.t.Fatal("the selection search must not scan the relation")
+	return executor.Result{}, nil
+}
+
+func (s *selectingScanner) appendEntry(bat *batch.Batch, columns []string, e selectEntry, rowID types.Rowid) {
+	for i, name := range columns {
+		vec := bat.Vecs[i]
+		var err error
+		switch name {
+		case catalog.SystemSI_IVFFLAT_TblCol_Entries_version:
+			err = vector.AppendFixed(vec, int64(9), false, s.mp)
+		case catalog.SystemSI_IVFFLAT_TblCol_Entries_id:
+			err = vector.AppendFixed(vec, e.centroid, false, s.mp)
+		case catalog.SystemSI_IVFFLAT_TblCol_Entries_pk, "__mo_index_include_category":
+			err = vector.AppendFixed(vec, e.pk, false, s.mp)
+		case catalog.SystemSI_IVFFLAT_TblCol_Entries_entry:
+			err = vector.AppendArray(vec, e.vec, false, s.mp)
+		case catalog.CPrimaryKeyColName:
+			err = vector.AppendBytes(vec, nil, false, s.mp)
+		case catalog.Row_ID:
+			err = vector.AppendFixed(vec, rowID, false, s.mp)
+		default:
+			s.t.Fatalf("unexpected column %s", name)
+		}
+		require.NoError(s.t, err)
+	}
+	bat.SetRowCount(bat.Vecs[0].Length())
+}
+
+func (s *selectingScanner) newBatch(columns []string) *batch.Batch {
+	bat := batch.NewWithSize(len(columns))
+	for i, name := range columns {
+		typ := types.T_int64.ToType()
+		switch name {
+		case catalog.SystemSI_IVFFLAT_TblCol_Entries_entry:
+			typ = types.New(types.T_array_float32, 2, 0)
+		case catalog.CPrimaryKeyColName:
+			typ = types.T_varchar.ToType()
+		case catalog.Row_ID:
+			typ = types.T_Rowid.ToType()
+		}
+		bat.Vecs[i] = vector.NewVec(typ, s.mp)
+	}
+	return bat
+}
+
+func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sqlexec.RelationSelection, error) {
+	s.requests = append(s.requests, req)
+	persisted := append(append([]string{}, req.Columns...), catalog.Row_ID)
+	s.infos = make([]objectio.BlockInfo, len(s.blocks))
+	for b, entries := range s.blocks {
+		obj := types.NewObjectid()
+		s.infos[b] = objectio.BlockInfo{BlockID: types.NewBlockidWithObjectID(&obj, 0)}
+		bat := s.newBatch(persisted)
+		for offset, e := range entries {
+			if e.pass {
+				s.appendEntry(bat, persisted, e, types.NewRowid(&s.infos[b].BlockID, uint32(offset)))
+			}
+		}
+		if bat.RowCount() > 0 {
+			if err := req.Consume(1, &s.infos[b], bat); err != nil {
+				return nil, err
+			}
+		}
+		bat.Clean(s.mp)
+	}
+	memory := append(append(append([]string{}, req.Columns...), req.MemoryColumns...), catalog.Row_ID)
+	bat := s.newBatch(memory)
+	for _, e := range s.memory {
+		if e.pass {
+			s.appendEntry(bat, memory, e, types.Rowid{})
+		}
+	}
+	defer bat.Clean(s.mp)
+	if bat.RowCount() > 0 {
+		if err := req.Consume(0, nil, bat); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func (s *selectingScanner) ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads++
+	for b := range s.infos {
+		if s.infos[b].BlockID != block.BlockID {
+			continue
+		}
+		bat := s.newBatch(columns)
+		for it := rows.Iterator(); it.HasNext(); {
+			offset := it.Next()
+			e := s.blocks[b][offset]
+			require.True(s.t, e.pass, "read a row that does not pass the filters")
+			s.appendEntry(bat, columns, e, types.Rowid{})
+		}
+		return bat, nil
+	}
+	return nil, moerr.NewInternalErrorNoCtx("unknown block")
+}
+
+func (s *selectingScanner) Close() { s.closed = true }
+
+func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T) {
+	// Squared distances from the query (0, 0) are x*x. Block 0 is sorted by centroid,
+	// block 1 interleaves centroids, and two passing rows are in memory.
+	entry := func(centroid, pk int64, x float32, pass bool) selectEntry {
+		return selectEntry{centroid: centroid, pk: pk, vec: []float32{x, 0}, pass: pass}
+	}
+	blocks := [][]selectEntry{
+		{entry(10, 1, 1.1, true), entry(10, 2, 2, false), entry(10, 3, 3, true),
+			entry(20, 4, 4, true), entry(20, 5, 5, false), entry(20, 6, 6, true)},
+		{entry(30, 7, 0.5, true), entry(10, 8, 1, true), entry(30, 9, 1.5, false), entry(10, 10, 2, true)},
+	}
+	memory := []selectEntry{entry(20, 11, 0.1, true), entry(40, 12, 0.2, true)}
 	for _, tc := range []struct {
-		name     string
-		count    int
-		requests int
-		exact    bool
+		name      string
+		blocks    [][]selectEntry
+		memory    []selectEntry
+		tableRows float64
+		count     uint64
+		exact     bool
+		keys      []any
 	}{
-		{"few entries search every list", 3, 2, true},
-		{"many entries search the probed lists", 50, 2, false},
-		{"no entries return no rows", 0, 1, true},
+		{"few entries search every list", blocks, memory, 1000, 9, true,
+			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}},
+		{"many entries search the probed list", blocks, memory, 100, 9, false,
+			[]any{int64(8), int64(1), int64(10), int64(3)}},
+		{"no entries return no rows", nil, nil, 1000, 0, false, []any{}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-			scanner := &scriptedRelationScanner{}
-			scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
-				if len(scanner.requests) == 1 {
-					require.NotContains(t, req.Columns, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
-					require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
-					if tc.count == 0 {
-						return executor.Result{Mp: proc.Mp()}
-					}
-					bat := batch.NewWithSize(1)
-					bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
-					for i := 0; i < tc.count; i++ {
-						require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, proc.Mp()))
-					}
-					bat.SetRowCount(tc.count)
-					return executor.Result{Batches: []*batch.Batch{bat}, Mp: proc.Mp()}
+		for _, threads := range []int64{1, 2} {
+			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
+				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+				scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: tc.blocks, memory: tc.memory}
+				sqlproc := sqlexec.NewSqlProcess(proc)
+				sqlproc.RelationScanner = scanner
+				sqlproc.IndexReaderParam = &plan.IndexReaderParam{
+					OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}},
 				}
-				prefix := req.BlockFilters[0].GetF().Func.ObjName
-				if tc.exact {
-					require.Equal(t, function.PrefixEqualFunctionName, prefix)
-				} else {
-					require.Equal(t, function.PrefixInFunctionName, prefix)
+				include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+				require.NoError(t, err)
+				idxcfg := vectorindex.IndexConfig{}
+				idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+				idxcfg.Ivfflat.Version = 9
+				idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+				tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1",
+					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
+				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40}}
+				auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: tc.tableRows}
+				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+				keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+					Limit: 6, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
+					PushdownFilters: []*plan.Expr{include}, AutoExact: auto,
+				}, 1)
+				require.NoError(t, err)
+				require.Equal(t, tc.keys, keys)
+				require.Len(t, distances, len(tc.keys))
+				require.True(t, auto.Counted)
+				require.Equal(t, tc.count, auto.Count)
+				require.Equal(t, tc.exact, auto.Exact)
+				require.Equal(t, tc.exact || tc.count == 0, cursor.Exhausted)
+
+				require.Len(t, scanner.requests, 1)
+				req := scanner.requests[0]
+				require.NotContains(t, req.Columns, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
+				require.Equal(t, []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_entry}, req.MemoryColumns)
+				require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
+				if tc.count == 0 {
+					require.Zero(t, scanner.reads)
 				}
-				return executor.Result{Mp: proc.Mp()}
-			}
-			sqlproc := sqlexec.NewSqlProcess(proc)
-			sqlproc.RelationScanner = scanner
-			sqlproc.IndexReaderParam = &plan.IndexReaderParam{
-				OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}},
-			}
-			include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
-			require.NoError(t, err)
-			idxcfg := vectorindex.IndexConfig{}
-			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
-			idxcfg.Ivfflat.Version = 9
-			idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
-			tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1", IncludeColumns: []string{"category"}}
-			cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40, 50}}
-			auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: 1000}
-			idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
-			_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{
-				Limit: 4, Probe: 2, SearchCursor: cursor, IvfRoutePrepared: true,
-				PushdownFilters: []*plan.Expr{include}, AutoExact: auto,
-			}, 1)
-			require.NoError(t, err)
-			require.Len(t, scanner.requests, tc.requests)
-			require.True(t, auto.Decided)
-			require.True(t, auto.Counted)
-			require.Equal(t, uint64(tc.count), auto.Count)
-			require.Equal(t, tc.exact && tc.count > 0, auto.Exact)
-			require.Equal(t, tc.exact, cursor.Exhausted)
-		})
+				auto.Release()
+				require.True(t, scanner.closed)
+			})
+		}
 	}
 }

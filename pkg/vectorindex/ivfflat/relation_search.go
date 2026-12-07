@@ -267,47 +267,8 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 	if err != nil {
 		return res, err
 	}
-	for _, bat := range res.Batches {
-		if len(bat.Vecs) != len(columns)+1 {
-			res.Close()
-			return executor.Result{}, moerr.NewInternalErrorNoCtxf(
-				"ivfflat entries reader returned %d vectors, expected %d", len(bat.Vecs), len(columns)+1)
-		}
-		entryVec := bat.Vecs[3]
-		distVec := bat.Vecs[len(columns)]
-		out := make([]*vector.Vector, 2+len(includeCols))
-		out[0], out[1] = bat.Vecs[2], distVec
-		for i, include := range includeCols {
-			for configuredPos, configured := range tblcfg.IncludeColumns {
-				if include == configured {
-					out[2+i] = bat.Vecs[4+configuredPos]
-					break
-				}
-			}
-			if out[2+i] == nil {
-				res.Close()
-				return executor.Result{}, moerr.NewInternalErrorNoCtxf("ivfflat include column %q not found in entries result", include)
-			}
-		}
-		entryVec.Free(res.Mp)
-		// Version, centroid id, and unrequested INCLUDE vectors are no longer
-		// reachable from the returned candidate batch.
-		for i, vec := range bat.Vecs[:len(columns)] {
-			if i == 2 || i == 3 {
-				continue
-			}
-			keep := false
-			for _, kept := range out[2:] {
-				if vec == kept {
-					keep = true
-					break
-				}
-			}
-			if !keep {
-				vec.Free(res.Mp)
-			}
-		}
-		bat.Vecs = out
+	if err = projectEntryCandidates(&res, columns, includeCols, tblcfg); err != nil {
+		return executor.Result{}, err
 	}
 	return res, nil
 }
@@ -510,58 +471,6 @@ func ivfCentroidPrefixFilter(
 		}},
 	}
 	return ivfFuncExpr(ctx, function.PrefixInFunctionName, left, right)
-}
-
-// countEntriesInDomain returns the number of entries of the index version that pass
-// filters, which address the columns of entryScanColumns. It reads the entries' key and
-// INCLUDE columns, not their vectors, and keeps no rows. counted is false when a filter
-// reads the vector column.
-func (idx *IvfflatSearchIndex[T]) countEntriesInDomain(
-	sqlproc *sqlexec.SqlProcess, tblcfg vectorindex.IndexTableConfig, version int64, filters []*plan.Expr,
-) (count uint64, counted bool, err error) {
-	full := entryScanColumns(tblcfg.IncludeColumns)
-	columns := make([]string, 0, len(full))
-	columns = append(columns, full[:3]...)
-	columns = append(columns, full[4:]...)
-	countFilters := make([]*plan.Expr, 0, len(filters)+1)
-	for _, f := range filters {
-		remapped, ok, copyErr := withoutEntryColumn(f)
-		if copyErr != nil {
-			return 0, false, copyErr
-		}
-		if !ok {
-			return 0, false, nil
-		}
-		countFilters = append(countFilters, remapped)
-	}
-	cpkeyPos := int32(len(columns))
-	columns = append(columns, catalog.CPrimaryKeyColName)
-	prefixFilter, err := ivfVersionPrefixFilter(sqlproc.GetContext(), sqlproc.Proc.Mp(), version, cpkeyPos)
-	if err != nil {
-		return 0, false, err
-	}
-	filter, err := ivfAndExpr(sqlproc.GetContext(), append([]*plan.Expr{prefixFilter}, countFilters...)...)
-	if err != nil {
-		return 0, false, err
-	}
-	res, err := sqlproc.RelationScanner.ScanRelation(sqlexec.RelationScanRequest{
-		ReadPolicy:   fileservice.SkipFullFilePreloads,
-		Schema:       tblcfg.DbName,
-		Table:        tblcfg.EntriesTable,
-		Columns:      columns,
-		Filter:       filter,
-		BlockFilters: []*plan.Expr{prefixFilter},
-		BatchTransform: func(bat *batch.Batch) error {
-			count += uint64(bat.RowCount())
-			bat.SetRowCount(0)
-			return nil
-		},
-	})
-	if err != nil {
-		return 0, false, err
-	}
-	res.Close()
-	return count, true, nil
 }
 
 // withoutEntryColumn returns a copy of expr whose columns address entryScanColumns without
