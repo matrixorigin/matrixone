@@ -43,7 +43,7 @@ func TestLocalETLFSCanonicalizesEmptyRoot(t *testing.T) {
 	}))
 	_, err = os.Stat(filepath.Join(root, "nested", "file"))
 	require.NoError(t, err)
-	requireDirFilesClosed(t, fs.dirFiles, func() { fs.Close(ctx) })
+	requireNoLocalDirectoryHandles(t, canonicalRoot, func() { fs.Close(ctx) })
 }
 
 func TestLocalETLFSListExplicitHiddenEntries(t *testing.T) {

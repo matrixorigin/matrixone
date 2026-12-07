@@ -36,9 +36,6 @@ import (
 type LocalETLFS struct {
 	name     string
 	rootPath string
-
-	sync.RWMutex
-	dirFiles map[string]*os.File
 }
 
 var _ FileService = new(LocalETLFS)
@@ -61,7 +58,6 @@ func NewLocalETLFS(name string, rootPath string) (*LocalETLFS, error) {
 	return &LocalETLFS{
 		name:     name,
 		rootPath: rootPath,
-		dirFiles: make(map[string]*os.File),
 	}, nil
 }
 
@@ -70,7 +66,6 @@ func (l *LocalETLFS) Name() string {
 }
 
 func (l *LocalETLFS) Close(ctx context.Context) {
-	closeDirFiles(&l.RWMutex, l.dirFiles)
 }
 
 func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
@@ -87,10 +82,8 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	nativePath := l.toNativeFilePath(path.File)
 
 	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return err
 	}
 
 	return l.write(ctx, vector)
@@ -127,14 +120,11 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	}
 	tempPath := f.Name()
 	open := true
-	owned := true
 	defer func() {
 		if open {
 			_ = f.Close()
 		}
-		if owned {
-			_ = os.Remove(tempPath)
-		}
+		_ = os.Remove(tempPath)
 	}()
 
 	var buf []byte
@@ -162,26 +152,8 @@ func (l *LocalETLFS) write(ctx context.Context, vector IOVector) error {
 	}
 	open = false
 
-	// ensure parent dir
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.ensureDir(parentDir)
+	_, err = publishLocalFile(tempPath, nativePath, path.File, false)
 	if err != nil {
-		return err
-	}
-
-	// move
-	if exclusiveWrite(ctx) {
-		if err := linkLocalFile(tempPath, nativePath, path.File); err != nil {
-			return err
-		}
-	} else {
-		if err := os.Rename(tempPath, nativePath); err != nil {
-			return err
-		}
-		owned = false
-	}
-
-	if err := l.syncDir(parentDir); err != nil {
 		return err
 	}
 
@@ -590,7 +562,7 @@ func (l *LocalETLFS) deleteSingle(ctx context.Context, filePath string) error {
 	if err != nil {
 		return err
 	}
-	return deleteLocalFile(&l.RWMutex, l.dirFiles, l.toNativeFilePath(path.File))
+	return removeLocalFile(l.toNativeFilePath(path.File))
 }
 
 var _ ReaderWriterFileService = new(LocalETLFS)
@@ -643,10 +615,8 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	nativePath := l.toNativeFilePath(path.File)
 
 	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return nil, err
 	}
 
 	f, err := os.CreateTemp(
@@ -659,15 +629,13 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 
 	return &writeCloser{
 		w: f,
-		closeFunc: func() error {
-			open, owned := true, true
+		closeFunc: sync.OnceValue(func() error {
+			open := true
 			defer func() {
 				if open {
 					_ = f.Close()
 				}
-				if owned {
-					_ = os.Remove(f.Name())
-				}
+				_ = os.Remove(f.Name())
 			}()
 			// close
 			err := f.Close()
@@ -675,32 +643,14 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 			if err != nil {
 				return err
 			}
-			// ensure parent dir
-			parentDir, _ := filepath.Split(nativePath)
-			if err := l.ensureDir(parentDir); err != nil {
-				return err
-			}
-			// move
-			if err := os.Rename(f.Name(), nativePath); err != nil {
-				return err
-			}
-			// Rename transfers ownership to the destination, even if sync fails.
-			owned = false
-			// sync parent dir
-			if err := l.syncDir(parentDir); err != nil {
-				return err
-			}
-			return nil
-		},
+			_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+			return err
+		}),
 	}, nil
 }
 
 func (l *LocalETLFS) ensureDir(nativePath string) error {
-	return ensureLocalDir(&l.RWMutex, l.dirFiles, nativePath)
-}
-
-func (l *LocalETLFS) syncDir(nativePath string) error {
-	return syncLocalDir(&l.RWMutex, l.dirFiles, nativePath)
+	return ensureLocalDir(nativePath)
 }
 
 func (l *LocalETLFS) Cost() *CostAttr {

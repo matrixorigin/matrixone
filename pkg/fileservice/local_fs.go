@@ -50,9 +50,6 @@ type LocalFS struct {
 	name     string
 	rootPath string
 
-	sync.RWMutex
-	dirFiles map[string]*os.File
-
 	memCache       *MemCache
 	diskCache      *DiskCache
 	indexFileCache *IndexFileCache
@@ -145,7 +142,6 @@ func newLocalFS(
 	fs := &LocalFS{
 		name:            name,
 		rootPath:        rootPath,
-		dirFiles:        make(map[string]*os.File),
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
 		noChecksum:      noChecksum,
@@ -318,18 +314,15 @@ func (l *LocalFS) Write(ctx context.Context, vector IOVector) error {
 	nativePath := l.toNativeFilePath(path.File)
 
 	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		err = moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
 		return err
 	}
 
-	bytesWritten, err = l.write(ctx, vector)
+	bytesWritten, err = l.write(ctx, vector, false)
 	return err
 }
 
-func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int, err error) {
+func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (bytesWritten int, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -360,14 +353,9 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int,
 	if err != nil {
 		return 0, err
 	}
-	exclusive := exclusiveWrite(ctx)
 	defer func() {
-		if err != nil {
-			_ = f.Close()
-		}
-		if err != nil || exclusive {
-			_ = os.Remove(f.Name())
-		}
+		_ = f.Close()
+		_ = os.Remove(f.Name())
 	}()
 
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
@@ -402,22 +390,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector) (bytesWritten int,
 		return 0, err
 	}
 
-	// ensure parent dir
-	parentDir, _ := filepath.Split(nativePath)
-	err = l.ensureDir(parentDir)
-	if err != nil {
-		return 0, err
-	}
-
-	if exclusive {
-		if err := linkLocalFile(f.Name(), nativePath, path.File); err != nil {
-			return 0, err
-		}
-	} else if err := os.Rename(f.Name(), nativePath); err != nil {
-		return 0, err
-	}
-
-	if err := l.syncDir(parentDir); err != nil {
+	if _, err := publishLocalFile(f.Name(), nativePath, path.File, replace); err != nil {
 		return 0, err
 	}
 
@@ -1049,7 +1022,7 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 	}
 	errs := make([]error, 0, len(nativePaths))
 	for _, nativePath := range nativePaths {
-		errs = append(errs, deleteLocalFile(&l.RWMutex, l.dirFiles, nativePath))
+		errs = append(errs, removeLocalFile(nativePath))
 	}
 
 	return errors.Join(
@@ -1073,37 +1046,6 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 			return l.remoteCache.DeletePaths(ctx, filePaths)
 		}(),
 	)
-}
-
-func deleteLocalFile(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
-	_, err := os.Stat(nativePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// ignore not found error
-			return nil
-		}
-		return err
-	}
-
-	err = os.Remove(nativePath)
-	if err != nil {
-		// A concurrent deletion already removed the file between this
-		// check's Stat and its Remove: the file is gone, which is the
-		// documented not-found outcome, not an error (the cleanup
-		// subsystem's drains race benignly over one-ownership names).
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	parentDir, _ := filepath.Split(nativePath)
-	err = syncLocalDir(mu, dirFiles, parentDir)
-	if err != nil {
-		return err
-	}
-
-	return nil
 }
 
 var _ ReaderWriterFileService = new(LocalFS)
@@ -1157,10 +1099,8 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	nativePath := l.toNativeFilePath(path.File)
 
 	// check existence
-	_, err = os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil, moerr.NewFileAlreadyExistsNoCtx(path.File)
+	if err = checkLocalFileAbsent(nativePath, path.File); err != nil {
+		return nil, err
 	}
 
 	f, err := os.CreateTemp(
@@ -1171,22 +1111,18 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 		return nil, err
 	}
 
-	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
+	fileWithChecksum := l.newChecksumFile(ctx, f)
 
 	return &writeCloser{
 		w: fileWithChecksum,
-		closeFunc: func() error {
-			open, owned := true, true
+		closeFunc: sync.OnceValue(func() error {
+			open := true
 			defer func() {
 				if open {
 					_ = f.Close()
 				}
-				if owned {
-					_ = os.Remove(f.Name())
-				}
+				_ = os.Remove(f.Name())
 			}()
-			// put
-			defer put.Put()
 			// sync
 			if err := f.Sync(); err != nil {
 				return err
@@ -1198,101 +1134,14 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 			if err != nil {
 				return err
 			}
-			// ensure parent dir
-			parentDir, _ := filepath.Split(nativePath)
-			if err := l.ensureDir(parentDir); err != nil {
-				return err
-			}
-			// move
-			if err := os.Rename(f.Name(), nativePath); err != nil {
-				return err
-			}
-			// Rename transfers ownership to the destination, even if sync fails.
-			owned = false
-			// sync parent dir
-			if err := l.syncDir(parentDir); err != nil {
-				return err
-			}
-			return nil
-		},
+			_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+			return err
+		}),
 	}, nil
 }
 
 func (l *LocalFS) ensureDir(nativePath string) error {
-	return ensureLocalDir(&l.RWMutex, l.dirFiles, nativePath)
-}
-
-func (l *LocalFS) syncDir(nativePath string) error {
-	return syncLocalDir(&l.RWMutex, l.dirFiles, nativePath)
-}
-
-// ensureLocalDir preserves the caller's directory cache and synchronization.
-func ensureLocalDir(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
-	nativePath = filepath.Clean(nativePath)
-	if nativePath == "" {
-		return nil
-	}
-
-	// check existence by dirFiles
-	mu.RLock()
-	_, ok := dirFiles[nativePath]
-	if ok {
-		// dir existed
-		mu.RUnlock()
-		return nil
-	}
-	mu.RUnlock()
-
-	// check existence by fstat
-	_, err := os.Stat(nativePath)
-	if err == nil {
-		// existed
-		return nil
-	}
-
-	// ensure parent
-	parent, _ := filepath.Split(nativePath)
-	if parent != nativePath {
-		if err := ensureLocalDir(mu, dirFiles, parent); err != nil {
-			return err
-		}
-	}
-
-	// create
-	if err := os.Mkdir(nativePath, 0755); err != nil {
-		if os.IsExist(err) {
-			// existed
-			return nil
-		}
-		return err
-	}
-
-	// sync parent dir
-	if err := syncLocalDir(mu, dirFiles, parent); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// syncLocalDir opens and syncs a directory using the caller-owned cache.
-func syncLocalDir(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
-	mu.Lock()
-	f, ok := dirFiles[nativePath]
-	if !ok {
-		var err error
-		f, err = os.Open(nativePath)
-		if err != nil {
-			mu.Unlock()
-			return err
-		}
-		dirFiles[nativePath] = f
-	}
-	mu.Unlock()
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return nil
+	return ensureLocalDir(nativePath)
 }
 
 // prepareLocalRoot keeps temporary writes on the same filesystem as their
@@ -1507,7 +1356,7 @@ var _ ReplaceableFileService = new(LocalFS)
 func (l *LocalFS) Replace(ctx context.Context, vector IOVector) error {
 	ctx, span := trace.Start(ctx, "LocalFS.Replace")
 	defer span.End()
-	_, err := l.write(ctx, vector)
+	_, err := l.write(ctx, vector, true)
 	if err != nil {
 		return err
 	}
@@ -1526,16 +1375,6 @@ func (l *LocalFS) Close(ctx context.Context) {
 		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
 		caches.close(ctx)
 	})
-	closeDirFiles(&l.RWMutex, l.dirFiles)
-}
-
-func closeDirFiles(mu *sync.RWMutex, dirFiles map[string]*os.File) {
-	mu.Lock()
-	defer mu.Unlock()
-	for path, file := range dirFiles {
-		_ = file.Close()
-		delete(dirFiles, path)
-	}
 }
 
 func (l *LocalFS) FlushCache(ctx context.Context) {
