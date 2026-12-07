@@ -640,3 +640,41 @@ func TestPropertyGraphInformationSchema(t *testing.T) {
 		require.ErrorContains(t, err, "private to information_schema metadata views")
 	})
 }
+
+// A database PITR restore leaves a database alone when another database
+// references it by foreign key. Its graphs are then left alone too: a graph
+// dropped after the restore point does not come back. Once nothing references
+// the database, the same restore recreates it and its graphs.
+func TestPropertyGraphPitrSkipsReferencedDatabase(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		const master, child, pitr = "pgq_pitr_master", "pgq_pitr_child", "pgq_pitr_master_pitr"
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop pitr if exists "+pitr, "drop database if exists "+child, "drop database if exists "+master)
+		pgExec(t, ctx, conn, "create database "+master, "use "+master, pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)", pgOrgGraph,
+			"create database "+child,
+			"create table "+child+".badge (id bigint primary key, employee_id bigint, foreign key (employee_id) references "+master+".employee (id))",
+			"create pitr "+pitr+" for database "+master+" range 1 'h'")
+		// PITR timestamps have a precision of one second.
+		var previous, at string
+		const clock = "select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s')"
+		require.NoError(t, conn.QueryRowContext(ctx, clock).Scan(&previous))
+		require.Eventually(t, func() bool {
+			err := conn.QueryRowContext(ctx, clock).Scan(&at)
+			return err == nil && at != previous
+		}, 5*time.Second, 20*time.Millisecond)
+		restore := "restore database " + master + " from pitr " + pitr + " '" + at + "'"
+
+		pgExec(t, ctx, conn, "drop property graph "+master+".org_graph", "insert into "+master+".employee values (3, 'Pat', 2)", restore)
+		require.Equal(t, []string{"3"}, pgRows(t, ctx, conn, "select count(*) from "+master+".employee"), "the database was left alone")
+		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(master)), "and so were its graphs")
+
+		pgExec(t, ctx, conn, "drop database "+child, restore)
+		require.Equal(t, []string{"2"}, pgRows(t, ctx, conn, "select count(*) from "+master+".employee"))
+		require.Equal(t, []string{"org_graph|" + pgOrgGraphStored}, pgRows(t, ctx, conn, pgGraphs(master)))
+	})
+}

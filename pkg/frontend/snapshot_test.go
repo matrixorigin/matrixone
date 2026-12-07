@@ -990,7 +990,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 		bh.sql2result[fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral("base_t"))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[getPubInfoWithPitr(ts, uint32(sysAccountID), dbName)] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
 
-		err := restoreToDatabaseOrTableWithPitr(ctx, "", bh, pitrName, ts, dbName, "", map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil)
+		_, err := restoreToDatabaseOrTableWithPitr(ctx, "", bh, pitrName, ts, dbName, "", map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(restoreTestExecutedSQLContains(bh, restoreTableDataByTsSQL(dbName, "base_t", ts)), convey.ShouldBeTrue)
 		convey.So(restoreTestExecutedSQLContains(bh, "hive_ext` clone"), convey.ShouldBeFalse)
@@ -1014,7 +1014,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 		bh.sql2result[fmt.Sprintf("show create table `%s`.`%s` {MO_TS = %d}", dbName, tblName, ts)] =
 			newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create external table hive_ext (id int)"}})
 
-		err := restoreToDatabaseOrTableWithPitr(ctx, "", bh, pitrName, ts, dbName, tblName, map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil)
+		_, err := restoreToDatabaseOrTableWithPitr(ctx, "", bh, pitrName, ts, dbName, tblName, map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from pitr")
 		convey.So(restoreTestExecutedSQLContains(bh, "hive_ext` clone"), convey.ShouldBeFalse)
@@ -1071,10 +1071,11 @@ func TestMarkedDatabaseRestoreRejectsBeforeDestructiveWorkBelowCapability(t *tes
 				ts, dbName,
 			),
 			run: func(bh BackgroundExec) error {
-				return restoreToDatabaseOrTableWithPitr(
+				_, err := restoreToDatabaseOrTableWithPitr(
 					ctx, "", bh, pitrName, ts, dbName, "",
 					map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil,
 				)
+				return err
 			},
 		},
 	}
@@ -1345,10 +1346,11 @@ func TestMarkedDatabaseRestorePreservesIdentityAtCapability(t *testing.T) {
 					newMrsForRestoreStringRows([]string{"account_id"}, nil)
 			},
 			run: func(bh BackgroundExec) error {
-				return restoreToDatabaseOrTableWithPitr(
+				_, err := restoreToDatabaseOrTableWithPitr(
 					ctx, "", bh, pitrName, ts, dbName, "",
 					map[string]*tableInfo{}, map[string]*tableInfo{}, uint32(sysAccountID), nil,
 				)
+				return err
 			},
 		},
 	}

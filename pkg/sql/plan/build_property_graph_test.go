@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 // newGraphTestCompiler returns a mock compiler whose default database "tpch"
@@ -265,4 +266,66 @@ func TestBuildCreatePropertyGraphWithoutBinding(t *testing.T) {
 	p, err = buildGraphStatement(t, compiler, strings.Replace(plain, "org_graph", "replayed", 1))
 	require.NoError(t, err)
 	require.Equal(t, "replayed", p.GetDdl().GetCreateView().GetTableDef().GetName())
+}
+
+// caseSensitiveGraphCompiler resolves table names exactly, as the catalog does
+// under lower_case_table_names=0, where "Acct" and "acct" are two tables.
+type caseSensitiveGraphCompiler struct {
+	*MockCompilerContext
+	defs map[string]*TableDef
+}
+
+func (c *caseSensitiveGraphCompiler) Resolve(_ string, name string, _ *Snapshot, out *TableResolution) (*ObjectRef, *TableDef, error) {
+	out.Reset()
+	def := c.defs[name]
+	if def == nil {
+		return nil, nil, nil
+	}
+	return &ObjectRef{SchemaName: "tpch", ObjName: name}, def, nil
+}
+
+func (c *caseSensitiveGraphCompiler) ResolveWithoutTemporaryAlias(db string, name string, snapshot *Snapshot, out *TableResolution) (*ObjectRef, *TableDef, error) {
+	return c.Resolve(db, name, snapshot, out)
+}
+
+// A stored declaration keeps the identifiers it was created with. One created
+// under lower_case_table_names=0 names its tables in mixed case, and reading
+// it back must not fold them: the graph would be reported invalid, or bound to
+// another table whose name differs only in case.
+func TestStoredGraphDeclarationKeepsIdentifierCase(t *testing.T) {
+	const ddl = "create property graph Bank vertex tables (Acct as Holder key (id) label Party properties (name))"
+	created, err := mysql.ParseOne(context.Background(), ddl, 0)
+	require.NoError(t, err)
+	defer created.Free()
+	stored := GraphDeclarationSQL(created.(*tree.CreatePropertyGraph))
+
+	decl, err := ParseGraphDeclaration(context.Background(), stored)
+	require.NoError(t, err)
+	defer decl.Free()
+	require.Equal(t, "Bank", string(decl.Name.ObjectName))
+	require.Equal(t, "Acct", string(decl.Vertices[0].Table))
+	require.Equal(t, stored, GraphDeclarationSQL(decl), "reading a declaration back does not change it")
+
+	// A declaration created under lower_case_table_names=1 is stored folded
+	// and is read back as it is.
+	folded, err := mysql.ParseOne(context.Background(), ddl, 1)
+	require.NoError(t, err)
+	defer folded.Free()
+	foldedStored := GraphDeclarationSQL(folded.(*tree.CreatePropertyGraph))
+	foldedDecl, err := ParseGraphDeclaration(context.Background(), foldedStored)
+	require.NoError(t, err)
+	defer foldedDecl.Free()
+	require.Equal(t, "acct", string(foldedDecl.Vertices[0].Table))
+
+	base := newGraphTestCompiler(t, "create table acct_cols (id bigint primary key, name varchar(32))", "create table acct_other (id bigint primary key)")
+	withName, other := base.tables["acct_cols"], base.tables["acct_other"]
+	// "Acct" fits the declaration; "acct" has no column "name".
+	compiler := &caseSensitiveGraphCompiler{MockCompilerContext: base, defs: map[string]*TableDef{"Acct": withName, "acct": other}}
+	rows := DescribePropertyGraph(compiler, "tpch", stored)
+	require.Equal(t, "VALID", rows[0].Status)
+	// Element aliases are case-insensitive and stored in lower case.
+	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "holder", ElementKind: "VERTEX", TableName: "Acct"})
+	// Without "Acct" the graph is invalid, whatever "acct" holds.
+	compiler.defs = map[string]*TableDef{"acct": withName}
+	require.Equal(t, "INVALID", DescribePropertyGraph(compiler, "tpch", stored)[0].Status)
 }

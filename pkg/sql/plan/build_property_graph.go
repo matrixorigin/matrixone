@@ -50,8 +50,14 @@ func GraphDeclarationSQL(stmt *tree.CreatePropertyGraph) string {
 }
 
 // ParseGraphDeclaration parses a stored declaration. The caller frees it.
+//
+// The stored text already has the identifiers CREATE PROPERTY GRAPH bound:
+// under lower_case_table_names=1 the parser had folded them to lower case
+// before the declaration was rendered, and under 0 they were kept as written.
+// So the text is parsed without folding, whatever the session's setting is
+// now. Folding it again would look for a table "Acct" under the name "acct".
 func ParseGraphDeclaration(ctx context.Context, sql string) (*tree.CreatePropertyGraph, error) {
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 0)
 	if err != nil {
 		return nil, err
 	}
