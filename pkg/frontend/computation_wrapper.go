@@ -1509,7 +1509,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// The direct-user exception is a binding-time decision. A procedure can
 	// execute its caller's retained handle in a background session, so its
 	// cached logical plan must not cross that execution-scope boundary.
-	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
+	rebuildEveryExecute := !preparedLogicalPlanReusable(prepareStmt.PrepareStmt, executionPlan) ||
 		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
 		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,

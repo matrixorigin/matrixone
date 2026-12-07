@@ -2742,12 +2742,30 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 	costCtx.keySetBudget = keySetBudget
 	best := regularIndexAccessCandidate{indexPos: -1, work: math.Inf(1)}
 	fallback := regularIndexAccessCandidate{indexPos: -1}
+	// At most one leading-prefix candidate is evaluated through the deferred path.
+	var deferred *regularIndexAccessCandidate
 	sawScorable := false
 	var sampleGroup [engine.MaxPointSampleCandidates]indexPointAccess
 	var sampleCount int
 	sampleEligible := node.QueryPublicationRef == 0 && !ignoreStats && !preferSortedScan && !builder.isReusablePlan() && len(spatialIndexes) == 0 &&
 		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
+	deferPrefixCandidate := func(candidate regularIndexAccessCandidate) {
+		if deferred != nil || ignoreStats || preferSortedScan || !costCtx.valid ||
+			candidate.shape != encodedRegularIndexCostBackfill || candidate.filterType != EqualIndexCondition ||
+			len(candidate.filterIdx) == 0 || len(node.OrderBy) != 0 || node.Limit != nil || node.Offset != nil || builder.isReusablePlan() {
+			return
+		}
+		if !prefixEvaluationChecked {
+			prefixEvaluationSafe = regularIndexFiltersHaveStableEvaluation(node)
+			prefixEvaluationChecked = true
+		}
+		if !prefixEvaluationSafe {
+			return
+		}
+		candidateCopy := candidate
+		deferred = &candidateCopy
+	}
 	consider := func(candidate regularIndexAccessCandidate, affectsFallback bool) (bool, error) {
 		prefixCandidate := false
 		for _, pos := range candidate.filterIdx {
@@ -2775,6 +2793,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		if candidate.shape == encodedRegularIndexCostBackfill && !prefixCandidate && !allowOrdinaryBackfill &&
 			(candidate.filterType != KeySetIndexCondition ||
 				!builder.boundedUniqueKeySetWithinScanLimits(node, candidate.keySetSize)) {
+			deferPrefixCandidate(candidate)
 			return true, nil
 		}
 		idxDef := indexes[candidate.indexPos]
@@ -2851,6 +2870,9 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		// Other access paths retain their established small-table policy.
 		if prefixCandidate && !forceIndex {
 			sawScorable = sawScorable || affectsFallback
+			if !valid || skip || work >= costCtx.baseWork {
+				deferPrefixCandidate(candidate)
+			}
 			if valid && !skip && work < costCtx.baseWork && (best.indexPos == -1 || work < best.work) {
 				best = candidate
 			}
@@ -2955,6 +2977,11 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 				}, true); err != nil {
 					return nodeID, err
 				}
+			} else if deferredFilterIdx := costCtx.matchDeferredPrefixBackfill(idxDef); len(deferredFilterIdx) > 0 {
+				deferPrefixCandidate(regularIndexAccessCandidate{
+					indexPos: idx, shape: encodedRegularIndexCostBackfill,
+					filterType: EqualIndexCondition, filterIdx: deferredFilterIdx,
+				})
 			}
 		}
 		if preferSortedScan || functionalIndexColumn(node.TableDef, idxDef) != nil {
@@ -3094,6 +3121,14 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 			if ret != -1 {
 				return ret, nil
 			}
+		}
+	}
+	if best.indexPos == -1 && deferred != nil {
+		idxDef := indexes[deferred.indexPos]
+		retID, idxTableNodeID, ok := builder.applyDeferredPrefixIndexJoin(nodeID, node, idxDef, *deferred, scanSnapshot, costCtx)
+		if ok {
+			builder.applyExtraFiltersOnIndex(idxDef, node, builder.qry.Nodes[idxTableNodeID], deferred.filterIdx)
+			return retID, nil
 		}
 	}
 	if best.indexPos != -1 {
@@ -4252,7 +4287,10 @@ func (builder *QueryBuilder) newEncodedRegularIndexCostContext(
 	return ctx
 }
 
-func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, ignoreStats bool) []int32 {
+// matchLeadingEqualityBackfill is the shape-only leading equality matcher.
+// Selectivity admission belongs to the ordinary scorer or the deferred path,
+// not to this shared structural match.
+func (ctx *encodedRegularIndexCostContext) matchLeadingEqualityBackfill(idxDef *IndexDef) []int32 {
 	if idxDef == nil || ctx.node == nil || ctx.node.TableDef == nil || ctx.node.Stats == nil {
 		return nil
 	}
@@ -4263,11 +4301,7 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 	if numKeyParts <= 0 {
 		return nil
 	}
-	cardLimit := float64(GetInFilterCardLimitOnPK(
-		ctx.builder.compCtx.GetProcess().GetService(), ctx.node.Stats.TableCnt,
-	))
 	filterIdx := make([]int32, 0, numKeyParts)
-	usePartialIndex := false
 	for partPos := 0; partPos < numKeyParts; partPos++ {
 		colPos, ok := ctx.node.TableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[partPos])]
 		if !ok || colPos < 0 || int(colPos) >= len(ctx.equalFilters) {
@@ -4280,6 +4314,20 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 			break
 		}
 		filterIdx = append(filterIdx, matchedFilter)
+	}
+	return filterIdx
+}
+
+func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, ignoreStats bool) []int32 {
+	filterIdx := ctx.matchLeadingEqualityBackfill(idxDef)
+	if len(filterIdx) == 0 {
+		return nil
+	}
+	cardLimit := float64(GetInFilterCardLimitOnPK(
+		ctx.builder.compCtx.GetProcess().GetService(), ctx.node.Stats.TableCnt,
+	))
+	usePartialIndex := false
+	for _, matchedFilter := range filterIdx {
 		filter := ctx.node.FilterList[matchedFilter]
 		if ignoreStats || (filter.Selectivity <= InFilterSelectivityLimit && ctx.node.Stats.TableCnt*filter.Selectivity <= cardLimit) {
 			usePartialIndex = true
@@ -4289,6 +4337,15 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 		return nil
 	}
 	return filterIdx
+}
+
+// matchDeferredPrefixBackfill exposes a non-unique leading equality candidate
+// that the legacy selectivity gate rejected before candidate construction.
+func (ctx *encodedRegularIndexCostContext) matchDeferredPrefixBackfill(idxDef *IndexDef) []int32 {
+	if idxDef == nil || idxDef.Unique || len(idxDef.Parts) < 2 {
+		return nil
+	}
+	return ctx.matchLeadingEqualityBackfill(idxDef)
 }
 
 // matchUniqueKeySet recognizes one finite IN dimension together with equality

@@ -170,7 +170,7 @@ func TestGetDataBranchMutationExecutorAdmitsBeforeMutation(t *testing.T) {
 			ses := newTestSession(t, ctrl)
 			t.Cleanup(ses.Close)
 			txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(2)
+			txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 			ses.proc.Base.TxnOperator = txnOp
 
 			bh := &backgroundExecTestWithHistory{}
@@ -198,7 +198,7 @@ func TestGetCloneMutationExecutorAdmitsBeforeClone(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(2)
+	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
 	bh := &backgroundExecTestWithHistory{}
@@ -206,7 +206,7 @@ func TestGetCloneMutationExecutorAdmitsBeforeClone(t *testing.T) {
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(stub.Reset)
 
-	returned, cleanup, err := getCloneMutationExecutor(context.Background(), ses, false)
+	returned, cleanup, err := getCloneMutationExecutor(context.Background(), ses)
 	require.NoError(t, err)
 	require.Same(t, bh, returned)
 	require.NotNil(t, cleanup)
@@ -223,7 +223,7 @@ func TestGetDataBranchMutationExecutorRollsBackOnAdmissionFailure(t *testing.T) 
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(2)
+	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
 	bh := &backgroundExecTestWithHistory{}

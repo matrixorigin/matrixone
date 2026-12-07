@@ -78,7 +78,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 			bh := &backgroundExecTest{}
 			bh.init()
 			bh.sql2result["SELECT 1 FROM mo_catalog.mo_database"+spec+" WHERE datname = 'source_db' AND account_id = 7 LIMIT 1"] = newMrsForCheckDatabase([][]interface{}{{1}})
-			listSQL := buildTableInfoListSQL(database, "", ts, 7)
+			listSQL := buildTableInfoListSQL(database, "", timestamp.Timestamp{PhysicalTime: ts}, 7)
 			bh.sql2result[listSQL] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"child", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"parent", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
@@ -88,7 +88,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 				"child":  "create table source_db.child (id int primary key, parent_id int, foreign key (parent_id) references source_db.parent(id))",
 			} {
 				bh.sql2result["show create table `source_db`.`"+table+"`"+spec] = newMrsForRestoreStringRows([]string{"table", "sql"}, [][]interface{}{{table, ddl}})
-				bh.sql2result[buildTableInfoListSQL(database, table, ts, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{{table, "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
+				bh.sql2result[buildTableInfoListSQL(database, table, timestamp.Timestamp{PhysicalTime: ts}, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{{table, "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
 			}
 			bh.sql2result["select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"+spec+" where db_name = 'source_db'"] = newMrsForRestoreStringRows([]string{"db", "table", "ref_db", "ref_table"}, nil)
 			stmt := &tree.CloneDatabase{SrcDatabase: database, DstDatabase: "target_db"}

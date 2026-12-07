@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
@@ -29,6 +30,19 @@ const (
 
 type planReuseDecision struct {
 	valid, reusable bool
+}
+
+func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
+	switch stmt.(type) {
+	case *tree.ShowTables, *tree.ShowTableStatus:
+		// These rewrites embed the database route and publication table list.
+		// Rebind against the executing transaction and current publication
+		// authorization. A table version alone cannot validate these inputs.
+		// The AST identifies both forms even when WHERE produces a SELECT plan.
+		return false
+	default:
+		return planReuse(false, p, preparedLogicalPlan).reusable
+	}
 }
 
 // planReuse is the cache owner's policy for its three distinct reuse layers.

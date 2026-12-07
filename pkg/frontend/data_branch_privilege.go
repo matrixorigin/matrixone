@@ -539,7 +539,7 @@ func requireBranchReadOnTableName(
 		// Keep the historical relation used by the existing privilege probe, but
 		// avoid applying query scope validation to this synthetic statement. The
 		// DATA BRANCH endpoint validates the named snapshot against its relation.
-		normalized.AtTsExpr = newMoTimestampHint(operandSnapshot.TS.PhysicalTime)
+		normalized.AtTsExpr = newMoTimestampHint(*operandSnapshot.TS)
 	}
 	stmt := branchSelectForTableName(normalized)
 	compiler := ses.GetTxnCompileCtx()

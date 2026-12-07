@@ -2295,7 +2295,7 @@ func recreateTable(
 			tblInfo.tblName,
 			tblInfo.dbName,
 			tblInfo.tblName,
-			snapshotTs,
+			timestamp.Timestamp{PhysicalTime: snapshotTs},
 			curAccountID,
 			toAccountId,
 		)
@@ -2726,12 +2726,9 @@ func showFullTables(
 ) ([]*tableInfo, error) {
 
 	newCtx := ctx
-	ts := int64(0)
+	ts := snapshotTimestamp(snapshot)
 
 	if snapshot != nil {
-		if snapshot.TS != nil {
-			ts = snapshot.TS.PhysicalTime
-		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
 		}
@@ -2771,11 +2768,8 @@ func showFullTables(
 	return ans, nil
 }
 
-func buildTableInfoListSQL(dbName string, tblName string, ts int64, accountId uint32) string {
-	snapshotSpec := ""
-	if ts > 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", ts)
-	}
+func buildTableInfoListSQL(dbName string, tblName string, ts timestamp.Timestamp, accountId uint32) string {
+	snapshotSpec := moTimestampSQL(ts)
 	whereClause := buildTableInfoListWhereClause(dbName, tblName, accountId)
 	sql := fmt.Sprintf(
 		"select relname, case relkind when %s then 'VIEW' when %s then 'CLUSTER TABLE' else 'BASE TABLE' end as table_type, relkind, viewdef from %s.mo_tables%s where %s",
@@ -2885,7 +2879,7 @@ func getCreateSQLsForTableInfos(
 				}
 				return getCreateSequenceSQL(
 					sequenceCtx,
-					snapshotPhysicalTime(snapshot),
+					snapshotTimestamp(snapshot),
 					tblInfo.dbName,
 					tblInfo.tblName,
 					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
@@ -2900,28 +2894,18 @@ func getCreateSQLsForTableInfos(
 
 type restoreStringRows func(context.Context, string, ...uint64) ([][]string, error)
 
-func snapshotPhysicalTime(snapshot *plan.Snapshot) int64 {
-	if snapshot == nil || snapshot.TS == nil {
-		return 0
-	}
-	return snapshot.TS.PhysicalTime
-}
-
 func isSequence(tblInfo *tableInfo) bool {
 	return tblInfo != nil && tblInfo.relKind == catalog.SystemSequenceRel
 }
 
 func getCreateSequenceSQL(
 	ctx context.Context,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 	dbName string,
 	tblName string,
 	query restoreStringRows,
 ) (string, error) {
-	snapshotSpec := ""
-	if snapshotTS > 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 
 	typeSQL := fmt.Sprintf(
 		"select mo_show_visible_bin(atttyp, 2) from %s.mo_columns%s where att_database = %s and att_relname = %s and attname = %s",
@@ -3019,7 +3003,7 @@ func restoreSequence(
 	srcTblName string,
 	dstDBName string,
 	dstTblName string,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 	fromAccountID uint32,
 	toAccountID uint32,
 ) error {
@@ -3035,10 +3019,7 @@ func restoreSequence(
 		return err
 	}
 
-	snapshotSpec := ""
-	if snapshotTS > 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 	copySQL := fmt.Sprintf(
 		"insert into %s select * from %s%s",
 		dstName,
@@ -3196,7 +3177,7 @@ func getCreateDatabaseSql(ctx context.Context,
 	if err != nil {
 		return logicalRestoreDatabaseDefinition{}, err
 	}
-	definition.defaults, err = readDatabaseDefaultsForRestore(ctx, bh, dbName, accountId, snapshotTs)
+	definition.defaults, err = readDatabaseDefaultsForRestore(ctx, bh, dbName, accountId, timestamp.Timestamp{PhysicalTime: snapshotTs})
 	return definition, err
 }
 
@@ -3235,7 +3216,7 @@ func getCreateTableSql(
 		quoteIdentifierForSQL(dbName), quoteIdentifierForSQL(tblName))
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sql += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sql += moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
@@ -3325,7 +3306,7 @@ func getFkDeps(
 	sql := "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sql += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sql += moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
