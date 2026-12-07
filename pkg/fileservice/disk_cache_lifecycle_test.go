@@ -107,8 +107,21 @@ func (l *notifyingDiskCacheLocker) Unlock() {
 
 func installNotifyingDiskCacheLocker(cache *DiskCache) *notifyingDiskCacheLocker {
 	locker := &notifyingDiskCacheLocker{unlocked: make(chan struct{}, 16)}
-	cache.updatingPaths.Cond = sync.NewCond(locker)
+	for i := range cache.updatingPaths {
+		cache.updatingPaths[i].cond = sync.Cond{L: locker}
+	}
 	return locker
+}
+
+func activeDiskCacheReadGenerations(cache *DiskCache) int {
+	total := 0
+	for i := range cache.updatingPaths {
+		shard := &cache.updatingPaths[i]
+		shard.cond.L.Lock()
+		total += len(shard.readGenerations)
+		shard.cond.L.Unlock()
+	}
+	return total
 }
 
 func requireDiskCacheUnlock(t *testing.T, locker *notifyingDiskCacheLocker) {
@@ -512,10 +525,7 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 			require.False(t, cache.cache.Contains(diskPath))
 			_, err = os.Stat(diskPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
-			cache.updatingPaths.L.Lock()
-			activeReadGenerations := len(cache.updatingPaths.readGenerations)
-			cache.updatingPaths.L.Unlock()
-			require.Zero(t, activeReadGenerations)
+			require.Zero(t, activeDiskCacheReadGenerations(cache))
 		})
 	}
 }
@@ -609,10 +619,7 @@ func TestDiskCacheCurrentReaderReindexesUntrackedPath(t *testing.T) {
 	require.True(t, cache.cache.Contains(diskPath))
 	_, err := os.Stat(diskPath)
 	require.NoError(t, err)
-	cache.updatingPaths.L.Lock()
-	activeReadGenerations := len(cache.updatingPaths.readGenerations)
-	cache.updatingPaths.L.Unlock()
-	require.Zero(t, activeReadGenerations)
+	require.Zero(t, activeDiskCacheReadGenerations(cache))
 }
 
 func TestDiskCacheCompletedOwnerCannotReleaseNextGeneration(t *testing.T) {
