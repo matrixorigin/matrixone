@@ -678,3 +678,93 @@ func TestPropertyGraphPitrSkipsReferencedDatabase(t *testing.T) {
 		require.Equal(t, []string{"org_graph|" + pgOrgGraphStored}, pgRows(t, ctx, conn, pgGraphs(master)))
 	})
 }
+
+// A prepared CREATE or DROP PROPERTY GRAPH is bound again when it is executed.
+// What binding finds, whether the declaration fits its tables and whether a
+// persistent graph of the name exists, can be changed by another session
+// without changing anything the prepared plan depends on.
+func TestPropertyGraphPreparedDDLRebinds(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database = "pgq_prepared_ddl"
+		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port)
+		conn, other := pgOpen(t, ctx, dsn), pgOpen(t, ctx, dsn)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
+		pgExec(t, ctx, conn, "create database "+database, "use "+database, pgEmployeeTable)
+		pgExec(t, ctx, other, "use "+database)
+
+		// The element table is dropped by another session after PREPARE.
+		pgExec(t, ctx, conn, "prepare make_graph from '"+strings.Join(strings.Fields(pgOrgGraph), " ")+"'")
+		pgExec(t, ctx, other, "drop table employee")
+		_, err = conn.ExecContext(ctx, "execute make_graph")
+		require.ErrorContains(t, err, "employee")
+		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(database)), "an invalid graph was not created")
+		pgExec(t, ctx, other, pgEmployeeTable)
+		pgExec(t, ctx, conn, "execute make_graph")
+		require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+		pgExec(t, ctx, conn, "drop property graph org_graph")
+
+		// DROP is prepared while the session has a temporary table of the
+		// graph's name and no graph exists; another session then creates it.
+		pgExec(t, ctx, conn, "create temporary table org_graph (id int)",
+			"prepare drop_graph from 'drop property graph if exists org_graph'")
+		pgExec(t, ctx, other, pgOrgGraph)
+		require.Len(t, pgRows(t, ctx, other, pgGraphs(database)), 1)
+		pgExec(t, ctx, conn, "execute drop_graph")
+		require.Empty(t, pgRows(t, ctx, other, pgGraphs(database)), "the persistent graph was dropped")
+		require.Equal(t, []string{"0"}, pgRows(t, ctx, conn, "select count(*) from org_graph"), "the temporary table is still there")
+	})
+}
+
+// A restore recreates a graph as the user and role that created it, as it does
+// a table or a view, whoever runs the restore.
+func TestPropertyGraphRestoreKeepsCreatorAndOwner(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		const database, role, user, password = "pgq_owner", "pgq_owner_role", "pgq_owner_user", "PgqOwner01"
+		const snapshot, pitr = "pgq_owner_snap", "pgq_owner_pitr"
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		admin := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists "+snapshot, "drop pitr if exists "+pitr,
+			"drop user if exists "+user, "drop role if exists "+role, "drop database if exists "+database)
+		pgExec(t, ctx, admin, "create database "+database, "use "+database, pgEmployeeTable,
+			"create role "+role, "create user "+user+" identified by '"+password+"' default role "+role,
+			"grant connect on account * to "+role,
+			"grant create view, drop view, show tables on database "+database+" to "+role,
+			"grant select on table "+database+".employee to "+role)
+		creator := pgOpen(t, ctx, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
+		pgExec(t, ctx, creator, pgOrgGraph)
+
+		const identity = "select cast(creator as char), cast(owner as char) from mo_catalog.mo_tables where reldatabase = '" + database + "' and relname = 'org_graph'"
+		created := pgRows(t, ctx, admin, identity)
+		require.Len(t, created, 1)
+		adminIdentity := pgRows(t, ctx, admin, "select cast(creator as char), cast(owner as char) from mo_catalog.mo_tables where reldatabase = '"+database+"' and relname = 'employee'")
+		require.NotEqual(t, adminIdentity, created, "the graph was created by another user and role than the administrator")
+		visible := func(phase string) {
+			t.Helper()
+			require.Equal(t, created, pgRows(t, ctx, admin, identity), phase)
+			require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, creator, "show property graphs from "+database), phase)
+		}
+
+		pgExec(t, ctx, admin, "create snapshot "+snapshot+" for database "+database, "create pitr "+pitr+" for database "+database+" range 1 'h'")
+		// PITR timestamps have a precision of one second.
+		var previous, at string
+		const clock = "select date_format(current_timestamp(6), '%Y-%m-%d %H:%i:%s')"
+		require.NoError(t, admin.QueryRowContext(ctx, clock).Scan(&previous))
+		require.Eventually(t, func() bool {
+			err := admin.QueryRowContext(ctx, clock).Scan(&at)
+			return err == nil && at != previous
+		}, 5*time.Second, 20*time.Millisecond)
+
+		pgExec(t, ctx, admin, "restore database "+database+" {snapshot='"+snapshot+"'}")
+		visible("database snapshot")
+		pgExec(t, ctx, admin, "drop property graph "+database+".org_graph", "restore database "+database+" from pitr "+pitr+" '"+at+"'")
+		visible("database PITR")
+	})
+}

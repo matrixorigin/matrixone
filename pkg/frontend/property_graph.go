@@ -84,6 +84,45 @@ func bindPropertyGraphGrant(ctx context.Context, ses *Session, stmt tree.Stateme
 	if len(rows) == 0 {
 		return moerr.NewInvalidInputf(ctx, "unknown property graph %s.%s", database, level.TabName)
 	}
+	// This read is outside the privilege transaction and only gives an early
+	// error. The level carries the expected kind, and the privilege handler
+	// checks it again on the relation it has locked.
+	level.PropertyGraph = true
 	*objType = tree.OBJECT_TYPE_TABLE
 	return nil
+}
+
+// requireLockedPropertyGraph checks that the relation a GRANT or REVOKE ... ON
+// PROPERTY GRAPH has locked is a property graph. The name was a graph when the
+// statement was bound, but it can have been dropped and reused for a table
+// since; without this check the statement would then grant or revoke SELECT on
+// that table's rows. bh is the privilege transaction, which holds the
+// relation's lock until it commits.
+func requireLockedPropertyGraph(ctx context.Context, bh BackgroundExec, database, name string, logicalID int64) error {
+	sql, err := lockedGrantRelationSQL(ctx, database, name, logicalID)
+	if err != nil {
+		return err
+	}
+	rows, err := getStringColsList(ctx, bh, sql, 1)
+	if err != nil {
+		return err
+	}
+	if len(rows) != 1 || rows[0][0] != catalog.SystemGraphRel {
+		return moerr.NewInvalidInputf(ctx, "unknown property graph %s.%s", database, name)
+	}
+	return nil
+}
+
+// propertyGraphLevelDatabase returns the database of a level that names a
+// relation ON PROPERTY GRAPH, and whether the level does.
+func propertyGraphLevelDatabase(ses FeSession, pl tree.PrivilegeLevel) (string, bool) {
+	switch {
+	case !pl.PropertyGraph:
+		return "", false
+	case pl.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE:
+		return pl.DbName, true
+	case pl.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE:
+		return ses.GetDatabaseName(), true
+	}
+	return "", false
 }

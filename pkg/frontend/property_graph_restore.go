@@ -77,7 +77,15 @@ func replayPropertyGraphs(ctx context.Context, bh BackgroundExec, toAccount uint
 		if err := bh.Exec(toCtx, useDatabaseSQL(database(g.database))); err != nil {
 			return err
 		}
-		if err := bh.Exec(toCtx, head+"if not exists "+g.declaration[len(head):]); err != nil {
+		// A restore recreates the graph as the user and role that created it,
+		// as it does a table or a view; the engine records them as creator
+		// and owner. A clone carries no historical identity and creates the
+		// graph as its caller.
+		createCtx, err := restoreDDLContext(toCtx, g.database, g.name)
+		if err != nil {
+			return err
+		}
+		if err = bh.Exec(createCtx, head+"if not exists "+g.declaration[len(head):]); err != nil {
 			return err
 		}
 	}

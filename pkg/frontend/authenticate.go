@@ -5510,6 +5510,11 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 	if err != nil {
 		return err
 	}
+	if database, graph := propertyGraphLevelDatabase(ses, *rp.Level); graph {
+		if err = requireLockedPropertyGraph(ctx, bh, database, rp.Level.TabName, objId); err != nil {
+			return err
+		}
+	}
 
 	// step 3: delete the granted privilege
 	for _, privType = range checkedPrivilegeTypes {
@@ -6029,6 +6034,11 @@ func checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx context.Context, ses 
 		}
 		if err = checkLockedGrantRelation(ctx, bh, dbName, pl.TabName, objID); err != nil {
 			return 0, 0, err
+		}
+		if _, graph := propertyGraphLevelDatabase(ses, pl); graph {
+			if err = requireLockedPropertyGraph(ctx, bh, dbName, pl.TabName, objID); err != nil {
+				return 0, 0, err
+			}
 		}
 	}
 	if err == nil || ot != tree.OBJECT_TYPE_TABLE || !isMissingPrivilegeObjectError(err) ||

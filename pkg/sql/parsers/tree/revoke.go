@@ -136,6 +136,10 @@ type PrivilegeLevel struct {
 	DbName      string
 	TabName     string
 	RoutineName string
+	// PropertyGraph is set when the statement named the relation ON PROPERTY
+	// GRAPH. The grant is then a table grant, and the relation that is locked
+	// for it must be a property graph.
+	PropertyGraph bool
 }
 
 func (node *PrivilegeLevel) Format(ctx *FmtCtx) {
