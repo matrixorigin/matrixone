@@ -248,10 +248,6 @@ var supportedAggInNewFramework = []FuncNew{
 			if inputs[0].Oid == types.T_any {
 				return newCheckResultWithCast(0, []types.Type{types.T_text.ToType()})
 			}
-			switch inputs[0].Oid {
-			case types.T_binary, types.T_varbinary, types.T_blob:
-				return newCheckResultWithFailure(failedAggParametersWrong)
-			}
 			if widened, ok := jsonAggWidenedType(inputs[0]); ok {
 				return newCheckResultWithCast(0, []types.Type{widened})
 			}
@@ -287,10 +283,6 @@ var supportedAggInNewFramework = []FuncNew{
 				// conventional numeric-key compatibility set.
 				key = types.T_varchar.ToType()
 			case !key.Oid.IsMySQLString():
-				return newCheckResultWithFailure(failedAggParametersWrong)
-			}
-			switch val.Oid {
-			case types.T_binary, types.T_varbinary, types.T_blob:
 				return newCheckResultWithFailure(failedAggParametersWrong)
 			}
 			if widened, ok := jsonAggWidenedType(val); ok {
@@ -912,6 +904,7 @@ var SumSupportedTypes = []types.T{
 }
 
 var MinMaxSupportedTypes = []types.T{
+	types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 	types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 	types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 	types.T_float32, types.T_float64,
@@ -927,6 +920,7 @@ var MinMaxSupportedTypes = []types.T{
 }
 
 var AnyValueSupportedTypes = []types.T{
+	types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 	types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 	types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 	types.T_float32, types.T_float64,
@@ -976,14 +970,18 @@ var BitOpsReturnType = func(typs []types.Type) types.Type {
 	return types.T_uint64.ToType()
 }
 
-// jsonAggWidenedType maps bf16/float16/float8/float4 to float32 and vecf8/vecf4 to vecf32
-// of the same dimension, the types the JSON aggregates render; ok is false otherwise.
+// jsonAggWidenedType maps bf16/float16/float8/float4 to float32, vecf8/vecf4 to vecf32
+// of the same dimension and a RuneX to the CHAR / VARCHAR it stands for: the types the
+// JSON aggregates render. ok is false otherwise.
 func jsonAggWidenedType(t types.Type) (types.Type, bool) {
 	switch {
 	case t.Oid.IsLowPrecisionFloat():
 		return types.T_float32.ToType(), true
 	case t.Oid.IsBlockScaledArray():
 		return types.New(types.T_array_float32, t.Width, 0), true
+	case t.Oid.IsRune():
+		// a RuneX is aggregated as the CHAR / VARCHAR it stores
+		return t.RuneStringType(), true
 	}
 	return t, false
 }

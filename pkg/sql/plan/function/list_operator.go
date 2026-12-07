@@ -62,6 +62,9 @@ func integerComparisonDomain(inputs []types.Type) (types.Type, bool) {
 }
 
 func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	if left.Oid.IsRune() || right.Oid.IsRune() {
+		return runeComparisonTypes(left, right)
+	}
 	if left.Oid.IsArray() && right.Oid.IsArray() && left.Oid != right.Oid {
 		if target, _, ok := commonVectorType([]types.Type{left, right}); ok {
 			return true, target, target
@@ -1345,6 +1348,46 @@ var supportedOperators = []FuncNew{
 					return newOpOperatorFixedIn[types.Float4]().operatorIn
 				},
 			},
+			{
+				overloadId: 107,
+				args:       []types.T{types.T_rune1, types.T_rune1},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune1]().operatorIn
+				},
+			},
+			{
+				overloadId: 108,
+				args:       []types.T{types.T_rune2, types.T_rune2},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune2]().operatorIn
+				},
+			},
+			{
+				overloadId: 109,
+				args:       []types.T{types.T_rune3, types.T_rune3},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune3]().operatorIn
+				},
+			},
+			{
+				overloadId: 110,
+				args:       []types.T{types.T_rune4, types.T_rune4},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune4]().operatorIn
+				},
+			},
 		},
 	},
 
@@ -1667,6 +1710,46 @@ var supportedOperators = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newOpOperatorFixedIn[types.Float4]().operatorNotIn
+				},
+			},
+			{
+				overloadId: 107,
+				args:       []types.T{types.T_rune1, types.T_rune1},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune1]().operatorNotIn
+				},
+			},
+			{
+				overloadId: 108,
+				args:       []types.T{types.T_rune2, types.T_rune2},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune2]().operatorNotIn
+				},
+			},
+			{
+				overloadId: 109,
+				args:       []types.T{types.T_rune3, types.T_rune3},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune3]().operatorNotIn
+				},
+			},
+			{
+				overloadId: 110,
+				args:       []types.T{types.T_rune4, types.T_rune4},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return newOpOperatorFixedIn[types.Rune4]().operatorNotIn
 				},
 			},
 		},

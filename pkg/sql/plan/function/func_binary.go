@@ -8394,7 +8394,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				needleKey = types.CollationKeyOrOriginal(listType.Charset,
 					appendFindInSetSentinel(strBytes))
 			} else {
-				foldedNeedle = generalCILikeFold(strBytes)
+				foldedNeedle = appendGeneralCILikeFold(nil, strBytes)
 			}
 		}
 		position := uint64(0)
@@ -8456,7 +8456,7 @@ func findInSetMemberEqual(fold likeFoldMode, listType types.Type, member, needle
 		return bytes.Equal(types.CollationKeyOrOriginal(listType.Charset,
 			appendFindInSetSentinel(member)), needleKey)
 	}
-	return bytes.Equal(generalCILikeFold(member), foldedNeedle)
+	return bytes.Equal(appendGeneralCILikeFold(nil, member), foldedNeedle)
 }
 
 // appendFindInSetSentinel appends the weighted non-space character that

@@ -17,6 +17,7 @@ package output
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -38,6 +39,16 @@ type container struct {
 	blockStep     int
 	block         bool
 	cachedBatches []*batch.Batch
+
+	// padChar is sql_mode PAD_CHAR_TO_FULL_LENGTH, resolved (padResolved)
+	// on the first batch with a RuneX CHAR column, so a query without one
+	// never looks it up. Under it a RuneX CHAR column is sent as its padded
+	// text: padded is the view batch sent in its place, and paddedVecs the
+	// text vectors it owns, which stay valid until the next Call.
+	padResolved bool
+	padChar     bool
+	padded      *batch.Batch
+	paddedVecs  []*vector.Vector
 }
 
 type Output struct {
@@ -94,6 +105,11 @@ func (output *Output) WithBlock(block bool) *Output {
 	return output
 }
 
+// Blocking reports whether Output collects its input before sending it.
+func (output *Output) Blocking() bool {
+	return output.ctr.block
+}
+
 func (output *Output) Release() {
 	if output != nil {
 		reuse.Free[Output](output, nil)
@@ -105,6 +121,8 @@ func (output *Output) Reset(proc *process.Process, pipelineFailed bool, err erro
 		_ = output.Func(nil, nil)
 	}
 
+	output.freePadded(proc)
+	output.ctr.padResolved = false
 	if output.ctr.block {
 		output.ctr.currentIdx = 0
 		output.ctr.blockStep = stepCollect
@@ -113,6 +131,8 @@ func (output *Output) Reset(proc *process.Process, pipelineFailed bool, err erro
 }
 
 func (output *Output) Free(proc *process.Process, pipelineFailed bool, err error) {
+	output.freePadded(proc)
+	output.ctr.padded = nil
 	if output.ctr.block {
 		output.ctr.currentIdx = -1
 		output.ctr.blockStep = stepInValid
@@ -126,4 +146,11 @@ func (output *Output) cleanCachedBatch(proc *process.Process) {
 		bat.Clean(proc.Mp())
 	}
 	output.ctr.cachedBatches = output.ctr.cachedBatches[:0]
+}
+
+func (output *Output) freePadded(proc *process.Process) {
+	for _, vec := range output.ctr.paddedVecs {
+		vec.Free(proc.Mp())
+	}
+	output.ctr.paddedVecs = output.ctr.paddedVecs[:0]
 }

@@ -900,6 +900,7 @@ func (w *IvfflatSqlWriter) toIvfflatUpsert(upsert bool) ([]byte, error) {
 	coldefs := make([]string, 0, len(w.srcPos))
 	cnames := make([]string, 0, len(w.srcPos))
 	projCols := make([]string, 0, len(w.srcPos))
+	var pkMembers types.EnumMembers
 	for i := range w.srcPos {
 		typstr := sqlCastTypeName(w.srcType[i])
 		if i == 0 {
@@ -911,7 +912,14 @@ func (w *IvfflatSqlWriter) toIvfflatUpsert(upsert bool) ([]byte, error) {
 		if w.srcType[i].Oid == types.T_enum {
 			// Runtime types omit ENUM members; reconstruct the domain from the
 			// catalog-loaded source column, including SQL escaping of labels.
-			members := strings.Split(w.tabledef.Cols[w.srcPos[i]].Typ.Enumvalues, ",")
+			typ := w.tabledef.Cols[w.srcPos[i]].Typ
+			members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
+			if i == 0 {
+				pkMembers = append(types.EnumMembers(nil), members...)
+			}
 			for j, member := range members {
 				members[j] = sqlquote.String(member)
 			}
@@ -996,7 +1004,7 @@ func (w *IvfflatSqlWriter) toIvfflatUpsert(upsert bool) ([]byte, error) {
 		MaxBadRecords: w.maxBadRecords,
 		PKey:          w.tabledef.Pkey.PkeyColName,
 		PKeyType:      int32(w.pkType.Oid),
-		PKeyEnum:      w.tabledef.Cols[w.tabledef.Name2ColIndex[w.tabledef.Pkey.PkeyColName]].Typ.Enumvalues,
+		PKeyEnum:      pkMembers,
 		KeyPartType:   int32(w.partsType[0].Oid),
 	})
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -93,6 +94,28 @@ func buildCreateUniqueIndexDuplicateCheckSQL(dbName string, tableDef *plan.Table
 			indexSinglePartNeedsPhysicalKey(tableDef, indexDef),
 			withPKey,
 		)
+	}
+	// ENUM uniqueness is the stored ordinal. GROUP BY on the displayed label
+	// can collapse distinct members under a case-insensitive collation, even
+	// though the index and subsequent writes keep their ordinals separate.
+	hasEnum := false
+	for _, part := range indexDef.Parts {
+		name := catalog.ResolveAlias(part)
+		for _, col := range tableDef.Cols {
+			if col != nil && strings.EqualFold(col.Name, name) && col.Typ.Id == int32(types.T_enum) {
+				hasEnum = true
+				break
+			}
+		}
+		if hasEnum {
+			break
+		}
+	}
+	if hasEnum && len(indexDef.Parts) == 1 {
+		keyExpr = fmt.Sprintf("cast(%s as unsigned)", partsExpr)
+	} else if hasEnum && keyExpr == partsExpr {
+		// For a composite legacy index the stored key is the serialized tuple.
+		keyExpr = fmt.Sprintf("serial(%s)", partsExpr)
 	}
 	nullCheckExpr := buildUniqueIndexNullCheckExpr(indexDef.Parts, prefixLengths)
 	if keyExpr == partsExpr {

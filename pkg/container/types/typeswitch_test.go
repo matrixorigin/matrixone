@@ -62,6 +62,7 @@ var typeSwitchFamilies = []struct {
 	// row has the family's flag (traits_table.go).
 	{"decimal", oidHas(T.IsDecimal), nil},
 	{"temporal", oidHas(T.IsDateRelate), nil},
+	{"rune", oidHas(T.IsRune), nil},
 }
 
 var typeSwitchPredicateFamilies = map[string]string{
@@ -71,6 +72,7 @@ var typeSwitchPredicateFamilies = map[string]string{
 	"IsArrayRelate":       "vector",
 	"IsDecimal":           "decimal",
 	"IsDateRelate":        "temporal",
+	"IsRune":              "rune",
 }
 
 // oidByName maps the name of each T constant with an OidString to its value.

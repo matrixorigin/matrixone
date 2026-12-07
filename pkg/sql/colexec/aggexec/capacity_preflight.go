@@ -20,7 +20,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"time"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
@@ -2943,30 +2942,6 @@ func (e *bmpExecCommon) preflightBitmapMerge(
 	return e.applyBitmapPreflight(&targets, targetCount)
 }
 
-func accountedJSONValueSize(
-	vec *vector.Vector,
-	logicalRow int,
-	loc *time.Location,
-) (int, error) {
-	row, err := preflightPhysicalRow(vec, logicalRow)
-	if err != nil {
-		return 0, err
-	}
-	return jsonAggregateValueSize(vec, uint64(row), loc)
-}
-
-func accountedJSONArrayValueSize(
-	vec *vector.Vector,
-	logicalRow int,
-	loc *time.Location,
-) (int, error) {
-	row, err := preflightPhysicalRow(vec, logicalRow)
-	if err != nil {
-		return 0, err
-	}
-	return jsonArrayAggregateValueSize(vec, uint64(row), loc)
-}
-
 func addJSONArgumentCapacity(
 	base *aggExec,
 	needs *[hashmap.UnitLimit]argumentChunkCapacity,
@@ -3021,6 +2996,8 @@ func (exec *jsonArrayAggExec) PreflightBatchFill(
 	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
 		return err
 	}
+	encoder := jsonAggregateValueEncoder(vectors[0], exec.timeZone, true)
+	stride := jsonAggregateRowStride(vectors[0])
 	var needs [hashmap.UnitLimit]argumentChunkCapacity
 	needCount := 0
 	var progress [hashmap.UnitLimit]argumentTargetProgress
@@ -3029,7 +3006,8 @@ func (exec *jsonArrayAggExec) PreflightBatchFill(
 		if group == GroupNotMatched {
 			continue
 		}
-		valueSize, err := accountedJSONArrayValueSize(vectors[0], offset+i, exec.timeZone)
+		row := (offset + i) * stride
+		valueSize, err := encoder.Size(row)
 		if err != nil {
 			return err
 		}
@@ -3042,11 +3020,7 @@ func (exec *jsonArrayAggExec) PreflightBatchFill(
 				dst = dst[:5]
 				dst[0] = 1
 				binary.NativeEndian.PutUint32(dst[1:], uint32(valueSize))
-				row, err := preflightPhysicalRow(vectors[0], offset+i)
-				if err != nil {
-					return nil, err
-				}
-				return appendJSONArrayAggregateValue(dst, vectors[0], uint64(row), exec.timeZone)
+				return encoder.Append(dst, row)
 			})
 		if err != nil {
 			return err
@@ -3081,6 +3055,9 @@ func (exec *jsonObjectAggExec) PreflightBatchFill(
 	if err := validatePreflightVectors(vectors, offset, len(groups)); err != nil {
 		return err
 	}
+	encoder := jsonAggregateValueEncoder(vectors[1], exec.timeZone, false)
+	keyStride := jsonAggregateRowStride(vectors[0])
+	valueStride := jsonAggregateRowStride(vectors[1])
 	var needs [hashmap.UnitLimit]argumentChunkCapacity
 	needCount := 0
 	var progress [hashmap.UnitLimit]argumentTargetProgress
@@ -3089,10 +3066,8 @@ func (exec *jsonObjectAggExec) PreflightBatchFill(
 		if group == GroupNotMatched {
 			continue
 		}
-		keyRow, err := preflightPhysicalRow(vectors[0], offset+i)
-		if err != nil {
-			return err
-		}
+		logicalRow := offset + i
+		keyRow, valueRow := logicalRow*keyStride, logicalRow*valueStride
 		if vectors[0].IsNull(uint64(keyRow)) {
 			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
 		}
@@ -3100,7 +3075,7 @@ func (exec *jsonObjectAggExec) PreflightBatchFill(
 		if err != nil {
 			return err
 		}
-		valueSize, err := accountedJSONValueSize(vectors[1], offset+i, exec.timeZone)
+		valueSize, err := encoder.Size(valueRow)
 		if err != nil {
 			return err
 		}
@@ -3115,11 +3090,7 @@ func (exec *jsonObjectAggExec) PreflightBatchFill(
 				dst = dst[:valueHeader+5]
 				dst[valueHeader] = 1
 				binary.NativeEndian.PutUint32(dst[valueHeader+1:], uint32(valueSize))
-				row, err := preflightPhysicalRow(vectors[1], offset+i)
-				if err != nil {
-					return nil, err
-				}
-				return appendJSONAggregateValue(dst, vectors[1], uint64(row), exec.timeZone)
+				return encoder.Append(dst, valueRow)
 			})
 		if err != nil {
 			return err
