@@ -636,7 +636,12 @@ on its own streams: it has at most one.
     publishes nothing into the shared cache; that service's reads that take its bytes,
     including reads begun after the delete that join it, return the earlier bytes, and
     that service's own caches keep them as the per-service limit above says; the fill
-    publishes no index-file entry. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
+    publishes no index-file entry. A whole fill of that service begun after the delete that
+    knows the object's size from before it and takes all its bytes from such a fill reads
+    nothing from storage and publishes the deleted object into the shared cache, where
+    every service reads it until it is evicted (decision, 2026-12-07): a deleted index
+    object is removed only by GC once nothing references it, so no read asks for it again,
+    and the entry holds the object's only bytes. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
     writes nor reads object entries.
   - An object entry of the index-file cache is a whole immutable object whose name is never
     written again (decision, 2026-12-06): index objects are table objects, written once
