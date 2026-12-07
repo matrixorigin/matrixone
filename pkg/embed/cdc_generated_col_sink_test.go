@@ -37,6 +37,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// discoverGeneratedCDCTask removes only the production scanner's fixed wait
+// from value/replay witnesses. The task must have registered its real callback
+// (or already created a watermark through normal discovery), before we ask the
+// owning CN to scan its real catalog. No detector reset or private cluster is
+// needed. The original row, error, and durable watermark assertions still
+// prove pipeline behavior; a completed scan alone is never a success oracle.
+func discoverGeneratedCDCTask(t *testing.T, ctx context.Context, db *sql.DB, cnID, task string) {
+	t.Helper()
+	detector := cdc.GetTableDetector(cnID)
+	var id string
+	var watermarks int
+	readWatermarks := func() error {
+		return db.QueryRowContext(ctx, "SELECT COUNT(*) FROM mo_catalog.mo_cdc_watermark WHERE task_id=?", id).Scan(&watermarks)
+	}
+	require.Eventuallyf(t, func() bool {
+		if err := db.QueryRowContext(ctx, "SELECT task_id FROM mo_catalog.mo_cdc_task WHERE account_id=0 AND task_name=?", task).Scan(&id); err != nil {
+			return false
+		}
+		return readWatermarks() == nil && (watermarks > 0 || detector.IsTaskRegistered(id))
+	}, 45*time.Second, 100*time.Millisecond, "CDC task %s must register for table discovery", task)
+	if watermarks > 0 {
+		return
+	}
+	if err := cdc.RunTableDetectorScanForTest(cnID); err != nil {
+		// A normal scan may have completed/unregistered the task between
+		// the readiness observation and our scan. Accept that race only
+		// if the exact task's real watermark row now exists.
+		require.NoError(t, readWatermarks())
+		require.Positivef(t, watermarks, "CDC task %s: forced real scan failed: %v", task, err)
+	}
+}
+
 type genSinkRow struct {
 	id, a, g, gv, h int64
 	b, gs           string
@@ -118,6 +150,7 @@ func TestCDCGeneratedColumnMiddleSinkSnapshotAndIncremental(t *testing.T) {
 			"CREATE CDC cdc_gen_task '%s' 'matrixone' '%s' 'cdc_gen_src.t:cdc_gen_sink.t' {'Level'='table'}",
 			uri, uri)))
 		defer cleanupExec("drop cdc task", "DROP CDC TASK cdc_gen_task")()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_gen_task")
 
 		readGen := func() []genSinkRow {
 			rows, err := db.QueryContext(ctx, "SELECT id, a, g, b, ST_AsText(gs), gv, h FROM cdc_gen_sink.t ORDER BY id")
@@ -318,6 +351,7 @@ func TestCDCGeneratedColumnSameIDRenameFence(t *testing.T) {
 			"CREATE CDC cdc_gen_fence_task '%s' 'matrixone' '%s' 'cdc_gen_src2.t:cdc_gen_sink2.t' {'Level'='table'}",
 			uri, uri)))
 		defer cleanupExec("drop cdc task", "DROP CDC TASK cdc_gen_fence_task")()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_gen_fence_task")
 
 		readSink := func() (int, string) {
 			var b string
@@ -655,6 +689,7 @@ func TestCDCGeneratedColumnSameIDRenameFence(t *testing.T) {
 			"CREATE CDC cdc_gen_free_task '%s' 'matrixone' '%s' 'cdc_gen_src2.gfree:cdc_gen_sink2.gfree' {'Level'='table'}",
 			uri, uri)))
 		defer cleanupExec("drop free cdc task", "DROP CDC TASK cdc_gen_free_task")()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_gen_free_task")
 		require.Eventually(t, func() bool {
 			var w int
 			if err := db.QueryRowContext(ctx,
@@ -761,6 +796,7 @@ func TestCDCLowPrecisionGeneratedCopyAdmission(t *testing.T) {
 			return types.BuildTS(ts.PhysicalTime, uint32(ts.LogicalTime)), fmt.Sprintf("%d-%d", ts.PhysicalTime, ts.LogicalTime)
 		}
 		insertFenceTS, insertFenceText := lpFence()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_lp_task")
 		lpReadback := func(dbName string) (float64, float64, float64, float64, error) {
 			var gb, gh, g8, g4 float64
 			err := db.QueryRowContext(ctx,
@@ -927,6 +963,7 @@ func TestCDCMixedCaseOrdinaryNoFullAttachment(t *testing.T) {
 		}
 		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_mx_src.mx VALUES (7, 'mixed-case-a')"))
 		insertFenceTS, insertFenceText := mxCommitFence()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_mx_task")
 		require.Eventually(t, func() bool {
 			var v string
 			if err := db.QueryRowContext(ctx, "SELECT MyValue FROM cdc_mx_sink.mx WHERE MyId = 7").Scan(&v); err != nil {
@@ -1015,6 +1052,7 @@ func TestCDCSessionValueCopyAndNoFullSeedOracles(t *testing.T) {
 		require.NoError(t, tz2Err)
 		_, ins2Err := s2.ExecContext(ctx, "INSERT INTO cdc_val_src.tz (id, a) VALUES (2, 1709236800)")
 		require.NoError(t, ins2Err)
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_val_task")
 		var utcStored, plus8Stored string
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT d FROM cdc_val_src.tz WHERE id = 1").Scan(&utcStored))
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT d FROM cdc_val_src.tz WHERE id = 2").Scan(&plus8Stored))
@@ -1116,6 +1154,7 @@ func TestCDCSessionValueCopyAndNoFullSeedOracles(t *testing.T) {
 		}
 		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_val_src.nf (id, a) VALUES (900, 9)"))
 		insertFenceTS, insertFenceText := nfCommitFence()
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_val_nf_task")
 		var srcGen int
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT g FROM cdc_val_src.nf WHERE id = 900").Scan(&srcGen))
 		require.Equal(t, 10, srcGen, "the source must materialize the stored generated value")
@@ -1176,6 +1215,7 @@ func TestCDCSessionValueCopyAndNoFullSeedOracles(t *testing.T) {
 			uri, uri)))
 		defer cleanupExec("drop negative cdc task", "DROP CDC TASK cdc_val_neg_task")()
 		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_val_src.gneg VALUES (1, 5, 6)"))
+		discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), "cdc_val_neg_task")
 		gnegErr := func() string {
 			var msg string
 			_ = db.QueryRowContext(ctx,
@@ -1260,28 +1300,8 @@ func TestCDCRejectedRangeEndpointEquality(t *testing.T) {
 		"the typed witness must reject a commit strictly past the end")
 }
 
-// These replay witnesses need real task discovery and durable watermark
-// transitions, not the production detector's 15-second scan cadence. Keep
-// the shorter cadence on an exclusively owned CN generation: resetting the
-// shared detector would discard another fixture's subscriptions.
-func runCDCGeneratedReplayFixture(t *testing.T, fn func(Cluster)) {
-	t.Helper()
-	runCDCGenerationContract(t, 1, func(cluster Cluster) {
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cdc.ResetTableDetectorForTest(cn.ServiceID(), time.Second)
-		detector := cdc.GetTableDetector(cn.ServiceID())
-		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			require.NoError(t, detector.CloseAndWait(ctx))
-		}()
-		fn(cluster)
-	})
-}
-
 func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
-	runCDCGeneratedReplayFixture(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
@@ -1371,6 +1391,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 			return id
 		}
 		awaitTaskReady := func(task string) string {
+			discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), task)
 			t.Helper()
 			id := resolveTaskID(task)
 			require.Eventuallyf(t, func() bool {
@@ -1691,7 +1712,7 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 // and a fixed, warning-free TIME recomputation. The sink watermark must cover
 // the exact source transaction, not merely an arbitrary later read.
 func TestCDCGeneratedValueDomainReview(t *testing.T) {
-	runCDCGeneratedReplayFixture(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		port := int(cn.GetServiceConfig().CN.Frontend.Port)
@@ -1768,6 +1789,7 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				}
 				require.NoError(t, execSQL(ctx, db, fmt.Sprintf("CREATE CDC %s '%s' 'matrixone' '%s' '%s:%s' {'Level'='table','NoFull'='true'}", task, uri, uri, src, sink)))
 				defer cleanup(t, "DROP CDC TASK "+task)()
+				discoverGeneratedCDCTask(t, ctx, db, cn.ServiceID(), task)
 				watermark := func() string {
 					var v string
 					_ = db.QueryRowContext(ctx, "SELECT w.watermark FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=? AND w.db_name='cdc_domain_src' AND w.table_name=?", task, tc.name).Scan(&v)
