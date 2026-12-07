@@ -46,7 +46,7 @@ func TestCloneViewPlanningRestoresSessionOnError(t *testing.T) {
 			"publisher.v": {dbName: "publisher", tblName: "v", typ: view, createSql: "invalid view SQL"},
 		},
 	}
-	_, err := source.sortViews(ctx, ses, &backgroundExecTest{}, 42)
+	_, err := source.sortViews(ctx, ses, &backgroundExecTest{}, timestamp.Timestamp{PhysicalTime: 42})
 	require.Error(t, err)
 	require.Same(t, ctx, compCtx.GetContext())
 	require.Equal(t, "caller_database", compCtx.GetDatabase())
@@ -67,7 +67,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 			}
 			bh := &backgroundExecTest{}
 			bh.init()
-			bh.sql2result[buildTableInfoListSQL(database, "", ts, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
+			bh.sql2result[buildTableInfoListSQL(database, "", timestamp.Timestamp{PhysicalTime: ts}, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"child", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"parent", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 			})
@@ -76,7 +76,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 				"child":  "create table source_db.child (id int primary key, parent_id int, foreign key (parent_id) references source_db.parent(id))",
 			} {
 				bh.sql2result["show create table `source_db`.`"+table+"`"+spec] = newMrsForRestoreStringRows([]string{"table", "sql"}, [][]interface{}{{table, ddl}})
-				bh.sql2result[buildTableInfoListSQL(database, table, ts, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{{table, "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
+				bh.sql2result[buildTableInfoListSQL(database, table, timestamp.Timestamp{PhysicalTime: ts}, 7)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{{table, "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
 			}
 			fkSQL := "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys" + spec + " where db_name = 'source_db'"
 			bh.sql2result[fkSQL] = newMrsForRestoreStringRows([]string{"db", "table", "ref_db", "ref_table"}, [][]interface{}{

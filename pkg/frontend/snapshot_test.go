@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -291,7 +292,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, uint32(sysAccountID))+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -321,7 +322,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 		bh.sql2result[fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {snapshot = '%s'} where datname = '%s' and account_id = 0", snapshotName, dbName)] =
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
-		bh.sql2result[buildTableInfoListSQL(dbName, tblName, snapshotTs, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: snapshotTs}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{tblName, "BASE TABLE", catalog.SystemExternalRel}})
 		bh.sql2result[fmt.Sprintf("show create table `%s`.`%s` {MO_TS = %d}", dbName, tblName, snapshotTs)] =
 			newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create external table hive_ext (id int)"}})
@@ -347,7 +348,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, toAccount)+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -379,7 +380,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, uint32(sysAccountID))+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -410,7 +411,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 
 		bh.sql2result[fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0", ts, dbName)] =
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
-		bh.sql2result[buildTableInfoListSQL(dbName, tblName, ts, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{tblName, "BASE TABLE", catalog.SystemExternalRel}})
 		bh.sql2result[fmt.Sprintf("show create table `%s`.`%s` {MO_TS = %d}", dbName, tblName, ts)] =
 			newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create external table hive_ext (id int)"}})
@@ -453,7 +454,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 func TestBuildTableInfoListSQLEscapesLiterals(t *testing.T) {
 	for _, tableName := range []string{"tbl'name", "a_b", "a%b", `child\fk`} {
 		t.Run(tableName, func(t *testing.T) {
-			sql := buildTableInfoListSQL("db'name", tableName, 0, uint32(sysAccountID))
+			sql := buildTableInfoListSQL("db'name", tableName, timestamp.Timestamp{}, uint32(sysAccountID))
 			if !strings.Contains(sql, "reldatabase = 'db''name'") {
 				t.Fatalf("database name was not escaped in SQL: %s", sql)
 			}
@@ -491,7 +492,7 @@ func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 		toAccount   = uint32(20)
 	)
 
-	bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+	bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 		newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"base_t", "BASE TABLE", "r"},
 			{"aff01", "BASE TABLE", "r"},
@@ -530,7 +531,7 @@ func TestGetTableInfosFromTSReturnsCreateTableErrors(t *testing.T) {
 
 	createTableSQL := fmt.Sprintf("show create table `%s`.`aff01` {MO_TS = %d}", dbName, snapshotTs)
 	createTableErr := moerr.NewInternalError(ctx, "failed to read create table")
-	bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+	bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 		newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"aff01", "BASE TABLE", "r"},
 		})

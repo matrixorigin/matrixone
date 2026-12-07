@@ -607,7 +607,7 @@ func dataBranchCreateDatabase(
 		return
 	}
 
-	privateWorkspace := deferred != nil && !ses.proc.GetTxnOperator().TxnOptions().ByBegin
+	privateWorkspace := deferred != nil && !ses.GetTxnHandler().InMultiStmtTransactionMode()
 	if source, err = collectCloneDatabaseSource(execCtx.reqCtx, ses, bh, &stmt.CloneDatabase, privateWorkspace); err != nil {
 		return
 	}
