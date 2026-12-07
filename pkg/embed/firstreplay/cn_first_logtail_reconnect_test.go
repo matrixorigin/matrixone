@@ -142,7 +142,7 @@ func TestCNFirstReplayDisconnect(t *testing.T) {
 		admissionCtx, cancel = context.WithDeadline(admissionCtx, deadline.Add(-reserve))
 		defer cancel()
 	}
-	admission, err = clusteradmission.Acquire(admissionCtx)
+	admission, err = clusteradmission.AcquireExclusive(admissionCtx)
 	require.NoError(t, err, "acquire test cluster admission")
 	c, err = embed.NewCluster(embed.WithTesting(), embed.WithDataPath(dataPath), embed.WithCNCount(1))
 	require.NoError(t, err)
