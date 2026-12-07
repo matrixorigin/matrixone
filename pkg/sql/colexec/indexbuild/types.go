@@ -52,7 +52,7 @@ type container struct {
 type IndexBuild struct {
 	ctr                     container
 	RuntimeFilterSpec       *plan.RuntimeFilterSpec
-	skipHotPrefix           bool
+	skipStat                string
 	allocationAccount       *mpool.AllocationAccount
 	runtimeFilterAllocation *mpool.AccountBinding
 	vm.OperatorBase
@@ -135,7 +135,7 @@ func (indexBuild *IndexBuild) Reset(proc *process.Process, pipelineFailed bool, 
 	runtimeSucceed := indexBuild.ctr.state > HandleRuntimeFilter
 
 	if !indexBuild.ctr.runtimeFilterDone {
-		if indexBuild.skipHotPrefix {
+		if indexBuild.skipStat != "" {
 			indexBuild.ctr.sendRuntimeFilterPass(indexBuild.RuntimeFilterSpec, proc)
 		} else if !runtimeSucceed && (pipelineFailed || err != nil) {
 			message.FinalizeRuntimeFilterOnBuildError(
@@ -147,7 +147,7 @@ func (indexBuild *IndexBuild) Reset(proc *process.Process, pipelineFailed bool, 
 		indexBuild.ctr.runtimeFilterDone =
 			indexBuild.RuntimeFilterSpec != nil
 	}
-	indexBuild.skipHotPrefix = false
+	indexBuild.skipStat = ""
 	indexBuild.ctr.state = ReceiveBatch
 	indexBuild.ctr.runtimeFilterUsable = false
 	if indexBuild.ctr.buf != nil {

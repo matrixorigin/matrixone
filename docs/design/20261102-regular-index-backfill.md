@@ -71,4 +71,14 @@ cannot establish overflow; run the ordinary build. This is a performance
 decision, not a source of rows. No I/O or per-key cache is added; prepared
 executions make a fresh decision from their own values.
 
+A session's `sql_select_limit` is applied after costing. For a direct
+streaming SELECT with a session cap below the optional filter's capacity,
+let the base predicate run without first building that filter. Do not do this
+for aggregates, sorts, or SQL_CALC_FOUND_ROWS, where an output limit does not
+bound the input work. This favors early matches; it does not make a sparse
+capped scan cheap. An unlimited sparse lookup keeps the indexed path.
+Changing the session cap must not reuse a parameter-specialized pipeline
+compiled with the previous cap; keep the prepared handle and replace the
+affected pipeline on its next execution.
+
 Validation compares ordinary backfill with a pruned base scan in the planner and exercises AUTO, FORCE and IGNORE on flushed narrow and wide tables. It checks the result independently of elapsed time and uses the ordered clustered case as a positive control.

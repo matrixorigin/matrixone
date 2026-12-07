@@ -562,7 +562,7 @@ func TestIndexBuildResetOnBuildErrorFailsOpen(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-func TestIndexBuildSkipsHotPrefixWithPassAndResets(t *testing.T) {
+func TestIndexBuildOptionalSkipSendsPassAndResets(t *testing.T) {
 	proc := indexBuildTestProcess(t)
 	spec := indexBuildRawSpec(109, 16, types.T_int32.ToType())
 	arg := NewArgument()
@@ -575,34 +575,53 @@ func TestIndexBuildSkipsHotPrefixWithPassAndResets(t *testing.T) {
 	arg.AppendChild(child)
 	require.NoError(t, child.Prepare(proc))
 
-	spec.MustApply = true
-	require.False(t, arg.SkipHotPrefix())
-	spec.MustApply = false
-	require.True(t, arg.SkipHotPrefix())
-	prepareIndexBuild(t, arg, proc)
-	result, err := vm.Exec(arg, proc)
-	require.NoError(t, err)
-	require.Equal(t, vm.ExecStop, result.Status)
-	require.Equal(t, int64(1), arg.OpAnalyzer.GetOpStats().ExtraStats["IndexBuildHotPrefixSkips"])
+	const hotStat, sessionStat = "IndexBuildHotPrefixSkips", "IndexBuildSessionLimitSkips"
+	for _, tc := range []struct {
+		name, stat, otherStat string
+		arm                   func() bool
+	}{
+		{"hot prefix", hotStat, sessionStat, arg.SkipHotPrefix},
+		{"session limit", sessionStat, hotStat, arg.SkipForSessionLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				spec.MustApply = false
+				arg.Reset(proc, false, nil)
+				proc.GetMessageBoard().Reset()
+			})
+			spec.MustApply = true
+			require.False(t, tc.arm())
+			spec.MustApply = false
+			require.True(t, tc.arm())
+			prepareIndexBuild(t, arg, proc)
+			result, err := vm.Exec(arg, proc)
+			require.NoError(t, err)
+			require.Equal(t, vm.ExecStop, result.Status)
+			stats := arg.OpAnalyzer.GetOpStats().ExtraStats
+			require.Equal(t, int64(1), stats[tc.stat])
+			require.NotContains(t, stats, tc.otherStat)
 
-	arg.Reset(proc, false, nil)
-	arg.Reset(proc, false, nil)
-	rt := receiveIndexBuildRuntimeFilter(t, proc, spec.Tag)
-	require.Equal(t, int32(message.RuntimeFilter_PASS), rt.Typ)
-	require.Empty(t, rt.Data)
-	proc.GetMessageBoard().Reset()
+			arg.Reset(proc, false, nil)
+			arg.Reset(proc, false, nil)
+			rt := receiveIndexBuildRuntimeFilter(t, proc, spec.Tag)
+			require.Equal(t, int32(message.RuntimeFilter_PASS), rt.Typ)
+			require.Zero(t, rt.Card)
+			require.Empty(t, rt.Data)
+			proc.GetMessageBoard().Reset()
 
-	require.NoError(t, arg.Prepare(proc))
-	_, err = vm.Exec(arg, proc)
-	require.ErrorIs(t, err, child.err, "next execution must run the ordinary build")
-	arg.Reset(proc, true, err)
-	proc.GetMessageBoard().Reset()
+			require.NoError(t, arg.Prepare(proc))
+			_, err = vm.Exec(arg, proc)
+			require.ErrorIs(t, err, child.err, "next execution must run the ordinary build")
+			arg.Reset(proc, true, err)
+			proc.GetMessageBoard().Reset()
 
-	require.True(t, arg.SkipHotPrefix())
-	arg.Reset(proc, false, nil)
-	arg.Reset(proc, false, nil)
-	rt = receiveIndexBuildRuntimeFilter(t, proc, spec.Tag)
-	require.Equal(t, int32(message.RuntimeFilter_PASS), rt.Typ, "stop before Prepare must not send DROP")
+			require.True(t, tc.arm())
+			arg.Reset(proc, false, nil)
+			arg.Reset(proc, false, nil)
+			rt = receiveIndexBuildRuntimeFilter(t, proc, spec.Tag)
+			require.Equal(t, int32(message.RuntimeFilter_PASS), rt.Typ, "stop before Prepare must not send DROP")
+		})
+	}
 }
 
 func TestIndexBuildCallErrorUnblocksRuntimeFilterBeforeReset(t *testing.T) {

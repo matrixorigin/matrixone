@@ -32,7 +32,7 @@ type cachedIndexPrefixReader interface {
 // Only the direct local producer can skip its scan without skipping pipeline
 // edges or racing another runtime-filter producer. The marked plan keeps the
 // original base predicate, so its optional PK filter can safely pass all rows.
-func (s *Scope) skipHotSelectiveInBackfill(c *Compile) bool {
+func (s *Scope) skipSelectiveInBackfill(c *Compile) bool {
 	src := s.DataSource
 	if src == nil || src.node.GetExtraOptions() != plan2.SelectiveInBackfillOption ||
 		s.IsRemote || !s.ipAddrMatch(c.addr) || s.NodeInfo.CNCNT != 1 ||
@@ -52,12 +52,15 @@ func (s *Scope) skipHotSelectiveInBackfill(c *Compile) bool {
 	if spec == nil || spec.MustApply || spec.UseMembershipFilter || spec.UpperLimit <= 0 {
 		return false
 	}
-	rel, ok := src.Rel.(cachedIndexPrefixReader)
-	if !ok {
-		return false
-	}
 	ctx := s.readerContext(c)
 	if ctx == nil || context.Cause(ctx) != nil {
+		return false
+	}
+	if c.sessionLimitSkipsSelectiveIn(src.node, spec.UpperLimit) {
+		return build.SkipForSessionLimit()
+	}
+	rel, ok := src.Rel.(cachedIndexPrefixReader)
+	if !ok {
 		return false
 	}
 	var prefixes vector.Vector
@@ -66,6 +69,44 @@ func (s *Scope) skipHotSelectiveInBackfill(c *Compile) bool {
 		return false
 	}
 	return build.SkipHotPrefix()
+}
+
+// The final SELECT limit is installed after costing. Only the optional build
+// feeding a streaming result can avoid work because of it. Resolve the value
+// for this execution; the same prepared pipeline may be unlimited next time.
+func (c *Compile) sessionLimitSkipsSelectiveIn(hidden *plan.Node, filterCap int32) bool {
+	q := c.pn.GetQuery()
+	if !q.GetApplySqlSelectLimit() || q.StmtType != plan.Query_SELECT || len(q.Steps) != 1 ||
+		q.Correlation != nil || hidden == nil || filterCap <= 0 || c.proc == nil ||
+		!c.proc.Base.SessionInfo.ApplySQLSelectLimit || statementHasSQLCalcFoundRows(c.stmt) {
+		return false
+	}
+	id := q.Steps[0]
+	for range q.Nodes {
+		if id < 0 || int(id) >= len(q.Nodes) {
+			break
+		}
+		n := q.Nodes[id]
+		if n == nil || n.Limit != nil || n.Offset != nil || len(n.OrderBy) != 0 {
+			break
+		}
+		if n.NodeType == plan.Node_PROJECT && len(n.Children) == 1 {
+			id = n.Children[0]
+			continue
+		}
+		if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_INDEX && len(n.Children) == 2 &&
+			n.Children[1] >= 0 && int(n.Children[1]) < len(q.Nodes) && q.Nodes[n.Children[1]] == hidden {
+			if resolve := c.proc.GetResolveVariableFunc(); resolve != nil {
+				value, err := resolve(plan2.SQLSelectLimitVariable, true, false)
+				limit, ok := value.(uint64)
+				// A useful optional filter carries at most filterCap distinct base PKs.
+				// A larger cap cannot truncate its output; keep the indexed path.
+				return err == nil && ok && limit < uint64(filterCap)
+			}
+		}
+		break
+	}
+	return false
 }
 
 // Read only the execution-owned folded predicate. A FoldVal containing one

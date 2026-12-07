@@ -2020,7 +2020,7 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 }
 
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
-	if s.skipHotSelectiveInBackfill(c) {
+	if s.skipSelectiveInBackfill(c) {
 		s.NodeInfo.Data = nil
 		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
 	}
