@@ -299,6 +299,28 @@ func TestJSONValueOffsetDefaultBoundaries(t *testing.T) {
 	}
 }
 
+func TestJSONValueTimestampDefaultDateBoundaries(t *testing.T) {
+	target := types.T_date.ToType()
+	for _, tc := range []struct{ text, want string }{
+		{"9999-12-31 23:30:00-01:00", ""},
+		{"0001-01-01 00:59:59.999999+01:00", ""},
+		{"9999-12-31 22:59:59.999999-01:00", "9999-12-31"},
+		{"0001-01-01 01:00:00+01:00", "0001-01-01"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			value, err := ConvertJSONValueDefault(t.Context(), tc.text, "timestamp", target, nil)
+			if tc.want == "" {
+				var diagnostic *moerr.Error
+				require.ErrorAs(t, err, &diagnostic)
+				require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, value.(types.Date).String())
+		})
+	}
+}
+
 func TestJSONValueMySQLPathMatches(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {

@@ -654,6 +654,13 @@ select json_value('{}', '$.x' returning datetime(6) default '0001-01-01 00:59:59
 Data truncation: Truncated incorrect datetime value: '0001-01-01 00:59:59.999999+01:00'
 select json_value('{}', '$.x' returning datetime(6) default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as typed_underflow_datetime;
 Data truncation: Truncated incorrect datetime value: '0001-01-01 00:59:59.999999+01:00'
+select json_value('{}', '$.x' returning date default timestamp '9999-12-31 23:30:00-01:00' on empty) as overflow_date;
+Data truncation: Truncated incorrect date value: '9999-12-31 23:30:00-01:00'
+select json_value('{}', '$.x' returning date default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_date;
+Data truncation: Truncated incorrect date value: '0001-01-01 00:59:59.999999+01:00'
+select json_value('{}', '$.x' returning date default timestamp '0001-01-01 01:00:00+01:00' on empty) as min_date, json_value('{}', '$.x' returning date default timestamp '9999-12-31 22:59:59.999999-01:00' on empty) as max_date;
+min_date	max_date
+0001-01-01	9999-12-31
 set time_zone = '+08:00';
 select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
 datetime_default	time_default

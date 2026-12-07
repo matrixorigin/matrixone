@@ -1199,9 +1199,7 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 
 	// typeswitch:partial JSON_VALUE accepts only DATE, TIME and DATETIME here.
 	switch target.Oid {
-	case types.T_date:
-		return wall.ToDate(), "", nil
-	case types.T_time, types.T_datetime:
+	case types.T_date, types.T_time, types.T_datetime:
 		if temporal == "time" && target.Oid == types.T_time {
 			if clock != clock.TruncateToScaleWithoutRounding(target.Scale) {
 				return nil, "", moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
@@ -1215,11 +1213,14 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	}
 }
 
-// Calendar values yield a wall clock for TIME, while a DATETIME must
-// remain within the representable calendar after offset normalization.
+// DATE and DATETIME defaults must stay within the calendar after offset
+// normalization. TIME uses only the wall clock.
 func jsonValueCalendarDefault(ctx context.Context, wall types.Datetime, text string, target types.Type) (any, error) {
-	if target.Oid == types.T_datetime && (wall < types.DatetimeEpoch || wall.Year() > types.MaxDatetimeYear) {
-		return nil, moerr.NewTruncatedWrongValue(ctx, "datetime", text)
+	if target.Oid != types.T_time && (wall < types.DatetimeEpoch || wall.Year() > types.MaxDatetimeYear) {
+		return nil, moerr.NewTruncatedWrongValue(ctx, strings.ToLower(target.Oid.String()), text)
+	}
+	if target.Oid == types.T_date {
+		return wall.ToDate(), nil
 	}
 	if wall != wall.TruncateToScaleWithoutRounding(target.Scale) {
 		return nil, moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
