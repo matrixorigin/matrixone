@@ -163,6 +163,7 @@ type IOEntry struct {
 	// When reading, if the ToCacheData field is not nil, the returning object's byte slice will be set to this field
 	// Data, WriterForRead, ReadCloserForRead may be empty if CachedData is not null
 	// if ToCacheData is provided, caller should always read CachedData instead of Data, WriterForRead or ReadCloserForRead
+	// an entry with WriterForRead or ReadCloserForRead may get no CachedData
 	CachedData fscache.Data
 	// admitCachedData reserves caller-owned capacity before a memory-cache hit
 	// retains its backing. releaseCachedData drops that reservation after the

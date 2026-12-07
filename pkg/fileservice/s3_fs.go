@@ -1695,7 +1695,7 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 
 // readStream reads the streamed entry of vector not done by streams of its bytes: one
 // written to its WriterForRead and closed before readStream returns, and one given to its
-// ReadCloserForRead, then sets the cached data of the entry from its Data, as main does.
+// ReadCloserForRead. The streams read into no entry.Data, so the entry gets no cached data.
 // With later, a 416 is a short object, as is a stream for a writer that ends short of the
 // entry.
 func (s *S3FS) readStream(ctx context.Context, vector *IOVector, later bool, grant *streamGrant) error {
