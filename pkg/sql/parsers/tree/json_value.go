@@ -151,20 +151,18 @@ func NewJsonValueTemporalDefault(name, value string) *FuncExpr {
 // formatJsonValueDefault emits a literal even when the surrounding formatter
 // uses unquoted strings for expression headings.
 func formatJsonValueDefault(ctx *FmtCtx, expr Expr) {
+	literalCtx := *ctx
+	literalCtx.quoteString, literalCtx.singleQuoteString = false, true
 	if temporal, ok := expr.(*FuncExpr); ok {
 		ctx.WriteString(strings.ToLower(temporal.FuncName.Origin()))
 		ctx.WriteByte(' ')
 		expr = temporal.Exprs[0]
+	} else if ctx.ModeIndependentStringLiterals() {
+		// Persisted DEFAULTs must remain literal tokens, including in CHECK
+		// expressions whose surrounding formatter emits CAST for text.
+		WithModeIndependentHexTextLiterals().Apply(&literalCtx)
 	}
-	quoteString, singleQuoteString, viewDefinition := ctx.quoteString, ctx.singleQuoteString, ctx.viewDefinition
-	ctx.quoteString, ctx.singleQuoteString = false, true
-	// DEFAULT requires a literal. For SQL persisted across SQL modes, use
-	// the existing introducer form of NumVal's mode-independent formatter.
-	if _, ok := expr.(*NumVal); ok && ctx.ModeIndependentStringLiterals() {
-		ctx.viewDefinition = true
-	}
-	expr.Format(ctx)
-	ctx.quoteString, ctx.singleQuoteString, ctx.viewDefinition = quoteString, singleQuoteString, viewDefinition
+	expr.Format(&literalCtx)
 }
 
 func (r JsonValueResponse) IsExplicit() bool {

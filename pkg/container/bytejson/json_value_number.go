@@ -26,6 +26,12 @@ import (
 // ParseJSONValueDocument parses a JSON_VALUE text input with the number
 // decoding used by MySQL 8.0. The binary representation is ordinary ByteJson.
 func ParseJSONValueDocument(ctx context.Context, data []byte) (ByteJson, error) {
+	cancellable := ctx != nil && ctx.Done() != nil
+	if cancellable {
+		if err := ctx.Err(); err != nil {
+			return Null, err
+		}
+	}
 	if len(data) == 0 {
 		return Null, moerr.NewJSONValueInvalidDocument(ctx, "The document is empty.", 0)
 	}
@@ -35,7 +41,13 @@ func ParseJSONValueDocument(ctx context.Context, data []byte) (ByteJson, error) 
 		maxDepth:  JSONDocumentMaxNestingDepth,
 		jsonValue: true,
 	}
+	if cancellable && len(data) > jsonParseFastLimit {
+		return p.writeBinaryWithCancellation()
+	}
 	bin, err := p.writeBinary()
+	if err == nil && cancellable {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return Null, err
 	}

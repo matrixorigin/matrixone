@@ -228,15 +228,12 @@ func jsonValueExtractAtPath(ctx context.Context, doc []byte, docType types.T, pa
 			return jsonValueExtracted{state: jsonValueHardError, err: err}
 		}
 	} else {
-		value, err = bytejson.ParseJSONValueDocument(ctx, doc)
+		value, err = parseJSONValueTextDocument(ctx, doc)
 		if err != nil {
-			if bytejson.IsJSONDocumentDepthError(err) {
-				return jsonValueExtracted{state: jsonValueHardError, err: moerr.NewJSONValueDocumentDepth(moerr.Context())}
+			if moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
+				return jsonValueExtracted{state: jsonValueSourceParseError, err: err}
 			}
-			if !moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
-				err = jsonValueDocumentSyntaxError(doc)
-			}
-			return jsonValueExtracted{state: jsonValueSourceParseError, err: err}
+			return jsonValueExtracted{state: jsonValueHardError, err: err}
 		}
 	}
 
@@ -381,6 +378,26 @@ func jsonValueApplyResponse(
 	default:
 		return moerr.NewInvalidArgNoCtx("json_value response mode", mode)
 	}
+}
+
+func parseJSONValueTextDocument(ctx context.Context, doc []byte) (bytejson.ByteJson, error) {
+	value, err := bytejson.ParseJSONValueDocument(ctx, doc)
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return value, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return value, ctxErr
+	}
+	if bytejson.IsJSONDocumentDepthError(err) {
+		return value, moerr.NewJSONValueDocumentDepth(ctx)
+	}
+	if !moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
+		err = jsonValueDocumentSyntaxError(doc)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return value, ctxErr
+		}
+	}
+	return value, err
 }
 
 // Format the SQL/JSON diagnostic from the input syntax. The JSON parser's
@@ -1073,19 +1090,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 				return nil, err
 			}
 			value = normalizeJSONValueDefaultOffset(value, offset, jsonValueDefaultTimeZone(proc))
-			if target.Oid == types.T_time {
-				// Keep the wall-clock portion of the normalized DATETIME.
-				const microsPerDay = types.SecsPerDay * types.MicroSecsPerSec
-				clock := int64(value) % microsPerDay
-				if clock < 0 {
-					clock += microsPerDay
-				}
-				return types.Time(clock), nil
-			}
-			if value.Year() > types.MaxDatetimeYear {
-				return nil, moerr.NewTruncatedWrongValue(ctx, "datetime", text)
-			}
-			return value, nil
+			return jsonValueCalendarDefault(ctx, value, text, target)
 		}
 		if !jsonValueTemporalDefaultScaleFits(text, target.Scale) {
 			return nil, moerr.NewPreparedParamOutOfRange(ctx, jsonValueTargetName(target.Oid)+" DEFAULT", "json_value")
@@ -1095,15 +1100,9 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		}
 		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, true, false)
 	case types.T_json:
-		value, err := bytejson.ParseJSONValueDocument(ctx, util.UnsafeStringToBytes(text))
+		value, err := parseJSONValueTextDocument(ctx, util.UnsafeStringToBytes(text))
 		if err != nil {
-			if bytejson.IsJSONDocumentDepthError(err) {
-				return nil, moerr.NewJSONValueDocumentDepth(ctx)
-			}
-			if moerr.IsMoErrCode(err, moerr.ErrJSONValueInvalidDocument) {
-				return nil, err
-			}
-			return nil, jsonValueDocumentSyntaxError(util.UnsafeStringToBytes(text))
+			return nil, err
 		}
 		encoded, err := value.Marshal()
 		return string(encoded), err
@@ -1193,7 +1192,6 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 		if hasOffset {
 			wall = normalizeJSONValueDefaultOffset(v, offset, loc)
 		}
-		clock = wall.ToTime(6)
 		rendered = wall.String2(jsonValueTemporalLiteralScale(local))
 	default:
 		return nil, "", moerr.NewInvalidInput(ctx, "invalid JSON_VALUE temporal DEFAULT")
@@ -1204,16 +1202,37 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	case types.T_date:
 		return wall.ToDate(), "", nil
 	case types.T_time, types.T_datetime:
-		if clock != clock.TruncateToScaleWithoutRounding(target.Scale) {
-			return nil, "", moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
-		}
-		if target.Oid == types.T_time {
+		if temporal == "time" && target.Oid == types.T_time {
+			if clock != clock.TruncateToScaleWithoutRounding(target.Scale) {
+				return nil, "", moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
+			}
 			return clock, "", nil
 		}
-		return wall, "", nil
+		value, err := jsonValueCalendarDefault(ctx, wall, text, target)
+		return value, "", err
 	default:
 		return nil, rendered, nil
 	}
+}
+
+// Calendar values yield a wall clock for TIME, while a DATETIME must
+// remain within the representable calendar after offset normalization.
+func jsonValueCalendarDefault(ctx context.Context, wall types.Datetime, text string, target types.Type) (any, error) {
+	if target.Oid == types.T_datetime && (wall < types.DatetimeEpoch || wall.Year() > types.MaxDatetimeYear) {
+		return nil, moerr.NewTruncatedWrongValue(ctx, "datetime", text)
+	}
+	if wall != wall.TruncateToScaleWithoutRounding(target.Scale) {
+		return nil, moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
+	}
+	if target.Oid == types.T_datetime {
+		return wall, nil
+	}
+	const microsPerDay = types.SecsPerDay * types.MicroSecsPerSec
+	clock := int64(wall) % microsPerDay
+	if clock < 0 {
+		clock += microsPerDay
+	}
+	return types.Time(clock), nil
 }
 
 func jsonValueDefaultTimeZone(proc *process.Process) *time.Location {

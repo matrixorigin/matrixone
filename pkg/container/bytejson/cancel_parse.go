@@ -46,21 +46,26 @@ func ParseFromByteSliceWithCancellation(ctx context.Context, data []byte) (ByteJ
 		}
 		return result, err
 	}
-	p := parser{ctx: ctx, src: data, cancel: true}
+	p := parser{ctx: ctx, src: data}
+	return p.writeBinaryWithCancellation()
+}
+
+func (p *parser) writeBinaryWithCancellation() (ByteJson, error) {
+	p.cancel = true
 	n, err := p.do()
 	if err != nil {
 		return ByteJson{}, err
 	}
 	defer n.Free()
-	if err := ctx.Err(); err != nil {
+	if err := p.ctx.Err(); err != nil {
 		return ByteJson{}, err
 	}
 
-	w := byteJsonWriter{buf: make([]byte, 0, len(data)), cancel: &jsonWriteBudget{}}
-	if _, _, err := w.writeNodeWithContext(ctx, true, n); err != nil {
+	w := byteJsonWriter{buf: make([]byte, 0, len(p.src)), cancel: &jsonWriteBudget{}}
+	if _, _, err := w.writeNodeWithContext(p.ctx, true, n); err != nil {
 		return ByteJson{}, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := p.ctx.Err(); err != nil {
 		return ByteJson{}, err
 	}
 	return ByteJson{Type: w.buf[0], Data: w.buf[1:]}, nil

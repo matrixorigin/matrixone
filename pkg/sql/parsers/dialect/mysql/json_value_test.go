@@ -69,6 +69,23 @@ func TestJSONValueClausesParseAndFormat(t *testing.T) {
 	})
 }
 
+func TestJSONValueDefaultInPersistedCheck(t *testing.T) {
+	ctx := t.Context()
+	stmt, err := ParseOne(ctx, `select json_value(doc, '$.x' default 'a\\b''c' on empty)`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	opts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithModeIndependentStringLiterals()}
+	sql := tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+	reparsed, err := ParseOne(ctx, sql, 1)
+	require.NoError(t, err, sql)
+	defer reparsed.Free()
+	node := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.FuncExpr)
+	value := node.JsonValue.OnEmpty.Default.(*tree.NumVal)
+	require.Equal(t, tree.P_char, value.ValType)
+	require.Equal(t, `a\b'c`, value.String())
+}
+
 func TestJSONValueReturningTypesParse(t *testing.T) {
 	for _, returning := range []string{
 		"signed", "unsigned", "signed int", "signed integer", "unsigned int", "unsigned integer", "decimal(10,2)", "float", "double", "date",

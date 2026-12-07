@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -269,26 +270,33 @@ func TestJSONValueMySQLTimestampLiteralRounding(t *testing.T) {
 	require.Equal(t, "2020-12-31 23:59:59.999999", extracted.String2(6))
 }
 
-func TestJSONValueOffsetStringDefaultBoundaries(t *testing.T) {
-	t.Run("time uses the normalized wall clock", func(t *testing.T) {
-		// Relative to the actual UTC date so the old duration conversion
-		// treats the normalized value as tomorrow.
-		text := time.Now().UTC().Format(time.DateOnly) + " 23:30:00.125-01:00"
-		value, err := ConvertJSONValueDefault(t.Context(), text, "", types.New(types.T_time, 0, 3), nil)
-		require.NoError(t, err)
-		require.Equal(t, "00:30:00.125", value.(types.Time).String2(3))
-	})
-	t.Run("datetime checks the normalized year", func(t *testing.T) {
-		target := types.New(types.T_datetime, 0, 3)
-		value, err := ConvertJSONValueDefault(t.Context(), "9999-12-31 22:59:59.999-01:00", "", target, nil)
-		require.NoError(t, err)
-		require.Equal(t, "9999-12-31 23:59:59.999", value.(types.Datetime).String2(3))
+func TestJSONValueOffsetDefaultBoundaries(t *testing.T) {
+	for _, literal := range []struct{ name, kind string }{{"string", ""}, {"timestamp", "timestamp"}} {
+		t.Run(literal.name, func(t *testing.T) {
+			// A next-day value distinguishes a wall clock from a duration.
+			text := time.Now().UTC().Format(time.DateOnly) + " 23:30:00.125-01:00"
+			value, err := ConvertJSONValueDefault(t.Context(), text, literal.kind, types.New(types.T_time, 0, 3), nil)
+			require.NoError(t, err)
+			assert.Equal(t, "00:30:00.125", value.(types.Time).String2(3))
 
-		_, err = ConvertJSONValueDefault(t.Context(), "9999-12-31 23:30:00-01:00", "", target, nil)
-		var diagnostic *moerr.Error
-		require.ErrorAs(t, err, &diagnostic)
-		require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
-	})
+			target := types.New(types.T_datetime, 0, 6)
+			for _, boundary := range []struct{ text, want string }{
+				{"9999-12-31 22:59:59.999999-01:00", "9999-12-31 23:59:59.999999"},
+				{"0001-01-01 01:00:00+01:00", "0001-01-01 00:00:00.000000"},
+			} {
+				value, err := ConvertJSONValueDefault(t.Context(), boundary.text, literal.kind, target, nil)
+				require.NoError(t, err)
+				assert.Equal(t, boundary.want, value.(types.Datetime).String2(6))
+			}
+			for _, text := range []string{"9999-12-31 23:30:00-01:00", "0001-01-01 00:59:59.999999+01:00"} {
+				_, err = ConvertJSONValueDefault(t.Context(), text, literal.kind, target, nil)
+				var diagnostic *moerr.Error
+				if assert.ErrorAs(t, err, &diagnostic, text) {
+					assert.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
+				}
+			}
+		})
+	}
 }
 
 func TestJSONValueMySQLPathMatches(t *testing.T) {
@@ -336,6 +344,37 @@ func TestJSONValuePathCancellationIsAHardError(t *testing.T) {
 	extracted := jsonValueExtractAtPath(ctx, []byte(`{"a":1}`), types.T_varchar, path)
 	require.Equal(t, jsonValueHardError, extracted.state)
 	require.ErrorIs(t, extracted.err, context.Canceled)
+}
+
+type jsonValueCancelAfterChecks struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (ctx *jsonValueCancelAfterChecks) Err() error {
+	ctx.checks--
+	if ctx.checks == 0 {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
+}
+
+func TestJSONValueTextCancellationBypassesOnError(t *testing.T) {
+	path, err := ParseJSONValuePath(t.Context(), "$.x")
+	require.NoError(t, err)
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// After the extraction and parser entry checks, cancel before the
+	// parser reaches the malformed suffix. No parse warning is applicable.
+	ctx := &jsonValueCancelAfterChecks{Context: parent, cancel: cancel, checks: 3}
+	doc := []byte("[" + strings.Repeat("0,", 1024) + "!]")
+	extracted := jsonValueExtractAtPath(ctx, doc, types.T_varchar, path)
+	require.Equal(t, jsonValueHardError, extracted.state)
+	require.ErrorIs(t, extracted.err, context.Canceled)
+
+	_, err = ConvertJSONValueDefault(ctx, "!", "", types.T_json.ToType(), nil)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {

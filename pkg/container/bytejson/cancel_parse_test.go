@@ -125,6 +125,35 @@ func TestCancellableJSONParseCancelsWideNestedTree(t *testing.T) {
 	}
 }
 
+func TestJSONValueDocumentCancellation(t *testing.T) {
+	const entries = 4 * jsonParseItems
+	data := []byte("[" + strings.Repeat(`{"z":[0],"a":1.234567890123456789},`, entries-1) + `{"z":[0],"a":1.234567890123456789}]`)
+	// Eight tokens per element, plus the outer array's delimiters.
+	const parseChecks = (2 + 8*entries) / jsonParseItems
+	for _, test := range []struct {
+		name   string
+		checks int
+	}{
+		{"during tokenization", 2},
+		{"during binary writing", 3 + parseChecks},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &cancelAfterJSONChecks{parent, cancel, test.checks}
+			_, err := ParseJSONValueDocument(ctx, data)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	want, err := ParseJSONValueDocument(context.Background(), data)
+	require.NoError(t, err)
+	got, err := ParseJSONValueDocument(parent, data)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func TestCancellableJSONParseErrorOrder(t *testing.T) {
 	wideString := `"` + strings.Repeat("a", 2*jsonParseChunk) + `"`
 	for _, test := range []struct {

@@ -248,6 +248,17 @@ drop view json_value_roundtrip_standard;
 drop view json_value_roundtrip_nbe;
 drop table json_value_roundtrip;
 
+-- CHECK persists and reparses the DEFAULT across SQL modes.
+set @json_value_check_sql_mode = @@sql_mode;
+set sql_mode = '';
+create table json_value_check_default (id int primary key, doc varchar(32), constraint ck_json_value_default check (hex(json_value(doc, '$.x' returning char(5) default 'a\\b''c' on empty)) = '615C622763'));
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+insert into json_value_check_default values (1, '{}');
+insert into json_value_check_default values (2, '{"x":"other"}');
+select id, doc from json_value_check_default order by id;
+drop table json_value_check_default;
+set sql_mode = @json_value_check_sql_mode;
+
 -- Handled malformed JSON text warns once per evaluated row.
 drop table if exists json_value_warning_rows;
 create table json_value_warning_rows (id int primary key);
@@ -325,15 +336,18 @@ select json_value('1e+', '$' returning signed default 7 on error) as missing_exp
 show warnings;
 select json_value('{"a":1.}', '$' returning signed error on error) as missing_fraction;
 
--- Offset-bearing string DEFAULTs normalize at binding, including date rollover and fractional seconds.
+-- Offset-bearing DEFAULTs normalize at binding, including date rollover and fractional seconds.
 set time_zone = '+00:00';
 select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
 select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
-set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock');
+set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock, cast(json_value(''{}'', ''$.x'' returning time(3) default timestamp ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as typed_next_day_clock');
 prepare json_value_offset_default from @json_value_offset_sql;
 execute json_value_offset_default;
 deallocate prepare json_value_offset_default;
 select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01:00' on empty) as overflow_datetime;
+select json_value('{}', '$.x' returning datetime default timestamp '9999-12-31 23:30:00-01:00' on empty) as typed_overflow_datetime;
+select json_value('{}', '$.x' returning datetime(6) default '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_datetime;
+select json_value('{}', '$.x' returning datetime(6) default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as typed_underflow_datetime;
 set time_zone = '+08:00';
 select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
 set time_zone = default;
