@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -124,7 +125,7 @@ func TestSequenceRestoreMetadataAndOrdering(t *testing.T) {
 		}
 
 		createSQL, err := getCreateSequenceSQL(
-			context.Background(), snapshotTS, "db-name", "seq-name", query)
+			context.Background(), timestamp.Timestamp{PhysicalTime: snapshotTS}, "db-name", "seq-name", query)
 		require.NoError(t, err)
 		require.Equal(t,
 			"create sequence `db-name`.`seq-name` as BIGINT UNSIGNED increment by 3 minvalue 1 maxvalue 18446744073709551615 start with 11 cycle",
@@ -152,7 +153,7 @@ func TestGetCreateSequenceSQLErrors(t *testing.T) {
 	wantErr := moerr.NewInternalErrorNoCtx("query failed")
 
 	t.Run("type query error", func(t *testing.T) {
-		_, err := getCreateSequenceSQL(ctx, 42, "db1", "seq1",
+		_, err := getCreateSequenceSQL(ctx, timestamp.Timestamp{PhysicalTime: 42}, "db1", "seq1",
 			func(context.Context, string, ...uint64) ([][]string, error) {
 				return nil, wantErr
 			})
@@ -160,7 +161,7 @@ func TestGetCreateSequenceSQLErrors(t *testing.T) {
 	})
 
 	t.Run("missing type metadata", func(t *testing.T) {
-		_, err := getCreateSequenceSQL(ctx, 42, "db1", "seq1",
+		_, err := getCreateSequenceSQL(ctx, timestamp.Timestamp{PhysicalTime: 42}, "db1", "seq1",
 			func(context.Context, string, ...uint64) ([][]string, error) {
 				return nil, nil
 			})
@@ -169,7 +170,7 @@ func TestGetCreateSequenceSQLErrors(t *testing.T) {
 
 	t.Run("state query error", func(t *testing.T) {
 		queryCount := 0
-		_, err := getCreateSequenceSQL(ctx, 42, "db1", "seq1",
+		_, err := getCreateSequenceSQL(ctx, timestamp.Timestamp{PhysicalTime: 42}, "db1", "seq1",
 			func(context.Context, string, ...uint64) ([][]string, error) {
 				queryCount++
 				if queryCount == 1 {
@@ -182,7 +183,7 @@ func TestGetCreateSequenceSQLErrors(t *testing.T) {
 
 	t.Run("missing state metadata", func(t *testing.T) {
 		queryCount := 0
-		_, err := getCreateSequenceSQL(ctx, 42, "db1", "seq1",
+		_, err := getCreateSequenceSQL(ctx, timestamp.Timestamp{PhysicalTime: 42}, "db1", "seq1",
 			func(context.Context, string, ...uint64) ([][]string, error) {
 				queryCount++
 				if queryCount == 1 {
@@ -195,7 +196,7 @@ func TestGetCreateSequenceSQLErrors(t *testing.T) {
 
 	t.Run("invalid cycle state", func(t *testing.T) {
 		queryCount := 0
-		_, err := getCreateSequenceSQL(ctx, 42, "db1", "seq1",
+		_, err := getCreateSequenceSQL(ctx, timestamp.Timestamp{PhysicalTime: 42}, "db1", "seq1",
 			func(context.Context, string, ...uint64) ([][]string, error) {
 				queryCount++
 				if queryCount == 1 {
@@ -214,7 +215,7 @@ func setCurrentRestoreObject(
 	accountID uint32,
 	relKind string,
 ) string {
-	sql := buildTableInfoListSQL(dbName, tblName, 0, accountID)
+	sql := buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{}, accountID)
 	var rows [][]interface{}
 	if relKind != "" {
 		typ := "BASE TABLE"
@@ -231,7 +232,7 @@ func setCurrentRestoreObject(
 func TestRestoreSequenceState(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), uint32(10))
 	const createSQL = "create sequence `dst-db`.`seq` as BIGINT increment by 3 minvalue 1 maxvalue 100 start with 7 no cycle"
-	currentObjectSQL := buildTableInfoListSQL("dst-db", "seq", 0, 20)
+	currentObjectSQL := buildTableInfoListSQL("dst-db", "seq", timestamp.Timestamp{}, 20)
 
 	t.Run("copies the exact historical state", func(t *testing.T) {
 		bh := &backgroundExecTest{}
@@ -240,7 +241,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.NoError(t, err)
 		require.Equal(t, []string{
@@ -260,7 +261,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.NoError(t, err)
 		require.Equal(t, []string{
@@ -280,7 +281,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{currentObjectSQL}, bh.executedSQLs)
@@ -299,7 +300,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorContains(t, err, "found 2 current objects named dst-db.seq during restore")
 		require.Equal(t, []string{currentObjectSQL}, bh.executedSQLs)
@@ -315,7 +316,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{
@@ -336,7 +337,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{currentObjectSQL, dropSQL}, bh.executedSQLs)
@@ -353,7 +354,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{
@@ -375,7 +376,7 @@ func TestRestoreSequenceState(t *testing.T) {
 		err := restoreSequence(
 			ctx, bh, createSQL,
 			"src-db", "seq", "dst-db", "seq",
-			12345, 10, 20,
+			timestamp.Timestamp{PhysicalTime: 12345}, 10, 20,
 		)
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, []string{
@@ -887,7 +888,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, uint32(sysAccountID))+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
 		bh.sql2result[getPubInfoWithPitr(snapshotTs, uint32(sysAccountID), dbName)] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -918,7 +919,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 
 		bh.sql2result[fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0", snapshotTs, dbName)] =
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
-		bh.sql2result[buildTableInfoListSQL(dbName, tblName, snapshotTs, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: snapshotTs}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{tblName, "BASE TABLE", catalog.SystemExternalRel}})
 		bh.sql2result[fmt.Sprintf("show create table `%s`.`%s` {MO_TS = %d}", dbName, tblName, snapshotTs)] =
 			newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create external table hive_ext (id int)"}})
@@ -945,7 +946,7 @@ func TestRestoreExternalTableSnapshotAndFromTS(t *testing.T) {
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, toAccount)+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -977,7 +978,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
 		bh.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(dbName), quoteSQLStringLiteral(dbName))] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
 		bh.sql2result[fmt.Sprintf(getPubInfoSql, uint32(sysAccountID))+" and database_name = 'db1'"] = newMrsForRestoreStringRows([]string{"account_id"}, nil)
-		bh.sql2result[buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 				{"base_t", "BASE TABLE", "r"},
 				{"hive_ext", "BASE TABLE", catalog.SystemExternalRel},
@@ -1008,7 +1009,7 @@ func TestRestorePitrExternalTable(t *testing.T) {
 
 		bh.sql2result[fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0", ts, dbName)] =
 			newMrsForRestoreStringRows([]string{"datname", "dat_createsql", "dat_type"}, [][]interface{}{{dbName, "create database db1", ""}})
-		bh.sql2result[buildTableInfoListSQL(dbName, tblName, ts, uint32(sysAccountID))] =
+		bh.sql2result[buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID))] =
 			newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{tblName, "BASE TABLE", catalog.SystemExternalRel}})
 		bh.sql2result[fmt.Sprintf("show create table `%s`.`%s` {MO_TS = %d}", dbName, tblName, ts)] =
 			newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{tblName, "create external table hive_ext (id int)"}})
@@ -1308,7 +1309,7 @@ func TestMarkedDatabaseRestorePreservesIdentityAtCapability(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",
 				ts, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			run: func(bh BackgroundExec) error {
 				_, err := restoreToDatabaseOrTable(
 					ctx, "", bh, snapshotName, dbName, "", uint32(sysAccountID),
@@ -1324,7 +1325,7 @@ func TestMarkedDatabaseRestorePreservesIdentityAtCapability(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d } where datname = '%s' and account_id = 0",
 				ts, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			run: func(bh BackgroundExec) error {
 				return restoreDatabaseFromTS(
 					ctx, "", bh, dbName, ts, uint32(sysAccountID), uint32(sysAccountID),
@@ -1338,7 +1339,7 @@ func TestMarkedDatabaseRestorePreservesIdentityAtCapability(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",
 				ts, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			prepare: func(bh *backgroundExecTest) {
 				bh.sql2result[getPubInfoWithPitr(ts, uint32(sysAccountID), dbName)] =
 					newMrsForRestoreStringRows([]string{"account_id"}, nil)
@@ -1626,7 +1627,7 @@ func TestRestoreTableRejectsReferencedTableBeforeMutation(t *testing.T) {
 func TestBuildTableInfoListSQLEscapesLiterals(t *testing.T) {
 	for _, tableName := range []string{"tbl'name", "a_b", "a%b", `child\fk`} {
 		t.Run(tableName, func(t *testing.T) {
-			sql := buildTableInfoListSQL("db'name", tableName, 0, uint32(sysAccountID))
+			sql := buildTableInfoListSQL("db'name", tableName, timestamp.Timestamp{}, uint32(sysAccountID))
 			if !strings.Contains(sql, "reldatabase = 'db''name'") {
 				t.Fatalf("database name was not escaped in SQL: %s", sql)
 			}
@@ -1664,7 +1665,7 @@ func TestGetTableInfosFromTSSkipsStaleTableMetadata(t *testing.T) {
 		toAccount   = uint32(20)
 	)
 
-	bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+	bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 		newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"base_t", "BASE TABLE", "r"},
 			{"aff01", "BASE TABLE", "r"},
@@ -1703,7 +1704,7 @@ func TestGetTableInfosFromTSReturnsCreateTableErrors(t *testing.T) {
 
 	createTableSQL := fmt.Sprintf("show create table `%s`.`aff01` {MO_TS = %d}", dbName, snapshotTs)
 	createTableErr := moerr.NewInternalError(ctx, "failed to read create table")
-	bh.sql2result[buildTableInfoListSQL(dbName, "", snapshotTs, fromAccount)] =
+	bh.sql2result[buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: snapshotTs}, fromAccount)] =
 		newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"aff01", "BASE TABLE", "r"},
 		})
