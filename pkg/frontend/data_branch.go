@@ -3974,6 +3974,9 @@ func getTableCreationCommitTSByCollectChanges(
 func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapshot types.TS,
 	after map[uint64]types.TS,
 ) (map[uint64]types.TS, error) {
+	if len(after) == 0 {
+		return nil, nil
+	}
 	var earliest types.TS
 	for _, fork := range after {
 		if earliest.IsEmpty() || fork.LT(&earliest) {
@@ -3988,7 +3991,7 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 	ctx = engine.WithCollectChangesDebugLabel(ctx, "restore-branch-creation")
 	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 	mp := ses.GetMemPool()
-	open := func(fork types.TS) (engine.ChangesHandle, error) {
+	open := func(fork, end types.TS) (engine.ChangesHandle, error) {
 		from := fork.Next()
 		// Let the SQL regression set a retention boundary without waiting for GC.
 		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-cutoff"); enabled {
@@ -3997,38 +4000,46 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 				return nil, moerr.NewErrStaleReadNoCtx(min.ToString(), from.ToString())
 			}
 		}
-		return rel.CollectChanges(ctx, from, snapshot, true, mp)
+		return rel.CollectChanges(ctx, from, end, true, mp)
 	}
-	handle, err := open(earliest)
-	defer func() {
-		if handle != nil {
-			_ = handle.Close()
+	scan := func(handle engine.ChangesHandle, fork types.TS, wanted map[uint64]types.TS) (map[uint64]types.TS, error) {
+		// Inject after CollectChanges succeeds, as when opening an old object
+		// is deferred until the handle is drained.
+		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-read-cutoff"); enabled {
+			min := types.BuildTS(cutoff, 0)
+			from := fork.Next()
+			if from.LT(&min) {
+				return nil, moerr.NewFileNotFound(ctx, "restore catalog history")
+			}
 		}
-	}()
-	if err != nil {
-		if !moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
-			return nil, err
+		times, _, err := scanCatalogCreationTimes(ctx, handle, mp, wanted, true)
+		if err == nil {
+			err = ctx.Err()
 		}
-
+		return times, err
+	}
+	handle, err := open(earliest, snapshot)
+	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
 		forks := make([]types.TS, 0, len(after))
 		for _, fork := range after {
 			forks = append(forks, fork)
 		}
 		slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
 		forks = slices.Compact(forks)
-		// With a fixed snapshot end, a retention cutoff excludes a prefix
-		// of the fork times. Probe handle construction and retain the best
-		// successful handle so only the selected range is drained.
+		// First narrow a stale lower bound to the retained suffix. Only
+		// construction errors have the monotone retention boundary.
 		lo, hi := 1, len(forks)
+		err = nil
 		for lo < hi {
 			mid := lo + (hi-lo)/2
-			candidate, err := open(forks[mid])
-			if moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
+			candidate, probeErr := open(forks[mid], snapshot)
+			if moerr.IsMoErrCode(probeErr, moerr.ErrStaleRead) {
 				lo = mid + 1
 				continue
 			}
-			if err != nil {
-				return nil, err
+			if probeErr != nil {
+				err = probeErr
+				break
 			}
 			if handle != nil {
 				_ = handle.Close()
@@ -4036,19 +4047,81 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 			handle = candidate
 			hi = mid
 		}
-		if handle == nil {
-			return nil, nil
-		}
-		readable := make(map[uint64]types.TS)
-		for id, fork := range after {
-			if !fork.LT(&forks[lo]) {
-				readable[id] = fork
+		if err == nil {
+			if handle == nil {
+				return nil, nil
 			}
+			earliest = forks[lo]
+			readable := make(map[uint64]types.TS)
+			for id, fork := range after {
+				if !fork.LT(&earliest) {
+					readable[id] = fork
+				}
+			}
+			after = readable
 		}
-		after = readable
 	}
-	times, _, err := scanCatalogCreationTimes(ctx, handle, mp, after, true)
-	return times, err
+	var times map[uint64]types.TS
+	if err == nil {
+		times, err = scan(handle, earliest, after)
+	}
+	if handle != nil {
+		_ = handle.Close()
+	}
+	if !restoreBranchHistoryUnavailable(err) {
+		return times, err
+	}
+
+	// File loss can create gaps within retained history. Retry in disjoint
+	// intervals delimited by fork times. A fork whose creation is still
+	// unproven when it crosses a gap stays unknown. Forks beginning after
+	// that gap can still use a complete replay of their own interval.
+	byFork := make(map[types.TS][]uint64)
+	for id, fork := range after {
+		byFork[fork] = append(byFork[fork], id)
+	}
+	forks := make([]types.TS, 0, len(byFork))
+	for fork := range byFork {
+		forks = append(forks, fork)
+	}
+	if len(forks) == 1 {
+		return nil, nil
+	}
+	slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
+	pending := make(map[uint64]types.TS)
+	times = make(map[uint64]types.TS)
+	for i, fork := range forks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for _, id := range byFork[fork] {
+			pending[id] = fork
+		}
+		end := snapshot
+		if i+1 < len(forks) {
+			end = forks[i+1]
+		}
+		h, err := open(fork, end)
+		var found map[uint64]types.TS
+		if err == nil {
+			found, err = scan(h, fork, pending)
+		}
+		if h != nil {
+			_ = h.Close()
+		}
+		if restoreBranchHistoryUnavailable(err) {
+			clear(pending)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for id, ts := range found {
+			times[id] = ts
+			delete(pending, id)
+		}
+	}
+	return times, nil
 }
 
 type catalogCreationScanStats struct {

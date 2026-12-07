@@ -1750,16 +1750,18 @@ func reCreateTableWithPitr(
 		return accountErr
 	}
 	// insert data
-	ctx = withRestoreCloneSource(ctx, tblInfo.dbName)
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
 	beginTime := time.Now()
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to insert select table: '%v', insert sql: %s", pitrName, tblInfo.tblName, insertIntoSql))
-	if err = bh.Exec(ctx, insertIntoSql); err != nil {
+	receipt, err := executeRestoreTableClone(ctx, tblInfo.dbName, func(cloneCtx context.Context) error {
+		return bh.Exec(cloneCtx, insertIntoSql)
+	})
+	if err != nil {
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
-	if err = recordRestoredBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName); err != nil {
+	if err = recordRestoredBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)

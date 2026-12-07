@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -77,11 +78,8 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			ctx = withRestoreCloneSource(ctx, "app")
-			source := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
-			*source = restoreTableIdentity{physical: 201, logical: 200}
-
-			require.NoError(t, recordRestoredBranchOrigin(ctx, bh, 42, "app", "t"))
+			receipt := &compile.RestoreCloneReceipt{SourcePhysicalID: 201, SourceLogicalID: 200}
+			require.NoError(t, recordRestoredBranchOrigin(ctx, bh, 42, "app", "t", receipt))
 			err = flushRestoredBranchOrigins(ctx, bh)
 			if tc.originErr == failure {
 				require.ErrorIs(t, err, failure)
@@ -203,6 +201,67 @@ func TestRestoreForkCreationReplayProbesRetentionBoundary(t *testing.T) {
 			require.Empty(t, found)
 		})
 	}
+}
+
+func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
+	ctx := t.Context()
+	ses := newValidateSession(t)
+	ctrl := gomock.NewController(t)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	ses.txnHandler = &TxnHandler{txnOp: txn, storage: storage}
+	mp := ses.proc.Mp()
+	ses.SetMemPool(mp)
+	storage.EXPECT().GetRelationById(gomock.Any(), txn, uint64(catalog.MO_TABLES_ID)).
+		Return(catalog.MO_CATALOG, catalog.MO_TABLES, rel, nil)
+
+	first, middle, last, snapshot := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0), types.BuildTS(40, 0)
+	missing := moerr.NewFileNotFound(ctx, "historical catalog object")
+	newBatch := func(id uint64, at types.TS) *batch.Batch {
+		versionIdx := catalog.MO_TABLES_VERSION_IDX
+		bat := batch.NewWithSize(versionIdx + 2)
+		bat.Vecs[catalog.MO_TABLES_REL_ID_IDX] = vector.NewVec(types.T_uint64.ToType(), mp)
+		bat.Vecs[versionIdx] = vector.NewVec(types.T_uint32.ToType(), mp)
+		bat.Vecs[versionIdx+1] = vector.NewVec(types.T_TS.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(bat.Vecs[catalog.MO_TABLES_REL_ID_IDX], id, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx], uint32(0), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx+1], at, false, mp))
+		bat.SetRowCount(1)
+		return bat
+	}
+	firstCreated, middleCreated, lastCreated := first.Next(), middle.Next(), last.Next()
+	firstReplay := mock_frontend.NewMockChangesHandle(ctrl)
+	firstRange := mock_frontend.NewMockChangesHandle(ctrl)
+	middleRange := mock_frontend.NewMockChangesHandle(ctrl)
+	lastRange := mock_frontend.NewMockChangesHandle(ctrl)
+	open := func(start, end types.TS, handle engine.ChangesHandle) *gomock.Call {
+		return rel.EXPECT().CollectChanges(gomock.Any(), start.Next(), end, true, mp).Return(handle, nil)
+	}
+	next := func(handle *mock_frontend.MockChangesHandle, data *batch.Batch, err error) *gomock.Call {
+		return handle.EXPECT().Next(gomock.Any(), mp).Return(data, nil, engine.ChangesHandle_Tail_done, err)
+	}
+	gomock.InOrder(
+		open(first, snapshot, firstReplay),
+		next(firstReplay, newBatch(1, firstCreated), nil),
+		next(firstReplay, nil, missing),
+		firstReplay.EXPECT().Close().Return(nil),
+		open(first, middle, firstRange),
+		next(firstRange, newBatch(1, firstCreated), nil),
+		next(firstRange, nil, nil),
+		firstRange.EXPECT().Close().Return(nil),
+		open(middle, last, middleRange),
+		next(middleRange, newBatch(2, middleCreated), nil),
+		next(middleRange, nil, missing),
+		middleRange.EXPECT().Close().Return(nil),
+		open(last, snapshot, lastRange),
+		next(lastRange, newBatch(3, lastCreated), nil),
+		next(lastRange, nil, nil),
+		lastRange.EXPECT().Close().Return(nil),
+	)
+	times, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: middle, 3: last})
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]types.TS{1: firstCreated, 3: lastCreated}, times)
 }
 
 func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {

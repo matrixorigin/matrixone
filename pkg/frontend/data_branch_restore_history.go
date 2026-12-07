@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -166,25 +167,27 @@ func writeBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, values []
 		catalog.MO_BRANCH_ORIGIN, strings.Join(values, ",")))
 }
 
-type restoreCloneSourceKey struct{}
-
-func withRestoreCloneSource(ctx context.Context, database string) context.Context {
+func executeRestoreTableClone(ctx context.Context, database string, execute func(context.Context) error) (*compile.RestoreCloneReceipt, error) {
 	_, enabled := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
 	if !enabled || slices.Contains(catalog.SystemDatabases, database) {
-		return ctx
+		return nil, execute(ctx)
 	}
-	return context.WithValue(ctx, restoreCloneSourceKey{}, new(restoreTableIdentity))
+	var receipt compile.RestoreCloneReceipt
+	if err := execute(compile.WithRestoreCloneReceipt(ctx, &receipt)); err != nil {
+		return nil, err
+	}
+	return &receipt, nil
 }
 
-// The restore clone binds the original physical generation before replacing
-// the name. Record that source and resolve the new target in the same txn.
+// Record the source bound by the successful clone and resolve its target in
+// the same transaction.
 func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec,
-	targetAccount uint32, database, table string,
+	targetAccount uint32, database, table string, receipt *compile.RestoreCloneReceipt,
 ) error {
-	source, enabled := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
-	if !enabled {
+	if receipt == nil {
 		return nil
 	}
+	source := restoreTableIdentity{physical: receipt.SourcePhysicalID, logical: receipt.SourceLogicalID}
 	if source.logical == 0 || source.physical == 0 {
 		return moerr.NewInternalError(ctx, "restore branch history: missing clone source identity")
 	}
@@ -197,7 +200,7 @@ func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec,
 	if target == 0 {
 		return moerr.NewInternalError(ctx, "restore branch history: missing target identity")
 	}
-	state.tables = append(state.tables, restoredBranchTable{source: *source, target: target})
+	state.tables = append(state.tables, restoredBranchTable{source: source, target: target})
 	return nil
 }
 

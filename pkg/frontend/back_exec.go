@@ -897,13 +897,6 @@ func executeStmtInBack(backSes *backSession,
 		}
 	}
 
-	if source, ok := execCtx.reqCtx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity); ok {
-		if clone, ok := execCtx.stmt.(*tree.CloneTable); ok && clone.IsRestore {
-			def := ret.(*compile.Compile).GetPlan().GetDdl().GetCloneTable().GetSrcTableDef()
-			source.physical = def.GetTblId()
-			source.logical = plan2.SnapshotTableID(def)
-		}
-	}
 	return
 }
 

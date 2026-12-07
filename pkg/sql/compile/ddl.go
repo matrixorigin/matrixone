@@ -5519,6 +5519,18 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	return nil
 }
 
+// RestoreCloneReceipt identifies the source generation bound by the clone plan.
+type RestoreCloneReceipt struct {
+	SourcePhysicalID uint64
+	SourceLogicalID  uint64
+}
+
+type restoreCloneReceiptKey struct{}
+
+func WithRestoreCloneReceipt(ctx context.Context, receipt *RestoreCloneReceipt) context.Context {
+	return context.WithValue(ctx, restoreCloneReceiptKey{}, receipt)
+}
+
 func (s *Scope) TableClone(c *Compile) error {
 	var (
 		err     error
@@ -5559,7 +5571,15 @@ func (s *Scope) TableClone(c *Compile) error {
 	}
 
 	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
-	return s.RestoreTable(c, clonePlan)
+	if err := s.RestoreTable(c, clonePlan); err != nil {
+		return err
+	}
+	if receipt, ok := c.proc.Ctx.Value(restoreCloneReceiptKey{}).(*RestoreCloneReceipt); ok {
+		source := clonePlan.GetSrcTableDef()
+		receipt.SourcePhysicalID = source.GetTblId()
+		receipt.SourceLogicalID = plan2.SnapshotTableID(source)
+	}
+	return nil
 }
 
 // RestoreTable is the clone/restore-path twin of cloneUnaffectedIndexes

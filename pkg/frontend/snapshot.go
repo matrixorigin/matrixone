@@ -2309,30 +2309,27 @@ func recreateTable(
 		return
 	}
 
-	ctx = withRestoreCloneSource(ctx, tblInfo.dbName)
-	if curAccountId == toAccountId {
-		// insert data
-		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
-		beginTime := time.Now()
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.Exec(ctx, insertIntoSql); err != nil {
-			if tblInfo.dbName != moCatalog && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-				return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
-			} else {
-				return err
-			}
-		}
-		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
-	} else {
-		insertIntoSql := restoreTableDataByNameSQL(tblInfo.dbName, tblInfo.tblName, snapshotName)
-		beginTime := time.Now()
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
-		if err = bh.ExecRestore(ctx, insertIntoSql, curAccountId, toAccountId); err != nil {
-			return
-		}
-		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
+	insertIntoSQL := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
+	if curAccountId != toAccountId {
+		insertIntoSQL = restoreTableDataByNameSQL(tblInfo.dbName, tblInfo.tblName, snapshotName)
 	}
-	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+	beginTime := time.Now()
+	getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSQL))
+	receipt, err := executeRestoreTableClone(ctx, tblInfo.dbName, func(cloneCtx context.Context) error {
+		if curAccountId != toAccountId {
+			return bh.ExecRestore(cloneCtx, insertIntoSQL, curAccountId, toAccountId)
+		}
+		return bh.Exec(cloneCtx, insertIntoSQL)
+	})
+	if err != nil {
+		if curAccountId == toAccountId && tblInfo.dbName != moCatalog &&
+			moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
+			return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+		}
+		return err
+	}
+	getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
+	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
