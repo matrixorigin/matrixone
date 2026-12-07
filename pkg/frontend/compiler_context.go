@@ -2602,6 +2602,65 @@ func (tcc *TxnCompilerContext) SamplePointIndexMatches(db, table uint64, rows in
 	return observer.SamplePointIndexMatches(tcc.GetContext(), th.GetTxn(), db, table, rows, candidates, proc.Mp())
 }
 
+// BorrowCachedIndexTable borrows only an already-open relation from this
+// transaction. An optional cost observation must not resolve catalog entries.
+func (tcc *TxnCompilerContext) BorrowCachedIndexTable(base *plan.TableDef, name string) (*plan.TableDef, *plan2.BorrowedTable, bool) {
+	if base == nil || base.DbId == 0 || base.DbName == "" || name == "" {
+		return nil, nil, false
+	}
+	_, op := tcc.statementExecution()
+	var capture tableReadCapture
+	capture.begin(tcc, op)
+	if !capture.valid {
+		return nil, nil, false
+	}
+	cache, ok := capture.read.Workspace.(interface {
+		CachedIndexTable(context.Context, *plan.TableDef, string) (engine.Relation, *plan.TableDef, bool)
+	})
+	if !ok {
+		return nil, nil, false
+	}
+	ctx := tcc.GetContext()
+	relation, def, ok := cache.CachedIndexTable(ctx, base, name)
+	if !ok || def == nil {
+		return nil, nil, false
+	}
+	ref := &plan.ObjectRef{SchemaName: base.DbName, ObjName: name, Obj: int64(def.TblId)}
+	borrow := capture.finish(tcc, ctx, relation, ref, def)
+	return def, borrow, borrow != nil
+}
+
+// ObserveIndexPrefixRows borrows the ordinary index relation and observes only
+// cached metadata. Any unavailable or stale observation declines to the caller.
+func (tcc *TxnCompilerContext) ObserveIndexPrefixRows(
+	borrow *plan2.BorrowedTable, prefix []byte, prefixType types.Type, observed *pb.StatsInfo, budget *int,
+) (candidates, total uint64, ok bool) {
+	if borrow == nil || len(prefix) == 0 || observed == nil || budget == nil {
+		return 0, 0, false
+	}
+	provider, ok := borrow.Relation.(engine.IndexPlanningRelation)
+	if !ok {
+		return 0, 0, false
+	}
+	proc := tcc.GetProcess()
+	if proc == nil || !tcc.BorrowedTableStillCurrent(proc, borrow) || proc.GetTxnOperator() != borrow.Read.Op {
+		return 0, 0, false
+	}
+	observation, ok, err := provider.ReadIndexCostStats(tcc.GetContext(), borrow.Read, observed, catalog.IndexTableIndexColName)
+	if err != nil || !ok || observation.Rows <= 0 || observation.Blocks <= 0 || observation.Kind != prefixType.Oid {
+		return 0, 0, false
+	}
+	request := engine.IndexBlockInputRequest{
+		Column: catalog.IndexTableIndexColName, Observed: observed, Stats: observation,
+		Bound: prefix, BoundType: prefixType, Op: types.ComparisonEqual, PrefixMatch: true,
+	}
+	input, complete, err := provider.ObserveIndexBlockInput(tcc.GetContext(), borrow.Read, request, budget)
+	if err != nil || !complete || !tcc.BorrowedTableStillCurrent(proc, borrow) {
+		return 0, 0, false
+	}
+	return input.Rows, uint64(observation.Rows), true
+}
+
 // BoundEqualityRows only uses metadata already present on the planning CN.
 func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *plan.ColDef, value []byte, valueType types.Type) (candidates, total uint64) {
 	th := tcc.GetTxnHandler()

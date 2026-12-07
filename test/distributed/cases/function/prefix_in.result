@@ -1,0 +1,30 @@
+drop database if exists prefix_in_regression;
+create database prefix_in_regression;
+use prefix_in_regression;
+select prefix_in('abc', (NULL, 'a')) as matched,
+prefix_in('abc', ('z', NULL)) as unknown_result,
+not prefix_in('abc', ('z', NULL)) as negated_unknown;
+➤ matched[-6,8,0]  ¦  unknown_result[-6,8,0]  ¦  negated_unknown[-6,8,0]  𝄀
+1  ¦  null  ¦  null
+create table t(id int primary key, k varchar(64), p varchar(64));
+insert into t values (1, 'abc', 'a'), (2, 'abc', NULL), (3, 'az', 'z');
+select id, prefix_in(k, (p, 'z')) as result from t order by id;
+➤ id[4,32,0]  ¦  result[-6,8,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  null  𝄀
+3  ¦  0
+prepare prefix_stmt from 'select id, prefix_in(k, (?, ''z'')) as result from t order by id';
+set @prefix_value = 'a';
+execute prefix_stmt using @prefix_value;
+➤ id[4,32,0]  ¦  result[-6,8,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  1
+set @prefix_value = NULL;
+execute prefix_stmt using @prefix_value;
+➤ id[4,32,0]  ¦  result[-6,8,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null
+deallocate prepare prefix_stmt;
+drop database prefix_in_regression;
