@@ -26,9 +26,10 @@ import (
 
 // BenchmarkSumDecimal64Fill measures SUM over a DECIMAL(15,2) column per
 // input row, on the group operator's executor ("sum") and on the one that
-// also keeps a count for sliding windows ("sum-with-count"). A grouped
-// aggregate fills in chunks of hashmap.UnitLimit rows and a scalar one fills
-// one group in bulk; the groups come in a random order, in runs of 32 rows,
+// also keeps a count for sliding windows ("sum-with-count"). The group
+// operator fills in chunks of hashmap.UnitLimit rows, a scalar SUM too
+// ("groups=1"); only the ordered ROLLUP path fills one group in bulk
+// ("bulk"). The groups come in a random order, in runs of 32 rows,
 // or sorted; the small batches are the ones a filter leaves behind; the
 // column has no NULLs, one every 17th row, one every 1000th row, or is a
 // constant.
@@ -40,7 +41,7 @@ func BenchmarkSumDecimal64Fill(b *testing.B) {
 		order         string
 	}
 	shapes := make([]shape, 0, 16)
-	shapes = append(shapes, shape{"scalar", 0, rows, "bulk"})
+	shapes = append(shapes, shape{"bulk", 0, rows, "bulk"})
 	for _, groups := range []int{1, 4, 32, 256, 8192, 1 << 20} {
 		shapes = append(shapes, shape{fmt.Sprintf("groups=%d", groups), groups, hashmap.UnitLimit, "random"})
 	}
@@ -53,6 +54,8 @@ func BenchmarkSumDecimal64Fill(b *testing.B) {
 		shape{"groups=4/batch=1", 4, 1, "random"},
 		shape{"groups=4/batch=8", 4, 8, "random"},
 		shape{"groups=4/batch=64", 4, 64, "random"},
+		shape{"groups=1/batch=1", 1, 1, "random"},
+		shape{"groups=1/batch=8", 1, 8, "random"},
 	)
 	typ := types.New(types.T_decimal64, 15, 2)
 	execs := []struct {
