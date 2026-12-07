@@ -33,10 +33,6 @@ const maxBlockedFilterKeys = 1 << 40
 // blockedFilterBlockBytes is the size of a block: eight 32-bit words.
 const blockedFilterBlockBytes = 32
 
-// blockedFilterAlign is the alignment of the blocks, which keeps every block
-// in one cache line. The allocation carries that much slack.
-const blockedFilterAlign = 64
-
 // blockedFilterSalt holds odd multipliers that pick a bit in each word of a
 // block (as in Parquet's split-block filter).
 var blockedFilterSalt = [8]uint32{
@@ -68,19 +64,38 @@ func blockedFilterBlocks(keys int64) uint64 {
 	return nextPow2((uint64(keys)*blockedFilterBitsPerKey + blockBits - 1) / blockBits)
 }
 
-// BlockedFilterBytes returns the memory NewBlockedFilter allocates for keys
-// expected keys. ok is false when keys is too large to size.
-func BlockedFilterBytes(keys int64) (bytes uint64, ok bool) {
+// blockedFilterRequest is the allocation NewBlockedFilter requests for keys
+// expected keys: the blocks alone, a power of two, which a size-class
+// allocator backs with a class of exactly that size. The allocator decides
+// the alignment; the mmap classes are page aligned, keeping every block in
+// one cache line, and any other alignment only makes a probe slower.
+func blockedFilterRequest(keys int64) (uint64, bool) {
 	if keys > maxBlockedFilterKeys {
 		return 0, false
 	}
-	return blockedFilterBlocks(keys)*blockedFilterBlockBytes + blockedFilterAlign, true
+	return blockedFilterBlocks(keys) * blockedFilterBlockBytes, true
+}
+
+// BlockedFilterBytes returns the memory NewBlockedFilter allocates for keys
+// expected keys: the allocator's backing for the request, which is what a
+// caller must admit. ok is false when keys is too large to size or the
+// allocator cannot state its backing size.
+func BlockedFilterBytes(keys int64) (bytes uint64, ok bool) {
+	request, ok := blockedFilterRequest(keys)
+	if !ok {
+		return 0, false
+	}
+	backing, err := malloc.BackingSize(malloc.GetDefault(nil), request)
+	if err != nil {
+		return 0, false
+	}
+	return backing, true
 }
 
 // NewBlockedFilter allocates an empty filter sized for keys expected keys. It
 // returns false when keys is too large or the allocation fails.
 func NewBlockedFilter(keys int64) (*BlockedFilter, bool) {
-	size, ok := BlockedFilterBytes(keys)
+	size, ok := blockedFilterRequest(keys)
 	if !ok {
 		return nil, false
 	}
@@ -91,11 +106,8 @@ func NewBlockedFilter(keys int64) (*BlockedFilter, bool) {
 		}
 		return nil, false
 	}
-	// size has blockedFilterAlign bytes to spare for the offset.
-	off := -uintptr(util.UnsafePointer(&buf[0])) & (blockedFilterAlign - 1)
-	n := blockedFilterBlocks(keys)
 	return &BlockedFilter{
-		blocks:  util.UnsafeSliceCastToLength[[8]uint32](buf[off:], int(n)),
+		blocks:  util.UnsafeSliceCastToLength[[8]uint32](buf, int(blockedFilterBlocks(keys))),
 		dealloc: dealloc,
 	}, true
 }

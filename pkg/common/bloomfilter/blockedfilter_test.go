@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -252,7 +253,12 @@ func TestBlockedFilterSizing(t *testing.T) {
 	// 10 bits per key, rounded up to a power of two blocks of 256 bits.
 	bytes, ok := BlockedFilterBytes(1_000_000)
 	require.True(t, ok)
-	require.EqualValues(t, 64+2<<20, bytes)
+	// The request is a power of two: a size-class allocator backs it exactly,
+	// not with the next class.
+	require.EqualValues(t, 2<<20, bytes)
+	backing, err := malloc.BackingSize(malloc.GetDefault(nil), 2<<20)
+	require.NoError(t, err)
+	require.Equal(t, backing, bytes)
 	f := newTestBlockedFilter(t, 1_000_000)
 	require.EqualValues(t, 2<<20, f.Bytes())
 	f.Shrink(100_000)
@@ -262,7 +268,7 @@ func TestBlockedFilterSizing(t *testing.T) {
 
 	bytes, ok = BlockedFilterBytes(0)
 	require.True(t, ok)
-	require.EqualValues(t, 96, bytes, "one block plus the alignment slack")
+	require.EqualValues(t, 32, bytes, "one block")
 	_, ok = BlockedFilterBytes(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
