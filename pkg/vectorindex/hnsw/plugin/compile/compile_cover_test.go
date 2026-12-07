@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -192,7 +193,7 @@ func TestRestoreInitSQL(t *testing.T) {
 	// Exact, not Contains: the identifiers go through sqlquote (a name may legally hold a
 	// backtick, and InitSQL that cannot parse is retried by the CDC forever), so the emitted
 	// form is part of the contract.
-	require.Equal(t, "ALTER TABLE `db`.`src` ALTER REINDEX `idx` hnsw FORCE_SYNC", sql)
+	require.Equal(t, "ALTER TABLE `db`.`src` ALTER REINDEX `idx` hnsw FORCE_SYNC", renderedInitSQL(t, sql))
 
 	defs := hnswDefs("")
 	delete(defs, catalog.Hnsw_TblType_Metadata)
@@ -269,4 +270,11 @@ func TestGenBuildSQL(t *testing.T) {
 
 func (r *recordingCtx) RunIndexMaintenanceSQL(sql, _ string, _ string) error {
 	return r.RunSql(sql)
+}
+
+func renderedInitSQL(t *testing.T, payload string) string {
+	stmts, err := compileplugin.RenderInitSQL(payload)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	return stmts[0]
 }

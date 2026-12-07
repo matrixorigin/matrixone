@@ -15,11 +15,12 @@
 package iceberg
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type MOIRefCacheHTTPHandler struct {

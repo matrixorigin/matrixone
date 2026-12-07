@@ -19,12 +19,10 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -42,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
@@ -293,7 +292,7 @@ func (u *reader) init(attrs []string) error {
 	if len(u.opts.Config) == 0 {
 		return moerr.NewInternalError(u.proc.Ctx, "fulltext2_search: config is empty")
 	}
-	if err := sonic.Unmarshal([]byte(u.opts.Config), &u.tblcfg); err != nil {
+	if err := json.Unmarshal([]byte(u.opts.Config), &u.tblcfg); err != nil {
 		return err
 	}
 	// Name-driven output map. The scan passes one attribute per SURVIVING plan

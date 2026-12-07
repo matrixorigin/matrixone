@@ -306,6 +306,14 @@ func TestCoverage_buildShowDatabases(t *testing.T) {
 	runTestShouldPass(mock, t, sqls, false, false)
 }
 
+func TestShowSubscriptionTablePredicate(t *testing.T) {
+	require.Empty(t, showSubscriptionTablePredicate(nil))
+	require.Equal(t, " and relkind != 'v'", showSubscriptionTablePredicate(&SubscriptionMeta{Tables: "*"}),
+		"database-wide subscriptions retain their prior presentation")
+	require.Equal(t, " and relname in ('v')", showSubscriptionTablePredicate(&SubscriptionMeta{Tables: "v"}),
+		"an explicitly published View is visible without enumerating its dependencies")
+}
+
 func TestCoverage_buildShowTables(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 

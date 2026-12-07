@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -36,6 +35,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // cloneDatabaseSourceLoadHook observes the worker and owner boundaries after
@@ -576,6 +576,13 @@ func collectCloneDatabaseSource(
 	// the caller's snapshot still names the subscriber's logical database.
 	snapshot := accounts.snapshot
 	requestSnapshot := snapshot
+	if stmt.AtTsExpr == nil && cloneUsesCallerSISnapshot(ctx, ses) {
+		// Catalog discovery belongs to the caller's SI view even when target
+		// writes are owned by a private RC transaction.
+		reader := ses.GetShareTxnBackgroundExec(ctx, false)
+		defer reader.Close()
+		bh = reader
+	}
 
 	srcDBName := stmt.SrcDatabase.String()
 	subMeta, err := ses.GetTxnCompileCtx().GetSubscriptionMeta(srcDBName, snapshot)
@@ -606,13 +613,10 @@ func collectCloneDatabaseSource(
 		return source, moerr.NewBadDB(ctx, srcDBName)
 	}
 
-	sourceAccountID, sourceTS := accounts.opAccountId, int64(0)
+	sourceAccountID, sourceTS := accounts.opAccountId, snapshotTimestamp(snapshot)
 	if snapshot != nil {
 		if snapshot.Tenant != nil {
 			sourceAccountID = snapshot.Tenant.TenantID
-		}
-		if snapshot.TS != nil {
-			sourceTS = snapshot.TS.PhysicalTime
 		}
 	}
 	source.defaults, err = readDatabaseDefaultsForRestore(ctx, bh, srcDBName, sourceAccountID, sourceTS)
@@ -823,7 +827,7 @@ func getDatabaseRoutineMetadataRows(
 	sourceSnapshot := ""
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sourceSnapshot = fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sourceSnapshot = moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			queryCtx = defines.AttachAccountId(queryCtx, snapshot.Tenant.TenantID)

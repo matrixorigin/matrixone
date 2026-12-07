@@ -39,14 +39,13 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/bytedance/sonic"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	idxcronplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	ivfflatrt "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -140,7 +139,7 @@ func lookupKmeansTrainPercent(indexes []*plan.IndexDef, indexName string) (float
 		if idx.IndexName != indexName {
 			continue
 		}
-		ast, err := sonic.Get([]byte(idx.IndexAlgoParams), catalog.IndexAlgoParamKmeansTrainPercent)
+		ast, err := json.Get([]byte(idx.IndexAlgoParams), catalog.IndexAlgoParamKmeansTrainPercent)
 		if err != nil {
 			// key absent → not set in CREATE INDEX; use the build default.
 			return ivfflatrt.DefaultKmeansTrainPercent, nil
@@ -165,7 +164,7 @@ func lookupNlist(indexes []*plan.IndexDef, indexName string) (int64, error) {
 		if idx.IndexName != indexName {
 			continue
 		}
-		ast, err := sonic.Get([]byte(idx.IndexAlgoParams), catalog.IndexAlgoParamLists)
+		ast, err := json.Get([]byte(idx.IndexAlgoParams), catalog.IndexAlgoParamLists)
 		if err != nil {
 			return 0, nil
 		}

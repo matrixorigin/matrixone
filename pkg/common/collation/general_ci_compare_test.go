@@ -15,10 +15,30 @@
 package collation
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestGeneralCIEnumKeysMatchComparison(t *testing.T) {
+	values := [][]byte{
+		[]byte(""), []byte("A"), []byte("a"), []byte("á"),
+		[]byte("s"), []byte("ß"), []byte("ss"), []byte("😀"),
+		[]byte("😃"), []byte("a "), []byte("a\t"), {0xff}, {0xfe},
+	}
+	for _, left := range values {
+		for _, right := range values {
+			leftKey := AppendGeneralCIKey(nil, left)
+			rightKey := AppendGeneralCIKey(nil, right)
+			require.Equal(t, EqualGeneralCI(left, right), bytes.Equal(leftKey, rightKey), "%q, %q", left, right)
+			leftPad := bytes.TrimRight(left, " ")
+			rightPad := bytes.TrimRight(right, " ")
+			paddedKeysEqual := bytes.Equal(AppendGeneralCIKey(nil, leftPad), AppendGeneralCIKey(nil, rightPad))
+			require.Equal(t, CompareGeneralCI(left, right) == 0, paddedKeysEqual, "%q, %q", left, right)
+		}
+	}
+}
 
 func TestCompareGeneralCIWeights(t *testing.T) {
 	// One case-folded weight per character; values tie only when every

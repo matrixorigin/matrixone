@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -49,21 +50,20 @@ type cachedPartitionMetadata struct {
 	metadata partition.PartitionMetadata
 }
 
+type partitionExprDecoder func(context.Context, []byte) (expr, withRowID *plan.Expr, err error)
+
 type storage struct {
-	exec executor.SQLExecutor
-	eng  engine.Engine
+	decodePartitionExpr partitionExprDecoder
+	exec                executor.SQLExecutor
+	eng                 engine.Engine
 }
 
 func NewStorage(
-	_ string, // service ID retained for caller compatibility
 	exec executor.SQLExecutor,
 	eng engine.Engine,
+	decodePartitionExpr partitionExprDecoder,
 ) PartitionStorage {
-	s := &storage{
-		exec: exec,
-		eng:  eng,
-	}
-	return s
+	return &storage{exec: exec, eng: eng, decodePartitionExpr: decodePartitionExpr}
 }
 
 // LikeParentIDKey identifies the parent of a physical table created by ADD PARTITION.
@@ -240,23 +240,22 @@ func (s *storage) GetMetadata(
 				) bool {
 					found = true
 					for i := 0; i < rows; i++ {
-						v := []byte(executor.GetStringRows(cols[5])[i])
-						expr := &plan.Expr{}
-						err = expr.Unmarshal(v)
-						if err != nil {
-							panic(err)
+						expr, withRowID, decodeErr := s.decodePartitionExpr(ctx, cols[5].GetBytesAt(i))
+						if decodeErr != nil {
+							err = decodeErr
+							return false
 						}
 						metadata.Partitions = append(
 							metadata.Partitions,
 							partition.Partition{
 								PartitionID:        executor.GetFixedRows[uint64](cols[0])[i],
 								PrimaryTableID:     tableID,
-								PartitionTableName: executor.GetStringRows(cols[1])[i],
-								Name:               executor.GetStringRows(cols[2])[i],
+								PartitionTableName: cols[1].GetStringAt(i),
+								Name:               cols[2].GetStringAt(i),
 								Position:           executor.GetFixedRows[uint32](cols[3])[i],
-								ExprStr:            executor.GetStringRows(cols[4])[i],
+								ExprStr:            cols[4].GetStringAt(i),
 								Expr:               expr,
-								ExprWithRowID:      getExprWithRowID(v),
+								ExprWithRowID:      withRowID,
 							},
 						)
 					}
@@ -265,6 +264,9 @@ func (s *storage) GetMetadata(
 			)
 			res.Close()
 
+			if err != nil {
+				return err
+			}
 			if n != uint32(len(metadata.Partitions)) {
 				panic(
 					fmt.Sprintf("partition count not match, expect %d, got %d",
@@ -277,10 +279,13 @@ func (s *storage) GetMetadata(
 		},
 		opts,
 	)
-	if err == nil && found && txnOp != nil {
+	if err != nil {
+		return partition.PartitionMetadata{}, false, err
+	}
+	if found && txnOp != nil {
 		txnOp.Set(key, cachedPartitionMetadata{snapshot: snapshot, metadata: metadata})
 	}
-	return metadata, found, err
+	return metadata, found, nil
 }
 
 func (s *storage) Create(
@@ -328,6 +333,10 @@ func (s *storage) Create(
 			return err
 		}
 	}
+	// Each partition is created from the parent's CREATE text by internal
+	// SQL, which declares CHAR / VARCHAR but not which of them the parent
+	// stores as RuneX: store every column as the parent does.
+	ctx = withParentColumnStorage(ctx, def)
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
@@ -374,6 +383,13 @@ func (s *storage) Redefine(
 	if txnOp != nil {
 		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, tableID))
 		opts = opts.WithDisableIncrStatement()
+		// The table is recreated from its CREATE text by internal SQL: keep
+		// each column stored as it is now, RuneX or CHAR / VARCHAR.
+		current, err := s.GetTableDef(ctx, tableID, txnOp)
+		if err != nil {
+			return err
+		}
+		ctx = withParentColumnStorage(ctx, current)
 	}
 
 	return s.exec.ExecTxn(
@@ -1109,23 +1125,14 @@ func getInsertMetadataSQL(
 	)
 }
 
-func getExprWithRowID(v []byte) *plan.Expr {
-	e := &plan.Expr{}
-	err := e.Unmarshal(v)
-	if err != nil {
-		panic(err)
-	}
-	resetPosWithRowID(e)
-	return e
-}
-
-func resetPosWithRowID(expr *plan.Expr) {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		e.Col.ColPos++
-	case *plan.Expr_F:
-		for _, arg := range e.F.Args {
-			resetPosWithRowID(arg)
+// withParentColumnStorage returns ctx, in which DDL stores every short CHAR /
+// VARCHAR column as the partitioned table def stores it: RuneX or not.
+func withParentColumnStorage(ctx context.Context, def *plan.TableDef) context.Context {
+	var runeColumns []string
+	for _, col := range def.GetCols() {
+		if types.T(col.Typ.Id).IsRune() {
+			runeColumns = append(runeColumns, col.Name)
 		}
 	}
+	return defines.WithShortCharColumns(ctx, runeColumns)
 }

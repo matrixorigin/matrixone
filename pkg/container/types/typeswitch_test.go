@@ -16,6 +16,7 @@ package types
 
 import (
 	"bufio"
+	"bytes"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -61,6 +62,17 @@ var typeSwitchFamilies = []struct {
 	// row has the family's flag (traits_table.go).
 	{"decimal", oidHas(T.IsDecimal), nil},
 	{"temporal", oidHas(T.IsDateRelate), nil},
+	{"rune", oidHas(T.IsRune), nil},
+}
+
+var typeSwitchPredicateFamilies = map[string]string{
+	"IsFloat":             "float",
+	"IsLowPrecisionFloat": "float",
+	"IsArray":             "vector",
+	"IsArrayRelate":       "vector",
+	"IsDecimal":           "decimal",
+	"IsDateRelate":        "temporal",
+	"IsRune":              "rune",
 }
 
 // oidByName maps the name of each T constant with an OidString to its value.
@@ -159,7 +171,15 @@ func typeSwitchFamilyMembers(t *testing.T) map[string][]string {
 func scanTypeSwitches(t *testing.T, root string, families map[string][]string) (map[string][]string, []string) {
 	found := map[string][]string{}
 	var bare []string
-	fset := token.NewFileSet()
+	var candidates [][]byte
+	for _, members := range families {
+		for _, name := range members {
+			candidates = append(candidates, []byte(name))
+		}
+	}
+	for name := range typeSwitchPredicateFamilies {
+		candidates = append(candidates, []byte(name))
+	}
 	err := filepath.Walk(filepath.Join(root, "pkg"), func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -167,11 +187,30 @@ func scanTypeSwitches(t *testing.T, root string, families map[string][]string) (
 		if info.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		// The scan reads syntax and comments only; it never uses the parser's
-		// deprecated identifier resolution. Still parse every Go source file.
-		f, err := parser.ParseFile(fset, path, nil, parser.ParseComments|parser.SkipObjectResolution)
+		source, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		potentialMatch := false
+		for _, name := range candidates {
+			if bytes.Contains(source, name) {
+				potentialMatch = true
+				break
+			}
+		}
+		// Parse every file for syntax errors. Only candidates need their
+		// comments retained and the AST inspected for type-family uses.
+		mode := parser.SkipObjectResolution
+		if potentialMatch {
+			mode |= parser.ParseComments
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, path, source, mode)
+		if err != nil {
+			return err
+		}
+		if !potentialMatch {
+			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
@@ -317,29 +356,15 @@ func typeComparisonChain(e *ast.BinaryExpr, families map[string][]string, seen m
 			if !ok {
 				return
 			}
-			switch sel.Sel.Name {
-			case "IsFloat":
-				for _, m := range families["float"] {
-					names[m] = true
+			family, ok := typeSwitchPredicateFamilies[sel.Sel.Name]
+			if !ok {
+				return
+			}
+			for _, m := range families[family] {
+				if sel.Sel.Name == "IsLowPrecisionFloat" && (m == "T_float32" || m == "T_float64") {
+					continue
 				}
-			case "IsLowPrecisionFloat":
-				for _, m := range families["float"] {
-					if m != "T_float32" && m != "T_float64" {
-						names[m] = true
-					}
-				}
-			case "IsArray", "IsArrayRelate":
-				for _, m := range families["vector"] {
-					names[m] = true
-				}
-			case "IsDecimal":
-				for _, m := range families["decimal"] {
-					names[m] = true
-				}
-			case "IsDateRelate":
-				for _, m := range families["temporal"] {
-					names[m] = true
-				}
+				names[m] = true
 			}
 		}
 	}
@@ -428,6 +453,36 @@ func TestTypeSwitchBaselineProblems(t *testing.T) {
 	require.Len(t, baselineProblems(map[string][]string{"pkg/y/y.go\tg\ttemporal": {site("T_year")}}, baseline), 1,
 		"an unlisted key is flagged")
 	require.Equal(t, []string{"T_a", "T_b"}, siteMisses("p.go:3 f: temporal chain misses T_a, T_b"))
+}
+
+func TestScanTypeSwitches(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "pkg")
+	require.NoError(t, os.Mkdir(path, 0o755))
+	source := `package example
+func ordinary() {}
+func untagged(v T) {
+	switch v { case T_decimal64: }
+}
+func tagged(v T) {
+	// typeswitch:partial intentional example
+	switch v { case T_decimal64: }
+}
+func bare(v T) {
+	// typeswitch:partial
+	switch v { case T_decimal64: }
+}
+func predicate(v T) {
+	if v.IsLowPrecisionFloat() || v == T_float32 {}
+}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(path, "fixture.go"), []byte(source), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(path, "ordinary.go"), []byte("package example\nfunc ordinaryOnly() {}\n"), 0o600))
+	found, bare := scanTypeSwitches(t, root, typeSwitchFamilyMembers(t))
+	require.Len(t, found, 2)
+	require.Len(t, found["pkg/fixture.go\tuntagged\tdecimal"], 1)
+	require.Len(t, found["pkg/fixture.go\tpredicate\tfloat chain"], 1)
+	require.Equal(t, []string{"pkg/fixture.go:12"}, bare)
 }
 
 // baselineEntry is one line of typeswitch_baseline.txt: how many untagged

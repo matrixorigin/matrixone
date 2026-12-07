@@ -15,7 +15,6 @@
 package bytejson
 
 import (
-	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (p *Path) init(subs []subPath) {

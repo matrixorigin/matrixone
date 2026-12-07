@@ -16,7 +16,6 @@ package function
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -24,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 

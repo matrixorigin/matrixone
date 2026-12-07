@@ -251,29 +251,51 @@ insert into nullable_chunks values ('n0',null,'d1'),('n1','[0.1,0]','d1');
 create index nullable_ivf using ivfflat on nullable_chunks(v) lists=1 op_type 'vector_l2_ops';
 explain select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 order by l2_distance(a.v,'[0,0]') limit 2;
--- @regex("Vector Index Scan", false)
-➤ TP QUERY PLAN[12,-1,0]  𝄀
+-- @regex("Vector Index Scan", true)
+➤ AP QUERY PLAN ON ONE CN(12 core)[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(a.v, ) INTERNAL  𝄀
+        Sort Key: l2_distance(nullable_chunks.v, 0x0000000000000000) INTERNAL  𝄀
         Limit: 2  𝄀
         ->  Join  𝄀
               Join Type: INNER  𝄀
-              Join Cond: (b.document_id = a.document_id)  𝄀
+              Join Cond: (b.document_id = nullable_chunks.document_id)  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on vector_ivf_equi_join.documents  𝄀
                     Runtime Filter Probe: b.document_id  𝄀
-              ->  Table Scan on vector_ivf_equi_join.nullable_chunks
+              ->  Sort  𝄀
+                    Sort Key: #[0,3] ASC  𝄀
+                    Limit: 2  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (nullable_chunks.id = #[1,0])  𝄀
+                          Runtime Filter Build: #[-1,0]  𝄀
+                          ->  Table Scan on vector_ivf_equi_join.nullable_chunks  𝄀
+                                Runtime Filter Probe: nullable_chunks.id  𝄀
+                          ->  Join  𝄀
+                                Join Type: SEMI  𝄀
+                                Join Cond: (#[0,0] = nullable_chunks.id)  𝄀
+                                Runtime Filter Build: #[14,0]  𝄀
+                                ->  Vector Index Scan on nullable_ivf [l2_distance]  𝄀
+                                      Runtime Filter Probe: #[12,0]  𝄀
+                                      Vector Index: nullable_ivf, Metric: l2_distance, Candidate Limit: 2, NProbe: 5  𝄀
+                                ->  Join  𝄀
+                                      Join Type: RIGHT SEMI  𝄀
+                                      Join Cond: (documents.document_id = nullable_chunks.document_id)  𝄀
+                                      Runtime Filter Build: #[-1,0]  𝄀
+                                      ->  Table Scan on vector_ivf_equi_join.documents [ForceOneCN]  𝄀
+                                            Runtime Filter Probe: documents.document_id  𝄀
+                                      ->  Table Scan on vector_ivf_equi_join.nullable_chunks [ForceOneCN]
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 order by l2_distance(a.v,'[0,0]') limit 2;
 ➤ id[12,32,0]  𝄀
-n0  𝄀
-n0
+n1  𝄀
+n1
 select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 order by l2_distance(a.v,'[0,0]') limit 2 by rank with option 'mode=force';
 ➤ id[12,32,0]  𝄀
-n0  𝄀
-n0
+n1  𝄀
+n1
 explain select a.id from nullable_chunks a join documents b on a.document_id=b.document_id
 where a.v is not null order by l2_distance(a.v,'[0,0]') limit 3;
 -- @regex("Vector Index Scan", true)

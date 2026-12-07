@@ -20,7 +20,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -45,7 +47,6 @@ func TestLocalDomainCompleteAndIndependentFanout(t *testing.T) {
 	d, peak := NewLocalDomain(types.T_int64, 1000, 2, 8, 1000000)
 	require.NotNil(t, d)
 	t.Cleanup(d.Close)
-	d.seed = 1
 	require.NoError(t, d.PrepareProbe(proc))
 	keys := testutil.MakeInt64Vector([]int64{1, 10001}, nil, proc.Mp())
 	t.Cleanup(func() { keys.Free(proc.Mp()) })
@@ -200,6 +201,43 @@ func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {
 	require.Equal(t, int64(20), snapshot.EstimatedRows)
 	require.Equal(t, int64(10), snapshot.ObservedRows)
 	require.Equal(t, 1, snapshot.Finished)
+}
+
+func TestLocalDomainFitsFilterToObservedKeys(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	// Estimated 1M keys; 1000 arrive, from two sources.
+	d, peak := NewLocalDomain(types.T_int64, 1_000_000, 2, 1, 1e9)
+	require.NotNil(t, d)
+	t.Cleanup(d.Close)
+	direct, ok := bloomfilter.NewBlockedFilter(1000)
+	require.True(t, ok)
+	t.Cleanup(direct.Free)
+
+	values := make([]int64, 1000)
+	for i := range values {
+		values[i] = int64(i) * 7919
+	}
+	var keys [2]*vector.Vector
+	for id := range keys {
+		keys[id] = testutil.MakeInt64Vector(values[id*500:(id+1)*500], nil, proc.Mp())
+		t.Cleanup(func() { keys[id].Free(proc.Mp()) })
+		source, err := d.Begin(proc, id, 2)
+		require.NoError(t, err)
+		require.NoError(t, source.AddVector(proc.Ctx, keys[id], 500))
+		source.Complete(false)
+	}
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	snapshot := d.Snapshot()
+	require.Equal(t, direct.Bytes(), snapshot.FilterBytes, "the published filter fits the 1000 keys, not the estimate")
+	require.Equal(t, peak, snapshot.PeakBytes)
+	require.Equal(t, peak, g.Snapshot().Used, "the reservation still covers the allocation made before the build")
+	for _, vec := range keys {
+		mask := make([]uint8, vec.Length())
+		require.True(t, bloom.TestFixedVectorInto(vec, mask))
+		require.NotContains(t, mask, uint8(0), "no key is lost when the filter shrinks")
+	}
 }
 
 func TestLocalDomainUnprofitableSourcePassesEarly(t *testing.T) {

@@ -691,6 +691,9 @@ func (builder *QueryBuilder) applyLogicalVectorIndexForSortContext(
 	if len(indexes) == 0 {
 		return nodeID, false, nil
 	}
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, indexes, colRefCnt); err != nil {
+		return nodeID, true, err
+	}
 	opts := planplugin.ApplyForSortOpts{ColRefCnt: colRefCnt, IdxColMap: idxColMap}
 	for _, multi := range indexes {
 		p, ok := indexplugin.Get(multi.IndexAlgo)
@@ -1023,6 +1026,10 @@ func (builder *QueryBuilder) applyVectorIndexForSortContext(
 	// away the owning TABLE_SCAN. The final plan shape cannot be used as the
 	// source of truth after an index-only rewrite.
 	if err := builder.recordPreparedPluginDependencies(vecCtx.scanNode); err != nil {
+		return nodeID, true, err
+	}
+
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, multiTableIndexes, colRefCnt); err != nil {
 		return nodeID, true, err
 	}
 
@@ -2505,9 +2512,135 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
+	originalFilters := node.FilterList
+	builder.addUniqueIndexOrRangeFilters(node)
+	if len(node.FilterList) != len(originalFilters) {
+		// The synthesized ranges are only for index matching. Keep them out of
+		// the executable base scan, regardless of which access path wins.
+		defer func() { node.FilterList = originalFilters }()
+	}
 	budget := newIndexKeySetWorkBudget(builder.GetContext())
 	budget.proc = builder.compCtx.GetProcess()
 	return builder.applyIndicesForFiltersRegularIndexAttempt(nodeID, node, colRefCnt, idxColMap, lateBaseStatsFinalized, budget, nil)
+}
+
+// addUniqueIndexOrRangeFilters exposes a union of bounded ranges to the
+// regular-index matcher. Keep the SQL predicate as an exact residual: in_range
+// is only a candidate-producing predicate, and the original comparisons own
+// SQL evaluation (including NULL and conversion behavior).
+func (builder *QueryBuilder) addUniqueIndexOrRangeFilters(node *plan.Node) {
+	if node == nil || node.TableDef == nil || len(node.TableDef.Indexes) == 0 {
+		return
+	}
+	initial := len(node.FilterList)
+	for i := 0; i < initial; i++ {
+		filter := node.FilterList[i]
+		if filter == nil || filter.GetF() == nil || filter.GetF().Func.ObjName != "or" {
+			continue
+		}
+		candidate, col, ok := builder.indexOrRangeCandidate(filter)
+		if !ok || col == nil || len(node.BindingTags) == 0 || col.RelPos != node.BindingTags[0] ||
+			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
+			continue
+		}
+		eligible := false
+		for _, idx := range node.TableDef.Indexes {
+			if idx != nil && idx.Unique && idx.TableExist && len(idx.Parts) == 1 &&
+				catalog.ResolveAlias(idx.Parts[0]) == node.TableDef.Cols[col.ColPos].Name {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			continue
+		}
+		duplicate := false
+		for _, existing := range node.FilterList {
+			if exprStructuralEqual(existing, candidate) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidate.Selectivity = filter.Selectivity
+			node.FilterList = append(node.FilterList, candidate)
+		}
+	}
+}
+
+// indexOrRangeCandidate accepts only OR arms consisting of two opposing
+// comparisons on the same integer column. Exact domain normalization prevents
+// a comparison's implicit conversion from changing the candidate set.
+func (builder *QueryBuilder) indexOrRangeCandidate(expr *plan.Expr) (*plan.Expr, *plan.ColRef, bool) {
+	if expr == nil || expr.GetF() == nil || expr.GetF().Func == nil {
+		return nil, nil, false
+	}
+	fn := expr.GetF()
+	if fn.Func.ObjName == "or" {
+		if len(fn.Args) < 2 {
+			return nil, nil, false
+		}
+		args := make([]*plan.Expr, len(fn.Args))
+		var column *plan.ColRef
+		for i, arm := range fn.Args {
+			candidate, col, ok := builder.indexOrRangeCandidate(arm)
+			if !ok || column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+				return nil, nil, false
+			}
+			args[i] = candidate
+			column = col
+		}
+		candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", args)
+		return candidate, column, err == nil
+	}
+	if fn.Func.ObjName != "and" || len(fn.Args) != 2 {
+		return nil, nil, false
+	}
+	var lowerFn, upperFn *plan.Function
+	var column *plan.ColRef
+	for _, bound := range fn.Args {
+		boundFn := bound.GetF()
+		col, lower := classifyRangeBound(boundFn)
+		if col == nil || !types.T(indexComparisonColumn(boundFn).Typ.Id).IsInteger() ||
+			column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+			return nil, nil, false
+		}
+		column = col
+		if lower {
+			if lowerFn != nil {
+				return nil, nil, false
+			}
+			lowerFn = boundFn
+		} else {
+			if upperFn != nil {
+				return nil, nil, false
+			}
+			upperFn = boundFn
+		}
+	}
+	if lowerFn == nil || upperFn == nil {
+		return nil, nil, false
+	}
+	colExpr := indexComparisonColumn(lowerFn)
+	lower, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(lowerFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	upper, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(upperFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	var flag uint8
+	if canonicalRangeOp(lowerFn) == ">" {
+		flag |= 1
+	}
+	if canonicalRangeOp(upperFn) == "<" {
+		flag |= 2
+	}
+	candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in_range", []*plan.Expr{
+		DeepCopyExpr(colExpr), lower, upper, MakePlan2Uint8ConstExprWithType(flag),
+	})
+	return candidate, column, err == nil
 }
 
 // A declined optional key set consumes its reservation and is retried without
@@ -2602,12 +2735,30 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 	costCtx.keySetBudget = keySetBudget
 	best := regularIndexAccessCandidate{indexPos: -1, work: math.Inf(1)}
 	fallback := regularIndexAccessCandidate{indexPos: -1}
+	// At most one leading-prefix candidate is evaluated through the deferred path.
+	var deferred *regularIndexAccessCandidate
 	sawScorable := false
 	var sampleGroup [engine.MaxPointSampleCandidates]indexPointAccess
 	var sampleCount int
 	sampleEligible := !ignoreStats && !preferSortedScan && !builder.isReusablePlan() && len(spatialIndexes) == 0 &&
 		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
+	deferPrefixCandidate := func(candidate regularIndexAccessCandidate) {
+		if deferred != nil || ignoreStats || preferSortedScan || !costCtx.valid ||
+			candidate.shape != encodedRegularIndexCostBackfill || candidate.filterType != EqualIndexCondition ||
+			len(candidate.filterIdx) == 0 || len(node.OrderBy) != 0 || node.Limit != nil || node.Offset != nil || builder.isReusablePlan() {
+			return
+		}
+		if !prefixEvaluationChecked {
+			prefixEvaluationSafe = regularIndexFiltersHaveStableEvaluation(node)
+			prefixEvaluationChecked = true
+		}
+		if !prefixEvaluationSafe {
+			return
+		}
+		candidateCopy := candidate
+		deferred = &candidateCopy
+	}
 	consider := func(candidate regularIndexAccessCandidate, affectsFallback bool) (bool, error) {
 		prefixCandidate := false
 		for _, pos := range candidate.filterIdx {
@@ -2635,6 +2786,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		if candidate.shape == encodedRegularIndexCostBackfill && !prefixCandidate && !allowOrdinaryBackfill &&
 			(candidate.filterType != KeySetIndexCondition ||
 				!builder.boundedUniqueKeySetWithinScanLimits(node, candidate.keySetSize)) {
+			deferPrefixCandidate(candidate)
 			return true, nil
 		}
 		idxDef := indexes[candidate.indexPos]
@@ -2711,6 +2863,9 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		// Other access paths retain their established small-table policy.
 		if prefixCandidate && !forceIndex {
 			sawScorable = sawScorable || affectsFallback
+			if !valid || skip || work >= costCtx.baseWork {
+				deferPrefixCandidate(candidate)
+			}
 			if valid && !skip && work < costCtx.baseWork && (best.indexPos == -1 || work < best.work) {
 				best = candidate
 			}
@@ -2815,6 +2970,11 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 				}, true); err != nil {
 					return nodeID, err
 				}
+			} else if deferredFilterIdx := costCtx.matchDeferredPrefixBackfill(idxDef); len(deferredFilterIdx) > 0 {
+				deferPrefixCandidate(regularIndexAccessCandidate{
+					indexPos: idx, shape: encodedRegularIndexCostBackfill,
+					filterType: EqualIndexCondition, filterIdx: deferredFilterIdx,
+				})
 			}
 		}
 		if preferSortedScan || functionalIndexColumn(node.TableDef, idxDef) != nil {
@@ -2954,6 +3114,14 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 			if ret != -1 {
 				return ret, nil
 			}
+		}
+	}
+	if best.indexPos == -1 && deferred != nil {
+		idxDef := indexes[deferred.indexPos]
+		retID, idxTableNodeID, ok := builder.applyDeferredPrefixIndexJoin(nodeID, node, idxDef, *deferred, scanSnapshot, costCtx)
+		if ok {
+			builder.applyExtraFiltersOnIndex(idxDef, node, builder.qry.Nodes[idxTableNodeID], deferred.filterIdx)
+			return retID, nil
 		}
 	}
 	if best.indexPos != -1 {
@@ -4112,7 +4280,10 @@ func (builder *QueryBuilder) newEncodedRegularIndexCostContext(
 	return ctx
 }
 
-func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, ignoreStats bool) []int32 {
+// matchLeadingEqualityBackfill is the shape-only leading equality matcher.
+// Selectivity admission belongs to the ordinary scorer or the deferred path,
+// not to this shared structural match.
+func (ctx *encodedRegularIndexCostContext) matchLeadingEqualityBackfill(idxDef *IndexDef) []int32 {
 	if idxDef == nil || ctx.node == nil || ctx.node.TableDef == nil || ctx.node.Stats == nil {
 		return nil
 	}
@@ -4123,11 +4294,7 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 	if numKeyParts <= 0 {
 		return nil
 	}
-	cardLimit := float64(GetInFilterCardLimitOnPK(
-		ctx.builder.compCtx.GetProcess().GetService(), ctx.node.Stats.TableCnt,
-	))
 	filterIdx := make([]int32, 0, numKeyParts)
-	usePartialIndex := false
 	for partPos := 0; partPos < numKeyParts; partPos++ {
 		colPos, ok := ctx.node.TableDef.Name2ColIndex[catalog.ResolveAlias(idxDef.Parts[partPos])]
 		if !ok || colPos < 0 || int(colPos) >= len(ctx.equalFilters) {
@@ -4140,6 +4307,20 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 			break
 		}
 		filterIdx = append(filterIdx, matchedFilter)
+	}
+	return filterIdx
+}
+
+func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, ignoreStats bool) []int32 {
+	filterIdx := ctx.matchLeadingEqualityBackfill(idxDef)
+	if len(filterIdx) == 0 {
+		return nil
+	}
+	cardLimit := float64(GetInFilterCardLimitOnPK(
+		ctx.builder.compCtx.GetProcess().GetService(), ctx.node.Stats.TableCnt,
+	))
+	usePartialIndex := false
+	for _, matchedFilter := range filterIdx {
 		filter := ctx.node.FilterList[matchedFilter]
 		if ignoreStats || (filter.Selectivity <= InFilterSelectivityLimit && ctx.node.Stats.TableCnt*filter.Selectivity <= cardLimit) {
 			usePartialIndex = true
@@ -4149,6 +4330,15 @@ func (ctx *encodedRegularIndexCostContext) matchPointBackfill(idxDef *IndexDef, 
 		return nil
 	}
 	return filterIdx
+}
+
+// matchDeferredPrefixBackfill exposes a non-unique leading equality candidate
+// that the legacy selectivity gate rejected before candidate construction.
+func (ctx *encodedRegularIndexCostContext) matchDeferredPrefixBackfill(idxDef *IndexDef) []int32 {
+	if idxDef == nil || idxDef.Unique || len(idxDef.Parts) < 2 {
+		return nil
+	}
+	return ctx.matchLeadingEqualityBackfill(idxDef)
 }
 
 // matchUniqueKeySet recognizes one finite IN dimension together with equality
@@ -4458,6 +4648,35 @@ func regularIndexBackfillInputRows(scanRows, selectedRows float64) float64 {
 		return scanRows
 	}
 	return min(scanRows, max(selectedRows, math.Ceil(selectedRows)*float64(objectio.BlockMaxRows)))
+}
+
+// backfillReadRows estimates PK probes and reads of the other required columns.
+// The reader only fetches those other columns after finding a matching PK.
+func (ctx *encodedRegularIndexCostContext) backfillReadRows(keys float64, sortedPK, prefixAccess bool) (probeRows, lookupRows float64) {
+	if keys <= 0 {
+		return 0, 0
+	}
+	blockPruning := ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2
+	if prefixAccess {
+		lookupRows = max(keys, regularIndexBackfillInputRows(ctx.baseRows, keys))
+		if sortedPK && blockPruning {
+			return lookupRows, lookupRows
+		}
+		return ctx.baseRows, lookupRows
+	}
+
+	if sortedPK && blockPruning {
+		// Cardinality alone gives no block footprint for an ordered lookup.
+		return keys, keys
+	}
+	probeRows = ctx.node.Stats.TableCnt
+	lookupBudget := probeRows
+	if blockPruning {
+		// The base scan still applies the original block filters before
+		// materializing columns for successful probes.
+		lookupBudget = ctx.baseRows
+	}
+	return probeRows, max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
 }
 
 // localScanReaders estimates local reader count using the same DOP policy as
@@ -4967,20 +5186,8 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 				// Unknown range bounds retain the optimistic per-key estimate.
 				admissionBackfillWork = baseInput + hiddenRows*regularIndexPredicateRowWork
 			} else {
-				lookupRows := hiddenRows
-				probeRows := hiddenRows
-				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
-					probeRows = ctx.baseRows
-				}
+				probeRows, lookupRows := ctx.backfillReadRows(hiddenRows, sortedPK, prefixAccess)
 				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				if prefixAccess {
-					// Retain the established conservative prefix admission guard.
-					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
-					if sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2) {
-						probeRows = lookupRows
-					}
-					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				}
 				admissionBackfillWork = probeInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
 				if !sortedPK {
 					admissionBackfillWork += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork

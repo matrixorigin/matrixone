@@ -21,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -32,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw"
 	hnswrt "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
@@ -229,7 +229,7 @@ func (u *hnswCreateState) start(tf *TableFunction, proc *process.Process, nthRow
 	u.batch = tf.createResultBatch(proc.Mp())
 
 	if len(tf.Params) > 0 {
-		if err = sonic.Unmarshal([]byte(tf.Params), &u.param); err != nil {
+		if err = json.Unmarshal([]byte(tf.Params), &u.param); err != nil {
 			return err
 		}
 	}

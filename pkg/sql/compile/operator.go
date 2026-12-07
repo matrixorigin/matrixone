@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -75,6 +74,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/postdml"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
@@ -105,6 +105,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
@@ -204,12 +205,15 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
+		op.LocalDomain, op.LocalDomainID, op.LocalDomainSources = t.LocalDomain, t.LocalDomainID, t.LocalDomainSources
+		op.SetInfo(&info)
 		return op
 
 	case vm.Group:
 		t := sourceOp.(*group.Group)
 		op := group.NewArgument()
 		op.NeedEval = t.NeedEval
+		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
@@ -363,6 +367,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OrderBySpecs = t.OrderBySpecs
 		op.Limit = t.Limit
 		op.PartitionByCount = t.PartitionByCount
+		op.BatchRank = t.BatchRank
 		op.PreReduce = t.PreReduce
 		op.WithTies = t.WithTies
 		op.Algorithm = t.Algorithm
@@ -660,6 +665,13 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
 		return op
+	case vm.Output:
+		// Every copy calls the same Func, so only a parallel pipeline whose
+		// Func is safe for concurrent use may place Output below duplication.
+		t := sourceOp.(*output.Output)
+		op := output.NewArgument().WithData(t.Data).WithFunc(t.Func).WithBlock(t.Blocking())
+		op.SetInfo(&info)
+		return op
 	case vm.UnionAll:
 		t := sourceOp.(*unionall.UnionAll)
 		if t.SequentialBranches != 0 {
@@ -672,6 +684,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*apply.Apply)
 		op := apply.NewArgument()
 		op.ApplyType = t.ApplyType
+		op.Conditions = t.Conditions
 		op.Result = t.Result
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
@@ -761,6 +774,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillThreshold = t.SpillThreshold
 		op.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		op.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
+		op.SetInfo(&info)
 		return op
 	case vm.RightDedupJoin:
 		t := sourceOp.(*rightdedupjoin.RightDedupJoin)
@@ -2019,6 +2033,9 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 	arg.GroupingFlag = node.GroupingFlag
 	_, arg.DynamicGrouping = plan2.DecodeGroupingSetExpandOption(childNode.ExtraOptions)
 	arg.SortRollup = plan2.IsSortRollupOption(node.ExtraOptions)
+	if needEval && shuffleDop > 0 {
+		arg.MembershipThreshold, arg.MembershipKeyIndex = plan2.RawGroupMembershipThreshold(node)
+	}
 	arg.GroupBy = node.GroupBy
 	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
@@ -3269,7 +3286,7 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
@@ -3360,7 +3377,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark()
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])
@@ -3467,6 +3484,7 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 	}
 	arg := apply.NewArgument()
 	arg.ApplyType = applyType
+	arg.Conditions = n.OnList
 	arg.Result = result
 	arg.Typs = rightTyps
 	if right.NodeType == plan.Node_INDEX_SEARCH_SCAN {

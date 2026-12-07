@@ -10,6 +10,16 @@ metadata:
 
 Compatibility: designed for Codex CLI and compatible agents on supported MatrixOne development platforms. Use the Go version declared by `go.mod`; CGo work also requires GNU Make, a supported C/C++ toolchain, and matching pre-built thirdparties.
 
+## Python SDK server contract
+
+For `clients/python` work, use the contract in `clients/python/docs/design/release-quality.md`:
+official MatrixOne 4.2.9 and later releases are the supported baseline. Report the
+actual server version; branch on it only for a demonstrated API difference. Older
+and development servers remain connectable and use the same baseline behavior,
+with native errors preserved. Do not add old-version compatibility profiles or
+silent fallbacks. Validate public behavior and failure paths against real release
+servers; offline tests or skipped online jobs do not certify compatibility.
+
 ## Resource Map
 
 Load only the reference needed for the task:

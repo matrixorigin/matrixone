@@ -128,6 +128,12 @@ func StopAnalyzerWait(analyzer Analyzer, start time.Time, kind resource.WaitKind
 	stopAnalyzerWait(analyzer, start, kind)
 }
 
+// StopAnalyzerWaitDuration is StopAnalyzerWait for a wait known by its
+// duration, such as one another analyzer measured inside this one's interval.
+func StopAnalyzerWaitDuration(analyzer Analyzer, duration time.Duration, kind resource.WaitKind) {
+	stopAnalyzerWaitDuration(analyzer, duration, kind)
+}
+
 func stopAnalyzerWait(analyzer Analyzer, start time.Time, kind resource.WaitKind) {
 	if classified, ok := analyzer.(classifiedWaitAnalyzer); ok {
 		classified.WaitStopKind(start, kind)
@@ -440,13 +446,21 @@ func (opAlyzr *operatorAnalyzer) InputBlock() {
 	opAlyzr.opStats.InputBlocks += 1
 }
 
+// isDataBatch reports whether bat carries rows. A batch marked Last() is a
+// recursive-CTE control marker (a round or end tag): it has a placeholder row,
+// but consumers discard it (merge's sink scan, materialized dispatch, CTE
+// accounting), so row statistics must not count it.
+func isDataBatch(bat *batch.Batch) bool {
+	return bat != nil && !bat.Last()
+}
+
 // If the operator input batch is First, then the InputSize and InputRows will be counted
 func (opAlyzr *operatorAnalyzer) Input(bat *batch.Batch) {
 	if opAlyzr.opStats == nil {
 		panic("operatorAnalyzer.Input: operatorAnalyzer.opStats is nil")
 	}
 
-	if bat != nil {
+	if isDataBatch(bat) {
 		opAlyzr.opStats.InputSize += int64(bat.Size())
 		opAlyzr.opStats.InputRows += int64(bat.RowCount())
 	}
@@ -458,7 +472,7 @@ func (opAlyzr *operatorAnalyzer) Output(bat *batch.Batch) {
 		panic("operatorAnalyzer.Output: operatorAnalyzer.opStats is nil")
 	}
 
-	if bat != nil {
+	if isDataBatch(bat) {
 		opAlyzr.opStats.OutputSize += int64(bat.Size())
 		opAlyzr.opStats.OutputRows += int64(bat.RowCount())
 	}

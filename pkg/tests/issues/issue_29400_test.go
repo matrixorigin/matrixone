@@ -353,7 +353,7 @@ func TestIssue29400CopyAlterRetainedGatePromotionFastFails(t *testing.T) {
 			"create database " + target,
 			"create database " + witness,
 			"create table " + target + ".t (i int)",
-			"create table " + target + ".u (i int)",
+			"create table " + target + ".u (i int, guard int, check(guard >= 0))",
 			"create table " + witness + ".marker (i int)",
 		} {
 			execSQLRequire(t, ctx, db0, query)
@@ -419,7 +419,7 @@ func TestIssue29400CopyAlterRetainedGatePromotionFastFails(t *testing.T) {
 		for _, query := range []string{
 			"create database " + solo,
 			"create table " + solo + ".t (i int)",
-			"create table " + solo + ".u (i int)",
+			"create table " + solo + ".u (i int, guard int, check(guard >= 0))",
 			"create table " + solo + ".v (i int)",
 			"insert into " + solo + ".v values (1)",
 		} {
@@ -448,7 +448,7 @@ func TestIssue29400CopyAlterRetainedGatePromotionFastFails(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 				defer cancel()
 				execSQLRequire(t, ctx, db0, "drop table if exists "+solo+".w")
-				execSQLRequire(t, ctx, db0, "create table "+solo+".w (i int)")
+				execSQLRequire(t, ctx, db0, "create table "+solo+".w (i int, guard int, check(guard >= 0))")
 				execSQLRequire(t, ctx, db0, "truncate table "+solo+".v")
 				execSQLRequire(t, ctx, db0, "insert into "+solo+".v values (1)")
 				var oldID uint64
@@ -952,7 +952,7 @@ func TestIssue29400IndependentCopyAltersProgressInPessimisticRC(t *testing.T) {
 				t.Run(victim.name, func(t *testing.T) {
 					execSQLRequire(t, ctx, db0, "drop table if exists "+database+".t1")
 					execSQLRequire(t, ctx, db0, "drop table if exists "+database+"."+victim.table)
-					execSQLRequire(t, ctx, db0, "create table "+database+".t1(id int primary key, v int)")
+					execSQLRequire(t, ctx, db0, "create table "+database+".t1(id int primary key, v int, check(id > 0))")
 					execSQLRequire(t, ctx, db0, "insert into "+database+".t1 values(1, 1)")
 					for _, query := range victim.setup {
 						execSQLRequire(t, ctx, db0, fmt.Sprintf(query, database+"."+victim.table))
@@ -961,7 +961,7 @@ func TestIssue29400IndependentCopyAltersProgressInPessimisticRC(t *testing.T) {
 					holder, err := conn0.BeginTx(ctx, nil)
 					require.NoError(t, err)
 					defer holder.Rollback()
-					// Use a mixed COPY: pure scalar ADD now owns only G S.
+					// Use an excluded CHECK owner to retain G X through commit.
 					_, err = holder.ExecContext(ctx,
 						"alter table "+database+".t1 algorithm=copy, modify column v bigint, add column extra int")
 					require.NoError(t, err, "the explicit COPY ALTER must complete while retaining publication admission")

@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +81,35 @@ func newTemporalNativeFixture(t testing.TB) *temporalNativeFixture {
 }
 func (f *temporalNativeFixture) pair() engine.IndexPairCheck {
 	return engine.IndexPairCheck{BaseRef: &plan.ObjectRef{Obj: 98, SchemaName: "db", ObjName: "base"}, HiddenRef: &plan.ObjectRef{Obj: 99, SchemaName: "db", ObjName: f.hiddenFull.Name}, BaseFull: f.full, BaseScan: f.full, HiddenFull: f.hiddenFull, Index: f.full.Indexes[0], Column: "d", Hidden: f.hidden, HiddenRead: f.read}
+}
+
+func TestCachedIndexTableOnlyBorrowsCurrentTransaction(t *testing.T) {
+	f := newTemporalNativeFixture(t)
+	f.full.DbId, f.full.DbName = 10, "db"
+	txn := f.read.Workspace.(*Transaction)
+	txn.tableCache = &sync.Map{}
+	name := f.hiddenFull.Name
+
+	_, _, ok := txn.CachedIndexTable(f.ctx, f.full, name)
+	require.False(t, ok, "a cache miss must not open the catalog")
+	txn.engine.catalog.Store(cache.NewCatalog())
+	_, _, ok = txn.CachedIndexTable(f.ctx, f.full, name)
+	require.False(t, ok, "a relation cache miss must not open the catalog")
+	txn.tableCache.Store(genTableKey(7, name, 10, "db"), f.hidden)
+	relation, def, ok := txn.CachedIndexTable(f.ctx, f.full, name)
+	require.True(t, ok)
+	require.Same(t, f.hidden, relation)
+	require.Same(t, f.hiddenFull, def)
+
+	other := *f.full
+	other.TblId++
+	_, _, ok = txn.CachedIndexTable(f.ctx, &other, name)
+	require.False(t, ok, "the cached index must belong to the requested base table")
+	_, _, ok = txn.CachedIndexTable(defines.AttachAccountId(f.ctx, 8), f.full, name)
+	require.False(t, ok, "another account cannot borrow this relation")
+	txn.readOnly.Store(false)
+	_, _, ok = txn.CachedIndexTable(f.ctx, f.full, name)
+	require.False(t, ok, "a modified workspace must fall back")
 }
 
 func TestIndexCostStatsAvailableDuringCoordination(t *testing.T) {

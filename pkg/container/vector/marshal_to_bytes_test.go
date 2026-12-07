@@ -17,6 +17,7 @@ package vector
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -25,15 +26,22 @@ import (
 )
 
 // requireSameRows checks that got holds want's logical rows.
-func requireSameRows(t *testing.T, want, got *Vector) {
+func requireSameRows(t *testing.T, want, got *Vector, labels ...string) {
 	t.Helper()
-	require.Equal(t, want.Length(), got.Length())
-	require.Equal(t, *want.GetType(), *got.GetType())
-	require.Equal(t, want.IsConst(), got.IsConst())
+	label := strings.Join(labels, " ")
+	require.Equal(t, want.Length(), got.Length(), label)
+	require.Equal(t, *want.GetType(), *got.GetType(), label)
+	require.Equal(t, want.IsConst(), got.IsConst(), label)
 	for i := 0; i < want.Length(); i++ {
-		require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "row %d", i)
-		if !want.IsNull(uint64(i)) {
-			require.Equal(t, want.GetRawBytesAt(i), got.GetRawBytesAt(i), "row %d", i)
+		wantNull, gotNull := want.IsNull(uint64(i)), got.IsNull(uint64(i))
+		if wantNull != gotNull {
+			t.Fatalf("%s row %d: got null=%v, want null=%v", label, i, gotNull, wantNull)
+		}
+		if !wantNull {
+			wantBytes, gotBytes := want.GetRawBytesAt(i), got.GetRawBytesAt(i)
+			if (wantBytes == nil) != (gotBytes == nil) || !bytes.Equal(wantBytes, gotBytes) {
+				t.Fatalf("%s row %d: got %#v, want %#v", label, i, gotBytes, wantBytes)
+			}
 		}
 	}
 }
@@ -123,7 +131,8 @@ func TestMarshalToBytesWritesEveryLayout(t *testing.T) {
 
 			// The trusted bytes match the checked encoding whenever the
 			// checked codec keeps the area as is.
-			if !vec.requiresCanonicalVarlenMarshal(uint64(plan.dataLength)) {
+			canonical, _, _ := vec.varlenaMarshalState(uint64(plan.dataLength))
+			if !canonical {
 				want, err := vec.MarshalBinary()
 				require.NoError(t, err)
 				require.Equal(t, want, dst[:n], "same bytes as MarshalBinary")

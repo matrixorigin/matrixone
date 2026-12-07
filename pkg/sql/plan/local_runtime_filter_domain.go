@@ -253,13 +253,12 @@ func localDomainSourcePredicate(expr *planpb.Expr) bool {
 // used only to revalidate semantic eligibility during physical compilation.
 func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
 	p := newLocalDomainProof(q)
-	if p == nil {
-		return nil
-	}
 	classes := make(map[localDomainColumn][]localDomainColumn)
-	for col := range p.parents {
-		root := p.root(col)
-		classes[root] = append(classes[root], col)
+	if p != nil {
+		for col := range p.parents {
+			root := p.root(col)
+			classes[root] = append(classes[root], col)
+		}
 	}
 	var domains []*planpb.LocalRuntimeFilterDomain
 	for _, columns := range classes {
@@ -316,6 +315,24 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 		}
 		if len(domain.Targets) != 0 {
 			domains = append(domains, domain)
+		}
+	}
+	// A scan column a scan-sourced domain already filters needs no second probe
+	// of the same keys from its join's build (a selective dimension joined
+	// directly, as in TPC-H Q7's nation keys).
+	type scanColumn struct {
+		scan   int32
+		column string
+	}
+	scanFiltered := make(map[scanColumn]bool)
+	for _, d := range domains {
+		for _, target := range d.Targets {
+			scanFiltered[scanColumn{target.ScanNodeId, target.ColumnName}] = true
+		}
+	}
+	for _, d := range joinBuildLocalDomains(q, ndv) {
+		if !scanFiltered[scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}] {
+			domains = append(domains, d)
 		}
 	}
 	// Sources remain independent: none may acquire another optional domain wait.
@@ -392,20 +409,22 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 		q.LocalRuntimeFilterDomains = nil
 		return
 	}
-	newID := func(old int32) (int32, bool) {
+	// A source is a scan or, for a join-build domain, a JOIN; a target is a scan.
+	newID := func(old int32, joinSource bool) (int32, bool) {
 		if old < 0 || int(old) >= len(oldNodes) || oldNodes[old] == nil {
 			return 0, false
 		}
 		node := oldNodes[old]
 		id := node.NodeId
-		return id, id >= 0 && int(id) < len(q.Nodes) && q.Nodes[id] == node && node.NodeType == planpb.Node_TABLE_SCAN
+		return id, id >= 0 && int(id) < len(q.Nodes) && q.Nodes[id] == node &&
+			(node.NodeType == planpb.Node_TABLE_SCAN || joinSource && node.NodeType == planpb.Node_JOIN)
 	}
 	remapped := make([]*planpb.LocalRuntimeFilterDomain, 0, len(q.LocalRuntimeFilterDomains))
 	for _, hint := range q.LocalRuntimeFilterDomains {
 		if hint == nil || len(hint.Targets) > 4096 {
 			continue
 		}
-		source, ok := newID(hint.SourceScanNodeId)
+		source, ok := newID(hint.SourceScanNodeId, true)
 		if !ok {
 			continue
 		}
@@ -415,7 +434,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 			if target == nil {
 				continue
 			}
-			if id, live := newID(target.ScanNodeId); live {
+			if id, live := newID(target.ScanNodeId, false); live {
 				domain.Targets = append(domain.Targets, &planpb.LocalRuntimeFilterTarget{
 					ScanNodeId: id, ColumnName: target.ColumnName, ProbeNdv: target.ProbeNdv,
 				})

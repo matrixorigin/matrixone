@@ -185,6 +185,14 @@ func (c *viewDependencyCaptureContext) record(
 		accountID = snapshot.Tenant.TenantID
 	}
 
+	c.recordWithAccount(obj, tableDef, snapshot, bindingDatabaseName, bindingRelationName, accountID)
+	return nil
+}
+
+func (c *viewDependencyCaptureContext) recordWithAccount(
+	obj *ObjectRef, tableDef *TableDef, snapshot *Snapshot,
+	bindingDatabaseName, bindingRelationName string, accountID uint32,
+) {
 	databaseName := obj.SchemaName
 	if databaseName == "" {
 		databaseName = tableDef.DbName
@@ -223,7 +231,6 @@ func (c *viewDependencyCaptureContext) record(
 
 	key := viewDependencyKey(dependency)
 	c.deps[key] = dependency
-	return nil
 }
 
 func (c *viewDependencyCaptureContext) dependencies() []ViewDependency {

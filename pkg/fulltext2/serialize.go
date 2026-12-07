@@ -729,8 +729,8 @@ func (s *Segment) LookupLoaded(term string) (*termPostings, bool) {
 // directory (block max metadata and block/position ranges) is deliberately left
 // untouched: a clean segment can use its raw posting df without decoding it.
 // This does not validate the remaining directory: already-corrupt entries may
-// contribute DF even when search rejects them. Dirty segments use LookupLoaded
-// because their postings must be streamed against the liveness bitmap.
+// contribute DF even when search rejects them. Dirty segments stream postings
+// against the liveness bitmap.
 func (s *Segment) lookupLoadedDF(term string) (int, bool) {
 	if s.dict == nil {
 		return 0, false

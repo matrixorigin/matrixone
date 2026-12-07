@@ -1713,20 +1713,18 @@ func (builder *QueryBuilder) normalizeColumnDomain(filters []*plan.Expr) []*plan
 		}
 	}
 	propagatedChanged := false
-	if len(inheritedDomains) > 0 {
-		for idx, conjunct := range conjuncts {
-			if _, drop := toDrop[idx]; drop {
-				continue
-			}
-			if kinds[idx] != domainOther {
-				continue
-			}
-			rewritten, rewritten2 := builder.rewriteExprByInDomains(conjunct, inheritedDomains)
-			if rewritten2 {
-				conjuncts[idx] = rewritten
-				changed = true
-				propagatedChanged = true
-			}
+	for idx, conjunct := range conjuncts {
+		if _, drop := toDrop[idx]; drop {
+			continue
+		}
+		if kinds[idx] != domainOther {
+			continue
+		}
+		rewritten, rewritten2 := builder.rewriteExprByInDomains(conjunct, inheritedDomains)
+		if rewritten2 {
+			conjuncts[idx] = rewritten
+			changed = true
+			propagatedChanged = true
 		}
 	}
 
@@ -1766,8 +1764,9 @@ type domainFilterOperand struct {
 	hasCast bool
 }
 
-// rewriteExprByInDomains rewrites NOT IN / <> under an outer IN domain.
-// Returns the (possibly rewritten) expression and whether any rewrite happened.
+// rewriteExprByInDomains preserves the set of rows accepted by a scan filter.
+// Descend only through positive AND/OR contexts: other operators can observe
+// the difference between UNKNOWN and FALSE produced by an empty intersection.
 func (builder *QueryBuilder) rewriteExprByInDomains(
 	expr *plan.Expr,
 	domains map[[2]int32]*inFilterDomain,
@@ -1795,11 +1794,7 @@ func (builder *QueryBuilder) rewriteExprByInDomains(
 		if rewritten := builder.rewriteNotInByDomains(fn.Args[0], domains); rewritten != nil {
 			return rewritten, true
 		}
-		newArg, changed := builder.rewriteExprByInDomains(fn.Args[0], domains)
-		if changed {
-			fn.Args[0] = newArg
-		}
-		return expr, changed
+		return expr, false
 	case "not_in":
 		if rewritten := builder.rewriteNotInFuncByDomains(expr, domains); rewritten != nil {
 			return rewritten, true
@@ -1810,23 +1805,12 @@ func (builder *QueryBuilder) rewriteExprByInDomains(
 			return rewritten, true
 		}
 		return expr, false
-	case "and":
-		anyChanged := false
-		for idx, arg := range fn.Args {
-			newArg, changed := builder.rewriteExprByInDomains(arg, domains)
-			if changed {
-				fn.Args[idx] = newArg
-				anyChanged = true
-			}
-		}
-		newExpr, changed := builder.mergeInsInAnd(expr)
-		return newExpr, anyChanged || changed
-	case "or":
-		// Normalize the whole OR component before grouping its equalities.
-		// Merging each prefix turns pairs into IN nodes which cannot join
-		// later equality groups, and repeatedly rebinds the remaining tree.
-		leaves := collectInDomainORLeaves(expr)
-		disjuncts := make([]*plan.Expr, 0, len(leaves))
+	case "and", "or":
+		// Process the entire component once, rather than flattening and
+		// rebinding every prefix of a left-associated logical tree.
+		op := fn.Func.ObjName
+		leaves := collectInDomainLogicalLeaves(expr, op)
+		parts := make([]*plan.Expr, 0, len(leaves))
 		anyChanged := false
 		for _, leaf := range leaves {
 			newArg, changed := builder.rewriteExprByInDomains(leaf.expr, domains)
@@ -1836,54 +1820,50 @@ func (builder *QueryBuilder) rewriteExprByInDomains(
 				leaf.parent.Args[leaf.index] = newArg
 				anyChanged = true
 			}
-			// Cast-aware rewrites can generate another OR. Flatten that
-			// result for grouping without rewriting its prefixes again.
-			if newFn := newArg.GetF(); newFn != nil && newFn.Func.ObjName == "or" {
-				for _, generated := range collectInDomainORLeaves(newArg) {
-					disjuncts = append(disjuncts, generated.expr)
+			// A rewrite can generate a new component of the same kind.
+			if newFn := newArg.GetF(); newFn != nil && newFn.Func.ObjName == op {
+				for _, generated := range collectInDomainLogicalLeaves(newArg, op) {
+					parts = append(parts, generated.expr)
 				}
 			} else {
-				disjuncts = append(disjuncts, newArg)
+				parts = append(parts, newArg)
 			}
 		}
-		newExpr, changed := builder.mergeEqualsInOr(expr, disjuncts)
+		var newExpr *plan.Expr
+		var changed bool
+		if op == "and" {
+			newExpr, changed = builder.mergeInsInAnd(expr, parts)
+		} else {
+			newExpr, changed = builder.mergeEqualsInOr(expr, parts)
+		}
 		return newExpr, anyChanged || changed
 	default:
-		anyChanged := false
-		for idx, arg := range fn.Args {
-			newArg, changed := builder.rewriteExprByInDomains(arg, domains)
-			if changed {
-				fn.Args[idx] = newArg
-				anyChanged = true
-			}
-		}
-		return expr, anyChanged
+		return expr, false
 	}
 }
 
-type inDomainORLeaf struct {
+type inDomainLogicalLeaf struct {
 	expr   *plan.Expr
 	parent *plan.Function
 	index  int
 }
 
-// collectInDomainORLeaves walks a maximal OR component in input order without
-// growing the Go stack for a left-associated predicate. Parent slots preserve
-// the original tree when no grouping succeeds or reconstruction fails.
-func collectInDomainORLeaves(expr *plan.Expr) []inDomainORLeaf {
-	stack := []inDomainORLeaf{{expr: expr}}
-	leaves := make([]inDomainORLeaf, 0, 4)
+// collectInDomainLogicalLeaves walks a maximal component in input order.
+// Parent slots preserve child rewrites if reconstruction fails.
+func collectInDomainLogicalLeaves(expr *plan.Expr, op string) []inDomainLogicalLeaf {
+	stack := []inDomainLogicalLeaf{{expr: expr}}
+	leaves := make([]inDomainLogicalLeaf, 0, 4)
 	for len(stack) > 0 {
 		last := len(stack) - 1
 		item := stack[last]
 		stack = stack[:last]
 		fn := item.expr.GetF()
-		if fn == nil || fn.Func.ObjName != "or" {
+		if fn == nil || fn.Func.ObjName != op {
 			leaves = append(leaves, item)
 			continue
 		}
 		for i := len(fn.Args) - 1; i >= 0; i-- {
-			stack = append(stack, inDomainORLeaf{expr: fn.Args[i], parent: fn, index: i})
+			stack = append(stack, inDomainLogicalLeaf{expr: fn.Args[i], parent: fn, index: i})
 		}
 	}
 	return leaves
@@ -1977,9 +1957,7 @@ func (builder *QueryBuilder) rewriteEqualByDomains(
 // single IN with the intersection of their point sets. Runs after child
 // rewrites have turned NOT IN / <> / not_in into IN, which can leave several
 // equivalent IN filters on the same column.
-func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr) (*plan.Expr, bool) {
-	conjuncts := make([]*plan.Expr, 0, 4)
-	flattenLogicalExpressions(expr, "and", &conjuncts)
+func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr, conjuncts []*plan.Expr) (*plan.Expr, bool) {
 	if len(conjuncts) < 2 {
 		return expr, false
 	}
@@ -2063,16 +2041,16 @@ func (builder *QueryBuilder) mergeInsInAnd(expr *plan.Expr) (*plan.Expr, bool) {
 	if len(newConjuncts) == 0 {
 		return makePlan2BoolConstExprWithType(true), true
 	}
-	newExpr, err := combinePlanConjunction(builder.GetContext(), newConjuncts)
+	newExpr, err := combinePlanExprsBalanced(builder.GetContext(), "and", newConjuncts)
 	if err != nil {
 		return expr, false
 	}
 	return newExpr, true
 }
 
-// mergeEqualsInOr collapses `col = v1 OR col = v2 ...` into `col IN (...)`.
-// It runs after cast-aware rewrites, where a cast IN list may have been
-// represented as many equality disjuncts by the binder.
+// mergeEqualsInOr collapses same-column equality and literal IN arms into
+// one IN containing their union. It runs after cast-aware rewrites, where a
+// cast IN list may have been represented as equality disjuncts by the binder.
 func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.Expr) (*plan.Expr, bool) {
 	if len(disjuncts) < 2 {
 		return expr, false
@@ -2093,11 +2071,21 @@ func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.
 			changed = true
 			continue
 		}
-		colExpr, value, ok := extractEqualConst(disjunct)
-		if !ok {
-			continue
+		colExpr, value, equal := extractEqualConst(disjunct)
+		var values []*plan.Expr
+		if equal {
+			values = []*plan.Expr{value}
+		} else {
+			var ok bool
+			colExpr, values, ok = extractInListFilter(disjunct)
+			if !ok || len(values) == 0 {
+				continue
+			}
+			if isJSONNumericComparisonArgs(disjunct.GetF().Args) {
+				continue
+			}
 		}
-		key, ok := constLiteralKey(value)
+		unique, _, ok := constLiteralListValues(values)
 		if !ok {
 			continue
 		}
@@ -2108,9 +2096,16 @@ func (builder *QueryBuilder) mergeEqualsInOr(expr *plan.Expr, disjuncts []*plan.
 			group = &equalGroup{colExpr: DeepCopyExpr(colExpr), values: newOrderedValueSet()}
 			groups[colKey] = group
 			groupOrder = append(groupOrder, colKey)
+		} else if !isSameColumnType(group.colExpr.Typ, colExpr.Typ) ||
+			group.colExpr.Typ.PadSpace != colExpr.Typ.PadSpace ||
+			group.colExpr.Typ.CollationVersion != colExpr.Typ.CollationVersion {
+			continue
 		}
 		group.positions = append(group.positions, idx)
-		group.values.add(key, DeepCopyExpr(value))
+		for _, item := range unique {
+			key, _ := constLiteralKey(item)
+			group.values.add(key, item)
+		}
 	}
 
 	extras := make([]*plan.Expr, 0)
@@ -2629,7 +2624,8 @@ func sqlEqualStringLiteral(typ plan.Type, lit *plan.Literal) (*plan.Literal, boo
 	var canonical []byte
 	if types.IsUnicodeCollation(charset) {
 		canonical = types.CollationKeyOrOriginal(charset, []byte(value.Sval))
-	} else if types.T(typ.Id) == types.T_char {
+	} else if makeTypeByPlan2Type(typ).DeclaredType().Oid == types.T_char {
+		// a RuneX CHAR stores its value trimmed, like CHAR
 		canonical = []byte(strings.TrimRight(value.Sval, " "))
 	} else {
 		return lit, false

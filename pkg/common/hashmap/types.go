@@ -120,6 +120,7 @@ type InsertPlan struct {
 	epoch     uint64
 	ready     bool
 	complete  bool
+	direct    bool // a direct-index plan: slots hold the keys
 	strOwner  *transactionalStrIterator
 	intOwner  *transactionalIntIterator
 	slots     [UnitLimit]uint64
@@ -164,6 +165,7 @@ func (p *InsertPlan) reset() {
 	p.epoch = 0
 	p.ready = false
 	p.complete = false
+	p.direct = false
 	p.strOwner = nil
 	p.intOwner = nil
 }
@@ -215,6 +217,9 @@ type IntHashMap struct {
 	rejectNaN bool
 	rows      uint64
 	hashMap   *hashtable.Int64HashMap
+	// direct, when set, owns every key instead of hashMap, which stays empty
+	// until the keys move there.
+	direct *hashtable.Int64DirectMap
 }
 
 type strHashmapIterator struct {

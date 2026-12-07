@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"math"
 	"math/bits"
 	"reflect"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func ParseFromString(s string) (ret ByteJson, err error) {

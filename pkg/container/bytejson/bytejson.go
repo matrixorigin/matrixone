@@ -19,11 +19,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"reflect"
 	"slices"
 	"sort"
@@ -34,7 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	json2 "github.com/segmentio/encoding/json"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (bj ByteJson) String() string {
@@ -431,22 +431,85 @@ func NewMySQLOpaque(protocolVersion int64, fieldType uint8, payload []byte) (Byt
 			"MySQL binary JSON type tags require MORPC protocol version %d",
 			MySQLOpaqueProtocolVersion)
 	}
-	return ByteJson{
-		Type: TpCodeBlob,
-		Data: appendBinaryString(nil, mysqlOpaqueText(fieldType, payload)),
-	}, nil
+	data, err := NewMySQLOpaqueEncoder(fieldType).Append(nil, payload)
+	if err != nil {
+		return ByteJson{}, err
+	}
+	return ByteJson{Type: TpCodeBlob, Data: data[1:]}, nil
 }
 
-func mysqlOpaqueText(fieldType uint8, payload []byte) string {
-	encodedLen := base64.StdEncoding.EncodedLen(len(payload))
-	buf := make([]byte, 0, len(mysqlOpaquePrefix)+3+1+encodedLen)
-	buf = append(buf, mysqlOpaquePrefix...)
-	buf = strconv.AppendUint(buf, uint64(fieldType), 10)
-	buf = append(buf, ':')
-	start := len(buf)
-	buf = append(buf, make([]byte, encodedLen)...)
-	base64.StdEncoding.Encode(buf[start:], payload)
-	return string(buf)
+// MySQLOpaqueEncoder binds the canonical tag for one MySQL field type.
+type MySQLOpaqueEncoder struct {
+	tag    [len(mysqlOpaquePrefix) + 3 + 1]byte
+	tagLen int
+}
+
+// NewMySQLOpaqueEncoder prepares the tag once for reuse across values.
+func NewMySQLOpaqueEncoder(fieldType uint8) MySQLOpaqueEncoder {
+	var encoder MySQLOpaqueEncoder
+	tag := append(encoder.tag[:0], mysqlOpaquePrefix...)
+	tag = strconv.AppendUint(tag, uint64(fieldType), 10)
+	tag = append(tag, ':')
+	encoder.tagLen = len(tag)
+	return encoder
+}
+
+// Size returns the exact binary JSON size, including type and length bytes.
+func (e MySQLOpaqueEncoder) Size(payloadLen int) (int, error) {
+	_, size, err := e.layout(payloadLen)
+	return size, err
+}
+
+func (e MySQLOpaqueEncoder) layout(payloadLen int) (textLen, size int, err error) {
+	encodedLen, err := mysqlOpaqueEncodedLen(payloadLen)
+	if err != nil {
+		return 0, 0, err
+	}
+	if e.tagLen > math.MaxInt-encodedLen {
+		return 0, 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	textLen = e.tagLen + encodedLen
+	lengthBytes := max(1, (bits.Len64(uint64(textLen))+6)/7)
+	if textLen > math.MaxInt-lengthBytes-1 {
+		return 0, 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	return textLen, 1 + lengthBytes + textLen, nil
+}
+
+// Append encodes one scalar directly into the final destination.
+func (e MySQLOpaqueEncoder) Append(dst, payload []byte) ([]byte, error) {
+	textLen, size, err := e.layout(len(payload))
+	if err != nil {
+		return dst, err
+	}
+	oldLen := len(dst)
+	if size > math.MaxInt-oldLen {
+		return dst, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	if dst == nil {
+		// Allocate the final buffer directly. Race-instrumented slices.Grow
+		// can also allocate the zero-filled source used to grow a nil slice.
+		dst = make([]byte, size)
+	} else {
+		dst = slices.Grow(dst, size)[:oldLen+size]
+	}
+	dst[oldLen] = byte(TpCodeBlob)
+	pos := oldLen + 1
+	pos += binary.PutUvarint(dst[pos:], uint64(textLen))
+	pos += copy(dst[pos:], e.tag[:e.tagLen])
+	base64.StdEncoding.Encode(dst[pos:], payload)
+	return dst, nil
+}
+
+func mysqlOpaqueEncodedLen(payloadLen int) (int, error) {
+	if payloadLen < 0 || payloadLen > math.MaxInt-2 {
+		return 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	groups := (payloadLen + 2) / 3
+	if groups > math.MaxInt/4 {
+		return 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	return groups * 4, nil
 }
 
 // mysqlOpaqueValue parses only the bounded tag header. Consumers validate or
@@ -1868,206 +1931,164 @@ func parseNodeWithContext(ctx context.Context, data []byte, maxDepth int) (Node,
 }
 
 type parser struct {
-	ctx          context.Context
-	src          []byte
-	stack        []*Group
-	tz           *json2.Tokenizer
-	state        func(*parser) int
-	top          Node
-	maxDepth     int
-	depthErr     error
+	ctx      context.Context
+	src      []byte
+	stack    []*Group
+	tz       *json.Tokenizer
+	top      Node
+	done     bool // the top-level value is complete
+	maxDepth int
+	depthErr error
+
 	jsonValue    bool
 	jsonValueErr error
+
+	// index maps the keys of a wide object on the stack to their positions,
+	// so a duplicate key is found without scanning the keys; nil for the
+	// others.
+	index []map[string]int
+
+	// cancel makes the parser return ctx.Err() once ctx is done, checking
+	// every jsonParseItems tokens or jsonParseChunk bytes. The text is not
+	// validated first, so any invalid text is an invalid input error, and
+	// the writer sorts object keys, cancellably.
+	cancel    bool
+	items     int
+	nextCheck int
+	cancelErr error
 }
+
+// wideObject is the key count from which an object's keys are indexed.
+const wideObject = 8
 
 func (p *parser) do() (Node, error) {
 	p.stack = make([]*Group, 0, 2)
-	p.tz = json2.NewTokenizer(p.src)
-	p.state = (*parser).stateBeginValue
-	var z Node
-	for {
-		if !p.tz.Next() {
-			for _, g := range p.stack {
-				g.free()
-			}
-			return z, io.ErrUnexpectedEOF
-		}
-		switch p.state(p) {
-		case scanError:
-			for _, g := range p.stack {
-				g.free()
-			}
-			if p.depthErr != nil {
-				return z, p.depthErr
-			}
-			if p.jsonValueErr != nil {
-				return z, p.jsonValueErr
-			}
-			if errors.Is(p.tz.Err, io.EOF) {
-				return z, io.ErrUnexpectedEOF
-			}
-			var se *json.SyntaxError
-			if p.tz.Remaining() == 0 && errors.As(p.tz.Err, &se) {
-				return z, io.ErrUnexpectedEOF
-			}
-			return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-		case scanEnd:
-			if p.tz.Next() {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
-			}
-			if p.tz.Err != nil {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-			}
-			return p.top, nil
-		}
+	p.tz = json.NewTokenizer(p.src)
+	p.nextCheck = jsonParseChunk
+	for p.tz.Next() && p.checkCancel() && p.token() {
 	}
+	err := p.tz.Err()
+	if err == nil && p.depthErr == nil && p.cancelErr == nil && p.jsonValueErr == nil {
+		return p.top, nil
+	}
+	for _, g := range p.stack {
+		g.free()
+	}
+	var z Node
+	if p.cancelErr != nil {
+		p.top.Free()
+		p.top = Node{}
+		return z, p.cancelErr
+	}
+	if p.depthErr != nil {
+		return z, p.depthErr
+	}
+	if p.jsonValueErr != nil {
+		return z, p.jsonValueErr
+	}
+	if p.cancel {
+		p.top.Free()
+		p.top = Node{}
+		return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json text at byte %d", len(p.src)-p.tz.Remaining())
+	}
+	sequence := errors.Is(err, json.ErrTokenSequence)
+	if p.done {
+		p.top.Free()
+		p.top = Node{}
+		if sequence {
+			return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
+		}
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
+	}
+	if sequence {
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
+	}
+	// Truncated text, and a malformed token, are an unexpected EOF: callers
+	// such as the JSONLINE reader tell the two apart by the text.
+	return z, io.ErrUnexpectedEOF
 }
 
-const (
-	scanContinue = iota
-	scanEnd      // top-level value ended *before* this byte; known to be first "stop" result
-	scanError    // hit an error, scanner.err.
-)
-
-func (p *parser) stateBeginValue() int {
-	k := p.tz.Kind()
-
-	switch k.Class() {
-	case json2.Array:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateBeginValueOrEmpty
-		return scanContinue
-	case json2.Object:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateObjectKeyOrEmpty
-		return scanContinue
+// checkCancel counts the token and, when cancellable, checks the context once
+// per jsonParseItems tokens or jsonParseChunk bytes. It returns false once the
+// context is done.
+func (p *parser) checkCancel() bool {
+	if !p.cancel {
+		return true
 	}
+	p.items++
+	if pos := len(p.src) - p.tz.Remaining(); p.items >= jsonParseItems || pos >= p.nextCheck {
+		p.items, p.nextCheck = 0, pos+jsonParseChunk
+		if p.cancelErr = p.ctx.Err(); p.cancelErr != nil {
+			return false
+		}
+	}
+	return true
+}
 
+// token adds the tokenizer's current token to the document. It returns false
+// when the document is too deep.
+func (p *parser) token() bool {
+	tz := p.tz
+	switch tz.Delim() {
+	case '{', '[':
+		return p.openGroup(tz.Delim() == '{')
+	case '}', ']':
+		p.closeGroup()
+		return true
+	}
+	if tz.IsKey() {
+		if p.jsonValue {
+			// Preserve the diagnostic at EOF as well as before a bad token.
+			rest := bytes.TrimLeft(p.src[len(p.src)-tz.Remaining():], " \t\r\n")
+			if len(rest) == 0 || rest[0] != ':' {
+				p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx,
+					"Missing a colon after a name of object member.", len(p.src)-len(rest))
+				return false
+			}
+		}
+		g := p.stack[len(p.stack)-1]
+		g.Keys = append(g.Keys, string(tz.String()))
+		return true
+	}
 	var n Node
-	switch k.Class() {
-	case json2.String:
-		n = Node{string(p.tz.String())}
-	case json2.Num:
-		text := string(p.tz.Value)
+	switch tz.Kind() {
+	case json.KindString:
+		n = Node{string(tz.String())}
+	case json.KindNum:
+		raw := tz.Raw()
+		text := string(raw)
 		n = Node{json.Number(text)}
 		if p.jsonValue && !isJSONValueInteger(text) {
 			value, ok := parseJSONValueDouble(text)
 			if !ok {
-				pos := len(p.src) - p.tz.Remaining() - len(p.tz.Value)
+				pos := len(p.src) - tz.Remaining() - len(raw)
 				p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx, "Number too big to be stored in double.", pos)
-				return scanError
+				return false
 			}
 			n = Node{jsonValueDouble(value)}
 		}
-	case json2.Bool:
-		n = Node{p.tz.Bool()}
-	case json2.Null:
+	case json.KindBool:
+		n = Node{tz.Bool()}
+	case json.KindNull:
 		n = Node{nil}
-	default:
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: looking for beginning of value")
-		return scanError
 	}
-	if p.tz.Depth != 0 {
+	if len(p.stack) != 0 {
 		p.appendToLastGroup(n)
-		p.state = (*parser).stateEndValue
-		return scanContinue
+	} else {
+		p.top, p.done = n, true
 	}
-
-	p.top = n
-	p.state = nil
-	return scanEnd
+	return true
 }
 
-func (p *parser) stateBeginValueOrEmpty() int {
-	if p.tz.Delim == ']' {
-		return p.stateEndValue()
-	}
-
-	return p.stateBeginValue()
-}
-
-func (p *parser) stateObjectKey() int {
-	if p.tz.Kind().Class() != json2.String || !p.tz.IsKey {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: object key")
-		return scanError
-	}
-
-	g := p.stack[len(p.stack)-1]
-	if p.jsonValue && p.tz.Err == nil {
-		// The tokenizer resets its state at EOF. Inspect the bytes after
-		// the member name to preserve the same diagnosis at EOF as before
-		// any other unexpected token.
-		rest := bytes.TrimLeft(p.src[len(p.src)-p.tz.Remaining():], " \t\r\n")
-		if len(rest) == 0 || rest[0] != ':' {
-			p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx,
-				"Missing a colon after a name of object member.", len(p.src)-len(rest))
-			return scanError
-		}
-	}
-	g.Keys = append(g.Keys, string(p.tz.String()))
-	p.state = (*parser).stateColon
-	return scanContinue
-}
-
-func (p *parser) stateObjectKeyOrEmpty() int {
-	if p.tz.Delim == '}' {
-		return p.stateEndValue()
-	}
-
-	return p.stateObjectKey()
-}
-
-func (p *parser) stateColon() int {
-	if p.tz.Delim != ':' {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: after object key")
-		return scanError
-	}
-	p.state = (*parser).stateBeginValue
-	return scanContinue
-}
-
-func (p *parser) stateEndValue() int {
-	if p.tz.Delim == ']' || p.tz.Delim == '}' {
-		p.closeGroup()
-		if p.tz.Depth == 0 {
-			p.state = nil
-			return scanEnd
-		}
-		p.state = (*parser).stateEndValue
-		return scanContinue
-	}
-
-	if p.tz.Delim == ',' {
-		g := p.stack[len(p.stack)-1]
-		if g.Obj {
-			p.state = (*parser).stateObjectKey
-		} else {
-			p.state = (*parser).stateBeginValue
-		}
-		return scanContinue
-	}
-
-	p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: end value")
-	return scanError
-}
-
-func (p *parser) openGroup(k json2.Kind) bool {
+func (p *parser) openGroup(obj bool) bool {
 	if p.maxDepth > 0 && len(p.stack) >= p.maxDepth {
 		p.depthErr = newJSONDocumentDepthError(p.maxDepth)
-		p.tz.Err = p.depthErr
 		return false
 	}
 	g := reuse.Alloc[Group](nil)
-	g.Obj = k == json2.Object
+	g.Obj = obj
 	p.stack = append(p.stack, g)
+	p.index = append(p.index, nil)
 	return true
 }
 
@@ -2075,27 +2096,50 @@ func (p *parser) closeGroup() {
 	n := len(p.stack) - 1
 	g := p.stack[n]
 	p.stack = p.stack[:n]
+	p.index[n] = nil
+	p.index = p.index[:n]
 
-	if g.Obj {
+	// A cancellable parse leaves the keys to the writer's cancellable sort.
+	if g.Obj && !p.cancel {
 		g.sortKeys()
 	}
 
 	if len(p.stack) == 0 {
-		p.top = Node{g}
+		p.top, p.done = Node{g}, true
 		return
 	}
 	p.appendToLastGroup(Node{g})
 }
 
+// appendToLastGroup adds n to the innermost open container. In an object, a
+// repeated key keeps its first position and takes the last value.
 func (p *parser) appendToLastGroup(n Node) {
-	g := p.stack[len(p.stack)-1]
+	top := len(p.stack) - 1
+	g := p.stack[top]
 	if !g.Obj || len(g.Keys) <= 1 {
 		g.Values = append(g.Values, n)
 		return
 	}
 
 	last := len(g.Keys) - 1
-	dupIdx := slices.Index(g.Keys[:last], g.Keys[last])
+	dupIdx := -1
+	if last < wideObject {
+		dupIdx = slices.Index(g.Keys[:last], g.Keys[last])
+	} else {
+		index := p.index[top]
+		if index == nil {
+			index = make(map[string]int, 2*wideObject)
+			for i, k := range g.Keys[:last] {
+				index[k] = i
+			}
+			p.index[top] = index
+		}
+		if i, ok := index[g.Keys[last]]; ok {
+			dupIdx = i
+		} else {
+			index[g.Keys[last]] = last
+		}
+	}
 	if dupIdx < 0 {
 		g.Values = append(g.Values, n)
 		return
