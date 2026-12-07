@@ -549,6 +549,9 @@ type CDCTargetGenerationContract struct {
 	TargetNames         []string
 	TargetDigest        []uint64
 	ProjectionSensitive bool
+	// targetKeys is immutable after guarded admission; MySQL-sensitive mappings
+	// must revalidate it on the DML transaction before replay.
+	targetKeys *cdcTargetKeys
 }
 
 // CDCSourceHasGeneratedColumn reports whether any visible column of the

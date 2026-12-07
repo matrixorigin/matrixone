@@ -589,6 +589,7 @@ type transientGuardTarget struct {
 	identity  uint64
 	signature [][]driver.Value
 	layout    [][]driver.Value
+	keys      [][]driver.Value
 	queryErr  error
 	rowErr    error
 	forLayout bool
@@ -653,6 +654,14 @@ func (c transientGuardConn) QueryContext(_ context.Context, query string, _ []dr
 			return &guardErrorRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows, err: rowErr}, nil
 		}
 		return &guardResultRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows}, nil
+	case strings.Contains(query, "information_schema.statistics"):
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows := s.keys
+		if rows == nil {
+			rows = [][]driver.Value{{"PRIMARY", int64(0), int64(1), "id", nil}}
+		}
+		return &guardResultRows{cols: []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}, rows: rows}, nil
 	case strings.Contains(query, "information_schema.columns"):
 		s.mu.Lock()
 		s.forLayout = true
@@ -813,6 +822,7 @@ func TestTransientRevalidationErrorReplaysSameInterval(t *testing.T) {
 				TargetNames:         []string{"id", "v"},
 				TargetDigest:        []uint64{7, 8},
 				ProjectionSensitive: true,
+				targetKeys:          &cdcTargetKeys{primary: []string{"id"}},
 			},
 		}
 		sinker := NewMysqlSinker2(executor, 1, "task", dbTbl, nil, builder, ar)
@@ -996,7 +1006,7 @@ func TestCDCNonFinitePortableIntervalNeverAcks(t *testing.T) {
 			executor.retryPolicy.Backoff = nil
 			def := &plan.TableDef{Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}, {Name: "g", Typ: plan.Type{Id: int32(types.T_float64)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}}},
 				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "g": 1}}
-			contract := &CDCTargetGenerationContract{Copy: []bool{true, true}, TargetClass: []byte{CDCColumnOrdinary, CDCColumnOrdinary}, TargetNames: []string{"id", "g"}, TargetDigest: []uint64{0, 0}, ProjectionSensitive: true}
+			contract := &CDCTargetGenerationContract{Copy: []bool{true, true}, TargetClass: []byte{CDCColumnOrdinary, CDCColumnOrdinary}, TargetNames: []string{"id", "g"}, TargetDigest: []uint64{0, 0}, ProjectionSensitive: true, targetKeys: &cdcTargetKeys{primary: []string{"id"}}}
 			builder, err := NewCDCStatementBuilder("sink", "t", def, 1024, false, contract)
 			require.NoError(t, err)
 			ar := NewCdcActiveRoutine()

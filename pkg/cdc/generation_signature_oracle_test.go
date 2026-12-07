@@ -531,6 +531,7 @@ func TestRevalidateCDCTargetGenerationRoutes(t *testing.T) {
 				TargetNames:         []string{"id", "v"},
 				TargetDigest:        []uint64{42, 43},
 				ProjectionSensitive: sensitive,
+				targetKeys:          &cdcTargetKeys{primary: []string{"id"}},
 			},
 		}
 	}
@@ -551,6 +552,8 @@ func TestRevalidateCDCTargetGenerationRoutes(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT column_name, extra FROM information_schema.columns").
 		WithArgs("dst", "t").WillReturnRows(layoutRows([2]string{"id", ""}, [2]string{"v", ""}))
+	mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").
+		WithArgs("dst", "t").WillReturnRows(sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}).AddRow("PRIMARY", 0, 1, "id", nil))
 	require.NoError(t, revalidateCDCTargetGeneration(ctx, begin(t, db), info))
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.NoError(t, db.Close())

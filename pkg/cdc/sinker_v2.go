@@ -19,7 +19,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -878,6 +880,17 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 					info.SinkDbName, info.SinkTblName, columns, width)
 			}
 		}
+		expected := info.GenerationContract.targetKeys
+		if expected == nil || len(expected.primary) == 0 {
+			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has no admitted key definition", info.SinkDbName, info.SinkTblName)
+		}
+		actual, err := readCDCTargetKeys(ctx, tx, info, classifyCDCTargetSQLError)
+		if err != nil {
+			return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s key definition revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
+		}
+		if !slices.Equal(expected.primary, actual.primary) || !maps.Equal(expected.unique, actual.unique) {
+			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s changed key definition; explicit recovery is required before any further DML", info.SinkDbName, info.SinkTblName)
+		}
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(
@@ -1041,14 +1054,69 @@ func verifyCDCTargetTableWithQuery(
 	if _, err = cdcTargetInsertUsesReplace(tableDef, contract.Copy); err != nil {
 		return err
 	}
+	actual, err := readCDCTargetKeys(ctx, queryer, info, retryableCDCTargetMetadataError)
+	if err != nil {
+		return err
+	}
+	expectedPrimary := make([]string, 0, len(tableDef.Pkey.Names))
+	for _, name := range tableDef.Pkey.Names {
+		expectedPrimary = append(expectedPrimary, origin[name])
+	}
+	if !slices.Equal(actual.primary, expectedPrimary) {
+		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s primary key differs from source generation %d",
+			info.SinkDbName, info.SinkTblName, info.SourceTblId)
+	}
+	expectedUnique := make(map[string]int)
+	for _, index := range tableDef.Indexes {
+		if index == nil || !index.Unique {
+			continue
+		}
+		parts := make([]string, 0, len(index.Parts))
+		for _, name := range index.Parts {
+			if catalog.IsAlias(name) {
+				continue
+			}
+			parts = append(parts, origin[name])
+		}
+		expectedUnique[strings.Join(parts, "\x00")]++
+	}
+	for key, count := range actual.unique {
+		if expectedUnique[key] < count {
+			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has an unexpected unique key",
+				info.SinkDbName, info.SinkTblName)
+		}
+		expectedUnique[key] -= count
+	}
+	for _, missing := range expectedUnique {
+		if missing != 0 {
+			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s is missing a source unique key",
+				info.SinkDbName, info.SinkTblName)
+		}
+	}
+	// Publish only a fully verified contract. The same key representation
+	// is read again under the DML transaction's MySQL metadata lock.
+	contract.targetKeys = actual
 	info.GenerationContract = contract
+	return nil
+}
 
+// cdcTargetKeys records the ordered primary key and multiset of ordered
+// secondary unique keys. Index names and non-unique indexes do not change
+// which rows conflict with a replayed key.
+type cdcTargetKeys struct {
+	primary []string
+	unique  map[string]int
+}
+
+func readCDCTargetKeys(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, info *DbTableInfo, classifyReadError func(error) error) (*cdcTargetKeys, error) {
 	indexRows, err := queryer.QueryContext(ctx,
 		"SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics "+
 			"WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index",
 		info.SinkDbName, info.SinkTblName)
 	if err != nil {
-		return retryableCDCTargetMetadataError(err)
+		return nil, classifyReadError(err)
 	}
 	actualPrimary := []string(nil)
 	actualUnique := make(map[string][]string)
@@ -1059,8 +1127,12 @@ func verifyCDCTargetTableWithQuery(
 		if err = indexRows.Scan(&name, &nonUnique, &sequence, &column, &prefix); err != nil {
 			break
 		}
-		if nonUnique != 0 {
+		if nonUnique == 1 {
 			continue
+		}
+		if nonUnique != 0 || name == "" || column == "" {
+			err = moerr.NewInternalError(ctx, "CDC target reported malformed unique key metadata")
+			break
 		}
 		if prefix.Valid {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s has a prefix unique key", info.SinkDbName, info.SinkTblName)
@@ -1082,52 +1154,20 @@ func verifyCDCTargetTableWithQuery(
 		}
 	}
 	if err == nil {
-		err = retryableCDCTargetMetadataError(indexRows.Err())
+		err = classifyReadError(indexRows.Err())
 	}
-	closeErr = indexRows.Close() //nolint:sqlclosecheck // Check the close error before accepting the target.
+	closeErr := indexRows.Close() //nolint:sqlclosecheck // Check the close error before accepting the target.
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if closeErr != nil {
-		return retryableCDCTargetMetadataError(closeErr)
+		return nil, classifyReadError(closeErr)
 	}
-	expectedPrimary := make([]string, 0, len(tableDef.Pkey.Names))
-	for _, name := range tableDef.Pkey.Names {
-		expectedPrimary = append(expectedPrimary, origin[name])
-	}
-	if strings.Join(actualPrimary, "\x00") != strings.Join(expectedPrimary, "\x00") {
-		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s primary key differs from source generation %d",
-			info.SinkDbName, info.SinkTblName, info.SourceTblId)
-	}
-	expectedUnique := make(map[string]int)
-	for _, index := range tableDef.Indexes {
-		if index == nil || !index.Unique {
-			continue
-		}
-		parts := make([]string, 0, len(index.Parts))
-		for _, name := range index.Parts {
-			if catalog.IsAlias(name) {
-				continue
-			}
-			parts = append(parts, origin[name])
-		}
-		expectedUnique[strings.Join(parts, "\x00")]++
-	}
+	keys := &cdcTargetKeys{primary: actualPrimary, unique: make(map[string]int)}
 	for _, parts := range actualUnique {
-		key := strings.Join(parts, "\x00")
-		if expectedUnique[key] == 0 {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has an unexpected unique key",
-				info.SinkDbName, info.SinkTblName)
-		}
-		expectedUnique[key]--
+		keys.unique[strings.Join(parts, "\x00")]++
 	}
-	for _, missing := range expectedUnique {
-		if missing != 0 {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s is missing a source unique key",
-				info.SinkDbName, info.SinkTblName)
-		}
-	}
-	return nil
+	return keys, nil
 }
 
 func retryableCDCTargetMetadataError(err error) error {
@@ -1484,6 +1524,15 @@ func (s *mysqlSinker2) handleBegin(ctx context.Context) (resultErr error) {
 			err = moerr.NewInternalErrorf(ctx, "CDC target %s.%s was replaced; explicit rebuild is required", s.dbTblInfo.SinkDbName, s.dbTblInfo.SinkTblName)
 		}
 		if err != nil {
+			_ = s.executor.RollbackTx(ctx)
+			return err
+		}
+	} else if s.dbTblInfo.TargetSinkType == CDCSinkType_MySQL &&
+		s.dbTblInfo.GenerationContract != nil && s.dbTblInfo.GenerationContract.ProjectionSensitive {
+		// Legacy admissions without a persisted identity still need an MDL
+		// on the target before reading its projection and keys. Keep it in
+		// this transaction through row dispatch and commit/rollback.
+		if err := lockMySQLCDCTargetMetadata(ctx, s.executor.tx, s.dbTblInfo.SinkDbName, s.dbTblInfo.SinkTblName); err != nil {
 			_ = s.executor.RollbackTx(ctx)
 			return err
 		}
