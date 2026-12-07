@@ -46,11 +46,16 @@ func ValidateTaskCreationCatalog(ctx context.Context, tx executor.TxnExecutor) e
 	return nil
 }
 
-// ValidateTaskSourceEligibility rechecks CDC source primary keys and covering
+type resolvedCDCSourceObject struct {
+	dbID    uint64
+	tableID uint64
+}
+
+// ValidateTaskSourceEligibility rechecks CDC source primary keys and active
 // PITR retention inside the registration transaction after the schema-evolution
 // shared admission lock is acquired (which can advance the RC snapshot while
-// waiting). This prevents a concurrent PITR reduction or source schema change
-// during the wait from committing an ineligible CDC task.
+// waiting). This prevents a concurrent PITR reduction, drop/recreate, or source
+// schema change during the wait from committing an ineligible CDC task.
 func ValidateTaskSourceEligibility(
 	ctx context.Context,
 	tx executor.TxnExecutor,
@@ -64,14 +69,15 @@ func ValidateTaskSourceEligibility(
 	if err := JsonDecode(pitrTablesJSON, &pts); err != nil {
 		return err
 	}
-	if err := validateTaskSourcePrimaryKeys(ctx, tx, accountID, &pts, excludePattern); err != nil {
+	resolvedObjects, err := validateTaskSourcePrimaryKeys(ctx, tx, accountID, &pts, excludePattern)
+	if err != nil {
 		return err
 	}
 	minPitrLen, err := requiredTaskPitrHours(extraOptsJSON)
 	if err != nil {
 		return err
 	}
-	return validateTaskSourcePitrRetention(ctx, tx, accountID, currentDB, &pts, minPitrLen)
+	return validateTaskSourcePitrRetention(ctx, tx, accountID, currentDB, &pts, resolvedObjects, minPitrLen)
 }
 
 func validateTaskSourcePrimaryKeys(
@@ -80,8 +86,9 @@ func validateTaskSourcePrimaryKeys(
 	accountID uint32,
 	pts *PatternTuples,
 	excludePattern string,
-) error {
-	for _, pt := range pts.Pts {
+) ([][]resolvedCDCSourceObject, error) {
+	resolvedObjects := make([][]resolvedCDCSourceObject, len(pts.Pts))
+	for idx, pt := range pts.Pts {
 		if pt == nil {
 			continue
 		}
@@ -91,7 +98,7 @@ func validateTaskSourcePrimaryKeys(
 			executor.StatementOption{},
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		valid := false
 		var validationErr error
@@ -102,6 +109,12 @@ func validateTaskSourcePrimaryKeys(
 				if !CDCSourceNameMatches(dbName, pt.Source.Database, pts.SourceCaseMode) ||
 					!CDCSourceNameMatches(tableName, pt.Source.Table, pts.SourceCaseMode) {
 					continue
+				}
+				if !isWildcard {
+					resolvedObjects[idx] = append(resolvedObjects[idx], resolvedCDCSourceObject{
+						dbID:    vector.GetFixedAtNoTypeCheck[uint64](cols[2], i),
+						tableID: vector.GetFixedAtNoTypeCheck[uint64](cols[0], i),
+					})
 				}
 				if excludePattern != "" {
 					matched, matchErr := regexp.MatchString(excludePattern, dbName+"."+tableName)
@@ -141,13 +154,42 @@ func validateTaskSourcePrimaryKeys(
 		})
 		res.Close()
 		if validationErr != nil {
-			return validationErr
+			return nil, validationErr
 		}
 		if !isWildcard && !valid {
-			return moerr.NewInternalErrorf(ctx, "source table %s has no primary key; CDC does not support tables without a user-visible primary key", pt.Source)
+			return nil, moerr.NewInternalErrorf(ctx, "source table %s has no primary key; CDC does not support tables without a user-visible primary key", pt.Source)
 		}
 	}
-	return nil
+	return resolvedObjects, nil
+}
+
+func resolveLiveDatabaseIDs(
+	tx executor.TxnExecutor,
+	accountID uint32,
+	dbName string,
+	caseMode int64,
+) ([]uint64, error) {
+	q := fmt.Sprintf(
+		"SELECT dat_id, datname FROM %s.%s WHERE account_id = %d AND lower(datname) = '%s'",
+		catalog.MO_CATALOG, catalog.MO_DATABASE, accountID, sqlquote.EscapeString(strings.ToLower(dbName)),
+	)
+	res, err := tx.Exec(q, executor.StatementOption{})
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var ids []uint64
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		for i := 0; i < rows; i++ {
+			name := cols[1].GetStringAt(i)
+			if !CDCSourceNameMatches(name, dbName, caseMode) {
+				continue
+			}
+			ids = append(ids, vector.GetFixedAtNoTypeCheck[uint64](cols[0], i))
+		}
+		return true
+	})
+	return ids, nil
 }
 
 func requiredTaskPitrHours(extraOptsJSON string) (int64, error) {
@@ -171,6 +213,7 @@ func validateTaskSourcePitrRetention(
 	accountID uint32,
 	currentDB string,
 	pts *PatternTuples,
+	resolvedObjects [][]resolvedCDCSourceObject,
 	minPitrLen int64,
 ) error {
 	checkQuery := func(q string) (bool, error) {
@@ -199,9 +242,10 @@ func validateTaskSourcePitrRetention(
 		return satisfied, readErr
 	}
 
+	// Cluster-level PITR rows are created under sys and cover all accounts when active.
 	sqlCluster := fmt.Sprintf(
-		"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'cluster' AND account_id = %d",
-		catalog.MO_CATALOG, catalog.MO_PITR, accountID,
+		"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'cluster' AND %s = 1",
+		catalog.MO_CATALOG, catalog.MO_PITR, catalog.MO_PITR_STATUS,
 	)
 	if ok, err := checkQuery(sqlCluster); err != nil {
 		return err
@@ -209,59 +253,95 @@ func validateTaskSourcePitrRetention(
 		return nil
 	}
 
-	checkDB := func(nameLower string) (bool, error) {
-		nameLit := sqlquote.EscapeString(nameLower)
+	// Account-level PITR covers every object owned by accountID when active.
+	qAcc := fmt.Sprintf(
+		"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'account' AND account_id = %d AND %s = %d AND %s = 1",
+		catalog.MO_CATALOG, catalog.MO_PITR, accountID, catalog.MO_PITR_OBJECT_ID, accountID, catalog.MO_PITR_STATUS,
+	)
+	if ok, err := checkQuery(qAcc); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
+
+	checkDBByID := func(dbID uint64) (bool, error) {
 		qDB := fmt.Sprintf(
-			"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'database' AND lower(database_name) = '%s' AND account_id = %d",
-			catalog.MO_CATALOG, catalog.MO_PITR, nameLit, accountID,
+			"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'database' AND account_id = %d AND %s = %d AND %s = 1",
+			catalog.MO_CATALOG, catalog.MO_PITR, accountID, catalog.MO_PITR_OBJECT_ID, dbID, catalog.MO_PITR_STATUS,
 		)
 		return checkQuery(qDB)
 	}
+	checkTableByID := func(tableID uint64) (bool, error) {
+		qTbl := fmt.Sprintf(
+			"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'table' AND account_id = %d AND %s = %d AND %s = 1",
+			catalog.MO_CATALOG, catalog.MO_PITR, accountID, catalog.MO_PITR_OBJECT_ID, tableID, catalog.MO_PITR_STATUS,
+		)
+		return checkQuery(qTbl)
+	}
+	checkDBByName := func(dbName string) (bool, error) {
+		dbIDs, err := resolveLiveDatabaseIDs(tx, accountID, dbName, pts.SourceCaseMode)
+		if err != nil || len(dbIDs) == 0 {
+			return false, err
+		}
+		for _, dbID := range dbIDs {
+			ok, err := checkDBByID(dbID)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}
 
-	qAcc := fmt.Sprintf(
-		"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'account' AND account_id = %d",
-		catalog.MO_CATALOG, catalog.MO_PITR, accountID,
-	)
-	for _, pt := range pts.Pts {
+	for idx, pt := range pts.Pts {
 		if pt == nil {
 			continue
 		}
-		if ok, err := checkQuery(qAcc); err != nil {
-			return err
-		} else if ok {
-			continue
-		}
 
-		dbNameLower := strings.ToLower(pt.Source.Database)
-		tblNameLower := strings.ToLower(pt.Source.Table)
 		isAccountPattern := pt.Source.Database == CDCPitrGranularity_All && pt.Source.Table == CDCPitrGranularity_All
 		if isAccountPattern {
 			if currentDB != "" {
-				if ok, err := checkDB(strings.ToLower(currentDB)); err != nil {
+				if ok, err := checkDBByName(currentDB); err != nil {
 					return err
 				} else if ok {
 					continue
 				}
 			}
-		} else {
-			if ok, err := checkDB(dbNameLower); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
+			return moerr.NewInternalErrorf(ctx,
+				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
 		}
 
-		if pt.Source.Table != CDCPitrGranularity_All {
-			qTbl := fmt.Sprintf(
-				"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'table' AND lower(database_name) = '%s' AND lower(table_name) = '%s' AND account_id = %d",
-				catalog.MO_CATALOG, catalog.MO_PITR,
-				sqlquote.EscapeString(dbNameLower), sqlquote.EscapeString(tblNameLower), accountID,
-			)
-			if ok, err := checkQuery(qTbl); err != nil {
+		if pt.Source.Table == CDCPitrGranularity_All {
+			if ok, err := checkDBByName(pt.Source.Database); err != nil {
 				return err
 			} else if ok {
 				continue
 			}
+			return moerr.NewInternalErrorf(ctx,
+				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+		}
+
+		objs := resolvedObjects[idx]
+		if len(objs) == 0 {
+			return moerr.NewInternalErrorf(ctx,
+				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+		}
+		allCovered := true
+		for _, obj := range objs {
+			if ok, err := checkDBByID(obj.dbID); err != nil {
+				return err
+			} else if ok {
+				continue
+			}
+			if ok, err := checkTableByID(obj.tableID); err != nil {
+				return err
+			} else if ok {
+				continue
+			}
+			allCovered = false
+			break
+		}
+		if allCovered {
+			continue
 		}
 
 		return moerr.NewInternalErrorf(ctx,

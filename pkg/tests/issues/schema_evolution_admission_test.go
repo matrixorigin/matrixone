@@ -803,4 +803,61 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 			require.Equal(t, beforeRegistered, afterRegistered)
 		})
 	}
+
+	t.Run("table recreated with stale pitr during wait", func(t *testing.T) {
+		execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_pitr")
+		execSQLRequire(t, ctx, db, "drop pitr if exists cdc_admission_tbl_pitr")
+		execSQLRequire(t, ctx, db, "drop table if exists cdc_admission_src.t_recreate")
+		execSQLRequire(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
+		execSQLRequire(t, ctx, db, "create pitr cdc_admission_tbl_pitr for table cdc_admission_src t_recreate range 3 'h' internal")
+		t.Cleanup(func() {
+			clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			execSQLMaybe(t, clean, db, "drop pitr if exists cdc_admission_tbl_pitr")
+			execSQLMaybe(t, clean, db, "drop table if exists cdc_admission_src.t_recreate")
+		})
+
+		beforeCovered, beforeRegistered := readTasks(t)
+		release := holdAdmission(t)
+		released := false
+		defer func() {
+			if !released {
+				release()
+			}
+		}()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := db.ExecContext(ctx, fmt.Sprintf(
+				"create cdc cdc_admission_stale_tbl '%s' 'matrixone' '%s' 'cdc_admission_src.t_recreate:cdc_admission_dst.t_recreate' {'Level'='table','NoFull'='true'}",
+				uri, uri))
+			done <- err
+		}()
+		require.Eventually(t, func() bool {
+			return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+		}, 15*time.Second, 10*time.Millisecond)
+
+		// Dropping and recreating the table marks the old table-level PITR row
+		// inactive (pitr_status = 0) while leaving its database/table names intact.
+		execSQLRequire(t, ctx, db, "drop table cdc_admission_src.t_recreate")
+		execSQLRequire(t, ctx, db, "create table cdc_admission_src.t_recreate (id int primary key)")
+		var staleRows int
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_pitr where pitr_name = 'cdc_admission_tbl_pitr' and pitr_status = 0").Scan(&staleRows))
+		require.Equal(t, 1, staleRows)
+
+		released = true
+		release()
+
+		select {
+		case err := <-done:
+			require.ErrorContains(t, err, "PITR config")
+		case <-time.After(15 * time.Second):
+			t.Fatal("CREATE CDC did not finish after exclusive admission lock released")
+		}
+
+		afterCovered, afterRegistered := readTasks(t)
+		require.Equal(t, beforeCovered, afterCovered)
+		require.Equal(t, beforeRegistered, afterRegistered)
+	})
 }
