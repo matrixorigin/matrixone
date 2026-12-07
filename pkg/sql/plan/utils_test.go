@@ -18,13 +18,18 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -3576,4 +3581,106 @@ func TestHiveInferenceAuthorizationPrecedesListing(t *testing.T) {
 	require.ErrorContains(t, err, "only the sys account moadmin role")
 	_, err = os.Stat(parent)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// StatFile of an S3 source closes the file service made for it, which leaves no
+// connection open; OwnsETLWithType tells such a source from a named service.
+func TestStatFileClosesOwnedFileService(t *testing.T) {
+	var open, requests atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("Last-Modified", "Wed, 02 Sep 2026 03:04:05 GMT")
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	param := &tree.ExternParam{}
+	param.Ctx = fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	param.ScanType = tree.S3
+	param.Filepath = "/a.csv"
+	param.S3Param = &tree.S3Parameter{
+		Endpoint: server.URL, Region: "us-east-1", APIKey: "id", APISecret: "secret", Bucket: "bucket",
+	}
+	require.True(t, OwnsETLWithType(param, param.Filepath))
+	require.NoError(t, StatFile(param))
+	require.Equal(t, int64(3), param.FileSize)
+	require.Positive(t, requests.Load())
+	require.Eventually(t, func() bool { return open.Load() == 0 }, time.Second, time.Millisecond,
+		"the file service of StatFile leaves its connection open")
+
+	named := &tree.ExternParam{}
+	named.ScanType = tree.INFILE
+	require.False(t, OwnsETLWithType(named, "etl:/a.csv"))
+	require.True(t, OwnsETLWithType(named, "/a.csv"))
+}
+
+// TestNewHiveInferListDir lists hive directories through the S3 and local branches: the S3
+// branch lists through the file service it holds until its close func closes it, a param
+// without S3 settings fails, and the local branch stops when its caller stops.
+func TestNewHiveInferListDir(t *testing.T) {
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	bucket := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(bucket, "table", "year=2024"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(bucket, "table", "year=2025"), 0o755))
+
+	param := &tree.ExternParam{}
+	param.Ctx = ctx
+	param.ScanType = tree.S3
+	param.S3Param = &tree.S3Parameter{Endpoint: "disk", Bucket: bucket, APIKey: "id", APISecret: "secret"}
+	list, closeList, err := newHiveInferListDir(param, "table")
+	require.NoError(t, err)
+	var names []string
+	for entry, err := range list(ctx, "table") {
+		require.NoError(t, err)
+		names = append(names, entry.Name)
+	}
+	require.ElementsMatch(t, []string{"year=2024", "year=2025"}, names)
+	closeList()
+	var listErr error
+	for _, err := range list(ctx, "table") {
+		if err != nil {
+			listErr = err
+			break
+		}
+	}
+	require.Error(t, listErr)
+
+	missing := &tree.ExternParam{}
+	missing.Ctx = ctx
+	missing.ScanType = tree.S3
+	_, _, err = newHiveInferListDir(missing, "table")
+	require.Error(t, err)
+
+	local := &tree.ExternParam{}
+	local.Ctx = ctx
+	dir := filepath.Join(bucket, "table")
+	list, closeList, err = newHiveInferListDir(local, dir)
+	require.NoError(t, err)
+	defer closeList()
+	seen := 0
+	for _, err := range list(ctx, dir) {
+		require.NoError(t, err)
+		seen++
+		break
+	}
+	require.Equal(t, 1, seen)
+	bad := &tree.ExternParam{}
+	bad.Ctx = context.Background()
+	list, _, err = newHiveInferListDir(bad, dir)
+	require.NoError(t, err)
+	var badErr error
+	for _, err := range list(context.Background(), dir) {
+		badErr = err
+	}
+	require.Error(t, badErr)
 }

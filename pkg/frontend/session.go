@@ -333,6 +333,8 @@ type Session struct {
 	queryId []string
 
 	blockIdx int
+	// blockBase is the number of blocks earlier attempts of the statement wrote.
+	blockBase int
 
 	p *plan.Plan
 
@@ -2329,10 +2331,18 @@ func (ses *Session) Clear() {
 
 func (ses *Session) GetIncBlockIdx() int {
 	ses.blockIdx++
-	return ses.blockIdx
+	return ses.blockBase + ses.blockIdx
 }
 
 func (ses *Session) ResetBlockIdx() {
+	ses.blockIdx = 0
+	ses.blockBase = 0
+}
+
+// retireBlockIdx starts a new attempt of the statement after the blocks of the
+// current one, so the next attempt writes its blocks under new names.
+func (ses *Session) retireBlockIdx() {
+	ses.blockBase += ses.blockIdx
 	ses.blockIdx = 0
 }
 
