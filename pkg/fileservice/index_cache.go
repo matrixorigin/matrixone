@@ -1260,7 +1260,11 @@ func (d *DiskCache) writeCacheDirFile(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	stat, err := f.Stat()
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	// The size is read after Close, which frees blocks preallocated past the file's end.
+	stat, err := os.Stat(path)
 	if err != nil {
 		return 0, err
 	}
