@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -102,6 +103,47 @@ func TestWaitForReplayTN(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, called)
 	})
+}
+
+func TestReplayAdmissionExcludesOtherProcesses(t *testing.T) {
+	const modeEnv = "MO_TEST_REPLAY_ADMISSION_PROBE"
+	command := func(mode string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0],
+			"-test.run=^TestReplayAdmissionExcludesOtherProcesses$", "-test.timeout=15s")
+		cmd.Env = append(os.Environ(), modeEnv+"="+mode)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+	}
+	mode := os.Getenv(modeEnv)
+	switch mode {
+	case "owner":
+		admission := acquireReplayAdmission(t)
+		defer func() { require.NoError(t, admission.Release()) }()
+		command("blocked")
+		require.NoError(t, admission.Release())
+		command("available")
+	case "blocked", "available":
+		timeout := time.Second
+		if mode == "available" {
+			timeout = 5 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		admission, err := clusteradmission.Acquire(ctx)
+		if admission != nil {
+			require.NoError(t, admission.Release())
+		}
+		if mode == "blocked" {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		} else {
+			require.NoError(t, err)
+		}
+	default:
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("MO_TEST_CLUSTER_ADMISSION_SLOTS", "2")
+		command("owner")
+	}
 }
 
 func TestCleanupReplayResources(t *testing.T) {
