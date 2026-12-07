@@ -15,6 +15,7 @@
 package group
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -94,9 +96,9 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		derivedAvgAgg(aggexec.AggIdOfAvg, 1),
 	}
 	asIs := append(append([]aggexec.AggFuncExecExpression{}, query...), countDistinctAgg(0))
-	require.True(t, aggexec.PlanGroupAggregates(query).Derived())
-	require.Len(t, aggexec.PlanGroupAggregates(query).Run, 5)
-	require.False(t, aggexec.PlanGroupAggregates(asIs).Derived())
+	require.True(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Derived())
+	require.Len(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Run, 5)
+	require.False(t, aggexec.PlanGroupAggregates(asIs, colexec.RepeatableExpression).Derived())
 
 	for _, grouped := range []bool{true, false} {
 		for _, stages := range []int{1, 2} {
@@ -157,5 +159,99 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestGroupEvaluatesArgumentsThatAreNotRepeatableApart: in
+// `sum(rand()), max(rand()), avg(rand())` each aggregate draws its own random
+// values, as it does when the operator runs the query's aggregates as they
+// are, while the SUM and the COUNT the AVG is finished from share the AVG's
+// own draws. The same aggregates over a column share one evaluation of it.
+func TestGroupEvaluatesArgumentsThatAreNotRepeatableApart(t *testing.T) {
+	double := types.T_float64.ToType()
+	random := func() *plan.Expr {
+		f, err := function.GetFunctionByName(context.Background(), "rand", nil)
+		require.NoError(t, err)
+		return &plan.Expr{
+			Typ:  f.GetReturnType().PlanType(),
+			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: "rand"}}},
+		}
+	}
+	agg := func(id int64, arg *plan.Expr) aggexec.AggFuncExecExpression {
+		return aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{arg}, nil)
+	}
+	query := []aggexec.AggFuncExecExpression{
+		agg(aggexec.AggIdOfSum, random()), agg(aggexec.AggIdOfMax, random()), agg(aggexec.AggIdOfAvg, random()),
+		agg(aggexec.AggIdOfSum, colExprWithType(0, double)), agg(aggexec.AggIdOfMax, colExprWithType(0, double)), agg(aggexec.AggIdOfAvg, colExprWithType(0, double)),
+	}
+	// sum(rand()) max(rand()) sum(rand()) count(rand()) sum(0) max(0) count(0):
+	// the AVG's COUNT uses the AVG's SUM's draws, MAX and COUNT of the column
+	// use the SUM's evaluation of it.
+	sources := []int{0, 1, 2, 2, 4, 4, 4}
+	requireSources := func(plan aggexec.GroupAggregates, evaluations []colexec.ExprEvalVector) {
+		require.Len(t, plan.Run, len(sources))
+		for i, source := range sources {
+			require.Equal(t, source, plan.ArgumentSource(i), "aggregate %d of the run", i)
+			// Only an aggregate that evaluates its arguments has executors.
+			require.Equal(t, source == i, len(evaluations[i].Executor) == 1, "aggregate %d of the run", i)
+		}
+	}
+	for _, stages := range []int{1, 2} {
+		t.Run(fmt.Sprintf("stages=%d", stages), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = vector.NewVec(double, proc.Mp())
+			require.NoError(t, vector.AppendFixed(input.Vecs[0], 0.5, false, proc.Mp()))
+			input.SetRowCount(1)
+
+			var final []*batch.Batch
+			if stages == 1 {
+				op := newGroupOp(proc, nil, query)
+				child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+				op.AppendChild(child)
+				require.NoError(t, op.Prepare(proc))
+				final = collectBatches(t, op, proc)
+				requireSources(op.ctr.aggPlan, op.ctr.aggArgEvaluate)
+				defer op.Free(proc, false, nil)
+				defer child.Free(proc, false, nil)
+			} else {
+				partial := newGroupOp(proc, nil, query)
+				partial.NeedEval = false
+				child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+				partial.AppendChild(child)
+				require.NoError(t, partial.Prepare(proc))
+				outputs := collectBatches(t, partial, proc)
+				partials := make([]*batch.Batch, 0, len(outputs))
+				for _, bat := range outputs {
+					partials = append(partials, cloneBatch(t, proc, bat))
+				}
+				requireSources(partial.ctr.aggPlan, partial.ctr.aggArgEvaluate)
+				partial.Free(proc, false, nil)
+				child.Free(proc, false, nil)
+				merge := newMergeGroupOp(query)
+				mergeChild := colexec.NewMockOperator().WithBatchs(partials)
+				merge.AppendChild(mergeChild)
+				require.NoError(t, merge.Prepare(proc))
+				final = collectBatches(t, merge, proc)
+				require.Equal(t, len(sources), len(merge.ctr.aggPlan.Run))
+				defer merge.Free(proc, false, nil)
+				defer mergeChild.Free(proc, false, nil)
+			}
+
+			var row []float64
+			for _, bat := range final {
+				for _, vec := range bat.Vecs[:len(query)] {
+					require.Equal(t, 1, vec.Length())
+					row = append(row, vector.MustFixedColNoTypeCheck[float64](vec)[0])
+				}
+			}
+			require.Len(t, row, len(query))
+			// Three draws from [0, 1): equal only by an improbable accident.
+			require.NotEqual(t, row[0], row[1])
+			require.NotEqual(t, row[0], row[2])
+			require.NotEqual(t, row[1], row[2])
+			require.Equal(t, []float64{0.5, 0.5, 0.5}, row[3:])
+			proc.Free()
+		})
 	}
 }

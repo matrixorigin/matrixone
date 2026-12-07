@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -35,7 +36,7 @@ func (mergeGroup *MergeGroup) Prepare(proc *process.Process) error {
 	}
 	mergeGroup.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
-	mergeGroup.ctr.aggPlan = aggexec.PlanGroupAggregates(mergeGroup.Aggs)
+	mergeGroup.ctr.aggPlan = aggexec.PlanGroupAggregates(mergeGroup.Aggs, colexec.RepeatableExpression)
 	mergeGroup.ctr.aggExprs = mergeGroup.ctr.aggPlan.Run
 	mergeGroup.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	mergeGroup.ctr.warningRetentionSet = true

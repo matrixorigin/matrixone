@@ -35,6 +35,10 @@ type GroupAggregates struct {
 	// outputs has, for each aggregate of the query, where its result comes
 	// from. It is nil when Run is the query's list itself.
 	outputs []groupOutput
+	// argSource has, for each aggregate of Run, the aggregate of Run whose
+	// evaluation of the arguments it uses: itself, or an earlier one. It is
+	// nil when Run is the query's list itself.
+	argSource []int
 }
 
 type groupOutput struct {
@@ -48,60 +52,118 @@ type groupOutput struct {
 }
 
 // PlanGroupAggregates returns what to run for aggs, the aggregates of a
-// query in their output order.
+// query in their output order. repeatable reports whether two evaluations of
+// an argument give the same values and diagnostics; both kinds of operator
+// of a query must pass the same function, so that they run the same list.
 //
 // An AVG is finished from a SUM where AvgFromSum can do that, and where the
 // SUM and the COUNT together cost no more per row than the AVG executor did:
 // the query has the SUM anyway, or the SUM runs on an executor with no count
 // and no per-row table of its own (groupSum128, groupSum64).
 // A list with a DISTINCT aggregate runs as it is.
-func PlanGroupAggregates(aggs []AggFuncExecExpression) GroupAggregates {
+//
+// Aggregates over the same repeatable arguments share one evaluation of
+// them, and a SUM or COUNT over them runs once. An argument that is not
+// repeatable, such as rand(), is evaluated for each aggregate of the query
+// that has it, as the query asks: the SUM and the COUNT an AVG is finished
+// from share the AVG's own evaluation and nothing else.
+func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Expr) bool) GroupAggregates {
 	asIs := GroupAggregates{Run: aggs}
+	shared := make([]bool, len(aggs))
 	derives := false
 	for i := range aggs {
 		if aggs[i].isDistinct {
 			return asIs
 		}
-		derives = derives || avgFromSumOf(aggs, i)
+		shared[i] = repeatableArguments(aggs[i].argExpressions, repeatable)
+		derives = derives || avgFromSumOf(aggs, i, shared[i])
 	}
 	if !derives {
 		return asIs
 	}
 	derived := GroupAggregates{
-		Run:     make([]AggFuncExecExpression, 0, len(aggs)+1),
-		outputs: make([]groupOutput, len(aggs)),
-	}
-	// run returns the SUM or COUNT over args, which is run once.
-	run := func(aggID int64, args []*plan.Expr) int {
-		for i := range derived.Run {
-			if derived.Run[i].aggID == aggID && derived.Run[i].extraConfig == nil && sameArguments(derived.Run[i].argExpressions, args) {
-				return i
-			}
-		}
-		derived.Run = append(derived.Run, MakeAggFunctionExpression(aggID, false, args, nil))
-		return len(derived.Run) - 1
+		Run:       make([]AggFuncExecExpression, 0, len(aggs)+1),
+		outputs:   make([]groupOutput, len(aggs)),
+		argSource: make([]int, 0, len(aggs)+1),
 	}
 	for i := range aggs {
 		agg := &aggs[i]
+		args := agg.argExpressions
 		switch {
-		case avgFromSumOf(aggs, i):
+		case avgFromSumOf(aggs, i, shared[i]):
+			sum := derived.sumOrCount(AggIdOfSum, args, shared[i], -1)
 			derived.outputs[i] = groupOutput{
-				run:   run(AggIdOfSum, agg.argExpressions),
-				count: run(AggIdOfCountColumn, agg.argExpressions),
-				arg:   types.MustTypeFromPlan(agg.argExpressions[0].Typ),
+				run:   sum,
+				count: derived.sumOrCount(AggIdOfCountColumn, args, shared[i], sum),
+				arg:   types.MustTypeFromPlan(args[0].Typ),
 			}
 		case agg.extraConfig == nil && (agg.aggID == AggIdOfSum || agg.aggID == AggIdOfCountColumn):
-			derived.outputs[i] = groupOutput{run: run(agg.aggID, agg.argExpressions), count: -1}
+			derived.outputs[i] = groupOutput{run: derived.sumOrCount(agg.aggID, args, shared[i], -1), count: -1}
 		default:
-			derived.Run = append(derived.Run, *agg)
-			derived.outputs[i] = groupOutput{run: len(derived.Run) - 1, count: -1}
+			source := -1
+			if shared[i] {
+				source = derived.evaluationOf(args)
+			}
+			derived.outputs[i] = groupOutput{run: derived.add(*agg, source), count: -1}
 		}
 	}
 	return derived
 }
 
+// sumOrCount returns the aggregate of Run that is the SUM or COUNT aggID over
+// args. Over shared arguments that is one aggregate, which uses the first
+// evaluation of them. Otherwise it is a new one, whose arguments come from
+// source, an earlier aggregate of Run, or from an evaluation of its own when
+// source is -1.
+func (p *GroupAggregates) sumOrCount(aggID int64, args []*plan.Expr, shared bool, source int) int {
+	if shared {
+		for i := range p.Run {
+			if p.Run[i].aggID == aggID && p.Run[i].extraConfig == nil && sameArguments(p.Run[i].argExpressions, args) {
+				return i
+			}
+		}
+		source = p.evaluationOf(args)
+	}
+	return p.add(MakeAggFunctionExpression(aggID, false, args, nil), source)
+}
+
+// evaluationOf returns the first aggregate of Run that evaluates args, or -1.
+// The caller has established that args are repeatable.
+func (p *GroupAggregates) evaluationOf(args []*plan.Expr) int {
+	for i := range p.Run {
+		if p.argSource[i] == i && sameArguments(p.Run[i].argExpressions, args) {
+			return i
+		}
+	}
+	return -1
+}
+
+// add appends agg to Run with its arguments from source, or from an
+// evaluation of its own when source is -1, and returns its index.
+func (p *GroupAggregates) add(agg AggFuncExecExpression, source int) int {
+	i := len(p.Run)
+	if source < 0 {
+		source = i
+	}
+	p.Run = append(p.Run, agg)
+	p.argSource = append(p.argSource, source)
+	return i
+}
+
+// repeatableArguments reports whether every argument is repeatable.
+func repeatableArguments(args []*plan.Expr, repeatable func(*plan.Expr) bool) bool {
+	for _, arg := range args {
+		if !repeatable(arg) {
+			return false
+		}
+	}
+	return true
+}
+
 // avgFromSumOf reports whether aggs[i] is an AVG that is finished from a SUM.
-func avgFromSumOf(aggs []AggFuncExecExpression, i int) bool {
+// shared says whether its argument is repeatable, so that a SUM of the query
+// over it is the SUM the AVG would run.
+func avgFromSumOf(aggs []AggFuncExecExpression, i int, shared bool) bool {
 	agg := &aggs[i]
 	if agg.aggID != AggIdOfAvg || agg.isDistinct || agg.extraConfig != nil || len(agg.argExpressions) != 1 {
 		return false
@@ -114,7 +176,7 @@ func avgFromSumOf(aggs []AggFuncExecExpression, i int) bool {
 		return true
 	}
 	for j := range aggs {
-		if aggs[j].aggID == AggIdOfSum && !aggs[j].isDistinct && aggs[j].extraConfig == nil &&
+		if shared && aggs[j].aggID == AggIdOfSum && !aggs[j].isDistinct && aggs[j].extraConfig == nil &&
 			sameArguments(aggs[j].argExpressions, agg.argExpressions) {
 			return true
 		}
@@ -149,10 +211,13 @@ func (p GroupAggregates) RunIndex(i int) (int, bool) {
 	return p.outputs[i].run, p.outputs[i].count < 0
 }
 
-// SameArguments reports whether aggregates i and j of Run have the same
-// arguments, which the operator then evaluates once.
-func (p GroupAggregates) SameArguments(i, j int) bool {
-	return sameArguments(p.Run[i].argExpressions, p.Run[j].argExpressions)
+// ArgumentSource returns the aggregate of Run whose evaluation of the
+// arguments aggregate i of Run uses: i itself, or an earlier aggregate.
+func (p GroupAggregates) ArgumentSource(i int) int {
+	if p.argSource == nil {
+		return i
+	}
+	return p.argSource[i]
 }
 
 // Outputs turns the final results of Run, one list of vectors for each of its

@@ -294,10 +294,6 @@ type container struct {
 	groupByEvaluate colexec.ExprEvalVector
 	// m, n of `select agg1(m, n), agg2(m, n)`.
 	aggArgEvaluate []colexec.ExprEvalVector
-	// aggArgSource[i] is the aggregate whose arguments aggregate i shares:
-	// i itself, or an earlier aggregate with the same arguments, which are
-	// then evaluated once.
-	aggArgSource []int
 
 	// group by columns
 	groupByTypes   []types.Type
@@ -881,7 +877,6 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.groupConcatWarnings.Reset()
 	ctr.aggExprs = nil
 	ctr.aggPlan = aggexec.GroupAggregates{}
-	ctr.aggArgSource = nil
 	ctr.freeSpillReloadStaging()
 	ctr.freeSpillBkts()
 	if ctr.distinctSpill != nil {
@@ -1017,7 +1012,7 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 
 	// agg args.
 	for i := range group.ctr.aggArgEvaluate {
-		if source := group.ctr.aggArgSource[i]; source != i {
+		if source := group.ctr.aggPlan.ArgumentSource(i); source != i {
 			copy(group.ctr.aggArgEvaluate[i].Vec, group.ctr.aggArgEvaluate[source].Vec)
 			continue
 		}

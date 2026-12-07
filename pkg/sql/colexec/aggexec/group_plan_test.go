@@ -36,6 +36,25 @@ func groupPlanColumn(pos int, typ types.Type) []*plan.Expr {
 	}}
 }
 
+// groupPlanRepeatable treats an argument in a column from 8 up as one that is
+// not repeatable, such as rand().
+func groupPlanRepeatable(expr *plan.Expr) bool {
+	return expr.GetCol().GetColPos() < 8
+}
+
+// requireArgumentSources checks what each aggregate of the run takes its
+// arguments from: itself, or an earlier aggregate that evaluates the same
+// arguments itself.
+func requireArgumentSources(t *testing.T, run GroupAggregates) {
+	t.Helper()
+	for i := range run.Run {
+		source := run.ArgumentSource(i)
+		require.LessOrEqual(t, source, i)
+		require.Equal(t, source, run.ArgumentSource(source))
+		require.True(t, sameArguments(run.Run[source].argExpressions, run.Run[i].argExpressions))
+	}
+}
+
 // groupPlanNames renders a list as "sum(0) count(0)" for comparison.
 func groupPlanNames(aggs []AggFuncExecExpression) string {
 	names := map[int64]string{
@@ -91,12 +110,13 @@ func TestPlanGroupAggregates(t *testing.T) {
 		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := PlanGroupAggregates(tc.aggs)
+			run := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
 			require.Equal(t, strings.Join(strings.Fields(tc.run), " "), groupPlanNames(run.Run))
 			require.Equal(t, groupPlanNames(run.Run) != groupPlanNames(tc.aggs), run.Derived())
+			requireArgumentSources(t, run)
 			for i := range tc.aggs {
 				index, direct := run.RunIndex(i)
-				require.Equal(t, !run.Derived() || !avgFromSumOf(tc.aggs, i), direct)
+				require.Equal(t, !run.Derived() || !avgFromSumOf(tc.aggs, i, true), direct)
 				if direct {
 					require.Equal(t, groupPlanNames(tc.aggs[i:i+1]), groupPlanNames(run.Run[index:index+1]))
 				}
@@ -159,6 +179,61 @@ func TestPlanGroupAggregates(t *testing.T) {
 	}
 }
 
+// TestPlanGroupAggregatesArgumentsThatAreNotRepeatable: an argument that is
+// not repeatable, such as rand(), is evaluated for each aggregate of the
+// query that has it, as the query asks, and a SUM or COUNT of the query over
+// it is not the one an AVG runs. The SUM and the COUNT of an AVG share the
+// AVG's own evaluation. Columns 8 and 9 are not repeatable, 3 is.
+func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
+	double := types.T_float64.ToType()
+	wide := types.New(types.T_decimal64, 18, 2)
+	agg := func(id int64, column int) AggFuncExecExpression {
+		typ := double
+		if column == 8 {
+			typ = wide
+		}
+		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+	}
+	for _, tc := range []struct {
+		name    string
+		aggs    []AggFuncExecExpression
+		run     string
+		sources []int
+	}{
+		{"sum, max and avg", []AggFuncExecExpression{agg(AggIdOfSum, 9), agg(AggIdOfMax, 9), agg(AggIdOfAvg, 9)},
+			"sum(9) max(9) sum(9) count(9)", []int{0, 1, 2, 2}},
+		{"sum, max and avg of a repeatable argument", []AggFuncExecExpression{agg(AggIdOfSum, 3), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3)},
+			"sum(3) max(3) count(3)", []int{0, 0, 0}},
+		{"avg alone", []AggFuncExecExpression{agg(AggIdOfAvg, 9)}, "sum(9) count(9)", []int{0, 0}},
+		{"avg twice", []AggFuncExecExpression{agg(AggIdOfAvg, 9), agg(AggIdOfAvg, 9)},
+			"sum(9) count(9) sum(9) count(9)", []int{0, 0, 2, 2}},
+		{"count and sum beside the avg", []AggFuncExecExpression{agg(AggIdOfCountColumn, 9), agg(AggIdOfAvg, 9), agg(AggIdOfSum, 9)},
+			"count(9) sum(9) count(9) sum(9)", []int{0, 1, 1, 3}},
+		{"sum and count beside the avg of a repeatable argument", []AggFuncExecExpression{agg(AggIdOfSum, 9), agg(AggIdOfCountColumn, 9), agg(AggIdOfAvg, 3)},
+			"sum(9) count(9) sum(3) count(3)", []int{0, 1, 2, 2}},
+		// SUM over DECIMAL(18,2) keeps a count, so its AVG is derived only
+		// to share the query's SUM, which it cannot share here.
+		{"avg beside the sum of a wide decimal", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8)},
+			"sum(8) avg(8)", nil},
+		{"avg of a wide decimal in a derived list", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8), agg(AggIdOfAvg, 3)},
+			"sum(8) avg(8) sum(3) count(3)", []int{0, 1, 2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
+			require.Equal(t, tc.run, groupPlanNames(run.Run))
+			require.Equal(t, tc.sources != nil, run.Derived())
+			requireArgumentSources(t, run)
+			for i := range run.Run {
+				want := i
+				if tc.sources != nil {
+					want = tc.sources[i]
+				}
+				require.Equal(t, want, run.ArgumentSource(i), "aggregate %d of the run", i)
+			}
+		})
+	}
+}
+
 // TestGroupOutputsFreesEverythingOnError: an AVG whose finish fails leaves no
 // vector of the run or of the outputs built before it.
 func TestGroupOutputsFreesEverythingOnError(t *testing.T) {
@@ -171,7 +246,7 @@ func TestGroupOutputsFreesEverythingOnError(t *testing.T) {
 		MakeAggFunctionExpression(AggIdOfSum, false, arg, nil),
 		MakeAggFunctionExpression(AggIdOfAvg, false, arg, nil),
 	}
-	run := PlanGroupAggregates(aggs)
+	run := PlanGroupAggregates(aggs, groupPlanRepeatable)
 	require.Equal(t, "sum(0) count(0)", groupPlanNames(run.Run))
 	// A sum that does not fit AVG's result type.
 	sums := vector.NewVec(SumReturnType([]types.Type{typ}), mp)
@@ -192,7 +267,7 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 	for _, arg := range avgFromSumArgs() {
 		t.Run(arg.typ.String(), func(t *testing.T) {
 			aggs := []AggFuncExecExpression{MakeAggFunctionExpression(AggIdOfAvg, false, groupPlanColumn(0, arg.typ), nil)}
-			run := PlanGroupAggregates(aggs)
+			run := PlanGroupAggregates(aggs, groupPlanRepeatable)
 			sum := []types.Type{arg.typ}
 			countFree := groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum)
 			require.Equal(t, AvgFromSumSupported(arg.typ) && countFree, run.Derived())

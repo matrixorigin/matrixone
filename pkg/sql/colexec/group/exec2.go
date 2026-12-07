@@ -98,7 +98,7 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	// has no merge stage that would need the same list.
 	group.ctr.aggPlan = aggexec.GroupAggregates{Run: group.Aggs}
 	if !group.SortRollup {
-		group.ctr.aggPlan = aggexec.PlanGroupAggregates(group.Aggs)
+		group.ctr.aggPlan = aggexec.PlanGroupAggregates(group.Aggs, colexec.RepeatableExpression)
 	}
 	group.ctr.aggExprs = group.ctr.aggPlan.Run
 	group.prepareMembership()
@@ -271,27 +271,15 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		}
 	}
 
-	// What a derived list adds, a SUM and a COUNT for an AVG, has the
-	// arguments of another aggregate; they are evaluated once.
-	group.ctr.aggArgSource = make([]int, len(group.ctr.aggExprs))
-	for i := range group.ctr.aggArgSource {
-		group.ctr.aggArgSource[i] = i
-		for j := 0; j < i && group.ctr.aggPlan.Derived(); j++ {
-			if group.ctr.aggArgSource[j] == j && group.ctr.aggPlan.SameArguments(i, j) {
-				group.ctr.aggArgSource[i] = j
-				break
-			}
-		}
-	}
-
 	if needMakeAggArg {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
 		}
 		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.ctr.aggExprs))
 		for i, ag := range group.ctr.aggExprs {
-			if group.ctr.aggArgSource[i] != i {
-				// Only the vectors, which the evaluation copies from the source.
+			if group.ctr.aggPlan.ArgumentSource(i) != i {
+				// Only the vectors, which the evaluation copies from the
+				// aggregate whose evaluation of the arguments this one uses.
 				group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, colexec.ExprEvalVector{
 					Vec: make([]*vector.Vector, len(ag.GetArgExpressions())),
 				})
