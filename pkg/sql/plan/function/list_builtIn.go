@@ -13754,7 +13754,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_enum.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return CastValueToIndex
+					return castReleasedValueToIndex
 				},
 			},
 			{
@@ -13766,7 +13766,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_enum.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return CastValueToIndex
+					return castReleasedValueToIndex
 				},
 			},
 			{

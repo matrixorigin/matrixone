@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -96,16 +97,22 @@ func TestEnumAssignmentAcrossStoredExpressionShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name, domain, input string
 		args                int
+		encoding            int64
 		want                types.Enum
 		wantErr             bool
 	}{
-		{"released label", "a,b", "a", 2, 1, false},
-		{"released numeric text", "a,b", "2", 3, 2, false},
-		{"numeric member label", "65537,b", "65537", 2, 1, false},
-		{"hex-like member label", "0x1,b", "0x1", 2, 1, false},
-		{"released two-argument overflow", "a,b", "65537", 2, 0, true},
-		{"released three-argument overflow", "a,b", "65537", 3, 0, true},
-		{"current expression overflow", "a,b", "65537", 4, 0, true},
+		{"released label", "a,b", "a", 2, 0, 1, false},
+		{"released numeric text", "a,b", "2", 3, 0, 2, false},
+		{"released octal", "a,b,c,d,e,f,g,h,i,j", "010", 2, 0, 8, false},
+		{"released framed hexadecimal", "2#1:a1:b", "0x2", 3, 1, 2, false},
+		{"numeric member label", "010,b", "010", 2, 0, 1, false},
+		{"hex-like member label", "0x1,b", "0x1", 2, 0, 1, false},
+		{"released invalid octal", "a,b,c,d,e,f,g,h", "08", 2, 0, 0, true},
+		{"released two-argument overflow", "a,b", "65537", 2, 0, 0, true},
+		{"released three-argument overflow", "a,b", "65537", 3, 0, 0, true},
+		{"current decimal", "a,b,c,d,e,f,g,h,i,j", "010", 4, 0, 10, false},
+		{"current invalid hexadecimal", "a,b", "0x2", 4, 0, 0, true},
+		{"current expression overflow", "a,b", "65537", 4, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -113,10 +120,17 @@ func TestEnumAssignmentAcrossStoredExpressionShapes(t *testing.T) {
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.domain}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil),
 			}
-			for len(args) < tc.args {
+			if tc.args >= 3 {
+				args = append(args, NewFunctionTestInput(types.T_int64.ToType(), []int64{tc.encoding}, nil))
+			}
+			if tc.args == 4 {
 				args = append(args, NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, nil))
 			}
-			test := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_enum.ToType(), tc.wantErr, []types.Enum{tc.want}, nil), CastValueToIndex)
+			fn := CastValueToIndex
+			if tc.args < 4 {
+				fn = castReleasedValueToIndex
+			}
+			test := NewFunctionTestCase(proc, args, NewFunctionTestResult(types.T_enum.ToType(), tc.wantErr, []types.Enum{tc.want}, nil), fn)
 			defer test.result.Free()
 			defer func() {
 				for _, v := range test.parameters {
@@ -127,6 +141,38 @@ func TestEnumAssignmentAcrossStoredExpressionShapes(t *testing.T) {
 			require.True(t, ok, info)
 		})
 	}
+}
+
+func TestReleasedEnumAssignmentNullSelectionAndWarnings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+	test := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b,c,d,e,f,g,h,i,j", "a,b", "a,b", "a,b", "a,b"}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"010", "0x2", "bad", "bad", "bad"}, []bool{false, false, true, false, false}),
+	}, NewFunctionTestResult(types.T_enum.ToType(), false, nil, nil), castReleasedValueToIndex)
+	defer test.result.Free()
+	defer func() {
+		for _, v := range test.parameters {
+			v.Free(proc.Mp())
+		}
+	}()
+
+	require.NoError(t, test.result.PreExtendAndReset(test.fnLength))
+	selection := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, false, true}}
+	require.NoError(t, castReleasedValueToIndex(test.parameters, test.result, proc, test.fnLength, selection))
+	result := test.result.GetResultVector()
+	require.Equal(t, types.Enum(8), vector.GetFixedAtWithTypeCheck[types.Enum](result, 0))
+	require.Equal(t, types.Enum(2), vector.GetFixedAtWithTypeCheck[types.Enum](result, 1))
+	require.True(t, result.IsNull(2))
+	require.True(t, result.IsNull(3))
+	require.Equal(t, types.Enum(0), vector.GetFixedAtWithTypeCheck[types.Enum](result, 4))
+	total, records, owner, charge, _ := warnings.Take()
+	require.EqualValues(t, 1, total)
+	require.Len(t, records, 1)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
 }
 
 type countedEnumValue struct{ calls *int }

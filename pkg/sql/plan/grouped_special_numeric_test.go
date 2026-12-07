@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -365,27 +366,51 @@ func TestGroupedNumericSubqueryKeepsHiddenProjection(t *testing.T) {
 }
 
 func TestReleasedEnumDefaultReplay(t *testing.T) {
-	typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b1:c"}
+	// att_default written by the v4.2.9 binary for ENUM('a',...,'j')
+	// DEFAULT '010'. Its actual result on that binary is ordinal 8.
+	data, err := hex.DecodeString("0a6d0a19084210013a13612c622c632c642c652c662c672c682c692c6a3a500a1c2080808080a0264213636173745f76616c75655f746f5f696e646578121f0a06083d1001201312155a13612c622c632c642c652c662c672c682c692c6a120f0a06083d1001200312055a03303130120527303130271801")
+	require.NoError(t, err)
+	var released planpb.Default
+	require.NoError(t, released.Unmarshal(data))
+
 	const releasedFunctionID = 306
-	expr := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "cast_value_to_index", Obj: planfunction.EncodeOverloadID(releasedFunctionID, 0)},
-		Args: []*planpb.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), makePlan2StringConstExprWithType("b1:c")},
-	}}}
-	data, err := expr.Marshal()
-	require.NoError(t, err)
-	var stored planpb.Expr
-	require.NoError(t, stored.Unmarshal(data))
-	col := &planpb.ColDef{Name: "e", Typ: typ, Default: &planpb.Default{Expr: &stored}}
-	loaded, err := getDefaultExpr(t.Context(), col)
-	require.NoError(t, err)
-	require.NotSame(t, &stored, loaded)
-	require.Equal(t, expr, loaded)
-	proc := testutil.NewProcess(t)
-	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
-	exec, err := colexec.NewExpressionExecutor(proc, loaded)
-	require.NoError(t, err)
-	defer exec.Free()
-	out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
-	require.NoError(t, err)
-	require.Equal(t, types.Enum(2), vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
+	storedExpr := func(payload, value string, encoding int64, withTag bool) *planpb.Default {
+		typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: uint32(encoding)}
+		args := []*planpb.Expr{makePlan2StringConstExprWithType(payload), makePlan2StringConstExprWithType(value)}
+		var overload int32
+		if withTag {
+			args = append(args, makePlan2Int64ConstExprWithType(encoding))
+			overload = 1
+		}
+		return &planpb.Default{Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "cast_value_to_index", Obj: planfunction.EncodeOverloadID(releasedFunctionID, overload)},
+			Args: args,
+		}}}}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stored *planpb.Default
+		want   types.Enum
+	}{
+		{"4.2.9 persisted octal", &released, 8},
+		{"legacy payload resembling framing", storedExpr("2#3:a,b1:c", "b1:c", 0, false), 2},
+		{"released framed hexadecimal", storedExpr("2#1:a1:b", "0x2", 1, true), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &planpb.ColDef{Name: "e", Typ: tc.stored.Expr.Typ, Default: tc.stored}
+			loaded, err := getDefaultExpr(t.Context(), col)
+			require.NoError(t, err)
+			require.NotSame(t, tc.stored.Expr, loaded)
+			require.Equal(t, tc.stored.Expr, loaded)
+			proc := testutil.NewProcess(t)
+			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+			exec, err := colexec.NewExpressionExecutor(proc, loaded)
+			require.NoError(t, err)
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
+		})
+	}
 }

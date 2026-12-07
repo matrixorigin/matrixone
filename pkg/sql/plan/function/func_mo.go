@@ -1224,6 +1224,48 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
+// castReleasedValueToIndex executes the two- and three-argument expressions
+// persisted by 4.2.9. Their numeric strings used Go's base-0 interpretation;
+// newly bound assignments use the four-argument overload instead. Check the
+// full ordinal before narrowing so an overflowing old default cannot wrap.
+func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	rs := vector.MustFunctionResult[types.Enum](result)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := target.at(i); err != nil {
+			return err
+		}
+		value, null := values.GetStrValue(i)
+		null = null || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null {
+			input := functionUtil.QuickBytesToStr(value)
+			ordinal = target.lookup.LookupName(input)
+			if ordinal == 0 {
+				number, parseErr := strconv.ParseUint(input, 0, 64)
+				members, _, domainErr := target.domain.get(i)
+				if domainErr != nil {
+					return domainErr
+				}
+				if parseErr == nil && members.ValidOrdinal(number) {
+					ordinal = types.Enum(number)
+				} else if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+					return err
+				}
+			}
+		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // The typed overload takes target members, the source ordinal, target codec
 // and collation, then source members and codec. Only nonzero ordinals have a
 // source label. A corrupt source ordinal is a read error, even under IGNORE.
