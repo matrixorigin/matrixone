@@ -533,7 +533,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 				return result, err
 			}
 			if result.isLoopControl() {
-				if !strings.EqualFold(string(result.label), string(st.Name)) {
+				if result.label != st.Name {
 					return result, nil
 				}
 				if result.status == SpLeaveLoop {
@@ -569,7 +569,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 				return result, err
 			}
 			if result.isLoopControl() {
-				if !strings.EqualFold(string(result.label), string(st.Name)) {
+				if result.label != st.Name {
 					return result, nil
 				}
 				if result.status == SpLeaveLoop {
@@ -587,7 +587,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 				return result, err
 			}
 			if result.isLoopControl() {
-				if !strings.EqualFold(string(result.label), string(st.Name)) {
+				if result.label != st.Name {
 					return result, nil
 				}
 				if result.status == SpLeaveLoop {

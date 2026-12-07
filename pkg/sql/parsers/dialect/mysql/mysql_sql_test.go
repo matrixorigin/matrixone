@@ -7052,16 +7052,19 @@ func TestMulti(t *testing.T) {
 func TestLoopClosingLabel(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
-		name  string
-		loop  string
-		label tree.Identifier
+		name    string
+		loop    string
+		label   tree.Identifier
+		sqlMode string
 	}{
-		{"no labels", "loop select 1; end loop", ""},
-		{"opening label only", "outer_label: loop leave outer_label; end loop", "outer_label"},
-		{"both labels", "outer_label: loop leave outer_label; end loop outer_label", "outer_label"},
+		{"no labels", "loop select 1; end loop", "", ""},
+		{"opening label only", "outer_label: loop leave outer_label; end loop", "outer_label", ""},
+		{"both labels", "outer_label: loop leave outer_label; end loop outer_label", "outer_label", ""},
+		{"quoted opening label", "`loop-name`: loop leave `loop-name`; end loop", "loop-name", ""},
+		{"ANSI quoted labels", `"loop-name": loop leave "loop-name"; end loop "loop-name"`, "loop-name", "ANSI_QUOTES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := ParseOne(ctx, "begin "+tc.loop+"; select 2; end", 1)
+			stmt, err := ParseOneWithSQLMode(ctx, "begin "+tc.loop+"; select 2; end", 1, tc.sqlMode)
 			require.NoError(t, err)
 			defer stmt.Free()
 

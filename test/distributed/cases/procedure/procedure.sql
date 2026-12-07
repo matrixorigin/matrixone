@@ -124,6 +124,15 @@ drop procedure test_loop_leave_missing;
 create procedure test_loop_iterate_missing() 'begin declare i int default 0; outer_label: loop set i = i + 1; if i = 1 then iterate missing_label; end if; leave outer_label; end loop; select i as iterations; end';
 call test_loop_iterate_missing();
 drop procedure test_loop_iterate_missing;
+create procedure test_loop_leave_distinct_label() 'begin s: loop leave ſ; end loop; select 1 as iterations; end';
+call test_loop_leave_distinct_label();
+drop procedure test_loop_leave_distinct_label;
+create procedure test_loop_iterate_distinct_label() 'begin declare i int default 0; s: loop set i = i + 1; if i = 1 then iterate ſ; end if; leave s; end loop; select i as iterations; end';
+call test_loop_iterate_distinct_label();
+drop procedure test_loop_iterate_distinct_label;
+create procedure test_loop_label_case() 'begin declare i int default 0; s: loop set i = i + 1; if i = 1 then iterate S; end if; leave S; end loop; select i as iterations; end';
+call test_loop_label_case();
+drop procedure test_loop_label_case;
 
 -- @case
 -- @desc:test inner scope variable access
