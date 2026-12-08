@@ -38,10 +38,12 @@ type IvfSearchRoundDiagnostic struct {
 	Exhausted    bool
 	Partitioned  bool // The round covers one CN partition of a scalar scan.
 	// AutoCounted is set on the round of a run-time exact decision: AutoCount entries
-	// passed the filters, and AutoExact is the decision.
+	// passed the filters, and AutoExact and AutoIndex count the searches that chose the
+	// exact and the index search.
 	AutoCounted bool
 	AutoCount   uint64
-	AutoExact   bool
+	AutoExact   uint64
+	AutoIndex   uint64
 }
 
 // EncodeIvfSearchRoundDiagnostic creates a plan-protobuf-safe diagnostic. It
@@ -67,11 +69,10 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 		exhausted,
 	}
 	if d.AutoCounted {
-		decision := "index"
-		if d.AutoExact {
-			decision = "exact"
-		}
-		headings = append(headings, strconv.FormatUint(d.AutoCount, 10), decision)
+		headings = append(headings,
+			strconv.FormatUint(d.AutoCount, 10),
+			strconv.FormatUint(d.AutoExact, 10),
+			strconv.FormatUint(d.AutoIndex, 10))
 	}
 	return &plan.Query{Headings: headings}
 }
@@ -81,7 +82,7 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 // to the ordinary background-query path instead of being partially rendered.
 func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bool) {
 	var d IvfSearchRoundDiagnostic
-	if q == nil || (len(q.Headings) != 7 && len(q.Headings) != 9) {
+	if q == nil || (len(q.Headings) != 7 && len(q.Headings) != 10) {
 		return d, false
 	}
 	switch q.Headings[0] {
@@ -109,20 +110,15 @@ func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bo
 	if d.Round == 0 || d.BucketCount == 0 {
 		return IvfSearchRoundDiagnostic{}, false
 	}
-	if len(q.Headings) == 9 {
-		count, err := strconv.ParseUint(q.Headings[7], 10, 64)
-		if err != nil {
-			return IvfSearchRoundDiagnostic{}, false
-		}
-		switch q.Headings[8] {
-		case "exact":
-			d.AutoExact = true
-		case "index":
-		default:
-			return IvfSearchRoundDiagnostic{}, false
+	if len(q.Headings) == 10 {
+		for i, dst := range []*uint64{&d.AutoCount, &d.AutoExact, &d.AutoIndex} {
+			value, err := strconv.ParseUint(q.Headings[7+i], 10, 64)
+			if err != nil {
+				return IvfSearchRoundDiagnostic{}, false
+			}
+			*dst = value
 		}
 		d.AutoCounted = true
-		d.AutoCount = count
 	}
 	return d, true
 }

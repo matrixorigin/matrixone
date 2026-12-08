@@ -1025,6 +1025,26 @@ func TestBackgroundQueriesMergeIvfPartitionRounds(t *testing.T) {
 	require.Zero(t, original.OutputRows)
 }
 
+func TestBackgroundQueriesMergeIvfPartitionAutoDecisions(t *testing.T) {
+	background := backgroundQueryCollector{query: &plan.Query{}}
+	round := vectorindex.IvfSearchRoundDiagnostic{
+		Round: 1, BucketCount: 5, RowLimit: 10, OutputRows: 10, Partitioned: true,
+		AutoCounted: true, AutoCount: 18, AutoExact: 1,
+	}
+	background.add(0, []*plan.Query{vectorindex.EncodeIvfSearchRoundDiagnostic(round)})
+	round.AutoCount, round.AutoExact, round.AutoIndex = 171, 0, 1
+	background.add(0, []*plan.Query{vectorindex.EncodeIvfSearchRoundDiagnostic(round)})
+
+	require.Len(t, background.query.BackgroundQueries, 1)
+	merged, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(background.query.BackgroundQueries[0])
+	require.True(t, ok)
+	require.True(t, merged.AutoCounted)
+	require.Equal(t, uint64(189), merged.AutoCount)
+	require.Equal(t, uint64(1), merged.AutoExact)
+	require.Equal(t, uint64(1), merged.AutoIndex)
+	require.Equal(t, uint64(20), merged.OutputRows)
+}
+
 func TestPreparedAnalyzeResetDropsPreviousRequestResource(t *testing.T) {
 	for _, tp := range []bool{false, true} {
 		phy := &models.PhyPlan{Resource: &resource.StatementResourceSummary{Memory: resource.MemoryTotals{MaxDomainPeakLiveBytes: 1 << 30}}}

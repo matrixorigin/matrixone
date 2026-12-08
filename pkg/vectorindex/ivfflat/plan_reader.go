@@ -672,7 +672,11 @@ func (r *planReader) recordSearchRoundDiagnostic(
 	if selection != nil && selection.DecideExact && selection.Counted && cursor.Round == 1 {
 		diagnostic.AutoCounted = true
 		diagnostic.AutoCount = selection.Count
-		diagnostic.AutoExact = selection.Exact
+		if selection.Exact {
+			diagnostic.AutoExact = 1
+		} else {
+			diagnostic.AutoIndex = 1
+		}
 	}
 	r.explainDiagnostics = append(r.explainDiagnostics,
 		vectorindex.EncodeIvfSearchRoundDiagnostic(diagnostic))

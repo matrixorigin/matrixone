@@ -301,7 +301,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
     the lists the round chose, or than `vector_auto_exact_blocks` (default 0); otherwise the
     index rounds run, each
     round's lists extended until they hold `ivf_candidate_factor` (default 4) × the round's row
-    limit of passing entries. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`.
+    limit of passing entries. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`, with
+    N summed over the searches of every CN and, when they decide differently, the number of
+    searches per decision (`decision=exact:1,index:1`).
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:
     fewer than `LIMIT × 2` rows in the table or estimated to pass the filters (`s` × the table's
     rows), `force`; otherwise `iterative`. `auto` never runs `post` for a query with
