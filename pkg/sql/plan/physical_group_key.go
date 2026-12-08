@@ -1,0 +1,119 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"slices"
+
+	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
+
+// PhysicalEqualityKey keeps the visible result intact while providing the
+// representation used by grouping, DISTINCT, and set membership.
+func PhysicalEqualityKey(ctx context.Context, expr *pbplan.Expr) (*pbplan.Expr, bool, error) {
+	if key, ok, err := EnumEqualityKey(ctx, expr); ok || err != nil {
+		return key, ok, err
+	}
+	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return expr, false, nil
+	}
+	var name string
+	switch expr.Typ.EnumEncoding {
+	case uint32(types.CharsetUTF8):
+		name = "_enum_general_ci_key"
+	case uint32(types.CharsetUTF8MB4Bin):
+		name = "_collation_utf8_bin_key"
+	default:
+		return expr, false, nil
+	}
+	key, err := BindFuncExprImplByPlanExpr(ctx, name, []*Expr{expr})
+	return key, err == nil, err
+}
+
+// CompactPhysicalGroupKeys preserves visible output slots and appends only
+// equality representations that differ at the same ordinal. Set operators keep
+// their complete physical tuple; aggregate retention owns this compaction.
+func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr, []int32, error) {
+	if len(physical) == 0 {
+		return visible, nil, nil
+	}
+	if len(visible) != len(physical) {
+		return nil, nil, moerr.NewInternalErrorNoCtx("physical equality key shape does not match grouped row")
+	}
+	for i := range visible {
+		if visible[i] == nil || physical[i] == nil {
+			return nil, nil, moerr.NewInternalErrorNoCtx("physical equality key contains a nil expression")
+		}
+	}
+	sameKey := func(visible, physical *pbplan.Expr) bool {
+		comparisonKey := physical
+		if visibleCol, physicalCol := visible.GetCol(), physical.GetCol(); visibleCol != nil && physicalCol != nil {
+			// DISTINCT binding can enrich diagnostic names on the visible
+			// column. Identity and every type/provenance field stay exact.
+			exprCopy, colCopy := *physical, *physicalCol
+			colCopy.Name, colCopy.TblName, colCopy.DbName = visibleCol.Name, visibleCol.TblName, visibleCol.DbName
+			exprCopy.Expr = &pbplan.Expr_Col{Col: &colCopy}
+			comparisonKey = &exprCopy
+		}
+		return proto.Equal(visible, comparisonKey)
+	}
+	positional := true
+	for i, key := range physical {
+		if !sameKey(visible[i], key) {
+			positional = false
+			break
+		}
+	}
+	if positional {
+		return visible, nil, nil
+	}
+	groups := slices.Clone(visible)
+	hashKeys := make([]int32, 0, len(physical))
+	for ordinal, key := range physical {
+		pos := -1
+		if sameKey(groups[ordinal], key) {
+			pos = ordinal
+		} else {
+			for i, group := range groups {
+				if sameKey(group, key) {
+					pos = i
+					break
+				}
+			}
+		}
+		if pos < 0 {
+			pos = len(groups)
+			groups = append(groups, DeepCopyExpr(key))
+		}
+		hashKeys = append(hashKeys, int32(pos))
+	}
+	slices.Sort(hashKeys)
+	hashKeys = slices.Compact(hashKeys)
+	allVisible := len(groups) == len(visible) && len(hashKeys) == len(visible)
+	if allVisible {
+		for i, key := range hashKeys {
+			allVisible = allVisible && key == int32(i)
+		}
+	}
+	if allVisible {
+		return visible, nil, nil
+	}
+	// Executors and spill reload require an ascending subset of retained slots.
+	return groups, hashKeys, nil
+}

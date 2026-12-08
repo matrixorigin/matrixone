@@ -24,12 +24,12 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
-func (c *Compile) validateCreateEnumDomains(qry *plan.CreateTable, stmt *tree.CreateTable) error {
+func (c *Compile) validateCreateSpecialDomains(qry *plan.CreateTable, stmt *tree.CreateTable) error {
 	columns := qry.TableDef.Cols
-	if qry.EnumSelectStart == 0 {
-		return c.validateCreateEnumColumns(columns, qry.GetInvalidEnumDefaultColumn())
+	if qry.SpecialSelectStart == 0 {
+		return c.validateCreateSpecialColumns(columns, qry.GetInvalidDefaultColumn())
 	}
-	start := int(qry.EnumSelectStart - 1)
+	start := int(qry.SpecialSelectStart - 1)
 	if start > len(columns) {
 		return moerr.NewInternalError(c.proc.Ctx, "invalid CREATE TABLE SELECT column boundary")
 	}
@@ -46,12 +46,12 @@ func (c *Compile) validateCreateEnumDomains(qry *plan.CreateTable, stmt *tree.Cr
 		}
 	}
 	ordered = append(ordered, columns[start:]...)
-	return c.validateCreateEnumColumns(ordered, qry.GetInvalidEnumDefaultColumn())
+	return c.validateCreateSpecialColumns(ordered, qry.GetInvalidDefaultColumn())
 }
 
 // A rejected default wins over duplicates in its own column, but duplicates
 // in preceding columns have already produced their diagnostic.
-func (c *Compile) validateCreateEnumColumns(columns []*plan.ColDef, invalidDefault string) error {
+func (c *Compile) validateCreateSpecialColumns(columns []*plan.ColDef, invalidDefault string) error {
 	if invalidDefault == "" {
 		return c.validateEnumDomains(columns)
 	}

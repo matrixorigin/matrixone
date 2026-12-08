@@ -15,6 +15,7 @@
 package function
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +27,30 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEnumSetFloatToUint64(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input float64
+		want  uint64
+		valid bool
+	}{
+		{"positive fraction", 1.9, 1, true},
+		{"negative fraction", -1.9, ^uint64(0), true},
+		{"positive boundary", float64(uint64(1) << 63), math.MaxInt64, true},
+		{"negative boundary", -float64(uint64(1) << 63), uint64(1) << 63, true},
+		{"nan", math.NaN(), 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, valid := EnumSetFloatToUint64(tc.input)
+			require.Equal(t, tc.valid, valid)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	got, err := preparedEnumSetNumber("-1.9", vector.PrepareParamDecimal)
+	require.NoError(t, err)
+	require.Equal(t, ^uint64(0), got)
+}
 
 func TestCastIndexToValueDisplaysEnumErrorMemberAsEmptyString(t *testing.T) {
 	proc := testutil.NewProcess(t)
@@ -698,7 +723,7 @@ func TestCasePreservesEnumStorage(t *testing.T) {
 func TestFramedEnumIndexedBatch(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	payload := "8#3:a,b1:c0:1:e1:f1:g1:h1:i"
-	values := []string{"i", "A,B", "", "2", "0x8", "c", "e", "h"}
+	values := []string{"i", "A,B", "", "2", "08", "c", "e", "h"}
 	ordinals := []types.Enum{8, 1, 3, 2, 8, 2, 4, 7}
 	var domains, inputs []string
 	var tags []int64

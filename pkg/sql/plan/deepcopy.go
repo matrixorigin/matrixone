@@ -258,6 +258,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		BlockFilterList: DeepCopyExprList(node.BlockFilterList),
 		GroupBy:         DeepCopyExprList(node.GroupBy),
 		GroupingFlag:    slices.Clone(node.GroupingFlag),
+		GroupByHashKey:  slices.Clone(node.GroupByHashKey),
 		AggList:         DeepCopyExprList(node.AggList),
 		OrderBy:         DeepCopyOrderBySpecList(node.OrderBy),
 		Interval:        DeepCopyExpr(node.Interval),
@@ -405,15 +406,17 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 		return nil
 	}
 	return &plan.Type{
-		Id:            typ.Id,
-		NotNullable:   typ.NotNullable,
-		Width:         typ.Width,
-		Scale:         typ.Scale,
-		AutoIncr:      typ.AutoIncr,
-		Table:         typ.Table,
-		Enumvalues:    typ.Enumvalues,
-		EnumEncoding:  typ.EnumEncoding,
-		EnumCollation: typ.EnumCollation,
+		Id:                       typ.Id,
+		NotNullable:              typ.NotNullable,
+		Width:                    typ.Width,
+		Scale:                    typ.Scale,
+		AutoIncr:                 typ.AutoIncr,
+		Table:                    typ.Table,
+		Enumvalues:               typ.Enumvalues,
+		EnumEncoding:             typ.EnumEncoding,
+		CollationCoercibility:    typ.CollationCoercibility,
+		CollationCoercibilitySet: typ.CollationCoercibilitySet,
+		EnumCollation:            typ.EnumCollation,
 	}
 }
 
@@ -694,16 +697,17 @@ func DeepCopyColData(col *plan.ColData) *plan.ColData {
 
 func DeepCopyQuery(qry *plan.Query) *plan.Query {
 	newQry := &plan.Query{
-		StmtType:            qry.StmtType,
-		Steps:               qry.Steps,
-		Nodes:               make([]*plan.Node, len(qry.Nodes)),
-		Params:              DeepCopyExprList(qry.Params),
-		Headings:            qry.Headings,
-		HasForeignKeyAction: qry.HasForeignKeyAction,
-		HasReturning:        qry.HasReturning,
-		ReturningStep:       qry.ReturningStep,
-		DetectSqls:          slices.Clone(qry.DetectSqls),
-		CatalogDependencies: make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
+		StmtType:               qry.StmtType,
+		Steps:                  qry.Steps,
+		Nodes:                  make([]*plan.Node, len(qry.Nodes)),
+		Params:                 DeepCopyExprList(qry.Params),
+		Headings:               qry.Headings,
+		HasForeignKeyAction:    qry.HasForeignKeyAction,
+		HasReturning:           qry.HasReturning,
+		ReturningStep:          qry.ReturningStep,
+		WarningExpressionCount: qry.WarningExpressionCount,
+		DetectSqls:             slices.Clone(qry.DetectSqls),
+		CatalogDependencies:    make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
 	}
 	for idx, node := range qry.Nodes {
 		newQry.Nodes[idx] = DeepCopyNode(node)
@@ -776,17 +780,17 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 
 	case *plan.DataDefinition_CreateTable:
 		CreateTable := &plan.CreateTable{
-			Replace:                  df.CreateTable.Replace,
-			IfNotExists:              df.CreateTable.IfNotExists,
-			Temporary:                df.CreateTable.Temporary,
-			Database:                 df.CreateTable.Database,
-			TableDef:                 DeepCopyTableDef(df.CreateTable.TableDef, true),
-			IndexTables:              DeepCopyTableDefList(df.CreateTable.GetIndexTables()),
-			FkDbs:                    slices.Clone(df.CreateTable.FkDbs),
-			FkTables:                 slices.Clone(df.CreateTable.FkTables),
-			FkCols:                   make([]*plan.FkColName, len(df.CreateTable.FkCols)),
-			InvalidEnumDefaultColumn: df.CreateTable.InvalidEnumDefaultColumn,
-			EnumSelectStart:          df.CreateTable.EnumSelectStart,
+			Replace:              df.CreateTable.Replace,
+			IfNotExists:          df.CreateTable.IfNotExists,
+			Temporary:            df.CreateTable.Temporary,
+			Database:             df.CreateTable.Database,
+			TableDef:             DeepCopyTableDef(df.CreateTable.TableDef, true),
+			IndexTables:          DeepCopyTableDefList(df.CreateTable.GetIndexTables()),
+			FkDbs:                slices.Clone(df.CreateTable.FkDbs),
+			FkTables:             slices.Clone(df.CreateTable.FkTables),
+			FkCols:               make([]*plan.FkColName, len(df.CreateTable.FkCols)),
+			InvalidDefaultColumn: df.CreateTable.InvalidDefaultColumn,
+			SpecialSelectStart:   df.CreateTable.SpecialSelectStart,
 		}
 		for i, val := range df.CreateTable.FkCols {
 			CreateTable.FkCols[i] = &plan.FkColName{Cols: slices.Clone(val.Cols)}
@@ -985,9 +989,10 @@ func DeepCopyExpr(expr *Expr) *Expr {
 	switch item := expr.Expr.(type) {
 	case *plan.Expr_Lit:
 		pc := &plan.Literal{
-			Isnull: item.Lit.GetIsnull(),
-			IsBin:  item.Lit.GetIsBin(),
-			Src:    DeepCopyExpr(item.Lit.Src),
+			Isnull:               item.Lit.GetIsnull(),
+			IsBin:                item.Lit.GetIsBin(),
+			Src:                  DeepCopyExpr(item.Lit.Src),
+			RuntimeParameterKind: item.Lit.GetRuntimeParameterKind(),
 		}
 
 		switch c := item.Lit.Value.(type) {
@@ -1053,9 +1058,11 @@ func DeepCopyExpr(expr *Expr) *Expr {
 	case *plan.Expr_V:
 		newExpr.Expr = &plan.Expr_V{
 			V: &plan.VarRef{
-				Name:   item.V.GetName(),
-				Global: item.V.GetGlobal(),
-				System: item.V.GetSystem(),
+				Name:           item.V.GetName(),
+				Global:         item.V.GetGlobal(),
+				System:         item.V.GetSystem(),
+				ValueKind:      item.V.GetValueKind(),
+				ValueKindBound: item.V.GetValueKindBound(),
 			},
 		}
 

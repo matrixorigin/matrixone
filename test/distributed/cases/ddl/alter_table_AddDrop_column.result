@@ -731,7 +731,7 @@ id    name
 1    null
 insert into enum01 values (2,'B');
 insert into enum01 values (3,'D');
-internal error: convert to MySQL enum failed: item D is not in enum [A B C]
+Data truncated for ENUM value "D"
 select * from enum01;
 id    name
 1    null

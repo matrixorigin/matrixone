@@ -3,6 +3,24 @@
 -- @desc: datatype:set
 -- @label:bvt
 
+-- Literal defaults validate members but retain numeric bitmap semantics.
+drop table if exists set_default_bvt;
+create table set_default_bvt (
+    id int primary key,
+    numeric_set set('x','1') default 1,
+    text_set set('x','1') default '1',
+    decimal_set set('x','1.9') default 1.9
+);
+insert into set_default_bvt(id) values (1);
+select numeric_set+0, text_set+0, decimal_set+0 from set_default_bvt;
+create table set_default_copy like set_default_bvt;
+insert into set_default_copy(id) values (1);
+select numeric_set+0, text_set+0, decimal_set+0 from set_default_copy;
+create table set_default_invalid(s set('a','b') default 'missing');
+create table set_default_invalid(s set('a','b') default 1);
+drop table set_default_copy;
+drop table set_default_bvt;
+
 drop table if exists set01;
 create table set01 (
     id int primary key,

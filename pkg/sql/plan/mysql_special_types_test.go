@@ -19,11 +19,187 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEnumConversionAssignmentUsesSourceDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, target, input string
+		numeric, null, wantErr      bool
+		want                        types.Enum
+		collation                   uint32
+	}{
+		{"same domain and numeric member", "3,a,b", "3,a,b", "b", false, false, false, 3, 0},
+		{"reordered domain", "3,a,b", "b,a,3", "b", false, false, false, 1, 0},
+		{"numeric member as label", "3,a,b", "b,3,a", "3", false, false, false, 2, 0},
+		{"missing member", "3,a,b", "3,a", "b", false, false, true, 0, 0},
+		{"ordinal conversion", "3,a,b", "b,a,3", "", true, false, false, 1, 0},
+		{"binary collation", "A,a", "a,A", "a", false, false, false, 1, types.EnumCollationUTF8Bin},
+		{"null", "3,a,b", "b,a,3", "", false, true, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			name := moEnumCastValueToIndexFun
+			value := makePlan2StringConstExprWithType(tc.input)
+			if tc.numeric {
+				name = moEnumCastIndexValueToIndexFun
+				value = makePlan2Uint16ConstExprWithType(3)
+			} else if tc.null {
+				value = makePlan2NullConstExprWithType()
+				value.Typ.Id = int32(types.T_varchar)
+			}
+			args := []*plan.Expr{makePlan2StringConstExprWithType(tc.source), value}
+			if tc.collation != 0 {
+				args = append(args, makePlan2Int64ConstExprWithType(0), makePlan2Int64ConstExprWithType(int64(tc.collation)))
+			}
+			source, err := BindFuncExprImplByPlanExpr(ctx, name, args)
+			require.NoError(t, err)
+			require.Empty(t, source.Typ.Enumvalues)
+			target := plan.Type{Id: int32(types.T_enum), Enumvalues: tc.target, EnumCollation: tc.collation}
+			assigned, err := funcCastForEnumType(ctx, source, target)
+			require.NoError(t, err)
+			require.Empty(t, source.Typ.Enumvalues, "assignment must not mutate its input expression")
+			if tc.name == "same domain and numeric member" {
+				require.Same(t, source.GetF(), assigned.GetF(), "same-domain assignment must not add a row conversion")
+			}
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			executor, err := colexec.NewExpressionExecutor(proc, assigned)
+			require.NoError(t, err)
+			defer executor.Free()
+			out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if tc.null {
+				require.True(t, out.IsNull(0))
+				return
+			}
+			require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Enum](out, 0))
+		})
+	}
+}
+
+func TestEnumConversionAssignmentKeepsErrorOrdinal(t *testing.T) {
+	ctx := t.Context()
+	source, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastValueToIndexFun, []*plan.Expr{
+		makePlan2StringConstExprWithType("3,a,b"), makePlan2StringConstExprWithType("invalid"),
+	})
+	require.NoError(t, err)
+	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "b,a,3"}
+	assigned, err := funcCastForEnumType(ctx, source, target)
+	require.NoError(t, err)
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+	executor, err := colexec.NewExpressionExecutor(proc, assigned)
+	require.NoError(t, err)
+	defer executor.Free()
+	out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.Enum(0), vector.GetFixedAtWithTypeCheck[types.Enum](out, 0))
+	total, records, owner, charge, _ := warnings.Take()
+	require.EqualValues(t, 1, total)
+	require.Len(t, records, 1)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+}
+
+func TestEnumConversionResultRequiresStableDomain(t *testing.T) {
+	const collation = int64(types.EnumCollationUTF8Bin)
+	expr, err := BindFuncExprImplByPlanExpr(t.Context(), moEnumCastValueToIndexFun, []*plan.Expr{
+		makePlan2StringConstExprWithType("a,b"), makePlan2StringConstExprWithType("b"),
+		makePlan2Int64ConstExprWithType(0), makePlan2Int64ConstExprWithType(collation),
+	})
+	require.NoError(t, err)
+	_, ok := enumConversionResultType(expr)
+	require.True(t, ok)
+	for _, index := range []int{0, 2, 3} {
+		unstable := DeepCopyExpr(expr)
+		unstable.GetF().Args[index].GetLit().Src = &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+		_, ok := enumConversionResultType(unstable)
+		require.False(t, ok, "argument %d can change at execution", index)
+	}
+}
+
+func TestProjectedEnumConversionDomain(t *testing.T) {
+	ctx := t.Context()
+	conversion := func(domain string, encoding ...int64) *plan.Expr {
+		args := []*plan.Expr{makePlan2StringConstExprWithType(domain), makePlan2StringConstExprWithType("b")}
+		if len(encoding) != 0 {
+			args = append(args, makePlan2Int64ConstExprWithType(encoding[0]))
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastValueToIndexFun, args)
+		require.NoError(t, err)
+		return expr
+	}
+	first := conversion("3,a,b")
+	same := conversion("3#1:31:a1:b", int64(types.EnumEncodingFramed))
+	different := conversion("b,a,3")
+	text, err := appendCastBeforeExpr(ctx, DeepCopyExpr(first), plan.Type{Id: int32(types.T_varchar), Width: 65535})
+	require.NoError(t, err)
+	dynamic := DeepCopyExpr(first)
+	dynamic.GetF().Args[0].GetLit().Src = &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	column := func(tag int32) *plan.Expr {
+		return &plan.Expr{Typ: first.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
+	}
+	project := func(expr *plan.Expr) *plan.Node {
+		return &plan.Node{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{expr}}
+	}
+	set := func(children ...int32) *plan.Node {
+		return &plan.Node{NodeType: plan.Node_UNION_ALL, ProjectList: []*plan.Expr{column(0)}, Children: children}
+	}
+	builder := &QueryBuilder{
+		qry: &plan.Query{Nodes: []*plan.Node{
+			project(first), project(same), project(different), project(makePlan2NullConstExprWithType()),
+			set(0, 1, 3), set(0, 2), set(3), project(text), project(dynamic), project(column(10)),
+		}},
+		tag2NodeID: map[int32]int32{10: 0, 14: 4, 15: 5, 16: 6, 17: 7, 18: 8, 19: 9},
+	}
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		want bool
+	}{
+		{"direct conversion", first, true},
+		{"nested projection", column(19), true},
+		{"same domain and null", column(14), true},
+		{"different domains", column(15), false},
+		{"null only", column(16), false},
+		{"explicit text cast", column(17), false},
+		{"dynamic domain", column(18), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ, ok := builder.projectedEnumConversionType(tc.expr)
+			require.Equal(t, tc.want, ok)
+			if ok {
+				require.Equal(t, "3,a,b", typ.Enumvalues)
+				require.Equal(t, uint32(types.EnumEncodingLegacy), typ.EnumEncoding)
+			}
+		})
+	}
+	mock := NewMockOptimizer(false)
+	builder.compCtx = &mock.ctxt
+	projection := column(19)
+	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "3,a,b"}
+	assigned, err := builder.forceProjectedAssignmentCastExpr(projection, projection, target, false)
+	require.NoError(t, err)
+	require.Same(t, projection.GetCol(), assigned.GetCol(), "matching domains must reuse the projected value")
+	require.Empty(t, projection.Typ.Enumvalues, "the source projection must not be modified")
+	require.Equal(t, target, assigned.Typ)
+}
 
 func TestImplicitNullDefaultRetainsEnumDomain(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b1:c", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin, NotNullable: true}
@@ -77,7 +253,6 @@ func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
 }
 
 func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
-	ctx := context.Background()
 	enumType := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
 	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,y,z"}
 	yearType := plan.Type{Id: int32(types.T_year)}
@@ -91,18 +266,18 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		handled  bool
 	}{
 		{"enum valid label", enumType, tree.NewNumVal("b", "b", false, tree.P_char), 2, 0, true},
-		{"enum invalid label", enumType, tree.NewNumVal("bad", "bad", false, tree.P_char), 0, 0, true},
+		{"enum invalid label", enumType, tree.NewNumVal("bad", "bad", false, tree.P_char), 0, 0, false},
 		{"enum numeric ordinal", enumType, tree.NewNumVal(int64(1), "1", false, tree.P_int64), 1, 0, true},
-		{"enum invalid numeric ordinal", enumType, tree.NewNumVal(uint64(9), "9", false, tree.P_uint64), 0, 0, true},
+		{"enum invalid numeric ordinal", enumType, tree.NewNumVal(uint64(9), "9", false, tree.P_uint64), 0, 0, false},
 		{"set label drops invalid member", setType, tree.NewNumVal("x,bad", "x,bad", false, tree.P_char), 0, 1, true},
 		{"set numeric masks unknown bits", setType, tree.NewNumVal(uint64(99), "99", false, tree.P_uint64), 0, 3, true},
 		{"set negative numeric becomes empty", setType, tree.NewNumVal(int64(-1), "-1", false, tree.P_int64), 0, 0, true},
-		{"invalid year becomes zero", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, true},
+		{"invalid year defers to the assignment converter", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, false},
 		{"valid year uses normal conversion", yearType, tree.NewNumVal("2024", "2024", false, tree.P_char), 0, 0, false},
 		{"null uses normal conversion", enumType, tree.NewNumVal("", "", false, tree.P_null), 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(ctx, tc.value, tc.target)
+			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tc.value, tc.target)
 			require.NoError(t, err)
 			require.Equal(t, tc.handled, handled)
 			if !handled {
@@ -119,9 +294,6 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		})
 	}
 
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal(int64(2024), "2024", false, tree.P_int64)))
-	require.False(t, mysqlYearLiteralIsValid(tree.NewNumVal(uint64(^uint64(0)), "18446744073709551615", false, tree.P_uint64)))
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal("ignored", "ignored", false, tree.P_hexnum)))
 	require.Equal(t, uint64(7), mysqlSetValidBitmap("x,y,z"))
 	require.Equal(t, ^uint64(0), mysqlSetValidBitmap(strings.Repeat("x,", types.MaxSetMembers-1)+"x"))
 }
@@ -291,4 +463,12 @@ func TestFuncCastForGeometryTypeNull(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, lit.Lit.Isnull)
 	}
+}
+
+func TestNewEnumAssignmentUsesCurrentSemanticsForReleasedDomain(t *testing.T) {
+	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}
+	expr, err := funcCastForEnumType(context.Background(), makePlan2StringConstExprWithType("65537"), target)
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetF())
+	require.Len(t, expr.GetF().Args, 4)
 }

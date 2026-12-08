@@ -32,7 +32,8 @@ const (
 )
 
 type Intersect struct {
-	ctr container
+	ctr     container
+	HashKey []int32
 
 	vm.OperatorBase
 }
@@ -69,6 +70,7 @@ func (intersect *Intersect) Release() {
 }
 
 type container struct {
+	hashKeyVecs []*vector.Vector
 
 	// operator state
 	state int
@@ -85,6 +87,7 @@ type container struct {
 
 func (intersect *Intersect) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &intersect.ctr
+	clear(ctr.hashKeyVecs)
 	ctr.state = build
 	ctr.cleanHashMap()
 	ctr.putCnts(proc)
@@ -95,6 +98,7 @@ func (intersect *Intersect) Reset(proc *process.Process, pipelineFailed bool, er
 
 func (intersect *Intersect) Free(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &intersect.ctr
+	clear(ctr.hashKeyVecs)
 	ctr.cleanHashMap()
 	ctr.putCnts(proc)
 	if ctr.buf != nil {

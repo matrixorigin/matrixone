@@ -17,7 +17,6 @@ package plan
 import (
 	"math"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -40,13 +39,8 @@ func (builder *QueryBuilder) cteScalarReuseSafe(rootID int32, occurrences []cteO
 	for i, occurrence := range occurrences {
 		if i != 0 {
 			other, valid := builder.cteScalarIdentity(occurrence.rootID)
-			if !valid || len(identity) != len(other) {
+			if !valid || !equalPlanIdentities(identity, other) {
 				return false
-			}
-			for j := range identity {
-				if !proto.Equal(identity[j], other[j]) {
-					return false
-				}
 			}
 		}
 		byRoot[occurrence.rootID] = occurrence
@@ -283,55 +277,14 @@ func cteScalarNonNullLiteralCast(expr *planpb.Expr) bool {
 	return arg.GetLit() != nil && !arg.GetLit().Isnull && makeTypeByPlan2Type(arg.Typ).IsNumeric()
 }
 
-// cteScalarIdentity normalizes only binding tags and node ids. All semantic
-// fields (including internal expression types, filters, grouping and scan
-// snapshots) must match. Matching just the final output types is insufficient
-// when different consumers provide different numeric binding contexts.
+// cteScalarIdentity preserves the scalar CTE's restricted producer shape while
+// using the shared semantic plan identity for independently bound copies.
 func (builder *QueryBuilder) cteScalarIdentity(rootID int32) ([]*planpb.Node, bool) {
-	nodes := make([]*planpb.Node, 0)
-	tags := make(map[int32]int32)
-	seen := make(map[int32]bool)
-	var visit func(int32) bool
-	visit = func(id int32) bool {
-		if id < 0 || int(id) >= len(builder.qry.Nodes) || seen[id] {
-			return false
-		}
-		seen[id] = true
-		node := builder.qry.Nodes[id]
-		if node == nil || node.Limit != nil || node.Offset != nil {
-			return false
-		}
-		switch node.NodeType {
-		case planpb.Node_TABLE_SCAN:
-			if len(node.Children) != 0 {
-				return false
-			}
-		case planpb.Node_PROJECT, planpb.Node_FILTER, planpb.Node_AGG:
-			if len(node.Children) != 1 {
-				return false
-			}
-		default:
-			return false
-		}
-		for _, tag := range node.BindingTags {
-			if _, exists := tags[tag]; exists {
-				return false
-			}
-			tags[tag] = int32(len(tags))
-		}
-		nodes = append(nodes, node)
-		for _, child := range node.Children {
-			if !visit(child) {
-				return false
-			}
-		}
-		return true
-	}
-	if !visit(rootID) {
+	identity, ok := builder.collectPlanIdentity(rootID, false)
+	if !ok {
 		return nil, false
 	}
-	// Require a scalar aggregate behind only direct-column projections. A
-	// computed outer projection remains inline, with its original error domain.
+	// A computed outer projection remains inline, with its original error domain.
 	scalar := builder.qry.Nodes[rootID]
 	for scalar.NodeType == planpb.Node_PROJECT {
 		if len(scalar.FilterList) != 0 {
@@ -347,53 +300,5 @@ func (builder *QueryBuilder) cteScalarIdentity(rootID int32) ([]*planpb.Node, bo
 	if scalar.NodeType != planpb.Node_AGG || len(scalar.GroupBy) != 0 || len(scalar.FilterList) != 0 {
 		return nil, false
 	}
-	result := make([]*planpb.Node, 0, len(nodes))
-	for _, original := range nodes {
-		// proto.Clone intentionally preserves fields not handled by the older
-		// DeepCopyNode helper, notably ScanSnapshot.
-		node := proto.Clone(original).(*planpb.Node)
-		node.NodeId, node.Children, node.Stats, node.AnalyzeInfo = 0, nil, nil, nil
-		for i, tag := range node.BindingTags {
-			node.BindingTags[i] = tags[tag]
-		}
-		for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList, node.GroupBy, node.AggList, node.BlockFilterList} {
-			for _, expr := range list {
-				if !cteScalarNormalizeExpr(expr, tags) {
-					return nil, false
-				}
-			}
-		}
-		result = append(result, node)
-	}
-	return result, true
-}
-
-func cteScalarNormalizeExpr(expr *planpb.Expr, tags map[int32]int32) bool {
-	if expr == nil {
-		return false
-	}
-	switch e := expr.Expr.(type) {
-	case *planpb.Expr_Col:
-		tag, ok := tags[e.Col.RelPos]
-		if !ok {
-			return false
-		}
-		e.Col.RelPos = tag
-	case *planpb.Expr_F:
-		for _, arg := range e.F.Args {
-			if !cteScalarNormalizeExpr(arg, tags) {
-				return false
-			}
-		}
-	case *planpb.Expr_List:
-		for _, arg := range e.List.List {
-			if !cteScalarNormalizeExpr(arg, tags) {
-				return false
-			}
-		}
-	case *planpb.Expr_Lit, *planpb.Expr_T, *planpb.Expr_P:
-	default:
-		return false
-	}
-	return true
+	return identity.normalize(false)
 }

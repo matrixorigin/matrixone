@@ -26,7 +26,10 @@ func allocateNewCompile(proc *process.Process) *Compile {
 
 func allocateNewCompileFromPool(proc *process.Process, pool reuse.Pool[Compile, *Compile]) *Compile {
 	runningCompile := reuse.Alloc[Compile](pool)
+	runningCompile.warningMu.Lock()
+	runningCompile.warningClosed = false
 	runningCompile.proc = proc
+	runningCompile.warningMu.Unlock()
 	return runningCompile
 }
 

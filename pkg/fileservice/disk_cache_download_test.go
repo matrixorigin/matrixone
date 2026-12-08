@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
@@ -36,11 +38,20 @@ func downloading(t *testing.T, rangeLatency time.Duration) (*DiskCache, *io.Pipe
 	}
 	t.Cleanup(func() { cache.Close(ctx) })
 	pr, pw := io.Pipe()
-	t.Cleanup(func() { _ = pw.Close() })
 	filled := make(chan error, 1)
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		filled <- cache.SetFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) { return pr, nil })
 	}()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		select {
+		case <-finished:
+		case <-time.After(diskCacheLifecycleTestTimeout):
+			t.Error("download did not stop during cleanup")
+		}
+	})
 	require.Eventually(t, func() bool { return cache.download(cache.pathForFile("obj")) != nil },
 		diskCacheLifecycleTestTimeout, time.Millisecond)
 	return cache, pw, filled
@@ -64,6 +75,61 @@ func waitVector(t *testing.T, done chan *IOVector) *IOVector {
 		t.Fatal("read did not return")
 		return nil
 	}
+}
+
+func TestDownloadingCleanupWaitsForFill(t *testing.T) {
+	// Keep the process-wide allocator outside the virtual-time bubble.
+	_ = DefaultCacheDataAllocator()
+	synctest.Test(t, func(t *testing.T) {
+		publishing := make(chan struct{})
+		release := make(chan struct{})
+		cleanupStarted := make(chan struct{})
+		cleanupFinished := make(chan struct{})
+		checked := make(chan struct{})
+		signalStarted := sync.OnceFunc(func() { close(cleanupStarted) })
+		var filled <-chan error
+		// This runs after the fixture's cleanup and keeps the test alive until
+		// the observer has checked whether cleanup finished too early.
+		t.Cleanup(func() {
+			close(cleanupFinished)
+			signalStarted()
+			<-checked
+			if filled != nil {
+				select {
+				case err := <-filled:
+					require.NoError(t, err)
+				default:
+					t.Error("download did not finish during cleanup")
+				}
+			}
+		})
+		go func() {
+			defer close(checked)
+			<-cleanupStarted
+			synctest.Wait()
+			select {
+			case <-cleanupFinished:
+				t.Error("cleanup returned while the download was still publishing")
+			default:
+			}
+			close(release)
+		}()
+		cache, pw, result := downloading(t, 0)
+		filled = result
+		cache.beforeFilePublication = func() {
+			close(publishing)
+			<-release
+		}
+		// Registered after the fixture, so the observer sees cleanup start first.
+		t.Cleanup(signalStarted)
+		require.NoError(t, pw.Close())
+		select {
+		case <-publishing:
+		case err := <-filled:
+			filled = nil
+			t.Fatalf("download exited before publication: %v", err)
+		}
+	})
 }
 
 // A read of an object being downloaded returns its bytes once they are written, without

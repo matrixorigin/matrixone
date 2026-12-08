@@ -1,0 +1,48 @@
+-- Persisted expressions use the same ENUM/SET value semantics as SELECT.
+drop database if exists enum_set_persisted_expr;
+create database enum_set_persisted_expr;
+use enum_set_persisted_expr;
+
+create table checked(id int primary key, s set('a','b'), check(s='a'));
+insert into checked values(1,'a');
+insert into checked values(2,'b');
+update checked set s='b' where id=1;
+insert into checked values(1,'b') on duplicate key update s=values(s);
+select id,s,s+0 from checked order by id;
+
+create table rejected(id int primary key, s set('a','b'), check(s='2'));
+insert into rejected values(1,'b');
+select count(*) from rejected;
+create table numeric_check(id int primary key, s set('a','b'), check(s=1));
+insert into numeric_check values(1,'a');
+insert into numeric_check values(2,'b');
+select id,s,s+0 from numeric_check order by id;
+create table pair_check(id int primary key, s1 set('a','b'), s2 set('b','a'), check(s1=s2));
+insert into pair_check values(1,'a','a');
+insert into pair_check values(2,'a','b');
+select id,s1,s2 from pair_check order by id;
+
+create table generated_values(id int primary key, e enum('a','b'), s set('a','b','c'), e_label varchar(20) as (cast(e as char)) stored, s_label varchar(20) as (cast(s as char)) virtual, s_suffix varchar(20) as (concat(s,'!')) stored, s_bits bigint as (s+0) stored, key(s_suffix));
+insert into generated_values(id,e,s) values(1,'b','b,c'),(2,'a',''),(3,null,null);
+select id,e,e_label,s,s_label,s_suffix,s_bits from generated_values order by id;
+update generated_values set s='a,c' where id=1;
+select id,s,s_label,s_suffix,s_bits from generated_values order by id;
+select id from generated_values force index(s_suffix) where s_suffix='a,c!' order by id;
+create table nested_values(id int primary key, s set('a','b'), label varchar(20) as (concat(cast(s as char),'!')) stored, bits bigint as (cast(s as unsigned)+1) stored);
+insert into nested_values(id,s) values(1,'b'),(2,null);
+select id,s,label,bits from nested_values order by id;
+
+-- Character operations consume SET labels even inside numeric expressions.
+create table string_control(id int primary key, e enum('11','22'), s set('11','22'));
+insert into string_control values(1,'11','11');
+select cast(cast(s as char) as unsigned),length(s)+0,cast(concat(s,'0') as unsigned),cast(concat(e,s,'0') as unsigned),s+length(s) from string_control;
+
+-- COPY ALTER populates and continues to maintain new generated columns.
+create table copy_source(id int primary key, e enum('a','b'), s set('a','b'));
+insert into copy_source values(1,'a','a'),(2,'b','b');
+alter table copy_source algorithm=copy, add column ge varchar(10) as (cast(e as char)) stored, add column gs varchar(10) as (cast(s as char)) stored;
+select id,e,ge,s,gs from copy_source order by id;
+update copy_source set e='a',s='a,b' where id=2;
+select id,e,ge,s,gs from copy_source order by id;
+
+drop database enum_set_persisted_expr;

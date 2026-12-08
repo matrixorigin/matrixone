@@ -872,15 +872,8 @@ func selectUpdateTables(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.
 			for _, coldef := range tableDef.Cols {
 				if coldef.Name == colName {
 					deferSpecial := builder.isPreparedSpecialUpdateParam(coldef.Typ, updateKey)
-					if !deferSpecial && isNumericAssignmentTarget(coldef.Typ) {
+					if !deferSpecial && usesMySQLSpecialStorageOnAssignment(coldef.Typ) {
 						legacyNumericTargets[len(selectList)] = coldef.Typ
-					}
-					_, directColumn := unwrapParenExpr(updateKey).(*tree.UnresolvedName)
-					if !deferSpecial && isEnumOrSetPlanType(&coldef.Typ) && !(repeated != nil && directColumn) {
-						updateKey, err = wrapAstExprForMySQLSpecialType(builder.GetContext(), coldef.Typ, updateKey)
-						if err != nil {
-							return 0, nil, err
-						}
 					}
 				}
 			}

@@ -154,7 +154,7 @@ type StatementOption struct {
 	disableDropAutoIncrement  bool
 	keepAutoIncrement         uint64
 	replacementTable          defines.TableIdentity
-	inheritedEnums            map[string]plan.Type
+	inheritedEnumSetTypes     map[string]plan.Type
 	indexBackfillSourceID     uint64
 	disableLock               bool
 	skipIndexTaskRegistration bool

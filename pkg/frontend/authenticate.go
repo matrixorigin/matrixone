@@ -1409,7 +1409,7 @@ const (
 	checkDatabaseViewFormat = `select rel_logical_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s and relkind = "v" and account_id = %d;`
 
 	getViewMetaFormat             = `select viewdef, owner from mo_catalog.mo_tables where relname = %s and reldatabase = %s and relkind = "v" and account_id = %d;`
-	getViewMetaWithSnapshotFormat = `select viewdef, owner from mo_catalog.mo_tables {MO_TS = %d} where relname = %s and reldatabase = %s and relkind = "v" and account_id = %d;`
+	getViewMetaWithSnapshotFormat = `select viewdef, owner from mo_catalog.mo_tables%s where relname = %s and reldatabase = %s and relkind = "v" and account_id = %d;`
 
 	// TODO:fix privilege_level string and obj_type string
 	// For object_type : table, privilege_level : *.*
@@ -2135,7 +2135,7 @@ func getSqlForCheckDatabaseTable(
 		return "", moerr.NewInternalErrorNoCtx("no account id found in the ctx")
 	}
 
-	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, 0)
+	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, timestamp.Timestamp{})
 }
 
 func getSqlForCheckDatabaseTableWithSnapshot(
@@ -2143,12 +2143,9 @@ func getSqlForCheckDatabaseTableWithSnapshot(
 	dbName string,
 	tableName string,
 	account uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (string, error) {
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 
 	// The account id disambiguates identical database/table names across tenants.
 	return fmt.Sprintf(
@@ -2203,7 +2200,7 @@ func getSqlForCheckViewMetaWithSnapshot(
 	ctx context.Context,
 	dbName string,
 	viewName string,
-	snapshotTs int64,
+	snapshotTs timestamp.Timestamp,
 ) (string, error) {
 
 	var (
@@ -2216,7 +2213,7 @@ func getSqlForCheckViewMetaWithSnapshot(
 		return "", moerr.NewInternalErrorNoCtx("no account id found in the ctx")
 	}
 
-	return fmt.Sprintf(getViewMetaWithSnapshotFormat, snapshotTs,
+	return fmt.Sprintf(getViewMetaWithSnapshotFormat, moTimestampSQL(snapshotTs),
 		escapeSQLString(viewName), escapeSQLString(dbName), account), nil
 }
 
@@ -5268,7 +5265,7 @@ func copyTablePrivileges(
 	bh BackgroundExec,
 	srcDB, srcTable, dstDB, dstTable string,
 	srcAccountID, dstAccountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) error {
 	srcCtx := defines.AttachAccountId(ctx, srcAccountID)
 	dstCtx := defines.AttachAccountId(ctx, dstAccountID)
@@ -5277,15 +5274,12 @@ func copyTablePrivileges(
 	if err != nil {
 		return err
 	}
-	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, 0)
+	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, timestamp.Timestamp{})
 	if err != nil {
 		return err
 	}
 
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 	sql := fmt.Sprintf(
 		`select role_id, role_name, privilege_id, privilege_name, privilege_level, with_grant_option
 		 from mo_catalog.mo_role_privs%s
@@ -5370,7 +5364,7 @@ func getTableIdWithSnapshot(
 	bh BackgroundExec,
 	dbName, tableName string,
 	accountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (int64, error) {
 	sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, accountID, snapshotTS)
 	if err != nil {
@@ -5476,7 +5470,7 @@ func getViewSecurityInfoWithSnapshot(ctx context.Context, bh BackgroundExec, dbN
 		ctxForSql = defines.AttachAccountId(ctxForSql, snapshot.Tenant.TenantID)
 	}
 	if snapshot != nil && snapshot.TS != nil {
-		sql, err = getSqlForCheckViewMetaWithSnapshot(ctxForSql, dbName, viewName, snapshot.TS.PhysicalTime)
+		sql, err = getSqlForCheckViewMetaWithSnapshot(ctxForSql, dbName, viewName, *snapshot.TS)
 	} else {
 		sql, err = getSqlForCheckViewMeta(ctxForSql, dbName, viewName)
 	}

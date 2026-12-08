@@ -4309,10 +4309,62 @@ func valueIsBoolTrue(value interface{}) (bool, error) {
 }
 
 type UserDefinedVar struct {
-	Value            interface{}
-	Sql              string
-	IsBin            bool
-	PrepareParamKind vector.PrepareParamKind
+	Value interface{}
+	Sql   string
+	Type  types.Type
+}
+
+// userVariableValueType describes the SQL value at assignment. In particular,
+// a variable read through a query must not become text merely because it was
+// materialized by an operator.
+func userVariableValueType(value any, kind vector.PrepareParamKind, isBin bool, resultType types.Type) types.Type {
+	if value == nil && kind == vector.PrepareParamNone && resultType.Oid == types.T_any && !isBin {
+		return types.Type{}
+	}
+	if isBin || kind == vector.PrepareParamBinaryString {
+		return types.T_varbinary.ToType()
+	}
+	switch kind {
+	case vector.PrepareParamInteger:
+		switch resultType.Oid {
+		case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_bit:
+			return types.T_uint64.ToType()
+		case types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_year:
+			return types.T_int64.ToType()
+		}
+		if _, err := strconv.ParseInt(fmt.Sprint(value), 10, 64); err != nil {
+			return types.T_uint64.ToType()
+		}
+		return types.T_int64.ToType()
+	case vector.PrepareParamFloat32:
+		return types.T_float32.ToType()
+	case vector.PrepareParamFloat:
+		return types.T_float64.ToType()
+	case vector.PrepareParamDecimal:
+		if resultType.Oid == types.T_decimal64 || resultType.Oid == types.T_decimal128 || resultType.Oid == types.T_decimal256 {
+			return resultType
+		}
+		text := fmt.Sprint(value)
+		scale := int32(0)
+		if point := strings.IndexByte(text, '.'); point >= 0 {
+			scale = int32(len(text) - point - 1)
+		}
+		digits := len(text)
+		if strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+") {
+			digits--
+		}
+		if strings.Contains(text, ".") {
+			digits--
+		}
+		if digits > 38 {
+			return types.New(types.T_decimal256, 76, scale)
+		}
+		return types.New(types.T_decimal128, 38, scale)
+	case vector.PrepareParamBoolean:
+		return types.T_bool.ToType()
+	default:
+		return types.T_text.ToType()
+	}
 }
 
 func prepareParamKindFromType(oid types.T) vector.PrepareParamKind {
@@ -4329,6 +4381,8 @@ func prepareParamKindFromType(oid types.T) vector.PrepareParamKind {
 		return vector.PrepareParamDecimal
 	case types.T_bool:
 		return vector.PrepareParamBoolean
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		return vector.PrepareParamBinaryString
 	default:
 		return vector.PrepareParamNone
 	}

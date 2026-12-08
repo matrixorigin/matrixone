@@ -78,8 +78,13 @@ func (elems EnumMembers) ParseValue(number uint16) (Enum, error) {
 	return parseEnumValue(elems, number)
 }
 
+// ValidOrdinal checks the full input before it is narrowed to ENUM storage.
+func (elems EnumMembers) ValidOrdinal(number uint64) bool {
+	return number > 0 && number <= MaxEnumLen && number <= uint64(len(elems))
+}
+
 func parseEnumValue(elems []string, number uint16) (Enum, error) {
-	if number == 0 || int(number) > len(elems) {
+	if !EnumMembers(elems).ValidOrdinal(uint64(number)) {
 		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", number, len(elems))
 	}
 

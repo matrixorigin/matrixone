@@ -75,6 +75,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mongoscan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/updateunique"
@@ -230,10 +231,14 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	c.closeCurrentRolesExecutionCache()
 	c.finishWarnings(false)
+	c.restoreWarningBindings()
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
+	c.warningMu.Lock()
 	c.proc = proc
+	c.warningClosed = false
+	c.warningMu.Unlock()
 
 	c.fill = fill
 	c.sql = sql
@@ -300,6 +305,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 func (c *Compile) clear() {
 	defer c.endImportMemory()
 	c.finishWarnings(false)
+	c.restoreWarningBindings()
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -344,7 +350,9 @@ func (c *Compile) clear() {
 	_ = c.closeODKUPriorData()
 
 	c.proc.Free()
+	c.warningMu.Lock()
 	c.proc = nil
+	c.warningMu.Unlock()
 
 	c.cnList = c.cnList[:0]
 	c.queryPlacement = schedule.QueryDecision{}
@@ -1505,7 +1513,10 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
-		ss = c.compileUnion(node, left, right)
+		ss, err = c.compileUnion(node, left, right)
+		if err != nil {
+			return nil, err
+		}
 		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
@@ -1521,7 +1532,10 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
-		ss = c.compileMinusAndIntersect(node, left, right, node.NodeType)
+		ss, err = c.compileMinusAndIntersect(node, left, right, node.NodeType)
+		if err != nil {
+			return nil, err
+		}
 		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
@@ -3648,7 +3662,8 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var fileOffset [][]int64
 	for i := 0; i < len(fileList); i++ {
 		param.Filepath = fileList[i]
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols)
+		adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
+		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols, adjustEnum)
 		fileOffset = append(fileOffset, arr)
 		if err != nil {
 			return nil, err
@@ -4495,26 +4510,78 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 	s.setRootOperator(op)
 }
 
-func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) []*Scope {
-	left = c.mergeShuffleScopesIfNeeded(left, false)
-	right = c.mergeShuffleScopesIfNeeded(right, false)
-	left = append(left, right...)
-	rs := c.newMergeScope(left)
+func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) ([]*Scope, error) {
 	gn := new(plan.Node)
 	gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
 	for i := range gn.GroupBy {
 		gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
 		gn.GroupBy[i].Typ.NotNullable = false
 	}
+	var err error
+	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node.GroupByHashKey)
+	if err != nil {
+		return nil, err
+	}
+	left = c.mergeShuffleScopesIfNeeded(left, false)
+	right = c.mergeShuffleScopesIfNeeded(right, false)
+	left = append(left, right...)
+	rs := c.newMergeScope(left)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(c.proc.Ctx, gn, node, true, 0, c.proc)
+	op := constructGroup(gn, true, c.proc)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
+	if len(gn.GroupBy) != len(node.ProjectList) {
+		// The canonical key participates in hashing, not in the UNION output.
+		trim := projection.NewArgument()
+		trim.ProjectList = make([]*plan.Expr, len(node.ProjectList))
+		for i, expr := range node.ProjectList {
+			trim.ProjectList[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
+		}
+		trim.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		rs.setRootOperator(trim)
+	}
 	c.anal.isFirst = false
-	return []*Scope{rs}
+	return []*Scope{rs}, nil
 }
 
-func (c *Compile) compileTpMinusAndIntersect(left []*Scope, right []*Scope, nodeType plan.Node_NodeType) []*Scope {
+// setEqualityKeys appends canonical keys without replacing output values.
+func (c *Compile) setEqualityKeys(exprs []*plan.Expr, indexes []int32) ([]*plan.Expr, []int32, error) {
+	if len(indexes) == 0 {
+		var physical []*plan.Expr
+		for i, expr := range exprs {
+			key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok && key != expr {
+				if physical == nil {
+					physical = slices.Clone(exprs)
+				}
+				physical[i] = key
+			}
+		}
+		return plan2.CompactPhysicalGroupKeys(exprs, physical)
+	}
+	keys := slices.Clone(indexes)
+	for i, pos := range keys {
+		if pos < 0 || int(pos) >= len(exprs) {
+			return nil, nil, moerr.NewInternalError(c.proc.Ctx, "invalid set-operation equality key")
+		}
+		expr := exprs[pos]
+		key, ok, err := plan2.PhysicalEqualityKey(c.proc.Ctx, expr)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok && key != expr {
+			keys[i] = int32(len(exprs))
+			exprs = append(exprs, key)
+		}
+	}
+	slices.Sort(keys)
+	return exprs, slices.Compact(keys), nil
+}
+
+func (c *Compile) compileTpMinusAndIntersect(left []*Scope, right []*Scope, nodeType plan.Node_NodeType, hashKey []int32) ([]*Scope, error) {
 	rs := c.newScopeListOnSingleWorkerStage(2, 1)
 	rs[0].PreScopes = append(rs[0].PreScopes, left[0], right[0])
 
@@ -4526,76 +4593,107 @@ func (c *Compile) compileTpMinusAndIntersect(left []*Scope, right []*Scope, node
 	connectRightArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	right[0].setRootOperator(connectRightArg)
 
-	merge0 := rs[0].RootOp.(*merge.Merge)
-	merge0.WithPartial(0, 1)
-	merge1 := merge.NewArgument().WithPartial(1, 2)
 	c.hasMergeOp = true
+	if err := c.attachSetMembership(rs[0], nodeType, hashKey); err != nil {
+		return nil, err
+	}
+	c.anal.isFirst = false
+	return rs, nil
+}
 
-	currentFirstFlag := c.anal.isFirst
+func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType, hashKey []int32) error {
+	var op vm.Operator
 	switch nodeType {
 	case plan.Node_MINUS:
 		arg := minus.NewArgument()
-		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		rs[0].setRootOperator(arg)
-		arg.AppendChild(merge1)
+		arg.HashKey = hashKey
+		op = arg
 	case plan.Node_INTERSECT:
 		arg := intersect.NewArgument()
-		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		rs[0].setRootOperator(arg)
-		arg.AppendChild(merge1)
+		arg.HashKey = hashKey
+		op = arg
 	case plan.Node_INTERSECT_ALL:
 		arg := intersectall.NewArgument()
-		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		rs[0].setRootOperator(arg)
-		arg.AppendChild(merge1)
+		arg.HashKey = hashKey
+		op = arg
+	default:
+		return moerr.NewInternalErrorf(c.proc.Ctx, "unsupported set-membership operator %s", nodeType)
 	}
-	c.anal.isFirst = false
-	return rs
+	scope.RootOp.(*merge.Merge).WithPartial(0, 1)
+	op.GetOperatorBase().SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+	scope.setRootOperator(op)
+	op.AppendChild(merge.NewArgument().WithPartial(1, 2))
+	return nil
 }
 
-func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) []*Scope {
+func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
+	var hashKey []int32
+	var inputProjection []*plan.Expr
+	needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
+			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
+	})
+	if needsKeys {
+		inputProjection = make([]*plan.Expr, len(node.ProjectList))
+		for i, expr := range node.ProjectList {
+			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
+		}
+		var err error
+		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node.GroupByHashKey)
+		if err != nil {
+			return nil, err
+		}
+		if len(inputProjection) > len(node.ProjectList) {
+			for _, scope := range append(slices.Clone(left), right...) {
+				op := projection.NewArgument()
+				op.ProjectList = inputProjection
+				op.SetAnalyzeControl(c.anal.curNodeIdx, false)
+				scope.setRootOperator(op)
+			}
+		}
+	}
+	var rs []*Scope
 	if c.IsSingleScope(left) && c.IsSingleScope(right) {
-		return c.compileTpMinusAndIntersect(left, right, nodeType)
-	}
-	rs := c.newScopeListOnSingleWorkerStage(2, int(node.Stats.Dop))
-	rs = c.newScopeListForMinusAndIntersect(rs, left, right, node)
+		var err error
+		rs, err = c.compileTpMinusAndIntersect(left, right, nodeType, hashKey)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// A special-type key may differ from the visible column used by the
+		// shuffle planner. Gather these inputs until routing uses the same key.
+		dispatchNode := node
+		workers := int(node.Stats.Dop)
+		if len(hashKey) != 0 {
+			workers = 1
+			if node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle {
+				copyNode, copyStats, copyHash := *node, *node.Stats, *node.Stats.HashmapStats
+				copyHash.Shuffle = false
+				copyStats.HashmapStats = &copyHash
+				copyNode.Stats = &copyStats
+				dispatchNode = &copyNode
+			}
+		}
+		rs = c.newScopeListOnSingleWorkerStage(2, workers)
+		rs = c.newScopeListForMinusAndIntersect(rs, left, right, dispatchNode)
 
-	c.hasMergeOp = true
-	currentFirstFlag := c.anal.isFirst
-	switch nodeType {
-	case plan.Node_MINUS:
-		for i := range rs {
-			merge0 := rs[i].RootOp.(*merge.Merge)
-			merge0.WithPartial(0, 1)
-			merge1 := merge.NewArgument().WithPartial(1, 2)
-			arg := minus.NewArgument()
-			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			rs[i].setRootOperator(arg)
-			arg.AppendChild(merge1)
+		c.hasMergeOp = true
+		for _, scope := range rs {
+			if err := c.attachSetMembership(scope, nodeType, hashKey); err != nil {
+				return nil, err
+			}
 		}
-	case plan.Node_INTERSECT:
-		for i := range rs {
-			merge0 := rs[i].RootOp.(*merge.Merge)
-			merge0.WithPartial(0, 1)
-			merge1 := merge.NewArgument().WithPartial(1, 2)
-			arg := intersect.NewArgument()
-			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			rs[i].setRootOperator(arg)
-			arg.AppendChild(merge1)
-		}
-	case plan.Node_INTERSECT_ALL:
-		for i := range rs {
-			merge0 := rs[i].RootOp.(*merge.Merge)
-			merge0.WithPartial(0, 1)
-			merge1 := merge.NewArgument().WithPartial(1, 2)
-			arg := intersectall.NewArgument()
-			arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			rs[i].setRootOperator(arg)
-			arg.AppendChild(merge1)
+		c.anal.isFirst = false
+	}
+	if len(inputProjection) > len(node.ProjectList) {
+		for _, scope := range rs {
+			trim := projection.NewArgument()
+			trim.ProjectList = inputProjection[:len(node.ProjectList)]
+			trim.SetAnalyzeControl(c.anal.curNodeIdx, false)
+			scope.setRootOperator(trim)
 		}
 	}
-	c.anal.isFirst = false
-	return rs
+	return rs, nil
 }
 
 func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scope) []*Scope {
@@ -5526,14 +5624,14 @@ func (c *Compile) compileSample(node *plan.Node, ss []*Scope) []*Scope {
 func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if ss[0].HasPartialResults {
-		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+		op := constructGroup(node, false, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 		arg := constructMergeGroup(node, op.Aggs)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
-		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
+		op := constructGroup(node, true, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
 	}
@@ -5566,7 +5664,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 		mergeToGroup := c.newMergeScope(ss)
 
 		currentFirstFlag := c.anal.isFirst
-		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+		op := constructGroup(node, false, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		mergeToGroup.setRootOperator(op)
 		c.anal.isFirst = false
@@ -5585,7 +5683,7 @@ func (c *Compile) compileMergeGroup(node *plan.Node, ss []*Scope, ns []*plan.Nod
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
-			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+			op := constructGroup(node, false, c.proc)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -5616,7 +5714,7 @@ func (c *Compile) compileOrderedGroupConcat(
 	ss = c.mergeShuffleScopesIfNeeded(ss, false)
 	rs := c.newMergeScope(ss)
 	currentFirstFlag := c.anal.isFirst
-	op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], true, 0, c.proc)
+	op := constructGroup(node, true, c.proc)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
 	c.anal.isFirst = false
@@ -5666,7 +5764,7 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
-	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
+	groupOp := constructGroup(node, true, c.proc)
 	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(groupOp)
 
@@ -5678,7 +5776,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 	if node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse {
 		currentFirstFlag := c.anal.isFirst
 		for i := range inputSS {
-			op := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, len(inputSS), c.proc)
+			op := constructGroup(node, true, c.proc)
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			inputSS[i].setRootOperator(op)
 		}
@@ -5733,7 +5831,7 @@ func (c *Compile) compileShuffleGroup(node *plan.Node, inputSS []*Scope, nodes [
 
 	currentIsFirst := c.anal.isFirst
 	for i := range shuffleGroups {
-		groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, len(shuffleGroups), c.proc)
+		groupOp := constructGroup(node, true, c.proc)
 		groupOp.SetAnalyzeControl(c.anal.curNodeIdx, currentIsFirst)
 		shuffleGroups[i].setRootOperator(groupOp)
 	}
@@ -7759,6 +7857,7 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = attachInternalExecutorWarnings(ctx, c.proc.GetWarningDiagnosticBatch())
 	// Ensure ParameterUnit is available in ctx for downstream helpers which call config.GetParameterUnit(ctx)
 	if ctx.Value(config.ParameterUnitKey) == nil {
 		if v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables("parameter-unit"); ok {

@@ -623,6 +623,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	}
 
 	var astSlt *tree.Select
+	var selectBindCtx *BindContext
 	switch slt := stmt.Rows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -660,6 +661,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		astSlt = stmt.Rows
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
 		if err != nil {
@@ -671,6 +673,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		astSlt = slt.Select
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
 		if err != nil {
@@ -736,8 +739,10 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	oldProject := append([]*Expr{}, lastNode.ProjectList...)
 
 	insertColToExpr := make(map[string]*Expr)
+	var distinctInputs map[int32]struct{}
 	for i, column := range insertColumns {
 		colIdx := colToIdx[column]
+		target := tableDef.Cols[colIdx].Typ
 		projExpr := &plan.Expr{
 			Typ: oldProject[i].Typ,
 			Expr: &plan.Expr_Col{
@@ -747,8 +752,12 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				},
 			},
 		}
+		projExpr, err = builder.projectedEnumForAssignment(projExpr, target, selectBindCtx, int32(i), info.rootId, &distinctInputs)
+		if err != nil {
+			return false, nil, nil, err
+		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+			projExpr, oldProject[i], target, builder.isInsertIgnore)
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -959,7 +968,7 @@ var ForceAssignmentCastExpr = forceAssignmentCastExpr
 
 func useAssignmentStrictCast(targetType Type) bool {
 	switch targetType.Id {
-	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp):
+	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp), int32(types.T_year):
 		return true
 	default:
 		return false
@@ -975,6 +984,12 @@ func forceAssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (
 }
 
 func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Process) string {
+	if targetType.Id == int32(types.T_year) {
+		if isIgnore {
+			return "cast_ignore"
+		}
+		return "cast_assign"
+	}
 	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
@@ -1031,11 +1046,104 @@ func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type
 	)
 }
 
+// projectedEnumForAssignment retains a proven ENUM ordinal for consumers that
+// use it numerically. String expressions and set operations that coerce the
+// result to text remain on the display-value path.
+func (builder *QueryBuilder) projectedEnumForAssignment(
+	expr *Expr,
+	target Type,
+	selectCtx *BindContext,
+	pos, rootID int32,
+	distinctInputs *map[int32]struct{},
+) (*Expr, error) {
+	if !isEnumPlanType(&target) &&
+		(selectCtx == nil || !usesMySQLSpecialStorageOnAssignment(target) || isSetPlanType(&target)) {
+		return expr, nil
+	}
+	if selectCtx != nil && !isEnumPlanType(selectCtx.mysqlSpecialOrderTypeForProject(pos)) {
+		return expr, nil
+	}
+	if *distinctInputs == nil {
+		*distinctInputs = builder.distinctInputNodes(rootID)
+	}
+	var sourceDomain *plan.Type
+	compatibleSource := func(display *Expr) bool {
+		display = unwrapSpecialDisplayWidening(display)
+		if isNullLiteralExpr(display) {
+			return true
+		}
+		if !isEnumDisplayValueExpr(display) {
+			return false
+		}
+		typ := &display.GetF().Args[1].Typ
+		if sourceDomain == nil {
+			sourceDomain = typ
+			return true
+		}
+		return sameTypeMemberDomain(sourceDomain, typ)
+	}
+	// DISTINCT groups the whole input projection. A hidden ordinal can cross
+	// it only when the visible value uniquely determines its storage value.
+	crossesDistinct := false
+	acceptNode := func(node *plan.Node, _ int32) bool {
+		if _, isDistinctInput := (*distinctInputs)[node.NodeId]; isDistinctInput {
+			crossesDistinct = true
+		}
+		switch node.NodeType {
+		case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+			return false
+		case plan.Node_UNION:
+			return selectCtx != nil
+		default:
+			return true
+		}
+	}
+	if !builder.projectedExprMatches(expr, compatibleSource, true, acceptNode, nil) || sourceDomain == nil {
+		// A grouped projection may retain only the display value in the plan
+		// while its binding still proves the ENUM domain. Recover it only if
+		// that display value uniquely identifies the original ordinal.
+		if selectCtx != nil && !isEnumPlanType(&target) && types.T(expr.Typ.Id).IsMySQLString() {
+			if value, ok, err := storedMySQLSpecialNumericProject(builder.GetContext(), selectCtx, expr, pos); err != nil || ok {
+				return value, err
+			}
+		}
+		return expr, nil
+	}
+	var boundary *distinctSpecialStorage
+	if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
+		boundary = &distinctSpecialStorage{inputs: *distinctInputs, enumType: sourceDomain}
+	}
+	raw, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, sourceDomain)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven ENUM storage projection")
+	}
+	return raw, nil
+}
+
 func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	expr, sourceExpr *Expr,
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if expr.Typ.Id == int32(types.T_enum) && targetType.Id == int32(types.T_bit) {
+		var err error
+		expr, err = appendCastBeforeExpr(builder.GetContext(), expr, Type{Id: int32(types.T_uint64)})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if isEnumPlanType(&targetType) && expr.Typ.Id == int32(types.T_enum) && !isEnumPlanType(&expr.Typ) {
+		if sourceType, ok := builder.projectedEnumConversionType(sourceExpr); ok {
+			projected := *expr
+			projected.Typ.Enumvalues = sourceType.Enumvalues
+			projected.Typ.EnumEncoding = sourceType.EnumEncoding
+			projected.Typ.EnumCollation = sourceType.EnumCollation
+			expr = &projected
+		}
+	}
 	if isSetPlanType(&targetType) {
 		return funcCastForSetType(builder.GetContext(), expr, targetType)
 	}
@@ -1056,7 +1164,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		return expr, false, nil
 	}
 	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, true, nil, nil) {
+		builder.projectedExprMatches(expr, isSetDisplayValueExpr, true, nil, nil) {
 		var boundary *distinctSpecialStorage
 		if col := expr.GetCol(); col != nil {
 			if rootID, ok := builder.tag2NodeID[col.RelPos]; ok {
@@ -1090,7 +1198,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 						}
 						return true
 					}
-					if builder.isProjectedDisplayValueExpr(expr, isSetSource, true, acceptNode, nil) && crossesDistinct && ambiguous {
+					if builder.projectedExprMatches(expr, isSetSource, true, acceptNode, nil) && crossesDistinct && ambiguous {
 						if !compatible {
 							return expr, false, nil
 						}
@@ -1099,7 +1207,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 				}
 			}
 		}
-		bitmap, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary)
+		bitmap, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1119,17 +1227,17 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
-	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, nil, visited)
+	return builder.projectedExprMatches(expr, isEnumOrSetDisplayValueExpr, false, nil, visited)
 }
 
-func (builder *QueryBuilder) isProjectedDisplayValueExpr(
+func (builder *QueryBuilder) projectedExprMatches(
 	expr *Expr,
-	isDisplayValue func(*Expr) bool,
+	matches func(*Expr) bool,
 	requireAllSetInputs bool,
 	acceptNode func(*plan.Node, int32) bool,
 	visited map[[2]int32]struct{},
 ) bool {
-	if isDisplayValue(expr) {
+	if matches(expr) {
 		return true
 	}
 	col := expr.GetCol()
@@ -1140,12 +1248,12 @@ func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	if !ok {
 		return false
 	}
-	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, acceptNode, visited)
+	return builder.projectedExprAtNodeMatches(nodeID, col.ColPos, matches, requireAllSetInputs, acceptNode, visited)
 }
 
-func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
+func (builder *QueryBuilder) projectedExprAtNodeMatches(
 	nodeID, colPos int32,
-	isDisplayValue func(*Expr) bool,
+	matches func(*Expr) bool,
 	requireAllSetInputs bool,
 	acceptNode func(*plan.Node, int32) bool,
 	visited map[[2]int32]struct{},
@@ -1178,20 +1286,20 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 			if len(node.Children) == 0 || node.Children[0] < 0 || int(node.Children[0]) >= len(builder.qry.Nodes) {
 				return false
 			}
-			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, acceptNode, visited)
+			return builder.projectedExprAtNodeMatches(node.Children[0], colPos, matches, requireAllSetInputs, acceptNode, visited)
 		}
 		if len(node.Children) == 0 {
 			return false
 		}
 		for _, childID := range node.Children {
-			if !builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, acceptNode, visited) {
+			if !builder.projectedExprAtNodeMatches(childID, colPos, matches, requireAllSetInputs, acceptNode, visited) {
 				return false
 			}
 		}
 		return true
 	}
 
-	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, acceptNode, visited)
+	return builder.projectedExprMatches(node.ProjectList[colPos], matches, requireAllSetInputs, acceptNode, visited)
 }
 
 // distinctInputNodes identifies projections whose complete output becomes a
@@ -1245,7 +1353,7 @@ func (builder *QueryBuilder) projectedSetTypeAtNode(nodeID, colPos int32) (*plan
 		}
 		return sameTypeMemberDomain(setType, typ)
 	}
-	ok := builder.isProjectedDisplayValueAtNode(nodeID, colPos, isCompatibleSet, true, nil, nil)
+	ok := builder.projectedExprAtNodeMatches(nodeID, colPos, isCompatibleSet, true, nil, nil)
 	return setType, ok && setType != nil
 }
 
@@ -1278,6 +1386,21 @@ func (boundary *distinctSpecialStorage) canonicalValue(builder *QueryBuilder, ex
 	return value, nil
 }
 
+// unwrapSpecialDisplayWidening removes the lossless VARCHAR-to-TEXT cast that
+// set-operation type coercion inserts around a special-type display slot.
+func unwrapSpecialDisplayWidening(expr *Expr) *Expr {
+	if expr == nil || expr.Typ.Id != int32(types.T_text) {
+		return expr
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 ||
+		fn.Args[0] == nil || fn.Args[1] == nil || fn.Args[1].GetT() == nil ||
+		!types.T(fn.Args[0].Typ.Id).IsMySQLString() {
+		return expr
+	}
+	return fn.Args[0]
+}
+
 // materializeProjectedMySQLSpecialStorage carries proven storage values through
 // existing hidden projection slots. Callers first prove every set-operation input;
 // enum assignments additionally require one logical source domain across inputs.
@@ -1285,7 +1408,17 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 	expr *Expr,
 	visited map[[2]int32]struct{},
 	boundary *distinctSpecialStorage,
+	nullType *plan.Type,
 ) (*Expr, bool, error) {
+	if nullType != nil {
+		expr = unwrapSpecialDisplayWidening(expr)
+	}
+	if nullType != nil && isNullLiteralExpr(expr) {
+		result := DeepCopyExpr(expr)
+		result.Typ = *DeepCopyType(nullType)
+		result.Typ.NotNullable = false
+		return result, true, nil
+	}
 	if storage, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return storage, true, nil
 	}
@@ -1303,13 +1436,14 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 			return value, err == nil, err
 		}
 	}
-	return builder.materializeProjectedMySQLSpecialStorageAtNode(nodeID, col.ColPos, col.RelPos, visited, boundary)
+	return builder.materializeProjectedMySQLSpecialStorageAtNode(nodeID, col.ColPos, col.RelPos, visited, boundary, nullType)
 }
 
 func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 	nodeID, colPos, outputTag int32,
 	visited map[[2]int32]struct{},
 	boundary *distinctSpecialStorage,
+	nullType *plan.Type,
 ) (*Expr, bool, error) {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
 		return nil, false, nil
@@ -1327,6 +1461,9 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 		}
 	}
 	if pos, ok := builder.mysqlSpecialStorageByDisplayNode[key]; ok {
+		if nullType != nil && !mysqlSpecialOrderTypesCompatible(&node.ProjectList[pos].Typ, nullType) {
+			return nil, false, nil
+		}
 		return GetColExpr(node.ProjectList[pos].Typ, outputTag, pos), true, nil
 	}
 	if visited == nil {
@@ -1354,7 +1491,7 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 			if len(child.BindingTags) == 0 {
 				return nil, false, nil
 			}
-			storage, found, err := builder.materializeProjectedMySQLSpecialStorageAtNode(childID, colPos, child.BindingTags[0], visited, boundary)
+			storage, found, err := builder.materializeProjectedMySQLSpecialStorageAtNode(childID, colPos, child.BindingTags[0], visited, boundary, nullType)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1372,7 +1509,7 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 		return GetColExpr(node.ProjectList[pos].Typ, outputTag, pos), true, nil
 	}
 
-	storage, found, err := builder.materializeProjectedMySQLSpecialStorage(node.ProjectList[colPos], visited, boundary)
+	storage, found, err := builder.materializeProjectedMySQLSpecialStorage(node.ProjectList[colPos], visited, boundary, nullType)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1647,7 +1784,7 @@ func buildValueScan(
 			binder.builder = builder
 			for _, r := range slt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
-					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(builder.GetContext(), nv, col.Typ)
+					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
 						return err
 					}

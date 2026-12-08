@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -57,13 +58,12 @@ var kAlwaysFalseExpr = &plan.Expr{
 }
 
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
-	// A numeric consumer reads a direct ENUM operand's storage value. Nested
-	// expressions establish their own ENUM contracts: CONCAT(e, '0'), for
-	// example, still receives the label. Keep the existing SET binding mode.
-	if b.bindRawMySQLSpecialType == mysqlSpecialRawAll {
+	// Numeric consumers read direct ENUM/SET storage values. Nested string
+	// expressions establish their own contracts and still receive labels.
+	if b.bindRawMySQLSpecialType {
 		if _, direct := unwrapParenExpr(astExpr).(*tree.UnresolvedName); !direct {
-			b.bindRawMySQLSpecialType = mysqlSpecialRawSet
-			defer func() { b.bindRawMySQLSpecialType = mysqlSpecialRawAll }()
+			b.bindRawMySQLSpecialType = false
+			defer func() { b.bindRawMySQLSpecialType = true }()
 		}
 	}
 	if b.numericParamType != nil && !b.isNumericContextNode(astExpr, depth) {
@@ -101,7 +101,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if err != nil {
 				return
 			}
-			expr, err = bindEnumTruthOperand(b.GetContext(), b.builder, b.ctx, exprImpl.Expr, expr)
+			expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, exprImpl.Expr, expr)
 			if err != nil {
 				return
 			}
@@ -230,6 +230,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if rewritten {
 				return
 			}
+		}
+		if types.T(typ.Id).IsMySQLString() {
+			expr = userVariableTextRead(expr)
 		}
 		if useExplicitCastOverload(exprImpl.Type) {
 			expr, err = appendExplicitCastBeforeExpr(b.GetContext(), expr, typ)
@@ -410,16 +413,67 @@ func (b *baseBinder) baseBindParam(astExpr *tree.ParamExpr, depth int32, isRoot 
 
 func (b *baseBinder) baseBindVar(astExpr *tree.VarExpr, depth int32, isRoot bool) (expr *plan.Expr, err error) {
 	typ := types.T_text.ToType()
-	return &Expr{
+	var boundKind vector.PrepareParamKind
+	var frozen bool
+	if !astExpr.System && b.builder != nil && b.builder.compCtx != nil {
+		if resolver, ok := b.builder.compCtx.(interface {
+			ResolveUserVariableValueType(string) (types.Type, vector.PrepareParamKind, uint8, bool, bool, error)
+		}); ok {
+			resolved, kind, collation, tracked, isFrozen, resolveErr := resolver.ResolveUserVariableValueType(astExpr.Name)
+			if !tracked {
+				b.builder.hasUntrackedSessionDependency = true
+			}
+			if resolveErr == nil && resolved.Oid != types.T_any {
+				typ = resolved
+				boundKind, frozen = kind, isFrozen || b.builder.isPrepareStatement
+				if kind.IsString() && (b.builder.bindingSetExpression || collation == types.CharsetBinary) {
+					typ.Charset = collation
+				} else if kind.IsString() {
+					// Collated comparisons resolve the variable's derivation
+					// where they consume it. Preserve ordinary string operators.
+					typ.Charset = 0
+				}
+			}
+		}
+	}
+	result := &Expr{
 		Typ: makePlan2Type(&typ),
 		Expr: &plan.Expr_V{
-			V: &plan.VarRef{
-				Name:   astExpr.Name,
-				System: astExpr.System,
-				Global: astExpr.Global,
-			},
+			V: &plan.VarRef{Name: astExpr.Name, System: astExpr.System, Global: astExpr.Global,
+				ValueKind: uint32(boundKind), ValueKindBound: frozen},
 		},
-	}, nil
+	}
+	if !astExpr.System && typ.Oid.IsMySQLString() {
+		// Coercibility belongs to the value and must survive materialization
+		// into a column or a scalar subquery result.
+		userVariableStringCollation(typ.Charset).apply(&result.Typ)
+	}
+	return result, nil
+}
+
+func (b *baseBinder) connectionStringCollation() uint8 {
+	if b.builder == nil || b.builder.compCtx == nil {
+		return 0
+	}
+	if !b.builder.connectionCollationResolved {
+		if resolver, ok := b.builder.compCtx.(connectionCollationResolver); ok {
+			identity, tracked, err := resolver.ResolveConnectionCollation()
+			if !tracked || err != nil {
+				b.builder.hasUntrackedSessionDependency = true
+			}
+			if err == nil {
+				b.builder.connectionCollation = identity
+			}
+		} else {
+			value, err := b.builder.compCtx.ResolveVariable("collation_connection", true, false)
+			if name, ok := value.(string); err == nil && ok {
+				b.builder.connectionCollation = types.TextCollationForName(name)
+			}
+			b.builder.hasUntrackedSessionDependency = true
+		}
+		b.builder.connectionCollationResolved = true
+	}
+	return b.builder.connectionCollation
 }
 
 const (
@@ -543,8 +597,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
-		rawSpecial := b.bindRawMySQLSpecialType == mysqlSpecialRawAll ||
-			(b.bindRawMySQLSpecialType == mysqlSpecialRawSet && isSetPlanType(typ))
+		rawSpecial := b.bindRawMySQLSpecialType
 		binding := b.ctx.bindingByTag[relPos]
 		if binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
@@ -555,7 +608,7 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			b.boundCols = append(b.boundCols, table+"."+col)
 		}
 		if !rawSpecial {
-			ordinal, err := b.builder.projectedEmptyEnumOrdinal(binding, colPos)
+			ordinal, err := b.builder.projectedNonReversibleEnumOrdinal(binding, colPos)
 			if err != nil {
 				return nil, err
 			}
@@ -1780,6 +1833,37 @@ func isNumericContextFunction(name string) bool {
 	}
 }
 
+// controlFlowValueIndexes identifies the arguments that can become the
+// result of a conditional expression. Conditions do not supply its type.
+func controlFlowValueIndexes(name string, count int) []int {
+	switch name {
+	case "if", "iff":
+		if count == 3 {
+			return []int{1, 2}
+		}
+	case "case":
+		indexes := make([]int, 0, (count+1)/2)
+		for i := 1; i < count; i += 2 {
+			indexes = append(indexes, i)
+		}
+		if count%2 == 1 {
+			indexes = append(indexes, count-1)
+		}
+		return indexes
+	case "coalesce", "ifnull":
+		indexes := make([]int, count)
+		for i := range indexes {
+			indexes[i] = i
+		}
+		return indexes
+	case "nullif":
+		if count == 2 {
+			return []int{0}
+		}
+	}
+	return nil
+}
+
 func numericFunctionResultArgs(name string, argCount int) ([]int, bool) {
 	switch name {
 	case "mod":
@@ -1787,25 +1871,9 @@ func numericFunctionResultArgs(name string, argCount int) ([]int, bool) {
 			return nil, false
 		}
 		return []int{0, 1}, true
-	case "if":
-		if argCount != 3 {
-			return nil, false
-		}
-		return []int{1, 2}, true
-	case "coalesce", "ifnull":
-		if argCount == 0 {
-			return nil, false
-		}
-		indexes := make([]int, argCount)
-		for i := range indexes {
-			indexes[i] = i
-		}
-		return indexes, true
-	case "nullif":
-		if argCount != 2 {
-			return nil, false
-		}
-		return []int{0}, true
+	case "if", "coalesce", "ifnull", "nullif":
+		indexes := controlFlowValueIndexes(name, argCount)
+		return indexes, len(indexes) > 0
 	default:
 		return nil, false
 	}
@@ -1853,12 +1921,19 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 	return Type{}, false
 }
 
-// mysqlSpecialOperandColumnType resolves columns for ENUM's numeric operand
+// mysqlSpecialOperandColumnType resolves columns for ENUM/SET numeric operand
 // rules without changing generic numeric type inference for generated columns.
 func (b *baseBinder) mysqlSpecialOperandColumnType(name *tree.UnresolvedName) (Type, bool) {
+	if binder, ok := b.impl.(*distinctOrderBinder); ok {
+		if pos, err := binder.projectColPosition(name, false); err == nil && pos >= 0 && int(pos) < len(b.ctx.projects) {
+			if raw, ok := storedMySQLSpecialTypeExpr(b.ctx.projects[pos]); ok {
+				return raw.Typ, true
+			}
+		}
+	}
 	if binder, ok := b.impl.(*GeneratedColBinder); ok && name.NumParts == 1 {
 		for i, colName := range binder.colNames {
-			if colName == name.ColName() && !isSetPlanType(&binder.colTypes[i]) {
+			if colName == name.ColName() {
 				return binder.colTypes[i], true
 			}
 		}
@@ -2390,7 +2465,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 
 func (b *baseBinder) bindWithRawMySQLSpecialTypes(bind func() (*Expr, error)) (*Expr, error) {
 	previous := b.bindRawMySQLSpecialType
-	b.bindRawMySQLSpecialType = mysqlSpecialRawAll
+	b.bindRawMySQLSpecialType = true
 	defer func() { b.bindRawMySQLSpecialType = previous }()
 	return bind()
 }
@@ -2409,7 +2484,7 @@ func (b *baseBinder) mysqlSpecialTypeNumericContext(expr tree.Expr) bool {
 		return mysqlSpecialTypeNumericLiteral(value)
 	case *tree.UnresolvedName:
 		typ, ok := b.mysqlSpecialOperandColumnType(value)
-		return ok && makeTypeByPlan2Type(typ).IsNumeric()
+		return ok && !isEnumOrSetPlanType(&typ) && makeTypeByPlan2Type(typ).IsNumeric()
 	case *tree.UnaryExpr:
 		return (value.Op == tree.UNARY_PLUS || value.Op == tree.UNARY_MINUS) &&
 			b.mysqlSpecialTypeNumericContext(value.Expr)
@@ -2623,7 +2698,7 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder.odkuValidationParams != nil)
+	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder)
 }
 
 func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, depth int32, isRoot bool) (*Expr, error) {
@@ -2857,7 +2932,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 				return nil, err
 			}
 			if booleanFunctionOperand(name, idx, len(astArgs)) {
-				expr, err = bindEnumTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
+				expr, err = bindMySQLSpecialTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
 				if err != nil {
 					return nil, err
 				}
@@ -2871,6 +2946,22 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 		}
 	}
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
+	// An all-NULL conditional has a string result in MySQL. Without a type
+	// witness overload resolution otherwise picks the first numeric overload.
+	valueIndexes := controlFlowValueIndexes(name, len(args))
+	allUntypedNull := len(valueIndexes) != 0
+	for _, index := range valueIndexes {
+		lit := args[index].GetLit()
+		if lit == nil || !lit.Isnull || args[index].Typ.Id != int32(types.T_any) {
+			allUntypedNull = false
+			break
+		}
+	}
+	if allUntypedNull {
+		typ := types.T_text.ToType()
+		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
+	}
+	b.bindEnumVariableTypes(args)
 	var err error
 	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
@@ -2884,6 +2975,13 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 	}
 	args, err = b.useStoredMySQLSpecialTypesForNumericContractWithProvenance(b.GetContext(), name, args)
 	if err != nil {
+		return nil, err
+	}
+	args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
+	if err != nil {
+		return nil, err
+	}
+	if err = b.bindOrdinaryVariableStringComparison(name, args); err != nil {
 		return nil, err
 	}
 	//promote interval expr rewrite here
@@ -3503,11 +3601,12 @@ func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth
 }
 
 func bindFuncExprAndConstFold(ctx context.Context, proc *process.Process, name string, args []*Expr) (*plan.Expr, error) {
-	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, false)
+	return bindFuncExprAndConstFoldMode(ctx, proc, name, args, nil)
 }
 
-func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, validationOnly bool) (*plan.Expr, error) {
-	retExpr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
+func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
+	validationOnly := builder != nil && builder.odkuValidationParams != nil
+	retExpr, err := bindFuncExprImplByPlanExpr(ctx, name, args, builder)
 	if err != nil {
 		return nil, err
 	}
@@ -3761,9 +3860,14 @@ func validateApproxPercentileArgs(ctx context.Context, args []*Expr) error {
 // string left operand and a numeric IN-list value. It is deliberately limited
 // to IN/NOT IN fallback comparisons: applying it to every comparison would
 // lose precision for numeric columns compared with string constants.
-func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr) (*plan.Expr, error) {
+func bindMixedInListComparison(ctx context.Context, operator string, left, right *Expr, binaryText bool, builder *QueryBuilder) (*plan.Expr, error) {
 	leftType := makeTypeByPlan2Expr(left)
 	rightType := makeTypeByPlan2Expr(right)
+	if raw, ok := storedMySQLSpecialTypeExpr(left); ok && isEnumPlanType(&raw.Typ) &&
+		(rightType.IsNumeric() || rightType.Oid == types.T_bool) {
+		left = raw
+		leftType = makeTypeByPlan2Expr(left)
+	}
 	if leftType.Oid.IsMySQLString() && (rightType.IsNumeric() || rightType.Oid == types.T_bool) {
 		targetType := types.T_float64.ToType()
 		operands := []*Expr{left, right}
@@ -3776,7 +3880,21 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 		}
 		left, right = operands[0], operands[1]
 	}
-	return BindFuncExprImplByPlanExpr(ctx, operator, []*Expr{left, right})
+	args := []*Expr{left, right}
+	if result, ok, err := rewriteEnumParameterComparison(ctx, operator, args, nil, builder, binaryText); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(ctx, operator, result)
+	}
+	if !binaryText {
+		var err error
+		args, err = rewriteEnumTextComparison(ctx, operator, args, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return BindFuncExprImplByPlanExpr(ctx, operator, args)
 }
 
 func bindPrefixInRowList(ctx context.Context, args []*Expr) (*plan.Expr, bool, error) {
@@ -3856,6 +3974,10 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 }
 
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
+	return bindFuncExprImplByPlanExpr(ctx, name, args, nil)
+}
+
+func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, builder *QueryBuilder) (*plan.Expr, error) {
 	var err error
 	if name == "prefix_in" {
 		if expr, ok, err := bindPrefixInRowList(ctx, args); ok || err != nil {
@@ -4212,6 +4334,8 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 
 		//if all the expr in the in list can safely cast to left type, we call it safe
 		if rightList := args[1].GetList(); rightList != nil {
+			identity, enumSource := enumComparisonIdentity(args, nil)
+			binaryEnumIn := enumSource && identity == uint32(types.CharsetBinary)
 			typLeft := makeTypeByPlan2Expr(args[0])
 			leftIsConstNull := typLeft.Oid == types.T_any && args[0].GetLit() != nil && args[0].GetLit().Isnull
 			var inExprList, orExprList []*plan.Expr
@@ -4221,6 +4345,10 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 					return nil, moerr.NewOperandColumns(ctx, 1)
 				}
 				if leftIsConstNull && !partitionIn {
+					orExprList = append(orExprList, rightVal)
+					continue
+				}
+				if enumSource && !partitionIn && enumRuntimeParameter(rightVal) {
 					orExprList = append(orExprList, rightVal)
 					continue
 				}
@@ -4238,7 +4366,15 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 			var newExpr *plan.Expr
 
 			if len(inExprList) > 1 || partitionIn {
-				leftType := makeTypeByPlan2Expr(args[0])
+				rightList.List = inExprList
+				inArgs := args
+				if !binaryEnumIn {
+					inArgs, err = rewriteEnumTextComparison(ctx, name, args, nil, nil)
+					if err != nil {
+						return nil, err
+					}
+				}
+				leftType := makeTypeByPlan2Expr(inArgs[0])
 				argsType := []types.Type{leftType, leftType}
 				fGet, err := function.GetFunctionByName(ctx, name, argsType)
 				if err != nil {
@@ -4247,15 +4383,14 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 
 				funcID := fGet.GetEncodedOverloadID()
 				returnType := fGet.GetReturnType()
-				rightList.List = inExprList
 				exprType := makePlan2Type(&returnType)
-				exprType.NotNullable = function.DeduceNotNullable(funcID, args)
+				exprType.NotNullable = function.DeduceNotNullable(funcID, inArgs)
 				newExpr = &Expr{
 					Typ: exprType,
 					Expr: &plan.Expr_F{
 						F: &plan.Function{
 							Func: getFunctionObjRef(funcID, name),
-							Args: args,
+							Args: inArgs,
 						},
 					},
 				}
@@ -4272,7 +4407,7 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 			}
 			if name == "in" {
 				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "=", DeepCopyExpr(args[0]), expr)
+					tmpExpr, err := bindMixedInListComparison(ctx, "=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
 					if err != nil {
 						return nil, err
 					}
@@ -4281,7 +4416,7 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 				return combinePlanExprsBalanced(ctx, "or", expanded)
 			} else {
 				for _, expr := range orExprList {
-					tmpExpr, err := bindMixedInListComparison(ctx, "!=", DeepCopyExpr(args[0]), expr)
+					tmpExpr, err := bindMixedInListComparison(ctx, "!=", DeepCopyExpr(args[0]), expr, binaryEnumIn, builder)
 					if err != nil {
 						return nil, err
 					}
@@ -4340,6 +4475,8 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 	returnType = fGet.GetReturnType()
 	argsCastType, _ = fGet.ShouldDoImplicitTypeCast()
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
+	resultStringType := Type{Id: int32(returnType.Oid)}
+	stringResultCollation(name, args, &resultStringType)
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -4635,6 +4772,12 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 					}
 				}
 				typ := makePlan2Type(&castType)
+				if castType.Oid.IsMySQLString() {
+					args[idx] = userVariableTextRead(args[idx])
+					if argsType[idx].IsNumeric() {
+						(stringCollation{rank: 5}).apply(&typ)
+					}
+				}
 				if idx == 1 && args[idx].GetP() != nil && argsType[idx].Oid == types.T_text &&
 					castType.Oid == types.T_varchar &&
 					(name == moEnumCastValueToIndexFun || name == moSetCastValueToIndexFun) {
@@ -4656,6 +4799,11 @@ func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) 
 	// return new expr
 	Typ := makePlan2Type(&returnType)
 	Typ.NotNullable = function.DeduceNotNullable(funcID, args)
+	if resultStringType.CollationCoercibilitySet && types.T(Typ.Id).IsMySQLString() {
+		Typ.EnumEncoding = resultStringType.EnumEncoding
+		Typ.CollationCoercibility = resultStringType.CollationCoercibility
+		Typ.CollationCoercibilitySet = true
+	}
 	return &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
@@ -4733,24 +4881,8 @@ func adjustControlFlowStringMetadata(name string, args []*Expr, argTypes []types
 		return
 	}
 
-	valueIndexes := make([]int, 0, len(args))
-	switch name {
-	case "if", "iff":
-		if len(args) == 3 {
-			valueIndexes = append(valueIndexes, 1, 2)
-		}
-	case "case":
-		for i := 1; i < len(args); i += 2 {
-			valueIndexes = append(valueIndexes, i)
-		}
-		if len(args)%2 == 1 {
-			valueIndexes = append(valueIndexes, len(args)-1)
-		}
-	case "coalesce":
-		for i := range args {
-			valueIndexes = append(valueIndexes, i)
-		}
-	default:
+	valueIndexes := controlFlowValueIndexes(name, len(args))
+	if len(valueIndexes) == 0 {
 		return
 	}
 
@@ -5181,6 +5313,18 @@ func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) 
 	return appendCastBeforeExprWithOverload(ctx, expr, toType, 1)
 }
 
+// A string consumer reads the value held by the session without first
+// converting it through a prepared statement's numeric representation.
+func userVariableTextRead(expr *Expr) *Expr {
+	v := expr.GetV()
+	if v == nil || !v.ValueKindBound || vector.PrepareParamKind(v.ValueKind).IsString() {
+		return expr
+	}
+	read := *expr
+	read.Typ = makeSimplePlan2Type(types.T_text)
+	return &read
+}
+
 func appendCastBeforeExprWithOverload(
 	ctx context.Context, expr *Expr, toType Type, overloadID int32, isBin ...bool,
 ) (*Expr, error) {
@@ -5260,7 +5404,14 @@ func makeEnumOrSetDisplayValue(ctx context.Context, expr *Expr) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BindFuncExprImplByPlanExpr(ctx, indexToValueFun, mysqlSpecialTypeArgs(&expr.Typ, expr))
+	display, err := BindFuncExprImplByPlanExpr(ctx, indexToValueFun, mysqlSpecialTypeArgs(&expr.Typ, expr))
+	if err != nil {
+		return nil, err
+	}
+	if isEnumPlanType(&expr.Typ) {
+		(stringCollation{identity: expr.Typ.EnumCollation, rank: 2}).apply(&display.Typ)
+	}
+	return display, nil
 }
 
 func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
@@ -6176,13 +6327,18 @@ func isDecimalLiteralCast(arg *plan.Expr) bool {
 // DefaultBinder or ReplaceValueBinder. For other binder implementations it
 // returns an empty Type so literal binding falls back to the generic path.
 func (b *baseBinder) defaultValueBindType() plan.Type {
+	var typ plan.Type
 	if d, ok := b.impl.(*DefaultBinder); ok {
-		return d.typ
+		typ = d.typ
+	} else if r, ok := b.impl.(*ReplaceValueBinder); ok {
+		typ = r.typ
 	}
-	if r, ok := b.impl.(*ReplaceValueBinder); ok {
-		return r.typ
+	if typ.Id == int32(types.T_year) {
+		// Preserve the literal's source type until the YEAR assignment cast;
+		// a target-typed generic cast would turn an invalid decimal into NULL.
+		return plan.Type{}
 	}
-	return plan.Type{}
+	return typ
 }
 
 func (b *baseBinder) defaultNumericOuterType() *plan.Type {

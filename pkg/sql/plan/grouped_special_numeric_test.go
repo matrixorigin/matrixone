@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -51,40 +52,40 @@ func TestGroupedMySQLSpecialNumericContexts(t *testing.T) {
 		name, query, fn string
 		want            bool
 	}{
-		{"enum", "select e + 0 from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"enum", "select e + 0 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"set", "select s + 0 from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"enum cast", "select cast(e as signed) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"enum cast", "select cast(e as signed) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"set cast", "select cast(s as unsigned) from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"enum decimal cast", "select cast(e as decimal(10,2)) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
-		{"row-level cast", "select cast(e as signed) from enum_order_t", moEnumCastValueToIndexFun, false},
-		{"derived", "select d.e + 0 from (select e from enum_order_t group by e) d", moEnumCastValueToIndexFun, true},
-		{"cte", "with c as (select e from enum_order_t group by e) select e + 0 from c", moEnumCastValueToIndexFun, true},
-		{"having", "select e from enum_order_t group by e having e + 0 > 1", moEnumCastValueToIndexFun, true},
-		{"enum numeric comparison", "select e = 1 from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"enum decimal cast", "select cast(e as decimal(10,2)) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"row-level cast", "select cast(e as signed) from enum_order_t", moEnumDisplayToIndexFun, false},
+		{"derived", "select d.e + 0 from (select e from enum_order_t group by e) d", moEnumDisplayToIndexFun, true},
+		{"cte", "with c as (select e from enum_order_t group by e) select e + 0 from c", moEnumDisplayToIndexFun, true},
+		{"having", "select e from enum_order_t group by e having e + 0 > 1", moEnumDisplayToIndexFun, true},
+		{"enum numeric comparison", "select e = 1 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"set numeric comparison", "select s < 2 from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"numeric in", "select e in (1,2) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
-		{"numeric in null", "select e in (1,null) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"numeric in", "select e in (1,2) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"numeric in null", "select e in (1,null) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"numeric not in null", "select s not in (1,null) from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"numeric no-FROM enum scalar", "select (select e)+0 from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"numeric no-FROM enum scalar", "select (select e)+0 from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"numeric no-FROM set scalar", "select (select s)+0 from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"cast no-FROM enum scalar", "select cast((select e) as signed) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
-		{"lexical no-FROM enum scalar", "select concat((select e), '') from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"correlated enum", "select (select e+0) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"cast no-FROM enum scalar", "select cast((select e) as signed) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"lexical no-FROM enum scalar", "select concat((select e), '') from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"correlated enum", "select (select e+0) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"correlated set", "select (select s+0) from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"nested correlated enum", "select (select (select e+0)) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
-		{"correlated projected enum", "select (select 1 in (select enum_order_t.e)) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
+		{"nested correlated enum", "select (select (select e+0)) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"correlated projected enum", "select (select 1 in (select enum_order_t.e)) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
 		{"correlated projected set", "select (select 1 in (select enum_order_t.s)) from enum_order_t group by s", moSetCastValueToIndexFun, true},
-		{"correlated explicit char", "select (select cast(e as char)+0) from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"left subquery", "select e in (select 1) from enum_order_t group by e", moEnumCastValueToIndexFun, true},
-		{"right subquery", "select 1 in (select e from enum_order_t group by e)", moEnumCastValueToIndexFun, true},
-		{"quantified", "select 1 = any (select e from enum_order_t group by e)", moEnumCastValueToIndexFun, true},
-		{"row-level", "select e + 0 from enum_order_t", moEnumCastValueToIndexFun, false},
-		{"numeric group key", "select e + 0 from enum_order_t group by e + 0", moEnumCastValueToIndexFun, false},
-		{"explicit char", "select cast(e as char) + 0 from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"mixed in", "select e in ('low', 1) from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"mixed in null", "select e in ('low', 1, null) from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"all null in", "select e in (null, null) from enum_order_t group by e", moEnumCastValueToIndexFun, false},
-		{"ambiguous", "select e + 0 from enum_duplicate_t group by e", moEnumCastValueToIndexFun, false},
+		{"correlated explicit char", "select (select cast(e as char)+0) from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"left subquery", "select e in (select 1) from enum_order_t group by e", moEnumDisplayToIndexFun, true},
+		{"right subquery", "select 1 in (select e from enum_order_t group by e)", moEnumDisplayToIndexFun, true},
+		{"quantified", "select 1 = any (select e from enum_order_t group by e)", moEnumDisplayToIndexFun, true},
+		{"row-level", "select e + 0 from enum_order_t", moEnumDisplayToIndexFun, false},
+		{"numeric group key", "select e + 0 from enum_order_t group by e + 0", moEnumDisplayToIndexFun, false},
+		{"explicit char", "select cast(e as char) + 0 from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"mixed in", "select e in ('low', 1) from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"mixed in null", "select e in ('low', 1, null) from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"all null in", "select e in (null, null) from enum_order_t group by e", moEnumDisplayToIndexFun, false},
+		{"ambiguous", "select e + 0 from enum_duplicate_t group by e", moEnumDisplayToIndexFun, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
@@ -95,10 +96,10 @@ func TestGroupedMySQLSpecialNumericContexts(t *testing.T) {
 				return
 			}
 			require.NotEmpty(t, found)
-			if tc.fn == moEnumCastValueToIndexFun {
+			if tc.fn == moEnumDisplayToIndexFun {
 				_, overload := planfunction.DecodeOverloadID(found[0].GetF().Func.Obj)
 				require.Zero(t, overload)
-				require.Len(t, found[0].GetF().Args, 2)
+				require.Len(t, found[0].GetF().Args, 3)
 			}
 		})
 	}
@@ -112,7 +113,7 @@ func TestGroupByEnumWithEmptyMemberUsesOneOrdinalKey(t *testing.T) {
 		typ := &mock.ctxt.tables["enum_order_t"].Cols[1].Typ
 		typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = domain, encoding, types.EnumCollationUTF8Bin
 
-		groupKey := func(sql string) (*planpb.Plan, *planpb.Expr) {
+		groupKey := func(sql string, keyCount int) (*planpb.Plan, *planpb.Expr) {
 			t.Helper()
 			p, err := runOneStmt(mock, t, sql)
 			require.NoError(t, err)
@@ -122,16 +123,17 @@ func TestGroupByEnumWithEmptyMemberUsesOneOrdinalKey(t *testing.T) {
 					keys = append(keys, node.GroupBy...)
 				}
 			}
-			require.Len(t, keys, 1)
+			require.Len(t, keys, keyCount)
 			return p, keys[0]
 		}
-		p, key := groupKey("select e as k, e+0, count(*) from enum_order_t group by k having e+0 >= 0 order by k")
+		p, key := groupKey("select e as k, e+0, count(*) from enum_order_t group by k having e+0 >= 0 order by k", 1)
 		require.NotNil(t, key.GetCol())
 		require.Equal(t, *typ, key.Typ)
-		require.Empty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+		require.Empty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 		requireSingleSortKeyType(t, p, types.T_enum)
 
-		_, key = groupKey("select concat(e,''),count(*) from enum_order_t group by concat(e,'')")
+		// The text result keeps its visible value and groups by a PAD SPACE key.
+		_, key = groupKey("select concat(e,''),count(*) from enum_order_t group by concat(e,'')", 2)
 		require.True(t, types.T(key.Typ.Id).IsMySQLString())
 	}
 }
@@ -142,7 +144,7 @@ func TestNoFromSpecialScalarInUsesOneRecovery(t *testing.T) {
 			query := "select (select e) " + op + " (1,null) from enum_order_t group by e"
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.Len(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun), 1)
+			require.Len(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun), 1)
 
 			query = "select (select e) " + op + " (1.5,2,null) from enum_order_t group by e"
 			_, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
@@ -170,35 +172,35 @@ func TestNoFromSpecialScalarTupleInRecovery(t *testing.T) {
 			query := "select ((select e), id) " + op + " ((1,1),(2,2)) from enum_order_t group by e,id"
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.NotEmpty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+			require.NotEmpty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 
 			for _, wrapped := range []string{"cast((select e) as signed)", "(select e)+0", "0+(select e)"} {
 				query = "select (" + wrapped + ", id) " + op + " ((1,1),(2,2)) from enum_order_t group by e,id"
 				p, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
 				require.NoError(t, err)
-				require.NotEmpty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+				require.NotEmpty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 			}
 
 			query = "select ((select e), id) " + op + " ((1,1)) from enum_order_t group by e,id"
 			p, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.NotEmpty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+			require.NotEmpty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 
 			query = "select ((select e), id) " + op + " (('low',1),('mid',2)) from enum_order_t group by e,id"
 			p, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.Empty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+			require.Empty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 
 			query = "select ((select e), id) " + op + " ((1,1),(2,2)) from enum_order_t"
 			p, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.Empty(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun))
+			require.Empty(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun))
 
 			// Each right tuple is written once and must keep its own recovery.
 			query = "select (id,0) " + op + " ((1,(select e)+0),(2,0)) from enum_order_t group by e,id"
 			p, err = runOneStmt(newMySQLSpecialOrderMock(), t, query)
 			require.NoError(t, err)
-			require.Len(t, groupedNumericFunctions(p, moEnumCastValueToIndexFun), 1)
+			require.Len(t, groupedNumericFunctions(p, moEnumDisplayToIndexFun), 1)
 		})
 	}
 }
@@ -280,11 +282,11 @@ func TestGroupedNumericFramedEnumPlan(t *testing.T) {
 	mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumEncoding = encoding
 	p, err := runOneStmt(mock, t, "select e+0 from enum_order_t group by e")
 	require.NoError(t, err)
-	found := groupedNumericFunctions(p, moEnumCastValueToIndexFun)
+	found := groupedNumericFunctions(p, moEnumDisplayToIndexFun)
 	require.NotEmpty(t, found)
 	require.Len(t, found[0].GetF().Args, 3)
 	_, overload := planfunction.DecodeOverloadID(found[0].GetF().Func.Obj)
-	require.Equal(t, int32(1), overload)
+	require.Zero(t, overload)
 	require.Equal(t, encoding, found[0].Typ.EnumEncoding)
 }
 
@@ -332,7 +334,7 @@ func TestGroupedEnumNumericExecution(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, tc.isNull, out.GetNulls().Contains(0))
 					if !tc.isNull {
-						require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[uint16](out)[0])
+						require.Equal(t, types.Enum(tc.want), vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
 					}
 				})
 			}
@@ -364,27 +366,51 @@ func TestGroupedNumericSubqueryKeepsHiddenProjection(t *testing.T) {
 }
 
 func TestReleasedEnumDefaultReplay(t *testing.T) {
-	typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b1:c"}
+	// att_default written by the v4.2.9 binary for ENUM('a',...,'j')
+	// DEFAULT '010'. Its actual result on that binary is ordinal 8.
+	data, err := hex.DecodeString("0a6d0a19084210013a13612c622c632c642c652c662c672c682c692c6a3a500a1c2080808080a0264213636173745f76616c75655f746f5f696e646578121f0a06083d1001201312155a13612c622c632c642c652c662c672c682c692c6a120f0a06083d1001200312055a03303130120527303130271801")
+	require.NoError(t, err)
+	var released planpb.Default
+	require.NoError(t, released.Unmarshal(data))
+
 	const releasedFunctionID = 306
-	expr := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "cast_value_to_index", Obj: planfunction.EncodeOverloadID(releasedFunctionID, 0)},
-		Args: []*planpb.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), makePlan2StringConstExprWithType("b1:c")},
-	}}}
-	data, err := expr.Marshal()
-	require.NoError(t, err)
-	var stored planpb.Expr
-	require.NoError(t, stored.Unmarshal(data))
-	col := &planpb.ColDef{Name: "e", Typ: typ, Default: &planpb.Default{Expr: &stored}}
-	loaded, err := getDefaultExpr(t.Context(), col)
-	require.NoError(t, err)
-	require.NotSame(t, &stored, loaded)
-	require.Equal(t, expr, loaded)
-	proc := testutil.NewProcess(t)
-	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
-	exec, err := colexec.NewExpressionExecutor(proc, loaded)
-	require.NoError(t, err)
-	defer exec.Free()
-	out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
-	require.NoError(t, err)
-	require.Equal(t, types.Enum(2), vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
+	storedExpr := func(payload, value string, encoding int64, withTag bool) *planpb.Default {
+		typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: uint32(encoding)}
+		args := []*planpb.Expr{makePlan2StringConstExprWithType(payload), makePlan2StringConstExprWithType(value)}
+		var overload int32
+		if withTag {
+			args = append(args, makePlan2Int64ConstExprWithType(encoding))
+			overload = 1
+		}
+		return &planpb.Default{Expr: &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "cast_value_to_index", Obj: planfunction.EncodeOverloadID(releasedFunctionID, overload)},
+			Args: args,
+		}}}}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stored *planpb.Default
+		want   types.Enum
+	}{
+		{"4.2.9 persisted octal", &released, 8},
+		{"legacy payload resembling framing", storedExpr("2#3:a,b1:c", "b1:c", 0, false), 2},
+		{"released framed hexadecimal", storedExpr("2#1:a1:b", "0x2", 1, true), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &planpb.ColDef{Name: "e", Typ: tc.stored.Expr.Typ, Default: tc.stored}
+			loaded, err := getDefaultExpr(t.Context(), col)
+			require.NoError(t, err)
+			require.NotSame(t, tc.stored.Expr, loaded)
+			require.Equal(t, tc.stored.Expr, loaded)
+			proc := testutil.NewProcess(t)
+			t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+			exec, err := colexec.NewExpressionExecutor(proc, loaded)
+			require.NoError(t, err)
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](out)[0])
+		})
+	}
 }

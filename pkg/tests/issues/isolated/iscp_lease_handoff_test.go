@@ -95,8 +95,12 @@ func TestISCPManagedLeaseHandoff(t *testing.T) {
 		nextOwner = second.ServiceID()
 	}
 	require.NotEqual(t, oldOwner, nextOwner)
-	ts, ready := first.RawService().(cnservice.Service).GetTaskService()
-	require.True(t, ready)
+	var ts taskservice.TaskService
+	require.Eventually(t, func() bool {
+		var ready bool
+		ts, ready = first.RawService().(cnservice.Service).GetTaskService()
+		return ready
+	}, 30*time.Second, 100*time.Millisecond, "task service must be ready before handoff checks")
 	run := func(q string) { t.Helper(); _, e := conn.ExecContext(ctx, q); require.NoError(t, e, q) }
 	run("create database managed_iscp_handoff")
 	run("use managed_iscp_handoff")
@@ -216,6 +220,9 @@ func verifyOptimisticLeaseConflict(t *testing.T, ctx context.Context, first, sec
 	dbSecond, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?readTimeout=45s&writeTimeout=45s", second.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dbSecond.Close()) })
+	writerConn, err := dbSecond.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writerConn.Close()) })
 	_, err = conn.ExecContext(ctx, "create table lease_jobs(id bigint primary key, state int, lsn int, watermark varchar(32))")
 	require.NoError(t, err)
 	_, err = conn.ExecContext(ctx, "insert into lease_jobs values(1,2,7,'old')")
@@ -360,10 +367,19 @@ func verifyOptimisticLeaseConflict(t *testing.T, ctx context.Context, first, sec
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select rel_id from mo_catalog.mo_tables where reldatabase='managed_iscp_handoff' and relname='lease_jobs'",
 	).Scan(&leaseJobsTableID))
-	jobWriteDone := make(chan error, 1)
+	type jobWriteResult struct {
+		affected int64
+		err      error
+	}
+	jobWriteDone := make(chan jobWriteResult, 1)
 	go func() {
-		_, writeErr := dbSecond.ExecContext(ctx, "update managed_iscp_handoff.lease_jobs set lsn=8,watermark='successor' where id=1")
-		jobWriteDone <- writeErr
+		result, writeErr := writerConn.ExecContext(ctx, "update managed_iscp_handoff.lease_jobs set lsn=8,watermark='successor' where id=1")
+		if writeErr != nil {
+			jobWriteDone <- jobWriteResult{err: writeErr}
+			return
+		}
+		affected, affectedErr := result.RowsAffected()
+		jobWriteDone <- jobWriteResult{affected: affected, err: affectedErr}
 	}()
 	var lockWaitErr error
 	require.Eventually(t, func() bool {
@@ -375,8 +391,8 @@ func verifyOptimisticLeaseConflict(t *testing.T, ctx context.Context, first, sec
 	}, 10*time.Second, 50*time.Millisecond, "pessimistic writer must reach the row-lock wait queue")
 	require.NoError(t, lockWaitErr)
 	select {
-	case writeErr := <-jobWriteDone:
-		require.NoError(t, writeErr)
+	case jobResult := <-jobWriteDone:
+		require.NoError(t, jobResult.err)
 		t.Fatal("pessimistic job update must wait for the repair row lock")
 	default:
 	}
@@ -385,10 +401,24 @@ func verifyOptimisticLeaseConflict(t *testing.T, ctx context.Context, first, sec
 	require.EqualValues(t, 1, affected)
 	require.NoError(t, repair.Commit(sysCtx))
 	finishRepair()
-	require.NoError(t, <-jobWriteDone)
+	jobResult := <-jobWriteDone
+	require.NoError(t, jobResult.err)
+	require.EqualValues(t, 1, jobResult.affected)
 	var lsn int
 	var watermark string
-	require.NoError(t, conn.QueryRowContext(ctx, "select state,lsn,watermark from lease_jobs where id=1").Scan(&state, &lsn, &watermark))
+	// The writer's own connection includes its commit. Verify the final row
+	// there before waiting for the first CN's applied logtail to include it.
+	require.NoError(t, writerConn.QueryRowContext(ctx, "select state,lsn,watermark from managed_iscp_handoff.lease_jobs where id=1").Scan(&state, &lsn, &watermark))
+	require.Equal(t, 3, state, "repair must commit before the waiting job writer")
+	require.Equal(t, 8, lsn, "waiting writer's LSN must be preserved")
+	require.Equal(t, "successor", watermark, "waiting writer's watermark must be preserved")
+
+	var observerErr error
+	require.Eventually(t, func() bool {
+		observerErr = conn.QueryRowContext(ctx, "select state,lsn,watermark from lease_jobs where id=1").Scan(&state, &lsn, &watermark)
+		return observerErr == nil && state == 3 && lsn == 8 && watermark == "successor"
+	}, 30*time.Second, 50*time.Millisecond, "waiting writer's commit must be visible on the first CN")
+	require.NoError(t, observerErr)
 	require.NoError(t, conn.QueryRowContext(ctx, "select task_runner from mo_task.sys_daemon_task where task_id=?", taskID).Scan(&owner))
 	require.Equal(t, 3, state, "repair must commit before the waiting job writer")
 	require.Equal(t, 8, lsn, "waiting writer's LSN must be preserved")

@@ -880,9 +880,9 @@ func (output *diffOutputTable) create(ctx context.Context, ses *Session, bh Back
 	if _, exists := ses.GetTempTable(create.Table.SchemaName.String(), create.Table.ObjectName.String()); exists {
 		return moerr.NewTableAlreadyExists(ctx, output.qualifiedName())
 	}
-	create.InheritedEnums = make(map[string]plan2.Type, len(output.enumDomains))
+	create.InheritedEnumSetTypes = make(map[string]plan2.Type, len(output.enumDomains))
 	for position, domain := range output.enumDomains {
-		create.InheritedEnums[sqlcompat.ToLower(output.columnNames[position])] = domain
+		create.InheritedEnumSetTypes[sqlcompat.ToLower(output.columnNames[position])] = domain
 	}
 	if err := bh.ExecStmt(ctx, create); err != nil {
 		return err

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -115,6 +116,10 @@ func (intersectAll *IntersectAll) build(proc *process.Process, analyzer process.
 			continue
 		}
 
+		hashVecs, err := colexec.SetOpHashVectors(input.Batch.Vecs, intersectAll.HashKey, &ctr.hashKeyVecs)
+		if err != nil {
+			return err
+		}
 		// build hashTable and a counter to record how many times each key appears
 		{
 			itr := ctr.hashTable.NewIterator()
@@ -125,7 +130,7 @@ func (intersectAll *IntersectAll) build(proc *process.Process, analyzer process.
 				if n > hashmap.UnitLimit {
 					n = hashmap.UnitLimit
 				}
-				vs, _, err := itr.Insert(i, n, input.Batch.Vecs)
+				vs, _, err := itr.Insert(i, n, hashVecs)
 				if err != nil {
 					return err
 				}
@@ -168,6 +173,10 @@ func (intersectAll *IntersectAll) probe(proc *process.Process, analyzer process.
 		if input.Batch.IsEmpty() {
 			continue
 		}
+		hashVecs, err := colexec.SetOpHashVectors(input.Batch.Vecs, intersectAll.HashKey, &ctr.hashKeyVecs)
+		if err != nil {
+			return false, err
+		}
 		//counter to record whether a row should add to output batch or not
 		var cnt int
 
@@ -194,7 +203,7 @@ func (intersectAll *IntersectAll) probe(proc *process.Process, analyzer process.
 				copy(ctr.inserted[:n], ctr.resetInserted[:n])
 				cnt = 0
 
-				vs, _, err := itr.Find(i, n, input.Batch.Vecs)
+				vs, _, err := itr.Find(i, n, hashVecs)
 				if err != nil {
 					return false, err
 				}

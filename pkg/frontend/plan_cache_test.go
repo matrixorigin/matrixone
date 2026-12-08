@@ -16,13 +16,17 @@ package frontend
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/stretchr/testify/require"
@@ -61,6 +65,160 @@ func testPlanCacheEntry(sql string, stmts []tree.Statement, plans []*plan.Plan) 
 		entry.statements[i] = cachedStatement{stmt: stmt, plan: plans[i]}
 	}
 	return entry
+}
+
+func setUserDefinedVarForTest(ses *Session, name string, value any, sql string, isBin bool, kind vector.PrepareParamKind, collation uint8) error {
+	typ := userVariableValueType(value, kind, isBin, types.Type{})
+	if kind.IsString() {
+		typ.Charset = collation
+	}
+	return ses.setUserDefinedVarWithType(name, value, sql, typ)
+}
+
+func TestPlanCacheUserVariableTypeDependencies(t *testing.T) {
+	ses := &Session{
+		planCache:       newPlanCache(4),
+		userDefinedVars: make(map[string]*UserDefinedVar),
+	}
+	t.Cleanup(ses.cleanCache)
+	set := func(name string, value any, kind vector.PrepareParamKind, collation uint8) {
+		t.Helper()
+		require.NoError(t, setUserDefinedVarForTest(ses, name, value, "", false, kind, collation))
+	}
+	set("value", "a", vector.PrepareParamNone, types.CharsetUTF8)
+
+	cw := &TxnComputationWrapper{stmt: &trackedStatement{}, plan: &plan.Plan{}, protocolVersion: currentProtocolVersion(nil)}
+	tcc := &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: t.Context(), ses: ses, cw: cw}}
+	kind, collation, tracked, err := tcc.ResolveUserVariableType("VaLuE")
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.Equal(t, vector.PrepareParamNone, kind)
+	require.Equal(t, uint8(types.CharsetUTF8), collation)
+	_, _, tracked, err = tcc.ResolveUserVariableType("value")
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.Len(t, cw.userVarTypes, 1)
+
+	ses.cacheExecutedPlans("variable", []ComputationWrapper{cw}, cw.protocolVersion)
+	cw.Free()
+	ses.cacheTestPlan("unrelated", []tree.Statement{&trackedStatement{}}, []*plan.Plan{{}})
+	cached := ses.getCachedPlan("variable")
+	require.NotNil(t, cached)
+	probe := &TxnComputationWrapper{ses: ses, userVarTypes: cached.statements[0].userVarTypes}
+	set("value", "b", vector.PrepareParamNone, types.CharsetUTF8)
+	set("other", int64(1), vector.PrepareParamInteger, 0)
+	require.Same(t, cached, ses.getCachedPlan("variable"), "value and unrelated assignments must preserve a reusable plan")
+	require.False(t, probe.sessionPlanDependenciesChanged())
+	set("value", "b", vector.PrepareParamNone, types.CharsetUTF8MB4Bin)
+	require.True(t, probe.sessionPlanDependenciesChanged(), "a changed collation must rebind this plan")
+	newPlan := &plan.Plan{}
+	variable, err := ses.GetUserDefinedVar("value")
+	require.NoError(t, err)
+	rebuilt := &TxnComputationWrapper{
+		stmt: cached.statements[0].stmt, stmtBorrowed: true, plan: newPlan, protocolVersion: cached.protocolVersion,
+		userVarTypes: []userVariableTypeDependency{{name: "value", valueType: variable.Type, exists: true}},
+	}
+	ses.cacheExecutedPlans("variable", []ComputationWrapper{rebuilt}, rebuilt.protocolVersion)
+	require.Same(t, newPlan, ses.getCachedPlan("variable").statements[0].plan)
+	probe.userVarTypes = ses.getCachedPlan("variable").statements[0].userVarTypes
+	require.False(t, probe.sessionPlanDependenciesChanged())
+	set("value", int64(1), vector.PrepareParamInteger, 0)
+	require.True(t, probe.sessionPlanDependenciesChanged(), "a changed value kind must rebind this plan")
+	require.NotNil(t, ses.getCachedPlan("unrelated"))
+
+	missingCW := &TxnComputationWrapper{stmt: &trackedStatement{}, plan: &plan.Plan{}, protocolVersion: currentProtocolVersion(nil)}
+	tcc.execCtx.cw = missingCW
+	_, _, tracked, err = tcc.ResolveUserVariableType("later")
+	require.Error(t, err)
+	require.True(t, tracked)
+	ses.cacheExecutedPlans("missing", []ComputationWrapper{missingCW}, missingCW.protocolVersion)
+	missingCW.Free()
+	missing := ses.getCachedPlan("missing")
+	require.NotNil(t, missing)
+	probe.userVarTypes = missing.statements[0].userVarTypes
+	require.False(t, probe.sessionPlanDependenciesChanged())
+	set("later", int64(1), vector.PrepareParamInteger, 0)
+	require.True(t, probe.sessionPlanDependenciesChanged(), "defining an absent variable must rebind the plan")
+
+	ses.sesSysVars = &SystemVariables{mp: map[string]interface{}{"collation_connection": "utf8mb4_general_ci"}}
+	connectionCW := &TxnComputationWrapper{ses: ses}
+	tcc.execCtx.cw = connectionCW
+	identity, tracked, err := tcc.ResolveConnectionCollation()
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.Equal(t, uint8(types.CharsetUTF8), identity)
+	require.False(t, connectionCW.sessionPlanDependenciesChanged())
+	ses.sesSysVars.Set("collation_connection", "utf8mb4_bin")
+	require.True(t, connectionCW.sessionPlanDependenciesChanged(), "a later statement must see a changed connection collation")
+	require.NotNil(t, ses.getCachedPlan("unrelated"))
+}
+
+func TestCachedPlanTracksUserVariableType(t *testing.T) {
+	ses, prepared, _, exec := newPreparedExecuteEnv(t, 951)
+	defer prepared.Close()
+	stmt, err := mysql.ParseOne(exec.reqCtx, "select @value='a' from generate_series(1,1) g", 1)
+	require.NoError(t, err)
+	cw := InitTxnComputationWrapper(ses, stmt, exec.proc)
+	defer cw.Free()
+	exec.cw, exec.input = cw, &UserInput{}
+	require.NoError(t, ses.SetSessionSysVar(exec.reqCtx, "collation_connection", "utf8mb4_general_ci"))
+	require.NoError(t, setUserDefinedVarForTest(ses, "value", "a", "", false, vector.PrepareParamNone, types.CharsetUTF8))
+
+	require.NoError(t, cw.bindStatementPlan(exec, true))
+	first := cw.plan
+	require.True(t, checkNodeCanCache(first))
+	require.Len(t, cw.userVarTypes, 1)
+	require.False(t, cw.hasConnectionCollation)
+	ses.cacheExecutedPlans("test", []ComputationWrapper{cw}, cw.protocolVersion)
+	defer ses.cleanCache()
+	require.Same(t, first, ses.getCachedPlan("test").statements[0].plan)
+	require.NoError(t, setUserDefinedVarForTest(ses, "value", "b", "", false, vector.PrepareParamNone, types.CharsetUTF8))
+	require.NoError(t, cw.bindStatementPlan(exec, true))
+	require.Same(t, first, cw.plan, "changing only the value must reuse the plan")
+
+	require.NoError(t, setUserDefinedVarForTest(ses, "value", "b", "", true, vector.PrepareParamBinaryString, types.CharsetBinary))
+	require.NoError(t, cw.bindStatementPlan(exec, true))
+	require.NotSame(t, first, cw.plan, "a new value type must rebind the plan")
+	first = cw.plan
+	require.NoError(t, ses.SetSessionSysVar(exec.reqCtx, "collation_connection", "utf8mb4_bin"))
+	require.NoError(t, cw.bindStatementPlan(exec, true))
+	require.Same(t, first, cw.plan, "an unrelated collation change must not rebind the plan")
+}
+
+func TestSessionPlanDependenciesConcurrentAssignments(t *testing.T) {
+	ses := &Session{userDefinedVars: make(map[string]*UserDefinedVar)}
+	require.NoError(t, setUserDefinedVarForTest(ses, "value", "a", "", false, vector.PrepareParamNone, types.CharsetUTF8))
+	variable, err := ses.GetUserDefinedVar("value")
+	require.NoError(t, err)
+	cw := &TxnComputationWrapper{ses: ses, userVarTypes: []userVariableTypeDependency{{
+		name: "value", valueType: variable.Type, exists: true,
+	}}}
+	var wg sync.WaitGroup
+	errs := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			kind, collation := vector.PrepareParamNone, types.CharsetUTF8
+			if i%2 == 0 {
+				kind, collation = vector.PrepareParamBinaryString, types.CharsetBinary
+			}
+			if err := setUserDefinedVarForTest(ses, "value", "a", "", false, kind, collation); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		_ = cw.sessionPlanDependenciesChanged()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.NoError(t, setUserDefinedVarForTest(ses, "value", "a", "", false, vector.PrepareParamNone, types.CharsetUTF8))
+	require.False(t, cw.sessionPlanDependenciesChanged())
 }
 
 func Test_BasicGet(t *testing.T) {

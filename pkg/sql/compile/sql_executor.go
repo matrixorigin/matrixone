@@ -400,15 +400,15 @@ func (exec *txnExecutor) Exec(
 		return executor.Result{}, err
 	}
 
-	if domains := statementOption.InheritedEnums(); len(domains) > 0 {
+	if domains := statementOption.InheritedEnumSetTypes(); len(domains) > 0 {
 		if len(stmts) != 1 {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited ENUM definitions require one CREATE TABLE")
+			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited ENUM/SET definitions require one CREATE TABLE")
 		}
 		create, ok := stmts[0].(*tree.CreateTable)
 		if !ok {
-			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited ENUM definitions require CREATE TABLE")
+			return executor.Result{}, moerr.NewInternalError(exec.ctx, "inherited ENUM/SET definitions require CREATE TABLE")
 		}
-		create.InheritedEnums = domains
+		create.InheritedEnumSetTypes = domains
 	}
 	if err := markIndexBackfillSource(exec.ctx, stmts, statementOption.IndexBackfillSourceID()); err != nil {
 		return executor.Result{}, err
@@ -450,6 +450,7 @@ func (exec *txnExecutor) Exec(
 	// Attach original frontend session to support session-scoped metadata
 	// (e.g. temporary-table alias mapping) in internal SQL compilation.
 	proc.Session = getInternalExecutorSession(exec.ctx)
+	proc.SetWarningDiagnosticBatch(getInternalExecutorWarnings(exec.ctx))
 	// A DisableIncrStatement execution runs on the caller's transaction
 	// without opening a statement, so its compile must not advance the
 	// workspace snapshot write offset (the statement boundary).

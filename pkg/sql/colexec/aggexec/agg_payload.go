@@ -15,13 +15,71 @@
 package aggexec
 
 import (
+	"bytes"
 	"fmt"
+	"math"
+	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
+
+func hasCollatedGroupConcatValue(argTypes []types.Type) bool {
+	for _, typ := range argTypes {
+		if typ.Oid.IsMySQLString() && (typ.Charset == types.CharsetUTF8 || typ.Charset == types.CharsetUTF8MB4Bin) {
+			return true
+		}
+	}
+	return false
+}
+
+// groupConcatDistinctKey keeps the original payload for output and separately
+// canonicalizes SQL-equal values for DISTINCT. The same key is used in memory,
+// after partial aggregation, and when deduplicating spilled runs.
+func groupConcatDistinctKey(payload []byte, argTypes []types.Type) (string, error) {
+	if !hasCollatedGroupConcatValue(argTypes) {
+		return string(payload), nil
+	}
+	key := make([]byte, 0, len(payload))
+	err := payloadFieldIterator(payload, len(argTypes), func(i int, isNull bool, data []byte) error {
+		typ := argTypes[i]
+		if !isNull {
+			switch {
+			case typ.Oid.IsMySQLString() && typ.Charset == types.CharsetUTF8MB4Bin:
+				data = bytes.TrimRight(data, " ")
+			case typ.Oid.IsMySQLString() && typ.Charset == types.CharsetUTF8:
+				if uint64(len(data)) > uint64(math.MaxUint32/4) {
+					return moerr.NewInvalidInputNoCtx("string collation key is too large")
+				}
+				key = append(key, 1, 0, 0, 0, 0)
+				start := len(key)
+				key = collation.AppendGeneralCIKey(key, strings.TrimRight(util.UnsafeBytesToString(data), " "))
+				size := uint32(len(key) - start)
+				copy(key[start-4:start], types.EncodeUint32(&size))
+				return nil
+			case typ.Oid == types.T_float32:
+				if len(data) != 4 {
+					return moerr.NewInternalErrorNoCtx("invalid float32 group_concat key")
+				}
+				value := keycodec.NewFloat32Codec(typ.Scale).CanonicalBytes(types.DecodeFloat32(data))
+				data = value[:]
+			case typ.Oid == types.T_float64:
+				if len(data) != 8 {
+					return moerr.NewInternalErrorNoCtx("invalid float64 group_concat key")
+				}
+				value := keycodec.CanonicalFloat64Bytes(types.DecodeFloat64(data))
+				data = value[:]
+			}
+		}
+		key = appendPayloadField(key, data, isNull)
+		return nil
+	})
+	return string(key), err
+}
 
 func appendPayloadField(dst []byte, data []byte, isNull bool) []byte {
 	if isNull {

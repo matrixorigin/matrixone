@@ -23,6 +23,16 @@ func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Typ
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
 	}
+	return enumNumericComparisonCastRule(left, right)
+}
+
+func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	// MySQL compares an ENUM ordinal with DECIMAL through DOUBLE. This is
+	// separate from explicit integer casts and from arithmetic result typing.
+	if (left.Oid == types.T_enum && right.Oid.IsDecimal()) ||
+		(right.Oid == types.T_enum && left.Oid.IsDecimal()) {
+		return true, types.T_float64.ToType(), types.T_float64.ToType()
+	}
 	return fixedTypeCastRule1(left, right)
 }
 
@@ -60,7 +70,7 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 }
 
 func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, fixedTypeCastRule1)
+	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
 }
 
 func comparisonEqualityTypeCheck(inputs []types.Type, castRule func(types.Type, types.Type) (bool, types.Type, types.Type)) checkResult {
@@ -2841,13 +2851,8 @@ var supportedOperators = []FuncNew{
 	},
 
 	// operator `cast_assign`
-	// Used by DML assignment paths (INSERT/UPDATE projection) for CHAR/VARCHAR
-	// targets. Unlike `cast_strict` (which always rejects over-length writes),
-	// `cast_assign` honors `sql_mode` at runtime: strict mode rejects (1406),
-	// non-strict mode truncates. Over-length that is only trailing spaces is
-	// accepted (truncated) even in strict mode, matching MySQL. The overload is
-	// marked volatile so it is not constant-folded, letting prepared statements
-	// resolve sql_mode at execution time rather than at prepare time.
+	// DML assignment uses runtime sql_mode for string widths and YEAR values.
+	// The volatile overload prevents constant folding before the mode is known.
 	{
 		functionId: CAST_ASSIGN,
 		class:      plan.Function_STRICT,
@@ -2876,8 +2881,7 @@ var supportedOperators = []FuncNew{
 	},
 
 	// operator `cast_ignore`
-	// Used by INSERT IGNORE and UPDATE IGNORE assignment paths. It always
-	// truncates over-width CHAR/VARCHAR values and records warning 1265.
+	// INSERT/UPDATE IGNORE adjusts invalid assignments and records warnings.
 	{
 		functionId: CAST_IGNORE,
 		class:      plan.Function_STRICT,
@@ -3369,7 +3373,7 @@ var supportedOperators = []FuncNew{
 
 func isStrictAssignmentCastTarget(target types.T) bool {
 	switch target {
-	case types.T_char, types.T_varchar, types.T_date, types.T_datetime, types.T_timestamp:
+	case types.T_char, types.T_varchar, types.T_date, types.T_datetime, types.T_timestamp, types.T_year:
 		return true
 	default:
 		return false

@@ -293,18 +293,19 @@ func (ec *engineColumnInfo) GetType() types.T {
 }
 
 type PrepareStmt struct {
-	authorization   *preparedAuthorization
-	Name            string
-	Sql             string
-	PreparePlan     *plan.Plan
-	PrepareStmt     tree.Statement
-	NativeMode      bool
-	ParamTypes      []byte
-	ColDefData      [][]byte
-	IsCloudNonuser  bool
-	proc            *process.Process
-	remapDb         map[string]string
-	defaultDatabase string
+	authorization     *preparedAuthorization
+	Name              string
+	Sql               string
+	PreparePlan       *plan.Plan
+	PrepareStmt       tree.Statement
+	NativeMode        bool
+	ParamTypes        []byte
+	ColDefData        [][]byte
+	IsCloudNonuser    bool
+	proc              *process.Process
+	remapDb           map[string]string
+	defaultDatabase   string
+	userVariableTypes []userVariableTypeDependency
 
 	params              *vector.Vector
 	getFromSendLongData map[int]struct{}
@@ -688,6 +689,7 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 
 func (prepareStmt *PrepareStmt) Close() {
 	prepareStmt.authorization = nil
+	prepareStmt.userVariableTypes = nil
 	if prepareStmt.params != nil {
 		prepareStmt.params.Free(prepareStmt.proc.Mp())
 	}
@@ -914,10 +916,11 @@ type rootSQLSource struct {
 }
 
 type ExecCtx struct {
-	reqCtx               context.Context
-	selectExecutionLimit *selectExecutionLimit
-	prepareStmt          *PrepareStmt
-	runResult            *util.RunResult
+	reqCtx                 context.Context
+	boundUserVariableTypes []userVariableTypeDependency
+	selectExecutionLimit   *selectExecutionLimit
+	prepareStmt            *PrepareStmt
+	runResult              *util.RunResult
 	// Authorization uses a statement view independently of an old user SI transaction.
 	authorizationMu             sync.Mutex
 	authorizationSnapshot       timestamp.Timestamp
@@ -994,6 +997,7 @@ func (execCtx *ExecCtx) Close() {
 		execCtx.returning = nil
 	}
 	execCtx.reqCtx = nil
+	execCtx.boundUserVariableTypes = nil
 	execCtx.selectExecutionLimit = nil
 	execCtx.prepareStmt = nil
 	execCtx.runResult = nil

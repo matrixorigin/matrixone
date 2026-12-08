@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -36,10 +37,10 @@ func TestCloneRewriteMergesWorkspaceRowDeletes(t *testing.T) {
 	unrelated := types.RandomRowid()
 	deleted := func(rows ...types.Rowid) *batch.Batch {
 		b := batch.New([]string{catalog.Row_ID})
+		t.Cleanup(func() { b.Clean(mp) })
 		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
 		require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
 		b.SetRowCount(len(rows))
-		t.Cleanup(func() { b.Clean(mp) })
 		return b
 	}
 	rowA := func(offset uint32) types.Rowid { return types.NewRowid(&blockA, offset) }
@@ -70,14 +71,82 @@ func TestCloneRewriteMergesWorkspaceRowDeletes(t *testing.T) {
 		second: {blockA: {2}},
 	}
 	txn.mergeCloneRowDeletesLocked(objects)
-	require.Len(t, objects, 2, "inherited deletes must not schedule clean objects for rewriting")
-	require.Equal(t, map[objectio.Blockid][]int64{blockA: {1, 3, 5}, blockB: {2}}, objects[first])
-	require.Equal(t, map[objectio.Blockid][]int64{blockA: {0, 2}}, objects[second],
+	require.Equal(t, map[cnObjectKey]map[objectio.Blockid][]int64{
+		first:  {blockA: {1, 3, 5}, blockB: {2}},
+		second: {blockA: {0, 2}},
+	}, objects,
 		"identical physical RowIDs in sibling tables must retain separate visibility")
 	require.Equal(t, []int64{3, 1, 3, 99}, pending)
 	require.Equal(t, []types.Rowid{rowA(1), rowA(3), types.NewRowid(&blockB, 2), unrelated},
 		vector.MustFixedColWithTypeCheck[types.Rowid](inherited.Vecs[0]))
 	require.Equal(t, []int64{0}, txn.batchSelectList[selected])
+}
+
+func TestCloneRewriteRetirementAllocationFailureIsAtomic(t *testing.T) {
+	mp, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	txn := &Transaction{proc: proc, batchSelectList: make(map[*batch.Batch][]int64)}
+	var building, pinned *batch.Batch
+	t.Cleanup(func() {
+		if building != nil {
+			building.Clean(mp)
+		}
+		for i := range txn.writes {
+			txn.releaseWorkspaceEntryBatchLocked(i)
+		}
+		if pinned != nil {
+			pinned.Clean(mp)
+		}
+	})
+	original, other := types.RandomRowid(), types.RandomRowid()
+	for _, rows := range [][]types.Rowid{{original}, {original, other}} {
+		b := batch.NewOffHeap([]string{catalog.Row_ID, "pk"})
+		building = b
+		b.Vecs[0] = vector.NewOffHeapVecWithType(types.T_Rowid.ToType())
+		b.Vecs[1] = vector.NewOffHeapVecWithType(types.T_int32.ToType())
+		require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
+		for i := range rows {
+			require.NoError(t, vector.AppendFixed(b.Vecs[1], int32(i), false, mp))
+		}
+		b.SetRowCount(len(rows))
+		txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, tableId: 42, bat: b})
+		building = nil
+	}
+	full, mixed := txn.writes[0].bat, txn.writes[1].bat
+	pinned = mixed
+	txn.statementKeyPins.Store(&statementKeyPins{batches: map[*batch.Batch]*statementBatchPin{mixed: {refs: 1}}})
+	// Leave less headroom than even the RowID column needs. The earlier
+	// fully consumed entry must not retire before this pinned copy succeeds.
+	filler, err := mp.Alloc(int(mp.Cap()-mp.CurrNB()-1), true)
+	require.NoError(t, err)
+	defer func() {
+		if filler != nil {
+			mp.Free(filler)
+		}
+	}()
+	before := mp.CurrNB()
+	objects := map[cnObjectKey]struct{}{{tableID: 42, objectID: *original.BorrowObjectID()}: {}}
+	err = txn.retireCloneRowDeletesLocked(objects)
+	require.Equal(t, mpool.AllocationFailureCapacity, mpool.AllocationFailureReasonOf(err))
+	require.Same(t, full, txn.writes[0].bat)
+	require.Same(t, mixed, txn.writes[1].bat)
+	require.Equal(t, []types.Rowid{original, other}, vector.MustFixedColWithTypeCheck[types.Rowid](mixed.Vecs[0]))
+	require.False(t, txn.statementKeyPins.Load().batches[mixed].detached)
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	require.Equal(t, before, mp.CurrNB(), "failed staging must release every temporary copy")
+	mp.Free(filler)
+	filler = nil
+	require.NoError(t, txn.retireCloneRowDeletesLocked(objects))
+	require.Nil(t, txn.writes[0].bat)
+	require.Equal(t, []types.Rowid{other}, vector.MustFixedColWithTypeCheck[types.Rowid](txn.writes[1].bat.Vecs[0]))
+	require.Equal(t, []int32{1}, vector.MustFixedColWithTypeCheck[int32](txn.writes[1].bat.Vecs[1]))
+	require.Equal(t, []types.Rowid{original, other}, vector.MustFixedColWithTypeCheck[types.Rowid](mixed.Vecs[0]))
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 }
 
 func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
@@ -86,6 +155,20 @@ func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
 			proc := testutil.NewProc(t)
 			mp := proc.Mp()
 			txn := &Transaction{proc: proc, batchSelectList: make(map[*batch.Batch][]int64)}
+			var building *batch.Batch
+			var pinnedBatches []*batch.Batch
+			defer func() {
+				if building != nil {
+					building.Clean(mp)
+				}
+				for i := range txn.writes {
+					txn.releaseWorkspaceEntryBatchLocked(i)
+				}
+				for _, b := range pinnedBatches {
+					b.Clean(mp)
+				}
+				require.Zero(t, mp.CurrNB())
+			}()
 			original := types.RandomRowid()
 			unrelated := types.RandomRowid()
 			row := func(base types.Rowid, offset uint32) types.Rowid {
@@ -93,6 +176,7 @@ func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
 			}
 			write := func(table uint64, rows ...types.Rowid) *batch.Batch {
 				b := batch.New([]string{catalog.Row_ID, "pk"})
+				building = b
 				b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
 				b.Vecs[1] = vector.NewVec(types.T_int32.ToType())
 				require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
@@ -101,6 +185,7 @@ func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
 				}
 				b.SetRowCount(len(rows))
 				txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, tableId: table, bat: b})
+				building = nil
 				return b
 			}
 			full := write(42, row(original, 1))
@@ -112,18 +197,9 @@ func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
 				txn.statementKeyPins.Store(&statementKeyPins{batches: map[*batch.Batch]*statementBatchPin{
 					full: {refs: 1}, mixed: {refs: 1},
 				}})
+				// Simulate the last reader releasing its detached snapshots.
+				pinnedBatches = []*batch.Batch{full, mixed}
 			}
-			defer func() {
-				for i := range txn.writes {
-					txn.releaseWorkspaceEntryBatchLocked(i)
-				}
-				if pinned {
-					// Simulate the last reader releasing its detached snapshots.
-					full.Clean(mp)
-					mixed.Clean(mp)
-				}
-				require.Zero(t, mp.CurrNB())
-			}()
 			objects := map[cnObjectKey]struct{}{{tableID: 42, objectID: *original.BorrowObjectID()}: {}}
 			require.NoError(t, txn.retireCloneRowDeletesLocked(objects))
 			require.Nil(t, txn.writes[0].bat)

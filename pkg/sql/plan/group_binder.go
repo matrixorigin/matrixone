@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -81,7 +82,13 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 	var expr *plan.Expr
 	var err error
 	if numericTarget != nil {
-		expr, err = b.bindNumericExprWithContext(astExpr, depth, numericTarget)
+		if numericTarget.Id == int32(types.T_year) {
+			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+				return b.baseBindExpr(astExpr, depth, isRoot)
+			})
+		} else {
+			expr, err = b.bindNumericExprWithContext(astExpr, depth, numericTarget)
+		}
 	} else {
 		expr, err = b.baseBindExpr(astExpr, depth, isRoot)
 	}
@@ -111,9 +118,10 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 		}
 		if _, bare := unwrapParenExpr(astExpr).(*tree.UnresolvedName); bare {
 			raw := enumDisplayColumn(expr)
-			if raw.GetCol() != nil && enumHasEmptyMember(&raw.Typ) {
-				// The error ordinal and the declared empty member have the same
-				// label. Group on their single stored key and render it on read.
+			if raw.GetCol() != nil && (enumHasEmptyMember(&raw.Typ) ||
+				(raw.Typ.EnumCollation != types.EnumCollationLegacy && !mysqlSpecialOrderTypeReversible(&raw.Typ))) {
+				// Preserve an actual ordinal when display labels cannot uniquely
+				// identify one. The aggregate chooses its physical equality key.
 				if b.ctx.enumOrdinalGroups == nil {
 					b.ctx.enumOrdinalGroups = make(map[int32]bool)
 				}

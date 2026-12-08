@@ -157,6 +157,7 @@ func newCloneTailFixture(t *testing.T) (*Transaction, *Engine, fileservice.FileS
 	e.fs = fs
 	txn.tnStores = []DNStore{{}}
 	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 	db := txn.databaseOps.existAndActive(genDatabaseKey(1, "db"))
 	table := &txnTable{accountId: 1, tableId: 46, tableName: "clone_tail", db: db, eng: e,
 		tableDef: &pbplan.TableDef{Cols: []*pbplan.ColDef{

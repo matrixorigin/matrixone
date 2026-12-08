@@ -16,6 +16,7 @@ package isolated
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,19 +24,22 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
-	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -86,18 +90,11 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			case <-ticker.C:
 			}
 		}
-		// Login can succeed before the CN's cluster snapshot reports the TN shard.
+		// A restarted CN may initially see a shard reported by the previous TN
+		// generation, or one that HAKeeper has already assigned for replacement.
 		readyCtx, cancelReady := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelReady()
-		clusterState, err := clusterservice.GetMOClusterWithContext(readyCtx, c.ServiceID())
-		require.NoError(t, err)
-		require.EventuallyWithT(t, func(ch *assert.CollectT) {
-			clusterState.ForceRefresh(false)
-			stores, err := clusterservice.GetAllTNServicesWithContext(readyCtx, clusterState)
-			if assert.NoError(ch, err) && assert.Len(ch, stores, 1) {
-				assert.NotEmpty(ch, stores[0].Shards)
-			}
-		}, 30*time.Second, 250*time.Millisecond)
+		require.NoError(t, embed.WaitTestTNRoute(readyCtx, c))
 	}
 	closeConnect := func() {
 		if conn != nil {
@@ -165,6 +162,296 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	mk(t, "seed", src)
 	exec(t, "insert into seed values(1,1),(2,2)")
 	require.Equal(t, seeds, read(t, "seed"), "numeric input seeds both stored ordinals independently of text lookup")
+	t.Run("year assignment", func(t *testing.T) {
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		t.Cleanup(func() { exec(t, "set sql_mode='STRICT_TRANS_TABLES'") })
+		exec(t, "create table year_assignment(id int primary key,y year null)")
+
+		t.Run("strict and adjusted writes", func(t *testing.T) {
+			for _, expr := range []string{"cast(2156 as signed)", "cast(2156 as unsigned)", "concat('21','56')"} {
+				_, err := conn.ExecContext(ctx, "insert into year_assignment values(1,cast(2 as signed)),(2,"+expr+")")
+				require.Error(t, err, expr)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from year_assignment").Scan(&count))
+				require.Zero(t, count, "a failed batch must not commit its valid sibling")
+			}
+			exec(t, "insert into year_assignment values(1,cast(2 as unsigned)),(2,null)")
+			_, err := conn.ExecContext(ctx, "update year_assignment set y=cast(2156 as signed) where id=1")
+			require.Error(t, err)
+			exec(t, "insert ignore into year_assignment values(3,cast(2156 as unsigned))")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"2156\"")
+			exec(t, "insert ignore into year_assignment values(16,2156)")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"2156\"")
+			for id, expr := range []string{
+				"cast(cast(2156 as signed) as year)",
+				"cast(cast(2156 as decimal(8,1)) as year)",
+			} {
+				exec(t, fmt.Sprintf("insert ignore into year_assignment values(%d,%s)", 18+id, expr))
+				var got sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=?", 18+id).Scan(&got))
+				require.False(t, got.Valid, "an explicit CAST is evaluated independently of INSERT IGNORE")
+			}
+			exec(t, "insert into year_assignment values(17,2.5)")
+			exec(t, "set sql_mode=''")
+			exec(t, "insert into year_assignment values(4,concat('bad',''))")
+			require.Contains(t, warnings(t), "Warning 1366 Invalid YEAR value \"bad\"")
+			exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+			var zero, valid string
+			var nullable sql.NullString
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=1").Scan(&valid))
+			require.Equal(t, "2002", valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=2").Scan(&nullable))
+			require.False(t, nullable.Valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=3").Scan(&zero))
+			require.Equal(t, "0000", zero)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=17").Scan(&valid))
+			require.Equal(t, "2003", valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(2156 as signed) as year)").Scan(&nullable))
+			require.False(t, nullable.Valid, "a query CAST retains its independent semantics")
+		})
+		t.Run("defaults", func(t *testing.T) {
+			exec(t, "create table year_default(id int primary key,y year default 2)")
+			exec(t, "insert into year_default(id) values(1)")
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_default").Scan(&got))
+			require.Equal(t, "2002", got)
+			exec(t, "create table year_default_decimal(id int primary key,y year default 2.5)")
+			exec(t, "insert into year_default_decimal(id) values(1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_default_decimal").Scan(&got))
+			require.Equal(t, "2003", got)
+			_, err := conn.ExecContext(ctx, "create table year_default_invalid(y year default 2156)")
+			require.Error(t, err)
+		})
+		t.Run("prepared input category", func(t *testing.T) {
+			stmt, err := conn.PrepareContext(ctx, "insert into year_assignment values(?,?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				id    int
+				value any
+				want  sql.NullString
+			}{
+				{10, int64(0), sql.NullString{String: "0000", Valid: true}},
+				{11, "0", sql.NullString{String: "2000", Valid: true}},
+				{12, int64(2), sql.NullString{String: "2002", Valid: true}},
+				{13, nil, sql.NullString{}},
+				{15, float64(2.5), sql.NullString{String: "2003", Valid: true}},
+			} {
+				_, err := stmt.ExecContext(ctx, tc.id, tc.value)
+				require.NoError(t, err, "parameter %#v", tc.value)
+				var got sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=?", tc.id).Scan(&got))
+				require.Equal(t, tc.want, got, "parameter %#v", tc.value)
+			}
+			_, err = stmt.ExecContext(ctx, 14, int64(2156))
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from year_assignment where id=14").Scan(&count))
+			require.Zero(t, count)
+			update, err := conn.PrepareContext(ctx, "update year_assignment set y=? where id=10")
+			require.NoError(t, err)
+			defer update.Close()
+			_, err = update.ExecContext(ctx, "0")
+			require.NoError(t, err)
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=10").Scan(&got))
+			require.Equal(t, "2000", got)
+			_, err = update.ExecContext(ctx, int64(0))
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=10").Scan(&got))
+			require.Equal(t, "0000", got)
+		})
+		t.Run("numeric conversion is consistent across paths", func(t *testing.T) {
+			exec(t, "create table year_numeric_paths(id int primary key,d double,n decimal(10,1),i bigint,y year)")
+			exec(t, "insert into year_numeric_paths(id,d,n) values(1,-0.1,-0.1),(2,2.5,2.5),(3,69.9,69.9),(4,-0.5,-0.5),(5,2155.5,2155.5)")
+
+			stmt, err := conn.PrepareContext(ctx, "select cast(? as year)")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+			exec(t, "prepare year_numeric_cast from 'select cast(? as year)'")
+			t.Cleanup(func() {
+				_, err := conn.ExecContext(ctx, "deallocate prepare year_numeric_cast")
+				require.NoError(t, err)
+			})
+			for _, tc := range []struct {
+				id      int
+				value   float64
+				decimal string
+				integer int64
+				want    sql.NullInt64
+			}{
+				{1, -0.1, "-0.1", 0, sql.NullInt64{Int64: 0, Valid: true}},
+				{2, 2.5, "2.5", 3, sql.NullInt64{Int64: 2003, Valid: true}},
+				{3, 69.9, "69.9", 70, sql.NullInt64{Int64: 1970, Valid: true}},
+				{4, -0.5, "-0.5", 0, sql.NullInt64{}},
+				{5, 2155.5, "2155.5", 0, sql.NullInt64{}},
+			} {
+				t.Run(tc.decimal, func(t *testing.T) {
+					var double, decimal, prepared sql.NullInt64
+					err := conn.QueryRowContext(ctx, "select cast(d as year),cast(n as year) from year_numeric_paths where id=?", tc.id).Scan(&double, &decimal)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, double)
+					require.Equal(t, tc.want, decimal)
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&prepared))
+					require.Equal(t, tc.want, prepared, "binary DOUBLE parameter")
+					exec(t, "set @year_numeric_arg=cast("+tc.decimal+" as decimal(10,1))")
+					require.NoError(t, conn.QueryRowContext(ctx, "execute year_numeric_cast using @year_numeric_arg").Scan(&prepared))
+					require.Equal(t, tc.want, prepared, "prepared DECIMAL parameter")
+					if !tc.want.Valid {
+						_, err = conn.ExecContext(ctx, "update year_numeric_paths set y=d where id=?", tc.id)
+						require.Error(t, err)
+						_, err = conn.ExecContext(ctx, "update year_numeric_paths set y=n where id=?", tc.id)
+						require.Error(t, err)
+						var stored sql.NullInt64
+						require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=?", tc.id).Scan(&stored))
+						require.False(t, stored.Valid)
+						return
+					}
+					exec(t, fmt.Sprintf("update year_numeric_paths set i=d where id=%d", tc.id))
+					var integer int64
+					require.NoError(t, conn.QueryRowContext(ctx, "select i from year_numeric_paths where id=?", tc.id).Scan(&integer))
+					require.Equal(t, tc.integer, integer, "integer column assignment")
+					for _, column := range []string{"d", "n"} {
+						exec(t, fmt.Sprintf("update year_numeric_paths set y=%s where id=%d", column, tc.id))
+						var stored sql.NullInt64
+						require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=?", tc.id).Scan(&stored))
+						require.Equal(t, tc.want, stored, column)
+					}
+				})
+			}
+			exec(t, "update ignore year_numeric_paths set y=d where id=4")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"-0.5\"")
+			var adjusted sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=4").Scan(&adjusted))
+			require.Equal(t, sql.NullInt64{Int64: 0, Valid: true}, adjusted)
+		})
+		t.Run("string whitespace is consistent across paths", func(t *testing.T) {
+			exec(t, "create table year_string_paths(s varchar(16), y year)")
+			exec(t, "insert into year_string_paths(s) values(' 2024 '),(' 0 ')")
+			exec(t, "update year_string_paths set y=s")
+			stmt, err := conn.PrepareContext(ctx, "select cast(cast(? as year) as char)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct{ input, want string }{{" 2024 ", "2024"}, {" 0 ", "2000"}} {
+				var cast, stored, prepared string
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(s as year) as char), cast(y as char) from year_string_paths where s=?", tc.input).Scan(&cast, &stored))
+				require.NoError(t, stmt.QueryRowContext(ctx, tc.input).Scan(&prepared))
+				require.Equal(t, tc.want, cast)
+				require.Equal(t, tc.want, stored)
+				require.Equal(t, tc.want, prepared)
+			}
+		})
+		t.Run("special type numeric source", func(t *testing.T) {
+			exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
+			exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
+			exec(t, "update year_source set ye=e,ys=s where id=1")
+			var ye, ys string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "create table year_selected(id int primary key,ye year,ys year)")
+			exec(t, "insert into year_selected select id,e,s from year_source")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_selected where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "insert into year_source(id,e,s) values(1,'x','x') on duplicate key update ye=e,ys=s")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "create table year_grouped_mixed(i int,y year,s varchar(10))")
+			exec(t, "insert into year_grouped_mixed select e,e,e from (select e from year_source group by e) q")
+			var i int
+			var label string
+			require.NoError(t, conn.QueryRowContext(ctx, "select i,cast(y as char),s from year_grouped_mixed").Scan(&i, &ye, &label))
+			require.Equal(t, 2, i)
+			require.Equal(t, []string{"2002", "3"}, []string{ye, label})
+		})
+		t.Run("projection boundaries", func(t *testing.T) {
+			exec(t, "create table year_projection(y year)")
+			for _, tc := range []struct {
+				name, query string
+				want        []string
+			}{
+				{"direct", "select e from year_source", []string{"2002"}},
+				{"derived enum", "select e from (select e from year_source) q", []string{"2002"}},
+				{"derived set", "select s from (select s from year_source) q", []string{"2002"}},
+				{"group", "select e from year_source group by e", []string{"2002"}},
+				{"group position", "select e from year_source group by 1", []string{"2002"}},
+				{"group set", "select s from year_source group by s", []string{"2002"}},
+				{"string expression", "select concat(e,'') from year_source", []string{"2003"}},
+				{"scalar subquery", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"union", "select e from (select e from year_source union all select e from year_source) q", []string{"2003", "2003"}},
+				{"mixed union", "select e from (select e from year_source union all select '3') q", []string{"2003", "2003"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					exec(t, "delete from year_projection")
+					exec(t, "insert into year_projection "+tc.query)
+					rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_projection order by y")
+					require.NoError(t, err)
+					defer rows.Close()
+					var got []string
+					for rows.Next() {
+						var y string
+						require.NoError(t, rows.Scan(&y))
+						got = append(got, y)
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, tc.want, got)
+				})
+			}
+		})
+		t.Run("group preserves distinct empty enum ordinals", func(t *testing.T) {
+			exec(t, "create table year_empty_source(e enum('','3'))")
+			exec(t, "insert ignore into year_empty_source values(0),(1),(2),(null)")
+			exec(t, "create table year_empty_target(y year)")
+			exec(t, "insert into year_empty_target select e from year_empty_source group by e")
+			rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_empty_target order by y")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []sql.NullString
+			for rows.Next() {
+				var y sql.NullString
+				require.NoError(t, rows.Scan(&y))
+				got = append(got, y)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []sql.NullString{{}, {String: "0000", Valid: true}, {String: "2001", Valid: true}, {String: "2002", Valid: true}}, got)
+		})
+		t.Run("group canonicalizes ambiguous set display", func(t *testing.T) {
+			exec(t, "create table year_empty_set_source(s set('','x'))")
+			exec(t, "insert into year_empty_set_source values(1),(0),(2),(null)")
+			exec(t, "create table year_empty_set_target(y year)")
+			exec(t, "insert into year_empty_set_target select s from year_empty_set_source group by s")
+			rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_empty_set_target order by y")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []sql.NullString
+			for rows.Next() {
+				var y sql.NullString
+				require.NoError(t, rows.Scan(&y))
+				got = append(got, y)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []sql.NullString{{}, {String: "0000", Valid: true}, {String: "2002", Valid: true}}, got)
+		})
+	})
+	t.Run("prepared comparison retains parameter type", func(t *testing.T) {
+		for _, query := range []string{
+			"select count(*) from seed where e=?",
+			"select count(*) from (select e from seed) q where e=?",
+		} {
+			t.Run(query, func(t *testing.T) {
+				stmt, err := conn.PrepareContext(ctx, query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				for _, tc := range []struct {
+					value any
+					want  int
+				}{{int64(1), 1}, {"1", 0}, {"A", 1}, {"a", 1}, {int64(2), 1}, {nil, 0}} {
+					var count int
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&count), query)
+					require.Equal(t, tc.want, count, "%s parameter %#v", query, tc.value)
+				}
+			})
+		}
+	})
 	t.Run("grouped numeric conversion", func(t *testing.T) {
 		rows, err := conn.QueryContext(ctx, "select e+0 from seed group by e order by 1")
 		require.NoError(t, err)
@@ -372,6 +659,99 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.ErrorAs(t, err, &mysqlErr)
 		require.EqualValues(t, 1067, mysqlErr.Number)
 		require.Equal(t, []string{"Error 1067 Invalid default value for 'b'"}, warnings(t))
+	})
+	t.Run("set literal default validation", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		invalidDefault := func(statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1067, mysqlErr.Number)
+		}
+		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+			exec(t, "set sql_mode='"+mode+"'")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 'missing')")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 1)")
+			invalidDefault("create table set_invalid_default(s set('a','b') default '1')")
+		}
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_defaults(id int primary key, a set('x','1') default 1, b set('x','1') default '1', c set('a','b') default 'b,a', d set('x','1.9') default 1.9, e set('','1') default 1)")
+		exec(t, "insert into set_defaults(id) values(1)")
+		var a, b, c, d, e uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults where id=1").Scan(&a, &b, &c, &d, &e))
+		require.Equal(t, []uint64{1, 2, 3, 1, 1}, []uint64{a, b, c, d, e})
+		exec(t, "create table set_default_ctas_consistency(a set('x','1.9') default 1.9, b set('x','1.9') default '1.9', c set('','1') default 1) select 1 as id")
+		exec(t, "insert into set_default_ctas_consistency(id) values(2)")
+		for _, id := range []int{1, 2} {
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned) from set_default_ctas_consistency where id=?", id).Scan(&a, &b, &c))
+			require.Equal(t, []uint64{1, 2, 1}, []uint64{a, b, c}, "row %d", id)
+		}
+		exec(t, "create table if not exists set_defaults(s set('a','b') default 'missing')")
+		require.Equal(t, []string{"Note 1050 Table 'set_defaults' already exists"}, warnings(t))
+		invalidDefault("alter table set_defaults alter column c set default 'missing'")
+		invalidDefault("alter table set_defaults add column bad set('a','b') default 'missing'")
+		invalidDefault("alter table set_defaults modify column c set('a','b') default 'missing'")
+		exec(t, "insert into set_defaults(id) values(2)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(c as unsigned) from set_defaults where id=2").Scan(&c))
+		require.EqualValues(t, 3, c)
+		exec(t, "create table set_defaults_copy like set_defaults")
+		exec(t, "alter table set_defaults_copy algorithm=copy, add column note int")
+		exec(t, "insert into set_defaults_copy(id) values(3)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults_copy where id=3").Scan(&a, &b, &d, &e))
+		require.Equal(t, []uint64{1, 2, 1, 1}, []uint64{a, b, d, e})
+		members64 := func(first string) string {
+			members := []string{"'" + first + "'"}
+			for i := 1; i < 64; i++ {
+				members = append(members, fmt.Sprintf("'member%d'", i))
+			}
+			return "set(" + strings.Join(members, ",") + ")"
+		}
+		exec(t, "create table set_default_64(id int primary key, hi "+members64("9223372036854775808")+" default 9223372036854775808, all_bits "+members64("-1")+" default -1, dec_bits "+members64("9223372036854775808.0")+" default 9223372036854775808.0)")
+		exec(t, "insert into set_default_64(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "create table set_default_64_copy like set_default_64")
+		exec(t, "insert into set_default_64_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64_copy").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "create table set_default_quoted(id int primary key, s set('O''Brien','1') default 1)")
+		exec(t, "create table set_default_quoted_copy like set_default_quoted")
+		exec(t, "insert into set_default_quoted_copy(id) values(1)")
+		var label string
+		require.NoError(t, conn.QueryRowContext(ctx, "select s,cast(s as unsigned) from set_default_quoted_copy").Scan(&label, &a))
+		require.Equal(t, "O'Brien", label)
+		require.EqualValues(t, 1, a)
+		exec(t, `create table set_default_backslash(id int primary key, s set('a\b','1') default 1)`)
+		exec(t, `create table set_default_ctas_escaped(s set('a\b','1') default 1, q set('O''Brien','1') default 1) select 1 as id`)
+		exec(t, "insert into set_default_ctas_escaped(id) values(2)")
+		for _, id := range []int{1, 2} {
+			var quoted string
+			require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),q from set_default_ctas_escaped where id=?", id).Scan(&label, &quoted))
+			require.Equal(t, "615C62", label)
+			require.Equal(t, "O'Brien", quoted)
+		}
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_default_backslash_copy like set_default_backslash")
+		exec(t, "insert into set_default_backslash_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),cast(s as unsigned) from set_default_backslash_copy").Scan(&label, &a))
+		require.Equal(t, "615C62", label)
+		require.EqualValues(t, 1, a)
+		stmt, err := conn.PrepareContext(ctx, "create table set_prepared_default(s set('a','b') default 'missing')")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx)
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		exec(t, "set sql_mode=''")
+		invalidDefault("create table set_default_ctas(a enum('x','x'), b set('a','b') default 'missing') select 'a' as b, 'x' as a")
+		require.Equal(t, []string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}, warnings(t))
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_expression_default(s set('a','b') default ('missing'))")
+		_, err = conn.ExecContext(ctx, "insert into set_expression_default values()")
+		require.Error(t, err)
 	})
 	t.Run("duplicate enum numeric default", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
@@ -693,16 +1073,42 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "use pv_retry_b")
 		exec(t, "set sql_mode=''")
 
-		if fault.Enable() {
-			defer fault.Disable()
-		}
-		require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNNeedRetryError, "1:1::", "echo", 20, "mo_database", false))
-		defer func() {
-			_, err := fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNNeedRetryError)
-			assert.NoError(t, err)
-		}()
+		var connectionID uint32
+		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
+		provider, ok := c.RawService().(interface {
+			SessionMgr() *queryservice.SessionManager
+		})
+		require.True(t, ok)
+		manager := provider.SessionMgr()
+		require.NotNil(t, manager)
+		testing := moruntime.MustGetTestingContext(c.ServiceID())
+		previous := testing.GetAdjustLockResultFunc()
+		defer testing.SetAdjustLockResultFunc(previous)
+		var injected atomic.Bool
+		testing.SetAdjustLockResultFunc(func(txnID []byte, tableID uint64, result *pblock.Result) {
+			previous(txnID, tableID, result)
+			if tableID != catalog.MO_DATABASE_ID || injected.Load() {
+				return
+			}
+			for _, entry := range manager.GetAllSessions() {
+				ses, ok := entry.(*frontend.Session)
+				if !ok || ses.GetConnectionID() != connectionID {
+					continue
+				}
+				txn := ses.GetTxnHandler().GetTxn()
+				if txn == nil || !bytes.Equal(txn.Txn().ID, txnID) || !injected.CompareAndSwap(false, true) {
+					return
+				}
+				// Force one definition-change retry for this statement's catalog
+				// lock, without affecting concurrent background transactions.
+				result.HasConflict, result.HasPrevCommit, result.TableDefChanged = true, true, true
+				result.Timestamp = txn.SnapshotTS()
+				return
+			}
+		})
 		retriesBefore := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
 		exec(t, "execute pv_retry_stmt")
+		require.True(t, injected.Load(), "the prepared statement must reach the injected catalog lock")
 		require.GreaterOrEqual(t, testutil.ToFloat64(metricv2.TxnStatementRetryCounter), retriesBefore+1)
 
 		var value, dataType, currentDB string
@@ -912,17 +1318,17 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into enum_set_control values(1,'11','11')")
 		var nestedCast, length, concat, mixed int
 		require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(s as char) as unsigned),length(s)+0,cast(concat(s,'0') as unsigned),cast(concat(e,s,'0') as unsigned) from enum_set_control where id=1").Scan(&nestedCast, &length, &concat, &mixed))
-		require.Equal(t, []int{1, 1, 10, 1110}, []int{nestedCast, length, concat, mixed})
+		require.Equal(t, []int{11, 2, 110, 11110}, []int{nestedCast, length, concat, mixed})
 		stmt, err := conn.PrepareContext(ctx, "select cast(concat(s,?) as unsigned),s+length(s) from enum_set_control where id=1")
 		require.NoError(t, err)
 		defer stmt.Close()
 		for _, tc := range []struct {
 			suffix string
 			want   int
-		}{{"0", 10}, {"1", 11}} {
+		}{{"0", 110}, {"1", 111}} {
 			var result, sum int
 			require.NoError(t, stmt.QueryRowContext(ctx, tc.suffix).Scan(&result, &sum))
-			require.Equal(t, []int{tc.want, 2}, []int{result, sum})
+			require.Equal(t, []int{tc.want, 3}, []int{result, sum})
 		}
 	})
 	t.Run("persisted enum numeric contexts", func(t *testing.T) {
@@ -1538,14 +1944,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		assert.Equal(t, want, read(t, "bulk_dst"))
 
 		mk(t, "bulk_numeric", "enum('0x2','b','c','d','e','f','g','h','i','j')"+opt)
-		numeric := []witness{{1, "h", "68", 8}, {2, "0x2", "307832", 1}}
+		numeric := []witness{{1, "j", "6A", 10}, {2, "0x2", "307832", 1}}
 		exec(t, "insert into bulk_numeric values(1,'010 '),(2,'0x2 ')")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 		exec(t, "truncate table bulk_numeric")
 		exec(t, "load data inline format='csv', data='1,010 \n2,0x2 \n' into table bulk_numeric fields terminated by ','")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 
-		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,08 \n' into table bulk_numeric fields terminated by ','")
+		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,11 \n' into table bulk_numeric fields terminated by ','")
 		require.Error(t, err)
 		require.Equal(t, numeric, read(t, "bulk_numeric"), "an invalid ordinal rolls back the whole load")
 	})
@@ -1644,6 +2050,273 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
 	})
+	t.Run("enum projected assignment honors the result type", func(t *testing.T) {
+		exec(t, "create table enum_numeric_source(id int primary key,e enum('x','3'))")
+		exec(t, "insert into enum_numeric_source values(1,'3'),(2,null)")
+		exec(t, "create table enum_numeric_target(f float,d double,n decimal(10,2),i bigint,b bit(8),s varchar(20))")
+		for _, tc := range []struct {
+			name, expression, source string
+			want, wantBit            int64
+		}{
+			{"direct", "e", "enum_numeric_source where id=1", 2, 2},
+			{"derived", "e", "(select e from enum_numeric_source where id=1) q", 2, 2},
+			{"distinct", "e", "(select distinct e from enum_numeric_source where id=1) q", 2, 2},
+			{"grouped", "e", "enum_numeric_source where id=1 group by e", 2, 2},
+			{"grouped position", "e", "enum_numeric_source where id=1 group by 1", 2, 2},
+			{"grouped derived", "e", "(select e from enum_numeric_source where id=1 group by e) q", 2, 2},
+			{"grouped position derived", "e", "(select e from enum_numeric_source where id=1 group by 1) q", 2, 2},
+			{"grouped nested derived", "e", "(select e from (select e from enum_numeric_source where id=1 group by e) q1) q2", 2, 2},
+			{"text expression", "concat(e,'')", "enum_numeric_source where id=1", 3, 51},
+			{"two typed union branches", "e", "(select e from enum_numeric_source where id=1 union all select e from enum_numeric_source where id=1) q", 3, 51},
+			{"enum union null", "e", "(select e from enum_numeric_source where id=1 union all select null) q where e is not null", 2, 2},
+			{"typed intersect", "e", "(select e from enum_numeric_source where id=1 intersect select e from enum_numeric_source where id=1) q", 3, 51},
+			{"except null", "e", "(select e from enum_numeric_source where id=1 except select null) q", 2, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "truncate table enum_numeric_target")
+				project := strings.Repeat(tc.expression+",", 5) + "e"
+				exec(t, "insert into enum_numeric_target select "+project+" from "+tc.source)
+				var count, sumI, sumB int64
+				var sumF, sumD, sumN float64
+				var labels int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(f),sum(d),sum(n),sum(i),sum(cast(b as unsigned)),sum(case when s='3' then 1 else 0 end) from enum_numeric_target").Scan(&count, &sumF, &sumD, &sumN, &sumI, &sumB, &labels))
+				require.Positive(t, count)
+				require.Equal(t, []float64{float64(tc.want * count), float64(tc.want * count), float64(tc.want * count)}, []float64{sumF, sumD, sumN})
+				require.Equal(t, tc.want*count, sumI)
+				require.Equal(t, tc.wantBit*count, sumB)
+				require.EqualValues(t, count, labels)
+			})
+		}
+		exec(t, "truncate table enum_numeric_target")
+		exec(t, "insert into enum_numeric_target select e,e,e,e,e,e from enum_numeric_source")
+		var nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_numeric_target where f is null and d is null and n is null and i is null and b is null and s is null").Scan(&nulls))
+		require.Equal(t, 1, nulls)
+		exec(t, "create table enum_grouped_empty(e enum('','3'))")
+		exec(t, "insert ignore into enum_grouped_empty values(0),(1),(2),(null)")
+		exec(t, "create table enum_grouped_target(i bigint)")
+		exec(t, "insert into enum_grouped_target select e from enum_grouped_empty group by e")
+		var count, sum int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(i),sum(case when i is null then 1 else 0 end) from enum_grouped_target").Scan(&count, &sum, &nulls))
+		require.Equal(t, []int{4, 3, 1}, []int{count, sum, nulls})
+		exec(t, "create table enum_grouped_mixed(i bigint,d double,s varchar(20))")
+		exec(t, "insert into enum_grouped_mixed select e,e,e from (select e from enum_grouped_empty group by e) q")
+		var numericSum float64
+		var emptyLabels int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(i),sum(d),sum(case when i is null then 1 else 0 end),sum(case when s='' then 1 else 0 end) from enum_grouped_mixed").Scan(&count, &sum, &numericSum, &nulls, &emptyLabels))
+		require.Equal(t, []int{4, 3, 1, 2}, []int{count, sum, nulls, emptyLabels})
+		require.Equal(t, float64(3), numericSum)
+		exec(t, "create table enum_grouped_remap(i int,d double,e enum('3','x'),s varchar(20))")
+		exec(t, "insert into enum_grouped_remap select e,e,e,e from (select e from enum_numeric_source where id=1 group by e) q")
+		var i, position int
+		var d float64
+		var label, text string
+		require.NoError(t, conn.QueryRowContext(ctx, "select i,d,e+0,cast(e as char),s from enum_grouped_remap").Scan(&i, &d, &position, &label, &text))
+		require.Equal(t, []int{2, 1}, []int{i, position})
+		require.Equal(t, float64(2), d)
+		require.Equal(t, []string{"3", "3"}, []string{label, text})
+		exec(t, "create table enum_grouped_overflow(b bit(1),d double)")
+		_, err := conn.ExecContext(ctx, "insert into enum_grouped_overflow select e,e from (select e from enum_numeric_source where id=1 group by e) q")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_grouped_overflow").Scan(&count))
+		require.Zero(t, count)
+		exec(t, "create table enum_overflow_source(id int,e enum('x','3'))")
+		exec(t, "insert into enum_overflow_source values(1,'x'),(2,'3')")
+		exec(t, "create table enum_overflow_target(b bit(1))")
+		_, err = conn.ExecContext(ctx, "insert into enum_overflow_target select e from enum_overflow_source order by id")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_overflow_target").Scan(&count))
+		require.Zero(t, count, "a failed assignment must not retain an earlier row")
+	})
+	t.Run("alter enum to numeric preserves ordinals and rollback", func(t *testing.T) {
+		var sqlMode string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&sqlMode))
+		exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "set session sql_mode='"+strings.ReplaceAll(sqlMode, "'", "''")+"'")
+			assert.NoError(t, err)
+		}()
+		exec(t, "create table alter_enum_numeric(id int primary key,e enum('a','b'))")
+		exec(t, "insert into alter_enum_numeric values(1,'a'),(2,'b'),(3,null)")
+		exec(t, "alter table alter_enum_numeric modify e int")
+		var one, two, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=1 and e=1").Scan(&one))
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=2 and e=2").Scan(&two))
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=3 and e is null").Scan(&nulls))
+		require.Equal(t, []int{1, 1, 1}, []int{one, two, nulls})
+
+		members := make([]string, 128)
+		for i := range members {
+			members[i] = fmt.Sprintf("'v%03d'", i)
+		}
+		exec(t, "create table alter_enum_overflow(id int primary key,e enum("+strings.Join(members, ",")+"))")
+		exec(t, "insert into alter_enum_overflow values(1,1),(2,128)")
+		_, err := conn.ExecContext(ctx, "alter table alter_enum_overflow modify e tinyint")
+		require.Error(t, err)
+		require.Equal(t, []witness{{1, "v000", "76303030", 1}, {2, "v127", "76313237", 128}}, read(t, "alter_enum_overflow"), "failed ALTER must retain the original schema and values")
+	})
+	t.Run("enum empty member projected assignment", func(t *testing.T) {
+		exec(t, "create table enum_empty_source(id int primary key,e enum('','x','3'))")
+		exec(t, "insert ignore into enum_empty_source values(1,0),(2,1),(3,3),(4,null)")
+		exec(t, "create table enum_empty_target(id int primary key,n bigint)")
+		for _, source := range []string{
+			"select id,e from enum_empty_source",
+			"select id,e from (select id,e from enum_empty_source) q",
+		} {
+			exec(t, "truncate table enum_empty_target")
+			exec(t, "insert into enum_empty_target "+source)
+			var zeros, ones, threes, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(case when n=0 then 1 else 0 end),sum(case when n=1 then 1 else 0 end),sum(case when n=3 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from enum_empty_target").Scan(&zeros, &ones, &threes, &nulls))
+			require.Equal(t, []int{1, 1, 1, 1}, []int{zeros, ones, threes, nulls}, source)
+		}
+		exec(t, "create table enum_empty_distinct(n bigint)")
+		exec(t, "insert into enum_empty_distinct select e from (select distinct e from enum_empty_source) q")
+		var count, zeros, ones, threes, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=0 then 1 else 0 end),sum(case when n=1 then 1 else 0 end),sum(case when n=3 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from enum_empty_distinct").Scan(&count, &zeros, &ones, &threes, &nulls))
+		require.Equal(t, []int{4, 1, 1, 1, 1}, []int{count, zeros, ones, threes, nulls})
+		exec(t, "truncate table enum_empty_distinct")
+		const unionQuery = "select e from enum_empty_source union select null"
+		var selectedCount int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+unionQuery+") q").Scan(&selectedCount))
+		exec(t, "insert into enum_empty_distinct select e from ("+unionQuery+") q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_empty_distinct").Scan(&count))
+		require.Equal(t, selectedCount, count, "assignment must not alter UNION equality")
+	})
+	t.Run("boolean user variables retain ordinal semantics", func(t *testing.T) {
+		exec(t, "create table boolean_enum(id int primary key,e enum('1','x'))")
+		exec(t, "set @boolean_true=true,@boolean_false=false")
+		var yes, no int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @boolean_true,@boolean_false").Scan(&yes, &no))
+		require.Equal(t, []int{1, 0}, []int{yes, no})
+		exec(t, "insert ignore into boolean_enum values (1,@boolean_true),(2,@boolean_false)")
+		require.Equal(t, []witness{{1, "1", "31", 1}, {2, "", "", 0}}, read(t, "boolean_enum"))
+	})
+	conversionCases := []struct {
+		name, domain, expr, label string
+		ordinal                   int
+	}{
+		{"same", "enum('3','a','b')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 3},
+		{"reordered", "enum('b','a','3')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 1},
+		{"framed", "enum('2','a,b')", "cast_value_to_index('2#1:23:a,b',concat('a,','b'),1)", "a,b", 2},
+		{"binary", "enum('a','A') collate utf8mb4_bin", "cast_value_to_index('A,a','a',0,2)", "a", 1},
+	}
+	t.Run("conversion result through write projections", func(t *testing.T) {
+		for _, tc := range conversionCases {
+			for _, path := range []string{"ctas", "direct", "derived"} {
+				t.Run(tc.name+"/"+path, func(t *testing.T) {
+					table := "projection_" + tc.name + "_" + path
+					switch path {
+					case "ctas":
+						exec(t, "create table "+table+"(id int primary key,e "+tc.domain+" default ("+tc.expr+")) as select 1 as id")
+						exec(t, "insert into "+table+"(id) values(2)")
+					case "direct":
+						mk(t, table, tc.domain)
+						exec(t, "insert into "+table+" select 1,"+tc.expr)
+					case "derived":
+						mk(t, table, tc.domain)
+						exec(t, "insert into "+table+" select 1,value from (select "+tc.expr+" as value) q")
+					}
+					want := witness{1, tc.label, fmt.Sprintf("%X", tc.label), tc.ordinal}
+					rows := []witness{want}
+					if path == "ctas" {
+						want.id = 2
+						rows = append(rows, want)
+					}
+					require.Equal(t, rows, read(t, table))
+				})
+			}
+		}
+		t.Run("explicit string conversion", func(t *testing.T) {
+			var scalar string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast_value_to_index('3,a,b',concat('b',''))").Scan(&scalar))
+			require.Equal(t, "3", scalar)
+			mk(t, "projection_as_text", "enum('3','a','b')")
+			exec(t, "insert into projection_as_text select 1,cast(cast_value_to_index('3,a,b',concat('b','')) as char)")
+			require.Equal(t, []witness{{1, "3", "33", 1}}, read(t, "projection_as_text"))
+		})
+		t.Run("replace and update", func(t *testing.T) {
+			mk(t, "projection_replace", "enum('b','a','3')")
+			exec(t, "replace into projection_replace select 1,cast_value_to_index('3,a,b',concat('b',''))")
+			require.Equal(t, []witness{{1, "b", "62", 1}}, read(t, "projection_replace"))
+			exec(t, "update projection_replace set e='3' where id=1")
+			exec(t, "update projection_replace set e=cast_value_to_index('3,a,b',concat('b','')) where id=1")
+			require.Equal(t, []witness{{1, "b", "62", 1}}, read(t, "projection_replace"))
+		})
+		t.Run("source values remain row dependent", func(t *testing.T) {
+			exec(t, "create table projection_source(id int primary key,v varchar(8))")
+			exec(t, "insert into projection_source values (1,'b'),(2,'a'),(3,null)")
+			mk(t, "projection_variable", "enum('3','a','b')")
+			exec(t, "insert into projection_variable select id,cast_value_to_index('3,a,b',v) from projection_source")
+			require.Equal(t, []witness{{1, "b", "62", 3}, {2, "a", "61", 2}}, read(t, "projection_variable where e is not null"))
+			var isNull bool
+			require.NoError(t, conn.QueryRowContext(ctx, "select e is null from projection_variable where id=3").Scan(&isNull))
+			require.True(t, isNull)
+		})
+		t.Run("null and not-null target", func(t *testing.T) {
+			expr := "cast_value_to_index('3,a,b',cast(null as char))"
+			mk(t, "projection_nullable", "enum('3','a','b')")
+			exec(t, "insert into projection_nullable select 1,"+expr)
+			var null bool
+			require.NoError(t, conn.QueryRowContext(ctx, "select e is null from projection_nullable").Scan(&null))
+			require.True(t, null)
+			mk(t, "projection_required", "enum('3','a','b') not null")
+			_, err := conn.ExecContext(ctx, "insert into projection_required select 1,"+expr)
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_required").Scan(&count))
+			require.Zero(t, count)
+		})
+		t.Run("outer join preserves null extension", func(t *testing.T) {
+			selectSQL := "select l.id,r.e from (select 1 as id union all select 2 as id) l " +
+				"left join (select 1 as id,cast_value_to_index('3,a,b',concat('b','')) as e) r on l.id=r.id"
+			mk(t, "projection_outer", "enum('3','a','b')")
+			exec(t, "insert into projection_outer "+selectSQL)
+			var matched, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer where id=1 and e='b' and e+0=3").Scan(&matched))
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer where id=2 and e is null").Scan(&nulls))
+			require.Equal(t, []int{1, 1}, []int{matched, nulls})
+			mk(t, "projection_outer_required", "enum('3','a','b') not null")
+			_, err := conn.ExecContext(ctx, "insert into projection_outer_required "+selectSQL)
+			require.Error(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer_required").Scan(&matched))
+			require.Zero(t, matched)
+		})
+		t.Run("invalid source emits one warning", func(t *testing.T) {
+			mk(t, "projection_invalid", "enum('b','a','3')")
+			exec(t, "insert ignore into projection_invalid select 1,cast_value_to_index('3,a,b',concat('invalid',''))")
+			require.Len(t, warnings(t), 1)
+			require.Equal(t, []witness{{1, "", "", 0}}, read(t, "projection_invalid"))
+		})
+	})
+	t.Run("conversion result retains its assignment domain", func(t *testing.T) {
+		for _, tc := range conversionCases {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "create table converted_"+tc.name+"(id int primary key,e "+tc.domain+" default ("+tc.expr+"))")
+				exec(t, "insert into converted_"+tc.name+"(id) values(1)")
+				var label string
+				var ordinal int
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(e as char),e+0 from converted_"+tc.name).Scan(&label, &ordinal))
+				require.Equal(t, tc.label, label)
+				require.Equal(t, tc.ordinal, ordinal)
+			})
+		}
+		for _, tc := range conversionCases {
+			copy := "converted_" + tc.name + "_copy"
+			want := []witness{{1, tc.label, fmt.Sprintf("%X", tc.label), tc.ordinal}}
+			exec(t, "create table "+copy+" like converted_"+tc.name)
+			exec(t, "alter table "+copy+" algorithm=copy, add column extra int")
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, want, read(t, copy))
+			exec(t, "truncate table "+copy)
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, want, read(t, copy))
+		}
+
+		exec(t, "create table converted_invalid(id int primary key,e enum('b','a','3') default (cast_value_to_index('3,a,b',concat('invalid',''))))")
+		exec(t, "insert ignore into converted_invalid(id) values(1)")
+		require.Len(t, warnings(t), 1, "one evaluated invalid conversion produces one warning")
+		require.Equal(t, []witness{{1, "", "", 0}}, read(t, "converted_invalid"))
+	})
 	t.Run("case insensitive lookup unchanged", func(t *testing.T) {
 		mk(t, "ci_dst", "enum('a','Other') character set utf8mb4 collate utf8mb4_general_ci")
 		exec(t, "insert into ci_dst values(1,'A'),(2,'oThEr')")
@@ -1725,9 +2398,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "checkpoint_restored"))
 	})
 	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
-		for _, tc := range []struct{ name, options, fragment string }{
-			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`"},
-			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`"},
+		for _, tc := range []struct{ name, options, fragment, wantErr string }{
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM CHARACTER SET latin1"},
 		} {
 			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
 			var name, ddl string
@@ -1737,7 +2410,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			exec(t, "create table "+tc.name+"_copy like "+tc.name)
 			for _, table := range []string{tc.name, tc.name + "_replayed", tc.name + "_copy"} {
 				_, err := conn.ExecContext(ctx, "alter table "+table+" add e enum('a')")
-				require.Error(t, err, table+" must reject an unsupported inherited ENUM default")
+				require.ErrorContains(t, err, tc.wantErr, table+" must reject an unsupported inherited ENUM default")
 				exec(t, "alter table "+table+" add e enum('A','a') collate utf8mb4_bin")
 			}
 		}
@@ -1766,9 +2439,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		ctx = reopenCtx
 		connect(t)
 		exec(t, "use enum_validation_32824")
-		for _, table := range []string{"unsupported_collation", "unsupported_collation_replayed", "unsupported_collation_copy", "unsupported_charset"} {
-			_, err := conn.ExecContext(ctx, "alter table "+table+" add another enum('a')")
-			require.Error(t, err, table+" must retain its unsupported default after restart")
+		for _, tc := range []struct{ table, wantErr string }{
+			{"unsupported_collation", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_replayed", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_copy", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "ENUM CHARACTER SET latin1"},
+		} {
+			_, err := conn.ExecContext(ctx, "alter table "+tc.table+" add another enum('a')")
+			require.ErrorContains(t, err, tc.wantErr, tc.table+" must retain its unsupported default after restart")
 		}
 		exec(t, "alter table inherited_ci add column after_restart enum('Alpha','Other')")
 		exec(t, "insert into inherited_ci(id,e,after_restart) values(2,'alpha','other')")

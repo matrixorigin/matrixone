@@ -3398,6 +3398,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	}
 
 	var astSelect *tree.Select
+	var selectBindCtx *BindContext
 	switch selectImpl := astRows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -3435,6 +3436,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		astSelect = astRows
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3446,6 +3448,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 		astSelect = selectImpl.Select
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		lastNodeID, err = builder.bindSelect(astSelect, subCtx, false)
 		if err != nil {
@@ -3498,6 +3501,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	var distinctInputs map[int32]struct{}
 	for i, column := range insertColumns {
 		colIdx := tableDef.Name2ColIndex[column]
+		target := tableDef.Cols[colIdx].Typ
 		projExpr := &plan.Expr{
 			Typ: lastNode.ProjectList[i].Typ,
 			Expr: &plan.Expr_Col{
@@ -3507,55 +3511,12 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 				},
 			},
 		}
-		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) {
-			if distinctInputs == nil {
-				distinctInputs = builder.distinctInputNodes(lastNodeID)
-			}
-			var sourceDomain *plan.Type
-			compatibleSource := func(display *Expr) bool {
-				if !isEnumDisplayValueExpr(display) {
-					return false
-				}
-				typ := &display.GetF().Args[1].Typ
-				if sourceDomain == nil {
-					sourceDomain = typ
-					return true
-				}
-				return sameTypeMemberDomain(sourceDomain, typ)
-			}
-			// DISTINCT groups the whole input projection. A hidden ordinal can
-			// cross it only when the source display uniquely determines storage.
-			// Set operations other than UNION ALL keep their existing barrier.
-			crossesDistinct := false
-			acceptNode := func(node *plan.Node, _ int32) bool {
-				if _, isDistinctInput := distinctInputs[node.NodeId]; isDistinctInput {
-					crossesDistinct = true
-				}
-				switch node.NodeType {
-				case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL,
-					plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
-					return false
-				default:
-					return true
-				}
-			}
-			if builder.isProjectedDisplayValueExpr(projExpr, compatibleSource, true, acceptNode, nil) {
-				var boundary *distinctSpecialStorage
-				if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
-					boundary = &distinctSpecialStorage{inputs: distinctInputs, enumType: sourceDomain}
-				}
-				raw, ok, materializeErr := builder.materializeProjectedMySQLSpecialStorage(projExpr, nil, boundary)
-				if materializeErr != nil {
-					return 0, nil, nil, materializeErr
-				}
-				if !ok {
-					return 0, nil, nil, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven ENUM storage projection")
-				}
-				projExpr = raw
-			}
+		projExpr, err = builder.projectedEnumForAssignment(projExpr, target, selectBindCtx, int32(i), lastNodeID, &distinctInputs)
+		if err != nil {
+			return 0, nil, nil, err
 		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, lastNode.ProjectList[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -3577,13 +3538,19 @@ func isNumericAssignmentTarget(typ Type) bool {
 	return makeTypeByPlan2Type(typ).IsNumeric()
 }
 
+// YEAR consumes a direct ENUM ordinal or SET bitmap, but is not itself a
+// numeric inference target for prepared expressions.
+func usesMySQLSpecialStorageOnAssignment(typ Type) bool {
+	return typ.Id == int32(types.T_year) || isNumericAssignmentTarget(typ)
+}
+
 func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef) []Type {
-	// only numeric targets may seed the numeric assignment context; a zero
-	// Type keeps the projection binder on the default binding path
+	// Seed only assignment domains needing special source binding; a zero
+	// Type keeps the projection binder on the default binding path.
 	targets := make([]Type, len(insertColumns))
 	for i, column := range insertColumns {
 		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if isNumericAssignmentTarget(typ) {
+		if usesMySQLSpecialStorageOnAssignment(typ) {
 			targets[i] = typ
 		}
 	}
@@ -3928,7 +3895,7 @@ func (builder *QueryBuilder) buildValueScan(
 			}
 			for _, r := range stmt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
-					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(builder.GetContext(), nv, col.Typ)
+					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
 						return 0, err
 					}

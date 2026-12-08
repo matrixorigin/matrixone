@@ -18,14 +18,46 @@ import (
 	"container/list"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 type cachedStatement struct {
-	stmt       tree.Statement
-	plan       *plan.Plan
-	indexStats []indexPrefixDependency
+	stmt                   tree.Statement
+	plan                   *plan.Plan
+	indexStats             []indexPrefixDependency
+	userVarTypes           []userVariableTypeDependency
+	connectionCollation    uint8
+	hasConnectionCollation bool
+}
+
+// A cached plan retains only the type information that influenced binding;
+// variable values remain owned by the session and are resolved at execution.
+type userVariableTypeDependency struct {
+	name      string
+	valueType types.Type
+	exists    bool
+}
+
+// Check at statement execution, not only at cache lookup: an earlier
+// statement in the same request can change a variable's type.
+func (cwft *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
+	for _, dep := range cwft.userVarTypes {
+		value, err := cwft.ses.GetUserDefinedVar(dep.name)
+		exists := err == nil
+		if exists != dep.exists || exists && value.Type != dep.valueType {
+			return true
+		}
+	}
+	if cwft.hasConnectionCollation {
+		value, err := cwft.ses.GetSessionSysVar("collation_connection")
+		name, ok := value.(string)
+		if err != nil || !ok || types.TextCollationForName(name) != cwft.connectionCollation {
+			return true
+		}
+	}
+	return false
 }
 
 type cachedPlan struct {
@@ -99,7 +131,10 @@ func (ses *Session) cacheExecutedPlans(sql string, cws []ComputationWrapper, pro
 	entry := &cachedPlan{sql: sql, protocolVersion: protocolVersion, statements: make([]cachedStatement, len(cws))}
 	for i, cw := range cws {
 		tcw := cw.(*TxnComputationWrapper)
-		entry.statements[i] = cachedStatement{stmt: tcw.stmt, plan: tcw.plan, indexStats: tcw.indexStats}
+		entry.statements[i] = cachedStatement{
+			stmt: tcw.stmt, plan: tcw.plan, indexStats: tcw.indexStats, userVarTypes: tcw.userVarTypes,
+			connectionCollation: tcw.connectionCollation, hasConnectionCollation: tcw.hasConnectionCollation,
+		}
 		tcw.stmtBorrowed = true
 	}
 	pc.cache(entry)
@@ -113,12 +148,13 @@ func (cp *cachedPlan) refresh(cws []ComputationWrapper, protocolVersion int64) {
 	}
 	for i, cw := range cws {
 		slot := &cp.statements[i]
-		if len(slot.indexStats) == 0 || slot.plan == cw.Plan() {
+		if (len(slot.indexStats) == 0 && len(slot.userVarTypes) == 0 && !slot.hasConnectionCollation) || slot.plan == cw.Plan() {
 			continue
 		}
 		tcw, ok := cw.(*TxnComputationWrapper)
 		if ok && tcw.stmtBorrowed && tcw.stmt == slot.stmt && tcw.protocolVersion == protocolVersion && checkNodeCanCache(tcw.plan) {
-			slot.plan, slot.indexStats = tcw.plan, tcw.indexStats
+			slot.plan, slot.indexStats, slot.userVarTypes = tcw.plan, tcw.indexStats, tcw.userVarTypes
+			slot.connectionCollation, slot.hasConnectionCollation = tcw.connectionCollation, tcw.hasConnectionCollation
 		}
 	}
 }

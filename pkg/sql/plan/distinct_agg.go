@@ -55,6 +55,11 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) {
 	}
 
 	if node.NodeType == plan.Node_AGG {
+		// This rewrite rebuilds the group list; retain the original operator
+		// when its logical payload has a different physical equality key.
+		if len(node.GroupByHashKey) != 0 {
+			return
+		}
 
 		for _, flag := range node.GroupingFlag {
 			if !flag {

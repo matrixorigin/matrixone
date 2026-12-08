@@ -1171,14 +1171,6 @@ func (t *enumAssignmentTarget) at(row uint64) error {
 	return nil
 }
 
-func (t *enumAssignmentTarget) parse(label string, ignore bool) (types.Enum, error) {
-	ordinal, err := t.lookup.Parse(label)
-	if err != nil && ignore {
-		return 0, nil
-	}
-	return ordinal, err
-}
-
 func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	var target enumAssignmentTarget
 	if err := target.init(ivecs, length); err != nil {
@@ -1187,7 +1179,7 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	rs := vector.MustFunctionResult[types.Enum](result)
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
 	paramKind := ivecs[1].GetPrepareParamKind()
-	ignore := statementIgnore(proc)
+	warnings, allowAdjustment := enumAssignmentWarnings(proc)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
 			return err
@@ -1196,24 +1188,69 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 		null = null || target.null || selectList.Contains(i)
 		var ordinal types.Enum
 		if !null {
-			var err error
+			var invalid bool
 			input := functionUtil.QuickBytesToStr(value)
-			if paramKind != vector.PrepareParamNone {
+			if !paramKind.IsString() {
 				number, parseErr := preparedEnumSetNumber(input, paramKind)
 				if parseErr != nil || number > types.MaxEnumLen {
-					err = moerr.NewOutOfRangeNoCtx("ENUM", input)
+					invalid = true
 				} else {
 					members, _, domainErr := target.domain.get(i)
 					if domainErr != nil {
 						return domainErr
 					}
-					ordinal, err = members.ParseValue(uint16(number))
+					if !members.ValidOrdinal(number) {
+						invalid = true
+					} else {
+						ordinal = types.Enum(number)
+					}
 				}
 			} else {
-				ordinal, err = target.parse(input, ignore)
+				var ok bool
+				ordinal, ok = target.lookup.TryParse(input)
+				invalid = !ok
 			}
-			if err != nil && !ignore {
-				return err
+			if invalid {
+				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+					return err
+				}
+				ordinal = 0
+			}
+		}
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// castReleasedValueToIndex executes the two- and three-argument expressions
+// persisted by 4.2.9. Their numeric strings used Go's base-0 interpretation;
+// newly bound assignments use the four-argument overload instead. Check the
+// full ordinal before narrowing so an overflowing old default cannot wrap.
+func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	rs := vector.MustFunctionResult[types.Enum](result)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	warnings, allowAdjustment := enumAssignmentWarnings(proc)
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := target.at(i); err != nil {
+			return err
+		}
+		value, null := values.GetStrValue(i)
+		null = null || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null {
+			input := functionUtil.QuickBytesToStr(value)
+			var ok bool
+			ordinal, ok = target.lookup.TryParseReleased(input)
+			if !ok {
+				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+					return err
+				}
 			}
 		}
 		if err := rs.Append(ordinal, null); err != nil {
@@ -1237,7 +1274,7 @@ func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	}
 	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
 	rs := vector.MustFunctionResult[types.Enum](result)
-	ignore := statementIgnore(proc)
+	warnings, allowAdjustment := enumAssignmentWarnings(proc)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
 			return err
@@ -1254,9 +1291,13 @@ func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 			if err != nil {
 				return err
 			}
-			ordinal, err = target.parse(label, ignore)
-			if err != nil {
-				return err
+			var ok bool
+			ordinal, ok = target.lookup.TryParse(label)
+			if !ok {
+				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, label); err != nil {
+					return err
+				}
+				ordinal = 0
 			}
 		}
 		if err := rs.Append(ordinal, null); err != nil {
@@ -1287,6 +1328,12 @@ func EnumDisplayToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrap
 		}
 	}
 	for i := uint64(0); i < uint64(length); i++ {
+		if selectList.Contains(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
 		members, domainNull, err := domain.get(i)
 		if err != nil {
 			return err
@@ -1333,36 +1380,85 @@ func shouldIndexEnumDomain(members types.EnumMembers, rows int) bool {
 
 // CastIndexValueToIndex checks a numeric input against the actual member count.
 func CastIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return castNumericToEnum[uint16](ivecs, result, proc, length, selectList)
+}
+
+func castNumericToEnum[T uint16 | int64 | uint64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Enum](result)
 	var domain enumDomainParameter
 	if err := domain.init(ivecs, length); err != nil {
 		return err
 	}
-	values := vector.GenerateFunctionFixedTypeParameter[uint16](ivecs[1])
+	values := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
+	warnings, allowAdjustment := enumAssignmentWarnings(proc)
 	for i := uint64(0); i < uint64(length); i++ {
 		members, domainNull, err := domain.get(i)
 		if err != nil {
 			return err
 		}
 		value, valueNull := values.GetValue(i)
-		if domainNull || valueNull {
+		if domainNull || valueNull || selectList.Contains(i) {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 			continue
 		}
-		index, err := members.ParseValue(value)
-		if err != nil {
-			if !statementIgnore(proc) {
-				return err
-			}
-			index = 0
+		var index types.Enum
+		// All valid ENUM ordinals fit exactly in float64. Comparing before
+		// conversion avoids wraparound, overflow, and rounding fractional input.
+		if numeric := float64(value); numeric >= 1 && numeric < float64(len(members)+1) {
+			index = types.Enum(numeric)
+		} else if err := RecordEnumTruncation(proc, warnings, allowAdjustment, value); err != nil {
+			return err
 		}
 		if err := rs.Append(index, false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func enumAssignmentWarnings(proc *process.Process) (*process.WarningDiagnosticBatch, bool) {
+	if proc == nil || proc.Base == nil {
+		return nil, false
+	}
+	warnings := proc.GetWarningDiagnosticBatch()
+	if warnings != nil || statementIgnore(proc) {
+		return warnings, true
+	}
+	if profile := proc.GetStmtProfile(); profile != nil {
+		stmt, query, _ := profile.GetStatementRuntimeProfile()
+		if (query == "DML" || stmt == "Create Table" || stmt == "Alter Table") && !isStrictSqlMode(proc) {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// RecordEnumTruncation is shared by assignment expressions and LOAD DATA.
+// Message formatting and copying happen only for a retained warning or error.
+func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagnosticBatch, allowAdjustment bool, value any) error {
+	if allowAdjustment && warnings == nil {
+		return nil
+	}
+	message := func() string {
+		text, ok := value.(string)
+		if !ok {
+			text = fmt.Sprint(value)
+		}
+		return fmt.Sprintf("Data truncated for ENUM value %q", process.BoundWarningMessage(text))
+	}
+	if allowAdjustment {
+		if warnings != nil {
+			warnings.AddWarning(moerr.WARN_DATA_TRUNCATED, message)
+		}
+		return nil
+	}
+	ctx := context.Background()
+	if proc != nil && proc.Ctx != nil {
+		ctx = proc.Ctx
+	}
+	return moerr.NewEnumSetValueTruncated(ctx, message())
 }
 
 // set("a","b","c") -> CastSetIndexToValue(3) -> "a,b"
@@ -1413,7 +1509,7 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 
 		definition := functionUtil.QuickBytesToStr(typeSet)
 		input := functionUtil.QuickBytesToStr(setValue)
-		if paramKind != vector.PrepareParamNone {
+		if !paramKind.IsString() {
 			bits, err := preparedEnumSetNumber(input, paramKind)
 			if err != nil {
 				if !ignore {
@@ -1469,19 +1565,29 @@ func preparedEnumSetNumber(input string, kind vector.PrepareParamKind) (uint64, 
 		if err != nil {
 			return 0, err
 		}
-		const signedLimit = 1 << 63
-		switch {
-		case math.IsNaN(number):
+		bits, ok := EnumSetFloatToUint64(number)
+		if !ok {
 			return 0, moerr.NewInvalidInputNoCtxf("invalid numeric ENUM or SET assignment %q", input)
-		case number >= signedLimit:
-			return math.MaxInt64, nil
-		case number <= -signedLimit:
-			return signedLimit, nil
-		default:
-			return uint64(int64(number)), nil
 		}
+		return bits, nil
 	default:
 		return 0, moerr.NewInvalidInputNoCtx("unsupported numeric ENUM or SET parameter kind")
+	}
+}
+
+// EnumSetFloatToUint64 truncates a numeric ENUM/SET value to the signed
+// 64-bit range and retains its bits; NaN has no valid integer representation.
+func EnumSetFloatToUint64(number float64) (uint64, bool) {
+	const signedLimit = 1 << 63
+	switch {
+	case math.IsNaN(number):
+		return 0, false
+	case number >= signedLimit:
+		return math.MaxInt64, true
+	case number <= -signedLimit:
+		return signedLimit, true
+	default:
+		return uint64(int64(number)), true
 	}
 }
 

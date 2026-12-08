@@ -324,6 +324,8 @@ func foldVarExprsInExprInPlace(expr *plan.Expr, proc *process.Process) (bool, er
 		if lit == nil {
 			return false, nil
 		}
+		lit.IsBin = vec.GetIsBin()
+		lit.RuntimeParameterKind = uint32(vec.GetPrepareParamKind())
 		expr.Expr = &plan.Expr_Lit{Lit: lit}
 		return true, nil
 	}
