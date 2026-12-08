@@ -118,6 +118,38 @@ func TestExtractRowFromVectorNarrowVec(t *testing.T) {
 	}
 }
 
+func TestColumnSlicesYearAndInt16(t *testing.T) {
+	mp := mpool.MustNewZero()
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(types.T_year.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_int16.ToType())
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.MoYear(2024), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.MoYear(0), true, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], int16(-7), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], int16(3), false, mp))
+
+	ctx := context.Background()
+	slices := &ColumnSlices{ctx: ctx, dataSet: bat, colIdx2SliceIdx: make([]int, 2)}
+	defer slices.Close()
+	require.NoError(t, convertBatchToSlices(ctx, nil, bat, slices))
+	year, err := slices.GetInt64(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(2024), year)
+	unsignedYear, err := slices.GetUint64(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2024), unsignedYear)
+	value, err := slices.GetInt64(0, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(-7), value)
+
+	row := make([]any, 2)
+	require.NoError(t, extractRowFromEveryVector2(ctx, nil, bat, 0, row, false, slices))
+	require.Equal(t, []any{types.MoYear(2024), int16(-7)}, row)
+	require.NoError(t, extractRowFromEveryVector2(ctx, nil, bat, 1, row, false, slices))
+	require.Equal(t, []any{nil, int16(3)}, row)
+}
+
 func BenchmarkName(b *testing.B) {
 
 	mp := mpool.MustNewZero()

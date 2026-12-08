@@ -162,6 +162,19 @@ func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"x,y,z", "x,y,z", "x,y,z"}, nil),
 		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{99, 4, 1}, []bool{false, false, true}),
 	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3, 4, 0}, []bool{false, false, true}), CastSetIndexValueToIndex)
+	run("set signed values retain declared bits", []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"x,y,z", "x,y,z", "x,y,z"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, 2, 1}, []bool{false, false, true}),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{7, 2, 0}, []bool{false, false, true}), castNumericToSet[int64])
+	run("set mapping keeps empty and valid members", []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,", "a,", "a,"}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{3, 1, 1}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{",a,5", ",a,5", ",a,5"}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{3, 2, 0}, []bool{false, false, true}), castSetToSet)
+	run("set fractional values retain declared bits", []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"x,y,z", "x,y,z", "x,y,z"}, nil),
+		NewFunctionTestInput(types.T_float64.ToType(), []float64{-1.9, 2.9, 1}, []bool{false, false, true}),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{7, 2, 0}, []bool{false, false, true}), castNumericToSet[float64])
 
 	require.False(t, statementIgnore(nil))
 }

@@ -1853,6 +1853,8 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.Equal(t, original, read(t, "dup"))
 		exec(t, "insert into dup values(1,1,1),(2,2,2) on duplicate key update e=values(incoming)")
 		require.Equal(t, want, read(t, "dup"))
+		exec(t, "insert into dup values(1,1,1) on duplicate key update e=if(id=1,incoming,incoming)")
+		require.Equal(t, want, read(t, "dup"))
 		exec(t, "insert into dup values(1,1,2),(2,2,1) on duplicate key update incoming=values(incoming), e=incoming")
 		require.Equal(t, original, read(t, "dup"))
 
@@ -2190,6 +2192,503 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.Equal(t, []int{1, 0}, []int{yes, no})
 		exec(t, "insert ignore into boolean_enum values (1,@boolean_true),(2,@boolean_false)")
 		require.Equal(t, []witness{{1, "1", "31", 1}, {2, "", "", 0}}, read(t, "boolean_enum"))
+	})
+	for _, kind := range []string{"set", "enum"} {
+		t.Run(kind+" assignment to numeric and string columns", func(t *testing.T) {
+			table := kind + "_numeric_assignment"
+			exec(t, "create table "+table+"(id int primary key, s "+kind+"('x','3'), f float, d double, n decimal(10,2), i bigint, b bit(8), tm time, v varchar(20))")
+			exec(t, "insert into "+table+"(id,s) values(1,'3')")
+			exec(t, "insert into "+table+"(id,s) values(1,'x') on duplicate key update f=s,d=s,n=s,i=s,b=s,tm=s,v=s")
+			var f, d, n float64
+			var i, b int64
+			var tm, v string
+			require.NoError(t, conn.QueryRowContext(ctx, "select f,d,n,i,cast(b as unsigned),cast(tm as char),v from "+table+" where id=1").Scan(&f, &d, &n, &i, &b, &tm, &v))
+			require.Equal(t, []float64{2, 2, 2}, []float64{f, d, n})
+			require.EqualValues(t, 2, i)
+			require.EqualValues(t, 2, b)
+			require.Equal(t, "00:00:03", tm)
+			require.Equal(t, "3", v)
+			exec(t, "insert into "+table+"(id,s) values(1,'x') on duplicate key update d=concat(s,'')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select d from "+table+" where id=1").Scan(&d))
+			require.EqualValues(t, 3, d, "an explicit string expression uses its text value")
+
+			yearTable := kind + "_year_assignment"
+			exec(t, "create table "+yearTable+"(id int primary key,s "+kind+"('x','2020'),y year)")
+			exec(t, "insert into "+yearTable+"(id,s) values(1,'2020')")
+			exec(t, "insert into "+yearTable+"(id,s) values(1,'x') on duplicate key update y=concat(s,'')")
+			var year int
+			require.NoError(t, conn.QueryRowContext(ctx, "select y from "+yearTable+" where id=1").Scan(&year))
+			require.Equal(t, 2020, year, "string expressions must use the member label when assigning YEAR")
+			stmt, err := conn.PrepareContext(ctx, "select y from "+yearTable+" where id=?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			require.NoError(t, stmt.QueryRowContext(ctx, 1).Scan(&year))
+			require.Equal(t, 2020, year)
+		})
+	}
+	t.Run("set projection to numeric and string columns", func(t *testing.T) {
+		exec(t, "create table set_projection_source(s set('x','3'))")
+		exec(t, "insert into set_projection_source values('3')")
+		exec(t, "create table set_numeric_projection(f float,d double,n decimal(10,2),i bigint,b bit(8),tm time,v varchar(20))")
+		exec(t, "insert into set_numeric_projection select s,s,s,s,s,s,s from set_projection_source")
+		var f, d, n float64
+		var i, b int64
+		var tm, v string
+		require.NoError(t, conn.QueryRowContext(ctx, "select f,d,n,i,cast(b as unsigned),cast(tm as char),v from set_numeric_projection").Scan(&f, &d, &n, &i, &b, &tm, &v))
+		require.Equal(t, []float64{2, 2, 2}, []float64{f, d, n})
+		require.EqualValues(t, 2, i)
+		require.EqualValues(t, 2, b)
+		require.Equal(t, "00:00:03", tm)
+		require.Equal(t, "3", v)
+		exec(t, "create table set_union_projection(d double,i bigint,v varchar(20))")
+		exec(t, "create table set_projection_other(s set('3','x'))")
+		exec(t, "insert into set_projection_other values('3')")
+		for _, tc := range []struct {
+			name, query        string
+			value, rows, nulls int
+		}{
+			{"derived", "select s from (select s from set_projection_source) q", 2, 1, 0},
+			{"union all", "select s from set_projection_source union all select s from set_projection_source", 3, 2, 0},
+			{"different domains", "select s from set_projection_source union all select s from set_projection_other", 3, 2, 0},
+			{"union", "select s from set_projection_source union select s from set_projection_source", 3, 1, 0},
+			{"intersect", "select s from set_projection_source intersect select s from set_projection_source", 3, 1, 0},
+			{"minus", "select s from set_projection_source minus select s from set_projection_source where false", 3, 1, 0},
+			{"untyped null", "select s from set_projection_source union all select null", 2, 2, 1},
+			{"untyped null first", "select null as s union all select s from set_projection_source", 2, 2, 1},
+			{"typed null", "select s from set_projection_source union all select cast(null as char)", 3, 2, 1},
+			{"text", "select s from set_projection_source union all select cast('3' as char)", 3, 2, 0},
+			{"explicit cast", "select cast(s as char) as s from set_projection_source", 3, 1, 0},
+			{"distinct explicit cast", "select distinct cast(s as char) as s from set_projection_source", 3, 1, 0},
+			{"distinct of union", "select distinct s from (select s from set_projection_source union all select s from set_projection_source) q", 3, 1, 0},
+			{"nested", "select s from (select s from set_projection_source union all select s from set_projection_source) q union all select null", 3, 3, 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var selected float64
+				var cast uint64
+				require.NoError(t, conn.QueryRowContext(ctx, "select s+0,cast(s as unsigned) from ("+tc.query+") q where s is not null limit 1").Scan(&selected, &cast))
+				require.EqualValues(t, tc.value, selected)
+				require.EqualValues(t, tc.value, cast)
+				exec(t, "truncate table set_union_projection")
+				exec(t, "insert into set_union_projection select s,s,s from ("+tc.query+") q")
+				var rows, matches, nulls int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when d=? and i=? and v='3' then 1 else 0 end),sum(case when d is null and i is null and v is null then 1 else 0 end) from set_union_projection", tc.value, tc.value).Scan(&rows, &matches, &nulls))
+				require.Equal(t, []int{tc.rows, tc.rows - tc.nulls, tc.nulls}, []int{rows, matches, nulls})
+			})
+		}
+		exec(t, "create table set_mixed_union(a double,b double)")
+		exec(t, "insert into set_mixed_union select a,b from (select s as a,s as b from set_projection_source union all select s,null from set_projection_source) q")
+		var mixed, mixedNull int
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(case when a=3 and b=2 then 1 else 0 end),sum(case when a=3 and b is null then 1 else 0 end) from set_mixed_union").Scan(&mixed, &mixedNull))
+		require.Equal(t, []int{1, 1}, []int{mixed, mixedNull})
+
+		exec(t, "create table set_invalid_union_source(s set('x','3'))")
+		exec(t, "insert into set_invalid_union_source values('3'),('x')")
+		exec(t, "create table set_invalid_union_target(n bigint)")
+		exec(t, "insert into set_invalid_union_target values(99)")
+		_, err := conn.ExecContext(ctx, "insert into set_invalid_union_target select s from (select s from set_invalid_union_source union all select s from set_invalid_union_source) q")
+		require.ErrorContains(t, err, "invalid argument cast", "an invalid string must not be treated as a SET bitmap")
+		var remaining int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_invalid_union_target where n=99").Scan(&remaining))
+		require.Equal(t, 1, remaining)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_invalid_union_target").Scan(&remaining))
+		require.Equal(t, 1, remaining, "the failed statement must not insert partial results")
+
+		exec(t, "create table set_nullable_projection(d double)")
+		exec(t, "insert into set_nullable_projection select s from (select s from set_projection_source union all select null) q")
+		var count, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(d),sum(case when d is null then 1 else 0 end) from set_nullable_projection").Scan(&count, &d, &nulls))
+		require.Equal(t, 2, count)
+		require.EqualValues(t, 2, d)
+		require.Equal(t, 1, nulls)
+		exec(t, "create table set_distinct_projection(d double)")
+		exec(t, "insert into set_distinct_projection select s from (select distinct s from set_projection_source) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select d from set_distinct_projection").Scan(&d))
+		require.EqualValues(t, 2, d)
+		exec(t, "create table set_empty_projection_source(s set('','x'))")
+		exec(t, "insert into set_empty_projection_source values(0),(1),(2),(null)")
+		var distinctEmpty uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from (select distinct s from set_empty_projection_source where cast(s as char)='') q").Scan(&distinctEmpty))
+		require.Zero(t, distinctEmpty, "DISTINCT compares display values before recovering the bitmap")
+		var orderedBitmap uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from (select s from set_empty_projection_source where cast(s as unsigned)=2 order by cast(s as char) limit 1) q").Scan(&orderedBitmap))
+		require.EqualValues(t, 2, orderedBitmap, "ordering must preserve the projected SET domain")
+		exec(t, "create table set_empty_projection(d bigint)")
+		exec(t, "insert into set_empty_projection select s from (select s from set_empty_projection_source union all select null) q")
+		var ones, twos, zeroes int
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(case when d=0 then 1 else 0 end),sum(case when d=1 then 1 else 0 end),sum(case when d=2 then 1 else 0 end),sum(case when d is null then 1 else 0 end) from set_empty_projection").Scan(&zeroes, &ones, &twos, &nulls))
+		require.Equal(t, []int{1, 1, 1, 2}, []int{zeroes, ones, twos, nulls})
+		exec(t, "truncate table set_empty_projection")
+		exec(t, "insert into set_empty_projection select s from (select distinct s from set_empty_projection_source) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(case when d=0 then 1 else 0 end),sum(case when d=2 then 1 else 0 end),sum(case when d is null then 1 else 0 end) from set_empty_projection").Scan(&zeroes, &twos, &nulls))
+		require.Equal(t, []int{1, 1, 1}, []int{zeroes, twos, nulls})
+		exec(t, "truncate table set_empty_projection")
+		exec(t, "insert into set_empty_projection select s from (select distinct s from set_empty_projection_source union all select null) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when d=0 then 1 else 0 end),sum(case when d=2 then 1 else 0 end),sum(case when d is null then 1 else 0 end) from set_empty_projection").Scan(&count, &zeroes, &twos, &nulls))
+		require.Equal(t, []int{4, 1, 1, 2}, []int{count, zeroes, twos, nulls})
+		exec(t, "truncate table set_empty_projection")
+		var selectedCount int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from (select s from set_empty_projection_source union select null) q").Scan(&selectedCount))
+		exec(t, "insert into set_empty_projection select s from (select s from set_empty_projection_source union select null) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when d=0 then 1 else 0 end),sum(case when d=2 then 1 else 0 end),sum(case when d is null then 1 else 0 end) from set_empty_projection").Scan(&count, &zeroes, &twos, &nulls))
+		require.Equal(t, 3, selectedCount)
+		require.Equal(t, []int{selectedCount, 1, 1, 1}, []int{count, zeroes, twos, nulls}, "assignment must not change UNION equality")
+		exec(t, "create table set_empty_copy_result(s set('','x'))")
+		exec(t, "insert into set_empty_copy_result select s from (select s from set_empty_projection_source union select null) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=0 then 1 else 0 end),sum(case when cast(s as unsigned)=2 then 1 else 0 end),sum(case when s is null then 1 else 0 end) from set_empty_copy_result").Scan(&count, &zeroes, &twos, &nulls))
+		require.Equal(t, []int{selectedCount, 1, 1, 1}, []int{count, zeroes, twos, nulls})
+		for _, tc := range []struct {
+			name, query string
+			want        int
+		}{
+			{"minus", "select s from set_empty_projection_source minus select null", 2},
+			{"intersect", "select s from set_empty_projection_source intersect select null", 1},
+			{"nested", "select s from (select s from set_empty_projection_source union select null) q union all select null", 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "truncate table set_empty_projection")
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+tc.query+") q").Scan(&selectedCount))
+				exec(t, "insert into set_empty_projection select s from ("+tc.query+") q")
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_empty_projection").Scan(&count))
+				require.Equal(t, tc.want, selectedCount)
+				require.Equal(t, selectedCount, count)
+			})
+		}
+		const nestedEquality = "select s from set_empty_projection_source union all select s from set_empty_projection_source intersect select s from set_empty_projection_source"
+		exec(t, "create table set_nested_equality(s varchar(20))")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+nestedEquality+") q").Scan(&selectedCount))
+		exec(t, "insert into set_nested_equality select s from ("+nestedEquality+") q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_nested_equality").Scan(&count))
+		require.Equal(t, selectedCount, count, "a nested equality operation must see the original keys")
+		exec(t, "create table set_nested_source(a set('','x'),b set('','y'))")
+		exec(t, "insert into set_nested_source values(0,1),(1,0),(2,2),(null,null)")
+		exec(t, "create table set_nested_target(a varchar(20),b varchar(20))")
+		const nestedColumns = "select a,b from set_nested_source union all select a,b from set_nested_source intersect select a,b from set_nested_source"
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+nestedColumns+") q").Scan(&selectedCount))
+		exec(t, "insert into set_nested_target select a,b from ("+nestedColumns+") q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_nested_target").Scan(&count))
+		require.Equal(t, selectedCount, count, "multiple projected bitmaps must share the same equality boundary")
+	})
+	t.Run("grouped SET projection to numeric and string columns", func(t *testing.T) {
+		exec(t, "create table set_grouped_source(s set('x','3'))")
+		exec(t, "insert into set_grouped_source values('3'),('3'),(null)")
+		exec(t, "create table set_grouped_target(n double,v varchar(20))")
+		for _, group := range []string{"s", "1"} {
+			exec(t, "truncate table set_grouped_target")
+			exec(t, "insert into set_grouped_target select s,concat(s,'') from set_grouped_source group by "+group)
+			var count, matches, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=2 and v='3' then 1 else 0 end),sum(case when n is null and v is null then 1 else 0 end) from set_grouped_target").Scan(&count, &matches, &nulls))
+			require.Equal(t, []int{2, 1, 1}, []int{count, matches, nulls}, group)
+		}
+		exec(t, "create table set_grouped_copy(s set('x','3'))")
+		exec(t, "insert into set_grouped_copy select s from set_grouped_source group by s")
+		var copied, copiedValue, copiedNull int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=2 then 1 else 0 end),sum(case when s is null then 1 else 0 end) from set_grouped_copy").Scan(&copied, &copiedValue, &copiedNull))
+		require.Equal(t, []int{2, 1, 1}, []int{copied, copiedValue, copiedNull})
+		exec(t, "create table set_grouped_remap(s set('3','x'))")
+		exec(t, "insert into set_grouped_remap select s from set_grouped_source group by s")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=1 then 1 else 0 end),sum(case when s is null then 1 else 0 end) from set_grouped_remap").Scan(&copied, &copiedValue, &copiedNull))
+		require.Equal(t, []int{2, 1, 1}, []int{copied, copiedValue, copiedNull})
+		exec(t, "create table set_grouped_empty(s set('','x'))")
+		exec(t, "insert into set_grouped_empty values(0),(1),(2),(null)")
+		for _, group := range []string{"s", "1"} {
+			exec(t, "truncate table set_grouped_target")
+			exec(t, "insert into set_grouped_target(n) select s from set_grouped_empty group by "+group)
+			var count, zeroes, twos, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=0 then 1 else 0 end),sum(case when n=2 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from set_grouped_target").Scan(&count, &zeroes, &twos, &nulls))
+			require.Equal(t, []int{3, 1, 1, 1}, []int{count, zeroes, twos, nulls}, group)
+		}
+		exec(t, "create table set_grouped_empty_copy(s set('','x'))")
+		exec(t, "insert into set_grouped_empty_copy select s from set_grouped_empty group by s")
+		var count, zeroes, twos, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=0 then 1 else 0 end),sum(case when cast(s as unsigned)=2 then 1 else 0 end),sum(case when s is null then 1 else 0 end) from set_grouped_empty_copy").Scan(&count, &zeroes, &twos, &nulls))
+		require.Equal(t, []int{3, 1, 1, 1}, []int{count, zeroes, twos, nulls})
+		exec(t, "truncate table set_grouped_empty_copy")
+		exec(t, "insert into set_grouped_empty_copy select s from (select s from set_grouped_empty group by s) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=0 then 1 else 0 end),sum(case when cast(s as unsigned)=2 then 1 else 0 end),sum(case when s is null then 1 else 0 end) from set_grouped_empty_copy").Scan(&count, &zeroes, &twos, &nulls))
+		require.Equal(t, []int{3, 1, 1, 1}, []int{count, zeroes, twos, nulls})
+	})
+	t.Run("grouped SET through set operations", func(t *testing.T) {
+		exec(t, "create table set_group_union_source(s set('x','3'))")
+		exec(t, "insert into set_group_union_source values('3'),('3'),(null)")
+		exec(t, "create table set_group_union_target(n double)")
+		for _, tc := range []struct {
+			name, query                string
+			count, bitmap, text, nulls int
+		}{
+			{"union all null", "select s from (select s from set_group_union_source group by s union all select null) q", 3, 1, 0, 2},
+			{"null first", "select s from (select null as s union all select s from set_group_union_source group by s) q", 3, 1, 0, 2},
+			{"nested null", "select s from (select s from (select s from set_group_union_source group by s union all select null) q union all select null) r", 4, 1, 0, 3},
+			{"union distinct null", "select s from (select s from set_group_union_source group by s union select null) q", 2, 1, 0, 1},
+			{"two SET inputs", "select s from (select s from set_group_union_source group by s union all select s from set_group_union_source group by s) q", 4, 0, 2, 2},
+			{"grouped and ungrouped SET", "select s from (select s from set_group_union_source group by s union all select s from set_group_union_source) q", 5, 0, 3, 2},
+			{"typed null", "select s from (select s from set_group_union_source group by s union all select cast(null as char)) q", 3, 0, 1, 2},
+			{"rollup", "select s from set_group_union_source group by s with rollup", 3, 1, 0, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "truncate table set_group_union_target")
+				exec(t, "insert into set_group_union_target "+tc.query)
+				var count, bitmap, text, nulls int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=2 then 1 else 0 end),sum(case when n=3 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from set_group_union_target").Scan(&count, &bitmap, &text, &nulls))
+				require.Equal(t, []int{tc.count, tc.bitmap, tc.text, tc.nulls}, []int{count, bitmap, text, nulls})
+			})
+		}
+		exec(t, "create table set_group_union_reordered(s set('3','x'), y year)")
+		exec(t, "insert into set_group_union_reordered select s,s from (select s from set_group_union_source group by s union all select null) q")
+		var count, mapped, year, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when cast(s as unsigned)=1 then 1 else 0 end),sum(case when y=2002 then 1 else 0 end),sum(case when s is null and y is null then 1 else 0 end) from set_group_union_reordered").Scan(&count, &mapped, &year, &nulls))
+		require.Equal(t, []int{3, 1, 1, 2}, []int{count, mapped, year, nulls})
+
+		exec(t, "create table set_group_union_empty(s set('','x'))")
+		exec(t, "insert into set_group_union_empty values(0),(1),(2),(null)")
+		exec(t, "truncate table set_group_union_target")
+		exec(t, "insert into set_group_union_target select s from (select s from set_group_union_empty group by s union all select null) q")
+		var zero, two int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=0 then 1 else 0 end),sum(case when n=2 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from set_group_union_target").Scan(&count, &zero, &two, &nulls))
+		require.Equal(t, []int{4, 1, 1, 2}, []int{count, zero, two, nulls})
+	})
+	t.Run("set numeric assignments", func(t *testing.T) {
+		exec(t, "create table set_numeric_inputs(id int primary key,s set('a','b','c'))")
+		exec(t, "insert into set_numeric_inputs values(1,1.9),(2,2.9)")
+		exec(t, "insert into set_numeric_inputs select 3,2.9")
+		exec(t, "insert into set_numeric_inputs values(1,'a') on duplicate key update s=5.9")
+		exec(t, "update set_numeric_inputs set s=3.9 where id=2")
+		exec(t, "create table set_numeric_source(id int,n double)")
+		exec(t, "insert into set_numeric_source values(4,6.9)")
+		exec(t, "insert into set_numeric_inputs select id,n from set_numeric_source")
+		_, err := conn.ExecContext(ctx, "update set_numeric_inputs set s=-1.9 where id=4")
+		require.Error(t, err)
+		exec(t, "insert ignore into set_numeric_inputs values(5,-1.9)")
+		rows, err := conn.QueryContext(ctx, "select id,cast(s as unsigned) from set_numeric_inputs order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		var values [][2]int
+		for rows.Next() {
+			var pair [2]int
+			require.NoError(t, rows.Scan(&pair[0], &pair[1]))
+			values = append(values, pair)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, [][2]int{{1, 5}, {2, 3}, {3, 2}, {4, 6}, {5, 7}}, values)
+	})
+	t.Run("set assignment uses its member domain", func(t *testing.T) {
+		exec(t, "create table set_assignment(id int primary key, s set('a','b','c'), s2 set('c','b','a'), key ix_s(s))")
+		exec(t, "insert into set_assignment values(1,'a','c')")
+		check := func(want string, bits int64) {
+			t.Helper()
+			var value sql.NullString
+			var gotBits sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select s,cast(s as unsigned) from set_assignment where id=1").Scan(&value, &gotBits))
+			require.Equal(t, sql.NullString{String: want, Valid: true}, value)
+			require.Equal(t, sql.NullInt64{Int64: bits, Valid: true}, gotBits)
+		}
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s='b,c'")
+		check("b,c", 6)
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s=s2")
+		check("c", 4)
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s=if(id=1,s2,s2)")
+		check("c", 4)
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s=concat(s2,'')")
+		check("c", 4)
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s=s2+1")
+		check("b", 2)
+		exec(t, "insert into set_assignment values(1,'a','c') on duplicate key update s=values(s2)")
+		check("c", 4)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_assignment force index(ix_s) where s='c'").Scan(&count))
+		require.Equal(t, 1, count)
+
+		stmt, err := conn.PrepareContext(ctx, "insert into set_assignment values(1,'a','c') on duplicate key update s=?")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx, "a,c")
+		require.NoError(t, err)
+		check("a,c", 5)
+		_, err = stmt.ExecContext(ctx, int64(2))
+		require.NoError(t, err)
+		check("b", 2)
+		_, err = stmt.ExecContext(ctx, "missing")
+		require.Error(t, err)
+		check("b", 2)
+		_, err = stmt.ExecContext(ctx, nil)
+		require.NoError(t, err)
+		var isNull bool
+		require.NoError(t, conn.QueryRowContext(ctx, "select s is null from set_assignment where id=1").Scan(&isNull))
+		require.True(t, isNull)
+
+		insertStmt, err := conn.PrepareContext(ctx, "insert into set_assignment(id,s) values(?,?)")
+		require.NoError(t, err)
+		defer insertStmt.Close()
+		_, err = insertStmt.ExecContext(ctx, 2, 1.9)
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=2").Scan(&count))
+		require.Equal(t, 1, count)
+		_, err = insertStmt.ExecContext(ctx, 3, "a,c")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=3").Scan(&count))
+		require.Equal(t, 5, count)
+		_, err = insertStmt.ExecContext(ctx, 4, -1.9)
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_assignment where id=4").Scan(&count))
+		require.Zero(t, count)
+		selectStmt, err := conn.PrepareContext(ctx, "insert into set_assignment(id,s) select ?,?")
+		require.NoError(t, err)
+		defer selectStmt.Close()
+		_, err = selectStmt.ExecContext(ctx, 5, 1.9)
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=5").Scan(&count))
+		require.Equal(t, 1, count)
+		_, err = selectStmt.ExecContext(ctx, 6, "a,c")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=6").Scan(&count))
+		require.Equal(t, 5, count)
+		_, err = selectStmt.ExecContext(ctx, 7, -1.9)
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_assignment where id=7").Scan(&count))
+		require.Zero(t, count)
+		derivedStmt, err := conn.PrepareContext(ctx, "insert into set_assignment(id,s) select id,s from (select ? as id, ? as s) q")
+		require.NoError(t, err)
+		defer derivedStmt.Close()
+		_, err = derivedStmt.ExecContext(ctx, 8, 1.9)
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=8").Scan(&count))
+		require.Equal(t, 1, count)
+		_, err = derivedStmt.ExecContext(ctx, 9, "a,c")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=9").Scan(&count))
+		require.Equal(t, 5, count)
+		emptyStmt, err := conn.PrepareContext(ctx, "insert into set_assignment(id,s) select ?,? where false")
+		require.NoError(t, err)
+		defer emptyStmt.Close()
+		_, err = emptyStmt.ExecContext(ctx, 10, "missing")
+		require.NoError(t, err, "an assignment must not fail if the SELECT produces no rows")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_assignment where id=10").Scan(&count))
+		require.Zero(t, count)
+		exec(t, "create table set_param_expression(id int primary key,s set('a','1.9'))")
+		for id, expression := range []string{"concat(?, '')", "cast(? as char)"} {
+			func() {
+				stmt, err := conn.PrepareContext(ctx, "insert into set_param_expression select ?,"+expression)
+				require.NoError(t, err)
+				defer stmt.Close()
+				_, err = stmt.ExecContext(ctx, id+1, 1.9)
+				require.NoError(t, err)
+			}()
+		}
+		rows, err := conn.QueryContext(ctx, "select cast(s as unsigned) from set_param_expression order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		seen := 0
+		for rows.Next() {
+			require.NoError(t, rows.Scan(&count))
+			require.Equal(t, 2, count, "explicit text expressions use the label")
+			seen++
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, 2, seen)
+		updateStmt, err := conn.PrepareContext(ctx, "update set_assignment set s=? where id=2")
+		require.NoError(t, err)
+		defer updateStmt.Close()
+		_, err = updateStmt.ExecContext(ctx, 5.9)
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=2").Scan(&count))
+		require.Equal(t, 5, count)
+		_, err = updateStmt.ExecContext(ctx, -1.9)
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_assignment where id=2").Scan(&count))
+		require.Equal(t, 5, count)
+	})
+	t.Run("prepared special assignment preserves projected nulls", func(t *testing.T) {
+		exec(t, "create table special_outer_source(id int primary key)")
+		exec(t, "insert into special_outer_source values(1),(2)")
+		exec(t, "create table special_outer_target(id int primary key,s set('a','1.9'),e enum('a','1.9'))")
+		for _, query := range []struct {
+			name, sql   string
+			numericWant int64
+		}{
+			{"outer join", "insert into special_outer_target select l.id,r.v,r.v from special_outer_source l left join (select ? as v) r on l.id=1", 1},
+			{"union null", "insert into special_outer_target select id,v,v from (select 1 as id,? as v union all select 2,null) q", 1},
+			{"union typed null", "insert into special_outer_target select id,v,v from (select 1 as id,? as v union all select 2,cast(null as char)) q", 2},
+		} {
+			t.Run(query.name, func(t *testing.T) {
+				stmt, err := conn.PrepareContext(ctx, query.sql)
+				require.NoError(t, err)
+				defer stmt.Close()
+				prepared := stmt
+				for _, tc := range []struct {
+					name  string
+					value any
+					want  sql.NullInt64
+				}{
+					{"numeric", 1.9, sql.NullInt64{Int64: query.numericWant, Valid: true}},
+					{"text", "1.9", sql.NullInt64{Int64: 2, Valid: true}},
+					{"null", nil, sql.NullInt64{}},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						exec(t, "truncate table special_outer_target")
+						_, err := prepared.ExecContext(ctx, tc.value)
+						require.NoError(t, err)
+						var s, e sql.NullInt64
+						require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned),e+0 from special_outer_target where id=1").Scan(&s, &e))
+						require.Equal(t, []sql.NullInt64{tc.want, tc.want}, []sql.NullInt64{s, e})
+						require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned),e+0 from special_outer_target where id=2").Scan(&s, &e))
+						require.Equal(t, []sql.NullInt64{{}, {}}, []sql.NullInt64{s, e})
+					})
+				}
+			})
+		}
+		exec(t, "truncate table special_outer_target")
+		stmt, err := conn.PrepareContext(ctx, "insert into special_outer_target select 1,cast(? as char),cast(? as char)")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx, 1.9, 1.9)
+		require.NoError(t, err)
+		var s, e int64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned),e+0 from special_outer_target where id=1").Scan(&s, &e))
+		require.Equal(t, []int64{2, 2}, []int64{s, e}, "an explicit string cast retains string semantics")
+	})
+	t.Run("set empty member assignment", func(t *testing.T) {
+		exec(t, "create table set_empty_assignment(id int primary key, a set('','x'), same_set set('','x'), reordered_set set('x',''))")
+		exec(t, "insert into set_empty_assignment values(1,1,0,2)")
+		exec(t, "insert into set_empty_assignment values(1,1,0,2) on duplicate key update same_set=a,reordered_set=a")
+		var same, reordered int64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(same_set as unsigned),cast(reordered_set as unsigned) from set_empty_assignment").Scan(&same, &reordered))
+		require.Equal(t, []int64{1, 2}, []int64{same, reordered})
+		exec(t, "update set_empty_assignment set a=3 where id=1")
+		exec(t, "update set_empty_assignment set same_set=a,reordered_set=a where id=1")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(same_set as unsigned),cast(reordered_set as unsigned) from set_empty_assignment").Scan(&same, &reordered))
+		require.Equal(t, []int64{3, 3}, []int64{same, reordered})
+		exec(t, "insert into set_empty_assignment values(2,1,0,0)")
+		exec(t, "create table set_empty_copy(id int primary key,a set('','x'),b set('x',''))")
+		exec(t, "insert into set_empty_copy select id,a,a from set_empty_assignment")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned) from set_empty_copy where id=2").Scan(&same, &reordered))
+		require.Equal(t, []int64{1, 2}, []int64{same, reordered})
+		exec(t, "insert into set_empty_copy select id+2,a,a from (select id,a from set_empty_assignment where id=2) q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned) from set_empty_copy where id=4").Scan(&same, &reordered))
+		require.Equal(t, []int64{1, 2}, []int64{same, reordered})
+		exec(t, "insert into set_empty_copy select 5,concat(a,''),concat(a,'') from set_empty_assignment where id=2")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned) from set_empty_copy where id=5").Scan(&same, &reordered))
+		require.Equal(t, []int64{0, 0}, []int64{same, reordered})
+	})
+	t.Run("set numeric member assignment", func(t *testing.T) {
+		exec(t, "create table set_numeric_member(id int primary key,dst set('a','b','c'),src set('5','a'))")
+		exec(t, "insert into set_numeric_member values(1,'b','5,a')")
+		_, err := conn.ExecContext(ctx, "insert into set_numeric_member values(1,'a','a') on duplicate key update dst=src")
+		require.Error(t, err, "an unmatched member named 5 is not a numeric bitmap")
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(dst as unsigned) from set_numeric_member where id=1").Scan(&count))
+		require.Equal(t, 2, count)
+		exec(t, "create table set_numeric_copy(dst set('a','b','c'))")
+		exec(t, "insert ignore into set_numeric_copy select src from set_numeric_member")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(dst as unsigned) from set_numeric_copy").Scan(&count))
+		require.Equal(t, 1, count)
+	})
+	t.Run("set assignment failure rolls back index", func(t *testing.T) {
+		exec(t, "create table set_invalid_domain(id int primary key, dst set('a','b'), src set('a','missing'), key ix_dst(dst))")
+		exec(t, "insert into set_invalid_domain values(1,'b','a'),(2,'b','missing')")
+		_, err := conn.ExecContext(ctx, "insert into set_invalid_domain values(1,'a','a'),(2,'a','a') on duplicate key update dst=src")
+		require.Error(t, err)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_invalid_domain force index(ix_dst) where dst='b'").Scan(&count))
+		require.Equal(t, 2, count, "the failing assignment must roll back both rows and their index entries")
 	})
 	conversionCases := []struct {
 		name, domain, expr, label string

@@ -3531,11 +3531,10 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 }
 
 // isNumericAssignmentTarget reports whether a DML target column type may seed the
-// numeric assignment context. A non-numeric target keeps the default binding path,
-// because InferNumericParameterType falls back to float64 for a non-numeric outer
-// type and would otherwise mistype a bare prepared parameter.
+// numeric assignment context. SET accepts both labels and numeric bitmaps, so
+// its physical uint64 representation must not impose a numeric context.
 func isNumericAssignmentTarget(typ Type) bool {
-	return makeTypeByPlan2Type(typ).IsNumeric()
+	return !isSetPlanType(&typ) && makeTypeByPlan2Type(typ).IsNumeric()
 }
 
 // YEAR consumes a direct ENUM ordinal or SET bitmap, but is not itself a
@@ -3924,8 +3923,15 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				} else {
 					valueBinder := binder
+					if isSetPlanType(&col.Typ) {
+						// A SET accepts both numeric bitmaps and member names; do not
+						// coerce its input to the physical uint64 type while binding.
+						valueBinder = funcBinder
+					}
 					boundWithNumericContext := false
-					if isNumericAssignmentTarget(col.Typ) {
+					if builder.isPreparedSpecialAssignmentParam(col.Typ, r[i]) {
+						valueBinder = funcBinder
+					} else if isNumericAssignmentTarget(col.Typ) {
 						if builder.isPrepareStatement {
 							// Analyze prepared functions with the target-free binder. The
 							// explicit numeric context below supplies the assignment domain only
@@ -3969,12 +3975,7 @@ func (builder *QueryBuilder) buildValueScan(
 							return 0, err
 						}
 					}
-					if isSetPlanType(&col.Typ) {
-						defExpr, err = funcCastForSetType(builder.GetContext(), defExpr, col.Typ)
-						if err != nil {
-							return 0, err
-						}
-					} else if isGeometryPlanType(&col.Typ) {
+					if isGeometryPlanType(&col.Typ) {
 						defExpr, err = funcCastForGeometryType(builder.GetContext(), defExpr, col.Typ)
 						if err != nil {
 							return 0, err

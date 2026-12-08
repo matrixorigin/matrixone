@@ -5369,13 +5369,16 @@ func appendCastBeforeExprWithOverload(
 }
 
 func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType Type) (*Expr, bool, error) {
-	if isSetDisplayValueExpr(expr) && types.T(toType.Id).IsInteger() && !isSetPlanType(&toType) {
-		// SET columns are wrapped with cast_set_index_to_value during column
-		// binding so ordinary projections expose their labels. Integer casts
-		// require the stored bitmap instead; casting the label is both incorrect
-		// and lossy for SET definitions that contain an empty member.
-		if bitmap, ok := storedSetBitmapExpr(expr); ok {
-			return bitmap, false, nil
+	if isEnumOrSetDisplayValueExpr(expr) && isNumericAssignmentTarget(toType) {
+		// Column binding wraps ENUM/SET storage for display. Numeric casts
+		// consume the stored ordinal or bitmap rather than the member label.
+		if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
+			if raw.Typ.Id == int32(types.T_enum) && toType.Id == int32(types.T_bit) {
+				// BIT has no direct ENUM cast overload.
+				converted, err := appendCastBeforeExpr(ctx, raw, Type{Id: int32(types.T_uint64)})
+				return converted, false, err
+			}
+			return raw, false, nil
 		}
 	}
 	if toType.Id != int32(types.T_json) {
