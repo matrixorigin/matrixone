@@ -26,7 +26,7 @@ import (
 // Rebind a private AST so PREPARE and retries always infer the current schema.
 func bindHiveAlias(ctx CompilerContext, stmt *tree.CreateTable) (*tree.CreateTable, error) {
 	ref := *stmt.Param.HiveTable
-	c, err := hivecatalog.Resolve(ctx.GetProcess(), ref.Catalog)
+	c, err := hivecatalog.Resolve(ctx.GetContext(), ctx.GetProcess(), ref.Catalog)
 	if err != nil {
 		return nil, err
 	}

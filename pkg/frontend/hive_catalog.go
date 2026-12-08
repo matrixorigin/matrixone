@@ -56,10 +56,11 @@ func handleCreateHiveCatalog(ctx context.Context, ses *Session, stmt *tree.Creat
 	// The unique tenant-local name serializes concurrent CREATE. A duplicate
 	// must preserve the original endpoint, administrator, and storage binding.
 	sql := fmt.Sprintf("insert into mo_catalog.mo_hive_catalogs(name,metastore_uri,storage_stage) values (%s,%s,%s)", sqlquote.String(string(stmt.Name)), sqlquote.String(uri), sqlquote.String(stage))
-	if stmt.IfNotExists {
-		sql += " on duplicate key update name=values(name)"
+	err := bh.Exec(ctx, sql)
+	if stmt.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
+		return nil
 	}
-	return bh.Exec(ctx, sql)
+	return err
 }
 
 func handleDropHiveCatalog(ctx context.Context, ses *Session, stmt *tree.DropHiveCatalog) (err error) {
@@ -88,7 +89,7 @@ func handleShowHiveMetadata(execCtx *ExecCtx, ses *Session, stmt *tree.ShowHiveM
 	if stmt.Catalog == "" {
 		return showIcebergQuery(ctx, ses, "select name,metastore_uri,storage_stage from mo_catalog.mo_hive_catalogs order by name", []icebergShowColumn{{"catalog", defines.MYSQL_TYPE_VARCHAR}, {"metastore_uri", defines.MYSQL_TYPE_VARCHAR}, {"storage_stage", defines.MYSQL_TYPE_VARCHAR}})
 	}
-	c, err := hivecatalog.Resolve(execCtx.proc, string(stmt.Catalog))
+	c, err := hivecatalog.Resolve(ctx, execCtx.proc, string(stmt.Catalog))
 	if err != nil {
 		return err
 	}
