@@ -14,7 +14,10 @@
 
 package statsinfo
 
-import "math"
+import (
+	"bytes"
+	"math"
+)
 
 const DefaultEvalSize = 1024
 
@@ -72,6 +75,10 @@ func (s *ShuffleRange) UpdateString(zmmin []byte, zmmax []byte, rowCount int64, 
 	if len(zmmax) > 8 {
 		zmmax = zmmax[:8]
 	}
+	// Callers can widen a zone map in place while collecting other objects.
+	// Keep the original prefixes until Eval consumes them.
+	zmmin = bytes.Clone(zmmin)
+	zmmax = bytes.Clone(zmmax)
 	if s.Sz == 0 {
 		s.Sz = rowCount
 		s.Flags = make([]bool, 256)
