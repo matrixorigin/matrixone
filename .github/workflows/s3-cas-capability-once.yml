@@ -1,0 +1,38 @@
+name: Isolated S3 atomic write capability probe
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/s3-cas-capability-once.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == 'd9fdb55810725f39ae8afe19913994f9e89fce75'
+    name: Isolated atomic-write probe (${{ matrix.location }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - location: github-hosted
+            label: ubuntu-latest
+          - location: shanghai
+            label: amd64-mo-shanghai-8c16g
+    runs-on: ${{ matrix.label }}
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/s3_cas_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Test conditional writes and clean up only this probe's object
+        env:
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/s3_cas_once.py
