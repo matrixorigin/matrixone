@@ -38,11 +38,32 @@
 // zero-extension. MUST match mo_decode_uint in croaring.c and rawIntToUint64 in
 // Go so the build and probe sides map a value to the same bit.
 static inline uint64_t mo_cbm_decode(const unsigned char *p, size_t elemsz) {
-  uint64_t x = 0;
-  for (size_t b = 0; b < elemsz && b < 8; b++) {
-    x |= ((uint64_t)p[b]) << (8 * b);
+  switch (elemsz) {
+  case 1:
+    return p[0];
+  case 2: {
+    uint16_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
   }
-  return x;
+  case 4: {
+    uint32_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+  }
+  case 8: {
+    uint64_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+  }
+  default: {
+    uint64_t x = 0;
+    for (size_t b = 0; b < elemsz && b < 8; b++) {
+      x |= ((uint64_t)p[b]) << (8 * b);
+    }
+    return x;
+  }
+  }
 }
 
 int mo_cbitmap_build_fixed(const void *key, size_t len, size_t elemsz,
@@ -101,12 +122,22 @@ int mo_cbitmap_build_fixed(const void *key, size_t len, size_t elemsz,
     }
   }
 
-  // Pass 2: set a bit per non-null value, offset by base.
+  // Pass 2: set a bit per non-null value, offset by base. Bits of the same word
+  // are or-ed in a register and stored once per word.
   if (elemsz != 0 && f->words) {
+    uint64_t cur = 0, acc = 0;
     for (size_t i = 0, j = 0; i < nitem && j < len; i++, j += elemsz) {
       if (nullmap && bitmap_test((uint64_t *)nullmap, i)) continue;
-      bitmap_set(f->words, mo_cbm_decode(p + j, elemsz) - base);
+      uint64_t pos = mo_cbm_decode(p + j, elemsz) - base;
+      uint64_t idx = bitmap_pos2idx(pos);
+      if (idx != cur) {
+        f->words[cur] |= acc;
+        cur = idx;
+        acc = 0;
+      }
+      acc |= bitmap_pos2mask(pos);
     }
+    if (acc) f->words[cur] |= acc;
   }
   *out = f;
   return MO_CBITMAP_OK;
@@ -134,24 +165,62 @@ int mo_cbitmap_create(uint64_t base, uint64_t nbits, void **out) {
   return MO_CBITMAP_OK;
 }
 
+// MO_CBM_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T to f
+// after checking that every one lies in [base, base + nbits). Bits of the same
+// word are or-ed in a register and stored once per word.
+#define MO_CBM_DEFINE_ADD(T, NAME)                                               \
+  static int NAME(mo_cbitmap_t *f, const unsigned char *data, size_t nitem,      \
+                  uint64_t *nulls) {                                             \
+    uint64_t lo = UINT64_MAX, hi = 0;                                            \
+    for (size_t i = 0; i < nitem; i++) {                                         \
+      if (nulls && bitmap_test(nulls, i)) continue;                              \
+      T x;                                                                       \
+      memcpy(&x, data + i * sizeof(T), sizeof(T));                               \
+      lo = (uint64_t)x < lo ? (uint64_t)x : lo;                                  \
+      hi = (uint64_t)x > hi ? (uint64_t)x : hi;                                  \
+    }                                                                            \
+    if (lo <= hi && (lo < f->base || hi - f->base >= f->nbits))                  \
+      return MO_CBITMAP_RANGE_TOO_LARGE;                                         \
+    uint64_t cur = 0, acc = 0;                                                   \
+    for (size_t i = 0; i < nitem; i++) {                                         \
+      if (nulls && bitmap_test(nulls, i)) continue;                              \
+      T x;                                                                       \
+      memcpy(&x, data + i * sizeof(T), sizeof(T));                               \
+      uint64_t pos = (uint64_t)x - f->base;                                      \
+      if (bitmap_pos2idx(pos) != cur) {                                          \
+        f->words[cur] |= acc;                                                    \
+        cur = bitmap_pos2idx(pos);                                               \
+        acc = 0;                                                                 \
+      }                                                                          \
+      acc |= bitmap_pos2mask(pos);                                               \
+    }                                                                            \
+    if (acc) f->words[cur] |= acc;                                               \
+    return MO_CBITMAP_OK;                                                        \
+  }
+
+MO_CBM_DEFINE_ADD(uint8_t, mo_cbm_add_u8)
+MO_CBM_DEFINE_ADD(uint16_t, mo_cbm_add_u16)
+MO_CBM_DEFINE_ADD(uint32_t, mo_cbm_add_u32)
+MO_CBM_DEFINE_ADD(uint64_t, mo_cbm_add_u64)
+
 int mo_cbitmap_add_fixed(void *filter, const void *key, size_t len, size_t elemsz,
                          size_t nitem, const void *nullmap, size_t nullmaplen) {
   if (!filter || (elemsz != 1 && elemsz != 2 && elemsz != 4 && elemsz != 8) ||
       nitem > len / elemsz || (nitem && !key) ||
       (nullmap && nitem && (nitem - 1) / 8 >= nullmaplen)) return MO_CBITMAP_INVALID_INPUT;
   mo_cbitmap_t *f = filter;
-  const unsigned char *data = key;
+  uint64_t *nulls = (uint64_t *)nullmap;
   // Validate the complete input before publishing any bits.
-  for (size_t i = 0; i < nitem; i++) {
-    if (nullmap && bitmap_test((uint64_t *)nullmap, i)) continue;
-    uint64_t value = mo_cbm_decode(data + i * elemsz, elemsz);
-    if (value < f->base || value - f->base >= f->nbits) return MO_CBITMAP_RANGE_TOO_LARGE;
+  switch (elemsz) {
+  case 1:
+    return mo_cbm_add_u8(f, key, nitem, nulls);
+  case 2:
+    return mo_cbm_add_u16(f, key, nitem, nulls);
+  case 4:
+    return mo_cbm_add_u32(f, key, nitem, nulls);
+  default:
+    return mo_cbm_add_u64(f, key, nitem, nulls);
   }
-  for (size_t i = 0; i < nitem; i++) {
-    if (nullmap && bitmap_test((uint64_t *)nullmap, i)) continue;
-    bitmap_set(f->words, mo_cbm_decode(data + i * elemsz, elemsz) - f->base);
-  }
-  return MO_CBITMAP_OK;
 }
 
 void mo_cbitmap_test_fixed(void *f, const void *key, size_t len, size_t elemsz,
