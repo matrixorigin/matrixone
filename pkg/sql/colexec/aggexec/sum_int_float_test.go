@@ -138,8 +138,13 @@ func requireSameSum(t *testing.T, mp *mpool.MPool, got, want AggFuncExec) {
 // every argument type and input shape, filled at once or merged from two
 // halves.
 func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
+	groupCounts := []int{1, 2, 4, 16, 17, 300, AggBatchSize + 808}
+	if testing.Short() {
+		// Keep a small state, the local-table boundary, and two state chunks.
+		groupCounts = []int{1, 300, AggBatchSize + 808}
+	}
 	for _, arg := range sumArgTypes {
-		for _, groups := range []int{1, 2, 4, 16, 17, 300, AggBatchSize + 808} {
+		for _, groups := range groupCounts {
 			for _, order := range []string{"random", "runs", "sorted"} {
 				for _, mode := range []string{"plain", "nulls", "sparse", "all-null", "constant", "const-null"} {
 					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
