@@ -61,9 +61,10 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 
 The entries table's current index version is scanned in parallel over blocks, and the filter is
 evaluated. The scan splits its ranges into the in-memory part and the persisted blocks:
-- **persisted blocks** are read by several readers, which read the filter's columns, then the
-  other scalar columns (centroid id, key, INCLUDE columns) and the row id of the passing rows
-  only. The row id gives each passing row's block and offset. The vector column is not read.
+- **persisted blocks** are read by several readers, which read the filter's columns, then only
+  the centroid id and the row id of the passing rows. The row id gives each passing row's block
+  and offset. Neither the vector column nor the INCLUDE columns the filter does not read are
+  read.
 - **the in-memory part** is read by one reader, which also reads the vector column, since those
   rows cannot be read again by position.
 
