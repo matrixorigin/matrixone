@@ -584,7 +584,7 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	// SQL predicate `float32(distance) <op> bound`. Rounding the bound instead would change the
 	// predicate: for a returned distance of 1, `1 < 1.00000001` is true, but rounding the bound to 1
 	// makes `1 < 1` false and drops the row (#29040). Conservative float32 widening belongs only in the
-	// storage/candidate gate (squareL2BoundOutward), never here.
+	// storage/candidate gate (objectio.SquareL2BoundOutward), never here.
 
 	var keep bitmap.Bitmap
 	keep.Init(mp)

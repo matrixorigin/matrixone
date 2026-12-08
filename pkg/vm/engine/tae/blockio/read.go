@@ -1794,9 +1794,6 @@ func BlockDataReadInner(
 	// blocks keep the legacy path because their visibility columns participate
 	// in the same read lifetime.
 	if !orderByLimit.OrderedLimit && !info.IsAppendable() {
-		if ds == nil {
-			return moerr.NewInvalidInputNoCtx("nil data source for vector topn read")
-		}
 		topColPos := int(orderByLimit.ColPos)
 		if topColPos < 0 || topColPos >= len(columns) || topColPos == phyAddrColumnPos {
 			return moerr.NewInvalidInputNoCtxf(
@@ -1808,6 +1805,9 @@ func BlockDataReadInner(
 
 		inputRows := selectRows
 		if inputRows == nil {
+			if ds == nil {
+				return moerr.NewInvalidInputNoCtx("nil data source for vector topn read")
+			}
 			tombstones, tombstoneErr := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 			if tombstoneErr != nil {
 				return tombstoneErr

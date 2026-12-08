@@ -86,9 +86,11 @@ type RelationSelectRequest struct {
 // RelationSelection reads rows of the persisted blocks a RelationSelectRequest
 // returned, until Close.
 type RelationSelection interface {
-	// ReadRows returns columns for the rows of block in rows. It is safe for
-	// concurrent use.
-	ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error)
+	// ReadRows returns columns for the rows of block in rows. With top, it
+	// returns the at most top.Limit of those rows nearest by top's order, the
+	// vector column of top's order empty, and their distance as a last vector.
+	// It is safe for concurrent use.
+	ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, top *plan.IndexReaderParam, mp *mpool.MPool) (*batch.Batch, error)
 	Close()
 }
 

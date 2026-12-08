@@ -17,6 +17,7 @@ package ivfflat
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -913,6 +914,7 @@ type selectingScanner struct {
 	requests []sqlexec.RelationSelectRequest
 	mu       sync.Mutex
 	reads    int
+	topReads int
 	closed   bool
 	searches [][4]uint64
 }
@@ -1010,21 +1012,52 @@ func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sq
 	return s, nil
 }
 
-func (s *selectingScanner) ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
+func (s *selectingScanner) ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, top *plan.IndexReaderParam, mp *mpool.MPool) (*batch.Batch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
+	if top != nil {
+		s.topReads++
+	}
 	for b := range s.infos {
 		if s.infos[b].BlockID != block.BlockID {
 			continue
 		}
-		bat := s.newBatch(columns)
+		var offsets []uint64
 		for it := rows.Iterator(); it.HasNext(); {
 			offset := it.Next()
-			e := s.blocks[b][offset]
-			require.True(s.t, e.pass, "read a row that does not pass the filters")
-			s.appendEntry(bat, columns, e, types.Rowid{})
+			require.True(s.t, s.blocks[b][offset].pass, "read a row that does not pass the filters")
+			offsets = append(offsets, offset)
 		}
+		bat := s.newBatch(columns)
+		if top == nil {
+			for _, offset := range offsets {
+				s.appendEntry(bat, columns, s.blocks[b][offset], types.Rowid{})
+			}
+			return bat, nil
+		}
+		// As storage Top-N does: the nearest top.Limit rows by squared L2 distance from
+		// (0, 0), the vector column empty and the distance appended.
+		dist := func(offset uint64) float64 {
+			x := float64(s.blocks[b][offset].vec[0])
+			return x * x
+		}
+		sort.Slice(offsets, func(i, j int) bool { return dist(offsets[i]) < dist(offsets[j]) })
+		offsets = offsets[:min(len(offsets), int(top.Limit.GetLit().GetU64Val()))]
+		distVec := vector.NewVec(types.T_float64.ToType(), mp)
+		for _, offset := range offsets {
+			e := s.blocks[b][offset]
+			e.vec = nil
+			for i, name := range columns {
+				if name == catalog.SystemSI_IVFFLAT_TblCol_Entries_entry {
+					continue
+				}
+				s.appendEntry(&batch.Batch{Vecs: bat.Vecs[i : i+1]}, columns[i:i+1], e, types.Rowid{})
+			}
+			require.NoError(s.t, vector.AppendFixed(distVec, dist(offset), false, mp))
+		}
+		bat.Vecs = append(bat.Vecs, distVec)
+		bat.SetRowCount(len(offsets))
 		return bat, nil
 	}
 	return nil, moerr.NewInternalErrorNoCtx("unknown block")
@@ -1119,6 +1152,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				for _, search := range tc.searches {
 					require.Equal(t, int(search[1]), scanner.reads)
 				}
+				require.Equal(t, scanner.reads, scanner.topReads, "an ascending search reads each block's nearest rows in storage")
 				auto.Release()
 				require.True(t, scanner.closed)
 				require.Zero(t, admission.held)

@@ -324,9 +324,28 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	if err != nil {
 		return res, err
 	}
-	_, rangeEmpty, _, err := idx.storageDistanceRange(sqlproc.IndexReaderParam.GetDistRange())
+	storageRange, rangeEmpty, rangeSupported, err := idx.storageDistanceRange(sqlproc.IndexReaderParam.GetDistRange())
 	if err != nil || rangeEmpty {
 		return res, err
+	}
+	metricType := metric.MetricType(idxcfg.Ivfflat.Metric)
+	desc := ivfOrderFlag(sqlproc.IndexReaderParam)&plan.OrderBySpec_DESC != 0
+	// Block reads compute each block's nearest rows in storage when the storage
+	// Top-N applies: an ascending order and a range it supports.
+	var top *plan.IndexReaderParam
+	if rangeSupported && !desc {
+		orderExpr, exprErr := ivfFuncExpr(sqlproc.GetContext(), metric.MetricTypeToDistFuncName[metricType],
+			ivfColExpr(3, queryType), &plan.Expr{Typ: queryType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+				Value: &plan.Literal_VecVal{VecVal: string(queryBytes)}}}})
+		if exprErr != nil {
+			return res, exprErr
+		}
+		top = &plan.IndexReaderParam{
+			Limit:        ivfTopKLimitExpr(uint64(limit)),
+			OrderBy:      []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC, Expr: orderExpr}},
+			OrigFuncName: tblcfg.OrigFuncName,
+			DistRange:    storageRange,
+		}
 	}
 
 	// Step 2: the lists and the rows of each block to read.
@@ -399,17 +418,27 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	// Step 3: read and score the rows.
 	searchStart := time.Now()
 	columns := entryScanColumns(tblcfg.IncludeColumns)
-	metricType := metric.MetricType(idxcfg.Ivfflat.Metric)
-	desc := ivfOrderFlag(sqlproc.IndexReaderParam)&plan.OrderBySpec_DESC != 0
+	// score adds the distance to a batch of columns, unless it has a storage distance as
+	// its last vector, then applies the distance range.
 	score := func(proc *sqlexec.SqlProcess, bat *batch.Batch, out *executor.Result) error {
 		scored := executor.Result{Batches: []*batch.Batch{bat}, Mp: mp}
-		if err := appendEntryDistances(proc, &scored, queryBytes, queryType,
+		var loadedColumns []int
+		if len(bat.Vecs) == len(columns)+1 {
+			if bat.RowCount() != 0 && bat.Vecs[3].Length() == 0 {
+				loadedColumns = make([]int, 0, len(bat.Vecs)-1)
+				for pos := range bat.Vecs {
+					if pos != 3 {
+						loadedColumns = append(loadedColumns, pos)
+					}
+				}
+			}
+		} else if err := appendEntryDistances(proc, &scored, queryBytes, queryType,
 			metric.MetricTypeToDistFuncName[metricType]); err != nil {
 			scored.Close()
 			return err
 		}
 		if err := idx.filterEntryDistanceRange(&scored, sqlproc.IndexReaderParam.GetDistRange(),
-			tblcfg.OrigFuncName, metricType, nil, mp); err != nil {
+			tblcfg.OrigFuncName, metricType, loadedColumns, mp); err != nil {
 			scored.Close()
 			return err
 		}
@@ -448,7 +477,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 				}
 				workerStats[w][0]++
 				workerStats[w][1] += uint64(task.rows.Count())
-				bat, err := sel.reader.ReadRows(task.info, columns, &task.rows, mp)
+				bat, err := sel.reader.ReadRows(task.info, columns, &task.rows, top, mp)
 				if err == nil {
 					err = score(workerProc, bat, &results[w])
 				}

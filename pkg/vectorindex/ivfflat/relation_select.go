@@ -48,6 +48,9 @@ type relationSelection struct {
 	ts       types.TS
 	holds    []*fileservice.IndexFileHold
 	once     sync.Once
+	// topStats is the vector Top-N stats of ReadRows since the last recordSearch.
+	topMu    sync.Mutex
+	topStats objectio.IndexReaderTopStats
 }
 
 func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ sqlexec.RelationSelection, err error) {
@@ -319,8 +322,25 @@ func (s *relationScanner) selectReaderRows(
 }
 
 func (sel *relationSelection) ReadRows(
-	block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, mp *mpool.MPool,
+	block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, top *plan.IndexReaderParam, mp *mpool.MPool,
 ) (*batch.Batch, error) {
+	var (
+		topOp    *objectio.IndexReaderTopOp
+		topStats objectio.IndexReaderTopStats
+	)
+	if top != nil {
+		if topOp = objectio.NewVectorIndexTopOp(top, &topStats); topOp == nil {
+			return nil, moerr.NewInternalErrorNoCtx("relation select read with an unsupported vector order")
+		}
+		defer func() {
+			sel.topMu.Lock()
+			sel.topStats.VectorChunksRead += topStats.VectorChunksRead
+			sel.topStats.VectorChunkCacheHits += topStats.VectorChunkCacheHits
+			sel.topStats.VectorCompressedBytes += topStats.VectorCompressedBytes
+			sel.topStats.VectorDecodedBytes += topStats.VectorDecodedBytes
+			sel.topMu.Unlock()
+		}()
+	}
 	seqnums := make([]uint16, len(columns))
 	colTypes := make([]types.Type, len(columns))
 	phyAddrPos := -1
@@ -344,7 +364,7 @@ func (sel *relationSelection) ReadRows(
 		return nil, err
 	}
 	var cache batch.Batch
-	err = blockio.BlockDataReadInner(sel.ctx, block, nil, seqnums, colTypes, phyAddrPos, sel.ts, rows, nil,
+	err = blockio.BlockDataReadInner(sel.ctx, block, nil, seqnums, colTypes, phyAddrPos, sel.ts, rows, topOp,
 		fileservice.GetFileServicePolicy(sel.ctx), out, &cache, mp, sel.fs)
 	cache.Clean(mp)
 	if err != nil {
@@ -371,6 +391,13 @@ func (sel *relationSelection) recordSearch(search selectionSearch) {
 	stats.SelectionListTimeNS += listNS
 	stats.SelectionListRows += search.selectedRows
 	stats.SelectionSearchTimeNS += searchNS
+	sel.topMu.Lock()
+	stats.VectorChunksRead += sel.topStats.VectorChunksRead
+	stats.VectorChunkCacheHits += sel.topStats.VectorChunkCacheHits
+	stats.VectorCompressedBytes += sel.topStats.VectorCompressedBytes
+	stats.VectorDecodedBytes += sel.topStats.VectorDecodedBytes
+	sel.topStats = objectio.IndexReaderTopStats{}
+	sel.topMu.Unlock()
 }
 
 func (sel *relationSelection) Close() {
