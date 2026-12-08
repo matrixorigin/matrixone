@@ -3228,6 +3228,30 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "alter table alter_dst algorithm=copy,modify column e "+dst)
 		assert.Equal(t, want, read(t, "alter_dst"), "changed domain maps by binary label, not source ordinal")
 	})
+	t.Run("alter modify validates the effective collation", func(t *testing.T) {
+		for _, typ := range []string{"set", "enum"} {
+			t.Run(typ, func(t *testing.T) {
+				table := "modify_binary_" + typ
+				domain := typ + "('a','A') collate utf8mb4_bin"
+				exec(t, "create table "+table+"(id int primary key, v "+domain+")")
+				exec(t, "insert into "+table+" values (1,'a'),(2,'A')")
+				exec(t, "alter table "+table+" modify column v "+domain+" comment 'updated'")
+				var first, second string
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id), group_concat(cast(v as unsigned) order by id) from "+table).Scan(&first, &second))
+				require.Equal(t, "a,A", first)
+				require.Equal(t, "1,2", second)
+				_, err := conn.ExecContext(ctx, "alter table "+table+" modify column v "+typ+"('a','A') collate utf8mb4_general_ci")
+				require.Error(t, err, "case-insensitive duplicate members must still be rejected")
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id) from "+table).Scan(&first))
+				require.Equal(t, "a,A", first, "failed ALTER must leave data unchanged")
+				exec(t, "create table "+table+"_text(id int primary key, v varchar(8))")
+				exec(t, "insert into "+table+"_text values (1,'a'),(2,'A')")
+				exec(t, "alter table "+table+"_text modify column v "+domain)
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id) from "+table+"_text").Scan(&first))
+				require.Equal(t, "a,A", first)
+			})
+		}
+	})
 	t.Run("restart and catalog reopen", func(t *testing.T) {
 		cancel()
 		closeConnect()

@@ -175,6 +175,7 @@ func TestSetCSVLocalText(t *testing.T) {
 			want       uint64
 		}{
 			{"a,b", types.EnumCollationLegacy, "A", 1},
+			{"a, a", types.EnumCollationLegacy, " a", 2},
 			{"", types.EnumCollationUTF8Bin, "", 0},
 			{"", types.EnumCollationUTF8Bin, "1", 1},
 		} {
@@ -246,6 +247,54 @@ func TestSetCSVStoredBitmaps(t *testing.T) {
 	bits, err = parseExternalSet(typ, "18446744073709551615", true)
 	require.NoError(t, err)
 	require.Equal(t, ^uint64(0), bits)
+}
+
+func TestSetCSVEmptyField(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		collation uint32
+		local     bool
+		parallel  bool
+		bitmap    bool
+		field     csvparser.Field
+		wantNull  bool
+		wantErr   bool
+		zeroFill  bool
+	}{
+		{name: "released strict serial quoted empty", collation: types.EnumCollationLegacy, field: csvparser.Field{HasStringQuote: true}, wantNull: true},
+		{name: "released strict serial unquoted empty", collation: types.EnumCollationLegacy, wantNull: true},
+		{name: "released strict local empty", collation: types.EnumCollationLegacy, local: true, wantNull: true},
+		{name: "released parallel empty", collation: types.EnumCollationLegacy, parallel: true},
+		{name: "released zero-fill empty", collation: types.EnumCollationLegacy, zeroFill: true},
+		{name: "new strict serial empty", collation: types.EnumCollationUTF8Bin, field: csvparser.Field{HasStringQuote: true}},
+		{name: "new local empty", collation: types.EnumCollationUTF8Bin, local: true},
+		{name: "checkpoint empty bitmap is invalid", collation: types.EnumCollationLegacy, local: true, bitmap: true, wantErr: true},
+		{name: "explicit NULL", collation: types.EnumCollationLegacy, field: csvparser.Field{IsNull: true}, wantNull: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			col := &plan.ColDef{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a", EnumCollation: tc.collation}}
+			ext := &tree.ExternParam{
+				ExParamConst: tree.ExParamConst{Format: tree.CSV, SetAsBitmap: tc.bitmap},
+				ExParam:      tree.ExParam{ExternType: int32(plan.ExternType_LOAD), Local: tc.local},
+			}
+			param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: ext, ParallelLoad: tc.parallel, StrictSqlMode: true, LoadEmptyNumericAsZero: tc.zeroFill}}
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(makeType(&col.Typ, tc.parallel))
+			defer bat.Clean(proc.Mp())
+			err := getColData(bat, []csvparser.Field{tc.field}, 0, param, proc.Mp(), plan.ExternAttr{ColIndex: 0, ColName: "s", ColFieldIndex: 0}, proc)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantNull, bat.Vecs[0].IsNull(0))
+			if !tc.wantNull && !tc.parallel {
+				require.Equal(t, uint64(0), vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])[0])
+			}
+		})
+	}
 }
 
 func TestEnumParquetDomain(t *testing.T) {

@@ -1581,11 +1581,19 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 	mappedNull := getNullFlag(param.Extern.NullMap, colName, field.Val)
 	isNullOrEmpty := field.IsNull || mappedNull
-	emptyNumericField := !isSet && len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
-	if emptyNumericField {
-		field.Val = "0"
-		isNullOrEmpty = false
-	} else if trimSpace && len(field.Val) == 0 && !isNullOrEmpty {
+	if !isSet {
+		emptyNumericField := len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
+		if emptyNumericField {
+			field.Val = "0"
+			isNullOrEmpty = false
+		} else if trimSpace && len(field.Val) == 0 && !isNullOrEmpty {
+			isNullOrEmpty = true
+		}
+	} else if len(field.Val) == 0 && !isNullOrEmpty && !storedSet &&
+		col.Typ.EnumCollation == types.EnumCollationLegacy && !shouldLoadEmptyNumericAsZero(param, id) {
+		// Released SET columns used the numeric reader, which treated an empty
+		// serial field as NULL unless the load requested zero filling. Explicit
+		// checkpoint bitmaps are validated separately.
 		isNullOrEmpty = true
 	}
 	if isNullOrEmpty {
