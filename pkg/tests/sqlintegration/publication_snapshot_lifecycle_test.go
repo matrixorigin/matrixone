@@ -811,6 +811,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		// with the request still parked before its first key.
 	})
 	t.Run("a cancelled pre-acquisition park leaves no record, no usage and no held lock", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate cancellation point retained in full mode")
+		}
 		// The previous phase's cleanups already cancelled, server-killed,
 		// joined and released; the abandoned callback and its transaction
 		// must have terminated before any absence assertion — otherwise a
@@ -834,6 +837,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		// admission (its transaction is aborted by the cancellation).
 	})
 	t.Run("a cancelled post-grant park leaves no record, no usage and no held lock", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate cancellation point retained in full mode")
+		}
 		f.requireStatementDrained(t, fh2Stmt)
 		f.requireNoResidue("sn_fh2", abandonedPostUsage)
 		f.requireAliasWritable()
@@ -843,6 +849,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("publication revoked before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		// The create is parked between classification and its first
 		// admission lock, so the revoke (which takes the SNAPSHOT gate FOR
@@ -923,6 +932,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("publication retargeted before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		// Parked between classification and the first admission lock (the
 		// retarget's gate FOR UPDATE is free to commit), the resumed
@@ -994,6 +1006,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("alias replaced by another publication before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		pacer := newAdmissionPacer(t, f.i30949IdentityLabel(), false)
 		create := startAsync(t, f, f.sub, "create snapshot sn_al3 for table "+i30949SubDB+" t")

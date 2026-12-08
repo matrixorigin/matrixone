@@ -41,7 +41,11 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		execSQLRequire(t, setupCtx, db, "drop database if exists "+schema)
 		cancelSetup()
-		for round := 0; round < 2; round++ {
+		rounds := 2
+		if testing.Short() {
+			rounds = 1
+		}
+		for round := 0; round < rounds; round++ {
 			t.Run(fmt.Sprintf("round_%d", round+1), func(t *testing.T) {
 				// Each replay/recreation round owns its complete execution and
 				// teardown budget; the preceding round must not consume it.

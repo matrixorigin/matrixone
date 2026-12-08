@@ -145,7 +145,11 @@ func TestShowTableStatusWithIndexes(t *testing.T) {
 		}
 		// Repeat in one transaction so the cache must remain usable across SQL
 		// statement cleanup. Two empty tables suffice; no load/stress fixture.
-		for round := 0; round < 2; round++ {
+		rounds := 2
+		if testing.Short() {
+			rounds = 1
+		}
+		for round := 0; round < rounds; round++ {
 			func() {
 				rows, err := conn.QueryContext(ctx, "show table status")
 				require.NoError(t, err)

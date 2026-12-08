@@ -171,6 +171,9 @@ func TestCollationsMetadataUpgrade(t *testing.T) {
 			{"historical six rows", "DELETE FROM information_schema.COLLATIONS WHERE COLLATION_NAME IN ('utf8_unicode_ci','utf8mb4_unicode_ci')", 6},
 			{"empty legacy table", "DELETE FROM information_schema.COLLATIONS", 0},
 		} {
+			if testing.Short() {
+				continue
+			}
 			t.Run(tc.name, func(t *testing.T) {
 				seed(t, tc.seed)
 				require.Len(t, query(t, tenantDB, selectCollations), tc.count)
@@ -217,6 +220,9 @@ func TestCollationsMetadataUpgrade(t *testing.T) {
 			"COLLATION_NAME='stale_name'", "CHARACTER_SET_NAME='stale_charset'", "ID=999",
 			"IS_DEFAULT=''", "IS_COMPILED='No'", "SORTLEN=99", "PAD_ATTRIBUTE='PAD SPACE'",
 		} {
+			if testing.Short() && i > 0 {
+				continue
+			}
 			if !t.Run(assignment, func(t *testing.T) {
 				if i > 0 {
 					// Exercise the exact upgrade predicate against each corruption in
@@ -265,17 +271,19 @@ func TestCollationsMetadataUpgrade(t *testing.T) {
 				return
 			}
 		}
-		t.Run("same count duplicate is repaired", func(t *testing.T) {
-			seed(t, "DELETE FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8_unicode_ci'",
-				"INSERT INTO information_schema.COLLATIONS SELECT * FROM information_schema.COLLATIONS WHERE COLLATION_NAME='binary'")
-			oldVersion(t)
-			upgrader, owner := newUpgrader(t)
-			upgraded, err := upgrade(upgrader)
-			require.NoError(t, err)
-			require.True(t, upgraded)
-			require.Equal(t, 1, owner.deletes)
-			assertMetadata(t, tenantDB)
-		})
+		if !testing.Short() {
+			t.Run("same count duplicate is repaired", func(t *testing.T) {
+				seed(t, "DELETE FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8_unicode_ci'",
+					"INSERT INTO information_schema.COLLATIONS SELECT * FROM information_schema.COLLATIONS WHERE COLLATION_NAME='binary'")
+				oldVersion(t)
+				upgrader, owner := newUpgrader(t)
+				upgraded, err := upgrade(upgrader)
+				require.NoError(t, err)
+				require.True(t, upgraded)
+				require.Equal(t, 1, owner.deletes)
+				assertMetadata(t, tenantDB)
+			})
+		}
 		t.Run("exact rows require no replacement", func(t *testing.T) {
 			oldVersion(t)
 			upgrader, owner := newUpgrader(t)
