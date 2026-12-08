@@ -51,9 +51,10 @@ type BranchHashmap interface {
 	// from ForEachShardParallel. Returned rows reference internal storage and must
 	// be treated as read-only.
 	GetByEncodedKey(encodedKey []byte) (GetResult, error)
-	// GetByEncodedKeys probes encoded keys in order and shares spill scans
-	// across keys in the same bucket. Result rows use GetByEncodedKey ownership.
-	GetByEncodedKeys(ctx context.Context, keys [][]byte) ([]GetResult, error)
+	// RemoveEncodedKeysMatching removes matching rows for a batch of distinct
+	// encoded keys and reports the number removed for each key. The predicate
+	// runs under the shard lock and must not retain the encoded row.
+	RemoveEncodedKeysMatching(ctx context.Context, keys [][]byte, match func(int, []byte) (bool, error)) ([]int, error)
 	// PopByVectors behaves like GetByVectors but removes matching rows from the
 	// hashmap. When removeAll is true, all rows associated with a key are removed.
 	// When removeAll is false, only a single row is removed. Returned rows are
@@ -508,29 +509,46 @@ func (bh *branchHashmap) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
 	return result, nil
 }
 
-func (bh *branchHashmap) GetByEncodedKeys(ctx context.Context, keys [][]byte) ([]GetResult, error) {
-	bh.metaMu.RLock()
-	if bh.closed {
-		bh.metaMu.RUnlock()
-		return nil, moerr.NewInternalErrorNoCtx("branchHashmap is closed")
+func (bh *branchHashmap) RemoveEncodedKeysMatching(
+	ctx context.Context, keys [][]byte, match func(int, []byte) (bool, error),
+) ([]int, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var matchErr error
+	probes, probesByShard, err := bh.encodedRemovalProbes(keys, func(i int) *removalPlan {
+		plan := newRemovalPlan(true)
+		plan.matchRow = func(row []byte) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			matches, err := match(i, row)
+			if err != nil {
+				matchErr = err
+				cancel()
+				return false
+			}
+			return matches
+		}
+		return plan
+	})
+	if err != nil {
+		return nil, err
 	}
-	shards := bh.shards
-	hasKeys := len(bh.keyTypes) != 0 || bh.rawEncodedKeys
-	bh.metaMu.RUnlock()
-
-	results := make([]GetResult, len(keys))
-	if !hasKeys || len(shards) == 0 {
-		return results, ctx.Err()
+	_, err = bh.popProbesStream(ctx, probesByShard, true, nil)
+	if matchErr != nil {
+		return nil, matchErr
 	}
-	probes := make([]keyProbe, len(keys))
-	probesByShard := make(map[*hashShard][]*keyProbe, len(shards))
-	for i, key := range keys {
-		hash := hashKey(key)
-		shard := shards[int(hash%uint64(len(shards)))]
-		probes[i] = keyProbe{idx: i, key: key, keyStr: string(key), hash: hash}
-		probesByShard[shard] = append(probesByShard[shard], &probes[i])
+	if err != nil {
+		return nil, err
 	}
-	return lookupBranchHashmapProbes(ctx, probesByShard, results, nil)
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	removed := make([]int, len(keys))
+	for i := range probes {
+		removed[i] = probes[i].plan.removed
+	}
+	return removed, nil
 }
 
 func (bh *branchHashmap) PopByVectors(keyVecs []*vector.Vector, removeAll bool) ([]GetResult, error) {
@@ -603,10 +621,25 @@ func (bh *branchHashmap) PopByVectorsStream(keyVecs []*vector.Vector, removeAll 
 func (bh *branchHashmap) popEncodedKeysStream(
 	ctx context.Context, keys [][]byte, fn func(int, []byte) error,
 ) error {
+	_, probesByShard, err := bh.encodedRemovalProbes(keys, func(int) *removalPlan {
+		return newRemovalPlan(true)
+	})
+	if err != nil {
+		return err
+	}
+	_, err = bh.popProbesStream(ctx, probesByShard, true, func(idx int, _, row []byte) error {
+		return fn(idx, row)
+	})
+	return err
+}
+
+func (bh *branchHashmap) encodedRemovalProbes(
+	keys [][]byte, plan func(int) *removalPlan,
+) ([]keyProbe, map[*hashShard][]*keyProbe, error) {
 	bh.metaMu.RLock()
 	if bh.closed {
 		bh.metaMu.RUnlock()
-		return moerr.NewInternalErrorNoCtx("branchHashmap is closed")
+		return nil, nil, moerr.NewInternalErrorNoCtx("branchHashmap is closed")
 	}
 	shards := bh.shards
 	bh.metaMu.RUnlock()
@@ -616,13 +649,10 @@ func (bh *branchHashmap) popEncodedKeysStream(
 	for i, key := range keys {
 		hash := hashKey(key)
 		shard := shards[int(hash%uint64(len(shards)))]
-		probes[i] = keyProbe{idx: i, key: key, keyStr: string(key), hash: hash, plan: newRemovalPlan(true)}
+		probes[i] = keyProbe{idx: i, key: key, keyStr: string(key), hash: hash, plan: plan(i)}
 		probesByShard[shard] = append(probesByShard[shard], &probes[i])
 	}
-	_, err := bh.popProbesStream(ctx, probesByShard, true, func(idx int, _, row []byte) error {
-		return fn(idx, row)
-	})
-	return err
+	return probes, probesByShard, nil
 }
 
 func (bh *branchHashmap) popProbesStream(
@@ -747,15 +777,6 @@ func (bh *branchHashmap) lookupByVectors(keyVecs []*vector.Vector, removeAll *bo
 		probesByShard[shard] = append(probesByShard[shard], probe)
 	}
 
-	return lookupBranchHashmapProbes(context.Background(), probesByShard, results, removeAll)
-}
-
-func lookupBranchHashmapProbes(
-	ctx context.Context, probesByShard map[*hashShard][]*keyProbe, results []GetResult, removeAll *bool,
-) ([]GetResult, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	for shard, probes := range probesByShard {
 		if shard == nil {
 			continue
@@ -781,7 +802,7 @@ func lookupBranchHashmapProbes(
 
 		if shard.spill != nil {
 			if removeAll == nil {
-				if err := collectSpillGet(ctx, shard, probes, results); err != nil {
+				if err := collectSpillGet(shard, probes, results); err != nil {
 					shard.unlock()
 					return nil, err
 				}
@@ -3037,7 +3058,7 @@ func (tb *tombstoneBitmap) set(rid uint64) {
 	tb.bits[idx] |= 1 << (rid & 63)
 }
 
-func collectSpillGet(ctx context.Context, shard *hashShard, probes []*keyProbe, results []GetResult) error {
+func collectSpillGet(shard *hashShard, probes []*keyProbe, results []GetResult) error {
 	buckets := make(map[uint32][]*keyProbe, len(probes))
 	for _, probe := range probes {
 		bucketID := shard.spill.bucketID(probe.hash)
@@ -3045,9 +3066,6 @@ func collectSpillGet(ctx context.Context, shard *hashShard, probes []*keyProbe, 
 	}
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucketID, bucketProbes := range buckets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		shard.spill.stats.recordProbe(scanReasonGet, len(bucketProbes), 1)
 		groupsByHash := make(map[uint64]map[string]*probeGroup, len(bucketProbes))
 		for _, probe := range bucketProbes {
@@ -3326,6 +3344,7 @@ type removalPlan struct {
 	removed       int
 	matchValue    []byte
 	matchValueSet bool
+	matchRow      func([]byte) bool
 }
 
 func (rp *removalPlan) take() bool {
@@ -3355,10 +3374,13 @@ func (rp *removalPlan) hasRemaining() bool {
 }
 
 func (rp *removalPlan) matchesValue(value []byte) bool {
-	if rp == nil || !rp.matchValueSet {
+	if rp == nil {
 		return true
 	}
-	return bytes.Equal(value, rp.matchValue)
+	if rp.matchRow != nil {
+		return rp.matchRow(value)
+	}
+	return !rp.matchValueSet || bytes.Equal(value, rp.matchValue)
 }
 
 func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error) error {
