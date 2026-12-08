@@ -4272,7 +4272,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("hnsw_prefilter_exact_threshold", 0, 1000000000, false),
-		Default:           int64(5000),
+		Default:           int64(10000),
 	},
 	"fulltext2_threads_search": {
 		Name:              "fulltext2_threads_search",

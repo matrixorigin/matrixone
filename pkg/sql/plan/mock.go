@@ -170,7 +170,7 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 	case "probe_limit":
 		return int64(20), nil
 	case "hnsw_prefilter_exact_threshold":
-		return int64(5000), nil
+		return int64(10000), nil
 	case "ivf_candidate_factor":
 		return int64(4), nil
 	case "vector_auto_exact_rows":

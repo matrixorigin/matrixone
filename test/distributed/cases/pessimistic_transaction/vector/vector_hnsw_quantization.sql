@@ -227,7 +227,7 @@ set hnsw_prefilter_exact_threshold = 1000000001;
 set hnsw_prefilter_exact_threshold = 1000000000;
 select @@hnsw_prefilter_exact_threshold;
 set hnsw_prefilter_exact_threshold = default;
--- @regex("PrefilterExactThreshold: 5000", true)
+-- @regex("PrefilterExactThreshold: 10000", true)
 explain verbose select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 set hnsw_prefilter_exact_threshold = 0;
 -- @regex("PrefilterExactThreshold", false)

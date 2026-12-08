@@ -83,7 +83,7 @@ restores the ordering.
 **D7 — Exact prefiltered search below a threshold.** When a prefiltered search knows the
 exact number of qualifying rows and it is at most `hnsw_prefilter_exact_threshold`, the index
 search computes the distance to every qualifying row instead of walking the graph. The
-threshold is a session variable, range `[0, 1e9]`, default 5000; `0` disables exact search.
+threshold is a session variable, range `[0, 1e9]`, default 10000 (as `vector_auto_exact_rows`); `0` disables exact search.
 The decision uses the qualifying row count, not a selectivity estimate: it bounds the number
 of distances an exact search computes. The search still tests every indexed row against the
 filter, a membership lookup per row with no distance, so its cost also grows with the index
