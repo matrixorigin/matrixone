@@ -271,16 +271,11 @@ func (it *daatPhraseIter) probeDoc(target int64) (bool, int64) {
 	}
 	for _, c := range it.cursors {
 		doc := seekDAATSlot(c, target)
-		if c.atEnd() {
+		if doc == daatEOF {
 			it.ord = daatEOF
-			return false, daatEOF
 		}
 		if doc != target {
-			if doc > target && doc != daatEOF {
-				return false, doc
-			}
-			// A corrupt ordinal supplies no usable bound beyond this candidate.
-			return false, target + 1
+			return false, doc
 		}
 	}
 	if count := it.scratch.count(it.cursors); count > 0 {
@@ -303,15 +298,11 @@ nextDoc:
 		}
 		for _, c := range it.cursors[1:] {
 			pd := seekDAATSlot(c, d)
-			if c.atEnd() {
+			if pd == daatEOF {
 				return
 			}
 			if pd != d {
-				if pd == daatEOF {
-					anchor.idx++
-				} else {
-					anchor.skipTo(pd)
-				}
+				anchor.skipTo(pd)
 				continue nextDoc
 			}
 		}
@@ -336,8 +327,7 @@ func seekDAATSlot(c *phraseCursor, target int64) int64 {
 		for slot < limit {
 			d := c.buf.docs[slot]
 			if c.loaded != nil && (d < 0 || d >= c.loaded.docLimit) {
-				c.idx = c.curDocBlk*BlockSize + slot
-				return daatEOF
+				break
 			}
 			if d >= target {
 				c.idx = c.curDocBlk*BlockSize + slot
@@ -347,8 +337,16 @@ func seekDAATSlot(c *phraseCursor, target int64) int64 {
 		}
 		c.idx = c.curDocBlk*BlockSize + slot
 	}
-	c.skipTo(target)
-	return c.doc()
+	for {
+		c.skipTo(target)
+		doc := c.doc()
+		if doc != daatEOF || c.atEnd() {
+			return doc
+		}
+		// The decoded ordinal is unusable, but the directory can still
+		// lead to a later slot or block. Keep the same seek target.
+		c.idx++
+	}
 }
 
 func (it *daatPhraseIter) close() { releasePhraseCursors(it.cursors) }

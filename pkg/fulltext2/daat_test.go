@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
 
@@ -565,6 +566,8 @@ func TestDAATParallelPhraseDF(t *testing.T) {
 				t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 				idx.threadsSearch = workers
 				gs := idx.newGlobalStats()
+				gs.parallelPhraseDF = true
+				require.Equal(t, workers, idx.phraseDFWorkers(q.must[1].phrase))
 				require.Equal(t, 12, gs.phraseDf(q.must[1].phrase))
 				require.Equal(t, 21, gs.phraseDf([]phraseSlot{{term: "red"}}))
 				require.Equal(t, 12, gs.phraseDf(prefix))
@@ -586,6 +589,64 @@ func TestDAATParallelPhraseDF(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDAATPhraseDFPositionBudget(t *testing.T) {
+	const segments = 4
+	loaded := make([]*Segment, segments)
+	content := "gate " + strings.Repeat("hot warm hot 热气 ", 1<<16)
+	for si := range loaded {
+		pk := int64(2 * si)
+		var include any = pk
+		if si == segments-1 {
+			include = nil
+		}
+		loaded[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+			{pk, content, include},
+			{pk + 1, "gate unrelated", pk + 1},
+		}))
+	}
+	idx := NewIndex(loaded, map[any]int64{int64(0): 1})
+	idx.threadsSearch = segments
+	filter := &prefilter{include: []compiledIncludePred{{col: 0, kind: incGe, ints: []int64{0}}}}
+
+	for _, tc := range []struct {
+		pattern string
+		exact   bool
+	}{
+		{`+gate +"hot warm"`, true},
+		{`+gate +"hot 热"`, false},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, tc.exact)
+			slots := q.must[1].phrase
+			require.Len(t, slots, 2)
+			require.Equal(t, tc.exact, exactPhraseSlots(slots))
+			require.Equal(t, segments, idx.phraseWorkers(slots))
+			require.Equal(t, 1, idx.phraseDFWorkers(slots))
+
+			for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+				all := denseDAATIndexResults(t, idx, q, algo, 10, filter)
+				require.ElementsMatch(t, []any{int64(2), int64(4)}, pkslice(all))
+				streamed := make(map[any]uint32)
+				err := idx.StreamQuery([]byte(tc.pattern), true, ParserDefault, algo, filter, false,
+					func(out *vectorindex.SearchOutput) error {
+						defer PutColumnBuffer(out.Keys)
+						for i, score := range out.Dists {
+							pk := types.DecodeInt64(out.Keys.Data[8*i:])
+							require.NotContains(t, streamed, pk)
+							streamed[pk] = math.Float32bits(score)
+						}
+						return nil
+					})
+				require.NoError(t, err)
+				require.Equal(t, resultScoreBits(all), streamed)
+				got, err := idx.SearchBoolean(q, algo, 1, filter)
+				require.NoError(t, err)
+				requireExactPhraseTopK(t, got, all, 1)
+			}
+		})
 	}
 }
 
@@ -715,6 +776,68 @@ func TestDAATCorruptDirectory(t *testing.T) {
 			require.ElementsMatch(t, tc.want, pkslice(got))
 			assertDAATResults(t, want, got)
 		}
+	}
+}
+
+func TestDAATCorruptPhrasePostingResumesAfterBlock(t *testing.T) {
+	const otherTerms = "extra0 extra1 extra2 extra3 extra4 extra5 extra6 extra7 extra8"
+	docs := make([]daatTestDoc, BlockSize+4)
+	for i := range docs {
+		content := "alpha beta"
+		switch i {
+		case 0, BlockSize - 1, BlockSize + 1:
+			content += " gate"
+		case BlockSize + 3:
+			content = otherTerms
+		}
+		docs[i] = daatTestDoc{int64(i), content, int64(i)}
+	}
+	seg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, docs))
+	directory, ok := seg.validatedPhraseDirectory("beta")
+	require.True(t, ok)
+	first, ok := directory.next()
+	require.True(t, ok)
+	require.EqualValues(t, BlockSize-1, first.lastDoc)
+	require.Equal(t, 2*BlockSize, len(first.docs))
+	// Corrupt the last ordinal in the first block, leaving its directory and
+	// the following block intact. The posting is still a one-byte gap.
+	first.docs[BlockSize-1] = byte(seg.N - (BlockSize - 2))
+	next, ok := directory.next()
+	require.True(t, ok)
+	require.EqualValues(t, BlockSize+2, next.lastDoc)
+	idx := NewIndex([]*Segment{seg}, nil)
+
+	for _, tc := range []struct {
+		name, pattern string
+		want          []any
+	}{
+		{"phrase_driver", `+"alpha beta" gate`, nil},
+		{"phrase_follower", `+gate +"alpha beta"`, []any{int64(0), int64(BlockSize + 1)}},
+		{"phrase_exclusion", `+gate -"alpha beta"`, []any{int64(BlockSize - 1)}},
+		{"phrase_score", `+gate "alpha beta"`, []any{int64(0), int64(BlockSize - 1), int64(BlockSize + 1)}},
+		{"phrase_exclusion_heap", `+gate -"alpha beta" -` + strings.ReplaceAll(otherTerms, " ", " -"), []any{int64(BlockSize - 1)}},
+		{"phrase_score_heap", `+gate "alpha beta" ` + otherTerms, []any{int64(0), int64(BlockSize - 1), int64(BlockSize + 1)}},
+		{"phrase_union", `gate "alpha beta"`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, true)
+			wantPKs := tc.want
+			if wantPKs == nil {
+				for ord := range BlockSize + 3 {
+					if ord != BlockSize-1 || tc.name == "phrase_union" {
+						wantPKs = append(wantPKs, int64(ord))
+					}
+				}
+			}
+			for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+				k := len(docs)
+				want := denseDAATIndexResults(t, idx, q, algo, k, nil)
+				require.ElementsMatch(t, wantPKs, pkslice(want))
+				got, err := idx.SearchBoolean(q, algo, k, nil)
+				require.NoError(t, err)
+				assertDAATResults(t, want, got)
+			}
+		})
 	}
 }
 
