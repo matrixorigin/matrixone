@@ -1,0 +1,120 @@
+name: One PR three-runner startup probe
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-one-pr-startup-once.yml]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == '65dde3b707c8c22f5d5908230d38fa8077ab5542'
+    name: Read RUH capacity and select three positions
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 5
+    outputs:
+      plan: ${{ steps.check.outputs.plan }}
+      captured_at: ${{ steps.check.outputs.captured_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/sca_headroom.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: check
+        name: Read-only resource check
+        env:
+          PROBE_CONFIG: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+        run: |
+          python3 -I - <<'PY'
+          import importlib.util, itertools, json, os, tempfile, time, urllib.request
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('model', 'probe/sca_headroom.py')
+          model = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(model)
+          cap = model.cap
+          model.SCA_CPU, model.SCA_MEMORY, model.SCA_WORK = 7000, 14 * cap.GIB, 0
+          config = os.environ.pop('PROBE_CONFIG', '')
+          if not config:
+              raise SystemExit('No RUH read-only configuration; no probe dispatched.')
+          try:
+              state, rows = model.collect('ruh', config)
+              with tempfile.TemporaryDirectory(prefix='one-pr-readonly-') as directory:
+                  get = cap.kube_reader({'kubeconfig': config, 'directory': directory})
+                  items = get(cap.ARS_PATH, {})
+                  base, ctx, token = cap.kubeconfig_connection(config, directory)
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), cap.NoRedirect())
+                  headers = {'Accept':'application/json'}
+                  if token:
+                      headers['Authorization'] = 'Bearer ' + token
+                  req = urllib.request.Request(base + '/api/v1/nodes/mo-standard-0/proxy/stats/summary', headers=headers)
+                  with opener.open(req, timeout=10) as resp:
+                      disk = json.load(resp)['node']['fs']['availableBytes'] / cap.GIB
+              race = next(x for x in items if x['metadata']['name'] == 'cs-ruh-nc-n0-v1')
+              rs = race['spec']; status = race.get('status', {})
+              template = rs['template']['spec']
+              container = next(c for c in template['containers'] if c['name'] == 'runner')
+              limits = container['resources']['limits']
+              valid_race = (status.get('phase') == 'Running' and status.get('currentRunners') == 0
+                  and rs.get('maxRunners', 0) > 0 and template.get('nodeSelector', {}).get('kubernetes.io/hostname') == 'mo-standard-0'
+                  and cap.pod_request(template, 'cpu') <= 7000 and cap.pod_request(template, 'memory') <= 14 * cap.GIB
+                  and cap.amount(limits['cpu']) == 7 and cap.amount(limits['memory']) == 14 * cap.GIB
+                  and disk >= 60)
+              by_node = {r['node']: r for r in rows if r.get('state') == 'read'}
+              first = by_node.get('mo-standard-0', {})
+              after = first.get('coverage_spare_after_sca')
+              labels = []
+              if state == 'ok' and valid_race and after is not None:
+                  for name in ('mo-standard-1', 'mo-standard-2', 'mo-standard-0'):
+                      row = by_node.get(name, {})
+                      count = after if name == 'mo-standard-0' else row.get('coverage_spare_before', 0)
+                      if row.get('arch') == 'amd64' and isinstance(count, int):
+                          labels.extend([row['pool']] * count)
+              labels = labels[:2]
+              plan = [{'kind':'coverage-0','label':labels[0]}, {'kind':'coverage-1','label':labels[1]},
+                      {'kind':'race','label':'cs-ruh-nc-n0-v1'}] if len(labels) == 2 else []
+              print('ONE_PR_PREFLIGHT ' + json.dumps({'site':'RUH','state':state,'race_node':'mo-standard-0',
+                    'race_nodefs_gib':round(disk,2),'race_pool_valid':valid_race,'plan':plan}, separators=(',',':')))
+              with Path(os.environ['GITHUB_OUTPUT']).open('a') as out:
+                  print('plan=' + json.dumps(plan,separators=(',',':')),file=out)
+                  print('captured_at=' + str(int(time.time())),file=out)
+          except Exception as exc:
+              print('ONE_PR_PREFLIGHT_FAILED ' + type(exc).__name__)
+              raise SystemExit('Resource verification failed; no probe dispatched.') from None
+          PY
+  startup:
+    name: Startup ${{ matrix.kind }}
+    needs: preflight
+    if: needs.preflight.outputs.plan != '[]' && needs.preflight.outputs.plan != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.preflight.outputs.plan) }}
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 8
+    steps:
+      - name: Verify runner and hold briefly for overlap
+        env:
+          EXPECTED_POOL: ${{ matrix.label }}
+          ASSIGNED_RUNNER: ${{ runner.name }}
+          PROBE_KIND: ${{ matrix.kind }}
+          CAPTURED_AT: ${{ needs.preflight.outputs.captured_at }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_POOL" =~ ^cs-ruh-nc-n[012](-pr)?-v1$ ]]
+          [[ "$ASSIGNED_RUNNER" == "$EXPECTED_POOL"-*-runner-* ]]
+          [[ "$CAPTURED_AT" =~ ^[0-9]+$ ]] && (( $(date +%s) - CAPTURED_AT <= 300 ))
+          printf 'STARTUP_PROBE start=%s kind=%s runner=%s\n' "$(date -u +%FT%TZ)" "$PROBE_KIND" "$ASSIGNED_RUNNER"
+          sleep 300
+          printf 'STARTUP_PROBE finish=%s kind=%s runner=%s\n' "$(date -u +%FT%TZ)" "$PROBE_KIND" "$ASSIGNED_RUNNER"
