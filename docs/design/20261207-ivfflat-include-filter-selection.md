@@ -40,6 +40,10 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
   nothing to deduplicate.
 - 2026-12-07: `post` and `pre` keep their exact meaning. Only `auto` and the default decide from
   the selectivity.
+- 2026-12-08: the exact search runs when the runtime count is at most `vector_auto_exact_rows`
+  (default 100), replacing `vector_auto_exact_selectivity` (a share of the table's rows). The
+  planner's estimate is not used for INCLUDE filters; for other filters, the plan-time choice
+  compares the estimated rows with the same variable.
 
 ## Design
 
@@ -86,7 +90,10 @@ counts the passing rows of each list, flushed and unflushed.
 ### Decision
 
 - A count of 0 returns no rows.
-- A count of at most `vector_auto_exact_selectivity` × the table's rows takes the exact search.
+- A count of at most `vector_auto_exact_rows` (default 100) takes the exact search. The
+  threshold is a row count, not a share of the table: the exact search reads every block that
+  holds a passing row, so its cost follows the blocks touched, while the index search's step 2
+  already gives each round enough passing rows.
 - Otherwise the index search runs.
 
 ### Rounds: steps 2 and 3

@@ -171,9 +171,9 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 
 // ivfAutoSearchMode returns the search an auto query runs: post when the scan has no
 // filter but `v IS NOT NULL` and distance ranges the index search applies; force when the
-// filter's estimated selectivity is at most vector_auto_exact_selectivity, or when
-// shouldUseForceMode holds; post when it is at least vector_auto_post_selectivity;
-// iterative otherwise.
+// filter's estimated rows (selectivity × table rows) are at most vector_auto_exact_rows,
+// or when shouldUseForceMode holds; post when its selectivity is at least
+// vector_auto_post_selectivity; iterative otherwise.
 func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includeColumns []string) (string, error) {
 	scan := vecCtx.scanNode
 	if !builder.ivfAutoHasFilter(vecCtx) {
@@ -185,7 +185,7 @@ func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includ
 	if builder.shouldUseForceMode(vecCtx) {
 		return "force", nil
 	}
-	exact, err := builder.resolveFloat64Variable("vector_auto_exact_selectivity", 0.01)
+	exactRows, err := builder.resolveInt64Variable("vector_auto_exact_rows", 100)
 	if err != nil {
 		return "", err
 	}
@@ -194,7 +194,7 @@ func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includ
 		return "", err
 	}
 	if stats := scan.Stats; stats != nil && stats.Selectivity > 0 {
-		if stats.Selectivity <= exact {
+		if stats.Selectivity*stats.TableCnt <= float64(exactRows) {
 			return "force", nil
 		}
 		if stats.Selectivity >= post {
@@ -626,7 +626,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	// An auto query runs one search, selected here from its filter and selectivity.
 	autoQuery := builder.ivfAutoRequested(vecCtx)
-	var autoExactSelectivity float64
+	autoSelect := false
+	var autoExactRows int64
 	if autoQuery {
 		autoIncludeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 		if err != nil {
@@ -637,7 +638,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			return nodeID, err
 		}
 		if auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns) {
-			if autoExactSelectivity, err = builder.resolveFloat64Variable("vector_auto_exact_selectivity", 0.01); err != nil {
+			autoSelect = true
+			if autoExactRows, err = builder.resolveInt64Variable("vector_auto_exact_rows", 100); err != nil {
 				return nodeID, err
 			}
 		}
@@ -795,10 +797,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	if autoExactSelectivity > 0 && iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 &&
-		scanNode.Stats != nil {
-		scanOptions.AutoExactSelectivity = autoExactSelectivity
-		scanOptions.AutoExactTableRows = scanNode.Stats.TableCnt
+	if autoSelect && iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
+		scanOptions.AutoSelect = true
+		scanOptions.AutoExactRows = autoExactRows
 	}
 	algoOptions, err := ivfflatplan.EncodeScanOptions(scanOptions)
 	if err != nil {

@@ -317,10 +317,9 @@ type IndexConfig struct {
 }
 
 // IvfAutoExact is the run-time exact decision of an IVF-Flat search: an exact search over
-// the entries that pass the filters when Count is at most Selectivity × TableRows.
+// the entries that pass the filters when Count is at most ExactRows.
 type IvfAutoExact struct {
-	Selectivity float64
-	TableRows   float64
+	ExactRows uint64
 	// Decided is set once the first round counted; Counted is false when the filters
 	// could not be counted, and the search runs its rounds.
 	Decided bool

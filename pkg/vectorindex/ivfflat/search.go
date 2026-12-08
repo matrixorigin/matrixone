@@ -876,7 +876,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 					searchAllLists(cursor)
 					return []any{}, []float64{}, nil
 				}
-				auto.Exact = float64(selection.count) <= auto.Selectivity*auto.TableRows
+				auto.Exact = selection.count <= auto.ExactRows
 			}
 		}
 		var selection *entrySelection

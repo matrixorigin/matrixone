@@ -914,22 +914,23 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		name        string
 		mode        string
 		autoDefault int8
-		filter      string // "", "category" (INCLUDE), "note" (not INCLUDE) or "distance"
-		selectivity float64
-		exact, post float64 // vector_auto_exact_selectivity, vector_auto_post_selectivity
+		filter      string  // "", "category" (INCLUDE), "note" (not INCLUDE) or "distance"
+		selectivity float64 // of a table of 1e6 rows
+		exactRows   int64   // vector_auto_exact_rows
+		post        float64 // vector_auto_post_selectivity
 		want        string  // "post", "iterative" or "force"
 	}{
-		{"no filter", "auto", 0, "", 0.005, 0.01, 0.8, "post"},
-		{"distance range only", "auto", 0, "distance", 0.005, 0.01, 0.8, "post"},
-		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.005, 0.01, 0.8, "iterative"},
-		{"INCLUDE filter, session exact threshold", "auto", 0, "category", 0.9, 0.3, 0.8, "iterative"},
-		{"other filter above 1%", "auto", 0, "note", 0.25, 0.01, 0.8, "iterative"},
-		{"other filter at most 1%", "auto", 0, "note", 0.005, 0.01, 0.8, "force"},
-		{"other filter at least 80%", "auto", 0, "note", 0.9, 0.01, 0.8, "post"},
-		{"other filter, session exact threshold", "auto", 0, "note", 0.25, 0.3, 0.8, "force"},
-		{"other filter, session post threshold", "auto", 0, "note", 0.25, 0.01, 0.2, "post"},
-		{"default runs auto", "", 1, "category", 0.25, 0.01, 0.8, "iterative"},
-		{"default without auto", "", 0, "category", 0.25, 0.01, 0.8, "post"},
+		{"no filter", "auto", 0, "", 0.00005, 100, 0.8, "post"},
+		{"distance range only", "auto", 0, "distance", 0.00005, 100, 0.8, "post"},
+		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.00005, 100, 0.8, "iterative"},
+		{"INCLUDE filter, session exact rows", "auto", 0, "category", 0.9, 1000, 0.8, "iterative"},
+		{"other filter above the exact rows", "auto", 0, "note", 0.005, 100, 0.8, "iterative"},
+		{"other filter at most the exact rows", "auto", 0, "note", 0.00005, 100, 0.8, "force"},
+		{"other filter at least 80%", "auto", 0, "note", 0.9, 100, 0.8, "post"},
+		{"other filter, session exact rows", "auto", 0, "note", 0.25, 300000, 0.8, "force"},
+		{"other filter, session post threshold", "auto", 0, "note", 0.25, 100, 0.2, "post"},
+		{"default runs auto", "", 1, "category", 0.25, 100, 0.8, "iterative"},
+		{"default without auto", "", 0, "category", 0.25, 100, 0.8, "post"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, ctx, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
@@ -939,8 +940,8 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				switch varName {
 				case "enable_vector_auto_mode_by_default":
 					return tc.autoDefault, nil
-				case "vector_auto_exact_selectivity":
-					return tc.exact, nil
+				case "vector_auto_exact_rows":
+					return tc.exactRows, nil
 				case "vector_auto_post_selectivity":
 					return tc.post, nil
 				}
@@ -1032,10 +1033,10 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 			if tc.filter == "category" && (tc.mode == "auto" || tc.autoDefault == 1) {
 				// The INCLUDE filter runs in the index search, which counts it and decides.
 				require.NotEmpty(t, search.IndexSearchScan.PreFilters)
-				require.Equal(t, tc.exact, opts.AutoExactSelectivity)
-				require.Equal(t, 1e6, opts.AutoExactTableRows)
+				require.True(t, opts.AutoSelect)
+				require.Equal(t, tc.exactRows, opts.AutoExactRows)
 			} else {
-				require.Zero(t, opts.AutoExactSelectivity)
+				require.False(t, opts.AutoSelect)
 			}
 		})
 	}

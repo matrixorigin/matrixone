@@ -558,12 +558,9 @@ func searchPlanReader[T types.RealNumbers](
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	var autoExact *vectorindex.IvfAutoExact
-	if r.opts.AutoExactSelectivity > 0 && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+	if r.opts.AutoSelect && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
 		r.req.Identity.PartitionCount <= 1 && (r.generation == nil || r.generation.parallelism == 1) {
-		autoExact = &vectorindex.IvfAutoExact{
-			Selectivity: r.opts.AutoExactSelectivity,
-			TableRows:   r.opts.AutoExactTableRows,
-		}
+		autoExact = &vectorindex.IvfAutoExact{ExactRows: uint64(max(r.opts.AutoExactRows, 0))}
 		defer autoExact.Release()
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))

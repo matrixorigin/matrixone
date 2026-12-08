@@ -293,11 +293,11 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   - filters only on INCLUDE columns and the primary key: `iterative`, deciding at run time. The
     first round counts the entries of the index version that pass the filters, reading the
     entries' INCLUDE and key columns, not their vectors. A count of 0 returns no rows. A count
-    at most `vector_auto_exact_selectivity` (default 0.01) of the table's rows searches every
+    at most `vector_auto_exact_rows` (default 100) searches every
     list in one round, an exact search over the entries that pass. Otherwise the index rounds
     run. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`.
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:
-    `s` at most `vector_auto_exact_selectivity`, or fewer than `LIMIT × 2` rows estimated to pass,
+    `s` × the table's rows at most `vector_auto_exact_rows`, or fewer than `LIMIT × 2` rows estimated to pass,
     `force`; `s` at least `vector_auto_post_selectivity` (default 0.8), `post`; otherwise
     `iterative`.
 
@@ -566,9 +566,9 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   (#29204) is removed, so an empty `post` page is returned as is.
 - 2026-12-07 (#34036): ivfflat `auto` runs one search. No filter: `post`. Filters only on
   INCLUDE columns and the primary key: `iterative`, which counts the entries that pass them and
-  searches every list exactly when the count is at most `vector_auto_exact_selectivity` (0.01)
-  of the table's rows. Other filters, from their estimated selectivity at plan time: at most
-  0.01 `force`, at least `vector_auto_post_selectivity` (0.8) `post`, otherwise `iterative`. It
+  searches every list exactly when the count is at most `vector_auto_exact_rows` (100).
+  Other filters, from their estimated selectivity at plan time: estimated rows at most
+  `vector_auto_exact_rows` `force`, at least `vector_auto_post_selectivity` (0.8) `post`, otherwise `iterative`. It
   no longer builds `ADAPTIVE_TOP` or scales `nprobe` by the selectivity.
   `enable_vector_auto_mode_by_default` is on by default, so a query without `BY RANK` on an
   ivfflat index runs `auto`. hnsw, cagra and ivfpq keep `post` as the default and

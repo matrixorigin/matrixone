@@ -4085,13 +4085,13 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
 		Default:           int8(1),
 	},
-	"vector_auto_exact_selectivity": {
-		Name:              "vector_auto_exact_selectivity",
+	"vector_auto_exact_rows": {
+		Name:              "vector_auto_exact_rows",
 		Scope:             ScopeBoth,
 		Dynamic:           true,
 		SetVarHintApplies: false,
-		Type:              InitSystemVariableDoubleType("vector_auto_exact_selectivity", 0, 1),
-		Default:           float64(0.01),
+		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
+		Default:           int64(100),
 	},
 	"vector_auto_post_selectivity": {
 		Name:              "vector_auto_post_selectivity",

@@ -893,7 +893,7 @@ func TestIvfflatSearchExactAllListsReadsEveryList(t *testing.T) {
 
 // With AutoExact, the first round counts the entries that pass the pushed-down filters,
 // reading no vector column, then searches every list exactly when the count is at most
-// Selectivity × TableRows, runs the index rounds otherwise, and returns no rows for a
+// ExactRows, runs the index rounds otherwise, and returns no rows for a
 // count of 0 without searching.
 // selectEntry is one entries row of a selectingScanner: its centroid, primary key and
 // vector, and whether it passes the filters.
@@ -1081,7 +1081,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		name      string
 		blocks    [][]selectEntry
 		memory    []selectEntry
-		tableRows float64
+		exactRows uint64
 		limit     uint
 		count     uint64
 		exact     bool
@@ -1092,15 +1092,15 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		// selection
 		searches [][4]uint64
 	}{
-		{"few entries search every list", blocks, memory, 1000, 6, 9, true, true, 4,
+		{"few entries search every list", blocks, memory, 10, 6, 9, true, true, 4,
 			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}, [][4]uint64{{9, 2, 9, 6}}},
 		// The probed list 10 holds 4 passing rows, fewer than the limit 6; list 20 adds 3.
-		{"many entries extend the probed lists to the limit", blocks, memory, 100, 6, 9, false, false, 2,
+		{"many entries extend the probed lists to the limit", blocks, memory, 1, 6, 9, false, false, 2,
 			[]any{int64(11), int64(8), int64(1), int64(10), int64(3), int64(4)}, [][4]uint64{{7, 2, 7, 6}}},
-		{"lists that need every list search every list", blocks, memory, 100, 9, 9, false, true, 4,
+		{"lists that need every list search every list", blocks, memory, 1, 9, 9, false, true, 4,
 			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10), int64(3), int64(4), int64(6)},
 			[][4]uint64{{9, 2, 9, 9}}},
-		{"no entries return no rows", nil, nil, 1000, 6, 0, false, true, 4, []any{}, nil},
+		{"no entries return no rows", nil, nil, 10, 6, 0, false, true, 4, []any{}, nil},
 	} {
 		for _, threads := range []int64{1, 2} {
 			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
@@ -1122,7 +1122,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1",
 					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
 				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40}}
-				auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: tc.tableRows}
+				auto := &vectorindex.IvfAutoExact{ExactRows: tc.exactRows}
 				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 				keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
@@ -1207,7 +1207,7 @@ func TestIvfflatSelectionMemoryAdmission(t *testing.T) {
 		idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
 		idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
 		tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1", IncludeColumns: []string{"category"}, ThreadsSearch: 1}
-		auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: 1000}
+		auto := &vectorindex.IvfAutoExact{ExactRows: 10}
 		idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 		_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 			Limit: 1, Probe: 1, SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10}},
