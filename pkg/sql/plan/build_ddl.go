@@ -3223,6 +3223,12 @@ func buildCreateTable(
 		}
 	}
 
+	if stmt.Param != nil && stmt.Param.HiveTable != nil {
+		stmt, err = bindHiveAlias(ctx, stmt)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
@@ -3462,6 +3468,18 @@ func buildCreateTable(
 
 		if err := InitNullMap(stmt.Param, ctx); err != nil {
 			return nil, err
+		}
+		if stmt.Param.HiveTable != nil {
+			createTable.TableDef.FeatureFlag |= features.HiveExternal
+			for _, key := range stmt.Param.HivePartitionCols {
+				col := findColInTableDefCaseInsensitive(createTable.TableDef.Cols, key)
+				if col == nil {
+					return nil, moerr.NewInvalidInputf(ctx.GetContext(), "missing Hive partition column %q", key)
+				}
+				stmt.Param.HivePartitionColTypes = append(stmt.Param.HivePartitionColTypes, tree.HivePartColType{Id: col.Typ.Id, Width: col.Typ.Width, Scale: col.Typ.Scale, Charset: col.Typ.Charset, NullAbility: true})
+			}
+			// Older coordinators must reject this unrecognized S3 option at bind time.
+			stmt.Param.Option = []string{"hive_catalog_version", "1"}
 		}
 		json_byte, err := marshalExternalTableParam(stmt.Param)
 		if err != nil {
