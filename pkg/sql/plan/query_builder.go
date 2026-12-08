@@ -4627,6 +4627,11 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		colRefCnt := make(map[[2]int32]int)
 		builder.countColRefs(rootID, colRefCnt)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		if builder.removeDerivedDistinctBelowScalarMinMax(rootID, i) {
+			clear(colRefCnt)
+			builder.countColRefs(rootID, colRefCnt)
+			rootID, _ = builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		}
 		builder.removeUnobservedCountSorts(rootID)
 		if err = builder.distributeTextDomainInQuery(); err != nil {
 			return nil, err

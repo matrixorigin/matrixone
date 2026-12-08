@@ -82,6 +82,17 @@ type RowCountFiller interface {
 	BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error
 }
 
+// TakesRowCounts reports whether agg's BatchFillCounted uses the counts it is
+// given. A COUNT(x) that counts the rows where x is NULL
+// (AggIdOfCountNullRows) does not: it adds nothing for a batch without NULLs.
+func TakesRowCounts(agg AggFuncExec) bool {
+	if count, ok := agg.(*countColumnExec); ok && count.nullRows {
+		return false
+	}
+	_, ok := agg.(RowCountFiller)
+	return ok
+}
+
 // CountGroupRows sets counts[g] to the number of i with groups[i] == g. It
 // returns false, and counts is not to be used, when a group id is not below
 // RowCountSlots.
