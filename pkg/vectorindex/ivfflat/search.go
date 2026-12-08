@@ -373,48 +373,25 @@ func (idx *IvfflatSearchIndex[T]) findCentroids(sqlproc *sqlexec.SqlProcess, que
 /*
 prepare the runtime doc_id pushdown filter for pre-filtering.
 
-1. get the unique join keys from hashbuild
-2. for a very small key set, emit an exact "pk IN (...)" SQL filter and return
-3. otherwise build an exact doc_id membership filter directly from the keys
+A search without the reader's membership filter object waits for the membership
+filter of the runtime filter producer and serializes it for the entries scan.
 
 There is no need to first intersect the keys with the selected centroids'
 entries. The reader only scans entries within the selected centroids, and an
 entry passes iff its PK is in the key set — so an exact filter built over the
 full key set yields the identical result as the (former) centroid-narrowed set.
-The old centroid-bloom narrowing only mattered to keep an approximate bloom
-filter small; with docfilter's exact integer set (cbitmap / Sorted64) it is a no-op,
-so the per-centroid bloom build/merge (and its preload path) has been removed.
 */
 func (idx *IvfflatSearchIndex[T]) getBloomFilter(sqlproc *sqlexec.SqlProcess) error {
 	if sqlproc == nil || sqlproc.Proc == nil || sqlproc.IvfMembershipFilterObject != nil {
 		return nil
 	}
-	keys := sqlproc.IvfRuntimeFilterData
-	if keys == nil {
-		var err error
-		keys, err = sqlexec.WaitUniqueJoinKeys(sqlproc)
-		if err != nil {
-			return err
-		}
-		if keys == nil {
-			return nil
-		}
-		defer keys.Release()
+	filter, err := sqlexec.WaitUniqueJoinKeys(sqlproc)
+	if err != nil || filter == nil {
+		return err
 	}
+	defer filter.Free()
 	sqlproc.ExactPkFilter = ""
-	sqlproc.IvfMembershipFilter = nil
-	if keys.Rows() == 0 {
-		return nil
-	}
-	if sqlproc.RelationScanner == nil && exactPkFilterThreshold > 0 && keys.Rows() <= uint64(exactPkFilterThreshold) {
-		exactPk, err := sqlexec.BuildExactPkFilterKeys(sqlproc.GetContext(), keys)
-		if err != nil {
-			return err
-		}
-		sqlproc.ExactPkFilter = exactPk
-		return nil
-	}
-	payload, err := docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.Proc.GetService()))
+	payload, err := docfilter.MarshalWithMemoryAdmission(filter, docfilter.AdmissionForService(sqlproc.Proc.GetService()))
 	if err != nil {
 		return err
 	}
@@ -430,7 +407,7 @@ func exactRelationMembershipScan(sqlproc *sqlexec.SqlProcess) (exact, empty bool
 	if sqlproc == nil || sqlproc.RelationScanner == nil || !sqlproc.IvfHasMembershipFilter {
 		return false, false, nil
 	}
-	rows := sqlproc.IvfRuntimeFilterData.Rows()
+	rows := sqlproc.IvfMembershipCount
 	if rows == 0 {
 		return false, true, nil
 	}
@@ -793,12 +770,9 @@ func (idx *IvfflatSearchIndex[T]) Search(
 	}
 
 	if sqlproc != nil {
-		prevRuntimeFilterData := sqlproc.IvfRuntimeFilterData
 		prevMembershipFilter := sqlproc.IvfMembershipFilter
 		prevExactPkFilter := sqlproc.ExactPkFilter
-		sqlproc.IvfRuntimeFilterData = rt.RuntimeFilterData
 		defer func() {
-			sqlproc.IvfRuntimeFilterData = prevRuntimeFilterData
 			sqlproc.IvfMembershipFilter = prevMembershipFilter
 			sqlproc.ExactPkFilter = prevExactPkFilter
 		}()

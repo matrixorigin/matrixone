@@ -723,27 +723,6 @@ func TestIvfSearchSequentialCallsDoNotLeakQueryScopedRuntimeState(t *testing.T) 
 	require.Equal(t, uint(1), rt2.SearchCursor.Round)
 }
 
-func TestGetBloomFilterUsesRuntimeFilterPayloadForExactPk(t *testing.T) {
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true}}
-
-	keyVec := vector.NewVec(types.T_int64.ToType(), m)
-	require.NoError(t, vector.AppendFixed(keyVec, int64(11), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(keyVec, int64(22), false, proc.Mp()))
-
-	rawPayload, err := keyVec.MarshalBinary()
-	require.NoError(t, err)
-	sqlproc.IvfRuntimeFilterData = testutil.RuntimeKeyPayload(t, rawPayload)
-
-	idx := &IvfflatSearchIndex[float32]{Version: 3}
-	err = idx.getBloomFilter(sqlproc)
-	require.NoError(t, err)
-	require.Equal(t, "11,22", sqlproc.ExactPkFilter)
-	require.Nil(t, sqlproc.IvfMembershipFilter)
-}
-
 func TestIvfSearchIncludeModeConvertsRuntimePayloadBeforeRunSql(t *testing.T) {
 	oldRunSQL := runSql
 	defer func() {
@@ -753,12 +732,7 @@ func TestIvfSearchIncludeModeConvertsRuntimePayloadBeforeRunSql(t *testing.T) {
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
 	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true}}
-
-	keyVec := vector.NewVec(types.T_int64.ToType(), m)
-	require.NoError(t, vector.AppendFixed(keyVec, int64(42), false, proc.Mp()))
-	rawPayload, err := keyVec.MarshalBinary()
-	require.NoError(t, err)
+	sqlproc.ExactPkFilter = "42"
 
 	var capturedSQL string
 	runSql = func(sqlproc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
@@ -798,8 +772,7 @@ func TestIvfSearchIncludeModeConvertsRuntimePayloadBeforeRunSql(t *testing.T) {
 		SearchCursor: &vectorindex.IvfSearchCursor{
 			RankedCentroidIDs: []int64{101},
 		},
-		SearchRoundLimit:  3,
-		RuntimeFilterData: testutil.RuntimeKeyPayload(t, rawPayload),
+		SearchRoundLimit: 3,
 	}
 
 	idx := &IvfflatSearchIndex[float32]{Version: 7}

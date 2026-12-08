@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -54,6 +55,7 @@ func TestHashBuildPublishesCompleteChunkedMembership(t *testing.T) {
 	}()
 	builder.InputBatchRowCount = 8193
 	require.NoError(t, builder.BuildHashmap(true, false, true, tc.proc))
+	tc.arg.buildMembershipFromBatches(tc.proc)
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	receiver := message.NewMessageReceiver([]int32{177}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
 	messages, done, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
@@ -63,17 +65,233 @@ func TestHashBuildPublishesCompleteChunkedMembership(t *testing.T) {
 	msg := messages[0].(message.RuntimeFilterMessage)
 	require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
 	require.EqualValues(t, 8193, msg.Card)
-	require.EqualValues(t, 8193, msg.Keys.Rows())
-	require.Equal(t, 2, msg.Keys.ChunkCount())
-	require.Empty(t, msg.Data, "membership has one authoritative chunked representation")
+	require.Equal(t, types.T_int64, msg.KeyType)
+	require.Empty(t, msg.Data, "membership has one authoritative representation")
 	require.Zero(t, builder.uniqueKeys.count())
-	filter, err := docfilter.NewForCKeys(tc.proc.Ctx, msg.Keys, nil)
-	require.NoError(t, err)
+	require.IsType(t, &docfilter.CbitmapFilter{}, msg.Filter)
+	filter := docfilter.TryShare(msg.Filter)
+	require.NotNil(t, filter)
 	defer filter.Free()
 	tc.proc.GetMessageBoard().Reset()
-	require.False(t, msg.Keys.Retain())
 	require.True(t, filter.Test(types.EncodeFixed(int64(8192))))
 	require.False(t, filter.Test(types.EncodeFixed(int64(8193))))
+}
+
+type countingMembershipAdmission struct {
+	refuse   bool
+	acquired int64
+	released int64
+	releases int
+}
+
+func (a *countingMembershipAdmission) Acquire(bytes int64) (int64, bool) {
+	if a.refuse {
+		return 0, false
+	}
+	a.acquired += bytes
+	return a.acquired, true
+}
+
+func (a *countingMembershipAdmission) Release(bytes int64) int64 {
+	a.released += bytes
+	a.releases++
+	return a.acquired - a.released
+}
+
+// buildMembershipFilter builds a hash map over vec and publishes the membership
+// runtime filter of spec; it returns the message.
+func buildMembershipFilter(t *testing.T, typ types.Type, vec func(*mpool.MPool) *vector.Vector, spec *plan.RuntimeFilterSpec, admission docfilter.MemoryAdmission, buildErr bool) (buildTestCase, message.RuntimeFilterMessage) {
+	t.Helper()
+	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+	rt := moruntime.ServiceRuntime(tc.proc.GetService())
+	saved, exists := rt.GetGlobalVariables(moruntime.CNMemoryThrottler)
+	if admission != nil {
+		rt.SetGlobalVariables(moruntime.CNMemoryThrottler, admission)
+	}
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(moruntime.CNMemoryThrottler, saved)
+		} else if admission != nil {
+			rt.CompareAndDeleteGlobalVariables(moruntime.CNMemoryThrottler, admission)
+		}
+		tc.arg.Free(tc.proc, false, nil)
+		tc.proc.GetMessageBoard().Reset()
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	})
+	spec.Expr = newExpr(0, typ)
+	spec.UseMembershipFilter = true
+	tc.arg.RuntimeFilterSpec = spec
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	builder := &tc.arg.ctr.hashmapBuilder
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = vec(tc.proc.Mp())
+	input.SetRowCount(input.Vecs[0].Length())
+	require.NoError(t, builder.CopyBuildBatch(input, tc.proc))
+	builder.InputBatchRowCount = input.RowCount()
+	input.Clean(tc.proc.Mp())
+	require.NoError(t, builder.BuildHashmap(false, false, tc.arg.membershipKeyColumn() < 0, tc.proc))
+	// A build without NeedBatches releases its batches before publication.
+	tc.arg.buildMembershipFromBatches(tc.proc)
+	builder.cleanBatches(tc.proc)
+	err := tc.arg.handleRuntimeFilter(tc.proc)
+	if buildErr {
+		require.Error(t, err)
+	} else {
+		require.NoError(t, err)
+	}
+	receiver := message.NewMessageReceiver([]int32{spec.Tag}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+	messages, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+	require.NoError(t, err)
+	if buildErr {
+		require.Empty(t, messages)
+		return tc, message.RuntimeFilterMessage{}
+	}
+	require.Len(t, messages, 1)
+	return tc, messages[0].(message.RuntimeFilterMessage)
+}
+
+func int64Keys(values ...int64) func(*mpool.MPool) *vector.Vector {
+	return func(mp *mpool.MPool) *vector.Vector {
+		return testutil.MakeInt64Vector(values, nil, mp)
+	}
+}
+
+func varcharKeys(values ...string) func(*mpool.MPool) *vector.Vector {
+	return func(mp *mpool.MPool) *vector.Vector {
+		return testutil.MakeVarcharVector(values, nil, mp)
+	}
+}
+
+func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
+	spread := make([]int64, 1000)
+	for i := range spread {
+		spread[i] = int64(i) * 131
+	}
+	dense := make([]int64, 100)
+	for i := range dense {
+		dense[i] = int64(i%50) + 1000
+	}
+	for _, test := range []struct {
+		name string
+		keys []int64
+		card int32
+		want docfilter.MembershipFilter
+	}{
+		{name: "dense with duplicates", keys: dense, card: 50, want: &docfilter.CbitmapFilter{}},
+		{name: "few wide-range keys", keys: []int64{1, 1 << 40, 1 << 50}, card: 3, want: &docfilter.CSorted64Filter{}},
+		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CRoaringFilter{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			admission := &countingMembershipAdmission{}
+			_, msg := buildMembershipFilter(t, types.T_int64.ToType(), int64Keys(test.keys...), &plan.RuntimeFilterSpec{Tag: 180, MustApply: true}, admission, false)
+			require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+			require.Equal(t, test.card, msg.Card)
+			require.IsType(t, test.want, msg.Filter)
+			require.True(t, msg.Filter.Exact())
+			_, err := docfilter.CExactMembershipOf(msg.Filter)
+			require.NoError(t, err)
+			for _, key := range test.keys {
+				require.True(t, msg.Filter.Test(types.EncodeFixed(key)))
+			}
+			require.False(t, msg.Filter.Test(types.EncodeFixed(int64(7))))
+			require.Positive(t, admission.acquired)
+
+			consumer := docfilter.TryShare(msg.Filter)
+			require.NotNil(t, consumer)
+			msg.Destroy()
+			require.Zero(t, admission.releases, "a consumer share keeps the admission")
+			consumer.Free()
+			require.Equal(t, 1, admission.releases)
+			require.Equal(t, admission.acquired, admission.released)
+			require.Nil(t, docfilter.TryShare(msg.Filter))
+			msg.Destroy()
+			require.Equal(t, 1, admission.releases)
+		})
+	}
+}
+
+func TestHashBuildMembershipVarcharKeysAreExactArray(t *testing.T) {
+	admission := &countingMembershipAdmission{}
+	_, msg := buildMembershipFilter(t, types.T_varchar.ToType(), varcharKeys("a", "b", "a", "c"), &plan.RuntimeFilterSpec{Tag: 181}, admission, false)
+	require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+	require.EqualValues(t, 3, msg.Card)
+	require.Equal(t, types.T_varchar, msg.KeyType)
+	require.True(t, msg.Filter.Exact())
+	_, err := docfilter.CMembershipOf(msg.Filter)
+	require.Error(t, err, "the key array is not a C set")
+	require.True(t, msg.Filter.Test([]byte("c")))
+	require.False(t, msg.Filter.Test([]byte("d")))
+	msg.Destroy()
+	require.Equal(t, admission.acquired, admission.released)
+}
+
+func TestHashBuildMembershipBloomOnlyForOptionalRefusal(t *testing.T) {
+	for _, oid := range []types.T{types.T_int64, types.T_varchar} {
+		t.Run(oid.String(), func(t *testing.T) {
+			typ, keys := types.T_int64.ToType(), int64Keys(1, 2, 3)
+			if oid == types.T_varchar {
+				typ, keys = types.T_varchar.ToType(), varcharKeys("a", "b", "c")
+			}
+			_, msg := buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 182}, &countingMembershipAdmission{refuse: true}, false)
+			require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ, "the bloom fallback is refused too")
+			require.Nil(t, msg.Filter)
+
+			_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 183}, &refuseFirstAdmission{}, false)
+			require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+			require.EqualValues(t, 3, msg.Card)
+			require.False(t, msg.Filter.Exact())
+			_, err := docfilter.CExactMembershipOf(msg.Filter)
+			require.Error(t, err)
+			msg.Destroy()
+
+			_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 184, MustApply: true}, &refuseFirstAdmission{}, true)
+			require.Nil(t, msg.Filter)
+		})
+	}
+}
+
+// refuseFirstAdmission refuses only its first reservation.
+type refuseFirstAdmission struct {
+	calls int
+}
+
+func (a *refuseFirstAdmission) Acquire(bytes int64) (int64, bool) {
+	a.calls++
+	return bytes, a.calls > 1
+}
+
+func (a *refuseFirstAdmission) Release(int64) int64 { return 0 }
+
+func TestHashBuildMembershipDropAndPass(t *testing.T) {
+	nulls := func(mp *mpool.MPool) *vector.Vector {
+		return vector.NewConstNull(types.T_int64.ToType(), 4, mp)
+	}
+	_, msg := buildMembershipFilter(t, types.T_int64.ToType(), nulls, &plan.RuntimeFilterSpec{Tag: 185, MustApply: true}, nil, false)
+	require.EqualValues(t, message.RuntimeFilter_DROP, msg.Typ)
+
+	typ := types.T_int64.ToType()
+	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+	defer func() {
+		tc.arg.Free(tc.proc, false, nil)
+		tc.proc.GetMessageBoard().Reset()
+		tc.proc.Free()
+	}()
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 186, Expr: newExpr(0, typ), UseMembershipFilter: true}
+	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
+	tc.arg.ctr.runtimeFilterDone = false
+	tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 187, Expr: newExpr(0, typ), UseMembershipFilter: true}
+	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc), "no hash map is missing key state")
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 188, Expr: &plan.Expr{Typ: newExpr(0, typ).Typ, Expr: &plan.Expr_F{F: &plan.Function{}}}, UseMembershipFilter: true}
+	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
+	for tag, want := range map[int32]int32{186: message.RuntimeFilter_DROP, 187: message.RuntimeFilter_PASS, 188: message.RuntimeFilter_PASS} {
+		receiver := message.NewMessageReceiver([]int32{tag}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+		messages, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+		require.NoError(t, err)
+		require.Len(t, messages, 1)
+		require.Equal(t, want, messages[0].(message.RuntimeFilterMessage).Typ, "tag %d", tag)
+	}
 }
 
 func TestHashBuildAllNullKeysPublishesDrop(t *testing.T) {
@@ -373,4 +591,41 @@ func TestUniqueKeyByteBoundedCollection(t *testing.T) {
 			require.Equal(t, 5, next)
 		})
 	}
+}
+
+func TestHashBuildMembershipUnpublishedFilterReleasedByReset(t *testing.T) {
+	typ := types.T_int64.ToType()
+	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+	admission := &countingMembershipAdmission{}
+	rt := moruntime.ServiceRuntime(tc.proc.GetService())
+	saved, exists := rt.GetGlobalVariables(moruntime.CNMemoryThrottler)
+	rt.SetGlobalVariables(moruntime.CNMemoryThrottler, admission)
+	defer func() {
+		if exists {
+			rt.SetGlobalVariables(moruntime.CNMemoryThrottler, saved)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.CNMemoryThrottler, admission)
+		}
+		tc.arg.Free(tc.proc, false, nil)
+		tc.proc.GetMessageBoard().Reset()
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	}()
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 189, Expr: newExpr(0, typ), UseMembershipFilter: true, MustApply: true}
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	builder := &tc.arg.ctr.hashmapBuilder
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 5, 9}, nil, tc.proc.Mp())
+	input.SetRowCount(3)
+	require.NoError(t, builder.CopyBuildBatch(input, tc.proc))
+	input.Clean(tc.proc.Mp())
+	builder.InputBatchRowCount = 3
+	require.NoError(t, builder.BuildHashmap(false, false, false, tc.proc))
+	tc.arg.buildMembershipFromBatches(tc.proc)
+	require.NotNil(t, tc.arg.ctr.membership.filter)
+	require.Positive(t, admission.acquired)
+	tc.arg.Reset(tc.proc, true, nil)
+	require.Nil(t, tc.arg.ctr.membership.filter)
+	require.Equal(t, 1, admission.releases)
+	require.Equal(t, admission.acquired, admission.released)
 }

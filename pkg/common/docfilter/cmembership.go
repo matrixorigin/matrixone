@@ -50,8 +50,42 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 		err := keys.Visit(ctx, func(v *vector.Vector) (err error) { filter, err = NewForC(v, admission); return err })
 		return filter, err
 	}
+	visit := func(fn func(*vector.Vector) error) error { return keys.Visit(ctx, fn) }
+	return newForCChunks(visit, keys.Rows(), 0, admission)
+}
+
+// VectorVisitor calls fn on each key vector of a key set, stopping at its first error.
+type VectorVisitor func(fn func(*vector.Vector) error) error
+
+// NewForCVectors builds the exact native set of the integer keys of vecs, which may
+// repeat keys and hold NULLs. distinct is the number of distinct non-NULL keys; it
+// chooses the representation as NewForCKeys chooses it for that many unique keys.
+func NewForCVectors(ctx context.Context, vecs []*vector.Vector, distinct uint64, admission MemoryAdmission) (MembershipFilter, error) {
+	rows := uint64(0)
+	for _, v := range vecs {
+		_, _, _, nitem, _, _ := vecFixedArgs(v)
+		rows += uint64(nitem)
+	}
+	visit := func(fn func(*vector.Vector) error) error {
+		for _, v := range vecs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn(v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return newForCChunks(visit, rows, distinct, admission)
+}
+
+// newForCChunks builds the exact native set of the integer keys visit yields. rows is
+// the number of physical rows; distinct, when non-zero, replaces the counted non-NULL
+// values in choosing the representation.
+func newForCChunks(visit VectorVisitor, rows, distinct uint64, admission MemoryAdmission) (MembershipFilter, error) {
 	var rng integerRange
-	err := keys.Visit(ctx, func(v *vector.Vector) error {
+	err := visit(func(v *vector.Vector) error {
 		r, ok := integerValueRange(v)
 		if !ok {
 			return moerr.NewInvalidInputNoCtx("docfilter: C membership needs integer keys")
@@ -71,6 +105,9 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 	if err != nil {
 		return nil, err
 	}
+	if distinct != 0 && rng.count != 0 {
+		rng.count = min(rng.count, distinct)
+	}
 	base := uint64(0)
 	if CbitmapUseOffset {
 		base = rng.min
@@ -89,9 +126,9 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 			return nil, moerr.NewInternalErrorNoCtx("cbitmap: allocation failed")
 		}
 		filter := newCbitmapFilter(ptr, release)
-		err = keys.Visit(ctx, func(v *vector.Vector) error {
-			data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
-			status := C.mo_cbitmap_add_fixed(ptr, data, length, width, rows, nulls, nullLen)
+		err = visit(func(v *vector.Vector) error {
+			data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
+			status := C.mo_cbitmap_add_fixed(ptr, data, length, width, nitem, nulls, nullLen)
 			if status != C.MO_CBITMAP_OK {
 				return moerr.NewInternalErrorNoCtxf("cbitmap: chunk add failed with status %d", int(status))
 			}
@@ -104,8 +141,9 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 		return filter, nil
 	}
 	roaringBytes, roaringOK := croaringBuildUpperBound(rng)
-	sortedBytes, sortedOK := csorted64BuildUpperBound(keys.Rows())
-	if !sortedOK {
+	sortedBytes, sortedOK := csorted64BuildUpperBound(rng.count)
+	allocBytes, allocOK := csorted64BuildUpperBound(rows)
+	if !sortedOK || !allocOK {
 		return nil, moerr.NewInvalidInputNoCtx("docfilter: membership size overflow")
 	}
 	if roaringOK && roaringBytes < sortedBytes {
@@ -121,9 +159,9 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 			return nil, moerr.NewInternalErrorNoCtx("croaring: allocation failed")
 		}
 		filter := newCRoaringFilter(ptr, release)
-		err = keys.Visit(ctx, func(v *vector.Vector) error {
-			data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
-			if !bool(C.mo_croaring_add_fixed(ptr, data, length, width, rows, nulls, nullLen)) {
+		err = visit(func(v *vector.Vector) error {
+			data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
+			if !bool(C.mo_croaring_add_fixed(ptr, data, length, width, nitem, nulls, nullLen)) {
 				return moerr.NewInternalErrorNoCtx("croaring: chunk add failed")
 			}
 			return nil
@@ -135,11 +173,11 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 		C.mo_croaring_run_optimize(ptr)
 		return filter, nil
 	}
-	release, err := acquireMemory(admission, sortedBytes)
+	release, err := acquireMemory(admission, allocBytes)
 	if err != nil {
 		return nil, err
 	}
-	ptr := C.mo_sorted64_create(C.size_t(keys.Rows()))
+	ptr := C.mo_sorted64_create(C.size_t(rows))
 	if ptr == nil {
 		if release != nil {
 			release()
@@ -147,9 +185,9 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: allocation failed")
 	}
 	filter := newCSorted64Filter(ptr, release)
-	err = keys.Visit(ctx, func(v *vector.Vector) error {
-		data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
-		if !bool(C.mo_sorted64_add_fixed(ptr, C.size_t(keys.Rows()), data, length, width, rows, nulls, nullLen)) {
+	err = visit(func(v *vector.Vector) error {
+		data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
+		if !bool(C.mo_sorted64_add_fixed(ptr, C.size_t(rows), data, length, width, nitem, nulls, nullLen)) {
 			return moerr.NewInternalErrorNoCtx("sorted64: chunk add failed")
 		}
 		return nil
@@ -342,3 +380,20 @@ func (f *CSorted64Filter) CHandle() unsafe.Pointer { return unsafe.Pointer(f.ptr
 
 // CKind reports the sorted64 structure tag.
 func (f *CSorted64Filter) CKind() byte { return TagSorted64 }
+
+// taggedBytes returns the TagSorted64 payload of the set: the tag, then its C
+// [count][sorted uint64 keys] words.
+func (f *CSorted64Filter) taggedBytes() ([]byte, error) {
+	if f == nil || f.ptr == nil {
+		return nil, moerr.NewInternalErrorNoCtx("sorted64: invalid filter")
+	}
+	count := uint64(*f.ptr)
+	if count > uint64(math.MaxInt64/8)-2 {
+		return nil, moerr.NewInternalErrorNoCtx("sorted64: invalid count")
+	}
+	n := int((count + 1) * 8)
+	data := make([]byte, 1+n)
+	data[0] = TagSorted64
+	copy(data[1:], unsafe.Slice((*byte)(unsafe.Pointer(f.ptr)), n))
+	return data, nil
+}

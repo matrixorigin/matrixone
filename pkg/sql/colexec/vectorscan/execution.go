@@ -17,7 +17,7 @@
 package vectorscan
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -287,7 +287,8 @@ func Identity(
 func RequestFromScalar(
 	spec *plan.IndexSearchScan,
 	identity searchplugin.ScanIdentity,
-	membership *keycodec.KeyPayload,
+	membership docfilter.MembershipFilter,
+	membershipCount uint64,
 	hasMembership bool,
 	membershipRequired bool,
 ) (req searchplugin.Request, ok bool, err error) {
@@ -325,6 +326,7 @@ func RequestFromScalar(
 	req.QueryIsNull = queryLit.Isnull
 	req.CollectExplainDiagnostics = true
 	req.MembershipFilter = membership
+	req.MembershipCount = membershipCount
 	req.HasMembershipFilter = hasMembership
 	req.MembershipFilterRequired = membershipRequired
 	if len(spec.AlgoExprs) != len(spec.AlgoExprNames) {

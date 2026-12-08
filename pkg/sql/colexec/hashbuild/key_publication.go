@@ -15,10 +15,14 @@
 package hashbuild
 
 import (
+	"errors"
+	"math"
 	"reflect"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -273,4 +277,203 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 	hashBuild.sendRuntimeFilter(*msg, spec, proc)
 	hashBuild.ctr.runtimeFilterIn = true
 	return nil
+}
+
+// membershipKeyColumn returns the retained build-batch column of the membership key
+// when the integer filter is built from the build batches, else -1: the key is the
+// plain integer column of the only join condition of a non-dedup build.
+func (hashBuild *HashBuild) membershipKeyColumn() int {
+	spec := hashBuild.RuntimeFilterSpec
+	if spec == nil || !spec.UseMembershipFilter || hashBuild.IsDedup || len(hashBuild.Conditions) != 1 || hashBuild.Conditions[0] == nil {
+		return -1
+	}
+	col := hashBuild.Conditions[0].GetCol()
+	if col == nil || col.ColPos < 0 || !docfilter.SupportsBitset(types.T(hashBuild.Conditions[0].Typ.Id).ToType()) {
+		return -1
+	}
+	return int(col.ColPos)
+}
+
+// membershipKeyVectors returns column col of every retained build batch.
+func (hb *HashmapBuilder) membershipKeyVectors(col int, oid types.T) ([]*vector.Vector, bool) {
+	if hb.DelRows != nil || (hb.IntHashMap == nil && hb.StrHashMap == nil) || len(hb.Batches.Buf) == 0 {
+		return nil, false
+	}
+	vecs := make([]*vector.Vector, 0, len(hb.Batches.Buf))
+	for _, bat := range hb.Batches.Buf {
+		if bat == nil || col >= len(bat.Vecs) || bat.Vecs[col] == nil || bat.Vecs[col].GetType().Oid != oid {
+			return nil, false
+		}
+		vecs = append(vecs, bat.Vecs[col])
+	}
+	return vecs, true
+}
+
+// membershipBuild is the membership runtime filter built from the build batches
+// before build releases them: the message type, and for UNIQUEJOINKEYS the filter
+// and its key count, or the build error.
+type membershipBuild struct {
+	built  bool
+	typ    int32
+	filter docfilter.MembershipFilter
+	card   uint64
+	err    error
+}
+
+func (m *membershipBuild) release() {
+	if m.filter != nil {
+		m.filter.Free()
+	}
+	*m = membershipBuild{}
+}
+
+// buildMembershipFromBatches builds the integer membership filter of the build key
+// column from the retained build batches, for handleRuntimeFilter to publish.
+func (hashBuild *HashBuild) buildMembershipFromBatches(proc *process.Process) {
+	m := &hashBuild.ctr.membership
+	m.release()
+	spec := hashBuild.RuntimeFilterSpec
+	col := hashBuild.membershipKeyColumn()
+	if col < 0 || hashBuild.IsShuffle || (hashBuild.JoinDiagnostic != nil && !spec.MustApply) {
+		return
+	}
+	hb := &hashBuild.ctr.hashmapBuilder
+	m.built, m.typ = true, message.RuntimeFilter_PASS
+	if hb.InputBatchRowCount == 0 {
+		m.typ = message.RuntimeFilter_DROP
+		return
+	}
+	vecs, ok := hb.membershipKeyVectors(col, types.T(hashBuild.Conditions[0].Typ.Id))
+	if !ok {
+		return
+	}
+	card := hb.GetGroupCount()
+	switch {
+	case card == 0:
+		m.typ = message.RuntimeFilter_DROP
+		return
+	case card > math.MaxInt32 && spec.MustApply:
+		m.err = moerr.NewInvalidInputNoCtx("membership runtime filter has too many keys")
+		return
+	case card > math.MaxInt32:
+		return
+	}
+	admission := docfilter.AdmissionForService(proc.GetService())
+	filter, err := docfilter.NewForCVectors(proc.Ctx, vecs, card, admission)
+	if useMembershipBloom(err, spec) {
+		filter, err = docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
+			for _, v := range vecs {
+				if err := fn(v); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, card, admission)
+	}
+	m.typ, m.filter, m.card, m.err = message.RuntimeFilter_UNIQUEJOINKEYS, filter, card, err
+}
+
+// handleMembershipRuntimeFilter publishes one membership filter of the build keys:
+// an exact set (cbitmap, CRoaring or sorted64 for integer keys, the key array
+// otherwise), or a bloom filter only when the filter is optional and memory admission
+// refuses the exact set. Empty keys publish DROP; spill, composite keys and missing
+// key state publish PASS.
+func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec) error {
+	hb := &hashBuild.ctr.hashmapBuilder
+	built := hashBuild.ctr.membership
+	hashBuild.ctr.membership = membershipBuild{}
+	send := func(typ int32) error {
+		if built.filter != nil {
+			built.filter.Free()
+		}
+		msg.Typ = typ
+		hashBuild.sendRuntimeFilter(*msg, spec, proc)
+		return nil
+	}
+	if spec.Expr != nil && spec.Expr.GetF() != nil {
+		return send(message.RuntimeFilter_PASS)
+	}
+	if hb.InputBatchRowCount == 0 {
+		return send(message.RuntimeFilter_DROP)
+	}
+	var (
+		filter docfilter.MembershipFilter
+		card   uint64
+		oid    types.T
+		err    error
+	)
+	if hashBuild.membershipKeyColumn() >= 0 {
+		if !built.built {
+			return send(message.RuntimeFilter_PASS)
+		}
+		if built.err == nil && built.typ != message.RuntimeFilter_UNIQUEJOINKEYS {
+			return send(built.typ)
+		}
+		filter, card, err = built.filter, built.card, built.err
+		built.filter = nil
+		oid = types.T(hashBuild.Conditions[0].Typ.Id)
+	} else {
+		if len(hb.uniqueKeys.first.vecs) == 0 || hb.uniqueKeys.first.vecs[0] == nil {
+			return send(message.RuntimeFilter_PASS)
+		}
+		if hb.uniqueKeys.first.vecs[0].Length() == 0 {
+			return send(message.RuntimeFilter_DROP)
+		}
+		oid = hb.uniqueKeys.first.vecs[0].GetType().Oid
+		card = uint64(hb.uniqueKeys.count())
+		filter, err = hashBuild.membershipFromUniqueKeys(proc, spec, docfilter.AdmissionForService(proc.GetService()))
+	}
+	if err != nil {
+		var admissionErr *docfilter.MemoryAdmissionError
+		if !spec.MustApply && errors.As(err, &admissionErr) {
+			return send(message.RuntimeFilter_PASS)
+		}
+		if hashBuild.fallbackOptionalRuntimeFilter(err, msg, spec, proc) {
+			return nil
+		}
+		return err
+	}
+	msg.Card = int32(card)
+	msg.Filter = filter
+	msg.KeyType = oid
+	msg.SetMemoryRelease(filter.Free)
+	return send(message.RuntimeFilter_UNIQUEJOINKEYS)
+}
+
+// membershipFromUniqueKeys builds the membership filter of the collected unique keys.
+func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec *plan.RuntimeFilterSpec, admission docfilter.MemoryAdmission) (docfilter.MembershipFilter, error) {
+	hb := &hashBuild.ctr.hashmapBuilder
+	typ := *hb.uniqueKeys.first.vecs[0].GetType()
+	keys, err := hb.marshalMembershipKeys(proc)
+	if err != nil {
+		return nil, err
+	}
+	defer keys.Release()
+	bloom := func() (docfilter.MembershipFilter, error) {
+		return docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
+			return keys.Visit(proc.Ctx, fn)
+		}, keys.Rows(), admission)
+	}
+	var filter docfilter.MembershipFilter
+	switch {
+	case docfilter.SupportsBitset(typ):
+		filter, err = docfilter.NewForCKeys(proc.Ctx, keys, admission)
+	case docfilter.ExactKeysSupported(typ):
+		filter, err = docfilter.NewExactKeys(proc.Ctx, keys, typ, admission)
+	case spec.MustApply:
+		return nil, moerr.NewNotSupportedNoCtxf("exact membership filter on %s keys", typ.String())
+	default:
+		return bloom()
+	}
+	if useMembershipBloom(err, spec) {
+		return bloom()
+	}
+	return filter, err
+}
+
+// useMembershipBloom reports whether an optional filter falls back to a bloom filter
+// after memory admission refused its exact set.
+func useMembershipBloom(err error, spec *plan.RuntimeFilterSpec) bool {
+	var admissionErr *docfilter.MemoryAdmissionError
+	return err != nil && !spec.MustApply && errors.As(err, &admissionErr)
 }

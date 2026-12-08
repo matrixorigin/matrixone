@@ -248,3 +248,20 @@ func (f *CRoaringFilter) CHandle() unsafe.Pointer { return f.ptr }
 
 // CKind reports the roaring64 structure tag.
 func (f *CRoaringFilter) CKind() byte { return TagCRoaring }
+
+// taggedBytes returns the TagCRoaring payload of the bitset.
+func (f *CRoaringFilter) taggedBytes() ([]byte, error) {
+	if f == nil || f.ptr == nil {
+		return nil, moerr.NewInternalErrorNoCtx("croaring: invalid filter")
+	}
+	clen := C.mo_croaring_serialized_size(f.ptr)
+	if clen == 0 || uint64(clen) > uint64(^uint(0)>>1)-1 {
+		return nil, moerr.NewInternalErrorNoCtx("croaring: serialize failed")
+	}
+	data := make([]byte, int(clen)+1)
+	data[0] = TagCRoaring
+	if !bool(C.mo_croaring_serialize_into(f.ptr, (*C.uint8_t)(unsafe.Pointer(&data[1])), clen)) {
+		return nil, moerr.NewInternalErrorNoCtx("croaring: serialize failed")
+	}
+	return data, nil
+}

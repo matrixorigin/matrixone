@@ -21,8 +21,6 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -207,17 +205,17 @@ func newSearcher(proc *process.Process, spec *plan.IndexSearchScan, req searchpl
 		s.exactThreshold = uint64(opts.PrefilterExactThreshold)
 	}
 	if req.HasMembershipFilter {
-		if err := s.setMembership(spec, req.MembershipFilter); err != nil {
+		if err := s.setMembership(req.MembershipFilter, req.MembershipCount); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
 }
 
-// setMembership builds the exact primary-key filter of the serialized key vector payload.
-func (s *searcher) setMembership(spec *plan.IndexSearchScan, payload *keycodec.KeyPayload) (err error) {
-	s.membership, s.membershipCount, s.emptyMembership, err = vectorindex.BuildMembership(
-		s.proc.Ctx, s.proc.GetService(), "hnsw", spec.SourceTableDef, payload)
+// setMembership takes a reference to the runtime membership filter of count keys.
+func (s *searcher) setMembership(filter docfilter.MembershipFilter, count uint64) (err error) {
+	s.membershipCount = count
+	s.membership, s.emptyMembership, err = vectorindex.ShareMembership("hnsw", filter, count)
 	return err
 }
 

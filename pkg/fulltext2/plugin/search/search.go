@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -158,7 +159,7 @@ type reader struct {
 	limit        uint64
 	plannedLimit uint64
 	offset       int
-	filterBytes  []byte // serialized docfilter membership (WHERE-clause prefilter), if any
+	filter       docfilter.MembershipFilter // borrowed WHERE-clause prefilter membership, if any
 
 	// LIMIT (non-streaming) path: SearchInto fills this caller-owned, box-free result — pk
 	// (out.Keys), scores (out.Dists), covered INCLUDE cols (out.Include). Read pages it via
@@ -682,16 +683,8 @@ func (u *reader) closeProbeTail() {
 // matches and lets the final join apply the residual predicate.
 func (u *reader) applyMembership() error {
 	switch {
-	case u.req.HasMembershipFilter && u.req.MembershipFilter.Rows() > 0:
-		payload, err := fulltext.BuildMembershipFilter(u.proc, u.req.MembershipFilter)
-		if err != nil {
-			return err
-		}
-		if len(payload) == 0 {
-			u.limit = 0
-			return nil
-		}
-		u.filterBytes = payload
+	case u.req.HasMembershipFilter && u.req.MembershipFilter != nil:
+		u.filter = u.req.MembershipFilter
 	case u.req.HasMembershipFilter || u.req.MembershipFilterPassed:
 		u.limit = 0
 	}
@@ -716,7 +709,7 @@ func (u *reader) start() (err error) {
 	pattern := string(u.req.QueryPayload)
 
 	// Prefilter pushdown: when the WHERE clause is pushed down as a unique-join-keys
-	// runtime filter, build the docfilter membership bytes. Applied INSIDE the WAND
+	// runtime filter, use its docfilter membership. Applied INSIDE the WAND
 	// walk so the returned top-K is already filtered (no over-fetch).
 	if err := u.applyMembership(); err != nil {
 		return err
@@ -769,7 +762,7 @@ func (u *reader) start() (err error) {
 		BagOfWords:       mode == int64(tree.FULLTEXT_BM25),
 		JSONProbe:        mode == fulltext2.JSONProbeMode,
 		Algo:             scoreAlgo(proc),
-		FilterBytes:      u.filterBytes,
+		Filter:           u.filter,
 		IncludePredsJSON: includePreds,
 	}
 

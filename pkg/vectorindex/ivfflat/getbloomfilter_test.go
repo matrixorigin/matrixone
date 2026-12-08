@@ -47,10 +47,13 @@ func setupKeyFilter(t *testing.T, n int) *sqlexec.SqlProcess {
 	require.NoError(t, err)
 
 	tag := int32(42)
+	filter, count := testutil.RuntimeMembership(t, data)
 	message.SendMessage(message.RuntimeFilterMessage{
-		Tag:  tag,
-		Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-		Keys: testutil.RuntimeKeyPayload(t, data),
+		Tag:     tag,
+		Typ:     message.RuntimeFilter_UNIQUEJOINKEYS,
+		Filter:  filter,
+		KeyType: types.T_int64,
+		Card:    int32(count),
 	}, mb)
 	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{
 		{Tag: tag, UseMembershipFilter: true},
@@ -72,45 +75,33 @@ func runGetBloomFilter(t *testing.T, sqlproc *sqlexec.SqlProcess) {
 	}
 }
 
-// Larger-than-threshold key set -> builds an exact doc_id pushdown filter.
+// Every key set serializes the producer's exact doc_id pushdown filter.
 func TestGetBloomFilter_DocFilter(t *testing.T) {
-	sqlproc := setupKeyFilter(t, exactPkFilterThreshold+50)
-	runGetBloomFilter(t, sqlproc)
+	for _, n := range []int{5, exactPkFilterThreshold + 50} {
+		sqlproc := setupKeyFilter(t, n)
+		runGetBloomFilter(t, sqlproc)
 
-	require.NotEmpty(t, sqlproc.IvfMembershipFilter)
-	require.Empty(t, sqlproc.ExactPkFilter)
+		require.NotEmpty(t, sqlproc.IvfMembershipFilter)
+		require.Empty(t, sqlproc.ExactPkFilter)
 
-	// The payload reconstructs into a usable membership filter.
-	f, err := docfilter.New(sqlproc.IvfMembershipFilter)
-	require.NoError(t, err)
-	require.True(t, f.Valid())
-	f.Free()
-}
-
-// Small key set -> emits an exact "pk IN (...)" SQL filter instead.
-func TestGetBloomFilter_ExactPk(t *testing.T) {
-	sqlproc := setupKeyFilter(t, 5)
-	runGetBloomFilter(t, sqlproc)
-
-	require.NotEmpty(t, sqlproc.ExactPkFilter)
-	require.Empty(t, sqlproc.IvfMembershipFilter)
+		// The payload reconstructs into a usable membership filter.
+		f, err := docfilter.New(sqlproc.IvfMembershipFilter)
+		require.NoError(t, err)
+		require.True(t, f.Valid())
+		require.True(t, f.Exact())
+		require.True(t, f.Test(types.EncodeFixed(int64(n))))
+		require.False(t, f.Test(types.EncodeFixed(int64(n+1))))
+		f.Free()
+	}
 }
 
 func TestExactRelationMembershipScanThreshold(t *testing.T) {
 	makeSQLProc := func(t *testing.T, rows int) *sqlexec.SqlProcess {
 		t.Helper()
-		proc := testutil.NewProc(t)
-		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
-		t.Cleanup(func() { vec.Free(proc.Mp()) })
-		for row := range rows {
-			require.NoError(t, vector.AppendFixed(vec, int64(row+1), false, proc.Mp()))
-		}
-		data, err := vec.MarshalBinary()
-		require.NoError(t, err)
-		sqlproc := sqlexec.NewSqlProcess(proc)
+		sqlproc := sqlexec.NewSqlProcess(testutil.NewProc(t))
 		sqlproc.RelationScanner = &scriptedRelationScanner{}
 		sqlproc.IvfHasMembershipFilter = true
-		sqlproc.IvfRuntimeFilterData = testutil.RuntimeKeyPayload(t, data)
+		sqlproc.IvfMembershipCount = uint64(rows)
 		return sqlproc
 	}
 
@@ -125,7 +116,7 @@ func TestExactRelationMembershipScanThreshold(t *testing.T) {
 	require.False(t, empty)
 
 	sqlproc := makeSQLProc(t, 1)
-	sqlproc.IvfRuntimeFilterData = nil
+	sqlproc.IvfMembershipCount = 0
 	exact, empty, err = exactRelationMembershipScan(sqlproc)
 	require.NoError(t, err)
 	require.False(t, exact)

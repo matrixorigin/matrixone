@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -154,4 +155,97 @@ func TestCExactMembershipOf(t *testing.T) {
 	require.NoError(t, err, "usearch accepts a C bloom filter")
 	_, err = CExactMembershipOf(bloom)
 	require.ErrorContains(t, err, "not a bloom filter")
+}
+
+// NewForCVectors chooses the representation from the distinct count, so repeated keys
+// and NULLs across vectors build the same set NewForCKeys builds for the unique keys.
+func TestNewForCVectorsMatchesUniqueKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, tc := range []struct {
+		name string
+		step int64
+		kind byte
+	}{
+		{"dense", 1, TagCbitmap},
+		{"one key every 100", 100, TagCRoaring},
+		{"one key every 2^32", 1 << 32, TagSorted64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([]int64, 5000)
+			for i := range values {
+				values[i] = 7 + int64(i)*tc.step
+			}
+			first := buildIntVec(t, mp, types.T_int64.ToType(), values[:3000], nil)
+			defer first.Free(mp)
+			second := buildIntVec(t, mp, types.T_int64.ToType(), append(append([]int64(nil), values[2000:]...), 0), map[int]bool{3000: true})
+			defer second.Free(mp)
+			admission := &recordingMemoryAdmission{grant: true}
+			f, err := NewForCVectors(context.Background(), []*vector.Vector{first, second}, uint64(len(values)), admission)
+			require.NoError(t, err)
+			require.Equal(t, tc.kind, f.(CFilter).CKind())
+			for _, value := range values {
+				require.True(t, f.Test(types.EncodeFixed(value)))
+			}
+			require.False(t, f.Test(types.EncodeFixed(int64(0))), "a NULL is not a key")
+			require.False(t, f.Test(types.EncodeFixed(int64(6))))
+			require.Len(t, admission.acquired, 1)
+			shared := TryShare(f)
+			require.NotNil(t, shared)
+			f.Free()
+			require.Empty(t, admission.released)
+			shared.Free()
+			require.Equal(t, admission.acquired, admission.released)
+			require.Nil(t, TryShare(f))
+		})
+	}
+
+	v := buildIntVec(t, mp, types.T_int64.ToType(), []int64{1}, nil)
+	defer v.Free(mp)
+	_, err := NewForCVectors(context.Background(), []*vector.Vector{v}, 1, &recordingMemoryAdmission{})
+	var admissionErr *MemoryAdmissionError
+	require.ErrorAs(t, err, &admissionErr)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = NewForCVectors(ctx, []*vector.Vector{v}, 1, nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// The tagged bytes of every producer filter reconstruct the same membership.
+func TestMarshalProducerFilters(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, step := range []int64{1, 100, 1 << 32} {
+		values := make([]int64, 5000)
+		for i := range values {
+			values[i] = 7 + int64(i)*step
+		}
+		v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+		f, err := NewForC(v, nil)
+		require.NoError(t, err)
+		data, err := MarshalWithMemoryAdmission(f, nil)
+		require.NoError(t, err)
+		require.Equal(t, f.(CFilter).CKind(), data[0])
+		g, err := New(data)
+		require.NoError(t, err)
+		for _, value := range values {
+			require.True(t, g.Test(types.EncodeFixed(value)))
+		}
+		require.False(t, g.Test(types.EncodeFixed(int64(6))))
+		g.Free()
+
+		bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), nil)
+		require.NoError(t, err)
+		require.False(t, bloom.Exact())
+		data, err = MarshalWithMemoryAdmission(bloom, nil)
+		require.NoError(t, err)
+		require.Equal(t, TagBloom, data[0])
+		g, err = New(data)
+		require.NoError(t, err)
+		require.True(t, g.Test(types.EncodeFixed(values[0])))
+		g.Free()
+		bloom.Free()
+		f.Free()
+		v.Free(mp)
+	}
+	_, err := MarshalWithMemoryAdmission(nil, nil)
+	require.Error(t, err)
 }

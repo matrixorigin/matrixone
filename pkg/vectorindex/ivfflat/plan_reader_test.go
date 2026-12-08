@@ -806,42 +806,6 @@ func TestScanEntriesFailsClosedAtTopKBoundaries(t *testing.T) {
 	require.ErrorContains(t, err, "requires at least one centroid")
 }
 
-func TestRuntimeMembershipLowersToTypedSourcePkPredicate(t *testing.T) {
-	mp := mpool.MustNewZero()
-	keys := vector.NewVec(types.T_int32.ToType(), mp)
-	defer keys.Free(mp)
-	require.NoError(t, vector.AppendFixedList(keys, []int32{3, 4}, nil, mp))
-	data, err := keys.MarshalBinary()
-	require.NoError(t, err)
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
-
-	expr, err := ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, data),
-		ivfColExpr(2, plan.Type{Id: int32(types.T_int32)}))
-
-	require.NoError(t, err)
-	require.Equal(t, function.InFunctionName, expr.GetF().Func.ObjName)
-	require.Equal(t, int32(2), expr.GetF().Args[0].GetCol().ColPos)
-	require.Equal(t, int32(2), expr.GetF().Args[1].GetVec().Len)
-	require.Equal(t, data, expr.GetF().Args[1].GetVec().Data)
-	_, err = ivfRuntimeMembershipExpr(proc.Ctx, nil, nil)
-	require.ErrorContains(t, err, "runtime membership filter is empty")
-	testutil.AssertInvalidRuntimeKeys(t, []byte("not-a-vector"))
-
-	bitKeys := vector.NewVec(types.New(types.T_bit, 64, 0), mp)
-	defer bitKeys.Free(mp)
-	require.NoError(t, vector.AppendFixedList(bitKeys, []uint64{uint64(1) << 63, ^uint64(0)}, nil, mp))
-	bitData, err := bitKeys.MarshalBinary()
-	require.NoError(t, err)
-	bitExpr, err := ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, bitData),
-		ivfColExpr(2, plan.Type{Id: int32(types.T_bit)}))
-	require.NoError(t, err)
-	require.Equal(t, function.InFunctionName, bitExpr.GetF().Func.ObjName)
-	require.Equal(t, int32(types.T_bit), bitExpr.GetF().Args[0].Typ.Id)
-	require.Equal(t, int32(types.T_bit), bitExpr.GetF().Args[1].Typ.Id)
-	require.Equal(t, 2, int(bitExpr.GetF().Args[1].GetVec().Len))
-	require.Equal(t, bitData, bitExpr.GetF().Args[1].GetVec().Data)
-}
-
 func TestPlanReaderSortsAndBoundsCandidates(t *testing.T) {
 	r := &planReader{
 		spec:         &plan.IndexSearchScan{},
@@ -1039,14 +1003,6 @@ func TestRelationSearchBoundaryBranches(t *testing.T) {
 	_, typ, err := (&IvfflatSearchIndex[float64]{}).entryQueryBytes(vectorindex.IndexConfig{}, []float64{1, 2})
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_array_float64), typ.Id)
-
-	emptyKeys := vector.NewVec(types.T_int64.ToType(), mp)
-	emptyKeyData, err := emptyKeys.MarshalBinary()
-	require.NoError(t, err)
-	emptyKeys.Free(mp)
-	_, err = ivfRuntimeMembershipExpr(proc.Ctx, testutil.RuntimeKeyPayload(t, emptyKeyData),
-		ivfColExpr(0, plan.Type{Id: int32(types.T_int64)}))
-	require.ErrorContains(t, err, "runtime membership filter is empty")
 
 	_, hasBound, _, err := vectorDistanceBound(plan.BoundType_UNBOUNDED, nil)
 	require.NoError(t, err)
@@ -2193,7 +2149,8 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 			require.False(t, req.PostFilterTopOnly)
 			require.NotNil(t, req.IndexParam.DistRange)
 			require.Equal(t, float64(3), req.IndexParam.DistRange.UpperBound.GetLit().GetDval())
-			require.NotEmpty(t, req.FilterHint.MembershipFilterBytes)
+			require.NotNil(t, req.FilterHint.BF)
+			require.Empty(t, req.FilterHint.MembershipFilterBytes)
 			filterFn := req.Filter.GetF()
 			require.NotNil(t, filterFn)
 			require.Equal(t, function.PrefixInFunctionName, filterFn.Func.ObjName)
@@ -2266,7 +2223,9 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 	require.NoError(t, vector.AppendFixedList(membershipVec, membershipValues, nil, mp))
 	membership, err := membershipVec.MarshalBinary()
 	require.NoError(t, err)
+	membershipFilter, membershipCount := testutil.RuntimeMembership(t, membership)
 	sqlproc.IvfHasMembershipFilter = true
+	sqlproc.IvfMembershipFilterObject, sqlproc.IvfMembershipCount = membershipFilter, membershipCount
 
 	for _, cachedFunction := range []string{metric.DistFn_L2Distance, metric.DistFn_L2sqDistance} {
 		cache.Cache.Remove(cacheKey)
@@ -2285,7 +2244,8 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 					req: searchplugin.Request{
 						ResultLimit:         2,
 						CandidateBudget:     12,
-						MembershipFilter:    testutil.RuntimeKeyPayload(t, membership),
+						MembershipFilter:    membershipFilter,
+						MembershipCount:     membershipCount,
 						HasMembershipFilter: true,
 						DistanceRange: &plan.DistRange{
 							LowerBoundType: plan.BoundType_UNBOUNDED,
@@ -2588,7 +2548,8 @@ func testTypedPlanReaders(t *testing.T, parallelism int, identity ...searchplugi
 		require.NoError(t, vector.AppendFixedList(keys, []int64{1, 2}, nil, proc.Mp()))
 		payload, err := keys.MarshalBinary()
 		require.NoError(t, err)
-		r.req.MembershipFilter, r.req.HasMembershipFilter, r.req.MembershipFilterRequired = testutil.RuntimeKeyPayload(t, payload), true, true
+		r.req.MembershipFilter, r.req.MembershipCount = testutil.RuntimeMembership(t, payload)
+		r.req.HasMembershipFilter, r.req.MembershipFilterRequired = true, true
 		r.req.CollectExplainDiagnostics = true
 		if parallelism > 1 {
 			r.req.Identity.Snapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 10}}

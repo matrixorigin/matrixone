@@ -390,8 +390,9 @@ the `IndexSearchScan`, passed to the reader as `Request.MembershipFilter`. One b
 `buildVectorPreFilterJoin` (`pkg/sql/plan/apply_indices_vector_pre.go`), serves every vector
 index; ivfflat passes its IVF-only steps as hooks. ivfflat, cagra and ivfpq pass the filters
 their index search evaluates to the copied scan too (`producerFilters`), so the key set holds
-only rows that pass every filter. The hnsw, cagra and ivfpq readers build the exact key set
-with `vectorindex.BuildMembership` and reject `MembershipFilterRequired` without a filter.
+only rows that pass every filter. The hash build of the membership join builds one exact key
+set and every reader shares it: the hnsw, cagra and ivfpq readers take it with
+`vectorindex.ShareMembership` and reject `MembershipFilterRequired` without a filter.
 
 The PRE shape evaluates the scan's filters twice, in the membership producer and on the
 row-fetch scan, and the membership join in both. When either reads a sequence function or a

@@ -111,6 +111,7 @@ type container struct {
 	runtimeFilterDone bool
 	diagnosticsLogged bool
 	hashmapBuilder    HashmapBuilder
+	membership        membershipBuild
 	// Build owns the dormant named-file bundle until JoinMap publication wins;
 	// after that JoinMap/SpillEngine owns it and invokes release exactly once.
 	spillBundle    *spillFileBundle
@@ -817,6 +818,7 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 		}
 	}
 
+	hashBuild.ctr.membership.release()
 	hashBuild.ctr.hashmapBuilder.Reset(proc, !mapSucceed)
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
@@ -863,6 +865,7 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	hashBuild.LocalDomain = nil
 	hashBuild.cleanupSpillFiles(proc)
 	hashBuild.ctr.spillFS = nil
+	hashBuild.ctr.membership.release()
 	hashBuild.ctr.hashmapBuilder.Free(proc)
 	hashBuild.ctr.freeSpillExprExecs()
 	hashBuild.ctr.dropSpillScratchBuffers()

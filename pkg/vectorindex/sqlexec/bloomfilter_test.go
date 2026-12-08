@@ -20,7 +20,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -30,14 +30,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func testUniqueKeyPayload(t *testing.T, values []byte) *keycodec.KeyPayload {
+func testUniqueKeyPayload(t *testing.T, values []byte) docfilter.MembershipFilter {
 	mp := mpool.MustNewZero()
 	v := vector.NewVec(types.T_uint8.ToType(), mp)
 	defer v.Free(mp)
 	require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
 	data, err := v.MarshalBinary()
 	require.NoError(t, err)
-	return testutil.RuntimeKeyPayload(t, data)
+	filter, _ := testutil.RuntimeMembership(t, data)
+	return filter
 }
 
 // mockMessage is a mock Message type to test continue branch
@@ -113,9 +114,9 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 		expectedData := []byte{1, 2, 3, 4, 5}
 
 		rtMsg := message.RuntimeFilterMessage{
-			Tag:  tag,
-			Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-			Keys: testUniqueKeyPayload(t, expectedData),
+			Tag:    tag,
+			Typ:    message.RuntimeFilter_UNIQUEJOINKEYS,
+			Filter: testUniqueKeyPayload(t, expectedData),
 		}
 		message.SendMessage(rtMsg, mb)
 
@@ -127,7 +128,7 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 		}
 
 		done := make(chan bool)
-		var result *keycodec.KeyPayload
+		var result docfilter.MembershipFilter
 		var err error
 		go func() {
 			result, err = WaitUniqueJoinKeys(sqlproc)
@@ -137,8 +138,8 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 		<-done
 
 		require.NoError(t, err)
-		require.Same(t, rtMsg.Keys, result)
-		result.Release()
+		require.Same(t, rtMsg.Filter, result)
+		result.Free()
 	})
 
 	t.Run("return nil when no matching message found", func(t *testing.T) {
@@ -189,9 +190,9 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 
 		// Also send a valid BLOOMFILTER message
 		rtMsg := message.RuntimeFilterMessage{
-			Tag:  tag,
-			Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-			Keys: testUniqueKeyPayload(t, expectedData),
+			Tag:    tag,
+			Typ:    message.RuntimeFilter_UNIQUEJOINKEYS,
+			Filter: testUniqueKeyPayload(t, expectedData),
 		}
 		message.SendMessage(rtMsg, mb)
 
@@ -203,7 +204,7 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 		}
 
 		done := make(chan bool)
-		var result *keycodec.KeyPayload
+		var result docfilter.MembershipFilter
 		var err error
 		go func() {
 			result, err = WaitUniqueJoinKeys(sqlproc)
@@ -214,8 +215,8 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 
 		// Should skip the mock message and return the BLOOMFILTER data
 		require.NoError(t, err)
-		require.Same(t, rtMsg.Keys, result)
-		result.Release()
+		require.Same(t, rtMsg.Filter, result)
+		result.Free()
 	})
 
 	t.Run("skip non-BLOOMFILTER runtime filter types", func(t *testing.T) {
@@ -236,9 +237,9 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 
 		// Then send a valid BLOOMFILTER message
 		rtMsg := message.RuntimeFilterMessage{
-			Tag:  tag,
-			Typ:  message.RuntimeFilter_UNIQUEJOINKEYS,
-			Keys: testUniqueKeyPayload(t, expectedData),
+			Tag:    tag,
+			Typ:    message.RuntimeFilter_UNIQUEJOINKEYS,
+			Filter: testUniqueKeyPayload(t, expectedData),
 		}
 		message.SendMessage(rtMsg, mb)
 
@@ -250,7 +251,7 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 		}
 
 		done := make(chan bool)
-		var result *keycodec.KeyPayload
+		var result docfilter.MembershipFilter
 		var err error
 		go func() {
 			result, err = WaitUniqueJoinKeys(sqlproc)
@@ -261,8 +262,8 @@ func TestWaitUniqueJoinKeysForTableFunction(t *testing.T) {
 
 		// Should skip the PASS message and return the BLOOMFILTER data
 		require.NoError(t, err)
-		require.Same(t, rtMsg.Keys, result)
-		result.Release()
+		require.Same(t, rtMsg.Filter, result)
+		result.Free()
 	})
 }
 
@@ -284,7 +285,7 @@ func TestWaitUniqueJoinKeysWithStatus(t *testing.T) {
 		tag := int32(899)
 		payload := testUniqueKeyPayload(t, []byte{1, 2, 3})
 		message.SendMessage(message.RuntimeFilterMessage{
-			Tag: tag, Typ: message.RuntimeFilter_UNIQUEJOINKEYS, Keys: payload,
+			Tag: tag, Typ: message.RuntimeFilter_UNIQUEJOINKEYS, Filter: payload,
 		}, mb)
 		sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{
 			Tag: tag, UseMembershipFilter: true,
@@ -292,7 +293,7 @@ func TestWaitUniqueJoinKeysWithStatus(t *testing.T) {
 
 		data, status, err := WaitUniqueJoinKeysWithStatus(sqlproc)
 		require.NoError(t, err)
-		defer data.Release()
+		defer data.Free()
 		require.Same(t, payload, data)
 		require.Equal(t, UniqueJoinKeysAvailable, status)
 	})

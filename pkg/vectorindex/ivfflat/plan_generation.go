@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -97,55 +95,24 @@ func NewPlanReaders(proc *process.Process, spec *plan.IndexSearchScan, req searc
 	if distributed && (parallelism != 1 || spec.ScanWork.Objects < 2 || spec.ScanWork.Rows <= 0 || math.IsNaN(spec.ScanWork.Rows) || math.IsInf(spec.ScanWork.Rows, 0) || spec.ScanWork.VectorBytesPerRow <= 0 || math.IsNaN(spec.ScanWork.VectorBytesPerRow) || math.IsInf(spec.ScanWork.VectorBytesPerRow, 0) || spec.ScanWork.Blocks <= 0) {
 		return nil, moerr.NewInvalidInputNoCtx("distributed PRE requires one reader per logical partition and multiple objects")
 	}
-	if req.CandidateBudget == 0 || req.MembershipFilter.Rows() == 0 {
+	if req.CandidateBudget == 0 || req.MembershipFilter == nil || req.MembershipCount == 0 {
 		readers := make([]engine.Reader, parallelism)
 		for i := range readers {
 			readers[i] = &planReader{initialized: true}
 		}
 		return readers, nil
 	}
-	keys := req.MembershipFilter
-	if err := keys.Visit(proc.Ctx, func(v *vector.Vector) error {
-		if v.HasNull() {
-			return moerr.NewInvalidInputNoCtx("PRE membership contains NULL")
-		}
-		return nil
-	}); err != nil {
-		return nil, err
+	if !req.MembershipFilter.Exact() {
+		return nil, moerr.NewInvalidInputNoCtx("PRE membership is not exact")
 	}
-	pk := spec.SourceTableDef.GetPkey()
-	if pk == nil {
-		return nil, moerr.NewInvalidInputNoCtx("PRE source has no primary key")
-	}
-	pos, ok := spec.SourceTableDef.Name2ColIndex[pk.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(spec.SourceTableDef.Cols) ||
-		!types.MembershipKeyTypeCompatible(keys.Type().Oid, types.T(spec.SourceTableDef.Cols[pos].Typ.Id)) {
-		return nil, moerr.NewInvalidInputNoCtx("PRE membership key type does not match the source primary key")
-	}
-	if (parallelism > 1 || distributed) && !docfilter.SupportsBitset(keys.Type()) {
+	if _, err := docfilter.CExactMembershipOf(req.MembershipFilter); (parallelism > 1 || distributed) && err != nil {
 		return nil, moerr.NewInvalidInputNoCtx("local PRE DOP requires an exact integer domain")
 	}
 	session := &planSearchGeneration{proc: proc.NewContextChildProc(0), snapshot: proc.GetTxnOperator(), parallelism: int32(parallelism)}
 	session.refs.Store(1) // construction owns one reference until all readers exist
 	defer session.release()
-	if docfilter.SupportsBitset(keys.Type()) && keys.Rows() > 0 {
-		admission := docfilter.AdmissionForService(proc.GetService())
-		payload, err := docfilter.BuildKeysWithMemoryAdmission(proc.Ctx, keys, admission)
-		if err != nil {
-			return nil, err
-		}
-		session.membership, err = docfilter.NewWithMemoryAdmission(payload, admission)
-		if err != nil {
-			return nil, err
-		}
-		if !session.membership.Exact() {
-			return nil, moerr.NewInvalidStateNoCtx("integer PRE domain is not exact")
-		}
-	} else if keys.Rows() > 0 {
-		session.membership, err = docfilter.NewExactKeys(proc.Ctx, keys, types.MustTypeFromPlan(spec.SourceTableDef.Cols[pos].Typ), docfilter.AdmissionForService(proc.GetService()))
-		if err != nil {
-			return nil, err
-		}
+	if session.membership = docfilter.TryShare(req.MembershipFilter); session.membership == nil {
+		return nil, moerr.NewInvalidStateNoCtx("PRE membership filter was released")
 	}
 	if snapshot := req.Identity.Snapshot; snapshot != nil && snapshot.TS != nil &&
 		(snapshot.TS.LogicalTime != 0 || snapshot.TS.PhysicalTime != 0) && snapshot.TS.Less(session.snapshot.Txn().SnapshotTS) {

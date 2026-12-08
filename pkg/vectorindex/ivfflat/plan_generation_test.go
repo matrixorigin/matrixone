@@ -20,7 +20,6 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -62,14 +61,8 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 			data, err := keys.MarshalBinary()
 			require.NoError(t, err)
 			p := sqlexec.NewSqlProcess(proc)
-			p.IvfHasMembershipFilter, p.IvfMembershipFilterRequired, p.IvfRuntimeFilterData = true, true, testutil.RuntimeKeyPayload(t, data)
-			if tc.integer {
-				payload, err := docfilter.Build(keys)
-				require.NoError(t, err)
-				p.IvfMembershipFilterObject, err = docfilter.New(payload)
-				require.NoError(t, err)
-				defer p.IvfMembershipFilterObject.Free()
-			}
+			p.IvfHasMembershipFilter, p.IvfMembershipFilterRequired = true, true
+			p.IvfMembershipFilterObject, p.IvfMembershipCount = testutil.RuntimeMembership(t, data)
 			if tc.desc {
 				p.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_DESC}}}
 			}
@@ -78,8 +71,8 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 			scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
 				require.Equal(t, fileservice.Policy(fileservice.SkipFullFilePreloads), req.ReadPolicy)
 				require.Equal(t, tc.desc, req.PostFilterTopOnly)
-				require.Equal(t, !tc.desc && (!tc.integer || tc.residual), req.FilterBeforeTopK)
-				require.Equal(t, tc.integer, req.FilterHint.BF != nil)
+				require.Equal(t, !tc.desc && tc.residual, req.FilterBeforeTopK)
+				require.NotNil(t, req.FilterHint.BF)
 				require.Empty(t, req.FilterHint.MembershipFilterBytes)
 				require.Len(t, req.BlockFilters, 1)
 				prefix := req.BlockFilters[0].GetF()
@@ -92,7 +85,7 @@ func TestRequiredMembershipStoragePaths(t *testing.T) {
 				} else {
 					require.Equal(t, function.PrefixInFunctionName, prefix.Func.ObjName)
 				}
-				require.Equal(t, !tc.integer, expressionContainsFunction(req.Filter, "in"), "the exact domain is either BF or an exact expression")
+				require.False(t, expressionContainsFunction(req.Filter, "in"), "the exact domain is the BF")
 				return executor.Result{Mp: proc.Mp()}
 			}
 			var filters []*plan.Expr
@@ -159,7 +152,8 @@ func TestPlanGenerationFailsClosedBeforeStorage(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(keys, int64(7), false, proc.Mp()))
 	data, err := keys.MarshalBinary()
 	require.NoError(t, err)
-	req := searchplugin.Request{MembershipFilter: testutil.RuntimeKeyPayload(t, data), HasMembershipFilter: true, MembershipFilterRequired: true, CandidateBudget: 1}
+	filter, count := testutil.RuntimeMembership(t, data)
+	req := searchplugin.Request{MembershipFilter: filter, MembershipCount: count, HasMembershipFilter: true, MembershipFilterRequired: true, CandidateBudget: 1}
 	for _, count := range []int{0, -1} {
 		readers, err := NewPlanReaders(proc, spec, req, count)
 		require.Error(t, err)
@@ -225,30 +219,18 @@ func TestPlanGenerationFailsClosedBeforeStorage(t *testing.T) {
 	}
 	spec.ScanWork = &plan.IndexSearchScanWork{}
 
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	old, exists := rt.GetGlobalVariables(moruntime.CNMemoryThrottler)
-	for _, denyAt := range []int{1, 2, 0} {
-		t.Run(string(rune('0'+denyAt)), func(t *testing.T) {
-			admission := &generationAdmission{denyAt: denyAt}
-			rt.SetGlobalVariables(moruntime.CNMemoryThrottler, admission)
-			defer func() {
-				if exists {
-					rt.SetGlobalVariables(moruntime.CNMemoryThrottler, old)
-				} else {
-					rt.CompareAndDeleteGlobalVariables(moruntime.CNMemoryThrottler, admission)
-				}
-			}()
-			readers, err := NewPlanReaders(proc, spec, req, 2)
-			require.Error(t, err) // deny build, deny reconstruction, or reject incomplete metadata after acquiring both
-			require.Nil(t, readers)
-			if denyAt > 0 {
-				var admissionErr *docfilter.MemoryAdmissionError
-				require.ErrorAs(t, err, &admissionErr)
-			}
-			require.Zero(t, admission.held, "partial construction releases every admitted allocation")
-			require.NoError(t, proc.Ctx.Err())
-		})
-	}
+	// A failed construction releases its share of the producer filter.
+	admission := &generationAdmission{}
+	owned, err := docfilter.NewForC(keys, admission)
+	require.NoError(t, err)
+	shared := req
+	shared.MembershipFilter = owned
+	readers, err = NewPlanReaders(proc, spec, shared, 2)
+	require.Error(t, err)
+	require.Nil(t, readers)
+	require.Positive(t, admission.held)
+	owned.Free()
+	require.Zero(t, admission.held, "the producer reference is the last one")
 	child := proc.NewContextChildProc(0)
 	child.Cancel(context.Canceled)
 	readers, err = NewPlanReaders(child, spec, req, 2)

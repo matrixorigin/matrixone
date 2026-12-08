@@ -595,8 +595,10 @@ func (hashBuild *HashBuild) build(
 			// declared component slot before retaining the aligned unique-key
 			// vectors needed to evaluate serial/serial_full.
 			if hashBuild.RuntimeFilterSpec.UseMembershipFilter {
+				// An integer column key is read from the retained build batches.
 				needUniqueVec = hashBuild.RuntimeFilterSpec.Expr != nil &&
-					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil
+					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil &&
+					hashBuild.membershipKeyColumn() < 0
 			} else {
 				encoding, ok := hashBuild.declaredRuntimeFilterEncoding(proc)
 				needUniqueVec = ok &&
@@ -700,6 +702,9 @@ func (hashBuild *HashBuild) build(
 		bundleTransferred = true
 	}
 
+	if !spillMode && hashBuild.NeedHashMap {
+		hashBuild.buildMembershipFromBatches(proc)
+	}
 	if !hashBuild.NeedBatches {
 		ctr.hashmapBuilder.cleanBatches(proc)
 	}
@@ -994,57 +999,8 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		return nil
 	}
 
-	// send the unique join keys (doc_id membership pushdown) when requested
 	if spec.UseMembershipFilter {
-		// currently only support single-column key for this runtime filter;
-		// composite key still uses original IN / PASS logic
-		if spec.Expr != nil && spec.Expr.GetF() != nil {
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if ctr.hashmapBuilder.InputBatchRowCount == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		if len(ctr.hashmapBuilder.uniqueKeys.first.vecs) == 0 ||
-			ctr.hashmapBuilder.uniqueKeys.first.vecs[0] == nil {
-			// A non-empty build with missing payload state is not evidence that
-			// the membership set is empty. Fail open just like ordinary exact
-			// runtime filters.
-			runtimeFilter.Typ = message.RuntimeFilter_PASS
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-
-		keyVec := ctr.hashmapBuilder.uniqueKeys.first.vecs[0]
-		if keyVec.Length() == 0 {
-			runtimeFilter.Typ = message.RuntimeFilter_DROP
-			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-			return nil
-		}
-		rowCount := ctr.hashmapBuilder.uniqueKeys.count()
-
-		// Always send the unique join keys; the consumer (ivfflat / fulltext
-		// search) decides whether to use them as an exact pk IN filter or to
-		// build a membership filter, based on its own threshold.
-		runtimeFilter.Typ = message.RuntimeFilter_UNIQUEJOINKEYS
-
-		keys, err := ctr.hashmapBuilder.marshalMembershipKeys(proc)
-		if err != nil {
-			if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
-				return nil
-			}
-			return err
-		}
-		runtimeFilter.Card = int32(rowCount)
-		runtimeFilter.Keys = keys
-		runtimeFilter.SetMemoryRelease(keys.Release)
-		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
-		return nil
+		return hashBuild.handleMembershipRuntimeFilter(proc, &runtimeFilter, spec)
 	}
 
 	buildExpr := runtimefilter.BuildKeyExpr(spec)

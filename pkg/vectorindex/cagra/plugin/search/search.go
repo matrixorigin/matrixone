@@ -233,8 +233,9 @@ func newSearch(proc *process.Process, spec *plan.IndexSearchScan, req searchplug
 		maxProbe:    req.MaxNprobe,
 	}
 	if req.HasMembershipFilter {
-		if s.membership, s.membershipCount, s.emptyMembership, err = vectorindex.BuildMembership(
-			proc.Ctx, proc.GetService(), "cagra", spec.SourceTableDef, req.MembershipFilter); err != nil {
+		s.membershipCount = req.MembershipCount
+		if s.membership, s.emptyMembership, err = vectorindex.ShareMembership(
+			"cagra", req.MembershipFilter, req.MembershipCount); err != nil {
 			return nil, err
 		}
 	}

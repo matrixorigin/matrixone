@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"math"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -306,4 +307,82 @@ func (f *cbloomFilter) Free() {
 func (f *cbloomFilter) Share() MembershipFilter {
 	f.memory.share()
 	return &cbloomFilter{bf: f.bf.SharePointer(), memory: f.memory}
+}
+
+// NewBloom builds an approximate membership of the keys visit yields, sized for count
+// keys. Its memory is reserved with admission until the last Free.
+func NewBloom(visit VectorVisitor, count uint64, admission MemoryAdmission) (MembershipFilter, error) {
+	if count > math.MaxInt64 {
+		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	bytes, ok := bloomfilter.EstimateCBloomFilterMemoryBytes(int64(count), bloomFpProbability)
+	if !ok {
+		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	release, err := acquireMemory(admission, bytes)
+	if err != nil {
+		return nil, err
+	}
+	bf := bloomfilter.NewCBloomFilterWithProbability(int64(count), bloomFpProbability)
+	if err = visit(func(v *vector.Vector) error { bf.AddVector(v); return nil }); err != nil {
+		bf.Free()
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, nil
+}
+
+// TryShare returns a new reference to f, or nil when f is nil or already released.
+func TryShare(f MembershipFilter) MembershipFilter {
+	switch t := f.(type) {
+	case nil:
+		return nil
+	case *CbitmapFilter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *CRoaringFilter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *CSorted64Filter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
+	case *exactKeys:
+		return t.Share()
+	}
+	if !f.Valid() {
+		return nil
+	}
+	return f.Share()
+}
+
+// MarshalWithMemoryAdmission serializes f as the tagged bytes New reconstructs. A
+// cbitmap, CRoaring, sorted64 or bloom filter keeps its own structure; an exact key
+// array becomes the bloom filter of its keys, reserved with admission while it is
+// built.
+func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) ([]byte, error) {
+	switch t := f.(type) {
+	case *CbitmapFilter:
+		return t.taggedBytes()
+	case *CRoaringFilter:
+		return t.taggedBytes()
+	case *CSorted64Filter:
+		return t.taggedBytes()
+	case *cbloomFilter:
+		if !t.Valid() {
+			return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		return t.bf.MarshalWithPrefix(TagBloom)
+	case *exactKeys:
+		return t.bloomBytes(admission)
+	default:
+		return nil, moerr.NewInternalErrorNoCtxf("docfilter: cannot serialize membership filter %T", f)
+	}
 }

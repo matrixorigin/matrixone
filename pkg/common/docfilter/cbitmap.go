@@ -342,3 +342,11 @@ func (f *CbitmapFilter) CHandle() unsafe.Pointer { return f.ptr }
 
 // CKind reports the dense-bitset structure tag.
 func (f *CbitmapFilter) CKind() byte { return TagCbitmap }
+
+// taggedBytes returns the TagCbitmap payload of the bitset.
+func (f *CbitmapFilter) taggedBytes() ([]byte, error) {
+	if f == nil || f.ptr == nil {
+		return nil, moerr.NewInternalErrorNoCtx("cbitmap: invalid filter")
+	}
+	return cbitmapSerializeMode(f.ptr, true)
+}

@@ -1472,6 +1472,10 @@ func TestRuntimeFilterPayloadStateContract(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tc := newTestCase(t, []types.Type{types.T_int32.ToType()},
 				[]*plan.Expr{newExpr(0, types.T_int32.ToType())})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			spec := &plan.RuntimeFilterSpec{
 				Tag:                 102,
 				Expr:                newExpr(0, types.T_int32.ToType()),
@@ -2379,6 +2383,10 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 				typ = types.T_varchar.ToType()
 			}
 			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			if test.membership {
+				// A non-integer key publishes the collected unique keys.
+				tc.arg.Conditions = []*plan.Expr{newExpr(0, types.T_varchar.ToType())}
+			}
 			var generation *process.ExecutionResourceGeneration
 			t.Cleanup(func() {
 				tc.arg.Free(tc.proc, false, nil)

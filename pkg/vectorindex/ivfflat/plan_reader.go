@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -269,7 +268,7 @@ func (r *planReader) publishExecutionDiagnostic() {
 func (r *planReader) newSearchProcess() *sqlexec.SqlProcess {
 	p := sqlexec.NewSqlProcess(r.proc)
 	p.RelationScanner = r.scanner
-	p.IvfRuntimeFilterData = r.req.MembershipFilter
+	p.IvfMembershipCount = r.req.MembershipCount
 	p.IvfHasMembershipFilter = r.req.HasMembershipFilter
 	p.IvfMembershipFilterRequired = r.req.MembershipFilterRequired
 	if r.generation != nil {
@@ -288,7 +287,7 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 	if r.req.CandidateBudget == 0 {
 		return nil
 	}
-	if r.req.HasMembershipFilter && r.req.MembershipFilter.Rows() == 0 {
+	if r.req.HasMembershipFilter && (r.req.MembershipFilter == nil || r.req.MembershipCount == 0) {
 		// UNIQUEJOINKEYS with no payload is an exact empty build side. RF PASS
 		// is represented by HasMembershipFilter=false and must still search.
 		return nil
@@ -326,21 +325,8 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		return moerr.NewInvalidInputNoCtxf("IVF source primary key %q not found", pkName)
 	}
 	if r.generation == nil && r.ownedMembership == nil && r.req.HasMembershipFilter {
-		if !types.MembershipKeyTypeCompatible(r.req.MembershipFilter.Type().Oid, types.T(r.spec.SourceTableDef.Cols[pkPos].Typ.Id)) {
-			return moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
-		}
-		if docfilter.SupportsBitset(r.req.MembershipFilter.Type()) {
-			admission := docfilter.AdmissionForService(r.proc.GetService())
-			var data []byte
-			data, err = docfilter.BuildKeysWithMemoryAdmission(r.proc.Ctx, r.req.MembershipFilter, admission)
-			if err == nil {
-				r.ownedMembership, err = docfilter.NewWithMemoryAdmission(data, admission)
-			}
-		} else {
-			r.ownedMembership, err = docfilter.NewExactKeys(r.proc.Ctx, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ), docfilter.AdmissionForService(r.proc.GetService()))
-		}
-		if err != nil {
-			return err
+		if r.ownedMembership = docfilter.TryShare(r.req.MembershipFilter); r.ownedMembership == nil {
+			return moerr.NewInvalidStateNoCtx("IVF membership filter was released")
 		}
 	}
 	includeColumns := append([]string(nil), r.spec.Index.IncludedColumns...)
@@ -544,7 +530,7 @@ func searchPlanReader[T types.RealNumbers](
 	}
 	if widen {
 		if r.req.HasMembershipFilter {
-			if stats.Members, err = exactMembershipCount(r.req.MembershipFilter, r.req.MembershipFilterRequired); err != nil {
+			if stats.Members, err = exactMembershipCount(r.req.MembershipFilter, r.req.MembershipCount, r.req.MembershipFilterRequired); err != nil {
 				return err
 			}
 		}
@@ -583,7 +569,6 @@ func searchPlanReader[T types.RealNumbers](
 			Limit:                   limit,
 			Probe:                   uint(round.NProbe),
 			OrigFuncName:            r.spec.DistanceFunction,
-			RuntimeFilterData:       r.req.MembershipFilter,
 			RequestedIncludeColumns: r.spec.IncludedColumns,
 			PushdownFilters:         r.req.PreFilters,
 			IncludeResult:           includeResult,
@@ -637,18 +622,17 @@ func (r *planReader) widensMembership() bool {
 	return r.generation == nil || r.generation.parallelism == 1
 }
 
-// exactMembershipCount returns the number of keys of a membership filter payload when
-// the search applies them exactly: a required filter, or integer keys, which build an
-// exact set. A bloom filter of other keys admits false positives, so its key count is
-// no bound on the rows a search returns; it returns 0, unknown, then.
-func exactMembershipCount(payload *keycodec.KeyPayload, required bool) (uint64, error) {
-	if payload.Rows() == 0 {
+// exactMembershipCount returns the number of keys of a membership filter when the
+// search applies them exactly. A bloom filter admits false positives, so its key count
+// is no bound on the rows a search returns; it returns 0, unknown, then.
+func exactMembershipCount(filter docfilter.MembershipFilter, count uint64, required bool) (uint64, error) {
+	if filter == nil || count == 0 {
 		return 0, nil
 	}
-	if !required && !docfilter.SupportsBitset(payload.Type()) {
+	if !required && !filter.Exact() {
 		return 0, nil
 	}
-	return payload.Rows(), nil
+	return count, nil
 }
 
 func (r *planReader) recordSearchRoundDiagnostic(

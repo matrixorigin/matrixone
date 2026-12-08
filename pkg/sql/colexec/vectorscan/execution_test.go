@@ -161,11 +161,12 @@ func TestPrepareScalarKeepsTemplateImmutableAcrossParameters(t *testing.T) {
 	defer keyVec.Free(proc.Mp())
 	keyData, err := keyVec.MarshalBinary()
 	require.NoError(t, err)
-	keys := testutil.RuntimeKeyPayload(t, keyData)
-	req, hasQuery, err := RequestFromScalar(second, searchIdentityForTest(), keys, true, true)
+	keys, count := testutil.RuntimeMembership(t, keyData)
+	req, hasQuery, err := RequestFromScalar(second, searchIdentityForTest(), keys, count, true, true)
 	require.NoError(t, err)
 	require.True(t, hasQuery)
-	require.Same(t, keys, req.MembershipFilter)
+	require.Equal(t, keys, req.MembershipFilter)
+	require.Equal(t, uint64(2), req.MembershipCount)
 	require.True(t, req.HasMembershipFilter)
 	require.True(t, req.MembershipFilterRequired)
 	require.Equal(t, uint64(2), req.ResultLimit)
@@ -317,17 +318,17 @@ func TestExecutionRejectsInvalidRuntimeState(t *testing.T) {
 
 func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 	identity := searchIdentityForTest()
-	_, _, err := RequestFromScalar(nil, identity, nil, false, false)
+	_, _, err := RequestFromScalar(nil, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "incomplete bound expressions")
 
 	nonLiteralQuery := &plan.IndexSearchScan{QueryPayload: &plan.Expr{}}
-	_, _, err = RequestFromScalar(nonLiteralQuery, identity, nil, false, false)
+	_, _, err = RequestFromScalar(nonLiteralQuery, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "query vector did not fold")
 
 	nullQuery := &plan.IndexSearchScan{QueryPayload: &plan.Expr{
 		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
 	}}
-	_, hasQuery, err := RequestFromScalar(nullQuery, identity, nil, false, false)
+	_, hasQuery, err := RequestFromScalar(nullQuery, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.False(t, hasQuery)
 
@@ -336,7 +337,7 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 		QueryPayload:  nullQuery.QueryPayload,
 		AlgoExprs:     []*plan.Expr{plan2.MakePlan2Uint64ConstExprWithType(3)},
 		AlgoExprNames: []string{"guard"},
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.False(t, hasQuery)
 	require.True(t, nullReq.QueryIsNull)
@@ -344,7 +345,7 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 
 	query := plan2.MakePlan2Vecf32ConstExprWithType("[1,2]", 2)
 	// No candidate limit is a ResultLimit of 0.
-	unlimited, ok, err := RequestFromScalar(&plan.IndexSearchScan{QueryPayload: query}, identity, nil, false, false)
+	unlimited, ok, err := RequestFromScalar(&plan.IndexSearchScan{QueryPayload: query}, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Zero(t, unlimited.ResultLimit)
@@ -352,26 +353,26 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 
 	pattern, ok, err := RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload: plan2.MakePlan2StringConstExprWithType("apple"),
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, []byte("apple"), pattern.QueryPayload)
 
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload: plan2.MakePlan2Int64ConstExprWithType(1),
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "neither a vector nor a string")
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload: query,
 		CandidateLimit: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
 			Isnull: true,
 		}}},
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "result limit did not fold")
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload:   query,
 		CandidateLimit: plan2.MakePlan2Int64ConstExprWithType(1),
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "result limit is not uint64")
 
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
@@ -379,20 +380,20 @@ func TestRequestFromScalarRejectsMalformedBoundExpressions(t *testing.T) {
 		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
 		AlgoExprs:      []*plan.Expr{{}},
 		AlgoExprNames:  []string{"first_round_limit"},
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "algorithm expression first_round_limit did not fold")
 	_, _, err = RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload:   query,
 		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
 		AlgoExprs:      []*plan.Expr{plan2.MakePlan2Uint64ConstExprWithType(1)},
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.ErrorContains(t, err, "algorithm expressions are not all named")
 	req, ok, err := RequestFromScalar(&plan.IndexSearchScan{
 		QueryPayload:   query,
 		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
 		AlgoExprs:      []*plan.Expr{plan2.MakePlan2Uint64ConstExprWithType(7)},
 		AlgoExprNames:  []string{"first_round_limit"},
-	}, identity, nil, false, false)
+	}, identity, nil, 0, false, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	requireAlgoU64(t, req, "first_round_limit", 7)
@@ -416,7 +417,7 @@ func TestExplainDiagnosticsAreEnabledOnlyForScalarScans(t *testing.T) {
 
 	scalar, err := PrepareScalar(spec, proc)
 	require.NoError(t, err)
-	scalarReq, ok, err := RequestFromScalar(scalar, searchIdentityForTest(), nil, false, false)
+	scalarReq, ok, err := RequestFromScalar(scalar, searchIdentityForTest(), nil, 0, false, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.True(t, scalarReq.CollectExplainDiagnostics)
@@ -452,7 +453,7 @@ func TestPrepareScalarEvaluatesBareParameterPayload(t *testing.T) {
 	done()
 	require.NoError(t, err)
 	require.NotNil(t, template.QueryPayload.GetP(), "the template stays unfolded")
-	req, hasQuery, err := RequestFromScalar(spec, searchIdentityForTest(), nil, false, false)
+	req, hasQuery, err := RequestFromScalar(spec, searchIdentityForTest(), nil, 0, false, false)
 	require.NoError(t, err)
 	require.True(t, hasQuery)
 	require.Equal(t, []byte("+needle"), req.QueryPayload)
@@ -479,7 +480,7 @@ func TestRequestFromScalarCandidateBudget(t *testing.T) {
 					CandidateLimit:      plan2.MakePlan2Uint64ConstExprWithType(k),
 					PostFilterOverFetch: postFilter,
 				}
-				req, ok, err := RequestFromScalar(spec, searchIdentityForTest(), nil, false, false)
+				req, ok, err := RequestFromScalar(spec, searchIdentityForTest(), nil, 0, false, false)
 				require.NoError(t, err)
 				require.True(t, ok)
 				require.Equal(t, k, req.ResultLimit, "%s k=%d", tc.algo, k)
@@ -514,7 +515,7 @@ func TestPrepareScalarResolvesPreparedLimitBudget(t *testing.T) {
 		done()
 		require.NoError(t, err)
 		require.NotNil(t, template.CandidateLimit.GetP(), "the template stays unfolded")
-		req, _, err := RequestFromScalar(spec, searchIdentityForTest(), nil, false, false)
+		req, _, err := RequestFromScalar(spec, searchIdentityForTest(), nil, 0, false, false)
 		require.NoError(t, err)
 		require.Equal(t, k, req.ResultLimit)
 		require.Equal(t, overfetch.PostFilterLimit(k), req.CandidateBudget)

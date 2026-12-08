@@ -237,3 +237,33 @@ func (f *exactKeys) Free() {
 		f.release = nil
 	}
 }
+
+// bloomBytes returns the TagBloom payload of a bloom filter over the keys. Its C
+// filter is reserved with admission while it is built.
+func (f *exactKeys) bloomBytes(admission MemoryAdmission) ([]byte, error) {
+	if !f.Valid() {
+		return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+	}
+	count := uint64(0)
+	for i := range f.views {
+		count += uint64(f.views[i].Length())
+	}
+	filter, err := NewBloom(func(fn func(*vector.Vector) error) error {
+		for i := range f.views {
+			if err := fn(&f.views[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, count, admission)
+	if err != nil {
+		return nil, err
+	}
+	defer filter.Free()
+	return filter.(*cbloomFilter).bf.MarshalWithPrefix(TagBloom)
+}
+
+// ExactKeysSupported reports whether NewExactKeys builds an exact set of keys of typ.
+func ExactKeysSupported(typ types.Type) bool {
+	return keycodec.SupportsExactRawRuntimeFilter(typ.Oid) || typ.Oid == types.T_float32 || typ.Oid == types.T_float64
+}

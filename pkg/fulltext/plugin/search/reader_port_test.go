@@ -350,7 +350,7 @@ func TestClassicLimitPropagatesMembershipFilterToStreamingSQL(t *testing.T) {
 	require.NoError(t, err)
 
 	r := classicReader(t, mp, fulltext.ALGO_TFIDF, 0, searchplugin.Request{
-		QueryPayload: []byte("pattern"), ResultLimit: 2, HasMembershipFilter: true, MembershipFilter: testutil.RuntimeKeyPayload(t, data),
+		QueryPayload: []byte("pattern"), ResultLimit: 2, HasMembershipFilter: true, MembershipFilter: testutil.RuntimeMembershipFilter(t, data),
 	})
 	require.Equal(t, []int{2}, readCounts(t, r, mp, docScoreBatch(mp)))
 	require.NotEmpty(t, stub.streamingFilter)
