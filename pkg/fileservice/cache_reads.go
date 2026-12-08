@@ -128,10 +128,3 @@ func (i *IOVector) releaseSourceRead() {
 	i.sourceRead.release()
 	i.sourceRead = nil
 }
-
-func firstCacheRead(sources []*cacheRead) *cacheRead {
-	if len(sources) > 0 {
-		return sources[0]
-	}
-	return nil
-}
