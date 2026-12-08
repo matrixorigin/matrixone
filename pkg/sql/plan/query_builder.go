@@ -4597,6 +4597,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		builder.skipStats = builder.canSkipStats()
+		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
 		}
