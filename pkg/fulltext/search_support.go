@@ -28,8 +28,8 @@ import (
 // execution.
 const ZeroRelevanceGuardExpr = "zero_relevance_guard"
 
-// BuildMembershipFilter serializes the membership filter of a unique-join-keys
-// runtime filter into a docfilter membership payload.
+// BuildMembershipFilter serializes the membership filter of a membership runtime
+// filter into a docfilter membership payload.
 func BuildMembershipFilter(proc *process.Process, filter docfilter.MembershipFilter) ([]byte, error) {
 	if filter == nil {
 		return nil, nil

@@ -16,84 +16,11 @@ package ivfflat
 
 import (
 	"testing"
-	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
-	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
-
-// setupKeyFilter builds an int64 key vector of n rows, broadcasts it as the
-// build-side runtime bloom filter, and wires the matching RuntimeFilterSpec so
-// getBloomFilter's WaitUniqueJoinKeys receives it.
-func setupKeyFilter(t *testing.T, n int) *sqlexec.SqlProcess {
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
-	mb := message.NewMessageBoard()
-	proc.SetMessageBoard(mb)
-	sqlproc := sqlexec.NewSqlProcess(proc)
-
-	keyvec := vector.NewVec(types.T_int64.ToType(), m)
-	for i := 0; i < n; i++ {
-		require.NoError(t, vector.AppendFixed(keyvec, int64(i+1), false, m))
-	}
-	data, err := keyvec.MarshalBinary()
-	require.NoError(t, err)
-
-	tag := int32(42)
-	filter, count := testutil.RuntimeMembership(t, data)
-	message.SendMessage(message.RuntimeFilterMessage{
-		Tag:     tag,
-		Typ:     message.RuntimeFilter_UNIQUEJOINKEYS,
-		Filter:  filter,
-		KeyType: types.T_int64,
-		Card:    int32(count),
-	}, mb)
-	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{
-		{Tag: tag, UseMembershipFilter: true},
-	}
-	return sqlproc
-}
-
-// runGetBloomFilter calls getBloomFilter with a timeout guard (WaitUniqueJoinKeys
-// blocks on the message board).
-func runGetBloomFilter(t *testing.T, sqlproc *sqlexec.SqlProcess) {
-	idx := &IvfflatSearchIndex[float32]{}
-	done := make(chan error, 1)
-	go func() { done <- idx.getBloomFilter(sqlproc) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("getBloomFilter timed out")
-	}
-}
-
-// Every key set serializes the producer's exact doc_id pushdown filter.
-func TestGetBloomFilter_DocFilter(t *testing.T) {
-	for _, n := range []int{5, exactPkFilterThreshold + 50} {
-		sqlproc := setupKeyFilter(t, n)
-		runGetBloomFilter(t, sqlproc)
-
-		require.NotEmpty(t, sqlproc.IvfMembershipFilter)
-		require.Empty(t, sqlproc.ExactPkFilter)
-
-		// The payload reconstructs into a usable membership filter.
-		f, err := docfilter.New(sqlproc.IvfMembershipFilter)
-		require.NoError(t, err)
-		require.True(t, f.Valid())
-		require.True(t, f.Exact())
-		require.True(t, f.Test(types.EncodeFixed(int64(n))))
-		require.False(t, f.Test(types.EncodeFixed(int64(n+1))))
-		f.Free()
-	}
-}
 
 func TestExactRelationMembershipScanThreshold(t *testing.T) {
 	makeSQLProc := func(t *testing.T, rows int) *sqlexec.SqlProcess {

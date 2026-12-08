@@ -192,9 +192,6 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		if filterHint.BF = docfilter.TryShare(sqlproc.IvfMembershipFilterObject); filterHint.BF == nil {
 			return executor.Result{}, moerr.NewInvalidStateNoCtx("IVF membership filter was released")
 		}
-	} else if storageTopK && sqlproc.IvfHasMembershipFilter {
-		// Optional domains retain their existing transported-filter contract.
-		filterHint.MembershipFilterBytes = sqlproc.IvfMembershipFilter
 	}
 	// A search reads the probed lists, a small share of each entries object.
 	readPolicy := fileservice.Policy(fileservice.NarrowRead)
@@ -289,7 +286,7 @@ func storageTopKPredicates(sqlproc *sqlexec.SqlProcess, filters []*plan.Expr, li
 	if sqlproc.IvfMembershipFilterRequired && !exactStorageMembership(sqlproc) {
 		return false
 	}
-	if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) && len(sqlproc.IvfMembershipFilter) == 0 {
+	if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) {
 		return false
 	}
 	return true

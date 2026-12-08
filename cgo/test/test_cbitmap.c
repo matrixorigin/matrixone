@@ -286,6 +286,72 @@ void test_contain_edges() {
     printf("contain edges passed\n");
 }
 
+// Adds random keys of every width in two chunks, with NULLs, to a created bitset
+// and compares every bit with a reference; an out-of-range chunk sets no bit.
+void test_create_add() {
+    printf("Testing create + add_fixed...\n");
+    uint64_t x = 88172645463325252ULL;
+    const size_t widths[] = {1, 2, 4, 8};
+    for (size_t w = 0; w < 4; w++) {
+        size_t elemsz = widths[w];
+        uint64_t base = elemsz == 1 ? 3 : 1000;
+        uint64_t nbits = elemsz == 1 ? 250 : 5000;
+        enum { N = 4000 };
+        unsigned char keys[N * 8];
+        uint64_t nullmap[(N + 63) / 64];
+        memset(nullmap, 0, sizeof(nullmap));
+        unsigned char *want = calloc(nbits, 1);
+        for (size_t i = 0; i < N; i++) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            uint64_t v = base + (i % 3 == 0 ? (i / 3) % nbits : x % nbits);
+            memcpy(keys + i * elemsz, &v, elemsz);
+            if (x % 7 == 0) {
+                bitmap_set(nullmap, i);
+                continue;
+            }
+            want[v - base] = 1;
+        }
+        void *f = NULL;
+        CHECK(mo_cbitmap_create(base, nbits, &f) == MO_CBITMAP_OK, "create");
+        size_t half = N / 2 + 3;
+        CHECK(mo_cbitmap_add_fixed(f, keys, half * elemsz, elemsz, half, nullmap, sizeof(nullmap)) == MO_CBITMAP_OK, "add first chunk");
+        uint64_t tail_nulls[(N + 63) / 64];
+        memset(tail_nulls, 0, sizeof(tail_nulls));
+        for (size_t i = half; i < N; i++) {
+            if (bitmap_test(nullmap, i)) bitmap_set(tail_nulls, i - half);
+        }
+        CHECK(mo_cbitmap_add_fixed(f, keys + half * elemsz, (N - half) * elemsz, elemsz, N - half, tail_nulls, sizeof(tail_nulls)) == MO_CBITMAP_OK, "add second chunk");
+        for (uint64_t b = 0; b < nbits; b++) {
+            CHECK(mo_cbitmap_contain(f, base + b) == (want[b] != 0), "bit matches reference");
+        }
+        CHECK(!mo_cbitmap_contain(f, base - 1), "below base absent");
+        CHECK(!mo_cbitmap_contain(f, base + nbits), "past span absent");
+        mo_cbitmap_free(f);
+
+        CHECK(mo_cbitmap_create(base, nbits, &f) == MO_CBITMAP_OK, "create");
+        uint64_t out[3] = {base + 1, base + nbits, base + 2};
+        unsigned char outkeys[3 * 8];
+        for (size_t i = 0; i < 3; i++) memcpy(outkeys + i * elemsz, &out[i], elemsz);
+        CHECK(mo_cbitmap_add_fixed(f, outkeys, 3 * elemsz, elemsz, 3, NULL, 0) == MO_CBITMAP_RANGE_TOO_LARGE, "out of range rejected");
+        CHECK(!mo_cbitmap_contain(f, base + 1) && !mo_cbitmap_contain(f, base + 2), "rejected chunk sets no bit");
+        uint64_t nullout = 0;
+        bitmap_set(&nullout, 1);
+        CHECK(mo_cbitmap_add_fixed(f, outkeys, 3 * elemsz, elemsz, 3, &nullout, sizeof(nullout)) == MO_CBITMAP_OK, "NULL out-of-range key ignored");
+        CHECK(mo_cbitmap_contain(f, base + 1) && mo_cbitmap_contain(f, base + 2), "in-range keys set");
+        mo_cbitmap_free(f);
+        free(want);
+    }
+
+    int8_t neg[] = {-1, -128, 5};
+    void *f = NULL;
+    CHECK(mo_cbitmap_create(0, 256, &f) == MO_CBITMAP_OK, "create int8");
+    CHECK(mo_cbitmap_add_fixed(f, neg, sizeof(neg), 1, 3, NULL, 0) == MO_CBITMAP_OK, "add int8");
+    CHECK(mo_cbitmap_contain(f, 255) && mo_cbitmap_contain(f, 128) && mo_cbitmap_contain(f, 5), "int8 zero-extended");
+    CHECK(mo_cbitmap_add_fixed(f, neg, sizeof(neg), 3, 3, NULL, 0) == MO_CBITMAP_INVALID_INPUT, "width 3 rejected");
+    mo_cbitmap_free(f);
+    printf("create + add_fixed passed\n");
+}
+
 int main() {
     test_contain_edges();
     test_build_contain();
@@ -296,6 +362,7 @@ int main() {
     test_width_compat();
     test_offset();
     test_status();
+    test_create_add();
     printf("All cbitmap tests passed!\n");
     return 0;
 }

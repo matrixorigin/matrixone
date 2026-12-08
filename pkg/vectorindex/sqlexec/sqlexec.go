@@ -85,10 +85,6 @@ type SqlProcess struct {
 	IndexMaintenanceSpec      *executor.IndexMaintenanceSpec
 	IndexMaintenanceValidator executor.IndexMaintenanceValidator
 
-	// Optional RuntimeFilterSpec
-	RuntimeFilterSpecs []*plan.RuntimeFilterSpec
-	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the ivf entries scan.
-	IvfMembershipFilter []byte
 	// Borrowed generation-owned exact domain; each relation request takes a share.
 	IvfMembershipFilterObject docfilter.MembershipFilter
 	// Optional doc_id membership-filter bytes (tagged docfilter payload) for the fulltext index scan.
@@ -103,9 +99,6 @@ type SqlProcess struct {
 	// True when IVF candidate limiting is only valid after applying the exact
 	// membership set. This path must not use filter-after-storage-TopK.
 	IvfMembershipFilterRequired bool
-	// Optional exact primary-key filter list (SQL literals, comma-separated).
-	// When set, the legacy SQL search adapter uses it to build "pk IN (...)".
-	ExactPkFilter string
 	// Optional IndexReaderParam attached by vector index runtime.
 	// Used to drive additional filtering in internal SQL executor (e.g. ivf entries scan).
 	IndexReaderParam *plan.IndexReaderParam
@@ -438,9 +431,6 @@ func runSql(sqlproc *SqlProcess, sql string, optimizerHints string) (executor.Re
 		//-------------------------------------------------------
 		topContext := sqlproc.executionContext(proc.GetTopContext())
 		// Attach optional membership filter payload to context for internal executor.
-		if len(sqlproc.IvfMembershipFilter) > 0 {
-			topContext = context.WithValue(topContext, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
-		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
 			topContext = context.WithValue(topContext, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}
@@ -588,9 +578,6 @@ func runStreamingSql(
 		//-------------------------------------------------------
 		ctx = sqlproc.executionContext(ctx)
 		// Attach optional membership filter payload to context for internal executor.
-		if len(sqlproc.IvfMembershipFilter) > 0 {
-			ctx = context.WithValue(ctx, defines.IvfMembershipFilter{}, sqlproc.IvfMembershipFilter)
-		}
 		if len(sqlproc.FulltextMembershipFilter) > 0 {
 			ctx = context.WithValue(ctx, defines.FulltextMembershipFilter{}, sqlproc.FulltextMembershipFilter)
 		}

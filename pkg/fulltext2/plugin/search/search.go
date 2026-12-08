@@ -708,7 +708,7 @@ func (u *reader) start() (err error) {
 
 	pattern := string(u.req.QueryPayload)
 
-	// Prefilter pushdown: when the WHERE clause is pushed down as a unique-join-keys
+	// Prefilter pushdown: when the WHERE clause is pushed down as a membership
 	// runtime filter, use its docfilter membership. Applied INSIDE the WAND
 	// walk so the returned top-K is already filtered (no over-fetch).
 	if err := u.applyMembership(); err != nil {

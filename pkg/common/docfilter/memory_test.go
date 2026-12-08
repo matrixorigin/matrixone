@@ -251,13 +251,113 @@ func TestReconstructAllocationCoversWireAndLiveFilter(t *testing.T) {
 		{name: "cbitmap", tag: TagCbitmap, want: 2*payloadBytes + 8},
 		{name: "sorted64", tag: TagSorted64, want: payloadBytes},
 		{name: "bloom", tag: TagBloom, want: 2 * payloadBytes},
-		{name: "legacy croaring", tag: TagCRoaring, want: 32*payloadBytes + 64<<10},
+		{name: "croaring", tag: TagCRoaring, want: 2*payloadBytes + 64<<10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := reconstructAllocationBytes(tc.tag, payload)
 			require.True(t, ok)
 			require.Equal(t, tc.want, got)
 		})
+	}
+}
+
+// The CRoaring load bound counts the containers of the portable payload: every
+// serialization CRoaring loads is accepted, and every one it refuses is refused.
+func TestCRoaringLoadBytesCountsContainers(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, tc := range []struct {
+		name       string
+		values     func() []uint64
+		runOpt     bool
+		containers uint64
+	}{
+		{"one key per container", func() []uint64 {
+			out := make([]uint64, 3000)
+			for i := range out {
+				out[i] = uint64(i) << 16
+			}
+			return out
+		}, false, 3000},
+		{"one container per bucket", func() []uint64 {
+			out := make([]uint64, 300)
+			for i := range out {
+				out[i] = uint64(i)<<32 | 5
+			}
+			return out
+		}, false, 300},
+		{"three containers per bucket with runs", func() []uint64 {
+			var out []uint64
+			for h := uint64(0); h < 50; h++ {
+				for k := uint64(0); k < 3; k++ {
+					for v := uint64(0); v < 100; v++ {
+						out = append(out, h<<32|k<<16|v)
+					}
+				}
+			}
+			return out
+		}, true, 150},
+		{"runs with offsets", func() []uint64 {
+			var out []uint64
+			for k := uint64(0); k < 10; k++ {
+				for v := uint64(0); v < 1000; v++ {
+					out = append(out, k<<16|v)
+				}
+			}
+			return out
+		}, true, 10},
+		{"bitset containers", func() []uint64 {
+			var out []uint64
+			for k := uint64(0); k < 3; k++ {
+				for v := uint64(0); v < 1<<16; v += 2 {
+					out = append(out, 1<<40|k<<16|v)
+				}
+			}
+			return out
+		}, true, 3},
+		{"mixed", func() []uint64 {
+			var out []uint64
+			for v := uint64(0); v < 1<<16; v += 3 {
+				out = append(out, v)
+			}
+			for v := uint64(0); v < 5000; v++ {
+				out = append(out, 1<<16|v)
+			}
+			return append(out, 2<<16|7, 9<<32|1)
+		}, true, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := tc.values()
+			v := buildIntVec(t, mp, types.T_uint64.ToType(), values, nil)
+			defer v.Free(mp)
+			payload, err := buildCRoaringBytes(v, tc.runOpt)
+			require.NoError(t, err)
+			got, ok := croaringContainerCount(payload)
+			require.True(t, ok)
+			require.Equal(t, tc.containers, got)
+			bytes, ok := reconstructAllocationBytes(TagCRoaring, payload)
+			require.True(t, ok)
+			require.Equal(t, int64(2*len(payload))+int64(tc.containers)*384+64<<10, bytes)
+
+			for n := 0; n < len(payload); n++ {
+				_, walkOK := croaringContainerCount(payload[:n])
+				f, loadErr := NewCRoaringFilter(payload[:n])
+				if loadErr == nil {
+					f.Free()
+				}
+				require.Equal(t, loadErr == nil, walkOK, "prefix %d", n)
+			}
+		})
+	}
+
+	for _, payload := range [][]byte{
+		{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3a, 0x30, 0, 0},
+		{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3a, 0x30, 0, 0, 1, 0, 1, 0},
+		{0, 0, 0, 0, 1, 0, 0, 0},
+	} {
+		_, ok := croaringContainerCount(payload)
+		require.False(t, ok)
+		_, ok = reconstructAllocationBytes(TagCRoaring, payload)
+		require.False(t, ok)
 	}
 }
 

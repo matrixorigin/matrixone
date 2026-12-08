@@ -3493,7 +3493,7 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 	filter, _ := testutil.RuntimeMembership(t, payload)
 	message.SendMessage(message.RuntimeFilterMessage{
 		Tag:     spec.Tag,
-		Typ:     message.RuntimeFilter_UNIQUEJOINKEYS,
+		Typ:     message.RuntimeFilter_MEMBERSHIP,
 		Filter:  filter,
 		KeyType: types.T_int64,
 		Card:    1,
@@ -3562,7 +3562,7 @@ func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 			spec := &plan.RuntimeFilterSpec{Tag: 112, MustApply: true, UseMembershipFilter: true,
 				Expr: plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)}
 			s := &Scope{Proc: proc, DataSource: &Source{RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec}}}
-			message.SendMessage(message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_UNIQUEJOINKEYS, Filter: tc.filter, KeyType: tc.oid, Card: tc.card}, board)
+			message.SendMessage(message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_MEMBERSHIP, Filter: tc.filter, KeyType: tc.oid, Card: tc.card}, board)
 			filters, empty, err := s.waitForRuntimeFilters(&Compile{proc: proc})
 			defer releaseRuntimeKeyFilters(filters)
 			require.False(t, empty)
@@ -3588,7 +3588,7 @@ func TestOptionalMembershipAcceptsBloomAndReleasesShare(t *testing.T) {
 	proc.SetMessageBoard(board)
 	spec := &plan.RuntimeFilterSpec{Tag: 113, UseMembershipFilter: true,
 		Expr: plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0)}
-	msg := message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_UNIQUEJOINKEYS, Filter: bloom, KeyType: types.T_int64, Card: 1}
+	msg := message.RuntimeFilterMessage{Tag: spec.Tag, Typ: message.RuntimeFilter_MEMBERSHIP, Filter: bloom, KeyType: types.T_int64, Card: 1}
 	msg.SetMemoryRelease(bloom.Free)
 	message.SendMessage(msg, board)
 	s := &Scope{Proc: proc, DataSource: &Source{RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec}}}
@@ -3616,7 +3616,7 @@ func TestRequiredVectorDomainAcceptsNormalizedCharMembership(t *testing.T) {
 		Expr:      plan2.GetColExpr(plan.Type{Id: int32(types.T_char), Width: 8}, 1, 0),
 	}
 	err = validateRequiredVectorMembership(spec, message.RuntimeFilterMessage{
-		Typ:     message.RuntimeFilter_UNIQUEJOINKEYS,
+		Typ:     message.RuntimeFilter_MEMBERSHIP,
 		Card:    1,
 		Filter:  filter,
 		KeyType: types.T_varchar,

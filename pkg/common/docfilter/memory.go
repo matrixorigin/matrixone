@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -202,20 +203,125 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 		}
 		return int64(len(payload)) * 2, true
 	case TagCRoaring:
-		// Compatibility only: new producers emit Sorted64. CRoaring's public API
-		// does not expose exact allocator usage, so reserve a deliberately broad
-		// expansion bound that includes the retained wire payload for
-		// mixed-version clusters. This path disappears once all senders use
-		// TagSorted64.
-		const expansion = int64(32)
-		const fixed = int64(64 << 10)
-		if uint64(len(payload)) > uint64((math.MaxInt64-fixed)/expansion) {
-			return 0, false
-		}
-		return int64(len(payload))*expansion + fixed, true
+		return croaringLoadBytes(payload)
 	default:
 		return 0, false
 	}
+}
+
+// Bytes CRoaring may allocate while it loads a portable roaring64: per container,
+// its struct, allocator slack on its data, a slot in the container array, an ART
+// leaf, its share of ART inner nodes (pools grown by realloc) and of the temporary
+// 32-bit bitmap; plus a fixed part for the bitmap and the empty pools.
+const (
+	croaringLoadContainerBytes = uint64(384)
+	croaringLoadFixedBytes     = uint64(64 << 10)
+)
+
+// croaringLoadBytes bounds the memory of loading payload, a portable roaring64:
+// the retained payload, a copy of the container data, and per-container and fixed
+// overheads.
+func croaringLoadBytes(payload []byte) (int64, bool) {
+	containers, ok := croaringContainerCount(payload)
+	if !ok {
+		return 0, false
+	}
+	n := uint64(len(payload))
+	if n > uint64(math.MaxInt64)/(2*croaringLoadContainerBytes) {
+		return 0, false
+	}
+	return int64(2*n + containers*croaringLoadContainerBytes + croaringLoadFixedBytes), true
+}
+
+// croaringContainerCount returns the number of containers of a portable roaring64,
+// or false when the payload is not one.
+func croaringContainerCount(payload []byte) (uint64, bool) {
+	const (
+		serialCookie      = 12347
+		serialCookieNoRun = 12346
+		noOffsetThreshold = 4
+		arrayMaxCard      = 4096
+		bitsetBytes       = 8192
+	)
+	pos := uint64(0)
+	n := uint64(len(payload))
+	take := func(k uint64) (uint64, bool) {
+		if k > n-pos {
+			return 0, false
+		}
+		start := pos
+		pos += k
+		return start, true
+	}
+	at, ok := take(8)
+	if !ok {
+		return 0, false
+	}
+	buckets := binary.LittleEndian.Uint64(payload[at:])
+	if buckets > math.MaxUint32 {
+		return 0, false
+	}
+	containers := uint64(0)
+	for range buckets {
+		if _, ok = take(4); !ok {
+			return 0, false
+		}
+		if at, ok = take(4); !ok {
+			return 0, false
+		}
+		cookie := binary.LittleEndian.Uint32(payload[at:])
+		hasRun := cookie&0xFFFF == serialCookie
+		var size uint64
+		switch {
+		case hasRun:
+			size = uint64(cookie>>16) + 1
+		case cookie == serialCookieNoRun:
+			if at, ok = take(4); !ok {
+				return 0, false
+			}
+			sz := int32(binary.LittleEndian.Uint32(payload[at:]))
+			if sz < 0 || sz > 1<<16 {
+				return 0, false
+			}
+			size = uint64(sz)
+		default:
+			return 0, false
+		}
+		runs := uint64(0)
+		if hasRun {
+			if runs, ok = take((size + 7) / 8); !ok {
+				return 0, false
+			}
+		}
+		keyCards, ok := take(4 * size)
+		if !ok {
+			return 0, false
+		}
+		if !hasRun || size >= noOffsetThreshold {
+			if _, ok = take(4 * size); !ok {
+				return 0, false
+			}
+		}
+		for k := uint64(0); k < size; k++ {
+			card := uint64(binary.LittleEndian.Uint16(payload[keyCards+4*k+2:])) + 1
+			switch {
+			case hasRun && payload[runs+k/8]&(1<<(k%8)) != 0:
+				if at, ok = take(2); !ok {
+					return 0, false
+				}
+				_, ok = take(4 * uint64(binary.LittleEndian.Uint16(payload[at:])))
+			case card > arrayMaxCard:
+				_, ok = take(bitsetBytes)
+			default:
+				_, ok = take(2 * card)
+			}
+			if !ok {
+				return 0, false
+			}
+		}
+		containers += size
+	}
+	return containers, true
 }
 
 type sharedMemoryRelease struct {

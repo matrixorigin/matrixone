@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -573,5 +574,50 @@ func BenchmarkTestVectorOffset(b *testing.B) {
 		on.Free()
 		v.Free(mp)
 		probe.Free(mp)
+	}
+}
+
+// BenchmarkIntegerValueRange measures the key range pass over 500k int64 keys,
+// against the row-by-row reference.
+func BenchmarkIntegerValueRange(b *testing.B) {
+	mp := mpool.MustNewZero()
+	for _, withNulls := range []bool{false, true} {
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		for i := 0; i < 500_000; i++ {
+			if err := vector.AppendFixed(v, int64(i*3+7), withNulls && i%10 == 0, mp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.Run(fmt.Sprintf("typed/nulls=%v", withNulls), func(b *testing.B) {
+			for range b.N {
+				integerValueRange(v)
+			}
+		})
+		b.Run(fmt.Sprintf("rowwise/nulls=%v", withNulls), func(b *testing.B) {
+			for range b.N {
+				integerValueRangeRowwise(v)
+			}
+		})
+		v.Free(mp)
+	}
+}
+
+// BenchmarkNewForCVectorsDense builds the cbitmap membership of 500k int64 keys
+// spread over a 1M-bit span.
+func BenchmarkNewForCVectorsDense(b *testing.B) {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	for i := 0; i < 500_000; i++ {
+		if err := vector.AppendFixed(v, int64(i*2), false, mp); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for range b.N {
+		f, err := NewForCVectors(context.Background(), []*vector.Vector{v}, 500_000, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		f.Free()
 	}
 }
