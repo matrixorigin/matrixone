@@ -137,18 +137,17 @@ def main():
         if time.time() - snap['captured_at'] > 60:
             raise RuntimeError('snapshot_stale_before_dispatch')
         dispatch(kind, label, claim)
-    active = set()
     deadline = time.monotonic() + 240
     overlap = False
     while time.monotonic() < deadline:
+        active = set()
         for child in children:
             jobs = api('/actions/runs/' + str(child['id']) + '/jobs?per_page=100')['jobs']
             job = next((j for j in jobs if j['name'] == 'startup'), None)
-            if job and job.get('runner_name') and job['runner_name'].startswith(child['label'] + '-'):
+            if job and job['status'] == 'in_progress' and job.get('runner_name') and job['runner_name'].startswith(child['label'] + '-'):
                 active.add(child['id'])
         if len(active) == 3:
-            states = [run_state(child['id']) for child in children]
-            overlap = all(s['status'] == 'in_progress' for s in states)
+            overlap = True
             break
         time.sleep(5)
     if not overlap:

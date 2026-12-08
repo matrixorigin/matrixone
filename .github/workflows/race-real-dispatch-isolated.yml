@@ -11,8 +11,8 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
       github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
-      github.event.before == 'b7952e068f66b523b6679a02c3e20d30d53c0321'
-    runs-on: ubuntu-latest
+      github.event.before == '04c4e4e940216dab9185a93927fc583ee89be098'
+    runs-on: amd64-mo-shanghai-8c16g
     environment: ci
     timeout-minutes: 15
     steps:
