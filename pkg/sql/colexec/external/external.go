@@ -787,16 +787,17 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 	for idx, col := range cols {
 		field := fields[idx]
 		id := types.T(col.Typ.Id)
-		storedSet := param.SetAsBitmap && types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+		isSet := types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+		storedSet := param.SetAsBitmap && isSet
 		// T_bit carries raw bytes (parsed byte-by-byte, not as text), so
 		// whitespace bytes are data and must not be trimmed.
-		if !storedSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
+		if !isSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
 			id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
 			id != types.T_bit && id != types.T_enum {
 			field.Val = strings.TrimSpace(field.Val)
 		}
 		isNullOrEmpty := field.IsNull || (getNullFlag(param.NullMap, col.Name, field.Val))
-		if !storedSet && id != types.T_char && id != types.T_varchar &&
+		if !isSet && id != types.T_char && id != types.T_varchar &&
 			id != types.T_binary && id != types.T_varbinary && id != types.T_json && id != types.T_blob && id != types.T_text && id != types.T_datalink && id != types.T_enum {
 			isNullOrEmpty = isNullOrEmpty || len(field.Val) == 0
 		}
@@ -900,7 +901,7 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 				}
 			}
 		case types.T_uint64:
-			if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
+			if isSet {
 				_, err := parseExternalSet(&col.Typ, field.Val, storedSet)
 				if err != nil {
 					return false
@@ -1556,13 +1557,14 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 	field := getFieldFromLine(line, colName, colId, param, fieldIdx)
 	id := types.T(col.Typ.Id)
-	storedSet := param.Extern.SetAsBitmap && types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+	isSet := types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+	storedSet := param.Extern.SetAsBitmap && isSet
 	loadDataNonStrictAdjustments := shouldApplyLoadDataNonStrictAdjustments(param)
 	trimSpace := false
 	// T_bit carries raw bytes (parsed byte-by-byte, not as text), so whitespace
 	// bytes are data and must not be trimmed (a whitespace-only bit value would
 	// otherwise even be converted to NULL below).
-	if !storedSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
+	if !isSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
 		id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
 		id != types.T_bit && id != types.T_enum {
 		field.Val = strings.TrimSpace(field.Val)
@@ -1579,7 +1581,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 	mappedNull := getNullFlag(param.Extern.NullMap, colName, field.Val)
 	isNullOrEmpty := field.IsNull || mappedNull
-	emptyNumericField := !storedSet && len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
+	emptyNumericField := !isSet && len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
 	if emptyNumericField {
 		field.Val = "0"
 		isNullOrEmpty = false
@@ -1591,7 +1593,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 
 	var temporalValue loadDataTemporalValue
-	if loadDataNonStrictAdjustments && !storedSet {
+	if loadDataNonStrictAdjustments && !isSet {
 		switch {
 		case isLoadNumericAdjustedValueType(id):
 			if !field.HasStringQuote {
@@ -1789,7 +1791,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 			}
 		}
 	case types.T_uint64:
-		if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
+		if isSet {
 			d, err := parseExternalSet(&col.Typ, field.Val, storedSet)
 			if err != nil {
 				logutil.Errorf("parse field[%v] err:%v", field.Val, err)

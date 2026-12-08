@@ -127,6 +127,72 @@ func TestEnumCSVStoredOrdinals(t *testing.T) {
 	}
 }
 
+func TestSetCSVLocalText(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "serial", true: "parallel"}[parallel], func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			col := &plan.ColDef{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,A,0", EnumCollation: types.EnumCollationUTF8Bin}}
+			ext := &tree.ExternParam{
+				ExParamConst: tree.ExParamConst{Format: tree.CSV},
+				ExParam:      tree.ExParam{ExternType: int32(plan.ExternType_LOAD), Local: true},
+			}
+			param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: ext, ParallelLoad: parallel}}
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(makeType(&col.Typ, parallel))
+			defer bat.Clean(proc.Mp())
+			attr := plan.ExternAttr{ColIndex: 0, ColName: "s", ColFieldIndex: 0}
+			for _, tc := range []struct {
+				input string
+				want  uint64
+			}{
+				{"A", 2}, {"a", 1}, {"0", 4}, {"", 0}, {"a ", 1},
+			} {
+				require.True(t, isLegalLine(ext, param.Cols, []csvparser.Field{{Val: tc.input}}), "%q", tc.input)
+				require.NoError(t, getColData(bat, []csvparser.Field{{Val: tc.input}}, 0, param, proc.Mp(), attr, proc), "%q", tc.input)
+				idx := bat.Vecs[0].Length() - 1
+				if parallel {
+					require.Equal(t, tc.input, string(bat.Vecs[0].GetBytesAt(idx)), "%q", tc.input)
+				} else {
+					require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])[idx], "%q", tc.input)
+				}
+			}
+			require.NoError(t, getColData(bat, []csvparser.Field{{IsNull: true}}, 0, param, proc.Mp(), attr, proc))
+			require.True(t, bat.Vecs[0].IsNull(uint64(bat.Vecs[0].Length()-1)))
+			if !parallel {
+				require.False(t, isLegalLine(ext, param.Cols, []csvparser.Field{{Val: " a"}}))
+				require.Error(t, getColData(bat, []csvparser.Field{{Val: " a"}}, 0, param, proc.Mp(), attr, proc))
+			}
+		})
+	}
+	t.Run("released and empty domains", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		for _, tc := range []struct {
+			definition string
+			collation  uint32
+			input      string
+			want       uint64
+		}{
+			{"a,b", types.EnumCollationLegacy, "A", 1},
+			{"", types.EnumCollationUTF8Bin, "", 0},
+			{"", types.EnumCollationUTF8Bin, "1", 1},
+		} {
+			func() {
+				col := &plan.ColDef{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: tc.definition, EnumCollation: tc.collation}}
+				ext := &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV}, ExParam: tree.ExParam{ExternType: int32(plan.ExternType_LOAD), Local: true}}
+				param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: ext}}
+				bat := batch.NewWithSize(1)
+				bat.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+				defer bat.Clean(proc.Mp())
+				err := getColData(bat, []csvparser.Field{{Val: tc.input}}, 0, param, proc.Mp(), plan.ExternAttr{ColIndex: 0, ColName: "s", ColFieldIndex: 0}, proc)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])[0])
+			}()
+		}
+	})
+}
+
 func TestSetCSVStoredBitmaps(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
 		t.Run(map[bool]string{false: "serial", true: "parallel"}[parallel], func(t *testing.T) {

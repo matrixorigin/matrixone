@@ -2247,6 +2247,40 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			"where b.id is null or not (a.s+0 <=> b.s+0) or not (a.empty_set+0 <=> b.empty_set+0) or not (a.e+0 <=> b.e+0) or not (a.n <=> b.n)").Scan(&differences))
 		require.Zero(t, differences, "checkpoint CSV restore must preserve stored values")
 	})
+	t.Run("LOCAL CSV preserves SET labels", func(t *testing.T) {
+		exec(t, "create table set_local_csv(id int primary key,s set('a','A') collate utf8mb4_bin,n bigint unsigned)")
+		file := filepath.Join(t.TempDir(), "set-local.csv")
+		require.NoError(t, os.WriteFile(file, []byte("1,A,invalid\n2,a,42\n3,\\N,\\N\n4,,0\n"), 0600))
+		mysql.RegisterLocalFile(file)
+		defer mysql.DeregisterLocalFile(file)
+		local, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer local.Close()
+		_, err = local.ExecContext(ctx, "set session sql_mode=''")
+		require.NoError(t, err)
+		_, err = local.ExecContext(ctx, "load data local infile '"+file+"' into table enum_validation_32824.set_local_csv fields terminated by ','")
+		require.NoError(t, err)
+		rows, err := conn.QueryContext(ctx, "select id,cast(s as unsigned),n from set_local_csv order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		type result struct {
+			id   int
+			s, n sql.NullInt64
+		}
+		var got []result
+		for rows.Next() {
+			var row result
+			require.NoError(t, rows.Scan(&row.id, &row.s, &row.n))
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, []result{
+			{1, sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+			{2, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 42, Valid: true}},
+			{3, sql.NullInt64{}, sql.NullInt64{}},
+			{4, sql.NullInt64{Int64: 0, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+		}, got)
+	})
 	t.Run("external ENUM with explicit collation", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "values.csv"), []byte("1,A\n2,a\n"), 0600))
