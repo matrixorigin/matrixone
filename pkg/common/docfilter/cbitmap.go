@@ -21,12 +21,15 @@ package docfilter
 import "C"
 
 import (
+	"math/bits"
 	"runtime"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -196,33 +199,106 @@ type integerRange struct {
 	count uint64
 }
 
+// integerValueRange returns the min, max and count of the non-NULL values of an
+// integer vector, each value zero-extended from its width as rawIntToUint64 does.
 func integerValueRange(v *vector.Vector) (integerRange, bool) {
 	if v == nil || !SupportsBitset(*v.GetType()) {
 		return integerRange{}, false
 	}
-	physicalRows := v.Length()
+	rows := v.Length()
 	if v.IsConst() {
-		if v.IsConstNull() || physicalRows == 0 {
-			physicalRows = 0
-		} else {
-			physicalRows = 1
+		if v.IsConstNull() || rows == 0 {
+			return integerRange{}, true
 		}
+		rows = 1
 	}
-	var result integerRange
-	for i := 0; i < physicalRows; i++ {
-		if v.IsNull(uint64(i)) {
+	if rows == 0 {
+		return integerRange{}, true
+	}
+	var nsp *nulls.Nulls
+	if !v.IsConst() && v.HasNull() {
+		nsp = v.GetNulls()
+	}
+	switch v.GetType().Oid {
+	case types.T_int8, types.T_uint8:
+		return unsignedValueRange(vector.MustFixedColNoTypeCheck[uint8](v)[:rows], nsp), true
+	case types.T_int16, types.T_uint16:
+		return unsignedValueRange(vector.MustFixedColNoTypeCheck[uint16](v)[:rows], nsp), true
+	case types.T_int32, types.T_uint32:
+		return unsignedValueRange(vector.MustFixedColNoTypeCheck[uint32](v)[:rows], nsp), true
+	default:
+		return unsignedValueRange(vector.MustFixedColNoTypeCheck[uint64](v)[:rows], nsp), true
+	}
+}
+
+// unsignedValueRange returns the min, max and count of the values of col whose
+// rows nsp, when not nil, does not hold.
+func unsignedValueRange[U uint8 | uint16 | uint32 | uint64](col []U, nsp *nulls.Nulls) integerRange {
+	if len(col) == 0 {
+		return integerRange{}
+	}
+	if nsp == nil {
+		lo, hi := unsignedMinMax(col)
+		return integerRange{min: uint64(lo), max: uint64(hi), count: uint64(len(col))}
+	}
+	bm := nsp.GetBitmap()
+	var lo, hi U
+	count := uint64(0)
+	for base := 0; base < len(col); base += 64 {
+		block := col[base:min(base+64, len(col))]
+		valid := ^bm.Word(base / 64)
+		if len(block) < 64 {
+			valid &= uint64(1)<<len(block) - 1
+		}
+		if valid == 0 {
 			continue
 		}
-		value := rawIntToUint64(v.GetRawBytesAt(i))
-		if result.count == 0 {
-			result.min, result.max = value, value
+		var blo, bhi U
+		var n uint64
+		if valid == ^uint64(0) {
+			blo, bhi = unsignedMinMax(block)
+			n = 64
 		} else {
-			result.min = min(result.min, value)
-			result.max = max(result.max, value)
+			first := true
+			for w := valid; w != 0; w &= w - 1 {
+				x := block[bits.TrailingZeros64(w)]
+				if first {
+					blo, bhi, first = x, x, false
+				} else {
+					blo, bhi = min(blo, x), max(bhi, x)
+				}
+			}
+			n = uint64(bits.OnesCount64(valid))
 		}
-		result.count++
+		if count == 0 {
+			lo, hi = blo, bhi
+		} else {
+			lo, hi = min(lo, blo), max(hi, bhi)
+		}
+		count += n
 	}
-	return result, true
+	if count == 0 {
+		return integerRange{}
+	}
+	return integerRange{min: uint64(lo), max: uint64(hi), count: count}
+}
+
+// unsignedMinMax returns the min and max of a non-empty col.
+func unsignedMinMax[U uint8 | uint16 | uint32 | uint64](col []U) (U, U) {
+	lo0, hi0, lo1, hi1 := col[0], col[0], col[0], col[0]
+	lo2, hi2, lo3, hi3 := col[0], col[0], col[0], col[0]
+	i := 0
+	for ; i+4 <= len(col); i += 4 {
+		x := col[i : i+4 : i+4]
+		lo0, hi0 = min(lo0, x[0]), max(hi0, x[0])
+		lo1, hi1 = min(lo1, x[1]), max(hi1, x[1])
+		lo2, hi2 = min(lo2, x[2]), max(hi2, x[2])
+		lo3, hi3 = min(lo3, x[3]), max(hi3, x[3])
+	}
+	for ; i < len(col); i++ {
+		lo0, hi0 = min(lo0, col[i]), max(hi0, col[i])
+	}
+	return min(lo0, lo1, lo2, lo3), max(hi0, hi1, hi2, hi3)
 }
 
 // buildCbitmapBytesCap is BuildCbitmapBytes with an explicit bit cap and offset

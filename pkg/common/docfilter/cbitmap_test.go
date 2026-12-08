@@ -15,6 +15,7 @@
 package docfilter
 
 import (
+	"math/rand/v2"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -137,4 +138,88 @@ func TestBuildIntegerFilterStaleNullBits(t *testing.T) {
 	require.NoError(t, err)
 	defer f.Free()
 	require.Equal(t, []uint8{1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, f.TestVector(v, nil))
+}
+
+// integerValueRangeRowwise is the row-by-row reference of integerValueRange.
+func integerValueRangeRowwise(v *vector.Vector) integerRange {
+	rows := v.Length()
+	if v.IsConst() {
+		if v.IsConstNull() || rows == 0 {
+			rows = 0
+		} else {
+			rows = 1
+		}
+	}
+	var r integerRange
+	for i := 0; i < rows; i++ {
+		if v.IsNull(uint64(i)) {
+			continue
+		}
+		value := rawIntToUint64(v.GetRawBytesAt(i))
+		if r.count == 0 {
+			r.min, r.max = value, value
+		} else {
+			r.min = min(r.min, value)
+			r.max = max(r.max, value)
+		}
+		r.count++
+	}
+	return r
+}
+
+func checkIntegerValueRange[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](t *testing.T, mp *mpool.MPool, typ types.Type, rng *rand.Rand) {
+	for _, n := range []int{0, 1, 2, 7, 64, 65, 1000, 5000} {
+		for _, nullRate := range []float64{0, 0.005, 0.3, 1} {
+			vals := make([]T, n)
+			nullRows := map[int]bool{}
+			for i := range vals {
+				vals[i] = T(rng.Uint64())
+				if rng.Float64() < nullRate {
+					nullRows[i] = true
+				}
+			}
+			v := buildIntVec(t, mp, typ, vals, nullRows)
+			got, ok := integerValueRange(v)
+			require.True(t, ok)
+			require.Equal(t, integerValueRangeRowwise(v), got, "%s n=%d nullRate=%v", typ.String(), n, nullRate)
+			if n > 1 {
+				v.SetLength(n / 2)
+				got, ok = integerValueRange(v)
+				require.True(t, ok)
+				require.Equal(t, integerValueRangeRowwise(v), got, "%s shrunk n=%d nullRate=%v", typ.String(), n, nullRate)
+			}
+			v.Free(mp)
+		}
+	}
+	c, err := vector.NewConstFixed(typ, T(rng.Uint64()), 5, mp)
+	require.NoError(t, err)
+	got, ok := integerValueRange(c)
+	require.True(t, ok)
+	require.Equal(t, integerValueRangeRowwise(c), got)
+	require.Equal(t, uint64(1), got.count)
+	c.Free(mp)
+	c = vector.NewConstNull(typ, 5, mp)
+	got, ok = integerValueRange(c)
+	require.True(t, ok)
+	require.Equal(t, integerRange{}, got)
+	c.Free(mp)
+}
+
+// integerValueRange over the typed column equals the row-by-row reference for
+// every integer type, with and without NULLs.
+func TestIntegerValueRangeMatchesRowwise(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewPCG(1, 2))
+	checkIntegerValueRange[int8](t, mp, types.T_int8.ToType(), rng)
+	checkIntegerValueRange[int16](t, mp, types.T_int16.ToType(), rng)
+	checkIntegerValueRange[int32](t, mp, types.T_int32.ToType(), rng)
+	checkIntegerValueRange[int64](t, mp, types.T_int64.ToType(), rng)
+	checkIntegerValueRange[uint8](t, mp, types.T_uint8.ToType(), rng)
+	checkIntegerValueRange[uint16](t, mp, types.T_uint16.ToType(), rng)
+	checkIntegerValueRange[uint32](t, mp, types.T_uint32.ToType(), rng)
+	checkIntegerValueRange[uint64](t, mp, types.T_uint64.ToType(), rng)
+	_, ok := integerValueRange(vector.NewVec(types.T_varchar.ToType(), mp))
+	require.False(t, ok)
+	_, ok = integerValueRange(nil)
+	require.False(t, ok)
 }
