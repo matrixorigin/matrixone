@@ -62,3 +62,9 @@ metastore in `go test -race -count=1 ./pkg/hive/hms`. Additionally set
 `MO_HIVE_TEST_ADMIN_URI` to the same **disposable local** service to exercise
 managed transactional ORC and non-Parquet rejection. This test creates and
 drops a unique metadata database and uses a temporary local storage directory.
+
+Run `typed_reference.py LAB` with the same Spark/S3 arguments and PyMySQL in
+the Spark Python environment to compare nine scalar column types and a
+three-column typed partition on both MO CNs. It registers the raw HMS integer
+value `007` independently of its LOCATION, checks the SQL integer value 7 and
+the string value `01`, and verifies DATE rejects an unannotated INT32 file.
