@@ -4775,6 +4775,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		builder.pushDownProductDemand(rootID)
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)
