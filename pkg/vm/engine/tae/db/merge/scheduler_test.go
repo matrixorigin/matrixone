@@ -1375,3 +1375,65 @@ func TestVacuumDenialPreservesOrdinaryBackoff(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoVacuumWaitsForManualMergeRetry(t *testing.T) {
+	clock := newFakeClock()
+	table, other := reservationProbeBaseTable(9965), reservationProbeBaseTable(9966)
+	rc := &manualMergeAdmissionProbe{
+		simRscController: newSimRscController(6 * common.Const1GBytes),
+		decisions:        make(chan reservationProbeDecision, 2),
+	}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(5*time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table, other}}, executor, clock)
+	sched.PatchTestRscController(rc)
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts()))
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithByUser(true).WithAssignedTasks([]mergeTask{{
+		objs: []*objectio.ObjectStats{newTestObjectStats(t, 1, 2, 30*common.Const1MBytes, 1000, 1, nil, 0)},
+	}}))
+
+	// The manual task is denied but has a live retry window. Neither the
+	// remainder of this scheduling pass nor the independent scan selector
+	// may launch a same-table automatic Vacuum.
+	sched.doSched(generation, supp.todo)
+	require.NotEmpty(t, rc.decisions)
+	for len(rc.decisions) > 0 {
+		require.False(t, (<-rc.decisions).granted)
+	}
+	require.True(t, supp.hasManualMergeRequest())
+	require.Empty(t, generation.ioChan)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	require.Empty(t, generation.ioChan)
+	require.Nil(t, sched.vacuumInFlight.Load())
+
+	// A pending manual merge blocks only this table's automatic scan.
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(other).WithVacuumCheck(NewVacuumOpts()))
+	sched.schedulePendingVacuum(generation, clock.Now())
+	busy := takeVacuumScan(t, sched, generation)
+	require.Equal(t, other.ID(), busy.table.ID())
+
+	clock.Advance(10 * time.Second)
+	rc.budget = 6 * common.Const1GBytes
+	sched.handleReservationReleased()
+	sched.doSched(generation, supp.todo)
+	require.Len(t, rc.decisions, 1)
+	require.True(t, (<-rc.decisions).granted)
+	require.Len(t, executor.tasks, 1)
+	task := <-executor.tasks
+	require.False(t, supp.hasManualMergeRequest())
+	sched.ioVacuumCheck(busy)
+	sched.handleVacuumResult(generation, <-busy.result)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	require.Empty(t, generation.ioChan, "wait for the admitted manual merge to finish")
+
+	task.doneCB.OnExecDone(nil)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan := takeVacuumScan(t, sched, generation)
+	require.Equal(t, table.ID(), scan.table.ID())
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Empty(t, supp.triggers)
+}

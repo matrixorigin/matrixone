@@ -909,6 +909,13 @@ func (m *todoSupporter) hasOrdinaryOneShot() bool {
 	return false
 }
 
+// A background scan must not consume an accepted manual merge's retry window.
+func (m *todoSupporter) hasManualMergeRequest() bool {
+	return slices.ContainsFunc(m.triggers, func(t *MMsgTaskTrigger) bool {
+		return t.byUser && t.expire.IsZero() && !t.isVacuumRequest()
+	})
+}
+
 // A manual retry deadline governs waiting for a scan to start, not the time
 // spent inside a successfully started scan. Policy patches still expire
 // strictly while an in-flight scan is running.
@@ -943,9 +950,10 @@ func (a *MergeScheduler) schedulePendingVacuum(generation *mergeSchedulerGenerat
 		if supp.mergingTaskCnt.Load() > 0 || supp.todo.table.HasDropCommitted() {
 			continue
 		}
+		manualPending := supp.hasManualMergeRequest()
 		for i := len(supp.triggers) - 1; i >= 0; i-- {
 			request := supp.triggers[i]
-			if !request.isVacuumRequest() || supp.paused && !request.byUser ||
+			if !request.isVacuumRequest() || !request.byUser && (supp.paused || manualPending) ||
 				!request.retryUntil.IsZero() && now.After(request.retryUntil) {
 				continue
 			}
@@ -970,7 +978,7 @@ func (a *MergeScheduler) schedulePendingVacuum(generation *mergeSchedulerGenerat
 }
 
 func (a *MergeScheduler) scheduleVacuum(generation *mergeSchedulerGeneration, supp *todoSupporter, request *MMsgTaskTrigger, ordinaryDue bool) bool {
-	if generation == nil || a.allPaused || supp.paused && !request.byUser || a.rc.Available() < mergePauseHeadroom ||
+	if generation == nil || a.allPaused || !request.byUser && (supp.paused || supp.hasManualMergeRequest()) || a.rc.Available() < mergePauseHeadroom ||
 		a.clock.Now().Before(request.vacuumAfter) || a.vacuumInFlight.Load() != nil {
 		return false
 	}
