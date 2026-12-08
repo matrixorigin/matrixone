@@ -106,6 +106,7 @@ def run(lab):
                 cur.execute(f'CREATE EXTERNAL TABLE {db}.events FROM HIVE CATALOG {db}_catalog DATABASE {db} TABLE events')
             for port in ports:
                 with connect(port) as conn,conn.cursor() as cur:
+                    cur.execute(f'USE {db}')
                     cur.execute('SET max_dop=1')
                     query=f'SELECT count(*),sum(id) FROM {db}.events'
                     pid = pids[ports.index(port)]
@@ -143,28 +144,55 @@ def run(lab):
                     for _ in range(2):
                         cur.execute('EXECUTE task_batch'); assert cur.fetchall()==((count,count),)
                     cur.execute('DEALLOCATE PREPARE task_batch')
+                    # An independent hash build must start before the lazy
+                    # probe asks for its first file wave.
+                    cur.execute('CREATE TEMPORARY TABLE wave_keys (code TEXT)')
+                    cur.execute("INSERT INTO wave_keys VALUES ('0'),('0'),(NULL)")
+                    for kind in ('INNER','LEFT'):
+                        joined = (f'SELECT COUNT(*),SUM(e.id) FROM {db}.events e '
+                                  f'{kind} JOIN wave_keys d ON e.code=d.code')
+                        cur.execute(joined)
+                        assert cur.fetchone() == (2*count,2*count), (kind,port)
+                    cur.execute("PREPARE wave_join FROM '" + joined + "'")
+                    for _ in range(2):
+                        cur.execute('EXECUTE wave_join')
+                        assert cur.fetchone() == (2*count,2*count)
+                    cur.execute('DELETE FROM wave_keys')
+                    for missing in ('empty','absent'):
+                        if missing == 'absent':
+                            cur.execute("INSERT INTO wave_keys VALUES ('absent'),(NULL)")
+                        cur.execute('EXECUTE wave_join')
+                        assert cur.fetchone() == (count,count), (port,missing,'left')
+                        cur.execute(joined.replace('LEFT JOIN','INNER JOIN'))
+                        assert cur.fetchone() == (0,None), (port,missing,'inner')
+                    cur.execute('DEALLOCATE PREPARE wave_join')
+                    cur.execute('DELETE FROM wave_keys')
+                    cur.execute("INSERT INTO wave_keys VALUES ('0'),('0'),(NULL)")
+                    print('PASS multi-wave INNER/LEFT JOIN, empty and absent builds, prepared reuse',port,flush=True)
                     print('PASS multi-wave count/sum/LIMIT/PREPARE and actual 530 opens CN',port,flush=True)
                     # Park a later-wave GET, cancel through SQL, then reuse the connection.
-                    arrived.clear();release.clear();gate['enabled']=True
-                    outcome=[]
-                    def blocked_query():
+                    for blocked, expected in ((query,count), (joined,2*count)):
+                        arrived.clear();release.clear();gate['enabled']=True
+                        outcome=[]
+                        def blocked_query():
+                            try:
+                                cur.execute(blocked);cur.fetchall();outcome.append('unexpected success')
+                            except pymysql.MySQLError:
+                                outcome.append('cancelled')
+                        worker=threading.Thread(target=blocked_query)
+                        worker.start()
                         try:
-                            cur.execute(query);cur.fetchall();outcome.append('unexpected success')
-                        except pymysql.MySQLError:
-                            outcome.append('cancelled')
-                    worker=threading.Thread(target=blocked_query)
-                    worker.start()
-                    try:
-                        assert arrived.wait(20),'later-wave GET not reached'
-                        with connect(port) as killer,killer.cursor() as control:
-                            killer._read_timeout=10
-                            control.execute(f'KILL QUERY {conn.thread_id()}')
-                    finally:
-                        gate['enabled']=False;release.set()
-                        worker.join(20)
-                    assert not worker.is_alive() and outcome==['cancelled'],outcome
-                    cur.execute(query);assert cur.fetchall()==((count,count),)
-                    print('PASS later-wave cancellation and same-connection reuse CN',port,flush=True)
+                            assert arrived.wait(20),'later-wave GET not reached'
+                            with connect(port) as killer,killer.cursor() as control:
+                                killer._read_timeout=10
+                                control.execute(f'KILL QUERY {conn.thread_id()}')
+                        finally:
+                            gate['enabled']=False;release.set()
+                            worker.join(20)
+                        assert not worker.is_alive() and outcome==['cancelled'],outcome
+                        cur.execute(blocked);assert cur.fetchall()==((expected,expected),)
+                        print('PASS later-wave cancellation and same-connection reuse CN',port,'join' if blocked==joined else 'scan',flush=True)
+                    cur.execute('DROP TEMPORARY TABLE wave_keys')
 
             # Equal object size preserves the deterministic size-balancing order;
             # replacing the last file puts the failure after a full first wave.
