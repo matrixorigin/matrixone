@@ -54,6 +54,10 @@ func NewSQLColumn(v *Vector) SQLColumn {
 	case v.IsConst():
 		return SQLColumn{vec: v}
 	default:
+		// Comparators read data directly.
+		if v.class >= DICT {
+			v.mustFlatten()
+		}
 		return SQLColumn{vec: v, nulls: &v.nsp, mask: -1}
 	}
 }

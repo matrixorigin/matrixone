@@ -24,6 +24,10 @@ import (
 
 // MarshalBinaryWithBufferV1 in version 1, vector.nulls.bitmap is v1
 func (v *Vector) MarshalBinaryWithBufferV1(buf *bytes.Buffer) error {
+	// Version 1 has no dictionary class.
+	if err := flatSource(v); err != nil {
+		return err
+	}
 
 	// write class
 	buf.WriteByte(uint8(v.class))
@@ -133,7 +137,10 @@ func (v *Vector) unmarshalBinaryV1(data []byte) error {
 	if err != nil {
 		return err
 	}
-	// read class
+	// read class: version 1 has only FLAT and CONSTANT.
+	if data[0] > CONSTANT {
+		return moerr.NewInvalidInputNoCtx("invalid legacy vector class")
+	}
 	v.class = int(data[0])
 	data = data[1:]
 

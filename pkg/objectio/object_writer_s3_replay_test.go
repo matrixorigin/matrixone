@@ -110,7 +110,7 @@ func TestObjectWriterS3CacheAfterArenaRelease(t *testing.T) {
 	require.NoError(t, err)
 	defer read.Release()
 	for col := range 2 {
-		decoded, err := DecodeCached(read.Entries[col].CachedData)
+		decoded, err := DecodeCached(read.Entries[col].CachedData, nil)
 		require.NoError(t, err)
 		got := decoded.(*vector.Vector)
 		require.Equal(t, len(values), got.Length())

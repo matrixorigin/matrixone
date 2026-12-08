@@ -717,6 +717,9 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	if err != nil {
 		return err
 	}
+	if !isTombstone {
+		writer.SetDictColumns()
+	}
 
 	if schema.HasPK() {
 		pkIdx := schema.GetSingleSortKeyIdx()

@@ -127,6 +127,9 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 		return err
 	}
 	writer.SetAppendable()
+	if !task.meta.IsTombstone {
+		writer.SetDictColumns()
+	}
 
 	if task.meta.IsTombstone {
 		writer.SetPrimaryKeyWithType(

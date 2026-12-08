@@ -367,7 +367,7 @@ func BenchmarkReadFilterMembershipBinding(b *testing.B) {
 					if scoped {
 						err = bindCachedVectorForScope(&vectors[i], data[i])
 					} else {
-						err = MustVectorToCached(&vectors[i], data[i])
+						err = MustVectorToCached(&vectors[i], data[i], nil)
 					}
 					if err != nil {
 						b.Fatal(err)

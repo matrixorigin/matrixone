@@ -27,6 +27,12 @@ import (
 // gatherRows is the one row-list gather of the vector package, behind Union;
 // ShrinkByRows uses its value loop in place.
 func gatherRows(v, w *Vector, sels []int64, mp *mpool.MPool) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		return v.appendDictRowSet(w, len(sels), dictRows{sels: sels}, mp)
+	}
 	if len(sels) == 0 {
 		return nil
 	}

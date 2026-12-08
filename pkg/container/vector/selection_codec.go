@@ -85,6 +85,9 @@ func (v *Vector) marshalSelectedRowsTo(
 	if v == nil || w == nil || count < 0 || count > math.MaxInt32 {
 		return moerr.NewInvalidInputNoCtx("invalid selected vector rows")
 	}
+	if err := flatSource(v); err != nil {
+		return err
+	}
 	isVarlen := v.typ.IsVarlen()
 	// Reuse one framing word for counts, sizes and metadata bytes. In
 	// particular, row flags must not allocate a fresh byte slice per row.

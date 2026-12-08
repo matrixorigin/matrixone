@@ -130,7 +130,7 @@ func TestObjectColumnExtentIsItsBlocksInOrder(t *testing.T) {
 		read, err := ReadOneBlock(ctx, &meta, name.String(), uint16(blk), []uint16{1}, []types.Type{types.T_varchar.ToType()}, mp, fs, fileservice.SkipFullFilePreloads)
 		require.NoError(t, err)
 		vec := vector.NewVec(types.T_varchar.ToType(), mp)
-		require.NoError(t, MustVectorToCached(vec, read.Entries[0].CachedData))
+		require.NoError(t, MustVectorToCached(vec, read.Entries[0].CachedData, nil))
 		require.Equal(t, len(want), vec.Length())
 		for row, cat := range want {
 			if row%17 == 0 {

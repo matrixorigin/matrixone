@@ -126,7 +126,7 @@ func TestObjectWriterReservesPreparedEntries(t *testing.T) {
 			t.Cleanup(data.Release)
 			require.Len(t, data.Entries, width)
 			for i, entry := range data.Entries {
-				decoded, err := DecodeCached(entry.CachedData)
+				decoded, err := DecodeCached(entry.CachedData, nil)
 				require.NoError(t, err)
 				require.Equal(t, int64(i), vector.GetFixedAtWithTypeCheck[int64](decoded.(*vector.Vector), 0))
 			}

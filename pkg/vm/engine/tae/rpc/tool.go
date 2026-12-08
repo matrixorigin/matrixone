@@ -813,8 +813,14 @@ func (c *objGetArg) GetData(ctx context.Context) (res string, err error) {
 	defer v.Release()
 	cols := make([]ColumnJson, 0, len(v.Entries))
 	for i, entry := range v.Entries {
-		obj, _ := objectio.Decode(entry.CachedData.Bytes())
+		obj, decodeErr := objectio.DecodeCached(entry.CachedData, m)
+		if decodeErr != nil {
+			err = decodeErr
+			return
+		}
 		vec := obj.(*vector.Vector)
+		// A DICT column is charged to m.
+		defer vec.Free(m)
 		if len(c.rows) != 0 {
 			var left, right int
 			left = c.rows[0]

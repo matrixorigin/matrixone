@@ -146,12 +146,12 @@ func TestColumnCacheDataSplitsFullBlocks(t *testing.T) {
 					allocator.BackingSize(len(body))+len(head)+len(tail),
 					allocator.BackingSize(len(encoded)))
 
-				decoded, err := DecodeCached(data)
+				decoded, err := DecodeCached(data, nil)
 				require.NoError(t, err)
 				requireSameColumn(t, tc.vec, decoded.(*vector.Vector))
 
 				var bound vector.Vector
-				require.NoError(t, MustVectorToCached(&bound, data))
+				require.NoError(t, MustVectorToCached(&bound, data, nil))
 				requireSameColumn(t, tc.vec, &bound)
 
 				owned := vector.NewVec(*tc.vec.GetType(), mp)
@@ -191,12 +191,12 @@ func TestSplitColumnCacheDataValidatedVarlenIsIsolated(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, validated)
 
-	decoded, err := DecodeCached(data)
+	decoded, err := DecodeCached(data, nil)
 	require.NoError(t, err)
 	require.NotSame(t, &body[0], &decoded.(*vector.Vector).GetData()[0])
 
 	var bound vector.Vector
-	require.NoError(t, MustVectorToCached(&bound, data))
+	require.NoError(t, MustVectorToCached(&bound, data, nil))
 	require.NotSame(t, &body[0], &bound.GetData()[0])
 }
 

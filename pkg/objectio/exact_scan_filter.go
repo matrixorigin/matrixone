@@ -364,6 +364,10 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, 
 		clear(words)
 		return
 	}
+	if v.IsDict() {
+		andExactDict[T, C](v, p, words, n)
+		return
+	}
 	values := vector.MustFixedColNoTypeCheck[T](v)
 	bound := C(p.Value)
 	if v.IsConst() {
@@ -409,6 +413,50 @@ func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, 
 			words[i] &^= nb.Word(i)
 		}
 	}
+}
+
+// andExactDict is andExactOrdered for a DICT vector: p is tested once per
+// dictionary entry, and each row looks its code up. The NULL code never
+// passes.
+func andExactDict[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+	var dict vector.Vector
+	v.DictEntries(&dict)
+	values := vector.MustFixedColNoTypeCheck[T](&dict)
+	bound := C(p.Value)
+	var pass [256]bool
+	for c, value := range values {
+		pass[c] = exactCompare(C(value), bound, p.Op)
+	}
+	codes := v.DictCodes()[:n]
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		rows := codes[w*64 : min(w*64+64, n)]
+		var keep uint64
+		for b, code := range rows {
+			keep |= b2u(pass[code]) << uint(b)
+		}
+		words[w] = word & keep
+	}
+}
+
+func exactCompare[C exactOrdered](value, bound C, op ExactScanOp) bool {
+	switch op {
+	case ExactScanEQ:
+		return value == bound
+	case ExactScanNE:
+		return value != bound
+	case ExactScanLT:
+		return value < bound
+	case ExactScanLE:
+		return value <= bound
+	case ExactScanGT:
+		return value > bound
+	case ExactScanGE:
+		return value >= bound
+	}
+	return false
 }
 
 // The comparison kernels AND each word of results into words, skipping a

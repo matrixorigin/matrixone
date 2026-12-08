@@ -54,6 +54,10 @@ func splitColumnEncoding(encoded []byte, allocator fileservice.CacheDataAllocato
 	if header.Type != IOET_ColData || header.Version != IOET_ColumnData_V2 {
 		return 0, 0, false
 	}
+	if len(encoded) > IOEntryHeaderSize && encoded[IOEntryHeaderSize] == vector.DICT {
+		// A DICT column is small and is cached whole.
+		return 0, 0, false
+	}
 	start, end, err := vector.BinaryDataSection(encoded[IOEntryHeaderSize:])
 	if err != nil {
 		return 0, 0, false

@@ -246,6 +246,12 @@ func (w *BlockWriter) SetChunkedColumnPolicy(policy objectio.ChunkedColumnPolicy
 	w.writer.SetChunkedColumnPolicy(policy)
 }
 
+// SetDictColumns writes table data columns dictionary-coded where their values
+// allow it; see objectio's SetDictColumns.
+func (w *BlockWriter) SetDictColumns() {
+	w.writer.SetDictColumns()
+}
+
 func (w *BlockWriter) GetObjectStats(opts ...objectio.ObjectStatsOptions) objectio.ObjectStats {
 	return w.writer.GetObjectStats(opts...)
 }

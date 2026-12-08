@@ -445,6 +445,9 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 	if !task.isTombstone && task.schema.HasFakePK() {
 		writer.SetFakePK(uint16(task.schema.GetPrimaryKey().Idx))
 	}
+	if !task.isTombstone {
+		writer.SetDictColumns()
+	}
 	task.num++
 	return writer
 }

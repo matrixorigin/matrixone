@@ -25,11 +25,14 @@ import (
 )
 
 func ToFixedColNoTypeCheck[T any](v *Vector, ret *[]T) {
-	if v.class == CONSTANT {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
-	} else {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
+	if v.class != FLAT {
+		if v.class == CONSTANT {
+			*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
+			return
+		}
+		v.mustFlatten()
 	}
+	*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
 }
 
 func ToFixedCol[T any](v *Vector, ret *[]T) {
@@ -37,6 +40,9 @@ func ToFixedCol[T any](v *Vector, ret *[]T) {
 	// This should be handled more carefully and gracefully.
 	if v.GetType().Oid == types.T_any || len(v.data) == 0 {
 		return
+	}
+	if v.class >= DICT {
+		v.mustFlatten()
 	}
 	if v.class == CONSTANT {
 		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)

@@ -169,7 +169,7 @@ func TestColumnReadSpecLocalFS(t *testing.T) {
 		for i := range vecs {
 			vecs[i] = vector.NewVec(typs[i], mp)
 			defer vecs[i].Free(mp)
-			require.NoError(t, objectio.MustVectorToCached(vecs[i], io.Entries[i].CachedData))
+			require.NoError(t, objectio.MustVectorToCached(vecs[i], io.Entries[i].CachedData, nil))
 		}
 		require.True(t, vecs[1].IsConst())
 		require.True(t, vecs[2].IsConst())

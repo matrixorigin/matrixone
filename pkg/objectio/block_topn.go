@@ -174,15 +174,19 @@ func readBlockBySearchAndTopN(
 	fromCache = len(filterRead.Entries) > 0
 	var filterBat batch.Batch
 	filterBat.InitVectors(len(filterColumns))
-	defer filterBat.FreeColumns(nil)
+	// A DICT filter column is bound against mp (see chargeCachedDict).
+	defer filterBat.FreeColumns(mp)
 	filterVectors := filterBat.Vecs
 	for i := range filterColumns {
 		fromCache = fromCache && filterRead.Entries[i].WasFromCache()
 		if scopedMembership {
 			err = bindCachedVectorForScope(filterVectors[i], filterRead.Entries[i].CachedData)
+			if err == nil {
+				err = chargeCachedDict(filterVectors[i], mp)
+			}
 		} else {
 			// Arbitrary callbacks retain the independent-snapshot boundary.
-			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData)
+			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData, mp)
 		}
 		if err != nil {
 			return nil, nil, false, err

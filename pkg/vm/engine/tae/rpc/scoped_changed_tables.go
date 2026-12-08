@@ -455,7 +455,9 @@ func readScopedChangedTableIndexGroup(
 			if entry.CachedData == nil || entry.CachedData.Size() != entry.CachedDataSize {
 				return moerr.NewInternalError(ctx, "invalid scoped changed-table checkpoint index column size")
 			}
-			if err := objectio.MustVectorToCached(v, entry.CachedData); err != nil {
+			// Checkpoint index columns are never cached DICT: the size check
+			// above already refuses one, and without a pool so does the bind.
+			if err := objectio.MustVectorToCached(v, entry.CachedData, nil); err != nil {
 				return err
 			}
 			if v.GetType().Oid != typ.Oid || v.Length() != int(block.GetRows()) ||

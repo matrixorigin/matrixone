@@ -300,21 +300,29 @@ func validateVectorCacheData(data fscache.Data) (fscache.Data, error) {
 	if err := vec.UnmarshalBinary(buf[IOEntryHeaderSize:]); err != nil {
 		return nil, err
 	}
-	if !vec.GetType().IsVarlen() {
+	// A DICT column is small: its snapshot copies are cheap, and the marker
+	// lets a scan borrow it whatever its type.
+	if !vec.GetType().IsVarlen() && !vec.IsDict() {
 		return data, nil
 	}
 	return &validatedVectorCacheData{data: data}, nil
 }
 
+// Decode decodes buf into a vector over buf, without a pool. A column written
+// dictionary-coded comes back in plain form, in memory of its own.
 func Decode(buf []byte) (any, error) {
-	return decode(buf, false)
+	return decodeFlat(buf)
 }
 
 // DecodeCached uses the trusted V2 bind only for FileService cache data that
 // objectio itself validated before cache admission. The trusted decoder binds
 // an independent snapshot, not the sealed cache backing. Unmarked data uses
 // the normal versioned decoder; V2 therefore keeps its full validation.
-func DecodeCached(data fscache.Data) (any, error) {
+//
+// A DICT column is returned as a vector borrowed against mp (see
+// vector.ChargeFlattenTo): the caller frees the returned vector with mp when
+// done with it. Without mp a DICT column is an error.
+func DecodeCached(data fscache.Data, mp *mpool.MPool) (any, error) {
 	if data == nil {
 		return nil, moerr.NewInvalidInputNoCtx("nil object cache data")
 	}
@@ -326,7 +334,16 @@ func DecodeCached(data fscache.Data) (any, error) {
 		return vec, nil
 	}
 	buf, trusted := vectorCacheDataBytes(data)
-	return decode(buf, trusted)
+	obj, err := decode(buf, trusted)
+	if err != nil {
+		return nil, err
+	}
+	if vec, ok := obj.(*vector.Vector); ok {
+		if err = chargeCachedDict(vec, mp); err != nil {
+			return nil, err
+		}
+	}
+	return obj, nil
 }
 
 func decode(buf []byte, trusted bool) (any, error) {
@@ -353,8 +370,10 @@ func decode(buf []byte, trusted bool) (any, error) {
 }
 
 // MustVectorToCached binds cache-backed column data to toVec. Only data with
-// objectio's private validation marker uses the trusted path.
-func MustVectorToCached(toVec *vector.Vector, data fscache.Data) error {
+// objectio's private validation marker uses the trusted path. A DICT column
+// is bound as a vector borrowed against mp, as in DecodeCached; the caller
+// frees toVec with mp.
+func MustVectorToCached(toVec *vector.Vector, data fscache.Data, mp *mpool.MPool) error {
 	if data == nil {
 		return moerr.NewInvalidInputNoCtx("nil object cache data")
 	}
@@ -363,7 +382,10 @@ func MustVectorToCached(toVec *vector.Vector, data fscache.Data) error {
 		return bindSplitColumn(toVec, data)
 	}
 	buf, trusted := vectorCacheDataBytes(data)
-	return mustVectorTo(toVec, buf, trusted)
+	if err := mustVectorTo(toVec, buf, trusted); err != nil {
+		return err
+	}
+	return chargeCachedDict(toVec, mp)
 }
 
 // MustVectorToCachedWithMpool is the owned hot-path variant of
@@ -388,7 +410,7 @@ func MustVectorToCachedWithMpool(toVec *vector.Vector, data fscache.Data, mp *mp
 	}
 	marked, ok := data.(validatedVectorCacheDataMarker)
 	if !ok || mp == nil {
-		return MustVectorToCached(toVec, data)
+		return MustVectorToCached(toVec, data, mp)
 	}
 	buf := marked.validatedVectorBackingForScope()
 	warnVectorDestinationNotEmpty(toVec, len(buf))
@@ -481,7 +503,8 @@ func MaterializeCachedVectorWindow(
 }
 
 func cachedVarlenaAreaOverlaps(source *vector.Vector) bool {
-	if source == nil || !source.GetType().IsVarlen() || source.IsConst() {
+	if source == nil || !source.GetType().IsVarlen() || source.IsConst() || source.IsDict() {
+		// A DICT vector's dictionary is bounded by itself; Union expands it.
 		return false
 	}
 	values := vector.MustFixedColNoTypeCheck[types.Varlena](source)
@@ -592,7 +615,12 @@ func SearchCachedVector(
 	if err := bindCachedVectorForScope(&source, entry.CachedData); err != nil {
 		return err
 	}
-	defer source.Free(nil)
+	// The search reads raw slices: a DICT column flattens into mp.
+	if err := chargeCachedDict(&source, mp); err != nil {
+		source.Free(nil)
+		return err
+	}
+	defer source.Free(mp)
 	if err := initSearchResult(out, source.Length(), mp); err != nil {
 		return err
 	}
@@ -1120,7 +1148,9 @@ func MustObjectMeta(buffer []byte) ObjectMeta {
 // (for a scan, its reader request's), takes the cache pin and, through an
 // accounted view mp, a reservation of the full pinned capacity, until the
 // lender drops or reuses dst. dst must never be mutated; a consumer that
-// needs to write copies it first.
+// needs to write copies it first. A DICT column is borrowed coded, with its
+// flatten charged to mp (vector.ChargeFlattenTo): once flattened, dst is an
+// owned vector of mp.
 func TryBorrowCachedVector(dst *vector.Vector, data fscache.Data, mp *mpool.MPool, pins *CachePins) (bool, error) {
 	if !isValidatedVectorCacheData(data) || pins == nil || mp == nil || dst == nil || dst.Length() != 0 || dst.Allocated() != 0 || dst.GetType().Oid == types.T_json {
 		return false, nil
@@ -1165,5 +1195,7 @@ func TryBorrowCachedVector(dst *vector.Vector, data fscache.Data, mp *mpool.MPoo
 		return false, err
 	}
 	*dst = *view
+	// A DICT column stays coded; a flatten is the borrower's, charged to mp.
+	dst.ChargeFlattenTo(mp)
 	return true, nil
 }

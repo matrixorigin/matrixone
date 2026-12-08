@@ -55,6 +55,9 @@ type AreaBorrowingGather struct {
 // variable-length vector. The result is valid only while w is unchanged and
 // until the next Gather or Free; it must not be modified or kept.
 func (g *AreaBorrowingGather) Gather(w *Vector, mask *bitmap.Bitmap, mp *mpool.MPool) (*Vector, error) {
+	if err := flatSource(w); err != nil {
+		return nil, err
+	}
 	if !w.typ.IsVarlen() || w.IsConst() {
 		return nil, moerr.NewInternalErrorNoCtxf("area-borrowing gather of %s vector", w.typ.String())
 	}
@@ -97,6 +100,9 @@ func (g *AreaBorrowingGather) Free(mp *mpool.MPool) {
 // former area as spare capacity. Otherwise it is ScatterByMask and w is
 // unchanged.
 func (v *Vector) ScatterByMaskTakingArea(w *Vector, mask *bitmap.Bitmap, rows int, mp *mpool.MPool) error {
+	if err := flatSource(w); err != nil {
+		return err
+	}
 	if rows == 0 || v == w || v.length != 0 || !v.typ.IsVarlen() || !w.typ.IsVarlen() ||
 		w.IsConst() || v.mp == nil || v.mp != mp || w.mp != mp {
 		return v.ScatterByMask(w, mask, rows, mp)
