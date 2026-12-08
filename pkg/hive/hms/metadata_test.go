@@ -163,6 +163,11 @@ func TestBatchAndPartitionIdentity(t *testing.T) {
 	result, err := GetPartitions(t.Context(), serve(t, f), table)
 	require.NoError(t, err)
 	require.Len(t, result, len(names))
+	evolved := *table
+	evolved.Columns = append(slices.Clone(table.Columns), Column{"new_field", "string"})
+	result, err = GetPartitions(t.Context(), serve(t, fixture{names: []string{"region=1"}, reply: func([]string) []*api.Partition { return []*api.Partition{part("1")} }}), &evolved)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
 	for name, f := range map[string]fixture{
 		"missing descriptor": {names: []string{"region=1"}, reply: func([]string) []*api.Partition { return nil }},
 		"unexpected value":   {names: []string{"region=1"}, reply: func([]string) []*api.Partition { return []*api.Partition{part("x")} }},
