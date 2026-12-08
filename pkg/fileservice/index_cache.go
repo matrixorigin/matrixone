@@ -110,7 +110,8 @@ type IndexFileCache struct {
 
 // IndexCacheFile is one file of an entry written by IndexFileCache.Put. Its content
 // comes from Open, or from Path: a local file that Put moves into the entry, created by
-// CreateTempFile so it is on the cache's filesystem.
+// CreateTempFile so it is on the cache's filesystem. The caller must close every writable
+// handle to a Path file before Put, so its allocated size is stable when measured.
 type IndexCacheFile struct {
 	Name string
 	Open func(ctx context.Context) (io.ReadCloser, error)
@@ -502,7 +503,8 @@ func (c *IndexFileCache) Close(ctx context.Context) {
 }
 
 // CreateTempFile creates a file on the cache's filesystem, for Put to move into an
-// entry. remove deletes whatever is left of it; call it after Put.
+// entry. Close the returned writer before Put. remove deletes whatever is left of it;
+// call it after Put.
 func (c *IndexFileCache) CreateTempFile() (f *os.File, remove func(), err error) {
 	dir, err := c.disk.createCacheTempDir(c.disk.path)
 	if err != nil {

@@ -107,19 +107,18 @@ func blockDataReadMembership(ctx context.Context, info *objectio.BlockInfo,
 }
 func loadMembershipColumns(ctx context.Context, info *objectio.BlockInfo, columns []uint16, typs []types.Type,
 	positions []int, rows []int64, policy fileservice.Policy, output *batch.Batch,
-	mp *mpool.MPool, fs fileservice.FileService, request *engine.ReaderFilterRequest) error {
+	mp *mpool.MPool, fs fileservice.FileService, request *engine.ReaderFilterRequest, s *engine.ReaderMembershipScratch) error {
 	if len(positions) == 0 {
 		return nil
 	}
 	if rows != nil {
 		// The membership stage maps rows as a list; the late columns load
 		// by mask.
-		var mask bitmap.Bitmap
-		defer mask.Free()
+		mask := s.RowMask(mp.Base())
 		if err := mask.InitWithRows(int64(info.MetaLocation().Rows()), rows, mp.Base()); err != nil {
 			return err
 		}
-		ignored, err := materializeBlockColumnsAtPositions(ctx, info, columns, typs, -1, positions, &mask,
+		ignored, err := materializeBlockColumnsAtPositions(ctx, info, columns, typs, -1, positions, mask,
 			nil, policy, output, mp, fs)
 		ignored.Release()
 		return err

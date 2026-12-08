@@ -39,6 +39,10 @@ const formatRandomCases = 20000
 // across the whole representable range, and every scale a caller can pass.
 func TestFormatMatchesLegacy(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261126))
+	randomCases := formatRandomCases
+	if testing.Short() {
+		randomCases /= 10
+	}
 	scales := []int32{-3, -1, 0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 12, 18, 19, 20, 30, 38, 40}
 
 	t.Run("Decimal64", func(t *testing.T) {
@@ -47,7 +51,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		for p := uint64(1); p < 1e19; p *= 10 {
 			values = append(values, Decimal64(p), Decimal64(p-1), Decimal64(p+1), Decimal64(p).Minus())
 		}
-		for i := 0; i < formatRandomCases; i++ {
+		for i := 0; i < randomCases; i++ {
 			values = append(values, Decimal64(rng.Uint64()>>rng.Intn(64)))
 		}
 		for _, v := range values {
@@ -64,7 +68,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 	t.Run("Decimal128", func(t *testing.T) {
 		values := []Decimal128{{0, 0}, {1, 0}, {9, 0}, {10, 0}, {math.MaxUint64, 0}, {0, 1},
 			{math.MaxUint64, math.MaxInt64}, {0, 1 << 63}, {math.MaxUint64, math.MaxUint64}}
-		for i := 0; i < formatRandomCases; i++ {
+		for i := 0; i < randomCases; i++ {
 			values = append(values, Decimal128{rng.Uint64(), rng.Uint64() >> rng.Intn(65)})
 		}
 		for _, v := range values {
@@ -82,7 +86,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		values := []Datetime{ZeroDatetime, 1, -1, math.MaxInt64, math.MinInt64,
 			DatetimeFromClock(1, 1, 1, 0, 0, 0, 0), DatetimeFromClock(9999, 12, 31, 23, 59, 59, 999999),
 			DatetimeFromClock(2026, 11, 26, 13, 5, 9, 123456), DatetimeFromClock(1970, 1, 1, 0, 0, 0, 1)}
-		for i := 0; i < formatRandomCases; i++ {
+		for i := 0; i < randomCases; i++ {
 			switch i % 3 {
 			case 0:
 				values = append(values, Datetime(rng.Int63()))
@@ -106,7 +110,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 
 	t.Run("Date", func(t *testing.T) {
 		values := []Date{0, 1, -1, math.MaxInt32, math.MinInt32, DateFromCalendar(1, 1, 1), DateFromCalendar(9999, 12, 31)}
-		for i := 0; i < formatRandomCases; i++ {
+		for i := 0; i < randomCases; i++ {
 			if i%2 == 0 {
 				values = append(values, Date(rng.Int31()))
 			} else {
@@ -126,7 +130,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 		values := []Time{0, 1, -1, math.MaxInt64, math.MinInt64, math.MinInt64 + 1,
 			TimeFromClock(false, 99, 59, 59, 999999), TimeFromClock(false, 100, 0, 0, 0),
 			TimeFromClock(true, 838, 59, 59, 0), TimeFromClock(true, 0, 0, 0, 1)}
-		for i := 0; i < formatRandomCases; i++ {
+		for i := 0; i < randomCases; i++ {
 			switch i % 3 {
 			case 0:
 				values = append(values, Time(rng.Int63()))
@@ -153,7 +157,7 @@ func TestFormatMatchesLegacy(t *testing.T) {
 			time.FixedZone("UTC+14", 14*3600)}
 		values := []Timestamp{ZeroTimestamp, 1, -1, math.MaxInt64, math.MinInt64, TimestampMinValue, TimestampMaxValue,
 			TimestampMinValue - 1, TimestampMaxValue + 1}
-		for i := 0; i < formatRandomCases/4; i++ {
+		for i := 0; i < randomCases/4; i++ {
 			if i%2 == 0 {
 				values = append(values, Timestamp(rng.Int63()>>rng.Intn(20)))
 			} else {

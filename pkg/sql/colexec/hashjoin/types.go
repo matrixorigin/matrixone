@@ -112,12 +112,15 @@ type container struct {
 	probeLeftSemi          bool
 	probeLeftAnti          bool
 	probeMark              bool
-	buildHasNullKey        bool
-	asofLeftCol            int
-	asofResidualEquality   bool
-	asofStrict             bool
-	asofIndexes            []asofIndex
-	asofIndexCount         int
+	// probeResidualMarks: check the residual of a RIGHT SEMI / RIGHT ANTI
+	// join over a whole probe chunk (residual_marks.go).
+	probeResidualMarks   bool
+	buildHasNullKey      bool
+	asofLeftCol          int
+	asofResidualEquality bool
+	asofStrict           bool
+	asofIndexes          []asofIndex
+	asofIndexCount       int
 	// The build-left ASOF path retains the logical left input and scans the
 	// logical right input once. Small actual equality groups keep candidate
 	// slots aligned by materialized left-row ordinal. If any actual group is
@@ -165,6 +168,7 @@ type container struct {
 	nonEqCondExec colexec.ExpressionExecutor
 
 	joinBats []*batch.Batch
+	residual residualMarks
 	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
@@ -453,6 +457,7 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 	ctr.skipProbe = false
 	ctr.bitmapSynced = false
 	ctr.probeMark = false
+	ctr.probeResidualMarks = false
 	ctr.buildHasNullKey = false
 	ctr.asofLeftCol = -1
 	ctr.asofStrict = false
@@ -561,6 +566,13 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	}
 	ctr.cfs1 = nil
 	ctr.cfs2 = nil
+	for i := range ctr.residual.bats {
+		if ctr.residual.bats[i] != nil {
+			ctr.residual.bats[i].Clean(proc.Mp())
+			ctr.residual.bats[i] = nil
+		}
+	}
+	ctr.residual.cols = [2][]int32{}
 	ctr.freeRightRowsMatched(proc)
 }
 

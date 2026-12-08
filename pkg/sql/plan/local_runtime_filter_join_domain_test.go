@@ -122,8 +122,11 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 		{name: "probe limit", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			q.Nodes[0].Limit = makePlan2Int64ConstExprWithType(1)
 		}},
-		{name: "build keys reach ten percent of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+		{name: "build keys at ten percent of the probe NDV", joinType: planpb.Node_ANTI, right: true, admitted: true, change: func(q *planpb.Query) {
 			q.Nodes[2].Stats.HashmapStats.HashmapSize = 10000
+		}},
+		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			q.Nodes[2].Stats.HashmapStats.HashmapSize = 50000
 		}},
 		{name: "build larger than the probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			q.Nodes[0].Stats.Outcnt = 3000
