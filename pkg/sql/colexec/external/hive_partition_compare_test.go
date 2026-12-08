@@ -18,8 +18,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,6 +58,36 @@ func TestHiveBoundPartitionComparison(t *testing.T) {
 			require.NotNil(t, hint)
 			typ := tree.HivePartColType{Id: col.Typ.Id, Charset: col.Typ.Charset, NullAbility: true}
 			require.Equal(t, tc.want, hint.EvalPartial(map[string]string{"k": tc.raw}, map[string]tree.HivePartColType{"k": typ}))
+		})
+	}
+}
+
+func TestHivePartitionFoldedTuple(t *testing.T) {
+	proc := testutil.NewProc(t)
+	for _, oid := range []types.T{types.T_date, types.T_text} {
+		t.Run(oid.String(), func(t *testing.T) {
+			col := makeColExpr(0, "p")
+			col.Typ = oid.ToType().PlanType()
+			v := vector.NewVec(oid.ToType(), proc.Mp())
+			defer v.Free(proc.Mp())
+			selected, excluded := "01", "1"
+			if oid == types.T_date {
+				selected, excluded = "2024-02-29", "2024-03-01"
+				date, err := types.ParseDateCast(selected)
+				require.NoError(t, err)
+				require.NoError(t, vector.AppendFixed(v, date, false, proc.Mp()))
+			} else {
+				require.NoError(t, vector.AppendBytes(v, []byte(selected), false, proc.Mp()))
+			}
+			data, err := v.MarshalBinary()
+			require.NoError(t, err)
+			rhs := &plan.Expr{Typ: types.T_tuple.ToType().PlanType(), Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1, Data: data}}}
+			expr := makeFuncExpr(function.IN, col, rhs)
+			hint := ExtractPartitionPruneExprFromExprs(makeTableDef("p"), []*plan.Expr{expr}, map[string]bool{"p": true})
+			require.NotNil(t, hint)
+			cols := map[string]tree.HivePartColType{"p": {Id: col.Typ.Id, Charset: col.Typ.Charset}}
+			require.Equal(t, MatchTrue, hint.EvalPartial(map[string]string{"p": selected}, cols))
+			require.Equal(t, MatchFalse, hint.EvalPartial(map[string]string{"p": excluded}, cols))
 		})
 	}
 }

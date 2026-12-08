@@ -2,7 +2,8 @@
 
 Creates isolated path/HMS mappings and an ordinary MO table oracle. Saves
 EXPLAIN ANALYZE and query timestamps for correlation with passive S3 logs.
-No optimization assumptions enter the result oracle.
+No optimization assumptions enter the result oracle. Set REQUIRE_PARTITION_PRUNING=1
+to additionally enforce exact LIST/open counts (off for M1 baseline).
 """
 import datetime
 import json
@@ -40,6 +41,8 @@ def run(lab):
     rows = [(1, '01', '2024-02-28'), (2, '1', '2024-02-29'),
             (3, 'east', '2024-03-01'), (4, 'EAST', '2024-03-02'),
             (5, 'east ', '2024-03-03'), (6, None, '2024-03-04')]
+    require_pruning = os.environ.get('REQUIRE_PARTITION_PRUNING') == '1'
+    pruning_failures = []
     predicates = ["code='01'", "code='1'", "code='east'", "code='EAST'", "code='east '",
                   'code IS NULL', "day_key=DATE '2024-02-29'",
                   "day_key>=DATE '2024-02-29' AND day_key<DATE '2024-03-03'",
@@ -89,6 +92,22 @@ def run(lab):
                             query = f'SELECT id,code,day_key FROM {table} WHERE {pred} ORDER BY id'
                             start = time.time_ns(); cur.execute(query); actual = cur.fetchall(); end = time.time_ns()
                             assert actual == expected, (port, query, actual, expected)
+                            requests = [e for e in events if e['start_ns']>=start and e['end_ns']<=end]
+                            if require_pruning:
+                                # One file per partition; mixed physical OR conservatively keeps all.
+                                kept = 6 if pred in ("code='absent' OR id=4", '1=1') else len(expected)
+                                lists = sum(e['prefix'] is not None for e in requests)
+                                opened = {e['path'] for e in requests if e['prefix'] is None and e['method']=='GET'}
+                                if table == 'hms_events':
+                                    want_lists = kept
+                                elif pred in ("code='absent' OR id=4", '1=1'):
+                                    want_lists = 13
+                                elif 'day_key' in pred:
+                                    want_lists = 7 + kept
+                                else:
+                                    want_lists = 1 + 2 * kept
+                                if lists != want_lists or len(opened) != kept:
+                                    pruning_failures.append((port,table,pred,lists,len(opened),want_lists,kept))
                             cur.execute('EXPLAIN PHYPLAN ANALYZE '+query)
                             report['queries'].append({'port':port,'table':table,'predicate':pred,'start_ns':start,'end_ns':end,
                                 'requests':[e for e in events if e['start_ns']>=start and e['end_ns']<=end],
@@ -108,13 +127,19 @@ def run(lab):
             hms.alter_partition(db,'events',bad)
             for port in (16001,16002):
                 with connect(port) as conn, conn.cursor() as cur:
+                    before = len(events)
                     try:
                         cur.execute(f"SELECT id FROM {db}.hms_events WHERE code='absent'"); cur.fetchall()
                     except pymysql.MySQLError as err:
                         assert 'stage' in str(err).lower(),err
+                        assert len(events) == before, ('unauthorized metadata caused S3 I/O', events[before:])
                     else:
                         raise AssertionError('unselected unauthorized LOCATION not rejected')
-            print('PASS unselected unauthorized LOCATION on both CNs',flush=True)
+            print('PASS unselected unauthorized LOCATION on both CNs, zero S3 requests',flush=True)
+            report['pruning_failures'] = pruning_failures
+            assert not pruning_failures, pruning_failures
+            if require_pruning:
+                print('PASS exact LIST and opened-file pruning counts for every predicate on both CNs',flush=True)
         finally:
             hms.close()
     finally:
