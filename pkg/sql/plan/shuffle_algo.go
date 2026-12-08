@@ -22,46 +22,28 @@ func NewShuffleRange(isString bool) *pb.ShuffleRange {
 	return &pb.ShuffleRange{IsStrType: isString}
 }
 
-func ShuffleRangeReEvalUnsigned(ranges []float64, k2 int, nullCnt int64, tableCnt int64) []uint64 {
-	if k2 <= 1 {
-		return nil
-	}
-	k1 := len(ranges)
-	if k2 > k1/2 {
-		return nil
-	}
-	result := make([]uint64, k2-1)
-	if tableCnt/int64(k2) <= nullCnt {
-		result[0] = uint64(ranges[0])
-		for i := 1; i <= k2-2; i++ {
-			result[i] = uint64(ranges[(i)*(k1-1)/(k2-1)])
-		}
-	} else {
-		for i := 0; i <= k2-2; i++ {
-			result[i] = uint64(ranges[(i+1)*k1/k2-1])
-		}
-	}
-	return result
+func ShuffleRangeReEvalUnsigned(ranges []float64, buckets int, nullCount, tableRows int64) []uint64 {
+	return sampleBoundaries[uint64](ranges, buckets, nullCount, tableRows)
 }
 
-func ShuffleRangeReEvalSigned(ranges []float64, k2 int, nullCnt int64, tableCnt int64) []int64 {
-	if k2 <= 1 {
+func ShuffleRangeReEvalSigned(ranges []float64, buckets int, nullCount, tableRows int64) []int64 {
+	return sampleBoundaries[int64](ranges, buckets, nullCount, tableRows)
+}
+
+func sampleBoundaries[T int64 | uint64, S float64 | uint64](ranges []S, buckets int, nullCount, tableRows int64) []T {
+	if buckets <= 1 || buckets > len(ranges)/2 {
 		return nil
 	}
-	k1 := len(ranges)
-	if k2 > k1/2 {
-		return nil
-	}
-	result := make([]int64, k2-1)
-	if tableCnt/int64(k2) <= nullCnt {
-		result[0] = int64(ranges[0])
-		for i := 1; i <= k2-2; i++ {
-			result[i] = int64(ranges[(i)*(k1-1)/(k2-1)])
+	boundaries := make([]T, buckets-1)
+	if tableRows/int64(buckets) <= nullCount {
+		// Start at the minimum sample when NULLs can fill a bucket.
+		for i := range boundaries {
+			boundaries[i] = T(ranges[i*(len(ranges)-1)/(buckets-1)])
 		}
 	} else {
-		for i := 0; i <= k2-2; i++ {
-			result[i] = int64(ranges[(i+1)*k1/k2-1])
+		for i := range boundaries {
+			boundaries[i] = T(ranges[(i+1)*len(ranges)/buckets-1])
 		}
 	}
-	return result
+	return boundaries
 }
