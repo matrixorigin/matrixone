@@ -997,17 +997,17 @@ func hashDiff(
 	// MERGE writes only keys affected on the source. Fake primary keys
 	// represent row versions and still require full destination comparison.
 	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
-	var sourceDataOptions []databranchutils.BranchHashmapOption
+	var sourceHashmapOptions []databranchutils.BranchHashmapOption
 	if buildSourceFirst {
 		// Source versions are reconciled in batches and then streamed into the
 		// diff. Fewer spill files reduce opens and small writes during ingest.
-		sourceDataOptions = append(sourceDataOptions, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSourceSpillBuckets))
+		sourceHashmapOptions = append(sourceHashmapOptions, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSourceSpillBuckets))
 	}
 	buildSource := func(stuff *tableStuff) error {
 		start := time.Now()
 		var buildErr error
 		tarDataHashmap, tarTombstoneHashmap, buildErr = buildHashmapForTable(
-			ctx, ses.proc.Mp(), stuff, tarHandle, "target", sourceKeys, sourceDataOptions...,
+			ctx, ses.proc.Mp(), stuff, tarHandle, "target", sourceKeys, sourceHashmapOptions...,
 		)
 		buildTargetCost = time.Since(start)
 		return buildErr
@@ -2021,7 +2021,7 @@ func findDeleteAndUpdateBat(
 			return nil
 		}
 
-		if err2 = cursor.ForEach(func(key []byte, row []byte) error {
+		if err2 = cursor.ForEachBySpillBucket(func(key []byte, row []byte) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2777,7 +2777,7 @@ func buildHashmapForTable(
 	handles []engine.ChangesHandle,
 	side string,
 	keySet dataBranchKeySet,
-	dataOptions ...databranchutils.BranchHashmapOption,
+	hashmapOptions ...databranchutils.BranchHashmapOption,
 ) (
 	dataHashmap databranchutils.BranchHashmap,
 	tombstoneHashmap databranchutils.BranchHashmap,
@@ -2833,16 +2833,14 @@ func buildHashmapForTable(
 		logutil.Info("DataBranch-Hashmap-Build-Done", fields...)
 	}()
 
-	dataOptions = append([]databranchutils.BranchHashmapOption{
+	hashmapOptions = append([]databranchutils.BranchHashmapOption{
 		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-	}, dataOptions...)
-	if dataHashmap, err = databranchutils.NewBranchHashmap(dataOptions...); err != nil {
+	}, hashmapOptions...)
+	if dataHashmap, err = databranchutils.NewBranchHashmap(hashmapOptions...); err != nil {
 		return
 	}
 
-	if tombstoneHashmap, err = databranchutils.NewBranchHashmap(
-		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-	); err != nil {
+	if tombstoneHashmap, err = databranchutils.NewBranchHashmap(hashmapOptions...); err != nil {
 		return
 	}
 
@@ -3055,9 +3053,9 @@ func reconcileDataBranchTombstones(
 	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
 	batchLimit int,
 ) error {
-	dataInMemory := dataHashmap.CanProbeInMemory()
+	inMemory := dataHashmap.CanProbeInMemory() && tombstoneHashmap.CanProbeInMemory()
 	return tombstoneHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		if dataInMemory {
+		if inMemory {
 			return cursor.ForEach(func(key, _ []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -3090,7 +3088,7 @@ func reconcileDataBranchTombstones(
 				return err
 			})
 		}
-		return reconcileSpilledBranchVersions(ctx, cursor, dataHashmap, tombstoneHashmap, max(1, batchLimit))
+		return reconcileBranchVersionsInBatches(ctx, cursor, dataHashmap, tombstoneHashmap, max(1, batchLimit))
 	}, -1)
 }
 
@@ -3133,7 +3131,7 @@ func branchChangeRowTime(hashmap databranchutils.BranchHashmap, row []byte) (typ
 	return types.TS(tuple[len(tuple)-1].([]byte)), nil
 }
 
-func reconcileSpilledBranchVersions(
+func reconcileBranchVersionsInBatches(
 	ctx context.Context,
 	cursor databranchutils.ShardCursor,
 	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
@@ -3142,6 +3140,7 @@ func reconcileSpilledBranchVersions(
 	type tombstoneVersions struct {
 		cutoff types.TS
 		count  int
+		kept   bool
 	}
 	var keys [][]byte
 	seen := make(map[string]struct{})
@@ -3151,15 +3150,20 @@ func reconcileSpilledBranchVersions(
 			return nil
 		}
 		versions := make([]tombstoneVersions, len(keys))
-		for idx, key := range keys {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			cutoff, count, err := collapseBranchTombstones(cursor, tombstoneHashmap, key)
+		err := cursor.VisitEncodedRows(ctx, keys, func(idx int, row []byte) error {
+			ts, err := branchChangeRowTime(tombstoneHashmap, row)
 			if err != nil {
 				return err
 			}
-			versions[idx] = tombstoneVersions{cutoff: cutoff, count: count}
+			version := &versions[idx]
+			if version.count == 0 || ts.GT(&version.cutoff) {
+				version.cutoff = ts
+			}
+			version.count++
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		removed, err := dataHashmap.RemoveEncodedKeysMatching(ctx, keys, func(idx int, row []byte) (bool, error) {
 			version := &versions[idx]
@@ -3172,12 +3176,25 @@ func reconcileSpilledBranchVersions(
 		if err != nil {
 			return err
 		}
-		for idx, key := range keys {
-			if count := versions[idx].count; count != 0 && removed[idx] >= count {
-				if _, err = cursor.PopByEncodedKey(key, true); err != nil {
-					return err
-				}
+		// The cursor reads and removes each key's rows in the same order.
+		// Retain the first latest version, including when timestamps tie.
+		_, err = cursor.RemoveEncodedKeysMatching(ctx, keys, func(idx int, row []byte) (bool, error) {
+			version := &versions[idx]
+			if removed[idx] >= version.count || version.kept {
+				return true, nil
 			}
+			ts, err := branchChangeRowTime(tombstoneHashmap, row)
+			if err != nil {
+				return false, err
+			}
+			if ts.EQ(&version.cutoff) {
+				version.kept = true
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			return err
 		}
 		clear(keys)
 		keys = keys[:0]
@@ -3185,7 +3202,7 @@ func reconcileSpilledBranchVersions(
 		keyBytes = 0
 		return nil
 	}
-	if err := cursor.ForEach(func(key, _ []byte) error {
+	if err := cursor.ForEachBySpillBucket(func(key, _ []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
