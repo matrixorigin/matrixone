@@ -31,7 +31,6 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
@@ -91,18 +90,11 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			case <-ticker.C:
 			}
 		}
-		// Login can succeed before the CN's cluster snapshot reports the TN shard.
+		// A restarted CN may initially see a shard reported by the previous TN
+		// generation, or one that HAKeeper has already assigned for replacement.
 		readyCtx, cancelReady := context.WithTimeout(ctx, 30*time.Second)
 		defer cancelReady()
-		clusterState, err := clusterservice.GetMOClusterWithContext(readyCtx, c.ServiceID())
-		require.NoError(t, err)
-		require.EventuallyWithT(t, func(ch *assert.CollectT) {
-			clusterState.ForceRefresh(false)
-			stores, err := clusterservice.GetAllTNServicesWithContext(readyCtx, clusterState)
-			if assert.NoError(ch, err) && assert.Len(ch, stores, 1) {
-				assert.NotEmpty(ch, stores[0].Shards)
-			}
-		}, 30*time.Second, 250*time.Millisecond)
+		require.NoError(t, embed.WaitTestTNRoute(readyCtx, c))
 	}
 	closeConnect := func() {
 		if conn != nil {
@@ -2136,9 +2128,9 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "checkpoint_restored"))
 	})
 	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
-		for _, tc := range []struct{ name, options, fragment string }{
-			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`"},
-			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`"},
+		for _, tc := range []struct{ name, options, fragment, wantErr string }{
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM CHARACTER SET latin1"},
 		} {
 			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
 			var name, ddl string
@@ -2148,7 +2140,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			exec(t, "create table "+tc.name+"_copy like "+tc.name)
 			for _, table := range []string{tc.name, tc.name + "_replayed", tc.name + "_copy"} {
 				_, err := conn.ExecContext(ctx, "alter table "+table+" add e enum('a')")
-				require.Error(t, err, table+" must reject an unsupported inherited ENUM default")
+				require.ErrorContains(t, err, tc.wantErr, table+" must reject an unsupported inherited ENUM default")
 				exec(t, "alter table "+table+" add e enum('A','a') collate utf8mb4_bin")
 			}
 		}
@@ -2177,9 +2169,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		ctx = reopenCtx
 		connect(t)
 		exec(t, "use enum_validation_32824")
-		for _, table := range []string{"unsupported_collation", "unsupported_collation_replayed", "unsupported_collation_copy", "unsupported_charset"} {
-			_, err := conn.ExecContext(ctx, "alter table "+table+" add another enum('a')")
-			require.Error(t, err, table+" must retain its unsupported default after restart")
+		for _, tc := range []struct{ table, wantErr string }{
+			{"unsupported_collation", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_replayed", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_copy", "ENUM collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "ENUM CHARACTER SET latin1"},
+		} {
+			_, err := conn.ExecContext(ctx, "alter table "+tc.table+" add another enum('a')")
+			require.ErrorContains(t, err, tc.wantErr, tc.table+" must retain its unsupported default after restart")
 		}
 		exec(t, "alter table inherited_ci add column after_restart enum('Alpha','Other')")
 		exec(t, "insert into inherited_ci(id,e,after_restart) values(2,'alpha','other')")

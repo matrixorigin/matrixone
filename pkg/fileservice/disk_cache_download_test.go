@@ -36,11 +36,20 @@ func downloading(t *testing.T, rangeLatency time.Duration) (*DiskCache, *io.Pipe
 	}
 	t.Cleanup(func() { cache.Close(ctx) })
 	pr, pw := io.Pipe()
-	t.Cleanup(func() { _ = pw.Close() })
 	filled := make(chan error, 1)
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		filled <- cache.SetFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) { return pr, nil })
 	}()
+	t.Cleanup(func() {
+		_ = pw.Close()
+		select {
+		case <-finished:
+		case <-time.After(diskCacheLifecycleTestTimeout):
+			t.Error("download did not stop during cleanup")
+		}
+	})
 	require.Eventually(t, func() bool { return cache.download(cache.pathForFile("obj")) != nil },
 		diskCacheLifecycleTestTimeout, time.Millisecond)
 	return cache, pw, filled
@@ -63,6 +72,34 @@ func waitVector(t *testing.T, done chan *IOVector) *IOVector {
 	case <-time.After(diskCacheLifecycleTestTimeout):
 		t.Fatal("read did not return")
 		return nil
+	}
+}
+
+func TestDownloadingCleanupWaitsForFill(t *testing.T) {
+	var filled <-chan error
+	ok := t.Run("publication in progress", func(t *testing.T) {
+		cache, pw, result := downloading(t, 0)
+		filled = result
+		publishing := make(chan struct{})
+		release := make(chan struct{})
+		cache.beforeFilePublication = func() {
+			close(publishing)
+			<-release
+		}
+		t.Cleanup(func() { close(release) })
+		require.NoError(t, pw.Close())
+		select {
+		case <-publishing:
+		case <-time.After(diskCacheLifecycleTestTimeout):
+			t.Fatal("download did not reach publication")
+		}
+	})
+	require.True(t, ok)
+	select {
+	case err := <-filled:
+		require.NoError(t, err)
+	default:
+		t.Fatal("subtest cleanup returned before the download completed")
 	}
 }
 
