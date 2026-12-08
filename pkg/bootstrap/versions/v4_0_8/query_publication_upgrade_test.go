@@ -29,6 +29,13 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 	const addScope = "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"
 	const addDefinition = "alter table mo_catalog.mo_pubs add column query_definition mediumtext default null"
 	const widenDefinition = "alter table mo_catalog.mo_pubs modify column query_definition mediumtext default null"
+	const createReceipt = "CREATE TABLE IF NOT EXISTS system_metrics.metric_batch_receipt" +
+		" (batch_id varchar(36) primary key, created_at datetime(6) not null default current_timestamp(6))"
+	const createProgress = "CREATE TABLE IF NOT EXISTS system_metrics.metric_file_progress" +
+		" (publisher_id varchar(36) not null, first_seq bigint not null, last_seq bigint not null," +
+		" revision tinyint not null default 0, primary key (publisher_id, first_seq))"
+	const receiptRow = "saved batch receipt"
+	const progressRow = "saved file progress"
 	type column struct {
 		dataType, nullable, defaultValue string
 	}
@@ -36,19 +43,24 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 	text := column{"TEXT", "YES", "NULL"}
 	mediumText := column{"MEDIUMTEXT", "YES", ""}
 	readErr := errors.New("catalog read failure")
-	ddlErr := errors.New("catalog ALTER failure")
+	ddlErr := errors.New("catalog DDL failure")
 	for _, test := range []struct {
 		name     string
 		scope    column
 		def      column
+		receipt  string
+		progress string
 		changes  []string
 		wrongCol string
 		readErr  error
 		ddlFails string
 	}{
-		{name: "unmodified main 4.0.7", changes: []string{addScope, addDefinition}},
-		{name: "legacy TEXT", scope: scope, def: text, changes: []string{widenDefinition}},
-		{name: "new catalog", scope: scope, def: mediumText},
+		{name: "main 4.0.7/53", changes: []string{addScope, addDefinition}},
+		{name: "QUERY preview 4.0.7/55", scope: scope, def: text, changes: []string{widenDefinition}},
+		{name: "main 4.0.7/55", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
+		{name: "QUERY 4.0.8/1", scope: scope, def: mediumText},
+		{name: "receipt table already installed", scope: scope, def: mediumText, receipt: receiptRow},
+		{name: "progress table already installed", scope: scope, def: mediumText, progress: progressRow},
 		{name: "scope column already installed", scope: scope, changes: []string{addDefinition}},
 		{name: "missing scope with definition present", def: mediumText, changes: []string{addScope}},
 		{name: "invalid scope type", scope: column{"INT", "NO", "0"}, wrongCol: "scope_kind"},
@@ -61,6 +73,8 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 		{name: "definition read fails", wrongCol: "query_definition", readErr: readErr},
 		{name: "scope DDL fails", ddlFails: addScope},
 		{name: "definition DDL fails", scope: scope, def: text, ddlFails: widenDefinition},
+		{name: "receipt DDL fails", scope: scope, def: mediumText, ddlFails: createReceipt},
+		{name: "progress DDL fails", scope: scope, def: mediumText, ddlFails: createProgress},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			pool := mpool.MustNewZeroNoFixed()
@@ -69,6 +83,15 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 				mpool.DeleteMPool(pool)
 			})
 			current := map[string]column{"scope_kind": test.scope, "query_definition": test.def}
+			metricTables := make(map[string]string)
+			if test.receipt != "" {
+				metricTables[createReceipt] = test.receipt
+			}
+			if test.progress != "" {
+				metricTables[createProgress] = test.progress
+			}
+			failDDL := test.ddlFails
+			var metricAttempts []string
 			var changes []string
 			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 				if strings.Contains(sql, "FROM mo_catalog.mo_columns") {
@@ -85,7 +108,22 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 						}
 					}
 				}
-				if sql == test.ddlFails {
+				if sql == createReceipt || sql == createProgress {
+					metricAttempts = append(metricAttempts, sql)
+					if sql == failDDL {
+						return executor.Result{}, ddlErr
+					}
+					if _, exists := metricTables[sql]; !exists {
+						metricTables[sql] = ""
+					}
+					// A nonempty result also lets the pool check prove that
+					// each successful metric DDL releases its result.
+					result := executor.NewMemResult([]types.Type{types.T_int8.ToType()}, pool)
+					result.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendFixedRows(result, 0, []int8{1}))
+					return result.GetResult(), nil
+				}
+				if sql == failDDL {
 					return executor.Result{}, ddlErr
 				}
 				switch sql {
@@ -103,7 +141,20 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 			if test.ddlFails != "" {
 				require.ErrorIs(t, err, ddlErr)
 				require.Empty(t, changes)
-				return
+				switch test.ddlFails {
+				case createReceipt:
+					require.Equal(t, []string{createReceipt}, metricAttempts)
+					require.Empty(t, metricTables)
+				case createProgress:
+					require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+					require.Equal(t, map[string]string{createReceipt: ""}, metricTables)
+				default:
+					require.Empty(t, metricAttempts)
+					return
+				}
+				failDDL = ""
+				metricAttempts = nil
+				err = Handler.HandleClusterUpgrade(t.Context(), txn)
 			}
 			if test.wrongCol != "" {
 				if test.readErr != nil {
@@ -112,13 +163,20 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 					require.ErrorContains(t, err, "incompatible mo_pubs column "+test.wrongCol)
 				}
 				require.Empty(t, changes)
+				require.Empty(t, metricAttempts)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, test.changes, changes)
+			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+			wantMetrics := map[string]string{createReceipt: test.receipt, createProgress: test.progress}
+			require.Equal(t, wantMetrics, metricTables)
 			changes = nil
+			metricAttempts = nil
 			require.NoError(t, Handler.HandleClusterUpgrade(t.Context(), txn))
 			require.Empty(t, changes)
+			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+			require.Equal(t, wantMetrics, metricTables)
 		})
 	}
 }

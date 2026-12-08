@@ -743,7 +743,7 @@ func TestUpgradeRetryBackoff(t *testing.T) {
 }
 
 func TestV407RejectsDifferentOffsetBeforeCreatingRoute(t *testing.T) {
-	for _, offset := range []uint32{1, 1000} {
+	for _, offset := range []uint32{1, 54, 56, 1000} {
 		t.Run(fmt.Sprint(offset), func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
 				target := versions.Version{Version: "4.0.7", VersionOffset: offset, State: versions.StateReady}

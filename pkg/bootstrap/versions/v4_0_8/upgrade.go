@@ -22,10 +22,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	dbholder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 )
 
-// QueryPublicationPreviewOffset is the ready 4.0.7 catalog produced by the
-// earlier QUERY preview, which added both columns to the frozen upgrade.
+// QueryPublicationPreviewOffset identifies a ready 4.0.7 catalog from the
+// earlier QUERY preview. Main also uses this offset after adding the metric
+// tables, so the upgrade reconciles both schemas.
 const QueryPublicationPreviewOffset uint32 = 55
 
 var Handler = &versionHandle{}
@@ -38,7 +40,7 @@ func (*versionHandle) Metadata() versions.Version {
 		MinUpgradeVersion: "4.0.7",
 		UpgradeCluster:    versions.Yes,
 		UpgradeTenant:     versions.No,
-		VersionOffset:     1,
+		VersionOffset:     2,
 	}
 }
 
@@ -79,12 +81,20 @@ func (*versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.TxnEx
 	}
 
 	if !scope.IsExits {
-		if err := alterQueryPublicationColumn(txn, "add column scope_kind tinyint unsigned not null default 0"); err != nil {
+		if err := execClusterDDL(txn, "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"); err != nil {
 			return err
 		}
 	}
 	if definitionDDL != "" {
-		return alterQueryPublicationColumn(txn, definitionDDL)
+		if err := execClusterDDL(txn, "alter table mo_catalog.mo_pubs "+definitionDDL); err != nil {
+			return err
+		}
+	}
+
+	for _, ddl := range [...]string{dbholder.CreateMetricBatchReceipt, dbholder.CreateMetricFileProgress} {
+		if err := execClusterDDL(txn, ddl); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -93,8 +103,8 @@ func (*versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {
 	return moerr.NewInternalErrorNoCtx("only v1.2.0 can initialize the upgrade framework")
 }
 
-func alterQueryPublicationColumn(txn executor.TxnExecutor, clause string) error {
-	result, err := txn.Exec("alter table mo_catalog.mo_pubs "+clause, versions.UpgradeStatementOption(catalog.System_Account))
+func execClusterDDL(txn executor.TxnExecutor, sql string) error {
+	result, err := txn.Exec(sql, versions.UpgradeStatementOption(catalog.System_Account))
 	if err != nil {
 		return err
 	}
