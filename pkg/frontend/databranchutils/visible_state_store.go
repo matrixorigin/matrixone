@@ -95,7 +95,7 @@ func (s *branchHashmapVisibleStateStore) popStoredKeys(
 	ctx context.Context, keys [][]byte, found func(index int, value []byte) error,
 ) error {
 	seen := make([]bool, len(keys))
-	return s.hashmap.popEncodedKeysStream(ctx, keys, func(index int, value []byte) error {
+	return s.hashmap.PopByEncodedKeysStream(ctx, keys, true, func(index int, value []byte) error {
 		if seen[index] {
 			return moerr.NewInternalErrorNoCtx("visible-state store found multiple rows for one primary key")
 		}
