@@ -30,6 +30,7 @@ def run(lab, baseline):
     report=[]
     objects=[]
     specs=[]
+    base=f"s3a://{cfg['bucket']}/{tag}"
     try:
         with tempfile.TemporaryDirectory(dir=lab) as tmp:
             for name,keyexpr in (("ordered","id*4"),("unordered","(id*97 % 32768)*2"),("unindexed","id*4")):
@@ -80,11 +81,23 @@ def run(lab, baseline):
                 s3.upload_file(str(file),cfg["bucket"],key)
                 objects.append(key)
                 df.createOrReplaceTempView(name)
+        spark.sql(f"CREATE DATABASE {tag} LOCATION :p",args={"p":base})
+        for name in ("ordered","unordered","unindexed"):
+            spark.sql(f"CREATE EXTERNAL TABLE {tag}.{name} (payload STRING,amount BIGINT) PARTITIONED BY (batch STRING) "
+                      "STORED AS PARQUET LOCATION :p",args={"p":base+"/"+name})
+            spark.sql(f"ALTER TABLE {tag}.{name} ADD PARTITION (batch='one') LOCATION :p",
+                      args={"p":base+"/"+name+"/batch=one"})
         with observe_reads(cfg["endpoint"]) as (ep,events):
             with conn(16001) as c,c.cursor() as cur:
                 cur.execute("CREATE DATABASE "+tag)
                 cur.execute("USE "+tag)
+                cur.execute(f"CREATE STAGE {tag}_stage URL=%s CREDENTIALS={{'AWS_KEY_ID'=%s,'AWS_SECRET_KEY'=%s,"
+                            "'AWS_REGION'='us-east-1','ENDPOINT'=%s} ENABLE=true",
+                            (f"s3://{cfg['bucket']}/{tag}/",cfg["access_key"],cfg["secret_key"],ep))
+                cur.execute(f"CREATE HIVE CATALOG {tag}_catalog WITH (metastore_uri='thrift://127.0.0.1:19083',"
+                            f"storage_stage='{tag}_stage')")
                 for name in ("ordered","unordered","unindexed"):
+                    cur.execute(f"CREATE EXTERNAL TABLE hms_{name} FROM HIVE CATALOG {tag}_catalog DATABASE {tag} TABLE {name}")
                     cur.execute(f"CREATE EXTERNAL TABLE {name} (payload TEXT,amount BIGINT,batch TEXT) URL S3OPTION "
                                 "{'endpoint'=%s,'access_key_id'=%s,'secret_access_key'=%s,'bucket'=%s,'region'='us-east-1',"
                                 "'filepath'=%s,'format'='parquet','hive_partitioning'='true','hive_partition_columns'='batch'}",
@@ -92,11 +105,11 @@ def run(lab, baseline):
             for port in (16001,16002):
                 with conn(port) as c,c.cursor() as cur:
                     cur.execute("USE "+tag)
-                    for name,labcase,op,target in specs:
-                        formatted=f"SELECT COUNT(*), SUM(LENGTH(payload)) FROM {name} WHERE {{col}} {op} {target}"
-                        expect=tuple(spark.sql(formatted.format(col="amount")).first())
+                    for name,labcase,op,target,source in [(*spec,src) for spec in specs for src in ("path","hms")]:
+                        formatted=f"SELECT COUNT(*), SUM(LENGTH(payload)), SUM(ASCII(payload)) FROM {{table}} WHERE {{col}} {op} {target}"
+                        expect=tuple(spark.sql(formatted.format(col="amount",table=name)).first())
                         for mode,expr in (("hint","amount"),("control","MOD(amount,1000000007)")):
-                            sql=formatted.format(col=expr)
+                            sql=formatted.format(col=expr,table=name if source=="path" else "hms_"+name)
                             elapsed=[]
                             amounts=[]
                             requests=[]
@@ -110,7 +123,7 @@ def run(lab, baseline):
                                 rs=[e for e in events[start:] if e["method"]=="GET" and e["path"].endswith("data.parquet")]
                                 amounts.append(sum(e["bytes"] for e in rs))
                                 requests.append(len(rs))
-                            metrics=dict(port=port,case=labcase,variant=mode,bytes=statistics.median(amounts),
+                            metrics=dict(port=port,source=source,case=labcase,variant=mode,bytes=statistics.median(amounts),
                                         gets=statistics.median(requests),ms=statistics.median(elapsed),samples=elapsed)
                             cur.execute("EXPLAIN PHYPLAN ANALYZE "+sql)
                             plan="\n".join(str(r[0]) for r in cur.fetchall())
@@ -131,9 +144,12 @@ def run(lab, baseline):
         try:
             with conn(16001) as c,c.cursor() as cur:
                 cur.execute("DROP DATABASE IF EXISTS "+tag)
+                cur.execute(f"DROP HIVE CATALOG IF EXISTS {tag}_catalog")
+                cur.execute(f"DROP STAGE IF EXISTS {tag}_stage")
         finally:
             for key in objects:
                 s3.delete_object(Bucket=cfg["bucket"],Key=key)
+            spark.sql(f"DROP DATABASE IF EXISTS {tag} CASCADE")
             spark.stop()
 
 
