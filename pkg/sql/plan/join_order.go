@@ -189,29 +189,43 @@ func IsEqualFunc(id int64) bool {
 }
 
 func HasColExpr(expr *plan.Expr, pos int32) int32 {
+	if !collectSingleInput(expr, &pos) {
+		return -1
+	}
+	return pos
+}
+
+// collectSingleInput keeps "no column" distinct from "multiple inputs" while
+// walking an expression. A mixed expression cannot be used as a hash key for
+// one side of a join.
+func collectSingleInput(expr *plan.Expr, pos *int32) bool {
+	if expr == nil {
+		return false
+	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		if pos == -1 {
-			return e.Col.RelPos
+		if e.Col == nil || e.Col.RelPos < 0 {
+			return false
 		}
-		if pos != e.Col.RelPos {
-			return -1
+		if *pos == -1 {
+			*pos = e.Col.RelPos
 		}
-		return pos
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			pos0 := HasColExpr(e.F.Args[i], pos)
-			switch {
-			case pos0 == -1:
-			case pos == -1:
-				pos = pos0
-			case pos != pos0:
-				return -1
+		return *pos == e.Col.RelPos
+	case *plan.Expr_F, *plan.Expr_List:
+		if expr.GetF() == nil && expr.GetList() == nil {
+			return false
+		}
+		for _, arg := range scalarExprChildren(expr) {
+			if !collectSingleInput(arg, pos) {
+				return false
 			}
 		}
-		return pos
+		return true
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
+		*plan.Expr_Vec, *plan.Expr_Max, *plan.Expr_Fold:
+		return true
 	default:
-		return pos
+		return false
 	}
 }
 

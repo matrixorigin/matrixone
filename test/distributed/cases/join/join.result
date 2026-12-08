@@ -396,5 +396,37 @@ select a.id from j_dim a join j_dim b on b.id = (select max(id) from j_dim) orde
 3  𝄀
 4  𝄀
 5
+insert into j_dim values (6, null);
+select a.id as aid,b.id as bid from j_dim a join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+➤ aid[4,32,0]  ¦  bid[4,32,0]  𝄀
+1  ¦  5  𝄀
+2  ¦  4  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  1
+select a.id as aid,b.id as bid from j_dim a join j_dim b on b.region_id+4=a.id+b.id order by a.id,b.id;
+➤ aid[4,32,0]  ¦  bid[4,32,0]  𝄀
+1  ¦  5  𝄀
+2  ¦  4  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  1
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+➤ aid[4,32,0]  ¦  bid[4,32,0]  𝄀
+1  ¦  5  𝄀
+2  ¦  4  𝄀
+3  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  1  𝄀
+5  ¦  null  𝄀
+6  ¦  null
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.region_id=b.region_id and a.id+b.id=b.region_id+4 order by a.id,b.id;
+➤ aid[4,32,0]  ¦  bid[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  3  𝄀
+4  ¦  null  𝄀
+5  ¦  null  𝄀
+6  ¦  null
 drop table j_dim;
 drop table if exists region;

@@ -1259,24 +1259,21 @@ func (builder *QueryBuilder) appendDeepCorrelatedFilters(nodeID int32, filterPre
 	}, ctx)
 }
 
-func getProjectExpr(idx int, ctx *BindContext, strip bool) *plan.Expr {
-	if strip {
-		newProj, _ := decreaseDepth(ctx.results[idx])
-		return newProj
-	} else {
+func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, ctx *BindContext, strip bool) (*plan.Expr, error) {
+	var adjuster correlationDepthAdjuster
+	getProjectExpr := func(idx int) *plan.Expr {
+		if strip {
+			project, _ := adjuster.decreaseDepth(ctx.results[idx])
+			return project
+		}
 		return &plan.Expr{
 			Typ: ctx.results[idx].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.rootTag(),
-					ColPos: int32(idx),
-				},
-			},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: ctx.rootTag(),
+				ColPos: int32(idx),
+			}},
 		}
 	}
-}
-
-func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, ctx *BindContext, strip bool) (*plan.Expr, error) {
 	switch childImpl := child.Expr.(type) {
 	case *plan.Expr_List:
 		childList := childImpl.List.List
@@ -1292,7 +1289,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 
 			comparisons := make([]*plan.Expr, len(childList))
 			for i := range childList {
-				comparison, err := builder.bindSubqueryComparison(op, childList[i], getProjectExpr(i, ctx, strip), ctx)
+				comparison, err := builder.bindSubqueryComparison(op, childList[i], getProjectExpr(i), ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -1304,7 +1301,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 		case "<", "<=", ">", ">=":
 			projList := make([]*plan.Expr, len(childList))
 			for i := range projList {
-				projList[i] = getProjectExpr(i, ctx, strip)
+				projList[i] = getProjectExpr(i)
 
 			}
 
@@ -1316,7 +1313,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 		}
 
 	default:
-		return builder.bindSubqueryComparison(op, child, getProjectExpr(0, ctx, strip), ctx)
+		return builder.bindSubqueryComparison(op, child, getProjectExpr(0), ctx)
 	}
 }
 
@@ -2673,7 +2670,21 @@ func correlatedSetHashKey(typ *plan.Type) bool {
 }
 
 func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
+	if expr.GetList() != nil {
+		children := scalarExprChildren(expr)
+		for i, arg := range children {
+			// Keep row-independent list items at their original evaluation
+			// boundary; only references need to cross the aggregate.
+			if hasCorrCol(arg) || exprHasColRef(arg) {
+				children[i] = builder.pullupThroughAgg(ctx, node, tag, arg)
+			}
+		}
+		return expr
+	}
 	if !hasCorrCol(expr) {
+		if col := expr.GetCol(); col != nil && col.RelPos == tag {
+			return expr
+		}
 		switch expr.Expr.(type) {
 		case *plan.Expr_Col, *plan.Expr_F:
 			break
@@ -2710,18 +2721,28 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 		}
 	}
 
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i] = builder.pullupThroughAgg(ctx, node, tag, arg)
-		}
+	children := scalarExprChildren(expr)
+	for i, arg := range children {
+		children[i] = builder.pullupThroughAgg(ctx, node, tag, arg)
 	}
 
 	return expr
 }
 
 func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
+	if expr.GetList() != nil {
+		children := scalarExprChildren(expr)
+		for i, arg := range children {
+			if hasCorrCol(arg) || exprHasColRef(arg) {
+				children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
+			}
+		}
+		return expr
+	}
 	if !hasCorrCol(expr) {
+		if col := expr.GetCol(); col != nil && col.RelPos == tag {
+			return expr
+		}
 		switch expr.Expr.(type) {
 		case *plan.Expr_Col, *plan.Expr_F:
 			break
@@ -2751,11 +2772,9 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 		}
 	}
 
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i] = builder.pullupThroughProj(ctx, node, tag, arg)
-		}
+	children := scalarExprChildren(expr)
+	for i, arg := range children {
+		children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
 	}
 
 	return expr

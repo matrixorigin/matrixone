@@ -301,5 +301,12 @@ insert into j_dim values (1, 1), (2, 1), (3, 2), (4, 2), (5, 2);
 select a.id from j_dim a join j_dim b on b.id = (select max(id) from j_dim z where z.region_id = a.region_id) order by a.id;
 -- uncorrelated subquery
 select a.id from j_dim a join j_dim b on b.id = (select max(id) from j_dim) order by a.id;
+-- A hash key must depend on only one join input. Mixed-input expressions
+-- remain residual predicates for inner and outer joins, including NULL rows.
+insert into j_dim values (6, null);
+select a.id as aid,b.id as bid from j_dim a join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a join j_dim b on b.region_id+4=a.id+b.id order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.region_id=b.region_id and a.id+b.id=b.region_id+4 order by a.id,b.id;
 drop table j_dim;
 drop table if exists region;

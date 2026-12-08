@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 func TestSetParentRejectsJoinGraphCycle(t *testing.T) {
@@ -54,6 +55,80 @@ func TestJoinGraphWalksIgnoreInvalidVertexIDs(t *testing.T) {
 
 	require.False(t, findParent(0, 1, vertices))
 	require.False(t, findSelectivityInChildren(0, vertices))
+}
+
+func TestJoinSideIncludesListReferences(t *testing.T) {
+	col := func(tag int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
+	}
+	list := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+		col(2), col(3),
+	}}}}
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(1), list}}}}
+	left, right := map[int32]bool{1: true}, map[int32]bool{2: true}
+
+	require.Equal(t, int8(JoinSideBoth), getJoinSide(expr, left, right, 0))
+	require.Equal(t, int8(JoinSideBoth|JoinSideOuter), getJoinSideWithOuterScope(expr, left, right, 0))
+	require.ElementsMatch(t, []int32{1, 2, 3}, GetBindings(expr))
+
+	list.GetList().List = append(list.GetList().List, &plan.Expr{
+		Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 4, Depth: 1}},
+	})
+	require.Equal(t, int8(JoinSideBoth|JoinSideCorrelated), getJoinSide(expr, left, right, 0))
+
+	// A nested query has its own scope; its child must not be mistaken for an
+	// ordinary left-side reference and pushed below the join.
+	subquery := &plan.Expr{Expr: &plan.Expr_Sub{Sub: &plan.SubqueryRef{Child: col(1)}}}
+	for _, opaque := range []*plan.Expr{
+		subquery,
+		{Expr: &plan.Expr_W{W: &plan.WindowSpec{WindowFunc: col(1)}}},
+		{Expr: &plan.Expr_Raw{Raw: &plan.RawColRef{}}},
+		{Expr: &plan.Expr_F{}},
+		nil,
+	} {
+		require.Equal(t, int8(JoinSideBoth|JoinSideOuter), getJoinSide(opaque, left, right, 0))
+	}
+}
+
+func TestHasColExprRejectsMixedInputs(t *testing.T) {
+	col := func(pos int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: pos}}}
+	}
+	call := func(args ...*plan.Expr) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: args}}}
+	}
+	list := func(args ...*plan.Expr) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: args}}}
+	}
+	literal := makePlan2Int64ConstExprWithType(1)
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		want int32
+	}{
+		{"same input", call(col(0), literal, col(0)), 0},
+		{"both inputs", call(col(0), col(1)), -1},
+		{"both inputs reversed", call(col(1), col(0)), -1},
+		{"nested mixed input", call(call(col(0), col(1)), col(0)), -1},
+		{"list mixed input", call(col(0), list(literal, col(1))), -1},
+		{"opaque input", call(col(0), &plan.Expr{Expr: &plan.Expr_Sub{Sub: &plan.SubqueryRef{}}}), -1},
+		{"constant", call(literal), -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, HasColExpr(tc.expr, -1))
+		})
+	}
+	require.EqualValues(t, -1, HasColExpr(call(col(1)), 0))
+	require.EqualValues(t, 0, HasColExpr(call(literal), 0))
+
+	equal := func(left, right *plan.Expr) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0)},
+			Args: []*plan.Expr{left, right},
+		}}}
+	}
+	require.False(t, IsEquiJoin2([]*plan.Expr{equal(call(col(0), col(1)), col(1))}))
+	require.True(t, IsEquiJoin2([]*plan.Expr{equal(col(0), col(1))}))
 }
 
 func makeJoinVertices(n int) []*joinVertex {
