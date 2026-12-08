@@ -15,7 +15,9 @@
 package hivecatalog
 
 import (
+	"context"
 	"fmt"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -32,8 +34,7 @@ type Catalog struct {
 
 // Resolve reads the tenant's catalog row in the caller's transaction. A new
 // catalog with the same name receives a new ID, so existing aliases fail closed.
-func Resolve(proc *process.Process, name string) (Catalog, error) {
-	ctx := proc.Ctx
+func Resolve(ctx context.Context, proc *process.Process, name string) (Catalog, error) {
 	tenant, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return Catalog{}, err
