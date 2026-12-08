@@ -1701,7 +1701,7 @@ func TestAutoVacuumWaitsForManualMergeRetry(t *testing.T) {
 	for len(rc.decisions) > 0 {
 		require.False(t, (<-rc.decisions).granted)
 	}
-	require.True(t, supp.hasManualMergeRequest())
+	require.True(t, supp.hasManualOneShot())
 	require.Empty(t, generation.ioChan)
 	sched.schedulePendingVacuum(generation, clock.Now())
 	require.Empty(t, generation.ioChan)
@@ -1721,7 +1721,7 @@ func TestAutoVacuumWaitsForManualMergeRetry(t *testing.T) {
 	require.True(t, (<-rc.decisions).granted)
 	require.Len(t, executor.tasks, 1)
 	task := <-executor.tasks
-	require.False(t, supp.hasManualMergeRequest())
+	require.False(t, supp.hasManualOneShot())
 	sched.ioVacuumCheck(busy)
 	sched.handleVacuumResult(generation, <-busy.result)
 	sched.schedulePendingVacuum(generation, clock.Now())
@@ -1731,6 +1731,74 @@ func TestAutoVacuumWaitsForManualMergeRetry(t *testing.T) {
 	sched.schedulePendingVacuum(generation, clock.Now())
 	scan := takeVacuumScan(t, sched, generation)
 	require.Equal(t, table.ID(), scan.table.ID())
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Empty(t, supp.triggers)
+}
+
+func TestAutoVacuumWaitsForManualVacuumRetry(t *testing.T) {
+	clock := newFakeClock()
+	table, other := promotionTable(9967), promotionTable(9968)
+	rc := &manualMergeAdmissionProbe{
+		testRscController: newTestRscController(6 * mpool.GB),
+		decisions:         make(chan reservationProbeDecision, 2),
+	}
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(5*time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table, other}}, executor, clock)
+	sched.PatchTestRscController(rc)
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+
+	auto := NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts())
+	opts := NewVacuumOpts().WithHollowTopK(2)
+	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+		newTestObjectStats(t, 3, 4, 100*mpool.MB, 8192, 1, nil, 0),
+	}}}}
+	manual := NewMMsgTaskTrigger(table).WithVacuumCheck(opts).WithByUser(true)
+	sched.handleTaskTrigger(auto)
+	sched.handleTaskTrigger(manual)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan := takeVacuumScan(t, sched, generation)
+	require.Same(t, manual, scan.trigger)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Len(t, rc.decisions, 1)
+	require.False(t, (<-rc.decisions).granted)
+	require.True(t, supp.hasManualOneShot())
+	require.True(t, manual.vacuumAfter.After(clock.Now()))
+	require.True(t, manual.retryUntil.After(manual.vacuumAfter))
+
+	// The manual scan is cooling down. Both selectors must leave its table's
+	// automatic request pending, but the independent selector can scan others.
+	sched.doSched(generation, supp.todo)
+	require.Empty(t, generation.ioChan)
+	require.Equal(t, manual.vacuumAfter, sched.schedulePendingVacuum(generation, clock.Now()))
+	require.Empty(t, generation.ioChan)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(other).WithVacuumCheck(NewVacuumOpts()))
+	sched.schedulePendingVacuum(generation, clock.Now())
+	busy := takeVacuumScan(t, sched, generation)
+	require.Equal(t, other.ID(), busy.table.ID())
+	sched.ioVacuumCheck(busy)
+	sched.handleVacuumResult(generation, <-busy.result)
+
+	rc.budget = 6 * mpool.GB
+	clock.Advance(manual.vacuumAfter.Sub(clock.Now()))
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan = takeVacuumScan(t, sched, generation)
+	require.Same(t, manual, scan.trigger)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Len(t, rc.decisions, 1)
+	require.True(t, (<-rc.decisions).granted)
+	require.Len(t, executor.tasks, 1)
+	require.Equal(t, []*MMsgTaskTrigger{auto}, supp.triggers)
+
+	task := <-executor.tasks
+	task.doneCB.OnExecDone(nil)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan = takeVacuumScan(t, sched, generation)
+	require.Same(t, auto, scan.trigger)
 	sched.ioVacuumCheck(scan)
 	sched.handleVacuumResult(generation, <-scan.result)
 	require.Empty(t, supp.triggers)

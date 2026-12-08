@@ -907,10 +907,10 @@ func (m *todoSupporter) hasOrdinaryOneShot() bool {
 	return false
 }
 
-// A background scan must not consume an accepted manual merge's retry window.
-func (m *todoSupporter) hasManualMergeRequest() bool {
+// Background scans must not consume a manual request's retry window.
+func (m *todoSupporter) hasManualOneShot() bool {
 	return slices.ContainsFunc(m.triggers, func(t *MMsgTaskTrigger) bool {
-		return t.byUser && t.expire.IsZero() && !t.isVacuumRequest()
+		return t.byUser && t.expire.IsZero()
 	})
 }
 
@@ -948,7 +948,7 @@ func (a *MergeScheduler) schedulePendingVacuum(generation *mergeSchedulerGenerat
 		if supp.mergingTaskCnt.Load() > 0 || supp.todo.table.HasDropCommitted() {
 			continue
 		}
-		manualPending := supp.hasManualMergeRequest()
+		manualPending := supp.hasManualOneShot()
 		for i := len(supp.triggers) - 1; i >= 0; i-- {
 			request := supp.triggers[i]
 			if !request.isVacuumRequest() || !request.byUser && (supp.paused || manualPending) ||
@@ -976,7 +976,7 @@ func (a *MergeScheduler) schedulePendingVacuum(generation *mergeSchedulerGenerat
 }
 
 func (a *MergeScheduler) scheduleVacuum(generation *mergeSchedulerGeneration, supp *todoSupporter, request *MMsgTaskTrigger, ordinaryDue bool) bool {
-	if generation == nil || a.allPaused || !request.byUser && (supp.paused || supp.hasManualMergeRequest()) || a.rc.Available() < mergePauseHeadroom ||
+	if generation == nil || a.allPaused || !request.byUser && (supp.paused || supp.hasManualOneShot()) || a.rc.Available() < mergePauseHeadroom ||
 		a.clock.Now().Before(request.vacuumAfter) || a.vacuumInFlight.Load() != nil {
 		return false
 	}
