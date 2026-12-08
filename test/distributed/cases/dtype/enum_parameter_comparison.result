@@ -89,11 +89,71 @@ select id from t where e=@p order by id;
 select id from t where e like @p order by id;
 ➤ id[4,32,0]  𝄀
 1
+select 1 in (select e from t where id=1), 1 in (select distinct e from t where id=1);
+➤ 1 in (select e from t where id = 1)[-7,1,0]  ¦  1 in (select distinct e from t where id = 1)[-7,1,0]  𝄀
+1  ¦  1
+select 0 in (select distinct e from t where id=5), 3 in (select distinct e from t where id=3);
+➤ 0 in (select distinct e from t where id = 5)[-7,1,0]  ¦  3 in (select distinct e from t where id = 3)[-7,1,0]  𝄀
+1  ¦  1
+select 1 in (select distinct e from t where id=4), 1 in (select distinct e from t where id=-1);
+➤ 1 in (select distinct e from t where id = 4)[-7,1,0]  ¦  1 in (select distinct e from t where id = -1)[-7,1,0]  𝄀
+null  ¦  0
+select 'missing' in (select e from t), 'missing' not in (select e from t);
+➤ missing in (select e from t)[-7,1,0]  ¦  missing not in (select e from t)[-7,1,0]  𝄀
+null  ¦  null
+select 'missing' in (select e from t where id=-1), 'missing' not in (select e from t where id=-1);
+➤ missing in (select e from t where id = -1)[-7,1,0]  ¦  missing not in (select e from t where id = -1)[-7,1,0]  𝄀
+0  ¦  1
+select 'red' in (select e from t where id=1), 'missing' in (select distinct e from t where id=1);
+➤ red in (select e from t where id = 1)[-7,1,0]  ¦  missing in (select distinct e from t where id = 1)[-7,1,0]  𝄀
+1  ¦  0
+select '' in (select e from t where id=3), '' in (select e from t where id=5);
+➤  in (select e from t where id = 3)[-7,1,0]  ¦   in (select e from t where id = 5)[-7,1,0]  𝄀
+1  ¦  1
+select '' in (select distinct e from t where id in (3,5)), '' not in (select distinct e from t where id in (3,5,4));
+➤  in (select distinct e from t where id in (3, 5))[-7,1,0]  ¦   not in (select distinct e from t where id in (3, 5, 4))[-7,1,0]  𝄀
+1  ¦  0
+select binary 'Green' in (select distinct e from t where id=2);
+➤ binary(Green) in (select distinct e from t where id = 2)[-7,1,0]  𝄀
+1
+prepare s from 'select ? in (select distinct e from t where id=?)';
+set @p=1;
+set @id=1;
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+1
+set @p='1';
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+0
+set @p='red';
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+1
+set @p=0;
+set @id=5;
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+1
+set @id=3;
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+0
+set @p='';
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+1
+set @p=null;
+execute s using @p,@id;
+➤ ? in (select distinct e from t where id = ?)[-7,1,0]  𝄀
+null
+deallocate prepare s;
 deallocate prepare p;
 deallocate prepare q;
 deallocate prepare i;
 deallocate prepare n;
 deallocate prepare z;
 set @p=null;
+set @id=null;
 set sql_mode=@enum_saved_mode;
 drop database enum_parameter_comparison;

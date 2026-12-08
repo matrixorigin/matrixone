@@ -1572,41 +1572,32 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+func (builder *QueryBuilder) unwindTupleComparison(nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int, ctx *BindContext) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
-		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
-			leftExprs[idx],
-			rightExprs[idx],
-		})
+		return builder.bindSubqueryComparison(op, leftExprs[idx], rightExprs[idx], ctx)
 	}
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, nonEqOp, []*plan.Expr{
-		DeepCopyExpr(leftExprs[idx]),
-		DeepCopyExpr(rightExprs[idx]),
-	})
+	expr, err := builder.bindSubqueryComparison(nonEqOp, DeepCopyExpr(leftExprs[idx]), DeepCopyExpr(rightExprs[idx]), ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{
-		leftExprs[idx],
-		rightExprs[idx],
-	})
+	eqExpr, err := builder.bindSubqueryComparison("=", leftExprs[idx], rightExprs[idx], ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	tailExpr, err := builder.unwindTupleComparison(nonEqOp, op, leftExprs, rightExprs, idx+1, ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	tailExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*plan.Expr{eqExpr, tailExpr})
+	tailExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{eqExpr, tailExpr})
 	if err != nil {
 		return nil, err
 	}
 
-	return BindFuncExprImplByPlanExpr(ctx, "or", []*plan.Expr{expr, tailExpr})
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{expr, tailExpr})
 }
 
 // decimalLiteralCoefficient returns the exact integer coefficient. A cast
