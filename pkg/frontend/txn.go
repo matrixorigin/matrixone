@@ -952,7 +952,8 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	} else if hasSelectedIsolation {
 		opts = append(opts, txnclient.WithTxnIsolation(selectedIsolation))
 	}
-	if backSes != nil && backSes.txnUnlockWait > 0 {
+	boundedUnlock := backSes != nil && backSes.txnUnlockWait > 0
+	if boundedUnlock {
 		opts = append(opts, txnclient.WithBoundedTxnUnlock(backSes.txnUnlockWait))
 	}
 	if backSes != nil && backSes.authorizationSnapshot != nil {
@@ -971,21 +972,23 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		tempCtx    context.Context
 		tempCancel context.CancelFunc
 	)
-	if backSes, ok := execCtx.ses.(*backSession); ok && backSes.cancelTxnCreateWithRequest {
-		if execCtx.reqCtx == nil {
-			return moerr.NewInternalErrorNoCtx("request context is required for cancellable transaction creation")
-		}
-		// The request owns this short-lived frontend control-plane transaction.
-		// Its deadline is the single timeout owner of the freshness wait; applying
-		// the ordinary CreateTxnOpTimeout here would silently shorten that owning
-		// request. The child still guarantees prompt cleanup when TxnClient.New
-		// returns before the request does.
+	requestOwnsTimeout := backSes != nil && backSes.cancelTxnCreateWithRequest && !boundedUnlock
+	if (requestOwnsTimeout || boundedUnlock) && execCtx.reqCtx == nil {
+		return moerr.NewInternalErrorNoCtx("request context is required for cancellable transaction creation")
+	}
+	if requestOwnsTimeout {
+		// The request deadline owns the freshness wait for this control-plane
+		// transaction. Do not shorten it with the ordinary creation timeout.
 		tempCtx, tempCancel = context.WithCancel(execCtx.reqCtx)
 	} else {
-		// Ordinary session transaction creation intentionally keeps the long-lived
-		// transaction context and its existing operation timeout.
+		parentCtx := th.txnCtx
+		if boundedUnlock {
+			// KILL QUERY cancels the request while this BEGIN can be waiting for
+			// lock cleanup capacity. Keep the configured creation timeout too.
+			parentCtx = execCtx.reqCtx
+		}
 		tempCtx, tempCancel = context.WithTimeoutCause(
-			th.txnCtx,
+			parentCtx,
 			pu.SV.CreateTxnOpTimeout.Duration,
 			moerr.CauseCreateTxnOpUnsafe,
 		)
