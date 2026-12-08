@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -96,8 +97,8 @@ type pickRestoreOrigin struct {
 	present bool
 }
 
-// Origins are keyed by logical ID. A present record with root 0 represents a
-// restore whose original root could not be identified from retained history.
+// Origins are keyed by logical ID. A present entry with root 0 marks an
+// unknown origin, including one whose historical record could not be read.
 func readBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, at types.TS, ids ...uint64) ([]pickRestoreOrigin, error) {
 	byID, err := readBranchRestoreOriginsByID(ctx, bh, at, ids)
 	if err != nil {
@@ -124,10 +125,23 @@ func readBranchRestoreOriginsByID(ctx context.Context, bh BackgroundExec, at typ
 		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
 			"select logical_id,root_logical_id from mo_catalog.%s%s where logical_id in (%s)",
 			catalog.MO_BRANCH_ORIGIN, snapshot, restoreHistoryIDList(chunk)))
+		if id, _, inject := fault.TriggerFaultWithContext(ctx, "restore-origin-history-gap"); !at.IsEmpty() && err == nil && inject && uint64(id) == chunk[0] {
+			err = moerr.NewFileNotFound(ctx, "branch origin history")
+		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if !at.IsEmpty() && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 				// A snapshot may predate the origin catalog.
 				return origins, nil
+			}
+			if !at.IsEmpty() && restoreBranchHistoryUnavailable(err) {
+				// An unread batch cannot prove that any ID had no origin.
+				for _, id := range chunk {
+					origins[id] = pickRestoreOrigin{present: true}
+				}
+				continue
 			}
 			return nil, err
 		}
@@ -223,22 +237,20 @@ func flushRestoredBranchOrigins(ctx context.Context, bh BackgroundExec) error {
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	previous, err := readBranchRestoreOriginsByID(ctx, bh, state.snapshot, ids)
-	if err != nil && !restoreBranchHistoryUnavailable(err) {
+	if err != nil {
 		return err
 	}
 
 	roots := make([]uint64, len(state.tables))
 	forks := make(map[restoreBranchFork][]int)
-	if err == nil {
-		for i, table := range state.tables {
-			if origin := previous[table.source.logical]; origin.present {
-				roots[i] = origin.root
-			} else if state.dag != nil {
-				root, fork := restoredBranchRoot(state.dag, table.source)
-				roots[i] = root
-				if fork.parent != 0 {
-					forks[fork] = append(forks[fork], i)
-				}
+	for i, table := range state.tables {
+		if origin := previous[table.source.logical]; origin.present {
+			roots[i] = origin.root
+		} else if state.dag != nil {
+			root, fork := restoredBranchRoot(state.dag, table.source)
+			roots[i] = root
+			if fork.parent != 0 {
+				forks[fork] = append(forks[fork], i)
 			}
 		}
 	}
@@ -407,9 +419,6 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 		slices.Sort(ids)
 		origins, err := readBranchRestoreOriginsByID(ctx, bh, at, slices.Compact(ids))
 		if err != nil {
-			if restoreBranchHistoryUnavailable(err) {
-				continue
-			}
 			return nil, err
 		}
 		prior[at] = origins

@@ -199,6 +199,126 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 	})
 }
 
+func TestBoundedPickRestoreOriginBatchGap(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		ctx := t.Context()
+		exec, query := branchClearSQL(t, db)
+		logicalID := func(table string) uint64 {
+			t.Helper()
+			var id uint64
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_batch_gap' and relname=?", table).Scan(&id))
+			return id
+		}
+
+		exec("create database pick_batch_gap")
+		exec("create table pick_batch_gap.src(k int primary key,v int)")
+		exec("insert into pick_batch_gap.src values(2,20)")
+		root := logicalID("src")
+		exec("create snapshot pick_batch_first for database pick_batch_gap")
+		exec("drop database pick_batch_gap")
+		exec("restore database pick_batch_gap {snapshot=pick_batch_first}")
+		firstID := logicalID("src")
+		require.NotEqual(t, root, firstID)
+		for i := 0; i < 255; i++ {
+			exec(fmt.Sprintf("create table pick_batch_gap.pad_%03d(k int primary key)", i))
+		}
+		exec("create table pick_batch_gap.missing(k int primary key,v int)")
+		lastID := logicalID("missing")
+		require.Equal(t, [][]string{{"257", fmt.Sprint(firstID), fmt.Sprint(lastID)}}, query(
+			"select count(*),min(coalesce(nullif(rel_logical_id,0),rel_id)),max(coalesce(nullif(rel_logical_id,0),rel_id)) from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_batch_gap'", 3))
+		exec("create snapshot pick_batch_second for database pick_batch_gap")
+		exec("drop database pick_batch_gap")
+		func() {
+			if fault.Enable() {
+				defer fault.Disable()
+			}
+			const point = "restore-origin-history-gap"
+			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", int64(lastID), "", false))
+			defer fault.RemoveFaultPoint(ctx, point)
+			exec("restore database pick_batch_gap {snapshot=pick_batch_second}")
+		}()
+		require.Equal(t, [][]string{{"missing", "0"}, {"src", fmt.Sprint(root)}}, query(
+			"select t.relname,o.root_logical_id from mo_catalog.mo_tables t join mo_catalog."+catalog.MO_BRANCH_ORIGIN+
+				" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_batch_gap' and t.relname in ('missing','src') order by t.relname", 2))
+
+		exec("create table pick_batch_gap.dst(k int primary key,v int)")
+		exec("create snapshot pick_batch_lo for account sys")
+		exec("update pick_batch_gap.src set v=52 where k=2")
+		exec("insert into pick_batch_gap.src values(3,80)")
+		exec("create snapshot pick_batch_hi for account sys")
+		exec("data branch pick pick_batch_gap.src into pick_batch_gap.dst between snapshot pick_batch_lo and pick_batch_hi when conflict fail")
+		require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}}, query("select k,v from pick_batch_gap.dst order by k", 2))
+		exec("drop snapshot pick_batch_hi")
+		exec("drop snapshot pick_batch_lo")
+		exec("drop snapshot pick_batch_second")
+		exec("drop snapshot pick_batch_first")
+		exec("drop database pick_batch_gap")
+	})
+}
+
+func TestBoundedPickSingleCreationHistoryGap(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		ctx := t.Context()
+		exec, query := branchClearSQL(t, db)
+
+		exec("create database pick_single_gap")
+		exec("create table pick_single_gap.dst(k int primary key,v int)")
+		exec("create snapshot pick_single_restore for database pick_single_gap")
+		exec("drop database pick_single_gap")
+		exec("restore database pick_single_gap {snapshot=pick_single_restore}")
+
+		// The fork snapshot precedes its parent's creation commit, and the
+		// parent has since been dropped. PICK must replay the child's creation.
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		for _, stmt := range []string{
+			"begin",
+			"create table pick_single_gap.root(k int primary key,v int)",
+			"insert into pick_single_gap.root values(2,20)",
+			"data branch create table pick_single_gap.src from pick_single_gap.root",
+			"commit",
+		} {
+			_, err := conn.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+		exec("drop table pick_single_gap.root")
+		var childID int64
+		require.NoError(t, db.QueryRowContext(ctx,
+			"select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_single_gap' and relname='src'").Scan(&childID))
+		exec("create snapshot pick_single_lo for account sys")
+		exec("update pick_single_gap.src set v=52 where k=2")
+		exec("insert into pick_single_gap.src values(3,80)")
+		exec("create snapshot pick_single_hi for account sys")
+		func() {
+			if fault.Enable() {
+				defer fault.Disable()
+			}
+			const point = "pick-creation-history-gap"
+			require.NoError(t, fault.AddFaultPoint(ctx, point, ":::", "echo", childID, "", false))
+			defer fault.RemoveFaultPoint(ctx, point)
+			for _, mode := range []string{"fail", "skip"} {
+				exec("data branch pick pick_single_gap.src into pick_single_gap.dst between snapshot pick_single_lo and pick_single_hi when conflict " + mode)
+				require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}}, query("select k,v from pick_single_gap.dst order by k", 2))
+				exec("delete from pick_single_gap.dst")
+			}
+		}()
+		exec("drop snapshot pick_single_hi")
+		exec("drop snapshot pick_single_lo")
+		exec("drop snapshot pick_single_restore")
+		exec("drop database pick_single_gap")
+	})
+}
+
 func TestBoundedPickRestoreDeepLineage(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

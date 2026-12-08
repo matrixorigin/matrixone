@@ -3956,10 +3956,17 @@ func getTableCreationCommitTSByCollectChanges(
 
 	times, scanStats, err := scanCatalogCreationTimes(ctx, handle, mp, map[uint64]types.TS{tableID: {}}, requireOriginal)
 	stats = scanStats
-	if err != nil {
-		return types.TS{}, err
+	if id, _, inject := fault.TriggerFaultWithContext(ctx, "pick-creation-history-gap"); requireOriginal && err == nil && inject && uint64(id) == tableID && len(times) != 0 {
+		err = moerr.NewFileNotFound(ctx, "catalog creation history")
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return types.TS{}, ctxErr
 	}
 	result, found = times[tableID]
+	// A version-zero row proves creation even if a later object has expired.
+	if err != nil && !(requireOriginal && found && restoreBranchHistoryUnavailable(err)) {
+		return types.TS{}, err
+	}
 	if found || requireOriginal {
 		return result, nil
 	}
