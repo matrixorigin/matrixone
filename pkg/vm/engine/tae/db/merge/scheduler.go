@@ -42,8 +42,7 @@ const (
 	objectOpsTriggerThreshold = 5
 	manualMergeRetryWindow    = time.Minute
 	maxVacuumBatchCandidates  = 10
-	minVacuumDenialBackoff    = time.Minute
-	maxVacuumDenialBackoff    = time.Hour
+	vacuumDenialBackoff       = time.Minute
 	mergePauseHeadroom        = 500 * common.Const1MBytes
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
@@ -1121,8 +1120,7 @@ func (a *MergeScheduler) handleVacuumResult(generation *mergeSchedulerGeneration
 	// independently of ordinary merge wakeups.
 	delay := a.vacuumRetryDelay()
 	if !admitted && !request.byUser {
-		supp.nextDue = min(max(2*min(supp.nextDue, maxVacuumDenialBackoff), minVacuumDenialBackoff), maxVacuumDenialBackoff)
-		delay = supp.nextDue
+		delay = vacuumDenialBackoff
 	}
 	request.vacuumAfter = now.Add(delay)
 	a.queueVacuumRequest(supp, request)
