@@ -1,0 +1,140 @@
+"""Public HMS multi-wave task acceptance with 530 files and two reader lanes.
+
+Run using spark-submit --py-files partition_pruning_observer.py FILE LAB.
+REQUIRE_CATALOG_CONCURRENCY=1 requires observed bounded parallel listing.
+The fixed delay is a workload model, never a synchronization/test oracle.
+"""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import threading
+import uuid
+import boto3
+import pymysql
+from pyspark.sql import SparkSession
+from partition_pruning_observer import observe_reads
+
+
+def run(lab):
+    cfg=json.loads((lab/'credentials.json').read_text())
+    tag=uuid.uuid4().hex[:12]; db='batch_'+tag; prefix='batch-'+tag
+    count=530; delay=0; report={'partitions':count,'delay_seconds':delay,'runs':[]}
+    def connect(port):
+        return pymysql.connect(host='127.0.0.1',port=port,autocommit=True,
+            user=os.environ.get('MO_USER','dump'),password=os.environ.get('MO_PASSWORD','111'),read_timeout=90)
+    s3=boto3.client('s3',endpoint_url=cfg['endpoint'],aws_access_key_id=cfg['access_key'],
+                    aws_secret_access_key=cfg['secret_key'],region_name='us-east-1')
+    spark=(SparkSession.builder.appName('catalog enumeration bounds')
+           .config('spark.hadoop.hive.metastore.uris','thrift://127.0.0.1:19083')
+           .config('spark.ui.enabled','false').enableHiveSupport().getOrCreate())
+    try:
+        base=f"s3a://{cfg['bucket']}/{prefix}"
+        spark.sql(f'CREATE DATABASE {db} LOCATION :p',args={'p':base})
+        spark.sql(f'CREATE EXTERNAL TABLE {db}.events (id INT) PARTITIONED BY (code STRING) STORED AS PARQUET LOCATION :p',args={'p':base+'/table'})
+        local=lab/(prefix+'-data')
+        spark.sql('SELECT CAST(1 AS INT) AS id').coalesce(1).write.parquet(str(local))
+        source=str(next(local.glob('part-*.parquet')))
+        jvm=spark._jvm; hc=jvm.org.apache.hadoop.hive.conf.HiveConf()
+        hc.set('hive.metastore.uris','thrift://127.0.0.1:19083')
+        hms=jvm.org.apache.hadoop.hive.metastore.HiveMetaStoreClient(hc)
+        try:
+            template=hms.getTable(db,'events').getSd()
+            for i in range(count):
+                suffix='files'
+                s3.upload_file(source,cfg['bucket'],f'{prefix}/{suffix}/{i:05d}.parquet')
+                if i > 0:
+                    continue
+                p=jvm.org.apache.hadoop.hive.metastore.api.Partition()
+                p.setDbName(db);p.setTableName('events');p.addToValues(str(i))
+                sd=template.deepCopy();sd.setLocation(base+'/'+suffix);p.setSd(sd);hms.add_partition(p)
+        finally:
+            hms.close()
+        arrived=threading.Event(); release=threading.Event(); gate={'enabled':False}
+        def before_request(event):
+            if gate['enabled'] and event['method']=='GET' and event['path'].endswith('/00520.parquet'):
+                arrived.set()
+                assert release.wait(30), 'cancellation barrier not released'
+        with observe_reads(cfg['endpoint'],list_delay=delay,before_request=before_request) as (endpoint,events):
+            with connect(16001) as conn,conn.cursor() as cur:
+                cur.execute(f'CREATE DATABASE {db}')
+                cur.execute(f"CREATE STAGE {db}_stage URL=%s CREDENTIALS={{'AWS_KEY_ID'=%s,'AWS_SECRET_KEY'=%s,'AWS_REGION'='us-east-1','ENDPOINT'=%s}} ENABLE=true",
+                            (f"s3://{cfg['bucket']}/{prefix}/",cfg['access_key'],cfg['secret_key'],endpoint))
+                cur.execute(f"CREATE HIVE CATALOG {db}_catalog WITH (metastore_uri='thrift://127.0.0.1:19083',storage_stage='{db}_stage')")
+                cur.execute(f'CREATE EXTERNAL TABLE {db}.events FROM HIVE CATALOG {db}_catalog DATABASE {db} TABLE events')
+            for port in (16001,16002):
+                with connect(port) as conn,conn.cursor() as cur:
+                    cur.execute('SET max_dop=1')
+                    query=f'SELECT count(*),sum(id) FROM {db}.events'
+                    start=len(events); stamp=time.perf_counter()
+                    cur.execute('EXPLAIN PHYPLAN ANALYZE '+query)
+                    plan='\n'.join(str(r) for r in cur.fetchall())
+                    assert 'union all' in plan.lower(), ('multi-wave union missing',port,plan)
+                    for address in ('127.0.0.1:28100','127.0.0.1:28200'):
+                        assert address in plan,(port,address,plan)
+                    opened={e['path'] for e in events[start:] if e['prefix'] is None and e['method']=='GET'}
+                    assert len(opened)==count,(port,len(opened),count)
+                    report['runs'].append({'port':port,'plan':plan,'objects_opened':len(opened),
+                        'elapsed_seconds':time.perf_counter()-stamp,'requests':events[start:]})
+                    cur.execute(query); assert cur.fetchall()==((count,count),)
+                    first_stamp=time.perf_counter()
+                    cur.execute(f'SELECT id FROM {db}.events LIMIT 1'); assert cur.fetchall()==((1,),)
+                    report['runs'][-1]['limit_first_result_seconds']=time.perf_counter()-first_stamp
+                    cur.execute("PREPARE task_batch FROM '"+query+"'")
+                    for _ in range(2):
+                        cur.execute('EXECUTE task_batch'); assert cur.fetchall()==((count,count),)
+                    cur.execute('DEALLOCATE PREPARE task_batch')
+                    print('PASS multi-wave count/sum/LIMIT/PREPARE and actual 530 opens CN',port,flush=True)
+                    # Park a later-wave GET, cancel through SQL, then reuse the connection.
+                    arrived.clear();release.clear();gate['enabled']=True
+                    outcome=[]
+                    def blocked_query():
+                        try:
+                            cur.execute(query);cur.fetchall();outcome.append('unexpected success')
+                        except pymysql.MySQLError:
+                            outcome.append('cancelled')
+                    worker=threading.Thread(target=blocked_query)
+                    worker.start()
+                    try:
+                        assert arrived.wait(20),'later-wave GET not reached'
+                        with connect(port) as killer,killer.cursor() as control:
+                            killer._read_timeout=10
+                            control.execute(f'KILL QUERY {conn.thread_id()}')
+                    finally:
+                        gate['enabled']=False;release.set()
+                        worker.join(20)
+                    assert not worker.is_alive() and outcome==['cancelled'],outcome
+                    cur.execute(query);assert cur.fetchall()==((count,count),)
+                    print('PASS later-wave cancellation and same-connection reuse CN',port,flush=True)
+
+            # Equal object size preserves the deterministic size-balancing order;
+            # replacing the last file puts the failure after a full first wave.
+            size=Path(source).stat().st_size
+            bad_key=f'{prefix}/files/{count-1:05d}.parquet'
+            s3.put_object(Bucket=cfg['bucket'],Key=bad_key,Body=b'X'*size)
+            for port in (16001,16002):
+                with connect(port) as conn,conn.cursor() as cur:
+                    cur.execute('SET max_dop=1')
+                    start=len(events)
+                    try:
+                        cur.execute(f'SELECT count(*),sum(id) FROM {db}.events');cur.fetchall()
+                    except pymysql.MySQLError as err:
+                        assert any(word in str(err).lower() for word in ('parquet','magic','invalid')),err
+                    else:
+                        raise AssertionError('later batch corruption returned success')
+                    opened={e['path'] for e in events[start:] if e['prefix'] is None and e['method']=='GET'}
+                    assert '/'+cfg['bucket']+'/'+bad_key in opened,(port,'bad file was not read')
+                    assert len(opened)>256,(port,'failure did not occur after first task',len(opened))
+                    print('PASS later-wave corrupt file error CN',port,'opened',len(opened),flush=True)
+    finally:
+        artifact=lab/(prefix+'-report.json');artifact.write_text(json.dumps(report,indent=2))
+        print('ARTIFACT',artifact,flush=True)
+        with connect(16001) as conn,conn.cursor() as cur:
+            cur.execute(f'DROP DATABASE IF EXISTS {db}')
+            cur.execute(f'DROP HIVE CATALOG IF EXISTS {db}_catalog')
+            cur.execute(f'DROP STAGE IF EXISTS {db}_stage')
+        spark.stop()
+
+if __name__=='__main__':
+    run(Path(sys.argv[1]).resolve())
