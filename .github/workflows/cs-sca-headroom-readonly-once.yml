@@ -1,0 +1,45 @@
+name: Read CS SCA headroom once (no dispatch)
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-sca-headroom-readonly-once.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    name: Read-only capacity (${{ matrix.site }})
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == '47e4a17f70153e0d7dc49b0954f2884316eab769'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [JED, MTY, MNL2, RUH]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: probe/sca_headroom.py
+          sparse-checkout-cone-mode: false
+      - name: Load only the pinned production read-only collector
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          persist-credentials: false
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+      - name: Read allocatable resources and simulate one SCA without changing the cluster
+        timeout-minutes: 3
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: python3 -I probe/sca_headroom.py
