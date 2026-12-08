@@ -70,13 +70,17 @@ type RelationSelectRequest struct {
 	Columns      []string
 	Filter       *plan.Expr
 	BlockFilters []*plan.Expr
+	// BlockColumns, a subset of Columns, are the columns of the passing rows of a
+	// persisted block; nil for Columns. The filter may read other columns.
+	BlockColumns []string
 	// MemoryColumns are read, after Columns, only for rows that are not in a
 	// persisted block.
 	MemoryColumns []string
 	// Parallel is the number of readers of the persisted blocks.
 	Parallel int
 	// Consume receives the rows that pass Filter. Rows of a persisted block
-	// arrive with that block and the columns Columns and the row id. Other rows
+	// arrive with that block, BlockColumns, the other columns the filter reads,
+	// and the row id last. Other rows
 	// arrive with a nil block and the columns Columns, MemoryColumns and the row
 	// id. worker is in [0, Parallel]; calls with the same worker are sequential.
 	// bat is valid until Consume returns.

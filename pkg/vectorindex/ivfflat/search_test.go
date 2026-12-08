@@ -969,7 +969,7 @@ func (s *selectingScanner) newBatch(columns []string) *batch.Batch {
 
 func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sqlexec.RelationSelection, error) {
 	s.requests = append(s.requests, req)
-	persisted := append(append([]string{}, req.Columns...), catalog.Row_ID)
+	persisted := append(append([]string{}, req.BlockColumns...), catalog.Row_ID)
 	s.infos = make([]objectio.BlockInfo, len(s.blocks))
 	for b, entries := range s.blocks {
 		obj := types.NewObjectid()
@@ -1169,6 +1169,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				req := scanner.requests[0]
 				require.NotContains(t, req.Columns, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
 				require.Equal(t, []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_entry}, req.MemoryColumns)
+				require.Equal(t, []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id}, req.BlockColumns)
 				require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
 				if tc.count == 0 {
 					require.Zero(t, scanner.reads)
@@ -1398,4 +1399,41 @@ func TestIvfflatSelectionExplainsOnlyAutoDecisions(t *testing.T) {
 			require.Equal(t, tc.decide, d.AutoCounted)
 		})
 	}
+}
+
+// Persisted blocks read the block columns and the columns the filter reads, with the
+// filter rebound to them.
+func TestBlockSelectColumnsReadOnlyTheBlockAndFilterColumns(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	columns := selectColumns([]string{"category", "tag"})
+	// version, centroid, pk, category, tag, cpkey
+	include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+	require.NoError(t, err)
+	prefix, err := ivfVersionPrefixFilter(proc.Ctx, proc.Mp(), 9, int32(len(columns)-1))
+	require.NoError(t, err)
+	filter, err := ivfAndExpr(proc.Ctx, prefix, include)
+	require.NoError(t, err)
+
+	got, remapped, err := blockSelectColumns(sqlexec.RelationSelectRequest{
+		Columns: columns, BlockColumns: []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id}, Filter: filter,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		catalog.SystemSI_IVFFLAT_TblCol_Entries_id,
+		catalog.SystemSI_IVFFLAT_IncludeColPrefix + "tag",
+		catalog.CPrimaryKeyColName,
+		catalog.Row_ID,
+	}, got)
+	referenced := make(map[int32]struct{})
+	require.True(t, collectRelationFilterColumns(remapped, int32(len(got)), referenced))
+	require.Equal(t, map[int32]struct{}{1: {}, 2: {}}, referenced)
+	// The request's filter is unchanged.
+	referenced = make(map[int32]struct{})
+	require.True(t, collectRelationFilterColumns(filter, int32(len(columns)), referenced))
+	require.Equal(t, map[int32]struct{}{4: {}, 5: {}}, referenced)
+
+	// Without block columns, every column is read.
+	got, _, err = blockSelectColumns(sqlexec.RelationSelectRequest{Columns: columns, Filter: filter})
+	require.NoError(t, err)
+	require.Equal(t, append(append([]string{}, columns...), catalog.Row_ID), got)
 }

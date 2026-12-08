@@ -16,6 +16,7 @@ package ivfflat
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,12 +125,16 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		blocks[info.BlockID] = &info
 	}
 
-	persistedColumns := append(append([]string{}, req.Columns...), catalog.Row_ID)
+	persistedColumns, persistedFilter, err := blockSelectColumns(req)
+	if err != nil {
+		return nil, err
+	}
 	memoryColumns := append(append(append([]string{}, req.Columns...), req.MemoryColumns...), catalog.Row_ID)
 
 	type task struct {
 		reader  engine.Reader
 		columns []string
+		filter  *plan.Expr
 		memory  bool
 	}
 	var tasks []task
@@ -144,17 +149,17 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 			return nil, buildErr
 		}
 		for _, reader := range readers {
-			tasks = append(tasks, task{reader: reader, columns: memoryColumns, memory: true})
+			tasks = append(tasks, task{reader: reader, columns: memoryColumns, filter: req.Filter, memory: true})
 		}
 	}
 	if persisted.DataCnt() > 0 {
-		readers, buildErr := rel.BuildReaders(ctx, s.proc, req.Filter, persisted, parallel, s.txnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
+		readers, buildErr := rel.BuildReaders(ctx, s.proc, persistedFilter, persisted, parallel, s.txnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
 		if buildErr != nil {
 			closeReaders()
 			return nil, buildErr
 		}
 		for _, reader := range readers {
-			tasks = append(tasks, task{reader: reader, columns: persistedColumns})
+			tasks = append(tasks, task{reader: reader, columns: persistedColumns, filter: persistedFilter})
 		}
 	}
 	defer closeReaders()
@@ -185,7 +190,7 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 			defer wg.Done()
 			var workerErr error
 			filterRows[worker][0], filterRows[worker][1], workerErr =
-				s.selectReaderRows(workerCtx, tableDef, t.reader, t.columns, t.memory, blocks, req, worker)
+				s.selectReaderRows(workerCtx, tableDef, t.reader, t.columns, t.filter, t.memory, blocks, req, worker)
 			if workerErr != nil {
 				firstErrOnce.Do(func() {
 					firstErr = workerErr
@@ -215,14 +220,73 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	return sel, nil
 }
 
-// selectReaderRows reads every row of reader that passes req.Filter and passes it to
-// req.Consume, one block at a time for persisted rows. It returns the rows the filter
-// read and the rows that passed.
+// blockSelectColumns returns the columns the readers of persisted blocks read, and
+// req.Filter over them: req.BlockColumns (req.Columns when nil), the other columns of
+// req.Columns the filter reads, then the row id.
+func blockSelectColumns(req sqlexec.RelationSelectRequest) ([]string, *plan.Expr, error) {
+	if req.Filter == nil {
+		return nil, nil, moerr.NewInternalErrorNoCtx("relation select without a filter")
+	}
+	columns := req.BlockColumns
+	if columns == nil {
+		columns = req.Columns
+	}
+	columns = append([]string{}, columns...)
+	referenced := make(map[int32]struct{})
+	if !collectRelationFilterColumns(req.Filter, int32(len(req.Columns)), referenced) {
+		return nil, nil, moerr.NewInternalErrorNoCtx("relation select filter reads an unknown column")
+	}
+	at := make(map[string]int32, len(columns)+len(referenced))
+	for i, name := range columns {
+		at[name] = int32(i)
+	}
+	positions := make([]int32, 0, len(referenced))
+	for pos := range referenced {
+		positions = append(positions, pos)
+	}
+	slices.Sort(positions)
+	for _, pos := range positions {
+		if _, ok := at[req.Columns[pos]]; !ok {
+			at[req.Columns[pos]] = int32(len(columns))
+			columns = append(columns, req.Columns[pos])
+		}
+	}
+	data, err := req.Filter.Marshal()
+	if err != nil {
+		return nil, nil, err
+	}
+	filter := &plan.Expr{}
+	if err = filter.Unmarshal(data); err != nil {
+		return nil, nil, err
+	}
+	var remap func(*plan.Expr)
+	remap = func(e *plan.Expr) {
+		switch impl := e.GetExpr().(type) {
+		case *plan.Expr_Col:
+			impl.Col.ColPos = at[req.Columns[impl.Col.ColPos]]
+		case *plan.Expr_F:
+			for _, arg := range impl.F.Args {
+				remap(arg)
+			}
+		case *plan.Expr_List:
+			for _, item := range impl.List.List {
+				remap(item)
+			}
+		}
+	}
+	remap(filter)
+	return append(columns, catalog.Row_ID), filter, nil
+}
+
+// selectReaderRows reads every row of reader that passes filter, an expression over
+// columns, and passes it to req.Consume, one block at a time for persisted rows. It
+// returns the rows the filter read and the rows that passed.
 func (s *relationScanner) selectReaderRows(
 	ctx context.Context,
 	tableDef *plan.TableDef,
 	reader engine.Reader,
 	columns []string,
+	filterExpr *plan.Expr,
 	memory bool,
 	blocks map[types.Blockid]*objectio.BlockInfo,
 	req sqlexec.RelationSelectRequest,
@@ -231,15 +295,15 @@ func (s *relationScanner) selectReaderRows(
 	mp := s.proc.Mp()
 	proc := s.proc.NewContextChildProc(0)
 	defer proc.Cancel(nil)
-	if req.Filter == nil {
+	if filterExpr == nil {
 		return 0, 0, moerr.NewInternalErrorNoCtx("relation select without a filter")
 	}
 	lateReader, late := reader.(engine.LateMaterializationReader)
-	early := relationPredicateColumns(columns, req.Filter)
+	early := relationPredicateColumns(columns, filterExpr)
 	if len(early) == 0 {
 		return 0, 0, moerr.NewInternalErrorNoCtx("relation select filter reads no column")
 	}
-	filterExecutor, err := colexec.NewExpressionExecutor(proc, req.Filter)
+	filterExecutor, err := colexec.NewExpressionExecutor(proc, filterExpr)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -269,7 +333,7 @@ func (s *relationScanner) selectReaderRows(
 		if late {
 			end, readErr = lateReader.ReadWithFilter(ctx, columns, early, filter, mp, bat)
 		} else {
-			end, readErr = reader.Read(ctx, columns, req.Filter, mp, bat)
+			end, readErr = reader.Read(ctx, columns, filterExpr, mp, bat)
 			if readErr == nil && !end && !bat.IsEmpty() {
 				inputRows += uint64(bat.RowCount())
 				readErr = filterRelationBatch(proc, filterExecutor, bat, &keep)

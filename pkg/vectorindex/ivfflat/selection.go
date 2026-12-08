@@ -222,7 +222,9 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 			sel.Close()
 		}
 	}()
-	centroidPos, rowIDPos := 1, len(columns)
+	// A persisted block's passing rows carry the centroid id first and the row id last;
+	// unflushed rows carry columns, the entry column and the row id.
+	memoryCentroidPos := 1
 	sel.reader, err = selector.SelectRelation(sqlexec.RelationSelectRequest{
 		ReadPolicy:    fileservice.SkipFullFilePreloads,
 		Schema:        tblcfg.DbName,
@@ -230,16 +232,27 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		Columns:       columns,
 		Filter:        filter,
 		BlockFilters:  []*plan.Expr{prefixFilter},
+		BlockColumns:  []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id},
 		MemoryColumns: []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_entry},
 		Parallel:      parallel,
 		Consume: func(worker int, info *objectio.BlockInfo, bat *batch.Batch) error {
 			p := &parts[worker]
 			rows := bat.RowCount()
 			p.count += uint64(rows)
+			centroidPos := 0
+			if info == nil {
+				centroidPos = memoryCentroidPos
+			}
 			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
 			countsBefore := len(p.listCounts)
-			for _, centroid := range centroids[:rows] {
-				p.listCounts[centroid]++
+			// Rows of one list are consecutive in a sorted block: add each run once.
+			for start := 0; start < rows; {
+				end := start + 1
+				for end < rows && centroids[end] == centroids[start] {
+					end++
+				}
+				p.listCounts[centroids[start]] += uint64(end - start)
+				start = end
 			}
 			if chargeErr := sel.ledger.charge(int64(len(p.listCounts)-countsBefore) * listCountBytes); chargeErr != nil {
 				return chargeErr
@@ -269,7 +282,7 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				p.blocks = append(p.blocks, block)
 			}
 			listsBefore := cap(block.lists)
-			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[rowIDPos])
+			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[len(bat.Vecs)-1])
 			for i := 0; i < rows; i++ {
 				offset := rowIDs[i].GetRowOffset()
 				block.rows.Add(uint64(offset))
