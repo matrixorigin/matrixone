@@ -15,13 +15,14 @@ A filtered top-k on an IVF-Flat index has to choose between two searches before 
 The right choice depends on how many rows pass. The planner's estimate is accurate for
 primary-key ranges, but not for an equality on a skewed column (1/NDV) or for `<>` (a fixed 0.9).
 
-The current implementation (#34041) counts the passing entries in a separate scan, then runs the
-chosen search, which evaluates the filter again. **The filter is evaluated twice.**
+The first version of #34041 counted the passing entries in a separate scan, then ran the chosen
+search, which evaluated the filter again: **the filter was evaluated twice.**
 
 ## Scope
 
-- IVF-Flat `auto` and the default (no `BY RANK` option).
-- Filters that read only INCLUDE columns and the primary key.
+- IVF-Flat searches whose filters read only INCLUDE columns and the primary key: `auto`, the
+  default (no `BY RANK` option), `pre` and `iterative`. Only `auto` and the default choose
+  between the exact and the index search.
 - Other filters keep the plan-time path of `20261012-filtered-vector-search.md`.
 
 ## Decisions
@@ -66,32 +67,18 @@ evaluated. The scan splits its ranges into the in-memory part and the persisted 
 - **the in-memory part** is read by one reader, which also reads the vector column, since those
   rows cannot be read again by position.
 
-```go
-// SelectionResult is a filter's complete result over the entries table.
-type SelectionResult struct {
-	Blocks   []BlockSelection // flushed blocks with at least one passing row
-	InMemory *batch.Batch     // passing unflushed rows: key, centroid id, vector
-	Count    uint64           // set bits across Blocks + rows of InMemory
-}
+The selection holds, for the statement:
+- **per flushed block with at least one passing row:** its `BlockInfo`, a bitmap of its passing
+  rows by offset (1 bit per row, 1 KB per block), and the runs of consecutive passing rows of one
+  list, as offset ranges `[start, end)` in offset order;
+- **the unflushed passing rows:** their scalar columns and vectors, copied;
+- **the passing rows of each list**, flushed and unflushed, and their total.
 
-// BlockSelection is the passing rows of one flushed block.
-type BlockSelection struct {
-	Block objectio.BlockInfo // the block id and its location
-	Rows  *bitmap.Bitmap     // passing rows, by offset (1 bit per row)
-	Lists []ListRange        // runs of passing rows of one centroid, in offset order
-}
-
-// ListRange is a run of consecutive passing rows of one centroid: offsets [Start, End).
-type ListRange struct {
-	CentroidID int64
-	Start, End uint32
-}
-```
 
 | Data | Output of stage 1 |
 |---|---|
-| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. A run ends where the next passing row has another centroid. In a sorted block that is one run per centroid; an appendable (unsorted) block can have more. A block with no passing row produces nothing. |
-| Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys, centroid ids and vectors, kept in `InMemory`. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
+| Flushed block (committed object, or an object the transaction has already written to storage) | A block selection: the bitmap and the runs. A run ends where the next passing row has another centroid. In a sorted block that is one run per centroid; an appendable (unsorted) block can have more. A block with no passing row produces nothing. |
+| Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' scalar columns and vectors, copied. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
 
 The **exact count** is the number of set bits plus the unflushed passing rows. Stage 1 also
 counts the passing rows of each list, flushed and unflushed.
@@ -119,7 +106,8 @@ exact search is one round over every list.
   in the first round).
 - `iterative` and `auto` add the following lists in rank order until the round's lists hold at
   least `ivf_candidate_factor` × the round's row limit of passing rows, from the per-list
-  counts. A list with no passing row adds nothing. `pre` searches its `probe` lists once.
+  counts, or until the rounds' lists reach `max_nprobe`. A list with no passing row adds
+  nothing. `pre` searches its `probe` lists once.
 - When that takes every list, the round is the exact search.
 - For each block that holds a run of a chosen list, the rows to read are a bitmap operation
   over at most 8192 bits:
@@ -128,8 +116,10 @@ exact search is one round over every list.
 
 **Step 3: read and score.**
 - A task reads each block's rows in `selected` (`blockio.BlockDataReadInner` with
-  `selectRows`), computes their distances, applies the distance range and keeps a local top-k.
-  Tasks run in parallel, and the first error stops them.
+  `selectRows`) and keeps a local top-k: through the storage vector Top-N, which reads only the
+  selected rows' vectors and copies only the block's nearest rows, for an ascending order and a
+  distance range it supports; otherwise by scoring the read rows. Tasks run in parallel, and the
+  first error stops them.
 - The unflushed rows of the chosen lists join the candidates.
 - The local top-ks are merged.
 
@@ -154,10 +144,12 @@ scan runs.
   blocks of one `RelData` and one over its in-memory part. Their rows are disjoint, so their
   results are concatenated. Stage 2 needs only the blocks' `BlockInfo`: flushed blocks are
   immutable, and the in-memory rows were copied in stage 1.
-- **Top-N.** Stage 2 scores the read rows with the index's distance function, the same one the
-  index search uses, so every vector type and metric of the index is supported. It applies any
-  distance range, lower or upper, and keeps the top-k in either order. Each task keeps its own
-  top-k, and the tasks' results are merged.
+- **Top-N.** For an ascending order and a distance range the storage Top-N supports (no lower
+  bound, and no upper bound under affine quantization), step 3 uses the storage vector Top-N, the
+  operator the index scan uses, built by the same `objectio.NewVectorIndexTopOp`. Otherwise it
+  scores the read rows with the index's distance function, applies any distance range and keeps
+  the top-k in either order. The exact source-domain range filter runs after either. Each task
+  keeps its own top-k, and the tasks' results are merged.
 - **The statement's own writes.** Both stages use the scan's `TxnOffset`, the statement boundary.
   Writes made by the current statement are invisible to both stages, so no "written since
   stage 1" check is needed. In-memory and workspace rows are taken from stage 1 and are never
@@ -176,8 +168,8 @@ scan runs.
   statement.
 - The exact search returns the same rows as `mode=force` over the index's data. With
   `QUANTIZATION`, it ranks by the entries' quantized vectors.
-- Stage 1 memory is at most one bit per flushed entries row, plus the unflushed passing rows, and
-  is reserved through CN memory admission.
+- Stage 1 memory is one bit per row of each flushed block with a passing row, plus its runs, the
+  per-list counts and the unflushed passing rows, and is reserved through CN memory admission.
 
 ## Constraints
 
@@ -202,14 +194,18 @@ decodes the block's whole vector column, about 25 MB at 768 dimensions. On 1M ro
 rows in 64 blocks decoded 1.59 GB for 300 KB of vectors (about 80 ms warm). The selected-row read
 already uses the storage vector Top-N, which decodes only the chunks of selected rows when the
 column is chunked; TN flush and merge do not write chunked columns, and vector columns barely
-compress (0.98). Chunked or uncompressed vector columns are a storage change, to investigate
-separately. Until then the exact search runs only when it reads no more blocks than the index
-search.
+compress (0.98). The cost appears only when the vector columns are not cached: with a 4 GB
+memory cache on the same 1M rows, the exact search over 100 to 10,000 entries takes 4–6 ms.
+Chunked or uncompressed vector columns are a storage change, to investigate separately. Until
+then, beyond `vector_auto_exact_rows`, the exact search runs only when it reads no more blocks
+than the index search.
 
 ## Memory admission
 
 - Stage 1 reserves its memory through CN memory admission before it holds it: each flushed
-  block's selection (its bitmap and runs), and each batch of in-memory rows.
+  block's selection (its bitmap and runs), each batch of in-memory rows, and the per-list counts.
+- Step 2 reserves each round's rows-to-read bitmaps (1 KB per block read) and releases them after
+  step 3, keeping the reservation.
 - It reserves in growing steps: at least 1 MiB, and at least what it already holds. A
   selection takes O(log n) reservations, and all are released when the statement's search
   ends.
@@ -230,8 +226,8 @@ search.
 ## Alternatives rejected
 
 - **The planner's estimate as the decision:** wrong for skewed equality and `<>`.
-- **A count scan followed by a filtered search:** evaluates the filter twice. This is the current
-  #34041 implementation, which this design replaces.
+- **A count scan followed by a filtered search:** evaluates the filter twice. This was the first
+  version of #34041, which this design replaced.
 - **A scan that stops when a budget is exceeded:** leaves the result incomplete and wastes the
   partial work.
 - **A key set from the base table (hash build) for the exact search:** the entries table cannot be
@@ -241,9 +237,14 @@ search.
 
 ## Validation
 
-- Each search, for a selective INCLUDE filter, returns the same rows as `mode=force`.
-- A filter's evaluation counter proves it runs once per statement.
-- Memory stays at one bit per flushed row across selectivities from 0.1% to 100%.
+- Each exact search returns the same rows as `mode=force`; on wiki_all 1M, every filter of at
+  most 10,000 rows returns recall 1.0 and no filter returns a short page.
+- The filter runs once per statement: the unit tests' relation scanner fails any scan after the
+  selection, and reads only passing rows.
+- Selection memory is charged to admission and released; the unit tests' memory pools report no
+  leak, and 960 queries on 1M rows leave goroutines, mpool and off-heap memory flat.
+- The search splits across CNs (two CN processes on MinIO): each CN selects its own blocks, and
+  the vector BVT passes.
 - Unflushed rows (an uncommitted insert, a recent TN append) are counted and returned.
 - Rows written earlier in the same transaction are counted and returned; rows written by the
   statement itself are not seen by either stage.
