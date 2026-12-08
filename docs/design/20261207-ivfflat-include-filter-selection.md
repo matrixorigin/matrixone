@@ -21,8 +21,8 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 ## Scope
 
 - IVF-Flat searches whose filters read only INCLUDE columns and the primary key: `auto`, the
-  default (no `BY RANK` option), `pre` and `iterative`. Only `auto` and the default choose
-  between the exact and the index search.
+  default (no `BY RANK` option) and `iterative`. Only `auto` and the default choose between the
+  exact and the index search. `pre` reads its `nprobe` lists without selecting.
 - Other filters keep the plan-time path of `20261012-filtered-vector-search.md`.
 
 ## Decisions
@@ -51,9 +51,15 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
   entries costs about 2 ms more than the index search and returns every nearest row.
 - 2026-12-08: step 2 extends a round's lists until they hold `ivf_candidate_factor` (default 4) ×
   the round's row limit of passing rows, so the round scores more candidates than it returns.
-- 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
-  its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
+- 2026-12-08: `iterative` searches the selection too and extends each round's lists. With a
   filter, `auto` runs the index search over the selection or the exact search, never `post`.
+- 2026-12-08 (review): `pre` does not select. It reads its `nprobe` lists and applies its filters
+  while reading them, as before this design: it neither counts nor extends, so a pass over every
+  entry would only add cost. Only `auto` and `iterative` use the count.
+- 2026-12-08 (review): `auto` returns `min(LIMIT, max(m - OFFSET, 0))` rows unless an explicit
+  `max_nprobe` below the number of lists (`nprobe = max_nprobe` included) is reached: that cap is
+  a cost limit the user chose, and `auto` may return a short page at it, as `iterative` does.
+  With `max_nprobe` unset the index search may extend over every list, so the page is full.
 
 ## Design
 
@@ -109,7 +115,7 @@ exact search is one round over every list.
 - `iterative` and `auto` add the following lists in rank order until the round's lists hold at
   least `ivf_candidate_factor` × the round's row limit of passing rows, from the per-list
   counts, or until the rounds' lists reach `max_nprobe`. A list with no passing row adds
-  nothing. `pre` searches its `probe` lists once.
+  nothing.
 - When that takes every list, the round is the exact search.
 - For each block that holds a run of a chosen list, the rows to read are a bitmap operation
   over at most 8192 bits:

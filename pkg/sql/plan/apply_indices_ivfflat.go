@@ -763,9 +763,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	// pre and iterative searches whose filters all run in the index search select the
+	// iterative and auto searches whose filters all run in the index search select the
 	// entries that pass them once; iterative rounds extend their lists to the row limit.
-	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
+	// A pre search applies its filters while reading its nprobe lists.
+	if ivfCtx.pushdownEnabled && (iterative || autoDecideExact) && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
 		scanOptions.Select = true
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact

@@ -929,7 +929,7 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 4, "iterative"},
 		{"default runs auto", "", 1, "category", 0.25, 4, "iterative"},
 		{"default without auto", "", 0, "category", 0.25, 4, "post"},
-		{"pre selects once and searches its lists", "pre", 0, "category", 0.25, 4, "pre"},
+		{"pre searches its lists without selecting", "pre", 0, "category", 0.25, 4, "pre"},
 		{"iterative selects once and extends its lists", "iterative", 0, "category", 0.25, 4, "iterative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1030,8 +1030,9 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 			if tc.want == "iterative" {
 				require.Equal(t, "iterative", builder.qry.Nodes[sortID].RankOption.GetMode())
 			}
-			if tc.filter == "category" && tc.want != "post" {
-				// The INCLUDE filter runs in the index search, which selects its entries once.
+			if tc.filter == "category" && tc.want == "iterative" {
+				// The INCLUDE filter runs in the index search, which selects its entries once;
+				// a pre search applies it while reading its lists.
 				require.NotEmpty(t, search.IndexSearchScan.PreFilters)
 				require.True(t, opts.Select)
 				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
@@ -1043,12 +1044,11 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 					require.Zero(t, opts.ExactBlocks)
 					require.Zero(t, opts.ExactRows)
 				}
-				if tc.want == "iterative" {
-					require.Equal(t, tc.factor, opts.CandidateFactor)
-				} else {
-					require.Zero(t, opts.CandidateFactor)
-				}
+				require.Equal(t, tc.factor, opts.CandidateFactor)
 			} else {
+				if tc.filter == "category" && tc.want == "pre" {
+					require.NotEmpty(t, search.IndexSearchScan.PreFilters)
+				}
 				require.False(t, opts.Select)
 			}
 		})
