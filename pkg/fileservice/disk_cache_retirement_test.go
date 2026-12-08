@@ -16,10 +16,15 @@ package fileservice
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
@@ -117,4 +122,188 @@ func TestDiskCacheRetirementIntentFailureDoesNotMutateStorage(t *testing.T) {
 	t.Cleanup(v.Release)
 	require.NoError(t, f.Read(ctx, v))
 	require.Equal(t, "old", string(v.Entries[0].Data), "no delete can occur without durable retirement")
+}
+
+func TestDiskCacheRetirementRecoveryRequiresDirectorySync(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	var failSync atomic.Bool
+	var syncAttempts atomic.Int64
+	open := func(interval time.Duration) *DiskCache {
+		d, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{
+			retirementRetryInterval: interval,
+			retirementSyncDir: func(path string) error {
+				syncAttempts.Add(1)
+				if failSync.Load() {
+					return os.ErrPermission
+				}
+				return syncLocalDir(path)
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { d.Close(context.Background()) })
+		return d
+	}
+	const object = "nested/path/object"
+	d := open(time.Hour)
+	require.NoError(t, d.Update(ctx, &IOVector{FilePath: object, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}, false))
+	d.Flush(ctx)
+	path := d.pathForIOEntry(object, IOEntry{Size: 3})
+	key := d.objectKey(object)
+	require.FileExists(t, path)
+	failSync.Store(true)
+	require.NoError(t, d.DeletePaths(ctx, []string{object}))
+	d.Flush(ctx)
+	require.NoFileExists(t, path)
+	require.True(t, d.retirements.has(key))
+	d.Close(context.Background())
+
+	// The failed unlink sync is no longer in memory. The parent directory
+	// has disappeared too; an empty startup scan proves neither removal.
+	require.NoError(t, os.RemoveAll(filepath.Dir(path)))
+	before := syncAttempts.Load()
+	d = open(10 * time.Millisecond)
+	d.Flush(ctx)
+	require.True(t, d.loadComplete.Load())
+	require.Greater(t, syncAttempts.Load(), before)
+	require.True(t, d.retirements.has(key), "recovery must not forget an unsynced removal")
+	rel, err := d.retirements.relative(key)
+	require.NoError(t, err)
+	marker := filepath.Join(d.retirements.dir, retirementName(rel))
+	require.FileExists(t, marker)
+
+	failSync.Store(false)
+	require.Eventually(t, func() bool { return !d.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
+	require.NoFileExists(t, marker)
+}
+
+func TestDiskCacheRetirementRetriesIncompleteStartupScan(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	const object = "nested/path/object"
+	d, err := NewDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { d.Close(context.Background()) })
+	require.NoError(t, d.Update(ctx, &IOVector{FilePath: object, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}, false))
+	d.Flush(ctx)
+	path := d.pathForIOEntry(object, IOEntry{Size: 3})
+	key := d.objectKey(object)
+	shard := filepath.Join(root, diskCacheShard(object))
+	require.FileExists(t, path)
+	d.Close(context.Background())
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	var attempts atomic.Int64
+	reopened, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{
+		retirementRetryInterval: 10 * time.Millisecond,
+		loadWalkDir: func(root string, visit fs.WalkDirFunc) error {
+			return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+				if path == shard {
+					if err := visit(path, nil, os.ErrPermission); err != nil {
+						return err
+					}
+					return fs.SkipDir
+				}
+				return visit(path, entry, err)
+			})
+		},
+		retirementSyncDir: func(path string) error {
+			attempts.Add(1)
+			if failSync.Load() {
+				return os.ErrPermission
+			}
+			return syncLocalDir(path)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { reopened.Close(context.Background()) })
+	require.False(t, reopened.loadComplete.Load())
+	require.Empty(t, reopened.ranges.of(key))
+	require.FileExists(t, path, "the incomplete loader did not see the old extent")
+	require.NoError(t, reopened.DeletePaths(ctx, []string{object}))
+	reopened.Flush(ctx)
+	require.True(t, reopened.retirements.has(key))
+	require.Positive(t, attempts.Load())
+	read := &IOVector{FilePath: object, Entries: []IOEntry{{Size: 3}}}
+	defer read.Release()
+	require.NoError(t, reopened.Read(ctx, read))
+	require.False(t, read.Entries[0].done)
+
+	// No restart and no full reindex: a bounded retry proves the object's
+	// namespace after the transient failure, and later deletes also clear.
+	failSync.Store(false)
+	require.Eventually(t, func() bool { return !reopened.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
+	require.NoFileExists(t, path)
+	require.NoError(t, reopened.DeletePaths(ctx, []string{"never-cached"}))
+	reopened.Flush(ctx)
+	require.False(t, reopened.retirements.has(reopened.objectKey("never-cached")))
+	require.False(t, reopened.loadComplete.Load(), "retirement recovery does not rerun startup indexing")
+}
+
+func TestDiskCacheRetirementProofCannotClearLaterMutation(t *testing.T) {
+	root := t.TempDir()
+	r, err := openDiskRetirements(root)
+	require.NoError(t, err)
+	key := filepath.Join(root, "123", "object.mofscache")
+	release, err := r.begin([]string{key})
+	require.NoError(t, err)
+	release()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.cleaned(key, func(bool) (bool, error) {
+			close(entered)
+			<-resume
+			return true, nil
+		})
+	}()
+	waitClosed(t, entered, "retirement proof")
+	release, err = r.begin([]string{key})
+	require.NoError(t, err)
+	release()
+	unblock()
+	require.NoError(t, <-done)
+	require.True(t, r.has(key), "a proof from an older mutation cannot clear the new intent")
+	require.NoError(t, r.cleaned(key, func(bool) (bool, error) { return true, nil }))
+	require.False(t, r.has(key))
+}
+
+func TestIndexRetirementRecoveryRequiresDirectorySync(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	r, err := openDiskRetirements(root)
+	require.NoError(t, err)
+	key := filepath.Join(root, "123", "object"+cacheDirSuffix)
+	require.NoError(t, os.MkdirAll(key, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(key, "data"), []byte("old"), 0600))
+	release, err := r.begin([]string{key})
+	require.NoError(t, err)
+	release()
+	var failSync atomic.Bool
+	failSync.Store(true)
+	d, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{
+		dirEntries:              true,
+		retirementRetryInterval: 10 * time.Millisecond,
+		loadWalkDir: func(root string, visit fs.WalkDirFunc) error {
+			// Exact-path index proof does not depend on the full load.
+			return os.ErrPermission
+		},
+		retirementSyncDir: func(path string) error {
+			if failSync.Load() {
+				return os.ErrPermission
+			}
+			return syncLocalDir(path)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { d.Close(context.Background()) })
+	d.Flush(ctx)
+	require.False(t, d.loadComplete.Load())
+	require.NoDirExists(t, key)
+	require.True(t, d.retirements.has(key))
+	failSync.Store(false)
+	require.Eventually(t, func() bool { return !d.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
 }

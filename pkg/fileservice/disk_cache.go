@@ -95,9 +95,12 @@ type DiskCache struct {
 	}
 	hooks diskCacheHooks
 	// loadDeletes holds the objects deleted while the cache loads its files.
-	loadDeletes  loadDeletes
-	retirements  *diskRetirements
-	loadComplete atomic.Bool
+	loadDeletes         loadDeletes
+	retirements         *diskRetirements
+	loadComplete        atomic.Bool
+	retirementSyncDir   func(string) error
+	retirementRetryDone chan struct{}
+	loadWalkDir         func(string, fs.WalkDirFunc) error
 	// An LRU eviction unregisters a range before its publisher unlinks it.
 	pendingEvictions sync.Map
 }
@@ -160,6 +163,10 @@ type diskCacheOptions struct {
 	// openFilesMax is the most cache files kept open for later reads; 0 is
 	// DefaultDiskOpenFilesMax, and less keeps none.
 	openFilesMax int
+	// Test seams for startup and retirement failure paths.
+	retirementSyncDir       func(string) error
+	retirementRetryInterval time.Duration
+	loadWalkDir             func(string, fs.WalkDirFunc) error
 }
 
 func newDiskCache(
@@ -205,11 +212,14 @@ func newDiskCache(
 	}
 
 	ret = &DiskCache{
-		path:               path,
-		retirements:        retirements,
-		cacheDataAllocator: cacheDataAllocator,
-		perfCounterSets:    perfCounterSets,
-		fileSync:           func(file *os.File) error { return file.Sync() },
+		path:                path,
+		retirements:         retirements,
+		retirementSyncDir:   opts.retirementSyncDir,
+		retirementRetryDone: make(chan struct{}),
+		loadWalkDir:         opts.loadWalkDir,
+		cacheDataAllocator:  cacheDataAllocator,
+		perfCounterSets:     perfCounterSets,
+		fileSync:            func(file *os.File) error { return file.Sync() },
 
 		capacityFunc:      capacityFunc,
 		dirEntries:        opts.dirEntries,
@@ -217,6 +227,12 @@ func newDiskCache(
 		objectSplit:       opts.objectSplit,
 		memoryPrefetchMax: cmp.Or(opts.memoryPrefetchMax, DefaultDiskPrefetchMemoryMax),
 		preloads:          newPreloadUsage(),
+	}
+	if ret.retirementSyncDir == nil {
+		ret.retirementSyncDir = syncLocalDir
+	}
+	if ret.loadWalkDir == nil {
+		ret.loadWalkDir = filepath.WalkDir
 	}
 	ret.trash.limit.Store(-1)
 
@@ -286,6 +302,7 @@ func newDiskCache(
 	}
 
 	ret.joinDir()
+	go ret.retryRetirements(ret.pub.ctx, cmp.Or(opts.retirementRetryInterval, retirementRetryInterval))
 	if asyncLoad {
 		go runLoad()
 	} else {
@@ -395,7 +412,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 	d.loadDeletes.setLoading(true)
 	defer func() {
 		d.loadDeletes.setLoading(false)
-		if d.loadComplete.Load() {
+		if ctx.Err() == nil {
 			d.recoverRetirements()
 		}
 	}()
@@ -472,7 +489,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 	var numFiles, numCacheFiles, numTempFiles, numDeleted int
 
-	_ = filepath.WalkDir(d.path, func(path string, entry os.DirEntry, err error) error {
+	walkErr := d.loadWalkDir(d.path, func(path string, entry os.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return fs.SkipAll
 		}
@@ -557,7 +574,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 		d.indexLoadedDirs(ctx, dirs)
 	}
 	d.loadingDir("", 0)
-	d.loadComplete.Store(ctx.Err() == nil && !incomplete.Load())
+	d.loadComplete.Store(ctx.Err() == nil && walkErr == nil && !incomplete.Load())
 
 	logutil.Info("disk cache info loaded",
 		zap.Any("all files", numFiles),
@@ -1441,7 +1458,7 @@ func (d *DiskCache) finalizeFileTo(
 	if rangePath != "" && d.retirements.has(object) {
 		// A fresh range can atomically replace an old physical extent.
 		// Confirm the replacement before clearing the durable intent.
-		if err := syncRemovedCacheParents([]string{rangePath}); err != nil {
+		if err := d.syncRemovedCacheParent(rangePath); err != nil {
 			d.ranges.retire(rangePath, object)
 			return err
 		}
@@ -1555,7 +1572,7 @@ func (d *DiskCache) removeEvictedFile(path, object string, size int64) error {
 	if d.dirEntries && strings.HasSuffix(path, cacheDirSuffix) {
 		err := d.removeEvictedDir(path, size)
 		if err == nil && d.retirements.has(object) {
-			err = syncRemovedCacheParents([]string{path})
+			err = d.syncRemovedCacheParent(path)
 			if err != nil {
 				d.ranges.markStale(path, object)
 			}
@@ -1570,7 +1587,7 @@ func (d *DiskCache) removeEvictedFile(path, object string, size int64) error {
 		return err
 	}
 	if d.retirements.has(object) {
-		if err := syncRemovedCacheParents([]string{path}); err != nil {
+		if err := d.syncRemovedCacheParent(path); err != nil {
 			d.ranges.retire(path, object)
 			d.cache.Set(context.Background(), path, struct{}{}, size)
 			return err
@@ -1747,7 +1764,7 @@ func (d *DiskCache) removeRange(path, key string) error {
 		return err
 	}
 	if d.retirements.has(key) {
-		if err := syncRemovedCacheParents([]string{path}); err != nil {
+		if err := d.syncRemovedCacheParent(path); err != nil {
 			d.ranges.retire(path, key)
 			return err
 		}
@@ -1822,6 +1839,10 @@ func (d *DiskCache) Close(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	d.pub.seal()
+	select {
+	case <-d.retirementRetryDone:
+	case <-ctx.Done():
+	}
 	d.closePrefetches(ctx)
 	d.pub.close(ctx)
 	d.files.closeAll()
