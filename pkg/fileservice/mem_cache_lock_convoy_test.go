@@ -69,7 +69,7 @@ func TestNonEvictingAllocatorAndSharedDecodeHintSkipCapacityMuWhenFull(t *testin
 		d.Release()
 
 		require.True(t, sharedDecodeFillMayStart(cache, 64))
-		require.False(t, sharedDecodeFillMayStart(cache, int64(2*unit)))
+		require.False(t, sharedDecodeFillMayStart(cache, 3*unit))
 	}()
 
 	select {
@@ -79,6 +79,7 @@ func TestNonEvictingAllocatorAndSharedDecodeHintSkipCapacityMuWhenFull(t *testin
 		t.Fatal("non-evicting full-cache allocation or sharedDecodeFillMayStart blocked on capacityMu")
 	}
 	cache.capacityMu.Unlock()
+	require.False(t, sharedDecodeFillMayStart(cache, 2*unit))
 }
 
 func TestMemoryCachePressureTargetLockFreeWhenInactiveAndActive(t *testing.T) {

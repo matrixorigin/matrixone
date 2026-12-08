@@ -455,9 +455,23 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
 	capacity := m.cache.Capacity()
-	available := capacity - m.reservedBytes.Load()
-	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
+	if decodedSize > capacity {
 		return false
+	}
+	want := int64(m.BackingSize(int(decodedSize)))
+	if want > capacity {
+		return false
+	}
+	if want > capacity-m.reservedBytes.Load() {
+		// Before declining a new fill, let any publisher finish moving its
+		// reservation to the evictable FIFO budget.
+		m.capacityMu.Lock()
+		capacity = m.cache.Capacity()
+		available := capacity - m.reservedBytes.Load()
+		m.capacityMu.Unlock()
+		if want > available {
+			return false
+		}
 	}
 	_, pressureActive := memoryCachePressureTarget(capacity)
 	return !pressureActive

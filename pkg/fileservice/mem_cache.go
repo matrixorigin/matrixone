@@ -432,19 +432,17 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 
 	want := int64(bytes)
 	for {
-		if want <= m.cache.Capacity()-m.cache.Used()-m.reservedBytes.Load() {
-			m.capacityMu.Lock()
-			capacity := m.cache.Capacity()
-			used := m.cache.Used()
-			reserved := m.reservedBytes.Load()
-			if want <= capacity-used-reserved {
-				m.reservedBytes.Add(want)
-				m.backingBytes.Add(want)
-				m.capacityMu.Unlock()
-				return &memoryCacheReservation{cache: m, bytes: want}
-			}
+		// A publisher adds to FIFO Used before committing its reservation.
+		// Wait for the handoff before deciding whether to reclaim anything.
+		m.capacityMu.Lock()
+		target := m.cache.Capacity() - m.reservedBytes.Load() - want
+		if m.cache.Used() <= target {
+			m.reservedBytes.Add(want)
+			m.backingBytes.Add(want)
 			m.capacityMu.Unlock()
+			return &memoryCacheReservation{cache: m, bytes: want}
 		}
+		m.capacityMu.Unlock()
 
 		// Idle entries are already charged to reservedBytes but do not appear in
 		// FIFO Used(). Release them before evicting live cache entries.
@@ -452,9 +450,14 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 			continue
 		}
 
-		capacity := m.cache.Capacity()
-		target := capacity - m.reservedBytes.Load() - want
+		m.capacityMu.Lock()
+		target = m.cache.Capacity() - m.reservedBytes.Load() - want
+		used := m.cache.Used()
+		m.capacityMu.Unlock()
 
+		if used <= target {
+			continue
+		}
 		if target < 0 {
 			return nil
 		}

@@ -71,8 +71,9 @@ func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Conte
 	if data := m.popIdleCacheData(backing, hints); data != nil {
 		return prepareReusedCacheData(data, size, hints)
 	}
-	if int64(backing) > capacity-m.backingBytes.Load() ||
-		int64(backing) > capacity-m.cache.Used()-m.reservedBytes.Load() {
+	// Backing stays charged throughout publication. The FIFO-plus-reservation
+	// check below needs the guard because it could count the same buffer twice.
+	if int64(backing) > capacity-m.backingBytes.Load() {
 		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
 	}
 
