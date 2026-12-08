@@ -18,8 +18,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"runtime"
-	"strings"
 	"sync"
 
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -43,93 +41,18 @@ func newDefault(delta *Config) (allocator Allocator) {
 		allocator = decorateWithConfig(allocator, config)
 	}()
 
-	if config.Allocator == nil {
-		config.Allocator = ptrTo("mmap")
+	allocator = NewCAllocator()
+	if config.EnableMetrics != nil && *config.EnableMetrics {
+		allocator = NewMetricsAllocator(
+			allocator,
+			metric.MallocCounter.WithLabelValues("allocate"),
+			metric.MallocGauge.WithLabelValues("inuse"),
+			metric.MallocCounter.WithLabelValues("allocate-objects"),
+			metric.MallocGauge.WithLabelValues("inuse-objects"),
+			metric.OffHeapInuseGauge.WithLabelValues("default"),
+		)
 	}
-
-	switch strings.ToLower(*config.Allocator) {
-
-	case "c":
-		// c allocator
-		allocator = NewCAllocator()
-		if config.EnableMetrics != nil && *config.EnableMetrics {
-			allocator = NewMetricsAllocator(
-				allocator,
-				metric.MallocCounter.WithLabelValues("allocate"),
-				metric.MallocGauge.WithLabelValues("inuse"),
-				metric.MallocCounter.WithLabelValues("allocate-objects"),
-				metric.MallocGauge.WithLabelValues("inuse-objects"),
-				metric.OffHeapInuseGauge.WithLabelValues("default"),
-			)
-		}
-		return allocator
-
-	case "go":
-		// go sync.Pool allocator
-		return NewShardedAllocator(
-			runtime.GOMAXPROCS(0),
-			func() Allocator {
-				var ret Allocator
-				ret = NewClassAllocator(NewFixedSizeSyncPoolAllocator)
-				if config.EnableMetrics != nil && *config.EnableMetrics {
-					ret = NewMetricsAllocator(
-						ret,
-						metric.MallocCounter.WithLabelValues("allocate"),
-						metric.MallocGauge.WithLabelValues("inuse"),
-						metric.MallocCounter.WithLabelValues("allocate-objects"),
-						metric.MallocGauge.WithLabelValues("inuse-objects"),
-						metric.OffHeapInuseGauge.WithLabelValues("default"),
-					)
-				}
-				return ret
-			},
-		)
-
-	case "go-make":
-		// go make allocator
-		return NewShardedAllocator(
-			runtime.GOMAXPROCS(0),
-			func() Allocator {
-				var ret Allocator
-				ret = NewClassAllocator(NewFixedSizeMakeAllocator)
-				if config.EnableMetrics != nil && *config.EnableMetrics {
-					ret = NewMetricsAllocator(
-						ret,
-						metric.MallocCounter.WithLabelValues("allocate"),
-						metric.MallocGauge.WithLabelValues("inuse"),
-						metric.MallocCounter.WithLabelValues("allocate-objects"),
-						metric.MallocGauge.WithLabelValues("inuse-objects"),
-						metric.OffHeapInuseGauge.WithLabelValues("default"),
-					)
-				}
-				return ret
-			},
-		)
-
-	case "mmap":
-		// mmap allocator
-		return NewShardedAllocator(
-			runtime.GOMAXPROCS(0),
-			func() Allocator {
-				var ret Allocator
-				ret = NewClassAllocator(NewFixedSizeMmapAllocator)
-				if config.EnableMetrics != nil && *config.EnableMetrics {
-					ret = NewMetricsAllocator(
-						ret,
-						metric.MallocCounter.WithLabelValues("allocate"),
-						metric.MallocGauge.WithLabelValues("inuse"),
-						metric.MallocCounter.WithLabelValues("allocate-objects"),
-						metric.MallocGauge.WithLabelValues("inuse-objects"),
-						metric.OffHeapInuseGauge.WithLabelValues("default"),
-					)
-				}
-				return ret
-			},
-		)
-
-	default:
-		panic("unknown allocator: " + *config.Allocator)
-	}
+	return allocator
 }
 
 // DecorateWithDefaultConfig applies the standard checked-allocation and

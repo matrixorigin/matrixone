@@ -18,20 +18,18 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
-	"runtime"
+	"math/bits"
 	"slices"
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 type Packer struct {
-	buffer            []byte
-	bufferDeallocator malloc.Deallocator
-	fixed             bool
-	overflow          bool
+	buffer   []byte
+	fixed    bool
+	overflow bool
 }
 
 const defaultPackerSize = uint64(4096)
@@ -40,23 +38,32 @@ var ErrPackerCapacity = moerr.NewInternalErrorNoCtx(
 	"packer fixed buffer capacity exceeded",
 )
 
-var packerAllocator = malloc.NewShardedAllocator(
-	runtime.GOMAXPROCS(0),
-	func() malloc.Allocator {
-		return malloc.NewClassAllocator(
-			malloc.NewFixedSizeSyncPoolAllocator,
-		)
-	},
-)
-
 func NewPacker() *Packer {
 	return NewPackerWithSize(defaultPackerSize)
 }
 
-// PackerAllocationSize returns the backing size-class allocation made by a
-// packer request of size bytes.
+// PackerAllocationSize returns the capacity a packer allocates for a request of
+// size bytes: the next power of two.
 func PackerAllocationSize(size uint64) (uint64, bool) {
-	return malloc.ClassAllocationSize(size)
+	if size == 0 {
+		return 0, false
+	}
+	if bits.OnesCount64(size) == 1 {
+		return size, true
+	}
+	shift := bits.Len64(size)
+	if shift >= 63 {
+		return 0, false
+	}
+	return uint64(1) << shift, true
+}
+
+func newPackerBuffer(size uint64) []byte {
+	capacity, ok := PackerAllocationSize(size)
+	if !ok {
+		panic(moerr.NewInternalErrorNoCtxf("cannot allocate a %d-byte packer buffer", size))
+	}
+	return make([]byte, 0, capacity)
 }
 
 // DefaultPackerCapacity returns the backing capacity retained by NewPacker.
@@ -90,13 +97,8 @@ func PackerCapacityUpperBound(maxLength, maxAppend uint64) (uint64, bool) {
 }
 
 func NewPackerWithSize(size uint64) *Packer {
-	bs, dec, err := packerAllocator.Allocate(size, malloc.NoClear)
-	if err != nil {
-		panic(err)
-	}
 	return &Packer{
-		buffer:            bs[:0],
-		bufferDeallocator: dec,
+		buffer: newPackerBuffer(size),
 	}
 }
 
@@ -122,9 +124,6 @@ func NewPackerArrayWithSize(length int, size uint64) []*Packer {
 }
 
 func (p *Packer) Close() {
-	if p.bufferDeallocator != nil {
-		p.bufferDeallocator.Deallocate()
-	}
 	*p = Packer{}
 }
 
@@ -146,17 +145,9 @@ func (p *Packer) ensureSizeSlow(n int) {
 		p.overflow = true
 		return
 	}
-	newBuffer, newDec, err := packerAllocator.Allocate(uint64(cap(p.buffer)+n), malloc.NoClear)
-	if err != nil {
-		panic(err)
-	}
-	newBuffer = newBuffer[:len(p.buffer)]
+	newBuffer := newPackerBuffer(uint64(cap(p.buffer) + n))[:len(p.buffer)]
 	copy(newBuffer, p.buffer)
-	if p.bufferDeallocator != nil {
-		p.bufferDeallocator.Deallocate()
-	}
 	p.buffer = newBuffer
-	p.bufferDeallocator = newDec
 }
 
 func (p *Packer) putByte(b byte) {

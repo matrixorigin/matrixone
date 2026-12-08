@@ -25,9 +25,6 @@ import (
 type Config struct {
 	// !! REMEMBER TO CHANGE patchConfig WHEN ADDING FIELDS
 
-	// Allocator controls which allocator to use
-	Allocator *string `toml:"allocator"`
-
 	// CheckFraction controls the fraction of checked deallocations
 	// On average, 1 / fraction of deallocations will be checked for double free or missing free
 	CheckFraction *uint32 `toml:"check-fraction"`
@@ -101,10 +98,6 @@ func patchConfig(config Config, delta Config) Config {
 	if delta.FullStackFraction != nil {
 		config.FullStackFraction = delta.FullStackFraction
 		logutil.Info("malloc set config", zap.Any("FullStackFraction", *delta.FullStackFraction))
-	}
-	if delta.Allocator != nil {
-		config.Allocator = delta.Allocator
-		logutil.Info("malloc set config", zap.Any("Allocator", *delta.Allocator))
 	}
 	if delta.HashmapSoftLimit != nil {
 		config.HashmapSoftLimit = delta.HashmapSoftLimit

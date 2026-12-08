@@ -22,22 +22,6 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
-const (
-	// 1/freezeFraction of allocations may be frozen to detect wrong mutation such as mutating the memory cache objects
-	freezeFraction = 100
-)
-
-func decorateAllocator(allocator malloc.Allocator) malloc.Allocator {
-	// freeze randomly to detect wrong mutation
-	// this makes the allocator randomly freezable, whether to freeze is decided by the callers of Allocate method
-	allocator = malloc.NewRandomAllocator(
-		allocator,
-		malloc.NewReadOnlyAllocator(allocator),
-		freezeFraction,
-	)
-	return allocator
-}
-
 // newMemoryCacheAllocator creates one dedicated Memory Cache allocator. Memory
 // caches must not silently fall back: admission uses its size classes and its
 // isolated resource statistics are the source of fragmentation metrics.
@@ -84,7 +68,5 @@ var ioAllocator = sync.OnceValue(func() malloc.Allocator {
 		metric.MallocGauge.WithLabelValues("io-inuse-objects"),
 		metric.OffHeapInuseGauge.WithLabelValues("io"),
 	)
-	// decorate
-	allocator = decorateAllocator(allocator)
 	return allocator
 })

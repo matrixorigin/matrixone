@@ -12,37 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux && cgo
+//go:build !mo_jemalloc
 
 package malloc
 
-/*
-#cgo LDFLAGS: -ldl
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stddef.h>
-
-typedef int (*mo_malloc_trim_fn)(size_t);
-
-static int mo_malloc_trim_available(void) {
-	return dlsym(RTLD_DEFAULT, "malloc_trim") != NULL;
-}
-
-static int
-mo_malloc_trim(void) {
-	mo_malloc_trim_fn trim = (mo_malloc_trim_fn)dlsym(RTLD_DEFAULT, "malloc_trim");
-	if (trim == NULL) {
-		return 0;
-	}
-	return trim(0);
-}
-*/
-import "C"
-
-func canTrimCAllocator() bool {
-	return C.mo_malloc_trim_available() != 0
-}
-
-func trimCAllocator() bool {
-	return C.mo_malloc_trim() != 0
-}
+// NativeBackend names the allocator behind CAllocator and SimpleCAllocator:
+// the C library's malloc. Build with MO_MALLOC=jemalloc (tag mo_jemalloc) to
+// use jemalloc instead.
+const NativeBackend = "libc"

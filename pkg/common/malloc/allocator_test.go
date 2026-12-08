@@ -39,10 +39,6 @@ func testAllocator(
 					t.Fatalf("allocation length: got %d, want %d", len(slice), i)
 				}
 				testAllocationContents(t, slice)
-				var freeze Freezer
-				if dec.As(&freeze) {
-					freeze.Freeze()
-				}
 			}()
 		}
 	})
