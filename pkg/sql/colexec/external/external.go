@@ -134,7 +134,7 @@ func (external *External) MemoryInputSchema() ([]types.Type, bool) {
 	schema := make([]types.Type, len(external.Es.Attrs))
 	for i := range schema {
 		typ := &external.Es.Cols[i].Typ
-		schema[i] = makeType(typ, parallelLoad && !(param.EnumAsOrdinal && typ.Id == int32(types.T_enum)))
+		schema[i] = makeType(typ, parallelLoad && !readsStoredEnumSet(param, typ))
 	}
 	return schema, true
 }
@@ -303,7 +303,7 @@ func (external *External) Prepare(proc *process.Process) error {
 		//alloc space for vector
 		for i := range param.Attrs {
 			colType := &param.Cols[i].Typ
-			typ := makeType(colType, flag && !(param.Extern.EnumAsOrdinal && colType.Id == int32(types.T_enum)))
+			typ := makeType(colType, flag && !readsStoredEnumSet(param.Extern, colType))
 			external.ctr.buf.Vecs[i] = vector.NewOffHeapVecWithType(typ)
 		}
 	}
@@ -787,15 +787,17 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 	for idx, col := range cols {
 		field := fields[idx]
 		id := types.T(col.Typ.Id)
+		isSet := types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+		storedSet := param.SetAsBitmap && isSet
 		// T_bit carries raw bytes (parsed byte-by-byte, not as text), so
 		// whitespace bytes are data and must not be trimmed.
-		if id != types.T_char && id != types.T_varchar && id != types.T_json &&
+		if !isSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
 			id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
 			id != types.T_bit && id != types.T_enum {
 			field.Val = strings.TrimSpace(field.Val)
 		}
 		isNullOrEmpty := field.IsNull || (getNullFlag(param.NullMap, col.Name, field.Val))
-		if id != types.T_char && id != types.T_varchar &&
+		if !isSet && id != types.T_char && id != types.T_varchar &&
 			id != types.T_binary && id != types.T_varbinary && id != types.T_json && id != types.T_blob && id != types.T_text && id != types.T_datalink && id != types.T_enum {
 			isNullOrEmpty = isNullOrEmpty || len(field.Val) == 0
 		}
@@ -899,9 +901,8 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 				}
 			}
 		case types.T_uint64:
-			if len(col.Typ.Enumvalues) > 0 {
-				// SET column: validate as set member name or numeric bitmap
-				_, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
+			if isSet {
+				_, err := parseExternalSet(&col.Typ, field.Val, storedSet)
 				if err != nil {
 					return false
 				}
@@ -1053,6 +1054,12 @@ func makeType(typ *plan.Type, flag bool) types.Type {
 		return types.New(types.T_varchar, 0, 0)
 	}
 	return vector.ProtoTypeToType(*typ)
+}
+
+func readsStoredEnumSet(param *tree.ExternParam, typ *plan.Type) bool {
+	id := types.T(typ.Id)
+	return (param.EnumAsOrdinal && id == types.T_enum) ||
+		(param.SetAsBitmap && types.IsSetType(id, typ.Enumvalues, typ.EnumCollation))
 }
 
 // isDirectParallelLoadType identifies types that must be decoded by the
@@ -1550,12 +1557,14 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 	field := getFieldFromLine(line, colName, colId, param, fieldIdx)
 	id := types.T(col.Typ.Id)
+	isSet := types.IsSetType(id, col.Typ.Enumvalues, col.Typ.EnumCollation)
+	storedSet := param.Extern.SetAsBitmap && isSet
 	loadDataNonStrictAdjustments := shouldApplyLoadDataNonStrictAdjustments(param)
 	trimSpace := false
 	// T_bit carries raw bytes (parsed byte-by-byte, not as text), so whitespace
 	// bytes are data and must not be trimmed (a whitespace-only bit value would
 	// otherwise even be converted to NULL below).
-	if id != types.T_char && id != types.T_varchar && id != types.T_json &&
+	if !isSet && id != types.T_char && id != types.T_varchar && id != types.T_json &&
 		id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
 		id != types.T_bit && id != types.T_enum {
 		field.Val = strings.TrimSpace(field.Val)
@@ -1572,11 +1581,19 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 	mappedNull := getNullFlag(param.Extern.NullMap, colName, field.Val)
 	isNullOrEmpty := field.IsNull || mappedNull
-	emptyNumericField := len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
-	if emptyNumericField {
-		field.Val = "0"
-		isNullOrEmpty = false
-	} else if trimSpace && len(field.Val) == 0 && !isNullOrEmpty {
+	if !isSet {
+		emptyNumericField := len(field.Val) == 0 && !field.IsNull && !mappedNull && shouldLoadEmptyNumericAsZero(param, id)
+		if emptyNumericField {
+			field.Val = "0"
+			isNullOrEmpty = false
+		} else if trimSpace && len(field.Val) == 0 && !isNullOrEmpty {
+			isNullOrEmpty = true
+		}
+	} else if len(field.Val) == 0 && !isNullOrEmpty && !storedSet &&
+		col.Typ.EnumCollation == types.EnumCollationLegacy && !shouldLoadEmptyNumericAsZero(param, id) {
+		// Released SET columns used the numeric reader, which treated an empty
+		// serial field as NULL unless the load requested zero filling. Explicit
+		// checkpoint bitmaps are validated separately.
 		isNullOrEmpty = true
 	}
 	if isNullOrEmpty {
@@ -1584,7 +1601,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 	}
 
 	var temporalValue loadDataTemporalValue
-	if loadDataNonStrictAdjustments {
+	if loadDataNonStrictAdjustments && !isSet {
 		switch {
 		case isLoadNumericAdjustedValueType(id):
 			if !field.HasStringQuote {
@@ -1606,7 +1623,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 		return moerr.NewInternalErrorf(param.Ctx, "Data too long for column '%s' at row %d", colName, rowIdx+1)
 	}
 
-	if param.ParallelLoad && !isDirectParallelLoadType(id) && !(param.Extern.EnumAsOrdinal && id == types.T_enum) {
+	if param.ParallelLoad && !isDirectParallelLoadType(id) && !readsStoredEnumSet(param.Extern, &col.Typ) {
 		err := vector.AppendBytes(vec, []byte(field.Val), false, mp)
 		if err != nil {
 			return err
@@ -1782,9 +1799,8 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 			}
 		}
 	case types.T_uint64:
-		if len(col.Typ.Enumvalues) > 0 {
-			// SET column: parse member names or numeric bitmap
-			d, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
+		if isSet {
+			d, err := parseExternalSet(&col.Typ, field.Val, storedSet)
 			if err != nil {
 				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
 				return err
@@ -2153,4 +2169,15 @@ func parseExternalEnum(members types.EnumMembers, value string, identity uint32,
 		return types.Enum(number), nil
 	}
 	return members.ParseCollated(value, identity)
+}
+
+func parseExternalSet(typ *plan.Type, value string, asBitmap bool) (uint64, error) {
+	if asBitmap {
+		bits, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return 0, moerr.NewInvalidInputNoCtxf("invalid stored SET bitmap %q", value)
+		}
+		return types.ParseSetValue(typ.Enumvalues, bits, typ.EnumCollation)
+	}
+	return types.ParseSet(typ.Enumvalues, value, typ.EnumCollation)
 }

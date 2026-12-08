@@ -842,29 +842,43 @@ func TestSetDisplayValueToJSONUsesJSONQuoteInPlannerCasts(t *testing.T) {
 	require.Equal(t, "json_quote", expr.GetF().Func.ObjName)
 }
 
-func TestSetDisplayValueNumericCastUsesStoredBitmap(t *testing.T) {
-	raw := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 2,
-		}},
-	}
-	displayExpr, err := makeEnumOrSetDisplayValue(NewMockCompilerContext(true).GetContext(), raw)
-	require.NoError(t, err)
-
-	for _, target := range []plan.Type{
-		{Id: int32(types.T_int64)},
-		{Id: int32(types.T_uint64)},
+func TestMySQLSpecialDisplayNumericCastUsesStorage(t *testing.T) {
+	for _, source := range []plan.Type{
+		{Id: int32(types.T_uint64), Enumvalues: ",a"},
+		{Id: int32(types.T_enum), Enumvalues: ",a"},
 	} {
-		got, rewritten, err := rewriteMySQLSpecialTypeDisplayCast(
-			NewMockCompilerContext(true).GetContext(), displayExpr, target,
-		)
+		raw := &plan.Expr{
+			Typ: source,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: 1,
+				ColPos: 2,
+			}},
+		}
+		displayExpr, err := makeEnumOrSetDisplayValue(NewMockCompilerContext(true).GetContext(), raw)
 		require.NoError(t, err)
-		require.False(t, rewritten)
-		require.Equal(t, raw.GetCol(), got.GetCol())
-		require.Empty(t, got.Typ.Enumvalues)
-		require.NotSame(t, raw, got)
+		for _, target := range []plan.Type{
+			{Id: int32(types.T_int64)},
+			{Id: int32(types.T_uint64)},
+			{Id: int32(types.T_float32)},
+			{Id: int32(types.T_float64)},
+			{Id: int32(types.T_decimal64), Width: 10, Scale: 2},
+			{Id: int32(types.T_decimal128), Width: 30, Scale: 2},
+			{Id: int32(types.T_bit), Width: 8},
+		} {
+			got, rewritten, err := rewriteMySQLSpecialTypeDisplayCast(
+				NewMockCompilerContext(true).GetContext(), displayExpr, target,
+			)
+			require.NoError(t, err)
+			require.False(t, rewritten)
+			if source.Id == int32(types.T_enum) && target.Id == int32(types.T_bit) {
+				require.Equal(t, raw.GetCol(), got.GetF().Args[0].GetCol())
+				require.Equal(t, int32(types.T_uint64), got.Typ.Id)
+			} else {
+				require.Equal(t, raw.GetCol(), got.GetCol())
+				require.Equal(t, source.Id, got.Typ.Id)
+			}
+			require.NotSame(t, raw, got)
+		}
 	}
 }
 

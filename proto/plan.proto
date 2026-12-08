@@ -43,7 +43,7 @@ message Type {
   // SQL coercibility uses ranks 0 to 6, including zero for explicit COLLATE.
   // Keep the wire representation shared with main.
   uint32 collation_coercibility = 10;
-  // ENUM member-assignment identity; zero retains legacy lookup.
+  // ENUM/SET member-assignment identity; zero retains released lookup.
   uint32 enum_collation = 15;
 }
 

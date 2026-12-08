@@ -29,7 +29,7 @@ show create table set01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set01  ¦  CREATE TABLE `set01` (
   `id` int NOT NULL,
-  `colors` set('red','green','blue') DEFAULT NULL,
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc set01;
@@ -121,7 +121,7 @@ show create table set_idx;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set_idx  ¦  CREATE TABLE `set_idx` (
   `id` int NOT NULL,
-  `colors` set('red','green','blue') DEFAULT NULL,
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_colors` (`colors`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -160,7 +160,7 @@ create table set02 as select colors from set01;
 show create table set02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set02  ¦  CREATE TABLE `set02` (
-  `colors` set('red','green','blue') DEFAULT NULL
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set02 order by colors;
 ➤ colors[12,-1,0]  𝄀
@@ -181,7 +181,7 @@ show create table set03;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set03  ¦  CREATE TABLE `set03` (
   `id` int NOT NULL,
-  `tags` set('x','y') NOT NULL DEFAULT 'x',
+  `tags` set('x','y') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'x',
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set03 order by id;
@@ -193,7 +193,7 @@ drop table if exists set_modify;
 create table set_modify (id int primary key, tags set('a','b','c'));
 insert into set_modify values (1, 'a,c'), (2, 'b');
 alter table set_modify modify column tags set('a','b');
-internal error: convert to MySQL set failed: item a,c is not in set [a,b]
+internal error: convert to MySQL set failed: item "c" is not in set [a,b]
 drop table set_modify;
 drop table if exists set_modify2;
 create table set_modify2 (id int primary key, tags set('a','b'));
@@ -233,4 +233,32 @@ internal error: convert to MySQL set failed: item red,yellow is not in set [red,
 select * from set_load_err;
 ➤ id[4,32,0]  ¦  colors[12,-1,0]
 drop table set_load_err;
+drop table if exists set_assignment_domain;
+create table set_assignment_domain (
+id int primary key,
+s set('a','b','c'),
+source_set set('c','b','a'),
+key idx_s(s)
+);
+insert into set_assignment_domain values (1,'a','c');
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s='b,c';
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+➤ s[12,-1,0]  ¦  cast(s as unsigned)[-5,64,0]  𝄀
+b,c  ¦  6
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=source_set;
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+➤ s[12,-1,0]  ¦  cast(s as unsigned)[-5,64,0]  𝄀
+c  ¦  4
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=if(id=1,source_set,source_set);
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+➤ s[12,-1,0]  ¦  cast(s as unsigned)[-5,64,0]  𝄀
+c  ¦  4
+select id from set_assignment_domain force index(idx_s) where s='c';
+➤ id[4,32,0]  𝄀
+1
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=5;
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+➤ s[12,-1,0]  ¦  cast(s as unsigned)[-5,64,0]  𝄀
+a,c  ¦  5
+drop table set_assignment_domain;
 drop table set01;

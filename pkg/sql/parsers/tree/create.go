@@ -972,7 +972,7 @@ func InheritedEnumSetTypes(table *planpb.TableDef) map[string]planpb.Type {
 	var inherited map[string]planpb.Type
 	for _, col := range table.GetCols() {
 		if col != nil && !col.Hidden && (col.Typ.Id == int32(types.T_enum) ||
-			(col.Typ.Id == int32(types.T_uint64) && col.Typ.Enumvalues != "")) {
+			types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation)) {
 			if inherited == nil {
 				inherited = make(map[string]planpb.Type)
 			}

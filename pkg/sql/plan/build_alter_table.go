@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -796,7 +797,22 @@ func storageAgnosticType(
 	nCol *tree.ColumnTableDef,
 	oCol *ColDef,
 ) (ok bool, err error) {
-
+	oTy := oCol.Typ
+	if oTy.Id != int32(types.T_varchar) && oTy.Id != int32(types.T_char) {
+		return false, nil
+	}
+	// Only character types can qualify for an in-place width increase. Leave
+	// all other type validation to the COPY planner, which has the effective
+	// column and table collation available.
+	astType, isBuiltin := nCol.Type.(*tree.T)
+	if !isBuiltin {
+		return false, nil
+	}
+	switch defines.MysqlType(astType.InternalType.Oid) {
+	case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_VARCHAR:
+	default:
+		return false, nil
+	}
 	nTy, err := getTypeFromAst(ctx, nCol.Type)
 	if err != nil {
 		return
@@ -804,8 +820,6 @@ func storageAgnosticType(
 	if err = applyColumnAttributesToType(ctx, &nTy, nCol.Attributes); err != nil {
 		return
 	}
-
-	oTy := oCol.Typ
 
 	if nTy.Id != int32(types.T_varchar) && nTy.Id != int32(types.T_char) {
 		return

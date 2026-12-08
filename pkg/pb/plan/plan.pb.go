@@ -1456,7 +1456,7 @@ type Type struct {
 	// SQL coercibility uses ranks 0 to 6, including zero for explicit COLLATE.
 	// Keep the wire representation shared with main.
 	CollationCoercibility uint32 `protobuf:"varint,10,opt,name=collation_coercibility,json=collationCoercibility,proto3" json:"collation_coercibility,omitempty"`
-	// ENUM member-assignment identity; zero retains legacy lookup.
+	// ENUM/SET member-assignment identity; zero retains released lookup.
 	EnumCollation        uint32   `protobuf:"varint,15,opt,name=enum_collation,json=enumCollation,proto3" json:"enum_collation,omitempty"`
 	XXX_NoUnkeyedLiteral struct{} `json:"-"`
 	XXX_unrecognized     []byte   `json:"-"`

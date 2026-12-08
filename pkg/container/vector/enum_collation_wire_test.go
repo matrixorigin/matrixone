@@ -39,6 +39,12 @@ func TestTextAndEnumTypeWireDomains(t *testing.T) {
 	got := TypeToProtoType(native)
 	require.Equal(t, wire.EnumEncoding, got.EnumEncoding)
 	require.Equal(t, wire.EnumCollation, got.EnumCollation)
+	for _, id := range []uint32{0, types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI} {
+		wire := plan.Type{Id: int32(types.T_uint64), EnumCollation: id}
+		native := ProtoTypeToType(wire)
+		require.Equal(t, id, native.GetEnumCollation())
+		require.Equal(t, id, TypeToProtoType(native).EnumCollation)
+	}
 }
 
 func TestProtoVectorEnumCollationAdmission(t *testing.T) {
@@ -59,7 +65,19 @@ func TestProtoVectorEnumCollationAdmission(t *testing.T) {
 	wire.Type.Id = int32(types.T_int32)
 	wire.Type.EnumCollation = 2
 	_, err = ProtoVectorToVector(wire)
-	require.ErrorContains(t, err, "non-ENUM vector")
+	require.ErrorContains(t, err, "incompatible vector")
+	wire.Type.Id = int32(types.T_uint64)
+	for _, id := range []uint32{0, 2, 3} {
+		wire.Type.EnumCollation = id
+		decoded, err := ProtoVectorToVector(wire)
+		require.NoError(t, err)
+		require.Equal(t, id, decoded.GetType().GetEnumCollation())
+	}
+	for _, id := range []uint32{1, 255, 256} {
+		wire.Type.EnumCollation = id
+		_, err := ProtoVectorToVector(wire)
+		require.Error(t, err)
+	}
 	wire.Type.Id = int32(types.T_enum)
 	wire.Type.EnumCollation = 0
 	wire.Type.EnumEncoding = 256

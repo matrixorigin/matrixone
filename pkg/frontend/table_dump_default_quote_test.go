@@ -87,30 +87,30 @@ func TestTableDumpEnumIdentity(t *testing.T) {
 		version int
 	}{
 		{legacy, tableDumpFormatVersion}, {framed, tableDumpFormatVersion},
-		{binary, tableDumpEnumVersion}, {ci, tableDumpEnumVersion},
+		{binary, tableDumpDomainVersion}, {ci, tableDumpDomainVersion},
 	} {
 		require.Equal(t, tc.version, tableDumpVersion(tc.table))
 	}
 
-	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpEnumVersion)
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpDomainVersion)
 	require.NoError(t, err)
-	framedHash, err := tableSchemaHashForVersion(framed, tableDumpEnumVersion)
+	framedHash, err := tableSchemaHashForVersion(framed, tableDumpDomainVersion)
 	require.NoError(t, err)
 	require.Equal(t, legacyHash, framedHash, "equivalent member definitions must not depend on encoding")
-	binaryHash, err := tableSchemaHashForVersion(binary, tableDumpEnumVersion)
+	binaryHash, err := tableSchemaHashForVersion(binary, tableDumpDomainVersion)
 	require.NoError(t, err)
-	ciHash, err := tableSchemaHashForVersion(ci, tableDumpEnumVersion)
+	ciHash, err := tableSchemaHashForVersion(ci, tableDumpDomainVersion)
 	require.NoError(t, err)
 	require.NotEqual(t, binaryHash, ciHash, "a different assignment identity must not admit the same archive")
 	reversed := makeTable("2#1:b1:a", types.EnumEncodingFramed, types.EnumCollationUTF8Bin)
-	reversedHash, err := tableSchemaHashForVersion(reversed, tableDumpEnumVersion)
+	reversedHash, err := tableSchemaHashForVersion(reversed, tableDumpDomainVersion)
 	require.NoError(t, err)
 	require.NotEqual(t, binaryHash, reversedHash, "a different ordinal mapping must not admit the same archive")
 
 	require.ErrorContains(t, validateTableDumpSchema(binary, tableDumpFormatVersion), "explicit ENUM collation")
-	require.NoError(t, validateTableDumpSchema(binary, tableDumpEnumVersion))
+	require.NoError(t, validateTableDumpSchema(binary, tableDumpDomainVersion))
 	malformed := makeTable("2#1:a", types.EnumEncodingFramed, types.EnumCollationUTF8Bin)
-	_, err = tableSchemaHashForVersion(malformed, tableDumpEnumVersion)
+	_, err = tableSchemaHashForVersion(malformed, tableDumpDomainVersion)
 	require.Error(t, err)
 }
 
@@ -132,4 +132,40 @@ func TestTableDumpSetHashPreserves42(t *testing.T) {
 			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(legacySQL))), got)
 		})
 	}
+}
+
+func TestTableDumpSetIdentity(t *testing.T) {
+	makeTable := func(values string, collation uint32) *plan.TableDef {
+		return &plan.TableDef{Name: "source", Cols: []*plan.ColDef{{
+			Name: "s", Default: &plan.Default{NullAbility: true},
+			Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: values, EnumCollation: collation},
+		}}}
+	}
+	legacy := makeTable("a,b", types.EnumCollationLegacy)
+	binary := makeTable("a,b", types.EnumCollationUTF8Bin)
+	upper := makeTable("A,B", types.EnumCollationUTF8Bin)
+	reversed := makeTable("b,a", types.EnumCollationUTF8Bin)
+	ci := makeTable("a,b", types.EnumCollationGeneralCI)
+	empty := makeTable("", types.EnumCollationUTF8Bin)
+	ordinary := makeTable("", types.EnumCollationLegacy)
+	require.Equal(t, tableDumpFormatVersion, tableDumpVersion(legacy))
+	require.Equal(t, tableDumpFormatVersion, tableDumpVersion(ordinary))
+	for _, table := range []*plan.TableDef{binary, upper, reversed, ci, empty} {
+		require.Equal(t, tableDumpDomainVersion, tableDumpVersion(table))
+		require.ErrorContains(t, validateTableDumpSchema(table, tableDumpFormatVersion), "explicit SET collation")
+	}
+	require.NoError(t, validateTableDumpSchema(legacy, tableDumpFormatVersion))
+
+	binaryHash, err := tableSchemaHashForVersion(binary, tableDumpDomainVersion)
+	require.NoError(t, err)
+	for _, table := range []*plan.TableDef{legacy, upper, reversed, ci} {
+		hash, err := tableSchemaHashForVersion(table, tableDumpDomainVersion)
+		require.NoError(t, err)
+		require.NotEqual(t, binaryHash, hash)
+	}
+	emptyHash, err := tableSchemaHashForVersion(empty, tableDumpDomainVersion)
+	require.NoError(t, err)
+	uintHash, err := tableSchemaHashForVersion(ordinary, tableDumpDomainVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, emptyHash, uintHash, "a singleton empty SET is not a plain uint64")
 }

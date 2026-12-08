@@ -97,7 +97,7 @@ func enumDefaultForTable(ctx CompilerContext, table *plan.TableDef) (enumDDLDefa
 
 func getTableDDLColumnType(ctx CompilerContext, col *tree.ColumnTableDef, table *plan.TableDef) (plan.Type, error) {
 	decl, ok := col.Type.(*tree.T)
-	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
+	if !ok || (decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) && decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_SET)) {
 		return getTypeFromAst(ctx.GetContext(), col.Type)
 	}
 	fallback, err := enumDefaultForTable(ctx, table)
@@ -111,14 +111,25 @@ func getTableDDLColumnType(ctx CompilerContext, col *tree.ColumnTableDef, table 
 // its domain from the catalog and does not enter this path.
 func getDDLColumnType(ctx context.Context, col *tree.ColumnTableDef, fallback enumDDLDefault) (plan.Type, error) {
 	decl, ok := col.Type.(*tree.T)
-	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
+	if !ok || (decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) && decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_SET)) {
 		return getTypeFromAst(ctx, col.Type)
 	}
 	identity, err := resolveEnumColumnCollation(ctx, col.Attributes, fallback)
 	if err != nil {
 		return plan.Type{}, err
 	}
-	return makeEnumType(ctx, decl.InternalType.EnumValues, identity)
+	if decl.InternalType.Oid == uint32(defines.MYSQL_TYPE_ENUM) {
+		return makeEnumType(ctx, decl.InternalType.EnumValues, identity)
+	}
+	return makeSetType(decl.InternalType.EnumValues, identity)
+}
+
+func makeSetType(members []string, identity uint32) (plan.Type, error) {
+	values, err := types.NormalizeSetValues(members, identity)
+	if err != nil {
+		return plan.Type{}, err
+	}
+	return plan.Type{Id: int32(types.T_uint64), Enumvalues: strings.Join(values, ","), EnumCollation: identity}, nil
 }
 
 func makeEnumType(ctx context.Context, members []string, identity uint32) (plan.Type, error) {
@@ -208,7 +219,7 @@ func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribut
 		case *tree.AttributeCharset:
 			charsetSpecified = true
 			if !enumUTF8Charset(opt.Charset) {
-				return 0, moerr.NewNotSupportedf(ctx, "ENUM CHARACTER SET %s", opt.Charset)
+				return 0, moerr.NewNotSupportedf(ctx, "ENUM/SET CHARACTER SET %s", opt.Charset)
 			}
 		case *tree.AttributeCollate:
 			collationSpecified = true
@@ -221,7 +232,7 @@ func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribut
 			// table default. 4.2 advertises utf8mb4_bin as its default.
 			collation = "utf8mb4_bin"
 		} else if fallback.charset != "" && !enumUTF8Charset(fallback.charset) {
-			return 0, moerr.NewNotSupportedf(ctx, "ENUM CHARACTER SET %s", fallback.charset)
+			return 0, moerr.NewNotSupportedf(ctx, "ENUM/SET CHARACTER SET %s", fallback.charset)
 		} else {
 			collation = fallback.collation
 		}
@@ -236,7 +247,7 @@ func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribut
 	case "utf8_general_ci", "utf8mb4_general_ci":
 		return types.EnumCollationGeneralCI, nil
 	default:
-		return 0, moerr.NewNotSupportedf(ctx, "ENUM collation %s", collation)
+		return 0, moerr.NewNotSupportedf(ctx, "ENUM/SET collation %s", collation)
 	}
 }
 

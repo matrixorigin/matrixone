@@ -145,6 +145,29 @@ func TestEnumTypeEncodingRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetTypeCollationRoundTrip(t *testing.T) {
+	for _, identity := range []uint32{0, EnumCollationUTF8Bin, EnumCollationGeneralCI} {
+		typ := T_uint64.ToType()
+		typ.SetEnumCollation(identity)
+		encoded, err := typ.Marshal()
+		require.NoError(t, err)
+		var decoded Type
+		require.NoError(t, decoded.Unmarshal(encoded))
+		require.Equal(t, typ, decoded)
+		require.Equal(t, typ, DecodeType(EncodeType(&typ)))
+	}
+	typ := T_uint64.ToType()
+	typ.SetEnumCollation(255)
+	_, err := typ.Marshal()
+	require.Error(t, err)
+	valid := T_uint64.ToType()
+	encoded, err := valid.Marshal()
+	require.NoError(t, err)
+	binary.BigEndian.PutUint16(encoded[2:4], 256)
+	var decoded Type
+	require.Error(t, decoded.Unmarshal(encoded))
+}
+
 func FuzzEnumMemberEncoding(f *testing.F) {
 	f.Add("a,b", "c")
 	f.Add("", "")

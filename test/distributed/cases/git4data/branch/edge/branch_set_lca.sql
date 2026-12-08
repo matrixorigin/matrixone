@@ -62,8 +62,7 @@ data branch merge empty_member_src into empty_member_dst;
 select cast(v as unsigned) as bitmap from empty_member_dst;
 data branch diff empty_member_src against empty_member_dst output count;
 
--- Numeric consumers beyond the direct LCA expression must retain the same
--- physical bitmap across SELECT, INSERT ... SELECT, and pure SET UNION paths.
+-- Numeric consumers must retain the bitmap across SELECT and INSERT ... SELECT.
 create table projection_src(
     id int primary key,
     v set('','a')
@@ -81,6 +80,17 @@ create table projection_dst(
 insert into projection_dst select id, v from projection_src;
 select * from projection_dst order by id;
 
+-- Convert each SET to its bitmap before the set operation when the bitmap is
+-- needed: the two concrete SET inputs otherwise produce string output.
+select bitmap
+from (
+    select cast(v as unsigned) as bitmap from projection_src
+    union all
+    select cast(v as unsigned) from projection_src
+) src
+order by bitmap;
+
+-- Both bitmaps display as an empty string, which cannot be cast to unsigned.
 select cast(name as unsigned) as bitmap
 from (
     select v as name from projection_src
@@ -89,8 +99,7 @@ from (
 ) src
 order by bitmap;
 
--- Once a set operation mixes SET and VARCHAR, its output is an ordinary
--- string. A SET label therefore follows VARCHAR cast semantics.
+-- Mixing SET and VARCHAR likewise follows VARCHAR cast semantics.
 create table mixed_projection_src(v set('a',''));
 insert into mixed_projection_src values (1);
 select cast(name as unsigned) as bitmap
