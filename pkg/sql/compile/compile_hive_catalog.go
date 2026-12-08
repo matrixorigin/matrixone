@@ -93,7 +93,7 @@ func (c *Compile) listHiveCatalogFiles(node *plan.Node, param *tree.ExternParam)
 	if err != nil {
 		return nil, nil, err
 	}
-	s, err = stageutil.ExpandSubStage(s, c.proc)
+	s, err = stageutil.ExpandHiveStage(s, c.proc)
 	if err != nil {
 		return nil, nil, err
 	}

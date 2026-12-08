@@ -55,7 +55,13 @@ func ResolveHiveStage(raw string, proc *process.Process) (stage.StageDef, error)
 	if err != nil || u.Scheme != stage.STAGE_PROTOCOL {
 		return stage.StageDef{}, moerr.NewBadConfig(context.TODO(), "invalid Hive stage URL")
 	}
-	return expandSubStage(stage.StageDef{Url: u}, proc, true)
+	return ExpandHiveStage(stage.StageDef{Url: u}, proc)
+}
+
+// ExpandHiveStage applies the same directory checks to a catalog's named
+// storage Stage and to a stage:// path, before nested paths are normalized.
+func ExpandHiveStage(s stage.StageDef, proc *process.Process) (stage.StageDef, error) {
+	return expandSubStage(s, proc, true)
 }
 
 func checkHiveStageURL(u *url.URL) error {
