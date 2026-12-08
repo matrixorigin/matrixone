@@ -15,12 +15,13 @@
 package external
 
 import (
+	"testing"
+
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestHiveCatalogPartitionDescriptor(t *testing.T) {
