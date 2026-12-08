@@ -29,19 +29,35 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	gs := &GlobalStats{}
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
 	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{
-		key: {ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+		key: {NdvMap: map[string]float64{"replace": 2}, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
 			"replace": {IsStrType: true, StringResult: exact},
 			"clear":   {IsStrType: true, StringResult: exact},
 			"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
 		}},
 	}
+	before := gs.Get(t.Context(), key, false)
+	replaced := before.ShuffleRangeMap["replace"]
 	uniform := 0.25
-	patch := &PatchArgs{ShuffleRangeMap: map[string]*ShuffleRangePartialUpdate{
+	patch := &PatchArgs{NdvMap: map[string]float64{"replace": 3}, ShuffleRangeMap: map[string]*ShuffleRangePartialUpdate{
 		"replace": {Result: []float64{7, 8}},
 		"clear":   {Result: []float64{}},
 		"keep":    {Uniform: &uniform},
 	}}
-	require.NoError(t, gs.PatchStats(key, patch))
+	// Read a retained generation without holding the cache lock, as the planner does.
+	start := make(chan struct{})
+	read := make(chan []uint64, 1)
+	go func() {
+		<-start
+		read <- replaced.StringResult
+	}()
+	close(start)
+	err := gs.PatchStats(key, patch)
+	require.Equal(t, exact, <-read)
+	require.NoError(t, err)
+	require.Equal(t, exact, replaced.StringResult)
+	require.Zero(t, before.ShuffleRangeMap["keep"].Uniform)
+	require.EqualValues(t, 2, before.NdvMap["replace"])
+	require.EqualValues(t, 3, gs.mu.statsInfoMap[key].NdvMap["replace"])
 	got := gs.mu.statsInfoMap[key].ShuffleRangeMap
 	require.Equal(t, []float64{7, 8}, got["replace"].Result)
 	require.Nil(t, got["replace"].StringResult)

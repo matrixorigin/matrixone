@@ -1370,25 +1370,21 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 	return nil
 }
 
-// patchStatsCache updates one published value while the caller owns gs.mu.
+// patchStatsCache applies a patch while the caller owns gs.mu.
 func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	gs.observationMu.Lock()
 	defer gs.observationMu.Unlock()
 
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
-		// Create new stats if not exists
 		stats = plan2.NewStatsInfo()
-		gs.mu.statsInfoMap[key] = stats
-	}
-
-	// Optional row distributions belong to one analyzed generation. Do not
-	// mutate a published object held by lock-free planning readers.
-	if len(stats.ByteRangeMap) > 0 {
+	} else if len(stats.ByteRangeMap) > 0 || len(patch.ShuffleRangeMap) > 0 {
+		// A reader may still hold the old histogram after dropping the lock.
+		// Keep its generation intact and invalidate analyzed row distributions
+		// in the replacement, as for any patch on analyzed statistics.
 		source := *stats
 		source.ByteRangeMap = nil
 		stats = proto.Clone(&source).(*pb.StatsInfo)
-		gs.mu.statsInfoMap[key] = stats
 	}
 
 	// Apply table-level stats
@@ -1461,6 +1457,7 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 			sr.StringResult = nil
 		}
 	}
+	gs.mu.statsInfoMap[key] = stats
 }
 
 // broadcastStats send the table stats key to gossip manager.
