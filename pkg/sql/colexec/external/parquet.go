@@ -79,8 +79,7 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 	hints := hiveParquetComparisons(param)
 	var options []parquet.FileOption
 	if len(hints) > 0 {
-		// Footer statistics suffice; reading file-wide page indexes and bloom
-		// filters would fetch metadata for groups that the scan skips.
+		// Read optional indexes on demand after consulting row-group bounds.
 		options = []parquet.FileOption{parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true)}
 	}
 	err := h.openFile(param, len(hints) == 0 && hasPhysicalParquetAttrs(param), options...)
@@ -125,6 +124,28 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 		return nil, err
 	}
 
+	if h.hivePagePrefix > 0 && !h.hasNestedCols && !h.rowCountOnly && h.hivePagePrefix < h.rowGroupRows {
+		param.addParquetProfile(process.ParquetProfileStats{PageIndexRowsSkipped: h.rowGroupRows - h.hivePagePrefix})
+		h.rowGroupRows = h.hivePagePrefix
+		for i, pages := range h.pages {
+			if pages != nil {
+				h.pages[i] = &hivePrefixPages{Pages: pages, limit: h.hivePagePrefix, remaining: h.hivePagePrefix}
+			}
+		}
+	}
+	// A positive Bloom probe or unusable index can leave every row selected.
+	// For a small S3 object, one GET is cheaper than hundreds of page ranges.
+	// Retain the validated footer and switch only its underlying data reader.
+	if h.hiveDataReader != nil && h.rowGroupRows == h.file.NumRows() {
+		size := h.file.Size()
+		data := make([]byte, size)
+		if _, err := h.hiveDataReader.ReadAt(data, 0); err != nil {
+			h.cleanup()
+			return nil, h.closePagesOnError(param.Ctx, err)
+		}
+		h.hiveDataReader.ReaderAt = bytes.NewReader(data)
+		param.addParquetProfile(process.ParquetProfileStats{PrefetchBytes: size})
+	}
 	opened = true
 	return &h, nil
 }
@@ -141,7 +162,7 @@ func (h *ParquetHandler) selectRowGroups(param *ExternalParam, hints []hiveParqu
 	all := h.file.RowGroups()
 	bound := bindHiveParquetComparisons(param, h.file, hints)
 	metadata := h.file.Metadata().RowGroups
-	var pruned int64
+	var pruned, bloomPruned, pagePruned int64
 	selectRange := func(start, end int) {
 		if len(bound) == 0 {
 			h.rowGroups = append(h.rowGroups, all[start:end]...)
@@ -153,6 +174,30 @@ func (h *ParquetHandler) selectRowGroups(param *ExternalParam, hints []hiveParqu
 				if b.excludes(&metadata[i]) {
 					excluded = true
 					break
+				}
+			}
+			if !excluded && metadata[i].TotalByteSize >= hiveMinIndexedGroupBytes &&
+				(metadata[i].TotalCompressedSize == 0 || metadata[i].TotalCompressedSize >= hiveMinIndexedGroupBytes) {
+				for _, b := range bound[:min(len(bound), 4)] {
+					if b.bloomExcludes(h.file, &metadata[i]) {
+						bloomPruned++
+						excluded = true
+						break
+					}
+					prefix, ok := b.pagePrefix(h.file, &metadata[i])
+					if !ok {
+						continue
+					}
+					if prefix == 0 {
+						pagePruned++
+						excluded = true
+						break
+					}
+					// A partial prefix is enabled for a single whole-file row group.
+					// No later row group may be lost at this file-level boundary.
+					if len(all) == 1 && (h.hivePagePrefix == 0 || prefix < h.hivePagePrefix) {
+						h.hivePagePrefix = prefix
+					}
 				}
 			}
 			if excluded {
@@ -211,7 +256,7 @@ func (h *ParquetHandler) selectRowGroups(param *ExternalParam, hints []hiveParqu
 				return err
 			}
 		}
-		param.addParquetProfile(process.ParquetProfileStats{RowGroupsPruned: pruned})
+		param.addParquetProfile(process.ParquetProfileStats{RowGroupsPruned: pruned, BloomGroupsPruned: bloomPruned, PageIndexGroupsPruned: pagePruned})
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -323,6 +368,11 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options
 				param:    param,
 			}
 			r = baseReader
+			if len(options) > 0 && param.Extern.ScanType == tree.S3 && len(param.ParquetRowGroupShards) == 0 &&
+				fileSize >= hiveMinIndexedGroupBytes && fileSize <= hiveSmallObjectPrefetchBytes && hasPhysicalParquetAttrs(param) {
+				h.hiveDataReader = &hiveParquetDataReader{ReaderAt: baseReader}
+				r = h.hiveDataReader
+			}
 			if shouldReadAheadParquetRanges(param) {
 				r = &parquetRangeReadAheadReaderAt{
 					reader:   baseReader,

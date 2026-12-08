@@ -1,0 +1,141 @@
+"""Measure actual Parquet optional-index reads through MO SQL and a passive S3 observer."""
+import json
+import os
+import re
+from pathlib import Path
+import statistics
+import sys
+import tempfile
+import time
+import uuid
+
+import boto3
+import pymysql
+from pyspark.sql import SparkSession
+from partition_pruning_observer import observe_reads
+
+
+def run(lab, baseline):
+    cfg=json.loads((lab/"credentials.json").read_text())
+    tag="idx_"+uuid.uuid4().hex[:10]
+    s3=boto3.client("s3",endpoint_url=cfg["endpoint"],aws_access_key_id=cfg["access_key"],
+                    aws_secret_access_key=cfg["secret_key"],region_name="us-east-1")
+    spark=(SparkSession.builder.appName("Hive Parquet index oracle")
+           .config("spark.hadoop.hive.metastore.uris","thrift://127.0.0.1:19083")
+           .config("spark.ui.enabled","false").enableHiveSupport().getOrCreate())
+    jvm=spark._jvm
+    def conn(port):
+        return pymysql.connect(host="127.0.0.1",port=port,user=os.environ.get("MO_USER","dump"),
+                                password=os.environ.get("MO_PASSWORD","111"),autocommit=True,read_timeout=90)
+    report=[]
+    objects=[]
+    specs=[]
+    try:
+        with tempfile.TemporaryDirectory(dir=lab) as tmp:
+            for name,keyexpr in (("ordered","id*4"),("unordered","(id*97 % 32768)*2"),("unindexed","id*4")):
+                df=spark.range(32768,numPartitions=1).selectExpr(
+                    "sha2(CAST(id AS STRING), 256) AS payload",keyexpr+" AS amount")
+                out=Path(tmp)/name
+                writer=(df.write.option("parquet.block.size","16777216").option("parquet.page.size","8192")
+                        .option("parquet.page.row.count.limit","768").option("parquet.enable.dictionary","false")
+                        .option("compression","uncompressed"))
+                if name=="unordered":
+                    writer=(writer.option("parquet.bloom.filter.enabled#amount","true")
+                            .option("parquet.bloom.filter.expected.ndv#amount","32768"))
+                if name=="unindexed":
+                    writer=writer.option("parquet.column.statistics.enabled","false")
+                writer.parquet(str(out))
+                file=next(out.glob("part-*.parquet"))
+                reader=jvm.org.apache.parquet.hadoop.ParquetFileReader.open(
+                    spark._jsc.hadoopConfiguration(),jvm.org.apache.hadoop.fs.Path(str(file)))
+                try:
+                    groups=reader.getFooter().getBlocks()
+                    assert groups.size()==1
+                    cols=groups.get(0).getColumns()
+                    col=cols.get(1)
+                    assert col.getPath().toDotString()=="amount"
+                    ci=reader.readColumnIndex(col)
+                    if name=="unindexed":
+                        assert ci is None and reader.readBloomFilter(col) is None
+                    else:
+                        assert ci is not None and ci.getMinValues().size()>4
+                    offset=reader.readOffsetIndex(col)
+                    payload_offsets=reader.readOffsetIndex(cols.get(0))
+                    assert offset.getPageCount()!=payload_offsets.getPageCount()
+                    if name=="ordered":
+                        last=ci.getMaxValues().get(ci.getMaxValues().size()//2)
+                        gap=last.order(jvm.java.nio.ByteOrder.LITTLE_ENDIAN).getLong(0)+1
+                        specs.extend([(name,"page_gap","=",gap),(name,"page_partial","<",2000)])
+                    elif name=="unordered":
+                        bloom=reader.readBloomFilter(col)
+                        assert bloom is not None
+                        specs.extend([(name,"bloom_miss","=",201),(name,"bloom_hit","=",200)])
+                    else:
+                        specs.append((name,"missing_index","<",2000))
+                    print("FIXTURE",name,"size",file.stat().st_size,"pages",offset.getPageCount(),
+                          "payload pages",payload_offsets.getPageCount(),flush=True)
+                finally:
+                    reader.close()
+                key=f"{tag}/{name}/batch=one/data.parquet"
+                s3.upload_file(str(file),cfg["bucket"],key)
+                objects.append(key)
+                df.createOrReplaceTempView(name)
+        with observe_reads(cfg["endpoint"]) as (ep,events):
+            with conn(16001) as c,c.cursor() as cur:
+                cur.execute("CREATE DATABASE "+tag)
+                cur.execute("USE "+tag)
+                for name in ("ordered","unordered","unindexed"):
+                    cur.execute(f"CREATE EXTERNAL TABLE {name} (payload TEXT,amount BIGINT,batch TEXT) URL S3OPTION "
+                                "{'endpoint'=%s,'access_key_id'=%s,'secret_access_key'=%s,'bucket'=%s,'region'='us-east-1',"
+                                "'filepath'=%s,'format'='parquet','hive_partitioning'='true','hive_partition_columns'='batch'}",
+                                (ep,cfg["access_key"],cfg["secret_key"],cfg["bucket"],tag+"/"+name))
+            for port in (16001,16002):
+                with conn(port) as c,c.cursor() as cur:
+                    cur.execute("USE "+tag)
+                    for name,labcase,op,target in specs:
+                        formatted=f"SELECT COUNT(*), SUM(LENGTH(payload)) FROM {name} WHERE {{col}} {op} {target}"
+                        expect=tuple(spark.sql(formatted.format(col="amount")).first())
+                        for mode,expr in (("hint","amount"),("control","MOD(amount,1000000007)")):
+                            sql=formatted.format(col=expr)
+                            elapsed=[]
+                            amounts=[]
+                            requests=[]
+                            for i in range(3):
+                                start=len(events)
+                                t=time.monotonic()
+                                cur.execute(sql)
+                                res=cur.fetchone()
+                                elapsed.append(round((time.monotonic()-t)*1000,2))
+                                assert res==expect,(port,labcase,sql,expect,res)
+                                rs=[e for e in events[start:] if e["method"]=="GET" and e["path"].endswith("data.parquet")]
+                                amounts.append(sum(e["bytes"] for e in rs))
+                                requests.append(len(rs))
+                            metrics=dict(port=port,case=labcase,variant=mode,bytes=statistics.median(amounts),
+                                        gets=statistics.median(requests),ms=statistics.median(elapsed),samples=elapsed)
+                            cur.execute("EXPLAIN PHYPLAN ANALYZE "+sql)
+                            plan="\n".join(str(r[0]) for r in cur.fetchall())
+                            for k in ("ParquetBloomGroupsPruned","ParquetPageIndexGroupsPruned","ParquetPageIndexRowsSkipped"):
+                                metrics[k]=sum(map(int,re.findall(r"\b"+k+r":(\d+)",plan)))
+                            if not baseline and mode=="hint":
+                                if labcase=="page_gap": assert metrics["ParquetPageIndexGroupsPruned"]==1,metrics
+                                if labcase=="bloom_miss": assert metrics["ParquetBloomGroupsPruned"]==1,metrics
+                                if labcase=="page_partial": assert metrics["ParquetPageIndexRowsSkipped"]>20000,metrics
+                                if labcase=="missing_index": assert all(metrics[k]==0 for k in metrics if k.startswith("Parquet")),metrics
+                            report.append(metrics)
+                            print("MEASURE",json.dumps(metrics),flush=True)
+                        if not baseline and labcase in ("page_gap","page_partial","bloom_miss"):
+                            assert report[-2]["bytes"]<report[-1]["bytes"]*0.4,(labcase,report[-2:])
+    finally:
+        path=lab/(tag+"-report.json")
+        path.write_text(json.dumps(report,indent=2));print("ARTIFACT",path,flush=True)
+        try:
+            with conn(16001) as c,c.cursor() as cur:
+                cur.execute("DROP DATABASE IF EXISTS "+tag)
+        finally:
+            for key in objects:
+                s3.delete_object(Bucket=cfg["bucket"],Key=key)
+            spark.stop()
+
+
+if __name__=="__main__":
+    run(Path(sys.argv[1]),"--baseline" in sys.argv)
