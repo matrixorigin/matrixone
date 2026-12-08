@@ -13,13 +13,14 @@ import sys
 
 lab = Path(sys.argv[1]).resolve()
 base = lab.parent
+spark_jars, = (base / 'spark-env/lib').glob('python*/site-packages/pyspark/jars')
 for name, port in [('hms', 19083), ('s3', 19000)]:
     with socket.socket() as probe:
         if probe.connect_ex(('127.0.0.1', port)) == 0:
             raise RuntimeError(f'{name} port {port} already occupied; leave existing service alone')
 commands = {
     'hms': [str(base / 'jdk21/bin/java'), '-Dhive.async.log.enabled=false', '-cp',
-            str(lab / 'conf') + ':' + str(base / 'spark-env/lib/python3.14/site-packages/pyspark/jars/*') + ':' + str(lab / 'jars/*'), 'LoopbackMetastore'],
+            str(lab / 'conf') + ':' + str(spark_jars / '*') + ':' + str(lab / 'jars/*'), 'LoopbackMetastore'],
     's3': [str(lab / 'versity-download/versitygw_v1.12.0_Linux_x86_64/versitygw'), '--port', '127.0.0.1:19000', 'posix', str(lab / 's3-data')],
 }
 credentials = json.loads((lab / 'credentials.json').read_text())

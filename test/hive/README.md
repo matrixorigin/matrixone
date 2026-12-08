@@ -6,7 +6,10 @@ HTTP S3 endpoint supplied by VersityGW 1.12.0 with a private POSIX backend. This
 actual S3-compatible server; AWS/MinIO certification remains separate.
 
 Place a dedicated lab directory outside the checkout. The tested layout has
-sibling `jdk21` and `spark-env` (PySpark 4.1.4, boto3). Put the verified VersityGW release under LAB/versity-download. Put Hadoop AWS 3.4.2 and AWS SDK bundle 2.29.52 jars in `LAB/jars`. Configure
+sibling `jdk21` and `spark-env` (PySpark 4.1.4, boto3). Put the verified
+VersityGW release under `LAB/versity-download`. Put Hadoop AWS 3.4.2, AWS SDK
+bundle 2.29.52 and BoneCP 0.8.0.RELEASE jars in `LAB/jars`. BoneCP is required
+by Hive transactional metadata listeners, including metadata cleanup. Configure
 `LAB/conf/hive-site.xml` with a unique Derby database and automatic schema
 creation; configure S3A in private `LAB/conf/core-site.xml`. Credentials also
 reside in `LAB/credentials.json` with keys `endpoint`, `bucket`, `access_key`,
