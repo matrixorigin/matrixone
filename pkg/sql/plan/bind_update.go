@@ -265,7 +265,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			}
 
 			oldPos := oldColName2Idx[alias+"."+colName]
-			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; !deferSpecial && isNumericAssignmentTarget(typ) {
+			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; !deferSpecial && usesMySQLSpecialStorageOnAssignment(typ) {
 				updateNumericTargets[oldPos] = typ
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
