@@ -398,6 +398,99 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.EqualValues(t, 1067, mysqlErr.Number)
 		require.Equal(t, []string{"Error 1067 Invalid default value for 'b'"}, warnings(t))
 	})
+	t.Run("set literal default validation", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		invalidDefault := func(statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1067, mysqlErr.Number)
+		}
+		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+			exec(t, "set sql_mode='"+mode+"'")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 'missing')")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 1)")
+			invalidDefault("create table set_invalid_default(s set('a','b') default '1')")
+		}
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_defaults(id int primary key, a set('x','1') default 1, b set('x','1') default '1', c set('a','b') default 'b,a', d set('x','1.9') default 1.9, e set('','1') default 1)")
+		exec(t, "insert into set_defaults(id) values(1)")
+		var a, b, c, d, e uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults where id=1").Scan(&a, &b, &c, &d, &e))
+		require.Equal(t, []uint64{1, 2, 3, 1, 1}, []uint64{a, b, c, d, e})
+		exec(t, "create table set_default_ctas_consistency(a set('x','1.9') default 1.9, b set('x','1.9') default '1.9', c set('','1') default 1) select 1 as id")
+		exec(t, "insert into set_default_ctas_consistency(id) values(2)")
+		for _, id := range []int{1, 2} {
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned) from set_default_ctas_consistency where id=?", id).Scan(&a, &b, &c))
+			require.Equal(t, []uint64{1, 2, 1}, []uint64{a, b, c}, "row %d", id)
+		}
+		exec(t, "create table if not exists set_defaults(s set('a','b') default 'missing')")
+		require.Equal(t, []string{"Note 1050 Table 'set_defaults' already exists"}, warnings(t))
+		invalidDefault("alter table set_defaults alter column c set default 'missing'")
+		invalidDefault("alter table set_defaults add column bad set('a','b') default 'missing'")
+		invalidDefault("alter table set_defaults modify column c set('a','b') default 'missing'")
+		exec(t, "insert into set_defaults(id) values(2)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(c as unsigned) from set_defaults where id=2").Scan(&c))
+		require.EqualValues(t, 3, c)
+		exec(t, "create table set_defaults_copy like set_defaults")
+		exec(t, "alter table set_defaults_copy algorithm=copy, add column note int")
+		exec(t, "insert into set_defaults_copy(id) values(3)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults_copy where id=3").Scan(&a, &b, &d, &e))
+		require.Equal(t, []uint64{1, 2, 1, 1}, []uint64{a, b, d, e})
+		members64 := func(first string) string {
+			members := []string{"'" + first + "'"}
+			for i := 1; i < 64; i++ {
+				members = append(members, fmt.Sprintf("'member%d'", i))
+			}
+			return "set(" + strings.Join(members, ",") + ")"
+		}
+		exec(t, "create table set_default_64(id int primary key, hi "+members64("9223372036854775808")+" default 9223372036854775808, all_bits "+members64("-1")+" default -1, dec_bits "+members64("9223372036854775808.0")+" default 9223372036854775808.0)")
+		exec(t, "insert into set_default_64(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "create table set_default_64_copy like set_default_64")
+		exec(t, "insert into set_default_64_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64_copy").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "create table set_default_quoted(id int primary key, s set('O''Brien','1') default 1)")
+		exec(t, "create table set_default_quoted_copy like set_default_quoted")
+		exec(t, "insert into set_default_quoted_copy(id) values(1)")
+		var label string
+		require.NoError(t, conn.QueryRowContext(ctx, "select s,cast(s as unsigned) from set_default_quoted_copy").Scan(&label, &a))
+		require.Equal(t, "O'Brien", label)
+		require.EqualValues(t, 1, a)
+		exec(t, `create table set_default_backslash(id int primary key, s set('a\b','1') default 1)`)
+		exec(t, `create table set_default_ctas_escaped(s set('a\b','1') default 1, q set('O''Brien','1') default 1) select 1 as id`)
+		exec(t, "insert into set_default_ctas_escaped(id) values(2)")
+		for _, id := range []int{1, 2} {
+			var quoted string
+			require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),q from set_default_ctas_escaped where id=?", id).Scan(&label, &quoted))
+			require.Equal(t, "615C62", label)
+			require.Equal(t, "O'Brien", quoted)
+		}
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_default_backslash_copy like set_default_backslash")
+		exec(t, "insert into set_default_backslash_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),cast(s as unsigned) from set_default_backslash_copy").Scan(&label, &a))
+		require.Equal(t, "615C62", label)
+		require.EqualValues(t, 1, a)
+		stmt, err := conn.PrepareContext(ctx, "create table set_prepared_default(s set('a','b') default 'missing')")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx)
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		exec(t, "set sql_mode=''")
+		invalidDefault("create table set_default_ctas(a enum('x','x'), b set('a','b') default 'missing') select 'a' as b, 'x' as a")
+		require.Equal(t, []string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}, warnings(t))
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_expression_default(s set('a','b') default ('missing'))")
+		_, err = conn.ExecContext(ctx, "insert into set_expression_default values()")
+		require.Error(t, err)
+	})
 	t.Run("duplicate enum numeric default", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
 		exec(t, "set sql_mode=''")
@@ -1694,6 +1787,138 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			"cast_value_to_index('2#1:A1:a','a',1)+0, cast_value_to_index('A,a','a',0,2)+0").Scan(&legacy, &framed, &binary)
 		require.NoError(t, err)
 		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
+	})
+	t.Run("enum projected assignment honors the result type", func(t *testing.T) {
+		exec(t, "create table enum_numeric_source(id int primary key,e enum('x','3'))")
+		exec(t, "insert into enum_numeric_source values(1,'3'),(2,null)")
+		exec(t, "create table enum_numeric_target(f float,d double,n decimal(10,2),i bigint,b bit(8),s varchar(20))")
+		for _, tc := range []struct {
+			name, expression, source string
+			want, wantBit            int64
+		}{
+			{"direct", "e", "enum_numeric_source where id=1", 2, 2},
+			{"derived", "e", "(select e from enum_numeric_source where id=1) q", 2, 2},
+			{"distinct", "e", "(select distinct e from enum_numeric_source where id=1) q", 2, 2},
+			{"grouped", "e", "enum_numeric_source where id=1 group by e", 2, 2},
+			{"grouped position", "e", "enum_numeric_source where id=1 group by 1", 2, 2},
+			{"grouped derived", "e", "(select e from enum_numeric_source where id=1 group by e) q", 2, 2},
+			{"grouped position derived", "e", "(select e from enum_numeric_source where id=1 group by 1) q", 2, 2},
+			{"grouped nested derived", "e", "(select e from (select e from enum_numeric_source where id=1 group by e) q1) q2", 2, 2},
+			{"text expression", "concat(e,'')", "enum_numeric_source where id=1", 3, 51},
+			{"two typed union branches", "e", "(select e from enum_numeric_source where id=1 union all select e from enum_numeric_source where id=1) q", 3, 51},
+			{"enum union null", "e", "(select e from enum_numeric_source where id=1 union all select null) q where e is not null", 2, 2},
+			{"typed intersect", "e", "(select e from enum_numeric_source where id=1 intersect select e from enum_numeric_source where id=1) q", 3, 51},
+			{"except null", "e", "(select e from enum_numeric_source where id=1 except select null) q", 2, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "truncate table enum_numeric_target")
+				project := strings.Repeat(tc.expression+",", 5) + "e"
+				exec(t, "insert into enum_numeric_target select "+project+" from "+tc.source)
+				var count, sumI, sumB int64
+				var sumF, sumD, sumN float64
+				var labels int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(f),sum(d),sum(n),sum(i),sum(cast(b as unsigned)),sum(case when s='3' then 1 else 0 end) from enum_numeric_target").Scan(&count, &sumF, &sumD, &sumN, &sumI, &sumB, &labels))
+				require.Positive(t, count)
+				require.Equal(t, []float64{float64(tc.want * count), float64(tc.want * count), float64(tc.want * count)}, []float64{sumF, sumD, sumN})
+				require.Equal(t, tc.want*count, sumI)
+				require.Equal(t, tc.wantBit*count, sumB)
+				require.EqualValues(t, count, labels)
+			})
+		}
+		exec(t, "truncate table enum_numeric_target")
+		exec(t, "insert into enum_numeric_target select e,e,e,e,e,e from enum_numeric_source")
+		var nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_numeric_target where f is null and d is null and n is null and i is null and b is null and s is null").Scan(&nulls))
+		require.Equal(t, 1, nulls)
+		exec(t, "create table enum_grouped_empty(e enum('','3'))")
+		exec(t, "insert ignore into enum_grouped_empty values(0),(1),(2),(null)")
+		exec(t, "create table enum_grouped_target(i bigint)")
+		exec(t, "insert into enum_grouped_target select e from enum_grouped_empty group by e")
+		var count, sum int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(i),sum(case when i is null then 1 else 0 end) from enum_grouped_target").Scan(&count, &sum, &nulls))
+		require.Equal(t, []int{4, 3, 1}, []int{count, sum, nulls})
+		exec(t, "create table enum_grouped_mixed(i bigint,d double,s varchar(20))")
+		exec(t, "insert into enum_grouped_mixed select e,e,e from (select e from enum_grouped_empty group by e) q")
+		var numericSum float64
+		var emptyLabels int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(i),sum(d),sum(case when i is null then 1 else 0 end),sum(case when s='' then 1 else 0 end) from enum_grouped_mixed").Scan(&count, &sum, &numericSum, &nulls, &emptyLabels))
+		require.Equal(t, []int{4, 3, 1, 2}, []int{count, sum, nulls, emptyLabels})
+		require.Equal(t, float64(3), numericSum)
+		exec(t, "create table enum_grouped_remap(i int,d double,e enum('3','x'),s varchar(20))")
+		exec(t, "insert into enum_grouped_remap select e,e,e,e from (select e from enum_numeric_source where id=1 group by e) q")
+		var i, position int
+		var d float64
+		var label, text string
+		require.NoError(t, conn.QueryRowContext(ctx, "select i,d,e+0,cast(e as char),s from enum_grouped_remap").Scan(&i, &d, &position, &label, &text))
+		require.Equal(t, []int{2, 1}, []int{i, position})
+		require.Equal(t, float64(2), d)
+		require.Equal(t, []string{"3", "3"}, []string{label, text})
+		exec(t, "create table enum_grouped_overflow(b bit(1),d double)")
+		_, err := conn.ExecContext(ctx, "insert into enum_grouped_overflow select e,e from (select e from enum_numeric_source where id=1 group by e) q")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_grouped_overflow").Scan(&count))
+		require.Zero(t, count)
+		exec(t, "create table enum_overflow_source(id int,e enum('x','3'))")
+		exec(t, "insert into enum_overflow_source values(1,'x'),(2,'3')")
+		exec(t, "create table enum_overflow_target(b bit(1))")
+		_, err = conn.ExecContext(ctx, "insert into enum_overflow_target select e from enum_overflow_source order by id")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_overflow_target").Scan(&count))
+		require.Zero(t, count, "a failed assignment must not retain an earlier row")
+	})
+	t.Run("alter enum to numeric preserves ordinals and rollback", func(t *testing.T) {
+		var sqlMode string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@session.sql_mode").Scan(&sqlMode))
+		exec(t, "set session sql_mode='STRICT_TRANS_TABLES'")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "set session sql_mode='"+strings.ReplaceAll(sqlMode, "'", "''")+"'")
+			assert.NoError(t, err)
+		}()
+		exec(t, "create table alter_enum_numeric(id int primary key,e enum('a','b'))")
+		exec(t, "insert into alter_enum_numeric values(1,'a'),(2,'b'),(3,null)")
+		exec(t, "alter table alter_enum_numeric modify e int")
+		var one, two, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=1 and e=1").Scan(&one))
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=2 and e=2").Scan(&two))
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from alter_enum_numeric where id=3 and e is null").Scan(&nulls))
+		require.Equal(t, []int{1, 1, 1}, []int{one, two, nulls})
+
+		members := make([]string, 128)
+		for i := range members {
+			members[i] = fmt.Sprintf("'v%03d'", i)
+		}
+		exec(t, "create table alter_enum_overflow(id int primary key,e enum("+strings.Join(members, ",")+"))")
+		exec(t, "insert into alter_enum_overflow values(1,1),(2,128)")
+		_, err := conn.ExecContext(ctx, "alter table alter_enum_overflow modify e tinyint")
+		require.Error(t, err)
+		require.Equal(t, []witness{{1, "v000", "76303030", 1}, {2, "v127", "76313237", 128}}, read(t, "alter_enum_overflow"), "failed ALTER must retain the original schema and values")
+	})
+	t.Run("enum empty member projected assignment", func(t *testing.T) {
+		exec(t, "create table enum_empty_source(id int primary key,e enum('','x','3'))")
+		exec(t, "insert ignore into enum_empty_source values(1,0),(2,1),(3,3),(4,null)")
+		exec(t, "create table enum_empty_target(id int primary key,n bigint)")
+		for _, source := range []string{
+			"select id,e from enum_empty_source",
+			"select id,e from (select id,e from enum_empty_source) q",
+		} {
+			exec(t, "truncate table enum_empty_target")
+			exec(t, "insert into enum_empty_target "+source)
+			var zeros, ones, threes, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(case when n=0 then 1 else 0 end),sum(case when n=1 then 1 else 0 end),sum(case when n=3 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from enum_empty_target").Scan(&zeros, &ones, &threes, &nulls))
+			require.Equal(t, []int{1, 1, 1, 1}, []int{zeros, ones, threes, nulls}, source)
+		}
+		exec(t, "create table enum_empty_distinct(n bigint)")
+		exec(t, "insert into enum_empty_distinct select e from (select distinct e from enum_empty_source) q")
+		var count, zeros, ones, threes, nulls int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(case when n=0 then 1 else 0 end),sum(case when n=1 then 1 else 0 end),sum(case when n=3 then 1 else 0 end),sum(case when n is null then 1 else 0 end) from enum_empty_distinct").Scan(&count, &zeros, &ones, &threes, &nulls))
+		require.Equal(t, []int{4, 1, 1, 1, 1}, []int{count, zeros, ones, threes, nulls})
+		exec(t, "truncate table enum_empty_distinct")
+		const unionQuery = "select e from enum_empty_source union select null"
+		var selectedCount int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ("+unionQuery+") q").Scan(&selectedCount))
+		exec(t, "insert into enum_empty_distinct select e from ("+unionQuery+") q")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from enum_empty_distinct").Scan(&count))
+		require.Equal(t, selectedCount, count, "assignment must not alter UNION equality")
 	})
 	t.Run("boolean user variables retain ordinal semantics", func(t *testing.T) {
 		exec(t, "create table boolean_enum(id int primary key,e enum('1','x'))")

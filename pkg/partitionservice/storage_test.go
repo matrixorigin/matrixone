@@ -258,14 +258,16 @@ func TestGetPartitionTableCreateSQL(t *testing.T) {
 
 func TestPartitionCreatePreservesReleasedEnumMembers(t *testing.T) {
 	legacy := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,c"}
+	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "b,a"}
 	def := &plan.TableDef{
-		Createsql: "create table t (id int, e enum('a,b','c')) partition by hash(id) partitions 2",
-		Cols:      []*plan.ColDef{{Name: "e", Typ: legacy}},
+		Createsql: "create table t (id int, e enum('a,b','c'), s set('b','a') default 'missing') partition by hash(id) partitions 2",
+		Cols:      []*plan.ColDef{{Name: "e", Typ: legacy}, {Name: "s", Typ: setType}},
 	}
 	stmt, err := parsePartitionCreate(t.Context(), def)
 	require.NoError(t, err)
 	defer stmt.Free()
-	require.Equal(t, legacy, stmt.InheritedEnums["e"])
-	require.Equal(t, "create table `child` (`id` int, `e` enum('a','b','c'))",
+	require.Equal(t, legacy, stmt.InheritedEnumSetTypes["e"])
+	require.Equal(t, setType, stmt.InheritedEnumSetTypes["s"])
+	require.Equal(t, "create table `child` (`id` int, `e` enum('a','b','c'), `s` set('b','a') default 'missing')",
 		getPartitionTableCreateSQL(stmt, partition.Partition{PartitionTableName: "child"}))
 }

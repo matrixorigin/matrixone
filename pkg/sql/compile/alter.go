@@ -1837,7 +1837,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 
 	// 3. Create the temporary replica; child references are transferred later.
 	createTmpOpts := executor.StatementOption{}.
-		WithInheritedEnums(tree.InheritedEnumTypes(qry.GetCopyTableDef())).
+		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
 	originalCtx := c.proc.Ctx

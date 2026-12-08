@@ -1,3 +1,25 @@
+drop table if exists set_default_bvt;
+create table set_default_bvt (
+id int primary key,
+numeric_set set('x','1') default 1,
+text_set set('x','1') default '1',
+decimal_set set('x','1.9') default 1.9
+);
+insert into set_default_bvt(id) values (1);
+select numeric_set+0, text_set+0, decimal_set+0 from set_default_bvt;
+➤ numeric_set + 0[3,38,0]  ¦  text_set + 0[3,38,0]  ¦  decimal_set + 0[3,38,0]  𝄀
+1  ¦  2  ¦  1
+create table set_default_copy like set_default_bvt;
+insert into set_default_copy(id) values (1);
+select numeric_set+0, text_set+0, decimal_set+0 from set_default_copy;
+➤ numeric_set + 0[3,38,0]  ¦  text_set + 0[3,38,0]  ¦  decimal_set + 0[3,38,0]  𝄀
+1  ¦  2  ¦  1
+create table set_default_invalid(s set('a','b') default 'missing');
+Invalid default value for 's'
+create table set_default_invalid(s set('a','b') default 1);
+Invalid default value for 's'
+drop table set_default_copy;
+drop table set_default_bvt;
 drop table if exists set01;
 create table set01 (
 id int primary key,

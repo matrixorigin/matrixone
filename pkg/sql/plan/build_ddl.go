@@ -1044,7 +1044,7 @@ func buildCreateTable(
 			// `CREATE TABLE IF NOT EXISTS T LIKE S` errors with "table already
 			// exists" when T exists instead of being a no-op (issue #25119).
 			stmtLike.IfNotExists = stmt.IfNotExists
-			stmtLike.InheritedEnums = tree.InheritedEnumTypes(tableDef)
+			stmtLike.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(tableDef)
 			p, err := buildCreateTable(ctx, stmtLike, nil, isPrepareStmt)
 			if err != nil {
 				return nil, err
@@ -1428,11 +1428,20 @@ func buildCreateTable(
 }
 
 func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef, fallback enumDDLDefault) (Type, error) {
-	source, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
+	source, ok := stmt.InheritedEnumSetTypes[sqlcompat.ToLower(col.Name.ColName())]
 	if !ok {
 		return getDDLColumnType(ctx, col, fallback)
 	}
 	decl, ok := col.Type.(*tree.T)
+	if isSetPlanType(&source) {
+		if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_SET) {
+			return Type{}, moerr.NewInternalErrorf(ctx, "unexpected type for inherited SET column %q", col.Name.ColName())
+		}
+		if !slices.Equal(strings.Split(source.Enumvalues, ","), decl.InternalType.EnumValues) {
+			return Type{}, moerr.NewInternalErrorf(ctx, "member mismatch for inherited SET column %q", col.Name.ColName())
+		}
+		return Type{Id: source.Id, Enumvalues: source.Enumvalues}, nil
+	}
 	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
 		return Type{}, moerr.NewInternalErrorf(ctx, "unexpected type for inherited ENUM column %q", col.Name.ColName())
 	}
@@ -1452,7 +1461,7 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
-	var enumSelectOverride bool
+	var specialSelectOverride bool
 	colMap := make(map[string]*ColDef)
 	defaultMap := make(map[string]string)
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -1640,13 +1649,13 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					OriginString: "",
 				}
 			} else {
-				// Typed inherited ENUMs come from a previously bound definition or
-				// an ALTER target that the outer planner has already validated.
-				_, inheritedEnum := stmt.InheritedEnums[sqlcompat.ToLower(colName)]
-				var invalidEnumLiteral bool
-				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inheritedEnum, &invalidEnumLiteral)
-				if err != nil && invalidEnumLiteral {
-					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidEnumDefaultColumn != ""
+				// Inherited types come from a stored definition or an ALTER target
+				// that the outer planner has already validated.
+				_, inherited := stmt.InheritedEnumSetTypes[sqlcompat.ToLower(colName)]
+				var invalidLiteralDefault bool
+				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inherited, &invalidLiteralDefault)
+				if err != nil && invalidLiteralDefault {
+					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidDefaultColumn != ""
 					if !deferDefault {
 						// Earlier duplicate domains must be diagnosed before this
 						// default, using the executing session's mode and diagnostics.
@@ -1666,8 +1675,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					if deferDefault {
 						// The execution gate handles existence and ordered diagnostics.
 						// The placeholder is never persisted when creation proceeds.
-						if createTable.InvalidEnumDefaultColumn == "" {
-							createTable.InvalidEnumDefaultColumn = colNameOrigin
+						if createTable.InvalidDefaultColumn == "" {
+							createTable.InvalidDefaultColumn = colNameOrigin
 						}
 						placeholder := makePlan2NullConstExprWithType()
 						placeholder.Typ = colType
@@ -1709,8 +1718,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
-				if isEnumPlanType(&col.Typ) {
-					enumSelectOverride = true
+				if isEnumOrSetPlanType(&col.Typ) {
+					specialSelectOverride = true
 				}
 				asSelectCols[idx] = col
 			} else {
@@ -1723,8 +1732,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return ok
 				})
 				if attrIdx != -1 {
-					if colType.Id == int32(types.T_enum) {
-						// Numeric ENUM defaults are normalized to the selected member.
+					if isEnumOrSetPlanType(&colType) {
+						// Numeric ENUM/SET defaults are normalized to the selected value.
 						// CTAS must use the same value as a later omitted-value INSERT.
 						defaultMap[colName] = defaultValue.OriginString
 					} else {
@@ -1891,8 +1900,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
-		if enumSelectOverride {
-			createTable.EnumSelectStart = uint32(len(createTable.TableDef.Cols)) + 1
+		if specialSelectOverride {
+			createTable.SpecialSelectStart = uint32(len(createTable.TableDef.Cols)) + 1
 		}
 		// add as select cols
 		for _, col := range asSelectCols {

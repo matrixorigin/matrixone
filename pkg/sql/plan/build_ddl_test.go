@@ -49,8 +49,8 @@ type rootSQLCompilerContext struct {
 func TestDeferredEnumDefaultSurvivesPlanCopyAndSerialization(t *testing.T) {
 	original := &plan.Plan{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{
 		Definition: &plan.DataDefinition_CreateTable{CreateTable: &plan.CreateTable{
-			TableDef:                 &plan.TableDef{Name: "t"},
-			InvalidEnumDefaultColumn: "e",
+			TableDef:             &plan.TableDef{Name: "t"},
+			InvalidDefaultColumn: "e",
 		}},
 	}}}
 	copy := DeepCopyPlan(original)
@@ -58,7 +58,7 @@ func TestDeferredEnumDefaultSurvivesPlanCopyAndSerialization(t *testing.T) {
 	require.NoError(t, err)
 	var restored plan.Plan
 	require.NoError(t, restored.Unmarshal(data))
-	require.Equal(t, "e", restored.GetDdl().GetCreateTable().GetInvalidEnumDefaultColumn())
+	require.Equal(t, "e", restored.GetDdl().GetCreateTable().GetInvalidDefaultColumn())
 }
 
 func TestViewColumnsPreserveEnumSetDomains(t *testing.T) {

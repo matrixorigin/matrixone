@@ -3501,6 +3501,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 	var distinctInputs map[int32]struct{}
 	for i, column := range insertColumns {
 		colIdx := tableDef.Name2ColIndex[column]
+		target := tableDef.Cols[colIdx].Typ
 		projExpr := &plan.Expr{
 			Typ: lastNode.ProjectList[i].Typ,
 			Expr: &plan.Expr_Col{
@@ -3510,62 +3511,12 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 				},
 			},
 		}
-		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) &&
-			(selectBindCtx == nil || selectBindCtx.mysqlSpecialOrderTypeForProject(int32(i)) != nil) {
-			if distinctInputs == nil {
-				distinctInputs = builder.distinctInputNodes(lastNodeID)
-			}
-			var sourceDomain *plan.Type
-			compatibleSource := func(display *Expr) bool {
-				display = unwrapSpecialDisplayWidening(display)
-				if isNullLiteralExpr(display) {
-					return true
-				}
-				if !isEnumDisplayValueExpr(display) {
-					return false
-				}
-				typ := &display.GetF().Args[1].Typ
-				if sourceDomain == nil {
-					sourceDomain = typ
-					return true
-				}
-				return sameTypeMemberDomain(sourceDomain, typ)
-			}
-			// DISTINCT groups the whole input projection. A hidden ordinal can
-			// cross it only when the source display uniquely determines storage.
-			// A SQL set operation retains the ENUM type only for one ENUM
-			// input and NULL inputs; the bind context proves that boundary.
-			crossesDistinct := false
-			acceptNode := func(node *plan.Node, _ int32) bool {
-				if _, isDistinctInput := distinctInputs[node.NodeId]; isDistinctInput {
-					crossesDistinct = true
-				}
-				switch node.NodeType {
-				case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
-					return false
-				case plan.Node_UNION:
-					return selectBindCtx != nil
-				default:
-					return true
-				}
-			}
-			if builder.projectedExprMatches(projExpr, compatibleSource, true, acceptNode, nil) && sourceDomain != nil {
-				var boundary *distinctSpecialStorage
-				if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
-					boundary = &distinctSpecialStorage{inputs: distinctInputs, enumType: sourceDomain}
-				}
-				raw, ok, materializeErr := builder.materializeProjectedMySQLSpecialStorage(projExpr, nil, boundary, sourceDomain)
-				if materializeErr != nil {
-					return 0, nil, nil, materializeErr
-				}
-				if !ok {
-					return 0, nil, nil, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven ENUM storage projection")
-				}
-				projExpr = raw
-			}
+		projExpr, err = builder.projectedEnumForAssignment(projExpr, target, selectBindCtx, int32(i), lastNodeID, &distinctInputs)
+		if err != nil {
+			return 0, nil, nil, err
 		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, lastNode.ProjectList[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore)
 		if err != nil {
 			return 0, nil, nil, err
 		}
