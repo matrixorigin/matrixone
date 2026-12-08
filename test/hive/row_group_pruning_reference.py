@@ -118,6 +118,8 @@ def run(lab):
                     # The coordinator prints counters for its local operators. The
                     # S3 observer sees every file opened by either CN.
                     assert selected==0 and 0<skipped<=groups*(1+len(extra_objects)), (port,selected,skipped)
+                    assert re.findall(r"ParquetRowGroupsSelectedTotal:(\d+)",plan)==["0"], port
+                    assert re.findall(r"ParquetRowGroupsPrunedTotal:(\d+)",plan)==[str(groups*(1+len(extra_objects)))], port
                     objects = {"/"+cfg["bucket"]+"/"+obj:0 for obj in [key]+extra_objects}
                     for e in events[start:]:
                         if e["method"]=="GET" and e["path"] in objects:
