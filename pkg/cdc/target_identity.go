@@ -180,11 +180,7 @@ func guardedCDCTargetIdentity(ctx context.Context, tx *sql.Tx, sinkType, db, tab
 		if !mysqlInnoDBIdentityName.MatchString(db) || !mysqlInnoDBIdentityName.MatchString(table) {
 			return "", moerr.NewNotSupported(ctx, "CDC target identity requires unambiguous MySQL InnoDB identifier encoding")
 		}
-		var ignored int
-		if err = tx.QueryRowContext(ctx, "SELECT 1 FROM "+quoteSQLIdentifier(db)+"."+quoteSQLIdentifier(table)+" LIMIT 0").Scan(&ignored); err != sql.ErrNoRows {
-			if err == nil {
-				return "", moerr.NewInternalError(ctx, "CDC empty target lock query returned a row")
-			}
+		if err = lockMySQLCDCTargetMetadata(ctx, tx, db, table); err != nil {
 			return "", err
 		}
 		rows, err := tx.QueryContext(ctx,
@@ -221,4 +217,19 @@ func guardedCDCTargetIdentity(ctx context.Context, tx *sql.Tx, sinkType, db, tab
 	default:
 		return "", moerr.NewNotSupportedf(ctx, "CDC target identity is unsupported for sink %s", sinkType)
 	}
+}
+
+// SELECT on the actual table (not just information_schema) takes MySQL's
+// transaction-duration metadata lock, excluding concurrent key/column DDL
+// until the caller commits or rolls back.
+func lockMySQLCDCTargetMetadata(ctx context.Context, tx *sql.Tx, db, table string) error {
+	var ignored int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+quoteSQLIdentifier(db)+"."+quoteSQLIdentifier(table)+" LIMIT 0").Scan(&ignored)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err == nil {
+		return moerr.NewInternalError(ctx, "CDC empty target lock query returned a row")
+	}
+	return err
 }

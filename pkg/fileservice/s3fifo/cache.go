@@ -35,8 +35,8 @@
 // true published its value, findable and counted in Used, and made it evictable; a concurrent
 // Delete or eviction may have removed it by then. A Set that returns false cached nothing.
 //
-// Locks are taken evictor, then policy shard, then index shard, then ChargeGuard. A Get takes
-// only its index shard.
+// Locks are taken evictor, then ChargeGuard, then policy shard, then index shard. A Get takes
+// only its index shard and never waits behind a writer blocked on ChargeGuard.
 package s3fifo
 
 import (
@@ -370,14 +370,20 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 }
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
-// its sequence number. e is not queued yet.
+// its sequence number. e is not queued yet. ChargeGuard is acquired before the index shard so
+// concurrent Gets on the shard are never blocked behind a writer waiting on ChargeGuard.
 func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(e.value))
+	if guarded {
+		c.opts.ChargeGuard.Lock()
+		defer c.opts.ChargeGuard.Unlock()
+	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if _, cached := ix.index[e.key]; cached {
 		return 0, insertCached
 	}
-	if !c.charge(e.value, e.size, limit) {
+	if !c.chargeLocked(e.value, e.size, limit, guarded) {
 		return 0, insertRejected
 	}
 	e.seq = c.seq.Add(1)
@@ -406,17 +412,12 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 	}
 }
 
-// charge adds size to Used unless that takes it over limit, together with OnCharge under
-// ChargeGuard for a value that needs it.
-func (c *Cache[K, V]) charge(value V, size, limit int64) bool {
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
-	}
+// chargeLocked adds size to Used unless that takes it over limit, together with OnCharge when
+// guarded. The caller already holds ChargeGuard when guarded is true.
+func (c *Cache[K, V]) chargeLocked(value V, size, limit int64, guarded bool) bool {
 	for {
 		used := c.used.Load()
-		if used+size > limit {
+		if size > limit-used {
 			return false
 		}
 		if c.used.CompareAndSwap(used, used+size) {
@@ -468,6 +469,14 @@ func (c *Cache[K, V]) Replace(key K, value V, size int64) bool {
 // back. It returns the old value's removal, the entry, its new sequence number, and whether it
 // was in the main queue.
 func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K, value V, size int64) (r removal[K, V], e *entry[K, V], seq uint64, inMain, ok bool) {
+	if !ix.contains(key) {
+		return r, nil, 0, false, false
+	}
+	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
+	if guarded {
+		c.opts.ChargeGuard.Lock()
+		defer c.opts.ChargeGuard.Unlock()
+	}
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ix.mu.Lock()
@@ -477,7 +486,7 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 		return r, nil, 0, false, false
 	}
 	delta := size - e.size
-	c.charge(value, max(delta, 0), math.MaxInt64)
+	c.chargeLocked(value, max(delta, 0), math.MaxInt64, guarded)
 	if delta < 0 {
 		c.used.Add(delta)
 	}

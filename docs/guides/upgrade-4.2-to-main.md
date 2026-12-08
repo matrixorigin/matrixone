@@ -22,8 +22,9 @@ own account and run `DROP CDC TASK <name>` there; a system-account session does
 not drop another account's task. `DROP CDC` removes task metadata and
 watermarks. Return to the system account and confirm the query above is empty.
 Complete the snapshot preflight below while the 4.2 system account is still
-accessible, then stop and drain every old CN and take a verified backup of the
-complete stopped deployment before starting the new version. Recreate CDC after upgrading against a clean or independent
+accessible. Then stop and drain every old CN, complete the legacy metric CSV
+preflight below, and take a verified backup of the complete stopped deployment
+before starting the new version. Recreate CDC after upgrading against a clean or independent
 target; the old watermark does not prove that target is safe to resume.
 
 Enable automatic catalog upgrade for this stopped migration. If it was disabled,
@@ -58,6 +59,21 @@ restoring a historical snapshot or PITR. Verify with the remote catalog that
 any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
+
+## Legacy metric CSV preflight
+
+After stopping the 4.2 metric importer and draining the old producers, record
+the storage keys and SHA-256 digests of the remaining legacy metric CSV files.
+Keep this inventory with the stopped deployment backup. Check whether each file
+was already imported. A file produced after an uncertain SQL outcome, or left
+behind after a failed deletion, may already be present in the database.
+
+For every file verified as undelivered, place a digest-bound replay approval
+beside the original object using the
+[legacy metric CSV recovery procedure](../design/20261126-metric-batch-delivery.md#legacy-csv-during-a-shutdown-upgrade).
+Keep files with uncertain delivery outcomes and their inventory entries for
+reconciliation. The upgraded importer retains legacy CSV files without a
+matching approval. Use the original key and bytes for approved replays.
 
 ## Floating-point `BIT_COUNT` after upgrade
 

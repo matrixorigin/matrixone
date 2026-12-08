@@ -186,6 +186,9 @@ func (exec *countColumnExec) bulkFillSingleGroupRange(offset, rows int, vectors 
 			}
 		}
 	}
+	if exec.nullRows {
+		count = int64(rows) - count
+	}
 	vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[0])[0] += count
 	return nil
 }
