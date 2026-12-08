@@ -145,6 +145,13 @@ func (b hiveParquetBound) excludes(group *format.RowGroup) bool {
 		return false
 	}
 	raw := &md.Statistics
+	if raw.NullCount < 0 || raw.NullCount >= group.NumRows {
+		return false
+	}
+	return b.rangeExcludes(raw.MinValue, raw.MaxValue)
+}
+
+func (b hiveParquetBound) rangeExcludes(minValue, maxValue []byte) bool {
 	width := 1
 	switch b.typ.Kind() {
 	case parquet.Int32, parquet.Float:
@@ -152,13 +159,13 @@ func (b hiveParquetBound) excludes(group *format.RowGroup) bool {
 	case parquet.Int64, parquet.Double:
 		width = 8
 	}
-	if len(raw.MinValue) != width || len(raw.MaxValue) != width || raw.NullCount < 0 || raw.NullCount >= group.NumRows {
+	if len(minValue) != width || len(maxValue) != width {
 		return false
 	}
-	if b.typ.Kind() == parquet.Boolean && (raw.MinValue[0] > 1 || raw.MaxValue[0] > 1) {
+	if b.typ.Kind() == parquet.Boolean && (minValue[0] > 1 || maxValue[0] > 1) {
 		return false
 	}
-	lo, hi := b.typ.Kind().Value(raw.MinValue), b.typ.Kind().Value(raw.MaxValue)
+	lo, hi := b.typ.Kind().Value(minValue), b.typ.Kind().Value(maxValue)
 	switch b.typ.Kind() {
 	case parquet.Float:
 		if math.IsNaN(float64(lo.Float())) || math.IsNaN(float64(hi.Float())) {

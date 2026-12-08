@@ -115,3 +115,11 @@ REQUIRE_PARTITION_PRUNING=1 "$spark" --master 'local[2]' --jars "$jars" \
 "$spark" --master 'local[2]' --jars "$jars" \
   --py-files test/hive/partition_pruning_observer.py test/hive/row_group_pruning_reference.py "$lab"
 ```
+
+Run `index_reference.py LAB` with the Spark arguments above and
+`--py-files test/hive/partition_pruning_observer.py`. Add `--baseline` for
+a build without optional index pruning. The fixture creates ordered,
+unordered Bloom-indexed, and unindexed Parquet files. It verifies the
+writer's real page and Bloom metadata, compares results with Spark, records
+GET bytes and three query latencies per case, and checks which optional
+index actually pruned rows. The key and payload have different page sizes.

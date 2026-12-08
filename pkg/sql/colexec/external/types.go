@@ -545,6 +545,8 @@ func CSVConfigForLoad(extern *tree.ExternParam) *csvparser.CSVConfig {
 }
 
 type ParquetHandler struct {
+	hivePagePrefix int64
+	hiveDataReader *hiveParquetDataReader
 	// ownedFS is the file service openFile created for the file, closed by closeFS.
 	ownedFS fileservice.FileService
 	// LOAD owns a subsequent assignment projection; foreign reads retain their
