@@ -262,6 +262,26 @@ func (c *PushClient) LatestLogtailAppliedTime() timestamp.Timestamp {
 	return c.receivedLogTailTime.getTimestamp()
 }
 
+func (c *PushClient) latestLogtailAdmissionTime() timestamp.Timestamp {
+	// Reconnect resets the apply frontier under the subscription lock. A
+	// watermark probe must not wait for that stream to become ready.
+	if !c.receivedLogTailTime.ready.Load() || !c.subscribed.rw.TryRLock() {
+		return timestamp.Timestamp{}
+	}
+	defer c.subscribed.rw.RUnlock()
+	applied := c.LatestLogtailAppliedTime()
+	// The waiter publishes asynchronously and retains its last value across
+	// reconnects. A usable frontier must satisfy both sides in this stream.
+	published := c.timestampWaiter.LatestTS()
+	if !c.receivedLogTailTime.ready.Load() {
+		return timestamp.Timestamp{}
+	}
+	if published.Less(applied) {
+		return published
+	}
+	return applied
+}
+
 // AcquireLogtailReadBarrier obtains a TN-ordered publication frontier and
 // waits until the normal CN logtail apply pipeline reaches it. It does not
 // bypass, duplicate, or special-case catalog application.

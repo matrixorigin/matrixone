@@ -28,12 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type logtailWatermarkEngine struct {
-	engine.Engine
-}
+type logtailWatermarkEngine struct{}
 
-func (logtailWatermarkEngine) LatestLogtailAppliedTime() timestamp.Timestamp {
-	return timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 4}
+func (logtailWatermarkEngine) LatestLogtailAdmissionTime(context.Context) (timestamp.Timestamp, error) {
+	return timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 4}, nil
 }
 
 func TestMoLogtailAppliedTime(t *testing.T) {
@@ -55,7 +53,16 @@ func TestMoLogtailAppliedTime(t *testing.T) {
 	require.ErrorContains(t, err, "storage engine is unavailable")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 
+	proc.Ctx = context.WithValue(ctx, defines.EngineKey{}, &engine.EntireEngine{})
+	err = execute(nil, result, proc, 2)
+	require.ErrorContains(t, err, "logtail admission watermark")
+
 	proc.Ctx = context.WithValue(ctx, defines.EngineKey{}, logtailWatermarkEngine{})
+	local := proc.Ctx
+	proc.Ctx = context.WithValue(local, defines.RemoteRunContext{}, true)
+	err = execute(nil, result, proc, 2)
+	require.ErrorContains(t, err, "must run on the connection coordinator")
+	proc.Ctx = local
 	require.NoError(t, execute(nil, result, proc, 2))
 	values := result.GetResultVector()
 	require.Equal(t, 2, values.Length())

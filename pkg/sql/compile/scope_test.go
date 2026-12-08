@@ -198,6 +198,24 @@ func checkSrcOpsWithDst(srcRoot vm.Operator, dstRoot vm.Operator) bool {
 	return true
 }
 
+func TestLogtailWatermarkProjectionStaysOnCoordinator(t *testing.T) {
+	c := NewMockCompile(t)
+	c.addr = "coordinator:6001"
+	c.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
+	expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.MO_LOGTAIL_APPLIED_TIME, 0)},
+	}}}
+	node := &plan.Node{ProjectList: []*plan.Expr{expr}}
+	scan := table_scan.NewArgument()
+	worker := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "worker:6001", Mcpu: 1}, RootOp: scan}
+
+	out := c.compileProjection(node, []*Scope{worker})
+	require.Len(t, out, 1)
+	require.True(t, c.scopesRunOnCoordinator(out))
+	require.IsType(t, &projection.Projection{}, out[0].RootOp)
+	require.Nil(t, scan.ProjectList, "the remote scan must not evaluate the watermark")
+}
+
 func TestCompileProjectionUserLevelLockRunsOnCoordinator(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.addr = "cn1:6001"

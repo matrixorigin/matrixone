@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,11 +52,13 @@ func TestTenantReadsLocalLogtailApplyWatermark(t *testing.T) {
 		defer func() { require.NoError(t, tenant.Close()) }()
 		require.NoError(t, tenant.PingContext(ctx))
 
-		engine := cn.RawService().(cnservice.Service).GetEngine()
-		before := engine.LatestLogtailAppliedTime()
+		watermark := cn.RawService().(cnservice.Service).GetEngine().(engine.LogtailAdmissionWatermark)
+		before, err := watermark.LatestLogtailAdmissionTime(ctx)
+		require.NoError(t, err)
 		var value string
 		require.NoError(t, tenant.QueryRowContext(ctx, "select mo_logtail_applied_time()").Scan(&value))
-		after := engine.LatestLogtailAppliedTime()
+		after, err := watermark.LatestLogtailAdmissionTime(ctx)
+		require.NoError(t, err)
 		applied, err := timestamp.ParseTimestamp(value)
 		require.NoError(t, err)
 		require.False(t, applied.IsEmpty())
