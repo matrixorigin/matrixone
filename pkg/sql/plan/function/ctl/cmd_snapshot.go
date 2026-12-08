@@ -15,12 +15,9 @@
 package ctl
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	tspb "github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -35,28 +32,6 @@ func handleGetSnapshotTS(
 	return Result{
 		Method: GetSnapshotMethod,
 		Data:   now.DebugString(),
-	}, nil
-}
-
-func handleGetLogtailAppliedTime(
-	proc *process.Process,
-	service serviceType,
-	parameter string,
-	_ requestSender,
-) (Result, error) {
-	if service != cn {
-		return Result{}, moerr.NewWrongService(proc.Ctx, string(cn), string(service))
-	}
-	if parameter != "" {
-		return Result{}, moerr.NewInvalidInput(proc.Ctx, "GETLOGTAILAPPLIEDTIME requires an empty parameter")
-	}
-	eng, ok := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
-	if !ok {
-		return Result{}, moerr.NewInternalError(proc.Ctx, "GETLOGTAILAPPLIEDTIME: storage engine is unavailable")
-	}
-	return Result{
-		Method: GetLogtailAppliedMethod,
-		Data:   eng.LatestLogtailAppliedTime().DebugString(),
 	}, nil
 }
 
