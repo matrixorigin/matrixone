@@ -165,3 +165,59 @@ func TestIssue33736FalseFilterPreservesTableFunctionArgumentEffects(t *testing.T
 		}
 	})
 }
+
+func TestIssue33736FalseFilterPreservesGenerateSeriesDiagnostics(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		db.SetMaxOpenConns(1)
+		defer db.Close()
+
+		tests := []struct {
+			name  string
+			query string
+		}{
+			{
+				name:  "datetime interval overflow",
+				query: `SELECT COUNT(*) FROM generate_series('2020-01-01 00:00:00', '2021-01-01 00:00:00', '288230376151711744 second') g WHERE 1=0`,
+			},
+			{
+				name:  "datetime zero step under null filter",
+				query: `SELECT COUNT(*) FROM generate_series('2020-01-01 00:00:00', '2021-01-01 00:00:00', '0 second') g WHERE null`,
+			},
+			{
+				name:  "numeric zero step",
+				query: `SELECT COUNT(*) FROM generate_series(1, 3, 0) g WHERE 1=0`,
+			},
+			{
+				name:  "null start",
+				query: `SELECT COUNT(*) FROM generate_series(null, 3) g WHERE 1=0`,
+			},
+			{
+				name:  "null end",
+				query: `SELECT COUNT(*) FROM generate_series(1, null) g WHERE 1=0`,
+			},
+			{
+				name:  "null step",
+				query: `SELECT COUNT(*) FROM generate_series(1, 3, null) g WHERE 1=0`,
+			},
+			{
+				name:  "invalid string step",
+				query: `SELECT COUNT(*) FROM generate_series(1, 3, 'bad step') g WHERE 1=0`,
+			},
+		}
+		logical, err := testutils.QueryTextResult(ctx, db, "EXPLAIN "+tests[0].query)
+		require.NoError(t, err)
+		require.Contains(t, logical.Text, "Filter Cond: false", logical.Text)
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				var count int
+				require.Error(t, db.QueryRowContext(ctx, tc.query).Scan(&count))
+			})
+		}
+	})
+}

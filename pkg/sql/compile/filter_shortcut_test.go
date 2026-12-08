@@ -71,6 +71,28 @@ func TestCanSkipFilterChildInput(t *testing.T) {
 	nonLiteralArg := safeSource()
 	nonLiteralArg.Args[0] = &plan.Expr{}
 	require.False(t, canSkipFilterChildInput(nonLiteralArg))
+	nullArg := safeSource()
+	nullArg.Args[0].GetLit().Isnull = true
+	require.False(t, canSkipFilterChildInput(nullArg))
+	stringArg := safeSource()
+	stringArg.Args[0] = &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+		Value: &plan.Literal_Sval{Sval: "2020-01-01"},
+	}}}
+	require.False(t, canSkipFilterChildInput(stringArg))
+	zeroStep := safeSource()
+	zero := literal()
+	zero.GetLit().Value = &plan.Literal_I64Val{I64Val: 0}
+	zeroStep.Args = append(zeroStep.Args, zero)
+	require.False(t, canSkipFilterChildInput(zeroStep))
+	numericStep := safeSource()
+	numericStep.Args = append(numericStep.Args, literal())
+	require.True(t, canSkipFilterChildInput(numericStep))
+	noArgs := safeSource()
+	noArgs.Args = nil
+	require.False(t, canSkipFilterChildInput(noArgs))
+	literalLimit := safeSource()
+	literalLimit.Limit = literal()
+	require.False(t, canSkipFilterChildInput(literalLimit))
 	nonLiteralLimit := safeSource()
 	nonLiteralLimit.Limit = &plan.Expr{}
 	require.False(t, canSkipFilterChildInput(nonLiteralLimit))

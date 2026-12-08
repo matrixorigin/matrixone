@@ -6045,21 +6045,40 @@ func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Sc
 	return c.compileProjection(node, ss)
 }
 
+func generateSeriesInt64Literal(expr *plan.Expr) (int64, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull {
+		return 0, false
+	}
+	switch value := lit.Value.(type) {
+	case *plan.Literal_I32Val:
+		return int64(value.I32Val), true
+	case *plan.Literal_I64Val:
+		return value.I64Val, true
+	default:
+		return 0, false
+	}
+}
+
 // canSkipFilterChildInput reports whether skipping input cannot drop recursive
-// control batches, expression effects, or diagnostics. Only a literal-argument
-// generate_series directly below the filter has that proof; every other shape
-// keeps the legacy child-pulling behavior.
+// control batches, expression effects, or diagnostics. Only a direct numeric
+// generate_series with non-NULL literal arguments and no Limit has that proof.
 func canSkipFilterChildInput(root vm.Operator) bool {
 	tableFunction, ok := root.(*table_function.TableFunction)
-	if !ok || tableFunction.FuncName != "generate_series" || len(tableFunction.Children) != 0 {
+	if !ok || tableFunction.FuncName != "generate_series" || len(tableFunction.Children) != 0 ||
+		tableFunction.Limit != nil || len(tableFunction.Args) == 0 || len(tableFunction.Args) > 3 {
 		return false
 	}
-	for _, arg := range tableFunction.Args {
-		if arg == nil || arg.GetLit() == nil {
+	for i, arg := range tableFunction.Args {
+		value, ok := generateSeriesInt64Literal(arg)
+		if !ok || (i == 2 && value == 0) {
 			return false
 		}
 	}
-	return tableFunction.Limit == nil || tableFunction.Limit.GetLit() != nil
+	return true
 }
 
 func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
