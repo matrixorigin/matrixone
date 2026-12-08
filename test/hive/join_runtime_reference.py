@@ -55,6 +55,9 @@ def run(lab):
                 cur.execute("CREATE EXTERNAL TABLE pathscan (id INT, p INT) "
                             f"INFILE{{'filepath'='stage://{tag}/data/', 'format'='parquet', "
                             "'hive_partitioning'='true','hive_partition_columns'='p'}")
+                cur.execute("CREATE EXTERNAL TABLE textscan (id INT, p LONGTEXT) "
+                            f"INFILE{{'filepath'='stage://{tag}/data/', 'format'='parquet', "
+                            "'hive_partitioning'='true','hive_partition_columns'='p'}")
             for port in (16001, 16002):
                 with connect(port) as conn, conn.cursor() as cur:
                     cur.execute(f"USE {tag}")
@@ -93,6 +96,30 @@ def run(lab):
                             cur.execute("EXECUTE q USING @t")
                             assert cur.fetchall() == rows
                         cur.execute("DEALLOCATE PREPARE q")
+                    # Keep one matching value alongside an oversized native
+                    # key. The optional file filter must PASS, while the join
+                    # retains its authoritative hash table and exact results.
+                    cur.execute("CREATE TEMPORARY TABLE wide_dim(p LONGTEXT)")
+                    cur.execute("INSERT INTO wide_dim VALUES ('5'),(REPEAT('x',2097152))")
+                    cur.execute("SELECT MAX(OCTET_LENGTH(p)) FROM wide_dim")
+                    assert cur.fetchone() == (2097152,)
+                    wide = "SELECT e.id,e.p FROM textscan e JOIN wide_dim d ON e.p=d.p ORDER BY e.id"
+                    for lanes in ('default','one'):
+                        if lanes == 'one':
+                            cur.execute('SET max_dop=1')
+                        for disabled in (True,False):
+                            cur.execute("SET SESSION optimizer_hints=%s", ("runtimeFilter=1" if disabled else "",))
+                            if not disabled:
+                                cur.execute("EXPLAIN "+wide)
+                                assert any('Runtime Filter Probe' in r[0] for r in cur.fetchall())
+                            start = len(events)
+                            cur.execute(wide)
+                            assert cur.fetchall() == ((22,'5'),)*copies, (port,lanes,disabled)
+                            opened = {e["path"] for e in events[start:] if e["method"] == "GET" and
+                                      e["path"].endswith(".parquet") and e["status"] in (200,206)}
+                            assert len(opened)==len(objects), (port,lanes,disabled,len(opened))
+                        print(f"PASS wide TEXT fallback, matching result, {len(opened)} opens, CN {port}, {lanes}",flush=True)
+                    cur.execute("DROP TABLE wide_dim")
                     cur.execute("DROP TABLE dim")
         assert not failures, failures
     finally:

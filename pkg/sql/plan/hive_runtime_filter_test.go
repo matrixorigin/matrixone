@@ -46,6 +46,18 @@ func TestHiveRuntimeFilterAdmission(t *testing.T) {
 			b.generateNodeRuntimeFilter(2, 0)
 			require.Equal(t, tc.allowed, len(scan.RuntimeFilterProbeList) > 0)
 			require.Equal(t, tc.allowed, len(join.RuntimeFilterBuildList) > 0)
+			if tc.allowed {
+				require.Equal(t, []int32{join.RuntimeFilterBuildList[0].Tag}, HivePartitionRuntimeFilterTags(b.qry))
+				scan.TableDef.Createsql = "{}"
+				require.Empty(t, HivePartitionRuntimeFilterTags(b.qry), "ordinary external scan")
+				scan.TableDef.Createsql = `{"HivePartitioning":true,"HivePartitionCols":["id"]}`
+				scan.RuntimeFilterProbeList[0].MustApply = true
+				require.Empty(t, HivePartitionRuntimeFilterTags(b.qry), "required filter")
+				scan.RuntimeFilterProbeList[0].MustApply = false
+				join.RuntimeFilterBuildList[0].ScalarPredicate = true
+				require.Empty(t, HivePartitionRuntimeFilterTags(b.qry), "semantic scalar publisher")
+				join.RuntimeFilterBuildList[0].ScalarPredicate = false
+			}
 			tags, _ := DeepOrdinaryRuntimeFilterTags(b.qry)
 			require.Empty(t, tags)
 		})

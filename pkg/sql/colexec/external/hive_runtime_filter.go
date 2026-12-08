@@ -16,8 +16,8 @@ package external
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -64,7 +64,7 @@ func (e *External) skipHiveFile(proc *process.Process) bool {
 				return false
 			}
 			name := p.Cols[idx].Name
-			if msg.Card <= 0 || msg.Card > 1024 || len(p.Extern.HivePartitionColTypes) != len(p.Extern.HivePartitionCols) {
+			if msg.Card <= 0 || msg.Card > runtimefilter.HiveMaxKeys || len(msg.Data) > runtimefilter.HiveMaxPayloadBytes || len(p.Extern.HivePartitionColTypes) != len(p.Extern.HivePartitionCols) {
 				return false
 			}
 			for i, n := range p.Extern.HivePartitionCols {
@@ -76,8 +76,15 @@ func (e *External) skipHiveFile(proc *process.Process) bool {
 			if s.columnType == nil {
 				return false
 			}
-			expr := util.MakeInExpr(proc.Ctx, spec.Expr, msg.Card, msg.Data, false)
-			s.predicate = ExtractPartitionPruneExprFromExprs(&plan.TableDef{Cols: p.Cols}, []*plan.Expr{expr}, map[string]bool{name: true})
+			encoded := &plan.LiteralVec{Len: msg.Card, Data: msg.Data}
+			values, ok := extractBoundedVecValues(encoded, spec.Expr.Typ, runtimefilter.HiveMaxKeyBytes)
+			if !ok || len(values) == 0 {
+				return false
+			}
+			pred := PartitionPredicate{ColName: name, Op: PartOpIn, Values: values}
+			rhs := &plan.Expr{Typ: spec.Expr.Typ, Expr: &plan.Expr_Vec{Vec: encoded}}
+			s.predicate = &PartitionAtom{ColName: name, Op: PartOpIn, Values: values,
+				typedMatch: bindTypedPartitionComparison(pred, []*plan.Expr{spec.Expr, rhs})}
 		}
 	}
 	if !s.emptyBuild && s.predicate == nil {

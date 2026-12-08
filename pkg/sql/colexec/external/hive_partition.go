@@ -1521,7 +1521,11 @@ func tryExtractBetween(tableDef *plan.TableDef, args []*plan.Expr, partColSet ma
 }
 
 // extractVecValues decodes a folded LiteralVec into string values for pruning.
-func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, ok bool) {
+func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) ([]string, bool) {
+	return extractBoundedVecValues(litVec, typ, 0)
+}
+
+func extractBoundedVecValues(litVec *plan.LiteralVec, typ plan.Type, maxKeyBytes int) (values []string, ok bool) {
 	if litVec == nil || litVec.Len <= 0 || len(litVec.Data) == 0 {
 		return nil, false
 	}
@@ -1593,7 +1597,7 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 		area := vec.GetArea()
 		for i := 0; i < n; i++ {
 			bs, ok := safeVarlenaBytes(&col[i], area)
-			if !ok {
+			if !ok || (maxKeyBytes > 0 && len(bs) > maxKeyBytes) {
 				return nil, false
 			}
 			values = append(values, string(bs))

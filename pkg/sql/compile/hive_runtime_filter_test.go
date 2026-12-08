@@ -15,12 +15,14 @@
 package compile
 
 import (
+	"testing"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
@@ -39,13 +41,45 @@ func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 	peer := cn
 	peer.Addr = "remote:6001"
 	readers := []*Scope{{RootOp: local, Proc: c.proc, NodeInfo: cn}, {RootOp: remote, Proc: c.proc, NodeInfo: peer}, build}
-	c.enableLocalHiveRuntimeFilters([]int32{tag}, readers)
-	require.False(t, local.HiveRuntimeEnabled)
+	peerBuild, pb := makeRuntimeFilterProducerScope(tag, peer)
+	defer pb.Release()
+	peerBuild.Proc = c.proc.NewNoContextChildProc(0)
+	readers = append(readers, peerBuild)
+	c.noteCompleteBroadcastRuntimeFilterBuild(pb)
 	c.noteCompleteBroadcastRuntimeFilterBuild(b)
 	c.enableLocalHiveRuntimeFilters([]int32{tag}, readers)
 	require.True(t, local.HiveRuntimeEnabled)
 	require.False(t, remote.HiveRuntimeEnabled)
-	build.NodeInfo.Addr = peer.Addr
-	c.enableLocalHiveRuntimeFilters([]int32{tag}, readers)
-	require.False(t, local.HiveRuntimeEnabled)
+	require.NotNil(t, b.RuntimeFilterSpec)
+	require.Equal(t, runtimefilter.HiveMaxKeyBytes, b.OptionalRuntimeFilterMaxKeyBytes)
+	require.Nil(t, pb.RuntimeFilterSpec, "remote board has no Hive file consumer")
+}
+
+func TestHiveRuntimeFilterDormantProducers(t *testing.T) {
+	const tag int32 = 7
+	for _, tc := range []struct {
+		name      string
+		edit      func(*plan.RuntimeFilterSpec)
+		requested int32
+		removed   bool
+	}{
+		{"no reader", func(s *plan.RuntimeFilterSpec) {}, tag, true},
+		{"other tag", func(s *plan.RuntimeFilterSpec) {}, tag + 1, false},
+		{"required", func(s *plan.RuntimeFilterSpec) { s.MustApply = true }, tag, false},
+		{"membership", func(s *plan.RuntimeFilterSpec) { s.UseMembershipFilter = true }, tag, false},
+		{"scalar", func(s *plan.RuntimeFilterSpec) { s.ScalarPredicate = true }, tag, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			build, b := makeRuntimeFilterProducerScope(tag, engine.Node{Addr: c.addr, Mcpu: 1})
+			defer b.Release()
+			tc.edit(b.RuntimeFilterSpec)
+			build.Proc = c.proc.NewNoContextChildProc(0)
+			c.noteCompleteBroadcastRuntimeFilterBuild(b)
+			c.enableLocalHiveRuntimeFilters([]int32{tc.requested}, []*Scope{build})
+			require.Equal(t, tc.removed, b.RuntimeFilterSpec == nil)
+			require.Zero(t, b.OptionalRuntimeFilterMaxKeyBytes)
+		})
+	}
 }
