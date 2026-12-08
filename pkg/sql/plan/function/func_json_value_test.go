@@ -177,6 +177,21 @@ func TestJSONValueTemporalConversionBoundaries(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestJSONValueTimeExtractionRequiresColon(t *testing.T) {
+	target := types.New(types.T_time, 0, 3)
+	for _, input := range []string{`"123456"`, `" -123456.789 "`, `"1 12"`, `123456`} {
+		_, err := parseJSONValueTime(jsonValueTestExtracted(t, input), target)
+		assert.Error(t, err, input)
+	}
+	got, err := parseJSONValueTime(jsonValueTestExtracted(t, `"-12:34:56.7899"`), target)
+	require.NoError(t, err)
+	require.Equal(t, "-12:34:56.789", got.String2(target.Scale))
+
+	value, err := ConvertJSONValueDefault(context.Background(), "123456", "", target, nil)
+	require.NoError(t, err)
+	require.Equal(t, "12:34:56.000", value.(types.Time).String2(target.Scale))
+}
+
 func TestJSONValueMySQLTemporalAndDecimalBounds(t *testing.T) {
 	timeType := types.New(types.T_time, 0, 6)
 	for _, input := range []string{`"900:00:00"`, `"-838:59:59.000001"`} {

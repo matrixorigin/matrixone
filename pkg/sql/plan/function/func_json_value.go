@@ -933,6 +933,14 @@ func parseJSONValueTime(e jsonValueExtracted, target types.Type) (types.Time, er
 	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
 		s = wall
 	}
+	// Extracted JSON strings use MySQL's strict-colon TIME conversion.
+	if e.value.Type == bytejson.TpCodeString && !strings.ContainsRune(s, ':') {
+		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "time", s)
+	}
+	return parseJSONValueTimeText(s, target)
+}
+
+func parseJSONValueTimeText(s string, target types.Type) (types.Time, error) {
 	if s == "" {
 		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "time", s)
 	}
@@ -1118,7 +1126,7 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 			return nil, moerr.NewPreparedParamOutOfRange(ctx, jsonValueTargetName(target.Oid)+" DEFAULT", "json_value")
 		}
 		if target.Oid == types.T_time {
-			return parseJSONValueTime(e, target)
+			return parseJSONValueTimeText(strings.TrimSpace(text), target)
 		}
 		return jsonValueDatetime(strings.TrimSpace(text), target.Scale, true, false)
 	case types.T_json:

@@ -238,6 +238,9 @@ t
 select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) error on error) as t;
 t
 12:34:56
+select json_value('"123456"', '$' returning time default '01:02:03' on error) as compact_fallback, json_value(cast('"-123456.789"' as json), '$' returning time(3)) as compact_null, json_value('"12:34:56"', '$' returning time default '01:02:03' on error) as clock_time;
+compact_fallback	compact_null	clock_time
+01:02:03	null	12:34:56
 select json_value('{"d":"2024-01-02 00:00:00"}', '$.d' returning date null on error) as d;
 d
 2024-01-02
