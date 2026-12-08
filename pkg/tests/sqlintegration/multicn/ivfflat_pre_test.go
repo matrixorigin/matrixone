@@ -203,8 +203,9 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 			name                string
 			predicate           string
 			requireVectorFilter bool
+			selection           bool
 		}{
-			{name: "include", predicate: "category=1"},
+			{name: "include", predicate: "category=1", selection: true},
 			{name: "membership", predicate: "eligible=1", requireVectorFilter: true},
 		} {
 			t.Run(filter.name, func(t *testing.T) {
@@ -219,7 +220,12 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 						statement := fmt.Sprintf("select id from docs where %s order by l2_distance(v,'[0,0]') limit %d by rank with option 'mode=pre', 'nprobe=1'", filter.predicate, page.limit)
 						require.Equal(t, want, query(t, statement))
 						explain := strings.Join(query(t, "explain analyze "+statement), "\n")
-						require.Contains(t, explain, fmt.Sprintf("Vector Index Execution: search_count=1 readers=%d ", workers))
+						if filter.selection {
+							// The readers include the selection's readers.
+							require.Regexp(t, `Vector Index Execution: search_count=1 readers=\d+ [^\n]* selection_rows=[1-9]`, explain)
+						} else {
+							require.Contains(t, explain, fmt.Sprintf("Vector Index Execution: search_count=1 readers=%d ", workers))
+						}
 						require.Regexp(t, `NProbe: 1\b`, explain)
 						if filter.requireVectorFilter {
 							require.Regexp(t, `Vector Index Scan on idx[^\n]*\n[^\n]*Analyze:[^\n]*\n[ \t]*Runtime Filter Probe:`, explain)

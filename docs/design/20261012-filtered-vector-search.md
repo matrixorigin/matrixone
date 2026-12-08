@@ -288,10 +288,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   the key set holds only rows that pass all of them. A membership set of 100 keys or fewer
   (`exactPkFilterThreshold`) scans those keys in every list.
 - `pre`, `post` and the default mode search one round of `nprobe` lists. With filters only on
-  INCLUDE columns and the primary key, `iterative` selects the entries that pass them once, as
-  `20261207-ivfflat-include-filter-selection.md` describes, and searches that selection; its
-  rounds extend their lists until they hold the round's row limit. `pre` applies the filters
-  while reading its `nprobe` lists.
+  INCLUDE columns and the primary key, `pre` and `iterative` select the entries that pass them
+  once, as `20261207-ivfflat-include-filter-selection.md` describes, and search that selection;
+  `iterative` rounds extend their lists until they hold the round's row limit.
 - `auto`: one search; no `ADAPTIVE_TOP` is built:
   - no filter but `v IS NOT NULL` and distance ranges on the sort's distance function, which the
     index search applies: `post`;
@@ -586,9 +585,9 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-08 (#34036): with a filter, ivfflat `auto` never runs `post`; `vector_auto_post_selectivity`
   is removed. With the filter selected once, the index search over the selection is faster than
   `post` at every selectivity measured (0.1% to 99% on 1M rows) and returns full pages.
-  `iterative` with filters only on INCLUDE columns and the primary key searches the selection
-  too; `pre` reads its `nprobe` lists without selecting. ivfflat `auto` may return a short page
-  only at an explicit `max_nprobe` below the number of lists.
+  `pre` and `iterative` with filters only on INCLUDE columns and the primary key search the
+  selection too. ivfflat `auto` may return a short page only at an explicit `max_nprobe` below
+  the number of lists.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
