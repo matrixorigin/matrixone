@@ -1,6 +1,6 @@
 # MatrixOne 只读 Hive Catalog 设计
 
-关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22。M2 从 M1 提交 9225240398 开发；M3 为后续里程碑。
+关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22。M2 从 M1 提交 9225240398 开发。M3 基于 M2 提交 efaf6c85d7，三个里程碑均在只读 Hive Parquet 范围内。
 
 ## 用户目标与首发范围
 
@@ -61,9 +61,24 @@ Parquet 行组裁剪发生在读文件的 CN。Reader 打开文件、读取一�
 | 单文件 20 个行组，2,502,815 字节 | 选择性范围查询读 2 组、实际 GET 140,460 字节；无匹配时只读 footer 等元数据 7,037 字节。无法安全裁剪的混合 OR 对照读取完整文件。 |
 | 两个 CN 读取 20 文件、400 个行组 | 无匹配时执行计划合计选中 0 组、跳过 400 组，S3 逐对象记录每个文件读取 7,037 字节。 |
 
-Hive 目录表的 Stage 首版限定 S3 后端。物理字符串列的 Parquet 统计、Page Index、Bloom Filter 和 JOIN 运行时跳读仍需各自的类型语义和 I/O 验收。
+Hive 目录表的 Stage 首版限定 S3 后端。物理字符串列的 Parquet 统计裁剪仍需单独验证排序语义。
 
-M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义允许的 probe 侧跳过。迟到或缺失时继续扫描，不等待全局过滤器，也不裁外连接保留侧。Page Index 需要跨列对齐行范围；Bloom 适合排除等值候选。分别记录冷暖缓存下的读取字节和远端请求，不以 SQL 返回行数推断 I/O。
+### M3 大表扫描和 JOIN
+
+**分区枚举与任务分发。** 协调 CN 在首次 LIST 前验证所有 HMS 位置、分区值数量、Stage 根和位置重叠。随后按静态条件筛选分区，按会话变量 `hive_partition_list_concurrency` 并发列目录，最多 32 个工作协程。任何一次 LIST 出错或查询取消时会等在途工作退出，查询不能使用部分清单。协调 CN 仍完整收集受预算约束的查询清单，再开始派发。
+
+文件按大小分配到读取通道。每个 Catalog 读取任务最多 256 个文件，文件路径、文件大小、偏移和带分区映射的执行描述按实际 protobuf 编码合计最多 2 MiB。每次查询的任务描述合计最多 128 MiB、1,024 个任务。限额单列于通用执行计划的开销之外。每一批最多向每个读取通道提交一个任务，当前批次结束后再调度下一批。现有 100,000 文件上限和 64 MiB 估算的枚举元数据预算仍适用。
+
+**动态 JOIN 过滤。** INNER JOIN 和适用方向的 SEMI JOIN 在分区键直接等值连接、协调 CN 能证明本地广播构建完整且唯一时启用。每次打开新文件之前非阻塞检查过滤器。空构建或确定不匹配的分区可跳过；已打开的文件继续读。HMS 使用登记的值，路径表使用解析出的目录值。其他 CN、迟到或缺失的消息、无法证明完整的执行形状、过大的键集合和保留侧都走普通扫描。编译时的 HMS/LIST 和原 SQL JOIN 仍然执行。
+
+**Parquet 索引。** 先检查行组统计，大行组再按最多四个可判定条件检查索引。整数物理表示的等值谓词可用标准 split-block、XXH64、未压缩 Bloom 排除行组。有序 ColumnIndex 可证明整组均不匹配。对于单行组且按标量列读取的文件，还能结合 OffsetIndex 算出最后一个可能命中的行，所有投影列按同一行号读到此前缀。不同列的页宽可以不同。当前支持连续尾部跳读；多段页区间、无序索引和复杂投影保留原读取路径。不支持的格式、尺寸或结构校验失败的可选索引回退到正常扫描。小 S3 文件在索引无法减少所选行时可整对象预取。
+
+| 实测场景 | 对照与结果 |
+| --- | --- |
+| 48 个登记分区、LIST 固定增加 25 ms 延迟 | 两个 CN 的串行对照约 1.32 秒，并发设为 8 时约 0.21–0.22 秒。在途峰值分别为 1 和 8，均返回 48 行、发出 48 个 LIST 并打开 48 个对象。 |
+| 530 个等大小的文件，两条读取通道 | 强制跨批次。两个入口均验证全量聚合、LIMIT、两次 PREPARE 重执行。第二批损坏文件导致查询报错；第二批阻塞时取消查询后，同一连接能重新读完 530 个文件。 |
+| 64 个文件的选择性 JOIN | 对照均打开 64 个对象。一次双 CN 验收中，路径表打开 34、38 个，Catalog 打开 42、44 个；重复键、NULL、HMS 值与路径错位、外连接及准备语句结果与预期一致。节省量随消息到达时间和读取任务位置改变。 |
+| 一组 32,768 行，比较 Spark 结果及 S3 实际 GET | 有序页间的缺键从 2,524,995 B 减至 1,612 B。只留 768 行前缀时读 62,718 B。Bloom 缺键从 2,590,856 B 减至 906 B。前缀查询需 15 个 GET，整对象对照为 1 个；在回环网络中前缀查询用时 23–28 ms，对照为 17–24 ms。 |
 
 ## 实现顺序与发布验收
 
@@ -93,7 +108,7 @@ M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义�
 | --- | --- |
 | MO 接入 HMS，Stage 查询 | 截图描述主线基线的路径外表。M1 增加显式 Catalog 绑定，存储身份来自 Stage。M2 同时支持 INFILE 中的 stage:// 与 Hive 分区选项。 |
 | 整数、STRING、DATE 分区裁剪 | 原路径外表的整数等值、集合与范围可用于排除目录；STRING 和 DATE 的 SQL 过滤结果正确并不保证少列目录。M1 Catalog 会按登记项枚举。M2 在列举数据文件之前使用可判定的 STRING 和 DATE 谓词排除分区。 |
-| Parquet 行组、Page Index、Bloom 与 JOIN 动态跳过 | 截图中 MO 普通 Hive 路径的限制不能外推到 Iceberg。M2 已用实际 GET 字节和行组计数验证普通列的静态过滤；JOIN 运行时跳读安排在 M3。 |
+| Parquet 行组、Page Index、Bloom 与 JOIN 动态跳过 | 截图中 MO 普通 Hive 路径的限制不能外推到 Iceberg。M2 已验证普通列行组裁剪。M3 的运行时 JOIN、页索引与 Bloom 适用条件及双 CN 测量见上表。 |
 | StarRocks | Hive Catalog 通过 HMS 或 Glue 暴露已登记对象；直接按文件查询另有 FILES 接口。比较时应选定入口。[Hive Catalog](https://docs.starrocks.io/docs/data_source/catalog/hive_catalog/) · [FILES](https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/files/) |
 | ClickHouse | s3() 支持 Hive 风格目录与对应分区列。通配符枚举、文件过滤和 Parquet Reader 的行组/页级设置各有不同条件。截图里的勾不能推出每个谓词都减少 LIST。[s3 函数](https://clickhouse.com/docs/sql-reference/table-functions/s3) · [格式设置](https://clickhouse.com/docs/operations/settings/formats) |
 | Snowflake | 外表基于外部 Stage 和已登记文件，可定义类型化分区表达式。官方也说明了 Parquet 行组统计可用于普通列或分区列过滤。Hive connector 同步外表元数据有独立的事件和位置限制。[外表](https://docs.snowflake.com/en/user-guide/tables-external-intro) · [HMS 集成](https://docs.snowflake.com/en/user-guide/tables-external-hive) |
