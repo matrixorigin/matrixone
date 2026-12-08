@@ -694,18 +694,28 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		// the capped reader failed. Verify equality too, then keep verifying
 		// subsequent ranges even when their suffix probes consume less.
 		requiresVerifiedBoundaries = requiresVerifiedBoundaries || limit-attempt.remaining >= strictProbeSoftBytes
-		if requiresVerifiedBoundaries {
-			if param.FileStartOff < 0 || next-param.FileStartOff > attempt.remaining {
+		if !legacyBoundary || requiresVerifiedBoundaries {
+			start := param.FileStartOff
+			var framingPrefix int64
+			if !legacyBoundary {
+				// Each published CSV boundary is a safe parser restart point.
+				start = offsets[i-1]
+				if !requiresVerifiedBoundaries {
+					// Only the added framing before the guess has its own allowance.
+					framingPrefix = batchSize
+				}
+			}
+			if start < 0 || next-start-framingPrefix > attempt.remaining {
 				break
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			vec.Entries[0].Offset = param.FileStartOff
+			vec.Entries[0].Offset = start
 			if err := fs.Read(ctx, &vec); err != nil {
 				return nil, err
 			}
-			err := verifyStrictTarget(param, &cfg, r, next-param.FileStartOff, attempt)
+			err := verifyStrictTarget(param, &cfg, r, next-start, framingPrefix, attempt)
 			closeErr := r.Close()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
