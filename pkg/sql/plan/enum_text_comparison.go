@@ -202,7 +202,9 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 			return
 		}
 		var source *plan.Type
-		if bindCtx != nil {
+		if isEnumPlanType(&expr.Typ) {
+			source = &expr.Typ
+		} else if bindCtx != nil {
 			source = bindCtx.mysqlSpecialNumericTypeForExpr(expr)
 		} else if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 			source = &raw.Typ

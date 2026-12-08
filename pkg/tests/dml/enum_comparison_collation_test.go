@@ -34,6 +34,99 @@ func TestEnumComparisonUsesOperandCollation(t *testing.T) {
 		execSQLDB(t, ctx, db, "create table t(e enum('A') collate utf8mb4_general_ci, v varchar(4))")
 		execSQLDB(t, ctx, db, "insert into t values ('A','a'),(null,null)")
 
+		t.Run("numeric membership through distinct", func(t *testing.T) {
+			var got sql.NullBool
+			err := db.QueryRowContext(ctx, "select 1 in (select distinct e from t where e is not null)").Scan(&got)
+			require.NoError(t, err)
+			require.Equal(t, sql.NullBool{Bool: true, Valid: true}, got)
+		})
+		t.Run("prepared subquery membership", func(t *testing.T) {
+			stmt, err := db.PrepareContext(ctx, "select ? in (select e from t where e is not null)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				name  string
+				value any
+				want  sql.NullBool
+			}{
+				{"numeric ordinal", int64(1), sql.NullBool{Bool: true, Valid: true}},
+				{"numeric label", "1", sql.NullBool{Valid: true}},
+				{"text label", "a", sql.NullBool{Bool: true, Valid: true}},
+				{"null", nil, sql.NullBool{}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var got sql.NullBool
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&got))
+					require.Equal(t, tc.want, got)
+				})
+			}
+			for _, value := range [][]byte{[]byte("A"), []byte("a"), []byte("1")} {
+				var membership, direct sql.NullBool
+				require.NoError(t, stmt.QueryRowContext(ctx, value).Scan(&membership))
+				require.NoError(t, db.QueryRowContext(ctx, "select e=? from t where e is not null", value).Scan(&direct))
+				require.Equal(t, direct, membership, "binary parameter %q", value)
+			}
+			for _, tc := range []struct {
+				query string
+				value any
+				want  sql.NullBool
+			}{
+				{"select ? not in (select e from t)", int64(1), sql.NullBool{Valid: true}},
+				{"select ? not in (select e from t)", int64(2), sql.NullBool{}},
+				{"select (?,7) in (select e,7 from t where e is not null)", int64(1), sql.NullBool{Bool: true, Valid: true}},
+				{"select (?,7) in (select e,7 from t where e is not null)", "a", sql.NullBool{Bool: true, Valid: true}},
+				{"select ? in (select e from (select e from t where e is not null) d)", int64(1), sql.NullBool{Bool: true, Valid: true}},
+				{"select ? in (select e from (select distinct e from t where e is not null) d)", "a", sql.NullBool{Bool: true, Valid: true}},
+				{"select ? in (select i.e from t i where i.v=o.v) from t o where o.v is not null", int64(1), sql.NullBool{Bool: true, Valid: true}},
+				{"select ? in (select i.e from t i where i.v=o.v) from t o where o.v is not null", "a", sql.NullBool{Bool: true, Valid: true}},
+			} {
+				t.Run(tc.query+fmt.Sprint(tc.value), func(t *testing.T) {
+					var got sql.NullBool
+					require.NoError(t, db.QueryRowContext(ctx, tc.query, tc.value).Scan(&got))
+					require.Equal(t, tc.want, got)
+				})
+			}
+		})
+		t.Run("explicit text uses ordinary string comparison", func(t *testing.T) {
+			for _, value := range []any{int64(1), "1", "A", nil} {
+				var membership, ordinary sql.NullBool
+				require.NoError(t, db.QueryRowContext(ctx, "select ? in (select cast(e as char) from t where e is not null)", value).Scan(&membership))
+				require.NoError(t, db.QueryRowContext(ctx, "select ?=cast('A' as char)", value).Scan(&ordinary))
+				require.Equal(t, ordinary, membership, "parameter %v", value)
+				require.NoError(t, db.QueryRowContext(ctx, "select ? in (select e from t where e is not null union all select cast('A' as char))", value).Scan(&membership))
+				require.Equal(t, ordinary, membership, "UNION parameter %v", value)
+			}
+		})
+		t.Run("distinct preserves empty and numeric labels", func(t *testing.T) {
+			execSQLDB(t, ctx, db, "create table labels(id int primary key, e enum('','2','1') collate utf8mb4_general_ci)")
+			execSQLDB(t, ctx, db, "insert ignore into labels values (1,0),(2,1),(3,2),(4,null)")
+			stmt, err := db.PrepareContext(ctx, "select ? in (select distinct e from labels where id=?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				name  string
+				value any
+				id    int
+				want  sql.NullBool
+			}{
+				{"zero ordinal", int64(0), 1, sql.NullBool{Bool: true, Valid: true}},
+				{"zero is not empty member", int64(0), 2, sql.NullBool{Valid: true}},
+				{"empty member ordinal", int64(1), 2, sql.NullBool{Bool: true, Valid: true}},
+				{"empty text matches zero", "", 1, sql.NullBool{Bool: true, Valid: true}},
+				{"empty text matches member", "", 2, sql.NullBool{Bool: true, Valid: true}},
+				{"numeric label", "2", 3, sql.NullBool{Bool: true, Valid: true}},
+				{"other numeric label", "1", 3, sql.NullBool{Valid: true}},
+				{"null member", int64(1), 4, sql.NullBool{}},
+				{"empty result", int64(1), 99, sql.NullBool{Valid: true}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var got sql.NullBool
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value, tc.id).Scan(&got))
+					require.Equal(t, tc.want, got)
+				})
+			}
+		})
+
 		for _, tc := range []struct {
 			collation string
 			want      int

@@ -5640,15 +5640,25 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericSubquery(
 
 	var rewrittenProjects []*Expr
 	for i, project := range projectList {
-		if project == nil || !numericSubqueryOperandAt(left, i) {
+		if project == nil || i >= len(leftItems) {
 			continue
 		}
-		if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), subCtx, project); err != nil {
-			return nil, err
+		var recovered *Expr
+		var changed bool
+		var err error
+		switch {
+		case numericSubqueryOperandAt(left, i):
+			if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), subCtx, project); err != nil {
+				return nil, err
+			}
+			recovered, changed, err = storedMySQLSpecialNumericProject(b.GetContext(), subCtx, project, int32(i))
+		case enumRuntimeParameter(leftItems[i]):
+			// The parameter's runtime kind selects ordinal or label comparison.
+			// Keep the ordinal available until the comparison is bound.
+			recovered, changed, err = enumParameterOrdinal(project, subCtx, b.builder)
+		default:
+			continue
 		}
-		recovered, changed, err := storedMySQLSpecialNumericProject(
-			b.GetContext(), subCtx, project, int32(i),
-		)
 		if err != nil {
 			return nil, err
 		}
@@ -5732,7 +5742,8 @@ func storedMySQLSpecialNumericProject(
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return raw, true, nil
 	}
-	if bindCtx == nil {
+	// DISTINCT and other projections may already expose the stored value.
+	if bindCtx == nil || expr == nil || isEnumOrSetPlanType(&expr.Typ) {
 		return expr, false, nil
 	}
 	storageType := bindCtx.mysqlSpecialNumericTypeForProject(projectPos)

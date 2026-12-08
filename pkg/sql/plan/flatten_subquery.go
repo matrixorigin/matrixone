@@ -1292,10 +1292,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 
 			comparisons := make([]*plan.Expr, len(childList))
 			for i := range childList {
-				comparison, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{
-					childList[i],
-					getProjectExpr(i, ctx, strip),
-				})
+				comparison, err := builder.bindSubqueryComparison(op, childList[i], getProjectExpr(i, ctx, strip), ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -1312,18 +1309,23 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 			}
 
 			nonEqOp := op[:1] // <= -> <, >= -> >
-			return unwindTupleComparison(builder.GetContext(), nonEqOp, op, childList, projList, 0)
+			return builder.unwindTupleComparison(nonEqOp, op, childList, projList, 0, ctx)
 
 		default:
 			return nil, moerr.NewNotSupported(builder.GetContext(), "row constructor only support comparison operators")
 		}
 
 	default:
-		return BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{
-			child,
-			getProjectExpr(0, ctx, strip),
-		})
+		return builder.bindSubqueryComparison(op, child, getProjectExpr(0, ctx, strip), ctx)
 	}
+}
+
+func (builder *QueryBuilder) bindSubqueryComparison(op string, left, right *plan.Expr, ctx *BindContext) (*plan.Expr, error) {
+	args, err := rewriteEnumTextComparison(builder.GetContext(), op, []*plan.Expr{left, right}, ctx, builder)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), op, args)
 }
 
 // prepareCorrelatedScalarAggregatePostJoinProjection moves the scalar final
