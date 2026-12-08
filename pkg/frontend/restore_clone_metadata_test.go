@@ -175,23 +175,17 @@ func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
 	require.Equal(t, []string{parentSQL(snapshot), parentSQL(forked), parentSQL(created), priorSQL}, bh.executedSQLs)
 }
 
-func TestRestoreForkCreationReplayProbesRetentionBoundary(t *testing.T) {
-	snapshot := types.BuildTS(100, 0)
-	old, first, middle, last := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0), types.BuildTS(40, 0)
-	after := map[uint64]types.TS{1: old, 2: first, 3: first, 4: middle, 5: last}
-	stale := moerr.NewErrStaleReadNoCtx(first.ToString(), old.ToString())
+func TestRestoreForkCreationReplayRetainsUnresolvedForks(t *testing.T) {
+	first, second, snapshot := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0)
+	stale := moerr.NewErrStaleReadNoCtx(second.ToString(), first.ToString())
 	failure := moerr.NewInternalErrorNoCtx("unexpected replay error")
-
 	for _, tc := range []struct {
-		name      string
-		middleErr error
-		lastErr   error
-		firstErr  error
-		wantErr   error
+		name    string
+		lastErr error
 	}{
-		{name: "scan earliest readable range once"},
-		{name: "no retained fork", middleErr: stale, lastErr: stale},
-		{name: "propagate probe error and close unread handle", firstErr: failure, wantErr: failure},
+		{name: "earlier fork commits in a retained range"},
+		{name: "all ranges expired", lastErr: stale},
+		{name: "abort on unexpected error", lastErr: failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -205,30 +199,47 @@ func TestRestoreForkCreationReplayProbesRetentionBoundary(t *testing.T) {
 			ses.SetMemPool(mp)
 			storage.EXPECT().GetRelationById(gomock.Any(), txn, uint64(catalog.MO_TABLES_ID)).
 				Return(catalog.MO_CATALOG, catalog.MO_TABLES, rel, nil)
-			open := func(fork types.TS) *gomock.Call {
-				return rel.EXPECT().CollectChanges(gomock.Any(), fork.Next(), snapshot, true, mp)
-			}
-			oldCall := open(old).Return(nil, stale)
-			if tc.middleErr != nil {
-				gomock.InOrder(oldCall, open(middle).Return(nil, tc.middleErr), open(last).Return(nil, tc.lastErr))
+
+			initial := rel.EXPECT().CollectChanges(gomock.Any(), first.Next(), snapshot, true, mp).Return(nil, stale)
+			older := rel.EXPECT().CollectChanges(gomock.Any(), first.Next(), second, true, mp).Return(nil, stale)
+			retained := rel.EXPECT().CollectChanges(gomock.Any(), second.Next(), snapshot, true, mp)
+			want := map[uint64]types.TS{}
+			if tc.lastErr != nil {
+				gomock.InOrder(initial, older, retained.Return(nil, tc.lastErr))
 			} else {
-				middleHandle := mock_frontend.NewMockChangesHandle(ctrl)
-				middleCall := open(middle).Return(middleHandle, nil)
-				middleClosed := middleHandle.EXPECT().Close().Return(nil)
-				if tc.firstErr != nil {
-					gomock.InOrder(oldCall, middleCall, open(first).Return(nil, tc.firstErr), middleClosed)
-				} else {
-					firstHandle := mock_frontend.NewMockChangesHandle(ctrl)
-					gomock.InOrder(oldCall, middleCall, open(first).Return(firstHandle, nil), middleClosed,
-						firstHandle.EXPECT().Next(gomock.Any(), mp).Return(nil, nil, engine.ChangesHandle_Snapshot, nil),
-						firstHandle.EXPECT().Close().Return(nil))
-				}
+				handle := mock_frontend.NewMockChangesHandle(ctrl)
+				created := second.Next()
+				want[1] = created
+				gomock.InOrder(initial, older, retained.Return(handle, nil),
+					handle.EXPECT().Next(gomock.Any(), mp).Return(restoreCreationBatch(t, ses, 1, created), nil, engine.ChangesHandle_Tail_done, nil),
+					handle.EXPECT().Next(gomock.Any(), mp).Return(nil, nil, engine.ChangesHandle_Snapshot, nil),
+					handle.EXPECT().Close().Return(nil))
 			}
-			found, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, after)
-			require.ErrorIs(t, err, tc.wantErr)
-			require.Empty(t, found)
+			found, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: second})
+			if tc.lastErr == failure {
+				require.ErrorIs(t, err, failure)
+				require.Nil(t, found)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, found)
 		})
 	}
+}
+
+func restoreCreationBatch(t *testing.T, ses *Session, id uint64, at types.TS) *batch.Batch {
+	t.Helper()
+	mp := ses.proc.Mp()
+	versionIdx := catalog.MO_TABLES_VERSION_IDX
+	bat := batch.NewWithSize(versionIdx + 2)
+	bat.Vecs[catalog.MO_TABLES_REL_ID_IDX] = vector.NewVec(types.T_uint64.ToType(), mp)
+	bat.Vecs[versionIdx] = vector.NewVec(types.T_uint32.ToType(), mp)
+	bat.Vecs[versionIdx+1] = vector.NewVec(types.T_TS.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[catalog.MO_TABLES_REL_ID_IDX], id, false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx], uint32(0), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx+1], at, false, mp))
+	bat.SetRowCount(1)
+	return bat
 }
 
 func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
@@ -246,18 +257,6 @@ func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
 
 	first, middle, last, snapshot := types.BuildTS(10, 0), types.BuildTS(20, 0), types.BuildTS(30, 0), types.BuildTS(40, 0)
 	missing := moerr.NewFileNotFound(ctx, "historical catalog object")
-	newBatch := func(id uint64, at types.TS) *batch.Batch {
-		versionIdx := catalog.MO_TABLES_VERSION_IDX
-		bat := batch.NewWithSize(versionIdx + 2)
-		bat.Vecs[catalog.MO_TABLES_REL_ID_IDX] = vector.NewVec(types.T_uint64.ToType(), mp)
-		bat.Vecs[versionIdx] = vector.NewVec(types.T_uint32.ToType(), mp)
-		bat.Vecs[versionIdx+1] = vector.NewVec(types.T_TS.ToType(), mp)
-		require.NoError(t, vector.AppendFixed(bat.Vecs[catalog.MO_TABLES_REL_ID_IDX], id, false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx], uint32(0), false, mp))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[versionIdx+1], at, false, mp))
-		bat.SetRowCount(1)
-		return bat
-	}
 	firstCreated, middleCreated, lastCreated := first.Next(), middle.Next(), last.Next()
 	firstReplay := mock_frontend.NewMockChangesHandle(ctrl)
 	middleRange := mock_frontend.NewMockChangesHandle(ctrl)
@@ -270,22 +269,23 @@ func TestRestoreForkCreationReplayIsolatesReadErrors(t *testing.T) {
 	}
 	gomock.InOrder(
 		open(first, snapshot, firstReplay),
-		next(firstReplay, newBatch(1, firstCreated), nil),
+		next(firstReplay, restoreCreationBatch(t, ses, 1, firstCreated), nil),
 		next(firstReplay, nil, missing),
 		firstReplay.EXPECT().Close().Return(nil),
 		open(middle, last, middleRange),
-		next(middleRange, newBatch(2, middleCreated), nil),
+		next(middleRange, restoreCreationBatch(t, ses, 2, middleCreated), nil),
 		next(middleRange, nil, missing),
 		middleRange.EXPECT().Close().Return(nil),
 		open(last, snapshot, lastRange),
-		next(lastRange, newBatch(3, lastCreated), nil),
+		next(lastRange, restoreCreationBatch(t, ses, 3, lastCreated), nil),
+		next(lastRange, restoreCreationBatch(t, ses, 4, lastCreated), nil),
 		next(lastRange, nil, nil),
 		lastRange.EXPECT().Close().Return(nil),
 	)
-	// Child 4 shares the missing range but has no readable creation row.
-	times, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: middle, 3: last, 4: middle})
+	// Both children forked in the missing range. Only child 4 commits later.
+	times, err := collectRestoreForkCreationTimes(ctx, ses, snapshot, map[uint64]types.TS{1: first, 2: middle, 3: last, 4: middle, 5: middle})
 	require.NoError(t, err)
-	require.Equal(t, map[uint64]types.TS{1: firstCreated, 2: middleCreated, 3: lastCreated}, times)
+	require.Equal(t, map[uint64]types.TS{1: firstCreated, 2: middleCreated, 3: lastCreated, 4: lastCreated}, times)
 }
 
 func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {

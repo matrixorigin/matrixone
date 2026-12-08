@@ -117,18 +117,23 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 }
 
 func TestBoundedPickRestoreWithMixedCatalogHistory(t *testing.T) {
-	for _, tc := range []struct{ name, faultPoint, mode string }{
-		{"stale-at-open", "restore-branch-creation-cutoff", ""},
-		{"missing-before-creation", "restore-branch-creation-read-cutoff", ""},
-		{"missing-after-creation", "restore-branch-creation-read-cutoff", "after-creation"},
+	for _, tc := range []struct {
+		name, faultPoint, mode string
+		lateCommit             bool
+	}{
+		{name: "stale-at-open", faultPoint: "restore-branch-creation-cutoff"},
+		{name: "missing-before-creation", faultPoint: "restore-branch-creation-read-cutoff"},
+		{name: "missing-after-creation", faultPoint: "restore-branch-creation-read-cutoff", mode: "after-creation"},
+		{name: "late-commit-after-stale-range", faultPoint: "restore-branch-creation-cutoff", lateCommit: true},
+		{name: "late-commit-after-missing-range", faultPoint: "restore-branch-creation-read-cutoff", lateCommit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testBoundedPickRestoreWithMixedCatalogHistory(t, tc.faultPoint, tc.mode)
+			testBoundedPickRestoreWithMixedCatalogHistory(t, tc.faultPoint, tc.mode, tc.lateCommit)
 		})
 	}
 }
 
-func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mode string) {
+func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mode string, lateCommit bool) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
@@ -155,14 +160,34 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 			exec("drop table " + parent)
 			return root, fork
 		}
-		_, oldFork := createFork("old")
+		oldRoot, oldFork := createFork("old")
 		newRoot, newFork := createFork("new")
 		require.Less(t, oldFork, newFork)
+		wantOldRoot := uint64(0)
+		if lateCommit {
+			// Move the second fork point before the first creation commit
+			// while keeping both original commit records in mo_tables history.
+			// This models overlapping fork transactions without concurrent DDL.
+			newFork = oldFork + 2
+			require.Empty(t, query(fmt.Sprintf(
+				"select rel_id from mo_catalog.mo_tables {MO_TS = %d} where reldatabase='pick_mixed_restore' and relname='old_root'", newFork), 1))
+			var childID uint64
+			require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_mixed_restore' and relname='new_src'").Scan(&childID))
+			catalogCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			catalogExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+			result, err := catalogExec.Exec(catalogCtx, fmt.Sprintf("update mo_catalog.%s set clone_ts=%d where table_id=%d",
+				catalog.MO_BRANCH_METADATA, newFork, childID),
+				executor.Options{}.WithAccountID(catalog.System_Account).WithWaitCommittedLogApplied())
+			result.Close()
+			require.NoError(t, err)
+			wantOldRoot = oldRoot
+		}
 		exec("create snapshot pick_mixed_state for database pick_mixed_restore")
 		exec("drop database pick_mixed_restore")
 		func() {
-			// Leave the older creation unavailable. In the late-loss case,
-			// read the newer creation before reporting another missing file.
+			// The first range is unreadable. Depending on commit order, the
+			// retained range can prove one or both original parents.
 			if fault.Enable() {
 				defer fault.Disable()
 			}
@@ -170,7 +195,7 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 			defer fault.RemoveFaultPoint(ctx, faultPoint)
 			exec("restore database pick_mixed_restore {snapshot=pick_mixed_state}")
 		}()
-		require.Equal(t, [][]string{{"new_src", fmt.Sprint(newRoot)}, {"old_src", "0"}}, query(
+		require.Equal(t, [][]string{{"new_src", fmt.Sprint(newRoot)}, {"old_src", fmt.Sprint(wantOldRoot)}}, query(
 			"select t.relname,o.root_logical_id from mo_catalog.mo_tables t join mo_catalog."+catalog.MO_BRANCH_ORIGIN+" o on o.logical_id=coalesce(nullif(t.rel_logical_id,0),t.rel_id) where t.account_id=0 and t.reldatabase='pick_mixed_restore' order by t.relname", 2))
 
 		exec("create table pick_mixed_restore.new_dst(k int primary key,v int)")
@@ -186,8 +211,15 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		const window = " between snapshot pick_mixed_lo and pick_mixed_hi"
 		for _, mode := range []string{" when conflict fail", " when conflict skip"} {
 			_, err = db.ExecContext(ctx, "data branch pick pick_mixed_restore.old_src into pick_mixed_restore.old_dst"+window+mode)
-			require.ErrorContains(t, err, "branch history unavailable after restore")
-			require.Equal(t, [][]string{{"9", "90"}}, query("select k,v from pick_mixed_restore.old_dst order by k", 2))
+			const oldRows = "select k,v from pick_mixed_restore.old_dst order by k"
+			if lateCommit {
+				require.NoError(t, err)
+				require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}}, query(oldRows, 2))
+				exec("delete from pick_mixed_restore.old_dst where k in (2,3)")
+			} else {
+				require.ErrorContains(t, err, "branch history unavailable after restore")
+				require.Equal(t, [][]string{{"9", "90"}}, query(oldRows, 2))
+			}
 			exec("data branch pick pick_mixed_restore.new_src into pick_mixed_restore.new_dst" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
 				query("select k,v from pick_mixed_restore.new_dst order by k", 2))

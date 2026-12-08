@@ -3977,7 +3977,8 @@ func getTableCreationCommitTSByCollectChanges(
 }
 
 // collectRestoreForkCreationTimes replays the shared catalog history for forks
-// absent in both point-in-time views. Forks before the retained range stay unknown.
+// absent in both point-in-time views. A missing range leaves the forks it
+// could not prove eligible for evidence from later ranges.
 func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapshot types.TS,
 	after map[uint64]types.TS,
 ) (map[uint64]types.TS, error) {
@@ -3998,7 +3999,10 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 	ctx = engine.WithCollectChangesDebugLabel(ctx, "restore-branch-creation")
 	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 	mp := ses.GetMemPool()
-	open := func(fork, end types.TS) (engine.ChangesHandle, error) {
+	replay := func(fork, end types.TS, wanted map[uint64]types.TS) (map[uint64]types.TS, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		from := fork.Next()
 		// Let the SQL regression set a retention boundary without waiting for GC.
 		if cutoff, _, enabled := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-cutoff"); enabled {
@@ -4007,15 +4011,21 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 				return nil, moerr.NewErrStaleReadNoCtx(min.ToString(), from.ToString())
 			}
 		}
-		return rel.CollectChanges(ctx, from, end, true, mp)
-	}
-	scan := func(handle engine.ChangesHandle, fork types.TS, wanted map[uint64]types.TS) (map[uint64]types.TS, error) {
-		// Inject after CollectChanges succeeds, as when opening an old object
-		// is deferred until the handle is drained.
+		handle, err := rel.CollectChanges(ctx, from, end, true, mp)
+		if handle != nil {
+			defer handle.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		// Inject after construction, as when opening an old object is
+		// deferred until the handle is drained.
 		cutoff, mode, inject := fault.TriggerFaultWithContext(ctx, "restore-branch-creation-read-cutoff")
 		if inject {
 			min := types.BuildTS(cutoff, 0)
-			from := fork.Next()
 			if from.LT(&min) {
 				return nil, moerr.NewFileNotFound(ctx, "restore catalog history")
 			}
@@ -4029,96 +4039,42 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 		}
 		return times, err
 	}
-	handle, err := open(earliest, snapshot)
-	if moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
-		forks := make([]types.TS, 0, len(after))
-		for _, fork := range after {
-			forks = append(forks, fork)
-		}
-		slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
-		forks = slices.Compact(forks)
-		// First narrow a stale lower bound to the retained suffix. Only
-		// construction errors have the monotone retention boundary.
-		lo, hi := 1, len(forks)
-		err = nil
-		for lo < hi {
-			mid := lo + (hi-lo)/2
-			candidate, probeErr := open(forks[mid], snapshot)
-			if moerr.IsMoErrCode(probeErr, moerr.ErrStaleRead) {
-				lo = mid + 1
-				continue
-			}
-			if probeErr != nil {
-				err = probeErr
-				break
-			}
-			if handle != nil {
-				_ = handle.Close()
-			}
-			handle = candidate
-			hi = mid
-		}
-		if err == nil {
-			if handle == nil {
-				return nil, nil
-			}
-			earliest = forks[lo]
-			readable := make(map[uint64]types.TS)
-			for id, fork := range after {
-				if !fork.LT(&earliest) {
-					readable[id] = fork
-				}
-			}
-			after = readable
-		}
-	}
-	var times map[uint64]types.TS
-	if err == nil {
-		times, err = scan(handle, earliest, after)
-	}
-	if handle != nil {
-		_ = handle.Close()
-	}
+	times, err := replay(earliest, snapshot, after)
 	if err == nil {
 		return times, nil
 	}
 	if !restoreBranchHistoryUnavailable(err) {
 		return nil, err
 	}
-
-	// A version-zero row identifies the original creation of that physical
-	// table even if a later batch cannot be read. Keep those timestamps so
-	// the restore can verify the parent and its origin at the creation point.
 	if len(times) == len(after) {
 		return times, nil
 	}
-	// Retry unresolved forks in disjoint intervals. A fork still unproven
-	// when it crosses a gap stays unknown. Forks beginning after the gap
-	// can use evidence from their own interval.
+
+	// Partition the fallback reads by fork time, but retain every unresolved
+	// ID across the ranges. Its creation commit may follow later forks,
+	// even when the range containing its own fork cannot be read.
 	byFork := make(map[types.TS][]uint64)
 	for id, fork := range after {
-		byFork[fork] = append(byFork[fork], id)
+		if _, found := times[id]; !found {
+			byFork[fork] = append(byFork[fork], id)
+		}
 	}
-	forks := make([]types.TS, 0, len(byFork))
-	for fork := range byFork {
+	forks := make([]types.TS, 0, len(after))
+	for _, fork := range after {
 		forks = append(forks, fork)
 	}
+	slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
+	forks = slices.Compact(forks)
 	if len(forks) == 1 {
 		return times, nil
 	}
-	slices.SortFunc(forks, func(a, b types.TS) int { return a.Compare(&b) })
-	pending := make(map[uint64]types.TS)
 	if times == nil {
 		times = make(map[uint64]types.TS)
 	}
+	pending := make(map[uint64]types.TS)
 	for i, fork := range forks {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		for _, id := range byFork[fork] {
-			if _, found := times[id]; !found {
-				pending[id] = fork
-			}
+			pending[id] = fork
 		}
 		if len(pending) == 0 {
 			continue
@@ -4127,24 +4083,13 @@ func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapsho
 		if i+1 < len(forks) {
 			end = forks[i+1]
 		}
-		h, err := open(fork, end)
-		var found map[uint64]types.TS
-		if err == nil {
-			found, err = scan(h, fork, pending)
-		}
-		if h != nil {
-			_ = h.Close()
-		}
-		unavailable := restoreBranchHistoryUnavailable(err)
-		if err != nil && !unavailable {
+		found, err := replay(fork, end, pending)
+		if err != nil && !restoreBranchHistoryUnavailable(err) {
 			return nil, err
 		}
 		for id, ts := range found {
 			times[id] = ts
 			delete(pending, id)
-		}
-		if unavailable {
-			clear(pending)
 		}
 	}
 	return times, nil
