@@ -133,3 +133,9 @@ uint64_t mo_croaring_cardinality(void *r) {
   if (!r) return 0;
   return roaring64_bitmap_get_cardinality((const roaring64_bitmap_t *)r);
 }
+
+void mo_croaring_foreach(const void *r, bool (*fn)(uint64_t key, void *state),
+                         void *state) {
+  if (!r || !fn) return;
+  roaring64_bitmap_iterate((const roaring64_bitmap_t *)r, fn, state);
+}

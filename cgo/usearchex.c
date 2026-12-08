@@ -15,6 +15,8 @@
 #include "usearchex.h"
 #include "sorted64.h"
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // Per-candidate membership predicate. `data` is a mo_membership_t carrying
 // the docfilter C handle + its kind; each usearch key (a uint64) is tested
@@ -62,4 +64,196 @@ size_t usearchex_filtered_search_with_membership(
             keys,
             distances,
             error);
+}
+
+// Bytes of one vector of `dims` scalars of `kind`; 0 for an unsupported kind.
+static size_t exact_keys_vector_bytes(usearch_scalar_kind_t kind, size_t dims) {
+    switch (kind) {
+        case usearch_scalar_f64_k:
+            return dims * 8;
+        case usearch_scalar_f32_k:
+            return dims * 4;
+        case usearch_scalar_bf16_k:
+        case usearch_scalar_f16_k:
+            return dims * 2;
+        case usearch_scalar_i8_k:
+        case usearch_scalar_u8_k:
+            return dims;
+        case usearch_scalar_b1_k:
+            return (dims + 7) / 8;
+        default:
+            return 0;
+    }
+}
+
+// The bit pattern test is used because -ffast-math folds d != d to false.
+static inline int exact_keys_is_nan(usearch_distance_t d) {
+    uint32_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0;
+}
+
+// Total order on (distance, key): NaN distances after all others, then by key.
+static inline int exact_keys_less(usearch_distance_t da, usearch_key_t ka,
+                                  usearch_distance_t db, usearch_key_t kb) {
+    int na = exact_keys_is_nan(da);
+    int nb = exact_keys_is_nan(db);
+    if (na || nb) {
+        if (na != nb) {
+            return nb;
+        }
+        return ka < kb;
+    }
+    if (da != db) {
+        return da < db;
+    }
+    return ka < kb;
+}
+
+typedef struct exact_keys_state_t {
+    usearch_index_t index;
+    void const *query;
+    void *vector;
+    usearch_scalar_kind_t kind;
+    usearch_metric_kind_t metric;
+    size_t dims;
+    size_t limit;
+    size_t size;
+    usearch_key_t *keys;
+    usearch_distance_t *distances;
+    usearch_error_t *error;
+} exact_keys_state_t;
+
+static void exact_keys_swap(exact_keys_state_t *s, size_t a, size_t b) {
+    usearch_key_t k = s->keys[a];
+    usearch_distance_t d = s->distances[a];
+    s->keys[a] = s->keys[b];
+    s->distances[a] = s->distances[b];
+    s->keys[b] = k;
+    s->distances[b] = d;
+}
+
+// Restores the max-heap order of the first n entries below position i.
+static void exact_keys_sift_down(exact_keys_state_t *s, size_t i, size_t n) {
+    for (;;) {
+        size_t largest = i;
+        size_t l = 2 * i + 1;
+        size_t r = l + 1;
+        if (l < n && exact_keys_less(s->distances[largest], s->keys[largest],
+                                     s->distances[l], s->keys[l])) {
+            largest = l;
+        }
+        if (r < n && exact_keys_less(s->distances[largest], s->keys[largest],
+                                     s->distances[r], s->keys[r])) {
+            largest = r;
+        }
+        if (largest == i) {
+            return;
+        }
+        exact_keys_swap(s, i, largest);
+        i = largest;
+    }
+}
+
+static void exact_keys_push(exact_keys_state_t *s, usearch_key_t key, usearch_distance_t d) {
+    if (s->size < s->limit) {
+        size_t i = s->size++;
+        s->keys[i] = key;
+        s->distances[i] = d;
+        while (i > 0) {
+            size_t parent = (i - 1) / 2;
+            if (!exact_keys_less(s->distances[parent], s->keys[parent], d, key)) {
+                break;
+            }
+            exact_keys_swap(s, i, parent);
+            i = parent;
+        }
+        return;
+    }
+    if (!exact_keys_less(d, key, s->distances[0], s->keys[0])) {
+        return;
+    }
+    s->keys[0] = key;
+    s->distances[0] = d;
+    exact_keys_sift_down(s, 0, s->size);
+}
+
+// Measures one membership key the index holds. The removed-slot key of usearch
+// (UINT64_MAX) is never returned, as in the exact filtered search.
+static bool exact_keys_visit(uint64_t key, void *data) {
+    exact_keys_state_t *s = (exact_keys_state_t *)data;
+    if (key == UINT64_MAX) {
+        return true;
+    }
+    size_t found = usearch_get(s->index, (usearch_key_t)key, 1, s->vector, s->kind, s->error);
+    if (*s->error) {
+        return false;
+    }
+    if (found == 0) {
+        return true;
+    }
+    usearch_distance_t d = usearch_distance(s->query, s->vector, s->kind, s->dims, s->metric, s->error);
+    if (*s->error) {
+        return false;
+    }
+    exact_keys_push(s, (usearch_key_t)key, d);
+    return true;
+}
+
+size_t usearchex_exact_search_by_keys(
+    usearch_index_t index,
+    void const* query_vector, usearch_scalar_kind_t scalar_kind,
+    usearch_metric_kind_t metric_kind, size_t count,
+    void *filter, int filter_kind,
+    usearch_key_t* keys, usearch_distance_t* distances, usearch_error_t* error) {
+
+    if (!filter || !mo_membership_is_exact_kind(filter_kind)) {
+        *error = "exact search by keys needs an exact membership";
+        return 0;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    size_t dims = usearch_dimensions(index, error);
+    if (*error) {
+        return 0;
+    }
+    size_t bytes = exact_keys_vector_bytes(scalar_kind, dims);
+    if (bytes == 0) {
+        *error = "exact search by keys: unsupported scalar kind";
+        return 0;
+    }
+    void *vector = malloc(bytes);
+    if (!vector) {
+        *error = "exact search by keys: out of memory";
+        return 0;
+    }
+
+    exact_keys_state_t s;
+    s.index = index;
+    s.query = query_vector;
+    s.vector = vector;
+    s.kind = scalar_kind;
+    s.metric = metric_kind;
+    s.dims = dims;
+    s.limit = count;
+    s.size = 0;
+    s.keys = keys;
+    s.distances = distances;
+    s.error = error;
+
+    mo_membership_t m;
+    m.filter = filter;
+    m.kind = filter_kind;
+    mo_membership_foreach_key(&m, exact_keys_visit, &s);
+    free(vector);
+    if (*error) {
+        return 0;
+    }
+
+    for (size_t n = s.size; n > 1; n--) {
+        exact_keys_swap(&s, 0, n - 1);
+        exact_keys_sift_down(&s, 0, n - 1);
+    }
+    return s.size;
 }

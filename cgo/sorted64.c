@@ -131,3 +131,15 @@ uint64_t *mo_sorted64_build_fixed(const void *key, size_t len, size_t elemsz,
 
 void mo_sorted64_free(uint64_t *payload) { free(payload); }
 
+
+void mo_sorted64_foreach(const void *filter,
+                         bool (*fn)(uint64_t key, void *state), void *state) {
+  if (!filter || !fn) return;
+  const uint8_t *data = (const uint8_t *)filter;
+  uint64_t count = mo_sorted64_decode_le(data, sizeof(uint64_t));
+  for (uint64_t i = 0; i < count; i++) {
+    uint64_t value = mo_sorted64_decode_le(data + sizeof(uint64_t) * (i + 1),
+                                           sizeof(uint64_t));
+    if (!fn(value, state)) return;
+  }
+}

@@ -36,6 +36,10 @@ uint64_t *mo_sorted64_build_fixed(const void *key, size_t len, size_t elemsz,
                                   size_t nullmaplen);
 void mo_sorted64_free(uint64_t *payload);
 
+// Calls fn on each key of the payload in ascending order until fn returns false.
+void mo_sorted64_foreach(const void *filter,
+                         bool (*fn)(uint64_t key, void *state), void *state);
+
 // Incremental construction owns one final-capacity allocation. Each add reads
 // one bounded vector, then finalize sorts/deduplicates the complete set once.
 uint64_t *mo_sorted64_create(size_t capacity);

@@ -63,6 +63,30 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
     }
 }
 
+// mo_membership_foreach_key calls fn on each key of a cbitmap, CRoaring or sorted64
+// membership in ascending order until fn returns false. Returns false, calling fn on
+// no key, for a NULL filter or another kind.
+static inline bool mo_membership_foreach_key(const mo_membership_t *m,
+                                             bool (*fn)(uint64_t key, void *state),
+                                             void *state) {
+    if (!m || !m->filter || !fn) {
+        return false;
+    }
+    switch (m->kind) {
+    case MO_MEMBERSHIP_CBITMAP:
+        mo_cbitmap_foreach(m->filter, fn, state);
+        return true;
+    case MO_MEMBERSHIP_CROARING:
+        mo_croaring_foreach(m->filter, fn, state);
+        return true;
+    case MO_MEMBERSHIP_SORTED64:
+        mo_sorted64_foreach(m->filter, fn, state);
+        return true;
+    default:
+        return false;
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

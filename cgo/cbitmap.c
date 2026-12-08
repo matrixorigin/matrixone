@@ -262,3 +262,21 @@ void *mo_cbitmap_deserialize(const uint8_t *buf, size_t len) {
   }
   return f;
 }
+
+void mo_cbitmap_foreach(const void *f, bool (*fn)(uint64_t key, void *state),
+                        void *state) {
+  const mo_cbitmap_t *b = (const mo_cbitmap_t *)f;
+  if (!b || !b->words || !fn) return;
+  const uint64_t nwords = (b->nbits + 63) / 64;
+  for (uint64_t w = 0; w < nwords; w++) {
+    uint64_t word = b->words[w];
+    if (w == nwords - 1 && (b->nbits & 63) != 0) {
+      word &= (((uint64_t)1) << (b->nbits & 63)) - 1;
+    }
+    while (word) {
+      const uint64_t bit = (uint64_t)__builtin_ctzll(word);
+      if (!fn(b->base + w * 64 + bit, state)) return;
+      word &= word - 1;
+    }
+  }
+}

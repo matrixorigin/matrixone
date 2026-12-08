@@ -91,6 +91,10 @@ static inline bool mo_cbitmap_contain(const void *f, uint64_t val) {
 }
 
 // Test a fixed-width integer column; result[i] = 1 if present, 0 if absent/null.
+// Calls fn on each key of the bitmap in ascending order until fn returns false.
+void mo_cbitmap_foreach(const void *f, bool (*fn)(uint64_t key, void *state),
+                        void *state);
+
 void mo_cbitmap_test_fixed(void *f, const void *key, size_t len, size_t elemsz,
                            size_t nitem, const void *nullmap,
                            size_t nullmaplen, void *result);

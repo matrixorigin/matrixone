@@ -34,13 +34,28 @@ import (
 // candidate keys present in the doc_id membership filter f. f must be built in C
 // memory (docfilter.CMembershipOf: cbitmap, CRoaring, C sorted64 or bloom); the C
 // predicate tests each candidate key through its handle and kind. A nil filter
-// passes all keys.
+// passes all keys. With exact and a cbitmap, CRoaring or sorted64 filter, the keys of
+// the filter are measured instead of every indexed key; equal distances are then
+// ordered by ascending key.
 func FilteredSearchUnsafeWithMembership(
 	index *usearch.Index,
 	query unsafe.Pointer,
 	limit uint,
 	f docfilter.MembershipFilter,
 	exact bool,
+) (keys []usearch.Key, distances []float32, err error) {
+	return filteredSearch(index, query, limit, f, exact, true)
+}
+
+// filteredSearch is FilteredSearchUnsafeWithMembership; without allowByKeys an exact
+// search tests every indexed key against f.
+func filteredSearch(
+	index *usearch.Index,
+	query unsafe.Pointer,
+	limit uint,
+	f docfilter.MembershipFilter,
+	exact bool,
+	allowByKeys bool,
 ) (keys []usearch.Key, distances []float32, err error) {
 	var errorMessage *C.char
 
@@ -68,17 +83,33 @@ func FilteredSearchUnsafeWithMembership(
 	keys = make([]usearch.Key, limit)
 	distances = make([]float32, limit)
 
-	resultCount := uint(C.usearchex_filtered_search_with_membership(
-		handle,
-		query,
-		C.usearch_scalar_kind_t(index.GetConfig().Quantization.CValue()),
-		C.size_t(limit),
-		fptr,
-		kind,
-		cExact(exact),
-		(*C.usearch_key_t)(&keys[0]),
-		(*C.usearch_distance_t)(&distances[0]),
-		(*C.usearch_error_t)(&errorMessage)))
+	conf := index.GetConfig()
+	var resultCount uint
+	if exact && allowByKeys && byKeys(membership, conf) {
+		resultCount = uint(C.usearchex_exact_search_by_keys(
+			handle,
+			query,
+			C.usearch_scalar_kind_t(conf.Quantization.CValue()),
+			C.usearch_metric_kind_t(conf.Metric.CValue()),
+			C.size_t(limit),
+			fptr,
+			kind,
+			(*C.usearch_key_t)(&keys[0]),
+			(*C.usearch_distance_t)(&distances[0]),
+			(*C.usearch_error_t)(&errorMessage)))
+	} else {
+		resultCount = uint(C.usearchex_filtered_search_with_membership(
+			handle,
+			query,
+			C.usearch_scalar_kind_t(conf.Quantization.CValue()),
+			C.size_t(limit),
+			fptr,
+			kind,
+			cExact(exact),
+			(*C.usearch_key_t)(&keys[0]),
+			(*C.usearch_distance_t)(&distances[0]),
+			(*C.usearch_error_t)(&errorMessage)))
+	}
 
 	if errorMessage != nil {
 		return nil, nil, moerr.NewInternalErrorNoCtx(C.GoString(errorMessage))
@@ -91,6 +122,26 @@ func FilteredSearchUnsafeWithMembership(
 		return nil, nil, err
 	}
 	return keys, distances, nil
+}
+
+// byKeys reports whether an exact search iterates the keys of membership instead of
+// the nodes of the index: membership is a cbitmap, CRoaring or sorted64, the index
+// holds one vector per key and its scalar kind is one usearch_get reads.
+func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
+	if membership.Handle == nil || conf.Multi {
+		return false
+	}
+	switch membership.Kind {
+	case docfilter.TagCbitmap, docfilter.TagCRoaring, docfilter.TagSorted64:
+	default:
+		return false
+	}
+	switch conf.Quantization {
+	case usearch.F64, usearch.F32, usearch.BF16, usearch.F16, usearch.I8, usearch.U8:
+		return true
+	default:
+		return false
+	}
 }
 
 func cExact(exact bool) C.int {

@@ -63,6 +63,10 @@ void *mo_croaring_deserialize(const uint8_t *buf, size_t len);
 
 uint64_t mo_croaring_cardinality(void *r);
 
+// Calls fn on each value of the bitmap in ascending order until fn returns false.
+void mo_croaring_foreach(const void *r, bool (*fn)(uint64_t key, void *state),
+                         void *state);
+
 // Run-length-optimize eligible containers (helps clustered/consecutive id sets).
 // Returns true if the representation changed.
 bool mo_croaring_run_optimize(void *r);
