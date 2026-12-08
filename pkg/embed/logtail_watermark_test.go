@@ -28,7 +28,9 @@ import (
 )
 
 func TestTenantReadsLocalLogtailApplyWatermark(t *testing.T) {
-	cluster, err := StartTestCluster(WithCNCount(1), WithDataPath(t.TempDir()), WithPreStart(func(service ServiceOperator) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cluster, err := StartTestCluster(WithCNCount(1), WithTestAdmissionContext(ctx), WithPreStart(func(service ServiceOperator) {
 		if service.ServiceType() == metadata.ServiceType_CN {
 			service.Adjust(func(config *ServiceConfig) {
 				config.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", config.CN.Frontend.Port)
@@ -39,8 +41,6 @@ func TestTenantReadsLocalLogtailApplyWatermark(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
 
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
