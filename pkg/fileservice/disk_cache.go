@@ -1438,6 +1438,17 @@ func (d *DiskCache) finalizeFileTo(
 		_ = d.removeRange(rangePath, object)
 		return context.Canceled
 	}
+	if rangePath != "" && d.retirements.has(object) {
+		// A fresh range can atomically replace an old physical extent.
+		// Confirm the replacement before clearing the durable intent.
+		if err := syncRemovedCacheParents([]string{rangePath}); err != nil {
+			d.ranges.retire(rangePath, object)
+			return err
+		}
+		if err := d.finishRetirement(object); err != nil {
+			return err
+		}
+	}
 	runHook(d.hooks.afterFilePublication)
 
 	return nil
