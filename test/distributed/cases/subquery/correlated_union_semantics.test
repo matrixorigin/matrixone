@@ -76,6 +76,7 @@ select (select count(*) from (select i.v from inner_t i where i.k=o.id and i.b=9
 select (select count(*) from (select i.v from inner_t i where i.k=o.id and i.b=999 union all select i.v from inner_t i where i.k=o.b and i.b=999) d having count(*)=0) as cnt from outer_t o where o.id=2;
 select (select min(v) from (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.b and i.b=999) d having count(*)=1) as value from outer_t o where o.id=3;
 select (select count(*) from (select distinct i.v from inner_t i where i.k=o.id) d having count(*)>0) as cnt from outer_t o where o.id=4;
+-- @metacmp(true)
 select sum(if(o.id=2,(select min(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id),0)) as value from outer_t o;
 select o.id, if(o.id=1,exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.id)),exists ((select 3 from inner_t i where i.k=o.id) union all (select 4 from inner_t i where i.k=o.id))) as hit from outer_t o where o.id in (1,2) order by o.id;
 select o.id, exists (select distinct i.v from inner_t i where i.k<o.id) as hit from outer_t o where o.id in (1,2,3) and exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.id)) order by o.id;
@@ -87,8 +88,10 @@ select (select count(*) from (select i.v from inner_t i where i.k=o.id union sel
 select (select count(*) from (select i.v from inner_t i where i.k=o.id intersect select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=3;
 select (select count(*) from (select i.v from inner_t i where i.k=o.id except select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=3;
 -- Conditional scalar consumers must check cardinality only for selected rows.
+-- @metacmp(true)
 select if(o.id=0,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),99) as value from outer_t o where o.id=3;
 select if(o.id=3,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),99) as value from outer_t o where o.id=3;
+-- @metacmp(true)
 select case when o.id=3 then 99 when o.b=1 then (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b) else 0 end as value from outer_t o where o.id=3;
 select coalesce(o.id,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b)) as value from outer_t o where o.id=3;
 select coalesce(o.id,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b)) as value from outer_t o where o.id is null;
