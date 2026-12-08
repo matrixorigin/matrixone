@@ -1340,7 +1340,7 @@ func TestVacuumAdmissionBackoffAllowsSameTableMerge(t *testing.T) {
 	require.Empty(t, executor.tasks)
 	require.Len(t, supp.triggers, 1)
 	cooldown := supp.triggers[0].vacuumAfter
-	require.GreaterOrEqual(t, cooldown.Sub(clock.Now()), minVacuumDenialBackoff)
+	require.Equal(t, vacuumDenialBackoff, cooldown.Sub(clock.Now()))
 	require.Empty(t, supp.triggers[0].assigns)
 	require.False(t, supp.todo.readyAt.After(clock.Now()), "ordinary merge gets an immediate turn")
 
@@ -1609,4 +1609,67 @@ func TestVacuumWaitPreservesOrdinaryDeadline(t *testing.T) {
 	sched.handleVacuumResult(generation, <-scan.result)
 	require.Equal(t, ordinaryDue, supp.todo.readyAt)
 	require.Empty(t, sched.pendingOneShots)
+}
+
+func TestVacuumDenialPreservesOrdinaryBackoff(t *testing.T) {
+	for _, name := range []string{"control", "vacuum-denied"} {
+		t.Run(name, func(t *testing.T) {
+			clock := newFakeClock()
+			table := &reservationProbeTable{MergeTable: promotionTable(9964)}
+			rc := &manualMergeAdmissionProbe{
+				testRscController: newTestRscController(600 * mpool.MB),
+				budget:            400 * mpool.MB, decisions: make(chan reservationProbeDecision, 2),
+			}
+			executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+			base := 5 * time.Second
+			sched := NewMergeScheduler(base, &dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+			sched.PatchTestRscController(rc)
+			generation := newMergeSchedulerGeneration()
+			supp := sched.supps[table.ID()]
+			supp.baseTrigger = NewMMsgTaskTrigger(table).
+				WithL0(NewLayerZeroOpts().WithToleranceDegressionCurve(1, 1, time.Minute, [4]float64{}))
+			due := supp.todo.readyAt
+			if name == "vacuum-denied" {
+				opts := NewVacuumOpts().WithHollowTopK(2)
+				opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+					newTestObjectStats(t, 3, 4, 200*mpool.MB, 8192, 1, nil, 0),
+				}}}}
+				sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts))
+				sched.schedulePendingVacuum(generation, clock.Now())
+				scan := takeVacuumScan(t, sched, generation)
+				sched.ioVacuumCheck(scan)
+				sched.handleVacuumResult(generation, <-scan.result)
+				require.Len(t, rc.decisions, 1)
+				require.False(t, (<-rc.decisions).granted)
+				require.Len(t, supp.triggers, 1)
+				require.Equal(t, clock.Now().Add(vacuumDenialBackoff), supp.triggers[0].vacuumAfter)
+			}
+			require.Equal(t, base, supp.nextDue)
+			require.Equal(t, due, supp.todo.readyAt)
+
+			// An empty ordinary check must back off from 5s to 10s in both
+			// cases, not from the Vacuum cooldown to two minutes.
+			clock.Advance(due.Sub(clock.Now()))
+			sched.doSched(generation, supp.todo)
+			require.Empty(t, executor.tasks)
+			require.Equal(t, 2*base, supp.nextDue)
+			require.Equal(t, clock.Now().Add(2*base), supp.todo.readyAt)
+
+			// Fewer than six object notifications do not accelerate the
+			// ordinary deadline. New merge work must still run at 10s.
+			table.stats = []*objectio.ObjectStats{
+				newTestObjectStats(t, 1, 2, mpool.MB, 1000, 0, nil, 0),
+				newTestObjectStats(t, 2, 3, mpool.MB, 1000, 0, nil, 0),
+			}
+			sched.handleObjectOpsN(table, 2)
+			require.Equal(t, clock.Now().Add(2*base), supp.todo.readyAt)
+			clock.Advance(2 * base)
+			sched.doSched(generation, supp.todo)
+			require.Len(t, rc.decisions, 1)
+			require.True(t, (<-rc.decisions).granted)
+			require.Len(t, executor.tasks, 1)
+			(<-executor.tasks).doneCB.OnExecDone(nil)
+			require.Empty(t, generation.ioChan)
+		})
+	}
 }
