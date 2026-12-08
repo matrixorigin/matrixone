@@ -15,11 +15,11 @@
 package databranchutils
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -275,12 +275,15 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 		require.NoError(t, bhIface.Close())
 	}()
 
+	require.True(t, bhIface.CanProbeInMemory())
+
 	key := buildInt64Vector(t, mp, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 	value := buildStringVector(t, mp, []string{"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"})
 	defer key.Free(mp)
 	defer value.Free(mp)
 
 	require.NoError(t, bhIface.PutByVectors([]*vector.Vector{key, value}, []int{0}))
+	require.False(t, bhIface.CanProbeInMemory())
 
 	probe := buildInt64Vector(t, mp, []int64{9, 10})
 	defer probe.Free(mp)
@@ -303,6 +306,26 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 		require.Equal(t, expected.key, row[0])
 		require.Equal(t, []byte(expected.value), row[1])
 	}
+}
+
+type failingSpillFile struct {
+	spillFile
+	failAt      int64
+	truncateErr error
+}
+
+func (f failingSpillFile) WriteAt(p []byte, offset int64) (int, error) {
+	if offset >= f.failAt {
+		return 0, errors.New("injected spill write failure")
+	}
+	return f.spillFile.WriteAt(p, offset)
+}
+
+func (f failingSpillFile) Truncate(size int64) error {
+	if f.truncateErr != nil {
+		return f.truncateErr
+	}
+	return f.spillFile.Truncate(size)
 }
 
 func TestBranchHashmapFailedSpillDoesNotDuplicate(t *testing.T) {
@@ -330,10 +353,10 @@ func TestBranchHashmapFailedSpillDoesNotDuplicate(t *testing.T) {
 	initial := []preparedEntry{{key: keys[0], value: values[0]}, {key: keys[1], value: values[1]}}
 	require.NoError(t, bh.flushPreparedEntries(make([][]int, bh.shardCount), initial))
 	shard := bh.shards[int(hashKey(keys[0])%uint64(bh.shardCount))]
-	_, err = shard.ensureSpillStore()
+	store, err := shard.ensureSpillStore()
 	require.NoError(t, err)
-	blockedPath := filepath.Join(shard.spillDir, "spill-b00000-000001.bin")
-	require.NoError(t, os.Mkdir(blockedPath, 0o700))
+	file := store.file
+	store.file = failingSpillFile{spillFile: file, failAt: int64(store.maxSegmentBytes)}
 
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
@@ -347,7 +370,7 @@ func TestBranchHashmapFailedSpillDoesNotDuplicate(t *testing.T) {
 		require.Equal(t, [][]byte{values[i]}, got.Rows)
 	}
 
-	require.NoError(t, os.Remove(blockedPath))
+	store.file = file
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{trigger}, []int{0}))
 	require.Equal(t, int64(3), bh.ItemCount())
 	for i, key := range keys {
@@ -366,8 +389,8 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	bucket := &store.buckets[0]
 	require.Len(t, bucket.segments, 1)
 	oldSize := bucket.segments[0].size
-	blockedPath := filepath.Join(store.dir, "spill-b00000-000001.bin")
-	require.NoError(t, os.Mkdir(blockedPath, 0o700))
+	file := store.file
+	store.file = failingSpillFile{spillFile: file, failAt: store.nextOffset}
 	next := []spillEntry{
 		{hash: 2, key: []byte("k2"), value: []byte("b")},
 		{hash: 3, key: []byte("k3"), value: []byte("c")},
@@ -377,20 +400,20 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	require.Equal(t, oldSize, bucket.segments[0].size)
 	require.Equal(t, uint64(1), bucket.rowCount)
 	require.Equal(t, uint64(1), store.stats.spilledEntries)
-	info, err := os.Stat(bucket.segments[0].path)
+	info, err := os.Stat(file.Name())
 	require.NoError(t, err)
 	require.Equal(t, oldSize, info.Size())
 	var keys []string
-	var scratch []byte
-	require.NoError(t, store.scanBucket(0, scanReasonGet, &scratch, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
+	var scan spillScanBuffer
+	require.NoError(t, store.scanBucket(0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
 		keys = append(keys, string(key))
 		return false, nil
 	}))
 	require.Equal(t, []string{"k1"}, keys)
-	require.NoError(t, os.Remove(blockedPath))
+	store.file = file
 	require.NoError(t, store.appendEntries(0, next))
 	keys = nil
-	require.NoError(t, store.scanBucket(0, scanReasonGet, &scratch, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
+	require.NoError(t, store.scanBucket(0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
 		keys = append(keys, string(key))
 		return false, nil
 	}))
@@ -403,9 +426,9 @@ func TestSpillStoreRollbackFailureSealsReads(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, store.close()) })
 	entry := spillEntry{hash: 1, key: []byte("k1"), value: []byte("a")}
 	require.NoError(t, store.appendEntries(0, []spillEntry{entry}))
-	path := store.buckets[0].segments[0].path
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, os.Mkdir(path, 0o700))
+	store.file = failingSpillFile{
+		spillFile: store.file, truncateErr: errors.New("injected rollback failure"),
+	}
 	require.Error(t, store.appendEntries(0, []spillEntry{entry}))
 	require.Error(t, store.failed)
 	var rows [][]byte
@@ -450,7 +473,7 @@ func TestBranchHashmapPoisonedShardDoesNotPartiallyConsume(t *testing.T) {
 	_, err = bh.PopByVectorsStream([]*vector.Vector{probe}, true, nil)
 	require.ErrorIs(t, err, store.failed)
 	checkHealthy()
-	_, err = bh.Migrate([]int{0}, 2)
+	_, err = bh.Migrate(t.Context(), []int{0}, 2)
 	require.ErrorIs(t, err, store.failed)
 	checkHealthy()
 }
@@ -501,6 +524,73 @@ func TestBranchHashmapPopByVectorsSpilled(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, after[0].Exists)
 	require.False(t, after[1].Exists)
+}
+
+func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
+	const bucket, otherBucket uint32 = 0, 1
+	store, err := newSpillStore(t.TempDir(), 2, 3*(spillEntryHeaderSize+2))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.close()) })
+
+	appendRow := func(bucket uint32, key, value string) {
+		t.Helper()
+		encoded := []byte(key)
+		require.NoError(t, store.appendEntries(bucket, []spillEntry{
+			{hash: hashKey(encoded), key: encoded, value: []byte(value)},
+		}))
+	}
+	pop := func(key, value string) {
+		t.Helper()
+		var rows [][]byte
+		encoded := []byte(key)
+		require.NoError(t, store.collect(bucket, hashKey(encoded), encoded, &rows,
+			newRemovalPlan(false), true, scanReasonPop))
+		require.Equal(t, [][]byte{[]byte(value)}, rows)
+	}
+	collect := func(bucket uint32) map[string]string {
+		t.Helper()
+		rows := make(map[string]string)
+		var scan spillScanBuffer
+		require.NoError(t, store.forEachEntry(bucket, &scan, func(key, value []byte) error {
+			rows[string(key)] = string(value)
+			return nil
+		}))
+		return rows
+	}
+
+	appendRow(bucket, "a", "1")
+	appendRow(otherBucket, "x", "8")
+	appendRow(bucket, "b", "2")
+	pop("a", "1")
+	pop("b", "2")
+
+	appendRow(bucket, "c", "3")
+	appendRow(bucket, "d", "4")
+	appendRow(otherBucket, "y", "9")
+	require.Equal(t, map[string]string{"c": "3", "d": "4"}, collect(bucket))
+	pop("d", "4")
+	require.Equal(t, map[string]string{"c": "3"}, collect(bucket))
+	pop("c", "3")
+	require.Empty(t, collect(bucket))
+
+	appendRow(bucket, "e", "5")
+	require.Equal(t, map[string]string{"e": "5"}, collect(bucket))
+	require.Equal(t, map[string]string{"x": "8", "y": "9"}, collect(otherBucket))
+}
+
+func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 0)
+	require.NoError(t, err)
+	rows := []spillEntry{{hash: hashKey([]byte("a")), key: []byte("a"), value: []byte("1")}}
+	require.NoError(t, store.appendEntries(0, rows))
+	require.NoError(t, store.file.Close())
+
+	require.ErrorIs(t, store.appendEntries(0, rows), os.ErrClosed)
+	var scan spillScanBuffer
+	require.ErrorIs(t, store.forEachEntry(0, &scan, func(_, _ []byte) error {
+		t.Error("read returned a row after a spill write failed")
+		return nil
+	}), os.ErrClosed)
 }
 
 func TestBranchHashmapPopByVectorsPartialSpilled(t *testing.T) {
@@ -805,7 +895,7 @@ func TestBranchHashmapMigrate(t *testing.T) {
 
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
 
-	projectedIface, err := bh.Migrate([]int{1}, runtime.NumCPU())
+	projectedIface, err := bh.Migrate(t.Context(), []int{1}, runtime.NumCPU())
 	require.NoError(t, err)
 	projected := projectedIface
 	defer projected.Close()
@@ -867,6 +957,16 @@ func TestBranchHashmapProjectParallelism(t *testing.T) {
 }
 
 func TestBranchHashmapProjectSpilled(t *testing.T) {
+	t.Run("project", func(t *testing.T) {
+		testBranchHashmapRekeySpilled(t, false)
+	})
+	t.Run("migrate", func(t *testing.T) {
+		testBranchHashmapRekeySpilled(t, true)
+	})
+}
+
+func testBranchHashmapRekeySpilled(t *testing.T, consume bool) {
+	t.Helper()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
@@ -892,8 +992,14 @@ func TestBranchHashmapProjectSpilled(t *testing.T) {
 	defer valVec.Free(mp)
 
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
+	require.False(t, bh.CanProbeInMemory())
 
-	projectedIface, err := bh.Project([]int{1}, runtime.NumCPU())
+	var projectedIface BranchHashmap
+	if consume {
+		projectedIface, err = bh.Migrate(t.Context(), []int{1}, runtime.NumCPU())
+	} else {
+		projectedIface, err = bh.Project([]int{1}, runtime.NumCPU())
+	}
 	require.NoError(t, err)
 	defer projectedIface.Close()
 
@@ -903,6 +1009,54 @@ func TestBranchHashmapProjectSpilled(t *testing.T) {
 		probe.Free(mp)
 		require.NoError(t, err)
 		require.True(t, results[0].Exists)
+		var got []int64
+		for _, row := range results[0].Rows {
+			tuple, _, err := projectedIface.DecodeRow(row)
+			require.NoError(t, err)
+			require.Equal(t, int64(i), tuple[1])
+			got = append(got, tuple[0].(int64))
+		}
+		var want []int64
+		for row := i; row < rowCnt; row += 3 {
+			want = append(want, int64(row))
+		}
+		require.ElementsMatch(t, want, got)
+	}
+
+	sourceKeys := buildInt64Vector(t, mp, []int64{0, 3, 14})
+	defer sourceKeys.Free(mp)
+	source, err := bh.GetByVectors([]*vector.Vector{sourceKeys})
+	require.NoError(t, err)
+	for i, result := range source {
+		require.Equal(t, !consume, result.Exists, "source probe %d", i)
+	}
+}
+
+func TestBranchHashmapMigrateStopsOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	keys := buildInt64Vector(t, mp, []int64{1, 2})
+	defer keys.Free(mp)
+	values := buildStringVector(t, mp, []string{"one", "two"})
+	defer values.Free(mp)
+
+	bh, err := NewBranchHashmap()
+	require.NoError(t, err)
+	defer bh.Close()
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{keys, values}, []int{0}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	target, err := bh.Migrate(ctx, []int{1}, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, target)
+	result, err := bh.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	for i, expected := range []string{"one", "two"} {
+		require.True(t, result[i].Exists)
+		tuple, _, err := bh.DecodeRow(result[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte(expected), tuple[1])
 	}
 }
 
@@ -2654,7 +2808,7 @@ func BenchmarkBranchHashmapMigrate(b *testing.B) {
 			source, err := NewBranchHashmap()
 			require.NoError(b, err)
 			require.NoError(b, source.PutByVectors([]*vector.Vector{keyVec, altVec}, []int{0}))
-			projected, err := source.Migrate([]int{1}, runtime.NumCPU())
+			projected, err := source.Migrate(b.Context(), []int{1}, runtime.NumCPU())
 			if err != nil {
 				b.Fatalf("Migrate failed: %v", err)
 			}
