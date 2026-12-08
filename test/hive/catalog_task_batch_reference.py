@@ -67,8 +67,21 @@ def run(lab):
                 with connect(port) as conn,conn.cursor() as cur:
                     cur.execute('SET max_dop=1')
                     query=f'SELECT count(*),sum(id) FROM {db}.events'
+                    rss=[]; rss_stop=threading.Event()
+                    pid=os.environ.get('MO_LAUNCH_PID')
+                    def sample_rss():
+                        while not rss_stop.is_set():
+                            if pid:
+                                for line in Path('/proc/'+pid+'/status').read_text().splitlines():
+                                    if line.startswith('VmRSS:'):
+                                        rss.append(int(line.split()[1]))
+                            rss_stop.wait(0.01)
+                    sampler=threading.Thread(target=sample_rss);sampler.start()
                     start=len(events); stamp=time.perf_counter()
-                    cur.execute('EXPLAIN PHYPLAN ANALYZE '+query)
+                    try:
+                        cur.execute('EXPLAIN PHYPLAN ANALYZE '+query)
+                    finally:
+                        rss_stop.set();sampler.join()
                     plan='\n'.join(str(r) for r in cur.fetchall())
                     assert 'union all' in plan.lower(), ('multi-wave union missing',port,plan)
                     for address in ('127.0.0.1:28100','127.0.0.1:28200'):
@@ -76,7 +89,10 @@ def run(lab):
                     opened={e['path'] for e in events[start:] if e['prefix'] is None and e['method']=='GET'}
                     assert len(opened)==count,(port,len(opened),count)
                     report['runs'].append({'port':port,'plan':plan,'objects_opened':len(opened),
-                        'elapsed_seconds':time.perf_counter()-stamp,'requests':events[start:]})
+                        'elapsed_seconds':time.perf_counter()-stamp,
+                        'launch_rss_kib':{'start':rss[0] if rss else None,'peak':max(rss) if rss else None,
+                            'scope':'single launch process, both CNs plus TN/log services; not coordinator-only'},
+                        'requests':events[start:]})
                     cur.execute(query); assert cur.fetchall()==((count,count),)
                     first_stamp=time.perf_counter()
                     cur.execute(f'SELECT id FROM {db}.events LIMIT 1'); assert cur.fetchall()==((1,),)
@@ -134,7 +150,18 @@ def run(lab):
             cur.execute(f'DROP DATABASE IF EXISTS {db}')
             cur.execute(f'DROP HIVE CATALOG IF EXISTS {db}_catalog')
             cur.execute(f'DROP STAGE IF EXISTS {db}_stage')
-        spark.stop()
+        try:
+            spark.sql(f'DROP DATABASE IF EXISTS {db} CASCADE')
+            # Only this run's unguessable prefix; retain evidence reports outside it.
+            for page in s3.get_paginator('list_objects_v2').paginate(Bucket=cfg['bucket'],Prefix=prefix+'/'):
+                keys=[{'Key':item['Key']} for item in page.get('Contents',[])]
+                if keys:
+                    result=s3.delete_objects(Bucket=cfg['bucket'],Delete={'Objects':keys,'Quiet':True})
+                    assert not result.get('Errors'), 'fixture object cleanup failed'
+            assert s3.list_objects_v2(Bucket=cfg['bucket'],Prefix=prefix+'/',MaxKeys=1).get('KeyCount',0)==0
+            print('PASS isolated HMS/S3 fixture cleanup',flush=True)
+        finally:
+            spark.stop()
 
 if __name__=='__main__':
     run(Path(sys.argv[1]).resolve())

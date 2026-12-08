@@ -83,7 +83,18 @@ def run(lab):
             cur.execute(f'DROP DATABASE IF EXISTS {db}')
             cur.execute(f'DROP HIVE CATALOG IF EXISTS {db}_catalog')
             cur.execute(f'DROP STAGE IF EXISTS {db}_stage')
-        spark.stop()
+        try:
+            spark.sql(f'DROP DATABASE IF EXISTS {db} CASCADE')
+            # Only this run's unguessable prefix; retain evidence reports outside it.
+            for page in s3.get_paginator('list_objects_v2').paginate(Bucket=cfg['bucket'],Prefix=prefix+'/'):
+                keys=[{'Key':item['Key']} for item in page.get('Contents',[])]
+                if keys:
+                    result=s3.delete_objects(Bucket=cfg['bucket'],Delete={'Objects':keys,'Quiet':True})
+                    assert not result.get('Errors'), 'fixture object cleanup failed'
+            assert s3.list_objects_v2(Bucket=cfg['bucket'],Prefix=prefix+'/',MaxKeys=1).get('KeyCount',0)==0
+            print('PASS isolated HMS/S3 fixture cleanup',flush=True)
+        finally:
+            spark.stop()
 
 if __name__=='__main__':
     run(Path(sys.argv[1]).resolve())
