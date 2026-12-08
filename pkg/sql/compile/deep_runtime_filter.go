@@ -15,6 +15,7 @@
 package compile
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
@@ -84,5 +85,64 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 			// so initialization/remote representation cannot restore a scan wait.
 			disableOptionalRuntimeFilter(tag, topology)
 		}
+	}
+}
+
+// A runtime-filter message can only reach readers on its own CN. Remote
+// workers receive the ordinary scan and continue independently.
+func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
+	if len(tags) == 0 || c.proc == nil || c.proc.GetMessageBoard() == nil || len(c.dependentSourceScopes) != 0 {
+		return
+	}
+	topology := collectRuntimeFilterTopology(roots, tags)
+	var local []*Scope
+	seen := make(map[*Scope]bool)
+	var walk func(*Scope)
+	walk = func(s *Scope) {
+		if s == nil || seen[s] || s.IsRemote || s.LazyPreScopes ||
+			(s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr) || s.Proc == nil || s.Proc.GetMessageBoard() != c.proc.GetMessageBoard() {
+			return
+		}
+		seen[s] = true
+		local = append(local, s)
+		for _, pre := range s.PreScopes {
+			walk(pre)
+		}
+	}
+	for _, root := range roots {
+		walk(root)
+	}
+	admitted := make(map[int32]bool)
+	for _, tag := range tags {
+		// Remote CNs have their own message boards. A complete build on a
+		// different CN neither supplies nor conflicts with the local producer.
+		var producer *Scope
+		for _, candidate := range topology.producers[tag] {
+			if candidate.NodeInfo.Addr != "" && candidate.NodeInfo.Addr != c.addr {
+				continue
+			}
+			if producer != nil || !seen[candidate] || candidate.NodeInfo.Mcpu != 1 {
+				producer = nil
+				break
+			}
+			producer = candidate
+		}
+		if producer == nil {
+			continue
+		}
+		_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			if b, ok := op.(*hashbuild.HashBuild); ok && b.RuntimeFilterSpec != nil && b.RuntimeFilterSpec.Tag == tag && !b.IsShuffle && c.completeDeepRuntimeFilterBuilds[op] {
+				admitted[tag] = true
+			}
+			return nil
+		})
+	}
+	for _, s := range local {
+		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			if e, ok := op.(*external.External); ok && e.HiveRuntimeProbe != nil {
+				e.HiveRuntimeEnabled = admitted[e.HiveRuntimeProbe.Tag]
+			}
+			return nil
+		})
 	}
 }

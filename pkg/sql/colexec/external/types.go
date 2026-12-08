@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/icebergdelete"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -260,6 +261,11 @@ type container struct {
 }
 
 type External struct {
+	// Immutable local placement decision. Neither field crosses the wire.
+	HiveRuntimeProbe   *planpb.RuntimeFilterSpec
+	HiveRuntimeEnabled bool
+	hiveRuntime        hiveRuntimeFilterState
+
 	// OutputAllocation belongs to the coordinator source owner. Reader-specific
 	// scratch retains its native allocation provenance.
 	// It is an accounted view of the process pool (nil = unaccounted).
@@ -417,6 +423,7 @@ func (external *External) CloseReader() error {
 }
 
 func (external *External) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	external.hiveRuntime = hiveRuntimeFilterState{}
 	if external.Es != nil && external.Es.KafkaPending != nil {
 		pending := external.Es.KafkaPending
 		external.Es.KafkaPending = nil
@@ -470,6 +477,7 @@ func (external *External) Reset(proc *process.Process, pipelineFailed bool, err 
 }
 
 func (external *External) Free(proc *process.Process, pipelineFailed bool, err error) {
+	external.hiveRuntime = hiveRuntimeFilterState{}
 	if external.Es != nil && external.Es.KafkaPending != nil {
 		// Free without a prior Reset means the statement did not complete
 		// normally: discard, never publish (replay is safe, skipping is not)

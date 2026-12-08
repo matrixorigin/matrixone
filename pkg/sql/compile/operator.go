@@ -493,6 +493,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 				},
 			},
 		)
+		op.HiveRuntimeProbe, op.HiveRuntimeEnabled = t.HiveRuntimeProbe, t.HiveRuntimeEnabled
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
 		return op
@@ -1493,6 +1494,9 @@ func constructExternal(node *plan.Node, param *tree.ExternParam, ctx context.Con
 			},
 		},
 	)
+	if param.HivePartitioning && len(node.RuntimeFilterProbeList) == 1 {
+		op.HiveRuntimeProbe = node.RuntimeFilterProbeList[0]
+	}
 	if len(arrowRuntime) > 0 && arrowRuntime[0] != nil {
 		op.Es.ArrowObjectIdentities = arrowRuntime[0].identitiesFor(fileList)
 		op.Es.ArrowRecordBatchShards = arrowRuntime[0].shardsFor(fileList)

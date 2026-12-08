@@ -16,7 +16,9 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"math"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -563,6 +565,11 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 
 	leftChild := builder.qry.Nodes[node.Children[0]]
 
+	if leftChild.NodeType == plan.Node_EXTERNAL_SCAN {
+		builder.addHivePartitionRuntimeFilter(node, leftChild, sid)
+		return
+	}
+
 	deep := leftChild.NodeType != plan.Node_TABLE_SCAN
 	if leftChild.Limit != nil || leftChild.Offset != nil ||
 		(deep && (deepTree == nil || node.JoinType != plan.Node_INNER || node.IsRightJoin)) {
@@ -1023,4 +1030,57 @@ func (builder *QueryBuilder) isMasterIndexInnerJoin(node *plan.Node) bool {
 
 	return true
 
+}
+
+// addHivePartitionRuntimeFilter binds a direct ordinary equality only. More
+// complex joins and non-partition expressions keep the original external scan.
+func (builder *QueryBuilder) addHivePartitionRuntimeFilter(join, scan *plan.Node, sid string) {
+	if (join.JoinType != plan.Node_INNER && join.JoinType != plan.Node_SEMI) || join.IsRightJoin ||
+		len(join.OnList) != 1 || len(scan.BindingTags) != 1 || len(scan.RuntimeFilterProbeList) != 0 ||
+		scan.TableDef == nil || scan.Limit != nil || scan.Offset != nil {
+		return
+	}
+	eq := join.OnList[0].GetF()
+	if eq == nil || eq.Func.ObjName != "=" || len(eq.Args) != 2 {
+		return
+	}
+	probe, build := eq.Args[0], eq.Args[1]
+	if probe.GetCol() == nil || build.GetCol() == nil {
+		return
+	}
+	if probe.GetCol().RelPos != scan.BindingTags[0] {
+		probe, build = build, probe
+	}
+	col := probe.GetCol()
+	if col.RelPos != scan.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) ||
+		!slices.Contains(builder.enumerateTags(join.Children[1]), build.GetCol().RelPos) {
+		return
+	}
+	switch types.T(probe.Typ.Id) {
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_date, types.T_varchar, types.T_text:
+	default:
+		return
+	}
+	name := scan.TableDef.Cols[col.ColPos].Name
+	var opts struct {
+		HivePartitioning  bool
+		HivePartitionCols []string
+	}
+	if json.Unmarshal([]byte(scan.TableDef.Createsql), &opts) != nil || !opts.HivePartitioning ||
+		!slices.Contains(opts.HivePartitionCols, name) {
+		return
+	}
+	limit := min(GetInFilterCardLimit(sid), 1024)
+	if limit <= 0 {
+		return
+	}
+	slot := &plan.Expr{Typ: build.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}}}
+	probeSpec, buildSpec, ok := builder.makeExactRuntimeFilterPair(builder.genNewMsgTag(), false, limit, probe, slot, true)
+	if !ok {
+		return
+	}
+	scan.RuntimeFilterProbeList = append(scan.RuntimeFilterProbeList, probeSpec)
+	join.RuntimeFilterBuildList = append(join.RuntimeFilterBuildList, buildSpec)
 }

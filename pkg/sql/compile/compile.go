@@ -1474,11 +1474,22 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.auxiliaryProductScopes = nil
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
+	var hiveTags []int32
+	for _, n := range qry.Nodes {
+		if n.GetNodeType() == plan.Node_EXTERNAL_SCAN {
+			for _, spec := range n.RuntimeFilterProbeList {
+				if spec != nil {
+					hiveTags = append(hiveTags, spec.Tag)
+				}
+			}
+		}
+	}
+	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
 	c.deepRuntimeFilterTags = nil
 	c.completeDeepRuntimeFilterBuilds = nil
-	if len(deepTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(deepTags))
-		for _, tag := range deepTags {
+	if len(trackedTags) > 0 {
+		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
+		for _, tag := range trackedTags {
 			c.deepRuntimeFilterTags[tag] = true
 		}
 	}
@@ -1564,6 +1575,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if c.execType == plan2.ExecTypeAP_MULTICN {
 		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
 	}
+	c.enableLocalHiveRuntimeFilters(hiveTags, steps)
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
