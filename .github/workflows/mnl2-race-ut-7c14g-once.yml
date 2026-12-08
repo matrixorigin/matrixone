@@ -1,0 +1,202 @@
+name: MNL2 local-only Race UT 7c14g trial
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/mnl2-race-ut-7c14g-once.yml]
+
+permissions:
+  contents: read
+concurrency:
+  group: mnl2-race-ut-7c14g-isolated
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Read-only Coverage capacity guard
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == '9d0fef9d0532af4a5486b6116bbc184ee2c1723c'
+    environment: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.capacity.outputs.allowed }}
+      captured_at: ${{ steps.capacity.outputs.captured_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: probe/sca_headroom.py
+          sparse-checkout-cone-mode: false
+      - name: Load production GET-only capacity collector
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          persist-credentials: false
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+      - name: Preserve the existing Coverage cold slots and leave at least two
+        id: capacity
+        timeout-minutes: 3
+        env:
+          PROBE_CONFIG: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+        run: |
+          python3 -I - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import time
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("model", "probe/sca_headroom.py")
+          model = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(model)
+          model.SCA_CPU = 7000
+          model.SCA_MEMORY = 14 * model.cap.GIB
+          model.SCA_WORK = 0  # This pool uses emptyDir. Verify that filesystem on the runner.
+          cfg = os.environ.pop("PROBE_CONFIG", "")
+          try:
+              state, rows = model.collect("mnl2", cfg) if cfg else ("missing_configuration", [])
+          except Exception as error:
+              state, rows = type(error).__name__, []
+          by_pool = {r["pool"]: r for r in rows}
+          target = by_pool.get("cs-mnl2-nc-n0-pr-v1", {})
+          baseline = sum(r.get("coverage_spare_before", 0) for r in rows)
+          after = target.get("coverage_spare_after_sca")
+          allowed = (state == "ok" and target.get("arch") == "amd64" and
+                     target.get("sca_preserves_coverage") is True and baseline >= 2)
+          result = {"state": state, "site": "MNL2", "node": "mo-standard-0",
+                    "coverage_cold_slots": baseline, "target_cold_slots_before": target.get("coverage_spare_before"),
+                    "target_cold_slots_after": after, "cpu_free_m": target.get("free_cpu_m_after_pending"),
+                    "memory_free_gib": target.get("free_mem_gib_after_pending"), "allowed": allowed}
+          print("RACE_CAPACITY_GATE " + json.dumps(result, separators=(",", ":")))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              print(f"allowed={str(allowed).lower()}", file=out)
+              print(f"captured_at={int(time.time())}", file=out)
+          PY
+
+  race:
+    name: MNL2 n0 7c14g Race UT (local-only)
+    needs: preflight
+    if: needs.preflight.outputs.allowed == 'true'
+    runs-on: cs-mnl2-nc-n0-v1
+    timeout-minutes: 165
+    steps:
+      - name: Verify isolated runner, CPU and memory limits, and emptyDir headroom
+        env:
+          ASSIGNED_RUNNER: ${{ runner.name }}
+          CAPTURED_AT: ${{ needs.preflight.outputs.captured_at }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSIGNED_RUNNER" == cs-mnl2-nc-n0-v1-*-runner-* ]]
+          [[ "$(uname -m)" == x86_64 ]]
+          [[ ! -e /var/run/docker.sock && ! -e /run/containerd/containerd.sock ]]
+          [[ "$CAPTURED_AT" =~ ^[0-9]+$ ]] && (( $(date +%s) - CAPTURED_AT <= 240 ))
+          mkdir -p "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+          gib = 1024 ** 3
+          paths = [os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"], "/tmp"]
+          v2 = Path("/sys/fs/cgroup/cpu.max")
+          if v2.exists():
+              quota, period = v2.read_text().split()
+              memory = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+          else:
+              quota = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip()
+              period = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip()
+              memory = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text().strip()
+          free = min(shutil.disk_usage(d).free for d in paths)
+          print(f"RACE_PREFLIGHT cpu={quota}/{period} memory={memory} min_disk_free_gib={free/gib:.2f}", flush=True)
+          if not (quota.isdigit() and int(quota) == 7 * int(period) and memory.isdigit()
+                  and int(memory) == 14 * gib and free >= 60 * gib):
+              raise SystemExit("Unexpected cgroup limit or less than 60 GiB free; Race UT not started.")
+          PY
+      - name: Checkout trusted main revision only
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 17d9727f796f5cc17f3c5682294f0e03cff697b1
+          persist-credentials: false
+      - name: Set up the official Go and Java toolchain
+        uses: matrixorigin/CI/actions/setup-env@60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+        with:
+          go-version-file: go.mod
+          setup-java: true
+          setup-cmake: true
+          cache: false
+      - name: Prepare Python UDF test dependencies
+        if: hashFiles('pkg/udf/python/worker/requirements.txt') != ''
+        timeout-minutes: 8
+        uses: matrixorigin/CI/actions/setup-python-udf@60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+      - name: Run full Race UT with seven jobs and a disk-pressure guard
+        env:
+          GOMAXPROCS: '7'
+          GOPROXY: https://goproxy.cn|https://proxy.golang.org|direct
+        run: |
+          set -euo pipefail
+          unset "${!TEST_S3FS_@}" endpoint region apikey apisecret bucket IDC_ENDPOINT IDC_REGION IDC_KEY IDC_SECRET IDC_BUCKET MO_CI_S3_PREFIX
+          trial_dir="$(mktemp -d "$RUNNER_TEMP/race-trial.XXXXXX")"
+          mkdir -p "$trial_dir"/{build,modules,work}
+          export GOCACHE="$trial_dir/build" GOMODCACHE="$trial_dir/modules"
+          export GOTMPDIR="$trial_dir/work" TMPDIR="$trial_dir/work"
+          python3 - <<'PY'
+          import os
+          import shutil
+          import signal
+          import subprocess
+          import time
+          from pathlib import Path
+
+          gib = 1024 ** 3
+          paths = [os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"], "/tmp"]
+          def available():
+              return min(shutil.disk_usage(p).free for p in paths)
+          def cgroup(path):
+              p = Path("/sys/fs/cgroup") / path
+              return p.read_text().strip().replace("\n", " ") if p.is_file() else "unavailable"
+          def report(label):
+              print(f"RACE_RESOURCE {label} disk_min_gib={lowest/gib:.2f} "
+                    f"memory_peak_bytes={cgroup('memory.peak')} memory_events={cgroup('memory.events')}", flush=True)
+          began = time.monotonic()
+          lowest = available()
+          report("start")
+          if lowest < 60 * gib:
+              raise SystemExit("Disk headroom fell below 60 GiB during setup; Race UT not started.")
+          cmd = "make clean; time make config; time make ut UT_CONFIGURED=1 UT_PARALLEL=7 UT_TIMEOUT=40 UT_SHARD=all"
+          child = subprocess.Popen(["bash", "-euc", cmd], start_new_session=True)
+          def stop(sig, _=None):
+              if child.poll() is None:
+                  os.killpg(child.pid, signal.SIGTERM)
+                  try:
+                      child.wait(timeout=100)
+                  except subprocess.TimeoutExpired:
+                      os.killpg(child.pid, signal.SIGKILL)
+                      child.wait()
+              if sig is not None:
+                  raise SystemExit(128 + sig)
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, stop)
+          report_at = 0
+          while child.poll() is None:
+              lowest = min(lowest, available())
+              if lowest < 20 * gib:
+                  report("disk_guard")
+                  stop(None)
+                  raise SystemExit(90)
+              now = time.monotonic() - began
+              if now >= report_at + 120:
+                  report(f"elapsed={int(now)}s")
+                  report_at = now
+              try:
+                  child.wait(timeout=12)
+              except subprocess.TimeoutExpired:
+                  pass
+          lowest = min(lowest, available())
+          report(f"finish elapsed={int(time.monotonic()-began)}s exit={child.returncode}")
+          raise SystemExit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+          PY
