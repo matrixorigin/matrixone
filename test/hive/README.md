@@ -83,6 +83,7 @@ base=$(cd .. && pwd)
 lab="$base/integration"
 export JAVA_HOME="$base/jdk21" SPARK_LOCAL_IP=127.0.0.1
 export PYSPARK_PYTHON="$base/spark-env/bin/python"
+export HADOOP_CONF_DIR="$lab/conf"
 spark="$base/spark-env/bin/spark-submit"
 jars="$lab/jars/hadoop-aws.jar,$lab/jars/aws-bundle.jar"
 "$spark" --master 'local[2]' --jars "$jars" test/hive/s3_reference.py "$lab"
