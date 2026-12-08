@@ -478,7 +478,7 @@ func TestCDCGenerationSignatureCallAuthority(t *testing.T) {
 		require.NoError(t, err)
 		defer admin.Close()
 		require.NoError(t, execSQL(ctx, admin, "CREATE DATABASE cdc_auth_db"))
-		require.NoError(t, execSQL(ctx, admin, "CREATE TABLE cdc_auth_db.t (id INT PRIMARY KEY, note VARCHAR(32), UNIQUE KEY uk_note(note))"))
+		require.NoError(t, execSQL(ctx, admin, "CREATE TABLE cdc_auth_db.t (id INT PRIMARY KEY, note VARCHAR(32), abmo_alias_note VARCHAR(32), UNIQUE KEY uk_note(note), UNIQUE KEY uk_alias_note(abmo_alias_note))"))
 		require.NoError(t, execSQL(ctx, admin, "CREATE TABLE cdc_auth_db.other (id INT PRIMARY KEY)"))
 		require.NoError(t, execSQL(ctx, admin, "CREATE ROLE cdc_auth_writer"))
 		require.NoError(t, execSQL(ctx, admin, "CREATE USER cdc_auth_writer_user IDENTIFIED BY '111' DEFAULT ROLE cdc_auth_writer"))
@@ -508,7 +508,7 @@ func TestCDCGenerationSignatureCallAuthority(t *testing.T) {
 			count++
 		}
 		require.NoError(t, rows.Err())
-		require.Equal(t, 2, count, "both visible columns must report")
+		require.Equal(t, 3, count, "all visible columns must report")
 		require.NoError(t, rows.Close())
 		// The same guarded DML transaction must also be able to read the
 		// admitted key contract at the actual INSERT-only sink role.
@@ -543,7 +543,7 @@ func TestCDCGenerationSignatureCallAuthority(t *testing.T) {
 		}
 		require.NoError(t, keyRows.Err())
 		require.NoError(t, keyRows.Close())
-		require.Equal(t, map[string]string{"PRIMARY": "id", "uk_note": "note"}, keys)
+		require.Equal(t, map[string]string{"PRIMARY": "id", "uk_note": "note", "uk_alias_note": "abmo_alias_note"}, keys)
 		require.NoError(t, writerTx.Rollback())
 
 		// 2) Autocommit without an explicit transaction is denied, while the
