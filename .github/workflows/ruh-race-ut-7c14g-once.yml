@@ -17,7 +17,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/weilu-runner-test' &&
-      github.event.before == 'e12a1456668a0f2f341f7f98d225536cd80a1188'
+      github.event.before == 'c6a07e53e85844a2d886b854e3ca4d2ee0425bb9'
     environment: ci
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -101,6 +101,18 @@ jobs:
           setup-java: true
           setup-cmake: true
           cache: false
+      - name: Load the pinned CI build-tool installer
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: .race-build-tools
+          persist-credentials: false
+          sparse-checkout: scripts/coverage_cs_build_tools.sh
+          sparse-checkout-cone-mode: false
+      - name: Install missing native build tools in this disposable runner
+        timeout-minutes: 7
+        run: bash .race-build-tools/scripts/coverage_cs_build_tools.sh
       - name: Prepare Python UDF test dependencies
         if: hashFiles('pkg/udf/python/worker/requirements.txt') != ''
         timeout-minutes: 8
@@ -139,7 +151,8 @@ jobs:
           report("start")
           if lowest < 60 * gib:
               raise SystemExit("Disk headroom fell below 60 GiB during setup; Race UT not started.")
-          cmd = "make clean; time make config; time make ut UT_CONFIGURED=1 UT_PARALLEL=7 UT_TIMEOUT=40 UT_SHARD=all"
+          cmd = ('make clean && time make config && echo "RACE_UT_START" && '
+                 'time make ut UT_CONFIGURED=1 UT_PARALLEL=7 UT_TIMEOUT=40 UT_SHARD=all')
           child = subprocess.Popen(["bash", "-euc", cmd], start_new_session=True)
           def stop(sig, _=None):
               if child.poll() is None:
