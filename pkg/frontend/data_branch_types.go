@@ -71,6 +71,8 @@ type branchHashmapDeallocator struct {
 
 var diffTempTableSeq uint64
 
+const dataBranchMergeSourceSpillBuckets = 128
+
 const (
 	maxSqlBatchCnt   = objectio.BlockMaxRows * 10
 	maxSqlBatchSize  = mpool.MB * 32
