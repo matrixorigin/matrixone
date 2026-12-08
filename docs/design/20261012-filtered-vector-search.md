@@ -163,7 +163,7 @@ the next `EXECUTE`. A session knob is written only into a scan of an algorithm t
 | hnsw | `itopk` start, `max_itopk` cap | `itopk` | `itopk` |
 | cagra | `itopk` start, `max_itopk` cap; cuVS `filtering_rate` (auto) scales the internal list | `itopk` | `itopk` |
 | ivfpq | `nprobe` start, `max_nprobe` cap; `itopk` per round | `nprobe`, `itopk` | `nprobe`, `itopk` |
-| ivfflat | `nprobe` start, `max_nprobe` cap; `itopk` matters with a bloom membership (non-integer key) | `nprobe`, `itopk` | `nprobe`, `itopk` |
+| ivfflat | `nprobe` start, `max_nprobe` cap; `itopk` matters with a bloom membership | `nprobe`, `itopk` | `nprobe`, `itopk` |
 
 A knob with no effect in the chosen mode is accepted, so the same SQL runs in every mode.
 
@@ -291,7 +291,8 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   primary key and, when the membership set is exact, whose key it holds, as
   `20261207-ivfflat-include-filter-selection.md` describes, and search that selection;
   `iterative` rounds extend their lists until they hold the round's row limit. A bloom
-  membership is applied while the probed lists are scanned, without a selection.
+  membership, and the membership of a `pre` search with no filter on INCLUDE columns or the
+  primary key, is applied while the probed lists are scanned, without a selection.
 - `auto`: one search; no `ADAPTIVE_TOP` is built:
   - no filter but `v IS NOT NULL` and distance ranges on the sort's distance function, which the
     index search applies: `post`;

@@ -927,6 +927,8 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		{"other filter, fewer estimated rows than twice the limit", "auto", 0, "note", 0.000001, 4, "force"},
 		{"other filter at 25%", "auto", 0, "note", 0.25, 4, "iterative"},
 		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 4, "iterative"},
+		{"pre with an other filter tests its membership in its lists", "pre", 0, "note", 0.25, 4, "pre"},
+		{"iterative with an other filter selects once", "iterative", 0, "note", 0.25, 4, "iterative"},
 		{"default runs auto", "", 1, "category", 0.25, 4, "iterative"},
 		{"default without auto", "", 0, "category", 0.25, 4, "post"},
 		{"pre selects once and searches its lists", "pre", 0, "category", 0.25, 4, "pre"},
@@ -1048,14 +1050,17 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				} else {
 					require.Zero(t, opts.CandidateFactor)
 				}
-			} else if tc.filter == "note" && tc.want != "post" {
+			} else if tc.filter == "note" && tc.want == "iterative" {
 				// The other filter reaches the index search as the PRE join's membership,
-				// which the search selects with once.
+				// which an iterative or auto search selects with once; pre does not.
 				require.Empty(t, search.IndexSearchScan.PreFilters)
 				require.True(t, opts.Select)
 				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
-				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
-				require.Equal(t, int64(10000), opts.ExactRows)
+				decide := tc.mode == "auto" || tc.autoDefault == 1
+				require.Equal(t, decide, opts.DecideExact)
+				if decide {
+					require.Equal(t, int64(10000), opts.ExactRows)
+				}
 				require.Equal(t, tc.factor, opts.CandidateFactor)
 			} else {
 				require.False(t, opts.Select)

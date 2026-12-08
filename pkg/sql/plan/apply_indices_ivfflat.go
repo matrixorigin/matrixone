@@ -763,10 +763,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	// pre and iterative searches with a filter select once the entries that pass the
-	// filters the index search runs and whose key is in the PRE join's membership;
-	// iterative rounds extend their lists to the row limit.
-	if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || vecCtx.hasMembership || len(decisionFilters) > 0) {
+	// Searches with filters the index search runs, and iterative or auto searches with
+	// the PRE join's membership, select once the entries that pass the filters and whose
+	// key is in the membership; iterative rounds extend their lists to the row limit. A
+	// pre search with only a membership tests it while reading its probe lists.
+	membershipSelect := (vecCtx.hasMembership || len(decisionFilters) > 0) && (iterative || autoDecideExact)
+	if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || membershipSelect) {
 		scanOptions.Select = true
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact

@@ -206,7 +206,7 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 			selection           bool
 		}{
 			{name: "include", predicate: "category=1", selection: true},
-			{name: "membership", predicate: "eligible=1", requireVectorFilter: true, selection: true},
+			{name: "membership", predicate: "eligible=1", requireVectorFilter: true},
 		} {
 			t.Run(filter.name, func(t *testing.T) {
 				for _, page := range []struct {
