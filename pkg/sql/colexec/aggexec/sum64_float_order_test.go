@@ -88,11 +88,17 @@ func requireSums(t *testing.T, mp *mpool.MPool, exec AggFuncExec, groups int, wa
 // state chunk or several, and for BulkFill and Fill. A longer fill adds as
 // fills of hashmap.UnitLimit rows.
 func TestGroupSumAddsFloatsPerFill(t *testing.T) {
+	groupCounts := []int{1, 4, 300, AggBatchSize + 808}
+	chunkSizes := []int{1, 7, 64, 256, AggBatchSize}
+	if testing.Short() {
+		groupCounts = []int{1, 300, AggBatchSize + 808}
+		chunkSizes = []int{1, 64, 256, AggBatchSize}
+	}
 	for _, arg := range floatSumArgs {
-		for _, groups := range []int{1, 4, 300, AggBatchSize + 808} {
+		for _, groups := range groupCounts {
 			for _, order := range []string{"random", "runs", "sorted"} {
 				for _, mode := range []string{"plain", "nulls", "sparse", "constant"} {
-					for _, chunk := range []int{1, 7, 64, 256, AggBatchSize} {
+					for _, chunk := range chunkSizes {
 						name := fmt.Sprintf("%s/groups=%d/%s/%s/chunk=%d", arg.typ.String(), groups, order, mode, chunk)
 						t.Run(name, func(t *testing.T) {
 							mp := mpool.MustNewZero()

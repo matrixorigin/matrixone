@@ -121,6 +121,14 @@ func TestCountBatchDenseState(t *testing.T) {
 //   - unmatched rows, present or not, and the offset of the batch into the
 //     column, off and on a word boundary.
 func TestCountFillMatchesRowCount(t *testing.T) {
+	type unmatchedOffset struct {
+		unmatched bool
+		offset    int
+	}
+	unmatchedOffsets := []unmatchedOffset{{false, 5}, {false, 64}, {true, 5}, {true, 64}}
+	if testing.Short() {
+		unmatchedOffsets = []unmatchedOffset{{false, 5}, {true, 64}}
+	}
 	for _, mode := range []string{"star", "column", "nullable", "sparse", "constant", "null"} {
 		for _, groupCount := range []int{1, 2, countTableGroups, countTableGroups + 1, 300, AggBatchSize + 9} {
 			for _, rows := range []int{
@@ -134,10 +142,8 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 					continue
 				}
 				for _, order := range []string{"mixed", "runs", "long runs"} {
-					for _, unmatched := range []bool{false, true} {
-						for _, offset := range []int{5, 64} {
-							checkCountFill(t, mode, groupCount, rows, order, unmatched, offset)
-						}
+					for _, tc := range unmatchedOffsets {
+						checkCountFill(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
 					}
 				}
 			}

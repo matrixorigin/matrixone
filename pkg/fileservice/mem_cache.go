@@ -685,6 +685,10 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 	if err != nil {
 		return false
 	}
+	path.File = cleanObjectPath(path.File)
+	if s3, ok := fs.(*S3FS); ok && s3.ghosts.exist(path.File) {
+		return false
+	}
 	for i := range vector.Entries {
 		if ctx.Err() != nil {
 			return false
@@ -729,9 +733,11 @@ func (m *MemCache) Read(
 	if err != nil {
 		return err
 	}
+	path.File = cleanObjectPath(path.File)
 
 	for i, entry := range vector.Entries {
-		if entry.done {
+		// A stream entry takes its bytes as a stream, which the memory cache does not give.
+		if entry.done || entry.streams() {
 			continue
 		}
 		key := fscache.CacheKey{
@@ -795,6 +801,7 @@ func (m *MemCache) Update(
 	if err != nil {
 		return err
 	}
+	path.File = cleanObjectPath(path.File)
 
 	for i := range vector.Entries {
 		entry := &vector.Entries[i]

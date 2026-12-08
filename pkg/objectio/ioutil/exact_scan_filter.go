@@ -30,7 +30,7 @@ import (
 // the same IOVector/lease owner as ordinary column materialization.
 func LoadColumnsDataByExactFilter(ctx context.Context, columns []uint16, typs []types.Type,
 	fs fileservice.FileService, location objectio.Location, destinations []*vector.Vector,
-	inputRows *bitmap.Bitmap, state *objectio.ExactScanState, mp *mpool.MPool, policy fileservice.Policy) (objectio.ExactScanStats, error) {
+	inputRows *bitmap.Bitmap, state *objectio.ExactScanState, out *objectio.ExactScanOutput, mp *mpool.MPool, policy fileservice.Policy) (objectio.ExactScanStats, error) {
 	if len(columns) == 0 || len(columns) != len(typs) || len(columns) != len(destinations) || fs == nil || state == nil || mp == nil {
 		return objectio.ExactScanStats{}, moerr.NewInvalidInputNoCtx("invalid exact column read request")
 	}
@@ -44,5 +44,5 @@ func LoadColumnsDataByExactFilter(ctx context.Context, columns []uint16, typs []
 		return objectio.ExactScanStats{}, err
 	}
 	defer objectio.ReleaseIOVector(&ioVector)
-	return objectio.MaterializeExactScan(ctx, ioVector.Entries[:len(columns)], typs, destinations, inputRows, state, mp)
+	return objectio.MaterializeExactScan(ctx, ioVector.Entries[:len(columns)], typs, destinations, inputRows, state, out, mp)
 }

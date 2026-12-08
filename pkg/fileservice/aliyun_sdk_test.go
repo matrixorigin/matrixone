@@ -21,7 +21,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
@@ -267,4 +269,100 @@ func TestAliyunPutObjectPhysicalAccounting(t *testing.T) {
 	require.Error(t, sdk.putObject(ctx, "object", bytes.NewReader(data), &size, nil))
 	require.Equal(t, int64(1), failed.FileService.S3.Put.Load())
 	require.Zero(t, failed.FileService.S3WriteSize.Load())
+}
+
+// TestAliyunSDKWriteAndMultipartRequests checks the requests Write and the multipart upload
+// steps send to OSS and what they return, and that a rejected request fails each of them.
+func TestAliyunSDKWriteAndMultipartRequests(t *testing.T) {
+	type request struct {
+		method, path, query string
+		body                string
+	}
+	var (
+		mu       sync.Mutex
+		requests []request
+		fail     bool
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, request{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, body: string(body)})
+		rejected := fail
+		mu.Unlock()
+		if rejected {
+			http.Error(w, "rejected", http.StatusBadRequest)
+			return
+		}
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>object</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>`)
+		case r.Method == http.MethodPut && q.Has("partNumber"):
+			w.Header().Set("ETag", `"part-`+q.Get("partNumber")+`"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && q.Has("uploadId"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>object</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`)
+		case r.Method == http.MethodDelete && q.Has("uploadId"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	client, err := oss.New(server.URL, "id", "secret", oss.UseCname(true), oss.HTTPClient(server.Client()))
+	require.NoError(t, err)
+	bucket, err := client.Bucket("bucket")
+	require.NoError(t, err)
+	sdk := &AliyunSDK{bucket: bucket}
+	ctx := context.Background()
+	take := func() []request {
+		mu.Lock()
+		defer mu.Unlock()
+		got := requests
+		requests = nil
+		return got
+	}
+
+	require.NoError(t, sdk.Write(ctx, "object", strings.NewReader("payload"), nil, nil))
+	got := take()
+	require.Len(t, got, 1)
+	require.Equal(t, http.MethodPut, got[0].method)
+	require.True(t, strings.HasSuffix(got[0].path, "/object"), got[0].path)
+	require.Equal(t, "payload", got[0].body)
+
+	expire := time.Now().Add(time.Hour)
+	id, err := sdk.createMultipart(ctx, "object", &expire)
+	require.NoError(t, err)
+	require.Equal(t, "upload-1", id)
+	etag, err := sdk.uploadPart(ctx, "object", id, 1, strings.NewReader("part one"), int64(len("part one")))
+	require.NoError(t, err)
+	require.Equal(t, `"part-1"`, etag)
+	require.NoError(t, sdk.completeMultipart(ctx, "object", id, []multipartPart{{num: 1, etag: etag}}))
+	require.NoError(t, sdk.abortMultipart(ctx, "object", id))
+	got = take()
+	require.Len(t, got, 4)
+	require.Equal(t, http.MethodPost, got[0].method)
+	require.Contains(t, got[0].query, "uploads")
+	require.Equal(t, http.MethodPut, got[1].method)
+	require.Contains(t, got[1].query, "partNumber=1")
+	require.Contains(t, got[1].query, "uploadId=upload-1")
+	require.Equal(t, "part one", got[1].body)
+	require.Equal(t, http.MethodPost, got[2].method)
+	require.Contains(t, got[2].body, "<PartNumber>1</PartNumber>")
+	require.Equal(t, http.MethodDelete, got[3].method)
+
+	mu.Lock()
+	fail = true
+	mu.Unlock()
+	require.Error(t, sdk.Write(ctx, "object", strings.NewReader("payload"), nil, nil))
+	_, err = sdk.createMultipart(ctx, "object", nil)
+	require.Error(t, err)
+	_, err = sdk.uploadPart(ctx, "object", "upload-1", 1, strings.NewReader("x"), 1)
+	require.Error(t, err)
+	require.Error(t, sdk.completeMultipart(ctx, "object", "upload-1", []multipartPart{{num: 1, etag: "e"}}))
+	require.Error(t, sdk.abortMultipart(ctx, "object", "upload-1"))
+	require.Error(t, sdk.Write(ctx, "object", iotest.ErrReader(io.ErrUnexpectedEOF), nil, nil))
 }

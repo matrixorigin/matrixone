@@ -18,8 +18,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -115,6 +118,22 @@ func TestRemoteDataSourceOrderedBlocks(t *testing.T) {
 		require.ErrorIs(t, err, want)
 		require.Zero(t, ds.cursor)
 		require.Nil(t, ds.orderedBlocks)
+	})
+
+	t.Run("ordered_scan_asks_for_no_object_columns", func(t *testing.T) {
+		rec := &objectPrefetchRecordingFS{FileService: fs}
+		colCtx := fileservice.WithFileServicePolicy(ctx, fileservice.SkipFullFilePreloads|fileservice.ColumnPrefetch)
+		ds := NewRemoteDataSource(colCtx, rec, timestamp.Timestamp{}, data)
+		defer ds.Close()
+		ds.SetOrderBy(order(plan.OrderBySpec_DESC, false))
+		for {
+			_, state, err := next(ds, colCtx)
+			require.NoError(t, err)
+			if state == engine.End {
+				break
+			}
+		}
+		require.Empty(t, rec.requests(), "an ordered scan asks for no object's columns")
 	})
 
 	t.Run("appendable_blocks_are_not_pruned", func(t *testing.T) {
@@ -283,4 +302,226 @@ func TestRemoteDataSourceOrderedBlocks(t *testing.T) {
 		require.Equal(t, engine.Persisted, state)
 		require.Equal(t, uint16(3), blk.MetaLocation().ID())
 	})
+}
+
+type objectPrefetchRecordingFS struct {
+	fileservice.FileService
+	mu   sync.Mutex
+	reqs []fileservice.ObjectPrefetch
+}
+
+func (fs *objectPrefetchRecordingFS) PrefetchObject(_ context.Context, req fileservice.ObjectPrefetch) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.reqs = append(fs.reqs, req)
+	return nil
+}
+
+func (fs *objectPrefetchRecordingFS) requests() []fileservice.ObjectPrefetch {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.reqs)
+}
+
+// metaGatedFS holds the reads of every object but open until gate closes or the read's
+// context ends.
+type metaGatedFS struct {
+	*objectPrefetchRecordingFS
+	open string
+	gate chan struct{}
+}
+
+func (fs *metaGatedFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
+	if vec.FilePath != fs.open {
+		select {
+		case <-fs.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return fs.objectPrefetchRecordingFS.Read(ctx, vec)
+}
+
+// writeColumnObjects writes objects of 3 blocks each, with an int32 column 0 and a vector
+// column 1 whose ranges the objects record, and returns relation data over their blocks.
+func writeColumnObjects(t *testing.T, fs fileservice.FileService, objects int) (engine.RelData, []objectio.ObjectStats) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	ctx := context.Background()
+	const rows = 100
+	data := NewBlockListRelationData(0)
+	var stats []objectio.ObjectStats
+	for o := 0; o < objects; o++ {
+		id := objectio.NewObjectid()
+		name := objectio.BuildObjectNameWithObjectID(&id)
+		writer, err := objectio.NewObjectWriter(name, fs, 0, []uint16{0, 1}, nil)
+		require.NoError(t, err)
+		for blk := 0; blk < 3; blk++ {
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+			bat.Vecs[1] = vector.NewVec(types.T_array_float32.ToType(), mp)
+			for row := 0; row < rows; row++ {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(row), false, mp))
+				require.NoError(t, vector.AppendArray(bat.Vecs[1], make([]float32, 32), false, mp))
+			}
+			bat.SetRowCount(rows)
+			_, err := writer.Write(bat)
+			require.NoError(t, err)
+			bat.Clean(mp)
+		}
+		writer.WriteObjectMeta(ctx, 3*rows, []objectio.ColumnMeta{objectio.BuildObjectColumnMeta(), objectio.BuildObjectColumnMeta()})
+		blocks, err := writer.WriteEnd(ctx)
+		require.NoError(t, err)
+		stats = append(stats, writer.GetObjectStats())
+		for i, b := range blocks {
+			loc := objectio.BuildLocation(name, b.GetExtent(), rows, uint16(i))
+			block := objectio.BlockInfo{BlockID: *objectio.BuildObjectBlockid(name, uint16(i)), MetaLoc: objectio.ObjectLocation(loc)}
+			data.AppendBlockInfo(&block)
+		}
+	}
+	return data, stats
+}
+
+// A remote scan of some columns prefetches the ranges of those columns, once per object
+// ahead of the scan and once due now when the scan enters the object, for the scan it
+// closes; other scans do not.
+func TestRemoteDataSourcePrefetchesColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy fileservice.Policy
+		want   bool
+	}{
+		{name: "column ranges", policy: fileservice.SkipFullFilePreloads | fileservice.ColumnPrefetch, want: true},
+		{name: "whole objects", policy: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem, err := fileservice.NewMemoryFS("mem", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			fs := &objectPrefetchRecordingFS{FileService: mem}
+			data, stats := writeColumnObjects(t, mem, 2)
+			ctx := fileservice.WithFileServicePolicy(context.Background(), tc.policy)
+			ds := NewRemoteDataSource(ctx, fs, timestamp.Timestamp{}, data)
+			for i := 0; i < data.DataCnt(); i++ {
+				_, state, err := ds.Next(ctx, nil, nil, []uint16{0}, 0, nil, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, engine.Persisted, state)
+			}
+			_, state, err := ds.Next(ctx, nil, nil, []uint16{0}, 0, nil, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, engine.End, state)
+			if !tc.want {
+				require.Empty(t, fs.requests())
+				ds.Close()
+				return
+			}
+			require.Eventually(t, func() bool { return len(fs.requests()) == 2*len(stats) },
+				10*time.Second, time.Millisecond)
+			reqs := fs.requests()
+			byObject := make(map[string][]fileservice.ObjectPrefetch)
+			for _, req := range reqs {
+				byObject[req.FilePath] = append(byObject[req.FilePath], req)
+				require.Len(t, req.Ranges, 1)
+				require.Equal(t, req.Ranges[0].Size, req.Size)
+				require.NotNil(t, req.Scan)
+				require.Same(t, reqs[0].Scan, req.Scan)
+			}
+			require.Len(t, byObject, len(stats))
+			for _, st := range stats {
+				reqs := byObject[st.ObjectName().String()]
+				require.Len(t, reqs, 2, "ahead of the scan, and when the scan enters it")
+				require.Equal(t, reqs[0].Ranges, reqs[1].Ranges)
+				require.Less(t, reqs[0].Size, int64(st.Size()), "the columns not read are not downloaded")
+				require.LessOrEqual(t, min(reqs[0].Due, reqs[1].Due), time.Now().UnixNano(), "due when the scan enters it")
+			}
+			ds.Close()
+			require.Nil(t, ds.prefetch.scan, "the scan's prefetches end with it")
+		})
+	}
+}
+
+// A remote scan returns its first block while the metadata reads of the objects ahead of
+// it wait, makes their prefetches once the reads go on, and stops waiting for them when it
+// closes.
+func TestRemoteDataSourceDoesNotWaitForMetadataAhead(t *testing.T) {
+	for _, closeGated := range []bool{false, true} {
+		name := "reads_go_on"
+		if closeGated {
+			name = "close_while_reads_wait"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem, err := fileservice.NewMemoryFS("mem", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			data, stats := writeColumnObjects(t, mem, 4)
+			fs := &metaGatedFS{
+				objectPrefetchRecordingFS: &objectPrefetchRecordingFS{FileService: mem},
+				open:                      stats[0].ObjectName().String(),
+				gate:                      make(chan struct{}),
+			}
+			var once sync.Once
+			release := func() { once.Do(func() { close(fs.gate) }) }
+			defer release()
+			ctx := fileservice.WithFileServicePolicy(context.Background(), fileservice.SkipFullFilePreloads|fileservice.ColumnPrefetch)
+			ds := NewRemoteDataSource(ctx, fs, timestamp.Timestamp{}, data)
+
+			type result struct {
+				blk   *objectio.BlockInfo
+				state engine.DataState
+				err   error
+			}
+			done := make(chan result, 1)
+			go func() {
+				blk, state, err := ds.Next(ctx, nil, nil, []uint16{0}, 0, nil, nil, nil)
+				done <- result{blk, state, err}
+			}()
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(10 * time.Second):
+				release()
+				<-done
+				ds.Close()
+				t.Fatal("the first block waited for the metadata of the objects ahead")
+			}
+			require.NoError(t, res.err)
+			require.Equal(t, engine.Persisted, res.state)
+			require.Equal(t, stats[0].ObjectName().String(), res.blk.MetaLocation().Name().String())
+			for _, req := range fs.requests() {
+				require.Equal(t, fs.open, req.FilePath, "no prefetch of an object whose metadata waits")
+			}
+
+			if closeGated {
+				ds.Close()
+				release()
+				for _, req := range fs.requests() {
+					require.Equal(t, fs.open, req.FilePath, "no prefetch after the scan closes")
+				}
+				return
+			}
+			release()
+			require.Eventually(t, func() bool {
+				objects := make(map[string]bool)
+				for _, req := range fs.requests() {
+					objects[req.FilePath] = true
+				}
+				return len(objects) == len(stats)
+			}, 10*time.Second, time.Millisecond)
+			ds.Close()
+		})
+	}
+}
+
+// A scan uses the pace of scans until it has read enough to measure its own, which then
+// counts toward the pace of scans.
+func TestScanPace(t *testing.T) {
+	saved := scanPaces.Load()
+	t.Cleanup(func() { scanPaces.Store(saved) })
+	scanPaces.Store(math.Float64bits(100))
+
+	now := time.Now()
+	var p ScanPrefetch
+	require.Equal(t, 100.0, p.Pace(now, 0), "nothing read yet")
+	require.Equal(t, 100.0, p.Pace(now.Add(time.Second), scanPaceMinBlocks-1), "too few blocks")
+
+	require.InDelta(t, 200.0, p.Pace(now.Add(2*time.Second), 400), 1e-9)
+	require.InDelta(t, (1-scanPaceWeight)*100+scanPaceWeight*200, math.Float64frombits(scanPaces.Load()), 1e-9)
 }

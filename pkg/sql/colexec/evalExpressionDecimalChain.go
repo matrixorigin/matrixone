@@ -16,6 +16,7 @@ package colexec
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -27,11 +28,21 @@ import (
 const decimalChainRows = 256
 
 type decimalChainInput struct {
-	column           *ColumnExpressionExecutor
+	// leaf evaluates a row-aligned operand: a column or a shared result
+	// (memoExpressionExecutor). It is nil for a constant.
+	leaf             ExpressionExecutor
+	typ              types.Type
 	literal          types.Decimal64
 	scale, precision int32
 	constant         bool
-	value            *vector.Vector
+	// value and narrowVals are the leaf's result for the current
+	// evaluation, borrowed from it: its vector, or its int64 coefficients
+	// when it delivered them instead (see NarrowDecimalEvaluator).
+	value      *vector.Vector
+	narrowVals []int64
+	// narrowBuf holds one chunk of a Decimal128 or Decimal256 leaf's
+	// values as int64, when they fit.
+	narrowBuf []int64
 }
 type decimalChainNode struct {
 	left, right int
@@ -49,6 +60,20 @@ type decimalChainExecutor struct {
 	nodes  []decimalChainNode
 	visits int
 	casts  int
+	// narrow holds one int64 chunk per node when no leaf needs rescaling:
+	// the chain is then first evaluated in int64, checked, and only a chunk
+	// with a value or result outside int64 is evaluated again in the nodes'
+	// declared types (see narrowChunk).
+	narrow [][]int64
+	// narrowConst holds each constant leaf's coefficient for the int64 path.
+	narrowConst []int64
+	// narrowOut holds EvalNarrow's result, for narrowRows rows; narrowRows
+	// is -1 when it does not hold the last evaluation's result. Like the
+	// nodes' scratch it comes from root.m, the expression's accounted pool
+	// when it has one, and lives until a fallback, an error, or the next
+	// query.
+	narrowOut  *vector.Vector
+	narrowRows int
 }
 
 func (e *decimalChainExecutor) domain(ref int) (int32, int32) {
@@ -115,23 +140,23 @@ func (e *decimalChainExecutor) prepare(expr *plan.Expr, executor ExpressionExecu
 		e.inputs = append(e.inputs, decimalChainInput{literal: v, precision: precision, scale: scale, constant: true})
 		return -len(e.inputs), true
 	}
-	if col := decimalChainColumn(expr, executor); col != nil {
-		if col.typ.Scale < 0 || col.typ.Width <= 0 || col.typ.Width > min(col.typ.Oid.ToType().Width, 65) || (align >= 0 && align < col.typ.Scale) {
+	if leaf, typ, ok := decimalChainLeaf(expr, executor); ok {
+		if typ.Scale < 0 || typ.Width <= 0 || typ.Width > min(typ.Oid.ToType().Width, 65) || (align >= 0 && align < typ.Scale) {
 			return 0, false
 		}
-		width := col.typ.Width
-		if col.typ.Oid == types.T_decimal64 && width == 18 {
+		width := typ.Width
+		if typ.Oid == types.T_decimal64 && width == 18 {
 			width = 19
 		}
-		if col.typ.Oid == types.T_decimal128 && width == 38 {
+		if typ.Oid == types.T_decimal128 && width == 38 {
 			width = 39
 		}
-		scale := col.typ.Scale
+		scale := typ.Scale
 		if align >= 0 {
 			width += align - scale
 			scale = align
 		}
-		e.inputs = append(e.inputs, decimalChainInput{column: col, precision: width, scale: scale})
+		e.inputs = append(e.inputs, decimalChainInput{leaf: leaf, typ: typ, precision: width, scale: scale})
 		return -len(e.inputs), true
 	}
 	f := expr.GetF()
@@ -183,7 +208,13 @@ func (e *decimalChainExecutor) prepare(expr *plan.Expr, executor ExpressionExecu
 	e.nodes = append(e.nodes, decimalChainNode{left: left, right: right, op: op, typ: types.New(oid, precision, scale), precision: precision})
 	return len(e.nodes) - 1, true
 }
-func prepareDecimalChain(expr *plan.Expr, executor ExpressionExecutor) ExpressionExecutor {
+
+// prepareDecimalChain returns the chain executor for expr, or nil when expr
+// is not a bounded chain over row-aligned leaves. A single node without casts
+// is admitted only when it runs in int64 to a result wider than Decimal64: a
+// reader can then take the result as int64 instead of the wide vector.
+// Otherwise the generic or typed kernel computes it as well.
+func prepareDecimalChain(expr *plan.Expr, executor ExpressionExecutor) *decimalChainExecutor {
 	root, ok := executor.(*FunctionExpressionExecutor)
 	if !ok || root == nil || expr == nil {
 		return nil
@@ -196,21 +227,177 @@ func prepareDecimalChain(expr *plan.Expr, executor ExpressionExecutor) Expressio
 	if op != function.PLUS && op != function.MINUS && op != function.MULTI {
 		return nil
 	}
-	e := &decimalChainExecutor{root: root}
+	e := &decimalChainExecutor{root: root, narrowRows: -1}
 	ref, ok := e.prepare(expr, executor, -1)
 	if !ok || ref != len(e.nodes)-1 || len(e.nodes) < 1 || len(e.inputs) > 5 {
 		return nil
 	}
-	if len(e.nodes) == 1 && e.casts == 0 {
+	rowAligned := false
+	for _, input := range e.inputs {
+		rowAligned = rowAligned || !input.constant
+	}
+	if !rowAligned {
 		return nil
 	}
-	for _, input := range e.inputs {
-		if !input.constant {
-			return e
+	e.prepareNarrow()
+	if len(e.nodes) == 1 && e.casts == 0 && (e.narrow == nil || root.resultType.Oid == types.T_decimal64) {
+		return nil
+	}
+	return e
+}
+
+// prepareNarrow enables the int64 path when no leaf needs rescaling: each
+// row-aligned leaf is a decimal at its node's scale, and each constant is
+// already a Decimal64 coefficient at its node's scale. The nodes are PLUS,
+// MINUS and MULTI over aligned scales (prepare admits nothing else), so an
+// int64 result is the exact coefficient of the declared result whenever it
+// fits.
+func (e *decimalChainExecutor) prepareNarrow() {
+	e.narrowConst = make([]int64, len(e.inputs))
+	for i := range e.inputs {
+		input := &e.inputs[i]
+		if input.constant {
+			e.narrowConst[i] = int64(input.literal)
+			continue
+		}
+		if input.typ.Scale != input.scale {
+			e.narrowConst = nil
+			return
+		}
+		switch input.typ.Oid {
+		case types.T_decimal64:
+		case types.T_decimal128, types.T_decimal256:
+			input.narrowBuf = make([]int64, decimalChainRows)
+		default:
+			e.narrowConst = nil
+			return
 		}
 	}
-	return nil
+	e.narrow = make([][]int64, len(e.nodes))
+	for i := range e.narrow {
+		e.narrow[i] = make([]int64, decimalChainRows)
+	}
 }
+
+// narrowOperand returns ref's int64 coefficients for rows start..start+count
+// and its row mask: -1 when row-aligned, 0 for a constant. It reports false
+// when a leaf's value there does not fit int64.
+func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, int, bool) {
+	if ref >= 0 {
+		return e.narrow[ref][:count], -1, true
+	}
+	i := -ref - 1
+	v := &e.inputs[i]
+	if v.constant {
+		return e.narrowConst[i : i+1], 0, true
+	}
+	if v.narrowVals != nil {
+		return v.narrowVals[start : start+count], -1, true
+	}
+	switch v.typ.Oid {
+	case types.T_decimal64:
+		// A Decimal64 is its int64 coefficient.
+		return vector.MustFixedColNoTypeCheck[int64](v.value)[start : start+count], -1, true
+	case types.T_decimal128:
+		buf := v.narrowBuf[:count]
+		ok := function.NarrowDecimal128Chunk(vector.MustFixedColNoTypeCheck[types.Decimal128](v.value)[start:start+count], buf)
+		return buf, -1, ok
+	case types.T_decimal256:
+		buf := v.narrowBuf[:count]
+		ok := function.NarrowDecimal256Chunk(vector.MustFixedColNoTypeCheck[types.Decimal256](v.value)[start:start+count], buf)
+		return buf, -1, ok
+	}
+	return nil, 0, false
+}
+
+// narrowChunk evaluates rows start..start+count of the chain in int64 and
+// stores the result in last. It reports false when a leaf's value or a node's
+// exact result for some row does not fit int64; last is then unspecified.
+func (e *decimalChainExecutor) narrowChunk(start, count int, last []int64) bool {
+	var bad uint64
+	for i := range e.nodes {
+		node := &e.nodes[i]
+		x, xm, ok := e.narrowOperand(node.left, start, count)
+		if !ok {
+			return false
+		}
+		y, ym, ok := e.narrowOperand(node.right, start, count)
+		if !ok {
+			return false
+		}
+		dst := e.narrow[i][:count]
+		if i == len(e.nodes)-1 {
+			dst = last
+		}
+		bad |= function.DecimalInt64Chunk(node.op, x, y, dst, xm, ym)
+	}
+	return bad == 0
+}
+
+// loadLeaves evaluates the row-aligned leaves for n rows. With narrow, a
+// leaf that can deliver int64 coefficients does. It reports false when the
+// chain must leave these rows to its generic root: a leaf is constant, has a
+// NULL or differs from its declared type.
+func (e *decimalChainExecutor) loadLeaves(p *process.Process, b []*batch.Batch, n int, narrow bool) (bool, error) {
+	for i := range e.inputs {
+		v := &e.inputs[i]
+		if v.constant {
+			continue
+		}
+		v.value, v.narrowVals = nil, nil
+		if narrow {
+			if src, ok := v.leaf.(NarrowDecimalEvaluator); ok {
+				vals, ok, err := src.EvalNarrow(p, b)
+				if err != nil {
+					return false, err
+				}
+				if ok && len(vals) == n {
+					v.narrowVals = vals
+					continue
+				}
+			}
+		}
+		if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (e *decimalChainExecutor) loadLeafVector(p *process.Process, b []*batch.Batch, v *decimalChainInput, n int) (bool, error) {
+	value, err := v.leaf.Eval(p, b, nil)
+	if err != nil {
+		return false, err
+	}
+	v.value = value
+	return decimalChainSource(value, v.typ, n), nil
+}
+
+// leafVectors gives every row-aligned leaf its vector, for the declared
+// path: a leaf that delivered int64 coefficients is evaluated again, which
+// for a shared result reuses its evaluation.
+func (e *decimalChainExecutor) leafVectors(p *process.Process, b []*batch.Batch, n int) (bool, error) {
+	for i := range e.inputs {
+		v := &e.inputs[i]
+		if v.constant || v.value != nil {
+			continue
+		}
+		if ok, err := e.loadLeafVector(p, b, v, n); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// dropLeaves forgets the borrowed leaf results after an evaluation.
+func (e *decimalChainExecutor) dropLeaves() {
+	for i := range e.inputs {
+		if !e.inputs[i].constant {
+			e.inputs[i].value, e.inputs[i].narrowVals = nil, nil
+		}
+	}
+}
+
 func (e *decimalChainExecutor) releaseScratch() {
 	for i := range e.nodes {
 		if v := e.nodes[i].scratch; v != nil {
@@ -224,6 +411,33 @@ func (e *decimalChainExecutor) releaseScratch() {
 			e.inputs[i].value = nil
 		}
 	}
+	e.releaseNarrowOut()
+}
+
+func (e *decimalChainExecutor) releaseNarrowOut() {
+	e.narrowRows = -1
+	if e.narrowOut != nil {
+		e.narrowOut.Free(e.root.m)
+		e.narrowOut = nil
+	}
+}
+
+// narrowResult returns n int64s of narrowOut, from the accounted pool.
+func (e *decimalChainExecutor) narrowResult(n int) ([]int64, error) {
+	if e.narrowOut == nil {
+		v, err := newExpressionOffHeapVector(types.T_int64.ToType(), e.root.m)
+		if err != nil {
+			return nil, err
+		}
+		e.narrowOut = v
+	}
+	// PreExtend reserves rows past the current length.
+	e.narrowOut.SetLength(0)
+	if err := e.narrowOut.PreExtend(n, e.root.m); err != nil {
+		return nil, err
+	}
+	e.narrowOut.SetLength(n)
+	return vector.MustFixedColNoTypeCheck[int64](e.narrowOut), nil
 }
 func (e *decimalChainExecutor) allocateScratch(rows int) (err error) {
 	defer func() {
@@ -265,53 +479,67 @@ func (e *decimalChainExecutor) operand(ref, start int) (*vector.Vector, int) {
 	}
 	return v.value, start
 }
+
+// resultVector prepares the root's result vector for n rows.
+func (e *decimalChainExecutor) resultVector(n int) (*vector.Vector, error) {
+	e.root.resetResultType(e.root.resultVector)
+	if err := e.root.resultVector.PreExtendAndReset(n); err != nil {
+		return nil, err
+	}
+	out := e.root.resultVector.GetResultVector()
+	out.SetLength(n)
+	return out, nil
+}
+
 func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, selected *bitmap.Bitmap) (out *vector.Vector, err error) {
+	e.narrowRows = -1
 	if len(b) == 0 || selected != nil {
 		return e.root.Eval(p, b, selected)
 	}
-	// Borrowed column vectors live only through this evaluation, including every
-	// early fallback/error path. Constants and scratch have separate ownership.
-	defer func() {
-		for i := range e.inputs {
-			if !e.inputs[i].constant {
-				e.inputs[i].value = nil
-			}
-		}
-	}()
+	n := expressionRowCount(b)
+	if n == 0 {
+		return e.root.Eval(p, b, selected)
+	}
+	// Borrowed leaf results live only through this evaluation, including
+	// every early fallback/error path. Constants and scratch have separate
+	// ownership.
+	defer e.dropLeaves()
 	defer func() {
 		if err != nil {
 			e.releaseScratch()
 		}
 	}()
-	n := expressionRowCount(b)
-	for i := range e.inputs {
-		v := &e.inputs[i]
-		if v.constant {
-			continue
-		}
-		v.value, err = v.column.Eval(p, b, nil)
+	if ok, err := e.loadLeaves(p, b, n, e.narrow != nil); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
-		if !decimalChainSource(v.value, v.column, n) || v.value.IsConst() || v.value.HasNull() {
-			return e.root.Eval(p, b, selected)
-		}
-	}
-
-	if n == 0 {
 		return e.root.Eval(p, b, selected)
 	}
-	if err = e.allocateScratch(min(n, decimalChainRows)); err != nil {
+	if out, err = e.resultVector(n); err != nil {
 		return nil, err
 	}
-	e.root.resetResultType(e.root.resultVector)
-	if err = e.root.resultVector.PreExtendAndReset(n); err != nil {
-		return nil, err
-	}
-	out = e.root.resultVector.GetResultVector()
-	out.SetLength(n)
+	declared := false
 	for start := 0; start < n; start += decimalChainRows {
 		count := min(decimalChainRows, n-start)
+		if e.narrow != nil {
+			last := e.narrow[len(e.nodes)-1][:count]
+			if e.narrowChunk(start, count, last) && function.WidenInt64Chunk(last, out, start) {
+				continue
+			}
+		}
+		if !declared {
+			// The generic root rewrites the whole result if it must take over.
+			if ok, err := e.leafVectors(p, b, n); err != nil || !ok {
+				if err != nil {
+					return nil, err
+				}
+				return e.root.Eval(p, b, selected)
+			}
+			if err = e.allocateScratch(min(n, decimalChainRows)); err != nil {
+				return nil, err
+			}
+			declared = true
+		}
 		for i := range e.nodes {
 			node := &e.nodes[i]
 			x, xi := e.operand(node.left, start)
@@ -327,28 +555,98 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 	}
 	return out, nil
 }
+
+// EvalNarrow implements NarrowDecimalEvaluator: the chain's int64 path over
+// the whole input, failing as soon as one chunk does not fit.
+func (e *decimalChainExecutor) EvalNarrow(p *process.Process, b []*batch.Batch) ([]int64, bool, error) {
+	e.narrowRows = -1
+	if e.narrow == nil || len(b) == 0 {
+		return nil, false, nil
+	}
+	n := expressionRowCount(b)
+	if n == 0 {
+		return nil, false, nil
+	}
+	defer e.dropLeaves()
+	if ok, err := e.loadLeaves(p, b, n, true); err != nil || !ok {
+		return nil, false, err
+	}
+	// A refusal of the account is returned like any expression result's,
+	// so the operator's capacity handling applies.
+	out, err := e.narrowResult(n)
+	if err != nil {
+		e.releaseNarrowOut()
+		return nil, false, err
+	}
+	for start := 0; start < n; start += decimalChainRows {
+		end := min(start+decimalChainRows, n)
+		if !e.narrowChunk(start, end-start, out[start:end]) {
+			// The caller evaluates the declared types instead: do not hold
+			// this buffer beside their result.
+			e.releaseNarrowOut()
+			return nil, false, nil
+		}
+	}
+	e.narrowRows = n
+	return out, true, nil
+}
+
+// widenLastNarrow implements narrowDecimalWidener.
+func (e *decimalChainExecutor) widenLastNarrow() (*vector.Vector, error) {
+	n := e.narrowRows
+	if n < 0 {
+		return nil, moerr.NewInternalErrorNoCtx("decimal chain has no int64 result to widen")
+	}
+	out, err := e.resultVector(n)
+	if err != nil {
+		return nil, err
+	}
+	if !function.WidenInt64Chunk(vector.MustFixedColNoTypeCheck[int64](e.narrowOut)[:n], out, 0) {
+		return nil, moerr.NewInternalErrorNoCtx("decimal chain result is not a decimal")
+	}
+	return out, nil
+}
+
 func (e *decimalChainExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s *bitmap.Bitmap) (*vector.Vector, error) {
+	e.narrowRows = -1
 	return e.root.EvalWithoutResultReusing(p, b, s)
 }
-func (e *decimalChainExecutor) ResetForNextQuery() { e.releaseScratch(); e.root.ResetForNextQuery() }
-func (e *decimalChainExecutor) Free()              { e.releaseScratch(); e.root.Free() }
-func (e *decimalChainExecutor) IsColumnExpr() bool { return false }
-func (e *decimalChainExecutor) TypeName() string   { return "bounded decimal arithmetic" }
-
-func decimalChainColumn(expr *plan.Expr, executor ExpressionExecutor) *ColumnExpressionExecutor {
-	if expr == nil || expr.AuxId != 0 || expr.GetCol() == nil || !types.T(expr.Typ.Id).IsDecimal() {
-		return nil
-	}
-	col, _ := executor.(*ColumnExpressionExecutor)
-	return col
+func (e *decimalChainExecutor) ResetForNextQuery() {
+	e.narrowRows = -1
+	e.releaseScratch()
+	e.root.ResetForNextQuery()
 }
-func decimalChainSource(v *vector.Vector, col *ColumnExpressionExecutor, n int) bool {
-	if v == nil || v.Length() != n {
+func (e *decimalChainExecutor) Free()                                    { e.releaseScratch(); e.root.Free() }
+func (e *decimalChainExecutor) IsColumnExpr() bool                       { return false }
+func (e *decimalChainExecutor) TypeName() string                         { return "bounded decimal arithmetic" }
+func (e *decimalChainExecutor) genericRoot() *FunctionExpressionExecutor { return e.root }
+
+// decimalChainLeaf admits a row-aligned chain operand: a column, or a shared
+// result, which its own executor evaluates once for every reader. It returns
+// the operand's declared type.
+func decimalChainLeaf(expr *plan.Expr, executor ExpressionExecutor) (ExpressionExecutor, types.Type, bool) {
+	if expr == nil || expr.AuxId != 0 || !types.T(expr.Typ.Id).IsDecimal() {
+		return nil, types.Type{}, false
+	}
+	switch leaf := executor.(type) {
+	case *ColumnExpressionExecutor:
+		if expr.GetCol() != nil {
+			return leaf, leaf.typ, true
+		}
+	case *memoExpressionExecutor:
+		if typ, err := types.TypeFromPlan(expr.Typ); err == nil {
+			return leaf, typ, true
+		}
+	}
+	return nil, types.Type{}, false
+}
+
+// decimalChainSource reports whether v is a leaf's full, NULL-free result in
+// the leaf's declared representation.
+func decimalChainSource(v *vector.Vector, typ types.Type, n int) bool {
+	if v == nil || v.Length() != n || v.IsConst() || v.HasNull() {
 		return false
 	}
-	if v.IsConstNull() {
-		return true
-	}
-	typ := v.GetType()
-	return typ.Oid == col.typ.Oid && typ.Scale == col.typ.Scale && typ.Width <= col.typ.Width
+	t := v.GetType()
+	return t.Oid == typ.Oid && t.Scale == typ.Scale && t.Width <= typ.Width
 }

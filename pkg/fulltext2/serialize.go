@@ -628,7 +628,7 @@ func (r *termDirectoryReader) next() (termDirectoryBlock, bool) {
 }
 
 // decodeTermEntry materializes the block metadata used by the ranking and
-// fallback paths. Exact phrases read the same directory with a forward cursor.
+// other materializing paths. Phrase cursors read the same directory in place.
 func (s *Segment) decodeTermEntry(off int) (*termPostings, bool) {
 	r, ok := s.readTermDirectory(off)
 	if !ok {
