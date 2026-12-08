@@ -4227,15 +4227,10 @@ type icebergExternalScanRuntime struct {
 }
 
 func (c *Compile) compileExternScanHiveFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
-	scopes, err := c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
-	if err != nil || param.HiveTable == nil || len(scopes) <= 1 {
-		return scopes, err
+	if param.HiveTable != nil {
+		return c.compileHiveCatalogBatches(node, param, fileList, fileSize, strictSqlMode)
 	}
-	// A catalog scan owns independent per-file reader scopes. Expose one
-	// relational input above them: a downstream broadcast build must not
-	// wait on registrations in a different remote execution tree. File I/O
-	// stays distributed; the coordinator owns the relational boundary.
-	return []*Scope{c.newMergeScope(scopes)}, nil
+	return c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
 }
 
 func (c *Compile) compileExternScanParquetLoadFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
@@ -4328,13 +4323,6 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 		shard := shards[i]
 		shardParam := new(tree.ExternParam)
 		*shardParam = *param
-		if param.HiveFiles != nil {
-			var err error
-			shardParam.HiveFiles, err = shardHiveFiles(c.proc.Ctx, param.HiveFiles, shard.fileList)
-			if err != nil {
-				return nil, err
-			}
-		}
 		// Each fanout scope scans whole parquet files. Keeping Parallel=false
 		// avoids the generic parallel path's per-file offset splitting while
 		// preserving Extern.Filepath as the Hive base path for partition fills.
@@ -4348,30 +4336,35 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 				return nil, err
 			}
 		}
-		scope := c.constructScopeForExternalNode(shard.node, remote)
-		scope.NodeInfo.Mcpu = 1
-		scope.IsLoad = true
-		op := constructExternal(
-			node, shardParam, c.proc.Ctx,
-			shard.fileList, shard.fileSize,
-			makeWholeFileOffsets(len(shard.fileList)),
-			strictSqlMode,
-			c.arrowExecutionScope(node, shardParam),
-			arrowRuntime...,
-		)
-		if remote {
-			op.Es.CreateSql = remoteCreateSql
-		}
-		op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
-		// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
-		// execution-side authorization signal independent of that user request.
-		op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-		scope.setRootOperator(op)
+		scope := c.wholeFileReaderScope(node, shardParam, shard, remote, remoteCreateSql, strictSqlMode, parquetWholeFileFanout, currentFirstFlag, arrowRuntime...)
 		ss = append(ss, scope)
 	}
 	c.anal.isFirst = false
 	return ss, nil
+}
+
+func (c *Compile) wholeFileReaderScope(node *plan.Node, shardParam *tree.ExternParam, shard hiveFileShard, remote bool, remoteCreateSql string, strictSqlMode, parquetWholeFileFanout, currentFirstFlag bool, arrowRuntime ...*arrowCompileRuntime) *Scope {
+	scope := c.constructScopeForExternalNode(shard.node, remote)
+	scope.NodeInfo.Mcpu = 1
+	scope.IsLoad = true
+	op := constructExternal(
+		node, shardParam, c.proc.Ctx,
+		shard.fileList, shard.fileSize,
+		makeWholeFileOffsets(len(shard.fileList)),
+		strictSqlMode,
+		c.arrowExecutionScope(node, shardParam),
+		arrowRuntime...,
+	)
+	if remote {
+		op.Es.CreateSql = remoteCreateSql
+	}
+	op.Es.ParquetWholeFileFanout = parquetWholeFileFanout
+	// Whole-file Arrow fanout also clears Extern.Parallel above. Keep the
+	// execution-side authorization signal independent of that user request.
+	op.Es.ArrowDistributedExecution = len(arrowRuntime) > 0
+	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+	scope.setRootOperator(op)
+	return scope
 }
 
 // resolvedExternParamJSON serializes a compile-time normalized external param

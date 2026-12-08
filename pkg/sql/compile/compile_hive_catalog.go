@@ -15,13 +15,17 @@
 package compile
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/url"
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -137,7 +141,18 @@ func (c *Compile) listHiveCatalogFiles(node *plan.Node, param *tree.ExternParam)
 		stats.ListCalls++
 		return true
 	}
-	files, sizes, manifest, err := enumerateHiveFiles(ctx, s.Url, parts, len(ref.PartitionKeys), listDir, keep)
+	parallel := 1
+	if resolve := c.proc.GetResolveVariableFunc(); resolve != nil {
+		value, e := resolveHivePartitionIntVar(resolve, hivePartitionListConcurrencyVar)
+		if e != nil {
+			return nil, nil, e
+		}
+		parallel = int(min(max(value, 1), hiveCatalogMaxListConcurrency))
+	}
+	started := time.Now()
+	files, sizes, manifest, err := enumerateHiveFiles(ctx, s.Url, parts, len(ref.PartitionKeys), listDir, keep, parallel)
+	stats.DiscoveryDuration = time.Since(started)
+	stats.ListConcurrency = min(parallel, stats.ListCalls)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -166,90 +181,133 @@ func hiveLocationKey(ctx context.Context, root *url.URL, location string) (strin
 }
 
 const (
-	hiveMaxFiles     = 100000
-	hiveMaxScanBytes = 64 << 20
+	hiveCatalogMaxListConcurrency = 32
+	hiveMaxFiles                  = 100000
+	hiveMaxScanBytes              = 64 << 20
 )
 
-func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partition, arity int, list external.ListDirFunc, keep func([]string) bool) ([]string, []int64, *tree.HiveScanFiles, error) {
+// Each worker owns one result slice at a time. Only the coordinator publishes
+// the completed manifest after all workers have exited successfully.
+type hiveCatalogLocation struct {
+	key      string
+	dirOrder string
+	values   []string
+	files    []external.PartitionFileEntry
+}
+
+func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partition, arity int, list external.ListDirFunc, keep func([]string) bool, parallel int) ([]string, []int64, *tree.HiveScanFiles, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
-	locations := make([]string, len(parts))
-	ordered := make([]string, len(parts))
-	for i, p := range parts {
-		key, err := hiveLocationKey(ctx, root, p.Location)
+	locations := make([]hiveCatalogLocation, 0, len(parts))
+	var metadataBytes int64
+	for _, part := range parts {
+		key, err := hiveLocationKey(ctx, root, part.Location)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if len(p.Values) != arity {
+		if len(part.Values) != arity {
 			return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive partition value count differs from declared keys")
 		}
-		locations[i] = key
-		ordered[i] = strings.TrimSuffix(key, "/") + "/"
+		metadataBytes += 2*int64(len(key)) + 48
+		for _, v := range part.Values {
+			metadataBytes += int64(len(v)) + 24
+		}
+		if metadataBytes > hiveMaxScanBytes {
+			return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds metadata budget")
+		}
+		locations = append(locations, hiveCatalogLocation{key: key, dirOrder: strings.TrimSuffix(key, "/") + "/", values: part.Values})
 	}
-	slices.Sort(ordered)
-	for i := 1; i < len(ordered); i++ {
-		if strings.HasPrefix(ordered[i], ordered[i-1]) {
+	// Include the trailing slash in the ordering: a sibling such as /x-y
+	// must not conceal an overlap between /x and /x/y.
+	slices.SortFunc(locations, func(a, b hiveCatalogLocation) int { return cmp.Compare(a.dirOrder, b.dirOrder) })
+	for i := 1; i < len(locations); i++ {
+		if strings.HasPrefix(locations[i].dirOrder, locations[i-1].dirOrder) {
 			return nil, nil, nil, moerr.NewInvalidInput(ctx, "registered Hive locations overlap")
 		}
 	}
-	manifest := &tree.HiveScanFiles{FilePartition: make(map[string]int)}
-	var files []string
-	var sizes []int64
-	var budget int
-	for i, key := range locations {
+	if keep != nil {
+		locations = slices.DeleteFunc(locations, func(loc hiveCatalogLocation) bool { return !keep(loc.values) })
+	}
+	var next, count, charged atomic.Int64
+	charged.Store(metadataBytes)
+	worker := func(ctx context.Context) error {
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			i := int(next.Add(1) - 1)
+			if i >= len(locations) {
+				return nil
+			}
+			loc := &locations[i]
+			for entry, err := range list(ctx, loc.key) {
+				if err != nil {
+					return err
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if entry == nil || entry.Size < 0 {
+					return moerr.NewInvalidInput(ctx, "invalid entry in Hive file listing")
+				}
+				if external.IsHiddenFile(entry.Name) {
+					continue
+				}
+				if entry.IsDir {
+					return moerr.NewNotSupported(ctx, "nested directories in a registered Hive partition")
+				}
+				if entry.Name == "" || strings.ContainsAny(entry.Name, "/\\\x00") {
+					return moerr.NewInvalidInput(ctx, "invalid Hive data file name")
+				}
+				file := path.Join(loc.key, entry.Name)
+				if count.Add(1) > hiveMaxFiles || charged.Add(int64(len(file))+112) > hiveMaxScanBytes {
+					return moerr.NewInvalidInput(ctx, "Hive scan exceeds file or metadata budget")
+				}
+				loc.files = append(loc.files, external.PartitionFileEntry{FilePath: file, FileSize: entry.Size})
+			}
+		}
+	}
+	workers := min(max(parallel, 1), hiveCatalogMaxListConcurrency, len(locations))
+	if workers == 1 {
+		if err := worker(ctx); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if workers > 1 {
+		group, gctx := errgroup.WithContext(ctx)
+		for range workers {
+			group.Go(func() error { return worker(gctx) })
+		}
+		if err := group.Wait(); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	n := int(count.Load())
+	files := make([]string, 0, n)
+	sizes := make([]int64, 0, n)
+	manifest := &tree.HiveScanFiles{FilePartition: make(map[string]int, n)}
+	for i, loc := range locations {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		for _, v := range parts[i].Values {
-			budget += len(v) + 24
-		}
-		budget += len(key) + 32
-		if budget > hiveMaxScanBytes {
-			return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds metadata budget")
-		}
-		if keep != nil && !keep(parts[i].Values) {
-			continue
-		}
-		idx := len(manifest.Values)
 		vals := make([]*string, arity)
-		for j, v := range parts[i].Values {
+		for j, v := range loc.values {
 			if v != external.HiveDefaultPartition {
-				vals[j] = &parts[i].Values[j]
+				vals[j] = &loc.values[j]
 			}
 		}
 		manifest.Values = append(manifest.Values, vals)
-		for entry, err := range list(ctx, key) {
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, err
-			}
-			if entry == nil || entry.Size < 0 {
-				return nil, nil, nil, moerr.NewInvalidInput(ctx, "invalid entry in Hive file listing")
-			}
-			if external.IsHiddenFile(entry.Name) {
-				continue
-			}
-			if entry.IsDir {
-				return nil, nil, nil, moerr.NewNotSupported(ctx, "nested directories in a registered Hive partition")
-			}
-			if entry.Name == "" || strings.ContainsAny(entry.Name, "/\\\x00") {
-				return nil, nil, nil, moerr.NewInvalidInput(ctx, "invalid Hive data file name")
-			}
-			file := path.Join(key, entry.Name)
-			if _, exists := manifest.FilePartition[file]; exists {
+		for _, f := range loc.files {
+			if _, exists := manifest.FilePartition[f.FilePath]; exists {
 				return nil, nil, nil, moerr.NewInvalidInput(ctx, "duplicate Hive data file")
 			}
-			budget += len(file) + 112
-			if len(files) >= hiveMaxFiles || budget > hiveMaxScanBytes {
-				return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds file or metadata budget")
-			}
-			manifest.FilePartition[file] = idx
-			files = append(files, file)
-			sizes = append(sizes, entry.Size)
+			manifest.FilePartition[f.FilePath] = i
+			files = append(files, f.FilePath)
+			sizes = append(sizes, f.FileSize)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
 	return files, sizes, manifest, nil
 }
