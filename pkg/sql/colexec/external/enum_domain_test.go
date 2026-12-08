@@ -17,6 +17,7 @@ package external
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -124,6 +125,61 @@ func TestEnumCSVStoredOrdinals(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetCSVStoredBitmaps(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "serial", true: "parallel"}[parallel], func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			col := &plan.ColDef{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "2,1", EnumCollation: types.EnumCollationUTF8Bin}}
+			ext := &tree.ExternParam{
+				ExParamConst: tree.ExParamConst{SetAsBitmap: true},
+				ExParam:      tree.ExParam{ExternType: int32(plan.ExternType_LOAD), Local: true},
+			}
+			param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: ext, ParallelLoad: parallel, LoadEmptyNumericAsZero: true}}
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+			t.Cleanup(func() { bat.Clean(proc.Mp()) })
+			attr := plan.ExternAttr{ColIndex: 0, ColName: "s", ColFieldIndex: 0}
+			for _, tc := range []struct {
+				input string
+				want  uint64
+				valid bool
+			}{
+				{"0", 0, true}, {"1", 1, true}, {"2", 2, true}, {"3", 3, true},
+				{"4", 0, false}, {"", 0, false}, {" 1", 0, false}, {"1x", 0, false}, {"-1", 0, false},
+			} {
+				fields := []csvparser.Field{{Val: tc.input}}
+				require.Equal(t, tc.valid, isLegalLine(ext, param.Cols, fields), "%q", tc.input)
+				err := getColData(bat, fields, 0, param, proc.Mp(), attr, proc)
+				if tc.valid {
+					require.NoError(t, err)
+					values := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[0])
+					require.Equal(t, tc.want, values[len(values)-1], "%q", tc.input)
+				} else {
+					require.Error(t, err, "%q", tc.input)
+				}
+			}
+			require.NoError(t, getColData(bat, []csvparser.Field{{IsNull: true}}, 0, param, proc.Mp(), attr, proc))
+			require.True(t, bat.Vecs[0].IsNull(uint64(bat.Vecs[0].Length()-1)))
+		})
+	}
+	typ := &plan.Type{Id: int32(types.T_uint64), Enumvalues: "2,1", EnumCollation: types.EnumCollationUTF8Bin}
+	ordinary, err := parseExternalSet(typ, "1", false)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), ordinary, "ordinary CSV resolves member labels")
+	typ.Enumvalues = ""
+	bits, err := parseExternalSet(typ, "1", true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), bits, "the empty SET member is distinct from bitmap zero")
+	labels := make([]string, 64)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("member%d", i)
+	}
+	typ.Enumvalues = strings.Join(labels, ",")
+	bits, err = parseExternalSet(typ, "18446744073709551615", true)
+	require.NoError(t, err)
+	require.Equal(t, ^uint64(0), bits)
 }
 
 func TestEnumParquetDomain(t *testing.T) {

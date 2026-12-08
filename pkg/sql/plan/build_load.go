@@ -917,7 +917,9 @@ func makeCastExpr(stmt *tree.Load, fileName string, tableDef *TableDef, node *pl
 		// project. Vector columns are decoded directly by external instead: a
 		// varchar staging vector would otherwise coexist with its binary form for
 		// the entire batch and make large vector imports unbounded in practice.
-		if isDirectParallelLoadType(types.T(typ.Id)) || (stmt.Param.EnumAsOrdinal && types.T(typ.Id) == types.T_enum) {
+		id := types.T(typ.Id)
+		if isDirectParallelLoadType(id) || (stmt.Param.EnumAsOrdinal && id == types.T_enum) ||
+			(stmt.Param.SetAsBitmap && types.IsSetType(id, typ.Enumvalues, typ.EnumCollation)) {
 			ret = append(ret, node.ProjectList[i])
 			continue
 		}

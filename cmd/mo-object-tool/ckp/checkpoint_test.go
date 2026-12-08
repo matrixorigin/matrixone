@@ -1098,7 +1098,7 @@ func TestNewLoadDataPathResolverErrors(t *testing.T) {
 	require.ErrorContains(t, err, "cannot be used by LOAD DATA")
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{})
 	require.NoError(t, err)
-	require.Contains(t, resolver.loadDataSource("out", checkpointtool.TableCatalogEntry{AccountID: 1, DatabaseID: 2, TableID: 3, TableName: "t"}, false), "LOAD DATA INFILE")
+	require.Contains(t, resolver.loadDataSource("out", checkpointtool.TableCatalogEntry{AccountID: 1, DatabaseID: 2, TableID: 3, TableName: "t"}, false, false), "LOAD DATA INFILE")
 
 	_, err = newLoadDataPathResolver(toolfs.StorageOptions{S3: "endpoint=http://minio", Backend: "S3"})
 	require.ErrorContains(t, err, "missing bucket")
@@ -1121,7 +1121,7 @@ key-secret = "secret"
 `), 0o644))
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{FSConfig: s3Config, FSName: "DUMP"})
 	require.NoError(t, err)
-	load := resolver.loadDataSource("dump", table, false)
+	load := resolver.loadDataSource("dump", table, false, false)
 	require.Contains(t, load, "LOAD DATA URL s3option")
 	require.Contains(t, load, "'bucket'='bucket-a'")
 	require.Contains(t, load, "'filepath'='restore-prefix/dump/account_1/db_2/t_3.csv'")
@@ -1139,7 +1139,7 @@ data-dir = %q
 	require.NoError(t, err)
 	require.Equal(t,
 		"LOAD DATA INFILE "+quoteSQLString(filepath.Join(dataDir, "dump/account_1/db_2/t_3.csv")),
-		resolver.loadDataSource("/dump", table, false),
+		resolver.loadDataSource("/dump", table, false, false),
 	)
 }
 
@@ -1276,6 +1276,48 @@ func TestWriteRestoreScriptWithExplicitEnumCollation(t *testing.T) {
 	data[table.TableID].Schema.Columns[0].EnumCollation = types.EnumCollationLegacy
 	require.ErrorContains(t, validateRestoreLoadData(true, table, data[table.TableID]), "legacy ENUM column")
 	require.NoError(t, validateRestoreLoadData(false, table, data[table.TableID]))
+}
+
+func TestWriteRestoreScriptWithStoredSetBitmaps(t *testing.T) {
+	dir := t.TempDir()
+	table := checkpointtool.TableCatalogEntry{TableID: 8, DatabaseName: "db", TableName: "t", RelKind: "r"}
+	data := map[uint64]*checkpointtool.TableDumpData{table.TableID: {
+		TableID: table.TableID, IndexesPrepared: true,
+		Schema: &checkpointtool.TableSchema{Columns: []checkpointtool.TableColumn{
+			{Name: "e", SQLType: "ENUM", EnumValues: "a,b", EnumCollation: types.EnumCollationUTF8Bin, Position: 1},
+			{Name: "s", SQLType: "BIGINT UNSIGNED", EnumValues: "2,1", EnumCollation: types.EnumCollationUTF8Bin, Position: 2},
+			{Name: "empty", SQLType: "BIGINT UNSIGNED", EnumCollation: types.EnumCollationUTF8Bin, Position: 3},
+			{Name: "n", SQLType: "BIGINT UNSIGNED", Position: 4},
+		}},
+	}}
+	path, err := writeRestoreScript(t.Context(), nil, &dumpOutput{}, []checkpointtool.TableCatalogEntry{table},
+		data, types.BuildTS(1, 0), dir, dir, loadDataPathResolver{}, true, true)
+	require.NoError(t, err)
+	script, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(script), "SET('2','1') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+	require.Contains(t, string(script), "SET('') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+	require.Contains(t, string(script), "'enum_as_ordinal'='true'")
+	require.Contains(t, string(script), "'set_as_bitmap'='true'")
+	s3 := loadDataPathResolver{s3Args: fileservice.ObjectStorageArguments{Bucket: "bucket"}}
+	s3Source := s3.loadDataSource("dump", table, true, true)
+	require.Contains(t, s3Source, "'enum_as_ordinal'='true'")
+	require.Contains(t, s3Source, "'set_as_bitmap'='true'")
+
+	data[table.TableID].Schema.Columns[1].EnumCollation = types.EnumCollationLegacy
+	require.ErrorContains(t, validateRestoreLoadData(true, table, data[table.TableID]), "legacy SET column")
+	path, err = writeRestoreScript(t.Context(), nil, &dumpOutput{}, []checkpointtool.TableCatalogEntry{table},
+		data, types.BuildTS(1, 0), dir, dir, loadDataPathResolver{}, false, false)
+	require.NoError(t, err)
+	script, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(script), "Legacy SET collation requires explicit offline conversion")
+	require.NotContains(t, string(script), "LOAD DATA")
+
+	data[table.TableID].Schema.Columns = data[table.TableID].Schema.Columns[3:]
+	require.NoError(t, validateRestoreLoadData(true, table, data[table.TableID]), "ordinary unsigned integers are not legacy SETs")
+	_, hasSet := restoreStoredValues(data[table.TableID])
+	require.False(t, hasSet)
 }
 
 func TestWriteRestoreScriptRejectsMissingDatabase(t *testing.T) {
@@ -1975,7 +2017,7 @@ func TestLoadDataPathResolverLocal(t *testing.T) {
 
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{})
 	require.NoError(t, err)
-	loadSource := resolver.loadDataSource("bmsql_config", table, false)
+	loadSource := resolver.loadDataSource("bmsql_config", table, false, false)
 	assert.True(t, strings.HasPrefix(loadSource, "LOAD DATA INFILE '"))
 	assert.Contains(t, loadSource, "/bmsql_config/account_0/db_272577/bmsql_config_272578.csv'")
 	assert.True(t, filepath.IsAbs(strings.TrimSuffix(strings.TrimPrefix(loadSource, "LOAD DATA INFILE '"), "'")))
@@ -1997,7 +2039,7 @@ func TestLoadDataPathResolverS3(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"LOAD DATA URL s3option{'bucket'='mo-nightly-gz-1308875761', 'filepath'='ckp-dump-test/tpcc_100_20260612_174916/bmsql_config/bmsql_config/account_0/db_272577/bmsql_config_272578.csv', 'endpoint'='https://cos.ap-guangzhou.myqcloud.com', 'region'='ap-guangzhou', 'access_key_id'='xxx', 'secret_access_key'='yyy'}",
-		resolver.loadDataSource("bmsql_config", table, false),
+		resolver.loadDataSource("bmsql_config", table, false, false),
 	)
 }
 

@@ -58,23 +58,33 @@ func TestMemoryInputSchemaMatchesPhysicalPrepare(t *testing.T) {
 	}
 }
 
-func TestParallelEnumOrdinalInputUsesEnumVector(t *testing.T) {
+func TestParallelStoredEnumSetInputUsesTypedVectors(t *testing.T) {
 	proc := testutil.NewProc(t)
 	t.Cleanup(proc.Free)
-	col := &plan.ColDef{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:20:", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}}
+	cols := []*plan.ColDef{
+		{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:20:", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "s", Typ: plan.Type{Id: int32(types.T_uint64), Enumvalues: "2,1", EnumCollation: types.EnumCollationUTF8Bin}},
+		{Name: "n", Typ: plan.Type{Id: int32(types.T_uint64)}},
+	}
 	param := &ExternalParam{ExParamConst: ExParamConst{
 		ParallelLoad: true,
-		Extern:       &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV, ScanType: tree.INLINE, Tail: &tree.TailParameter{}, EnumAsOrdinal: true}},
-		Cols:         []*plan.ColDef{col},
-		Attrs:        []plan.ExternAttr{{ColName: "e", ColIndex: 0, ColFieldIndex: 0}},
+		Extern:       &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV, ScanType: tree.INLINE, Tail: &tree.TailParameter{}, EnumAsOrdinal: true, SetAsBitmap: true}},
+		Cols:         cols,
+		Attrs: []plan.ExternAttr{
+			{ColName: "e", ColIndex: 0, ColFieldIndex: 0},
+			{ColName: "s", ColIndex: 1, ColFieldIndex: 1},
+			{ColName: "n", ColIndex: 2, ColFieldIndex: 2},
+		},
 	}, ExParam: ExParam{Fileparam: &ExFileparam{}}}
 	op := &External{Es: param}
 	t.Cleanup(func() { op.Free(proc, false, nil) })
 	schema, ok := op.MemoryInputSchema()
 	require.True(t, ok)
-	require.Equal(t, types.T_enum, schema[0].Oid)
 	require.NoError(t, op.Prepare(proc))
-	require.Equal(t, types.T_enum, op.ctr.buf.Vecs[0].GetType().Oid)
+	for i, expected := range []types.T{types.T_enum, types.T_uint64, types.T_varchar} {
+		require.Equal(t, expected, schema[i].Oid)
+		require.Equal(t, expected, op.ctr.buf.Vecs[i].GetType().Oid)
+	}
 }
 
 func TestMemoryInputSchemaRejectsUnprovenSyntheticPath(t *testing.T) {

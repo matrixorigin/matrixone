@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -2173,6 +2174,79 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_ordinal where id >= 6").Scan(&count))
 		require.Zero(t, count, "invalid ordinals must roll back the entire load")
 	})
+	t.Run("restore SET CSV bitmaps", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "sets.csv"), []byte("1,1,0,1,18446744073709551615\n2,2,1,2,0\n3,3,1,0,5\n4,\\N,\\N,\\N,\\N\n"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.csv"), []byte("5,1,0,1,1\n6,16,1,1,2\n"), 0600))
+		exec(t, "create stage set_import url = 'file://"+dir+"/'")
+		definition := "(id int primary key, s set('2','1','a','A') collate utf8mb4_bin, empty_set set('') collate utf8mb4_bin, e enum('2','1') collate utf8mb4_bin, n bigint unsigned)"
+		for _, parallel := range []string{"false", "true"} {
+			table := "csv_set_" + parallel
+			exec(t, "create table "+table+definition)
+			source := "load data infile {'filepath'='stage://set_import/sets.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table " + table + " fields terminated by ',' parallel '" + parallel + "'"
+			exec(t, source)
+			type row struct {
+				id                   int
+				label, number        sql.NullString
+				bits, empty, ordinal sql.NullInt64
+			}
+			var got []row
+			func() {
+				rows, err := conn.QueryContext(ctx, "select id,s,s+0,empty_set+0,e+0,n from "+table+" order by id")
+				require.NoError(t, err)
+				defer rows.Close()
+				for rows.Next() {
+					var r row
+					require.NoError(t, rows.Scan(&r.id, &r.label, &r.bits, &r.empty, &r.ordinal, &r.number))
+					got = append(got, r)
+				}
+				require.NoError(t, rows.Err())
+			}()
+			require.Equal(t, []row{
+				{1, sql.NullString{String: "2", Valid: true}, sql.NullString{String: "18446744073709551615", Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}},
+				{2, sql.NullString{String: "1", Valid: true}, sql.NullString{String: "0", Valid: true}, sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 2, Valid: true}},
+				{3, sql.NullString{String: "2,1", Valid: true}, sql.NullString{String: "5", Valid: true}, sql.NullInt64{Int64: 3, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+				{id: 4},
+			}, got)
+			_, err := conn.ExecContext(ctx, "load data infile {'filepath'='stage://set_import/invalid.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table "+table+" fields terminated by ',' parallel '"+parallel+"'")
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+table+" where id >= 5").Scan(&count))
+			require.Zero(t, count, "invalid bitmap must roll back the load")
+		}
+		exec(t, "create table csv_set_labels"+definition)
+		exec(t, "load data infile {'filepath'='stage://set_import/sets.csv','enum_as_ordinal'='true'} into table csv_set_labels fields terminated by ','")
+		var labelBits int
+		require.NoError(t, conn.QueryRowContext(ctx, "select s+0 from csv_set_labels where id=1").Scan(&labelBits))
+		require.Equal(t, 2, labelBits, "ordinary LOAD DATA continues to resolve numeric SET labels")
+
+		var tableID uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='csv_set_false'").Scan(&tableID))
+		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.csv_set_false')")
+		exec(t, "select mo_ctl('dn','checkpoint','')")
+		reader, err := checkpointtool.Open(ctx, filepath.Join(path, "s3"), checkpointtool.WithKind(objectio.OfflineKindS3))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, reader.Close()) })
+		snapshot := reader.Info().LatestTS
+		require.False(t, snapshot.IsEmpty())
+		data, err := reader.PrepareTableDumpData(ctx, tableID, snapshot)
+		require.NoError(t, err)
+		ddl := checkpointtool.RenderCreateTableDDLFromSchema(data.Schema)
+		require.NotEmpty(t, ddl)
+		var csv bytes.Buffer
+		require.NoError(t, reader.DumpPreparedTableCSV(ctx, &csv, data, snapshot,
+			checkpointtool.WithCSVMetaComments(false), checkpointtool.WithCSVHeader(false)))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "checkpoint.csv"), csv.Bytes(), 0600))
+		exec(t, "rename table csv_set_false to csv_set_original")
+		exec(t, ddl)
+		exec(t, "load data infile {'filepath'='stage://set_import/checkpoint.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table csv_set_false fields terminated by ',' parallel 'true'")
+		var count, differences int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_set_false").Scan(&count))
+		require.Equal(t, 4, count)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_set_original a left join csv_set_false b on a.id=b.id "+
+			"where b.id is null or not (a.s+0 <=> b.s+0) or not (a.empty_set+0 <=> b.empty_set+0) or not (a.e+0 <=> b.e+0) or not (a.n <=> b.n)").Scan(&differences))
+		require.Zero(t, differences, "checkpoint CSV restore must preserve stored values")
+	})
 	t.Run("external ENUM with explicit collation", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "values.csv"), []byte("1,A\n2,a\n"), 0600))
@@ -3096,8 +3170,8 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	})
 	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
 		for _, tc := range []struct{ name, options, fragment, wantErr string }{
-			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM CHARACTER SET latin1"},
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM/SET CHARACTER SET latin1"},
 		} {
 			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
 			var name, ddl string
@@ -3137,10 +3211,10 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		connect(t)
 		exec(t, "use enum_validation_32824")
 		for _, tc := range []struct{ table, wantErr string }{
-			{"unsupported_collation", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_replayed", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_copy", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "ENUM CHARACTER SET latin1"},
+			{"unsupported_collation", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_replayed", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_copy", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "ENUM/SET CHARACTER SET latin1"},
 		} {
 			_, err := conn.ExecContext(ctx, "alter table "+tc.table+" add another enum('a')")
 			require.ErrorContains(t, err, tc.wantErr, tc.table+" must retain its unsupported default after restart")
