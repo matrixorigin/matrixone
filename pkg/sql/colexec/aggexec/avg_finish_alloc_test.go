@@ -36,6 +36,11 @@ const (
 // SUM vector nearly fills a 1 MiB pool, and the pool's cap grows in steps
 // until the bitmap fits, so the steps cover a refused bitmap after the values
 // were placed.
+//
+// The pools are NoLock pools, whose deletion frees every block still
+// allocated from them and returns it to the global accounting. A panic or a
+// failed assertion therefore leaks nothing past the step, while the CurrNB
+// checks, made before the pools are deleted, still catch a leak in AvgFromSum.
 func TestAvgFromSumNullBitmapRefused(t *testing.T) {
 	const capacity = 1 << 20
 	// Every pool the test makes is deleted again.
@@ -58,18 +63,19 @@ func TestAvgFromSumNullBitmapRefused(t *testing.T) {
 				}
 			}
 			refused, finished := 0, 0
-			// step runs one cap. Its pools are deleted on every exit, an
-			// assertion failure included.
+			// step runs one cap. Its pools are deleted on every exit, a panic
+			// or an assertion failure included, and deleting them frees what
+			// is still allocated.
 			step := func(extra int64) {
 				// The capped pool takes the result, and with reuse the SUM
 				// vector too. Without reuse the SUM vector comes from a pool
 				// of its own, made only for that case.
-				pool, err := mpool.NewMPool(avgNullBitmapPool, capacity+extra, mpool.NoFixed)
+				pool, err := mpool.NewMPool(avgNullBitmapPool, capacity+extra, mpool.NoLock)
 				require.NoError(t, err)
 				defer mpool.DeleteMPool(pool)
 				sumPool := pool
 				if !reuse {
-					sumPool, err = mpool.NewMPool(avgNullBitmapSumPool, 0, mpool.NoFixed)
+					sumPool, err = mpool.NewMPool(avgNullBitmapSumPool, 0, mpool.NoLock)
 					require.NoError(t, err)
 					defer mpool.DeleteMPool(sumPool)
 				}
