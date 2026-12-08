@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,29 +132,17 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 	source = open(0)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	assertRows(ctx, source)
 
-	// Startup can observe a HAKeeper shard before the restarted CN's write
-	// route is usable. Refresh the same cluster snapshot a transaction reads.
+	// Startup can observe the previous TN replica while its replacement is
+	// still being scheduled or started.
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	const routeTimeout = time.Minute
 	routeCtx, cancelRoute := context.WithTimeout(ctx, routeTimeout)
 	defer cancelRoute()
-	topology, err := clusterservice.GetMOClusterWithContext(routeCtx, cn.ServiceID())
-	require.NoError(t, err)
-	refresher, ok := topology.(clusterservice.AuthoritativeRefresher)
-	require.True(t, ok, "embedded CN must support synchronous topology refresh")
-	require.EventuallyWithT(t, func(check *assert.CollectT) {
-		if !assert.NoError(check, refresher.Refresh(routeCtx)) {
-			return
-		}
-		stores, err := clusterservice.GetAllTNServicesWithContext(routeCtx, topology)
-		if assert.NoError(check, err) && assert.Len(check, stores, 1) {
-			assert.NotEmpty(check, stores[0].Shards, "CN %s has no reported TN shard", cn.ServiceID())
-		}
-	}, routeTimeout, 250*time.Millisecond)
+	require.NoError(t, WaitTestTNRoute(routeCtx, cn))
 	cancelRoute()
+	assertRows(ctx, source)
 
 	func() {
 		tx, err := source.BeginTx(ctx, nil)
