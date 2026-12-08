@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
@@ -225,20 +224,6 @@ func TestCentroidAndExactSearchHelpersHandleBoundaryStates(t *testing.T) {
 	cursor.NextBucketOffset = 3
 	require.Nil(t, buildActiveCentroidIDs(cursor, 2))
 	require.True(t, cursor.Exhausted)
-
-	keys, distances, data, nulls := sortAndLimitExactResults(
-		[]any{int64(3), int64(1), int64(2)}, []float64{3, 1, 2}, []string{"payload"},
-		map[string][]any{"payload": {"c", "a", "b"}}, map[string][]bool{"payload": {false, true, false}}, 2)
-	require.Equal(t, []any{int64(1), int64(2)}, keys)
-	require.Equal(t, []float64{1, 2}, distances)
-	require.Equal(t, []any{"a", "b"}, data["payload"])
-	require.Equal(t, []bool{true, false}, nulls["payload"])
-
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	require.Equal(t, uint(3), exactResultLimit(sqlproc, 3))
-	sqlproc.IndexReaderParam = &plan.IndexReaderParam{Limit: ivfUint64Expr(9)}
-	require.Equal(t, uint(9), exactResultLimit(sqlproc, 3))
 }
 
 func TestIvfflatSearchLifecycleWrappers(t *testing.T) {
@@ -406,12 +391,6 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, roundSQL, wantExpr)
 			require.NotContains(t, roundSQL, "vecf32_from_base64")
-
-			exactSQL, err := idx.buildExactSearchSQL(idxcfg, tblcfg, query, 7, "11,12", []string{"payload"}, "")
-			require.NoError(t, err)
-			require.Contains(t, exactSQL, wantExpr)
-			require.NotContains(t, exactSQL, "vecf32_from_base64")
-			require.Contains(t, exactSQL, "`__mo_index_pri_col` IN (11,12)")
 		})
 	}
 
@@ -427,7 +406,7 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 	require.ErrorContains(t, err, "cannot encode []float32 query for entries vector type VECF64")
 }
 
-func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing.T) {
+func TestIncludeSearchAppliesQueryQuantizerAndRestoresDistance(t *testing.T) {
 	oldRunSQL := runSql
 	defer func() { runSql = oldRunSQL }()
 
@@ -463,7 +442,6 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	}
 	idx := &IvfflatSearchIndex[float32]{Version: 7, QuantMul: mul, QuantAdd: add}
 	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.ExactPkFilter = "42"
 	includeResult := &vectorindex.IvfIncludeResult{}
 	rt := vectorindex.RuntimeConfig{
 		Limit:                   3,
@@ -485,9 +463,7 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	wantPayload := types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add))
 	require.Contains(t, capturedSQL, "vecint8_from_base64('"+wantPayload+"')")
 	require.NotContains(t, capturedSQL, "vecf32_from_base64")
-	require.Contains(t, capturedSQL, "`__mo_index_pri_col` IN (42)")
-	require.NotContains(t, capturedSQL, "ORDER BY vec_dist")
-	require.True(t, rt.SearchCursor.Exhausted)
+	require.Contains(t, capturedSQL, "ORDER BY vec_dist LIMIT 3")
 }
 
 // A session may ask for GPU mode on a build that has no GPU dispatch at all. The estimate must

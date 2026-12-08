@@ -353,6 +353,17 @@ func TestScanEntriesPrunesFilteredSearchToSelectedCentroids(t *testing.T) {
 	res.Close()
 }
 
+// ivfInt64KeysPayload returns the encoded int64 key vector of keys.
+func ivfInt64KeysPayload(t *testing.T, keys ...int64) []byte {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+	data, err := v.MarshalBinary()
+	require.NoError(t, err)
+	return data
+}
+
 func TestStorageTopKEligibility(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	sqlproc := sqlexec.NewSqlProcess(proc)
@@ -372,14 +383,14 @@ func TestStorageTopKEligibility(t *testing.T) {
 	sqlproc.IvfHasMembershipFilter = true
 	require.False(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true))
 	require.False(t, canUseFilteredStorageTopK(sqlproc, centroids, []*plan.Expr{ivfInt64Expr(1)}, 1, true))
-	sqlproc.IvfMembershipFilter = []byte{1}
-	require.True(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true))
 	sqlproc.IvfMembershipFilterRequired = true
 	require.False(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true),
 		"required membership must be applied before bounded Top-K")
-	sqlproc.IvfMembershipFilterRequired = false
+	sqlproc.IvfMembershipFilterObject, _ = testutil.RuntimeMembership(t, ivfInt64KeysPayload(t, 7, 8))
 	require.True(t, canUseStorageTopK(sqlproc, centroids, nil, 1, true),
-		"optional membership retains the storage Top-K path")
+		"an exact membership object keeps the storage Top-K path")
+	sqlproc.IvfMembershipFilterRequired = false
+	sqlproc.IvfMembershipFilterObject = nil
 	sqlproc.IvfHasMembershipFilter = false
 	sqlproc.IndexReaderParam = &plan.IndexReaderParam{DistRange: &plan.DistRange{
 		LowerBoundType: plan.BoundType_INCLUSIVE,
@@ -514,7 +525,7 @@ func TestScanEntriesPushesDistanceRangeToStorageTopK(t *testing.T) {
 				require.False(t, req.PostFilterTopOnly)
 				require.Equal(t, metric.DistFn_L2Distance, req.IndexParam.OrigFuncName)
 				require.Equal(t, tc.upper, req.IndexParam.DistRange.UpperBound.GetLit().GetDval())
-				require.Equal(t, []byte{1}, req.FilterHint.MembershipFilterBytes)
+				require.NotNil(t, req.FilterHint.BF)
 				bat := batch.NewWithSize(len(req.Columns) + 1)
 				for pos := 0; pos < 3; pos++ {
 					bat.Vecs[pos] = vector.NewVec(types.T_int64.ToType(), mp)
@@ -539,7 +550,7 @@ func TestScanEntriesPushesDistanceRangeToStorageTopK(t *testing.T) {
 			sqlproc := sqlexec.NewSqlProcess(proc)
 			sqlproc.RelationScanner = scanner
 			sqlproc.IvfHasMembershipFilter = true
-			sqlproc.IvfMembershipFilter = []byte{1}
+			sqlproc.IvfMembershipFilterObject, _ = testutil.RuntimeMembership(t, ivfInt64KeysPayload(t, 7, 8))
 			sqlproc.IndexReaderParam = &plan.IndexReaderParam{DistRange: &plan.DistRange{
 				LowerBoundType: plan.BoundType_UNBOUNDED, UpperBoundType: plan.BoundType_INCLUSIVE,
 				UpperBound: ivfFloat64Expr(tc.upper),

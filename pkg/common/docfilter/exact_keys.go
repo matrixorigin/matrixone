@@ -65,7 +65,7 @@ func (f *exactKeys) notJoinable(value []byte) bool {
 }
 
 // NewExactKeys creates a host-reader filter for non-integer primary keys.
-// Native integer consumers use NewForCKeys/BuildKeysWithMemoryAdmission instead.
+// Native integer consumers use NewForCKeys instead.
 // The payload must remain owned by the caller throughout construction.
 func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type, admission MemoryAdmission) (MembershipFilter, error) {
 	// typeswitch:partial exact scalar runtime filters support float32/64, not the low-precision float family.
