@@ -75,6 +75,14 @@ def check(root):
                 for stmt in [create.replace("lake WITH", "other WITH"), "DROP HIVE CATALOG lake",
                              "SHOW HIVE CATALOGS", alias.replace("TABLE events FROM","TABLE reports.unauthorized FROM")]:
                     denied(reader, stmt, ("privilege", "permission", "account admin", "access denied"))
+                # A local CREATE TABLE grant permits a normal table but cannot
+                # map an ungranted HMS table, including during planning.
+                reader.execute("CREATE TABLE reports.local_write (n int)")
+                private_alias = ("CREATE EXTERNAL TABLE reports.ungranted FROM HIVE CATALOG lake "
+                                 "DATABASE hive34069 TABLE plain")
+                denied(reader, private_alias, ("account admin",))
+                denied(reader, "PREPARE map_private FROM '" + private_alias + "'", ("account admin",))
+                denied(reader, "EXPLAIN " + private_alias, ("account admin", "syntax", "not support"))
                 mgr.execute("ALTER STAGE hive_store SET ENABLE=false")
                 denied(reader, scan, ("disabled", "not enabled"))
                 mgr.execute("ALTER STAGE hive_store SET ENABLE=true")
