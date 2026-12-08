@@ -34,7 +34,6 @@ var (
 	TaskMethod               = "TASK"
 	UseSnapshotMethod        = "USESNAPSHOT"
 	GetSnapshotMethod        = "GETSNAPSHOT"
-	GetLogtailAppliedMethod  = "GETLOGTAILAPPLIEDTIME"
 	CheckpointMethod         = "CHECKPOINT"
 	GlobalCheckpointMethod   = "GLOBALCHECKPOINT"
 	ForceGCMethod            = "FORCEGC"
@@ -84,7 +83,6 @@ var (
 		TaskMethod:               handleTask,
 		UseSnapshotMethod:        handleUseSnapshotTS,
 		GetSnapshotMethod:        handleGetSnapshotTS,
-		GetLogtailAppliedMethod:  handleGetLogtailAppliedTime,
 		CheckpointMethod:         handleCheckpoint(),
 		GlobalCheckpointMethod:   handleGlobalCheckpoint(),
 		ForceGCMethod:            handleCNGC,
