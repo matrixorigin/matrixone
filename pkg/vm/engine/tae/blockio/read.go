@@ -1351,6 +1351,10 @@ func blockDataReadWithFilter(
 
 	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
 	materializeRows := selectedRows
+	selectedRowsHook := applyFilter.SelectedRows != nil && orderByLimit == nil && !selectedOutput
+	if selectedRowsHook {
+		lateColumns = slices.DeleteFunc(lateColumns, func(pos int) bool { return pos == phyAddrColumnPos })
+	}
 	if orderByLimit != nil {
 		if orderByLimit.OrderedLimit {
 			return moerr.NewInvalidInputNoCtx("filtered block Top-K requires a vector order expression")
@@ -1429,6 +1433,11 @@ func blockDataReadWithFilter(
 				outputBat.RowCount(),
 			)
 		}
+	}
+	if selectedRowsHook {
+		err = applyFilter.SelectedRows(info, selectedRows, outputBat)
+		outputBat.CleanOnlyData()
+		return err
 	}
 	return nil
 }

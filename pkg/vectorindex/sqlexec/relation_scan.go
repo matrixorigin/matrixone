@@ -79,12 +79,12 @@ type RelationSelectRequest struct {
 	// Parallel is the number of readers of the persisted blocks.
 	Parallel int
 	// Consume receives the rows that pass Filter. Rows of a persisted block
-	// arrive with that block, BlockColumns, the other columns the filter reads,
-	// and the row id last. Other rows
-	// arrive with a nil block and the columns Columns, MemoryColumns and the row
-	// id. worker is in [0, Parallel]; calls with the same worker are sequential.
-	// bat is valid until Consume returns.
-	Consume func(worker int, block *objectio.BlockInfo, bat *batch.Batch) error
+	// arrive with that block, their offsets in it, ascending, and a batch whose
+	// first columns are BlockColumns. Other rows arrive with a nil block, nil
+	// offsets and the columns Columns, MemoryColumns and the row id. worker is
+	// in [0, Parallel]; calls with the same worker are sequential. offsets and
+	// bat are valid until Consume returns.
+	Consume func(worker int, block *objectio.BlockInfo, offsets []uint32, bat *batch.Batch) error
 }
 
 // RelationSelection reads rows of the persisted blocks a RelationSelectRequest

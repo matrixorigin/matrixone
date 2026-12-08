@@ -62,9 +62,10 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 The entries table's current index version is scanned in parallel over blocks, and the filter is
 evaluated. The scan splits its ranges into the in-memory part and the persisted blocks:
 - **persisted blocks** are read by several readers, which read the filter's columns, then only
-  the centroid id and the row id of the passing rows. The row id gives each passing row's block
-  and offset. Neither the vector column nor the INCLUDE columns the filter does not read are
-  read.
+  the centroid id of the passing rows. The block reader hands each block's passing rows to the
+  selection as their offsets in the block (`ReaderFilterRequest.SelectedRows`) and builds no row
+  id column; a reader that does not do so returns the row id, which gives the same block and
+  offset. Neither the vector column nor the INCLUDE columns the filter does not read are read.
 - **the in-memory part** is read by one reader, which also reads the vector column, since those
   rows cannot be read again by position.
 

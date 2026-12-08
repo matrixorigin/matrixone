@@ -975,18 +975,23 @@ func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sq
 		obj := types.NewObjectid()
 		s.infos[b] = objectio.BlockInfo{BlockID: types.NewBlockidWithObjectID(&obj, 0)}
 		bat := s.newBatch(persisted)
-		var err error
+		var (
+			err     error
+			offsets []uint32
+		)
 		for offset, e := range entries {
 			if e.pass {
 				s.appendEntry(bat, persisted, e, types.NewRowid(&s.infos[b].BlockID, uint32(offset)))
+				offsets = append(offsets, uint32(offset))
 			}
 			if b == 1 && bat.RowCount() > 0 && err == nil {
-				err = req.Consume(1, &s.infos[b], bat)
+				err = req.Consume(1, &s.infos[b], offsets, bat)
 				bat.CleanOnlyData()
+				offsets = offsets[:0]
 			}
 		}
 		if bat.RowCount() > 0 && err == nil {
-			err = req.Consume(1, &s.infos[b], bat)
+			err = req.Consume(1, &s.infos[b], offsets, bat)
 		}
 		bat.Clean(s.mp)
 		if err != nil {
@@ -1002,7 +1007,7 @@ func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sq
 	}
 	defer bat.Clean(s.mp)
 	if bat.RowCount() > 0 {
-		if err := req.Consume(0, nil, bat); err != nil {
+		if err := req.Consume(0, nil, nil, bat); err != nil {
 			return nil, err
 		}
 	}

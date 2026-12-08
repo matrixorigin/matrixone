@@ -1239,6 +1239,103 @@ func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
 		require.Zero(t, output.Vecs[1].Length())
 	})
 
+	t.Run("selected rows take the block's offsets in place of the row id", func(t *testing.T) {
+		rowTypes := append(append([]types.Type{}, colTypes...), types.T_Rowid.ToType())
+		rowOutput := batch.NewWithTypes(rowTypes, queryMP)
+		defer rowOutput.Clean(queryMP)
+		for _, tc := range []struct {
+			name    string
+			deleted []uint64
+			min     int32
+			want    []uint32 // nil: every row
+			values  []int32
+			search  []uint64 // rows the storage filter selects
+		}{
+			{name: "storage selected rows after a delete", deleted: []uint64{3}, search: []uint64{1, 3, 5, 6, 7}, min: 6, want: []uint32{6, 7}, values: []int32{6, 7}},
+			{name: "all storage selected rows after a delete", deleted: []uint64{3}, search: []uint64{1, 3, 5, 6, 7}, want: []uint32{1, 5, 6, 7}, values: []int32{1, 5, 6, 7}},
+			{name: "partial survivors after a delete", deleted: []uint64{3}, min: 2, want: []uint32{2, 4, 5, 6, 7}, values: []int32{2, 4, 5, 6, 7}},
+			{name: "all survivors after a delete", deleted: []uint64{3}, want: []uint32{0, 1, 2, 4, 5, 6, 7}, values: []int32{0, 1, 2, 4, 5, 6, 7}},
+			{name: "all rows without deletes", values: []int32{0, 1, 2, 3, 4, 5, 6, 7}},
+			{name: "partial survivors without deletes", min: 6, want: []uint32{6, 7}, values: []int32{6, 7}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rowOutput.CleanOnlyData()
+				calls := 0
+				request := &engine.ReaderFilterRequest{
+					Apply: func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
+						require.Zero(t, bat.Vecs[1].Length())
+						if tc.min == 0 {
+							return engine.ReaderFilterResult{All: true}, nil
+						}
+						values := vector.MustFixedColWithTypeCheck[int32](bat.Vecs[0])
+						var sels []int64
+						for i, value := range values {
+							if value >= tc.min {
+								sels = append(sels, int64(i))
+							}
+						}
+						require.NoError(t, bat.Vecs[0].ShrinkByRows(sels, queryMP))
+						bat.SetRowCount(len(sels))
+						return engine.ReaderFilterResult{Sels: sels}, nil
+					},
+					SelectedRows: func(got *objectio.BlockInfo, rows *bitmap.Bitmap, bat *batch.Batch) error {
+						calls++
+						require.Equal(t, info.BlockID, got.BlockID)
+						if tc.want == nil {
+							require.Nil(t, rows)
+						} else {
+							require.Equal(t, tc.want, bitmap.AppendRows[uint32](rows, nil))
+						}
+						require.Equal(t, len(tc.values), bat.RowCount())
+						require.Equal(t, tc.values, vector.MustFixedColWithTypeCheck[int32](bat.Vecs[0]))
+						require.Equal(t, len(tc.values), bat.Vecs[1].Length())
+						for i, value := range tc.values {
+							require.Equal(t, "payload-"+string(rune('0'+value)), bat.Vecs[1].GetStringAt(i))
+						}
+						require.Zero(t, bat.Vecs[2].Length(), "the row id column must not be built")
+						return nil
+					},
+				}
+				var (
+					searchSeqnums []uint16
+					searchTypes   []types.Type
+					search        objectio.BlockReadFilter
+				)
+				if tc.search != nil {
+					searchSeqnums, searchTypes = []uint16{0}, colTypes[:1]
+					search = objectio.BlockReadFilter{Valid: true, UnSortedSearchFunc: func(_ []*vector.Vector, out *bitmap.Bitmap) {
+						for _, row := range tc.search {
+							out.Add(row)
+						}
+					}}
+				}
+				_, err := BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: tc.deleted}, []uint16{0, 1, objectio.SEQNUM_ROWID}, rowTypes, 2,
+					timestamp.Timestamp{}, searchSeqnums, searchTypes, search, nil, fileservice.Policy(0), "selected-rows-test",
+					rowOutput, batch.NewWithVectors(len(rowTypes)+2), queryMP, fs, []int{0}, request)
+				require.NoError(t, err)
+				require.Equal(t, 1, calls)
+				require.Zero(t, rowOutput.RowCount())
+				for _, vec := range rowOutput.Vecs {
+					require.Zero(t, vec.Length())
+				}
+			})
+		}
+		t.Run("without the hook the row id column is built", func(t *testing.T) {
+			rowOutput.CleanOnlyData()
+			_, err := BlockDataReadWithFilter(ctx, &info, &blockReadTestDataSource{deleted: []uint64{3}}, []uint16{0, 1, objectio.SEQNUM_ROWID}, rowTypes, 2,
+				timestamp.Timestamp{}, nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0), "selected-rows-test",
+				rowOutput, batch.NewWithVectors(len(rowTypes)+2), queryMP, fs, []int{0},
+				&engine.ReaderFilterRequest{Apply: func(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+					return engine.ReaderFilterResult{All: true}, nil
+				}})
+			require.NoError(t, err)
+			require.Equal(t, 7, rowOutput.RowCount())
+			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](rowOutput.Vecs[2])
+			require.Len(t, rowIDs, 7)
+			require.Equal(t, uint32(4), rowIDs[3].GetRowOffset())
+		})
+	})
+
 	t.Run("rejects inconsistent filtered vector lengths", func(t *testing.T) {
 		output.CleanOnlyData()
 		err := read(func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {

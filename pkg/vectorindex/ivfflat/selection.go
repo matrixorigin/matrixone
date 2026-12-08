@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -235,7 +234,7 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		BlockColumns:  []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id},
 		MemoryColumns: []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_entry},
 		Parallel:      parallel,
-		Consume: func(worker int, info *objectio.BlockInfo, bat *batch.Batch) error {
+		Consume: func(worker int, info *objectio.BlockInfo, offsets []uint32, bat *batch.Batch) error {
 			p := &parts[worker]
 			rows := bat.RowCount()
 			p.count += uint64(rows)
@@ -281,10 +280,11 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				}
 				p.blocks = append(p.blocks, block)
 			}
+			if len(offsets) != rows {
+				return moerr.NewInternalErrorNoCtxf("relation select has %d offsets for %d rows", len(offsets), rows)
+			}
 			listsBefore := cap(block.lists)
-			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[len(bat.Vecs)-1])
-			for i := 0; i < rows; i++ {
-				offset := rowIDs[i].GetRowOffset()
+			for i, offset := range offsets {
 				block.rows.Add(uint64(offset))
 				if n := len(block.lists); n > 0 && block.lists[n-1].centroid == centroids[i] {
 					block.lists[n-1].end = offset + 1

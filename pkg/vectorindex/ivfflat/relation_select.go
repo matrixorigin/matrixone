@@ -303,6 +303,7 @@ func (s *relationScanner) selectReaderRows(
 	if len(early) == 0 {
 		return 0, 0, moerr.NewInternalErrorNoCtx("relation select filter reads no column")
 	}
+	var offsets []uint32
 	filterExecutor, err := colexec.NewExpressionExecutor(proc, filterExpr)
 	if err != nil {
 		return 0, 0, err
@@ -320,6 +321,24 @@ func (s *relationScanner) selectReaderRows(
 		inputRows += uint64(filtered.RowCount())
 		return filterRelationBatchRows(proc, filterExecutor, filtered, loadedColumns, &keep)
 	}}
+	if !memory {
+		filter.SelectedRows = func(info *objectio.BlockInfo, rows *bitmap.Bitmap, passing *batch.Batch) error {
+			n := passing.RowCount()
+			if n == 0 {
+				return nil
+			}
+			if rows == nil {
+				offsets = offsets[:0]
+				for i := 0; i < n; i++ {
+					offsets = append(offsets, uint32(i))
+				}
+			} else {
+				offsets = bitmap.AppendRows(rows, offsets[:0])
+			}
+			outputRows += uint64(n)
+			return req.Consume(worker, info, offsets, passing)
+		}
+	}
 	rowIDPos := len(columns) - 1
 	for {
 		if err = ctx.Err(); err != nil {
@@ -351,7 +370,7 @@ func (s *relationScanner) selectReaderRows(
 		}
 		outputRows += uint64(rows)
 		if memory {
-			if err = req.Consume(worker, nil, bat); err != nil {
+			if err = req.Consume(worker, nil, nil, bat); err != nil {
 				return inputRows, outputRows, err
 			}
 			continue
@@ -367,13 +386,17 @@ func (s *relationScanner) selectReaderRows(
 			if info == nil {
 				return inputRows, outputRows, moerr.NewInternalErrorNoCtxf("relation select row of unlisted block %s", blockID.String())
 			}
+			offsets = offsets[:0]
+			for i := start; i < end; i++ {
+				offsets = append(offsets, rowIDs[i].GetRowOffset())
+			}
 			part := bat
 			if start != 0 || end != rows {
 				if part, err = bat.Window(start, end); err != nil {
 					return inputRows, outputRows, err
 				}
 			}
-			err = req.Consume(worker, info, part)
+			err = req.Consume(worker, info, offsets, part)
 			if part != bat {
 				part.FreeWindow()
 			}
