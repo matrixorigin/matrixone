@@ -1839,12 +1839,14 @@ func (d *DiskCache) Close(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	d.pub.seal()
+	d.closePrefetches(ctx)
+	d.pub.close(ctx)
+	// Sealing cancels retries. Keep the established prefetch shutdown
+	// order and join the retry owner before releasing directory ownership.
 	select {
 	case <-d.retirementRetryDone:
 	case <-ctx.Done():
 	}
-	d.closePrefetches(ctx)
-	d.pub.close(ctx)
 	d.files.closeAll()
 	d.leaveDir()
 	allDiskCaches.Delete(d)
