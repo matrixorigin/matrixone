@@ -267,7 +267,7 @@ func explainIvfExecutionDiagnostics(
 		summary.Merge(diagnostic)
 	}
 	buffer.PushNewLine(fmt.Sprintf(
-		"Vector Index Execution: search_count=%d readers=%d metadata_blocks=%d metadata_rows=%d metadata_time_ns=%d centroid_blocks=%d centroid_rows=%d centroid_time_ns=%d entry_blocks_selected=%d entry_blocks_read=%d entry_output_rows=%d entry_time_ns=%d storage_filter_rows=%d:%d vector_rows_scored=%d vector_chunks=%d vector_chunk_cache_hits=%d vector_compressed_bytes=%d vector_decoded_bytes=%d block_topk_rows=%d output_rows=%d",
+		"Vector Index Execution: search_count=%d readers=%d metadata_blocks=%d metadata_rows=%d metadata_time_ns=%d centroid_blocks=%d centroid_rows=%d centroid_time_ns=%d entry_blocks_selected=%d entry_blocks_read=%d entry_output_rows=%d entry_time_ns=%d storage_filter_rows=%d:%d vector_rows_scored=%d vector_chunks=%d vector_chunk_cache_hits=%d vector_compressed_bytes=%d vector_decoded_bytes=%d block_topk_rows=%d output_rows=%d selection_filter_time_ns=%d selection_rows=%d selection_list_time_ns=%d selection_list_rows=%d selection_search_time_ns=%d",
 		summary.SearchCount,
 		summary.ReaderCount,
 		summary.MetadataBlocks,
@@ -289,6 +289,11 @@ func explainIvfExecutionDiagnostics(
 		summary.VectorDecodedBytes,
 		summary.TopKOutputRows,
 		summary.OutputRows,
+		summary.SelectionFilterTimeNS,
+		summary.SelectionRows,
+		summary.SelectionListTimeNS,
+		summary.SelectionListRows,
+		summary.SelectionSearchTimeNS,
 	), false, 0)
 }
 

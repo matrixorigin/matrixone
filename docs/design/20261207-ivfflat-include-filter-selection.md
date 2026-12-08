@@ -80,8 +80,8 @@ type ListRange struct {
 | Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. A run ends where the next passing row has another centroid. In a sorted block that is one run per centroid; an appendable (unsorted) block can have more. A block with no passing row produces nothing. |
 | Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys, centroid ids and vectors, kept in `InMemory`. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
 
-The **exact count** is the number of set bits plus the unflushed passing rows. The count of one
-list is the set bits within its ranges.
+The **exact count** is the number of set bits plus the unflushed passing rows. Stage 1 also
+counts the passing rows of each list, flushed and unflushed.
 
 ### Decision
 
@@ -89,23 +89,32 @@ list is the set bits within its ranges.
 - A count of at most `vector_auto_exact_selectivity` × the table's rows takes the exact search.
 - Otherwise the index search runs.
 
-### Stage 2: consume the selection (block reads, not SQL)
+### Rounds: steps 2 and 3
 
-```go
-// SearchSelection reads the vectors of the selected rows and returns the k nearest.
-// centroidIDs restricts the search to those lists; nil searches every list (exact).
-func SearchSelection(ctx, sel *SelectionResult, centroidIDs []int64, query, metric, k, …) (keys, distances)
-```
+The search runs in rounds, as the iterative mode does. Each round runs step 2, then step 3. The
+exact search is one round over every list.
 
-- For each `BlockSelection`, the rows to read are a bitmap operation over at most 8192 bits:
+**Step 2: choose the lists and the rows (no reads).**
+- The round starts with its probed lists, the next ones in rank order (at least `probe` lists
+  in the first round).
+- It adds the following lists in rank order until the round's lists hold at least the round's
+  row limit of passing rows, from the per-list counts. A list with no passing row adds nothing.
+- When that takes every list, the round is the exact search.
+- For each block that holds a run of a chosen list, the rows to read are a bitmap operation
+  over at most 8192 bits:
   - **exact:** `selected = Rows`;
-  - **index:** `selected = Rows AND (OR of the [Start, End) ranges of the probed centroids)`.
-- A block whose `selected` is empty is skipped unread.
-- Otherwise a task reads that block's rows in `selected` (`blockio.BlockDataReadInner` with
+  - **index:** `selected = Rows AND (OR of the [Start, End) ranges of the chosen lists)`.
+
+**Step 3: read and score.**
+- A task reads each block's rows in `selected` (`blockio.BlockDataReadInner` with
   `selectRows`), computes their distances, applies the distance range and keeps a local top-k.
   Tasks run in parallel, and the first error stops them.
-- `InMemory` is filtered by centroid id the same way, and its rows join the candidates.
+- The unflushed rows of the chosen lists join the candidates.
 - The local top-ks are merged.
+
+Without a distance range, a round whose lists hold the row limit returns the row limit, so the
+first round returns k rows whenever k rows pass. A distance range can drop chosen rows; a short
+round is then followed by the next round, as in the iterative mode.
 
 The filter is not evaluated again, the centroid column is not read again, and no SQL or relation
 scan runs.
@@ -174,10 +183,12 @@ scan runs.
 
 ## Execution statistics
 
-`EXPLAIN ANALYZE` counts both stages on the entries line:
-- stage 1: its readers, the blocks in its ranges, the blocks it reads, and the rows its filter
+`EXPLAIN ANALYZE` counts the steps on the execution line, with the time and rows of each
+(`selection_filter_time_ns`, `selection_rows`, `selection_list_time_ns`, `selection_list_rows`,
+`selection_search_time_ns`), and in the entries counters:
+- step 1: its readers, the blocks in its ranges, the blocks it reads, and the rows its filter
   reads and passes;
-- stage 2, each search over the selection: the blocks it reads, the rows it scores, the rows it
+- steps 2 and 3, each round: the blocks it reads, the rows it scores, the rows it
   returns, and its time.
 
 ## Alternatives rejected

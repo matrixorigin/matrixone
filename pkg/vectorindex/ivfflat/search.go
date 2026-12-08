@@ -895,12 +895,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		var sql string
 		var res executor.Result
 		if selection != nil {
-			scanCentroidIDs := activeCentroidIDs
-			if exactAllLists {
-				scanCentroidIDs = nil
-				searchAllLists(cursor)
-			}
-			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, scanCentroidIDs, includeCols, roundLimit)
+			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, cursor, exactAllLists, includeCols, roundLimit)
 		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
 			if exactAllLists {

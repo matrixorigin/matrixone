@@ -151,6 +151,13 @@ type IvfExecutionDiagnostic struct {
 	VectorDecodedBytes      uint64
 	TopKOutputRows          uint64
 	OutputRows              uint64
+	// A search over an INCLUDE-filter selection: step 1 evaluates the filter, step 2
+	// chooses the lists and rows of each round, step 3 reads and scores them.
+	SelectionFilterTimeNS uint64
+	SelectionRows         uint64
+	SelectionListTimeNS   uint64
+	SelectionListRows     uint64
+	SelectionSearchTimeNS uint64
 }
 
 // Merge adds one reader-generation summary to the receiver.
@@ -179,6 +186,11 @@ func (d *IvfExecutionDiagnostic) Merge(other IvfExecutionDiagnostic) {
 	d.VectorDecodedBytes += other.VectorDecodedBytes
 	d.TopKOutputRows += other.TopKOutputRows
 	d.OutputRows += other.OutputRows
+	d.SelectionFilterTimeNS += other.SelectionFilterTimeNS
+	d.SelectionRows += other.SelectionRows
+	d.SelectionListTimeNS += other.SelectionListTimeNS
+	d.SelectionListRows += other.SelectionListRows
+	d.SelectionSearchTimeNS += other.SelectionSearchTimeNS
 }
 
 // EncodeIvfExecutionDiagnostic creates a remote-plan-safe summary carrier.
@@ -205,6 +217,11 @@ func EncodeIvfExecutionDiagnostic(d IvfExecutionDiagnostic) *plan.Query {
 		d.VectorDecodedBytes,
 		d.TopKOutputRows,
 		d.OutputRows,
+		d.SelectionFilterTimeNS,
+		d.SelectionRows,
+		d.SelectionListTimeNS,
+		d.SelectionListRows,
+		d.SelectionSearchTimeNS,
 	}
 	headings := make([]string, 1, len(values)+1)
 	headings[0] = ivfExecutionDiagnosticHeading
@@ -217,7 +234,7 @@ func EncodeIvfExecutionDiagnostic(d IvfExecutionDiagnostic) *plan.Query {
 // DecodeIvfExecutionDiagnostic recognizes a complete v1 execution summary.
 func DecodeIvfExecutionDiagnostic(q *plan.Query) (IvfExecutionDiagnostic, bool) {
 	var d IvfExecutionDiagnostic
-	if q == nil || len(q.Headings) != 22 || q.Headings[0] != ivfExecutionDiagnosticHeading {
+	if q == nil || len(q.Headings) != 27 || q.Headings[0] != ivfExecutionDiagnosticHeading {
 		return d, false
 	}
 	destinations := []*uint64{
@@ -242,6 +259,11 @@ func DecodeIvfExecutionDiagnostic(q *plan.Query) (IvfExecutionDiagnostic, bool) 
 		&d.VectorDecodedBytes,
 		&d.TopKOutputRows,
 		&d.OutputRows,
+		&d.SelectionFilterTimeNS,
+		&d.SelectionRows,
+		&d.SelectionListTimeNS,
+		&d.SelectionListRows,
+		&d.SelectionSearchTimeNS,
 	}
 	for i, destination := range destinations {
 		value, err := strconv.ParseUint(q.Headings[i+1], 10, 64)

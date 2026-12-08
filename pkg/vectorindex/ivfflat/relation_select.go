@@ -205,7 +205,9 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		for _, rows := range filterRows {
 			s.executionStats.StorageFilterInputRows += rows[0]
 			s.executionStats.StorageFilterOutputRows += rows[1]
+			s.executionStats.SelectionRows += rows[1]
 		}
+		s.executionStats.SelectionFilterTimeNS += uint64(max(time.Since(statsStart).Nanoseconds(), 0))
 	}
 	return sel, nil
 }
@@ -354,16 +356,21 @@ func (sel *relationSelection) ReadRows(
 }
 
 // recordSearch adds one search over the selection to the scan's execution stats.
-func (sel *relationSelection) recordSearch(blocksRead, rowsScored, outputRows uint64, elapsed time.Duration) {
+func (sel *relationSelection) recordSearch(search selectionSearch) {
 	stats := sel.scanner.executionStats
 	if stats == nil {
 		return
 	}
-	stats.EntryBlocksRead += blocksRead
-	stats.VectorRowsScored += rowsScored
-	stats.TopKOutputRows += outputRows
-	stats.EntryOutputRows += outputRows
-	stats.EntryTimeNS += uint64(max(elapsed.Nanoseconds(), 0))
+	listNS := uint64(max(search.listTime.Nanoseconds(), 0))
+	searchNS := uint64(max(search.searchTime.Nanoseconds(), 0))
+	stats.EntryBlocksRead += search.blocksRead
+	stats.VectorRowsScored += search.rowsScored
+	stats.TopKOutputRows += search.outputRows
+	stats.EntryOutputRows += search.outputRows
+	stats.EntryTimeNS += listNS + searchNS
+	stats.SelectionListTimeNS += listNS
+	stats.SelectionListRows += search.selectedRows
+	stats.SelectionSearchTimeNS += searchNS
 }
 
 func (sel *relationSelection) Close() {

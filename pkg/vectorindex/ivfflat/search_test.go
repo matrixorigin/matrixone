@@ -20,7 +20,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -915,11 +914,11 @@ type selectingScanner struct {
 	mu       sync.Mutex
 	reads    int
 	closed   bool
-	searches [][3]uint64
+	searches [][4]uint64
 }
 
-func (s *selectingScanner) recordSearch(blocksRead, rowsScored, outputRows uint64, _ time.Duration) {
-	s.searches = append(s.searches, [3]uint64{blocksRead, rowsScored, outputRows})
+func (s *selectingScanner) recordSearch(search selectionSearch) {
+	s.searches = append(s.searches, [4]uint64{search.selectedRows, search.blocksRead, search.rowsScored, search.outputRows})
 }
 
 func (s *selectingScanner) ScanRelation(sqlexec.RelationScanRequest) (executor.Result, error) {
@@ -1050,17 +1049,25 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		blocks    [][]selectEntry
 		memory    []selectEntry
 		tableRows float64
+		limit     uint
 		count     uint64
 		exact     bool
+		exhausted bool
+		lists     uint
 		keys      []any
-		// blocks read, rows scored and rows returned by the search over the selection
-		searches [][3]uint64
+		// rows chosen, blocks read, rows scored and rows returned by the search over the
+		// selection
+		searches [][4]uint64
 	}{
-		{"few entries search every list", blocks, memory, 1000, 9, true,
-			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}, [][3]uint64{{2, 9, 6}}},
-		{"many entries search the probed list", blocks, memory, 100, 9, false,
-			[]any{int64(8), int64(1), int64(10), int64(3)}, [][3]uint64{{2, 4, 4}}},
-		{"no entries return no rows", nil, nil, 1000, 0, false, []any{}, nil},
+		{"few entries search every list", blocks, memory, 1000, 6, 9, true, true, 4,
+			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}, [][4]uint64{{9, 2, 9, 6}}},
+		// The probed list 10 holds 4 passing rows, fewer than the limit 6; list 20 adds 3.
+		{"many entries extend the probed lists to the limit", blocks, memory, 100, 6, 9, false, false, 2,
+			[]any{int64(11), int64(8), int64(1), int64(10), int64(3), int64(4)}, [][4]uint64{{7, 2, 7, 6}}},
+		{"lists that need every list search every list", blocks, memory, 100, 9, 9, false, true, 4,
+			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10), int64(3), int64(4), int64(6)},
+			[][4]uint64{{9, 2, 9, 9}}},
+		{"no entries return no rows", nil, nil, 1000, 6, 0, false, true, 4, []any{}, nil},
 	} {
 		for _, threads := range []int64{1, 2} {
 			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
@@ -1085,7 +1092,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: tc.tableRows}
 				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 				keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
-					Limit: 6, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
+					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
 					PushdownFilters: []*plan.Expr{include}, AutoExact: auto,
 				}, 1)
 				require.NoError(t, err)
@@ -1094,7 +1101,8 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				require.True(t, auto.Counted)
 				require.Equal(t, tc.count, auto.Count)
 				require.Equal(t, tc.exact, auto.Exact)
-				require.Equal(t, tc.exact || tc.count == 0, cursor.Exhausted)
+				require.Equal(t, tc.exhausted, cursor.Exhausted)
+				require.Equal(t, tc.lists, cursor.NextBucketOffset+cursor.CurrentBucketCount)
 
 				require.Len(t, scanner.requests, 1)
 				req := scanner.requests[0]
@@ -1109,7 +1117,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				}
 				require.Equal(t, tc.searches, scanner.searches)
 				for _, search := range tc.searches {
-					require.Equal(t, int(search[0]), scanner.reads)
+					require.Equal(t, int(search[1]), scanner.reads)
 				}
 				auto.Release()
 				require.True(t, scanner.closed)

@@ -92,6 +92,16 @@ func (l *selectionLedger) charge(bytes int64) error {
 	return nil
 }
 
+// uncharge removes bytes from the selection's memory and keeps the reservations.
+func (l *selectionLedger) uncharge(bytes int64) {
+	if l.admission == nil || bytes <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.used = max(l.used-bytes, 0)
+}
+
 func (l *selectionLedger) release() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -110,11 +120,24 @@ type entrySelection struct {
 	blocks []*entryBlock
 	memory []*batch.Batch
 	count  uint64
+	// listCounts is the number of passing rows of each list, persisted and in memory.
+	listCounts map[int64]uint64
+}
+
+// selectionSearch is the stats of one search over a selection: step 2 chooses the
+// lists and the rows to read, step 3 reads and scores them.
+type selectionSearch struct {
+	listTime     time.Duration
+	selectedRows uint64
+	blocksRead   uint64
+	rowsScored   uint64
+	outputRows   uint64
+	searchTime   time.Duration
 }
 
 // selectionSearchRecorder takes the stats of one search over a selection.
 type selectionSearchRecorder interface {
-	recordSearch(blocksRead, rowsScored, outputRows uint64, elapsed time.Duration)
+	recordSearch(selectionSearch)
 }
 
 // selectColumns are the columns stage 1 reads: entryScanColumns without the entry
@@ -175,11 +198,15 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 	parallel := int(vectorindex.GetConcurrency(tblcfg.ThreadsSearch))
 	mp := sqlproc.Proc.Mp()
 	type part struct {
-		blocks []*entryBlock
-		memory []*batch.Batch
-		count  uint64
+		blocks     []*entryBlock
+		memory     []*batch.Batch
+		count      uint64
+		listCounts map[int64]uint64
 	}
 	parts := make([]part, parallel+1)
+	for i := range parts {
+		parts[i].listCounts = make(map[int64]uint64)
+	}
 	sel := &entrySelection{mp: mp}
 	sel.ledger.admission = docfilter.AdmissionForService(sqlproc.Proc.GetService())
 	defer func() {
@@ -205,6 +232,10 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 			p := &parts[worker]
 			rows := bat.RowCount()
 			p.count += uint64(rows)
+			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
+			for _, centroid := range centroids[:rows] {
+				p.listCounts[centroid]++
+			}
 			if info == nil {
 				if chargeErr := sel.ledger.charge(int64(bat.Size())); chargeErr != nil {
 					return chargeErr
@@ -230,7 +261,6 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				p.blocks = append(p.blocks, block)
 			}
 			listsBefore := cap(block.lists)
-			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
 			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[rowIDPos])
 			for i := 0; i < rows; i++ {
 				offset := rowIDs[i].GetRowOffset()
@@ -247,23 +277,49 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 	if err != nil {
 		return nil, false, err
 	}
+	sel.listCounts = make(map[int64]uint64)
 	for i := range parts {
 		sel.blocks = append(sel.blocks, parts[i].blocks...)
 		sel.memory = append(sel.memory, parts[i].memory...)
 		sel.count += parts[i].count
+		for centroid, n := range parts[i].listCounts {
+			sel.listCounts[centroid] += n
+		}
 	}
 	return sel, true, nil
 }
 
-// searchSelection returns the limit nearest entries of sel in the lists centroidIDs,
-// or in every list when centroidIDs is nil, as scanEntriesInDomain returns them.
+// extendLists extends the lists of cursor's round, in rank order, until they hold at
+// least need passing rows of sel or no list remains. all reports that the round covers
+// every list.
+func (sel *entrySelection) extendLists(cursor *vectorindex.IvfSearchCursor, need uint64) (ids []int64, all bool) {
+	total := uint(len(cursor.RankedCentroidIDs))
+	start := cursor.NextBucketOffset
+	end := min(start+cursor.CurrentBucketCount, total)
+	var rows uint64
+	for _, id := range cursor.RankedCentroidIDs[start:end] {
+		rows += sel.listCounts[id]
+	}
+	for rows < need && end < total {
+		rows += sel.listCounts[cursor.RankedCentroidIDs[end]]
+		end++
+	}
+	cursor.CurrentBucketCount = end - start
+	cursor.Exhausted = end >= total
+	return cursor.RankedCentroidIDs[start:end], start == 0 && end >= total
+}
+
+// searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
+// returns them. With allLists it searches every list. Otherwise it searches the lists
+// of cursor's round, extended until they hold at least limit passing rows; when that
+// covers every list, it searches every list.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
-	query []T, sel *entrySelection, centroidIDs []int64, includeCols []string, limit uint,
+	query []T, sel *entrySelection, cursor *vectorindex.IvfSearchCursor, allLists bool,
+	includeCols []string, limit uint,
 ) (executor.Result, error) {
 	mp := sqlproc.Proc.Mp()
 	res := executor.Result{Mp: mp}
-	start := time.Now()
 	queryBytes, queryType, err := idx.entryQueryBytes(idxcfg, query)
 	if err != nil {
 		return res, err
@@ -272,13 +328,76 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	if err != nil || rangeEmpty {
 		return res, err
 	}
+
+	// Step 2: the lists and the rows of each block to read.
+	var stats selectionSearch
+	listStart := time.Now()
 	var probed map[int64]struct{}
-	if centroidIDs != nil {
-		probed = make(map[int64]struct{}, len(centroidIDs))
-		for _, id := range centroidIDs {
-			probed[id] = struct{}{}
+	if !allLists {
+		ids, all := sel.extendLists(cursor, uint64(limit))
+		if all {
+			allLists = true
+		} else {
+			probed = make(map[int64]struct{}, len(ids))
+			for _, id := range ids {
+				probed[id] = struct{}{}
+				stats.selectedRows += sel.listCounts[id]
+			}
 		}
 	}
+	if allLists {
+		searchAllLists(cursor)
+		stats.selectedRows = sel.count
+	}
+	type readTask struct {
+		info *objectio.BlockInfo
+		rows bitmap.Bitmap
+	}
+	var tasks []*readTask
+	const taskBytes = int64(objectio.BlockMaxRows / 8)
+	defer func() {
+		for _, task := range tasks {
+			task.rows.Free()
+		}
+		sel.ledger.uncharge(int64(len(tasks)) * taskBytes)
+	}()
+	for _, block := range sel.blocks {
+		if probed != nil {
+			hit := false
+			for _, r := range block.lists {
+				if _, hit = probed[r.centroid]; hit {
+					break
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		if err = sel.ledger.charge(taskBytes); err != nil {
+			return res, err
+		}
+		task := &readTask{info: block.info}
+		tasks = append(tasks, task)
+		if probed == nil {
+			if err = task.rows.InitWith(&block.rows, mp); err != nil {
+				return res, err
+			}
+			continue
+		}
+		if err = task.rows.InitWithSize(objectio.BlockMaxRows, mp); err != nil {
+			return res, err
+		}
+		for _, r := range block.lists {
+			if _, ok := probed[r.centroid]; ok {
+				task.rows.AddRange(uint64(r.start), uint64(r.end))
+			}
+		}
+		task.rows.And(&block.rows)
+	}
+	stats.listTime = time.Since(listStart)
+
+	// Step 3: read and score the rows.
+	searchStart := time.Now()
 	columns := entryScanColumns(tblcfg.IncludeColumns)
 	metricType := metric.MetricType(idxcfg.Ivfflat.Metric)
 	desc := ivfOrderFlag(sqlproc.IndexReaderParam)&plan.OrderBySpec_DESC != 0
@@ -306,7 +425,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		return nil
 	}
 
-	parallel := min(int(vectorindex.GetConcurrency(tblcfg.ThreadsSearch)), max(len(sel.blocks), 1))
+	parallel := min(int(vectorindex.GetConcurrency(tblcfg.ThreadsSearch)), max(len(tasks), 1))
 	results := make([]executor.Result, parallel)
 	errs := make([]error, parallel)
 	workerStats := make([][2]uint64, parallel)
@@ -322,46 +441,20 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 			child := sqlproc.Proc.NewContextChildProc(0)
 			defer child.Cancel(nil)
 			workerProc := sqlexec.NewSqlProcess(child)
-			var selected, lists bitmap.Bitmap
-			defer selected.Free()
-			defer lists.Free()
-			fail := func(err error) {
-				errs[w] = err
-				failed.Store(true)
-			}
-			if probed != nil {
-				if err := lists.InitWithSize(objectio.BlockMaxRows, mp); err != nil {
-					fail(err)
-					return
-				}
-			}
-			for i := w; i < len(sel.blocks) && !failed.Load(); i += parallel {
-				block := sel.blocks[i]
-				if err := selected.InitWith(&block.rows, mp); err != nil {
-					fail(err)
-					return
-				}
-				if probed != nil {
-					lists.Clear()
-					for _, r := range block.lists {
-						if _, ok := probed[r.centroid]; ok {
-							lists.AddRange(uint64(r.start), uint64(r.end))
-						}
-					}
-					selected.And(&lists)
-				}
-				if selected.IsEmpty() {
+			for i := w; i < len(tasks) && !failed.Load(); i += parallel {
+				task := tasks[i]
+				if task.rows.IsEmpty() {
 					continue
 				}
 				workerStats[w][0]++
-				workerStats[w][1] += uint64(selected.Count())
-				bat, err := sel.reader.ReadRows(block.info, columns, &selected, mp)
-				if err != nil {
-					fail(err)
-					return
+				workerStats[w][1] += uint64(task.rows.Count())
+				bat, err := sel.reader.ReadRows(task.info, columns, &task.rows, mp)
+				if err == nil {
+					err = score(workerProc, bat, &results[w])
 				}
-				if err = score(workerProc, bat, &results[w]); err != nil {
-					fail(err)
+				if err != nil {
+					errs[w] = err
+					failed.Store(true)
 					return
 				}
 			}
@@ -382,10 +475,9 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		}
 	}
 
-	var blocksRead, rowsScored uint64
 	for _, st := range workerStats {
-		blocksRead += st[0]
-		rowsScored += st[1]
+		stats.blocksRead += st[0]
+		stats.rowsScored += st[1]
 	}
 	memoryEntryPos := len(selectColumns(tblcfg.IncludeColumns))
 	for _, mem := range sel.memory {
@@ -397,7 +489,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		if bat == nil {
 			continue
 		}
-		rowsScored += uint64(bat.RowCount())
+		stats.rowsScored += uint64(bat.RowCount())
 		if err = score(sqlproc, bat, &res); err != nil {
 			res.Close()
 			return executor.Result{}, err
@@ -411,7 +503,9 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		return executor.Result{}, err
 	}
 	if recorder, ok := sel.reader.(selectionSearchRecorder); ok {
-		recorder.recordSearch(blocksRead, rowsScored, uint64(resultRowCount(res.Batches)), time.Since(start))
+		stats.outputRows = uint64(resultRowCount(res.Batches))
+		stats.searchTime = time.Since(searchStart)
+		recorder.recordSearch(stats)
 	}
 	return res, nil
 }
