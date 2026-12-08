@@ -15,6 +15,9 @@
 package databranchutils
 
 import (
+	"bytes"
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -22,9 +25,14 @@ import (
 
 var errVisibleStateDrainFull = moerr.NewInternalErrorNoCtx("visible-state drain batch is full")
 
+// These stores write and probe batches of snapshot rows. Fewer buckets reduce
+// the number of files opened per input batch.
+const visibleStateSpillBuckets = 128
+
 type branchHashmapVisibleStateStore struct {
-	hashmap    *branchHashmap
-	drainShard int
+	hashmap     *branchHashmap
+	drainShard  int
+	drainBucket uint32
 }
 
 // NewVisibleStateStore creates the spillable raw key/value store used by
@@ -34,6 +42,7 @@ func NewVisibleStateStore(allocator malloc.Allocator) (engine.VisibleStateStore,
 	store, err := NewBranchHashmap(
 		WithBranchHashmapAllocator(allocator),
 		WithBranchHashmapShardCount(minShardCount),
+		WithBranchHashmapSpillBucketCount(visibleStateSpillBuckets),
 		withBranchHashmapStrictCapacity(),
 		withBranchHashmapRawEncodedKeys(),
 	)
@@ -69,26 +78,34 @@ func (s *branchHashmapVisibleStateStore) PutBatch(entries []engine.VisibleStateE
 	)
 }
 
-func (s *branchHashmapVisibleStateStore) Pop(key []byte) ([]byte, bool, error) {
+func (s *branchHashmapVisibleStateStore) PopBatch(
+	ctx context.Context, keys [][]byte, found func(index int, value []byte) error,
+) error {
 	if s == nil || s.hashmap == nil {
-		return nil, false, moerr.NewInternalErrorNoCtx("visible-state store is closed")
+		return moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
-	result, err := s.hashmap.PopByEncodedKey(visibleStateStorageKey(key), true)
-	if err != nil {
-		return nil, false, err
+	storedKeys := make([][]byte, len(keys))
+	for i, key := range keys {
+		storedKeys[i] = visibleStateStorageKey(key)
 	}
-	if len(result.Rows) == 0 {
-		return nil, false, nil
-	}
-	if len(result.Rows) != 1 {
-		return nil, false, moerr.NewInternalErrorNoCtxf(
-			"visible-state store found %d rows for one primary key", len(result.Rows),
-		)
-	}
-	return result.Rows[0], true, nil
+	return s.popStoredKeys(ctx, storedKeys, found)
+}
+
+func (s *branchHashmapVisibleStateStore) popStoredKeys(
+	ctx context.Context, keys [][]byte, found func(index int, value []byte) error,
+) error {
+	seen := make([]bool, len(keys))
+	return s.hashmap.popEncodedKeysStream(ctx, keys, func(index int, value []byte) error {
+		if seen[index] {
+			return moerr.NewInternalErrorNoCtx("visible-state store found multiple rows for one primary key")
+		}
+		seen[index] = true
+		return found(index, value)
+	})
 }
 
 func (s *branchHashmapVisibleStateStore) Drain(
+	ctx context.Context,
 	maxEntries int,
 	fn func(key, value []byte) error,
 ) (int, error) {
@@ -99,48 +116,74 @@ func (s *branchHashmapVisibleStateStore) Drain(
 		return 0, moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
 	drained := 0
-	for s.drainShard < len(s.hashmap.shards) {
+	for drained < maxEntries && s.drainShard < len(s.hashmap.shards) {
+		if err := ctx.Err(); err != nil {
+			return drained, err
+		}
 		shard := s.hashmap.shards[s.drainShard]
-		if shard == nil {
+		keys, err := s.drainKeys(ctx, shard, maxEntries-drained)
+		if err != nil {
+			return drained, err
+		}
+		if len(keys) == 0 {
 			s.drainShard++
+			s.drainBucket = 0
 			continue
 		}
-		shard.beginIteration()
-		cursor := shardCursor{shard: shard}
-		err := cursor.ForEach(func(key, _ []byte) error {
-			if drained >= maxEntries {
-				return errVisibleStateDrainFull
+		err = s.popStoredKeys(ctx, keys, func(index int, value []byte) error {
+			key := keys[index]
+			if key[0] == 0 {
+				key = key[1:]
 			}
-			keyCopy := append([]byte(nil), key...)
-			result, popErr := cursor.PopByEncodedKey(keyCopy, true)
-			if popErr != nil {
-				return popErr
-			}
-			if len(result.Rows) != 1 {
-				return moerr.NewInternalErrorNoCtxf(
-					"visible-state store found %d rows while draining one primary key",
-					len(result.Rows),
-				)
-			}
-			if keyCopy[0] == 0 {
-				keyCopy = keyCopy[1:]
-			}
-			if callErr := fn(keyCopy, result.Rows[0]); callErr != nil {
-				return callErr
+			if err := fn(key, value); err != nil {
+				return err
 			}
 			drained++
 			return nil
 		})
-		shard.endIteration()
-		if err == errVisibleStateDrainFull {
-			return drained, nil
-		}
 		if err != nil {
 			return drained, err
 		}
-		s.drainShard++
 	}
 	return drained, nil
+}
+
+func (s *branchHashmapVisibleStateStore) drainKeys(
+	ctx context.Context, shard *hashShard, limit int,
+) ([][]byte, error) {
+	shard.lock()
+	defer shard.unlock()
+	keys := make([][]byte, 0, limit)
+	for entry := shard.mem.lruHead; entry >= 0; entry = shard.mem.entries[entry].lruNext {
+		keys = append(keys, bytes.Clone(shard.mem.entries[entry].keyBytes()))
+		if len(keys) == limit {
+			return keys, nil
+		}
+	}
+	if shard.spill == nil {
+		return keys, nil
+	}
+	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
+	for s.drainBucket < shard.spill.bucketCount {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		err := shard.spill.forEachEntry(s.drainBucket, &scan, func(key, _ []byte) error {
+			if len(keys) == limit {
+				return errVisibleStateDrainFull
+			}
+			keys = append(keys, bytes.Clone(key))
+			return nil
+		})
+		if err == errVisibleStateDrainFull {
+			return keys, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.drainBucket++
+	}
+	return keys, nil
 }
 
 func (s *branchHashmapVisibleStateStore) Len() int64 {
@@ -148,6 +191,10 @@ func (s *branchHashmapVisibleStateStore) Len() int64 {
 		return 0
 	}
 	return s.hashmap.ItemCount()
+}
+
+func (s *branchHashmapVisibleStateStore) Spilled() bool {
+	return s != nil && s.hashmap != nil && !s.hashmap.CanProbeInMemory()
 }
 
 func (s *branchHashmapVisibleStateStore) Close() error {

@@ -272,12 +272,15 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 		require.NoError(t, bhIface.Close())
 	}()
 
+	require.True(t, bhIface.CanProbeInMemory())
+
 	key := buildInt64Vector(t, mp, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
 	value := buildStringVector(t, mp, []string{"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"})
 	defer key.Free(mp)
 	defer value.Free(mp)
 
 	require.NoError(t, bhIface.PutByVectors([]*vector.Vector{key, value}, []int{0}))
+	require.False(t, bhIface.CanProbeInMemory())
 
 	probe := buildInt64Vector(t, mp, []int64{9, 10})
 	defer probe.Free(mp)
@@ -348,6 +351,55 @@ func TestBranchHashmapPopByVectorsSpilled(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, after[0].Exists)
 	require.False(t, after[1].Exists)
+}
+
+func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
+	const bucket = 0
+	store, err := newSpillStore(t.TempDir(), 1, 3*(spillEntryHeaderSize+2))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.close()) })
+
+	appendRow := func(key, value string) {
+		t.Helper()
+		encoded := []byte(key)
+		require.NoError(t, store.appendEntries(bucket, []spillEntry{
+			{hash: hashKey(encoded), key: encoded, value: []byte(value)},
+		}))
+	}
+	pop := func(key, value string) {
+		t.Helper()
+		var rows [][]byte
+		encoded := []byte(key)
+		require.NoError(t, store.collect(bucket, hashKey(encoded), encoded, &rows,
+			newRemovalPlan(false), true, scanReasonPop))
+		require.Equal(t, [][]byte{[]byte(value)}, rows)
+	}
+	collect := func() map[string]string {
+		t.Helper()
+		rows := make(map[string]string)
+		var scan spillScanBuffer
+		require.NoError(t, store.forEachEntry(bucket, &scan, func(key, value []byte) error {
+			rows[string(key)] = string(value)
+			return nil
+		}))
+		return rows
+	}
+
+	appendRow("a", "1")
+	appendRow("b", "2")
+	pop("a", "1")
+	pop("b", "2")
+
+	appendRow("c", "3")
+	appendRow("d", "4")
+	require.Equal(t, map[string]string{"c": "3", "d": "4"}, collect())
+	pop("d", "4")
+	require.Equal(t, map[string]string{"c": "3"}, collect())
+	pop("c", "3")
+	require.Empty(t, collect())
+
+	appendRow("e", "5")
+	require.Equal(t, map[string]string{"e": "5"}, collect())
 }
 
 func TestBranchHashmapPopByVectorsPartialSpilled(t *testing.T) {

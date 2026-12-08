@@ -296,75 +296,88 @@ func (h *CNObjectHandle) IsEmpty() bool {
 	return len(h.objects) == 0
 }
 func (h *CNObjectHandle) Next(ctx context.Context, bat **batch.Batch, mp *mpool.MPool) (err error) {
-	if h.isEnd() {
-		return moerr.GetOkExpectedEOF()
-	}
-	if len(h.cache) == 0 {
-		err = h.prefetch(ctx)
-		if err != nil {
-			return
-		}
-	}
-	data := h.cache[0]
-	var blk *types.Blockid
-	if len(h.blks) > 0 {
-		blk = &h.blks[0]
-	}
-	ts := h.TSs[0]
-	t0 := time.Now()
-	if h.isTombstone {
-		if err = updateCNTombstoneBatch(
-			data,
-			ts,
-			blk,
-			h.base.changesHandle.retainRowID,
-			h.mp,
-		); err != nil {
-			return err
-		}
-	} else {
-		if err = updateCNDataBatch(
-			data,
-			ts,
-			blk,
-			h.base.changesHandle.retainRowID,
-			h.mp,
-		); err != nil {
-			return err
-		}
-	}
-	h.base.changesHandle.updateDuration += time.Since(t0)
-	t0 = time.Now()
-	if *bat == nil {
-		*bat = batch.NewWithSize(0)
-		(*bat).Attrs = append((*bat).Attrs, data.Attrs...)
-		for _, vec := range data.Vecs {
-			newVec := vector.NewVec(*vec.GetType())
+	for !h.isEnd() {
+		if len(h.cache) == 0 {
+			err = h.prefetch(ctx)
 			if err != nil {
+				return
+			}
+		}
+		if len(h.cache) == 0 {
+			continue
+		}
+		data := h.cache[0]
+		var blk *types.Blockid
+		if len(h.blks) > 0 {
+			blk = &h.blks[0]
+		}
+		ts := h.TSs[0]
+		t0 := time.Now()
+		if h.isTombstone {
+			if err = updateCNTombstoneBatch(
+				data,
+				ts,
+				blk,
+				h.base.changesHandle.retainRowID,
+				h.mp,
+			); err != nil {
 				return err
 			}
-			(*bat).Vecs = append((*bat).Vecs, newVec)
+		} else {
+			if err = updateCNDataBatch(
+				data,
+				ts,
+				blk,
+				h.base.changesHandle.retainRowID,
+				h.mp,
+			); err != nil {
+				return err
+			}
 		}
-	} else if !batchesShareAppendSchema(*bat, data) {
-		return moerr.GetOkExpectedEOB()
+		if h.base.filterCatalogCreationRows(data, h.isTombstone) && data.RowCount() == 0 {
+			h.consumeCachedBatch()
+			data.Clean(h.mp)
+			continue
+		}
+		h.base.changesHandle.updateDuration += time.Since(t0)
+		t0 = time.Now()
+		if *bat == nil {
+			*bat = batch.NewWithSize(0)
+			(*bat).Attrs = append((*bat).Attrs, data.Attrs...)
+			for _, vec := range data.Vecs {
+				newVec := vector.NewVec(*vec.GetType())
+				if err != nil {
+					return err
+				}
+				(*bat).Vecs = append((*bat).Vecs, newVec)
+			}
+		} else if !batchesShareAppendSchema(*bat, data) {
+			return moerr.GetOkExpectedEOB()
+		}
+		h.consumeCachedBatch()
+		srcLen := data.Vecs[0].Length()
+		sels := make([]int64, srcLen)
+		for j := 0; j < srcLen; j++ {
+			sels[j] = int64(j)
+		}
+		for i, vec := range (*bat).Vecs {
+			src := data.Vecs[i]
+			vec.Union(src, sels, mp)
+		}
+		(*bat).SetRowCount((*bat).Vecs[0].Length())
+		h.base.changesHandle.copyDuration += time.Since(t0)
+		return nil
 	}
+	return moerr.GetOkExpectedEOF()
+}
+
+func (h *CNObjectHandle) consumeCachedBatch() {
+	h.cache[0] = nil
 	h.cache = h.cache[1:]
 	if len(h.blks) > 0 {
 		h.blks = h.blks[1:]
 	}
 	h.TSs = h.TSs[1:]
-	srcLen := data.Vecs[0].Length()
-	sels := make([]int64, srcLen)
-	for j := 0; j < srcLen; j++ {
-		sels[j] = int64(j)
-	}
-	for i, vec := range (*bat).Vecs {
-		src := data.Vecs[i]
-		vec.Union(src, sels, mp)
-	}
-	(*bat).SetRowCount((*bat).Vecs[0].Length())
-	h.base.changesHandle.copyDuration += time.Since(t0)
-	return
 }
 
 func (h *CNObjectHandle) QuickNext(ctx context.Context, data **batch.Batch, mp *mpool.MPool) (err error) {
@@ -646,7 +659,7 @@ func (h *AObjectHandle) pruneByCommitTS(obj *objectio.ObjectEntry) bool {
 
 func (h *AObjectHandle) needsBlockPlan(obj *objectio.ObjectEntry) bool {
 	filter := h.p.changesHandle.pkFilter
-	return h.pruneByCommitTS(obj) || (filter != nil && len(filter.Segments) > 0)
+	return h.pruneByCommitTS(obj) || (filter != nil && (len(filter.Segments) > 0 || filter.CatalogCreation != nil))
 }
 
 func (h *AObjectHandle) buildBlockPlan(
@@ -701,26 +714,15 @@ func (h *AObjectHandle) buildBlockPlan(
 					fmt.Sprintf("blk=%d reason=%s %s", i, reason, detail),
 				)
 			}
-			// Even for non-evaluable blocks, PK pruning can still skip them.
-			if pkf != nil && len(pkf.Segments) > 0 {
-				pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-				if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-					plan.shouldReadByBlks[i] = false
-					plan.prunedBlocks++
-				}
+			if !replayBlockMayMatch(blk, pkf, pkSeqnum) {
+				plan.shouldReadByBlks[i] = false
+				plan.prunedBlocks++
 			}
 			continue
 		}
 		evaluableBlockCnt++
+		overlap = overlap && replayBlockMayMatch(blk, pkf, pkSeqnum)
 		plan.shouldReadByBlks[i] = overlap
-		// Apply PK pruning as a secondary filter on blocks that survived commit-TS check.
-		if overlap && pkf != nil && len(pkf.Segments) > 0 {
-			pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-			if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-				plan.shouldReadByBlks[i] = false
-				overlap = false
-			}
-		}
 		if overlap {
 			overlapBlockCnt++
 		} else {
@@ -780,6 +782,21 @@ func (h *AObjectHandle) buildBlockPlan(
 		logutil.Info("ChangesHandle-CommitTSBlockPlan summary", fields...)
 	}
 	return nil
+}
+
+func replayBlockMayMatch(blk objectio.BlockObject, filter *engine.PKFilter, pkSeqnum uint16) bool {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		zm := blk.MustGetColumn(catalog.MO_TABLES_REL_ID_IDX).ZoneMap()
+		return !zm.IsInited() || zm.GetType() != types.T_uint64 || zm.Contains(lookup.TableID)
+	}
+	if len(filter.Segments) == 0 {
+		return true
+	}
+	zm := blk.MustGetColumn(pkSeqnum).ZoneMap()
+	return !zm.IsInited() || index.AnySegmentOverlaps(zm, filter.Segments)
 }
 
 // blockCommitTSOverlapsRange checks whether one block's commit-ts zonemap
@@ -1059,11 +1076,15 @@ func (h *AObjectHandle) getNextAObject(ctx context.Context) (err error) {
 				return err
 			}
 		}
+		h.p.filterCatalogCreationRows(h.currentBatch, h.isTombstone)
 		h.p.changesHandle.updateDuration += time.Since(t0)
 		h.batchLength = h.currentBatch.Vecs[0].Length()
 		if h.batchLength > 0 {
 			return
 		}
+		h.currentBatch.Clean(h.mp)
+		h.currentBatch = nil
+		h.rowOffsetCursor = 0
 	}
 }
 func (h *AObjectHandle) isEnd() bool {
@@ -1158,6 +1179,9 @@ const (
 )
 
 func NewBaseHandler(state *PartitionState, changesHandle *ChangeHandler, start, end types.TS, mp *mpool.MPool, tombstone bool, fs fileservice.FileService, ctx context.Context) (p *baseHandle, err error) {
+	if filter := changesHandle.pkFilter; tombstone && filter != nil && filter.CatalogCreation != nil {
+		return NewBaseHandlerWithObjEntries(ctx, changesHandle, start, end, nil, nil, true, mp, fs)
+	}
 	p = &baseHandle{
 		skipTS:        make(map[types.TS]struct{}),
 		changesHandle: changesHandle,
@@ -1379,12 +1403,24 @@ func (p *baseHandle) getBatchesFromRowIterator(
 	mp *mpool.MPool,
 ) (bat *batch.Batch) {
 	var scanned, tsMatched, emitted int
+	var catalogLookup *engine.CatalogCreationLookup
+	if filter := p.changesHandle.pkFilter; filter != nil {
+		catalogLookup = filter.CatalogCreation
+	}
 	for iter.Next() {
 		scanned++
 		entry := iter.Entry()
 		if checkTS(start, end, entry.Time) {
 			tsMatched++
 			if !entry.Deleted && !tombstone {
+				if catalogLookup != nil {
+					// The in-memory row begins with row ID and commit timestamp.
+					ids := catalogTableIDVector(entry.Batch, 2+catalog.MO_TABLES_REL_ID_IDX)
+					if ids != nil && (ids.IsNull(uint64(entry.Offset)) ||
+						vector.GetFixedAtNoTypeCheck[uint64](ids, int(entry.Offset)) != catalogLookup.TableID) {
+						continue
+					}
+				}
 				fillInInsertBatch(&bat, entry, p.changesHandle.retainRowID, mp)
 				emitted++
 			}
@@ -1415,6 +1451,45 @@ func (p *baseHandle) getBatchesFromRowIterator(
 	}
 	return
 }
+func catalogTableIDVector(bat *batch.Batch, idx int) *vector.Vector {
+	if idx < 0 || idx >= len(bat.Vecs) {
+		return nil
+	}
+	vec := bat.Vecs[idx]
+	if vec == nil || vec.GetType().Oid != types.T_uint64 {
+		return nil
+	}
+	return vec
+}
+
+// filterCatalogCreationRows narrows a persisted batch after its row layout
+// and commit timestamp have been normalized.
+func (p *baseHandle) filterCatalogCreationRows(bat *batch.Batch, tombstone bool) bool {
+	filter := p.changesHandle.pkFilter
+	if tombstone || filter == nil || filter.CatalogCreation == nil {
+		return false
+	}
+	idx := catalog.MO_TABLES_REL_ID_IDX
+	if len(bat.Vecs) > 0 && bat.Vecs[0] != nil && bat.Vecs[0].GetType().Oid == types.T_Rowid {
+		idx++
+	}
+	ids := catalogTableIDVector(bat, idx)
+	if ids == nil {
+		return false
+	}
+	bat.SetRowCount(ids.Length())
+	var discarded []int64
+	for row := 0; row < ids.Length(); row++ {
+		if ids.IsNull(uint64(row)) || vector.GetFixedAtNoTypeCheck[uint64](ids, row) != filter.CatalogCreation.TableID {
+			discarded = append(discarded, int64(row))
+		}
+	}
+	if len(discarded) != 0 {
+		bat.Shrink(discarded, true)
+	}
+	return true
+}
+
 func (p *baseHandle) getObjectEntries(
 	objIter btree.IterG[objectio.ObjectEntry],
 	start, end types.TS,
@@ -1520,7 +1595,20 @@ func (p *baseHandle) getObjectEntries(
 // Unknown object zonemaps stay eligible; block pruning can still inspect the
 // actual PK column before loading row data.
 func objectMayMatchPK(obj objectio.ObjectEntry, filter *engine.PKFilter, tombstone bool) bool {
-	if tombstone || filter == nil || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		if tombstone {
+			return false
+		}
+		if !filter.ObjectZMIsPK || len(lookup.DatabasePrefix) == 0 {
+			return true
+		}
+		zm := obj.SortKeyZoneMap()
+		return !zm.IsInited() || !zm.IsString() || zm.MaxTruncated() || zm.PrefixEq(lookup.DatabasePrefix)
+	}
+	if tombstone || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
 		return true
 	}
 	zm := obj.SortKeyZoneMap()

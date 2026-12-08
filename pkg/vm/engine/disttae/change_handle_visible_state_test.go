@@ -22,6 +22,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -31,6 +32,7 @@ import (
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,6 +41,23 @@ type scriptedReader struct {
 	idx        int
 	readErr    error
 	closeCount int
+}
+
+type visibleStateTombstoneSource struct {
+	engine.DataSource
+	deletes map[objectio.Blockid][]uint64
+	err     error
+}
+
+func (s visibleStateTombstoneSource) GetTombstones(_ context.Context, block *objectio.Blockid) (objectio.Bitmap, error) {
+	if s.err != nil {
+		return objectio.NullBitmap, s.err
+	}
+	deleted := objectio.GetReusableBitmap()
+	for _, row := range s.deletes[*block] {
+		deleted.Add(row)
+	}
+	return deleted, nil
 }
 
 type testVisibleStateStore struct {
@@ -62,16 +81,24 @@ func (s *testVisibleStateStore) PutBatch(entries []engine.VisibleStateEntry) err
 	return nil
 }
 
-func (s *testVisibleStateStore) Pop(key []byte) ([]byte, bool, error) {
-	value, ok := s.rows[string(key)]
-	if !ok {
-		return nil, false, nil
+func (s *testVisibleStateStore) PopBatch(ctx context.Context, keys [][]byte, found func(int, []byte) error) error {
+	for i, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value, ok := s.rows[string(key)]
+		if !ok {
+			continue
+		}
+		delete(s.rows, string(key))
+		if err := found(i, append([]byte(nil), value...)); err != nil {
+			return err
+		}
 	}
-	delete(s.rows, string(key))
-	return append([]byte(nil), value...), true, nil
+	return nil
 }
 
-func (s *testVisibleStateStore) Drain(max int, fn func(key, value []byte) error) (int, error) {
+func (s *testVisibleStateStore) Drain(ctx context.Context, max int, fn func(key, value []byte) error) (int, error) {
 	keys := make([]string, 0, len(s.rows))
 	for key := range s.rows {
 		keys = append(keys, key)
@@ -80,17 +107,22 @@ func (s *testVisibleStateStore) Drain(max int, fn func(key, value []byte) error)
 	if len(keys) > max {
 		keys = keys[:max]
 	}
-	for _, key := range keys {
+	for i, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return i, err
+		}
 		value := s.rows[key]
 		delete(s.rows, key)
 		if err := fn([]byte(key), value); err != nil {
-			return 0, err
+			return i, err
 		}
 	}
 	return len(keys), nil
 }
 
 func (s *testVisibleStateStore) Len() int64 { return int64(len(s.rows)) }
+
+func (*testVisibleStateStore) Spilled() bool { return false }
 
 func (s *testVisibleStateStore) Close() error {
 	s.closed = true
@@ -196,11 +228,11 @@ func TestNewVisibleStateChangesHandle(t *testing.T) {
 		beforeRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef),
 		afterRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef),
 		beforeRel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, nil),
+		afterRel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, nil),
 		beforeRel.EXPECT().BuildReaders(
 			gomock.Any(), gomock.Any(), nil, gomock.Any(), 1, 0, false,
 			gomock.Eq(engine.TombstoneApplyPolicy(engine.Policy_CheckCommittedOnly)), engine.FilterHint{},
 		).Return([]engine.Reader{beforeReader}, nil),
-		afterRel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, nil),
 		afterRel.EXPECT().BuildReaders(
 			gomock.Any(), gomock.Any(), nil, gomock.Any(), 1, 0, false,
 			gomock.Eq(engine.TombstoneApplyPolicy(engine.Policy_CheckCommittedOnly)), engine.FilterHint{},
@@ -226,6 +258,96 @@ func TestNewVisibleStateChangesHandle(t *testing.T) {
 	require.Equal(t, []types.Rowid{beforeRowID}, vector.MustFixedColWithTypeCheck[types.Rowid](tombstone.Vecs[0]))
 	data.Clean(mp)
 	tombstone.Clean(mp)
+}
+
+func TestVisibleStateRecoveryUsesTheSameKeysAtBothBoundaries(t *testing.T) {
+	t.Run("materialized keys", func(t *testing.T) {
+		checkVisibleStateRecoveryKeyScope(t, engine.VisibleStateKeyScope{
+			LoadKeys: func(_ context.Context, mp *mpool.MPool) (*vector.Vector, error) {
+				keys := vector.NewVec(types.T_int32.ToType())
+				if err := vector.AppendFixedList(keys, []int32{5, 1, 2}, nil, mp); err != nil {
+					keys.Free(mp)
+					return nil, err
+				}
+				return keys, nil
+			},
+		})
+	})
+	t.Run("existing key set", func(t *testing.T) {
+		checkVisibleStateRecoveryKeyScope(t, engine.VisibleStateKeyScope{
+			ProbeType: types.T_int32.ToType(),
+			LoadKeys:  func(context.Context, *mpool.MPool) (*vector.Vector, error) { return nil, nil },
+			LoadSelector: func(context.Context) (engine.VisibleStateRowSelector, error) {
+				return func(keys *vector.Vector) ([]int64, error) {
+					var selected []int64
+					for row, key := range vector.MustFixedColWithTypeCheck[int32](keys) {
+						switch key {
+						case 1, 2, 5:
+							selected = append(selected, int64(row))
+						}
+					}
+					return selected, nil
+				}, nil
+			},
+		})
+	})
+}
+
+func checkVisibleStateRecoveryKeyScope(t *testing.T, scope engine.VisibleStateKeyScope) {
+	t.Helper()
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	ctrl := gomock.NewController(t)
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	beforeRel := mock_frontend.NewMockRelation(ctrl)
+	afterRel := mock_frontend.NewMockRelation(ctrl)
+	tbl := &txnTable{tableId: 42, db: &txnDatabase{op: txnOp}, eng: eng}
+	start, end := types.BuildTS(10, 0), types.BuildTS(20, 0)
+	beforeIDs := []types.Rowid{types.BuildTestRowid(1, 1), types.BuildTestRowid(1, 2), types.BuildTestRowid(1, 3)}
+	afterIDs := []types.Rowid{types.BuildTestRowid(2, 1), types.BuildTestRowid(2, 3), types.BuildTestRowid(2, 5)}
+	before := makeVisibleStateBatch(t, mp, beforeIDs, [][2]int32{{1, 10}, {2, 20}, {3, 30}})
+	after := makeVisibleStateBatch(t, mp, afterIDs, [][2]int32{{1, 11}, {3, 31}, {5, 50}})
+	t.Cleanup(func() {
+		before.Clean(mp)
+		after.Clean(mp)
+	})
+	beforeDef := makeVisibleStateTableDef(true, true)
+	beforeDef.Cols[1].Name = "old_id"
+	beforeDef.Pkey.PkeyColName = "old_id"
+	gomock.InOrder(
+		txnOp.EXPECT().CloneSnapshotOp(end.ToTimestamp()).Return(txnOp),
+		eng.EXPECT().GetRelationById(gomock.Any(), txnOp, uint64(42)).Return("", "", afterRel, nil),
+		beforeRel.EXPECT().GetTableDef(gomock.Any()).Return(beforeDef),
+		afterRel.EXPECT().GetTableDef(gomock.Any()).Return(makeVisibleStateTableDef(true, true)),
+	)
+	for _, boundary := range []struct {
+		rel  *mock_frontend.MockRelation
+		rows *batch.Batch
+	}{{beforeRel, before}, {afterRel, after}} {
+		boundary.rel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, nil)
+		boundary.rel.EXPECT().BuildReaders(
+			gomock.Any(), gomock.Any(), nil, gomock.Any(), 1, 0, false,
+			engine.TombstoneApplyPolicy(engine.Policy_CheckCommittedOnly), engine.FilterHint{},
+		).Return([]engine.Reader{&scriptedReader{batches: []*batch.Batch{boundary.rows}}}, nil)
+	}
+
+	ctx := engine.WithRetainRowID(t.Context(), true)
+	ctx = engine.WithVisibleStateKeyScope(ctx, scope)
+	h, err := NewVisibleStateChangesHandle(ctx, tbl, start, end, false, 16, mp, newTestVisibleStateResources(), beforeRel)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+	data, tombstones, _, err := h.Next(ctx, mp)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		data.Clean(mp)
+		tombstones.Clean(mp)
+	})
+	require.Equal(t, []int32{1, 5}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
+	require.Equal(t, []int32{11, 50}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[2]))
+	require.ElementsMatch(t, []int32{1, 2}, vector.MustFixedColWithTypeCheck[int32](tombstones.Vecs[1]))
+	require.ElementsMatch(t, beforeIDs[:2], vector.MustFixedColWithTypeCheck[types.Rowid](tombstones.Vecs[0]))
 }
 
 func TestNewVisibleStateChangesHandleRejectsInvalidInputs(t *testing.T) {
@@ -320,6 +442,71 @@ func TestVisibleStateChangesHandleNextReaderError(t *testing.T) {
 	require.Nil(t, tombstone)
 }
 
+func TestVisibleStateChangesHandleSpillWindowRetainsRowsWhenBudgetIsFull(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	resources := newTestVisibleStateResources()
+	resources.reserveErr = moerr.NewMPoolCapacityNoCtxf("window budget reached")
+	resources.failAt = 2
+
+	h := newInt32VisibleStateHandle(mp, false, 1)
+	h.beforeRows = resources.store
+	h.resources = resources
+	h.batchSpillIO = true
+	t.Cleanup(func() {
+		require.NoError(t, h.Close())
+		require.Zero(t, resources.reserved)
+	})
+	before := makeInt32Batch(t, mp, [][2]int32{{1, 10}, {2, 20}, {4, 40}, {5, 50}})
+	defer before.Clean(mp)
+	putVisibleStateBatch(t, h, before, &h.beforeScan)
+
+	reader := &scriptedReader{}
+	for _, rows := range [][][2]int32{
+		{{1, 10}}, {{2, 22}, {3, 30}}, {{5, 50}, {6, 60}}, {{7, 70}},
+	} {
+		src := makeInt32Batch(t, mp, rows)
+		defer src.Clean(mp)
+		reader.batches = append(reader.batches, src)
+	}
+	h.afterScan.readers = []engine.Reader{reader}
+
+	for _, want := range []struct {
+		data      [2]int32
+		tombstone int32
+	}{
+		{data: [2]int32{2, 22}, tombstone: 2},
+		{data: [2]int32{3, 30}},
+		{data: [2]int32{6, 60}},
+		{data: [2]int32{7, 70}},
+		{tombstone: 4},
+		{},
+	} {
+		data, tombstone, _, err := h.Next(t.Context(), mp)
+		require.NoError(t, err)
+		if data != nil {
+			defer data.Clean(mp)
+		}
+		if tombstone != nil {
+			defer tombstone.Clean(mp)
+		}
+		if want.data[0] == 0 {
+			require.Nil(t, data)
+		} else {
+			require.NotNil(t, data)
+			require.Equal(t, []int32{want.data[0]}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[0]))
+			require.Equal(t, []int32{want.data[1]}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
+		}
+		if want.tombstone == 0 {
+			require.Nil(t, tombstone)
+		} else {
+			require.NotNil(t, tombstone)
+			require.Equal(t, []int32{want.tombstone}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[0]))
+		}
+	}
+	require.Zero(t, resources.reserved)
+}
+
 func TestVisibleStateChangesHandleBuildSnapshotReadersErrors(t *testing.T) {
 	at := types.BuildTS(50, 0)
 	wantErr := errors.New("snapshot unavailable")
@@ -347,32 +534,107 @@ func TestVisibleStateChangesHandleBuildSnapshotReadersErrors(t *testing.T) {
 	})
 
 	t.Run("ranges", func(t *testing.T) {
-		tbl, _, _ := newVisibleStateMockTable(t)
 		rel := mock_frontend.NewMockRelation(gomock.NewController(t))
 		rel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, wantErr)
 
-		h := &VisibleStateChangesHandle{tbl: tbl}
-		readers, err := h.buildSnapshotReaders(context.Background(), rel)
+		ranges, err := visibleStateSnapshotRanges(context.Background(), rel, nil)
 		require.ErrorIs(t, err, wantErr)
-		require.Nil(t, readers)
+		require.Nil(t, ranges)
 	})
 
 	t.Run("partial readers", func(t *testing.T) {
 		tbl, _, _ := newVisibleStateMockTable(t)
 		rel := mock_frontend.NewMockRelation(gomock.NewController(t))
 		partial := &scriptedReader{}
-		rel.EXPECT().Ranges(gomock.Any(), gomock.Any()).Return(nil, nil)
 		rel.EXPECT().BuildReaders(
 			gomock.Any(), gomock.Any(), nil, gomock.Any(), 1, 0, false,
 			gomock.Eq(engine.TombstoneApplyPolicy(engine.Policy_CheckCommittedOnly)), engine.FilterHint{},
 		).Return([]engine.Reader{partial}, wantErr)
 
 		h := &VisibleStateChangesHandle{tbl: tbl}
-		readers, err := h.buildSnapshotReaders(context.Background(), rel)
+		readers, err := h.buildSnapshotReaders(context.Background(), rel, nil)
 		require.ErrorIs(t, err, wantErr)
 		require.Nil(t, readers)
 		require.Equal(t, 1, partial.closeCount)
 	})
+}
+
+func TestVisibleStateRecoverySelectsOffsetsVisibleAtOnlyOneBoundary(t *testing.T) {
+	object := objectio.NewObjectid()
+	name := objectio.BuildObjectNameWithObjectID(&object)
+	newBlock := func(index uint16) objectio.BlockInfo {
+		block := objectio.BlockInfo{BlockID: types.NewBlockidWithObjectID(&object, index)}
+		block.SetMetaLocation(objectio.BuildLocation(name, objectio.Extent{}, 8, index))
+		return block
+	}
+	unchanged, changed, appendable, replaced := newBlock(0), newBlock(1), newBlock(2), newBlock(3)
+	deletedLater := newBlock(4)
+	appendable.ObjectFlags = objectio.ObjectFlag_Appendable
+	replacement := replaced
+	replacement.SetMetaLocation(objectio.BuildLocation(name, objectio.Extent{}, 7, 3))
+	before, after := readutil.NewBlockListRelationData(0), readutil.NewBlockListRelationData(0)
+	for _, block := range []objectio.BlockInfo{objectio.EmptyBlockInfo, unchanged, changed, appendable, replaced, deletedLater} {
+		before.AppendBlockInfo(&block)
+	}
+	for _, block := range []objectio.BlockInfo{objectio.EmptyBlockInfo, unchanged, changed, appendable, replacement, deletedLater} {
+		after.AppendBlockInfo(&block)
+	}
+	beforeVisibility := visibleStateTombstoneSource{deletes: map[objectio.Blockid][]uint64{
+		unchanged.BlockID: {1}, changed.BlockID: {2},
+	}}
+	afterVisibility := visibleStateTombstoneSource{deletes: map[objectio.Blockid][]uint64{
+		unchanged.BlockID: {1}, changed.BlockID: {3}, deletedLater.BlockID: {5},
+	}}
+	shared, err := visibleStateSharedBlockRows(
+		t.Context(), before.GetBlockInfoSlice(), after.GetBlockInfoSlice(), beforeVisibility, afterVisibility,
+	)
+	require.NoError(t, err)
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	h := VisibleStateChangesHandle{}
+	for _, boundary := range []struct {
+		ranges     engine.RelData
+		before     bool
+		wantBlocks []objectio.BlockInfo
+		rowIDs     []types.Rowid
+		wantRows   []int
+	}{
+		{before, true, []objectio.BlockInfo{objectio.EmptyBlockInfo, changed, appendable, replaced, deletedLater},
+			[]types.Rowid{
+				types.NewRowid(&changed.BlockID, 1), types.NewRowid(&changed.BlockID, 3),
+				types.NewRowid(&deletedLater.BlockID, 4), types.NewRowid(&deletedLater.BlockID, 5),
+			}, []int{1, 3}},
+		{after, false, []objectio.BlockInfo{objectio.EmptyBlockInfo, changed, appendable, replacement},
+			[]types.Rowid{
+				types.NewRowid(&changed.BlockID, 1), types.NewRowid(&changed.BlockID, 2),
+				types.NewRowid(&replacement.BlockID, 4),
+			}, []int{1, 2}},
+	} {
+		scan := visibleStateSnapshotScan{pkIdx: 1, rowIDIdx: 0}
+		remaining, err := scan.filterSharedBlocks(boundary.ranges, shared, boundary.before)
+		require.NoError(t, err)
+		got := make([]objectio.BlockInfo, 0, remaining.DataCnt())
+		for i := range remaining.DataCnt() {
+			got = append(got, remaining.GetBlockInfo(i))
+		}
+		require.Equal(t, boundary.wantBlocks, got)
+
+		bat := makeVisibleStateBatch(t, mp, boundary.rowIDs, make([][2]int32, len(boundary.rowIDs)))
+		defer bat.Clean(mp)
+		var visited []int
+		require.NoError(t, h.forEachSnapshotRow(bat, &scan, func(row int) error {
+			visited = append(visited, row)
+			return nil
+		}))
+		require.Equal(t, boundary.wantRows, visited)
+	}
+
+	wantErr := errors.New("snapshot tombstones unavailable")
+	afterVisibility.err = wantErr
+	_, err = visibleStateSharedBlockRows(
+		t.Context(), before.GetBlockInfoSlice(), after.GetBlockInfoSlice(), beforeVisibility, afterVisibility,
+	)
+	require.ErrorIs(t, err, wantErr)
 }
 
 func TestVisibleStateChangesHandleRejectsInvalidRowIDs(t *testing.T) {
@@ -459,58 +721,77 @@ func TestVisibleStateChangesHandleNext(t *testing.T) {
 }
 
 func TestVisibleStateChangesHandleIgnoresCompactionRowIDRewrite(t *testing.T) {
-	mp := mpool.MustNewZeroNoFixed()
-	t.Cleanup(func() {
-		mpool.DeleteMPool(mp)
-	})
+	for _, mode := range []struct {
+		name    string
+		spooled bool
+	}{
+		{name: "streamed"},
+		{name: "spooled", spooled: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() {
+				mpool.DeleteMPool(mp)
+			})
 
-	h := newRetainedRowIDChangesHandle(mp)
-	h.end = types.BuildTS(20, 0)
+			h := newRetainedRowIDChangesHandle(mp)
+			h.end = types.BuildTS(20, 0)
 
-	beforeRowIDs := []types.Rowid{
-		types.BuildTestRowid(1, 1),
-		types.BuildTestRowid(1, 2),
-		types.BuildTestRowid(1, 4),
+			beforeRowIDs := []types.Rowid{
+				types.BuildTestRowid(1, 1),
+				types.BuildTestRowid(1, 2),
+				types.BuildTestRowid(1, 4),
+			}
+			before := makeVisibleStateBatch(t, mp, beforeRowIDs, [][2]int32{
+				{1, 10},
+				{2, 20},
+				{4, 40},
+			})
+			defer before.Clean(mp)
+			putVisibleStateBatch(t, h, before, &h.beforeScan)
+
+			afterRowIDs := []types.Rowid{
+				types.BuildTestRowid(2, 1),
+				types.BuildTestRowid(2, 2),
+				types.BuildTestRowid(2, 3),
+			}
+			after := makeVisibleStateBatch(t, mp, afterRowIDs, [][2]int32{
+				{1, 10}, // unchanged payload, rewritten physical rowid
+				{2, 21}, // update
+				{3, 30}, // insert
+			})
+			defer after.Clean(mp)
+			after.Vecs[2].GetNulls().Add(2)
+			h.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{after}}}
+			if mode.spooled {
+				h.afterSpool = newTestVisibleStateStore()
+				h.spoolWindowRows = int(h.coarseMaxRow)
+				_, err := h.loadVisibleRows(t.Context(), &h.afterScan, h.afterSpool)
+				require.NoError(t, err)
+			}
+			t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+			data, tombstone, hint, err := h.Next(context.Background(), mp)
+			require.NoError(t, err)
+			require.Equal(t, engine.ChangesHandle_Tail_done, hint)
+			require.NotNil(t, data)
+			require.NotNil(t, tombstone)
+			defer data.Clean(mp)
+			defer tombstone.Clean(mp)
+
+			require.Equal(t, []string{"__mo_rowid", "id", "v", objectio.DefaultCommitTS_Attr}, data.Attrs)
+			require.Equal(t, afterRowIDs[1:], vector.MustFixedColWithTypeCheck[types.Rowid](data.Vecs[0]))
+			require.Equal(t, []int32{2, 3}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
+			require.Equal(t, int32(21), vector.GetFixedAtNoTypeCheck[int32](data.Vecs[2], 0))
+			require.True(t, data.Vecs[2].IsNull(1))
+			require.Equal(t, []types.TS{h.end, h.end}, vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[3]))
+
+			require.Equal(t, []string{"__mo_rowid", objectio.TombstoneAttr_PK_Attr, objectio.DefaultCommitTS_Attr}, tombstone.Attrs)
+			require.Equal(t, []types.Rowid{beforeRowIDs[1], beforeRowIDs[2]}, vector.MustFixedColWithTypeCheck[types.Rowid](tombstone.Vecs[0]))
+			require.Equal(t, []int32{2, 4}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[1]))
+			require.Equal(t, []types.TS{h.end, h.end}, vector.MustFixedColWithTypeCheck[types.TS](tombstone.Vecs[2]))
+		})
 	}
-	before := makeVisibleStateBatch(t, mp, beforeRowIDs, [][2]int32{
-		{1, 10},
-		{2, 20},
-		{4, 40},
-	})
-	defer before.Clean(mp)
-	putVisibleStateBatch(t, h, before, &h.beforeScan)
-
-	afterRowIDs := []types.Rowid{
-		types.BuildTestRowid(2, 1),
-		types.BuildTestRowid(2, 2),
-		types.BuildTestRowid(2, 3),
-	}
-	after := makeVisibleStateBatch(t, mp, afterRowIDs, [][2]int32{
-		{1, 10}, // unchanged payload, rewritten physical rowid
-		{2, 21}, // update
-		{3, 30}, // insert
-	})
-	defer after.Clean(mp)
-	h.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{after}}}
-
-	data, tombstone, hint, err := h.Next(context.Background(), mp)
-	require.NoError(t, err)
-	require.Equal(t, engine.ChangesHandle_Tail_done, hint)
-	require.NotNil(t, data)
-	require.NotNil(t, tombstone)
-	defer data.Clean(mp)
-	defer tombstone.Clean(mp)
-
-	require.Equal(t, []string{"__mo_rowid", "id", "v", objectio.DefaultCommitTS_Attr}, data.Attrs)
-	require.Equal(t, afterRowIDs[1:], vector.MustFixedColWithTypeCheck[types.Rowid](data.Vecs[0]))
-	require.Equal(t, []int32{2, 3}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
-	require.Equal(t, []int32{21, 30}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[2]))
-	require.Equal(t, []types.TS{h.end, h.end}, vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[3]))
-
-	require.Equal(t, []string{"__mo_rowid", objectio.TombstoneAttr_PK_Attr, objectio.DefaultCommitTS_Attr}, tombstone.Attrs)
-	require.Equal(t, []types.Rowid{beforeRowIDs[1], beforeRowIDs[2]}, vector.MustFixedColWithTypeCheck[types.Rowid](tombstone.Vecs[0]))
-	require.Equal(t, []int32{2, 4}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[1]))
-	require.Equal(t, []types.TS{h.end, h.end}, vector.MustFixedColWithTypeCheck[types.TS](tombstone.Vecs[2]))
 }
 
 func TestVisibleStateChangesHandleProjectsHistoricalSchema(t *testing.T) {
@@ -575,7 +856,7 @@ func TestVisibleStateChangesHandleCloseNilMPoolAndTypedNilReader(t *testing.T) {
 	h := &VisibleStateChangesHandle{
 		mp:         nil,
 		beforeRows: newTestVisibleStateStore(),
-		currentAfter: func() *batch.Batch {
+		pendingAfter: func() *batch.Batch {
 			bat := batch.NewWithSize(1)
 			bat.SetAttributes([]string{"a"})
 			bat.Vecs[0] = vector.NewVec(types.T_int32.ToType())
@@ -587,7 +868,7 @@ func TestVisibleStateChangesHandleCloseNilMPoolAndTypedNilReader(t *testing.T) {
 	require.NotPanics(t, func() {
 		_ = h.Close()
 	})
-	require.Nil(t, h.currentAfter)
+	require.Nil(t, h.pendingAfter)
 	require.Nil(t, h.beforeRows)
 }
 
