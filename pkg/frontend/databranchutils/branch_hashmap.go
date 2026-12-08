@@ -68,6 +68,10 @@ type BranchHashmap interface {
 	// PopByEncodedKey removes rows using a pre-encoded key such as one obtained
 	// from ForEachShardParallel. It mirrors PopByVectors semantics.
 	PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error)
+	// PopByEncodedKeysStream removes rows matching pre-encoded keys. When
+	// removeAll is false each probe removes at most one row. The callback
+	// receives the probe index and a detached copy of the row.
+	PopByEncodedKeysStream(ctx context.Context, keys [][]byte, removeAll bool, fn func(int, []byte) error) error
 	// PopByEncodedKeyValue removes rows matching both the encoded key and encoded
 	// value. When removeAll is true it removes all matching rows, otherwise it
 	// removes a single row. It returns the number of rows removed.
@@ -650,20 +654,22 @@ func newEncodedProbes(keys [][]byte) []keyProbe {
 	return probes
 }
 
-func (bh *branchHashmap) popEncodedKeysStream(
-	ctx context.Context, keys [][]byte, fn func(int, []byte) error,
+func (bh *branchHashmap) PopByEncodedKeysStream(
+	ctx context.Context, keys [][]byte, removeAll bool, fn func(int, []byte) error,
 ) error {
 	probes := newEncodedProbes(keys)
 	for i := range probes {
-		probes[i].plan = newRemovalPlan(true)
+		probes[i].plan = newRemovalPlan(removeAll)
 	}
 	probesByShard, err := bh.groupEncodedProbes(probes)
 	if err != nil {
 		return err
 	}
-	_, err = bh.popProbesStream(ctx, probesByShard, true, func(idx int, _, row []byte) error {
-		return fn(idx, row)
-	})
+	var visit func(int, []byte, []byte) error
+	if fn != nil {
+		visit = func(idx int, _, row []byte) error { return fn(idx, row) }
+	}
+	_, err = bh.popProbesStream(ctx, probesByShard, removeAll, visit)
 	return err
 }
 

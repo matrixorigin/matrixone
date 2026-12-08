@@ -446,6 +446,16 @@ func TestCheckConflictAndAppendToBat(t *testing.T) {
 }
 
 func TestDiffDataHelper_Basic(t *testing.T) {
+	t.Run("in memory", func(t *testing.T) {
+		testDiffDataHelperBasic(t, false)
+	})
+	t.Run("spilled destination", func(t *testing.T) {
+		testDiffDataHelperBasic(t, true)
+	})
+}
+
+func testDiffDataHelperBasic(t *testing.T, spillBase bool) {
+	t.Helper()
 	ses := newValidateSession(t)
 	mp := ses.proc.Mp()
 	ctrl := gomock.NewController(t)
@@ -463,6 +473,18 @@ func TestDiffDataHelper_Basic(t *testing.T) {
 	defer func() {
 		require.NoError(t, tarHashmap.Close())
 	}()
+	var baseOptions []databranchutils.BranchHashmapOption
+	if spillBase {
+		allocator := &branchHashmapAllocator{
+			upstream: &trackingHashmapAllocator{},
+			throttler: rscthrottler.NewMemThrottler(t.Name(), 1,
+				rscthrottler.WithConstLimit(1), rscthrottler.WithMemorySampleForTesting(1, 0)),
+		}
+		baseOptions = append(baseOptions,
+			databranchutils.WithBranchHashmapAllocator(allocator),
+			databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+		)
+	}
 	baseHashmap := buildTestBranchHashmap(
 		t, mp, tblStuff.def.colTypes,
 		[][]any{
@@ -470,10 +492,12 @@ func TestDiffDataHelper_Basic(t *testing.T) {
 			{int64(3), "old", "h4"},
 			{int64(4), "base-only", "h5"},
 		},
+		baseOptions...,
 	)
 	defer func() {
 		require.NoError(t, baseHashmap.Close())
 	}()
+	require.Equal(t, !spillBase, baseHashmap.CanProbeInMemory())
 
 	got := make(map[string][][]any)
 	var mu sync.Mutex
@@ -1074,6 +1098,12 @@ func (h *closeTrackingBranchHashmap) PopByEncodedKey(_ []byte, _ bool) (databran
 	return databranchutils.GetResult{}, nil
 }
 
+func (h *closeTrackingBranchHashmap) PopByEncodedKeysStream(
+	_ context.Context, _ [][]byte, _ bool, _ func(int, []byte) error,
+) error {
+	return nil
+}
+
 func (h *closeTrackingBranchHashmap) PopByEncodedKeyValue(_ []byte, _ []byte, _ bool) (int, error) {
 	return 0, nil
 }
@@ -1574,6 +1604,7 @@ func buildTestBranchHashmap(
 	mp *mpool.MPool,
 	colTypes []types.Type,
 	rows [][]any,
+	options ...databranchutils.BranchHashmapOption,
 ) databranchutils.BranchHashmap {
 	t.Helper()
 
@@ -1589,7 +1620,8 @@ func buildTestBranchHashmap(
 		}
 	}
 
-	hm, err := databranchutils.NewBranchHashmap(databranchutils.WithBranchHashmapShardCount(1))
+	options = append([]databranchutils.BranchHashmapOption{databranchutils.WithBranchHashmapShardCount(1)}, options...)
+	hm, err := databranchutils.NewBranchHashmap(options...)
 	require.NoError(t, err)
 	require.NoError(t, hm.PutByVectors(vecs, []int{0}))
 	return hm
