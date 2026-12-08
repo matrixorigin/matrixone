@@ -299,3 +299,6 @@ replace (
 )
 
 replace github.com/unum-cloud/usearch/golang => github.com/cpegeric/usearch/golang v0.0.0-20261026183644-b1f5768c8466
+
+// Backport the Compact Thrift boolean field fix while preserving the v0.25.1 writer.
+replace github.com/parquet-go/parquet-go => github.com/iamlinjunhong/parquet-go v0.25.2-0.20261207103733-6df8f08653c6
