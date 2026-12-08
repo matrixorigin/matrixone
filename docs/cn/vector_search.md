@@ -30,9 +30,10 @@ BY RANK WITH OPTION 'mode=auto';
 的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
 
 IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
-用 `iterative`，运行时先统计通过过滤的索引条目数，不超过 `vector_auto_exact_rows`
-（默认 100）行时一次扫描全部列表做精确搜索，否则按索引轮次搜索；其他过滤条件在规划时按估算选择率：
-估算行数不超过 `vector_auto_exact_rows` 时精确扫描（`force`），其余 `iterative`。有过滤条件时 `auto` 不使用 `post`。
+用 `iterative`，运行时先选出通过过滤的索引条目；精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
+一次扫描全部列表做精确搜索，否则按索引轮次搜索，每轮列表扩展到通过过滤的条目达到
+`ivf_candidate_factor`（默认 4）倍本轮行数上限；其他过滤条件用 `iterative`，表行数少于 `LIMIT × 2`
+时精确扫描（`force`）。有过滤条件时 `auto` 不使用 `post`。
 过滤条件只涉及 INCLUDE 列和主键时，`pre` 和 `iterative` 也先一次性选出通过过滤的索引条目再搜索；
 `pre` 只搜索 `nprobe` 个列表一次，`iterative` 每轮扩展列表直到其中通过过滤的条目达到本轮行数上限。
 `enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。

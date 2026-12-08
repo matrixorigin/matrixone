@@ -891,10 +891,6 @@ func TestIvfflatSearchExactAllListsReadsEveryList(t *testing.T) {
 	require.True(t, cursor.Exhausted)
 }
 
-// With AutoExact, the first round counts the entries that pass the pushed-down filters,
-// reading no vector column, then searches every list exactly when the count is at most
-// ExactRows, runs the index rounds otherwise, and returns no rows for a
-// count of 0 without searching.
 // selectEntry is one entries row of a selectingScanner: its centroid, primary key and
 // vector, and whether it passes the filters.
 type selectEntry struct {
@@ -1077,12 +1073,25 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		{entry(30, 7, 0.5, true), entry(10, 8, 1, true), entry(30, 9, 1.5, false), entry(10, 10, 2, true)},
 	}
 	memory := []selectEntry{entry(20, 11, 0.1, true), entry(40, 12, 0.2, true)}
+	// Passing rows per list: 10 → 4 (blocks 0 and 1), 20 → 3 (block 0 and memory),
+	// 30 → 1 (block 1), 40 → 1 (memory).
+	ranked := []int64{10, 20, 30, 40}
+	k := func(ids ...int64) []any {
+		out := make([]any, len(ids))
+		for i, id := range ids {
+			out[i] = id
+		}
+		return out
+	}
 	for _, tc := range []struct {
 		name      string
 		blocks    [][]selectEntry
 		memory    []selectEntry
-		exactRows uint64
-		extend    bool
+		ranked    []int64
+		decide    bool   // DecideExact
+		blocksMin int64  // ExactBlocks
+		extend    bool   // ExtendLists
+		factor    uint64 // CandidateFactor
 		limit     uint
 		count     uint64
 		exact     bool
@@ -1093,18 +1102,26 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		// selection
 		searches [][4]uint64
 	}{
-		{"few entries search every list", blocks, memory, 10, true, 6, 9, true, true, 4,
-			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}, [][4]uint64{{9, 2, 9, 6}}},
-		// The probed list 10 holds 4 passing rows, fewer than the limit 6; list 20 adds 3.
-		{"many entries extend the probed lists to the limit", blocks, memory, 1, true, 6, 9, false, false, 2,
-			[]any{int64(11), int64(8), int64(1), int64(10), int64(3), int64(4)}, [][4]uint64{{7, 2, 7, 6}}},
-		{"lists that need every list search every list", blocks, memory, 1, true, 9, 9, false, true, 4,
-			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10), int64(3), int64(4), int64(6)},
-			[][4]uint64{{9, 2, 9, 9}}},
+		// Lists 10 and 20 hold the 6 rows and read blocks 0 and 1, all the blocks.
+		{"exact reads no more blocks than the lists", blocks, memory, ranked, true, 0, true, 1, 6, 9, true, true, 4,
+			k(11, 12, 7, 8, 1, 10), [][4]uint64{{9, 2, 9, 6}}},
+		// List 30 holds the 1 row and reads block 1 only.
+		{"lists that read fewer blocks than exact", blocks, memory, []int64{30, 10, 20, 40}, true, 0, true, 1, 1, 9, false, false, 1,
+			k(7), [][4]uint64{{1, 1, 1, 1}}},
+		// The same lists, with vector_auto_exact_blocks 2: exact reads 2 blocks.
+		{"exact within the exact blocks", blocks, memory, []int64{30, 10, 20, 40}, true, 2, true, 1, 1, 9, true, true, 4,
+			k(11), [][4]uint64{{9, 2, 9, 1}}},
+		// List 10 alone holds the limit 3; a factor of 2 needs 6 rows, so list 20 is added.
+		{"factor 1 searches the lists that hold the limit", blocks, memory, ranked, false, 0, true, 1, 3, 9, false, false, 1,
+			k(8, 1, 10), [][4]uint64{{4, 2, 4, 3}}},
+		{"factor 2 searches the lists that hold twice the limit", blocks, memory, ranked, false, 0, true, 2, 3, 9, false, false, 2,
+			k(11, 8, 1), [][4]uint64{{7, 2, 7, 3}}},
+		{"lists that need every list search every list", blocks, memory, ranked, true, 0, true, 1, 9, 9, false, true, 4,
+			k(11, 12, 7, 8, 1, 10, 3, 4, 6), [][4]uint64{{9, 2, 9, 9}}},
 		// Without extend (pre), the round searches its probed list 10 only.
-		{"pre searches its probed list", blocks, memory, 1, false, 6, 9, false, false, 1,
-			[]any{int64(8), int64(1), int64(10), int64(3)}, [][4]uint64{{4, 2, 4, 4}}},
-		{"no entries return no rows", nil, nil, 10, true, 6, 0, false, true, 4, []any{}, nil},
+		{"pre searches its probed list", blocks, memory, ranked, false, 0, false, 1, 6, 9, false, false, 1,
+			k(8, 1, 10, 3), [][4]uint64{{4, 2, 4, 4}}},
+		{"no entries return no rows", nil, nil, ranked, true, 0, true, 1, 6, 0, false, true, 4, []any{}, nil},
 	} {
 		for _, threads := range []int64{1, 2} {
 			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
@@ -1125,8 +1142,9 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
 				tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1",
 					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
-				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40}}
-				auto := &vectorindex.IvfFilterSelection{ExactRows: tc.exactRows, ExtendLists: tc.extend}
+				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: tc.ranked}
+				auto := &vectorindex.IvfFilterSelection{ExtendLists: tc.extend, CandidateFactor: tc.factor,
+					DecideExact: tc.decide, ExactBlocks: tc.blocksMin}
 				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 				keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
@@ -1211,7 +1229,7 @@ func TestIvfflatSelectionMemoryAdmission(t *testing.T) {
 		idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
 		idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
 		tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1", IncludeColumns: []string{"category"}, ThreadsSearch: 1}
-		auto := &vectorindex.IvfFilterSelection{ExactRows: 10, ExtendLists: true}
+		auto := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1, DecideExact: true}
 		idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 		_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 			Limit: 1, Probe: 1, SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10}},

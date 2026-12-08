@@ -876,7 +876,6 @@ func (idx *IvfflatSearchIndex[T]) Search(
 					searchAllLists(cursor)
 					return []any{}, []float64{}, nil
 				}
-				auto.Exact = selection.count <= auto.ExactRows
 			}
 		}
 		var selection *entrySelection
@@ -895,8 +894,8 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		var sql string
 		var res executor.Result
 		if selection != nil {
-			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, cursor, exactAllLists,
-				rt.FilterSelection.ExtendLists, includeCols, roundLimit)
+			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, rt.FilterSelection,
+				cursor, exactAllLists, includeCols, roundLimit)
 		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
 			if exactAllLists {

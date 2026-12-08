@@ -561,8 +561,10 @@ func searchPlanReader[T types.RealNumbers](
 	if r.opts.Select && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
 		r.req.Identity.PartitionCount <= 1 && (r.generation == nil || r.generation.parallelism == 1) {
 		selection = &vectorindex.IvfFilterSelection{
-			ExactRows:   uint64(max(r.opts.ExactRows, 0)),
-			ExtendLists: r.opts.ExtendLists,
+			ExtendLists:     r.opts.ExtendLists,
+			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
+			DecideExact:     r.opts.DecideExact,
+			ExactBlocks:     max(r.opts.ExactBlocks, 0),
 		}
 		defer selection.Release()
 	}

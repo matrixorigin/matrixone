@@ -309,14 +309,29 @@ func (sel *entrySelection) extendLists(cursor *vectorindex.IvfSearchCursor, need
 	return cursor.RankedCentroidIDs[start:end], start == 0 && end >= total
 }
 
+// blocksOf returns the number of blocks of sel that hold a passing row of the lists probed.
+func (sel *entrySelection) blocksOf(probed map[int64]struct{}) int {
+	n := 0
+	for _, block := range sel.blocks {
+		for _, r := range block.lists {
+			if _, ok := probed[r.centroid]; ok {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
 // searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
 // returns them. With allLists it searches every list. Otherwise it searches the lists
-// of cursor's round, with extend extended until they hold at least limit passing rows;
-// when they cover every list, it searches every list.
+// of cursor's round, extended as req asks; it searches every list instead when they
+// cover every list, or when req decides exact and every list reads no more blocks than
+// the lists, or than req.ExactBlocks.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
-	query []T, sel *entrySelection, cursor *vectorindex.IvfSearchCursor, allLists, extend bool,
-	includeCols []string, limit uint,
+	query []T, sel *entrySelection, req *vectorindex.IvfFilterSelection,
+	cursor *vectorindex.IvfSearchCursor, allLists bool, includeCols []string, limit uint,
 ) (executor.Result, error) {
 	mp := sqlproc.Proc.Mp()
 	res := executor.Result{Mp: mp}
@@ -354,8 +369,8 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	var probed map[int64]struct{}
 	if !allLists {
 		need := uint64(0)
-		if extend {
-			need = uint64(limit)
+		if req.ExtendLists {
+			need = max(req.CandidateFactor, 1) * uint64(limit)
 		}
 		ids, all := sel.extendLists(cursor, need)
 		if all {
@@ -365,6 +380,11 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 			for _, id := range ids {
 				probed[id] = struct{}{}
 				stats.selectedRows += sel.listCounts[id]
+			}
+		}
+		if !allLists && req.DecideExact && cursor.Round == 1 {
+			if req.Exact = int64(len(sel.blocks)) <= max(int64(sel.blocksOf(probed)), req.ExactBlocks); req.Exact {
+				allLists, probed = true, nil
 			}
 		}
 	}

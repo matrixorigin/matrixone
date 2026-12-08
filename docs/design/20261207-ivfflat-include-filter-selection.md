@@ -40,10 +40,13 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
   nothing to deduplicate.
 - 2026-12-07: `post` and `pre` keep their exact meaning. Only `auto` and the default decide from
   the selectivity.
-- 2026-12-08: the exact search runs when the runtime count is at most `vector_auto_exact_rows`
-  (default 100), replacing `vector_auto_exact_selectivity` (a share of the table's rows). The
-  planner's estimate is not used for INCLUDE filters; for other filters, the plan-time choice
-  compares the estimated rows with the same variable.
+- 2026-12-08: the exact search runs when it reads no more blocks than the lists the first round
+  chose, or than `vector_auto_exact_blocks` (default 0), replacing
+  `vector_auto_exact_selectivity` (a share of the table's rows). The exact
+  search's cost follows the blocks that hold a passing row, not the rows. The planner's
+  estimate is not used.
+- 2026-12-08: step 2 extends a round's lists until they hold `ivf_candidate_factor` (default 4) ×
+  the round's row limit of passing rows, so the round scores more candidates than it returns.
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
   its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
   filter, `auto` runs the index search over the selection or the exact search, never `post`.
@@ -93,10 +96,11 @@ counts the passing rows of each list, flushed and unflushed.
 ### Decision
 
 - A count of 0 returns no rows.
-- A count of at most `vector_auto_exact_rows` (default 100) takes the exact search. The
-  threshold is a row count, not a share of the table: the exact search reads every block that
-  holds a passing row, so its cost follows the blocks touched, while the index search's step 2
-  already gives each round enough passing rows.
+- In the first round of `auto`, after step 2 chooses the round's lists: the exact search runs
+  when the blocks that hold a passing row are no more than the blocks that hold a passing row
+  of the chosen lists, or than `vector_auto_exact_blocks` (default 0). A block read decodes the
+  block's whole vector column, so the exact search then costs no more reads, or the reads the
+  session allows, and returns the exact rows.
 - Otherwise the index search runs.
 
 ### Rounds: steps 2 and 3
@@ -107,8 +111,9 @@ exact search is one round over every list.
 **Step 2: choose the lists and the rows (no reads).**
 - The round starts with its probed lists, the next ones in rank order (at least `probe` lists
   in the first round).
-- It adds the following lists in rank order until the round's lists hold at least the round's
-  row limit of passing rows, from the per-list counts. A list with no passing row adds nothing.
+- `iterative` and `auto` add the following lists in rank order until the round's lists hold at
+  least `ivf_candidate_factor` × the round's row limit of passing rows, from the per-list
+  counts. A list with no passing row adds nothing. `pre` searches its `probe` lists once.
 - When that takes every list, the round is the exact search.
 - For each block that holds a run of a chosen list, the rows to read are a bitmap operation
   over at most 8192 bits:
@@ -188,7 +193,8 @@ rows in 64 blocks decoded 1.59 GB for 300 KB of vectors (about 80 ms warm). The 
 already uses the storage vector Top-N, which decodes only the chunks of selected rows when the
 column is chunked; TN flush and merge do not write chunked columns, and vector columns barely
 compress (0.98). Chunked or uncompressed vector columns are a storage change, to investigate
-separately. Until then `vector_auto_exact_rows` stays small.
+separately. Until then the exact search runs only when it reads no more blocks than the index
+search.
 
 ## Memory admission
 

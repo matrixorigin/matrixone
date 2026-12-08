@@ -916,21 +916,20 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		autoDefault int8
 		filter      string  // "", "category" (INCLUDE), "note" (not INCLUDE) or "distance"
 		selectivity float64 // of a table of 1e6 rows
-		exactRows   int64   // vector_auto_exact_rows
+		factor      int64   // ivf_candidate_factor
 		want        string  // "post", "pre", "iterative" or "force"
 	}{
-		{"no filter", "auto", 0, "", 0.00005, 100, "post"},
-		{"distance range only", "auto", 0, "distance", 0.00005, 100, "post"},
-		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.00005, 100, "iterative"},
-		{"INCLUDE filter, session exact rows", "auto", 0, "category", 0.9, 1000, "iterative"},
-		{"other filter above the exact rows", "auto", 0, "note", 0.005, 100, "iterative"},
-		{"other filter at most the exact rows", "auto", 0, "note", 0.00005, 100, "force"},
-		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 100, "iterative"},
-		{"other filter, session exact rows", "auto", 0, "note", 0.25, 300000, "force"},
-		{"default runs auto", "", 1, "category", 0.25, 100, "iterative"},
-		{"default without auto", "", 0, "category", 0.25, 100, "post"},
-		{"pre selects once and searches its lists", "pre", 0, "category", 0.25, 100, "pre"},
-		{"iterative selects once and extends its lists", "iterative", 0, "category", 0.25, 100, "iterative"},
+		{"no filter", "auto", 0, "", 0.00005, 4, "post"},
+		{"distance range only", "auto", 0, "distance", 0.00005, 4, "post"},
+		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.00005, 4, "iterative"},
+		{"INCLUDE filter, session candidate factor", "auto", 0, "category", 0.9, 8, "iterative"},
+		{"other filter, few estimated rows", "auto", 0, "note", 0.00005, 4, "iterative"},
+		{"other filter at 25%", "auto", 0, "note", 0.25, 4, "iterative"},
+		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 4, "iterative"},
+		{"default runs auto", "", 1, "category", 0.25, 4, "iterative"},
+		{"default without auto", "", 0, "category", 0.25, 4, "post"},
+		{"pre selects once and searches its lists", "pre", 0, "category", 0.25, 4, "pre"},
+		{"iterative selects once and extends its lists", "iterative", 0, "category", 0.25, 4, "iterative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, ctx, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
@@ -940,8 +939,10 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				switch varName {
 				case "enable_vector_auto_mode_by_default":
 					return tc.autoDefault, nil
-				case "vector_auto_exact_rows":
-					return tc.exactRows, nil
+				case "ivf_candidate_factor":
+					return tc.factor, nil
+				case "vector_auto_exact_blocks":
+					return int64(7), nil
 				}
 				return resolve(varName, isSystem, isGlobal)
 			}
@@ -1033,10 +1034,16 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				require.NotEmpty(t, search.IndexSearchScan.PreFilters)
 				require.True(t, opts.Select)
 				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
-				if tc.mode == "auto" || tc.autoDefault == 1 {
-					require.Equal(t, tc.exactRows, opts.ExactRows)
+				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
+				if opts.DecideExact {
+					require.Equal(t, int64(7), opts.ExactBlocks)
 				} else {
-					require.Zero(t, opts.ExactRows)
+					require.Zero(t, opts.ExactBlocks)
+				}
+				if tc.want == "iterative" {
+					require.Equal(t, tc.factor, opts.CandidateFactor)
+				} else {
+					require.Zero(t, opts.CandidateFactor)
 				}
 			} else {
 				require.False(t, opts.Select)

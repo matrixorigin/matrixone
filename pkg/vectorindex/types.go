@@ -318,11 +318,15 @@ type IndexConfig struct {
 
 // IvfFilterSelection asks an IVF-Flat search to select the entries that pass its
 // pushed-down filters once, before the first round, and to search that selection in every
-// round. The search searches every list exactly when Count is at most ExactRows, and with
-// ExtendLists extends each round's lists until they hold the round's row limit.
+// round. With ExtendLists, each round's lists are extended until they hold
+// CandidateFactor × the round's row limit passing entries. With DecideExact, the first
+// round searches every list exactly when that reads no more blocks than its lists, or than
+// ExactBlocks.
 type IvfFilterSelection struct {
-	ExactRows   uint64
-	ExtendLists bool
+	ExtendLists     bool
+	CandidateFactor uint64
+	DecideExact     bool
+	ExactBlocks     int64
 	// Decided is set once the first round counted; Counted is false when the filters
 	// could not be counted, and the search runs its rounds.
 	Decided bool

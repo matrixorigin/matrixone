@@ -38,12 +38,15 @@ type ScanOptions struct {
 	Iterative     bool  `json:"iterative,omitempty"`
 	ThreadsSearch int64 `json:"threads_search,omitempty"`
 	// Select asks the search to select the entries that pass its pushed-down filters
-	// before the first round and to search that selection in every round, every list
-	// exactly when they are at most ExactRows. ExtendLists extends each round's lists
-	// until they hold the round's row limit.
-	Select      bool  `json:"select,omitempty"`
-	ExactRows   int64 `json:"exact_rows,omitempty"`
-	ExtendLists bool  `json:"extend_lists,omitempty"`
+	// before the first round and to search that selection in every round. ExtendLists
+	// extends each round's lists until they hold CandidateFactor × the round's row limit
+	// passing entries. DecideExact searches every list exactly in the first round when
+	// that reads no more blocks than the round's lists, or than ExactBlocks.
+	Select          bool  `json:"select,omitempty"`
+	ExtendLists     bool  `json:"extend_lists,omitempty"`
+	CandidateFactor int64 `json:"candidate_factor,omitempty"`
+	DecideExact     bool  `json:"decide_exact,omitempty"`
+	ExactBlocks     int64 `json:"exact_blocks,omitempty"`
 }
 
 // EncodeScanOptions returns the algo_options bytes of opts.
