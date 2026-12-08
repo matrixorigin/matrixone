@@ -93,6 +93,11 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 		shared[i] = repeatableArguments(aggs[i].argExpressions, repeatable)
 		derives = derives || avgFromSumOf(aggs, i, shared[i])
 	}
+	// Without a derived AVG, the run has no count the list lacks, so counts
+	// that cannot share in the list cannot share in the run either.
+	if !derives && !countsShare(aggs) {
+		return asIs
+	}
 	derived := GroupAggregates{
 		Run:       make([]AggFuncExecExpression, 0, len(aggs)+1),
 		outputs:   make([]groupOutput, len(aggs)),
@@ -139,19 +144,10 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 // declaration that does not hold, as on the outer side of a join, costs time
 // but not correctness.
 func (p *GroupAggregates) shareCounts() bool {
-	rows, counts := -1, 0
-	for i := range p.Run {
-		switch agg := &p.Run[i]; {
-		case agg.extraConfig != nil || agg.isDistinct:
-		case agg.aggID == AggIdOfCountStar && rows < 0:
-			rows = i
-		case sharesCount(agg):
-			counts++
-		}
-	}
-	if counts == 0 || counts == 1 && rows < 0 {
+	if !countsShare(p.Run) {
 		return false
 	}
+	rows := countStarOf(p.Run)
 	for i := range p.Run {
 		if agg := &p.Run[i]; sharesCount(agg) {
 			if rows < 0 {
@@ -166,6 +162,28 @@ func (p *GroupAggregates) shareCounts() bool {
 	}
 	p.rows = rows
 	return true
+}
+
+// countsShare reports whether aggs has counts to share: two or more COUNT(x)
+// that shareCounts takes, or one beside a COUNT(*).
+func countsShare(aggs []AggFuncExecExpression) bool {
+	counts := 0
+	for i := range aggs {
+		if sharesCount(&aggs[i]) {
+			counts++
+		}
+	}
+	return counts > 1 || counts == 1 && countStarOf(aggs) >= 0
+}
+
+// countStarOf returns the first plain COUNT(*) of aggs, or -1.
+func countStarOf(aggs []AggFuncExecExpression) int {
+	for i := range aggs {
+		if agg := &aggs[i]; agg.aggID == AggIdOfCountStar && agg.extraConfig == nil && !agg.isDistinct {
+			return i
+		}
+	}
+	return -1
 }
 
 // sharesCount reports whether agg is a COUNT(x) that shareCounts turns into a

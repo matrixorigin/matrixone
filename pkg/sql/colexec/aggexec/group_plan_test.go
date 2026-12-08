@@ -468,3 +468,34 @@ func TestRunPartialsRejectsWhatItCannotMap(t *testing.T) {
 		require.Nil(t, v)
 	}
 }
+
+// TestPlanGroupAggregatesAsItIsAllocatesNothing: a list with nothing to
+// derive and no counts to share runs as it is, and planning it allocates
+// nothing, as before counts were shared.
+func TestPlanGroupAggregatesAsItIsAllocatesNothing(t *testing.T) {
+	typ := types.New(types.T_decimal64, 15, 2)
+	nullable := func(id int64, column int) AggFuncExecExpression {
+		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+	}
+	notNull := func(id int64, column int) AggFuncExecExpression {
+		return MakeAggFunctionExpression(id, false, groupPlanNotNull(groupPlanColumn(column, typ)), nil)
+	}
+	for _, tc := range []struct {
+		name string
+		aggs []AggFuncExecExpression
+	}{
+		{"one count", []AggFuncExecExpression{notNull(AggIdOfCountColumn, 0)}},
+		{"count star", []AggFuncExecExpression{notNull(AggIdOfCountStar, 0)}},
+		{"counts that may be null beside count star", []AggFuncExecExpression{
+			nullable(AggIdOfCountStar, 0), nullable(AggIdOfCountColumn, 1), nullable(AggIdOfCountColumn, 2),
+		}},
+		{"sum and min", []AggFuncExecExpression{notNull(AggIdOfSum, 0), notNull(AggIdOfMin, 1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, PlanGroupAggregates(tc.aggs, groupPlanRepeatable).Derived())
+			require.Zero(t, testing.AllocsPerRun(100, func() {
+				_ = PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
+			}))
+		})
+	}
+}
