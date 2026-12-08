@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -32,6 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -71,7 +74,15 @@ func TestAdmitViewSurfaceQueryShowAndInfoSchema(t *testing.T) {
 				return nil, *p
 			}
 			if strings.Contains(sql, "__mo_visible_tables") {
-				return newSingleInt64ResultSet(1, allowShow.Load()), nil
+				mrs := &MysqlResultSet{}
+				col := &MysqlColumn{}
+				col.SetName("relname")
+				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				mrs.AddColumn(col)
+				if allowShow.Load() {
+					mrs.AddRow([]any{"v1"})
+				}
+				return mrs, nil
 			}
 			if strings.Contains(sql, "mo_catalog.mo_role_privs") || strings.Contains(sql, "mo_role_grant") {
 				if allowSelect.Load() && strings.Contains(sql, "mo_role_privs") {
@@ -105,20 +116,26 @@ func TestAdmitViewSurfaceQueryShowAndInfoSchema(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, ViewAdmissionDenied, outcome)
 
-	// Revoked visibility: SHOW denied, I_S returns Invisible (not error).
+	// Revoked visibility in a new statement epoch: SHOW denied, I_S returns Invisible (not error).
 	allowShow.Store(false)
-	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v1", nil)
+	ctxRevoked, epochRevoked := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epochRevoked.end()
+	pinEpochSnapshot(epochRevoked, eng)
+	outcome, err = AdmitViewSurface(ctxRevoked, ses, ViewAdmissionSurfaceShow, "app", "v1", nil)
 	require.Error(t, err)
 	require.Equal(t, ViewAdmissionDenied, outcome)
 
-	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	outcome, err = AdmitViewSurface(ctxRevoked, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionInvisible, outcome)
 
 	// Catalog/RPC error during I_S admission must stay fatal, never Invisible.
 	var catalogErr error = moerr.NewInternalErrorNoCtx("catalog timeout")
 	injectErr.Store(&catalogErr)
-	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	ctxErr, epochErr := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epochErr.end()
+	pinEpochSnapshot(epochErr, eng)
+	outcome, err = AdmitViewSurface(ctxErr, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
 	require.ErrorContains(t, err, "catalog timeout")
 	require.Equal(t, ViewAdmissionDenied, outcome)
 	injectErr.Store(nil)
@@ -338,11 +355,65 @@ func TestCrossAccountSnapshotAndSubscriptionAdmissionBoundaries(t *testing.T) {
 	require.True(t, subscriptionCoversTable(&plan.SubscriptionMeta{Tables: "t1, V1 ,t2"}, "v1"))
 	require.False(t, subscriptionCoversTable(&plan.SubscriptionMeta{Tables: "t1,t2"}, "v1"))
 	require.False(t, subscriptionCoversTable(nil, "v1"))
-	require.True(t, isSubscriptionDenialErr(moerr.NewNoDB(t.Context())))
-	require.True(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("there is no publication pub1")))
-	require.True(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("there is no subscription for database sub1")))
-	require.False(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("publication catalog rpc timeout")))
-	require.False(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("subscription metadata network timeout")))
+	require.False(t, isConfirmedSubscriptionAbsenceErr(moerr.NewNoDB(t.Context())))
+	require.True(t, isConfirmedSubscriptionAbsenceErr(moerr.NewInternalErrorNoCtx("there is no publication pub1")))
+	require.True(t, isConfirmedSubscriptionAbsenceErr(moerr.NewInternalErrorNoCtx("there is no subscription for database sub1")))
+	require.False(t, isConfirmedSubscriptionAbsenceErr(moerr.NewInternalErrorNoCtx("publication catalog rpc timeout")))
+	require.False(t, isConfirmedSubscriptionAbsenceErr(moerr.NewInternalErrorNoCtx("subscription metadata network timeout")))
+}
+
+func TestAdmitViewSurfaceReusesDatabaseWorkWithinEpoch(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+
+	var dbQueries atomic.Int32
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "__mo_visible_tables") {
+				dbQueries.Add(1)
+				mrs := &MysqlResultSet{}
+				col := &MysqlColumn{}
+				col.SetName("relname")
+				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				mrs.AddColumn(col)
+				mrs.AddRow([]any{"v1"})
+				mrs.AddRow([]any{"v3"})
+				return mrs, nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	out, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v2", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionInvisible, out)
+
+	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v3", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	require.Equal(t, int32(1), dbQueries.Load())
 }
 
 func TestIsSystemVisibleMetadataDatabase(t *testing.T) {
@@ -365,4 +436,178 @@ func TestIsSystemVisibleMetadataDatabase(t *testing.T) {
 	require.True(t, isSystemVisibleMetadataDatabase("mo_catalog", ses))
 	require.True(t, isSystemVisibleMetadataDatabase("system_metrics", ses))
 	require.False(t, isSystemVisibleMetadataDatabase("custom_db", ses))
+}
+
+type stubSubscriptionEngine struct {
+	engine.Engine
+	dbFn func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error)
+}
+
+func (e *stubSubscriptionEngine) Database(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+	return e.dbFn(ctx, name, txn)
+}
+
+type stubNonSubDatabase struct {
+	engine.Database
+}
+
+func (d *stubNonSubDatabase) IsSubscription(context.Context) bool {
+	return false
+}
+
+type stubTxnOperator struct {
+	client.TxnOperator
+}
+
+func (*stubTxnOperator) SetFootPrints(int, bool) {}
+
+type commitFailExecWrapper struct {
+	*backgroundExecTest
+	commitErr *atomic.Pointer[error]
+}
+
+func (w *commitFailExecWrapper) Exec(ctx context.Context, sql string) error {
+	if strings.EqualFold(strings.TrimSpace(sql), "commit;") {
+		if p := w.commitErr.Load(); p != nil {
+			return *p
+		}
+	}
+	return w.backgroundExecTest.Exec(ctx, sql)
+}
+
+func TestCheckSubscriptionShowCoverageRetainsOperationalAndFinishErrors(t *testing.T) {
+	ses, _, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+
+	var dbFn func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error)
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			return dbFn(ctx, name, txn)
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	var commitErr atomic.Pointer[error]
+	wrapper := &commitFailExecWrapper{
+		backgroundExecTest: bh,
+		commitErr:          &commitErr,
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	// Operational Database lookup failure (including ErrNoDB) must not be masked as absence.
+	dbFn = func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+		return nil, moerr.NewNoDB(ctx)
+	}
+	covered, err := checkSubscriptionShowCoverage(t.Context(), ses, "sub_db", "v1")
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDB))
+	require.False(t, covered)
+
+	// Confirmed absence (OkExpectedEOB / ErrBadDB) returns (false, nil).
+	dbFn = func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+		return nil, moerr.NewBadDB(ctx, name)
+	}
+	covered, err = checkSubscriptionShowCoverage(t.Context(), ses, "sub_db", "v1")
+	require.NoError(t, err)
+	require.False(t, covered)
+
+	// finishTxn error on commit must propagate rather than being silently dropped.
+	dbFn = func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+		return &stubNonSubDatabase{}, nil
+	}
+	var ce error = moerr.NewInternalErrorNoCtx("commit rpc failure")
+	commitErr.Store(&ce)
+	covered, err = checkSubscriptionShowCoverage(t.Context(), ses, "app", "v1")
+	require.ErrorContains(t, err, "commit rpc failure")
+	require.False(t, covered)
+}
+
+type stubLocalViewDatabase struct {
+	engine.Database
+	relFn func(ctx context.Context, name string, proc any) (engine.Relation, error)
+}
+
+func (d *stubLocalViewDatabase) IsSubscription(context.Context) bool { return false }
+func (d *stubLocalViewDatabase) Relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
+	return d.relFn(ctx, name, proc)
+}
+
+type stubLocalViewRelation struct {
+	engine.Relation
+}
+
+func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
+	ses, _, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			if name == "app" {
+				return &stubLocalViewDatabase{
+					relFn: func(ctx context.Context, relName string, _ any) (engine.Relation, error) {
+						if relName == "v_uncommitted" {
+							return &stubLocalViewRelation{}, nil
+						}
+						return nil, moerr.NewNoSuchTable(ctx, name, relName)
+					},
+				}, nil
+			}
+			return nil, moerr.NewBadDB(ctx, name)
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	var allowDBShow atomic.Bool
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "__mo_visible_tables") {
+				mrs := &MysqlResultSet{}
+				col := &MysqlColumn{}
+				col.SetName("relname")
+				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				mrs.AddColumn(col)
+				// Uncommitted view v_uncommitted is NOT in __mo_visible_tables yet,
+				// but ShowTables DB-level check (without relname filter) sees existing table in app.
+				if allowDBShow.Load() && !strings.Contains(sql, "relname =") {
+					mrs.AddRow([]any{"existing_t"})
+				}
+				return mrs, nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	// 1. Caller has DB-level SHOW grant -> uncommitted view in user txn is admitted for DESC/SHOW.
+	allowDBShow.Store(true)
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	out, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v_uncommitted", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	// 2. Caller lacks DB-level SHOW grant -> still denied even if uncommitted view exists in txn.
+	allowDBShow.Store(false)
+	ctxDenied, epochDenied := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epochDenied.end()
+	out, err = AdmitViewSurface(ctxDenied, ses, ViewAdmissionSurfaceShow, "app", "v_uncommitted", nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, out)
 }

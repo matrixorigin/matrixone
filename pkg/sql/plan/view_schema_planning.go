@@ -102,6 +102,27 @@ func (r *ViewSchemaRequest) BuildPlanWithInput(stmt tree.Statement, isPrepare bo
 	})
 }
 
+func validateViewSchemaStatementSupported(ctx context.Context, stmt tree.Statement) error {
+	switch s := stmt.(type) {
+	case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement:
+	case *tree.Insert, *tree.MultiInsert, *tree.Update, *tree.Delete:
+	case *tree.CreateView, *tree.AlterView:
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+	case *tree.PrepareStmt:
+	case *tree.PrepareString:
+		if len(s.Sql) > viewSchemaInputLimit {
+			return ErrViewSchemaLimit
+		}
+	case *tree.CreateTable:
+		if !s.IsAsSelect || s.AsSource == nil {
+			return moerr.NewNotSupported(ctx, "view schema planning requires SELECT or CTAS")
+		}
+	default:
+		return moerr.NewNotSupported(ctx, "view schema planning requires SELECT or CTAS")
+	}
+	return nil
+}
+
 // buildPlan keeps admission, authorization, dependency capture and lifetime in
 // one owner even when an integration validation uses the prepared binder.
 func (r *ViewSchemaRequest) buildPlan(stmt tree.Statement, isPrepare bool, build func(CompilerContext) (*Plan, error)) (result *Plan, err error) {
@@ -119,22 +140,8 @@ func (r *ViewSchemaRequest) buildPlan(stmt tree.Statement, isPrepare bool, build
 		}
 		r.gate <- struct{}{}
 	}()
-	switch s := stmt.(type) {
-	case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement:
-	case *tree.Insert, *tree.MultiInsert, *tree.Update, *tree.Delete:
-	case *tree.CreateView, *tree.AlterView:
-	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-	case *tree.PrepareStmt:
-	case *tree.PrepareString:
-		if len(s.Sql) > viewSchemaInputLimit {
-			return nil, ErrViewSchemaLimit
-		}
-	case *tree.CreateTable:
-		if !s.IsAsSelect || s.AsSource == nil {
-			return nil, moerr.NewNotSupported(r.ctx, "view schema planning requires SELECT or CTAS")
-		}
-	default:
-		return nil, moerr.NewNotSupported(r.ctx, "view schema planning requires SELECT or CTAS")
+	if err := validateViewSchemaStatementSupported(r.ctx, stmt); err != nil {
+		return nil, err
 	}
 	if err = r.open(); err != nil {
 		return nil, err

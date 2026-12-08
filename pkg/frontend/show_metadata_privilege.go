@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -138,7 +139,7 @@ func authenticateShowMetadata(ctx context.Context, ses *Session, stmt tree.State
 	return allowed, stats, err
 }
 
-func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, table string) (bool, error) {
+func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, table string) (covered bool, retErr error) {
 	if ses == nil || table == "" {
 		return true, nil
 	}
@@ -157,9 +158,11 @@ func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, 
 	if err := bh.Exec(ctx, "begin;"); err != nil {
 		return false, err
 	}
-	var err error
 	defer func() {
-		err = finishTxn(ctx, bh, err)
+		if finishErr := finishTxn(ctx, bh, retErr); retErr == nil && finishErr != nil {
+			covered = false
+			retErr = finishErr
+		}
 	}()
 	var authTxn TxnOperator
 	if back, ok := bh.(*backExec); ok && back != nil && back.backSes != nil && back.backSes.GetTxnHandler() != nil {
@@ -170,13 +173,13 @@ func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, 
 	if authTxn == nil {
 		return true, nil
 	}
-	subMeta, subErr := getSubscriptionMeta(ctx, database, ses, authTxn, bh)
+	subMeta, confirmedAbsent, subErr := readSubscriptionMetaStrict(ctx, database, ses, authTxn, bh)
 	if subErr != nil {
-		err = subErr
-		if isSubscriptionDenialErr(subErr) {
-			return false, nil
-		}
+		retErr = subErr
 		return false, subErr
+	}
+	if confirmedAbsent {
+		return false, nil
 	}
 	if subMeta != nil && !subscriptionCoversTable(subMeta, table) {
 		return false, nil
@@ -184,12 +187,159 @@ func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, 
 	return true, nil
 }
 
-func isSubscriptionDenialErr(err error) bool {
+type viewDatabaseAdmissionEntry struct {
+	once               sync.Once
+	visibleTables      map[string]struct{}
+	subAllowed         bool
+	subConfirmedAbsent bool
+	subMeta            *plan.SubscriptionMeta
+	err                error
+}
+
+func (e *authorizationEpoch) getOrLoadDatabaseAdmission(ctx context.Context, ses *Session, database string, protocol int64) (*viewDatabaseAdmissionEntry, error) {
+	key := strings.ToLower(database)
+	e.mu.Lock()
+	if e.viewAdmissionByDB == nil {
+		e.viewAdmissionByDB = make(map[string]*viewDatabaseAdmissionEntry)
+	}
+	entry := e.viewAdmissionByDB[key]
+	if entry == nil {
+		entry = &viewDatabaseAdmissionEntry{}
+		e.viewAdmissionByDB[key] = entry
+	}
+	e.mu.Unlock()
+
+	entry.once.Do(func() {
+		entry.load(ctx, ses, database, protocol)
+	})
+	if entry.err != nil {
+		return nil, entry.err
+	}
+	return entry, nil
+}
+
+func (entry *viewDatabaseAdmissionEntry) load(ctx context.Context, ses *Session, database string, protocol int64) {
+	dbLiteral := escapeSQLString(database)
+	localSQL := sysview.MetadataVisibilityCTE(protocol) +
+		"SELECT relname FROM __mo_visible_tables WHERE reldatabase = " + dbLiteral
+	subSQL := sysview.SubscriptionMetadataVisibilitySQL(dbLiteral, protocol) +
+		fmt.Sprintf(" WHERE EXISTS (SELECT 1 FROM mo_catalog.mo_database d WHERE d.account_id = current_account_id() AND d.datname = %s AND d.dat_type = '%s') LIMIT 1", dbLiteral, catalog.SystemDBTypeSubscription)
+
+	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
+	if optErr != nil {
+		entry.err = optErr
+		return
+	}
+	bh := ses.GetBackgroundExec(ctx, readOption)
+	defer bh.Close()
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		entry.err = err
+		return
+	}
+	var txnErr error
+	defer func() {
+		if finishErr := finishTxn(ctx, bh, txnErr); txnErr == nil && finishErr != nil {
+			entry.err = finishErr
+		}
+	}()
+
+	bh.ClearExecResultSet()
+	if execErr := bh.Exec(ctx, localSQL); execErr != nil {
+		txnErr = execErr
+		entry.err = execErr
+		return
+	}
+	results, resErr := getResultSet(ctx, bh)
+	if resErr != nil {
+		txnErr = resErr
+		entry.err = resErr
+		return
+	}
+	visible := make(map[string]struct{})
+	for _, er := range results {
+		if er == nil {
+			continue
+		}
+		rows := er.GetRowCount()
+		for i := uint64(0); i < rows; i++ {
+			name, nameErr := er.GetString(ctx, i, 0)
+			if nameErr != nil {
+				txnErr = nameErr
+				entry.err = nameErr
+				return
+			}
+			visible[strings.ToLower(name)] = struct{}{}
+		}
+	}
+	entry.visibleTables = visible
+
+	bh.ClearExecResultSet()
+	if execErr := bh.Exec(ctx, subSQL); execErr != nil {
+		txnErr = execErr
+		entry.err = execErr
+		return
+	}
+	subResults, subResErr := getResultSet(ctx, bh)
+	if subResErr != nil {
+		txnErr = subResErr
+		entry.err = subResErr
+		return
+	}
+	entry.subAllowed = execResultArrayHasData(subResults)
+	if !entry.subAllowed {
+		return
+	}
+
+	var authTxn TxnOperator
+	if back, ok := bh.(*backExec); ok && back != nil && back.backSes != nil && back.backSes.GetTxnHandler() != nil {
+		authTxn = back.backSes.GetTxnHandler().GetTxn()
+	} else if ses.GetTxnHandler() != nil {
+		authTxn = ses.GetTxnHandler().GetTxn()
+	}
+	if authTxn == nil {
+		return
+	}
+	subMeta, confirmedAbsent, subErr := readSubscriptionMetaStrict(ctx, database, ses, authTxn, bh)
+	if subErr != nil {
+		txnErr = subErr
+		entry.err = subErr
+		return
+	}
+	entry.subMeta = subMeta
+	entry.subConfirmedAbsent = confirmedAbsent
+}
+
+func readSubscriptionMetaStrict(ctx context.Context, database string, ses *Session, authTxn TxnOperator, bh BackgroundExec) (*plan.SubscriptionMeta, bool, error) {
+	pu := getPu(ses.GetService())
+	if pu == nil || pu.StorageEngine == nil {
+		return nil, false, moerr.NewInternalError(ctx, "missing storage engine for subscription authorization")
+	}
+	dbMeta, dbErr := pu.StorageEngine.Database(ctx, database, authTxn)
+	if dbErr != nil {
+		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) || moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
+			return nil, true, nil
+		}
+		return nil, false, dbErr
+	}
+	if !dbMeta.IsSubscription(ctx) {
+		return nil, false, nil
+	}
+	subMeta, subErr := checkSubscriptionValid(ctx, ses, database, bh)
+	if subErr != nil {
+		if isConfirmedSubscriptionAbsenceErr(subErr) {
+			return nil, true, nil
+		}
+		return nil, false, subErr
+	}
+	if subMeta == nil {
+		return nil, true, nil
+	}
+	return subMeta, false, nil
+}
+
+func isConfirmedSubscriptionAbsenceErr(err error) bool {
 	if err == nil {
 		return false
-	}
-	if moerr.IsMoErrCode(err, moerr.ErrNoDB) {
-		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "there is no subscription for database ") ||

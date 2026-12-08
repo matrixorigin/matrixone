@@ -333,6 +333,19 @@ func isViewMetadataFeatureFree(stmt tree.Statement, p *plan.Plan) bool {
 	return true
 }
 
+func planHasLogicalViewMetadataTableFunc(p *plan.Plan) bool {
+	query := p.GetQuery()
+	if query == nil {
+		return false
+	}
+	for _, node := range query.GetNodes() {
+		if node != nil && node.GetTableDef().GetTblFunc() != nil && isLogicalViewMetadataTableFunc(node.GetTableDef().GetTblFunc().GetName()) {
+			return true
+		}
+	}
+	return false
+}
+
 func isLogicalViewMetadataTableFunc(name string) bool {
 	switch strings.ToLower(name) {
 	case "mo_view_columns", "mo_subscription_view_columns", "mo_subscription_tables":

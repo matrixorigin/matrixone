@@ -3228,6 +3228,16 @@ func createPrepareStmtInSession(
 		execCtx.stmt = stmt
 		defer func() { execCtx.stmt = previousStmt }()
 		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil)
+		if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
+			if tcc := executionSes.GetTxnCompileCtx(); tcc != nil {
+				metaReq := tcc.NewViewMetadataRequest(execCtx.reqCtx, tcc.NewViewMetadataAuthorizer(ViewAdmissionSurfaceInfoSchema))
+				defer metaReq.Close()
+				prevTccCtx := tcc.GetContext()
+				tcc.SetContext(metaReq.Context())
+				defer tcc.SetContext(prevTccCtx)
+				preparePlan, err = buildPlanWithAuthorization(metaReq.Context(), executionSes, tcc, stmt, nil)
+			}
+		}
 		return err
 	})
 	if err != nil {
@@ -3262,7 +3272,7 @@ func createPrepareStmtInSession(
 	if !executionSes.IsBackgroundSession() &&
 		isQueryPlan && len(prepareControl.ParamTypes) == 0 &&
 		!(viewMode == ViewMetadataModeDerived && !viewFeatureFree) &&
-		planReuse(false, prepareControl.Plan, preparedPhysicalCompile).reusable &&
+		planReuseWithViewMode(false, prepareControl.Plan, preparedPhysicalCompile, viewMode).reusable &&
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile

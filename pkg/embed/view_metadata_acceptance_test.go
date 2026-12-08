@@ -388,3 +388,104 @@ func TestViewMetadataDMLDDLExplainMixedAndSecurityAcceptance(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestViewMetadataPreparedISAndDMLAndUncommittedShowAcceptance(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+
+		sysDB := recoverySQLClient(t, cn)
+		defer sysDB.Close()
+
+		const account = "view_meta_prep_is_dml_acc"
+		_, err = sysDB.ExecContext(ctx, "drop account if exists "+account)
+		require.NoError(t, err)
+		_, err = sysDB.ExecContext(ctx, "create account "+account+" admin_name='root' identified by '111'")
+		require.NoError(t, err)
+		defer func() {
+			_, _ = sysDB.ExecContext(context.Background(), "drop account if exists "+account)
+		}()
+
+		_, err = sysDB.ExecContext(ctx, "alter account "+account+" set view_metadata = 'DERIVED'")
+		require.NoError(t, err)
+
+		tenant := recoverySQLClientWithUser(t, cn, account+"#root#accountadmin")
+		defer tenant.Close()
+
+		for _, stmt := range []string{
+			"create database app",
+			"create table app.t (a int, b varchar(10))",
+			"insert into app.t values (1, 'x'), (2, 'y')",
+			"create table app.sink (a int, b varchar(25))",
+			"create view app.v as select a, b from app.t",
+			"alter table app.t modify column b varchar(25), algorithm=copy",
+		} {
+			_, err = tenant.ExecContext(ctx, stmt)
+			require.NoError(t, err, stmt)
+		}
+
+		// 1. Prepared INFORMATION_SCHEMA.COLUMNS in DERIVED mode.
+		conn, err := tenant.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		_, err = conn.ExecContext(ctx, "set @db = 'app'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "set @tbl = 'v'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "prepare s_is from 'select column_name, column_type from information_schema.columns where table_schema = ? and table_name = ? order by ordinal_position'")
+		require.NoError(t, err)
+		rows, err := conn.QueryContext(ctx, "execute s_is using @db, @tbl")
+		require.NoError(t, err)
+		var cols []string
+		for rows.Next() {
+			var name, typ string
+			require.NoError(t, rows.Scan(&name, &typ))
+			cols = append(cols, name+":"+typ)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Equal(t, []string{"a:int", "b:varchar(25)"}, cols)
+		_, err = conn.ExecContext(ctx, "deallocate prepare s_is")
+		require.NoError(t, err)
+
+		// 2. Prepared INSERT ... SELECT FROM view in DERIVED mode.
+		_, err = conn.ExecContext(ctx, "set @min_a = 1")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "prepare s_ins from 'insert into app.sink select a, b from app.v where a > ?'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "execute s_ins using @min_a")
+		require.NoError(t, err)
+		var sinkCount int
+		var sinkB string
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*), min(b) from app.sink").Scan(&sinkCount, &sinkB))
+		require.Equal(t, 1, sinkCount)
+		require.Equal(t, "y", sinkB)
+		_, err = conn.ExecContext(ctx, "deallocate prepare s_ins")
+		require.NoError(t, err)
+
+		// 3. Explicit transaction CREATE VIEW followed by DESC before COMMIT.
+		_, err = conn.ExecContext(ctx, "begin")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "create view app.v_uncommitted as select a, b from app.t")
+		require.NoError(t, err)
+		descRows, err := conn.QueryContext(ctx, "desc app.v_uncommitted")
+		require.NoError(t, err)
+		defer descRows.Close()
+		var descCols []string
+		for descRows.Next() {
+			var field, colType, null, key, def, extra, comment *string
+			require.NoError(t, descRows.Scan(&field, &colType, &null, &key, &def, &extra, &comment))
+			if field != nil && colType != nil {
+				descCols = append(descCols, *field+":"+*colType)
+			}
+		}
+		require.NoError(t, descRows.Err())
+		require.NoError(t, descRows.Close())
+		require.Equal(t, []string{"a:int", "b:varchar(25)"}, descCols)
+		_, err = conn.ExecContext(ctx, "rollback")
+		require.NoError(t, err)
+	})
+}

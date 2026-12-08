@@ -39,7 +39,9 @@ func TestPlanReuseDisablesPhysicalCompileForNotCacheableMetadata(t *testing.T) {
 			},
 		},
 	}
-	require.False(t, planReuse(false, viewRefPlan, preparedPhysicalCompile).reusable)
+	require.True(t, planReuse(false, viewRefPlan, preparedPhysicalCompile).reusable)
+	require.True(t, planReuseWithViewMode(false, viewRefPlan, preparedPhysicalCompile, ViewMetadataModeCompat).reusable)
+	require.False(t, planReuseWithViewMode(false, viewRefPlan, preparedPhysicalCompile, ViewMetadataModeDerived).reusable)
 
 	viewColsPlan := &plan.Plan{
 		Plan: &plan.Plan_Query{
@@ -53,7 +55,9 @@ func TestPlanReuseDisablesPhysicalCompileForNotCacheableMetadata(t *testing.T) {
 			},
 		},
 	}
-	require.False(t, planReuse(false, viewColsPlan, preparedPhysicalCompile).reusable)
+	require.True(t, planReuse(false, viewColsPlan, preparedPhysicalCompile).reusable)
+	require.True(t, planReuseWithViewMode(false, viewColsPlan, preparedPhysicalCompile, ViewMetadataModeCompat).reusable)
+	require.False(t, planReuseWithViewMode(false, viewColsPlan, preparedPhysicalCompile, ViewMetadataModeDerived).reusable)
 }
 
 func TestMultiStatementEpochIsolationAfterFailure(t *testing.T) {

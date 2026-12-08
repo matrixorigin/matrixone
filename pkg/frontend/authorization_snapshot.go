@@ -68,6 +68,8 @@ type authorizationEpoch struct {
 	viewModePending   chan struct{}
 	viewMode          ViewMetadataMode
 	viewModeErr       error
+	viewAdmissionMu   sync.Mutex
+	viewAdmissionByDB map[string]*viewDatabaseAdmissionEntry
 }
 
 func beginAuthorizationEpoch(ctx context.Context, ses *Session, exec *ExecCtx) (context.Context, *authorizationEpoch) {

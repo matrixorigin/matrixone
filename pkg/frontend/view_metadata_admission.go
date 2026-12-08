@@ -132,12 +132,22 @@ func AdmitViewSurface(
 		if isSystemVisibleMetadataDatabase(database, ses) {
 			return ViewAdmissionAdmitted, nil
 		}
+		if epoch := authorizationEpochFor(ctx, ses); epoch != nil && database != "" {
+			return admitShowOrInfoSchemaFromEpoch(catalogCtx, ses, epoch, database, name, ViewAdmissionSurfaceShow)
+		}
 		stmt := showColumnsAdmissionStmt(database, name)
 		allowed, _, err := authenticateShowMetadata(catalogCtx, ses, stmt)
 		if err != nil {
 			return ViewAdmissionDenied, err
 		}
 		if !allowed {
+			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+			if uncommittedErr != nil {
+				return ViewAdmissionDenied, uncommittedErr
+			}
+			if uncommittedAllowed {
+				return ViewAdmissionAdmitted, nil
+			}
 			return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
 		}
 		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
@@ -156,12 +166,22 @@ func AdmitViewSurface(
 		if isSystemVisibleMetadataDatabase(database, ses) {
 			return ViewAdmissionAdmitted, nil
 		}
+		if epoch := authorizationEpochFor(ctx, ses); epoch != nil {
+			return admitShowOrInfoSchemaFromEpoch(catalogCtx, ses, epoch, database, name, ViewAdmissionSurfaceInfoSchema)
+		}
 		stmt := showColumnsAdmissionStmt(database, name)
 		allowed, _, err := authenticateShowMetadata(catalogCtx, ses, stmt)
 		if err != nil {
 			return ViewAdmissionDenied, err
 		}
 		if !allowed {
+			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+			if uncommittedErr != nil {
+				return ViewAdmissionDenied, uncommittedErr
+			}
+			if uncommittedAllowed {
+				return ViewAdmissionAdmitted, nil
+			}
 			return ViewAdmissionInvisible, nil
 		}
 		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
@@ -176,6 +196,74 @@ func AdmitViewSurface(
 	default:
 		return ViewAdmissionDenied, moerr.NewInternalErrorf(catalogCtx, "unsupported view admission surface %d", surface)
 	}
+}
+
+func admitShowOrInfoSchemaFromEpoch(
+	catalogCtx context.Context,
+	ses *Session,
+	epoch *authorizationEpoch,
+	database string,
+	name string,
+	surface ViewAdmissionSurface,
+) (ViewAdmissionOutcome, error) {
+	entry, err := epoch.getOrLoadDatabaseAdmission(catalogCtx, ses, database, currentProtocolVersion(ses.GetProc()))
+	if err != nil {
+		return ViewAdmissionDenied, err
+	}
+	if _, ok := entry.visibleTables[strings.ToLower(name)]; ok {
+		return ViewAdmissionAdmitted, nil
+	}
+	if entry.subAllowed {
+		if entry.subConfirmedAbsent || (entry.subMeta != nil && !subscriptionCoversTable(entry.subMeta, name)) {
+			return ViewAdmissionInvisible, nil
+		}
+		return ViewAdmissionAdmitted, nil
+	}
+	if surface == ViewAdmissionSurfaceInfoSchema {
+		uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+		if uncommittedErr != nil {
+			return ViewAdmissionDenied, uncommittedErr
+		}
+		if uncommittedAllowed {
+			return ViewAdmissionAdmitted, nil
+		}
+		return ViewAdmissionInvisible, nil
+	}
+	uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+	if uncommittedErr != nil {
+		return ViewAdmissionDenied, uncommittedErr
+	}
+	if uncommittedAllowed {
+		return ViewAdmissionAdmitted, nil
+	}
+	return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
+}
+
+func admitUncommittedLocalRelation(catalogCtx context.Context, ses *Session, database, name string) (bool, error) {
+	if ses == nil || database == "" || name == "" || ses.GetTxnHandler() == nil {
+		return false, nil
+	}
+	userTxn := ses.GetTxnHandler().GetTxn()
+	if userTxn == nil {
+		return false, nil
+	}
+	pu := getPu(ses.GetService())
+	if pu == nil || pu.StorageEngine == nil {
+		return false, nil
+	}
+	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, userTxn)
+	if dbErr != nil || dbMeta == nil || dbMeta.IsSubscription(catalogCtx) {
+		return false, nil
+	}
+	rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
+	if relErr != nil || rel == nil {
+		return false, nil
+	}
+	allowed, _, authErr := authenticateShowMetadata(catalogCtx, ses, &tree.ShowTables{DBName: database})
+	if authErr != nil {
+		return false, authErr
+	}
+	return allowed, nil
 }
 
 func showColumnsAdmissionStmt(database, name string) *tree.ShowColumns {

@@ -395,6 +395,10 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			cwft.recordSchedulingTraceOnCompileError(execCtx.reqCtx)
 		}
 	}()
+	origReqCtx := execCtx.reqCtx
+	defer func() {
+		execCtx.reqCtx = origReqCtx
+	}()
 
 	defer RecordStatementTxnID(execCtx.reqCtx, cwft.ses)
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
@@ -1817,7 +1821,7 @@ func initExecuteStmtParamWithResolverInSession(
 			!(prepareStmt.viewMetadataMode == ViewMetadataModeDerived && !prepareStmt.viewMetadataFeatureFree) &&
 			cwft.viewMetadataReq == nil {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
-				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
+				planReuseWithViewMode(false, preparePlan.Plan, preparedPhysicalCompile, prepareStmt.viewMetadataMode).reusable {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.
 				// The execution path attaches the current wrapper trace after cache retrieval.
 				comp, err := createCompile(
@@ -2019,7 +2023,17 @@ func initExecuteStmtParamWithResolverInSession(
 				build := func(history *plan2.PreparedFieldTypes) (*plan2.PreparedExecutionPlan, error) {
 					ctx := plan2.WithPreparedFieldTypes(planningCtx, history, preparePlan.Plan)
 					ctx = plan2.WithPreparedTemporalTypes(ctx, temporalTypes)
-					return buildPreparedBoundQuery(ctx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
+					boundPlan, bindErr := buildPreparedBoundQuery(ctx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
+					if errors.Is(bindErr, plan2.ErrViewMetadataSwitchToDerived) && cwft != nil {
+						nextCtx, ensureErr := cwft.ensureViewMetadataRequest(ctx, ViewAdmissionSurfaceInfoSchema)
+						if ensureErr != nil {
+							return nil, ensureErr
+						}
+						planningCtx = nextCtx
+						planningContext.SetContext(nextCtx)
+						boundPlan, bindErr = buildPreparedBoundQuery(nextCtx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
+					}
+					return boundPlan, bindErr
 				}
 				if previousNumericContext != nil && fieldTypes != nil {
 					// A history-free candidate cannot impose stale numeric casts.
@@ -2157,6 +2171,14 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.divPrecisionIncrement = currentDivPrecisionIncrement
 		prepareStmt.sqlModeFlagsSet = true
 		prepareStmt.divPrecisionIncrementSet = true
+	}
+	if cwft != nil && prepareStmt.viewMetadataMode == ViewMetadataModeDerived && planHasLogicalViewMetadataTableFunc(executionPlan) {
+		if _, ensureErr := cwft.ensureViewMetadataRequest(reqCtx, ViewAdmissionSurfaceInfoSchema); ensureErr != nil {
+			if owned && executionStmt != nil {
+				executionStmt.Free()
+			}
+			return nil, nil, nil, "", false, ensureErr
+		}
 	}
 	rebuildPublished = true
 	return retComp, executionPlan, executionStmt, originSQL, owned, nil

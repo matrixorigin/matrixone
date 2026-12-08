@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -51,10 +52,10 @@ func newActivationAccountRowResultSet(rows [][]interface{}) *MysqlResultSet {
 
 func newActivationViewsPageResultSet(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
-	for _, name := range []string{"rel_id", "reldatabase", "relname", "viewdef"} {
+	for _, name := range []string{"rel_id", "reldatabase", "relname", "def_bytes", "viewdef"} {
 		col := &MysqlColumn{}
 		col.SetName(name)
-		if name == "rel_id" {
+		if name == "rel_id" || name == "def_bytes" {
 			col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 		} else {
 			col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
@@ -62,6 +63,11 @@ func newActivationViewsPageResultSet(rows [][]interface{}) *MysqlResultSet {
 		mrs.AddColumn(col)
 	}
 	for _, r := range rows {
+		if len(r) == 4 {
+			defStr, _ := r[3].(string)
+			mrs.AddRow([]interface{}{r[0], r[1], r[2], uint64(len(defStr)), defStr})
+			continue
+		}
 		mrs.AddRow(r)
 	}
 	return mrs
@@ -413,4 +419,35 @@ func TestActivationAdminRoleAndSystemTemplateValidation(t *testing.T) {
 		})
 	}()
 	require.ErrorContains(t, err, "ALTER VIEW repair")
+}
+
+func TestPreflightTenantViewsEnforcesBudgetBeforeMaterializing(t *testing.T) {
+	bh := &backgroundExecTest{}
+	bh.init()
+	sawOctetLengthCheck := false
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "octet_length(viewdef)") {
+				sawOctetLengthCheck = true
+			}
+			mrs := &MysqlResultSet{}
+			for _, colName := range []string{"rel_id", "reldatabase", "relname", "def_bytes", "viewdef"} {
+				col := &MysqlColumn{}
+				col.SetName(colName)
+				if colName == "rel_id" || colName == "def_bytes" {
+					col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				} else {
+					col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				}
+				mrs.AddColumn(col)
+			}
+			mrs.AddRow([]any{uint64(101), "app", "huge_view", uint64(viewMetadataActivationMaxDefBytes + 1), ""})
+			return mrs, nil
+		},
+	}
+
+	err := preflightTenantViewsForDerivedMode(t.Context(), wrapper, 10)
+	require.ErrorIs(t, err, plan2.ErrViewSchemaLimit)
+	require.True(t, sawOctetLengthCheck)
 }
