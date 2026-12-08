@@ -123,3 +123,19 @@ unordered Bloom-indexed, and unindexed Parquet files. It verifies the
 writer's real page and Bloom metadata, compares results with Spark, records
 GET bytes and three query latencies per case, and checks which optional
 index actually pruned rows. The key and payload have different page sizes.
+
+M3 uses the same real HMS and S3 fixtures. Run each script with a fresh
+Spark driver. The two catalog oracles use new fixture namespaces and a passive
+S3 observer. The 48-partition workload inserts a fixed 25 ms LIST delay.
+The 530-file workload checks both CN placements, cancellation, connection
+reuse and an error in a later wave. The JOIN oracle compares unique opened
+objects with the filter disabled and enabled. The index oracle compares
+projected payloads with Spark and counts actual bytes, GETs and skipped rows.
+Run the legacy BVT after the disposable SQL databases have been dropped.
+
+```sh
+for suite in catalog_batch catalog_task_batch join_runtime index; do
+  REQUIRE_CATALOG_CONCURRENCY=1 "$spark" --master 'local[2]' --jars "$jars" \
+    --py-files test/hive/partition_pruning_observer.py "test/hive/${suite}_reference.py" "$lab" || exit 1
+done
+```
