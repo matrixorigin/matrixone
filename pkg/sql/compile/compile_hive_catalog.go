@@ -77,9 +77,11 @@ func sameHiveColumns(local []tree.HiveColumn, remote []hms.Column) bool {
 	return true
 }
 
+var causeHiveCatalogPlanningTimeout = moerr.NewInternalError(moerr.NoReportContext(), "Hive catalog planning timed out")
+
 // Resolve both metastore membership and storage authority at each execution.
 func (c *Compile) listHiveCatalogFiles(node *plan.Node, param *tree.ExternParam) ([]string, []int64, error) {
-	ctx, cancel := context.WithTimeout(param.Ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeoutCause(param.Ctx, time.Minute, causeHiveCatalogPlanningTimeout)
 	defer cancel()
 	ref := param.HiveTable
 	catalog, err := hivecatalog.Resolve(ctx, c.proc, ref.Catalog)
@@ -154,7 +156,7 @@ func (c *Compile) listHiveCatalogFiles(node *plan.Node, param *tree.ExternParam)
 	stats.DiscoveryDuration = time.Since(started)
 	stats.ListConcurrency = min(parallel, stats.ListCalls)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, moerr.AttachCause(ctx, err)
 	}
 	updateHivePartitionScanStats(node, ref.Database+"."+ref.Table, stats, sizes)
 	param.HiveFiles = manifest

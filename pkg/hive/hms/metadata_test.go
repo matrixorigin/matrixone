@@ -28,6 +28,7 @@ import (
 
 	"github.com/apache/thrift/lib/go/thrift"
 	api "github.com/beltran/gohive/v2/hive_metastore"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -153,7 +154,7 @@ func TestBatchAndPartitionIdentity(t *testing.T) {
 		names[i] = fmt.Sprintf("region=%d", i)
 	}
 	f := fixture{names: names, reply: func(names []string) []*api.Partition {
-		var result []*api.Partition
+		result := make([]*api.Partition, 0, len(names))
 		for _, name := range names {
 			result = append(result, part(strings.TrimPrefix(name, "region=")))
 		}
@@ -190,7 +191,7 @@ func TestBatchAndPartitionIdentity(t *testing.T) {
 
 func TestURIAndCancellation(t *testing.T) {
 	for _, uri := range []string{"", "https://a:1", "thrift://h", "thrift://a:0", "thrift://a:65536", "thrift://u:p@h:1", "thrift://h:2/path", "thrift://h:3?x=y"} {
-		require.Error(t, ValidateURI(uri))
+		require.True(t, moerr.IsMoErrCode(ValidateURI(uri), moerr.ErrInvalidInput), "URI %q", uri)
 	}
 	require.NoError(t, ValidateURI("thrift://[::1]:9083"))
 	ctx, cancel := context.WithCancel(t.Context())
@@ -214,6 +215,16 @@ func TestURIAndCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancellation did not unblock HMS RPC")
 	}
+}
+
+func TestHMSPlanningDeadlineCause(t *testing.T) {
+	cause := moerr.NewInternalError(moerr.NoReportContext(), "caller planning limit")
+	ctx, cancel := context.WithDeadlineCause(t.Context(), time.Now().Add(-time.Second), cause)
+	defer cancel()
+
+	_, err := Databases(ctx, "thrift://127.0.0.1:1")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, cause)
 }
 
 // The SQL integration fixture starts a Java Hive 2.3.10 metastore and registers

@@ -18,8 +18,6 @@ package hms
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -28,7 +26,11 @@ import (
 
 	"github.com/apache/thrift/lib/go/thrift"
 	api "github.com/beltran/gohive/v2/hive_metastore"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 )
+
+var causeHMSPlanningTimeout = moerr.NewInternalError(moerr.NoReportContext(), "Hive Metastore planning timed out")
 
 const (
 	maxPartitions        = 16_000 // get_partition_names takes a signed i16 max_parts.
@@ -48,11 +50,11 @@ func address(uri string) (string, error) {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "thrift" || u.Hostname() == "" || u.Port() == "" || u.User != nil ||
 		u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", errors.New("Hive Metastore URI must be thrift://host:port")
+		return "", moerr.NewInvalidInputNoCtx("Hive Metastore URI must be thrift://host:port")
 	}
 	port, err := strconv.ParseUint(u.Port(), 10, 16)
 	if err != nil || port == 0 {
-		return "", errors.New("invalid Hive Metastore port")
+		return "", moerr.NewInvalidInputNoCtx("invalid Hive Metastore port")
 	}
 	return net.JoinHostPort(u.Hostname(), u.Port()), nil
 }
@@ -69,7 +71,7 @@ func (p *boundedProtocol) charge(n int, err error) error {
 		return err
 	}
 	if n < 0 || n > maxPartitions+1 || n > p.remaining {
-		return errors.New("Hive Metastore metadata element limit exceeded")
+		return moerr.NewInternalErrorNoCtx("Hive Metastore metadata element limit exceeded")
 	}
 	p.remaining -= n
 	return nil
@@ -115,12 +117,12 @@ func run[T any](ctx context.Context, uri string, fn func(context.Context, *clien
 	if err != nil {
 		return zero, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, planningTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, planningTimeout, causeHMSPlanningTimeout)
 	defer cancel()
 	dial := net.Dialer{Timeout: rpcTimeout}
 	conn, err := dial.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return zero, fmt.Errorf("Hive Metastore connect: %w", err)
+		return zero, errutil.Wrap(moerr.AttachCause(ctx, err), "Hive Metastore connect")
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -133,11 +135,11 @@ func run[T any](ctx context.Context, uri string, fn func(context.Context, *clien
 		return zero, err
 	}
 	result, err := fn(ctx, c)
-	if ctx.Err() != nil {
-		return zero, ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return zero, moerr.AttachCause(ctx, ctxErr)
 	}
 	if err != nil {
-		return zero, fmt.Errorf("Hive Metastore: %w", err)
+		return zero, errutil.Wrap(err, "Hive Metastore")
 	}
 	return result, nil
 }

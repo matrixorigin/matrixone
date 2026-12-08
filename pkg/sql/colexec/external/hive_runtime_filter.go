@@ -32,8 +32,8 @@ type hiveRuntimeFilterState struct {
 
 // Poll only between files. Late messages never invalidate rows already read.
 // A complete IN reuses the same typed comparison as static Hive pruning.
-func (e *External) skipHiveFile(proc *process.Process) bool {
-	spec, s, p := e.HiveRuntimeProbe, &e.hiveRuntime, e.Es
+func (external *External) skipHiveFile(proc *process.Process) bool {
+	spec, s, p := external.HiveRuntimeProbe, &external.hiveRuntime, external.Es
 	if spec == nil || spec.Expr.GetCol() == nil || proc.Ctx.Err() != nil {
 		return false
 	}

@@ -40,11 +40,15 @@ func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 	remote.HiveRuntimeProbe = local.HiveRuntimeProbe
 	peer := cn
 	peer.Addr = "remote:6001"
-	readers := []*Scope{{RootOp: local, Proc: c.proc, NodeInfo: cn}, {RootOp: remote, Proc: c.proc, NodeInfo: peer}, build}
 	peerBuild, pb := makeRuntimeFilterProducerScope(tag, peer)
 	defer pb.Release()
 	peerBuild.Proc = c.proc.NewNoContextChildProc(0)
-	readers = append(readers, peerBuild)
+	readers := []*Scope{
+		{RootOp: local, Proc: c.proc, NodeInfo: cn},
+		{RootOp: remote, Proc: c.proc, NodeInfo: peer},
+		build,
+		peerBuild,
+	}
 	c.noteCompleteBroadcastRuntimeFilterBuild(pb)
 	c.noteCompleteBroadcastRuntimeFilterBuild(b)
 	c.enableLocalHiveRuntimeFilters([]int32{tag}, readers)
