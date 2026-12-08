@@ -49,7 +49,11 @@ func TestMoLocksListsAllWaiters(t *testing.T) {
 		// builds its diagnostic RPC response, independent of the waiters' CNs.
 		// Repeat on the same table to prove the observation does not consume or
 		// retain queue entries and that normal lock handoff still completes.
-		for round := 0; round < 2; round++ {
+		rounds := 2
+		if testing.Short() {
+			rounds = 1
+		}
+		for round := 0; round < rounds; round++ {
 			func() {
 				holder, err := db.BeginTx(ctx, nil)
 				require.NoError(t, err)
