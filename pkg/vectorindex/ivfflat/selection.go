@@ -15,6 +15,7 @@
 package ivfflat
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,9 @@ const entryBlockBytes = int64(128 + objectio.BlockMaxRows/8)
 
 // listRangeBytes is the memory of one listRange.
 const listRangeBytes = int64(16)
+
+// listCountBytes bounds the memory of one entry of a list-count map.
+const listCountBytes = int64(48)
 
 // selectionLedger reserves with the CN memory admission the bytes a selection holds.
 // Each reservation is at least vectorindex.FilterMaskAdmissionBytes and at least the
@@ -233,8 +237,12 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 			rows := bat.RowCount()
 			p.count += uint64(rows)
 			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
+			countsBefore := len(p.listCounts)
 			for _, centroid := range centroids[:rows] {
 				p.listCounts[centroid]++
+			}
+			if chargeErr := sel.ledger.charge(int64(len(p.listCounts)-countsBefore) * listCountBytes); chargeErr != nil {
+				return chargeErr
 			}
 			if info == nil {
 				if chargeErr := sel.ledger.charge(int64(bat.Size())); chargeErr != nil {
@@ -277,7 +285,14 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 	if err != nil {
 		return nil, false, err
 	}
-	sel.listCounts = make(map[int64]uint64)
+	partCounts := 0
+	for i := range parts {
+		partCounts += len(parts[i].listCounts)
+	}
+	if err = sel.ledger.charge(int64(partCounts) * listCountBytes); err != nil {
+		return nil, false, err
+	}
+	sel.listCounts = make(map[int64]uint64, partCounts)
 	for i := range parts {
 		sel.blocks = append(sel.blocks, parts[i].blocks...)
 		sel.memory = append(sel.memory, parts[i].memory...)
@@ -285,22 +300,28 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 		for centroid, n := range parts[i].listCounts {
 			sel.listCounts[centroid] += n
 		}
+		parts[i].listCounts = nil
 	}
+	sel.ledger.uncharge(int64(partCounts) * listCountBytes)
 	return sel, true, nil
 }
 
 // extendLists extends the lists of cursor's round, in rank order, until they hold at
-// least need passing rows of sel or no list remains. all reports that the round covers
-// every list.
-func (sel *entrySelection) extendLists(cursor *vectorindex.IvfSearchCursor, need uint64) (ids []int64, all bool) {
+// least need passing rows of sel, no list remains, or the rounds' lists reach maxLists
+// (0 for no limit). all reports that the round covers every list.
+func (sel *entrySelection) extendLists(cursor *vectorindex.IvfSearchCursor, need, maxLists uint64) (ids []int64, all bool) {
 	total := uint(len(cursor.RankedCentroidIDs))
 	start := cursor.NextBucketOffset
 	end := min(start+cursor.CurrentBucketCount, total)
+	limit := total
+	if maxLists != 0 && maxLists < uint64(total) {
+		limit = max(uint(maxLists), end)
+	}
 	var rows uint64
 	for _, id := range cursor.RankedCentroidIDs[start:end] {
 		rows += sel.listCounts[id]
 	}
-	for rows < need && end < total {
+	for rows < need && end < limit {
 		rows += sel.listCounts[cursor.RankedCentroidIDs[end]]
 		end++
 	}
@@ -370,9 +391,12 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	if !allLists {
 		need := uint64(0)
 		if req.ExtendLists {
-			need = max(req.CandidateFactor, 1) * uint64(limit)
+			factor := max(req.CandidateFactor, 1)
+			if need = math.MaxUint64; uint64(limit) <= math.MaxUint64/factor {
+				need = factor * uint64(limit)
+			}
 		}
-		ids, all := sel.extendLists(cursor, need)
+		ids, all := sel.extendLists(cursor, need, req.MaxLists)
 		if all {
 			allLists = true
 		} else {

@@ -49,18 +49,8 @@ type ivfIndexContext struct {
 	pushdownEnabled bool
 }
 
-// shouldUseForceMode determines if force mode (full table scan) should be used
-// based on table size and LIMIT value.
-//
-// Rule: Use force mode when table_rows < LIMIT × 2
-//
-// Rationale:
-//   - For very small datasets, index overhead (metadata reading, distance calculation)
-//     exceeds the benefit of using an index
-//   - Full table scan is faster and guarantees 100% recall
-//   - Does not rely on filter selectivity estimation (which may be inaccurate)
-//
-// Returns true if force mode should be used, false otherwise.
+// shouldUseForceMode reports whether the table's rows, or the rows estimated to pass its
+// filters (TableCnt × Selectivity), are fewer than LIMIT × 2.
 func (builder *QueryBuilder) shouldUseForceMode(vecCtx *vectorSortContext) bool {
 	scanNode := vecCtx.scanNode
 	stats := scanNode.Stats

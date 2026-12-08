@@ -302,7 +302,8 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
     round's lists extended until they hold `ivf_candidate_factor` (default 4) × the round's row
     limit of passing entries. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`.
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:
-    fewer than `LIMIT × 2` rows in the table, `force`; otherwise `iterative`. `auto` never runs `post` for a query with
+    fewer than `LIMIT × 2` rows in the table or estimated to pass the filters (`s` × the table's
+    rows), `force`; otherwise `iterative`. `auto` never runs `post` for a query with
     a filter.
 
   A query without a `BY RANK` option runs `auto` while `enable_vector_auto_mode_by_default`
@@ -571,7 +572,8 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-07 (#34036): ivfflat `auto` runs one search. No filter: `post`. Filters only on
   INCLUDE columns and the primary key: `iterative`, which counts the entries that pass them and
   searches every list exactly when that reads no more blocks than the lists the first round
-  chose. Other filters: `iterative`, or `force` for a table of fewer than `LIMIT × 2` rows. It
+  chose. Other filters: `iterative`, or `force` when the table, or the rows estimated to pass,
+  are fewer than `LIMIT × 2`. It
   no longer builds `ADAPTIVE_TOP` or scales `nprobe` by the selectivity.
   `enable_vector_auto_mode_by_default` is on by default, so a query without `BY RANK` on an
   ivfflat index runs `auto`. hnsw, cagra and ivfpq keep `post` as the default and

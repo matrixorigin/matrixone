@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -1241,4 +1242,155 @@ func TestIvfflatSelectionMemoryAdmission(t *testing.T) {
 		require.Zero(t, admission.held)
 		require.Zero(t, scanner.reads)
 	})
+}
+
+func TestIvfflatSelectionChargesListCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		distinct bool
+	}{
+		{"one list", false},
+		{"many lists", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			admission := &generationAdmission{}
+			setTestMemoryAdmission(t, proc.GetService(), admission)
+			blocks := make([][]selectEntry, 4)
+			for b := range blocks {
+				blocks[b] = make([]selectEntry, 8192)
+				for i := range blocks[b] {
+					centroid := int64(1)
+					if tc.distinct {
+						centroid = int64(b*8192 + i + 1)
+					}
+					blocks[b][i] = selectEntry{centroid: centroid, pk: centroid, pass: true}
+				}
+			}
+			scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: blocks}
+			sqlproc := sqlexec.NewSqlProcess(proc)
+			sqlproc.RelationScanner = scanner
+			filter, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+			require.NoError(t, err)
+			idx := &IvfflatSearchIndex[float32]{Version: 9}
+			sel, ok, err := idx.selectEntries(sqlproc, vectorindex.IndexTableConfig{IncludeColumns: []string{"category"}, ThreadsSearch: 1}, 9, []*plan.Expr{filter})
+			require.NoError(t, err)
+			require.True(t, ok)
+			defer sel.Close()
+			// Each block holds one passing row per offset: one run per row when every row
+			// has its own list, one run per block otherwise.
+			runs := int64(len(blocks))
+			if tc.distinct {
+				runs = int64(len(blocks) * 8192)
+			}
+			held := int64(len(sel.blocks))*entryBlockBytes + runs*listRangeBytes + int64(len(sel.listCounts))*16
+			require.GreaterOrEqual(t, sel.ledger.used, held)
+			require.GreaterOrEqual(t, sel.ledger.reserved, sel.ledger.used)
+		})
+	}
+}
+
+func TestIvfflatSelectionExtendsListsWithinMaxNprobe(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstRows int
+	}{
+		{"enough rows in the first list", 2},
+		{"one row in the first list", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			setTestMemoryAdmission(t, proc.GetService(), &generationAdmission{})
+			first := make([]selectEntry, tc.firstRows)
+			for i := range first {
+				first[i] = selectEntry{centroid: 10, pk: int64(i + 1), vec: []float32{float32(i + 1), 0}, pass: true}
+			}
+			scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: [][]selectEntry{
+				first, {{centroid: 20, pk: 3, vec: []float32{3, 0}, pass: true}},
+			}}
+			sqlproc := sqlexec.NewSqlProcess(proc)
+			sqlproc.RelationScanner = scanner
+			sqlproc.IndexReaderParam = &plan.IndexReaderParam{}
+			filter, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+			require.NoError(t, err)
+			idxcfg := vectorindex.IndexConfig{}
+			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+			idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+			idxcfg.Ivfflat.Lists = 2
+			tblcfg := vectorindex.IndexTableConfig{IncludeColumns: []string{"category"}, ThreadsSearch: 1}
+			request := searchplugin.Request{CandidateBudget: 2, MaxNprobe: 1}
+			round := (IterativeSearch{}).StartRound(&plan.IndexSearchScan{}, request, searchplugin.SearchStats{Lists: 2})
+			require.Equal(t, uint64(1), round.NProbe)
+			cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20}}
+			selection := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1,
+				MaxLists: iterativeListCap(request, searchplugin.SearchStats{Lists: 2})}
+			defer selection.Release()
+			idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+			_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+				Limit: 2, Probe: uint(round.NProbe), SearchCursor: cursor, IvfRoutePrepared: true,
+				PushdownFilters: []*plan.Expr{filter}, FilterSelection: selection,
+			}, 1)
+			require.NoError(t, err)
+			require.LessOrEqual(t, cursor.CurrentBucketCount, uint(request.MaxNprobe))
+		})
+	}
+}
+
+func TestIvfflatSelectionLargeRowTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit uint
+	}{
+		{"ordinary target", 2},
+		{"large target", 1 << 54},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			setTestMemoryAdmission(t, proc.GetService(), &generationAdmission{})
+			scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: [][]selectEntry{
+				{{centroid: 10, pk: 1, vec: []float32{1, 0}, pass: true}},
+				{{centroid: 20, pk: 2, vec: []float32{2, 0}, pass: true}},
+			}}
+			sqlproc := sqlexec.NewSqlProcess(proc)
+			sqlproc.RelationScanner = scanner
+			sqlproc.IndexReaderParam = &plan.IndexReaderParam{}
+			filter, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+			require.NoError(t, err)
+			idxcfg := vectorindex.IndexConfig{}
+			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+			idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+			tblcfg := vectorindex.IndexTableConfig{IncludeColumns: []string{"category"}, ThreadsSearch: 1}
+			cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20}}
+			selection := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1024}
+			defer selection.Release()
+			idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+			keys, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+				Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
+				PushdownFilters: []*plan.Expr{filter}, FilterSelection: selection,
+			}, 1)
+			require.NoError(t, err)
+			require.Equal(t, []any{int64(1), int64(2)}, keys)
+		})
+	}
+}
+
+func TestIvfflatSelectionExplainsOnlyAutoDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		decide bool
+	}{
+		{"auto decision", true},
+		{"single search", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &planReader{recordExplainDiagnostics: true}
+			cursor := &vectorindex.IvfSearchCursor{Round: 1, CurrentBucketCount: 1}
+			selection := &vectorindex.IvfFilterSelection{Counted: true, Count: 3, DecideExact: tc.decide}
+			r.recordSearchRoundDiagnostic(cursor, 2, 2, 2, selection)
+			require.Len(t, r.explainDiagnostics, 1)
+			d, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(r.explainDiagnostics[0])
+			require.True(t, ok)
+			require.Equal(t, tc.decide, d.AutoCounted)
+		})
+	}
 }

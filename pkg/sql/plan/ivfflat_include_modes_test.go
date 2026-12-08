@@ -924,6 +924,7 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.00005, 4, "iterative"},
 		{"INCLUDE filter, session candidate factor", "auto", 0, "category", 0.9, 8, "iterative"},
 		{"other filter, few estimated rows", "auto", 0, "note", 0.00005, 4, "iterative"},
+		{"other filter, fewer estimated rows than twice the limit", "auto", 0, "note", 0.000001, 4, "force"},
 		{"other filter at 25%", "auto", 0, "note", 0.25, 4, "iterative"},
 		{"other filter at 90% is not post", "auto", 0, "note", 0.9, 4, "iterative"},
 		{"default runs auto", "", 1, "category", 0.25, 4, "iterative"},

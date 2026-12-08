@@ -565,6 +565,7 @@ func searchPlanReader[T types.RealNumbers](
 			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
 			DecideExact:     r.opts.DecideExact,
 			ExactBlocks:     max(r.opts.ExactBlocks, 0),
+			MaxLists:        iterativeListCap(r.req, stats),
 		}
 		defer selection.Release()
 	}
@@ -683,7 +684,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 		Exhausted:    cursor.Exhausted,
 		Partitioned:  r.req.Identity.PartitionCount > 1,
 	}
-	if selection != nil && selection.Counted && cursor.Round == 1 {
+	if selection != nil && selection.DecideExact && selection.Counted && cursor.Round == 1 {
 		diagnostic.AutoCounted = true
 		diagnostic.AutoCount = selection.Count
 		diagnostic.AutoExact = selection.Exact

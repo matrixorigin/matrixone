@@ -327,6 +327,8 @@ type IvfFilterSelection struct {
 	CandidateFactor uint64
 	DecideExact     bool
 	ExactBlocks     int64
+	// MaxLists bounds the lists the rounds probe in total; 0 for no bound.
+	MaxLists uint64
 	// Decided is set once the first round counted; Counted is false when the filters
 	// could not be counted, and the search runs its rounds.
 	Decided bool
