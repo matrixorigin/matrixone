@@ -17,6 +17,7 @@ package plan
 import (
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/hive/hms"
 	"github.com/matrixorigin/matrixone/pkg/sql/hivecatalog"
@@ -25,6 +26,10 @@ import (
 
 // Rebind a private AST so PREPARE and retries always infer the current schema.
 func bindHiveAlias(ctx CompilerContext, stmt *tree.CreateTable) (*tree.CreateTable, error) {
+	auth, ok := ctx.(interface{ CanCreateHiveCatalogAlias() bool })
+	if !ok || !auth.CanCreateHiveCatalogAlias() {
+		return nil, moerr.NewInvalidInput(ctx.GetContext(), "creating Hive external table aliases requires the account admin role")
+	}
 	ref := *stmt.Param.HiveTable
 	c, err := hivecatalog.Resolve(ctx.GetContext(), ctx.GetProcess(), ref.Catalog)
 	if err != nil {
@@ -50,6 +55,9 @@ func bindHiveAlias(ctx CompilerContext, stmt *tree.CreateTable) (*tree.CreateTab
 	out.Defs = nil
 	for i, group := range [][]hms.Column{table.Columns, table.PartitionKeys} {
 		for _, column := range group {
+			if column.Name == catalog.Row_ID || column.Name == catalog.FakePrimaryKeyColName || column.Name == catalog.CPrimaryKeyColName || strings.ContainsRune(column.Name, 0) {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "invalid or reserved Hive column name %q", column.Name)
+			}
 			typ := hiveSQLTypes[column.Type]
 			if typ == nil {
 				return nil, moerr.NewNotSupportedf(ctx.GetContext(), "Hive column type %s", column.Type)
