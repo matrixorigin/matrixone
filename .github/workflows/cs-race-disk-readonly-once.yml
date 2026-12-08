@@ -1,0 +1,138 @@
+name: Four-site Race disk and occupancy (GET only)
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-race-disk-readonly-once.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == 'f5d227e3ed475f97a778fbbff78201613318696b'
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [JED, MTY, MNL2, RUH]
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 4
+    steps:
+      - name: Load the existing read-only headroom model
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: |
+            probe/sca_headroom.py
+            probe/race_disk_inventory.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Load the pinned production GET-only reader
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: List existing runner pools without creating or dispatching anything
+        timeout-minutes: 2
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: |
+          python3 -I - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import re
+          import tempfile
+          import time
+
+          spec = importlib.util.spec_from_file_location("capacity", "capacity-reader/scripts/coverage_cs_capacity.py")
+          cap = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cap)
+          cap.SNAPSHOT_SECONDS = 65
+          cap.KUBE_READ_SECONDS = 20
+          cap.KUBECONFIG_PARSE_SECONDS = 10
+
+          def report(**details):
+              print("RACE_POOL_INVENTORY " + json.dumps({"site": os.environ.get("PROBE_SITE"), **details}, separators=(",", ":")), flush=True)
+
+          def safe_label(value):
+              return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", value) else None
+
+          config = os.environ.pop("PROBE_CONFIG", "")
+          if not config:
+              report(state="missing_configuration")
+              raise SystemExit(1)
+          try:
+              with tempfile.TemporaryDirectory(prefix="cs-pool-inventory-") as directory:
+                  get = cap.kube_reader({"kubeconfig": config, "directory": directory})
+                  items = get(cap.ARS_PATH, {})
+                  sets = get(cap.ERS_PATH, {})
+                  pods = get(cap.PODS_PATH, {"fieldSelector": "status.phase!=Succeeded,status.phase!=Failed"})
+              pools = []
+              for item in items:
+                  meta, config = item["metadata"], item["spec"]
+                  template = config["template"]["spec"]
+                  runner = next((c for c in template["containers"] if c["name"] == "runner"), {})
+                  limits = runner.get("resources", {}).get("limits", {})
+                  limit_cpu = int(cap.amount(limits.get("cpu", "0")) * 1000)
+                  limit_mem = round(int(cap.amount(limits.get("memory", "0"))) / cap.GIB, 2)
+                  requests_cpu = cap.pod_request(template, "cpu")
+                  requests_mem = round(cap.pod_request(template, "memory") / cap.GIB, 2)
+                  labels = [v for name in config.get("runnerScaleSetLabels", []) if (v := safe_label(name))]
+                  name = safe_label(meta["name"])
+                  coverage = name in cap.POOLS or cap.LABEL in labels
+                  work = []
+                  for v in template.get("volumes", []):
+                      if v.get("name") not in {"work", "_work"}:
+                          continue
+                      pvc = v.get("ephemeral", {}).get("volumeClaimTemplate", {}).get("spec")
+                      if pvc:
+                          work.append({"mode": "ephemeral-pvc", "gib": round(int(cap.amount(
+                              pvc["resources"]["requests"]["storage"]
+                          )) / cap.GIB, 2)})
+                      elif "emptyDir" in v:
+                          work.append({"mode": "emptyDir"})
+                      else:
+                          work.append({"mode": "other"})
+                  active = cap.runner_set(item, sets)
+                  desired = active.get("spec", {}).get("replicas") if active else None
+                  uid = active.get("metadata", {}).get("name", "") if active else ""
+                  bound = sum(1 for p in pods if p.get("metadata", {}).get("namespace") == "cicd"
+                              and p.get("metadata", {}).get("name", "").startswith(uid + "-runner-")
+                              and not p.get("metadata", {}).get("deletionTimestamp")) if uid else None
+                  pools.append({"name": name, "covers": coverage, "labels": labels,
+                      "active_desired": desired, "active_bound": bound,
+                      "phase": safe_label(item.get("status", {}).get("phase")),
+                      "max_runners": config.get("maxRunners"),
+                      "node": safe_label(template.get("nodeSelector", {}).get("kubernetes.io/hostname")),
+                      "requests_cpu_m": requests_cpu, "requests_memory_gib": requests_mem,
+                      "limit_cpu_m": limit_cpu, "limit_memory_gib": limit_mem, "work": work,
+                      "independent_8c16g": not coverage and not meta.get("deletionTimestamp")
+                      and requests_cpu >= 8000 and requests_mem >= 16
+                      and limit_cpu >= 8000 and limit_mem >= 16})
+          except Exception as error:
+              report(state="read_failed", error=type(error).__name__)
+              raise SystemExit(1) from None
+          report(state="ok", captured_at=int(time.time()), pools=pools)
+          PY
+      - name: Read node capacity without dispatch
+        timeout-minutes: 3
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: python3 -I probe/sca_headroom.py
+
+      - name: Read eligible nodes, current pools and node filesystem
+        timeout-minutes: 3
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: python3 -I probe/race_disk_inventory.py
