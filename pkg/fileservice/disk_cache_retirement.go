@@ -310,9 +310,11 @@ func syncRemovedCacheParents(paths []string) error {
 // indexed (or inaccessible to the loader) may still contain old data.
 func (d *DiskCache) finishRetirement(key string) error {
 	return d.retirements.cleaned(key, func() bool {
+		// Live ranges may already belong to the rewritten object. Old
+		// ranges are retired before the mutation reservation ends, while
+		// startup indexing is blocked by the intent.
 		return d.loadComplete.Load() && len(d.ranges.staleOf(key)) == 0 &&
-			len(d.ranges.of(key)) == 0 && !d.cache.Contains(key) &&
-			!d.hasPendingEviction(key)
+			!d.cache.Contains(key) && !d.hasPendingEviction(key)
 	})
 }
 
