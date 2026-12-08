@@ -136,11 +136,7 @@ func TestPendingExclusiveAcrossManagers(t *testing.T) {
 	// A second waiter must be cancellable without releasing the first
 	// waiter's process-wide intent.
 	second := newManagerWithSlots(path, time.Millisecond, 2)
-	secondCtx, cancelSecond := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	secondLease, err := second.acquireRunnerExclusive(secondCtx)
-	cancelSecond()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, secondLease)
+	checkAdmissionWaitAndCancel(t, second.acquireRunnerExclusive)
 	runAdmissionHelperWithSlots(t, path, "blocked", 2)
 	require.NoError(t, first.Release())
 	result1 := <-done
@@ -164,7 +160,7 @@ func waitForPendingExclusive(t *testing.T, manager *manager) {
 }
 
 // The first Done call checks the manager mutex; the next signals that an
-// acquisition with a free slot has reached its external admission wait.
+// acquisition has reached its external admission wait.
 type admissionWaitContext struct {
 	context.Context
 	doneCalls int
@@ -183,12 +179,19 @@ func (c *admissionWaitContext) Done() <-chan struct{} {
 // request must prevent a later ordinary acquisition from taking it.
 func checkPendingBlocksFreeSlot(t *testing.T, manager *manager) {
 	t.Helper()
+	checkAdmissionWaitAndCancel(t, manager.acquire)
+}
+
+// Observe the file-lock wait before canceling; a deadline alone can expire
+// before the contender has attempted admission.
+func checkAdmissionWaitAndCancel(t *testing.T, acquire func(context.Context) (*Lease, error)) {
+	t.Helper()
 	base, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ctx := &admissionWaitContext{Context: base, waiting: make(chan struct{})}
 	result := make(chan acquisitionResult, 1)
 	go func() {
-		lease, err := manager.acquire(ctx)
+		lease, err := acquire(ctx)
 		result <- acquisitionResult{lease, err}
 	}()
 	select {
@@ -197,9 +200,9 @@ func checkPendingBlocksFreeSlot(t *testing.T, manager *manager) {
 		if acquired.lease != nil {
 			require.NoError(t, acquired.lease.Release())
 		}
-		t.Fatalf("ordinary admission returned before waiting: %v", acquired.err)
+		t.Fatalf("admission returned before waiting: %v", acquired.err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("ordinary admission did not reach its external wait")
+		t.Fatal("admission did not reach its external wait")
 	}
 	cancel()
 	select {
@@ -209,7 +212,7 @@ func checkPendingBlocksFreeSlot(t *testing.T, manager *manager) {
 		}
 		require.ErrorIs(t, acquired.err, context.Canceled)
 	case <-time.After(5 * time.Second):
-		t.Fatal("ordinary admission did not stop after cancellation")
+		t.Fatal("admission did not stop after cancellation")
 	}
 }
 
