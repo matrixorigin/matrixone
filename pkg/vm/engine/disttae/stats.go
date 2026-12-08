@@ -828,6 +828,7 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 		}
 		if update.Result != nil {
 			sr.Result = update.Result
+			sr.StringResult = nil
 		}
 	}
 
@@ -1171,7 +1172,6 @@ func collectTableStats(
 	var exactObjectNumber int64
 
 	// Phase 2: Sampled stats from ObjectMeta (requires IO)
-	var sampledRowCount float64
 	var sampledObjectCount int64
 
 	onObjFn := func(obj objectio.ObjectEntry) error {
@@ -1216,7 +1216,7 @@ func collectTableStats(
 		meta := objMeta.MustDataMeta()
 		sampledObjectCount++
 		objectRowCount := meta.BlockHeader().Rows()
-		sampledRowCount += float64(objectRowCount)
+		info.SampledRowCount += int64(objectRowCount)
 
 		if !init {
 			init = true
@@ -1376,8 +1376,8 @@ func collectTableStats(
 		}
 	}
 	// ===== Scale column-level stats if sampling =====
-	if isSampling && sampledRowCount > 0 {
-		rowScaleFactor := exactRowCount / sampledRowCount
+	if isSampling && info.SampledRowCount > 0 {
+		rowScaleFactor := exactRowCount / float64(info.SampledRowCount)
 
 		for i := range info.ColumnSize {
 			info.ColumnSize[i] = int64(float64(info.ColumnSize[i]) * rowScaleFactor)
