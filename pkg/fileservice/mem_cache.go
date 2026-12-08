@@ -489,6 +489,7 @@ func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hi
 			panic("memory cache idle buffer backing size mismatch")
 		}
 		data.bytes = data.bytes[:size]
+		data.clearFrame()
 		if hints&malloc.NoClear == 0 {
 			clear(data.bytes)
 		}
