@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -102,6 +103,86 @@ func TestWaitForReplayTN(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, called)
 	})
+}
+
+// The first Done call checks the manager mutex; the next signals an external
+// admission wait while this process has a free slot.
+type admissionWaitContext struct {
+	context.Context
+	doneCalls int
+	waiting   chan struct{}
+}
+
+func (c *admissionWaitContext) Done() <-chan struct{} {
+	c.doneCalls++
+	if c.doneCalls == 2 {
+		close(c.waiting)
+	}
+	return c.Context.Done()
+}
+
+func TestReplayAdmissionExcludesOtherProcesses(t *testing.T) {
+	const modeEnv = "MO_TEST_REPLAY_ADMISSION_PROBE"
+	command := func(mode string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0],
+			"-test.run=^TestReplayAdmissionExcludesOtherProcesses$", "-test.timeout=15s")
+		cmd.Env = append(os.Environ(), modeEnv+"="+mode)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+	}
+	mode := os.Getenv(modeEnv)
+	switch mode {
+	case "owner":
+		admission := acquireReplayAdmission(t)
+		defer func() { require.NoError(t, admission.Release()) }()
+		command("blocked")
+		require.NoError(t, admission.Release())
+		command("available")
+	case "blocked":
+		base, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx := &admissionWaitContext{Context: base, waiting: make(chan struct{})}
+		type result struct {
+			admission *clusteradmission.Lease
+			err       error
+		}
+		done := make(chan result, 1)
+		go func() {
+			lease, err := clusteradmission.Acquire(ctx)
+			done <- result{lease, err}
+		}()
+		select {
+		case <-ctx.waiting:
+		case acquired := <-done:
+			if acquired.admission != nil {
+				require.NoError(t, acquired.admission.Release())
+			}
+			t.Fatalf("ordinary admission returned before waiting: %v", acquired.err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ordinary admission did not reach its external wait")
+		}
+		cancel()
+		select {
+		case acquired := <-done:
+			if acquired.admission != nil {
+				require.NoError(t, acquired.admission.Release())
+			}
+			require.ErrorIs(t, acquired.err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ordinary admission did not stop after cancellation")
+		}
+	case "available":
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		admission, err := clusteradmission.Acquire(ctx)
+		require.NoError(t, err)
+		require.NoError(t, admission.Release())
+	default:
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("MO_TEST_CLUSTER_ADMISSION_SLOTS", "2")
+		command("owner")
+	}
 }
 
 func TestCleanupReplayResources(t *testing.T) {
