@@ -82,9 +82,9 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 			require.NotContains(t, planText, "Adaptive Top")
 			require.Empty(t, queryInt64Rows(t, ctx, db, q))
 		})
-		t.Run("adaptive output boundary", func(t *testing.T) {
-			// This oracle requires AUTO's adaptive path, not the cheaper exact
-			// path selected for a small table with unknown filter NDV.
+		t.Run("auto output boundary", func(t *testing.T) {
+			// This oracle requires AUTO's index search, not the exact search
+			// selected for a small table with unknown filter NDV.
 			execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','"+dbName+".filtered_t')")
 			var count float64
 			require.NoError(t, db.QueryRowContext(ctx, fmt.Sprintf(
@@ -96,7 +96,7 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 			require.Equal(t, float64(124), count)
 			q := fmt.Sprintf("select id + 100 from filtered_t where file_id = 'file1' order by l2_distance(v,'%s') limit 1 by rank with option 'mode=auto'", vec(0))
 			text := strings.Join(querySingleStringColumn(t, ctx, db, "explain "+q), "\n")
-			require.Contains(t, text, "Adaptive Top", "the result oracle must exercise adaptive selection")
+			require.Contains(t, text, "Vector Index Scan", "the result oracle must exercise the index search")
 			require.Equal(t, []int64{101}, queryInt64Rows(t, ctx, db, q))
 		})
 		t.Run("sort anchored layout", func(t *testing.T) {
