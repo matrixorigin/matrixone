@@ -81,7 +81,7 @@ func TestHivePartitionFoldedTuple(t *testing.T) {
 			}
 			data, err := v.MarshalBinary()
 			require.NoError(t, err)
-			rhs := &plan.Expr{Typ: types.T_tuple.ToType().PlanType(), Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1, Data: data}}}
+			rhs := &plan.Expr{Typ: plan.Type{Id: int32(types.T_tuple)}, Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 1, Data: data}}}
 			expr := makeFuncExpr(function.IN, col, rhs)
 			hint := ExtractPartitionPruneExprFromExprs(makeTableDef("p"), []*plan.Expr{expr}, map[string]bool{"p": true})
 			require.NotNil(t, hint)
