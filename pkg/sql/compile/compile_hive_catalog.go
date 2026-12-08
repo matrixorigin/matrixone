@@ -266,6 +266,9 @@ func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partitio
 				}
 				loc.files = append(loc.files, external.PartitionFileEntry{FilePath: file, FileSize: entry.Size})
 			}
+			slices.SortFunc(loc.files, func(a, b external.PartitionFileEntry) int {
+				return cmp.Compare(a.FilePath, b.FilePath)
+			})
 		}
 	}
 	workers := min(max(parallel, 1), hiveCatalogMaxListConcurrency, len(locations))
