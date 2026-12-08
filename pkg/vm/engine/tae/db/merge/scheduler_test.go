@@ -937,26 +937,24 @@ func TestVacuumPausedTableManualRequestProgress(t *testing.T) {
 			sched.handleTaskTrigger(manual)
 			if when == "before-schedule" {
 				sched.handleSwitch(MMsgSwitch{Table: table, On: false})
-				require.False(t, supp.todo.readyAt.After(clock.Now()))
 			}
-			sched.doSched(generation, supp.todo)
+			sched.schedulePendingVacuum(generation, clock.Now())
 			require.Empty(t, generation.ioChan)
 			require.Len(t, supp.triggers, 2)
 			if when == "after-busy" {
 				sched.handleSwitch(MMsgSwitch{Table: table, On: false})
 			}
-			require.LessOrEqual(t, supp.todo.readyAt.Sub(clock.Now()), 10*time.Second)
-
+			ordinaryDue := supp.todo.readyAt
 			sched.ioVacuumCheck(busy)
 			sched.handleVacuumResult(generation, <-busy.result)
-			clock.Advance(supp.todo.readyAt.Sub(clock.Now()))
-			sched.doSched(generation, supp.todo)
+			sched.schedulePendingVacuum(generation, clock.Now())
+			require.Equal(t, ordinaryDue, supp.todo.readyAt)
 			scan := takeVacuumScan(t, sched, generation)
 			require.Same(t, manual, scan.trigger, "a paused auto request cannot hide runnable manual work")
 			sched.ioVacuumCheck(scan)
 			sched.handleVacuumResult(generation, <-scan.result)
 			require.Equal(t, []*MMsgTaskTrigger{auto}, supp.triggers)
-			sched.doSched(generation, supp.todo)
+			sched.schedulePendingVacuum(generation, clock.Now())
 			require.Empty(t, generation.ioChan)
 			require.Nil(t, sched.vacuumInFlight.Load())
 		})
@@ -1075,8 +1073,9 @@ func TestVacuumAdmissionBackoffAllowsSameTableMerge(t *testing.T) {
 		require.Nil(t, sched.vacuumInFlight.Load())
 		clock.Advance(min(10*time.Second, cooldown.Sub(clock.Now())))
 	}
-	require.False(t, supp.todo.readyAt.After(clock.Now()), "cooldown must not lose the retry")
-	sched.doSched(generation, supp.todo)
+	due = supp.todo.readyAt
+	sched.schedulePendingVacuum(generation, clock.Now())
+	require.Equal(t, due, supp.todo.readyAt, "vacuum retry must not advance the ordinary deadline")
 	scan = takeVacuumScan(t, sched, generation)
 	sched.ioVacuumCheck(scan)
 	sched.handleVacuumResult(generation, <-scan.result)
@@ -1259,4 +1258,57 @@ func TestOrdinaryVacuumFallbackOutlivesExplicitPatch(t *testing.T) {
 			require.Empty(t, supp.triggers)
 		})
 	}
+}
+
+func TestVacuumWaitPreservesOrdinaryDeadline(t *testing.T) {
+	clock := newFakeClock()
+	first, table, idle := reservationProbeBaseTable(9961), reservationProbeBaseTable(9962), reservationProbeBaseTable(9963)
+	sched := NewMergeScheduler(time.Hour,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{first, table, idle}}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newSimRscController(6 * common.Const1GBytes))
+	generation := newMergeSchedulerGeneration()
+	supp := sched.supps[table.ID()]
+	ordinaryDue := supp.todo.readyAt
+
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(first).WithVacuumCheck(NewVacuumOpts()))
+	sched.schedulePendingVacuum(generation, clock.Now())
+	busy := takeVacuumScan(t, sched, generation)
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts()))
+	require.Len(t, sched.pendingOneShots, 2)
+	require.NotContains(t, sched.pendingOneShots, sched.supps[idle.ID()])
+
+	// A long scan and unrelated completion events do not pull the waiting
+	// table into ordinary gathering before its original hour-long deadline.
+	for range 12 {
+		clock.Advance(5 * time.Second)
+		sched.handleReservationReleased()
+		sched.schedulePendingVacuum(generation, clock.Now())
+		require.Equal(t, ordinaryDue, supp.todo.readyAt)
+		require.Empty(t, generation.ioChan)
+	}
+	sched.ioVacuumCheck(busy)
+	sched.handleVacuumResult(generation, <-busy.result)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan := takeVacuumScan(t, sched, generation)
+	require.Equal(t, table.ID(), scan.table.ID())
+	require.Equal(t, ordinaryDue, supp.todo.readyAt)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Equal(t, ordinaryDue, supp.todo.readyAt)
+	require.Empty(t, sched.pendingOneShots)
+
+	// Only a vacuum cooldown sets the loop's next scan time.
+	request := NewMMsgTaskTrigger(table).WithVacuumCheck(NewVacuumOpts())
+	request.vacuumAfter = clock.Now().Add(time.Minute)
+	sched.handleTaskTrigger(request)
+	require.Equal(t, request.vacuumAfter, sched.schedulePendingVacuum(generation, clock.Now()))
+	require.Equal(t, ordinaryDue, supp.todo.readyAt)
+	require.Empty(t, generation.ioChan)
+	clock.Advance(time.Minute)
+	sched.schedulePendingVacuum(generation, clock.Now())
+	scan = takeVacuumScan(t, sched, generation)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(generation, <-scan.result)
+	require.Equal(t, ordinaryDue, supp.todo.readyAt)
+	require.Empty(t, sched.pendingOneShots)
 }

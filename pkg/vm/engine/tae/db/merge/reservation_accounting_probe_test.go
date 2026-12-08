@@ -663,6 +663,7 @@ func TestManualMergeRetrySurvivesTablePause(t *testing.T) {
 	retry.assigns = []mergeTask{{eSize: 40, note: "manual retry"}}
 	background := NewMMsgTaskTrigger(table).WithAssignedTasks([]mergeTask{{eSize: 1}})
 	supp.triggers = append(supp.triggers, retry, background)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now().Add(5*time.Second))
 
 	sched.handleSwitch(MMsgSwitch{Table: table, On: false})
@@ -702,6 +703,7 @@ func TestManualMergeRetriesAreFairAcrossRequests(t *testing.T) {
 	large.retryUntil = small.retryUntil
 	large.assigns = []mergeTask{{eSize: 80, note: "later large request"}}
 	supp.triggers = []*MMsgTaskTrigger{policy, small, large}
+	sched.pendingOneShots[supp] = struct{}{}
 
 	sched.doSched(nil, supp.todo)
 	require.Equal(t, []reservationProbeDecision{
@@ -768,6 +770,7 @@ func TestManualMergeRetrySurvivesMetadataCommit(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 80, note: "retained after ALTER"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 
 	replacement := reservationProbeBaseTable(table.ID())
@@ -802,6 +805,7 @@ func TestExpiredManualMergeRetryReleasesMetadataUnderMemoryPressure(t *testing.T
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 40 * common.Const1MBytes, note: "expire under pressure"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -849,6 +853,7 @@ func TestExpiredManualMergeRetryReleasesMetadataWhilePaused(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 1, note: "expire while paused"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.Start()
 	t.Cleanup(sched.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -895,6 +900,7 @@ func TestManualMergeRetryChecksRecoveredHeadroomBeforeDeadline(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(15 * time.Second)
 	retry.assigns = []mergeTask{{eSize: 80 * common.Const1MBytes, note: "headroom recovered"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1076,6 +1082,7 @@ func TestLateDeadlineCheckGetsOneFinalAdmissionAttempt(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(15 * time.Second)
 	retry.assigns = []mergeTask{{eSize: 80, note: "late final check"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.doSched(nil, supp.todo)
 	require.Equal(t, []reservationProbeDecision{{ask: 80, granted: false}}, rc.decisions)
@@ -1132,6 +1139,7 @@ func TestManualMergeRetryRechecksAfterMemoryPressure(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 40 * common.Const1MBytes, note: "pressure retry"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1210,6 +1218,7 @@ func TestDeferredMergeWakesWhenAnotherTableReleasesMemory(t *testing.T) {
 	retry.assigns = []mergeTask{{eSize: int(estimate), note: "other table retry"}}
 	suppA := sched.supps[tableA.ID()]
 	suppA.triggers = append(suppA.triggers, retry)
+	sched.pendingOneShots[suppA] = struct{}{}
 	sched.pq.Update(suppA.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1316,6 +1325,7 @@ func TestManualMergeRetryDrainsDeepQueue(t *testing.T) {
 		retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 		retry.assigns = []mergeTask{{eSize: size, note: fmt.Sprintf("request %d", i)}}
 		supp.triggers = append(supp.triggers, retry)
+		sched.pendingOneShots[supp] = struct{}{}
 	}
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1370,6 +1380,7 @@ func TestDeferredMergeOwnsGatheredTasksAcrossTriggers(t *testing.T) {
 		WithAssignedTasks(NewMergeTaskFromSpecObjects(secondObjs, 1))
 	supp := sched.supps[table.ID()]
 	supp.triggers = []*MMsgTaskTrigger{first, second}
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.doSched(nil, supp.todo)
 	require.Len(t, supp.triggers, 2)
 	require.Equal(t, firstObjs, supp.triggers[0].assigns[0].objs)
@@ -1405,6 +1416,7 @@ func TestQueuedOneShotWakesAfterEarlierTaskCompletes(t *testing.T) {
 		NewMMsgTaskTrigger(table).WithByUser(true).
 			WithAssignedTasks(NewMergeTaskFromSpecObjects(secondObjs, 1)),
 	}
+	sched.pendingOneShots[sched.supps[table.ID()]] = struct{}{}
 	sched.Start()
 	t.Cleanup(sched.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
