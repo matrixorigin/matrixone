@@ -1,3 +1,5 @@
+DROP USER IF EXISTS uncorrelated_exists_user;
+DROP ROLE IF EXISTS uncorrelated_exists_reader;
 DROP DATABASE IF EXISTS uncorrelated_exists_bvt;
 CREATE DATABASE uncorrelated_exists_bvt;
 USE uncorrelated_exists_bvt;

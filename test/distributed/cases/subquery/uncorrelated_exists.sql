@@ -1,4 +1,6 @@
 -- #34065 and #34064: scalar COUNT is always a witness; a nullable row is a witness only when present.
+DROP USER IF EXISTS uncorrelated_exists_user;
+DROP ROLE IF EXISTS uncorrelated_exists_reader;
 DROP DATABASE IF EXISTS uncorrelated_exists_bvt;
 CREATE DATABASE uncorrelated_exists_bvt;
 USE uncorrelated_exists_bvt;
