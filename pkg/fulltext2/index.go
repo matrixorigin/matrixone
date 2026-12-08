@@ -431,17 +431,42 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	if d, ok := gs.phraseDfCache[key]; ok {
 		return d
 	}
-	d := 0
-	for si, seg := range gs.idx.segments {
+	idx := gs.idx
+	countSegment := func(si int) int {
+		seg := idx.segments[si]
 		if len(slots) == 1 && !slots[0].star {
-			d += gs.idx.liveSinglePhraseDF(si, seg, slots[0].term)
-			continue
+			return idx.liveSinglePhraseDF(si, seg, slots[0].term)
 		}
+		count := 0
 		seg.visitPhrase(slots, func(ord int64, _ int) {
-			if gs.idx.isLive(si, ord) {
-				d++
+			if idx.isLive(si, ord) {
+				count++
 			}
 		})
+		return count
+	}
+	workers := idx.phraseWorkers(slots)
+	if len(slots) > 1 {
+		// Each worker holds one segment's cursor and position state. A phrase
+		// wider than the budget still runs with one worker.
+		const concurrentPhraseDFSlots = 32
+		workers = min(workers, max(1, concurrentPhraseDFSlots/len(slots)))
+	}
+	d := 0
+	if workers <= 1 {
+		for si := range idx.segments {
+			d += countSegment(si)
+		}
+	} else {
+		order := make([]int, len(idx.segments))
+		for si := range order {
+			order[si] = si
+		}
+		counts := make([]int, workers)
+		fanOut(order, workers, func(w, si int) { counts[w] += countSegment(si) })
+		for _, count := range counts {
+			d += count
+		}
 	}
 	gs.phraseDfCache[key] = d
 	return d
@@ -620,7 +645,10 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		// across the query. Liveness already selects one copy of each PK.
 		var top daatTopK
 		for si, seg := range idx.segments {
-			allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
+			allow := mkAllow(seg, filter)
+			if idx.liveOrd[si] != nil {
+				allow = andAllow(allow, &livenessMembership{idx: idx, si: si})
+			}
 			seg.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
 				top.add(k, daatHit{si: si, ord: ord, score: score})
 			})
@@ -695,10 +723,8 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	return topKResults(results, k), nil
 }
 
-func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *phraseTopK {
-	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
-	nseg := len(idx.segments)
-	workers := min(nseg, int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
+func (idx *Index) phraseWorkers(slots []phraseSlot) int {
+	workers := min(len(idx.segments), int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
 	prefixSlots := 0
 	for _, slot := range slots {
 		if slot.star {
@@ -711,6 +737,12 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 		const concurrentPrefixSlots = 16
 		workers = min(workers, max(1, concurrentPrefixSlots/prefixSlots))
 	}
+	return workers
+}
+
+func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *phraseTopK {
+	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
+	workers := idx.phraseWorkers(slots)
 	if workers <= 1 {
 		for si := range idx.segments {
 			idx.collectPhraseSegment(top, si, slots, filter, top.offer)
@@ -735,7 +767,7 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 		return top.hits[0].rawFactor
 	}
 
-	order := make([]int, nseg)
+	order := make([]int, len(idx.segments))
 	for si := range order {
 		order[si] = si
 	}
