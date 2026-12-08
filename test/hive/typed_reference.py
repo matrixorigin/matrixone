@@ -74,6 +74,10 @@ def run(lab):
         put_file("SELECT CAST(19782 AS INT) AS day_col", "wrong_annotation")
         sql("CREATE EXTERNAL TABLE wrong_annotation(day_col DATE) STORED AS PARQUET LOCATION :p",
             args={"p":base+"/wrong_annotation"})
+        reserved = ("__mo_rowid", "__mo_filepath")
+        for column in reserved:
+            sql(f"CREATE EXTERNAL TABLE reserved_{column} ({column} INT) STORED AS PARQUET LOCATION :p",
+                args={"p": base+"/reserved_"+column})
         where = "shard=7 AND day_key=DATE '2024-02-29' AND code='01'"
         queries = [
             "SELECT "+", ".join(fields+part_fields)+" FROM scalars",
@@ -94,6 +98,15 @@ def run(lab):
                             (f"s3://{cfg['bucket']}/{prefix}/",cfg["access_key"],cfg["secret_key"],cfg["endpoint"]))
                 cur.execute(f"CREATE HIVE CATALOG {catalog} WITH "
                             f"(metastore_uri='thrift://127.0.0.1:19083',storage_stage='{stage}')")
+                for column in reserved:
+                    table = "reserved_" + column
+                    try:
+                        cur.execute(f"CREATE EXTERNAL TABLE {table} FROM HIVE CATALOG {catalog} DATABASE {db} TABLE {table}")
+                    except pymysql.MySQLError as err:
+                        assert "reserved" in str(err).lower() and column in str(err).lower(), err
+                    else:
+                        raise AssertionError(f"unexpected binding of reserved Hive column {column}")
+                print("PASS Hive alias DDL rejected reserved physical column names", *reserved)
                 for table in ("scalars","wrong_annotation"):
                     cur.execute(f"CREATE EXTERNAL TABLE {table} FROM HIVE CATALOG {catalog} DATABASE {db} TABLE {table}")
                 for port in (16001,16002):
