@@ -51,7 +51,7 @@ type diskRetirement struct {
 	// Protected by diskRetirements.mu. A proof begun before a later
 	// mutation cannot authorize forgetting that mutation's intent.
 	generation uint64
-	recovered  bool
+	needsProof bool
 }
 
 func retirementName(key string) string {
@@ -100,7 +100,7 @@ func openDiskRetirements(root string) (*diskRetirements, error) {
 		if file.Name() != retirementName(rel) || !validRetirementKey(rel) {
 			return nil, moerr.NewInternalErrorNoCtx("invalid disk cache retirement marker")
 		}
-		r.entries[rel] = &diskRetirement{recovered: true}
+		r.entries[rel] = &diskRetirement{needsProof: true}
 		r.visible.Store(rel, r.entries[rel])
 	}
 	r.count.Store(int64(len(r.entries)))
@@ -190,7 +190,7 @@ func (r *diskRetirements) publish(key string) (err error) {
 // reservation's release. The caller releases only after retiring live cache
 // generations. Publisher jobs can coalesce; their cleanup proof is independent
 // of the mutation reservation.
-func (r *diskRetirements) begin(paths []string) (func(), error) {
+func (r *diskRetirements) begin(paths []string, needsProof bool) (func(), error) {
 	if len(paths) == 0 {
 		return func() {}, nil
 	}
@@ -221,6 +221,7 @@ func (r *diskRetirements) begin(paths []string) (func(), error) {
 	for _, key := range keys {
 		entry := r.entries[key]
 		entry.generation++
+		entry.needsProof = entry.needsProof || needsProof
 		entry.active.Add(1)
 	}
 	return sync.OnceFunc(func() {
@@ -236,7 +237,7 @@ func (r *diskRetirements) begin(paths []string) (func(), error) {
 // cleaned records a completed physical removal. Do not drop an intent while
 // another storage mutation still owns it, or while another cache instance
 // shares the directory and may know more ranges for the object.
-func (r *diskRetirements) cleaned(path string, verified func(recovered bool) (bool, error)) error {
+func (r *diskRetirements) cleaned(path string, verified func(needsProof bool) (bool, error)) error {
 	if r == nil || r.count.Load() == 0 {
 		return nil
 	}
@@ -250,12 +251,12 @@ func (r *diskRetirements) cleaned(path string, verified func(recovered bool) (bo
 		r.mu.Unlock()
 		return nil
 	}
-	generation, recovered := entry.generation, entry.recovered
+	generation, needsProof := entry.generation, entry.needsProof
 	r.mu.Unlock()
 
 	// Filesystem verification belongs to the object's publisher, not the
 	// global intent lock. Revalidate the mutation generation afterward.
-	ok, err := verified(recovered)
+	ok, err := verified(needsProof)
 	if err != nil || !ok {
 		return err
 	}
@@ -397,18 +398,18 @@ func (d *DiskCache) proveRangeRetirement(key string) error {
 }
 
 // finishRetirement is called by the object's publisher. A complete initial
-// load and known removals suffice for ordinary retirements. Otherwise obtain
+// load and known removals suffice for ordinary retirements begun after loading. Otherwise obtain
 // a fresh, per-object filesystem proof, without reindexing the cache or
 // depending on an unrelated directory becoming readable.
 func (d *DiskCache) finishRetirement(key string) error {
 	if !d.retirements.hasAny() || d.loadDeletes.isLoading() || d.dirEntries && strings.HasSuffix(key, cacheDirSuffix) {
 		return nil
 	}
-	return d.retirements.cleaned(key, func(recovered bool) (bool, error) {
+	return d.retirements.cleaned(key, func(needsProof bool) (bool, error) {
 		if len(d.ranges.staleOf(key)) != 0 || d.hasPendingEviction(key) {
 			return false, nil
 		}
-		if recovered || !d.loadComplete.Load() {
+		if needsProof || !d.loadComplete.Load() {
 			if err := d.proveRangeRetirement(key); err != nil {
 				return false, err
 			}
@@ -566,7 +567,7 @@ func (r *diskRetirements) replaced(path string, fc *fence) error {
 }
 
 func (d *DiskCache) beginRetirements(keys []string) (func(), error) {
-	release, err := d.retirements.begin(keys)
+	release, err := d.retirements.begin(keys, d.loadDeletes.isLoading())
 	if err != nil {
 		return nil, err
 	}
