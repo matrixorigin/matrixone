@@ -68,3 +68,27 @@ the Spark Python environment to compare nine scalar column types and a
 three-column typed partition on both MO CNs. It registers the raw HMS integer
 value `007` independently of its LOCATION, checks the SQL integer value 7 and
 the string value `01`, and verifies DATE rejects an unannotated INT32 file.
+
+For the tenant and access-control oracle, run `python3 tenant_reference.py LAB`
+with PyMySQL. It creates disposable tenants with random names and removes them
+on completion. Schedule it outside the add/remove interval of the membership test.
+
+From the tested checkout, the following shell commands run the Spark and SQL
+oracles against the dedicated services. Stop on the first failure. The scripts
+manage fixture tables in the configured metastore and bucket.
+
+```sh
+set -eu
+base=$(cd .. && pwd)
+lab="$base/integration"
+export JAVA_HOME="$base/jdk21" SPARK_LOCAL_IP=127.0.0.1
+export PYSPARK_PYTHON="$base/spark-env/bin/python"
+spark="$base/spark-env/bin/spark-submit"
+jars="$lab/jars/hadoop-aws.jar,$lab/jars/aws-bundle.jar"
+"$spark" --master 'local[2]' --jars "$jars" test/hive/s3_reference.py "$lab"
+python3 test/hive/mo_reference.py "$lab"
+"$spark" --master 'local[2]' --jars "$jars" test/hive/compatibility_fixture.py "$lab"
+"$PYSPARK_PYTHON" test/hive/compatibility_sql.py "$lab"
+"$spark" --master 'local[2]' --jars "$jars" test/hive/typed_reference.py "$lab"
+python3 test/hive/tenant_reference.py "$lab"
+```
