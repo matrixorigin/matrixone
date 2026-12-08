@@ -716,7 +716,7 @@ func (bh *branchHashmap) popProbesStream(
 	return totalRemoved, nil
 }
 
-func (shard *hashShard) popProbesStreamLocked(
+func (hs *hashShard) popProbesStreamLocked(
 	ctx context.Context, probes []*keyProbe, removeAll bool,
 	fn func(idx int, key []byte, row []byte) error,
 ) (int, error) {
@@ -724,7 +724,7 @@ func (shard *hashShard) popProbesStreamLocked(
 	var removedTotal int64
 	defer func() {
 		if removedTotal > 0 {
-			atomic.AddInt64(&shard.items, -removedTotal)
+			atomic.AddInt64(&hs.items, -removedTotal)
 		}
 	}()
 	for _, probe := range probes {
@@ -737,20 +737,20 @@ func (shard *hashShard) popProbesStreamLocked(
 			err          error
 		)
 		if collectValues {
-			removedBytes, removedCount, err = shard.mem.collectStream(probe.hash, probe.key, probe.plan, func(row []byte) error {
+			removedBytes, removedCount, err = hs.mem.collectStream(probe.hash, probe.key, probe.plan, func(row []byte) error {
 				return fn(probe.idx, probe.key, row)
 			})
 		} else {
-			_, removedBytes, removedCount = shard.mem.collect(probe.hash, probe.key, probe.plan, true, false)
+			_, removedBytes, removedCount = hs.mem.collect(probe.hash, probe.key, probe.plan, true, false)
 		}
-		shard.memInUse -= removedBytes
+		hs.memInUse -= removedBytes
 		removedTotal += int64(removedCount)
 		if err != nil {
 			return int(removedTotal), err
 		}
 	}
-	if shard.spill != nil {
-		if err := collectSpillPopStream(ctx, shard, probes, removeAll, fn, &removedTotal, collectValues); err != nil {
+	if hs.spill != nil {
+		if err := collectSpillPopStream(ctx, hs, probes, removeAll, fn, &removedTotal, collectValues); err != nil {
 			return int(removedTotal), err
 		}
 	}
