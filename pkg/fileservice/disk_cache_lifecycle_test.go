@@ -2812,6 +2812,11 @@ func TestDeleteStoppedWholePrefetchCannotRestoreOldSize(t *testing.T) {
 			}
 			require.NoError(t, fs.Delete(ctx, "object"))
 			require.False(t, fs.ghosts.exist("object"))
+			// Delete retires the cache synchronously but unlinks bytes on
+			// the publisher. The partial read below must exercise fresh
+			// admission, not the intentional uncached retirement path.
+			d.Flush(ctx)
+			require.False(t, d.retirements.has(d.objectKey("object")))
 			putObject(t, fs, "object", fresh)
 			partial := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipDiskCacheReads, Entries: []IOEntry{{Size: int64(len(old))}}}
 			defer partial.Release()
