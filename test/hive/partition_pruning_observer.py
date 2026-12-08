@@ -7,19 +7,31 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 @contextmanager
-def observe_reads(endpoint):
+def observe_reads(endpoint, list_delay=0, before_request=None):
     backend = urlsplit(endpoint)
     assert backend.scheme == 'http' and backend.hostname == '127.0.0.1'
     events = []
+    lock = threading.Lock()
+    inflight = 0
     class Observer(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
         def do_GET(self):
+            nonlocal inflight
             target = urlsplit(self.path)
             query = parse_qs(target.query)
             event = {'start_ns':time.time_ns(), 'method':self.command,
                      'path':unquote(target.path), 'prefix':query.get('prefix',[None])[0],
                      'range':self.headers.get('Range')}
+            if before_request is not None:
+                before_request(event)
+            is_list = event['prefix'] is not None
+            if is_list:
+                with lock:
+                    inflight += 1
+                    event['list_inflight'] = inflight
+                if list_delay:
+                    time.sleep(list_delay)
             upstream = http.client.HTTPConnection(backend.hostname, backend.port, timeout=30)
             try:
                 upstream.request(self.command,self.path,headers=dict(self.headers.items()))
@@ -33,10 +45,19 @@ def observe_reads(endpoint):
                 body = response.read() if self.command != 'HEAD' else b''
                 event['bytes']=len(body)
                 self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                event['consumer_disconnected'] = True
             finally:
-                event['end_ns']=time.time_ns(); events.append(event); upstream.close()
+                event['end_ns']=time.time_ns()
+                with lock:
+                    events.append(event)
+                    if is_list:
+                        inflight -= 1
+                upstream.close()
         do_HEAD = do_GET
-    server=ThreadingHTTPServer(('127.0.0.1',0),Observer)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 64
+    server=Server(('127.0.0.1',0),Observer)
     thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
     try:
         yield f'http://127.0.0.1:{server.server_port}', events
