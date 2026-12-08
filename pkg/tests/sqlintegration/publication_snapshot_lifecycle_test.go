@@ -811,9 +811,6 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		// with the request still parked before its first key.
 	})
 	t.Run("a cancelled pre-acquisition park leaves no record, no usage and no held lock", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("alternate cancellation point retained in full mode")
-		}
 		// The previous phase's cleanups already cancelled, server-killed,
 		// joined and released; the abandoned callback and its transaction
 		// must have terminated before any absence assertion — otherwise a
@@ -837,9 +834,6 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 		// admission (its transaction is aborted by the cancellation).
 	})
 	t.Run("a cancelled post-grant park leaves no record, no usage and no held lock", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("alternate cancellation point retained in full mode")
-		}
 		f.requireStatementDrained(t, fh2Stmt)
 		f.requireNoResidue("sn_fh2", abandonedPostUsage)
 		f.requireAliasWritable()

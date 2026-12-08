@@ -220,9 +220,6 @@ func TestCollationsMetadataUpgrade(t *testing.T) {
 			"COLLATION_NAME='stale_name'", "CHARACTER_SET_NAME='stale_charset'", "ID=999",
 			"IS_DEFAULT=''", "IS_COMPILED='No'", "SORTLEN=99", "PAD_ATTRIBUTE='PAD SPACE'",
 		} {
-			if testing.Short() && i > 0 {
-				continue
-			}
 			if !t.Run(assignment, func(t *testing.T) {
 				if i > 0 {
 					// Exercise the exact upgrade predicate against each corruption in
