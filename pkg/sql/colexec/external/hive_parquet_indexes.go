@@ -111,7 +111,7 @@ func hiveIndexBytes(f *parquet.File, off int64, n int32) ([]byte, bool) {
 // Read only a bounded compact header and the one split block selected by the
 // physical PLAIN value's hash. The bitset starts just after the decoded header.
 func (b hiveParquetBound) bloomExcludes(f *parquet.File, group *format.RowGroup) bool {
-	if b.op != PartOpEq || b.index >= len(group.Columns) {
+	if b.op != PartOpEq || group.NumRows <= 0 || b.index >= len(group.Columns) {
 		return false
 	}
 	switch b.typ.Kind() {
@@ -159,7 +159,7 @@ func (b hiveParquetBound) bloomExcludes(f *parquet.File, group *format.RowGroup)
 // A zero boundary proves every page disjoint. Every other projected column
 // reads the same row prefix, regardless of its own page boundaries.
 func (b hiveParquetBound) pagePrefix(f *parquet.File, g *format.RowGroup) (int64, bool) {
-	if b.index >= len(g.Columns) {
+	if g.NumRows <= 0 || b.index >= len(g.Columns) {
 		return 0, false
 	}
 	chunk := &g.Columns[b.index]
@@ -175,6 +175,9 @@ func (b hiveParquetBound) pagePrefix(f *parquet.File, g *format.RowGroup) (int64
 	n, ok := decodeHiveIndex(data, &ci)
 	pages := len(ci.NullPages)
 	if !ok || n != len(data) || pages < 2 || pages > hiveMaxIndexPages || len(ci.MinValues) != pages || len(ci.MaxValues) != pages {
+		return 0, false
+	}
+	if !validHivePageNullCounts(&ci, g.NumRows, &md.Statistics) {
 		return 0, false
 	}
 	if ci.BoundaryOrder != format.Ascending && ci.BoundaryOrder != format.Descending {
@@ -207,19 +210,78 @@ func (b hiveParquetBound) pagePrefix(f *parquet.File, g *format.RowGroup) (int64
 	if !ok || n != len(data) || len(oi.PageLocations) != pages {
 		return 0, false
 	}
-	var prevRow int64 = -1
-	var prevEnd int64 = md.DataPageOffset
-	if prevEnd < 4 {
+	chunkStart := md.DataPageOffset
+	if md.DictionaryPageOffset != 0 {
+		if md.DictionaryPageOffset < 4 || md.DictionaryPageOffset >= md.DataPageOffset {
+			return 0, false
+		}
+		chunkStart = md.DictionaryPageOffset
+	}
+	if chunkStart < 4 || md.TotalCompressedSize <= 0 || chunkStart > f.Size()-8-md.TotalCompressedSize {
 		return 0, false
 	}
+	chunkEnd := chunkStart + md.TotalCompressedSize
+	var prevRow int64 = -1
+	var prevEnd int64 = md.DataPageOffset
 	for i, loc := range oi.PageLocations {
 		if loc.FirstRowIndex <= prevRow || loc.FirstRowIndex >= g.NumRows || i == 0 && (loc.FirstRowIndex != 0 || loc.Offset != md.DataPageOffset) ||
-			loc.Offset < prevEnd || loc.CompressedPageSize <= 0 || loc.Offset > f.Size()-8-int64(loc.CompressedPageSize) {
+			loc.Offset < prevEnd || loc.CompressedPageSize <= 0 || loc.Offset > chunkEnd-int64(loc.CompressedPageSize) {
 			return 0, false
+		}
+		if len(ci.NullCounts) != 0 {
+			endRow := g.NumRows
+			if i+1 < len(oi.PageLocations) {
+				endRow = oi.PageLocations[i+1].FirstRowIndex
+			}
+			if endRow <= loc.FirstRowIndex || endRow > g.NumRows {
+				return 0, false
+			}
+			rows := endRow - loc.FirstRowIndex
+			nulls := ci.NullCounts[i]
+			if nulls > rows || ci.NullPages[i] != (nulls == rows) {
+				return 0, false
+			}
 		}
 		prevRow, prevEnd = loc.FirstRowIndex, loc.Offset+int64(loc.CompressedPageSize)
 	}
 	return oi.PageLocations[last+1].FirstRowIndex, true
+}
+
+// NULL counts are optional. When present, they must agree with the page flags
+// and the nonzero group count (zero also represents an absent footer count).
+func validHivePageNullCounts(ci *format.ColumnIndex, rows int64, stats *format.Statistics) bool {
+	var nonNullPages int64
+	for _, allNull := range ci.NullPages {
+		if !allNull {
+			nonNullPages++
+		}
+	}
+	// Every page marked as containing values must account for at least
+	// one non-NULL row. Every all-NULL page contributes at least one NULL.
+	nullPages := int64(len(ci.NullPages)) - nonNullPages
+	maxNulls := rows - nonNullPages
+	if maxNulls < nullPages || stats.NullCount < 0 || stats.NullCount > maxNulls ||
+		stats.NullCount > 0 && stats.NullCount < nullPages {
+		return false
+	}
+	if nonNullPages == 0 && (stats.NullCount > 0 && stats.NullCount != rows ||
+		len(stats.MinValue) > 0 || len(stats.MaxValue) > 0 || len(stats.Min) > 0 || len(stats.Max) > 0) {
+		return false
+	}
+	if len(ci.NullCounts) == 0 {
+		return true
+	}
+	if len(ci.NullCounts) != len(ci.NullPages) {
+		return false
+	}
+	var total int64
+	for i, n := range ci.NullCounts {
+		if n < 0 || n > maxNulls-total || ci.NullPages[i] && n == 0 {
+			return false
+		}
+		total += n
+	}
+	return (nonNullPages != 0 || total == rows) && (stats.NullCount == 0 || stats.NullCount == total)
 }
 
 // Limit pages by row count, not page number. The data reader can therefore
@@ -238,7 +300,9 @@ func (p *hivePrefixPages) ReadPage() (parquet.Page, error) {
 		return nil, err
 	}
 	if page.NumRows() > p.remaining {
-		page = page.Slice(0, p.remaining)
+		prefix := page.Slice(0, p.remaining)
+		parquet.Release(page)
+		page = prefix
 	}
 	p.remaining -= page.NumRows()
 	return page, nil

@@ -140,8 +140,9 @@ func (b hiveParquetBound) excludes(group *format.RowGroup) bool {
 	if b.index >= len(group.Columns) {
 		return false
 	}
-	md := &group.Columns[b.index].MetaData
-	if len(md.PathInSchema) != 1 || md.PathInSchema[0] != b.name || md.Type != format.Type(b.typ.Kind()) || md.NumValues != group.NumRows || group.NumRows <= 0 {
+	chunk := &group.Columns[b.index]
+	md := &chunk.MetaData
+	if chunk.FilePath != "" || len(md.PathInSchema) != 1 || md.PathInSchema[0] != b.name || md.Type != format.Type(b.typ.Kind()) || md.NumValues != group.NumRows || group.NumRows <= 0 {
 		return false
 	}
 	raw := &md.Statistics
