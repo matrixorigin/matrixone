@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -321,6 +322,58 @@ func TestBaseCollectorGracefulStop(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Log(collector.Received())
+}
+
+type blockedBatchCollector struct {
+	testCollector
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+func (c *blockedBatchCollector) NewItemBatchHandler(ctx context.Context) func(string) {
+	return func(string) {
+		c.startOnce.Do(func() { close(c.started) })
+		<-ctx.Done()
+	}
+}
+
+func TestBaseCollectorStopsWithFullBatchQueue(t *testing.T) {
+	for _, graceful := range []bool{true, false} {
+		t.Run(fmt.Sprintf("graceful=%t", graceful), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				impl := &blockedBatchCollector{started: make(chan struct{})}
+				pipe := NewBaseBatchPipe[*TestItem, string](impl,
+					PipeWithBatchWorkerNum(1))
+				pipe.batchCh = make(chan string, 1)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				require.True(t, pipe.Start(ctx))
+				for range 3 {
+					require.NoError(t, pipe.SendItem(t.Context(), &TestItem{name: T_INT, intval: 101}))
+				}
+				<-impl.started
+				synctest.Wait()
+				require.Len(t, pipe.batchCh, 1)
+
+				handle, stopped := pipe.Stop(graceful)
+				require.True(t, stopped)
+				if graceful {
+					synctest.Wait()
+					select {
+					case <-handle:
+						t.Fatal("graceful stop exited before the blocked handler was released")
+					default:
+					}
+					cancel()
+				}
+				select {
+				case <-handle:
+				case <-time.After(2 * time.Second):
+					t.Fatal("shutdown left a worker blocked")
+				}
+			})
+		})
+	}
 }
 
 func TestBaseReminder(t *testing.T) {
