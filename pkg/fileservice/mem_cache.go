@@ -150,10 +150,9 @@ type memoryCacheMetricKey struct {
 var memCacheCallbackSeed = maphash.MakeSeed()
 
 var (
-	memCachePressureMu                sync.Mutex
-	memCachePressureTargets           = make(map[string]memCachePressureTargetState)
-	memCachePressureEffectivePercent  atomic.Int64
-	memCachePressureEffectiveDeadline atomic.Int64
+	memCachePressureMu        sync.Mutex
+	memCachePressureTargets   = make(map[string]memCachePressureTargetState)
+	memCachePressureEffective atomic.Pointer[memCachePressureTargetState]
 )
 
 type memCachePressureTargetState struct {
@@ -210,21 +209,21 @@ func clearMemoryCachePressureTargetForTest() {
 }
 
 func memoryCachePressureTarget(capacity int64) (int64, bool) {
-	now := time.Now().UnixNano()
+	snap := memCachePressureEffective.Load()
+	if snap == nil {
+		return 0, false
+	}
 
-	deadline := memCachePressureEffectiveDeadline.Load()
-	percent := memCachePressureEffectivePercent.Load()
-	if deadline > now && percent > 0 {
-		if percent > 100 {
-			percent = 100
-		}
+	now := time.Now().UnixNano()
+	if snap.deadline > now && snap.percent > 0 {
+		percent := min(snap.percent, 100)
 		return capacity * percent / 100, true
 	}
 
 	memCachePressureMu.Lock()
 	defer memCachePressureMu.Unlock()
 
-	percent, _ = recomputeMemoryCachePressureTargetLocked(now)
+	percent, _ := recomputeMemoryCachePressureTargetLocked(now)
 	if percent == 0 {
 		return 0, false
 	}
@@ -252,8 +251,14 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 			deadline = target.deadline
 		}
 	}
-	memCachePressureEffectivePercent.Store(percent)
-	memCachePressureEffectiveDeadline.Store(deadline)
+	if percent == 0 || deadline == 0 {
+		memCachePressureEffective.Store(nil)
+	} else {
+		memCachePressureEffective.Store(&memCachePressureTargetState{
+			percent:  percent,
+			deadline: deadline,
+		})
+	}
 	return percent, deadline
 }
 
@@ -427,11 +432,11 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 
 	want := int64(bytes)
 	for {
+		// A publisher adds to FIFO Used before committing its reservation.
+		// Wait for the handoff before deciding whether to reclaim anything.
 		m.capacityMu.Lock()
-		capacity := m.cache.Capacity()
-		used := m.cache.Used()
-		reserved := m.reservedBytes.Load()
-		if want <= capacity-used-reserved {
+		target := m.cache.Capacity() - m.reservedBytes.Load() - want
+		if m.cache.Used() <= target {
 			m.reservedBytes.Add(want)
 			m.backingBytes.Add(want)
 			m.capacityMu.Unlock()
@@ -446,10 +451,13 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 		}
 
 		m.capacityMu.Lock()
-		capacity = m.cache.Capacity()
-		target := capacity - m.reservedBytes.Load() - want
+		target = m.cache.Capacity() - m.reservedBytes.Load() - want
+		used := m.cache.Used()
 		m.capacityMu.Unlock()
 
+		if used <= target {
+			continue
+		}
 		if target < 0 {
 			return nil
 		}
@@ -474,7 +482,7 @@ func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {
 	return pool.(*memoryCacheIdlePool)
 }
 
-func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
+func (m *MemCache) popIdleCacheData(backingSize int, hints malloc.Hints) *Bytes {
 	if backingSize > maxIdleCacheDataBackingSize || hints&malloc.DoNotReuse != 0 || m.closed.Load() {
 		return nil
 	}
@@ -488,15 +496,27 @@ func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hi
 		if cap(data.bytes) != backingSize {
 			panic("memory cache idle buffer backing size mismatch")
 		}
-		data.bytes = data.bytes[:size]
-		if hints&malloc.NoClear == 0 {
-			clear(data.bytes)
-		}
-		data.refs.Store(1)
 		return data
 	default:
 		return nil
 	}
+}
+
+func prepareReusedCacheData(data *Bytes, size int, hints malloc.Hints) *Bytes {
+	data.bytes = data.bytes[:size]
+	if hints&malloc.NoClear == 0 {
+		clear(data.bytes)
+	}
+	data.refs.Store(1)
+	return data
+}
+
+func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
+	data := m.popIdleCacheData(backingSize, hints)
+	if data == nil {
+		return nil
+	}
+	return prepareReusedCacheData(data, size, hints)
 }
 
 func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {

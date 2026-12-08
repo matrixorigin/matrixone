@@ -63,3 +63,9 @@ const (
 	AggIdOfQuantileExactWeighted int64 = 619 << 32
 	AggIdOfVectorMatmul          int64 = 629 << 32
 )
+
+// AggIdOfCountNullRows is no SQL function: the group operator runs it for a
+// COUNT(x) whose rows it counts once for several COUNTs, and it counts the
+// rows where x is NULL (PlanGroupAggregates). The ids of SQL functions have
+// no low bits set, so it is no other aggregate's.
+const AggIdOfCountNullRows = AggIdOfCountColumn | 1
