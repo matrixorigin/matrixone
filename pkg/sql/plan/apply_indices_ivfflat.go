@@ -885,8 +885,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	var joinRootID int32
 	// These joins fetch a stored row, not a SQL-equal float. NaNs have
 	// distinct identities even though they never match an ordinary SQL join.
-	// typeswitch:partial only float32/64 primary keys need this representation.
 	oid := types.T(ivfCtx.pkType.Id)
+	// typeswitch:partial the IVF physical-key codec supports only FLOAT and DOUBLE.
 	serializePK := oid == types.T_float32 || oid == types.T_float64
 
 	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(decisionFilters) > 0)
