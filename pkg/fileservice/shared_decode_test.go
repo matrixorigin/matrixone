@@ -608,6 +608,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 				t.Run(string(rune('0'+selected)), func(t *testing.T) {
 					if path == "stream" {
 						require.NoError(t, fs.diskCache.DeletePaths(ctx, []string{"columns"}))
+						fs.FlushCache(ctx)
 					}
 					var calls [3]int
 					makeVector := func() IOVector {

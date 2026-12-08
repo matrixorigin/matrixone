@@ -491,9 +491,7 @@ func noopFinally(*error) {}
 // writeAll writes data to w, and returns io.ErrShortWrite when w takes fewer bytes without
 // an error.
 func writeAll(w io.Writer, data []byte) error {
-	var n int
-	var err error
-	runCallerCode(ctx, func() { n, err = w.Write(data) })
+	n, err := w.Write(data)
 	if err == nil && n < len(data) {
 		err = io.ErrShortWrite
 	}

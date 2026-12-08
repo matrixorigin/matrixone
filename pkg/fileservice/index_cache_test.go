@@ -1351,6 +1351,12 @@ func TestIndexFileCacheRemovalLeavesNoDirectories(t *testing.T) {
 		if path == root {
 			return nil
 		}
+		if path == filepath.Join(root, cacheRetirementDir) {
+			markers, err := os.ReadDir(path)
+			require.NoError(t, err)
+			require.Empty(t, markers)
+			return fs.SkipDir
+		}
 		require.Equal(t, root, filepath.Dir(path), "left behind: %s", path)
 		require.True(t, d.IsDir(), "left behind: %s", path)
 		return nil
@@ -1694,9 +1700,9 @@ func TestIndexObjectShortCacheFileReadsStorage(t *testing.T) {
 	storage.reads.Store(0)
 	decodeErr := errors.New("decode")
 	vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{{Offset: 1000, Size: 10,
-		ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, decodeErr
-		}}}}
+		}}}}}
 	require.ErrorIs(t, fs.Read(context.Background(), vec), decodeErr)
 	vec.Release()
 	require.Zero(t, storage.reads.Load())
@@ -1714,11 +1720,11 @@ func TestIndexObjectShortReaderKeepsRefill(t *testing.T) {
 	readErr := make(chan error, 1)
 	go func() {
 		vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{
-			{Offset: 100, Size: 10, ToCacheData: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+			{Offset: 100, Size: 10, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
 				close(started)
 				<-resume
-				return CacheOriginalData(ctx, r, b, a)
-			}},
+				return CacheOriginalData.Decode(ctx, r, b, a)
+			}}},
 			{Offset: 2000, Size: 10},
 		}}
 		readErr <- fs.Read(context.Background(), vec)
@@ -2303,11 +2309,11 @@ func TestIndexObjectActiveReadSurvivesEviction(t *testing.T) {
 			entered := make(chan struct{})
 			resume := make(chan struct{})
 			vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache,
-				Entries: []IOEntry{{Offset: 100, Size: 64, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+				Entries: []IOEntry{{Offset: 100, Size: 64, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					close(entered)
 					<-resume
-					return CacheOriginalData(ctx, r, data, alloc)
-				}}}}
+					return CacheOriginalData.Decode(ctx, r, data, alloc)
+				}}}}}
 			defer vec.Release()
 			done := make(chan struct{})
 			var readErr error

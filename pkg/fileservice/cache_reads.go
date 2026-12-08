@@ -100,13 +100,11 @@ func (r *cacheRead) version() fscache.ReadVersion {
 	return fscache.ReadVersion{Invalidated: &r.invalidated}
 }
 
-func beginCacheRead(vector *IOVector, memory *MemCache, disk *DiskCache) *cacheRead {
+func beginCacheRead(vector *IOVector, memory *MemCache) *cacheRead {
 	var reads *cacheReads
 	switch {
 	case memory != nil && !vector.Policy.Any(SkipMemoryCacheWrites):
 		reads = &memory.reads
-	case disk != nil && !vector.Policy.Any(SkipDiskCacheWrites):
-		reads = disk.reads
 	default:
 		return nil
 	}
@@ -121,9 +119,9 @@ func (r *cacheRead) current() bool { return r == nil || !r.invalidated.Load() }
 
 // Begin once after memory misses; publication and decode leases retain the
 // same generation until they no longer have a source-dependent effect.
-func (i *IOVector) beginSourceRead(memory *MemCache, disk *DiskCache) {
+func (i *IOVector) beginSourceRead(memory *MemCache) {
 	if i.sourceRead == nil {
-		i.sourceRead = beginCacheRead(i, memory, disk)
+		i.sourceRead = beginCacheRead(i, memory)
 	}
 }
 func (i *IOVector) releaseSourceRead() {

@@ -389,9 +389,17 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
-	published, err := publishLocalFile(f.Name(), nativePath, path.File, replace)
-	if replace && published {
-		err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, err)
+	var release func()
+	if replace {
+		release, err = l.diskCache.prepareRetirement([]string{path.File})
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
+	_, err = publishLocalFile(f.Name(), nativePath, path.File, replace)
+	if replace {
+		err = invalidateFileCaches(ctx, []string{path.File}, l.diskCache, l.memCache, release, err)
 	}
 	if err != nil {
 		return 0, err
@@ -402,6 +410,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 
 func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	defer vector.releaseSourceRead()
+	defer func() { vector.diskSource = nil }()
 	// Cache updates are deferred below. Keep the merge generation active until
 	// those updates finish so a completed follower can reuse the leader output.
 	var finishMerge func()
@@ -444,8 +453,15 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if restore := vector.restrictAtMostRead(); restore != nil {
 		defer restore()
 	}
-	if _, err := parseFilePathAtService(vector.FilePath, l.name); err != nil {
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
 		return err
+	}
+	if l.diskCache != nil && l.diskCache.retirements.hasAny() && l.diskCache.retirements.has(l.diskCache.objectKey(path.File)) {
+		policy, caches := vector.Policy, vector.Caches
+		vector.Policy |= SkipAllCache | SkipFullFilePreloads
+		vector.Caches = nil
+		defer func() { vector.Policy, vector.Caches = policy, caches }()
 	}
 
 	for _, cache := range vector.Caches {
@@ -493,7 +509,12 @@ read_memory_cache:
 		}()
 	}
 read_disk_cache:
-	vector.beginSourceRead(l.memCache, l.diskCache)
+	vector.beginSourceRead(l.memCache)
+	if l.diskCache != nil && vector.diskSource == nil && !vector.Policy.Any(SkipDiskCacheWrites) {
+		key := l.diskCache.objectKey(path.File)
+		vector.diskSource = l.diskCache.pub.fence(key)
+		defer l.diskCache.pub.unfence(key, vector.diskSource)
+	}
 	if l.diskCache != nil {
 
 		t0 := time.Now()
@@ -607,8 +628,12 @@ func (l *LocalFS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
-	if _, err := parseFilePathAtService(vector.FilePath, l.name); err != nil {
+	path, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
 		return err
+	}
+	if l.diskCache != nil && l.diskCache.retirements.hasAny() && l.diskCache.retirements.has(l.diskCache.objectKey(path.File)) {
+		return nil
 	}
 
 	for _, cache := range vector.Caches {
@@ -979,12 +1004,21 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
 	}
+	canonical, err := canonicalFilePaths(filePaths)
+	if err != nil {
+		return err
+	}
+	release, err := l.diskCache.prepareRetirement(canonical)
+	if err != nil {
+		return err
+	}
+	defer release()
 	errs := make([]error, 0, len(nativePaths))
 	for _, nativePath := range nativePaths {
 		errs = append(errs, removeLocalFile(nativePath))
 	}
 
-	err := invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, errors.Join(errs...))
+	err = invalidateFileCaches(ctx, filePaths, l.diskCache, l.memCache, release, errors.Join(errs...))
 	if l.remoteCache != nil {
 		err = errors.Join(err, l.remoteCache.DeletePaths(ctx, filePaths))
 	}
@@ -1238,11 +1272,16 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 		return err
 	}
 
-	err := writeLocalMutatorEntries(l.fileWithChecksum, baseOffset, entries)
 	if l.fs != nil && len(entries) > 0 {
-		return invalidateFileCaches(ctx, []string{l.filePath}, l.fs.diskCache, l.fs.memCache, err)
+		release, err := l.fs.diskCache.prepareRetirement([]string{l.filePath})
+		if err != nil {
+			return err
+		}
+		defer release()
+		err = writeLocalMutatorEntries(l.fileWithChecksum, baseOffset, entries)
+		return invalidateFileCaches(ctx, []string{l.filePath}, l.fs.diskCache, l.fs.memCache, release, err)
 	}
-	return err
+	return writeLocalMutatorEntries(l.fileWithChecksum, baseOffset, entries)
 }
 
 type localMutatorFile interface {

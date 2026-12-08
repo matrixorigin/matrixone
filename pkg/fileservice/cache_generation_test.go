@@ -94,7 +94,7 @@ func TestS3FSDeletedRangeCannotBeRepublished(t *testing.T) {
 				CacheConfig{DiskPath: &dir, DiskCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil, false, false)
 			require.NoError(t, err)
 			defer fs.Close(ctx)
-			fs.SetAsyncUpdate(async)
+			_ = async // publication scheduling is owned by cache v2
 			write := func(data string) error {
 				return fs.Write(ctx, IOVector{FilePath: "dir/obj", Policy: SkipDiskCacheWrites,
 					Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}})
@@ -137,7 +137,6 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 			}, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { fs.Close(context.Background()) })
-			fs.SetAsyncUpdate(false)
 
 			path := "dir/object"
 			require.NoError(t, fs.Write(ctx, IOVector{
@@ -210,7 +209,7 @@ func TestLocalFSWritesRetireCachedReads(t *testing.T) {
 	}
 }
 
-func TestLocalFSPartialDeleteInvalidatesRemovedPrefix(t *testing.T) {
+func TestLocalFSDeleteRejectsInvalidListBeforeMutation(t *testing.T) {
 	ctx := t.Context()
 	fs, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil)
 	require.NoError(t, err)
@@ -226,7 +225,7 @@ func TestLocalFSPartialDeleteInvalidatesRemovedPrefix(t *testing.T) {
 	for _, path := range []string{"dir/first", "last"} {
 		v := IOVector{FilePath: path, Entries: []IOEntry{{Size: 1}}}
 		require.NoError(t, fs.ReadCache(ctx, &v))
-		require.Equal(t, path == "last", v.Entries[0].CachedData != nil)
+		require.NotNil(t, v.Entries[0].CachedData, "all paths must be validated before storage changes")
 		v.Release()
 	}
 }

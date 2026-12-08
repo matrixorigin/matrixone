@@ -815,7 +815,7 @@ func TestDiskCacheClearFiles(t *testing.T) {
 
 	files, err = filepath.Glob(filepath.Join(dir, "*"))
 	assert.Nil(t, err)
-	if len(files) != numFiles-2 {
+	if len(files) != numFiles-2+1 {
 		t.Fatalf("got %v", files)
 	}
 
@@ -845,7 +845,10 @@ func TestDiskCacheBadWrite(t *testing.T) {
 	// ensure no temp files
 	files, err := filepath.Glob(filepath.Join(dir, "*"))
 	assert.Nil(t, err)
-	assert.Empty(t, files)
+	require.Equal(t, []string{filepath.Join(dir, cacheRetirementDir)}, files)
+	markers, err := os.ReadDir(filepath.Join(dir, cacheRetirementDir))
+	require.NoError(t, err)
+	require.Empty(t, markers)
 
 }
 

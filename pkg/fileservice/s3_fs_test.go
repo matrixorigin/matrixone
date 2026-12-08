@@ -327,7 +327,7 @@ func (b *blockingReadObjectStorage) Read(ctx context.Context, key string, min *i
 	return b.ObjectStorage.Read(ctx, key, min, max)
 }
 
-func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
 	if b.updateCount.Add(1) == 1 {
 		close(b.updateStarted)
 		select {
@@ -336,7 +336,7 @@ func (b *blockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data 
 		case <-b.releaseUpdate:
 		}
 	}
-	return b.memoryCacheBacking.Set(ctx, key, data)
+	return b.memoryCacheBacking.Set(ctx, key, data, versions...)
 }
 
 func (g *generatedRangeObjectStorage) Read(
@@ -1293,7 +1293,7 @@ func TestS3FSColdLockReadEligibility(t *testing.T) {
 		func(e *IOEntry) { e.Offset-- },
 		func(e *IOEntry) { e.Size++ },
 		func(e *IOEntry) { e.Size = -1 },
-		func(e *IOEntry) { e.ToCacheData = nil },
+		func(e *IOEntry) { e.ToCacheData = CacheDataConstructor{} },
 		func(e *IOEntry) { e.WriterForRead = io.Discard },
 		func(e *IOEntry) { e.ReadCloserForRead = new(io.ReadCloser) },
 	} {
@@ -3204,13 +3204,13 @@ func TestS3FSSparseReadLifecycle(t *testing.T) {
 			}
 			second := IOEntry{Offset: 16 << 20, Size: 4096}
 			if tc.convertErr {
-				second.ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				second.ToCacheData = CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 					return nil, rangeStatusError{}
-				}
+				}}
 			}
 			observer := &publicationVectorCache{}
 			vector := &IOVector{FilePath: "foo", Policy: policy, Caches: []IOVectorCache{observer}, Entries: []IOEntry{
-				{Offset: 0, Size: 4096, ToCacheData: convert}, second,
+				{Offset: 0, Size: 4096, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: convert}}, second,
 			}}
 			err = fs.Read(ctx, vector)
 			require.Error(t, err)
@@ -3600,13 +3600,13 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 				first := IOEntry{Offset: tc.first, Size: 4096}
 				releases := 0
 				if !tc.stream && !tc.writer {
-					first.ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					first.ToCacheData = CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						d, err := CacheOriginalData.Decode(ctx, r, data, allocator)
 						if err != nil {
 							return nil, err
 						}
 						return &sparseReleaseCountingData{Data: d, releases: &releases}, nil
-					}
+					}}
 				}
 				var stream io.ReadCloser
 				t.Cleanup(func() {
@@ -3623,9 +3623,9 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 				}
 				second := IOEntry{Offset: tc.second, Size: 4096}
 				if tc.convert {
-					second.ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+					second.ToCacheData = CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 						return nil, rangeStatusError{}
-					}
+					}}
 				}
 				vector := &IOVector{FilePath: "obj", Caches: []IOVectorCache{cache}, Entries: []IOEntry{first, second}}
 				if tc.hit {
@@ -3999,12 +3999,12 @@ func TestJoinedColumnReadReleasesBufferOnDecoderPanic(t *testing.T) {
 			vector := &IOVector{
 				FilePath: "object",
 				Policy:   ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache,
-				Entries: []IOEntry{{Offset: 8, Size: 8, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				Entries: []IOEntry{{Offset: 8, Size: 8, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 					if tc.panics {
 						panic(decoderError)
 					}
 					return nil, decoderError
-				}}},
+				}}}},
 			}
 			defer vector.Release()
 			if tc.panics {
@@ -4248,11 +4248,11 @@ func TestPrefetchBufferReleasedBeforeDecode(t *testing.T) {
 				unblock()
 			}
 			vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache,
-				Entries: []IOEntry{{Size: size, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+				Entries: []IOEntry{{Size: size, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					close(decoding)
 					<-resumeDecode
 					return CacheOriginalData.Decode(ctx, r, data, alloc)
-				}}}}
+				}}}}}
 			defer vec.Release()
 			done := make(chan struct{})
 			var readErr error
@@ -6045,7 +6045,7 @@ func TestDecoderReadsTheRangeItDecodes(t *testing.T) {
 				var nestedData []byte
 				outer := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{
 					Size: 1,
-					ToCacheData: func(ctx context.Context, src io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, src io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 						nestedCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 						defer cancel()
 						nested := &IOVector{FilePath: tc.nestedPath, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 1}}}
@@ -6055,7 +6055,7 @@ func TestDecoderReadsTheRangeItDecodes(t *testing.T) {
 						}
 						nestedData = bytes.Clone(nested.Entries[0].Data)
 						return CacheOriginalData.Decode(ctx, src, data, a)
-					},
+					}},
 				}}}
 				defer outer.Release()
 				require.NoError(t, fs.Read(ctx, outer), "a decoder's nested read must not wait on its own outer read")
@@ -6378,12 +6378,12 @@ func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 			output := prior
 			decodeErr := moerr.NewInternalErrorNoCtx("review decoder failure")
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
-				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+				{Offset: 8, Size: 1, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 					if tc.abandon {
 						panic(decodeErr)
 					}
 					return nil, decodeErr
-				}},
+				}}},
 				{Offset: 9, Size: 4, ReadCloserForRead: &output},
 			}}
 			defer vector.Release()
@@ -7478,28 +7478,33 @@ func TestWriterForReadFreesItsStreamOnPanic(t *testing.T) {
 	}
 }
 
-// An entry that does not stream gets its cached data; a streamed entry does not, since
-// the stream does not read into its Data.
-func TestStreamedEntrySetsNoCachedData(t *testing.T) {
-	for _, tc := range []string{"ordinary", "writer", "reader"} {
+// Cache conversion uses the delivered source bytes, not preexisting Data.
+// Closing an unconsumed reader must not produce cached data.
+func TestStreamedEntryDecodesConsumedSource(t *testing.T) {
+	for _, tc := range []string{"ordinary", "writer", "reader", "early close"} {
 		t.Run(tc, func(t *testing.T) {
 			fs, _, data := newPrefetchRangeFS(t, 0, 16)
 			var output bytes.Buffer
 			var r io.ReadCloser
-			entry := IOEntry{Offset: 2, Size: 4, Data: bytes.Clone(data[2:6]), ToCacheData: CacheOriginalData}
+			entry := IOEntry{Offset: 2, Size: 4, Data: []byte("xxxx"), ToCacheData: CacheOriginalData}
 			switch tc {
 			case "writer":
 				entry.WriterForRead = &output
-			case "reader":
+			case "reader", "early close":
 				entry.ReadCloserForRead = &r
 			}
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{entry}}
 			defer vector.Release()
 			require.NoError(t, fs.Read(t.Context(), vector))
+			if tc == "reader" {
+				got, err := io.ReadAll(r)
+				require.NoError(t, err)
+				require.Equal(t, data[2:6], got)
+			}
 			if r != nil {
 				require.NoError(t, r.Close())
 			}
-			if tc == "ordinary" {
+			if tc != "early close" {
 				require.NotNil(t, vector.Entries[0].CachedData)
 				require.Equal(t, data[2:6], vector.Entries[0].CachedData.Bytes())
 				return
@@ -7689,7 +7694,7 @@ func TestStreamsTakeSlotsAfterOrdinaryEntries(t *testing.T) {
 			defer cancel()
 			var nestedErr error
 			called := false
-			entries := []IOEntry{{Size: 10, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			entries := []IOEntry{{Size: 10, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 				called = true
 				var first, second io.ReadCloser
 				nestedErr = fs.Read(ctx, &IOVector{FilePath: "1024", Policy: SkipAllCache, Entries: []IOEntry{
@@ -7706,7 +7711,7 @@ func TestStreamsTakeSlotsAfterOrdinaryEntries(t *testing.T) {
 					return nil, nestedErr
 				}
 				return CacheOriginalData.Decode(ctx, r, data, a)
-			}}}
+			}}}}
 			outputs := make([]io.ReadCloser, tc.count)
 			for i := range outputs {
 				entries = append(entries, IOEntry{Offset: int64(10 + i*10), Size: 10, ReadCloserForRead: &outputs[i]})

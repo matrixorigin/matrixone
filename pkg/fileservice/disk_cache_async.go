@@ -458,7 +458,7 @@ func (p *publisher) fence(object string) *fence {
 
 func (p *publisher) fenceLocked(object string) *fence {
 	f := new(fence)
-	if p.mu.deleting[object] > 0 {
+	if p.mu.deleting[object] > 0 || p.d.retirements.active(object) {
 		f.tripped.Store(true)
 	}
 	if p.mu.fences[object] == nil {
@@ -610,6 +610,11 @@ func (p *publisher) takeQueued() *publication {
 	}
 	p.mu.Unlock()
 	objects := p.d.ranges.staleObjects()
+	if keys := p.d.retirementKeys(); len(keys) > 0 {
+		objects = append(objects, keys...)
+		slices.Sort(objects)
+		objects = slices.Compact(objects)
+	}
 	p.mu.Lock()
 	pub.objects = objects
 	for _, object := range objects {
