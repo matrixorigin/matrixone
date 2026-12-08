@@ -2863,7 +2863,7 @@ func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.Extern
 	// Hive partition tables use recursive list-and-filter discovery, not ReadDir.
 	// ReadDir requires glob patterns in filepath; Hive base paths are opaque directories.
 	if param.HiveTable != nil {
-		return c.listHiveCatalogFiles(param)
+		return c.listHiveCatalogFiles(node, param)
 	}
 	if param.HivePartitioning {
 		return c.getHivePartitionFileList(node, param)
