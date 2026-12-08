@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -43,11 +44,27 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 
 	if colPos, ok := b.ctx.groupByAst[astStr]; ok {
 		value, err := b.groupedColumnRef(colPos, 0)
-		if err != nil || b.numericTargetType == nil || !isEnumPlanType(b.ctx.mysqlSpecialNumericTypeForExpr(value)) {
+		if err != nil || b.numericTargetType == nil {
 			return value, err
+		}
+		typ := b.ctx.mysqlSpecialNumericTypeForExpr(value)
+		if typ == nil || (b.numericTargetType.Id != int32(types.T_year) && !isEnumPlanType(typ)) {
+			return value, nil
 		}
 		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
 			return raw, err
+		}
+		if isSetPlanType(typ) {
+			// GROUP BY has already combined equal display values. Use the
+			// same canonical SET conversion as other equality boundaries.
+			raw, err := funcCastForSetType(b.GetContext(), value, *typ)
+			if err != nil {
+				return nil, err
+			}
+			raw.Typ.Enumvalues = ""
+			raw.Typ.EnumEncoding = 0
+			raw.Typ.EnumCollation = 0
+			return raw, nil
 		}
 		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
@@ -97,6 +114,11 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 		target := b.numericTargetType
 		b.numericTargetType = nil
 		defer func() { b.numericTargetType = target }()
+		if target.Id == int32(types.T_year) {
+			return b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+				return b.baseBindExpr(astExpr, depth, isRoot)
+			})
+		}
 		if subquery, ok := scalarSubqueryExpr(astExpr); ok && !subquery.Exists {
 			previousSubqueryTarget := b.numericSubqueryTarget
 			b.numericSubqueryTarget = target

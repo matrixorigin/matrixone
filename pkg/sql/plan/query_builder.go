@@ -4185,6 +4185,12 @@ func (builder *QueryBuilder) numericSetProjectionTypes(ctx *BindContext, stmts [
 	}
 	resolved := append([]Type(nil), ctx.numericProjectionTypes...)
 	for i := 0; i < len(resolved) && i < len(merged); i++ {
+		if resolved[i].Id == int32(types.T_year) {
+			// Set operations resolve their own common result type. Do not push
+			// YEAR's direct ENUM/SET storage semantics into individual branches.
+			resolved[i] = Type{}
+			continue
+		}
 		if resolved[i].Id == 0 || merged[i].incompatible {
 			continue
 		}

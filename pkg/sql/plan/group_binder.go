@@ -82,7 +82,13 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 	var expr *plan.Expr
 	var err error
 	if numericTarget != nil {
-		expr, err = b.bindNumericExprWithContext(astExpr, depth, numericTarget)
+		if numericTarget.Id == int32(types.T_year) {
+			expr, err = b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+				return b.baseBindExpr(astExpr, depth, isRoot)
+			})
+		} else {
+			expr, err = b.bindNumericExprWithContext(astExpr, depth, numericTarget)
+		}
 	} else {
 		expr, err = b.baseBindExpr(astExpr, depth, isRoot)
 	}

@@ -295,11 +295,10 @@ func isEnumOrSetPlanType(typ *plan.Type) bool {
 }
 
 // makeInsertIgnoreMySQLSpecialTypeConstExpr implements MySQL's INSERT IGNORE
-// coercion for literal YEAR, ENUM, and SET values. BIT coercion stays in the
+// coercion for literal ENUM and SET values. BIT coercion stays in the
 // shared literal parser. Regular INSERT keeps the existing strict conversion
 // path; only IGNORE reaches this helper.
 func makeInsertIgnoreMySQLSpecialTypeConstExpr(
-	ctx context.Context,
 	value *tree.NumVal,
 	targetType plan.Type,
 ) (*plan.Expr, bool, error) {
@@ -336,12 +335,6 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 				Value: &plan.Literal_U64Val{U64Val: bits},
 			}},
 		}, true, nil
-	}
-
-	if types.T(targetType.Id) == types.T_year && !mysqlYearLiteralIsValid(value) {
-		zero := makePlan2Int64ConstExprWithType(0)
-		expr, err := appendCastBeforeExpr(ctx, zero, targetType)
-		return expr, true, err
 	}
 
 	return nil, false, nil
@@ -394,30 +387,6 @@ func mysqlSetValidBitmap(setValues string) uint64 {
 		return ^uint64(0)
 	}
 	return (uint64(1) << uint(memberCount)) - 1
-}
-
-func mysqlYearLiteralIsValid(value *tree.NumVal) bool {
-	switch value.ValType {
-	case tree.P_int64:
-		v, ok := value.Int64()
-		if !ok {
-			return false
-		}
-		_, err := types.ParseMoYearFromInt(v)
-		return err == nil
-	case tree.P_uint64:
-		v, ok := value.Uint64()
-		if !ok || v > uint64(^uint64(0)>>1) {
-			return false
-		}
-		_, err := types.ParseMoYearFromInt(int64(v))
-		return err == nil
-	case tree.P_char:
-		_, err := types.ParseMoYear(value.String())
-		return err == nil
-	default:
-		return true
-	}
 }
 
 func isGeometryPlanType(typ *plan.Type) bool {

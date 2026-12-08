@@ -162,6 +162,276 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	mk(t, "seed", src)
 	exec(t, "insert into seed values(1,1),(2,2)")
 	require.Equal(t, seeds, read(t, "seed"), "numeric input seeds both stored ordinals independently of text lookup")
+	t.Run("year assignment", func(t *testing.T) {
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		t.Cleanup(func() { exec(t, "set sql_mode='STRICT_TRANS_TABLES'") })
+		exec(t, "create table year_assignment(id int primary key,y year null)")
+
+		t.Run("strict and adjusted writes", func(t *testing.T) {
+			for _, expr := range []string{"cast(2156 as signed)", "cast(2156 as unsigned)", "concat('21','56')"} {
+				_, err := conn.ExecContext(ctx, "insert into year_assignment values(1,cast(2 as signed)),(2,"+expr+")")
+				require.Error(t, err, expr)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from year_assignment").Scan(&count))
+				require.Zero(t, count, "a failed batch must not commit its valid sibling")
+			}
+			exec(t, "insert into year_assignment values(1,cast(2 as unsigned)),(2,null)")
+			_, err := conn.ExecContext(ctx, "update year_assignment set y=cast(2156 as signed) where id=1")
+			require.Error(t, err)
+			exec(t, "insert ignore into year_assignment values(3,cast(2156 as unsigned))")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"2156\"")
+			exec(t, "insert ignore into year_assignment values(16,2156)")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"2156\"")
+			for id, expr := range []string{
+				"cast(cast(2156 as signed) as year)",
+				"cast(cast(2156 as decimal(8,1)) as year)",
+			} {
+				exec(t, fmt.Sprintf("insert ignore into year_assignment values(%d,%s)", 18+id, expr))
+				var got sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=?", 18+id).Scan(&got))
+				require.False(t, got.Valid, "an explicit CAST is evaluated independently of INSERT IGNORE")
+			}
+			exec(t, "insert into year_assignment values(17,2.5)")
+			exec(t, "set sql_mode=''")
+			exec(t, "insert into year_assignment values(4,concat('bad',''))")
+			require.Contains(t, warnings(t), "Warning 1366 Invalid YEAR value \"bad\"")
+			exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+			var zero, valid string
+			var nullable sql.NullString
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=1").Scan(&valid))
+			require.Equal(t, "2002", valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=2").Scan(&nullable))
+			require.False(t, nullable.Valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=3").Scan(&zero))
+			require.Equal(t, "0000", zero)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=17").Scan(&valid))
+			require.Equal(t, "2003", valid)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(2156 as signed) as year)").Scan(&nullable))
+			require.False(t, nullable.Valid, "a query CAST retains its independent semantics")
+		})
+		t.Run("defaults", func(t *testing.T) {
+			exec(t, "create table year_default(id int primary key,y year default 2)")
+			exec(t, "insert into year_default(id) values(1)")
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_default").Scan(&got))
+			require.Equal(t, "2002", got)
+			exec(t, "create table year_default_decimal(id int primary key,y year default 2.5)")
+			exec(t, "insert into year_default_decimal(id) values(1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_default_decimal").Scan(&got))
+			require.Equal(t, "2003", got)
+			_, err := conn.ExecContext(ctx, "create table year_default_invalid(y year default 2156)")
+			require.Error(t, err)
+		})
+		t.Run("prepared input category", func(t *testing.T) {
+			stmt, err := conn.PrepareContext(ctx, "insert into year_assignment values(?,?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				id    int
+				value any
+				want  sql.NullString
+			}{
+				{10, int64(0), sql.NullString{String: "0000", Valid: true}},
+				{11, "0", sql.NullString{String: "2000", Valid: true}},
+				{12, int64(2), sql.NullString{String: "2002", Valid: true}},
+				{13, nil, sql.NullString{}},
+				{15, float64(2.5), sql.NullString{String: "2003", Valid: true}},
+			} {
+				_, err := stmt.ExecContext(ctx, tc.id, tc.value)
+				require.NoError(t, err, "parameter %#v", tc.value)
+				var got sql.NullString
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=?", tc.id).Scan(&got))
+				require.Equal(t, tc.want, got, "parameter %#v", tc.value)
+			}
+			_, err = stmt.ExecContext(ctx, 14, int64(2156))
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from year_assignment where id=14").Scan(&count))
+			require.Zero(t, count)
+			update, err := conn.PrepareContext(ctx, "update year_assignment set y=? where id=10")
+			require.NoError(t, err)
+			defer update.Close()
+			_, err = update.ExecContext(ctx, "0")
+			require.NoError(t, err)
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=10").Scan(&got))
+			require.Equal(t, "2000", got)
+			_, err = update.ExecContext(ctx, int64(0))
+			require.NoError(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(y as char) from year_assignment where id=10").Scan(&got))
+			require.Equal(t, "0000", got)
+		})
+		t.Run("numeric conversion is consistent across paths", func(t *testing.T) {
+			exec(t, "create table year_numeric_paths(id int primary key,d double,n decimal(10,1),i bigint,y year)")
+			exec(t, "insert into year_numeric_paths(id,d,n) values(1,-0.1,-0.1),(2,2.5,2.5),(3,69.9,69.9),(4,-0.5,-0.5),(5,2155.5,2155.5)")
+
+			stmt, err := conn.PrepareContext(ctx, "select cast(? as year)")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+			exec(t, "prepare year_numeric_cast from 'select cast(? as year)'")
+			t.Cleanup(func() {
+				_, err := conn.ExecContext(ctx, "deallocate prepare year_numeric_cast")
+				require.NoError(t, err)
+			})
+			for _, tc := range []struct {
+				id      int
+				value   float64
+				decimal string
+				integer int64
+				want    sql.NullInt64
+			}{
+				{1, -0.1, "-0.1", 0, sql.NullInt64{Int64: 0, Valid: true}},
+				{2, 2.5, "2.5", 3, sql.NullInt64{Int64: 2003, Valid: true}},
+				{3, 69.9, "69.9", 70, sql.NullInt64{Int64: 1970, Valid: true}},
+				{4, -0.5, "-0.5", 0, sql.NullInt64{}},
+				{5, 2155.5, "2155.5", 0, sql.NullInt64{}},
+			} {
+				t.Run(tc.decimal, func(t *testing.T) {
+					var double, decimal, prepared sql.NullInt64
+					err := conn.QueryRowContext(ctx, "select cast(d as year),cast(n as year) from year_numeric_paths where id=?", tc.id).Scan(&double, &decimal)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, double)
+					require.Equal(t, tc.want, decimal)
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&prepared))
+					require.Equal(t, tc.want, prepared, "binary DOUBLE parameter")
+					exec(t, "set @year_numeric_arg=cast("+tc.decimal+" as decimal(10,1))")
+					require.NoError(t, conn.QueryRowContext(ctx, "execute year_numeric_cast using @year_numeric_arg").Scan(&prepared))
+					require.Equal(t, tc.want, prepared, "prepared DECIMAL parameter")
+					if !tc.want.Valid {
+						_, err = conn.ExecContext(ctx, "update year_numeric_paths set y=d where id=?", tc.id)
+						require.Error(t, err)
+						_, err = conn.ExecContext(ctx, "update year_numeric_paths set y=n where id=?", tc.id)
+						require.Error(t, err)
+						var stored sql.NullInt64
+						require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=?", tc.id).Scan(&stored))
+						require.False(t, stored.Valid)
+						return
+					}
+					exec(t, fmt.Sprintf("update year_numeric_paths set i=d where id=%d", tc.id))
+					var integer int64
+					require.NoError(t, conn.QueryRowContext(ctx, "select i from year_numeric_paths where id=?", tc.id).Scan(&integer))
+					require.Equal(t, tc.integer, integer, "integer column assignment")
+					for _, column := range []string{"d", "n"} {
+						exec(t, fmt.Sprintf("update year_numeric_paths set y=%s where id=%d", column, tc.id))
+						var stored sql.NullInt64
+						require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=?", tc.id).Scan(&stored))
+						require.Equal(t, tc.want, stored, column)
+					}
+				})
+			}
+			exec(t, "update ignore year_numeric_paths set y=d where id=4")
+			require.Contains(t, warnings(t), "Warning 1264 Invalid YEAR value \"-0.5\"")
+			var adjusted sql.NullInt64
+			require.NoError(t, conn.QueryRowContext(ctx, "select y from year_numeric_paths where id=4").Scan(&adjusted))
+			require.Equal(t, sql.NullInt64{Int64: 0, Valid: true}, adjusted)
+		})
+		t.Run("string whitespace is consistent across paths", func(t *testing.T) {
+			exec(t, "create table year_string_paths(s varchar(16), y year)")
+			exec(t, "insert into year_string_paths(s) values(' 2024 '),(' 0 ')")
+			exec(t, "update year_string_paths set y=s")
+			stmt, err := conn.PrepareContext(ctx, "select cast(cast(? as year) as char)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct{ input, want string }{{" 2024 ", "2024"}, {" 0 ", "2000"}} {
+				var cast, stored, prepared string
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(s as year) as char), cast(y as char) from year_string_paths where s=?", tc.input).Scan(&cast, &stored))
+				require.NoError(t, stmt.QueryRowContext(ctx, tc.input).Scan(&prepared))
+				require.Equal(t, tc.want, cast)
+				require.Equal(t, tc.want, stored)
+				require.Equal(t, tc.want, prepared)
+			}
+		})
+		t.Run("special type numeric source", func(t *testing.T) {
+			exec(t, "create table year_source(id int primary key,e enum('x','3'),s set('x','3'),ye year,ys year)")
+			exec(t, "insert into year_source(id,e,s) values(1,'3','3')")
+			exec(t, "update year_source set ye=e,ys=s where id=1")
+			var ye, ys string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "create table year_selected(id int primary key,ye year,ys year)")
+			exec(t, "insert into year_selected select id,e,s from year_source")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_selected where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "insert into year_source(id,e,s) values(1,'x','x') on duplicate key update ye=e,ys=s")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(ye as char),cast(ys as char) from year_source where id=1").Scan(&ye, &ys))
+			require.Equal(t, []string{"2002", "2002"}, []string{ye, ys})
+			exec(t, "create table year_grouped_mixed(i int,y year,s varchar(10))")
+			exec(t, "insert into year_grouped_mixed select e,e,e from (select e from year_source group by e) q")
+			var i int
+			var label string
+			require.NoError(t, conn.QueryRowContext(ctx, "select i,cast(y as char),s from year_grouped_mixed").Scan(&i, &ye, &label))
+			require.Equal(t, 2, i)
+			require.Equal(t, []string{"2002", "3"}, []string{ye, label})
+		})
+		t.Run("projection boundaries", func(t *testing.T) {
+			exec(t, "create table year_projection(y year)")
+			for _, tc := range []struct {
+				name, query string
+				want        []string
+			}{
+				{"direct", "select e from year_source", []string{"2002"}},
+				{"derived enum", "select e from (select e from year_source) q", []string{"2002"}},
+				{"derived set", "select s from (select s from year_source) q", []string{"2002"}},
+				{"group", "select e from year_source group by e", []string{"2002"}},
+				{"group position", "select e from year_source group by 1", []string{"2002"}},
+				{"group set", "select s from year_source group by s", []string{"2002"}},
+				{"string expression", "select concat(e,'') from year_source", []string{"2003"}},
+				{"scalar subquery", "select (select e from year_source limit 1)", []string{"2003"}},
+				{"union", "select e from (select e from year_source union all select e from year_source) q", []string{"2003", "2003"}},
+				{"mixed union", "select e from (select e from year_source union all select '3') q", []string{"2003", "2003"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					exec(t, "delete from year_projection")
+					exec(t, "insert into year_projection "+tc.query)
+					rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_projection order by y")
+					require.NoError(t, err)
+					defer rows.Close()
+					var got []string
+					for rows.Next() {
+						var y string
+						require.NoError(t, rows.Scan(&y))
+						got = append(got, y)
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, tc.want, got)
+				})
+			}
+		})
+		t.Run("group preserves distinct empty enum ordinals", func(t *testing.T) {
+			exec(t, "create table year_empty_source(e enum('','3'))")
+			exec(t, "insert ignore into year_empty_source values(0),(1),(2),(null)")
+			exec(t, "create table year_empty_target(y year)")
+			exec(t, "insert into year_empty_target select e from year_empty_source group by e")
+			rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_empty_target order by y")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []sql.NullString
+			for rows.Next() {
+				var y sql.NullString
+				require.NoError(t, rows.Scan(&y))
+				got = append(got, y)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []sql.NullString{{}, {String: "0000", Valid: true}, {String: "2001", Valid: true}, {String: "2002", Valid: true}}, got)
+		})
+		t.Run("group canonicalizes ambiguous set display", func(t *testing.T) {
+			exec(t, "create table year_empty_set_source(s set('','x'))")
+			exec(t, "insert into year_empty_set_source values(1),(0),(2),(null)")
+			exec(t, "create table year_empty_set_target(y year)")
+			exec(t, "insert into year_empty_set_target select s from year_empty_set_source group by s")
+			rows, err := conn.QueryContext(ctx, "select cast(y as char) from year_empty_set_target order by y")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []sql.NullString
+			for rows.Next() {
+				var y sql.NullString
+				require.NoError(t, rows.Scan(&y))
+				got = append(got, y)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []sql.NullString{{}, {String: "0000", Valid: true}, {String: "2002", Valid: true}}, got)
+		})
+	})
 	t.Run("prepared comparison retains parameter type", func(t *testing.T) {
 		for _, query := range []string{
 			"select count(*) from seed where e=?",

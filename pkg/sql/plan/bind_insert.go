@@ -3538,13 +3538,19 @@ func isNumericAssignmentTarget(typ Type) bool {
 	return makeTypeByPlan2Type(typ).IsNumeric()
 }
 
+// YEAR consumes a direct ENUM ordinal or SET bitmap, but is not itself a
+// numeric inference target for prepared expressions.
+func usesMySQLSpecialStorageOnAssignment(typ Type) bool {
+	return typ.Id == int32(types.T_year) || isNumericAssignmentTarget(typ)
+}
+
 func insertProjectionTypes(insertColumns []string, tableDef *plan.TableDef) []Type {
-	// only numeric targets may seed the numeric assignment context; a zero
-	// Type keeps the projection binder on the default binding path
+	// Seed only assignment domains needing special source binding; a zero
+	// Type keeps the projection binder on the default binding path.
 	targets := make([]Type, len(insertColumns))
 	for i, column := range insertColumns {
 		typ := tableDef.Cols[tableDef.Name2ColIndex[column]].Typ
-		if isNumericAssignmentTarget(typ) {
+		if usesMySQLSpecialStorageOnAssignment(typ) {
 			targets[i] = typ
 		}
 	}
@@ -3889,7 +3895,7 @@ func (builder *QueryBuilder) buildValueScan(
 			}
 			for _, r := range stmt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
-					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(builder.GetContext(), nv, col.Typ)
+					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
 						return 0, err
 					}

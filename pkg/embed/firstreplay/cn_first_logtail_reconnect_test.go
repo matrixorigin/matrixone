@@ -105,6 +105,21 @@ func startReplayCN(start func() error) *replayStartup {
 	return startup
 }
 
+// acquireReplayAdmission preserves time for the replay and cleanup after admission.
+func acquireReplayAdmission(t *testing.T) *clusteradmission.Lease {
+	t.Helper()
+	ctx := t.Context()
+	if deadline, ok := t.Deadline(); ok {
+		reserve := min(150*time.Second, time.Until(deadline)/2)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
+	admission, err := clusteradmission.AcquireExclusive(ctx)
+	require.NoError(t, err, "acquire test cluster admission")
+	return admission
+}
+
 func TestCNFirstReplayDisconnect(t *testing.T) {
 	// This package has its own test process: replay faults cannot affect the
 	// shared embed cluster, and admission remains exclusive across processes.
@@ -135,15 +150,7 @@ func TestCNFirstReplayDisconnect(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	admissionCtx := t.Context()
-	if deadline, ok := t.Deadline(); ok {
-		reserve := min(150*time.Second, time.Until(deadline)/2)
-		var cancel context.CancelFunc
-		admissionCtx, cancel = context.WithDeadline(admissionCtx, deadline.Add(-reserve))
-		defer cancel()
-	}
-	admission, err = clusteradmission.Acquire(admissionCtx)
-	require.NoError(t, err, "acquire test cluster admission")
+	admission = acquireReplayAdmission(t)
 	c, err = embed.NewCluster(embed.WithTesting(), embed.WithDataPath(dataPath), embed.WithCNCount(1))
 	require.NoError(t, err)
 
