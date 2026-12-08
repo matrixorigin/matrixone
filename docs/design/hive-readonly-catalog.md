@@ -8,7 +8,7 @@
 
 ## M1 SQL 和目录身份
 
-租户管理员用专用 DDL 注册和删除 Catalog，并通过 SHOW HIVE CATALOGS、SHOW HIVE DATABASES IN CATALOG 和 SHOW HIVE TABLES IN DATABASE 枚举远端对象。将远端表绑定为本地只读别名后，DESCRIBE、SELECT、JOIN 和授权复用已有的表接口。别名保存 Catalog 的持久化 ID、名称和远端库表名，以及绑定时有序的物理列和分区列定义。跨 Catalog 的名称通过本地数据库和别名区分。
+租户管理员用专用 DDL 注册和删除 Catalog，并通过 SHOW HIVE CATALOGS、SHOW HIVE DATABASES IN CATALOG 和 SHOW HIVE TABLES IN DATABASE 枚举远端对象。管理员将远端表绑定为本地只读别名后，DESCRIBE、SELECT、JOIN 和授权复用已有的表接口。别名保存 Catalog 的持久化 ID、名称和远端库表名，以及绑定时有序的物理列和分区列定义。跨 Catalog 的名称通过本地数据库和别名区分。
 
 ```sql
 CREATE HIVE CATALOG wh WITH (metastore_uri = 'thrift://hms.example:9083',
@@ -17,7 +17,7 @@ CREATE EXTERNAL TABLE sales_orders FROM HIVE CATALOG wh DATABASE sales TABLE ord
 SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 ```
 
-租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过新增的 v4.0.8 租户升级项获得同一表结构。v4.0.7 的升级序列保持冻结。升级后重启复用已完成的升级记录。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。
+租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过新增的 v4.0.8 租户升级项获得同一表结构。v4.0.7 的升级序列保持冻结。升级后重启复用已完成的升级记录。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。MO 的表级 RESTORE 会按现有外表规则拒绝恢复该别名；可保存 SHOW CREATE TABLE 输出，由管理员重建。本地快照无法冻结 HMS 或 S3 内容。
 
 ## 从表名到一批数据
 
@@ -56,9 +56,9 @@ M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义�
 | 资源与重试 | 请求限额、超时、半页失败、慢 LIST、读失败及取消，检查无重复任务、无泄漏和无部分成功 |
 | 性能 | 静态裁剪开关前后逐行一致；用数据布局已知的文件核对各层计数，分别测冷暖缓存 |
 
-## 36 上的集成验收
+## 集成验收
 
-在独立的 Hive 2.3.10 Thrift Metastore、VersityGW 1.12.0 S3 兼容服务以及 Spark 4.1.4 上创建真实 Parquet 和 HMS 分区。两个 SQL 入口各自连接独立的 MO CN 服务；验收部署使用同机 launch。查询 64 个无扩展名文件，两个入口都得到 64 行、总和 704。两份执行计划都记录了两个 CN 的远程读分片。内连接、左外连接和同一个预编译语句换参数重执行均有 SQL 用例。
+在独立的 Hive 2.3.10 Thrift Metastore、VersityGW 1.12.0 S3 兼容服务以及 Spark 4.1.4 上创建真实 Parquet 和 HMS 分区。Spark 和 MO 对照覆盖九种物理列类型，以及整数、DATE、保留前导零的字符串组成的联合分区。两个 SQL 入口各自连接独立的 MO CN 服务；验收部署使用同机 launch。查询 64 个无扩展名文件，两个入口都得到 64 行、总和 704。两份执行计划都记录了两个 CN 的远程读分片。内连接、左外连接和同一个预编译语句换参数重执行均有 SQL 用例。
 
 - 使用已绑定的别名观察 HMS 增删分区。相同数据文件在未登记、登记为 north、取消登记三个阶段的可见性分别为零、一行、零。
 - 使用 Spark 对照旧分区 descriptor 和追加可空列。合法空 Parquet、空目录、物理类型不兼容、损坏或列举后被删除的文件分别验证。S3 观察器确认越权 LOCATION 在首次 LIST 之前被拒绝。
