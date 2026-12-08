@@ -149,7 +149,8 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 	// selection storage, which rows points into.
 	input.PhysicalView(&s.view)
 	s.view.SetSelection(rows)
-	if s.output {
+	// A dense selection is passed on; a sparse one is compacted.
+	if s.output && batch.KeepSelection(rows.Count(), physicalRows) {
 		return &s.view, nil
 	}
 	return filter.ctr.compactByMask(proc, physical, rows)
