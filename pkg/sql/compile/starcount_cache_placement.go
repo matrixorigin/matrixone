@@ -70,7 +70,7 @@ func isCacheRoutableStarCount(q *plan.Query, scan *plan.Node) bool {
 }
 
 func starCountRequiresCoordinator(node *plan.Node) bool {
-	if nodeHasUserLevelLockFunction(node) ||
+	if nodeHasCoordinatorOnlyFunction(node) ||
 		starCountHasFoundRows(node.ProjectList) || starCountHasFoundRows(node.AggList) ||
 		starCountHasFoundRows(node.BlockFilterList) {
 		return true

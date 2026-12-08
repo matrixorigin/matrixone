@@ -1345,6 +1345,13 @@ type Engine interface {
 	LatestLogtailAppliedTime() timestamp.Timestamp
 }
 
+// LogtailAdmissionWatermark reports the inclusive local apply frontier already
+// published to transaction snapshot admission. An empty timestamp means the
+// current logtail stream has no usable frontier yet.
+type LogtailAdmissionWatermark interface {
+	LatestLogtailAdmissionTime(context.Context) (timestamp.Timestamp, error)
+}
+
 // LogtailReadBarrier is an optional engine capability that establishes a
 // linearizable read boundary against the TN commit/logtail publication order.
 // On success, all commits completed before the boundary are visible through

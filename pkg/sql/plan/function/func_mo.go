@@ -2004,11 +2004,18 @@ func castRangevalueUnitToHourUnit(value uint8, unit string) (int64, error) {
 }
 
 func moLogtailAppliedTime(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
-	eng, ok := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
+	if remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool); remote {
+		return moerr.NewNotSupported(proc.Ctx, "mo_logtail_applied_time must run on the connection coordinator")
+	}
+	eng, ok := proc.Ctx.Value(defines.EngineKey{}).(engine.LogtailAdmissionWatermark)
 	if !ok {
 		return moerr.NewInternalError(proc.Ctx, "logtail apply watermark: storage engine is unavailable")
 	}
-	value := []byte(eng.LatestLogtailAppliedTime().DebugString())
+	frontier, err := eng.LatestLogtailAdmissionTime(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	value := []byte(frontier.DebugString())
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	for i := 0; i < length; i++ {
 		if err := rs.AppendBytes(value, false); err != nil {
