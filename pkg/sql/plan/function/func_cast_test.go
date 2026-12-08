@@ -136,6 +136,40 @@ func TestCastEnumToNumericTypes(t *testing.T) {
 	}
 }
 
+func TestCastEnumToNarrowIntegerChecksOverflow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name      string
+		target    types.Type
+		zero      any
+		input     []types.Enum
+		nulls     []bool
+		want      any
+		wantError bool
+	}{
+		{"int8 boundary", types.T_int8.ToType(), []int8{}, []types.Enum{0, 127}, nil, []int8{0, 127}, false},
+		{"int8 overflow", types.T_int8.ToType(), []int8{}, []types.Enum{1, 128}, nil, nil, true},
+		{"int8 null skipped", types.T_int8.ToType(), []int8{}, []types.Enum{127, 128}, []bool{false, true}, []int8{127, 0}, false},
+		{"uint8 boundary", types.T_uint8.ToType(), []uint8{}, []types.Enum{0, 255}, nil, []uint8{0, 255}, false},
+		{"uint8 overflow", types.T_uint8.ToType(), []uint8{}, []types.Enum{1, 256}, nil, nil, true},
+		{"int16 boundary", types.T_int16.ToType(), []int16{}, []types.Enum{0, 32767}, nil, []int16{0, 32767}, false},
+		{"int16 overflow", types.T_int16.ToType(), []int16{}, []types.Enum{1, 32768}, nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCase := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(types.T_enum.ToType(), tc.input, tc.nulls),
+					NewFunctionTestInput(tc.target, tc.zero, nil),
+				},
+				NewFunctionTestResult(tc.target, tc.wantError, tc.want, tc.nulls),
+				NewCast,
+			)
+			succeed, info := testCase.Run()
+			require.True(t, succeed, info)
+		})
+	}
+}
+
 func TestSignedIntegerToBit64PreservesBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	bit64 := types.New(types.T_bit, 64, 0)

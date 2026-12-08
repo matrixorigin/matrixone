@@ -1003,7 +1003,7 @@ select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.col
 drop table abnormal03;
 
 
--- abnormal test: column json、enum change to float,int
+-- JSON to float fails; ENUM to int converts stored ordinals.
 drop table if exists abnormal04;
 create table abnormal04 (col1 json, col2 enum('a', 'b'));
 insert into abnormal04 values (('{"x": 17, "x": "red"}'),'a');
