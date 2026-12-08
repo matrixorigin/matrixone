@@ -1124,7 +1124,7 @@ func (h *closeTrackingBranchHashmap) Project(_ []int, _ int) (databranchutils.Br
 	return h.migrated, nil
 }
 
-func (h *closeTrackingBranchHashmap) Migrate(keyCols []int, parallelism int) (databranchutils.BranchHashmap, error) {
+func (h *closeTrackingBranchHashmap) Migrate(_ context.Context, keyCols []int, parallelism int) (databranchutils.BranchHashmap, error) {
 	h.migrateCalls++
 	h.migrateKeyCols = append([]int(nil), keyCols...)
 	h.migrateParallelism = parallelism
