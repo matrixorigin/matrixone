@@ -171,14 +171,6 @@ func (s *InuseTrackingAllocator[U]) BackingSizeContract() (BackingSizeContract, 
 	return backingSizeContract(s.upstream)
 }
 
-func (t *LeaksTrackingAllocator[U]) BackingSize(size uint64) (uint64, error) {
-	return BackingSize(t.upstream, size)
-}
-
-func (t *LeaksTrackingAllocator[U]) BackingSizeContract() (BackingSizeContract, error) {
-	return backingSizeContract(t.upstream)
-}
-
 func (s *SizeBoundedAllocator[U]) BackingSize(size uint64) (uint64, error) {
 	return BackingSize(s.upstream, size)
 }

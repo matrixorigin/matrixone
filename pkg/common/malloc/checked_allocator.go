@@ -25,7 +25,7 @@ import (
 
 type CheckedAllocator[U Allocator] struct {
 	upstream        U
-	deallocatorPool *ClosureDeallocatorPool[checkedAllocatorArgs, *checkedAllocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[checkedAllocatorArgs]
 }
 
 type checkedAllocatorArgs struct {
@@ -36,10 +36,6 @@ type checkedAllocatorArgs struct {
 	ptr         unsafe.Pointer
 }
 
-func (checkedAllocatorArgs) As(Trait) bool {
-	return false
-}
-
 func NewCheckedAllocator[U Allocator](
 	upstream U,
 ) *CheckedAllocator[U] {
@@ -47,7 +43,7 @@ func NewCheckedAllocator[U Allocator](
 		upstream: upstream,
 
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *checkedAllocatorArgs) {
+			func(args *checkedAllocatorArgs) {
 
 				if args.deallocated == nil || !args.deallocated.CompareAndSwap(false, true) {
 					panic(fmt.Sprintf(

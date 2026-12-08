@@ -286,13 +286,6 @@ func (d *branchHashmapDeallocator) Deallocate() {
 	}
 }
 
-func (d *branchHashmapDeallocator) As(target malloc.Trait) bool {
-	if d.upstream != nil {
-		return d.upstream.As(target)
-	}
-	return false
-}
-
 func typeMatched(vec *vector.Vector, typ types.Type) bool {
 	if vec == nil {
 		return false

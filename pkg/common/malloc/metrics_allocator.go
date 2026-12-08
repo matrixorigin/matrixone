@@ -24,7 +24,7 @@ import (
 
 type MetricsAllocator[U Allocator] struct {
 	upstream        U
-	deallocatorPool *ClosureDeallocatorPool[metricsDeallocatorArgs, *metricsDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[metricsDeallocatorArgs]
 
 	allocateBytesCounter   prometheus.Counter
 	inuseBytesGauge        prometheus.Gauge
@@ -50,10 +50,6 @@ type metricsDeallocatorArgs struct {
 	size uint64
 }
 
-func (metricsDeallocatorArgs) As(Trait) bool {
-	return false
-}
-
 func NewMetricsAllocator[U Allocator](
 	upstream U,
 	allocateBytesCounter prometheus.Counter,
@@ -74,7 +70,7 @@ func NewMetricsAllocator[U Allocator](
 		absoluteInuseGauge:     absoluteInuseGauge,
 
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *metricsDeallocatorArgs) {
+			func(args *metricsDeallocatorArgs) {
 				ret.inuseBytes.Add(-int64(args.size))
 				ret.inuseObjects.Add(-1)
 				ret.recordUpdate()

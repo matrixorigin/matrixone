@@ -18,45 +18,28 @@ import (
 	"sync"
 )
 
-type ClosureDeallocator[T any, P interface {
-	*T
-	TraitHolder
-}] struct {
+type ClosureDeallocator[T any] struct {
 	argument T
-	fn       func(Hints, *T)
+	fn       func(*T)
 }
 
-func (a *ClosureDeallocator[T, P]) SetArgument(arg T) {
-	a.argument = arg
+func (a *ClosureDeallocator[T]) Deallocate() {
+	a.fn(&a.argument)
 }
 
-func (a *ClosureDeallocator[T, P]) Deallocate() {
-	a.fn(NoHints, &a.argument)
-}
-
-func (a *ClosureDeallocator[T, P]) As(target Trait) bool {
-	return P(&a.argument).As(target)
-}
-
-type ClosureDeallocatorPool[T any, P interface {
-	*T
-	TraitHolder
-}] struct {
+type ClosureDeallocatorPool[T any] struct {
 	pool sync.Pool
 }
 
-func NewClosureDeallocatorPool[T any, P interface {
-	*T
-	TraitHolder
-}](
-	deallocateFunc func(Hints, *T),
-) *ClosureDeallocatorPool[T, P] {
-	ret := new(ClosureDeallocatorPool[T, P])
+func NewClosureDeallocatorPool[T any](
+	deallocateFunc func(*T),
+) *ClosureDeallocatorPool[T] {
+	ret := new(ClosureDeallocatorPool[T])
 
 	ret.pool.New = func() any {
-		closure := new(ClosureDeallocator[T, P])
-		closure.fn = func(hints Hints, args *T) {
-			deallocateFunc(hints, args)
+		closure := new(ClosureDeallocator[T])
+		closure.fn = func(args *T) {
+			deallocateFunc(args)
 			ret.pool.Put(closure)
 		}
 		return closure
@@ -65,14 +48,14 @@ func NewClosureDeallocatorPool[T any, P interface {
 	return ret
 }
 
-func (c *ClosureDeallocatorPool[T, P]) Get(args T) Deallocator {
-	closure := c.pool.Get().(*ClosureDeallocator[T, P])
-	closure.SetArgument(args)
+func (c *ClosureDeallocatorPool[T]) Get(args T) Deallocator {
+	closure := c.pool.Get().(*ClosureDeallocator[T])
+	closure.argument = args
 	return closure
 }
 
-func (c *ClosureDeallocatorPool[T, P]) Get2(fn func(*T) T) Deallocator {
-	closure := c.pool.Get().(*ClosureDeallocator[T, P])
-	closure.SetArgument(fn(&closure.argument))
+func (c *ClosureDeallocatorPool[T]) Get2(fn func(*T) T) Deallocator {
+	closure := c.pool.Get().(*ClosureDeallocator[T])
+	closure.argument = fn(&closure.argument)
 	return closure
 }

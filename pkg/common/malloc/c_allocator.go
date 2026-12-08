@@ -59,21 +59,17 @@ func nativeRealloc(ptr unsafe.Pointer, size uint64) unsafe.Pointer {
 func nativeFree(ptr unsafe.Pointer) { C.mo_native_free(ptr) }
 
 type CAllocator struct {
-	deallocatorPool *ClosureDeallocatorPool[cDeallocatorArgs, *cDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[cDeallocatorArgs]
 }
 
 type cDeallocatorArgs struct {
 	ptr unsafe.Pointer
 }
 
-func (cDeallocatorArgs) As(Trait) bool {
-	return false
-}
-
 func NewCAllocator() *CAllocator {
 	return &CAllocator{
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *cDeallocatorArgs) {
+			func(args *cDeallocatorArgs) {
 				nativeFree(args.ptr)
 			},
 		),

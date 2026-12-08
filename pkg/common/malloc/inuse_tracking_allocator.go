@@ -22,15 +22,11 @@ type InuseTrackingAllocator[U Allocator] struct {
 	upstream        U
 	inUse           atomic.Uint64
 	onChange        func(uint64) error
-	deallocatorPool *ClosureDeallocatorPool[inuseTrackingDeallocatorArgs, *inuseTrackingDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[inuseTrackingDeallocatorArgs]
 }
 
 type inuseTrackingDeallocatorArgs struct {
 	size uint64
-}
-
-func (inuseTrackingDeallocatorArgs) As(Trait) bool {
-	return false
 }
 
 func NewInuseTrackingAllocator[U Allocator](
@@ -41,7 +37,7 @@ func NewInuseTrackingAllocator[U Allocator](
 		upstream: upstream,
 		onChange: onChange,
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *inuseTrackingDeallocatorArgs) {
+			func(args *inuseTrackingDeallocatorArgs) {
 				n := ret.inUse.Add(-args.size)
 				if onChange != nil {
 					if err := onChange(n); err != nil {

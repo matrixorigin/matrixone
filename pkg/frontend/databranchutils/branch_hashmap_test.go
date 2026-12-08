@@ -2378,10 +2378,6 @@ func (d *blockingDeallocator) Deallocate() {
 	d.allocator.mu.Unlock()
 }
 
-func (d *blockingDeallocator) As(malloc.Trait) bool {
-	return false
-}
-
 func newLimitedAllocator(limit uint64) *limitedAllocator {
 	return &limitedAllocator{limit: limit}
 }
@@ -2685,10 +2681,6 @@ func (d *limitedDeallocator) Deallocate() {
 	d.allocator.mu.Lock()
 	d.allocator.used -= d.size
 	d.allocator.mu.Unlock()
-}
-
-func (d *limitedDeallocator) As(malloc.Trait) bool {
-	return false
 }
 
 func TestEncodeDecodedValue_AllTypes(t *testing.T) {

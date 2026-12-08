@@ -75,7 +75,6 @@ func TestBackingSizePropagatesThroughDecorators(t *testing.T) {
 		{"checked", NewCheckedAllocator(upstream), want, BackingSizeContractClass},
 		{"profile", &ProfileAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
 		{"in-use-tracking", &InuseTrackingAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
-		{"leaks-tracking", &LeaksTrackingAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
 		{"size-bounded", &SizeBoundedAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
 	}
 
