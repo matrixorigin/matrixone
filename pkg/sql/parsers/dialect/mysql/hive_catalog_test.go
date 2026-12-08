@@ -15,10 +15,11 @@
 package mysql
 
 import (
+	"testing"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestHiveCatalogSQL(t *testing.T) {

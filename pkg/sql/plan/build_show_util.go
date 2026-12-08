@@ -19,8 +19,9 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
