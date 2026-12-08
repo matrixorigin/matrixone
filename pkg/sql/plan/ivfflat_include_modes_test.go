@@ -1038,8 +1038,10 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
 				if opts.DecideExact {
 					require.Equal(t, int64(7), opts.ExactBlocks)
+					require.Equal(t, int64(10000), opts.ExactRows)
 				} else {
 					require.Zero(t, opts.ExactBlocks)
+					require.Zero(t, opts.ExactRows)
 				}
 				if tc.want == "iterative" {
 					require.Equal(t, tc.factor, opts.CandidateFactor)

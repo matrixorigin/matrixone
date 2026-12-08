@@ -4085,6 +4085,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
 		Default:           int8(1),
 	},
+	"vector_auto_exact_rows": {
+		Name:              "vector_auto_exact_rows",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
+		Default:           int64(10000),
+	},
 	"vector_auto_exact_blocks": {
 		Name:              "vector_auto_exact_blocks",
 		Scope:             ScopeBoth,

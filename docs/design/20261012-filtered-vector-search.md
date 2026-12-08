@@ -296,9 +296,10 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   - filters only on INCLUDE columns and the primary key: `iterative`, deciding at run time. The
     first round selects the entries of the index version that pass the filters, reading the
     entries' INCLUDE and key columns, not their vectors. A count of 0 returns no rows. The
-    first round searches every list, an exact search over the entries that pass, when that
-    reads no more blocks than the lists the round chose, or than `vector_auto_exact_blocks`
-    (default 0); otherwise the index rounds run, each
+    first round searches every list, an exact search over the entries that pass, when at most
+    `vector_auto_exact_rows` (default 10,000) entries pass, or when it reads no more blocks than
+    the lists the round chose, or than `vector_auto_exact_blocks` (default 0); otherwise the
+    index rounds run, each
     round's lists extended until they hold `ivf_candidate_factor` (default 4) × the round's row
     limit of passing entries. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`.
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:

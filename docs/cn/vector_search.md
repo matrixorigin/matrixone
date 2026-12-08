@@ -30,7 +30,7 @@ BY RANK WITH OPTION 'mode=auto';
 的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
 
 IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
-用 `iterative`，运行时先选出通过过滤的索引条目；精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
+用 `iterative`，运行时先选出通过过滤的索引条目；通过过滤的条目不超过 `vector_auto_exact_rows`（默认 10000），或精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
 一次扫描全部列表做精确搜索，否则按索引轮次搜索，每轮列表扩展到通过过滤的条目达到
 `ivf_candidate_factor`（默认 4）倍本轮行数上限；其他过滤条件用 `iterative`，表行数或估算通过过滤的行数少于 `LIMIT × 2`
 时精确扫描（`force`）。有过滤条件时 `auto` 不使用 `post`。

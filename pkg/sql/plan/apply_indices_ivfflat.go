@@ -770,6 +770,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact
 		if autoDecideExact {
+			if scanOptions.ExactRows, err = builder.resolveInt64Variable("vector_auto_exact_rows", 10000); err != nil {
+				return nodeID, err
+			}
 			if scanOptions.ExactBlocks, err = builder.resolveInt64Variable("vector_auto_exact_blocks", 0); err != nil {
 				return nodeID, err
 			}

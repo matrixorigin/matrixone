@@ -388,6 +388,9 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	var stats selectionSearch
 	listStart := time.Now()
 	var probed map[int64]struct{}
+	if !allLists && req.DecideExact && cursor.Round == 1 && sel.count <= req.ExactRows {
+		allLists = true
+	}
 	if !allLists {
 		need := uint64(0)
 		if req.ExtendLists {

@@ -45,6 +45,9 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
   `vector_auto_exact_selectivity` (a share of the table's rows). The exact
   search's cost follows the blocks that hold a passing row, not the rows. The planner's
   estimate is not used.
+- 2026-12-08: the exact search also runs when at most `vector_auto_exact_rows` (default 10,000)
+  entries pass. With a cache that holds the vectors (4 GB on 1M × 768-D), exact over 10,000
+  entries costs about 2 ms more than the index search and returns every nearest row.
 - 2026-12-08: step 2 extends a round's lists until they hold `ivf_candidate_factor` (default 4) ×
   the round's row limit of passing rows, so the round scores more candidates than it returns.
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
@@ -96,11 +99,14 @@ counts the passing rows of each list, flushed and unflushed.
 ### Decision
 
 - A count of 0 returns no rows.
-- In the first round of `auto`, after step 2 chooses the round's lists: the exact search runs
-  when the blocks that hold a passing row are no more than the blocks that hold a passing row
-  of the chosen lists, or than `vector_auto_exact_blocks` (default 0). A block read decodes the
-  block's whole vector column, so the exact search then costs no more reads, or the reads the
-  session allows, and returns the exact rows.
+- In the first round of `auto`, the exact search runs when at most `vector_auto_exact_rows`
+  (default 10,000) entries pass. With the vectors cached, it then costs about the index search
+  and returns the exact rows: on 1M rows, 4–6 ms at recall 1.0 against 4 ms at recall 0.55–0.84.
+- Otherwise, after step 2 chooses the round's lists, the exact search runs when the blocks that
+  hold a passing row are no more than the blocks that hold a passing row of the chosen lists, or
+  than `vector_auto_exact_blocks` (default 0). A block read decodes the block's whole vector
+  column when it is not cached, so the exact search then costs no more reads, or the reads the
+  session allows.
 - Otherwise the index search runs.
 
 ### Rounds: steps 2 and 3

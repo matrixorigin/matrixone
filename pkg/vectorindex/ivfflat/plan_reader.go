@@ -564,6 +564,7 @@ func searchPlanReader[T types.RealNumbers](
 			ExtendLists:     r.opts.ExtendLists,
 			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
 			DecideExact:     r.opts.DecideExact,
+			ExactRows:       uint64(max(r.opts.ExactRows, 0)),
 			ExactBlocks:     max(r.opts.ExactBlocks, 0),
 			MaxLists:        iterativeListCap(r.req, stats),
 		}
