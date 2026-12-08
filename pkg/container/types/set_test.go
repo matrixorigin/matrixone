@@ -24,29 +24,29 @@ import (
 )
 
 func TestNormalizeSetValues(t *testing.T) {
-	values, err := NormalizeSetValues([]string{"red", "blue   ", "GREEN"})
+	values, err := NormalizeSetValues([]string{"red", "blue   ", "GREEN"}, EnumCollationLegacy)
 	require.NoError(t, err)
 	require.Equal(t, []string{"red", "blue", "GREEN"}, values)
 
-	_, err = NormalizeSetValues([]string{"red", "Red"})
+	_, err = NormalizeSetValues([]string{"red", "Red"}, EnumCollationLegacy)
 	require.Error(t, err)
 
-	_, err = NormalizeSetValues([]string{"red,blue"})
+	_, err = NormalizeSetValues([]string{"red,blue"}, EnumCollationLegacy)
 	require.Error(t, err)
 }
 
 func TestSetDomainDoesNotRetainDefinitions(t *testing.T) {
 	const definition = "ddl_cache_check_alpha,ddl_cache_check_beta"
-	_, exists := setDescriptorCache.Load(definition)
+	_, exists := setDescriptorCache[EnumCollationLegacy].Load(definition)
 	require.False(t, exists)
-	domain, err := NewSetDomain(definition)
+	domain, err := NewSetDomain(definition, EnumCollationLegacy)
 	require.NoError(t, err)
 	bits, ok := domain.ParseMembers("ddl_cache_check_beta")
 	require.True(t, ok)
 	require.EqualValues(t, 2, bits)
 	_, err = domain.ParseValue(4)
 	require.Error(t, err)
-	_, exists = setDescriptorCache.Load(definition)
+	_, exists = setDescriptorCache[EnumCollationLegacy].Load(definition)
 	require.False(t, exists)
 }
 
@@ -72,7 +72,7 @@ func TestParseSet(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseSet(tc.def, tc.input)
+			got, err := ParseSet(tc.def, tc.input, EnumCollationLegacy)
 			if tc.wantErr {
 				require.Error(t, err)
 				return
@@ -84,15 +84,15 @@ func TestParseSet(t *testing.T) {
 }
 
 func TestParseSetIndex(t *testing.T) {
-	got, err := ParseSetIndex("red,blue,green", 5)
+	got, err := ParseSetIndex("red,blue,green", 5, EnumCollationLegacy)
 	require.NoError(t, err)
 	require.Equal(t, "red,green", got)
 
-	got, err = ParseSetIndex("选项1,选项2", 0)
+	got, err = ParseSetIndex("选项1,选项2", 0, EnumCollationLegacy)
 	require.NoError(t, err)
 	require.Equal(t, "", got)
 
-	_, err = ParseSetIndex("red,blue", 4)
+	_, err = ParseSetIndex("red,blue", 4, EnumCollationLegacy)
 	require.Error(t, err)
 }
 
@@ -111,7 +111,7 @@ func TestSetMapping(t *testing.T) {
 		{"corrupt source even under ignore", "5,a", "a,b,c", 4, 0, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mapping, err := NewSetMapping(tc.source, tc.target)
+			mapping, err := NewSetMapping(tc.source, tc.target, EnumCollationLegacy, EnumCollationLegacy)
 			require.NoError(t, err)
 			got, err := mapping.Convert(tc.value, tc.ignore)
 			if tc.wantErr {
@@ -122,11 +122,11 @@ func TestSetMapping(t *testing.T) {
 			}
 		})
 	}
-	_, err := NewSetMapping("a,A", "a,b")
+	_, err := NewSetMapping("a,A", "a,b", EnumCollationLegacy, EnumCollationLegacy)
 	require.Error(t, err)
-	_, err = NewSetMapping("a,b", "")
+	_, err = NewSetMapping("a,b", "", EnumCollationLegacy, EnumCollationLegacy)
 	require.Error(t, err)
-	missingEmpty, err := NewSetMapping(",x", "x,y")
+	missingEmpty, err := NewSetMapping(",x", "x,y", EnumCollationLegacy, EnumCollationLegacy)
 	require.NoError(t, err)
 	_, err = missingEmpty.Convert(3, false)
 	require.ErrorContains(t, err, `item "" is not in set [x,y]`)
@@ -137,8 +137,11 @@ func TestSetMapping(t *testing.T) {
 		members[i] = "member" + strconv.Itoa(i)
 		reversed[MaxSetMembers-i-1] = members[i]
 	}
-	mapping, err := NewSetMapping(strings.Join(members, ","), strings.Join(reversed, ","))
+	mapping, err := NewSetMapping(strings.Join(members, ","), strings.Join(reversed, ","), EnumCollationLegacy, EnumCollationLegacy)
 	require.NoError(t, err)
+	domain, err := NewSetDomain(strings.Join(members, ","), EnumCollationLegacy)
+	require.NoError(t, err)
+	require.Equal(t, ^uint64(0), domain.MaskValue(^uint64(0)))
 	value, err := mapping.Convert(uint64(1)<<63, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), value)
@@ -148,7 +151,7 @@ var setMappingBenchmarkResult uint64
 
 func BenchmarkSetDomainAssignment(b *testing.B) {
 	const source, target = "alpha,beta,gamma,delta", "delta,gamma,beta,alpha"
-	mapping, err := NewSetMapping(source, target)
+	mapping, err := NewSetMapping(source, target, EnumCollationLegacy, EnumCollationLegacy)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -156,7 +159,7 @@ func BenchmarkSetDomainAssignment(b *testing.B) {
 		b.ReportAllocs()
 		var result uint64
 		for i := 0; i < b.N; i++ {
-			m, err := NewSetMapping(source, target)
+			m, err := NewSetMapping(source, target, EnumCollationLegacy, EnumCollationLegacy)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -180,11 +183,11 @@ func BenchmarkSetDomainAssignment(b *testing.B) {
 		b.ReportAllocs()
 		var result uint64
 		for i := 0; i < b.N; i++ {
-			label, err := ParseSetIndex(source, uint64(i)&15)
+			label, err := ParseSetIndex(source, uint64(i)&15, EnumCollationLegacy)
 			if err != nil {
 				b.Fatal(err)
 			}
-			got, err := ParseSet(target, label)
+			got, err := ParseSet(target, label, EnumCollationLegacy)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -195,10 +198,10 @@ func BenchmarkSetDomainAssignment(b *testing.B) {
 }
 
 func TestGetSetDescriptorCache(t *testing.T) {
-	first, err := getSetDescriptor("red,blue")
+	first, err := GetSetDomain("red,blue", EnumCollationLegacy)
 	require.NoError(t, err)
 
-	second, err := getSetDescriptor("red,blue")
+	second, err := GetSetDomain("red,blue", EnumCollationLegacy)
 	require.NoError(t, err)
 
 	require.Same(t, first, second)
@@ -206,18 +209,21 @@ func TestGetSetDescriptorCache(t *testing.T) {
 
 func TestSetDescriptorOwnsDefinition(t *testing.T) {
 	const definition = "reusable-source,reusable-target"
-	setDescriptorCache.Delete(definition)
-	t.Cleanup(func() { setDescriptorCache.Delete(definition) })
-	buffer := []byte(definition)
-	descriptor, err := getSetDescriptor(util.UnsafeBytesToString(buffer))
-	require.NoError(t, err)
-	for i := range buffer {
-		buffer[i] = 'x'
+	for _, identity := range []uint32{EnumCollationLegacy, EnumCollationUTF8Bin} {
+		cache := &setDescriptorCache[identity]
+		cache.Delete(definition)
+		t.Cleanup(func() { cache.Delete(definition) })
+		buffer := []byte(definition)
+		descriptor, err := GetSetDomain(util.UnsafeBytesToString(buffer), identity)
+		require.NoError(t, err)
+		for i := range buffer {
+			buffer[i] = 'x'
+		}
+		require.Equal(t, []string{"reusable-source", "reusable-target"}, descriptor.values)
+		again, err := GetSetDomain(definition, identity)
+		require.NoError(t, err)
+		require.Same(t, descriptor, again)
 	}
-	require.Equal(t, []string{"reusable-source", "reusable-target"}, descriptor.values)
-	again, err := getSetDescriptor(definition)
-	require.NoError(t, err)
-	require.Same(t, descriptor, again)
 }
 
 func TestNormalizeSetValuesMaxMembers(t *testing.T) {
@@ -225,6 +231,90 @@ func TestNormalizeSetValuesMaxMembers(t *testing.T) {
 	for i := 0; i < MaxSetMembers+1; i++ {
 		values = append(values, strings.Repeat("a", i+1))
 	}
-	_, err := NormalizeSetValues(values)
+	_, err := NormalizeSetValues(values, EnumCollationLegacy)
+	require.Error(t, err)
+}
+
+func TestSetCollationAndEmptyMembers(t *testing.T) {
+	binary, err := NewSetDomain("a,A", EnumCollationUTF8Bin)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		input string
+		bits  uint64
+	}{{"a", 1}, {"A", 2}, {"a,A", 3}} {
+		got, ok := binary.ParseMembers(tc.input)
+		require.True(t, ok)
+		require.Equal(t, tc.bits, got)
+	}
+	_, ok := binary.ParseMembers("á")
+	require.False(t, ok)
+	_, err = NewSetDomain("a,A", EnumCollationLegacy)
+	require.Error(t, err)
+	_, err = NewSetDomain("a,á", EnumCollationGeneralCI)
+	require.Error(t, err)
+	ci, err := NewSetDomain("a,b", EnumCollationGeneralCI)
+	require.NoError(t, err)
+	bits, ok := ci.ParseMembers("Á,B")
+	require.True(t, ok)
+	require.EqualValues(t, 3, bits)
+	_, err = NewSetDomain("a,b", 255)
+	require.Error(t, err)
+
+	for _, tc := range []struct {
+		definition string
+		bits       uint64
+		want       string
+	}{
+		{"", 0, ""}, {"", 1, ""}, {",x", 3, "x"}, {"x,", 3, "x,"},
+	} {
+		domain, err := NewSetDomain(tc.definition, EnumCollationUTF8Bin)
+		require.NoError(t, err)
+		got, err := domain.FormatValue(tc.bits)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+	withEmpty, err := NewSetDomain(",x", EnumCollationUTF8Bin)
+	require.NoError(t, err)
+	for _, input := range []string{",x", "x,"} {
+		bits, ok := withEmpty.ParseMembers(input)
+		require.True(t, ok)
+		require.EqualValues(t, 3, bits)
+	}
+	_, err = NewSetDomain("", EnumCollationLegacy)
+	require.Error(t, err)
+}
+
+func TestSetDescriptorCacheIncludesCollation(t *testing.T) {
+	binary, err := GetSetDomain("red,blue", EnumCollationUTF8Bin)
+	require.NoError(t, err)
+	ci, err := GetSetDomain("red,blue", EnumCollationGeneralCI)
+	require.NoError(t, err)
+	require.NotSame(t, binary, ci)
+	_, ok := binary.ParseMembers("RED")
+	require.False(t, ok)
+	bits, ok := ci.ParseMembers("RED")
+	require.True(t, ok)
+	require.EqualValues(t, 1, bits)
+}
+
+func TestSetMappingUsesTargetCollation(t *testing.T) {
+	mapping, err := NewSetMapping("a,A", "A,a", EnumCollationUTF8Bin, EnumCollationUTF8Bin)
+	require.NoError(t, err)
+	got, err := mapping.Convert(1, false)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, got)
+	got, err = mapping.Convert(2, false)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got)
+
+	mapping, err = NewSetMapping("a,A", "a,b", EnumCollationUTF8Bin, EnumCollationGeneralCI)
+	require.NoError(t, err)
+	got, err = mapping.Convert(3, false)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got)
+
+	mapping, err = NewSetMapping("a,b", "A,B", EnumCollationGeneralCI, EnumCollationUTF8Bin)
+	require.NoError(t, err)
+	_, err = mapping.Convert(1, false)
 	require.Error(t, err)
 }

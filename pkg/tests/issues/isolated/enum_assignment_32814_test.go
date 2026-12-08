@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -430,6 +431,204 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			}
 			require.NoError(t, rows.Err())
 			require.Equal(t, []sql.NullString{{}, {String: "0000", Valid: true}, {String: "2002", Valid: true}}, got)
+		})
+	})
+	t.Run("SET column collation", func(t *testing.T) {
+		t.Run("binary member identity", func(t *testing.T) {
+			exec(t, "create table set_binary_30771(id int primary key,s set('a','A') collate utf8mb4_bin,key ix(s))")
+			exec(t, "insert into set_binary_30771 values(1,'a'),(2,'A'),(3,'a,A')")
+			stmt, err := conn.PrepareContext(ctx, "insert into set_binary_30771 values (?, ?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			_, err = stmt.ExecContext(ctx, 4, "A")
+			require.NoError(t, err)
+			rows, err := conn.QueryContext(ctx, "select id,cast(s as unsigned) from set_binary_30771 order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got [][2]int
+			for rows.Next() {
+				var row [2]int
+				require.NoError(t, rows.Scan(&row[0], &row[1]))
+				got = append(got, row)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, [][2]int{{1, 1}, {2, 2}, {3, 3}, {4, 2}}, got)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_binary_30771 force index(ix) where s='A'").Scan(&count))
+			require.Equal(t, 2, count)
+			_, err = conn.ExecContext(ctx, "insert into set_binary_30771 values(5,'á')")
+			require.Error(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_binary_30771").Scan(&count))
+			require.Equal(t, 4, count)
+		})
+		t.Run("case insensitive expressions", func(t *testing.T) {
+			exec(t, "create table set_ci_31364(s set('a','b') collate utf8mb4_general_ci,key ix(s))")
+			exec(t, "insert into set_ci_31364 values('A,B')")
+			var equal, like, concat, bitmap int
+			require.NoError(t, conn.QueryRowContext(ctx, "select s='A,B',s like 'A%',concat(s,'')='A,B',s+0 from set_ci_31364").Scan(&equal, &like, &concat, &bitmap))
+			require.Equal(t, []int{1, 1, 1, 3}, []int{equal, like, concat, bitmap})
+			for _, query := range []string{
+				"select count(*) from set_ci_31364 ignore index(ix) where s='B,A'",
+				"select count(*) from set_ci_31364 force index(ix) where s='B,A'",
+			} {
+				require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&equal), query)
+				require.Zero(t, equal, query)
+			}
+			exec(t, "create table set_ci_upper(s set('A','B') collate utf8mb4_general_ci)")
+			exec(t, "insert into set_ci_upper values('A,B')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from (select s from set_ci_31364 union select s from set_ci_upper) u").Scan(&equal))
+			require.Equal(t, 1, equal)
+			_, err := conn.ExecContext(ctx, "create table set_ci_duplicate(s set('a','á') collate utf8mb4_general_ci)")
+			require.Error(t, err)
+			exec(t, "alter table set_ci_31364 modify s set('a','b') collate utf8mb4_bin")
+			require.NoError(t, conn.QueryRowContext(ctx, "select s='A,B',s+0 from set_ci_31364").Scan(&equal, &bitmap))
+			require.Equal(t, []int{0, 3}, []int{equal, bitmap})
+			_, err = conn.ExecContext(ctx, "insert into set_ci_31364 values('A')")
+			require.Error(t, err)
+			exec(t, "create table set_table_ci(s set('x','y')) collate=utf8mb4_general_ci")
+			exec(t, "insert into set_table_ci values('X')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select s='X',s+0 from set_table_ci").Scan(&equal, &bitmap))
+			require.Equal(t, []int{1, 1}, []int{equal, bitmap})
+			exec(t, "create table set_column_bin(s set('x','X') collate utf8mb4_bin) collate=utf8mb4_general_ci")
+			exec(t, "insert into set_column_bin values('X')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select s+0 from set_column_bin").Scan(&bitmap))
+			require.Equal(t, 2, bitmap)
+			for _, tc := range []struct{ table, collation string }{
+				{"set_table_ci", "utf8mb4_general_ci"},
+				{"set_column_bin", "utf8mb4_bin"},
+			} {
+				var charset, collation string
+				err := conn.QueryRowContext(ctx, "select character_set_name,collation_name from information_schema.columns where table_schema=database() and table_name=? and column_name='s'", tc.table).Scan(&charset, &collation)
+				require.NoError(t, err)
+				require.Equal(t, []string{"utf8mb4", tc.collation}, []string{charset, collation})
+			}
+		})
+		t.Run("physical archive preserves SET domain", func(t *testing.T) {
+			exec(t, "create stage set_archive url = 'file://"+t.TempDir()+"/'")
+			exec(t, "create table set_archive_source(id int primary key,s set('a','b') collate utf8mb4_bin)")
+			exec(t, "create table set_archive_target like set_archive_source")
+			exec(t, "create table set_archive_mismatch(id int primary key,s set('A','B') collate utf8mb4_bin)")
+			exec(t, "insert into set_archive_source values(1,'a')")
+			exec(t, "select mo_ctl('dn','flush','enum_validation_32824.set_archive_source')")
+			exec(t, "dump table set_archive_source to 'stage://set_archive/data'")
+			_, err := conn.ExecContext(ctx, "load table set_archive_mismatch from 'stage://set_archive/data'")
+			require.ErrorContains(t, err, "schema does not match")
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_archive_mismatch").Scan(&count))
+			require.Zero(t, count)
+			exec(t, "load table set_archive_target from 'stage://set_archive/data'")
+			var value string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as char) from set_archive_target").Scan(&value))
+			require.Equal(t, "a", value)
+		})
+		t.Run("collated assignments and loading", func(t *testing.T) {
+			exec(t, "create table set_collated_mapping(id int primary key, src set('a','A') collate utf8mb4_bin, dst set('A','a') collate utf8mb4_bin, ci set('a','b') collate utf8mb4_general_ci, bad set('A','b') collate utf8mb4_bin)")
+			exec(t, "insert into set_collated_mapping values(1,1,0,0,0),(2,2,0,0,0),(3,3,0,0,0)")
+			exec(t, "update set_collated_mapping set dst=src,ci=src")
+			var got [][3]int
+			func() {
+				rows, err := conn.QueryContext(ctx, "select id,cast(dst as unsigned),cast(ci as unsigned) from set_collated_mapping order by id")
+				require.NoError(t, err)
+				defer rows.Close()
+				for rows.Next() {
+					var row [3]int
+					require.NoError(t, rows.Scan(&row[0], &row[1], &row[2]))
+					got = append(got, row)
+				}
+				require.NoError(t, rows.Err())
+			}()
+			require.Equal(t, [][3]int{{1, 2, 1}, {2, 1, 1}, {3, 3, 1}}, got)
+			_, err := conn.ExecContext(ctx, "update set_collated_mapping set bad=src")
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_collated_mapping where cast(bad as unsigned)<>0").Scan(&count))
+			require.Zero(t, count, "a failed mapping must roll back the statement")
+
+			exec(t, "create table set_collated_load(s set('a','A') collate utf8mb4_bin)")
+			exec(t, "load data inline format='csv', data='a\nA\n' into table set_collated_load")
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(cast(s as unsigned)) from set_collated_load").Scan(&count))
+			require.Equal(t, 3, count)
+		})
+		t.Run("single empty member", func(t *testing.T) {
+			exec(t, "create table set_single_empty(id int primary key,s set('') collate utf8mb4_bin,key ix(s))")
+			exec(t, "insert into set_single_empty values(1,0),(2,1),(3,null),(4,'')")
+			rows, err := conn.QueryContext(ctx, "select id,cast(s as unsigned) from set_single_empty order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			type bitmapRow struct {
+				id    int
+				value sql.NullInt64
+			}
+			var got []bitmapRow
+			for rows.Next() {
+				var row bitmapRow
+				require.NoError(t, rows.Scan(&row.id, &row.value))
+				got = append(got, row)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, []bitmapRow{
+				{1, sql.NullInt64{Int64: 0, Valid: true}},
+				{2, sql.NullInt64{Int64: 1, Valid: true}},
+				{3, sql.NullInt64{}},
+				{4, sql.NullInt64{Int64: 0, Valid: true}},
+			}, got)
+			var count int
+			for _, query := range []string{
+				"select count(*) from set_single_empty where s=''",
+				"select count(*) from set_single_empty force index(ix) where s=''",
+			} {
+				require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&count), query)
+				require.Equal(t, 3, count, query)
+			}
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_empty where s=1").Scan(&count))
+			require.Equal(t, 1, count)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_empty where id=2").Scan(&count))
+			require.Equal(t, 1, count)
+			result, err := conn.ExecContext(ctx, "delete from set_single_empty where id=2")
+			require.NoError(t, err)
+			affected, err := result.RowsAffected()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, affected)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_empty where id=2").Scan(&count))
+			require.Zero(t, count, "deleted row should not remain in the base table")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_empty ignore index(ix) where s=1").Scan(&count))
+			require.Zero(t, count, "numeric comparison should observe the deleted bitmap")
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_empty force index(ix) where s=1").Scan(&count))
+			require.Zero(t, count, "index and table scans must agree after DELETE")
+			var name, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table set_single_empty").Scan(&name, &ddl))
+			require.Contains(t, strings.ToLower(ddl), "set('')")
+			exec(t, "create table set_single_like like set_single_empty")
+			exec(t, "insert into set_single_like values(1,1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned) from set_single_like").Scan(&count))
+			require.Equal(t, 1, count)
+
+			exec(t, "create table set_single_default(id int primary key,s set('') collate utf8mb4_bin default (1), z set('') default '')")
+			exec(t, "insert into set_single_default(id) values(1)")
+			var one, zero int
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned),cast(z as unsigned) from set_single_default where id=1").Scan(&one, &zero))
+			require.Equal(t, []int{1, 0}, []int{one, zero})
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table set_single_default").Scan(&name, &ddl))
+			exec(t, strings.Replace(ddl, "`set_single_default`", "`set_single_replay`", 1))
+			exec(t, "insert into set_single_replay(id) values(1)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(s as unsigned),cast(z as unsigned) from set_single_replay where id=1").Scan(&one, &zero))
+			require.Equal(t, []int{1, 0}, []int{one, zero}, "SHOW CREATE must preserve both default bitmaps")
+			exec(t, "alter table set_single_default modify s set('') collate utf8mb4_bin default (1)")
+			exec(t, "insert into set_single_default(id) values(2)")
+			require.NoError(t, conn.QueryRowContext(ctx, "select sum(cast(s as unsigned)) from set_single_default").Scan(&one))
+			require.Equal(t, 2, one)
+		})
+		t.Run("single empty delete without secondary index", func(t *testing.T) {
+			exec(t, "create table set_single_no_index(id int primary key,s set('') collate utf8mb4_bin)")
+			exec(t, "insert into set_single_no_index values(1,1)")
+			result, err := conn.ExecContext(ctx, "delete from set_single_no_index where id=1")
+			require.NoError(t, err)
+			affected, err := result.RowsAffected()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, affected)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from set_single_no_index").Scan(&count))
+			require.Zero(t, count)
 		})
 	})
 	t.Run("prepared comparison retains parameter type", func(t *testing.T) {
@@ -1975,6 +2174,113 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_ordinal where id >= 6").Scan(&count))
 		require.Zero(t, count, "invalid ordinals must roll back the entire load")
 	})
+	t.Run("restore SET CSV bitmaps", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "sets.csv"), []byte("1,1,0,1,18446744073709551615\n2,2,1,2,0\n3,3,1,0,5\n4,\\N,\\N,\\N,\\N\n"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.csv"), []byte("5,1,0,1,1\n6,16,1,1,2\n"), 0600))
+		exec(t, "create stage set_import url = 'file://"+dir+"/'")
+		definition := "(id int primary key, s set('2','1','a','A') collate utf8mb4_bin, empty_set set('') collate utf8mb4_bin, e enum('2','1') collate utf8mb4_bin, n bigint unsigned)"
+		for _, parallel := range []string{"false", "true"} {
+			table := "csv_set_" + parallel
+			exec(t, "create table "+table+definition)
+			source := "load data infile {'filepath'='stage://set_import/sets.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table " + table + " fields terminated by ',' parallel '" + parallel + "'"
+			exec(t, source)
+			type row struct {
+				id                   int
+				label, number        sql.NullString
+				bits, empty, ordinal sql.NullInt64
+			}
+			var got []row
+			func() {
+				rows, err := conn.QueryContext(ctx, "select id,s,s+0,empty_set+0,e+0,n from "+table+" order by id")
+				require.NoError(t, err)
+				defer rows.Close()
+				for rows.Next() {
+					var r row
+					require.NoError(t, rows.Scan(&r.id, &r.label, &r.bits, &r.empty, &r.ordinal, &r.number))
+					got = append(got, r)
+				}
+				require.NoError(t, rows.Err())
+			}()
+			require.Equal(t, []row{
+				{1, sql.NullString{String: "2", Valid: true}, sql.NullString{String: "18446744073709551615", Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}},
+				{2, sql.NullString{String: "1", Valid: true}, sql.NullString{String: "0", Valid: true}, sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 2, Valid: true}},
+				{3, sql.NullString{String: "2,1", Valid: true}, sql.NullString{String: "5", Valid: true}, sql.NullInt64{Int64: 3, Valid: true}, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+				{id: 4},
+			}, got)
+			_, err := conn.ExecContext(ctx, "load data infile {'filepath'='stage://set_import/invalid.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table "+table+" fields terminated by ',' parallel '"+parallel+"'")
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+table+" where id >= 5").Scan(&count))
+			require.Zero(t, count, "invalid bitmap must roll back the load")
+		}
+		exec(t, "create table csv_set_labels"+definition)
+		exec(t, "load data infile {'filepath'='stage://set_import/sets.csv','enum_as_ordinal'='true'} into table csv_set_labels fields terminated by ','")
+		var labelBits int
+		require.NoError(t, conn.QueryRowContext(ctx, "select s+0 from csv_set_labels where id=1").Scan(&labelBits))
+		require.Equal(t, 2, labelBits, "ordinary LOAD DATA continues to resolve numeric SET labels")
+
+		var tableID uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='csv_set_false'").Scan(&tableID))
+		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.csv_set_false')")
+		exec(t, "select mo_ctl('dn','checkpoint','')")
+		reader, err := checkpointtool.Open(ctx, filepath.Join(path, "s3"), checkpointtool.WithKind(objectio.OfflineKindS3))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, reader.Close()) })
+		snapshot := reader.Info().LatestTS
+		require.False(t, snapshot.IsEmpty())
+		data, err := reader.PrepareTableDumpData(ctx, tableID, snapshot)
+		require.NoError(t, err)
+		ddl := checkpointtool.RenderCreateTableDDLFromSchema(data.Schema)
+		require.NotEmpty(t, ddl)
+		var csv bytes.Buffer
+		require.NoError(t, reader.DumpPreparedTableCSV(ctx, &csv, data, snapshot,
+			checkpointtool.WithCSVMetaComments(false), checkpointtool.WithCSVHeader(false)))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "checkpoint.csv"), csv.Bytes(), 0600))
+		exec(t, "rename table csv_set_false to csv_set_original")
+		exec(t, ddl)
+		exec(t, "load data infile {'filepath'='stage://set_import/checkpoint.csv','set_as_bitmap'='true','enum_as_ordinal'='true'} into table csv_set_false fields terminated by ',' parallel 'true'")
+		var count, differences int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_set_false").Scan(&count))
+		require.Equal(t, 4, count)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_set_original a left join csv_set_false b on a.id=b.id "+
+			"where b.id is null or not (a.s+0 <=> b.s+0) or not (a.empty_set+0 <=> b.empty_set+0) or not (a.e+0 <=> b.e+0) or not (a.n <=> b.n)").Scan(&differences))
+		require.Zero(t, differences, "checkpoint CSV restore must preserve stored values")
+	})
+	t.Run("LOCAL CSV preserves SET labels", func(t *testing.T) {
+		exec(t, "create table set_local_csv(id int primary key,s set('a','A') collate utf8mb4_bin,n bigint unsigned)")
+		file := filepath.Join(t.TempDir(), "set-local.csv")
+		require.NoError(t, os.WriteFile(file, []byte("1,A,invalid\n2,a,42\n3,\\N,\\N\n4,,0\n"), 0600))
+		mysql.RegisterLocalFile(file)
+		defer mysql.DeregisterLocalFile(file)
+		local, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer local.Close()
+		_, err = local.ExecContext(ctx, "set session sql_mode=''")
+		require.NoError(t, err)
+		_, err = local.ExecContext(ctx, "load data local infile '"+file+"' into table enum_validation_32824.set_local_csv fields terminated by ','")
+		require.NoError(t, err)
+		rows, err := conn.QueryContext(ctx, "select id,cast(s as unsigned),n from set_local_csv order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		type result struct {
+			id   int
+			s, n sql.NullInt64
+		}
+		var got []result
+		for rows.Next() {
+			var row result
+			require.NoError(t, rows.Scan(&row.id, &row.s, &row.n))
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, []result{
+			{1, sql.NullInt64{Int64: 2, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+			{2, sql.NullInt64{Int64: 1, Valid: true}, sql.NullInt64{Int64: 42, Valid: true}},
+			{3, sql.NullInt64{}, sql.NullInt64{}},
+			{4, sql.NullInt64{Int64: 0, Valid: true}, sql.NullInt64{Int64: 0, Valid: true}},
+		}, got)
+	})
 	t.Run("external ENUM with explicit collation", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "values.csv"), []byte("1,A\n2,a\n"), 0600))
@@ -2898,8 +3204,8 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	})
 	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
 		for _, tc := range []struct{ name, options, fragment, wantErr string }{
-			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM CHARACTER SET latin1"},
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`", "ENUM/SET CHARACTER SET latin1"},
 		} {
 			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
 			var name, ddl string
@@ -2922,6 +3228,30 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "alter table alter_dst algorithm=copy,modify column e "+dst)
 		assert.Equal(t, want, read(t, "alter_dst"), "changed domain maps by binary label, not source ordinal")
 	})
+	t.Run("alter modify validates the effective collation", func(t *testing.T) {
+		for _, typ := range []string{"set", "enum"} {
+			t.Run(typ, func(t *testing.T) {
+				table := "modify_binary_" + typ
+				domain := typ + "('a','A') collate utf8mb4_bin"
+				exec(t, "create table "+table+"(id int primary key, v "+domain+")")
+				exec(t, "insert into "+table+" values (1,'a'),(2,'A')")
+				exec(t, "alter table "+table+" modify column v "+domain+" comment 'updated'")
+				var first, second string
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id), group_concat(cast(v as unsigned) order by id) from "+table).Scan(&first, &second))
+				require.Equal(t, "a,A", first)
+				require.Equal(t, "1,2", second)
+				_, err := conn.ExecContext(ctx, "alter table "+table+" modify column v "+typ+"('a','A') collate utf8mb4_general_ci")
+				require.Error(t, err, "case-insensitive duplicate members must still be rejected")
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id) from "+table).Scan(&first))
+				require.Equal(t, "a,A", first, "failed ALTER must leave data unchanged")
+				exec(t, "create table "+table+"_text(id int primary key, v varchar(8))")
+				exec(t, "insert into "+table+"_text values (1,'a'),(2,'A')")
+				exec(t, "alter table "+table+"_text modify column v "+domain)
+				require.NoError(t, conn.QueryRowContext(ctx, "select group_concat(cast(v as char) order by id) from "+table+"_text").Scan(&first))
+				require.Equal(t, "a,A", first)
+			})
+		}
+	})
 	t.Run("restart and catalog reopen", func(t *testing.T) {
 		cancel()
 		closeConnect()
@@ -2939,10 +3269,10 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		connect(t)
 		exec(t, "use enum_validation_32824")
 		for _, tc := range []struct{ table, wantErr string }{
-			{"unsupported_collation", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_replayed", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_collation_copy", "ENUM collation utf8mb4_0900_ai_ci"},
-			{"unsupported_charset", "ENUM CHARACTER SET latin1"},
+			{"unsupported_collation", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_replayed", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_collation_copy", "ENUM/SET collation utf8mb4_0900_ai_ci"},
+			{"unsupported_charset", "ENUM/SET CHARACTER SET latin1"},
 		} {
 			_, err := conn.ExecContext(ctx, "alter table "+tc.table+" add another enum('a')")
 			require.ErrorContains(t, err, tc.wantErr, tc.table+" must retain its unsupported default after restart")

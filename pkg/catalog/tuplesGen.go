@@ -119,10 +119,12 @@ func GenColumnsFromDefs(accountId uint32, tableName, databaseName string,
 		if !ok || attrDef.Attr.Name == Row_ID {
 			continue
 		}
-		if attrDef.Attr.Type.Oid == types.T_enum {
+		if attrDef.Attr.Type.Oid == types.T_enum || attrDef.Attr.Type.Oid == types.T_uint64 {
 			if err := types.ValidateEnumCollation(attrDef.Attr.Type.GetEnumCollation()); err != nil {
 				return nil, err
 			}
+		}
+		if attrDef.Attr.Type.Oid == types.T_enum {
 			if _, err := types.DecodeEnumMembers(attrDef.Attr.EnumVlaues, attrDef.Attr.Type.GetEnumEncoding()); err != nil {
 				return nil, err
 			}

@@ -5411,9 +5411,7 @@ func makeEnumOrSetDisplayValue(ctx context.Context, expr *Expr) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if isEnumPlanType(&expr.Typ) {
-		(stringCollation{identity: expr.Typ.EnumCollation, rank: 2}).apply(&display.Typ)
-	}
+	(stringCollation{identity: expr.Typ.EnumCollation, rank: 2}).apply(&display.Typ)
 	return display, nil
 }
 
@@ -5422,7 +5420,7 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if len(fn.Args) != 2 || fn.Args[1] == nil {
+	if (len(fn.Args) != 2 && len(fn.Args) != 3) || fn.Args[1] == nil {
 		return expr, false
 	}
 	bitmap := DeepCopyExpr(fn.Args[1])

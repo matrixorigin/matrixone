@@ -269,11 +269,13 @@ func ProtoVectorToVector(vec api.Vector) (*Vector, error) {
 		if err := types.ValidateEnumEncoding(vec.Type.EnumEncoding); err != nil {
 			return nil, err
 		}
+	}
+	if vec.Type.Id == int32(types.T_enum) || vec.Type.Id == int32(types.T_uint64) {
 		if err := types.ValidateEnumCollation(vec.Type.EnumCollation); err != nil {
 			return nil, err
 		}
 	} else if vec.Type.EnumCollation != 0 {
-		return nil, moerr.NewInvalidInputNoCtx("ENUM collation on non-ENUM vector")
+		return nil, moerr.NewInvalidInputNoCtx("ENUM/SET collation on incompatible vector")
 	} else if types.T(vec.Type.Id).IsMySQLString() && vec.Type.EnumEncoding > uint32(types.CharsetUTF8) {
 		return nil, moerr.NewInvalidInputNoCtx("unsupported text collation on vector")
 	}
@@ -303,6 +305,8 @@ func TypeToProtoType(typ types.Type) plan.Type {
 	result := plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale}
 	if typ.Oid == types.T_enum {
 		result.EnumEncoding = typ.GetEnumEncoding()
+	}
+	if typ.Oid == types.T_enum || typ.Oid == types.T_uint64 {
 		result.EnumCollation = typ.GetEnumCollation()
 	} else if typ.Oid.IsMySQLString() && typ.Charset != types.CharsetType(typ.Oid) {
 		result.EnumEncoding = uint32(typ.Charset)
@@ -314,6 +318,8 @@ func ProtoTypeToType(typ plan.Type) types.Type {
 	t := types.New(types.T(typ.Id), typ.Width, typ.Scale)
 	if t.Oid == types.T_enum {
 		t.SetEnumEncoding(typ.EnumEncoding)
+	}
+	if t.Oid == types.T_enum || t.Oid == types.T_uint64 {
 		t.SetEnumCollation(typ.EnumCollation)
 	} else if t.Oid.IsMySQLString() && typ.EnumEncoding != 0 {
 		// Field 8 identifies a text collation for character expressions and

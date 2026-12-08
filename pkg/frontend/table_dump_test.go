@@ -866,7 +866,7 @@ func TestReadTableDumpManifestRejectsInvalidInput(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, fs.Delete(ctx, tableDumpManifestName))
 
-	require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: tableDumpEnumVersion + 1}))
+	require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: tableDumpDomainVersion + 1}))
 	_, err = readTableDumpManifest(ctx, fs)
 	require.Error(t, err)
 	require.Error(t, writeTableDumpJSON(ctx, fs, "bad.json", make(chan int)))

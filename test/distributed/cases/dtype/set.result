@@ -29,7 +29,7 @@ show create table set01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set01  ¦  CREATE TABLE `set01` (
   `id` int NOT NULL,
-  `colors` set('red','green','blue') DEFAULT NULL,
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc set01;
@@ -121,7 +121,7 @@ show create table set_idx;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set_idx  ¦  CREATE TABLE `set_idx` (
   `id` int NOT NULL,
-  `colors` set('red','green','blue') DEFAULT NULL,
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_colors` (`colors`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -160,7 +160,7 @@ create table set02 as select colors from set01;
 show create table set02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set02  ¦  CREATE TABLE `set02` (
-  `colors` set('red','green','blue') DEFAULT NULL
+  `colors` set('red','green','blue') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set02 order by colors;
 ➤ colors[12,-1,0]  𝄀
@@ -181,7 +181,7 @@ show create table set03;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set03  ¦  CREATE TABLE `set03` (
   `id` int NOT NULL,
-  `tags` set('x','y') NOT NULL DEFAULT 'x',
+  `tags` set('x','y') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'x',
   PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set03 order by id;

@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -341,20 +340,25 @@ func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 }
 
 func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
-	typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
-	stored := &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 2,
-			ColPos: 3,
-		}},
-	}
-	display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
-	require.NoError(t, err)
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_uint64), Enumvalues: ",a"},
+		{Id: int32(types.T_uint64), Enumvalues: "", EnumCollation: types.EnumCollationUTF8Bin},
+		{Id: int32(types.T_uint64), Enumvalues: ",a", EnumCollation: types.EnumCollationGeneralCI},
+	} {
+		stored := &plan.Expr{
+			Typ: typ,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: 2,
+				ColPos: 3,
+			}},
+		}
+		display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
+		require.NoError(t, err)
 
-	got, err := normalizeDeleteOldValueExpr(context.Background(), display, typ)
-	require.NoError(t, err)
-	require.Equal(t, stored, got)
+		got, err := normalizeDeleteOldValueExpr(context.Background(), display, typ)
+		require.NoError(t, err)
+		require.Equal(t, stored, got)
+	}
 }
 
 func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
@@ -399,8 +403,10 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		})
 	}
 
-	require.Equal(t, uint64(7), mysqlSetValidBitmap("x,y,z"))
-	require.Equal(t, ^uint64(0), mysqlSetValidBitmap(strings.Repeat("x,", types.MaxSetMembers-1)+"x"))
+	invalid := plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b", EnumCollation: 255}
+	_, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tree.NewNumVal("a", "a", false, tree.P_char), invalid)
+	require.True(t, handled)
+	require.Error(t, err)
 }
 
 func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {

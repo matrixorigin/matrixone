@@ -1997,7 +1997,7 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 func InitInfileParam(param *tree.ExternParam) error {
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2046,14 +2046,14 @@ func InitInfileParam(param *tree.ExternParam) error {
 	if len(param.Format) == 0 {
 		param.Format = tree.CSV
 	}
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 }
 
 func InitS3Param(param *tree.ExternParam) error {
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2115,27 +2115,36 @@ func InitS3Param(param *tree.ExternParam) error {
 	if len(param.Format) == 0 {
 		param.Format = tree.CSV
 	}
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 }
 
-func parseEnumOrdinalOption(param *tree.ExternParam, key, value string) (bool, error) {
-	if key != tree.EnumOrdinalOption {
+func parseStoredEnumSetOption(param *tree.ExternParam, key, value string) (bool, error) {
+	var enabled *bool
+	switch key {
+	case tree.EnumOrdinalOption:
+		enabled = &param.EnumAsOrdinal
+	case tree.SetBitmapOption:
+		enabled = &param.SetAsBitmap
+	default:
 		return false, nil
 	}
 	switch strings.ToLower(value) {
 	case "true":
-		param.EnumAsOrdinal = true
+		*enabled = true
 	case "false":
-		param.EnumAsOrdinal = false
+		*enabled = false
 	default:
-		return true, moerr.NewBadConfigf(param.Ctx, "%s must be true or false", tree.EnumOrdinalOption)
+		return true, moerr.NewBadConfigf(param.Ctx, "%s must be true or false", key)
 	}
 	return true, nil
 }
 
-func validateEnumOrdinalFormat(param *tree.ExternParam) error {
+func validateStoredEnumSetFormat(param *tree.ExternParam) error {
 	if param.EnumAsOrdinal && param.Format != tree.CSV {
 		return moerr.NewBadConfig(param.Ctx, "enum_as_ordinal requires CSV format")
+	}
+	if param.SetAsBitmap && param.Format != tree.CSV {
+		return moerr.NewBadConfig(param.Ctx, "set_as_bitmap requires CSV format")
 	}
 	return nil
 }
@@ -2245,7 +2254,7 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 	// that snuck hive keys past validation.
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2294,7 +2303,7 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		param.Format = tree.CSV
 	}
 
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 
 }
 

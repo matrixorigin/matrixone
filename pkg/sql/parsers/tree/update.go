@@ -242,8 +242,11 @@ type ExternParam struct {
 	ExParam
 }
 
-// EnumOrdinalOption declares that CSV ENUM values are stored ordinals.
-const EnumOrdinalOption = "enum_as_ordinal"
+// These options declare that CSV values use the stored ENUM/SET representation.
+const (
+	EnumOrdinalOption = "enum_as_ordinal"
+	SetBitmapOption   = "set_as_bitmap"
+)
 
 type ExParamConst struct {
 	ScanType      int
@@ -253,6 +256,7 @@ type ExParamConst struct {
 	CompressType  string
 	Format        string
 	EnumAsOrdinal bool
+	SetAsBitmap   bool
 	Option        []string
 	Data          string
 	Tail          *TailParameter

@@ -13906,6 +13906,12 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastSetIndexToValue
 				},
 			},
+			{
+				overloadId: 1, args: []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_varchar.ToType() },
+				newOp:   func() executeLogicOfOverload { return CastSetIndexToValue },
+			},
 		},
 	},
 
@@ -13930,16 +13936,22 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 1, args: []types.T{types.T_varchar, types.T_uint64, types.T_varchar},
-				volatile: true, realTimeRelated: true,
-				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
-				newOp:   func() executeLogicOfOverload { return castSetToSet },
-			},
-			{
-				overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				overloadId: 1, args: []types.T{types.T_varchar, types.T_varchar, types.T_int64},
 				volatile: true, realTimeRelated: true,
 				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
 				newOp:   func() executeLogicOfOverload { return CastSetValueToIndex },
+			},
+			{
+				overloadId: 2, args: []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return CastSetValueToIndex },
+			},
+			{
+				overloadId: 3, args: []types.T{types.T_varchar, types.T_uint64, types.T_varchar, types.T_int64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return castSetToSet },
 			},
 		},
 	},
@@ -13965,13 +13977,19 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 1, args: []types.T{types.T_varchar, types.T_int64},
+				overloadId: 1, args: []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:   func() executeLogicOfOverload { return CastSetIndexValueToIndex },
+			},
+			{
+				overloadId: 2, args: []types.T{types.T_varchar, types.T_int64, types.T_int64},
 				volatile: true, realTimeRelated: true,
 				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
 				newOp:   func() executeLogicOfOverload { return castNumericToSet[int64] },
 			},
 			{
-				overloadId: 2, args: []types.T{types.T_varchar, types.T_float64},
+				overloadId: 3, args: []types.T{types.T_varchar, types.T_float64, types.T_int64},
 				volatile: true, realTimeRelated: true,
 				retType: func([]types.Type) types.Type { return types.T_uint64.ToType() },
 				newOp:   func() executeLogicOfOverload { return castNumericToSet[float64] },

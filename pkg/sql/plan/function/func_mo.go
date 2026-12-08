@@ -1464,23 +1464,58 @@ func RecordEnumTruncation(proc *process.Process, warnings *process.WarningDiagno
 	return moerr.NewEnumSetValueTruncated(ctx, message())
 }
 
+// SET expressions persisted by 4.2.9 have two arguments and use the released
+// lookup semantics. Newly authored expressions carry an explicit identity.
+type setCollationArg struct {
+	values vector.FunctionParameterWrapper[int64]
+}
+
+func newSetCollationArg(ivecs []*vector.Vector, index int) setCollationArg {
+	if len(ivecs) > index {
+		return setCollationArg{values: vector.GenerateFunctionFixedTypeParameter[int64](ivecs[index])}
+	}
+	return setCollationArg{}
+}
+
+func (p setCollationArg) get(row uint64, inputNull bool) (uint32, bool, error) {
+	if inputNull {
+		return 0, true, nil
+	}
+	if p.values == nil {
+		return types.EnumCollationLegacy, false, nil
+	}
+	value, null := p.values.GetValue(row)
+	if null {
+		return 0, true, nil
+	}
+	if value < 0 || value > int64(^uint32(0)) {
+		return 0, false, moerr.NewInvalidInputNoCtxf("unsupported SET collation %d", value)
+	}
+	return uint32(value), false, nil
+}
+
 // set("a","b","c") -> CastSetIndexToValue(3) -> "a,b"
 func CastSetIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	indexes := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
+	collations := newSetCollationArg(ivecs, 2)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
 		indexVal, indexNull := indexes.GetValue(i)
-		if typeSetNull || indexNull {
+		identity, null, err := collations.get(i, typeSetNull || indexNull || selectList.Contains(i))
+		if err != nil {
+			return err
+		}
+		if null {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
 			continue
 		}
 
-		setValue, err := types.ParseSetIndex(functionUtil.QuickBytesToStr(typeSet), indexVal)
+		setValue, err := types.ParseSetIndex(functionUtil.QuickBytesToStr(typeSet), indexVal, identity)
 		if err != nil {
 			return err
 		}
@@ -1497,16 +1532,23 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setValues := vector.GenerateFunctionStrParameter(ivecs[1])
 	paramKind := ivecs[1].GetPrepareParamKind()
-	if len(ivecs) == 3 {
+	collationIndex := 2
+	if len(ivecs) == 4 {
 		paramKind = ivecs[2].GetPrepareParamKind()
+		collationIndex = 3
 	}
+	collations := newSetCollationArg(ivecs, collationIndex)
 	ignore := statementIgnore(proc)
 	parseNumeric := setNumericParser(ignore)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
 		setValue, setValueNull := setValues.GetStrValue(i)
-		if typeSetNull || setValueNull {
+		identity, null, err := collations.get(i, typeSetNull || setValueNull || selectList.Contains(i))
+		if err != nil {
+			return err
+		}
+		if null {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -1523,7 +1565,7 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 				}
 				bits = 0
 			}
-			bits, err = parseNumeric(definition, bits)
+			bits, err = parseNumeric(definition, bits, identity)
 			if err != nil {
 				return err
 			}
@@ -1532,7 +1574,11 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 			}
 			continue
 		}
-		index, err := types.ParseSet(definition, input)
+		domain, err := types.GetSetDomain(definition, identity)
+		if err != nil {
+			return err
+		}
+		index, err := domain.Parse(input)
 		if err != nil {
 			if !ignore {
 				return err
@@ -1541,7 +1587,7 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 			// members, matching MySQL's partial-value adjustment.
 			index = 0
 			for _, member := range strings.Split(input, ",") {
-				memberBits, memberErr := types.ParseSet(definition, member)
+				memberBits, memberErr := domain.Parse(member)
 				if memberErr == nil {
 					index |= memberBits
 				}
@@ -1557,11 +1603,16 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 // castSetToSet maps source members without passing through their potentially
 // ambiguous display string. Constant domains share one mapping per batch.
 func castSetToSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if len(ivecs) != 5 {
+		return moerr.NewInvalidInputNoCtx("invalid SET domain mapping arguments")
+	}
 	targets := vector.GenerateFunctionStrParameter(ivecs[0])
 	values := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
 	sources := vector.GenerateFunctionStrParameter(ivecs[2])
+	targetCollation := newSetCollationArg(ivecs, 3)
+	sourceCollation := newSetCollationArg(ivecs, 4)
 	rs := vector.MustFunctionResult[uint64](result)
-	constant := ivecs[0].IsConst() && ivecs[2].IsConst()
+	constant := ivecs[0].IsConst() && ivecs[2].IsConst() && ivecs[3].IsConst() && ivecs[4].IsConst()
 	ignore := statementIgnore(proc)
 	var mapping types.SetMapping
 	mappedDomain := false
@@ -1569,7 +1620,16 @@ func castSetToSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 		target, targetNull := targets.GetStrValue(i)
 		value, valueNull := values.GetValue(i)
 		source, sourceNull := sources.GetStrValue(i)
-		if targetNull || valueNull || sourceNull || selectList.Contains(i) {
+		inputNull := targetNull || valueNull || sourceNull || selectList.Contains(i)
+		targetIdentity, targetIdentityNull, err := targetCollation.get(i, inputNull)
+		if err != nil {
+			return err
+		}
+		sourceIdentity, sourceIdentityNull, err := sourceCollation.get(i, inputNull)
+		if err != nil {
+			return err
+		}
+		if targetIdentityNull || sourceIdentityNull {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -1577,7 +1637,7 @@ func castSetToSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, p
 		}
 		if !mappedDomain || !constant {
 			var err error
-			mapping, err = types.NewSetMapping(functionUtil.QuickBytesToStr(source), functionUtil.QuickBytesToStr(target))
+			mapping, err = types.NewSetMapping(functionUtil.QuickBytesToStr(source), functionUtil.QuickBytesToStr(target), sourceIdentity, targetIdentity)
 			if err != nil {
 				return err
 			}
@@ -1641,7 +1701,7 @@ func statementIgnore(proc *process.Process) bool {
 	return proc != nil && proc.GetStmtProfile() != nil && proc.GetStmtProfile().GetStatementIgnore()
 }
 
-func setNumericParser(ignore bool) func(string, uint64) (uint64, error) {
+func setNumericParser(ignore bool) func(string, uint64, uint32) (uint64, error) {
 	if ignore {
 		return types.MaskSetValue
 	}
@@ -1653,19 +1713,24 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setIndexValues := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
+	collations := newSetCollationArg(ivecs, 2)
 	parseNumeric := setNumericParser(statementIgnore(proc))
 
 	for i := uint64(0); i < uint64(length); i++ {
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
 		setIndexValue, setIndexNull := setIndexValues.GetValue(i)
-		if typeSetNull || setIndexNull {
+		identity, null, err := collations.get(i, typeSetNull || setIndexNull || selectList.Contains(i))
+		if err != nil {
+			return err
+		}
+		if null {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 			continue
 		}
 
-		index, err := parseNumeric(functionUtil.QuickBytesToStr(typeSet), setIndexValue)
+		index, err := parseNumeric(functionUtil.QuickBytesToStr(typeSet), setIndexValue, identity)
 		if err != nil {
 			return err
 		}
@@ -1680,12 +1745,17 @@ func castNumericToSet[T int64 | float64](ivecs []*vector.Vector, result vector.F
 	rs := vector.MustFunctionResult[uint64](result)
 	domains := vector.GenerateFunctionStrParameter(ivecs[0])
 	values := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
+	collations := newSetCollationArg(ivecs, 2)
 	ignore := statementIgnore(proc)
 	parseNumeric := setNumericParser(ignore)
 	for i := uint64(0); i < uint64(length); i++ {
 		domain, domainNull := domains.GetStrValue(i)
 		value, valueNull := values.GetValue(i)
-		if domainNull || valueNull || selectList.Contains(i) {
+		identity, null, err := collations.get(i, domainNull || valueNull || selectList.Contains(i))
+		if err != nil {
+			return err
+		}
+		if null {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -1702,7 +1772,7 @@ func castNumericToSet[T int64 | float64](ivecs []*vector.Vector, result vector.F
 				return moerr.NewOutOfRangeNoCtx("SET", fmt.Sprint(n))
 			}
 		}
-		bits, err := parseNumeric(functionUtil.QuickBytesToStr(domain), bits)
+		bits, err = parseNumeric(functionUtil.QuickBytesToStr(domain), bits, identity)
 		if err != nil {
 			return err
 		}
