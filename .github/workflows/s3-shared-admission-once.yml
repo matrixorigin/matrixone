@@ -1,0 +1,72 @@
+name: Isolated S3 shared admission smoke test
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/s3-shared-admission-once.yml]
+permissions:
+  contents: read
+jobs:
+  contend:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == 'ee148852c39ee93e2c2f103311b6c28bb3317bfa'
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ['1', '2']
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/shared_admission_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: bf38b5de4478b14d8b7712be4aa078cb663b5851
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Contend for one synthetic slot, no UT dispatch
+        env:
+          PROBE_MODE: contend
+          PROBE_INDEX: ${{ matrix.index }}
+          PROBE_KEY: ci-isolated-race-admission/run-${{ github.run_id }}-${{ github.run_attempt }}
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/shared_admission_once.py
+  verify:
+    needs: contend
+    if: always() && needs.contend.result != 'skipped'
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/shared_admission_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: bf38b5de4478b14d8b7712be4aa078cb663b5851
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Verify one owner and remove only this run's temporary object
+        env:
+          PROBE_MODE: verify-cleanup
+          PROBE_KEY: ci-isolated-race-admission/run-${{ github.run_id }}-${{ github.run_attempt }}
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/shared_admission_once.py
