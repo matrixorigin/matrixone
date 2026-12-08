@@ -9,7 +9,7 @@ jobs:
   probe:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'dd04646e4d62218757877ca8741d84b2d37ae160'
+      github.run_attempt == 1 && github.event.before == 'ba371f7a8b4626db26d9e192c0d85911c9d10bf1'
     name: Isolated atomic-write probe (${{ matrix.location }})
     strategy:
       fail-fast: false

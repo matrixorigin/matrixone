@@ -83,11 +83,17 @@ def main():
         if stale != 412:
             raise RuntimeError('stale_if_match_not_enforced_' + str(stale))
         def writer(_):
-            return request('PUT', b'concurrent-' + uuid.uuid4().hex.encode(), ('if-match', new_etag))[0]
+            payload = b'concurrent-' + uuid.uuid4().hex.encode()
+            return request('PUT', payload, ('if-match', new_etag))[0], payload
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             outcomes = list(executor.map(writer, range(2)))
-        if sorted(outcomes) != [200, 412]:
-            raise RuntimeError('concurrent_compare_and_swap_' + '_'.join(map(str, sorted(outcomes))))
+        winners = [payload for status, payload in outcomes if status in (200, 201)]
+        losers = [status for status, _ in outcomes if status not in (200, 201)]
+        if len(winners) != 1 or len(losers) != 1 or losers[0] not in (409, 412):
+            raise RuntimeError('concurrent_compare_and_swap_' + '_'.join(map(str, sorted(status for status, _ in outcomes))))
+        status, _, contents = request('GET')
+        if status != 200 or contents != winners[0]:
+            raise RuntimeError('concurrent_winner_not_retained')
         print('CAS_PROBE if_none_match=pass if_match=pass stale=pass concurrent=pass')
     finally:
         if created:
