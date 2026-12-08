@@ -89,8 +89,10 @@ func TestPlanGroupAggregates(t *testing.T) {
 	distinct := MakeAggFunctionExpression(AggIdOfCountColumn, true, groupPlanColumn(1, columns[1].typ), nil)
 	executeShort := map[string]bool{
 		"sum, avg and count of one column":       true,
+		"avg before its sum":                     true,
 		"two columns and other aggregates":       true,
 		"avg alone of an int and a wide decimal": true,
+		"avg beside the wider sum":               true,
 	}
 	for _, tc := range []struct {
 		name string
