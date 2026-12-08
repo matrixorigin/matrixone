@@ -30,13 +30,17 @@ import (
 // whose exact result fits int64 must produce it, and a call must report
 // failure exactly when some row's exact result does not fit.
 func TestDecimalInt64Chunk(t *testing.T) {
-	edges := append(make([]int64, 0, 20+2*200), []int64{
+	randomCases := 200
+	if testing.Short() {
+		randomCases = 50
+	}
+	edges := append(make([]int64, 0, 20+2*randomCases), []int64{
 		0, 1, -1, 2, -2, 3, math.MaxInt32, math.MinInt32, 1 << 32, -(1 << 32),
 		math.MaxInt64, math.MinInt64, math.MaxInt64 - 1, math.MinInt64 + 1,
 		math.MaxInt64 / 2, math.MinInt64 / 2, 3037000499, -3037000499, 3037000500, -3037000500,
 	}...)
 	r := rand.New(rand.NewSource(11))
-	for range 200 {
+	for range randomCases {
 		edges = append(edges, r.Int63()-r.Int63(), int64(r.Uint64()))
 	}
 	exact := func(op int32, a, b int64) *big.Int {

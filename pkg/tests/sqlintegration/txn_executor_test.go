@@ -82,7 +82,11 @@ func TestInformationSchemaViewsUpgradeIsIdempotent(t *testing.T) {
 				require.NoError(t, err, statement)
 			}
 			execSQL("drop database if exists " + schema)
-			for round := 0; round < 2; round++ {
+			rounds := 2
+			if testing.Short() {
+				rounds = 1
+			}
+			for round := 0; round < rounds; round++ {
 				t.Logf("aggregate metadata replay round %d", round+1)
 				execSQL("create database " + schema)
 				execSQL("use " + schema)

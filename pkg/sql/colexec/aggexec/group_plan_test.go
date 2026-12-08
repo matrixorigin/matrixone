@@ -87,6 +87,13 @@ func TestPlanGroupAggregates(t *testing.T) {
 		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, columns[column].typ), nil)
 	}
 	distinct := MakeAggFunctionExpression(AggIdOfCountColumn, true, groupPlanColumn(1, columns[1].typ), nil)
+	executeShort := map[string]bool{
+		"sum, avg and count of one column":       true,
+		"avg before its sum":                     true,
+		"two columns and other aggregates":       true,
+		"avg alone of an int and a wide decimal": true,
+		"avg beside the wider sum":               true,
+	}
 	for _, tc := range []struct {
 		name string
 		aggs []AggFuncExecExpression
@@ -120,6 +127,11 @@ func TestPlanGroupAggregates(t *testing.T) {
 				if direct {
 					require.Equal(t, groupPlanNames(tc.aggs[i:i+1]), groupPlanNames(run.Run[index:index+1]))
 				}
+			}
+			// Every case checks planning; representative cases cover execution
+			// equivalence without repeating the large input for every plan in short mode.
+			if testing.Short() && !executeShort[tc.name] {
+				return
 			}
 
 			mp := mpool.MustNewZero()
