@@ -1,6 +1,7 @@
 name: Coverage standby single-group worker
 run-name: >-
-  ${{ fromJSON(inputs.ticket).title_version == 2 && format('GROUP{0}', fromJSON(inputs.ticket).group)
+  ${{ fromJSON(inputs.ticket).isolated == true && format('ISOLATED-ADMISSION-{0}', fromJSON(inputs.ticket).id)
+      || fromJSON(inputs.ticket).title_version == 2 && format('GROUP{0}', fromJSON(inputs.ticket).group)
       || format('Coverage standby / {0}/{1}/{2}/{3}/{4}/{5}', fromJSON(inputs.ticket).parent, fromJSON(inputs.ticket).attempt, fromJSON(inputs.ticket).group, fromJSON(inputs.ticket).head, inputs.pool, fromJSON(inputs.ticket).key) }}
 on:
   workflow_dispatch:
@@ -15,13 +16,13 @@ jobs:
   # Actions can leave expressions unevaluated in the name of a skipped call.
   # Expand the v2 fingerprint on an enabled call. Only its static leaf is skipped.
   identity:
-    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && fromJSON(inputs.ticket).title_version == 2
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && fromJSON(inputs.ticket).isolated != true && fromJSON(inputs.ticket).title_version == 2
     name: >-
       ${{ format('Coverage standby / {0}/{1}/{2}/{3}/{4}/{5}', fromJSON(inputs.ticket).parent, fromJSON(inputs.ticket).attempt, fromJSON(inputs.ticket).group, fromJSON(inputs.ticket).head, inputs.pool, fromJSON(inputs.ticket).key) }}
     permissions: {}
     uses: ./.github/workflows/coverage-standby-identity.yaml
   cs:
-    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && inputs.pool == 'cs'
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && fromJSON(inputs.ticket).isolated != true && inputs.pool == 'cs'
     uses: ./.github/workflows/standby-trial-worker-cs.yaml
     with:
       group: ${{ fromJSON(inputs.ticket).group }}
@@ -36,7 +37,7 @@ jobs:
       CS_S3_JED_CONFIG: ${{ secrets.CS_S3_JED_CONFIG }}
       CS_S3_RUH_CONFIG: ${{ secrets.CS_S3_RUH_CONFIG }}
   idc:
-    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && inputs.pool == 'idc'
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 && fromJSON(inputs.ticket).isolated != true && inputs.pool == 'idc'
     uses: ./.github/workflows/standby-trial-worker-idc.yaml
     with:
       group: ${{ fromJSON(inputs.ticket).group }}
@@ -49,3 +50,31 @@ jobs:
       S3BUCKET: ${{ secrets.S3BUCKET }}
       S3APIKEY: ${{ secrets.S3APIKEY }}
       S3APISECRET: ${{ secrets.S3APISECRET }}
+  startup:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.run_attempt == 1 && inputs.pool == 'cs' && fromJSON(inputs.ticket).isolated == true &&
+      contains(fromJSON('["coverage","race"]'), fromJSON(inputs.ticket).kind) &&
+      contains(fromJSON('["cs-jed-nc-n0-pr-v1","cs-mty-nc-n0-pr-v1","cs-mnl2-nc-n0-pr-v1","cs-ruh-nc-n0-pr-v1","cs-jed-nc-n0-v1","cs-mty-nc-n0-v1","cs-mnl2-nc-n0-v1","cs-ruh-nc-n0-v1"]'), fromJSON(inputs.ticket).label)
+    runs-on: ${{ fromJSON(inputs.ticket).label }}
+    timeout-minutes: 4
+    steps:
+      - name: Verify exact runner and hold without executing UT
+        env:
+          EXPECTED: ${{ fromJSON(inputs.ticket).label }}
+          KIND: ${{ fromJSON(inputs.ticket).kind }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == "$EXPECTED"-*-runner-* ]]
+          printf 'ISOLATED_WORKER started kind=%s runner=%s\n' "$KIND" "$RUNNER_NAME"
+          sleep 90
+          printf 'ISOLATED_WORKER finished kind=%s\n' "$KIND"
+  timeout_fixture:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.run_attempt == 1 && inputs.pool == 'cs' && fromJSON(inputs.ticket).isolated == true &&
+      fromJSON(inputs.ticket).kind == 'timeout-fixture'
+    runs-on: ${{ fromJSON(inputs.ticket).label }}
+    timeout-minutes: 2
+    steps:
+      - run: exit 1

@@ -1,0 +1,54 @@
+name: Isolated Coverage and Race dispatch validation
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/race-real-dispatch-isolated.yml]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  controller:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
+      github.event.before == 'b7952e068f66b523b6679a02c3e20d30d53c0321'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: |
+            probe/sca_headroom.py
+            probe/race_preflight.py
+            probe/race_real_dispatch.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 5fa4eb1fd7d38156b81154b6caa8f8cd6d607240
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Read capacity and dispatch short-lived workers
+        env:
+          ACTIONS_TOKEN: ${{ github.token }}
+          CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/race_real_dispatch.py
