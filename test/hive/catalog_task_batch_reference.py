@@ -1,12 +1,15 @@
 """Public HMS multi-wave task acceptance with 530 files and two reader lanes.
 
 Run using spark-submit --py-files partition_pruning_observer.py FILE LAB.
-REQUIRE_CATALOG_CONCURRENCY=1 requires observed bounded parallel listing.
-The fixed delay is a workload model, never a synchronization/test oracle.
+MO_HIVE_SQL_PORTS and MO_HIVE_CN_ADDRS accept two comma-separated entries.
+Supply MO_HIVE_CN_PIDS in the same order to measure each coordinating process.
+MO_LAUNCH_PID measures a shared launcher instead. LIMIT latency uses the first
+row returned to the Python client after the ordinary count and sum query.
 """
 import json
 import os
 from pathlib import Path
+from contextlib import contextmanager
 import sys
 import time
 import threading
@@ -17,9 +20,47 @@ from pyspark.sql import SparkSession
 from partition_pruning_observer import observe_reads
 
 
+@contextmanager
+def process_rss(pid):
+    """VmRSS sampled every 10 ms. VmHWM is cumulative since process start."""
+    stats = {"start": None, "peak": None}
+    if not pid:
+        yield stats
+        return
+    status = Path('/proc') / str(int(pid)) / 'status'
+    def read():
+        fields = {line.split(':', 1)[0]: int(line.split()[1])
+                  for line in status.read_text().splitlines()
+                  if line.startswith(('VmRSS:', 'VmHWM:'))}
+        return fields['VmRSS'], fields['VmHWM']
+    first, hwm_start = read()
+    samples = [first]
+    stop = threading.Event()
+    def sample():
+        while not stop.wait(0.01):
+            samples.append(read()[0])
+    worker = threading.Thread(target=sample)
+    worker.start()
+    try:
+        yield stats
+    finally:
+        stop.set()
+        worker.join()
+        last, hwm_end = read()
+        samples.append(last)
+        stats.update(pid=int(pid), start=first, peak=max(samples), end=last,
+                     hwm_start=hwm_start, hwm_end=hwm_end,
+                     samples=len(samples), target_interval_ms=10)
+
+
 def run(lab):
     cfg=json.loads((lab/'credentials.json').read_text())
     tag=uuid.uuid4().hex[:12]; db='batch_'+tag; prefix='batch-'+tag
+    ports = [int(v) for v in os.environ.get('MO_HIVE_SQL_PORTS', '16001,16002').split(',')]
+    addresses = os.environ.get('MO_HIVE_CN_ADDRS', '127.0.0.1:28100,127.0.0.1:28200').split(',')
+    pid_arg = os.environ.get('MO_HIVE_CN_PIDS')
+    pids = [int(v) for v in pid_arg.split(',')] if pid_arg else [os.environ.get('MO_LAUNCH_PID')]*2
+    assert len(ports) == len(addresses) == len(pids) == 2
     count=530; delay=0; report={'partitions':count,'delay_seconds':delay,'runs':[]}
     def connect(port):
         return pymysql.connect(host='127.0.0.1',port=port,autocommit=True,
@@ -57,46 +98,47 @@ def run(lab):
                 arrived.set()
                 assert release.wait(30), 'cancellation barrier not released'
         with observe_reads(cfg['endpoint'],list_delay=delay,before_request=before_request) as (endpoint,events):
-            with connect(16001) as conn,conn.cursor() as cur:
+            with connect(ports[0]) as conn,conn.cursor() as cur:
                 cur.execute(f'CREATE DATABASE {db}')
                 cur.execute(f"CREATE STAGE {db}_stage URL=%s CREDENTIALS={{'AWS_KEY_ID'=%s,'AWS_SECRET_KEY'=%s,'AWS_REGION'='us-east-1','ENDPOINT'=%s}} ENABLE=true",
                             (f"s3://{cfg['bucket']}/{prefix}/",cfg['access_key'],cfg['secret_key'],endpoint))
                 cur.execute(f"CREATE HIVE CATALOG {db}_catalog WITH (metastore_uri='thrift://127.0.0.1:19083',storage_stage='{db}_stage')")
                 cur.execute(f'CREATE EXTERNAL TABLE {db}.events FROM HIVE CATALOG {db}_catalog DATABASE {db} TABLE events')
-            for port in (16001,16002):
+            for port in ports:
                 with connect(port) as conn,conn.cursor() as cur:
                     cur.execute('SET max_dop=1')
                     query=f'SELECT count(*),sum(id) FROM {db}.events'
-                    rss=[]; rss_stop=threading.Event()
-                    pid=os.environ.get('MO_LAUNCH_PID')
-                    def sample_rss():
-                        while not rss_stop.is_set():
-                            if pid:
-                                for line in Path('/proc/'+pid+'/status').read_text().splitlines():
-                                    if line.startswith('VmRSS:'):
-                                        rss.append(int(line.split()[1]))
-                            rss_stop.wait(0.01)
-                    sampler=threading.Thread(target=sample_rss);sampler.start()
+                    pid = pids[ports.index(port)]
                     start=len(events); stamp=time.perf_counter()
-                    try:
+                    with process_rss(pid) as rss:
                         cur.execute('EXPLAIN PHYPLAN ANALYZE '+query)
-                    finally:
-                        rss_stop.set();sampler.join()
                     plan='\n'.join(str(r) for r in cur.fetchall())
                     assert 'union all' in plan.lower(), ('multi-wave union missing',port,plan)
-                    for address in ('127.0.0.1:28100','127.0.0.1:28200'):
+                    for address in addresses:
                         assert address in plan,(port,address,plan)
                     opened={e['path'] for e in events[start:] if e['prefix'] is None and e['method']=='GET'}
                     assert len(opened)==count,(port,len(opened),count)
                     report['runs'].append({'port':port,'plan':plan,'objects_opened':len(opened),
                         'elapsed_seconds':time.perf_counter()-stamp,
-                        'launch_rss_kib':{'start':rss[0] if rss else None,'peak':max(rss) if rss else None,
-                            'scope':'single launch process, both CNs plus TN/log services; not coordinator-only'},
                         'requests':events[start:]})
-                    cur.execute(query); assert cur.fetchall()==((count,count),)
-                    first_stamp=time.perf_counter()
-                    cur.execute(f'SELECT id FROM {db}.events LIMIT 1'); assert cur.fetchall()==((1,),)
-                    report['runs'][-1]['limit_first_result_seconds']=time.perf_counter()-first_stamp
+                    current = report['runs'][-1]
+                    scope = 'independent coordinator CN' if pid_arg else 'shared launch process, both CNs and TN/log'
+                    current['coordinator_rss_kib' if pid_arg else 'launch_rss_kib'] = dict(rss, scope=scope)
+                    with process_rss(pid) as query_rss:
+                        cur.execute(query)
+                        actual = cur.fetchall()
+                    assert actual == ((count,count),)
+                    current['query_result'] = [int(value) for value in actual[0]]
+                    current['query_rss_kib'] = dict(query_rss, scope=scope)
+                    with process_rss(pid) as limit_rss:
+                        first_stamp=time.perf_counter()
+                        cur.execute(f'SELECT id FROM {db}.events LIMIT 1')
+                        first = cur.fetchone()
+                        first_seconds = time.perf_counter()-first_stamp
+                        assert first == (1,) and cur.fetchone() is None
+                    current['limit_first_result_seconds'] = first_seconds
+                    current['limit_result'] = list(first)
+                    current['limit_rss_kib'] = dict(limit_rss, scope=scope)
                     cur.execute("PREPARE task_batch FROM '"+query+"'")
                     for _ in range(2):
                         cur.execute('EXECUTE task_batch'); assert cur.fetchall()==((count,count),)
@@ -129,7 +171,7 @@ def run(lab):
             size=Path(source).stat().st_size
             bad_key=f'{prefix}/files/{count-1:05d}.parquet'
             s3.put_object(Bucket=cfg['bucket'],Key=bad_key,Body=b'X'*size)
-            for port in (16001,16002):
+            for port in ports:
                 with connect(port) as conn,conn.cursor() as cur:
                     cur.execute('SET max_dop=1')
                     start=len(events)
@@ -146,7 +188,7 @@ def run(lab):
     finally:
         artifact=lab/(prefix+'-report.json');artifact.write_text(json.dumps(report,indent=2))
         print('ARTIFACT',artifact,flush=True)
-        with connect(16001) as conn,conn.cursor() as cur:
+        with connect(ports[0]) as conn,conn.cursor() as cur:
             cur.execute(f'DROP DATABASE IF EXISTS {db}')
             cur.execute(f'DROP HIVE CATALOG IF EXISTS {db}_catalog')
             cur.execute(f'DROP STAGE IF EXISTS {db}_stage')
