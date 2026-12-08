@@ -12540,18 +12540,21 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
+		// Restrict Iceberg MERGE clause demand to this projection slot.
+		savedActive := ctx.icebergMergeClauseActive
+		ctx.icebergMergeClauseActive = ctx.icebergMergeClauseSlots != nil && ctx.icebergMergeClauseSlots[i]
 		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
 			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
 				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
 		} else {
 			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
 		}
+		ctx.icebergMergeClauseActive = savedActive
 		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj
 	}
-
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType:     plan.Node_PROJECT,
 		ProjectList:  ctx.projects,

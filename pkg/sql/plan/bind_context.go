@@ -102,6 +102,7 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.publishedViewSubscription = parent.publishedViewSubscription
 		bc.publishedViewInPublisherCatalog = parent.publishedViewInPublisherCatalog
 		bc.restoreViewMySQLSpecialTypes = parent.restoreViewMySQLSpecialTypes
+		bc.persistedBodyCompatibility = parent.persistedBodyCompatibility
 		bc.captureViewStarExpansion = parent.captureViewStarExpansion
 		bc.expandedSelectLists = parent.expandedSelectLists
 	}
