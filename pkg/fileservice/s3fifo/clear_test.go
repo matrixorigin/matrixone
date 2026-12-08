@@ -136,3 +136,57 @@ func TestClearStopsWhenCtxDone(t *testing.T) {
 	require.Equal(t, int64(50), c.Used())
 	require.Zero(t, misuse.Load())
 }
+
+// A ctx done while Clear runs stops it: Clear returns ctx's error, the values removed so far
+// are released, and the rest stay cached and counted.
+func TestClearStopsWhenCtxDoneDuringIt(t *testing.T) {
+	var misuse atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	removed := 0
+	c := newCache(1000, func(o *Options[int, *value]) {
+		o.OnRemove = func(int, *value, int64, uint64, Reason) {
+			removed++
+			cancel()
+		}
+	})
+	// Keys 256 apart share an index shard, so the ctx is done in the middle of one.
+	values := make([]*value, 10)
+	for i := range values {
+		values[i] = newValue(i, &misuse)
+		c.Set(i*IndexShards, values[i], 10)
+	}
+	require.Same(t, c.indexOf(hashInt(0)), c.indexOf(hashInt(9*IndexShards)))
+	require.ErrorIs(t, c.Clear(ctx), context.Canceled)
+	require.Equal(t, 1, removed, "it stops at the removal after ctx is done")
+	require.Equal(t, int64(90), c.Used())
+	require.Equal(t, c.Used(), liveBytes(c))
+	left := 0
+	for i, v := range values {
+		if c.Contains(i * IndexShards) {
+			left++
+			require.Equal(t, int32(2), v.refs.Load(), "the cache still holds its reference")
+		} else {
+			require.Equal(t, int32(1), v.refs.Load(), "the cache released its reference")
+		}
+	}
+	require.Equal(t, 9, left)
+	require.Zero(t, misuse.Load())
+}
+
+// A ctx done during the last removal of the last index shard still fails Clear, though
+// nothing is left to remove.
+func TestClearReportsCtxDoneAfterLastRemoval(t *testing.T) {
+	var misuse atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newCache(1000, func(o *Options[int, *value]) {
+		o.OnRemove = func(int, *value, int64, uint64, Reason) { cancel() }
+	})
+	const lastShardKey = 195
+	require.Same(t, &c.index[IndexShards-1], c.indexOf(hashInt(lastShardKey)))
+	c.Set(lastShardKey, newValue(lastShardKey, &misuse), 10)
+	require.ErrorIs(t, c.Clear(ctx), context.Canceled)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}

@@ -605,14 +605,13 @@ func (c *Cache[K, V]) DeleteGroup(group string) {
 
 // Clear removes, as Delete does, every value published before it is called, including one
 // whose insertion is still being notified and so not yet evictable, which EvictTo would leave.
-// Values published while it runs may stay. It stops when ctx is done and returns ctx's error.
+// Values published while it runs may stay. It checks ctx before each removal and before it
+// returns: once ctx is done it stops, leaving the values not yet removed, and returns ctx's
+// error. Each value it removed has been notified and released by then.
 func (c *Cache[K, V]) Clear(ctx context.Context) error {
 	last := c.seq.Load()
 	var entries []*entry[K, V]
 	for i := range c.index {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		ix := &c.index[i]
 		ix.mu.Lock()
 		for _, e := range ix.index {
@@ -622,6 +621,9 @@ func (c *Cache[K, V]) Clear(ctx context.Context) error {
 		}
 		ix.mu.Unlock()
 		for _, e := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if r, ok := c.removeUpTo(c.policyOf(e.hash), ix, e, last); ok {
 				c.finish(r)
 			}
@@ -629,7 +631,7 @@ func (c *Cache[K, V]) Clear(ctx context.Context) error {
 		clear(entries)
 		entries = entries[:0]
 	}
-	return nil
+	return ctx.Err()
 }
 
 // removeUpTo takes e out of the cache if it is still its key's entry and its value was
