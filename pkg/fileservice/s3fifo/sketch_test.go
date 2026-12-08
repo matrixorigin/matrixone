@@ -123,7 +123,7 @@ func BenchmarkParallelFullCacheMiss(b *testing.B) {
 				v.Release()
 				continue
 			}
-			if !c.Admits(k, size, 0) {
+			if !c.Admits(k, size) {
 				continue
 			}
 			c.EvictTo(b.Context(), capacity-size)

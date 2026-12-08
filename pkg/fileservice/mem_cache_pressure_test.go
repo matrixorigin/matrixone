@@ -15,61 +15,11 @@
 package fileservice
 
 import (
-	"context"
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
 )
-
-func TestSharedDecodeHintSkipsCapacityMuWhenFull(t *testing.T) {
-	ctx := context.Background()
-	clearMemoryCachePressureTargetForTest()
-	defer clearMemoryCachePressureTargetForTest()
-
-	unit := int64(DefaultCacheDataAllocator().BackingSize(64))
-	cache := NewMemCache(fscache.ConstCapacity(2*unit), nil, nil, "")
-	defer cache.Close(ctx)
-
-	// Fill one slot with a cached entry and hold a second slot as an active
-	// reservation so cache is full AND reservedBytes > 0 (defeating the old
-	// reservedBytes == 0 shortcut).
-	cachedData := cache.AllocateCacheData(ctx, 64)
-	v := IOVector{
-		FilePath: "full",
-		Entries: []IOEntry{
-			{Offset: 0, Size: 64, CachedData: cachedData},
-		},
-	}
-	require.NoError(t, cache.Update(ctx, &v, false))
-	cachedData.Release()
-
-	pending := cache.AllocateCacheData(ctx, 64)
-	defer pending.Release()
-	require.Equal(t, unit, cache.cache.Used())
-	require.Equal(t, unit, cache.reservedBytes.Load())
-	require.Equal(t, 2*unit, cache.backingBytes.Load())
-
-	// Hold capacityMu externally: sharedDecodeFillMayStart must complete
-	// without blocking on capacityMu.
-	cache.capacityMu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		require.True(t, sharedDecodeFillMayStart(cache, 64))
-		require.False(t, sharedDecodeFillMayStart(cache, 3*unit))
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		cache.capacityMu.Unlock()
-		t.Fatal("sharedDecodeFillMayStart blocked on capacityMu")
-	}
-	cache.capacityMu.Unlock()
-	require.False(t, sharedDecodeFillMayStart(cache, 2*unit))
-}
 
 func TestMemoryCachePressureTargetLockFreeWhenInactiveAndActive(t *testing.T) {
 	clearMemoryCachePressureTargetForTest()

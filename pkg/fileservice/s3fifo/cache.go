@@ -60,9 +60,13 @@
 // true published its value, findable and counted in Used, and made it evictable; a concurrent
 // Delete or eviction may have removed it by then. A Set that returns false cached nothing.
 //
-// Locks are taken evictor, then ChargeGuard, then policy shard, then index shard. A Get takes
-// only its index shard; it counts the lookup in the sketch without a lock, and never waits behind
-// a writer blocked on ChargeGuard.
+// Bytes can be charged to Used before their value exists: Reserve charges them within a limit,
+// and Unreserve gives back what is never set. A value set later claims the bytes reserved for it
+// through Claim, and Set or Replace charges only the rest, so that a reservation turning into a
+// cached value is never counted twice and no lock spans the two.
+//
+// Locks are taken evictor, then policy shard, then index shard. A Get takes only its index
+// shard; it counts the lookup in the sketch without a lock.
 package s3fifo
 
 import (
@@ -118,13 +122,11 @@ type Options[K comparable, V Value] struct {
 	// value: a value that would exceed it is rejected unless the sketch has seen its key at
 	// least admissionFrequency times, in which case older values are evicted to make room.
 	Admission func(capacity int64) (target int64, ok bool)
-	// ChargeGuard, when set, is held while a new value's bytes are added to Used, together
-	// with OnCharge, so that a caller reserving capacity outside the cache observes the
-	// reservation and the charge atomically; Guarded, when set, reports the values that need
-	// it. Guarded and OnCharge must not call into the cache.
-	ChargeGuard sync.Locker
-	Guarded     func(value V) bool
-	OnCharge    func(value V)
+	// Reserved, when set, returns the bytes a value holds reserved in Used through Reserve, and
+	// Claim hands them to the value's entry, returning them: once claimed, they leave with the
+	// entry. Both must be set together, be bounded and not call into the cache.
+	Reserved func(value V) int64
+	Claim    func(value V) int64
 	// OnInsert and OnRemove are optional notifications. They run after the change, outside
 	// the cache's locks, and while the value is still referenced; they may call into the
 	// cache. A value becomes evictable once OnInsert returns.
@@ -297,17 +299,18 @@ func (c *Cache[K, V]) get(key K, admit func(size int64) (release func(), err err
 }
 
 // Admits reports whether a value of size bytes for key, which is not cached, is worth putting
-// into cache memory: while the cache, with the pending bytes others are about to set, has room
-// for it within main's share, always; once it is full, only if the sketch has seen key more
-// often than main's victim, the value it would displace. The window's share does not count as
-// room: main is kept to its own share, so a full cache can sit up to the window's share below
-// its capacity, and a newcomer let into that gap unjudged would take a resident's place. A value it does not admit would enter the window and
-// then lose to main's victim, an allocation and an eviction for nothing; on a scan larger than
-// the cache, that is nearly every read. A tie is not admitted, so that a loop larger than the
-// cache leaves the values it found cached. Admits counts no lookup in the sketch: Get has.
-func (c *Cache[K, V]) Admits(key K, size, pending int64) bool {
+// into cache memory: while the cache, whose Used counts the bytes reserved for values about to
+// be set, has room for it within main's share, always; once it is full, only if the sketch has
+// seen key more often than main's victim, the value it would displace. The window's share does
+// not count as room: main is kept to its own share, so a full cache can sit up to the window's
+// share below its capacity, and a newcomer let into that gap unjudged would take a resident's
+// place. A value it does not admit would enter the window and then lose to main's victim, an
+// allocation and an eviction for nothing; on a scan larger than the cache, that is nearly every
+// read. A tie is not admitted, so that a loop larger than the cache leaves the values it found
+// cached. Admits counts no lookup in the sketch: Get has.
+func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	capacity := c.capacity()
-	if c.used.Load()+pending+size <= c.mainLimit(capacity) {
+	if c.used.Load()+size <= c.mainLimit(capacity) {
 		return true
 	}
 	c.evictor.Lock()
@@ -350,7 +353,8 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 	if c.opts.Admission != nil {
 		if target, ok := c.opts.Admission(capacity); ok {
 			limit = target
-			if c.used.Load()+size > target {
+			// Bytes reserved for value are in Used already.
+			if c.used.Load()+max(size-c.reserved(value), 0) > target {
 				if size > target || c.sketch.estimate(hash) < admissionFrequency {
 					return false, true
 				}
@@ -402,7 +406,7 @@ func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limi
 		seq, result := c.publish(ix, e, limit)
 		removed, done := buf[:0], false
 		if result == insertRejected {
-			removed, _, done = c.evictBatch(c.capacity(), limit-e.size, removed)
+			removed, _, done = c.evictBatch(c.capacity(), limit-max(e.size-c.reserved(e.value), 0), removed)
 			seq, result = c.publish(ix, e, limit)
 		}
 		c.evictor.Unlock()
@@ -415,20 +419,14 @@ func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limi
 }
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
-// its sequence number. e is not queued yet. ChargeGuard is acquired before the index shard so
-// concurrent Gets on the shard are never blocked behind a writer waiting on ChargeGuard.
+// its sequence number. e is not queued yet.
 func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(e.value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
-	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if _, cached := ix.index[e.key]; cached {
 		return 0, insertCached
 	}
-	if !c.chargeLocked(e.value, e.size, limit, guarded) {
+	if !c.charge(e.value, e.size, 0, limit) {
 		return 0, insertRejected
 	}
 	e.seq = c.seq.Add(1)
@@ -454,29 +452,65 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 	}
 }
 
-// chargeLocked adds size to Used unless that takes it over limit, together with OnCharge when
-// guarded. The caller already holds ChargeGuard when guarded is true.
-func (c *Cache[K, V]) chargeLocked(value V, size, limit int64, guarded bool) bool {
+// charge accounts for value taking size bytes in place of freed bytes: it claims the bytes
+// reserved for value and adds the rest to Used. It changes nothing and fails when Used, with
+// any increase, would be over limit: a value whose bytes are reserved adds nothing, but is not
+// cached by a cache already over its limit either.
+func (c *Cache[K, V]) charge(value V, size, freed, limit int64) bool {
+	reserved := c.reserved(value)
+	need := size - freed - reserved
 	for {
 		used := c.used.Load()
-		if size > limit-used {
+		if max(need, 0) > limit-used {
 			return false
 		}
-		if c.used.CompareAndSwap(used, used+size) {
+		if c.used.CompareAndSwap(used, used+need) {
 			break
 		}
 	}
-	if guarded && c.opts.OnCharge != nil {
-		committed := false
+	if reserved > 0 {
+		claimed := false
 		defer func() {
-			if !committed {
-				c.used.Add(-size)
+			if !claimed {
+				c.used.Add(-need)
 			}
 		}()
-		c.opts.OnCharge(value)
-		committed = true
+		// A value is set under one key at a time, so its reservation is normally still the
+		// one read above; if another Set claimed it first, its bytes are charged here
+		// without a limit, never counted twice.
+		if got := c.opts.Claim(value); got != reserved {
+			c.used.Add(reserved - got)
+		}
+		claimed = true
 	}
 	return true
+}
+
+func (c *Cache[K, V]) reserved(value V) int64 {
+	if c.opts.Reserved == nil {
+		return 0
+	}
+	return c.opts.Reserved(value)
+}
+
+// Reserve charges n bytes to Used for a value to be set later, unless that takes Used over
+// limit, and reports whether it did. The value claims them when it is set; bytes never claimed
+// are given back with Unreserve.
+func (c *Cache[K, V]) Reserve(n, limit int64) bool {
+	for {
+		used := c.used.Load()
+		if n > limit-used {
+			return false
+		}
+		if c.used.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
+}
+
+// Unreserve gives back n bytes charged by Reserve that no value claimed.
+func (c *Cache[K, V]) Unreserve(n int64) {
+	c.used.Add(-n)
 }
 
 // Replace replaces the value of key, when it is cached, with value of size, retaining it, and
@@ -514,11 +548,6 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if !ix.contains(key) {
 		return r, nil, 0, 0, false
 	}
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
-	}
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ix.mu.Lock()
@@ -527,11 +556,7 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if e == nil {
 		return r, nil, 0, 0, false
 	}
-	delta := size - e.size
-	c.chargeLocked(value, max(delta, 0), math.MaxInt64, guarded)
-	if delta < 0 {
-		c.used.Add(delta)
-	}
+	c.charge(value, size, e.size, math.MaxInt64)
 	q = inWindow
 	if from := ps.queueOf(e); from != nil {
 		q = e.queue

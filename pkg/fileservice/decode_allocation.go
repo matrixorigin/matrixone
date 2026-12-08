@@ -69,7 +69,7 @@ func (i *IOVector) resetCacheAdmission() {
 
 // cacheAdmitter is a cache that tells whether a missed value is worth putting into cache memory.
 type cacheAdmitter interface {
-	Admits(key fscache.CacheKey, size, pending int64) bool
+	Admits(key fscache.CacheKey, size int64) bool
 }
 
 func (m *MemCache) prepareDecodeAllocation(v *IOVector) {
@@ -103,7 +103,7 @@ func (m *MemCache) admitDecodes(v *IOVector) {
 			size = entry.Size
 		}
 		key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-		if size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size))), m.reservedBytes.Load()) {
+		if size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size)))) {
 			entry.cacheAdmissionOwner = m
 			entry.cacheAllocationMode = cacheAllocationTransient
 		}
