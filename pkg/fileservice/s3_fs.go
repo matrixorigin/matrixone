@@ -410,6 +410,12 @@ func (s *S3FS) List(ctx context.Context, dirPath string) iter.Seq2[*DirEntry, er
 				return
 			}
 
+			// S3 may return an object for the directory marker itself in
+			// Contents. It is not a child of this directory.
+			if entry.Name == prefix {
+				continue
+			}
+
 			if entry.IsDir {
 				filePath := s.keyToPath(entry.Name)
 				filePath = strings.TrimRight(filePath, "/")
