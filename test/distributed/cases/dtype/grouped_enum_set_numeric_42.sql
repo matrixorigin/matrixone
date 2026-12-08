@@ -207,4 +207,10 @@ set @bound=1;
 execute grouped_numeric using @bound;
 deallocate prepare grouped_numeric;
 
+-- A grouped derived ENUM can feed different numeric types and a text column.
+create table grouped_assignment (i int, d double, s varchar(20));
+insert into grouped_assignment select e,e,e from (select e from numeric_labels where id=2 group by e) q;
+select i,d,s from grouped_assignment;
+drop table grouped_assignment;
+
 drop database issue_28687_grouped_numeric;

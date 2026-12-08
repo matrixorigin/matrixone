@@ -8242,23 +8242,23 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 			}
 		}
 
-	case []uint16:
+	case []uint16, []types.Enum:
 		switch ri.(type) {
 		case *int8:
-			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && x > math.MaxInt8 {
+			for i, x := range xs {
+				if !nsp.Contains(uint64(i)) && uint64(x) > math.MaxInt8 {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}
 		case *int16:
-			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && x > math.MaxInt16 {
+			for i, x := range xs {
+				if !nsp.Contains(uint64(i)) && uint64(x) > math.MaxInt16 {
 					return moerr.NewOutOfRangef(ctx, "int16", "value '%v'", x)
 				}
 			}
 		case *uint8:
-			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && x > math.MaxUint8 {
+			for i, x := range xs {
+				if !nsp.Contains(uint64(i)) && uint64(x) > math.MaxUint8 {
 					return moerr.NewOutOfRangef(ctx, "uint8", "value '%v'", x)
 				}
 			}
