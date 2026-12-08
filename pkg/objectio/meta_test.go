@@ -538,3 +538,23 @@ func objectHeaderFixture(version uint16) []byte {
 	raw = append(raw, 0, 0)
 	return append(raw, data...)
 }
+
+func TestClearCacheEmptiesMetaCache(t *testing.T) {
+	oldMetaCache := metaCache
+	metaCache = newMetaCache(fscache.ConstCapacity(100))
+	defer func() {
+		metaCache = oldMetaCache
+	}()
+
+	ctx := context.Background()
+	for i := byte(0); i < 3; i++ {
+		var key mataCacheKey
+		key[0] = i
+		metaCache.Set(key, []byte("1234567890"), 10)
+	}
+	require.Equal(t, int64(30), metaCache.Used())
+
+	assert.Equal(t, int64(30), ClearCache(ctx))
+	assert.Zero(t, metaCache.Used())
+	assert.Zero(t, ClearCache(ctx))
+}

@@ -476,6 +476,33 @@ type memoryCacheRegistration struct {
 	metricKey memoryCacheMetricKey
 }
 
+// ClearMemoryCaches drops every entry of every open memory cache of this
+// process, so later reads fill the caches from the beginning, and returns, for
+// each cache name, the bytes it held before. Unlike Flush, it does not purge
+// the caches' allocators: freed buffers stay with them for the refill. Disk
+// caches are kept. It stops at the first cache after ctx ends.
+func ClearMemoryCaches(ctx context.Context) map[string]int64 {
+	ret := make(map[string]int64)
+	allMemoryCaches.Range(func(k, v any) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		cache := k.(*MemCache)
+		if cache.closed.Load() {
+			return true
+		}
+		name := v.(memoryCacheRegistration).name
+		ret[name] += cache.cache.Used()
+		usedAfter := cache.cache.EvictToTargetWithWait(ctx, 0)
+		logutil.Info("memory cache cleared",
+			zap.String("name", name),
+			zap.Int64("used-after", usedAfter),
+		)
+		return true
+	})
+	return ret
+}
+
 func EvictMemoryCaches(ctx context.Context) map[string]int64 {
 	ret := make(map[string]int64)
 	ch := make(chan int64, 1)

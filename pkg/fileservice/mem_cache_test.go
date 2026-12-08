@@ -1830,3 +1830,35 @@ func TestMemCacheHitGivesStreamEntriesTheirStream(t *testing.T) {
 func cachedBytes(m *MemCache) int64 {
 	return m.cache.Used() - m.reservedBytes.Load()
 }
+
+func TestClearMemoryCachesEmptiesEveryCache(t *testing.T) {
+	ctx := context.Background()
+	names := []string{"test-clear-a", "test-clear-b"}
+	caches := make([]*MemCache, len(names))
+	for i, name := range names {
+		caches[i] = NewMemCache(fscache.ConstCapacity(10), nil, nil, name)
+		defer caches[i].Close(ctx)
+		for j := 0; j < 4+i; j++ {
+			key := fscache.CacheKey{Path: fmt.Sprintf("%s-%d", name, j), Offset: int64(j), Sz: 1}
+			requireDataCacheSet(t, caches[i].cache, ctx, key, staticTestData([]byte{byte(j)}))
+		}
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	ret := ClearMemoryCaches(cancelled)
+	for i, name := range names {
+		assert.NotContains(t, ret, name)
+		assert.Equal(t, int64(4+i), caches[i].cache.Used())
+	}
+
+	ret = ClearMemoryCaches(ctx)
+	for i, name := range names {
+		assert.Equal(t, int64(4+i), ret[name])
+		assert.Zero(t, caches[i].cache.Used())
+	}
+
+	// A closed cache has left the registry and is not reported again.
+	caches[0].Close(ctx)
+	assert.NotContains(t, ClearMemoryCaches(ctx), names[0])
+}

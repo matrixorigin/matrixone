@@ -65,6 +65,7 @@ var (
 	TableExtra                            = strings.ToUpper("table-extra")
 	PrefetchOnSubscribed                  = strings.ToUpper("prefetch-on-subscribed")
 	GCCatalogCacheMethod                  = strings.ToUpper("GCCatalogCache")
+	ClearMemoryCacheMethod                = strings.ToUpper("ClearMemoryCache")
 	RefreshViewMetadata                   = strings.ToUpper("RefreshViewMetadata")
 )
 
@@ -114,6 +115,7 @@ var (
 		TableExtra:                            handleTableExtra,
 		PrefetchOnSubscribed:                  handlePrefetchOnSubscribed,
 		GCCatalogCacheMethod:                  handleGCCatalogCache,
+		ClearMemoryCacheMethod:                handleClearMemoryCache,
 		RefreshViewMetadata:                   handleRefreshViewMetadata,
 	}
 )
