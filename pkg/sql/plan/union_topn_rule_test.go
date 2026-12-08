@@ -128,6 +128,14 @@ func TestUnionAllTopNRuleRejectsSpecialSortAndOffset(t *testing.T) {
 			require.NotEqual(t, planpb.Node_SORT, builder.qry.Nodes[childID].NodeType)
 		}
 	})
+	t.Run("dynamic limit", func(t *testing.T) {
+		builder, sortID, union := newUnionTopNRuleFixture(t)
+		builder.qry.Nodes[sortID].Limit = &planpb.Expr{Expr: &planpb.Expr_P{}}
+		require.False(t, builder.pushdownTopThroughUnionAll(sortID, 0))
+		for _, childID := range union.Children {
+			require.NotEqual(t, planpb.Node_SORT, builder.qry.Nodes[childID].NodeType)
+		}
+	})
 }
 
 func TestUnionAllTopNRulePreservesOrderSpec(t *testing.T) {

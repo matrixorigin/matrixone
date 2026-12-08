@@ -126,6 +126,7 @@ func TestUnionAllTopNRejectsUnsafeShapes(t *testing.T) {
 	for _, sql := range []string{
 		"select a from (select 1 as a union all select 2 as a) u order by rand() limit 8",
 		"select a from (select 1 as a union all select 2 as a) u order by a limit 0",
+		"select v from (select 0 as v union all select 1 as v) u order by v, 1/v limit 1",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			q := buildUnionTopNQuery(t, sql)
@@ -134,6 +135,53 @@ func TestUnionAllTopNRejectsUnsafeShapes(t *testing.T) {
 			for _, childID := range union.Children {
 				require.NotEqual(t, planpb.Node_SORT, q.Nodes[childID].NodeType)
 			}
+		})
+	}
+}
+
+func countUnionTopNSorts(q *planpb.Query) int {
+	count := 0
+	seen := make(map[int32]bool)
+	var visit func(int32)
+	visit = func(nodeID int32) {
+		if nodeID < 0 || int(nodeID) >= len(q.Nodes) || seen[nodeID] {
+			return
+		}
+		seen[nodeID] = true
+		node := q.Nodes[nodeID]
+		if node.NodeType == planpb.Node_SORT {
+			count++
+		}
+		for _, childID := range node.Children {
+			visit(childID)
+		}
+	}
+	for _, step := range q.Steps {
+		visit(step)
+	}
+	return count
+}
+
+func TestUnionAllTopNDoesNotDuplicateBoundedBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		wantSorts int
+	}{
+		{
+			name:      "both branches bounded",
+			sql:       "select a from ((select 1 as a order by a+0 limit 8) union all (select 2 as a order by a+0 limit 8)) u order by a+0 limit 8",
+			wantSorts: 3,
+		},
+		{
+			name:      "one branch bounded",
+			sql:       "select a from ((select 1 as a order by a+0 limit 8) union all select 2 as a) u order by a+0 limit 8",
+			wantSorts: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := buildUnionTopNQuery(t, tc.sql)
+			require.Equal(t, tc.wantSorts, countUnionTopNSorts(q))
 		})
 	}
 }

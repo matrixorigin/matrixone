@@ -14,7 +14,10 @@
 
 package plan
 
-import planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+import (
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
 
 // pushdownTopThroughUnionAll bounds the candidates of every UNION ALL branch
 // below an ordered global TopN. The global LIMIT/OFFSET and output stay intact.
@@ -51,7 +54,9 @@ func (builder *QueryBuilder) pushdownTopToUnionAllBranches(node *planpb.Node, us
 		len(node.OrderBy) == 0 || node.RankOption != nil || len(node.FilterList) != 0 {
 		return false
 	}
-	if limit, ok := getLiteralUint64(node.Limit); ok && limit == 0 {
+	// Each branch evaluates its own LIMIT. Keep dynamic expressions on the
+	// global TopN so parameter conversion diagnostics cannot be duplicated.
+	if limit, ok := getLiteralUint64(node.Limit); !ok || limit == 0 {
 		return false
 	}
 	candidateLimit, ok := buildCandidateLimit(node.Limit, node.Offset)
@@ -66,6 +71,9 @@ func (builder *QueryBuilder) pushdownTopToUnionAllBranches(node *planpb.Node, us
 	unionTag := union.BindingTags[0]
 	branchOrders := make([][]*planpb.OrderBySpec, len(union.Children))
 	for i, childID := range union.Children {
+		if builder.unionTopNBranchHasBound(childID) {
+			return false
+		}
 		input := builder.setOperationInput(childID)
 		if len(input.BindingTags) != 1 || len(input.ProjectList) != len(union.ProjectList) {
 			return false
@@ -74,7 +82,7 @@ func (builder *QueryBuilder) pushdownTopToUnionAllBranches(node *planpb.Node, us
 		orders := make([]*planpb.OrderBySpec, len(node.OrderBy))
 		for j, order := range node.OrderBy {
 			if !unionTopNOrderMappable(order.Expr, unionTag, len(input.ProjectList)) ||
-				ContainsVolatileFunction(order.Expr) {
+				!unionTopNOrderDiagnosticsSafe(order.Expr) {
 				return false
 			}
 			mapped := remapUnionTopNOrderExpr(DeepCopyExpr(order.Expr), unionTag, inputTag, input.ProjectList)
@@ -92,6 +100,55 @@ func (builder *QueryBuilder) pushdownTopToUnionAllBranches(node *planpb.Node, us
 		union.Children[i] = branchTop
 	}
 	return true
+}
+
+// unionTopNBranchHasBound reports whether a branch already has a pagination
+// boundary. Declining the whole rewrite avoids redundant TopNs and is idempotent.
+func (builder *QueryBuilder) unionTopNBranchHasBound(nodeID int32) bool {
+	for range builder.qry.Nodes {
+		if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
+			return true
+		}
+		node := builder.qry.Nodes[nodeID]
+		if node == nil || node.Limit != nil || node.Offset != nil {
+			return true
+		}
+		if len(node.Children) != 1 {
+			return false
+		}
+		switch node.NodeType {
+		case planpb.Node_PROJECT, planpb.Node_SORT, planpb.Node_FILTER, planpb.Node_ASSERT, planpb.Node_PARTITION:
+			nodeID = node.Children[0]
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// unionTopNOrderDiagnosticsSafe permits only expressions whose repeated
+// evaluation cannot add statement warnings. Other functions stay in the global
+// TopN alone. Integer addition is the useful computed-key case for this rewrite.
+func unionTopNOrderDiagnosticsSafe(expr *planpb.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.Expr.(type) {
+	case *planpb.Expr_Col, *planpb.Expr_Lit:
+		return true
+	case *planpb.Expr_F:
+		if e.F == nil || e.F.Func == nil || e.F.Func.GetObjName() != "+" || !types.T(expr.Typ.Id).IsInteger() {
+			return false
+		}
+		for _, arg := range e.F.Args {
+			if !unionTopNOrderDiagnosticsSafe(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // remapUnionTopNOrderExpr maps UNION outputs to the corresponding branch output
