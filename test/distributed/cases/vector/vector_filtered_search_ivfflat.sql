@@ -38,10 +38,11 @@ select group_concat(id order by id) from (select id from t where id between 991 
 select group_concat(id order by id) from (select id from t where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=iterative') x;
 select group_concat(id order by id) from (select id from t where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=force') x;
 
--- a filter on the primary key alone runs in the index search: iterative widens, post searches once
+-- a filter on the primary key alone runs in the index search: iterative widens its first round
+-- to the lists that hold the passing rows, here every list; post searches once
 -- @separator:table
 -- @regex("Index Filter", true)
--- @regex("round_count=[2-9]", true)
+-- @regex("round_count=1 buckets_searched=10", true)
 explain analyze select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 select count(*) from (select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post') x;
 
@@ -152,7 +153,7 @@ create index i_inc using ivfflat on t_inc(v) lists = 10 op_type 'vector_l2_ops' 
 -- key, then searches every list exactly when that reads no more blocks than the lists the
 -- first round chose, the index lists otherwise. Each table here is one block.
 -- @separator:table
--- @regex("Vector Index Auto Decision: counted_rows=500 decision=index", true)
+-- @regex("Vector Index Auto Decision: counted_rows=500 decision=exact", true)
 explain analyze select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
 -- @separator:table
 -- @regex("Vector Index Auto Decision: counted_rows=10 decision=exact", true)
@@ -208,7 +209,7 @@ select mo_ctl('dn', 'checkpoint', '');
 insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
 delete from t_sel where id % 7 = 0;
 -- @separator:table
--- @regex("Vector Index Auto Decision: counted_rows=189 decision=index", true)
+-- @regex("Vector Index Auto Decision: counted_rows=189 decision=exact", true)
 explain analyze select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
 select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
 select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;

@@ -1116,7 +1116,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 			k(8, 1, 10), [][4]uint64{{4, 2, 4, 3}}},
 		{"factor 2 searches the lists that hold twice the limit", blocks, memory, ranked, false, 0, true, 2, 3, 9, false, false, 2,
 			k(11, 8, 1), [][4]uint64{{7, 2, 7, 3}}},
-		{"lists that need every list search every list", blocks, memory, ranked, true, 0, true, 1, 9, 9, false, true, 4,
+		{"lists that need every list search every list", blocks, memory, ranked, true, 0, true, 1, 9, 9, true, true, 4,
 			k(11, 12, 7, 8, 1, 10, 3, 4, 6), [][4]uint64{{9, 2, 9, 9}}},
 		// Without extend (pre), the round searches its probed list 10 only.
 		{"pre searches its probed list", blocks, memory, ranked, false, 0, false, 1, 6, 9, false, false, 1,

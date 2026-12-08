@@ -72,7 +72,7 @@ select group_concat(id order by id) from (select id from t where id % 7 = 0 orde
 483,490,497,504,511,518
 explain analyze select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 -- @regex("Index Filter", true)
--- @regex("round_count=[2-9]", true)
+-- @regex("round_count=1 buckets_searched=10", true)
 ➤ ap query plan on multicn(8 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
@@ -397,7 +397,7 @@ create table t_inc(id bigint primary key, category int not null, tag int, v vecf
 insert into t_inc select id, category, tag, v from t;
 create index i_inc using ivfflat on t_inc(v) lists = 10 op_type 'vector_l2_ops' include(category);
 explain analyze select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
--- @regex("Vector Index Auto Decision: counted_rows=500 decision=index", true)
+-- @regex("Vector Index Auto Decision: counted_rows=500 decision=exact", true)
 ➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
@@ -409,7 +409,7 @@ Project  𝄀
               Analyze: timeConsumed=0ms waitTime=4ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
               Vector Index: i_inc, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 1)  𝄀
   Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=10 bucket_windows=0:5, 5:10 row_limits=10, 10 empty_rounds=1  𝄀
-  Vector Index Auto Decision: counted_rows=500 decision=index  𝄀
+  Vector Index Auto Decision: counted_rows=500 decision=exact  𝄀
   Vector Index Execution: search_count=1 readers=3 metadata_blocks=1 metadata_rows=1 metadata_time_ns=1278541 centroid_blocks=1 centroid_rows=10 centroid_time_ns=1097750 entry_blocks_selected=3 entry_blocks_read=0 entry_output_rows=10 entry_time_ns=2047542 storage_filter_rows=0:0 vector_rows_scored=500 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=10 output_rows=10
 explain analyze select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10;
 -- @regex("Vector Index Auto Decision: counted_rows=10 decision=exact", true)
@@ -554,7 +554,7 @@ select mo_ctl('dn', 'checkpoint', '');
 insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
 delete from t_sel where id % 7 = 0;
 explain analyze select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
--- @regex("Vector Index Auto Decision: counted_rows=189 decision=index", true)
+-- @regex("Vector Index Auto Decision: counted_rows=189 decision=exact", true)
 ➤ ap query plan on multicn(12 core)[12,-1,0]  𝄀
 Project  𝄀
   Analyze: timeConsumed=0ms waitTime=0ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=80 bytes OutputSize=80 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=80 bytes (min=80 bytes, max=80 bytes)  𝄀
@@ -566,7 +566,7 @@ Project  𝄀
               Analyze: timeConsumed=0ms waitTime=1ms inputRows=10 outputRows=10 (min=10, max=10) InputSize=160 bytes OutputSize=160 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=320 bytes (min=320 bytes, max=320 bytes)  𝄀
               Vector Index: i_sel, Metric: l2_distance, Candidate Limit: 10, NProbe: 5, Index Filter: (__mo_index_include_category = 3)  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=5 bucket_windows=0:5 row_limits=10 empty_rounds=0  𝄀
-  Vector Index Auto Decision: counted_rows=189 decision=index  𝄀
+  Vector Index Auto Decision: counted_rows=189 decision=exact  𝄀
   Vector Index Execution: search_count=1 readers=0 metadata_blocks=2 metadata_rows=1 metadata_time_ns=76208 centroid_blocks=2 centroid_rows=8 centroid_time_ns=47166 entry_blocks_selected=0 entry_blocks_read=0 entry_output_rows=0 entry_time_ns=0 storage_filter_rows=0:0 vector_rows_scored=0 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=0 output_rows=10
 select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀

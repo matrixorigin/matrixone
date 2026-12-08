@@ -382,11 +382,13 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 				stats.selectedRows += sel.listCounts[id]
 			}
 		}
-		if !allLists && req.DecideExact && cursor.Round == 1 {
-			if req.Exact = int64(len(sel.blocks)) <= max(int64(sel.blocksOf(probed)), req.ExactBlocks); req.Exact {
-				allLists, probed = true, nil
-			}
+		if !allLists && req.DecideExact && cursor.Round == 1 &&
+			int64(len(sel.blocks)) <= max(int64(sel.blocksOf(probed)), req.ExactBlocks) {
+			allLists, probed = true, nil
 		}
+	}
+	if req.DecideExact && cursor.Round == 1 {
+		req.Exact = allLists
 	}
 	if allLists {
 		searchAllLists(cursor)
