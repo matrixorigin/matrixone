@@ -122,9 +122,9 @@ func TestSelectReaderFilterMaskMatchesApply(t *testing.T) {
 
 // One scan filters a sequence of blocks of different sizes through a chain
 // whose later predicates read the refilled survivor batch. Every block keeps
-// exactly the rows where all predicates hold, the survivors keep no data
-// once a block's chain returns, and Free returns everything, to the process
-// pool or to the statement's account.
+// exactly the rows where all predicates hold, the survivors come from the
+// process pool and are never charged to the statement's account, and Free
+// returns everything, to the process pool or to the statement's account.
 func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 	intType := types.T_int32.ToType()
 	for _, accounted := range []bool{false, true} {
@@ -173,11 +173,10 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 				bat.SetRowCount(rows)
 				res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
 				require.NoError(t, err)
-				for pos, vec := range scan.ctr.selection.survivorVecs {
-					if vec != nil {
-						require.Zero(t, vec.Allocated(), "rows=%d: survivor %d keeps no data past the chain", rows, pos)
-					}
+				if survivors := scan.ctr.selection.survivorMP; survivors != nil {
+					require.Same(t, proc.Mp(), survivors, "rows=%d: survivors come from the process pool", rows)
 				}
+				require.Zero(t, scan.ctr.selection.survivors.RowCount(), "rows=%d: the survivor batch is cleared past the chain", rows)
 				var got []int64
 				if res.All {
 					for i := 0; i < rows; i++ {
@@ -201,10 +200,9 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 }
 
 // The reader materializes a block's output through the scan's allocation
-// after the filter callback returns. A statement limit that admits the
-// chain's survivors and, separately, an output filling the rest of the
-// account admits both in turn: the survivors are not charged once the chain
-// returns. A first block every predicate keeps sizes the filter executors'
+// after the filter callback returns. An output filling the rest of the
+// account is admitted after every block's chain: the survivors are the
+// chain's scratch in the process pool and are never charged to the account. A first block every predicate keeps sizes the filter executors'
 // results, which the scan keeps across blocks, without gathering survivors;
 // the output fills what is left after it.
 func TestSelectReaderFilterAdmitsOutputAfterTheChain(t *testing.T) {

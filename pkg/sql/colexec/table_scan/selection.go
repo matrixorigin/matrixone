@@ -54,9 +54,10 @@ type selectionState struct {
 	// survivors is the flat batch the predicate chain evaluates its later
 	// predicates on: a block's kept rows of the loaded columns. It views
 	// survivorVecs, which are created once from survivorMP and refilled by
-	// every gather of a block's chain. Their data is released when the chain
-	// returns (releaseSurvivorData), so nothing stays charged while the
-	// reader materializes the block's output; the vectors themselves stay.
+	// every gather of a block's chain. survivorMP is the process pool, not
+	// the scan's output allocation. Their data stays for the next block: at
+	// most one block's kept rows of the loaded columns, it is released at
+	// reset and returned to survivorMP by free.
 	survivors    batch.Batch
 	survivorVecs []*vector.Vector
 	survivorMP   *mpool.MPool
@@ -196,6 +197,7 @@ func (s *selectionState) reset() {
 	if s.compact != nil {
 		s.compact.CleanOnlyData()
 	}
+	s.releaseSurvivorData()
 	// keep, pred and dep keep their words across Reset, as compact does,
 	// so a reused scan (a cached prepared statement runs one per execution)
 	// does not allocate them again for every query. free returns them, and
@@ -212,12 +214,15 @@ func (s *selectionState) free(mp *mpool.MPool) {
 	s.freeCompact(mp)
 }
 
+// clearSurvivors drops the survivor batch's views when the chain returns;
+// the vectors keep their data for the next block's gathers.
+func (s *selectionState) clearSurvivors() {
+	clear(s.survivors.Vecs)
+	s.survivors.SetRowCount(0)
+}
+
 // releaseSurvivorData returns the survivors' data to the pool it came from
-// and keeps the vectors for the next block. The chain runs inside the
-// reader's filter callback, and the reader then materializes the block's
-// output through the same allocation: data kept past the callback would be
-// charged together with that output, and a statement limit that admits
-// each phase on its own could reject the pair.
+// and keeps the vectors for the next execution.
 func (s *selectionState) releaseSurvivorData() {
 	for _, vec := range s.survivorVecs {
 		if vec != nil {

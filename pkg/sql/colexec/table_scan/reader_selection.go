@@ -60,7 +60,12 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 		}
 	}
 	keep := &s.keep
-	defer s.releaseSurvivorData()
+	// The survivors are the chain's scratch, like the bitmaps: they come
+	// from the process pool and keep their data for the next block's
+	// gathers, so a block does not allocate them again. At most one block's
+	// kept rows of the loaded columns, they are never charged to the scan's
+	// output allocation, which the reader then fills with the block's output.
+	defer s.clearSurvivors()
 
 	none := func() (engine.ReaderFilterResult, error) {
 		if err := keep.InitWithSize(int64(input.RowCount()), mp); err != nil {
@@ -136,7 +141,7 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 			// The survivors are gathered from input by keep, so they may be
 			// refilled while current still names them: value, the only
 			// thing read from current, has been consumed into keep.
-			if current, err = s.gatherSelectedColumns(input, loaded, keep, tableScan.gatherMP(proc)); err != nil {
+			if current, err = s.gatherSelectedColumns(input, loaded, keep, mp); err != nil {
 				return engine.ReaderFilterResult{}, err
 			}
 		}
@@ -273,10 +278,3 @@ func (tableScan *TableScan) prepareColumnUses() {
 	tableScan.ctr.columnUses = uses
 }
 
-// gatherMP is the pool gatherSelectedColumns creates the survivor vectors with.
-func (tableScan *TableScan) gatherMP(proc *process.Process) *mpool.MPool {
-	if tableScan.OutputAllocation != nil {
-		return tableScan.OutputAllocation
-	}
-	return proc.Mp()
-}
