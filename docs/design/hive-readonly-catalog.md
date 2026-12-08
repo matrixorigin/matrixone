@@ -17,14 +17,14 @@ CREATE EXTERNAL TABLE sales_orders FROM HIVE CATALOG wh DATABASE sales TABLE ord
 SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 ```
 
-租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过 v4.0.7 的租户升级项获得同一表结构。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。
+租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过新增的 v4.0.8 租户升级项获得同一表结构。v4.0.7 的升级序列保持冻结。升级后重启复用已完成的升级记录。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。
 
 ## 从表名到一批数据
 
 1. **绑定。** 协调 CN 读取表类型、事务标志、列及分区键、表 StorageDescriptor。校验别名保存的 schema，发现变化时报错并要求重新创建绑定。数据列支持 BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、FLOAT、DOUBLE、STRING、DATE；分区键支持四种有符号整数、STRING 和 DATE。首版用无歧义的列名映射物理字段，按 Hive 分区键顺序绑定分区值。列大小写碰撞、不兼容的类型变化、分区键与数据列冲突应报错。旧文件缺失新增的可空列可填 NULL；缺失必需列或有损转换应报错。复杂类型在验证过对应 Reader 行为后逐项开放。
 2. **选分区。** 未分区表使用表 LOCATION；分区表以 HMS 登记项为准，包括零个分区的空表。M1 采用 Hive 2.3.10 的未加密、无 SASL、非 framed binary Thrift 接口，面向可信隔离网络。get_partition_names 的数量参数是 i16；请求 16,001 个条目，超过 16,000 则报错。再按最多 256 个名称分批调用 get_partitions_by_names，按键值身份核对每条返回。M1 保留完整 SQL 谓词，使用 Hive 的默认 NULL 分区标记 __HIVE_DEFAULT_PARTITION__。自定义标记无法通过这些 HMS 字符串字段和普通字面值区分。读取两个阶段之间分区被删除或发生不兼容变更时，中止本次规划并允许重试。
 3. **选文件。** 对每个选中分区使用其实际 LOCATION 和存储描述。对受支持的普通布局列举可见文件，排除以点或下划线开头的隐藏项，允许无扩展名的 Parquet。文件打开时验证格式；可见的损坏或不兼容文件报错。首版拒绝需要递归读取的特殊布局和重叠、重复的已选位置，避免悄悄丢行或重复计数。原路径外表保留已有的后缀及发现规则。
-4. **分发和读取。** 每个扫描任务有文件身份、大小、分区描述引用。描述含有序的已绑定分区常量及独立 NULL 标记。多个文件可共享查询内不可变的描述；分片时重映射本分片索引。协调 CN 持有查询代际，执行 CN 只持有自己的任务。Reader 在打开每个文件时用描述填充虚拟列，并保留原始 SQL 过滤。显式标记路径发现和 Catalog 来源；Catalog 描述缺失、错位或传输版本不支持时失败。禁止在工作节点从文件名猜注册分区值。
+4. **分发和读取。** 每个扫描任务有文件身份、大小、分区描述引用。描述含有序的已绑定分区常量及独立 NULL 标记。多个文件可共享查询内不可变的描述；分片时重映射本分片索引。执行 CN 持有本分片的任务。文件读取并行分发到多个 CN，再在协调 CN 汇合成一个关系输入，供下游 JOIN 等算子消费。这样每个 JOIN build 端只需协调一套接收端。代价是部分中间结果需要回传协调 CN；M1 的验收覆盖分布式读取和 JOIN 正确性，进一步下推需另行量化网络开销。Reader 在打开每个文件时用描述填充虚拟列，并保留原始 SQL 过滤。显式标记路径发现和 Catalog 来源；Catalog 描述缺失、错位或传输版本不支持时失败。禁止在工作节点从文件名猜注册分区值。
 5. **一致性。** 首版查询重读 HMS 元数据；同一查询的分片共享绑定结果。普通 HMS 加对象存储不提供跨两者的事务快照。对象消失、权限变化或读失败必须返回错误，不能返回部分成功。M1 根据列举出的文件名与大小读取，不能检测所有同名等长替换；需要对象级快照的调用者应使用不可变数据路径。后续启用跨查询缓存时，缓存键包含租户、授权上下文、Catalog 配置代际、数据库和表；刷新和配置更改使相关代际失效，预编译语句执行时重验绑定。
 
 关键反例是登记值 region=west 指向根外的 archive/region=wrong/000000_0，同时根下存在未登记的 region=orphan。正确的查询看到 west 的记录，完全排除 orphan。现有 getHivePartitionFileList 从根递归发现数据，refreshPartitionValues 从路径抽取列值，这两个边界都要改变。可参考 Iceberg 的分片传输，但它的字段 ID、快照和删除文件契约属于 Iceberg。
@@ -56,4 +56,24 @@ M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义�
 | 资源与重试 | 请求限额、超时、半页失败、慢 LIST、读失败及取消，检查无重复任务、无泄漏和无部分成功 |
 | 性能 | 静态裁剪开关前后逐行一致；用数据布局已知的文件核对各层计数，分别测冷暖缓存 |
 
-仓库中的 test/hive/metastore_reference.py 生成独立的嵌入式 metastore 和本地 Parquet，运行参考查询，输出 expected.json。此用例覆盖登记成员、根外分区、误导性路径及无后缀数据文件。MO SQL 对照、远程 Thrift、S3、多 CN 和剩余矩阵仍属于后续实现验收。
+## 36 上的集成验收
+
+在独立的 Hive 2.3.10 Thrift Metastore、VersityGW 1.12.0 S3 兼容服务以及 Spark 4.1.4 上创建真实 Parquet 和 HMS 分区。两个 SQL 入口各自连接独立的 MO CN 服务；验收部署使用同机 launch。查询 64 个无扩展名文件，两个入口都得到 64 行、总和 704。两份执行计划都记录了两个 CN 的远程读分片。内连接、左外连接和同一个预编译语句换参数重执行均有 SQL 用例。
+
+- 使用已绑定的别名观察 HMS 增删分区。相同数据文件在未登记、登记为 north、取消登记三个阶段的可见性分别为零、一行、零。
+- 使用 Spark 对照旧分区 descriptor 和追加可空列。合法空 Parquet、空目录、物理类型不兼容、损坏或列举后被删除的文件分别验证。S3 观察器确认越权 LOCATION 在首次 LIST 之前被拒绝。
+- 在不同租户复用相同名称，用真实普通读者验证授权、Stage 禁用、凭据轮换、Catalog 删除并重建后的旧别名失效。升级测试从旧版本记录和已有租户数据启动，重启后检查升级记录及租户目录表。
+- 原有路径外表的八个 Hive/Parquet SQL 套件共 497 项，包括 SHOW CREATE、装载、快照和 PITR。新 Catalog 的流程和复跑入口见 [Hive 专项用例](../../test/hive/README.md)。
+
+## 截图的适用范围
+
+| 截图中的能力 | 核对结果及设计影响 |
+| --- | --- |
+| MO 接入 HMS，Stage 查询 | 截图描述主线基线的路径外表。M1 增加显式 Catalog 绑定，存储身份来自 Stage。已有路径语法中的 stage:// 与 Hive 选项组合是 M2 的独立工作。 |
+| 整数、STRING、DATE 分区裁剪 | 原路径外表的整数等值、集合与范围可用于排除目录；STRING 和 DATE 的 SQL 过滤结果正确并不保证少列目录。M1 Catalog 会按登记项枚举，完整 SQL 谓词在查询中执行。 |
+| Parquet 行组、Page Index、Bloom 与 JOIN 动态跳过 | 截图中 MO 普通 Hive 路径的限制不能外推到 Iceberg。M1 的 JOIN 验证的是结果和执行完成；后续要分别用 LIST、文件打开、行组及读取字节证明每层节省的 I/O。 |
+| StarRocks | Hive Catalog 通过 HMS 或 Glue 暴露已登记对象；直接按文件查询另有 FILES 接口。比较时应选定入口。[Hive Catalog](https://docs.starrocks.io/docs/data_source/catalog/hive_catalog/) · [FILES](https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/files/) |
+| ClickHouse | s3() 支持 Hive 风格目录与对应分区列。通配符枚举、文件过滤和 Parquet Reader 的行组/页级设置各有不同条件。截图里的勾不能推出每个谓词都减少 LIST。[s3 函数](https://clickhouse.com/docs/sql-reference/table-functions/s3) · [格式设置](https://clickhouse.com/docs/operations/settings/formats) |
+| Snowflake | 外表基于外部 Stage 和已登记文件，可定义类型化分区表达式。官方也说明了 Parquet 行组统计可用于普通列或分区列过滤。Hive connector 同步外表元数据有独立的事件和位置限制。[外表](https://docs.snowflake.com/en/user-guide/tables-external-intro) · [HMS 集成](https://docs.snowflake.com/en/user-guide/tables-external-hive) |
+
+竞品部分依据产品文档。跨产品 Page Index、Bloom 和 JOIN 跳读的等价性，需要固定版本、Reader 配置、数据文件和谓词实测。
