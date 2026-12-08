@@ -27,7 +27,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/hive/hms"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -201,4 +207,44 @@ func TestHiveCatalogEncodedLimits(t *testing.T) {
 	}
 	_, _, err = planHiveCatalogBatches(t.Context(), param, many)
 	require.ErrorContains(t, err, "query task budget")
+}
+
+// Exercise the ordinary broadcast compiler: a JOIN cannot consume its probe
+// until the independently scheduled build sends a JoinMap.
+func TestHiveCatalogWavesKeepBroadcastBuildRunnable(t *testing.T) {
+	for _, fileCount := range []int{2, 530} {
+		t.Run(fmt.Sprintf("%d_files", fileCount), func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr, c.execType = "local:6001", plan2.ExecTypeAP_MULTICN
+			c.cnList = engine.Nodes{{Id: "local", Addr: c.addr, Mcpu: 1}, {Id: "peer", Addr: "peer:6001", Mcpu: 1}}
+			c.anal = &AnalyzeModule{qry: &plan.Query{}}
+			param, shards := catalogBatchFixture(fileCount)
+			param.ScanType, param.Format, param.HiveTable = tree.S3, tree.PARQUET, &tree.HiveTableRef{}
+			scan := &plan.Node{TableDef: &plan.TableDef{}, ExternScan: &plan.ExternScan{}}
+			files := append(shards[0].fileList, shards[1].fileList...)
+			sizes := append(shards[0].fileSize, shards[1].fileSize...)
+			scopes, err := c.compileExternScanHiveFileFanout(scan, param, files, sizes, true)
+			require.NoError(t, err)
+			require.Len(t, scopes, 1)
+			probe := scopes[0]
+			t.Cleanup(func() { probe.FreeOperator(c); probe.release(); c.proc.Free() })
+			join := hashjoin.NewArgument()
+			join.EqConds = [][]*plan.Expr{nil, nil}
+			probe.setRootOperator(join)
+			input := newScope(Remote)
+			input.Proc = c.proc.NewNoContextChildProc(0)
+			input.NodeInfo = c.cnList[0]
+			input.setRootOperator(table_scan.NewArgument())
+			c.compileBuildSideForBroadcastJoin(&plan.Node{Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}, scopes, []*Scope{input})
+			require.False(t, probe.LazyPreScopes, "JOIN must start independent build PreScopes immediately")
+			producer := probe.PreScopes[len(probe.PreScopes)-1]
+			require.Equal(t, vm.HashBuild, producer.RootOp.OpType())
+			if fileCount == 530 {
+				require.Len(t, probe.PreScopes, 2)
+				waves := probe.PreScopes[0]
+				require.True(t, waves.LazyPreScopes)
+				require.Len(t, waves.PreScopes, 2, "only actual file waves belong to the scheduler")
+			}
+		})
+	}
 }

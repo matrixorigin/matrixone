@@ -180,5 +180,8 @@ func (c *Compile) compileHiveCatalogBatches(node *plan.Node, param *tree.ExternP
 	sequence := constructUnionAll(node).WithSequentialBranches(len(branches))
 	sequence.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	result.setRootOperator(sequence)
-	return []*Scope{result}, nil
+	// The sequential scheduler owns exactly the wave PreScopes. Relational
+	// parents, e.g. a broadcast join, may attach independent build producers
+	// to their input scope. They must run even before the first wave is read.
+	return []*Scope{c.newMergeScope([]*Scope{result})}, nil
 }
