@@ -521,3 +521,27 @@ func TestHiveStageRejectsAmbiguousDirectoryBeforeNormalization(t *testing.T) {
 		require.NotContains(t, err.Error(), "initialized process", raw)
 	}
 }
+
+func TestHiveCatalogStorageStage(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	setStage(t, proc, "root", "s3://bucket/warehouse/")
+	setStage(t, proc, "middle", "stage://root/sales")
+	setStage(t, proc, "store", "stage://middle/2026")
+	s, err := StageLoadCatalog(proc, "store")
+	require.NoError(t, err)
+	resolved, err := ExpandHiveStage(s, proc)
+	require.NoError(t, err)
+	require.Equal(t, "s3://bucket/warehouse/sales/2026", resolved.Url.String())
+
+	setStage(t, proc, "middle", "stage://root/sales?unexpected")
+	_, err = ExpandHiveStage(s, proc)
+	require.Error(t, err)
+
+	setStageWithStatus(t, proc, "middle", "stage://root/sales", "disabled")
+	_, err = ExpandHiveStage(s, proc)
+	require.ErrorContains(t, err, "disabled")
+
+	setStage(t, proc, "middle", "stage://store/2026")
+	_, err = ExpandHiveStage(s, proc)
+	require.ErrorContains(t, err, "cyclic")
+}
