@@ -379,7 +379,8 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 		if numVal.Negative() {
 			colPos = -colPos
 		}
-		if colPos < 1 || int(colPos) > len(b.ctx.projects) {
+		if colPos < 1 || int(colPos) > len(b.ctx.projects) ||
+			(b.ctx.ordinaryVisibleArity > 0 && int(colPos) > b.ctx.ordinaryVisibleArity) {
 			return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 		}
 
