@@ -179,6 +179,10 @@ scan runs.
   fresh read of the ranges can show a different physical layout for the same snapshot, for
   example rows flushed in between.
 - **Same CN:** stage 2 runs on the CN that ran stage 1. Unflushed data stays on the local CN.
+- **Partitioned searches:** a search split across CNs builds one selection per CN, over the
+  stored objects of that CN's partition and, on the CN that owns them, the unflushed rows. Each
+  CN chooses its lists, decides exact or index, and runs its rounds from its own counts; the
+  CNs' top-k are merged as for any partitioned search.
 - **Statement length:** stage 2 relies on stage 1's objects not being deleted. A retired object's
   file is deleted only after a later checkpoint plus the GC TTL, so a statement must finish within
   the GC TTL, which is already required of any long scan.

@@ -57,10 +57,8 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	if req.Consume == nil {
 		return nil, moerr.NewInternalErrorNoCtx("relation select without a consumer")
 	}
-	if s.partitionCount > 1 {
-		return nil, moerr.NewInternalErrorNoCtx("relation select of one partition of a scan")
-	}
 	parallel := max(req.Parallel, 1)
+	partitionCount, partitionIndex := max(s.partitionCount, 1), s.partitionIndex
 	var statsStart time.Time
 	if s.executionStats != nil {
 		statsStart = time.Now()
@@ -79,11 +77,13 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	relData, err := rel.Ranges(ctx, engine.RangesParam{
 		BlockFilters: req.BlockFilters,
 		TxnOffset:    s.txnOffset,
-		Policy:       relationScanPolicy(1, s.ownsInMemory),
+		Policy:       relationScanPolicy(partitionCount, s.ownsInMemory),
 		Rsp: &engine.RangesShuffleParam{
-			Node:      &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef},
-			CNCNT:     1,
-			IsLocalCN: s.ownsInMemory,
+			Node:              &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: tableDef},
+			CNCNT:             partitionCount,
+			CNIDX:             partitionIndex,
+			IsLocalCN:         s.ownsInMemory,
+			ShuffleByObjectID: partitionCount > 1,
 		},
 	})
 	if err != nil {
