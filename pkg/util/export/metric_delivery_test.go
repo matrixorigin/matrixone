@@ -261,9 +261,11 @@ func TestMetricFallbackWithLongNodeID(t *testing.T) {
 				var cacheFiles []string
 				if cache != nil {
 					cache.FlushCache(ctx)
-					relative := filepath.FromSlash("full" + filePaths[0] + ".mofscache")
+					// Match the object path independently of the cache range prefix.
+					relative := "*" + filepath.FromSlash(filePaths[0]) + ".mofscache"
 					cacheFiles, err = filepath.Glob(filepath.Join(cacheDir, "*", relative))
 					require.NoError(t, err)
+					require.Len(t, cacheFiles, 1, "the CSV must be present in the disk cache before replay")
 				}
 				expectSequencedMetricLoad(mock, fixture.tbl, receipt.id, fixture.payload)
 				expectMetricCommit(mock)
@@ -276,7 +278,8 @@ func TestMetricFallbackWithLongNodeID(t *testing.T) {
 				_, err = fs.StatFile(ctx, filePaths[0])
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 				if cache != nil {
-					require.Len(t, cacheFiles, 1, "the CSV must have been present in the disk cache")
+					// Disk cache deletion queues physical removal.
+					cache.FlushCache(ctx)
 					require.NoFileExists(t, cacheFiles[0])
 				}
 			})
