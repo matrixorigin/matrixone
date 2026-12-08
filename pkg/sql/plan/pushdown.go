@@ -1596,7 +1596,7 @@ END:
 // pushDownProductDemand keeps the original pagination above Product and adds
 // bounds only to inputs whose evaluation can safely stop early.
 func (builder *QueryBuilder) pushDownProductDemand(rootID int32) {
-	if builder.qry.StmtType != plan.Query_SELECT || len(builder.qry.Steps) != 1 || builder.isForUpdate ||
+	if len(builder.qry.Steps) != 1 || builder.isForUpdate ||
 		builder.sqlCalcFoundRows || len(builder.qry.SelectLockReferences) != 0 {
 		return
 	}
@@ -1663,7 +1663,7 @@ func productDemandScan(scan *plan.Node, singleConsumer func(int32) bool) bool {
 		scan.TableDef != nil && scan.TableDef.TableType == catalog.SystemOrdinaryRel &&
 		!scan.TableDef.IsTemporary && !features.IsPartitioned(scan.TableDef.FeatureFlag) &&
 		scan.ObjRef != nil && scan.ObjRef.SchemaName != catalog.MO_CATALOG && scan.ObjRef.PubInfo == nil &&
-		scan.ObjRef.SubscriptionName == "" && !IsSnapshotValid(scan.ObjRef.Snapshot) &&
+		scan.ObjRef.SubscriptionName == "" && !IsSnapshotValid(scan.ObjRef.Snapshot) && !IsSnapshotValid(scan.ScanSnapshot) &&
 		!scan.IndexScanInfo.IsIndexScan && scan.IndexReaderParam == nil &&
 		len(scan.BindingTags) == 1 && len(scan.OrderBy) == 0 && len(scan.ProjectList) == 0 &&
 		scan.Limit == nil && scan.Offset == nil && scan.SampleFunc == nil &&

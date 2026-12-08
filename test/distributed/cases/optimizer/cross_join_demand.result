@@ -114,5 +114,39 @@ execute cd_static;
 n
 8
 deallocate prepare cd_static;
+create snapshot cross_join_demand_snap for database cross_join_demand;
+insert into r values (16385,16385);
+select count(*) as n from (select r.id from r{snapshot='cross_join_demand_snap'} cross join t limit 8) x;
+n
+8
+explain phyplan analyze select count(*) as n from (select r.id from r{snapshot='cross_join_demand_snap'} cross join t limit 8) x;
+-- @regex("(?i)hash build .*InRows:[0-9]{3,} ", true)
+TP QUERY PHYPLAN
+select r.id, b.v from r{snapshot='cross_join_demand_snap'} cross join (select v from d where id=1) b order by r.id desc limit 2;
+id    v
+16384    10
+16383    10
+explain phyplan analyze select r.id, b.v from r{snapshot='cross_join_demand_snap'} cross join (select v from d where id=1) b order by r.id desc limit 2;
+-- @regex("(?i)product .*OutRows:[0-9]{3,} ", true)
+TP QUERY PHYPLAN
+drop snapshot cross_join_demand_snap;
+create table u (id bigint primary key);
+create table v (id bigint primary key);
+insert into u values (1),(2),(8),(9);
+insert into v values (1),(2),(8),(9);
+explain phyplan analyze delete u,v from u join v on u.id=v.id join (select count(*) as n from (select r.id from r cross join t limit 8) x) s on u.id=s.n;
+-- @regex("(?i)hash build .*InRows:[0-9]{3,} ", true)
+TP QUERY PHYPLAN
+delete u,v from u join v on u.id=v.id join (select count(*) as n from (select r.id from r cross join t limit 8) x) s on u.id=s.n;
+explain phyplan analyze delete u,v from u join v on u.id=v.id join (select r.id from r cross join (select v from d where id=1) b order by r.id limit 2) s on u.id=s.id;
+-- @regex("(?i)product .*OutRows:[0-9]{3,} ", true)
+TP QUERY PHYPLAN
+delete u,v from u join v on u.id=v.id join (select r.id from r cross join (select v from d where id=1) b order by r.id limit 2) s on u.id=s.id;
+select id from u order by id;
+id
+9
+select id from v order by id;
+id
+9
 set max_dop = @saved_cross_join_dop;
 drop database cross_join_demand;

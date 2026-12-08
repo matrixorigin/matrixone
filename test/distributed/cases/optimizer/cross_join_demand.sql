@@ -65,5 +65,28 @@ prepare cd_static from 'select count(*) as n from (select r.id from r cross join
 execute cd_static;
 execute cd_static;
 deallocate prepare cd_static;
+-- Both optimizations preserve the historical scan, even when only one input uses a snapshot.
+create snapshot cross_join_demand_snap for database cross_join_demand;
+insert into r values (16385,16385);
+select count(*) as n from (select r.id from r{snapshot='cross_join_demand_snap'} cross join t limit 8) x;
+-- @regex("(?i)hash build .*InRows:[0-9]{3,} ", true)
+explain phyplan analyze select count(*) as n from (select r.id from r{snapshot='cross_join_demand_snap'} cross join t limit 8) x;
+select r.id, b.v from r{snapshot='cross_join_demand_snap'} cross join (select v from d where id=1) b order by r.id desc limit 2;
+-- @regex("(?i)product .*OutRows:[0-9]{3,} ", true)
+explain phyplan analyze select r.id, b.v from r{snapshot='cross_join_demand_snap'} cross join (select v from d where id=1) b order by r.id desc limit 2;
+drop snapshot cross_join_demand_snap;
+-- Legacy multi-target DELETE plans its derived SELECTs before attaching the write steps.
+create table u (id bigint primary key);
+create table v (id bigint primary key);
+insert into u values (1),(2),(8),(9);
+insert into v values (1),(2),(8),(9);
+-- @regex("(?i)hash build .*InRows:[0-9]{3,} ", true)
+explain phyplan analyze delete u,v from u join v on u.id=v.id join (select count(*) as n from (select r.id from r cross join t limit 8) x) s on u.id=s.n;
+delete u,v from u join v on u.id=v.id join (select count(*) as n from (select r.id from r cross join t limit 8) x) s on u.id=s.n;
+-- @regex("(?i)product .*OutRows:[0-9]{3,} ", true)
+explain phyplan analyze delete u,v from u join v on u.id=v.id join (select r.id from r cross join (select v from d where id=1) b order by r.id limit 2) s on u.id=s.id;
+delete u,v from u join v on u.id=v.id join (select r.id from r cross join (select v from d where id=1) b order by r.id limit 2) s on u.id=s.id;
+select id from u order by id;
+select id from v order by id;
 set max_dop = @saved_cross_join_dop;
 drop database cross_join_demand;
