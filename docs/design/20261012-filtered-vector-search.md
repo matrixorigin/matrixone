@@ -286,10 +286,12 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   membership producer scan applies every filter, those the index search evaluates included, so
   the key set holds only rows that pass all of them. A membership set of 100 keys or fewer
   (`exactPkFilterThreshold`) scans those keys in every list.
-- `pre`, `post` and the default mode search one round of `nprobe` lists. With filters only on
-  INCLUDE columns and the primary key, `pre` and `iterative` select the entries that pass them
-  once, as `20261207-ivfflat-include-filter-selection.md` describes, and search that selection;
-  `iterative` rounds extend their lists until they hold the round's row limit.
+- `pre`, `post` and the default mode search one round of `nprobe` lists. With a filter, `pre`
+  and `iterative` select once the entries that pass the filters on INCLUDE columns and the
+  primary key and, when the membership set is exact, whose key it holds, as
+  `20261207-ivfflat-include-filter-selection.md` describes, and search that selection;
+  `iterative` rounds extend their lists until they hold the round's row limit. A bloom
+  membership is applied while the probed lists are scanned, without a selection.
 - `auto`: one search; no `ADAPTIVE_TOP` is built:
   - no filter but `v IS NOT NULL` and distance ranges on the sort's distance function, which the
     index search applies: `post`;
@@ -307,7 +309,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:
     fewer than `LIMIT × 2` rows in the table or estimated to pass the filters (`s` × the table's
     rows), `force`; otherwise `iterative`. `auto` never runs `post` for a query with
-    a filter.
+    a filter. The `iterative` search then decides at run time as above, counting the entries
+    that pass the filters on INCLUDE columns and the primary key and whose key the exact
+    membership set holds; with a bloom membership it runs the index rounds without counting.
 
   A query without a `BY RANK` option runs `auto` while `enable_vector_auto_mode_by_default`
   is on (the default). For filters on other columns the estimate decides speed, not the rows:

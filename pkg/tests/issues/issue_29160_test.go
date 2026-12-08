@@ -81,9 +81,12 @@ func TestIssue29160PersistedMembershipPrefix(t *testing.T) {
 		require.Len(t, match, 3)
 		before, err := strconv.Atoi(match[1])
 		require.NoError(t, err)
-		after, err := strconv.Atoi(match[2])
+		require.Positive(t, before)
+		// The selection keeps the entries whose key is in the membership.
+		match = regexp.MustCompile(`selection_rows=(\d+)`).FindStringSubmatch(text)
+		require.Len(t, match, 2)
+		selected, err := strconv.Atoi(match[1])
 		require.NoError(t, err)
-		require.Positive(t, after)
-		require.Greater(t, before, after)
+		require.Equal(t, 2, selected)
 	})
 }

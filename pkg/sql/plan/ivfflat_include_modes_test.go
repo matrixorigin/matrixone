@@ -1048,6 +1048,15 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				} else {
 					require.Zero(t, opts.CandidateFactor)
 				}
+			} else if tc.filter == "note" && tc.want != "post" {
+				// The other filter reaches the index search as the PRE join's membership,
+				// which the search selects with once.
+				require.Empty(t, search.IndexSearchScan.PreFilters)
+				require.True(t, opts.Select)
+				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
+				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
+				require.Equal(t, int64(10000), opts.ExactRows)
+				require.Equal(t, tc.factor, opts.CandidateFactor)
 			} else {
 				require.False(t, opts.Select)
 			}

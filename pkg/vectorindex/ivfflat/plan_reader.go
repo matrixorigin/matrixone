@@ -544,7 +544,7 @@ func searchPlanReader[T types.RealNumbers](
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	var selection *vectorindex.IvfFilterSelection
-	if r.opts.Select && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+	if r.opts.Select && (len(r.req.PreFilters) > 0 || r.req.HasMembershipFilter) &&
 		(r.generation == nil || r.generation.parallelism == 1) {
 		selection = &vectorindex.IvfFilterSelection{
 			ExtendLists:     r.opts.ExtendLists,

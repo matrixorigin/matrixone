@@ -608,7 +608,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		if err != nil {
 			return nodeID, err
 		}
-		autoDecideExact = auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns)
+		autoDecideExact = auto == "iterative"
 		switch auto {
 		case "force":
 			builder.forceAdaptiveVectorRegion(vecCtx)
@@ -763,9 +763,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	// pre and iterative searches whose filters all run in the index search select the
-	// entries that pass them once; iterative rounds extend their lists to the row limit.
-	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
+	// pre and iterative searches with a filter select once the entries that pass the
+	// filters the index search runs and whose key is in the PRE join's membership;
+	// iterative rounds extend their lists to the row limit.
+	if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || vecCtx.hasMembership || len(decisionFilters) > 0) {
 		scanOptions.Select = true
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact

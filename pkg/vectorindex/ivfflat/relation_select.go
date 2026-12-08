@@ -466,6 +466,13 @@ func (sel *relationSelection) ReadRows(
 	return out, nil
 }
 
+// removeSelectionRows removes rows from the selected rows of the scan's execution stats.
+func (sel *relationSelection) removeSelectionRows(rows uint64) {
+	if stats := sel.scanner.executionStats; stats != nil {
+		stats.SelectionRows -= min(rows, stats.SelectionRows)
+	}
+}
+
 // recordSearch adds one search over the selection to the scan's execution stats.
 func (sel *relationSelection) recordSearch(search selectionSearch) {
 	stats := sel.scanner.executionStats

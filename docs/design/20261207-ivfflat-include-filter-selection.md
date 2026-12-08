@@ -20,10 +20,19 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 
 ## Scope
 
-- IVF-Flat searches whose filters read only INCLUDE columns and the primary key: `auto`, the
-  default (no `BY RANK` option), `pre` and `iterative`. Only `auto` and the default choose
-  between the exact and the index search.
-- Other filters keep the plan-time path of `20261012-filtered-vector-search.md`.
+- IVF-Flat searches with a filter: `auto`, the default (no `BY RANK` option), `pre` and
+  `iterative`. Only `auto` and the default choose between the exact and the index search.
+- Filters on INCLUDE columns and the primary key are evaluated on the entries table. Other
+  filters (and joins or subqueries that restrict the rows) reach step 1 as the membership set
+  of the PRE plan (`20261012-filtered-vector-search.md`): the keys of the base-table rows that
+  pass them.
+- Only an exact membership reaches step 1. A bloom membership (a provider-row query vector, or
+  an exact set refused by memory admission) keeps the path of
+  `20261012-filtered-vector-search.md`: it is applied while the probed lists are scanned, and
+  no selection, count or exact decision is made.
+- The planner's `auto` choice for other filters is unchanged (`force` on a small estimate,
+  otherwise `iterative`); the `iterative` search it chooses now counts at run time and
+  decides as below.
 
 ## Decisions
 
@@ -51,6 +60,11 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
   entries costs about 2 ms more than the index search and returns every nearest row.
 - 2026-12-08: step 2 extends a round's lists until they hold `ivf_candidate_factor` (default 4) ×
   the round's row limit of passing rows, so the round scores more candidates than it returns.
+- 2026-12-08: step 1 also applies an exact membership set: an entry is selected when it passes
+  the filters on INCLUDE columns and the primary key and its key is in the set. The count, the
+  exact decision and the list extension use that combined result. A bloom membership is not
+  selected: its false positives would inflate the count and fill the exact search's top-k with
+  rows the PRE join removes.
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
   its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
   filter, `auto` runs the index search over the selection or the exact search, never `post`.
@@ -60,9 +74,11 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 ### Stage 1: the selection (complete, with a barrier)
 
 The entries table's current index version is scanned in parallel over blocks, and the filter is
-evaluated. The scan splits its ranges into the in-memory part and the persisted blocks:
+evaluated. With an exact membership set, the primary keys of the rows that pass the filter (every
+row of the version when there is no other filter) are tested against it, and only the rows whose
+key it holds pass. The scan splits its ranges into the in-memory part and the persisted blocks:
 - **persisted blocks** are read by several readers, which read the filter's columns, then only
-  the centroid id of the passing rows. The block reader hands each block's passing rows to the
+  the centroid id, and with a membership the primary key, of the passing rows. The block reader hands each block's passing rows to the
   selection as their offsets in the block (`ReaderFilterRequest.SelectedRows`) and builds no row
   id column; a reader that does not do so returns the row id, which gives the same block and
   offset. Neither the vector column nor the INCLUDE columns the filter does not read are read.
@@ -165,7 +181,7 @@ scan runs.
 
 ## Invariants
 
-- The filter is evaluated once per statement.
+- The filter, and the membership test, are evaluated once per statement.
 - The count is exact at the query's snapshot, including the transaction's own writes up to the
   statement.
 - The exact search returns the same rows as `mode=force` over the index's data. With
@@ -179,8 +195,8 @@ scan runs.
   fresh read of the ranges can show a different physical layout for the same snapshot, for
   example rows flushed in between.
 - **Same CN:** stage 2 runs on the CN that ran stage 1. Unflushed data stays on the local CN.
-- **Partitioned searches:** a search split across CNs builds one selection per CN, over the
-  stored objects of that CN's partition and, on the CN that owns them, the unflushed rows. Each
+- **Partitioned searches:** a search split across CNs builds one selection per CN, with the
+  membership that CN receives, over the stored objects of that CN's partition and, on the CN that owns them, the unflushed rows. Each
   CN chooses its lists, decides exact or index, and runs its rounds from its own counts; the
   CNs' top-k are merged as for any partitioned search.
 - **Statement length:** stage 2 relies on stage 1's objects not being deleted. A retired object's

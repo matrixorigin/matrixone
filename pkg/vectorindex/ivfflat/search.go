@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -663,10 +664,16 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			// an absent filter and scan the index unrestricted.
 			return []any{}, []float64{}, nil
 		}
+		// Only an exact membership is selected with the filters; an inexact one is applied
+		// while the probed lists are scanned.
+		var membership docfilter.MembershipFilter
+		if sqlproc != nil && sqlproc.IvfHasMembershipFilter && exactStorageMembership(sqlproc) {
+			membership = sqlproc.IvfMembershipFilterObject
+		}
 		if auto := rt.FilterSelection; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
-			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
+			(!sqlproc.IvfHasMembershipFilter || membership != nil) && (len(rt.PushdownFilters) > 0 || membership != nil) {
 			auto.Decided = true
-			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
+			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters, membership)
 			if selectErr != nil {
 				return nil, nil, selectErr
 			}

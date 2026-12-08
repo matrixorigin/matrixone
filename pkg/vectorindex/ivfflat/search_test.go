@@ -19,6 +19,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -725,15 +726,30 @@ type selectingScanner struct {
 	topReads int
 	closed   bool
 	searches [][4]uint64
+	// members, when not nil, is the primary keys a search may read.
+	members map[int64]bool
+	// scans, when not nil, records the ScanRelation requests, which return no rows.
+	scans *[]sqlexec.RelationScanRequest
+	// nonMembers is the rows removeSelectionRows removed.
+	nonMembers uint64
 }
+
+func (s *selectingScanner) removeSelectionRows(rows uint64) { s.nonMembers += rows }
 
 func (s *selectingScanner) recordSearch(search selectionSearch) {
 	s.searches = append(s.searches, [4]uint64{search.selectedRows, search.blocksRead, search.rowsScored, search.outputRows})
 }
 
-func (s *selectingScanner) ScanRelation(sqlexec.RelationScanRequest) (executor.Result, error) {
-	s.t.Fatal("the selection search must not scan the relation")
-	return executor.Result{}, nil
+func (s *selectingScanner) ScanRelation(req sqlexec.RelationScanRequest) (executor.Result, error) {
+	if s.scans == nil {
+		s.t.Fatal("the selection search must not scan the relation")
+		return executor.Result{}, nil
+	}
+	*s.scans = append(*s.scans, req)
+	if req.FilterHint.BF != nil {
+		req.FilterHint.BF.Free()
+	}
+	return executor.Result{Mp: s.mp}, nil
 }
 
 func (s *selectingScanner) appendEntry(bat *batch.Batch, columns []string, e selectEntry, rowID types.Rowid) {
@@ -840,6 +856,9 @@ func (s *selectingScanner) ReadRows(block *objectio.BlockInfo, columns []string,
 		for it := rows.Iterator(); it.HasNext(); {
 			offset := it.Next()
 			require.True(s.t, s.blocks[b][offset].pass, "read a row that does not pass the filters")
+			if s.members != nil {
+				require.True(s.t, s.members[s.blocks[b][offset].pk], "read a row whose key the membership does not hold")
+			}
 			offsets = append(offsets, offset)
 		}
 		bat := s.newBatch(columns)
@@ -1095,7 +1114,7 @@ func TestIvfflatSelectionChargesListCounts(t *testing.T) {
 			filter, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
 			require.NoError(t, err)
 			idx := &IvfflatSearchIndex[float32]{Version: 9}
-			sel, ok, err := idx.selectEntries(sqlproc, vectorindex.IndexTableConfig{IncludeColumns: []string{"category"}, ThreadsSearch: 1}, 9, []*plan.Expr{filter})
+			sel, ok, err := idx.selectEntries(sqlproc, vectorindex.IndexTableConfig{IncludeColumns: []string{"category"}, ThreadsSearch: 1}, 9, []*plan.Expr{filter}, nil)
 			require.NoError(t, err)
 			require.True(t, ok)
 			defer sel.Close()
@@ -1252,4 +1271,311 @@ func TestBlockSelectColumnsReadOnlyTheBlockAndFilterColumns(t *testing.T) {
 	got, _, err = blockSelectColumns(sqlexec.RelationSelectRequest{Columns: columns, Filter: filter})
 	require.NoError(t, err)
 	require.Equal(t, append(append([]string{}, columns...), catalog.Row_ID), got)
+}
+
+// countingMembership is a membership that counts its live references.
+type countingMembership struct {
+	docfilter.MembershipFilter
+	refs *atomic.Int64
+}
+
+func (m *countingMembership) Share() docfilter.MembershipFilter {
+	inner := m.MembershipFilter.Share()
+	if inner == nil {
+		return nil
+	}
+	m.refs.Add(1)
+	return &countingMembership{MembershipFilter: inner, refs: m.refs}
+}
+
+func (m *countingMembership) Free() {
+	m.refs.Add(-1)
+	m.MembershipFilter.Free()
+}
+
+func newTestMembership(t *testing.T, mp *mpool.MPool, bloom bool, keys ...int64) docfilter.MembershipFilter {
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	for _, key := range keys {
+		require.NoError(t, vector.AppendFixed(v, key, false, mp))
+	}
+	if bloom {
+		m, err := docfilter.NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(keys)), nil)
+		require.NoError(t, err)
+		return m
+	}
+	data, err := docfilter.Build(v)
+	require.NoError(t, err)
+	m, err := docfilter.New(data)
+	require.NoError(t, err)
+	return m
+}
+
+// Step 1 tests the primary keys of the entries that pass the filters against the
+// membership, persisted and in memory, and the count, the exact decision and the search
+// run over the entries that pass both.
+func TestIvfflatSelectionWithMembership(t *testing.T) {
+	entry := func(centroid, pk int64, x float32, pass bool) selectEntry {
+		return selectEntry{centroid: centroid, pk: pk, vec: []float32{x, 0}, pass: pass}
+	}
+	blocks := [][]selectEntry{
+		{entry(10, 1, 1.1, true), entry(10, 2, 2, false), entry(10, 3, 3, true),
+			entry(20, 4, 4, true), entry(20, 5, 5, false), entry(20, 6, 6, true)},
+		{entry(30, 7, 0.5, true), entry(10, 8, 1, true), entry(30, 9, 1.5, false), entry(10, 10, 2, true)},
+	}
+	memory := []selectEntry{entry(20, 11, 0.1, true), entry(40, 12, 0.2, true)}
+	allPass := func(in [][]selectEntry) [][]selectEntry {
+		out := make([][]selectEntry, len(in))
+		for b := range in {
+			out[b] = append([]selectEntry(nil), in[b]...)
+			for i := range out[b] {
+				out[b][i].pass = true
+			}
+		}
+		return out
+	}
+	k := func(ids ...int64) []any {
+		out := make([]any, len(ids))
+		for i, id := range ids {
+			out[i] = id
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name    string
+		blocks  [][]selectEntry
+		memory  []selectEntry
+		filter  bool    // a covered filter, which passes the entries marked pass
+		members []int64 // the membership's keys
+		// count is the membership's key count; above exactPkFilterThreshold the search
+		// does not scan every list for it.
+		count   uint64
+		ranked  []int64
+		rowsMax uint64 // ExactRows
+		limit   uint
+		keys    []any
+		counted uint64
+		exact   bool
+	}{
+		{"membership only", allPass(blocks), allPass([][]selectEntry{memory})[0], false,
+			[]int64{1, 2, 8, 9, 11, 99}, 200, []int64{10, 20, 30, 40}, 100, 10,
+			k(11, 8, 1, 9, 2), 5, true},
+		{"filters and membership", blocks, memory, true,
+			[]int64{1, 2, 3, 8, 9, 12, 99}, 200, []int64{10, 20, 30, 40}, 100, 10,
+			k(12, 8, 1, 3), 4, true},
+		{"keys absent from the entries", blocks, memory, true,
+			[]int64{100, 101}, 200, []int64{10, 20, 30, 40}, 100, 10,
+			[]any{}, 0, false},
+		// Two entries pass both: within vector_auto_exact_rows 2 the search is exact.
+		{"the combined count decides exact", blocks, memory, true,
+			[]int64{1, 7}, 200, []int64{30, 10, 20, 40}, 2, 1,
+			k(7), 2, true},
+		// The same with vector_auto_exact_rows 1: list 30 holds the limit, one block.
+		{"the combined count decides the index search", blocks, memory, true,
+			[]int64{1, 7}, 200, []int64{30, 10, 20, 40}, 1, 1,
+			k(7), 2, false},
+	} {
+		for _, threads := range []int64{1, 2} {
+			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
+				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+				admission := &generationAdmission{}
+				setTestMemoryAdmission(t, proc.GetService(), admission)
+				refs := &atomic.Int64{}
+				refs.Store(1)
+				membership := &countingMembership{MembershipFilter: newTestMembership(t, proc.Mp(), false, tc.members...), refs: refs}
+				scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: tc.blocks, memory: tc.memory,
+					members: make(map[int64]bool, len(tc.members))}
+				for _, key := range tc.members {
+					scanner.members[key] = true
+				}
+				sqlproc := sqlexec.NewSqlProcess(proc)
+				sqlproc.RelationScanner = scanner
+				sqlproc.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}}}
+				sqlproc.IvfHasMembershipFilter = true
+				sqlproc.IvfMembershipFilterObject = membership
+				sqlproc.IvfMembershipCount = tc.count
+				var filters []*plan.Expr
+				if tc.filter {
+					include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+					require.NoError(t, err)
+					filters = []*plan.Expr{include}
+				}
+				idxcfg := vectorindex.IndexConfig{}
+				idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+				idxcfg.Ivfflat.Version = 9
+				idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+				tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1",
+					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
+				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: tc.ranked}
+				auto := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1,
+					DecideExact: true, ExactRows: tc.rowsMax}
+				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+				keys, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
+					PushdownFilters: filters, FilterSelection: auto,
+				}, 1)
+				require.NoError(t, err)
+				require.Equal(t, tc.keys, keys)
+				require.Equal(t, tc.counted, auto.Count)
+				require.Equal(t, tc.exact, auto.Exact)
+				require.True(t, auto.Counted)
+				passing := uint64(0)
+				for _, entries := range append(append([][]selectEntry{}, tc.blocks...), tc.memory) {
+					for _, e := range entries {
+						if e.pass {
+							passing++
+						}
+					}
+				}
+				require.Equal(t, passing-tc.counted, scanner.nonMembers)
+				require.Len(t, scanner.requests, 1)
+				require.Equal(t, []string{catalog.SystemSI_IVFFLAT_TblCol_Entries_id, catalog.SystemSI_IVFFLAT_TblCol_Entries_pk},
+					scanner.requests[0].BlockColumns)
+				if tc.counted == 0 {
+					require.Zero(t, scanner.reads)
+				}
+				require.Equal(t, int64(1), refs.Load(), "every share of the membership is released")
+				auto.Release()
+				require.Zero(t, admission.held)
+				membership.Free()
+				require.Zero(t, refs.Load())
+			})
+		}
+	}
+}
+
+// A bloom membership, with or without filters, is not selected: the search scans its
+// probed lists with the membership as the storage hint.
+func TestIvfflatSelectionSkipsBloomMembership(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("filters=%v", filtered), func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			refs := &atomic.Int64{}
+			refs.Store(1)
+			membership := &countingMembership{MembershipFilter: newTestMembership(t, proc.Mp(), true, 1, 8, 12), refs: refs}
+			require.False(t, membership.Exact())
+			var scans []sqlexec.RelationScanRequest
+			scanner := &selectingScanner{t: t, mp: proc.Mp(), scans: &scans,
+				blocks: [][]selectEntry{{{centroid: 10, pk: 1, vec: []float32{1, 0}, pass: true}}}}
+			sqlproc := sqlexec.NewSqlProcess(proc)
+			sqlproc.RelationScanner = scanner
+			sqlproc.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}}}
+			sqlproc.IvfHasMembershipFilter = true
+			sqlproc.IvfMembershipFilterObject = membership
+			sqlproc.IvfMembershipCount = 200
+			var filters []*plan.Expr
+			if filtered {
+				include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+				require.NoError(t, err)
+				filters = []*plan.Expr{include}
+			}
+			idxcfg := vectorindex.IndexConfig{}
+			idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+			idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+			tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1",
+				IncludeColumns: []string{"category"}, ThreadsSearch: 1}
+			auto := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1, DecideExact: true}
+			defer auto.Release()
+			idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+			_, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+				Limit: 1, Probe: 1, SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20}},
+				IvfRoutePrepared: true, PushdownFilters: filters, FilterSelection: auto,
+			}, 1)
+			require.NoError(t, err)
+			require.Empty(t, scanner.requests)
+			require.False(t, auto.Counted)
+			require.Len(t, scans, 1)
+			require.NotNil(t, scans[0].FilterHint.BF)
+			require.Equal(t, int64(1), refs.Load(), "every share of the membership is released")
+			membership.Free()
+			require.Zero(t, refs.Load())
+		})
+	}
+}
+
+// An empty membership returns no rows and selects nothing.
+func TestIvfflatSelectionEmptyMembership(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: [][]selectEntry{{{centroid: 10, pk: 1, vec: []float32{1, 0}, pass: true}}}}
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.RelationScanner = scanner
+	sqlproc.IndexReaderParam = &plan.IndexReaderParam{}
+	sqlproc.IvfHasMembershipFilter = true
+	idxcfg := vectorindex.IndexConfig{}
+	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+	auto := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1, DecideExact: true}
+	defer auto.Release()
+	idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+	keys, _, err := idx.Search(sqlproc, idxcfg, vectorindex.IndexTableConfig{ThreadsSearch: 1}, []float32{0, 0}, vectorindex.RuntimeConfig{
+		Limit: 1, Probe: 1, SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10}},
+		IvfRoutePrepared: true, FilterSelection: auto,
+	}, 1)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+	require.Empty(t, scanner.requests)
+}
+
+// BenchmarkSelectionMembershipTest compares testing the primary keys of a whole block
+// and keeping the rows that also pass the filters (whole) with gathering the keys of
+// the rows that pass the filters and testing those (passing).
+func BenchmarkSelectionMembershipTest(b *testing.B) {
+	mp := mpool.MustNewZero()
+	const rows = objectio.BlockMaxRows
+	keys := vector.NewVec(types.T_int64.ToType(), mp)
+	defer keys.Free(mp)
+	members := vector.NewVec(types.T_int64.ToType(), mp)
+	defer members.Free(mp)
+	for i := 0; i < rows; i++ {
+		_ = vector.AppendFixed(keys, int64(i*7), false, mp)
+		if i%2 == 0 {
+			_ = vector.AppendFixed(members, int64(i*7), false, mp)
+		}
+	}
+	data, err := docfilter.Build(members)
+	require.NoError(b, err)
+	membership, err := docfilter.New(data)
+	require.NoError(b, err)
+	defer membership.Free()
+	for _, percent := range []int{1, 10, 50, 100} {
+		var passing bitmap.Bitmap
+		passing.InitWithSize(rows, mp)
+		var sels []int64
+		for i := 0; i < rows; i++ {
+			if i*percent/100 != (i+1)*percent/100 {
+				passing.Add(uint64(i))
+				sels = append(sels, int64(i))
+			}
+		}
+		b.Run(fmt.Sprintf("whole/%d%%", percent), func(b *testing.B) {
+			var kept bitmap.Bitmap
+			kept.InitWithSize(rows, mp)
+			defer kept.Free()
+			for n := 0; n < b.N; n++ {
+				kept.Clear()
+				for i, in := range membership.TestVector(keys, nil) {
+					if in != 0 {
+						kept.Add(uint64(i))
+					}
+				}
+				kept.And(&passing)
+			}
+		})
+		b.Run(fmt.Sprintf("passing/%d%%", percent), func(b *testing.B) {
+			gathered := vector.NewVec(types.T_int64.ToType(), mp)
+			defer gathered.Free(mp)
+			var kept []int64
+			for n := 0; n < b.N; n++ {
+				gathered.CleanOnlyData()
+				if err := gathered.Union(keys, sels, mp); err != nil {
+					b.Fatal(err)
+				}
+				kept, _, err = memberRows(membership, gathered, kept[:0])
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		passing.Free()
+	}
 }
