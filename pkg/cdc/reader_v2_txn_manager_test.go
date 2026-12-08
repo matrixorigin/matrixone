@@ -212,6 +212,8 @@ type mockWatermarkUpdater struct {
 	updateOwnerFence       *OwnerFence
 	updateSourceGeneration uint64
 	getFromCacheErr        error
+
+	onPublish func()
 }
 
 func newMockWatermarkUpdater() *mockWatermarkUpdater {
@@ -256,6 +258,9 @@ func (m *mockWatermarkUpdater) UpdateWatermarkOnly(ctx context.Context, key *Wat
 	m.updateOwnerFence, _ = ctx.Value(watermarkOwnerFenceContextKey{}).(*OwnerFence)
 	m.updateSourceGeneration, _ = ctx.Value(watermarkSourceTableIDContextKey{}).(uint64)
 	m.watermarks[m.keyString(key)] = *watermark
+	if m.onPublish != nil {
+		m.onPublish()
+	}
 	return nil
 }
 
