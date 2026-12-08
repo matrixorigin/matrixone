@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -172,6 +173,16 @@ func testCreatePublicationExplicitTargetLockScope(t *testing.T, c Cluster) {
 		}
 		f.exec(f.left, "drop publication pub_recheck")
 		f.exec(f.left, "create table pub_new_src.t (id int primary key)")
+		// The in-flight CREATE refreshes its snapshot from the reader's
+		// applied logtail. Ensure both DDL commits are visible before it
+		// validates the source and checks the publication again.
+		writer, err := c.GetCNService(0)
+		require.NoError(t, err)
+		committedAt := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		require.False(t, committedAt.IsEmpty())
+		appliedAt, err := cn.RawService().(cnservice.Service).GetTxnClient().WaitLogTailAppliedAt(f.ctx, committedAt)
+		require.NoError(t, err)
+		require.True(t, committedAt.Less(appliedAt))
 		release()
 
 		err = <-publishing
