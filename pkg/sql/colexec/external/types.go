@@ -561,7 +561,7 @@ type ParquetHandler struct {
 	budgetColIndices []int
 	// Iceberg optional columns added after an older data file was written are
 	// materialized as NULL when the file has no matching field id.
-	icebergNullFill []bool
+	missingColumnNullFill []bool
 
 	// for nested types support
 	hasNestedCols    bool
