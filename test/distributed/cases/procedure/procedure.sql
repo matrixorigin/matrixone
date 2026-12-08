@@ -74,6 +74,67 @@ call test_loop();
 drop procedure test_loop;
 
 -- @case
+-- @desc:LEAVE with an optional END LOOP label
+-- @label:bvt
+create procedure test_loop_leave() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave();
+drop procedure test_loop_leave;
+create procedure test_loop_leave_if() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop; select i as iterations; end';
+call test_loop_leave_if();
+drop procedure test_loop_leave_if;
+create procedure test_loop_leave_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_leave_labeled();
+drop procedure test_loop_leave_labeled;
+create procedure test_loop_leave_if_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop outer_label; select i as iterations; end';
+call test_loop_leave_if_labeled();
+drop procedure test_loop_leave_if_labeled;
+create procedure test_loop_leave_block() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin leave outer_label; end; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave_block();
+drop procedure test_loop_leave_block;
+create procedure test_loop_leave_block_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin leave outer_label; end; set i = i + 10; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_leave_block_labeled();
+drop procedure test_loop_leave_block_labeled;
+create procedure test_loop_iterate_block() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin if i < 2 then iterate outer_label; end if; end; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_iterate_block();
+drop procedure test_loop_iterate_block;
+create procedure test_loop_case_leave() 'begin declare i int default 0; outer_label: loop set i = i + 1; case 1 when 1 then leave OUTER_LABEL; end case; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_case_leave();
+drop procedure test_loop_case_leave;
+create procedure test_loop_case_iterate() 'begin declare i int default 0; outer_label: loop set i = i + 1; case i when 2 then leave outer_label; else iterate outer_label; end case; set i = i + 10; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_case_iterate();
+drop procedure test_loop_case_iterate;
+create procedure test_loop_leave_outer() 'begin declare i int default 0; outer_label: loop set i = i + 1; inner_label: loop leave outer_label; end loop; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave_outer();
+drop procedure test_loop_leave_outer;
+create procedure test_loop_leave_through_repeat() 'begin declare i int default 0; outer_label: loop repeat set i = i + 1; if i = 1 then leave outer_label; end if; until i >= 2 end repeat; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave_through_repeat();
+drop procedure test_loop_leave_through_repeat;
+create procedure test_repeat_leave_block() 'begin declare i int default 0; declare stop_flag int default 0; label1: repeat set i = i + 1; begin leave label1; set stop_flag = 1; end; until stop_flag = 1 or i = 2 end repeat label1; select i as iterations; end';
+call test_repeat_leave_block();
+drop procedure test_repeat_leave_block;
+create procedure test_repeat_iterate() 'begin declare i int default 0; label1: repeat set i = i + 1; if i = 1 then iterate label1; end if; until i >= 1 end repeat label1; select i as iterations; end';
+call test_repeat_iterate();
+drop procedure test_repeat_iterate;
+create procedure test_while_iterate() 'begin declare i int default 0; label1: while i < 2 do set i = i + 1; iterate label1; set i = i + 10; end while label1; select i as iterations; end';
+call test_while_iterate();
+drop procedure test_while_iterate;
+create procedure test_loop_leave_missing() 'begin outer_label: loop leave missing_label; end loop; select 1 as iterations; end';
+call test_loop_leave_missing();
+drop procedure test_loop_leave_missing;
+create procedure test_loop_iterate_missing() 'begin declare i int default 0; outer_label: loop set i = i + 1; if i = 1 then iterate missing_label; end if; leave outer_label; end loop; select i as iterations; end';
+call test_loop_iterate_missing();
+drop procedure test_loop_iterate_missing;
+create procedure test_loop_leave_distinct_label() 'begin s: loop leave ſ; end loop; select 1 as iterations; end';
+call test_loop_leave_distinct_label();
+drop procedure test_loop_leave_distinct_label;
+create procedure test_loop_iterate_distinct_label() 'begin declare i int default 0; s: loop set i = i + 1; if i = 1 then iterate ſ; end if; leave s; end loop; select i as iterations; end';
+call test_loop_iterate_distinct_label();
+drop procedure test_loop_iterate_distinct_label;
+create procedure test_loop_label_case() 'begin declare i int default 0; s: loop set i = i + 1; if i = 1 then iterate S; end if; leave S; end loop; select i as iterations; end';
+call test_loop_label_case();
+drop procedure test_loop_label_case;
+
+-- @case
 -- @desc:test inner scope variable access
 -- @label:bvt
 drop procedure if exists test_var_access;
