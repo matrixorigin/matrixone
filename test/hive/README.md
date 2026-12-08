@@ -48,3 +48,17 @@ registers the existing orphan file as `north`. Query an already-bound MO alias
 after add and expect `(33, north)` in addition to the baseline rows. Remove in a
 finally/cleanup step and verify baseline restoration. This tests metadata refresh
 without relying on TTL sleeps.
+
+For schema evolution and failure handling, run the same Spark command and S3
+jars with `compatibility_fixture.py LAB`, then run
+`python compatibility_sql.py LAB` with boto3 and PyMySQL installed. The latter
+test binds a loopback S3 observer for the life of the run. It checks that
+unauthorized locations cause no LIST, and deletes one fixture object after
+listing to verify that the query propagates its missing-file error. Generated
+S3 keys and metadata tables belong to a uniquely named fixture in the lab.
+
+Set `MO_HIVE_TEST_HMS_URI=thrift://127.0.0.1:19083` to include the genuine
+metastore in `go test -race -count=1 ./pkg/hive/hms`. Additionally set
+`MO_HIVE_TEST_ADMIN_URI` to the same **disposable local** service to exercise
+managed transactional ORC and non-Parquet rejection. This test creates and
+drops a unique metadata database and uses a temporary local storage directory.
