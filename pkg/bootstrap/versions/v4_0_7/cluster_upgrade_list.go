@@ -15,8 +15,6 @@
 package v4_0_7
 
 import (
-	"strings"
-
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -42,8 +40,6 @@ var clusterUpgEntries = []versions.UpgradeEntry{
 	addSQLTaskRunClaim,
 	addSQLTaskScheduleGeneration,
 	addSQLTaskRunningIndex,
-	queryPublicationColumn("scope_kind", "tinyint unsigned not null default 0", "tinyint unsigned", false, "0"),
-	queryPublicationColumn("query_definition", "text default null", "text", true, ""),
 }
 
 // EnsureViewMetadataCatalogs prepares the metadata required by CN admission.
@@ -103,26 +99,6 @@ func snapshotQuotaIndex() versions.UpgradeEntry {
 		UpgSql:    frontend.MoCatalogSysSnapshotQuotaIndexDDL,
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			return checkCatalogIndex(txn, accountID, catalog.MO_CATALOG, catalog.MO_SNAPSHOTS, "idx_snapshot_quota_target", false, "account_name", "level", "obj_id", "kind")
-		},
-	}
-}
-
-func queryPublicationColumn(name, definition, columnType string, nullable bool, defaultValue string) versions.UpgradeEntry {
-	return versions.UpgradeEntry{
-		Schema:    catalog.MO_CATALOG,
-		TableName: catalog.MO_PUBS,
-		UpgType:   versions.ADD_COLUMN,
-		UpgSql:    "alter table mo_catalog.mo_pubs add column " + name + " " + definition,
-		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
-			column, err := versions.CheckTableColumn(txn, accountID, catalog.MO_CATALOG, catalog.MO_PUBS, name)
-			if err != nil || !column.IsExits {
-				return false, err
-			}
-			if !strings.EqualFold(column.ColType, columnType) || column.Nullable != nullable ||
-				!(column.Default == defaultValue || nullable && strings.EqualFold(column.Default, "null")) {
-				return false, &IndexConflict{"incompatible mo_pubs column " + name}
-			}
-			return true, nil
 		},
 	}
 }

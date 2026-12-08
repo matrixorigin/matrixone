@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v2_0_0"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -319,7 +320,9 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 			// version. Reject that route before any catalog mutation instead of
 			// repeatedly advancing the tenant counter or hanging recovery. Once
 			// released, further catalog migrations must use a newer version.
-			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" && v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset {
+			queryPreview := v.VersionOffset == v4_0_8.QueryPublicationPreviewOffset && versions.Compare(final.Version, "4.0.8") >= 0
+			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" &&
+				v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset && !queryPreview {
 				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(
 					"catalog 4.0.7 offset %d differs from binary offset %d; 4.0.7 is frozen and further migrations require a new catalog version",
 					v.VersionOffset, v4_0_7.Handler.Metadata().VersionOffset)}

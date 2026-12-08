@@ -441,7 +441,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
 		meta := &plan.SubscriptionMeta{Name: pubName, DbName: dbName, AccountId: int32(accountId), QueryDatabaseId: dbId}
 
-		var definition *pubsub.QueryPublicationDefinition
+		var encoded []byte
 		if len(queryReplay) != 0 {
 			expected := queryReplay[0]
 			if !expected.Unavailable {
@@ -458,9 +458,14 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 					}
 				}
 			}
-			definition = expected
+			encoded, err = pubsub.MarshalQueryPublication(expected)
+			if err != nil {
+				return err
+			}
+			if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
+				return moerr.NewInvalidInput(ctx, "query publication definition is too large")
+			}
 		} else {
-			var bindErr error
 			var mode string
 			divPrecision := function.DefaultDivPrecisionIncrement
 			if owner := upstreamUserSession(back.backSes); owner != nil {
@@ -471,20 +476,17 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 					divPrecision = int32(value)
 				}
 			}
-			definition, bindErr = plan2.BuildQueryPublicationDefinition(binding, cp.Query, meta, sessionLowerCaseTableNames, mode, divPrecision)
+			definition, bindErr := plan2.BuildQueryPublicationDefinition(binding, cp.Query, meta, sessionLowerCaseTableNames, mode, divPrecision)
 			if bindErr != nil {
 				return bindErr
 			}
 			if err = lockQueryPublicationSources(ctx, bh, binding, meta, definition); err != nil {
 				return err
 			}
-		}
-		encoded, encodeErr := pubsub.MarshalQueryPublication(definition)
-		if encodeErr != nil {
-			return encodeErr
-		}
-		if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
-			return moerr.NewInvalidInput(ctx, "query publication definition is too large")
+			encoded, err = pubsub.MarshalNewQueryPublication(definition)
+			if err != nil {
+				return err
+			}
 		}
 		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
 		sql = fmt.Sprintf("%s, %d, unhex('%s'));", strings.TrimSuffix(sql, ");"),

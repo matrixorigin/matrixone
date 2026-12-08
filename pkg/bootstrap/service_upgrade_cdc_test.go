@@ -140,8 +140,10 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 		s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
 		t.Cleanup(s.stopper.Stop)
 		require.NoError(t, s.doCheckUpgrade(t.Context()))
-		require.Len(t, routes, 1)
-		require.Contains(t, routes[0], fmt.Sprintf("'%s', '%s', '4.0.7',", source.Version, v4_0_7.Handler.Metadata().Version))
+		require.Len(t, routes, 2)
+		final := s.getFinalVersionHandle().Metadata()
+		require.Contains(t, routes[0], fmt.Sprintf("'%s', '4.0.7', '%s',", source.Version, final.Version))
+		require.Contains(t, routes[1], fmt.Sprintf("'4.0.7', '%s', '%s',", final.Version, final.Version))
 	})
 }
 

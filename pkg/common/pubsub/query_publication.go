@@ -31,10 +31,14 @@ const (
 	PublicationScopeTables = iota
 	PublicationScopeQuery
 	QueryPublicationVersion = 1
-	// Bound allocation and parser work on a definition loaded from the catalog.
-	MaxQueryPublicationDefinitionBytes = 64 << 10
-	// The catalog's TEXT column stores at most 65535 bytes.
-	MaxStoredQueryPublicationDefinitionBytes = types.MaxStringSize
+	// New publications have a smaller budget than their persisted bindings.
+	MaxNewQueryPublicationDefinitionBytes = 64 << 10
+	// In stored v1 definitions, remapping the IDs and adding a restore origin
+	// can add at most 123 bytes to an empty source's 54-byte minimum. With
+	// columns, the fixed growth is at most 163 bytes, plus 78 bytes per column
+	// (minimum 35 bytes). Each source keeps one origin, and the fixed definition
+	// header leaves room for the 19-byte Unavailable marker within this budget.
+	MaxStoredQueryPublicationDefinitionBytes = 4 * MaxNewQueryPublicationDefinitionBytes
 )
 
 type QueryPublicationColumn struct {
@@ -84,19 +88,28 @@ type QueryPublicationDefinition struct {
 	Unavailable bool `json:",omitempty"`
 }
 
-// Unavailable definitions near the TEXT limit use a short key for the
-// precision to preserve both the availability marker and the frozen definition.
+// Older unavailable definitions near the TEXT limit used a short precision key.
 type queryPublicationEncoding struct {
 	*QueryPublicationDefinition
 	DivPrecisionIncrement *int32 `json:",omitempty"`
 	CompactPrecision      *int32 `json:"d,omitempty"`
 }
 
+// MarshalNewQueryPublication applies the admission budget to the frozen
+// definition before it can gain restore metadata.
+func MarshalNewQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
+	raw, err := json.Marshal(definition)
+	if err == nil && len(raw) > MaxNewQueryPublicationDefinitionBytes {
+		return nil, moerr.NewInvalidInputNoCtx("query publication definition is too large")
+	}
+	return raw, err
+}
+
 // MarshalQueryPublication preserves the exact restore origins and discards
-// optional COPY origins only when necessary to fit the catalog limit. The
-// caller handles definitions that remain oversized after this compaction.
+// optional COPY origins only when necessary to fit the persisted budget.
+// The caller handles definitions that remain oversized after compaction.
 func MarshalQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
-	raw, err := marshalQueryPublicationForCatalog(definition)
+	raw, err := json.Marshal(definition)
 	if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
 		return raw, err
 	}
@@ -110,40 +123,12 @@ func MarshalQueryPublication(definition *QueryPublicationDefinition) ([]byte, er
 		exact := *origin
 		exact.ColumnOrigins = nil
 		compact.Sources[index].RestoreOrigin = &exact
-		raw, err = marshalQueryPublicationForCatalog(&compact)
+		raw, err = json.Marshal(&compact)
 		if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
 			break
 		}
 	}
 	return raw, err
-}
-
-func marshalQueryPublicationForCatalog(d *QueryPublicationDefinition) ([]byte, error) {
-	raw, err := json.Marshal(d)
-	if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
-		return raw, err
-	}
-	if d.Unavailable {
-		return json.Marshal(queryPublicationEncoding{QueryPublicationDefinition: d, CompactPrecision: &d.DivPrecisionIncrement})
-	}
-	if len(raw) != MaxQueryPublicationDefinitionBytes {
-		return raw, nil
-	}
-	// The 64 KiB application limit is one byte wider than TEXT. At this
-	// boundary, omit zero-valued output sequences, which both old and new
-	// readers default to zero. Preserve all source column identities.
-	type outputColumn struct {
-		QueryPublicationColumn
-		Sequence uint32 `json:",omitempty"`
-	}
-	columns := make([]outputColumn, len(d.Columns))
-	for i, column := range d.Columns {
-		columns[i] = outputColumn{QueryPublicationColumn: column, Sequence: column.Sequence}
-	}
-	return json.Marshal(struct {
-		*QueryPublicationDefinition
-		Columns []outputColumn
-	}{d, columns})
 }
 
 func (c QueryPublicationColumn) MatchesSource(col *plan.ColDef) bool {
@@ -182,7 +167,7 @@ func SameQueryPublicationAuthorization(a, b *QueryPublicationDefinition) bool {
 }
 
 func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
-	if len(raw) == 0 || len(raw) > MaxQueryPublicationDefinitionBytes {
+	if len(raw) == 0 || len(raw) > MaxStoredQueryPublicationDefinitionBytes {
 		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition size")
 	}
 	d := new(QueryPublicationDefinition)

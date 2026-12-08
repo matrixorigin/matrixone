@@ -37,7 +37,7 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, d, *actual)
 
-	for _, raw := range []string{"", "{", strings.Repeat(" ", MaxQueryPublicationDefinitionBytes+1)} {
+	for _, raw := range []string{"", "{", strings.Repeat(" ", MaxStoredQueryPublicationDefinitionBytes+1)} {
 		_, err = DecodeQueryPublication(raw)
 		require.Error(t, err)
 	}
@@ -75,7 +75,51 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.Empty(t, publication.DisplayTables())
 }
 
-func TestQueryPublicationUnavailableAtCatalogLimit(t *testing.T) {
+func TestQueryPublicationNewDefinitionAdmission(t *testing.T) {
+	d := QueryPublicationDefinition{
+		Version: QueryPublicationVersion,
+		ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+		SQL:     "select t.id from t",
+		Sources: []QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []QueryPublicationColumn{{Name: "id"}},
+	}
+	base, err := json.Marshal(d)
+	require.NoError(t, err)
+	d.SQL += strings.Repeat(" ", MaxNewQueryPublicationDefinitionBytes-len(base))
+	atLimit, err := MarshalNewQueryPublication(&d)
+	require.NoError(t, err)
+	require.Len(t, atLimit, MaxNewQueryPublicationDefinitionBytes)
+	decoded, err := DecodeQueryPublication(string(atLimit))
+	require.NoError(t, err)
+	require.Equal(t, d, *decoded)
+
+	// The former TEXT writer omitted zero output sequences at this boundary.
+	// Historical rows written that way remain readable.
+	legacy := strings.Replace(string(atLimit), ",\"Sequence\":0", "", 1)
+	decoded, err = DecodeQueryPublication(legacy)
+	require.NoError(t, err)
+	require.Equal(t, d, *decoded)
+
+	d.SQL += " "
+	raw, err := MarshalNewQueryPublication(&d)
+	require.ErrorContains(t, err, "query publication definition is too large")
+	require.Nil(t, raw)
+	raw, err = MarshalQueryPublication(&d)
+	require.NoError(t, err)
+	decoded, err = DecodeQueryPublication(string(raw))
+	require.NoError(t, err)
+	require.Equal(t, d, *decoded)
+
+	// A structurally valid oversized row must still be rejected by the reader.
+	d.SQL += strings.Repeat(" ", MaxStoredQueryPublicationDefinitionBytes-len(raw)+1)
+	raw, err = json.Marshal(d)
+	require.NoError(t, err)
+	require.Len(t, raw, MaxStoredQueryPublicationDefinitionBytes+1)
+	_, err = DecodeQueryPublication(string(raw))
+	require.ErrorContains(t, err, "invalid query publication definition size")
+}
+
+func TestQueryPublicationUnavailablePreservesLargeStoredDefinition(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_int32), NotNullable: true}
 	original := QueryPublicationDefinition{
 		Version:               QueryPublicationVersion,
@@ -96,7 +140,8 @@ func TestQueryPublicationUnavailableAtCatalogLimit(t *testing.T) {
 	}
 	healthy, err := json.Marshal(original)
 	require.NoError(t, err)
-	for _, size := range []int{65516, 65517, 65518, 65535, 65536} {
+	const unavailableOverhead = len(",\"Unavailable\":true")
+	for _, size := range []int{65535, 65536, 65538, 128 << 10, MaxStoredQueryPublicationDefinitionBytes - unavailableOverhead} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
 			prior := original
 			prior.SQL += strings.Repeat(" ", size-len(healthy))
@@ -109,25 +154,14 @@ func TestQueryPublicationUnavailableAtCatalogLimit(t *testing.T) {
 
 			writtenHealthy, err := MarshalQueryPublication(loaded)
 			require.NoError(t, err)
-			require.LessOrEqual(t, len(writtenHealthy), MaxStoredQueryPublicationDefinitionBytes)
-			if size == MaxQueryPublicationDefinitionBytes {
-				var legacy QueryPublicationDefinition
-				require.NoError(t, json.Unmarshal(writtenHealthy, &legacy))
-				require.Equal(t, prior, legacy)
-			} else {
-				require.Equal(t, raw, writtenHealthy)
-			}
+			require.Equal(t, raw, writtenHealthy)
 			loaded.Unavailable = true
 
 			written, err := MarshalQueryPublication(loaded)
 			require.NoError(t, err)
-			require.LessOrEqual(t, len(written), MaxStoredQueryPublicationDefinitionBytes)
-			require.Contains(t, string(written), `"Unavailable":true`)
-			if size == 65516 {
-				require.Contains(t, string(written), `"DivPrecisionIncrement":7`)
-			} else {
-				require.Contains(t, string(written), `"d":7`)
-			}
+			require.Len(t, written, size+unavailableOverhead)
+			require.Contains(t, string(written), "\"Unavailable\":true")
+			require.Contains(t, string(written), "\"DivPrecisionIncrement\":7")
 
 			stale, err := DecodeQueryPublication(string(written))
 			require.NoError(t, err)

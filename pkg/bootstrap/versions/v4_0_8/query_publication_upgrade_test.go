@@ -1,0 +1,144 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package v4_0_8
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/stretchr/testify/require"
+)
+
+func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
+	const addScope = "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"
+	const addDefinition = "alter table mo_catalog.mo_pubs add column query_definition mediumtext default null"
+	const widenDefinition = "alter table mo_catalog.mo_pubs modify column query_definition mediumtext default null"
+	type column struct {
+		dataType, nullable, defaultValue string
+	}
+	scope := column{"TINYINT UNSIGNED", "NO", "0"}
+	text := column{"TEXT", "YES", "NULL"}
+	mediumText := column{"MEDIUMTEXT", "YES", ""}
+	readErr := errors.New("catalog read failure")
+	ddlErr := errors.New("catalog ALTER failure")
+	for _, test := range []struct {
+		name     string
+		scope    column
+		def      column
+		changes  []string
+		wrongCol string
+		readErr  error
+		ddlFails string
+	}{
+		{name: "unmodified main 4.0.7", changes: []string{addScope, addDefinition}},
+		{name: "legacy TEXT", scope: scope, def: text, changes: []string{widenDefinition}},
+		{name: "new catalog", scope: scope, def: mediumText},
+		{name: "scope column already installed", scope: scope, changes: []string{addDefinition}},
+		{name: "missing scope with definition present", def: mediumText, changes: []string{addScope}},
+		{name: "invalid scope type", scope: column{"INT", "NO", "0"}, wrongCol: "scope_kind"},
+		{name: "invalid scope nullability", scope: column{"TINYINT UNSIGNED", "YES", "0"}, wrongCol: "scope_kind"},
+		{name: "invalid scope default", scope: column{"TINYINT UNSIGNED", "NO", "1"}, wrongCol: "scope_kind"},
+		{name: "invalid definition type", def: column{"VARCHAR", "YES", "NULL"}, wrongCol: "query_definition"},
+		{name: "invalid definition nullability", def: column{"MEDIUMTEXT", "NO", "NULL"}, wrongCol: "query_definition"},
+		{name: "invalid definition default", def: column{"TEXT", "YES", "1"}, wrongCol: "query_definition"},
+		{name: "scope read fails", wrongCol: "scope_kind", readErr: readErr},
+		{name: "definition read fails", wrongCol: "query_definition", readErr: readErr},
+		{name: "scope DDL fails", ddlFails: addScope},
+		{name: "definition DDL fails", scope: scope, def: text, ddlFails: widenDefinition},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() {
+				require.Zero(t, pool.CurrNB())
+				mpool.DeleteMPool(pool)
+			})
+			current := map[string]column{"scope_kind": test.scope, "query_definition": test.def}
+			var changes []string
+			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				if strings.Contains(sql, "FROM mo_catalog.mo_columns") {
+					require.Contains(t, sql, "AND account_id = 0")
+					for name, value := range current {
+						if strings.HasSuffix(sql, "att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = '"+name+"';") {
+							if name == test.wrongCol && test.readErr != nil {
+								return executor.Result{}, test.readErr
+							}
+							if value.dataType == "" {
+								return executor.Result{}, nil
+							}
+							return queryPublicationUpgradeColumnResult(t, pool, value.dataType, value.nullable, value.defaultValue), nil
+						}
+					}
+				}
+				if sql == test.ddlFails {
+					return executor.Result{}, ddlErr
+				}
+				switch sql {
+				case addScope:
+					current["scope_kind"] = scope
+				case addDefinition, widenDefinition:
+					current["query_definition"] = mediumText
+				default:
+					t.Fatalf("unexpected SQL: %s", sql)
+				}
+				changes = append(changes, sql)
+				return executor.Result{}, nil
+			}, nil)
+			err := Handler.HandleClusterUpgrade(t.Context(), txn)
+			if test.ddlFails != "" {
+				require.ErrorIs(t, err, ddlErr)
+				require.Empty(t, changes)
+				return
+			}
+			if test.wrongCol != "" {
+				if test.readErr != nil {
+					require.ErrorIs(t, err, test.readErr)
+				} else {
+					require.ErrorContains(t, err, "incompatible mo_pubs column "+test.wrongCol)
+				}
+				require.Empty(t, changes)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.changes, changes)
+			changes = nil
+			require.NoError(t, Handler.HandleClusterUpgrade(t.Context(), txn))
+			require.Empty(t, changes)
+		})
+	}
+}
+
+func queryPublicationUpgradeColumnResult(t *testing.T, pool *mpool.MPool, dataType, nullable, defaultValue string) executor.Result {
+	t.Helper()
+	text := types.T_varchar.ToType()
+	number := types.T_int64.ToType()
+	result := executor.NewMemResult([]types.Type{
+		text, text, number, number, number, number, types.T_int32.ToType(), text, text, text,
+	}, pool)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(result, 0, []string{dataType}))
+	require.NoError(t, executor.AppendStringRows(result, 1, []string{nullable}))
+	for i := 2; i <= 5; i++ {
+		require.NoError(t, executor.AppendFixedRows(result, i, []int64{0}))
+	}
+	require.NoError(t, executor.AppendFixedRows(result, 6, []int32{1}))
+	require.NoError(t, executor.AppendStringRows(result, 7, []string{defaultValue}))
+	require.NoError(t, executor.AppendStringRows(result, 8, []string{""}))
+	require.NoError(t, executor.AppendStringRows(result, 9, []string{""}))
+	return result.GetResult()
+}
