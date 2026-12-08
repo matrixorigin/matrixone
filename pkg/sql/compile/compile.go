@@ -93,6 +93,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -2768,6 +2769,9 @@ func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternS
 		}
 		param.Tail.Fields.EscapedBy.Value = externScan.EscapedBy[0]
 	}
+	if param.HiveTable != nil || param.HiveFiles != nil {
+		return nil, moerr.NewInvalidInput(proc.Ctx, "Hive catalog metadata requires a Hive table binding")
+	}
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
 	param.Ctx = process.SQLFileAccessContext(c.proc.Ctx, c.proc)
@@ -2858,6 +2862,9 @@ func arrowParamForRollout(
 func (c *Compile) getExternalFileListAndSize(node *plan.Node, param *tree.ExternParam) (fileList []string, fileSize []int64, err error) {
 	// Hive partition tables use recursive list-and-filter discovery, not ReadDir.
 	// ReadDir requires glob patterns in filepath; Hive base paths are opaque directories.
+	if param.HiveTable != nil {
+		return c.listHiveCatalogFiles(param)
+	}
 	if param.HivePartitioning {
 		return c.getHivePartitionFileList(node, param)
 	}
@@ -3175,7 +3182,12 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 		return c.compileIcebergScanWithAccessForPlanNode(planNodeID, node, strictSqlMode, access)
 	}
 
-	param, err := c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	var param *tree.ExternParam
+	if node.ExternScan.Type == int32(plan.ExternType_EXTERNAL_TB) && node.TableDef.FeatureFlag&features.HiveExternal != 0 {
+		param, err = c.bindHiveCatalogScan(node)
+	} else {
+		param, err = c.getExternParam(c.proc, node.ExternScan, node.TableDef.Createsql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -4308,6 +4320,13 @@ func (c *Compile) compileExternScanWholeFileFanout(node *plan.Node, param *tree.
 		shard := shards[i]
 		shardParam := new(tree.ExternParam)
 		*shardParam = *param
+		if param.HiveFiles != nil {
+			var err error
+			shardParam.HiveFiles, err = shardHiveFiles(c.proc.Ctx, param.HiveFiles, shard.fileList)
+			if err != nil {
+				return nil, err
+			}
+		}
 		// Each fanout scope scans whole parquet files. Keeping Parallel=false
 		// avoids the generic parallel path's per-file offset splitting while
 		// preserving Extern.Filepath as the Hive base path for partition fills.
@@ -4371,6 +4390,11 @@ func resolvedExternParamJSON(param *tree.ExternParam) (string, error) {
 	}
 	if resolved.ScanType == tree.S3 && resolved.S3Param != nil {
 		resolved.Option = s3ParamOptions(resolved.Option, resolved.S3Param)
+	}
+	if resolved.HiveTable != nil {
+		// An older receiver rejects this format instead of reinterpreting the
+		// catalog as a path-based scan and silently reconstructing wrong values.
+		resolved.Format = tree.HiveCatalogWireFormat
 	}
 	b, err := json.Marshal(&resolved)
 	if err != nil {

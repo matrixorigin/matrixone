@@ -80,6 +80,11 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 	if err != nil {
 		return nil, err
 	}
+	if param.Extern.HiveTable != nil {
+		if err := validateHiveParquetSchema(param.Ctx, h.file.Root(), param.Extern.HiveTable); err != nil {
+			return nil, err
+		}
+	}
 	if err := h.initRowGroupSelection(param); err != nil {
 		return nil, err
 	}
@@ -454,8 +459,8 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 	if err != nil {
 		return err
 	}
-	if icebergMappings != nil {
-		h.icebergNullFill = make([]bool, len(param.Cols))
+	if icebergMappings != nil || param.Extern != nil && param.Extern.HiveTable != nil {
+		h.missingColumnNullFill = make([]bool, len(param.Cols))
 	}
 	var rowGroupChunks []parquet.ColumnChunk
 	if h.rowGroup != nil {
@@ -505,7 +510,7 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 			return err
 		}
 		if col == nil {
-			h.icebergNullFill[colIdx] = true
+			h.missingColumnNullFill[colIdx] = true
 			continue
 		}
 		h.hasPhysicalCol = true
@@ -675,6 +680,9 @@ func findParquetColumnForAttr(
 		col, err := columnLookup.find(param.Ctx, attr.ColName)
 		if err != nil {
 			return nil, err
+		}
+		if col == nil && param.Extern != nil && param.Extern.HiveTable != nil && !def.NotNull {
+			return nil, nil
 		}
 		if col == nil {
 			return nil, moerr.NewInvalidInputf(param.Ctx, "column %s not found", attr.ColName)
@@ -5524,7 +5532,7 @@ func (h *ParquetHandler) getData(bat *batch.Batch, param *ExternalParam, proc *p
 	if err != nil {
 		return err
 	}
-	return h.fillIcebergDefaultNullColumns(bat, proc)
+	return h.fillMissingNullColumns(bat, proc)
 }
 
 func (h *ParquetHandler) isFinished() bool {
@@ -5590,12 +5598,12 @@ func (h *ParquetHandler) getDataRowCountOnly(bat *batch.Batch, param *ExternalPa
 	return nil
 }
 
-func (h *ParquetHandler) fillIcebergDefaultNullColumns(bat *batch.Batch, proc *process.Process) error {
+func (h *ParquetHandler) fillMissingNullColumns(bat *batch.Batch, proc *process.Process) error {
 	rowCount := bat.RowCount()
-	if rowCount == 0 || len(h.icebergNullFill) == 0 {
+	if rowCount == 0 || len(h.missingColumnNullFill) == 0 {
 		return nil
 	}
-	for colIdx, fillNull := range h.icebergNullFill {
+	for colIdx, fillNull := range h.missingColumnNullFill {
 		if !fillNull {
 			continue
 		}
@@ -5610,7 +5618,7 @@ func (h *ParquetHandler) fillIcebergDefaultNullColumns(bat *batch.Batch, proc *p
 		}
 		if vec.Length() != rowCount {
 			return moerr.NewInternalErrorf(proc.Ctx,
-				"iceberg null-fill column %d length mismatch: vector length %d, row count %d",
+				"parquet null-fill column %d length mismatch: vector length %d, row count %d",
 				colIdx, vec.Length(), rowCount)
 		}
 	}
@@ -6124,7 +6132,7 @@ func (h *ParquetHandler) generatedBatchBytes(rows int, param *ExternalParam) uin
 	if h.icebergDMLRowOrdinalColIndex >= 0 {
 		addColumn(h.icebergDMLRowOrdinalColIndex, 0, false)
 	}
-	for colIdx, fillNull := range h.icebergNullFill {
+	for colIdx, fillNull := range h.missingColumnNullFill {
 		if fillNull {
 			addColumn(colIdx, 0, false)
 		}

@@ -1,14 +1,14 @@
 # MatrixOne 只读 Hive Catalog 设计
 
-关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。状态为设计提案。实现基线为主线 e49600ee22。
+关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22，M2 和 M3 为后续里程碑。
 
 ## 用户目标与首发范围
 
 数仓用户配置一次 Hive Metastore（HMS）和存储访问身份，就能在 MO 枚举数据库、描述表、用 SQL 查询同一批已登记分区，并与 MO 表 JOIN。首发目标为 HMS Thrift、S3 兼容对象存储、普通非事务 Hive Parquet 表，包含未分区表。路径外表继续服务无 Metastore 的目录数据。HDFS、ORC、TextFile、Glue、Kerberos、写入、Hive ACID 和视图各自需要兼容性验收。绑定时显式报告不支持的表、InputFormat、SerDe 或认证模式。对分区级 descriptor 也做同样检查。
 
-## 用户接口提案
+## M1 SQL 和目录身份
 
-沿用仓库已有 CREATE ICEBERG CATALOG 的专用语法风格，提议 CREATE HIVE CATALOG、SHOW HIVE CATALOGS、SHOW HIVE DATABASES/TABLES 和 DESCRIBE。首版可把 catalog、Hive database、table 绑定为 MO 只读外表别名，再通过普通 SELECT/JOIN 使用；三段名需要另行核实 MySQL 方言和现有绑定器的兼容性。别名只保存远端身份和授权引用；避免复制整份分区清单。下面是提议语法，当前 MO 无法运行。
+租户管理员用专用 DDL 注册和删除 Catalog，并通过 SHOW HIVE CATALOGS、SHOW HIVE DATABASES IN CATALOG 和 SHOW HIVE TABLES IN DATABASE 枚举远端对象。将远端表绑定为本地只读别名后，DESCRIBE、SELECT、JOIN 和授权复用已有的表接口。别名保存 Catalog 的持久化 ID、名称和远端库表名，以及绑定时有序的物理列和分区列定义。跨 Catalog 的名称通过本地数据库和别名区分。
 
 ```sql
 CREATE HIVE CATALOG wh WITH (metastore_uri = 'thrift://hms.example:9083',
@@ -17,15 +17,15 @@ CREATE EXTERNAL TABLE sales_orders FROM HIVE CATALOG wh DATABASE sales TABLE ord
 SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 ```
 
-Catalog 属于租户，管理配置、使用 Catalog、读别名和使用底层存储分别做权限检查。凭据以引用保存；执行时解析。为远端自定义 LOCATION 配置允许的 bucket/prefix 及其凭据；超出授权范围报错。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。
+租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过 v4.0.7 的租户升级项获得同一表结构。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。
 
 ## 从表名到一批数据
 
-1. **绑定。** 协调 CN 读取表类型、事务标志、列及分区键、表 StorageDescriptor。提出并验证名称映射和支持的类型。首版用无歧义的列名映射物理字段，按 Hive 分区键顺序绑定分区值。列大小写碰撞、不兼容的类型变化、分区键与数据列冲突应报错。旧文件缺失新增的可空列可填 NULL；缺失必需列或有损转换应报错。复杂类型在验证过对应 Reader 行为后逐项开放。
-2. **选分区。** 未分区表使用表 LOCATION；分区表以 HMS 登记项为准，包括零个分区的空表。使用部署版本实际支持的有界分区名/值和 descriptor 获取接口；将能证明等价的条件下推，其他条件在 MO 端判断。如果接口只能一次返回全部分区名，应按预算限制或明确报错，禁止静默截断。读取两个阶段之间分区被删除或发生不兼容变更时，中止本次规划并允许重试。
+1. **绑定。** 协调 CN 读取表类型、事务标志、列及分区键、表 StorageDescriptor。校验别名保存的 schema，发现变化时报错并要求重新创建绑定。数据列支持 BOOLEAN、TINYINT、SMALLINT、INT、BIGINT、FLOAT、DOUBLE、STRING、DATE；分区键支持四种有符号整数、STRING 和 DATE。首版用无歧义的列名映射物理字段，按 Hive 分区键顺序绑定分区值。列大小写碰撞、不兼容的类型变化、分区键与数据列冲突应报错。旧文件缺失新增的可空列可填 NULL；缺失必需列或有损转换应报错。复杂类型在验证过对应 Reader 行为后逐项开放。
+2. **选分区。** 未分区表使用表 LOCATION；分区表以 HMS 登记项为准，包括零个分区的空表。M1 采用 Hive 2.3.10 的未加密、无 SASL、非 framed binary Thrift 接口，面向可信隔离网络。get_partition_names 的数量参数是 i16；请求 16,001 个条目，超过 16,000 则报错。再按最多 256 个名称分批调用 get_partitions_by_names，按键值身份核对每条返回。M1 保留完整 SQL 谓词，使用 Hive 的默认 NULL 分区标记 __HIVE_DEFAULT_PARTITION__。自定义标记无法通过这些 HMS 字符串字段和普通字面值区分。读取两个阶段之间分区被删除或发生不兼容变更时，中止本次规划并允许重试。
 3. **选文件。** 对每个选中分区使用其实际 LOCATION 和存储描述。对受支持的普通布局列举可见文件，排除以点或下划线开头的隐藏项，允许无扩展名的 Parquet。文件打开时验证格式；可见的损坏或不兼容文件报错。首版拒绝需要递归读取的特殊布局和重叠、重复的已选位置，避免悄悄丢行或重复计数。原路径外表保留已有的后缀及发现规则。
 4. **分发和读取。** 每个扫描任务有文件身份、大小、分区描述引用。描述含有序的已绑定分区常量及独立 NULL 标记。多个文件可共享查询内不可变的描述；分片时重映射本分片索引。协调 CN 持有查询代际，执行 CN 只持有自己的任务。Reader 在打开每个文件时用描述填充虚拟列，并保留原始 SQL 过滤。显式标记路径发现和 Catalog 来源；Catalog 描述缺失、错位或传输版本不支持时失败。禁止在工作节点从文件名猜注册分区值。
-5. **一致性。** 首版查询重读 HMS 元数据；同一查询的分片共享绑定结果。普通 HMS 加对象存储不提供跨两者的事务快照。对象消失、权限变化或读失败必须返回错误，不能返回部分成功。以对象版本或 ETag 校验可用的读取身份。后续启用跨查询缓存时，缓存键包含租户、授权上下文、Catalog 配置代际、数据库和表；刷新和配置更改使相关代际失效，预编译语句执行时重验绑定。
+5. **一致性。** 首版查询重读 HMS 元数据；同一查询的分片共享绑定结果。普通 HMS 加对象存储不提供跨两者的事务快照。对象消失、权限变化或读失败必须返回错误，不能返回部分成功。M1 根据列举出的文件名与大小读取，不能检测所有同名等长替换；需要对象级快照的调用者应使用不可变数据路径。后续启用跨查询缓存时，缓存键包含租户、授权上下文、Catalog 配置代际、数据库和表；刷新和配置更改使相关代际失效，预编译语句执行时重验绑定。
 
 关键反例是登记值 region=west 指向根外的 archive/region=wrong/000000_0，同时根下存在未登记的 region=orphan。正确的查询看到 west 的记录，完全排除 orphan。现有 getHivePartitionFileList 从根递归发现数据，refreshPartitionValues 从路径抽取列值，这两个边界都要改变。可参考 Iceberg 的分片传输，但它的字段 ID、快照和删除文件契约属于 Iceberg。
 
@@ -37,7 +37,7 @@ Catalog 属于租户，管理配置、使用 Catalog、读别名和使用底层�
 | M2 常用静态过滤 | Stage 路径外表、STRING/DATE 分区过滤、普通列过滤跳过 Parquet 行组 | 分别记录实际 LIST、打开文件、已选和跳过行组、读取字节 |
 | M3 大表与 JOIN | 有界枚举及发送、Runtime Filter 跳过未打开文件、按收益引入页索引和 Bloom | 首批返回延迟、协调 CN 峰值内存、早到/晚到过滤器分别节省的 I/O |
 
-M1 应限制请求并发、元数据字节、任务数和 RPC 时间。达到预算须明确失败；取消要向 HMS、LIST、Reader 和有界队列传播。分页请求出错前不可提交残缺的成员集合。不要缓存权限失败或半页结果。协议升级期间将新扫描限制在具备相应能力的 CN；旧节点忽略新字段会产生错误行时必须禁止混部下发。
+M1 在每次扫描中顺序列举已登记位置；扫描文件最多 100,000 个，任务索引使用 64 MiB 估算预算，HMS 单次 RPC 期限 10 秒，HMS 和文件枚举合用最长 60 秒的规划上下文。达到预算须明确失败；取消要向 HMS、LIST、Reader 和有界队列传播。分页请求出错前不可提交残缺的成员集合。不要缓存权限失败或半页结果。协议升级期间将新扫描限制在具备相应能力的 CN；旧节点忽略新字段会产生错误行时必须禁止混部下发。别名的持久化版本选项会使旧协调 CN 直接报错；运往执行 CN 的任务还带有旧 Reader 无法识别的格式标识。
 
 M2 复用 MO 的 SQL 类型和比较语义。只有证明不匹配才能裁剪，保留原谓词。覆盖 DATE、前导零、尾空格、排序规则、NULL、溢出、AND/OR。行组先用 footer 中可信的 min/max 与 null count；优先提取 Iceberg 行组实现中与表格式无关的逻辑，在执行 CN 复用一次 footer 读取。统计缺失或与 SQL 排序不兼容就保留。Stage 的授权根、相对路径和读凭据由推断、LIST 和打开文件共用。
 
