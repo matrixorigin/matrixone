@@ -1,3 +1,4 @@
+drop snapshot if exists cross_join_demand_snap;
 drop database if exists cross_join_demand;
 create database cross_join_demand;
 use cross_join_demand;
@@ -90,3 +91,5 @@ select id from u order by id;
 select id from v order by id;
 set max_dop = @saved_cross_join_dop;
 drop database cross_join_demand;
+select count(*) as remaining_snapshots from mo_catalog.mo_snapshots where sname = 'cross_join_demand_snap';
+select count(*) as remaining_databases from mo_catalog.mo_database where datname = 'cross_join_demand';
