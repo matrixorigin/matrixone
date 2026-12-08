@@ -1198,10 +1198,10 @@ func TestQueryPublicationRestoreDefinitionAtCatalogLimit(t *testing.T) {
 			def.SQL = fmt.Sprintf(format, "")
 			raw, err := json.Marshal(def)
 			require.NoError(t, err)
-			def.SQL = fmt.Sprintf(format, strings.Repeat("x", pubsub.MaxQueryPublicationDefinitionBytes-len(raw)))
+			def.SQL = fmt.Sprintf(format, strings.Repeat("x", pubsub.MaxNewQueryPublicationDefinitionBytes-len(raw)))
 			raw, err = json.Marshal(def)
 			require.NoError(t, err)
-			require.Len(t, raw, pubsub.MaxQueryPublicationDefinitionBytes)
+			require.Len(t, raw, pubsub.MaxNewQueryPublicationDefinitionBytes)
 
 			frozen, err := pubsub.DecodeQueryPublication(string(raw))
 			require.NoError(t, err)
@@ -1230,7 +1230,7 @@ func TestQueryPublicationRestoreDefinitionAtCatalogLimit(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, matches)
 
-			replayed, err := json.Marshal(frozen)
+			replayed, err := pubsub.EncodeQueryPublication(frozen)
 			require.NoError(t, err)
 			require.Equal(t, raw, replayed)
 			_, err = pubsub.DecodeQueryPublication(string(replayed))

@@ -386,12 +386,14 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 				return err
 			}
 		}
-		encoded, err := json.Marshal(definition)
+		var encoded []byte
+		if replay == nil {
+			encoded, err = pubsub.EncodeNewQueryPublication(definition)
+		} else {
+			encoded, err = pubsub.EncodeQueryPublication(definition)
+		}
 		if err != nil {
 			return err
-		}
-		if len(encoded) > pubsub.MaxQueryPublicationDefinitionBytes {
-			return moerr.NewInvalidInput(ctx, "query publication definition is too large")
 		}
 		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
 		sql = fmt.Sprintf("%s, %d, unhex('%s'));", strings.TrimSuffix(sql, ");"), pubsub.PublicationScopeQuery, hex.EncodeToString(encoded))

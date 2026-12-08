@@ -14,7 +14,6 @@ package frontend
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -766,12 +765,9 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 			(restoredIdentity.origin.PhysicalID != proof.OriginTableID || restoredIdentity.origin.SchemaVersion != proof.OriginVersion)) {
 			return defines.NewQueryPublicationRestoreGenerationError(ctx)
 		}
-		raw, err := json.Marshal(definition)
+		raw, err := pubsub.EncodeQueryPublication(definition)
 		if err != nil {
 			return err
-		}
-		if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
-			return moerr.NewInvalidInput(ctx, "query publication definition exceeds catalog limit after table restore")
 		}
 		sql := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition = unhex('%s') where account_id = %d and pub_name = %s",
 			hex.EncodeToString(raw), candidate.publication.PubAccountId, sqlquote.String(candidate.publication.PubName))
@@ -964,9 +960,9 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	}
 	meta := &plan.SubscriptionMeta{DbName: pub.DbName, AccountId: int32(target), QueryDatabaseId: dbID}
 	if lost != nil {
-		// Keep the frozen definition unchanged. Adding an invalidation marker
-		// could exceed the catalog limit. Require the stale logical identity to
-		// fail even for readers that do not compare the physical table ID.
+		// Keep the frozen definition and its unavailable binding. Require the
+		// stale logical identity to fail even for readers that do not compare
+		// the physical table ID.
 		matches, err := queryPublicationRestoreSourceMatches(ctx, pub.DbName, lost, false, func(name string) (*plan.ObjectRef, *plan.TableDef, error) {
 			return tcc.ResolveQueryPublicationSource(meta, name, nil)
 		})

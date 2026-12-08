@@ -13,6 +13,7 @@ package pubsub
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -36,10 +37,8 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, d, *actual)
 
-	for _, raw := range []string{"", strings.Repeat(" ", MaxQueryPublicationDefinitionBytes+1)} {
-		_, err = DecodeQueryPublication(raw)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
-	}
+	_, err = DecodeQueryPublication("")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	_, err = DecodeQueryPublication("{")
 	var syntaxErr *json.SyntaxError
 	require.ErrorAs(t, err, &syntaxErr)
@@ -83,6 +82,103 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.False(t, InSubMetaTables(&plan.SubscriptionMeta{QueryDefinition: string(b), Tables: TableAll}, "a-b"))
 	publication.InvalidScope = true
 	require.Empty(t, publication.DisplayTables())
+}
+
+func TestQueryPublicationDefinitionSizeLimits(t *testing.T) {
+	require.Equal(t, 64<<10, MaxNewQueryPublicationDefinitionBytes)
+	require.Equal(t, 128<<10, MaxQueryPublicationDefinitionBytes)
+	for _, test := range []struct {
+		size            int
+		admitted        bool
+		catalogReadable bool
+	}{
+		{size: 64 << 10, admitted: true, catalogReadable: true},
+		{size: (64 << 10) + 1, catalogReadable: true},
+		{size: 128 << 10, catalogReadable: true},
+		{size: (128 << 10) + 1},
+	} {
+		definition := &QueryPublicationDefinition{
+			Version: QueryPublicationVersion,
+			ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+			SQL:     "select '名字 <&>' from t where '' is not null",
+			Sources: []QueryPublicationSource{{Name: "t", LogicalID: 1}},
+			Columns: []QueryPublicationColumn{{Name: "s"}},
+		}
+		raw, err := json.Marshal(definition)
+		require.NoError(t, err)
+		definition.SQL = strings.Replace(definition.SQL, "''", "'"+strings.Repeat("x", test.size-len(raw))+"'", 1)
+		raw, err = json.Marshal(definition)
+		require.NoError(t, err)
+		require.Len(t, raw, test.size)
+
+		newDefinition, err := EncodeNewQueryPublication(definition)
+		if test.admitted {
+			require.NoError(t, err)
+			require.Equal(t, raw, newDefinition)
+		} else {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+			require.Nil(t, newDefinition)
+		}
+		persisted, writeErr := EncodeQueryPublication(definition)
+		reloaded, readErr := DecodeQueryPublication(string(raw))
+		if test.catalogReadable {
+			require.NoError(t, writeErr)
+			require.NoError(t, readErr)
+			require.Equal(t, raw, persisted)
+			require.Equal(t, definition, reloaded)
+		} else {
+			require.True(t, moerr.IsMoErrCode(writeErr, moerr.ErrInvalidInput), "%v", writeErr)
+			require.True(t, moerr.IsMoErrCode(readErr, moerr.ErrInvalidInput), "%v", readErr)
+			require.Nil(t, persisted)
+			require.Nil(t, reloaded)
+		}
+	}
+}
+
+func TestQueryPublicationDefinitionSizeAfterRepeatedRemap(t *testing.T) {
+	definition := &QueryPublicationDefinition{
+		Version: QueryPublicationVersion,
+		ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+		SQL:     "select a from t join u where '' is not null",
+		Sources: []QueryPublicationSource{
+			{Name: "t", LogicalID: 1, PhysicalID: 2, Columns: []QueryPublicationColumn{{Name: "a"}}},
+			{Name: "u", LogicalID: 3, PhysicalID: 4},
+		},
+		Columns: []QueryPublicationColumn{{Name: "a"}},
+	}
+	raw, err := json.Marshal(definition)
+	require.NoError(t, err)
+	definition.SQL = strings.Replace(definition.SQL, "''",
+		"'"+strings.Repeat("x", MaxNewQueryPublicationDefinitionBytes-len(raw))+"'", 1)
+	original, err := EncodeNewQueryPublication(definition)
+	require.NoError(t, err)
+	for _, test := range []struct {
+		logicalID  uint64
+		physicalID uint64
+		sequence   uint32
+		growth     int
+	}{
+		{logicalID: 10, physicalID: 20, sequence: 10, growth: 3},
+		{logicalID: math.MaxUint64 - 1, physicalID: math.MaxUint64, sequence: InvalidQueryPublicationColumn, growth: 47},
+		{logicalID: 1, physicalID: 2, sequence: 0},
+		{logicalID: math.MaxUint64 - 1, physicalID: math.MaxUint64, sequence: InvalidQueryPublicationColumn, growth: 47},
+	} {
+		remapped, err := DecodeQueryPublication(string(original))
+		require.NoError(t, err)
+		remapped.Sources[0].LogicalID = test.logicalID
+		remapped.Sources[0].PhysicalID = test.physicalID
+		remapped.Sources[0].Columns[0].Sequence = test.sequence
+		raw, err = EncodeQueryPublication(remapped)
+		require.NoError(t, err)
+		require.Len(t, raw, MaxNewQueryPublicationDefinitionBytes+test.growth)
+		reloaded, err := DecodeQueryPublication(string(raw))
+		require.NoError(t, err)
+		require.Equal(t, definition.SQL, reloaded.SQL)
+		require.Equal(t, definition.Columns, reloaded.Columns)
+		require.Equal(t, definition.Sources[1], reloaded.Sources[1])
+		require.Equal(t, remapped, reloaded)
+		original = raw
+	}
 }
 
 func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {

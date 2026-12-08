@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -331,24 +332,30 @@ func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing
 	const candidates = "select pub_name,query_definition from mo_catalog.mo_pubs where account_id=0 and database_id=18 and scope_kind=1 order by pub_name"
 	const point = "account_id=0 and database_id=18 and scope_kind=1 and pub_name='matching'"
 	const lock = "select query_definition from mo_catalog.mo_pubs where " + point + " for update"
-	old := &plan.TableDef{TblId: 40000, LogicalId: 10, DbId: 18, TableType: catalog.SystemOrdinaryRel}
-	replacement := &plan.TableDef{TblId: 40010, LogicalId: 10}
-	source := pubsub.QueryPublicationSource{Name: "source", LogicalID: 10, PhysicalID: 40000}
+	old := &plan.TableDef{TblId: 99999, LogicalId: 10, DbId: 18, TableType: catalog.SystemOrdinaryRel}
+	replacement := &plan.TableDef{TblId: 100000, LogicalId: 10}
+	source := pubsub.QueryPublicationSource{Name: "source", LogicalID: 10, PhysicalID: old.TblId}
 	other := pubsub.QueryPublicationSource{Name: "other", LogicalID: 20, PhysicalID: 40001}
+	selectSQL := "select 1 where '' is not null"
 	definition := func(sources ...pubsub.QueryPublicationSource) string {
 		result, err := json.Marshal(&pubsub.QueryPublicationDefinition{
-			Version: pubsub.QueryPublicationVersion, ID: "01234567-89ab-cdef-0123-456789abcdef", SQL: "select 1",
+			Version: pubsub.QueryPublicationVersion, ID: "01234567-89ab-cdef-0123-456789abcdef", SQL: selectSQL,
 			Sources: sources,
 			Columns: []pubsub.QueryPublicationColumn{{Name: "constant", Type: plan.Type{Id: int32(types.T_int32)}}},
 		})
 		require.NoError(t, err)
 		return string(result)
 	}
+	padding := pubsub.MaxNewQueryPublicationDefinitionBytes - len(definition(source, other))
+	selectSQL = strings.Replace(selectSQL, "''", "'"+strings.Repeat("x", padding)+"'", 1)
 	before := definition(source, other)
+	require.Len(t, before, pubsub.MaxNewQueryPublicationDefinitionBytes)
 	other.PhysicalID = 40011
 	current := definition(source, other)
-	source.PhysicalID = 40010
-	updated := "update mo_catalog.mo_pubs set query_definition=unhex('" + hex.EncodeToString([]byte(definition(source, other))) + "') where " + point
+	source.PhysicalID = replacement.TblId
+	mapped := definition(source, other)
+	require.Len(t, mapped, pubsub.MaxNewQueryPublicationDefinitionBytes+1)
+	updated := "update mo_catalog.mo_pubs set query_definition=unhex('" + hex.EncodeToString([]byte(mapped)) + "') where " + point
 	for _, tc := range []struct {
 		name    string
 		current string

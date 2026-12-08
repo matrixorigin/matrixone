@@ -209,8 +209,8 @@ func TestQueryPublicationRestoreKeepsMaximumSizeLegacyEnumDefinition(t *testing.
 		`"DeclaredType":{"id":66,"enumvalues":"red,blue","enum_collation":2}}]}`
 	const padding = "padding"
 	old := strings.Replace(oldJSON, padding,
-		strings.Repeat("x", pubsub.MaxQueryPublicationDefinitionBytes-len(oldJSON)+len(padding)), 1)
-	require.Len(t, old, pubsub.MaxQueryPublicationDefinitionBytes)
+		strings.Repeat("x", pubsub.MaxNewQueryPublicationDefinitionBytes-len(oldJSON)+len(padding)), 1)
+	require.Len(t, old, pubsub.MaxNewQueryPublicationDefinitionBytes)
 	frozen, err := pubsub.DecodeQueryPublication(old)
 	require.NoError(t, err)
 	stmt, err := plan2.ParseQueryPublicationSelect(t.Context(), frozen)
@@ -220,9 +220,9 @@ func TestQueryPublicationRestoreKeepsMaximumSizeLegacyEnumDefinition(t *testing.
 	// Binding the restored table now sees an explicitly binary display type.
 	bound := *frozen
 	bound.Sources = slices.Clone(frozen.Sources)
-	bound.Sources[0].LogicalID, bound.Sources[0].PhysicalID = 30, 31
+	bound.Sources[0].LogicalID, bound.Sources[0].PhysicalID = 300, 310
 	bound.Sources[0].Columns = slices.Clone(frozen.Sources[0].Columns)
-	bound.Sources[0].Columns[0].Sequence++
+	bound.Sources[0].Columns[0].Sequence = 120
 	payload, encoding, err := types.EncodeEnumMembers([]string{"red", "blue"})
 	require.NoError(t, err)
 	bound.Sources[0].Columns[0].Type.Enumvalues, bound.Sources[0].Columns[0].Type.EnumEncoding = payload, encoding
@@ -240,20 +240,20 @@ func TestQueryPublicationRestoreKeepsMaximumSizeLegacyEnumDefinition(t *testing.
 		remap func() *pubsub.QueryPublicationDefinition
 	}{
 		{name: "table restore", remap: func() *pubsub.QueryPublicationDefinition {
-			return remapRestoredTableQueryPublication(frozen, &bound, 0, 31)
+			return remapRestoredTableQueryPublication(frozen, &bound, 0, 310)
 		}},
 		{name: "database replay", remap: func() *pubsub.QueryPublicationDefinition {
 			return remapReplayedQueryPublication(frozen, &bound, func(name string, id uint64) bool {
-				return name == "t" && id == 31
+				return name == "t" && id == 310
 			})
 		}},
 	} {
 		t.Run(path.name, func(t *testing.T) {
 			restored := path.remap()
 			require.NotNil(t, restored)
-			raw, err := json.Marshal(restored)
+			raw, err := pubsub.EncodeQueryPublication(restored)
 			require.NoError(t, err)
-			require.LessOrEqual(t, len(raw), pubsub.MaxQueryPublicationDefinitionBytes)
+			require.Len(t, raw, pubsub.MaxNewQueryPublicationDefinitionBytes+3)
 			require.NotContains(t, string(raw), "collation_coercibility")
 			reloaded, err := pubsub.DecodeQueryPublication(string(raw))
 			require.NoError(t, err)

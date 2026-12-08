@@ -16,7 +16,6 @@ package compile
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -291,12 +290,9 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 				continue
 			}
 		}
-		raw, err := json.Marshal(definition)
+		raw, err := pubsub.EncodeQueryPublication(definition)
 		if err != nil {
 			return err
-		}
-		if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
-			return moerr.NewInvalidInput(c.proc.Ctx, "query publication definition exceeds catalog limit after ALTER")
 		}
 		update := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition=unhex('%s') where %s",
 			hex.EncodeToString(raw), point)

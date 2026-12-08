@@ -35,9 +35,15 @@ const (
 	// InvalidQueryPublicationColumn is outside the uint16 storage identity space.
 	InvalidQueryPublicationColumn uint32 = math.MaxUint32
 	// InvalidQueryPublicationTable covers FROM sources with no referenced columns.
-	InvalidQueryPublicationTable uint64 = math.MaxUint64
-	// Bound allocation and parser work on a definition loaded from the catalog.
-	MaxQueryPublicationDefinitionBytes = 64 << 10
+	InvalidQueryPublicationTable          uint64 = math.MaxUint64
+	MaxNewQueryPublicationDefinitionBytes        = 64 << 10
+	// Remaps only change source IDs and source column sequences. Each source's
+	// two uint64 IDs can grow by at most 38 bytes together and each uint32
+	// sequence by at most 9 bytes, including invalidation. The corresponding
+	// source fields (excluding column objects) and column fields already
+	// occupy more bytes than those increases. Each field grows only up to
+	// its maximum width, so repeated remaps stay within the same bound.
+	MaxQueryPublicationDefinitionBytes = 2 * MaxNewQueryPublicationDefinitionBytes
 )
 
 // QueryPublicationPublisherLockSQL writes the publisher's existing account
@@ -87,6 +93,27 @@ type QueryPublicationDefinition struct {
 	LowerCaseTableNames   int64
 	Sources               []QueryPublicationSource
 	Columns               []QueryPublicationColumn
+}
+
+// EncodeNewQueryPublication applies the admission limit for new definitions.
+func EncodeNewQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
+	return encodeQueryPublication(definition, MaxNewQueryPublicationDefinitionBytes)
+}
+
+// EncodeQueryPublication applies the catalog limit when rewriting an existing definition.
+func EncodeQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
+	return encodeQueryPublication(definition, MaxQueryPublicationDefinitionBytes)
+}
+
+func encodeQueryPublication(definition *QueryPublicationDefinition, limit int) ([]byte, error) {
+	raw, err := json.Marshal(definition)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > limit {
+		return nil, moerr.NewInvalidInputNoCtx("query publication definition is too large")
+	}
+	return raw, nil
 }
 
 func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
