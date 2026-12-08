@@ -437,16 +437,18 @@ func TestViewMetadataPreparedISAndDMLAndUncommittedShowAcceptance(t *testing.T) 
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "prepare s_is from 'select column_name, column_type from information_schema.columns where table_schema = ? and table_name = ? order by ordinal_position'")
 		require.NoError(t, err)
-		rows, err := conn.QueryContext(ctx, "execute s_is using @db, @tbl")
-		require.NoError(t, err)
 		var cols []string
-		for rows.Next() {
-			var name, typ string
-			require.NoError(t, rows.Scan(&name, &typ))
-			cols = append(cols, name+":"+typ)
-		}
-		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
+		func() {
+			rows, queryErr := conn.QueryContext(ctx, "execute s_is using @db, @tbl")
+			require.NoError(t, queryErr)
+			defer rows.Close()
+			for rows.Next() {
+				var name, typ string
+				require.NoError(t, rows.Scan(&name, &typ))
+				cols = append(cols, name+":"+typ)
+			}
+			require.NoError(t, rows.Err())
+		}()
 		require.Equal(t, []string{"a:int", "b:varchar(25)"}, cols)
 		_, err = conn.ExecContext(ctx, "deallocate prepare s_is")
 		require.NoError(t, err)

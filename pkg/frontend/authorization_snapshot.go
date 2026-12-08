@@ -68,7 +68,6 @@ type authorizationEpoch struct {
 	viewModePending   chan struct{}
 	viewMode          ViewMetadataMode
 	viewModeErr       error
-	viewAdmissionMu   sync.Mutex
 	viewAdmissionByDB map[string]*viewDatabaseAdmissionEntry
 }
 
