@@ -190,6 +190,7 @@ func (tbl *txnTable) AnalyzeTable(
 	if err = selectedData.AttachTombstones(tombstones); err != nil {
 		return nil, err
 	}
+	scanCtx := analyzeScanReadContext(ctx, tableDef, len(columns), uint64(len(selectedBlocks)), populationBlocks)
 
 	stats := plan2.NewStatsInfo()
 	stats.TableName = tbl.tableName
@@ -282,9 +283,9 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		var passRows, passBytes uint64
 		if workers > 1 {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
 		} else {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(ctx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -334,6 +335,28 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 	}
 	return result, nil
+}
+
+// A sparse block or column selection must not download unrelated object data.
+// Preserve whole-object caching for dense scans, where later column passes
+// can reuse the downloaded bytes. The decision covers all passes, not just
+// the width of an individual reader.
+func analyzeScanReadContext(ctx context.Context, tableDef *plan.TableDef, columns int, selectedBlocks, populationBlocks uint64) context.Context {
+	if selectedBlocks == populationBlocks {
+		visible := 0
+		for _, col := range tableDef.Cols {
+			if !col.Hidden {
+				visible++
+			}
+		}
+		if columns == visible {
+			return ctx
+		}
+	}
+	// ColumnPrefetch may fetch unselected blocks of an object's column.
+	// Preserve caller cache restrictions while disabling speculative reads.
+	policy := fileservice.GetFileServicePolicy(ctx) &^ fileservice.ColumnPrefetch
+	return fileservice.WithFileServicePolicy(ctx, policy|fileservice.ExactColumnsRead)
 }
 
 // At K=32768 the incidence arrays use 1.375 MiB. Allow for the bounded

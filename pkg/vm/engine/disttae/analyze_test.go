@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -261,6 +262,28 @@ func TestSelectAnalyzeRangesFullscanIncludesEveryRange(t *testing.T) {
 	for _, descriptor := range selected {
 		require.True(t, descriptor.rowThresholdAll)
 		require.True(t, descriptor.incidenceAll)
+	}
+}
+
+func TestAnalyzeScanReadContextUsesExactRangesForSparseSelection(t *testing.T) {
+	table := &plan.TableDef{Cols: []*plan.ColDef{{Name: "a"}, {Name: "b"}, {Name: "rowid", Hidden: true}}}
+	const inherited fileservice.Policy = fileservice.SkipMemoryCacheWrites | fileservice.ColumnPrefetch
+	ctx := fileservice.WithFileServicePolicy(t.Context(), inherited)
+	for _, tc := range []struct {
+		name    string
+		columns int
+		blocks  uint64
+		want    fileservice.Policy
+	}{
+		{"dense", 2, 10, inherited},
+		{"sampled blocks", 2, 2, fileservice.SkipMemoryCacheWrites | fileservice.ExactColumnsRead},
+		{"selected column", 1, 10, fileservice.SkipMemoryCacheWrites | fileservice.ExactColumnsRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readCtx := analyzeScanReadContext(ctx, table, tc.columns, tc.blocks, 10)
+			require.Equal(t, tc.want, fileservice.GetFileServicePolicy(readCtx))
+			require.Equal(t, inherited, fileservice.GetFileServicePolicy(ctx))
+		})
 	}
 }
 
