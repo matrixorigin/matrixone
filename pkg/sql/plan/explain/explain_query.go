@@ -327,17 +327,35 @@ func explainIvfSearchDiagnostics(
 		}
 	}
 	buffer.PushNewLine(summarizeIvfSearchDiagnostics(rounds), false, 0)
-	for _, round := range rounds {
-		if round.AutoCounted {
-			decision := "index"
-			if round.AutoExact {
-				decision = "exact"
-			}
-			buffer.PushNewLine(fmt.Sprintf("Vector Index Auto Decision: counted_rows=%d decision=%s",
-				round.AutoCount, decision), false, 0)
-			break
-		}
+	if line, ok := summarizeIvfAutoDecisions(rounds); ok {
+		buffer.PushNewLine(line, false, 0)
 	}
+}
+
+// summarizeIvfAutoDecisions sums the counted rows of every search's auto decision and
+// reports the decision, or the number of searches that took each decision when they differ.
+func summarizeIvfAutoDecisions(rounds []vectorindex.IvfSearchRoundDiagnostic) (string, bool) {
+	var counted, exact, index uint64
+	for _, round := range rounds {
+		if !round.AutoCounted {
+			continue
+		}
+		counted += round.AutoCount
+		exact += round.AutoExact
+		index += round.AutoIndex
+	}
+	var decision string
+	switch {
+	case exact == 0 && index == 0:
+		return "", false
+	case index == 0:
+		decision = "exact"
+	case exact == 0:
+		decision = "index"
+	default:
+		decision = fmt.Sprintf("exact:%d,index:%d", exact, index)
+	}
+	return fmt.Sprintf("Vector Index Auto Decision: counted_rows=%d decision=%s", counted, decision), true
 }
 
 func formatIvfSearchRound(round vectorindex.IvfSearchRoundDiagnostic) string {

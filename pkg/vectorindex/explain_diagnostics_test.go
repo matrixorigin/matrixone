@@ -35,8 +35,8 @@ func TestIvfSearchRoundDiagnosticRoundTrip(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, want, got)
 
-	for _, exact := range []bool{true, false} {
-		want.AutoCounted, want.AutoCount, want.AutoExact = true, 1000, exact
+	for _, searches := range [][2]uint64{{1, 0}, {0, 1}, {2, 3}} {
+		want.AutoCounted, want.AutoCount, want.AutoExact, want.AutoIndex = true, 1000, searches[0], searches[1]
 		got, ok = DecodeIvfSearchRoundDiagnostic(EncodeIvfSearchRoundDiagnostic(want))
 		require.True(t, ok)
 		require.Equal(t, want, got)
