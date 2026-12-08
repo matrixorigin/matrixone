@@ -82,9 +82,10 @@ func TestFilterSelectionOutputMatchesCompactedOutput(t *testing.T) {
 		resetChildren(tc.arg, tc.proc)
 		require.NoError(t, tc.arg.Prepare(tc.proc))
 		tc.arg.SetSelectionOutput(true)
-		got, sawSelection := runFilter(t, tc.arg, tc.proc, true)
+		// Whether a batch is published selected or compacted depends on its
+		// density (TestFilterKeepsOnlyDenseSelection); the rows do not.
+		got, _ := runFilter(t, tc.arg, tc.proc, true)
 		require.Equal(t, want, got, "case %d", i)
-		require.True(t, sawSelection, "case %d keeps a strict subset of rows", i)
 		require.True(t, tc.arg.ctr.selection.view.HoldsSelectionMemory(), "case %d", i)
 		tc.arg.Reset(tc.proc, false, nil)
 		// Reset returns the view's selection words to the pool.
@@ -134,7 +135,9 @@ func TestFilterSelectedInput(t *testing.T) {
 		got, sawSelection := runFilter(t, tc.arg, proc, output)
 		require.Len(t, got, 1)
 		require.Equal(t, wantRows, got[0])
-		require.Equal(t, output, sawSelection)
+		// At most a third of the rows survive: compacted even when the
+		// parent accepts a selection.
+		require.False(t, sawSelection)
 		// The input's vectors and selection are not modified.
 		require.Equal(t, physicalRows, source.Vecs[0].Length())
 
@@ -261,5 +264,46 @@ func TestFilterConstantConditions(t *testing.T) {
 				proc.Free()
 			}
 		}
+	}
+}
+
+// A filter whose parent accepts a selection publishes one only when it is
+// dense (batch.KeepSelection); a sparse result is compacted. Both give the
+// same rows.
+func TestFilterKeepsOnlyDenseSelection(t *testing.T) {
+	for _, tc := range []struct {
+		rows      int
+		selection bool
+	}{
+		{rows: 200, selection: true}, // a > 10 keeps 190 of 200
+		{rows: 20, selection: false}, // a > 10 keeps 10 of 20
+	} {
+		c := makeTestCases(t)[0] // a > 10
+		proc := c.proc
+		values := make([]int32, tc.rows)
+		for i := range values {
+			values[i] = int32(i + 1)
+		}
+		source := batch.NewWithSize(1)
+		source.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendFixedList(source.Vecs[0], values, nil, proc.Mp()))
+		source.SetRowCount(tc.rows)
+		c.arg.Children = nil
+		c.arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{source}))
+		require.NoError(t, c.arg.Prepare(proc))
+		c.arg.SetSelectionOutput(true)
+		got, sawSelection := runFilter(t, c.arg, proc, true)
+		require.Equal(t, tc.selection, sawSelection, "rows=%d", tc.rows)
+		require.Len(t, got, 1)
+		require.Len(t, got[0], tc.rows-10)
+		require.Equal(t, []string{"11"}, got[0][0])
+		for _, child := range c.arg.Children {
+			child.Reset(proc, false, nil)
+			child.Free(proc, false, nil)
+		}
+		c.arg.Reset(proc, false, nil)
+		c.arg.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
 	}
 }
