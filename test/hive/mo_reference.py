@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import pymysql
 
 
@@ -66,10 +67,34 @@ def main(root):
                 if actual != expected:
                     raise AssertionError((port, query, actual, expected))
             cur.execute('EXPLAIN PHYPLAN ANALYZE SELECT sum(id) FROM fanout')
-            (root / f'fanout-plan-{port}.txt').write_text('\n'.join(str(row) for row in cur.fetchall()))
+            plan = '\n'.join(str(row) for row in cur.fetchall())
+            (root / f'fanout-plan-{port}.txt').write_text(plan)
+            for address in ('127.0.0.1:28100', '127.0.0.1:28200'):
+                if 'Magic: Remote, addr:' + address not in plan:
+                    raise AssertionError('Missing remote execution scope: ' + address)
             reject(cur, 'INSERT INTO events VALUES (44,\'bad\')')
             reject(cur, 'TRUNCATE TABLE events')
             results[str(port)] = 'PASS membership/filter/join/read-only'
+    base = root.parent
+    env = dict(os.environ, JAVA_HOME=str(base / 'jdk21'),
+               PYSPARK_PYTHON=str(base / 'spark-env/bin/python'))
+    env['PATH'] = str(base / 'spark-env/bin') + ':' + env.get('PATH', '')
+    command = [str(base / 'spark-env/bin/spark-submit'), '--master', 'local[2]', '--jars',
+               str(root / 'jars/hadoop-aws.jar') + ',' + str(root / 'jars/aws-bundle.jar'),
+               str(Path(__file__).with_name('refresh_partition.py')), str(root)]
+    try:
+        with open(root / 'refresh-add.log', 'w') as log:
+            subprocess.run(command + ['add'], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
+        with connect(16001) as conn, conn.cursor() as cur:
+            cur.execute('SELECT id,region FROM hive_lab.events ORDER BY id')
+            assert cur.fetchall() == ((11, 'west'), (22, 'east'), (33, 'north'))
+    finally:
+        with open(root / 'refresh-remove.log', 'w') as log:
+            subprocess.run(command + ['remove'], env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
+    with connect(16001) as conn, conn.cursor() as cur:
+        cur.execute('SELECT id,region FROM hive_lab.events ORDER BY id')
+        assert cur.fetchall() == ((11, 'west'), (22, 'east'))
+    results['refresh'] = 'PASS existing alias sees added and removed HMS membership'
     (root / 'mo-results.json').write_text(json.dumps(results, indent=2) + '\n')
     print(json.dumps(results))
 
