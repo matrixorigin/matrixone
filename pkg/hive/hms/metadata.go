@@ -16,13 +16,13 @@ package hms
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
 	"strings"
 
 	api "github.com/beltran/gohive/v2/hive_metastore"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 type Column struct{ Name, Type string }
@@ -44,16 +44,16 @@ const (
 
 func validateStorage(sd *api.StorageDescriptor) error {
 	if sd == nil || sd.Location == "" {
-		return errors.New("missing Hive storage descriptor or location")
+		return moerr.NewInvalidInputNoCtx("missing Hive storage descriptor or location")
 	}
 	if sd.InputFormat != parquetInput || sd.SerdeInfo == nil || sd.SerdeInfo.SerializationLib != parquetSerde {
-		return errors.New("only ordinary Hive Parquet input format and ParquetHiveSerDe are supported")
+		return moerr.NewNotSupportedNoCtx("only ordinary Hive Parquet input format and ParquetHiveSerDe are supported")
 	}
 	if sd.GetStoredAsSubDirectories() {
-		return errors.New("Hive subdirectory layouts are unsupported")
+		return moerr.NewNotSupportedNoCtx("Hive subdirectory layouts are unsupported")
 	}
 	if strings.EqualFold(sd.SerdeInfo.Parameters["parquet.column.index.access"], "true") {
-		return errors.New("positional Hive Parquet schema mapping is unsupported")
+		return moerr.NewNotSupportedNoCtx("positional Hive Parquet schema mapping is unsupported")
 	}
 	return nil
 }
@@ -62,11 +62,11 @@ func columns(fields []*api.FieldSchema, partition bool, seen map[string]bool) ([
 	cols := make([]Column, 0, len(fields))
 	for _, f := range fields {
 		if f == nil || f.Name == "" {
-			return nil, errors.New("empty Hive column")
+			return nil, moerr.NewInvalidInputNoCtx("empty Hive column")
 		}
 		key := strings.ToLower(f.Name)
 		if seen[key] {
-			return nil, fmt.Errorf("ambiguous Hive column %q", f.Name)
+			return nil, moerr.NewInvalidInputNoCtxf("ambiguous Hive column %q", f.Name)
 		}
 		seen[key] = true
 		t := strings.ToLower(f.Type)
@@ -74,10 +74,10 @@ func columns(fields []*api.FieldSchema, partition bool, seen map[string]bool) ([
 		case "tinyint", "smallint", "int", "bigint", "string", "date":
 		case "boolean", "float", "double":
 			if partition {
-				return nil, fmt.Errorf("unsupported Hive partition type %q", f.Type)
+				return nil, moerr.NewNotSupportedNoCtxf("unsupported Hive partition type %q", f.Type)
 			}
 		default:
-			return nil, fmt.Errorf("unsupported Hive column type %q", f.Type)
+			return nil, moerr.NewNotSupportedNoCtxf("unsupported Hive column type %q", f.Type)
 		}
 		cols = append(cols, Column{key, t})
 	}
@@ -86,24 +86,24 @@ func columns(fields []*api.FieldSchema, partition bool, seen map[string]bool) ([
 
 func bindTable(raw *api.Table, db, name string) (*Table, error) {
 	if raw == nil || !strings.EqualFold(raw.DbName, db) || !strings.EqualFold(raw.TableName, name) {
-		return nil, errors.New("Hive Metastore returned a different table")
+		return nil, moerr.NewInternalErrorNoCtx("Hive Metastore returned a different table")
 	}
 	if raw.TableType != "MANAGED_TABLE" && raw.TableType != "EXTERNAL_TABLE" {
-		return nil, fmt.Errorf("unsupported Hive table type %q", raw.TableType)
+		return nil, moerr.NewNotSupportedNoCtxf("unsupported Hive table type %q", raw.TableType)
 	}
 	for k, v := range raw.Parameters {
 		switch strings.ToLower(k) {
 		case "transactional":
 			if !strings.EqualFold(v, "false") {
-				return nil, errors.New("transactional Hive table is unsupported")
+				return nil, moerr.NewNotSupportedNoCtx("transactional Hive table is unsupported")
 			}
 		case "storage_handler", "metadata_location", "table_type":
 			if v != "" {
-				return nil, errors.New("Hive storage handlers and special table formats are unsupported")
+				return nil, moerr.NewNotSupportedNoCtx("Hive storage handlers and special table formats are unsupported")
 			}
 		case "parquet.column.index.access":
 			if strings.EqualFold(v, "true") {
-				return nil, errors.New("positional Hive Parquet schema mapping is unsupported")
+				return nil, moerr.NewNotSupportedNoCtx("positional Hive Parquet schema mapping is unsupported")
 			}
 		}
 	}
@@ -120,7 +120,7 @@ func bindTable(raw *api.Table, db, name string) (*Table, error) {
 		return nil, err
 	}
 	if len(physical) == 0 {
-		return nil, errors.New("Hive table has no physical columns")
+		return nil, moerr.NewInvalidInputNoCtx("Hive table has no physical columns")
 	}
 	return &Table{raw.DbName, raw.TableName, raw.Sd.Location, physical, keys}, nil
 }
@@ -140,18 +140,18 @@ func GetTable(ctx context.Context, uri, db, name string) (*Table, error) {
 func partitionIdentity(name string, keys []Column) (string, error) {
 	parts := strings.Split(name, "/")
 	if len(parts) != len(keys) {
-		return "", errors.New("invalid HMS partition name arity")
+		return "", moerr.NewInternalErrorNoCtx("invalid HMS partition name arity")
 	}
 	values := make([]string, len(parts))
 	for i, part := range parts {
 		key, v, ok := strings.Cut(part, "=")
 		k, err := url.PathUnescape(key)
 		if !ok || err != nil || !strings.EqualFold(k, keys[i].Name) {
-			return "", errors.New("invalid HMS partition key")
+			return "", moerr.NewInternalErrorNoCtx("invalid HMS partition key")
 		}
 		values[i], err = url.PathUnescape(v)
 		if err != nil {
-			return "", errors.New("invalid HMS partition value escape")
+			return "", moerr.NewInternalErrorNoCtx("invalid HMS partition value escape")
 		}
 	}
 	return valueIdentity(values), nil
@@ -175,7 +175,7 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 		return nil, err
 	}
 	if t == nil {
-		return nil, errors.New("missing Hive table")
+		return nil, moerr.NewInvalidInput(ctx, "missing Hive table")
 	}
 	if len(t.PartitionKeys) == 0 {
 		return []Partition{{Location: t.Location}}, nil
@@ -186,7 +186,7 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 			return nil, err
 		}
 		if len(names) > int(limit) {
-			return nil, fmt.Errorf("Hive partition count exceeds %d", limit)
+			return nil, moerr.NewInvalidInputf(ctx, "Hive partition count exceeds %d", limit)
 		}
 		seen := make(map[string]bool, len(names))
 		result := make([]Partition, 0, len(names))
@@ -198,7 +198,7 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 					return nil, err
 				}
 				if seen[id] {
-					return nil, errors.New("duplicate registered Hive partition")
+					return nil, moerr.NewInternalError(ctx, "duplicate registered Hive partition")
 				}
 				seen[id] = true
 				want[id] = true
@@ -211,15 +211,15 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 				return nil, err
 			}
 			if len(partitions) != len(group) {
-				return nil, errors.New("registered Hive partitions changed during planning")
+				return nil, moerr.NewInternalError(ctx, "registered Hive partitions changed during planning")
 			}
 			for _, p := range partitions {
 				if p == nil || !strings.EqualFold(p.DbName, t.Database) || !strings.EqualFold(p.TableName, t.Name) || len(p.Values) != len(t.PartitionKeys) {
-					return nil, errors.New("unexpected Hive partition identity")
+					return nil, moerr.NewInternalError(ctx, "unexpected Hive partition identity")
 				}
 				id := valueIdentity(p.Values)
 				if !want[id] {
-					return nil, errors.New("unrequested Hive partition in batch reply")
+					return nil, moerr.NewInternalError(ctx, "unrequested Hive partition in batch reply")
 				}
 				delete(want, id)
 				if err := validateStorage(p.Sd); err != nil {
@@ -233,7 +233,7 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 				// with the original prefix. Hive Parquet readers still use the
 				// table schema for these appended columns.
 				if len(physical) == 0 || len(physical) > len(t.Columns) || !slices.Equal(physical, t.Columns[:len(physical)]) {
-					return nil, errors.New("Hive partition physical schema differs from table")
+					return nil, moerr.NewInvalidInput(ctx, "Hive partition physical schema differs from table")
 				}
 				result = append(result, Partition{p.Sd.Location, p.Values})
 			}

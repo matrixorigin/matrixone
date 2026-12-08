@@ -16,9 +16,9 @@ package external
 
 import (
 	"bytes"
-	"errors"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/bloom"
 	"github.com/parquet-go/parquet-go/encoding/thrift"
@@ -34,7 +34,7 @@ const (
 
 type hiveParquetDataReader struct{ io.ReaderAt }
 
-var errHiveOptionalIndex = errors.New("unusable optional parquet index")
+var errHiveOptionalIndex = moerr.NewInternalError(moerr.NoReportContext(), "unusable optional parquet index")
 
 // Index sections are optional hints. Constrain both file ranges and Thrift's
 // collection/field sizes before allowing allocations based on producer values.
