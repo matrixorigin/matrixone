@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"maps"
 	"reflect"
 	"slices"
@@ -14455,6 +14456,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeType := plan.Node_TABLE_SCAN
 		var externScan *plan.ExternScan
 		if tableDef.TableType == catalog.SystemExternalRel {
+			if tableDef.FeatureFlag&features.HiveExternal != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "Hive catalog aliases through a subscription")
+			}
 			nodeType = plan.Node_EXTERNAL_SCAN
 			externType := plan.ExternType_EXTERNAL_TB
 			var icebergEnv sqliceberg.CreateSQLEnvelope

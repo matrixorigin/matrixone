@@ -35,6 +35,10 @@ func bindHiveAlias(ctx CompilerContext, stmt *tree.CreateTable) (*tree.CreateTab
 		return nil, err
 	}
 	ref.CatalogID = c.ID
+	ref.AccountID, err = ctx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
 	out := *stmt
 	param := *stmt.Param
 	out.Param = &param
