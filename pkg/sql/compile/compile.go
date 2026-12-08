@@ -4227,7 +4227,15 @@ type icebergExternalScanRuntime struct {
 }
 
 func (c *Compile) compileExternScanHiveFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
-	return c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
+	scopes, err := c.compileExternScanWholeFileFanout(node, param, fileList, fileSize, strictSqlMode, false)
+	if err != nil || param.HiveTable == nil || len(scopes) <= 1 {
+		return scopes, err
+	}
+	// A catalog scan owns independent per-file reader scopes. Expose one
+	// relational input above them: a downstream broadcast build must not
+	// wait on registrations in a different remote execution tree. File I/O
+	// stays distributed; the coordinator owns the relational boundary.
+	return []*Scope{c.newMergeScope(scopes)}, nil
 }
 
 func (c *Compile) compileExternScanParquetLoadFileFanout(node *plan.Node, param *tree.ExternParam, fileList []string, fileSize []int64, strictSqlMode bool) ([]*Scope, error) {
