@@ -90,7 +90,7 @@ type Reason uint8
 const (
 	// Evicted is a value evicted to stay within capacity.
 	Evicted Reason = iota
-	// Deleted is a value removed by Delete or DeleteGroup.
+	// Deleted is a value removed by Delete, DeleteGroup or Clear.
 	Deleted
 	// Replaced is a value replaced by Replace; its key stays cached.
 	Replaced
@@ -601,6 +601,48 @@ func (c *Cache[K, V]) DeleteGroup(group string) {
 			}
 		}
 	}
+}
+
+// Clear removes, as Delete does, every value published before it is called, including one
+// whose insertion is still being notified and so not yet evictable, which EvictTo would leave.
+// Values published while it runs may stay. It stops when ctx is done and returns ctx's error.
+func (c *Cache[K, V]) Clear(ctx context.Context) error {
+	last := c.seq.Load()
+	var entries []*entry[K, V]
+	for i := range c.index {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ix := &c.index[i]
+		ix.mu.Lock()
+		for _, e := range ix.index {
+			if e.seq <= last {
+				entries = append(entries, e)
+			}
+		}
+		ix.mu.Unlock()
+		for _, e := range entries {
+			if r, ok := c.removeUpTo(c.policyOf(e.hash), ix, e, last); ok {
+				c.finish(r)
+			}
+		}
+		clear(entries)
+		entries = entries[:0]
+	}
+	return nil
+}
+
+// removeUpTo takes e out of the cache if it is still its key's entry and its value was
+// published at or before seq.
+func (c *Cache[K, V]) removeUpTo(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], seq uint64) (removal[K, V], bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.index[e.key] != e || e.seq > seq {
+		return removal[K, V]{}, false
+	}
+	return c.removeLocked(ps, ix, e, Deleted), true
 }
 
 // EvictTo evicts values until Used is at most target, and returns Used. It stops early when

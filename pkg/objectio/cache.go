@@ -237,16 +237,19 @@ func EvictCache(ctx context.Context) (target int64) {
 	return
 }
 
-// ClearCache drops every entry of the object metadata cache and returns the
-// bytes it held before.
-func ClearCache(ctx context.Context) (usedBefore int64) {
+// ClearCache removes every entry cached before the call from the object
+// metadata cache, which is process-wide, and returns the bytes it held before.
+// It stops when ctx is done and returns ctx's error.
+func ClearCache(ctx context.Context) (usedBefore int64, err error) {
 	usedBefore = metaCache.Used()
-	usedAfter := metaCache.EvictTo(ctx, 0)
+	if err = metaCache.Clear(ctx); err != nil {
+		return 0, err
+	}
 	logutil.Info("metadata cache cleared",
 		zap.Int64("used-before", usedBefore),
-		zap.Int64("used-after", usedAfter),
+		zap.Int64("used-after", metaCache.Used()),
 	)
-	return
+	return usedBefore, nil
 }
 
 func EvictCacheToCapacityPercent(ctx context.Context, percent int64) (used int64) {

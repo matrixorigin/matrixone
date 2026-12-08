@@ -1846,13 +1846,15 @@ func TestClearMemoryCachesEmptiesEveryCache(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	ret := ClearMemoryCaches(cancelled)
+	ret, err := ClearMemoryCaches(cancelled)
+	require.ErrorIs(t, err, context.Canceled)
 	for i, name := range names {
 		assert.NotContains(t, ret, name)
 		assert.Equal(t, int64(4+i), caches[i].cache.Used())
 	}
 
-	ret = ClearMemoryCaches(ctx)
+	ret, err = ClearMemoryCaches(ctx)
+	require.NoError(t, err)
 	for i, name := range names {
 		assert.Equal(t, int64(4+i), ret[name])
 		assert.Zero(t, caches[i].cache.Used())
@@ -1860,5 +1862,7 @@ func TestClearMemoryCachesEmptiesEveryCache(t *testing.T) {
 
 	// A closed cache has left the registry and is not reported again.
 	caches[0].Close(ctx)
-	assert.NotContains(t, ClearMemoryCaches(ctx), names[0])
+	ret, err = ClearMemoryCaches(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, ret, names[0])
 }

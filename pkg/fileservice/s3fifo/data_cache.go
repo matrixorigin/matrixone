@@ -143,6 +143,9 @@ func (d *DataCache) EnsureNBytes(ctx context.Context, want int) {
 
 func (d *DataCache) Flush(ctx context.Context) { d.c.EvictTo(ctx, 0) }
 
+// Clear removes every entry cached before it is called; see Cache.Clear.
+func (d *DataCache) Clear(ctx context.Context) error { return d.c.Clear(ctx) }
+
 // Evict evicts to the capacity and, when done is not nil, sends it the capacity.
 func (d *DataCache) Evict(ctx context.Context, done chan int64) {
 	target := d.c.Capacity()

@@ -554,7 +554,17 @@ func TestClearCacheEmptiesMetaCache(t *testing.T) {
 	}
 	require.Equal(t, int64(30), metaCache.Used())
 
-	assert.Equal(t, int64(30), ClearCache(ctx))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := ClearCache(cancelled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, int64(30), metaCache.Used())
+
+	used, err := ClearCache(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(30), used)
 	assert.Zero(t, metaCache.Used())
-	assert.Zero(t, ClearCache(ctx))
+	used, err = ClearCache(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, used)
 }

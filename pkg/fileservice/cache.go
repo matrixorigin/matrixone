@@ -476,31 +476,35 @@ type memoryCacheRegistration struct {
 	metricKey memoryCacheMetricKey
 }
 
-// ClearMemoryCaches drops every entry of every open memory cache of this
-// process, so later reads fill the caches from the beginning, and returns, for
-// each cache name, the bytes it held before. Unlike Flush, it does not purge
-// the caches' allocators: freed buffers stay with them for the refill. Disk
-// caches are kept. It stops at the first cache after ctx ends.
-func ClearMemoryCaches(ctx context.Context) map[string]int64 {
+// ClearMemoryCaches removes every entry cached before the call from every open
+// memory cache of this process, so later reads fill the caches from the
+// beginning, and returns, for each cache name, the bytes it held before. The
+// caches are process-wide: co-located services share them. Unlike Flush, it
+// does not purge the caches' allocators: freed buffers stay with them for the
+// refill. Disk caches are kept. It stops when ctx is done and returns ctx's
+// error.
+func ClearMemoryCaches(ctx context.Context) (map[string]int64, error) {
 	ret := make(map[string]int64)
+	var err error
 	allMemoryCaches.Range(func(k, v any) bool {
-		if ctx.Err() != nil {
-			return false
-		}
 		cache := k.(*MemCache)
 		if cache.closed.Load() {
 			return true
 		}
 		name := v.(memoryCacheRegistration).name
-		ret[name] += cache.cache.Used()
-		usedAfter := cache.cache.EvictToTargetWithWait(ctx, 0)
+		usedBefore := cache.cache.Used()
+		if err = cache.cache.Clear(ctx); err != nil {
+			return false
+		}
+		ret[name] += usedBefore
 		logutil.Info("memory cache cleared",
 			zap.String("name", name),
-			zap.Int64("used-after", usedAfter),
+			zap.Int64("used-before", usedBefore),
+			zap.Int64("used-after", cache.cache.Used()),
 		)
 		return true
 	})
-	return ret
+	return ret, err
 }
 
 func EvictMemoryCaches(ctx context.Context) map[string]int64 {

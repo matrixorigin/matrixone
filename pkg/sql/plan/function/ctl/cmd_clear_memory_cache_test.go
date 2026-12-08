@@ -75,6 +75,7 @@ func TestHandleClearMemoryCacheEmptiesDataCache(t *testing.T) {
 	assert.Equal(t, ClearMemoryCacheMethod, result.Method)
 	data, ok := result.Data.(ClearMemoryCacheResult)
 	require.True(t, ok)
+	assert.Equal(t, ClearMemoryCacheScope, data.Scope)
 	assert.GreaterOrEqual(t, data.DataCacheBytes, int64(4))
 	assert.GreaterOrEqual(t, data.MetadataCacheBytes, int64(0))
 

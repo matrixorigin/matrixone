@@ -23,19 +23,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// ClearMemoryCacheResult reports the bytes each kind of memory cache held
-// before it was emptied.
+// ClearMemoryCacheScope is the scope a clear reports: the process that ran it.
+const ClearMemoryCacheScope = "process"
+
+// ClearMemoryCacheResult reports what a clear covered and the bytes each kind
+// of memory cache held before it was emptied.
 type ClearMemoryCacheResult struct {
-	DataCacheBytes     int64 `json:"data_cache_bytes"`
-	MetadataCacheBytes int64 `json:"metadata_cache_bytes"`
+	Scope              string `json:"scope"`
+	DataCacheBytes     int64  `json:"data_cache_bytes"`
+	MetadataCacheBytes int64  `json:"metadata_cache_bytes"`
 }
 
-// handleClearMemoryCache drops every entry of the memory caches of the process
-// that serves the session, the file-service data caches and the object
-// metadata cache, so later reads fill them from the beginning. Freed buffers
-// stay with the cache allocators for the refill. Disk caches and other CNs
-// are not affected. A cold-cache benchmark can use it instead of restarting
-// the service, which also discards statistics, plans and in-memory timers.
+// handleClearMemoryCache removes every entry cached before the call from the
+// memory caches of the process that runs the statement, the file-service data
+// caches and the object metadata cache, so later reads fill them from the
+// beginning. Freed buffers stay with the cache allocators for the refill.
+//
+// The caches belong to the process, not to the CN: in a launch that runs
+// several services in one process, they share the caches and all of them are
+// cleared. Other processes and disk caches are not affected. A cold-cache
+// benchmark can use it instead of restarting the service, which also discards
+// statistics, plans and in-memory timers.
 //
 // Usage:
 //
@@ -54,15 +62,15 @@ func handleClearMemoryCache(
 			proc.Ctx, "ClearMemoryCache takes no parameter")
 	}
 
-	var result ClearMemoryCacheResult
-	for _, used := range fileservice.ClearMemoryCaches(proc.Ctx) {
-		result.DataCacheBytes += used
-	}
-	if err := proc.Ctx.Err(); err != nil {
+	result := ClearMemoryCacheResult{Scope: ClearMemoryCacheScope}
+	dataCaches, err := fileservice.ClearMemoryCaches(proc.Ctx)
+	if err != nil {
 		return Result{}, err
 	}
-	result.MetadataCacheBytes = objectio.ClearCache(proc.Ctx)
-	if err := proc.Ctx.Err(); err != nil {
+	for _, used := range dataCaches {
+		result.DataCacheBytes += used
+	}
+	if result.MetadataCacheBytes, err = objectio.ClearCache(proc.Ctx); err != nil {
 		return Result{}, err
 	}
 	return Result{

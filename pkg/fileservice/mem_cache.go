@@ -38,6 +38,7 @@ type memoryCacheBacking interface {
 	// Unreserve gives back what no entry claimed.
 	Reserve(n, limit int64) bool
 	Unreserve(n int64)
+	Clear(context.Context) error
 }
 
 type MemCache struct {
