@@ -210,9 +210,6 @@ func newFileServiceCaches(
 		if err != nil {
 			return caches, err
 		}
-		if caches.memory != nil {
-			caches.disk.reads = &caches.memory.reads
-		}
 		logutil.Info("fileservice: disk cache initialized",
 			zap.Any("fs-name", name),
 			zap.Any("config", config),
@@ -435,11 +432,11 @@ var slowCacheReadThreshold = time.Second * 0
 
 // Only optional caches are invalidated here. Retire disk sources before
 // memory values so in-flight reads cannot leave stale data newly visible.
-func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, storageErr error) error {
+func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, release func(), storageErr error) error {
 	canonical, cacheErr := canonicalFilePaths(paths)
 	if cacheErr == nil {
 		if disk != nil {
-			cacheErr = disk.deletePathsAfterStorage(ctx, canonical)
+			cacheErr = disk.deletePrepared(context.WithoutCancel(ctx), canonical, release)
 		}
 		if memory != nil {
 			cacheErr = errors.Join(cacheErr, memory.DeletePaths(ctx, canonical))

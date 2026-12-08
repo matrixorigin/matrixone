@@ -96,7 +96,11 @@ type DiskCache struct {
 	}
 	hooks diskCacheHooks
 	// loadDeletes holds the objects deleted while the cache loads its files.
-	loadDeletes loadDeletes
+	loadDeletes  loadDeletes
+	retirements  *diskRetirements
+	loadComplete atomic.Bool
+	// An LRU eviction unregisters a range before its publisher unlinks it.
+	pendingEvictions sync.Map
 }
 
 // diskCacheHooks are test-only phase barriers; production instances leave them nil.
@@ -176,6 +180,11 @@ func newDiskCache(
 		return nil, err
 	}
 
+	retirements, err := openDiskRetirements(path)
+	if err != nil {
+		return nil, err
+	}
+
 	if cacheDataAllocator == nil {
 		cacheDataAllocator = DefaultCacheDataAllocator()
 	}
@@ -198,6 +207,7 @@ func newDiskCache(
 
 	ret = &DiskCache{
 		path:               path,
+		retirements:        retirements,
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
@@ -228,9 +238,15 @@ func newDiskCache(
 	}
 	prepareEvict := func(path string, _ struct{}, size int64, _ uint64) func() {
 		object := ret.ranges.objectOfFile(path)
+		token := &pendingDiskEviction{object: object}
+		ret.pendingEvictions.Store(path, token)
 		return func() {
 			ret.pub.queue(object, queuedJob{"evict", path}, func() error {
 				err := ret.removeEvictedFile(path, object, size)
+				ret.pendingEvictions.CompareAndDelete(path, token)
+				if err == nil {
+					err = ret.finishRetirement(object)
+				}
 				if err != nil {
 					logutil.Error("delete disk cache file",
 						zap.Any("error", err),
@@ -296,6 +312,10 @@ func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileI
 		return
 	}
 	runPathHook(d.hooks.beforeLoadFile, diskPath)
+	if d.retirements.has(objectPath) {
+		d.removeLoadedFile(objectPath, diskPath, info)
+		return
+	}
 	if !d.indexLoadedFile(ctx, objectPath, diskPath, info) {
 		d.removeLoadedFile(objectPath, diskPath, info)
 	}
@@ -307,7 +327,7 @@ func (d *DiskCache) indexLoadedFile(ctx context.Context, objectPath, diskPath st
 	stripe := d.loadDeletes.stripe(objectPath)
 	stripe.RLock()
 	defer stripe.RUnlock()
-	if d.loadDeletes.has(objectPath) {
+	if d.loadDeletes.has(objectPath) || d.retirements.has(objectPath) {
 		return false
 	}
 	d.cache.SetOldest(ctx, diskPath, struct{}{}, int64(fileSize(info)))
@@ -318,8 +338,17 @@ func (d *DiskCache) indexLoadedFile(ctx context.Context, objectPath, diskPath st
 // objectPath, found at startup, while it is not indexed and is still the file info
 // describes.
 func (d *DiskCache) removeLoadedFile(objectPath, diskPath string, info fs.FileInfo) {
+	// Register unindexed old bytes before queuing removal; a preceding
+	// delete job cannot clear the durable object intent while they exist.
+	if d.retirements.has(objectPath) {
+		d.ranges.retire(diskPath, objectPath)
+	}
 	d.pub.queue(objectPath, queuedJob{"unload", diskPath}, func() error {
 		if !d.cache.Contains(diskPath) && sameFileAt(info, diskPath) {
+			if d.retirements.has(objectPath) {
+				d.ranges.retire(diskPath, objectPath)
+				return d.removeRange(diskPath, objectPath)
+			}
 			_ = os.Remove(diskPath)
 			d.files.changed(diskPath)
 		}
@@ -339,7 +368,7 @@ func sameFileAt(info fs.FileInfo, path string) bool {
 // does not hold was evicted or deleted. As in loadFile, a file of an object deleted while
 // the cache loads is neither read nor indexed: the delete may have missed it.
 func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string, file *os.File) (bool, error) {
-	if !d.loadDeletes.isLoading() || d.loadDeletes.has(objectPath) {
+	if !d.loadDeletes.isLoading() || d.loadDeletes.has(objectPath) || d.retirements.has(objectPath) {
 		return false, nil
 	}
 	LogEvent(ctx, str_disk_cache_file_stat_begin)
@@ -354,7 +383,7 @@ func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string
 		stripe := d.loadDeletes.stripe(objectPath)
 		stripe.RLock()
 		defer stripe.RUnlock()
-		if !d.cache.Contains(diskPath) && d.loadDeletes.isLoading() && !d.loadDeletes.has(objectPath) &&
+		if !d.cache.Contains(diskPath) && d.loadDeletes.isLoading() && !d.loadDeletes.has(objectPath) && !d.retirements.has(objectPath) &&
 			sameFileAt(stat, diskPath) {
 			d.cache.Set(context.Background(), diskPath, struct{}{}, fileSize(stat))
 		}
@@ -364,10 +393,17 @@ func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string
 }
 
 func (d *DiskCache) loadCache(ctx context.Context) {
+	d.loadComplete.Store(false)
 	d.loadDeletes.setLoading(true)
-	defer d.loadDeletes.setLoading(false)
+	defer func() {
+		d.loadDeletes.setLoading(false)
+		if d.loadComplete.Load() {
+			d.recoverRetirements()
+		}
+	}()
 	t0 := time.Now()
 	d.startLoading()
+	var incomplete atomic.Bool
 
 	type Info struct {
 		Path  string
@@ -398,14 +434,23 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 					if work.Dir {
 						size, err := cacheDirSize(work.Path)
 						if os.IsPermission(err) {
+							if !os.IsNotExist(err) {
+								incomplete.Store(true)
+							}
 							d.removeUnlistedDir(ctx, work.Path)
 							continue
 						}
 						if err != nil {
+							if !os.IsNotExist(err) {
+								incomplete.Store(true)
+							}
 							continue // ignore
 						}
 						info, err := work.Entry.Info()
 						if err != nil {
+							if !os.IsNotExist(err) {
+								incomplete.Store(true)
+							}
 							continue // ignore
 						}
 						d.loadingDir(work.Path, size)
@@ -416,6 +461,9 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 					}
 					info, err := work.Entry.Info()
 					if err != nil {
+						if !os.IsNotExist(err) {
+							incomplete.Store(true)
+						}
 						continue // ignore
 					}
 					d.loadFile(ctx, work.Path, info)
@@ -432,10 +480,16 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 		}
 		numFiles++
 		if err != nil {
+			if !os.IsNotExist(err) {
+				incomplete.Store(true)
+			}
 			return nil //ignore
 		}
 
 		if entry.IsDir() {
+			if path == filepath.Join(d.path, cacheRetirementDir) {
+				return fs.SkipDir
+			}
 			if path == d.path {
 				return nil
 			}
@@ -505,6 +559,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 		d.indexLoadedDirs(ctx, dirs)
 	}
 	d.loadingDir("", 0)
+	d.loadComplete.Store(ctx.Err() == nil && !incomplete.Load())
 
 	logutil.Info("disk cache info loaded",
 		zap.Any("all files", numFiles),
@@ -559,6 +614,9 @@ func (d *DiskCache) read(ctx context.Context, vector *IOVector, fill *readDecode
 	path, err := ParsePath(vector.FilePath)
 	if err != nil {
 		return err
+	}
+	if d.retirements.hasAny() && d.retirements.has(d.objectKey(path.File)) {
+		return nil
 	}
 
 	wait := ReadWaitTrackerFromContext(ctx)
@@ -876,7 +934,7 @@ func (d *DiskCache) Update(
 		return err
 	}
 
-	if vector.Policy.Any(SkipDiskCacheWrites) {
+	if vector.Policy.Any(SkipDiskCacheWrites) || vector.diskSource.isTripped() {
 		return nil
 	}
 
@@ -907,7 +965,7 @@ func (d *DiskCache) Update(
 		}
 
 		diskPath := d.pathForIOEntry(path.File, entry)
-		if err := d.writeEntry(ctx, d.objectKey(path.File), diskPath, entry, async); err != nil && !async {
+		if err := d.writeEntry(ctx, d.objectKey(path.File), diskPath, entry, async, vector.diskSource); err != nil && !async {
 			return err
 		}
 	}
@@ -917,10 +975,10 @@ func (d *DiskCache) Update(
 
 // writeEntry writes entry, of the object with key, to a file and has the publisher publish
 // it. Unless async is set, it waits for the publication.
-func (d *DiskCache) writeEntry(ctx context.Context, key, diskPath string, entry IOEntry, async bool) error {
+func (d *DiskCache) writeEntry(ctx context.Context, key, diskPath string, entry IOEntry, async bool, parent *fence) error {
 	_, err := d.writeFileTo(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, key, nil)
+	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, key, parent)
 	if err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
@@ -1504,7 +1562,14 @@ func (d *DiskCache) removeEvictedFile(path, object string, size int64) error {
 		return nil
 	}
 	if d.dirEntries && strings.HasSuffix(path, cacheDirSuffix) {
-		return d.removeEvictedDir(path, size)
+		err := d.removeEvictedDir(path, size)
+		if err == nil && d.retirements.has(object) {
+			err = syncRemovedCacheParents([]string{path})
+			if err != nil {
+				d.ranges.markStale(path, object)
+			}
+		}
+		return err
 	}
 	err := os.Remove(path)
 	d.files.changed(path)
@@ -1512,6 +1577,13 @@ func (d *DiskCache) removeEvictedFile(path, object string, size int64) error {
 		d.ranges.retire(path, object)
 		d.cache.Set(context.Background(), path, struct{}{}, size)
 		return err
+	}
+	if d.retirements.has(object) {
+		if err := syncRemovedCacheParents([]string{path}); err != nil {
+			d.ranges.retire(path, object)
+			d.cache.Set(context.Background(), path, struct{}{}, size)
+			return err
+		}
 	}
 	d.ranges.stale.Delete(path)
 	if err == nil {
@@ -1613,18 +1685,26 @@ func (d *DiskCache) fillFileTo(
 // publisher remove their files without waiting for it; see clearPath. It may wait for
 // room in the publisher's queue until ctx ends, and then queues the sweep; see
 // removeLater.
-func (d *DiskCache) DeletePaths(
-	ctx context.Context,
-	paths []string,
-) error {
+func (d *DiskCache) DeletePaths(ctx context.Context, paths []string) error {
 	canonical, err := canonicalFilePaths(paths)
 	if err != nil {
 		return err
 	}
+	release, err := d.prepareRetirement(canonical)
+	if err != nil {
+		return err
+	}
+	return d.deletePrepared(ctx, canonical, release)
+}
+
+func (d *DiskCache) deletePrepared(ctx context.Context, canonical []string, release func()) error {
 	keys := make([]string, len(canonical))
 	removes := make([]func() error, len(canonical))
 	for i, path := range canonical {
 		keys[i], removes[i] = d.clearPath(path)
+	}
+	if release != nil {
+		release()
 	}
 	for i, key := range keys {
 		d.pub.removeLater(ctx, key, removes[i])
@@ -1660,7 +1740,10 @@ func (d *DiskCache) removeRanges(key string) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	return d.finishRetirement(key)
 }
 
 // removeRange removes the cached range file at path of the object with key. A range whose
@@ -1671,6 +1754,12 @@ func (d *DiskCache) removeRange(path, key string) error {
 	if err != nil && !os.IsNotExist(err) {
 		d.ranges.retire(path, key)
 		return err
+	}
+	if d.retirements.has(key) {
+		if err := syncRemovedCacheParents([]string{path}); err != nil {
+			d.ranges.retire(path, key)
+			return err
+		}
 	}
 	if d.cache.Contains(path) {
 		d.preloads.deleted(path)
@@ -1710,6 +1799,11 @@ func (d *DiskCache) removeStale(keys []string) error {
 		}
 		if err != nil {
 			errs = append(errs, err)
+		}
+	}
+	for key := range of {
+		if d.retirements.has(key) {
+			errs = append(errs, d.finishRetirement(key))
 		}
 	}
 	return errors.Join(errs...)
@@ -1766,7 +1860,15 @@ func (d *DiskCache) joinDir() {
 	if diskCacheDirs.m == nil {
 		diskCacheDirs.m = make(map[string][]*DiskCache)
 	}
-	caches := append(diskCacheDirs.m[key], d)
+	prior := diskCacheDirs.m[key]
+	if len(prior) > 0 {
+		d.retirements = prior[0].retirements
+		d.retirements.mu.Lock()
+		d.retirements.users++
+		d.retirements.shared = true
+		d.retirements.mu.Unlock()
+	}
+	caches := append(prior, d)
 	diskCacheDirs.m[key] = caches
 	if len(caches) > 1 {
 		for _, c := range caches {
@@ -1783,7 +1885,13 @@ func (d *DiskCache) leaveDir() {
 	}
 	diskCacheDirs.mu.Lock()
 	defer diskCacheDirs.mu.Unlock()
-	caches := slices.DeleteFunc(slices.Clone(diskCacheDirs.m[key]), func(c *DiskCache) bool { return c == d })
+	prior := diskCacheDirs.m[key]
+	caches := slices.DeleteFunc(slices.Clone(prior), func(c *DiskCache) bool { return c == d })
+	if len(caches) < len(prior) {
+		d.retirements.mu.Lock()
+		d.retirements.users--
+		d.retirements.mu.Unlock()
+	}
 	switch len(caches) {
 	case 0:
 		delete(diskCacheDirs.m, key)
@@ -1900,6 +2008,9 @@ func IsWholeObjectCached(fs FileService, path string) bool {
 // from 0 to its known size.
 func (d *DiskCache) wholeObjectCached(filePath string) bool {
 	key := d.objectKey(filePath)
+	if d.retirements.has(key) {
+		return false
+	}
 	size, ok := d.prefetched.size(key)
 	if !ok || size <= 0 {
 		return false

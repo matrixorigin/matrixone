@@ -106,7 +106,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	// A decode begun while its object is being deleted reads no cache, decodes its bytes
 	// outside the memory cache and caches nothing; one begun before holds the delete's
 	// completion until it ends.
-	deleting := s.ghosts.exist(key)
+	deleting := s.ghosts.exist(key) || s.cacheRetired(path.File)
 	v.resetCacheAdmission()
 	if deleting {
 		if s.memCache != nil {
@@ -115,6 +115,8 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	} else if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
+	v.beginSourceRead(s.memCache)
+	defer v.releaseSourceRead()
 	var finish func()
 	if !deleting {
 		if finish, err = s.prepareSharedDecode(v); err != nil {
@@ -133,7 +135,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err = decodeEntryBytes(ctx, v, data, s); err != nil {
 		return err
 	}
-	if s.memCache != nil && !deleting && !s.ghosts.exist(key) {
+	if s.memCache != nil && !deleting && !s.ghosts.exist(key) && !s.cacheRetired(path.File) {
 		err = s.memCache.Update(ctx, v, false)
 	}
 	return err

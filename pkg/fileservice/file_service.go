@@ -126,6 +126,8 @@ type IOVector struct {
 	peerCacheKeys []*query.RequestCacheKey
 	// Active generation for data read from a file source.
 	sourceRead *cacheRead
+	// LocalFS disk updates borrow the read-time publication fence.
+	diskSource *fence
 
 	// fillStopped is set by the disk cache when a fill the read joined stopped without
 	// bytes of its entries.
