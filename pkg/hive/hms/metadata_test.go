@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -239,6 +240,59 @@ func TestHiveMetastoreCompatibility(t *testing.T) {
 	require.Contains(t, actual["west"], "/archive/region=wrong")
 	require.Contains(t, actual["east"], "/region=east")
 	require.NotContains(t, actual, "orphan")
+	limited, err := getPartitions(t.Context(), uri, table, 1)
+	require.Nil(t, limited)
+	require.ErrorContains(t, err, "Hive partition count exceeds 1")
 	_, err = GetTable(t.Context(), uri, db, "missing_hive34069")
 	require.Error(t, err)
+}
+
+// Uses a unique metadata database and host-local temporary directory. Only
+// enable against a development metastore running on the same host.
+func TestHiveMetastoreRejectedTables(t *testing.T) {
+	uri := os.Getenv("MO_HIVE_TEST_ADMIN_URI")
+	if uri == "" {
+		t.Skip("set MO_HIVE_TEST_ADMIN_URI for isolated, mutable HMS metadata")
+	}
+	root := t.TempDir()
+	db := fmt.Sprintf("hms_negative_%d", time.Now().UnixNano())
+	source := "file://" + root
+	admin := func(ctx context.Context, f func(context.Context, *client) error) error {
+		_, err := run(ctx, uri, func(ctx context.Context, c *client) (struct{}, error) { return struct{}{}, f(ctx, c) })
+		return err
+	}
+	require.NoError(t, admin(t.Context(), func(ctx context.Context, c *client) error {
+		return c.CreateDatabase(ctx, &api.Database{Name: db, LocationUri: source})
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		require.NoError(t, admin(ctx, func(ctx context.Context, c *client) error { return c.DropDatabase(ctx, db, false, true) }))
+	})
+	for _, name := range []string{"text_file", "acid_orc"} {
+		t.Run(name, func(t *testing.T) {
+			raw := sample()
+			raw.DbName = db
+			raw.TableName = name
+			raw.PartitionKeys = nil
+			raw.Sd.Location = "file://" + filepath.Join(root, name)
+			raw.Sd.InputFormat = "org.apache.hadoop.mapred.TextInputFormat"
+			raw.Sd.OutputFormat = "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
+			raw.Sd.SerdeInfo.SerializationLib = "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
+			expected := "only ordinary Hive Parquet"
+			if name == "acid_orc" {
+				raw.TableType = "MANAGED_TABLE"
+				raw.Parameters = map[string]string{"transactional": "true"}
+				raw.Sd.NumBuckets = 2
+				raw.Sd.BucketCols = []string{"id"}
+				raw.Sd.InputFormat = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
+				raw.Sd.OutputFormat = "org.apache.hadoop.hive.ql.io.orc.OrcOutputFormat"
+				raw.Sd.SerdeInfo.SerializationLib = "org.apache.hadoop.hive.ql.io.orc.OrcSerde"
+				expected = "transactional Hive table"
+			}
+			require.NoError(t, admin(t.Context(), func(ctx context.Context, c *client) error { return c.CreateTable(ctx, raw) }))
+			_, err := GetTable(t.Context(), uri, db, name)
+			require.ErrorContains(t, err, expected)
+		})
+	}
 }

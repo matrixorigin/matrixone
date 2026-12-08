@@ -167,6 +167,10 @@ func valueIdentity(values []string) string {
 }
 
 func GetPartitions(ctx context.Context, uri string, t *Table) ([]Partition, error) {
+	return getPartitions(ctx, uri, t, maxPartitions)
+}
+
+func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Partition, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -177,12 +181,12 @@ func GetPartitions(ctx context.Context, uri string, t *Table) ([]Partition, erro
 		return []Partition{{Location: t.Location}}, nil
 	}
 	return run(ctx, uri, func(ctx context.Context, c *client) ([]Partition, error) {
-		names, err := c.GetPartitionNames(ctx, t.Database, t.Name, maxPartitions+1)
+		names, err := c.GetPartitionNames(ctx, t.Database, t.Name, limit+1)
 		if err != nil {
 			return nil, err
 		}
-		if len(names) > maxPartitions {
-			return nil, fmt.Errorf("Hive partition count exceeds %d", maxPartitions)
+		if len(names) > int(limit) {
+			return nil, fmt.Errorf("Hive partition count exceeds %d", limit)
 		}
 		seen := make(map[string]bool, len(names))
 		result := make([]Partition, 0, len(names))
