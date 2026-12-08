@@ -14,11 +14,15 @@
 package v4_0_6
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
@@ -95,4 +99,75 @@ func EnsureQueryPublicationCatalog(txn executor.TxnExecutor) error {
 		}
 	}
 	return nil
+}
+
+// EnsureQueryPublicationSources creates and backfills the derived directory
+// in the version-lock transaction, after the mo_pubs column upgrade. A
+// committed directory in the protected task database is the migration
+// marker. Fresh bootstrap creates it with mo_pubs in the same transaction.
+func EnsureQueryPublicationSources(txn executor.TxnExecutor) error {
+	exists, comment, err := versions.CheckTableComment(txn, catalog.System_Account, catalog.MOTaskDB, catalog.MO_QUERY_PUBLICATION_SOURCES)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if comment != pubsub.QueryPublicationSourceCatalogComment {
+			return moerr.NewInternalErrorNoCtx("unexpected object at mo_task.mo_query_publication_sources")
+		}
+		return nil
+	}
+	opts := executor.StatementOption{}.WithAccountID(catalog.System_Account).WithDisableLog()
+	result, err := txn.Exec(pubsub.QueryPublicationSourceCatalogDDL, opts)
+	if err != nil {
+		return err
+	}
+	result.Close()
+
+	const batchSize = 32
+	type publication struct {
+		account  int32
+		name     string
+		database uint64
+		ids      []uint64
+	}
+	var next string
+	for {
+		query := fmt.Sprintf(`select account_id,pub_name,database_id,query_definition from mo_catalog.mo_pubs
+where scope_kind=%d and database_id<>0 and database_name<>'*' and all_table=false and table_list=''
+and length(query_definition)<=%d%s order by account_id,pub_name limit %d`,
+			pubsub.PublicationScopeQuery, pubsub.MaxQueryPublicationDefinitionBytes, next, batchSize)
+		result, err := txn.Exec(query, opts)
+		if err != nil {
+			return err
+		}
+		batch := make([]publication, 0, batchSize)
+		result.ReadRows(func(n int, cols []*vector.Vector) bool {
+			for i := 0; i < n; i++ {
+				definition, _ := pubsub.DecodeQueryPublication(cols[3].GetStringAt(i))
+				batch = append(batch, publication{
+					account:  vector.GetFixedAtWithTypeCheck[int32](cols[0], i),
+					name:     cols[1].GetStringAt(i),
+					database: vector.GetFixedAtWithTypeCheck[uint64](cols[2], i),
+					ids:      pubsub.QueryPublicationSourceIDs(definition),
+				})
+			}
+			return true
+		})
+		result.Close()
+		for _, pub := range batch {
+			if sql := pubsub.InsertQueryPublicationSourcesSQL(uint32(pub.account), pub.database, pub.name, pub.ids); sql != "" {
+				inserted, err := txn.Exec(sql, opts)
+				if err != nil {
+					return err
+				}
+				inserted.Close()
+			}
+		}
+		if len(batch) < batchSize {
+			return nil
+		}
+		last := batch[len(batch)-1]
+		next = fmt.Sprintf(" and (account_id>%d or (account_id=%d and pub_name>%s))",
+			last.account, last.account, sqlquote.String(last.name))
+	}
 }

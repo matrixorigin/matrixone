@@ -329,8 +329,8 @@ func TestCompileQueryPublicationPublisherLockStaysOnCoordinator(t *testing.T) {
 }
 
 func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing.T) {
-	const candidates = "select pub_name,query_definition from mo_catalog.mo_pubs where account_id=0 and database_id=18 and scope_kind=1 order by pub_name"
-	const point = "account_id=0 and database_id=18 and scope_kind=1 and pub_name='matching'"
+	const candidates = "select pub_name from mo_task.mo_query_publication_sources where account_id=0 and database_id=18 and logical_id=10 order by pub_name"
+	const point = "account_id=0 and pub_name='matching' and database_id=18 and scope_kind=1"
 	const lock = "select query_definition from mo_catalog.mo_pubs where " + point + " for update"
 	old := &plan.TableDef{TblId: 99999, LogicalId: 10, DbId: 18, TableType: catalog.SystemOrdinaryRel}
 	replacement := &plan.TableDef{TblId: 100000, LogicalId: 10}
@@ -355,13 +355,24 @@ func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing
 	source.PhysicalID = replacement.TblId
 	mapped := definition(source, other)
 	require.Len(t, mapped, pubsub.MaxNewQueryPublicationDefinitionBytes+1)
-	updated := "update mo_catalog.mo_pubs set query_definition=unhex('" + hex.EncodeToString([]byte(mapped)) + "') where " + point
+	source.LogicalID = pubsub.InvalidQueryPublicationTable
+	source.PhysicalID = old.TblId
+	invalidated := definition(source, other)
+	update := func(definition string) string {
+		return "update mo_catalog.mo_pubs set query_definition=unhex('" + hex.EncodeToString([]byte(definition)) + "') where " + point
+	}
 	for _, tc := range []struct {
 		name    string
 		current string
+		updated string
+		renamed bool
 		lockErr error
 	}{
-		{name: "merge with the other source update", current: current},
+		{name: "merge with the other source update", current: current, updated: mapped},
+		{name: "rename removes only the invalidated source key", current: current, updated: invalidated, renamed: true},
+		{name: "stale edge points to a different physical source", current: mapped},
+		{name: "stale edge points to another logical source", current: definition(other)},
+		{name: "malformed definition fails closed", current: "{"},
 		{name: "dropped publication"},
 		{name: "retry after lock wait", lockErr: moerr.NewTxnNeedRetry(t.Context())},
 	} {
@@ -375,11 +386,10 @@ func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing
 			textType := types.T_varchar.ToType()
 			readCandidates := backend.EXPECT().Exec(gomock.Any(), candidates, gomock.Any()).
 				DoAndReturn(func(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
-					require.False(t, defines.ExactCatalogRows(ctx))
-					rows := executor.NewMemResult([]types.Type{textType, textType}, c.proc.Mp())
-					rows.NewBatchWithRowCount(2)
-					require.NoError(t, executor.AppendStringRows(rows, 0, []string{"matching", "unrelated"}))
-					require.NoError(t, executor.AppendStringRows(rows, 1, []string{before, definition(other)}))
+					require.True(t, defines.ExactCatalogRows(ctx))
+					rows := executor.NewMemResult([]types.Type{textType}, c.proc.Mp())
+					rows.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(rows, 0, []string{"matching"}))
 					return rows.GetResult(), nil
 				})
 			lockCurrent := backend.EXPECT().Exec(gomock.Any(), lock, gomock.Any()).
@@ -393,17 +403,33 @@ func TestQueryPublicationDependencyUpdateLocksOnlyMatchingPublication(t *testing
 					require.NoError(t, executor.AppendStringRows(rows, 0, []string{tc.current}))
 					return rows.GetResult(), nil
 				}).After(readCandidates)
-			if tc.current != "" {
-				backend.EXPECT().Exec(gomock.Any(), updated, gomock.Any()).
+			if tc.updated != "" {
+				write := backend.EXPECT().Exec(gomock.Any(), update(tc.updated), gomock.Any()).
 					DoAndReturn(func(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
 						require.True(t, defines.ExactCatalogRows(ctx))
 						return executor.Result{AffectedRows: 1}, nil
 					}).After(lockCurrent)
+				if tc.renamed {
+					backend.EXPECT().Exec(gomock.Any(),
+						"delete from mo_task.mo_query_publication_sources where account_id=0 and database_id=18 and logical_id=10 and pub_name='matching'",
+						gomock.Any()).After(write).Return(executor.Result{AffectedRows: 1}, nil)
+				}
 			}
-			err := c.updateQueryPublicationDependencies("source_db", "source", old, replacement, nil, false)
+			err := c.updateQueryPublicationDependencies("source_db", "source", old, replacement, nil, tc.renamed)
 			require.ErrorIs(t, err, tc.lockErr)
 		})
 	}
+}
+
+func TestQueryPublicationDependencyUpdateStopsOnEmptySourcePrefix(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	backend := executor_test.NewMockSQLExecutor(ctrl)
+	c := newAlterCopyPrecheckCompile(t, ctrl, backend)
+	backend.EXPECT().Exec(gomock.Any(),
+		"select pub_name from mo_task.mo_query_publication_sources where account_id=0 and database_id=18 and logical_id=99999 order by pub_name",
+		gomock.Any()).Return(executor.Result{}, nil)
+	old := &plan.TableDef{TblId: 99999, DbId: 18, TableType: catalog.SystemOrdinaryRel}
+	require.NoError(t, c.updateQueryPublicationDependencies("source_db", "source", old, nil, nil, false))
 }
 
 func TestQueryPublicationRestoreDDLReusesPublisherWrite(t *testing.T) {

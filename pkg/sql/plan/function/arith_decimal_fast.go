@@ -1053,7 +1053,8 @@ func d128DivInline(x types.Decimal128, absY64 uint64, signy uint64,
 	zHi, rem = bits.Div64(0, zHi, absY64)
 	zLo, rem = bits.Div64(rem, zLo, absY64)
 	// Branchless round half-up: round = 1 iff rem >= ceil(absY64/2).
-	_, borrow := bits.Sub64(rem, (absY64+1)>>1, 0)
+	half := (absY64 >> 1) + (absY64 & 1)
+	_, borrow := bits.Sub64(rem, half, 0)
 	round := 1 - borrow
 	zLo, c2 := bits.Add64(zLo, round, 0)
 	zHi += c2

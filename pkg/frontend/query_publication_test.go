@@ -202,6 +202,51 @@ func TestQueryPublicationAlterLocksAndDetectsCommittedRevocation(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationDropCleansSourceDirectory(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	raw, err := pubsub.EncodeQueryPublication(&pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "01234567-89ab-cdef-0123-456789abcdef", SQL: "select 1",
+		Sources: []pubsub.QueryPublicationSource{
+			{Name: "right_source", LogicalID: 14, PhysicalID: 99},
+			{Name: "left_source", LogicalID: 13, PhysicalID: 55},
+		},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "result"}},
+	})
+	require.NoError(t, err)
+	const table = "delete from mo_task.mo_query_publication_sources where account_id=4"
+	for _, tc := range []struct {
+		name, definition string
+		expected         []string
+	}{
+		{name: "join", definition: string(raw), expected: []string{
+			table + " and database_id=51 and logical_id=13 and pub_name='export'",
+			table + " and database_id=51 and logical_id=14 and pub_name='export'",
+		}},
+		{name: "corrupt catalog row", definition: "{", expected: []string{table + " and pub_name='export'"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := []any{int32(4), "publisher", "export", "sales", uint64(51), "", "subscriber", "now",
+				nil, uint32(0), uint32(1), "", false, uint8(1), tc.definition}
+			read := fmt.Sprintf(getPubInfoSql, 4) + " and pub_name = 'export'"
+			drop := "delete from mo_catalog.mo_pubs where account_id = 4 and pub_name = 'export';"
+			checkAccountName := "select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'"
+			subs := getSubsSql + " and pub_account_name = 'publisher' and pub_name = 'export'"
+			bh := &backgroundExecTest{sql2result: map[string]ExecResult{
+				subs:                 &MysqlResultSet{},
+				checkAccountName:     &MysqlResultSet{Data: [][]any{{int32(1)}}},
+				read:                 &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}},
+				read + " for update": &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}},
+			}}
+			require.NoError(t, dropPublication(ctx, bh, false, "publisher", "export"))
+			require.Equal(t, []string{checkAccountName, read, read + " for update", drop}, bh.executedSQLs[:4])
+			require.Equal(t, tc.expected, bh.executedSQLs[4:4+len(tc.expected)])
+			for _, account := range bh.executionAccountIDs {
+				require.Equal(t, uint32(catalog.System_Account), account)
+			}
+		})
+	}
+}
+
 func TestQueryPublicationUsesAuthorSessionSettings(t *testing.T) {
 	owner := newValidateSession(t)
 	owner.sesSysVars = &SystemVariables{mp: map[string]interface{}{

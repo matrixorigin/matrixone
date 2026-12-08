@@ -775,6 +775,27 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 		if err := bh.Exec(system, sql); err != nil {
 			return err
 		}
+		if err := updateRestoredQueryPublicationSource(system, bh, candidate, definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func updateRestoredQueryPublicationSource(ctx context.Context, bh BackgroundExec, candidate tableQueryPublicationRestoreCandidate, restored *pubsub.QueryPublicationDefinition) error {
+	oldID := candidate.definition.Sources[candidate.sourceIndex].LogicalID
+	newID := restored.Sources[candidate.sourceIndex].LogicalID
+	if oldID == newID {
+		return nil
+	}
+	pub := candidate.publication
+	if !slices.ContainsFunc(restored.Sources, func(source pubsub.QueryPublicationSource) bool { return source.LogicalID == oldID }) {
+		if err := bh.Exec(ctx, pubsub.DeleteQueryPublicationSourceSQL(pub.PubAccountId, pub.DbId, oldID, pub.PubName)); err != nil {
+			return err
+		}
+	}
+	if !slices.ContainsFunc(candidate.definition.Sources, func(source pubsub.QueryPublicationSource) bool { return source.LogicalID == newID }) {
+		return bh.Exec(ctx, pubsub.InsertQueryPublicationSourcesSQL(pub.PubAccountId, pub.DbId, pub.PubName, []uint64{newID}))
 	}
 	return nil
 }

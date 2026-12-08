@@ -405,6 +405,14 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		return
 	}
 
+	if definition != nil {
+		if sql = pubsub.InsertQueryPublicationSourcesSQL(accountId, dbId, pubName, pubsub.QueryPublicationSourceIDs(definition)); sql != "" {
+			if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+				return err
+			}
+		}
+	}
+
 	subInfos, err := getSubInfosFromPub(ctx, bh, accountName, pubName, false)
 	if err != nil {
 		return err
@@ -991,6 +999,22 @@ func dropPublication(ctx context.Context, bh BackgroundExec, ifExists bool, acco
 	}
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		return
+	}
+
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	if pub.InvalidScope {
+		if err := bh.Exec(system, pubsub.DeleteCorruptQueryPublicationSourcesSQL(pub.PubAccountId, pub.PubName)); err != nil {
+			return err
+		}
+	} else if pub.IsQuery() {
+		// Publication extraction has already validated the definition.
+		definition, _ := pubsub.DecodeQueryPublication(pub.QueryDefinition)
+		system = defines.WithExactCatalogRows(system)
+		for _, id := range pubsub.QueryPublicationSourceIDs(definition) {
+			if err := bh.Exec(system, pubsub.DeleteQueryPublicationSourceSQL(pub.PubAccountId, pub.DbId, id, pub.PubName)); err != nil {
+				return err
+			}
+		}
 	}
 
 	// subAccountName -> SubInfo map

@@ -6,6 +6,7 @@ drop publication if exists query_set_projection;
 drop publication if exists query_copy_keep;
 drop publication if exists query_copy_replace;
 drop publication if exists query_geo_projection;
+drop publication if exists query_decimal_division;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -526,6 +527,19 @@ drop publication order_projection;
 drop publication projected_orders;
 drop publication query_set_projection;
 drop publication query_geo_projection;
+create table query_sales.decimal_division(a decimal(4,0), b decimal(20,14));
+insert into query_sales.decimal_division values (1,184467.44073709551615);
+set @publication_old_div_precision = @@div_precision_increment;
+set div_precision_increment = 4;
+create publication query_decimal_division database query_sales query
+(select a / b as quotient from decimal_division) account query_reader;
+set div_precision_increment = @publication_old_div_precision;
+create database query_sub_decimal_division from sys publication query_decimal_division;
+select quotient from query_sub_decimal_division.query_decimal_division;
+➤ quotient[3,22,4]  𝄀
+0.0000
+drop database query_sub_decimal_division;
+drop publication query_decimal_division;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;

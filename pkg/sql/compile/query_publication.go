@@ -35,8 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 )
 
-type queryPublicationDependencyRow struct{ name, definition string }
-
 func queryPublicationDependencySource(database, name string, old *plan.TableDef) bool {
 	return old != nil && !old.GetIsTemporary() && old.GetTableType() == catalog.SystemOrdinaryRel &&
 		!catalog.IsSystemTable(old.TblId) && !catalog.IsHiddenTable(name) && !defines.IsTempTableName(name) &&
@@ -237,58 +235,53 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 	if err != nil {
 		return err
 	}
-	opts := executor.StatementOption{}.WithDisableLog()
-	filter := fmt.Sprintf("account_id=%d and database_id=%d and scope_kind=%d",
-		account, old.DbId, pubsub.PublicationScopeQuery)
-	// Registration is ordered against DDL by the account lock in pessimistic
-	// mode or the source index write in optimistic mode. Scan candidates
-	// without locking unrelated publications in this database.
-	sql := "select pub_name,query_definition from mo_catalog.mo_pubs where " + filter + " order by pub_name"
-	res, err := c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), opts)
+	logicalID := plan2.QueryPublicationLogicalID(old)
+	// The registration barrier already orders the reverse lookup against
+	// CREATE PUBLICATION. Walk its source prefix in a stable order so source
+	// DDL on overlapping JOINs takes publication row locks consistently.
+	res, err := c.runExactQueryPublicationCatalogSQL(pubsub.QueryPublicationSourceCandidatesSQL(account, old.DbId, logicalID))
 	if err != nil {
 		return err
 	}
-	var rows []queryPublicationDependencyRow
+	var names []string
 	res.ReadRows(func(n int, cols []*vector.Vector) bool {
 		for i := 0; i < n; i++ {
-			rows = append(rows, queryPublicationDependencyRow{cols[0].GetStringAt(i), cols[1].GetStringAt(i)})
+			names = append(names, cols[0].GetStringAt(i))
 		}
 		return true
 	})
 	res.Close()
+	if len(names) == 0 {
+		return nil
+	}
 	pessimistic := c.proc.GetTxnOperator().Txn().IsPessimistic()
-	for _, row := range rows {
-		definition, err := pubsub.DecodeQueryPublication(row.definition)
-		if err != nil {
-			continue
-		} // Already fails closed on reads.
-		if !remapQueryPublicationSource(definition, name, old, replacement, mapping, renamed) {
-			continue
-		}
-		point := filter + " and pub_name=" + sqlquote.String(row.name)
+	for _, pubName := range names {
+		point := fmt.Sprintf("account_id=%d and pub_name=%s and database_id=%d and scope_kind=%d",
+			int32(account), sqlquote.String(pubName), old.DbId, pubsub.PublicationScopeQuery)
+		query := "select query_definition from mo_catalog.mo_pubs where " + point
 		if pessimistic {
-			// Another DDL may have updated a different source in the same
-			// publication. Remap the locked version so both changes survive.
-			// The inner executor returns retry errors to the owning statement
-			// if locking refreshed its snapshot.
-			var current string
-			locked, err := c.runExactQueryPublicationCatalogSQL(
-				"select query_definition from mo_catalog.mo_pubs where " + point + " for update")
-			if err != nil {
-				return err
+			// Remap the locked definition so concurrent changes to another
+			// source of the same publication survive.
+			query += " for update"
+		}
+		row, err := c.runExactQueryPublicationCatalogSQL(query)
+		if err != nil {
+			return err
+		}
+		var current string
+		row.ReadRows(func(n int, cols []*vector.Vector) bool {
+			if n == 0 {
+				return true
 			}
-			locked.ReadRows(func(n int, cols []*vector.Vector) bool {
-				if n == 0 {
-					return true
-				}
+			if !cols[0].IsNull(0) {
 				current = cols[0].GetStringAt(0)
-				return false
-			})
-			locked.Close()
-			definition, err = pubsub.DecodeQueryPublication(current)
-			if err != nil || !remapQueryPublicationSource(definition, name, old, replacement, mapping, renamed) {
-				continue
 			}
+			return false
+		})
+		row.Close()
+		definition, err := pubsub.DecodeQueryPublication(current)
+		if err != nil || !remapQueryPublicationSource(definition, name, old, replacement, mapping, renamed) {
+			continue
 		}
 		raw, err := pubsub.EncodeQueryPublication(definition)
 		if err != nil {
@@ -301,6 +294,13 @@ func (c *Compile) updateQueryPublicationDependencies(database, name string, old,
 			return err
 		}
 		updated.Close()
+		if !slices.ContainsFunc(definition.Sources, func(source pubsub.QueryPublicationSource) bool { return source.LogicalID == logicalID }) {
+			deleted, err := c.runExactQueryPublicationCatalogSQL(pubsub.DeleteQueryPublicationSourceSQL(account, old.DbId, logicalID, pubName))
+			if err != nil {
+				return err
+			}
+			deleted.Close()
+		}
 	}
 	return nil
 }

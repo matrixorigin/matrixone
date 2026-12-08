@@ -5537,6 +5537,18 @@ func TestReplaceAndChildInsertUseCanonicalForeignKeyLockOrder(t *testing.T) {
 		"REPLACE must lock the base table first and hidden unique indexes by physical table name")
 }
 
+func TestQueryPublicationSourceExactRowLocksUsePrivateDatabase(t *testing.T) {
+	ctx := NewEmptyCompilerContext()
+	proc := &process.Process{Ctx: t.Context()}
+	ctx.GetProcessFunc = func() *process.Process { return proc }
+	builder := &QueryBuilder{compCtx: ctx}
+	require.False(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MO_QUERY_PUBLICATION_SOURCES))
+	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
+	require.True(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MO_QUERY_PUBLICATION_SOURCES))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MOTaskDB, catalog.MOSQLTask))
+	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_QUERY_PUBLICATION_SOURCES))
+}
+
 func TestExactAccountLockScope(t *testing.T) {
 	ctx := NewEmptyCompilerContext()
 	proc := &process.Process{Ctx: t.Context()}

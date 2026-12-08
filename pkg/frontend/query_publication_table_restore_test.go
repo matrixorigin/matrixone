@@ -310,6 +310,35 @@ func TestTableQueryPublicationRestoreBindingPropagatesStorageFailures(t *testing
 	}
 }
 
+func TestTableQueryPublicationRestoreMovesOnlyChangedSourceKey(t *testing.T) {
+	pub := &pubsub.PubInfo{PubAccountId: 4, DbId: 51, PubName: "export"}
+	const remove = "delete from mo_task.mo_query_publication_sources where account_id=4 and database_id=51 and logical_id=13 and pub_name='export'"
+	const insert = "insert into mo_task.mo_query_publication_sources (account_id,database_id,logical_id,pub_name) values (4,51,19,'export')"
+	for _, tc := range []struct {
+		name        string
+		other, next uint64
+		expected    []string
+	}{
+		{name: "same logical source", other: 20, next: 13},
+		{name: "move independently referenced source", other: 20, next: 19, expected: []string{remove, insert}},
+		{name: "retain shared old key", other: 13, next: 19, expected: []string{insert}},
+		{name: "reuse another source key", other: 19, next: 19, expected: []string{remove}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &pubsub.QueryPublicationDefinition{Sources: []pubsub.QueryPublicationSource{
+				{Name: "other", LogicalID: tc.other}, {Name: "restored", LogicalID: 13},
+			}}
+			restored := &pubsub.QueryPublicationDefinition{Sources: []pubsub.QueryPublicationSource{
+				{Name: "other", LogicalID: tc.other}, {Name: "restored", LogicalID: tc.next},
+			}}
+			candidate := tableQueryPublicationRestoreCandidate{pub, current, 1}
+			bh := &backgroundExecTest{}
+			require.NoError(t, updateRestoredQueryPublicationSource(t.Context(), bh, candidate, restored))
+			require.Equal(t, tc.expected, bh.executedSQLs)
+		})
+	}
+}
+
 func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	txn := mock_frontend.NewMockTxnOperator(ctrl)

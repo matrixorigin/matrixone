@@ -194,6 +194,9 @@ func (s *service) doCheckUpgrade(ctx context.Context) error {
 				if err := v4_0_6.EnsureQueryPublicationCatalog(txn); err != nil {
 					return err
 				}
+				if err := v4_0_6.EnsureQueryPublicationSources(txn); err != nil {
+					return err
+				}
 			}
 
 			// check upgrade has 2 step:
