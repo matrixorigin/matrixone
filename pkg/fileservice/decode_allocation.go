@@ -63,15 +63,30 @@ func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Conte
 		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
 	}
 	backing := m.BackingSize(size)
+	capacity := m.cache.Capacity()
+	_, pressure := memoryCachePressureTarget(capacity)
+	if m.closed.Load() || pressure || m.backingBytes.Load() > capacity {
+		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
+	}
+	if data := m.popIdleCacheData(backing, hints); data != nil {
+		return prepareReusedCacheData(data, size, hints)
+	}
+	// Backing stays charged throughout publication. The FIFO-plus-reservation
+	// check below needs the guard because it could count the same buffer twice.
+	if int64(backing) > capacity-m.backingBytes.Load() {
+		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
+	}
+
 	m.capacityMu.Lock()
-	_, pressure := memoryCachePressureTarget(m.cache.Capacity())
-	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= m.cache.Capacity() {
-		if data := m.reuseReservedCacheData(size, backing, hints); data != nil {
+	capacity = m.cache.Capacity()
+	_, pressure = memoryCachePressureTarget(capacity)
+	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= capacity {
+		if data := m.popIdleCacheData(backing, hints); data != nil {
 			m.capacityMu.Unlock()
-			return data
+			return prepareReusedCacheData(data, size, hints)
 		}
-		if int64(backing) <= m.cache.Capacity()-m.backingBytes.Load() &&
-			int64(backing) <= m.cache.Capacity()-m.cache.Used()-m.reservedBytes.Load() {
+		if int64(backing) <= capacity-m.backingBytes.Load() &&
+			int64(backing) <= capacity-m.cache.Used()-m.reservedBytes.Load() {
 			m.reservedBytes.Add(int64(backing))
 			m.backingBytes.Add(int64(backing))
 			reservation := &memoryCacheReservation{cache: m, bytes: int64(backing)}
