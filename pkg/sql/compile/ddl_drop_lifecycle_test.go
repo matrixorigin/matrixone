@@ -174,8 +174,9 @@ func TestDropDatabaseBatchesOnlyExistingBranchOrigins(t *testing.T) {
 			c.skipDataBranchReclaim = true
 			db := mock_frontend.NewMockDatabase(ctrl)
 			resolved := make(map[string]engine.Relation)
-			var tables []*plan.DropTable
-			for i, name := range []string{"first", "second", "third"} {
+			names := [...]string{"first", "second", "third"}
+			tables := make([]*plan.DropTable, 0, len(names))
+			for i, name := range names {
 				id := uint64(i + 1)
 				def := &plan.TableDef{TblId: id, LogicalId: id * 11, Name: name}
 				rel := mock_frontend.NewMockRelation(ctrl)
