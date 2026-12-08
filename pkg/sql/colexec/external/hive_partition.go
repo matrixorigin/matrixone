@@ -90,9 +90,11 @@ type PartitionPruneExpr interface {
 }
 
 type PartitionAtom struct {
-	ColName string
-	Op      PartitionOp
-	Values  []string
+	// Bound SQL text/date comparisons. Unbound hints retain their conservative semantics.
+	typedMatch func(string, tree.HivePartColType) MatchResult
+	ColName    string
+	Op         PartitionOp
+	Values     []string
 }
 
 type PartitionAnd struct {
@@ -114,6 +116,9 @@ func (a *PartitionAtom) EvalPartial(values map[string]string, colTypes map[strin
 	colType, ok := colTypes[strings.ToLower(a.ColName)]
 	if !ok {
 		colType = tree.HivePartColType{Id: int32(types.T_any)}
+	}
+	if a.typedMatch != nil {
+		return a.typedMatch(dirValue, colType)
 	}
 	switch a.Op {
 	case PartOpEq, PartOpIn:
@@ -1326,11 +1331,8 @@ func tryExtractPruneExpr(
 		if !bumpPartitionPruneNode(count) {
 			return nil, false, true
 		}
-		return &PartitionAtom{
-			ColName: pred.ColName,
-			Op:      pred.Op,
-			Values:  pred.Values,
-		}, true, false
+		return &PartitionAtom{ColName: pred.ColName, Op: pred.Op, Values: pred.Values,
+			typedMatch: bindTypedPartitionComparison(pred, fn.F.Args)}, true, false
 
 	default:
 		return nil, false, false
@@ -1542,6 +1544,10 @@ func extractVecValues(litVec *plan.LiteralVec, typ plan.Type) (values []string, 
 	n := vec.Length()
 	values = make([]string, 0, n)
 	switch oid {
+	case types.T_date:
+		for _, d := range vector.MustFixedColNoTypeCheck[types.Date](vec) {
+			values = append(values, dateLiteralText(d))
+		}
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
 		for i := 0; i < n; i++ {
@@ -1675,6 +1681,8 @@ func getLiteralString(expr *plan.Expr) (string, bool) {
 		return "", false
 	}
 	switch v := lit.Lit.Value.(type) {
+	case *plan.Literal_Dateval:
+		return dateLiteralText(types.Date(v.Dateval)), true
 	case *plan.Literal_Sval:
 		return v.Sval, true
 	case *plan.Literal_I8Val:

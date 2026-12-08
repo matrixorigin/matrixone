@@ -46,7 +46,7 @@ func TestHiveCatalogDiscovery(t *testing.T) {
 			}
 		}
 	}
-	files, sizes, m, err := enumerateHiveFiles(ctx, root, parts, 1, list)
+	files, sizes, m, err := enumerateHiveFiles(ctx, root, parts, 1, list, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"/prefix/custom", "/prefix/dt=wrong"}, visited)
 	require.Equal(t, []int64{10, 10}, sizes)
@@ -68,13 +68,13 @@ func TestHiveCatalogDiscovery(t *testing.T) {
 			}
 		}
 	}
-	files, _, m, err = enumerateHiveFiles(ctx, root, parts, 1, partial)
+	files, _, m, err = enumerateHiveFiles(ctx, root, parts, 1, partial, nil)
 	require.ErrorIs(t, err, stop)
 	require.Nil(t, files)
 	require.Nil(t, m)
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, _, err = enumerateHiveFiles(cancelled, root, parts, 1, list)
+	_, _, _, err = enumerateHiveFiles(cancelled, root, parts, 1, list, nil)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -83,7 +83,7 @@ func TestHiveCatalogLocationsValidatedBeforeList(t *testing.T) {
 	valid := hms.Partition{Location: "s3://a/root/day", Values: []string{"1"}}
 	for _, loc := range []string{"s3://a/root/day/", "s3://a/root/day/hour", "s3://a/root2/day", "s3://b/root/day", "file:///root/day", "s3://a/root/../secret", "s3://a/root/%2e%2e/secret", "s3://a/root%2Fday", "s3://a/root/day?x=y"} {
 		t.Run(loc, func(t *testing.T) {
-			_, _, _, err := enumerateHiveFiles(t.Context(), root, []hms.Partition{valid, {Location: loc, Values: []string{"2"}}}, 1, nil)
+			_, _, _, err := enumerateHiveFiles(t.Context(), root, []hms.Partition{valid, {Location: loc, Values: []string{"2"}}}, 1, nil, func([]string) bool { return false })
 			require.Error(t, err)
 		})
 	}

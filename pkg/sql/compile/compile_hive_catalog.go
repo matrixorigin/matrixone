@@ -74,7 +74,7 @@ func sameHiveColumns(local []tree.HiveColumn, remote []hms.Column) bool {
 }
 
 // Resolve both metastore membership and storage authority at each execution.
-func (c *Compile) listHiveCatalogFiles(param *tree.ExternParam) ([]string, []int64, error) {
+func (c *Compile) listHiveCatalogFiles(node *plan.Node, param *tree.ExternParam) ([]string, []int64, error) {
 	ctx, cancel := context.WithTimeout(param.Ctx, 60*time.Second)
 	defer cancel()
 	ref := param.HiveTable
@@ -115,10 +115,33 @@ func (c *Compile) listHiveCatalogFiles(param *tree.ExternParam) ([]string, []int
 	}
 	listDir, closeFS := external.NewListDirFunc(param)
 	defer closeFS()
-	files, sizes, manifest, err := enumerateHiveFiles(ctx, s.Url, parts, len(ref.PartitionKeys), listDir)
+	stats := &external.PartitionDiscoveryResult{}
+	columns := toLowerSet(param.HivePartitionCols)
+	filter := external.ExtractPartitionPruneExprFromExprs(node.TableDef, node.FilterList, columns)
+	columnTypes := make(map[string]tree.HivePartColType, len(param.HivePartitionCols))
+	for i, name := range param.HivePartitionCols {
+		columnTypes[name] = param.HivePartitionColTypes[i]
+	}
+	values := make(map[string]string, len(columns))
+	keep := func(part []string) bool {
+		if filter != nil {
+			for i, name := range param.HivePartitionCols {
+				values[name] = part[i]
+			}
+			if filter.EvalPartial(values, columnTypes) == external.MatchFalse {
+				stats.PrunedCount++
+				return false
+			}
+		}
+		stats.PartitionCount++
+		stats.ListCalls++
+		return true
+	}
+	files, sizes, manifest, err := enumerateHiveFiles(ctx, s.Url, parts, len(ref.PartitionKeys), listDir, keep)
 	if err != nil {
 		return nil, nil, err
 	}
+	updateHivePartitionScanStats(node, ref.Database+"."+ref.Table, stats, sizes)
 	param.HiveFiles = manifest
 	return files, sizes, nil
 }
@@ -147,7 +170,7 @@ const (
 	hiveMaxScanBytes = 64 << 20
 )
 
-func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partition, arity int, list external.ListDirFunc) ([]string, []int64, *tree.HiveScanFiles, error) {
+func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partition, arity int, list external.ListDirFunc, keep func([]string) bool) ([]string, []int64, *tree.HiveScanFiles, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -178,18 +201,24 @@ func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partitio
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
+		for _, v := range parts[i].Values {
+			budget += len(v) + 24
+		}
+		budget += len(key) + 32
+		if budget > hiveMaxScanBytes {
+			return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds metadata budget")
+		}
+		if keep != nil && !keep(parts[i].Values) {
+			continue
+		}
+		idx := len(manifest.Values)
 		vals := make([]*string, arity)
 		for j, v := range parts[i].Values {
-			budget += len(v) + 24
 			if v != external.HiveDefaultPartition {
 				vals[j] = &parts[i].Values[j]
 			}
 		}
 		manifest.Values = append(manifest.Values, vals)
-		budget += len(key) + 32
-		if budget > hiveMaxScanBytes {
-			return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds metadata budget")
-		}
 		for entry, err := range list(ctx, key) {
 			if err != nil {
 				return nil, nil, nil, err
@@ -217,7 +246,7 @@ func enumerateHiveFiles(ctx context.Context, root *url.URL, parts []hms.Partitio
 			if len(files) >= hiveMaxFiles || budget > hiveMaxScanBytes {
 				return nil, nil, nil, moerr.NewInvalidInput(ctx, "Hive scan exceeds file or metadata budget")
 			}
-			manifest.FilePartition[file] = i
+			manifest.FilePartition[file] = idx
 			files = append(files, file)
 			sizes = append(sizes, entry.Size)
 		}
