@@ -171,7 +171,9 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		stagedPressure bool
 	}{
 		{name: "identity", limit: 128},
-		{name: "selective output fits", limit: 128, selective: true},
+		// The scratch keeps its predicate view (32 bytes here) for the
+		// scan, as it keeps its row map, so the output fits in 160 bytes.
+		{name: "selective output fits", limit: 160, selective: true},
 		{name: "early output pressure", limit: 64, selective: true, bypass: true, stagedPressure: true},
 		{name: "late output pressure", limit: 96, selective: true, bypass: true},
 		{name: "callback capacity error", limit: 128, predicateError: true},

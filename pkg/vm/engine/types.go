@@ -1450,13 +1450,22 @@ type ReaderMembershipFilter struct {
 }
 
 // ReaderMembershipScratch belongs to the sequential prepared scan, never to a
-// cached block. The row map is accounted; Sources/Views are non-owning operands
-// cleared before every read returns. Scope cannot escape the synchronous read.
+// cached block. The row map and predicate views are accounted and reused
+// block after block; Sources are non-owning operands cleared before every read
+// returns. Scope cannot escape the synchronous read.
 type ReaderMembershipScratch struct {
 	Physical *vector.Vector
 	// physicalMP is the pool Physical was created with.
-	physicalMP     *mpool.MPool
-	Sources, Views []*vector.Vector
+	physicalMP *mpool.MPool
+	Sources    []*vector.Vector
+	// views hold, by column, flat copies of the member rows a predicate reads.
+	// A read empties and refills them; viewMP is the pool they were made with.
+	views  []*vector.Vector
+	viewMP *mpool.MPool
+	// rows marks the member rows whose late columns a read loads. It keeps
+	// its words from block to block; rowsMP is its pool.
+	rows   bitmap.Bitmap
+	rowsMP *mpool.MPool
 	// Separate non-owning operands stay stable while nested key/publication
 	// reads reuse the ordinary request scratch inside the predicate I/O scope.
 	PredicateRead ReaderSelectionScratch
@@ -1465,7 +1474,7 @@ type ReaderMembershipScratch struct {
 func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*ReaderMembershipScratch, error) {
 	if r.Membership.scratch == nil {
 		r.Membership.scratch = &ReaderMembershipScratch{
-			Sources: make([]*vector.Vector, width), Views: make([]*vector.Vector, width),
+			Sources: make([]*vector.Vector, width), views: make([]*vector.Vector, width),
 		}
 	}
 	s := r.Membership.scratch
@@ -1481,6 +1490,46 @@ func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*Re
 	return s, nil
 }
 
+// View returns column's predicate view, empty, of type typ. A view of
+// another type or pool is freed and replaced. Reusing one per scan, instead
+// of allocating and freeing one per block, keeps the pool's accounting out of
+// every block read.
+func (s *ReaderMembershipScratch) View(column int, typ types.Type, mp *mpool.MPool) *vector.Vector {
+	if s.viewMP != mp {
+		s.freeViews()
+		s.viewMP = mp
+	}
+	view := s.views[column]
+	if view != nil && *view.GetType() == typ {
+		view.CleanOnlyData()
+		return view
+	}
+	if view != nil {
+		view.Free(mp)
+	}
+	view = vector.NewVec(typ, mp)
+	s.views[column] = view
+	return view
+}
+
+// RowMask returns the bitmap of member rows, to be initialized from mp.
+func (s *ReaderMembershipScratch) RowMask(mp *mpool.MPool) *bitmap.Bitmap {
+	if s.rowsMP != mp {
+		s.rows.Free()
+		s.rowsMP = mp
+	}
+	return &s.rows
+}
+
+func (s *ReaderMembershipScratch) freeViews() {
+	for i, view := range s.views {
+		if view != nil {
+			view.Free(s.viewMP)
+			s.views[i] = nil
+		}
+	}
+}
+
 // FreeMembership is terminal for this prepared request; the owner calls it on
 // Reset/Free and before replacing a request during preparation.
 func (r *ReaderFilterRequest) FreeMembership(mp *mpool.MPool) {
@@ -1492,6 +1541,8 @@ func (r *ReaderFilterRequest) FreeMembership(mp *mpool.MPool) {
 		// Freed with the pool MembershipScratch created it with.
 		s.Physical.Free(s.physicalMP)
 	}
+	s.freeViews()
+	s.rows.Free()
 	r.Membership.scratch = nil
 }
 
