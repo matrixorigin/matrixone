@@ -20,13 +20,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def main():
-    endpoint = urllib.parse.urlsplit(os.environ['PROBE_S3_ENDPOINT'])
+    raw_endpoint = os.environ.get('PROBE_S3_ENDPOINT', '').strip()
+    if not raw_endpoint:
+        raise RuntimeError('missing_endpoint')
+    if '://' not in raw_endpoint:
+        raw_endpoint = 'https://' + raw_endpoint
+    endpoint = urllib.parse.urlsplit(raw_endpoint)
     bucket = os.environ['PROBE_S3_BUCKET']
     region = os.environ['PROBE_S3_REGION']
     access_key = os.environ['PROBE_S3_ACCESS']
     secret_key = os.environ['PROBE_S3_SECRET']
     if endpoint.scheme not in ('http', 'https') or not endpoint.netloc or endpoint.query or endpoint.fragment:
-        raise ValueError('unsupported endpoint')
+        raise RuntimeError('invalid_endpoint_format')
     # UUID makes this test independent of all existing keys and other attempts.
     key = 'ci-isolated-cas-probe/' + uuid.uuid4().hex
     path = endpoint.path.rstrip('/') + '/' + urllib.parse.quote(bucket, safe='') + '/' + urllib.parse.quote(key, safe='/')
