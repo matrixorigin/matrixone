@@ -42,7 +42,7 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 			return false, moerr.NewInvalidInputNoCtx("membership predicate column outside early schema")
 		}
 	}
-	defer func() { clear(s.Sources); clear(s.Views) }()
+	defer clear(s.Sources)
 	read := &s.PredicateRead
 	read.Clear()
 	defer read.Clear()
@@ -105,13 +105,11 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 			physical = vector.MustFixedColNoTypeCheck[int64](s.Physical)
 			copy(physical, member.Sels)
 			// Predicates read accounted flat copies of their member rows. The
-			// copies are private to this callback and released right after the
-			// predicates, before the surviving payload is gathered.
-			defer freeMembershipViews(s, predicates, mp)
+			// scratch owns them; they leave the output batch before this
+			// callback returns and are refilled for the next block.
 			for _, column := range predicates {
 				source := s.Sources[column]
-				view := vector.NewVec(*source.GetType(), request.OutputAllocation)
-				s.Views[column] = view
+				view := s.View(column, *source.GetType(), request.OutputAllocation)
 				err := view.Union(source, physical, request.OutputAllocation)
 				if err != nil {
 					if mpool.IsRetryableAllocationCapacity(err) {
@@ -127,7 +125,6 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		}
 		output.SetRowCount(count)
 		residual, err := request.Select(output, predicates)
-		freeMembershipViews(s, predicates, mp)
 		if err != nil {
 			// Only this proven-total route may retry predicates. Release its
 			// optional map/views before the ordinary evaluation; without live
@@ -178,7 +175,7 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		if !member.All || !residual.All {
 			readRows = physical
 		}
-		if err := loadMembershipColumns(ctx, info, columns, typs, late, readRows, policy, output, mp, fs, request); err != nil {
+		if err := loadMembershipColumns(ctx, info, columns, typs, late, readRows, policy, output, mp, fs, request, s); err != nil {
 			if mpool.IsRetryableAllocationCapacity(err) {
 				fallback = true
 				return nil
@@ -198,13 +195,4 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		return true, blockDataReadScopedOwned(ctx, info, columns, typs, predicates, policy, output, mp, fs, request, nil)
 	}
 	return handled, err
-}
-
-func freeMembershipViews(s *engine.ReaderMembershipScratch, predicates []int, mp *mpool.MPool) {
-	for _, column := range predicates {
-		if view := s.Views[column]; view != nil {
-			view.Free(mp)
-			s.Views[column] = nil
-		}
-	}
 }
