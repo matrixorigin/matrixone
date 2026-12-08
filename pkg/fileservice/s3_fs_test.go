@@ -4773,6 +4773,10 @@ func TestStartupLoadPreservesRefilledFile(t *testing.T) {
 
 			unblock()
 			<-loaded
+			d.Flush(ctx)
+			if tc.deletePath == "object" {
+				require.False(t, d.retirements.has(d.objectKey("object")))
+			}
 			got, err := os.ReadFile(path)
 			require.NoError(t, err, "startup load removed the current cache file")
 			require.Equal(t, want, string(got))

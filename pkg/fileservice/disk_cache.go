@@ -353,11 +353,10 @@ func (d *DiskCache) indexLoadedFile(ctx context.Context, objectPath, diskPath st
 // objectPath, found at startup, while it is not indexed and is still the file info
 // describes.
 func (d *DiskCache) removeLoadedFile(objectPath, diskPath string, info fs.FileInfo) {
-	// Register unindexed old bytes before queuing removal; a preceding
-	// delete job cannot clear the durable object intent while they exist.
-	if d.retirements.has(objectPath) {
-		d.ranges.retire(diskPath, objectPath)
-	}
+	// The observed inode may already have been replaced. Only its
+	// publisher may mark it stale, after checking it is still the file
+	// observed by the loader. Intents begun during load require a physical
+	// namespace proof, even when the initial scan completes successfully.
 	d.pub.queue(objectPath, queuedJob{"unload", diskPath}, func() error {
 		if !d.cache.Contains(diskPath) && sameFileAt(info, diskPath) {
 			if d.retirements.has(objectPath) {
