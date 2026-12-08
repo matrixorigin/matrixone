@@ -14457,7 +14457,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeType := plan.Node_TABLE_SCAN
 		var externScan *plan.ExternScan
 		if tableDef.TableType == catalog.SystemExternalRel {
-			if tableDef.FeatureFlag&features.HiveExternal != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
+			if tableDef.FeatureFlag&(features.HiveExternal|features.HiveStageExternal) != 0 && ((obj != nil && obj.PubInfo != nil) || ctx.publishedViewSource != nil || builder.compCtx.GetQueryingSubscription() != nil) {
 				return 0, "", moerr.NewNotSupported(builder.GetContext(), "Hive catalog aliases through a subscription")
 			}
 			nodeType = plan.Node_EXTERNAL_SCAN

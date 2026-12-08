@@ -45,6 +45,57 @@ import (
 // because StageLoadCatalog serves repeat lookups from proc's stage cache it spins with no SQL and
 // no I/O — the CN request hangs rather than failing (#26890).
 func ExpandSubStage(s stage.StageDef, proc *process.Process) (stage.StageDef, error) {
+	return expandSubStage(s, proc, false)
+}
+
+// ResolveHiveStage resolves every hop of a partition directory relative to its
+// owning Stage. Validate before JoinPath normalizes away dot segments.
+func ResolveHiveStage(raw string, proc *process.Process) (stage.StageDef, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != stage.STAGE_PROTOCOL {
+		return stage.StageDef{}, moerr.NewBadConfig(context.TODO(), "invalid Hive stage URL")
+	}
+	return expandSubStage(stage.StageDef{Url: u}, proc, true)
+}
+
+func checkHiveStageURL(u *url.URL) error {
+	if u == nil || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return moerr.NewBadConfig(context.TODO(), "Hive stage URL must be a directory without user info, query or fragment")
+	}
+	prefix := u.Path
+	switch u.Scheme {
+	case stage.STAGE_PROTOCOL:
+		_, p, _, err := stage.ParseStageUrl(u)
+		if err != nil {
+			return err
+		}
+		prefix = p
+	case stage.S3_PROTOCOL:
+		if u.Host == "" {
+			return moerr.NewBadConfig(context.TODO(), "missing Hive stage bucket")
+		}
+	default:
+		return moerr.NewBadConfig(context.TODO(), "Hive stage directories require an S3-backed stage")
+	}
+	// An escaped percent can enter a second decoding pass in URL.JoinPath.
+	// Reject ambiguous separators and wildcards in this directory-only syntax.
+	if strings.ContainsAny(prefix, "\x00\\%*?[]:") || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
+		return moerr.NewBadConfig(context.TODO(), "ambiguous path in Hive stage directory")
+	}
+	for segment := range strings.SplitSeq(prefix, "/") {
+		if segment == "." || segment == ".." {
+			return moerr.NewBadConfig(context.TODO(), "dot segments are not allowed in Hive stage directories")
+		}
+	}
+	return nil
+}
+
+func expandSubStage(s stage.StageDef, proc *process.Process, bounded bool) (stage.StageDef, error) {
+	if bounded {
+		if err := checkHiveStageURL(s.Url); err != nil {
+			return stage.StageDef{}, err
+		}
+	}
 	if err := ensureStageEnabled(s); err != nil {
 		return stage.StageDef{}, err
 	}
@@ -72,6 +123,11 @@ func ExpandSubStage(s stage.StageDef, proc *process.Process) (stage.StageDef, er
 			return stage.StageDef{}, err
 		}
 
+		if bounded {
+			if err := checkHiveStageURL(res.Url); err != nil {
+				return stage.StageDef{}, err
+			}
+		}
 		res.Url = res.Url.JoinPath(prefix)
 		res.Url.RawQuery = query
 		s = res

@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -2793,6 +2794,11 @@ func isCastOfConstant(expr *plan.Expr) bool {
 //   - (true, err)   : key handled but value invalid
 func parseHiveOptionKV(param *tree.ExternParam, key, val string) (bool, error) {
 	switch key {
+	case "hive_stage_version":
+		if param.HiveStageAccountID == nil || val != "1" {
+			return true, moerr.NewBadConfig(param.Ctx, "invalid Hive stage descriptor")
+		}
+		return true, nil
 	case "hive_partitioning":
 		// Guard only on HivePartitioning itself — do NOT consult HivePartitionCols.
 		if param.HivePartitioning {
@@ -3116,12 +3122,6 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 	param.S3Param.Provider, _ = s.GetCredentials(stage.PARAMKEY_PROVIDER, stage.S3_PROVIDER_AMAZON)
 	param.CompressType, _ = s.GetCredentials(stage.PARAMKEY_COMPRESSION, "auto")
 
-	// Note: the parseHiveOptionKV call below is kept for parity with the other
-	// two Init*Param functions, but hive_partitioning on a stage external table
-	// is rejected at DDL (build_ddl.go validateAndSetHivePartitionOptions). The
-	// hive branch here is therefore unreachable via normal DDL; it exists only
-	// so every Init*Param follows the same shape and would tolerate legacy JSON
-	// that snuck hive keys past validation.
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
 		if handled, err := parseHiveOptionKV(param, key, param.Option[i+1]); handled {
@@ -3188,6 +3188,24 @@ func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) erro
 		fpath = param.StageFilepath
 	}
 
+	if param.HiveStageAccountID != nil {
+		if !param.HivePartitioning || proc == nil {
+			return moerr.NewBadConfig(param.Ctx, "invalid Hive Stage binding")
+		}
+		owner, err := defines.GetAccountId(proc.GetTopContext())
+		if err != nil {
+			return err
+		}
+		if owner != *param.HiveStageAccountID {
+			return moerr.NewBadConfig(param.Ctx, "Hive Stage belongs to a different account")
+		}
+		s, err := stageutil.ResolveHiveStage(fpath, proc)
+		if err != nil {
+			return err
+		}
+		param.StageFilepath = fpath
+		return InitStageS3Param(param, s)
+	}
 	if !strings.HasPrefix(fpath, stage.STAGE_PROTOCOL+"://") {
 		return InitInfileParam(param)
 	}

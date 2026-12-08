@@ -83,6 +83,11 @@ func BuildHivePartitionListCacheKeyPrefix(param *tree.ExternParam, accountID uin
 	)
 	if param.ScanType == tree.S3 && param.S3Param != nil {
 		s3 := param.S3Param
+		if param.HiveStageAccountID != nil {
+			// Rotation can keep the access key ID and invalidate its secret.
+			// Do not reuse a previous authority's successful directory listing.
+			parts = append(parts, "stage="+param.StageFilepath, "secret_hash="+hashHivePartitionAccessKeyID(s3.APISecret))
+		}
 		parts = append(parts,
 			"endpoint="+strings.TrimRight(s3.Endpoint, "/"),
 			"bucket="+s3.Bucket,

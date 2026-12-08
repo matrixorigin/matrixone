@@ -36,6 +36,9 @@ def check(root):
               "(metastore_uri='thrift://127.0.0.1:19083',storage_stage='hive_store')")
     alias = "CREATE EXTERNAL TABLE events FROM HIVE CATALOG lake DATABASE hive34069 TABLE events"
     scan = "SELECT id,region FROM reports.events ORDER BY id"
+    stage_table = ("CREATE EXTERNAL TABLE reports.stage_paths (id int,region varchar(64)) "
+                   "INFILE{'filepath'='stage://hive_store/events/','format'='parquet',"
+                   "'hive_partitioning'='true','hive_partition_columns'='region'}")
     with connect(16002) as system, system.cursor() as syscur:
         try:
             for tenant in tenants:
@@ -51,6 +54,7 @@ def check(root):
                                 (f"s3://{cfg['bucket']}/", cfg['access_key'], cfg['secret_key'], cfg['endpoint']))
                     cur.execute(create)
                     cur.execute(alias)
+                    cur.execute(stage_table)
                     cur.execute("CREATE ROLE lake_reader")
                     cur.execute("CREATE USER viewer IDENTIFIED BY %s", (password,))
                     cur.execute("GRANT lake_reader TO viewer")
@@ -60,10 +64,11 @@ def check(root):
             # names. A subscribed table must never rebind its publisher's
             # identity to the subscriber's local catalog and stage.
             with login(tenants[0], "admin", password) as source, source.cursor() as publisher:
-                publisher.execute(f"CREATE PUBLICATION lake_pub DATABASE reports TABLE events ACCOUNT {tenants[1]}")
+                publisher.execute(f"CREATE PUBLICATION lake_pub DATABASE reports TABLE events, stage_paths ACCOUNT {tenants[1]}")
             with login(tenants[1], "admin", password) as dest, dest.cursor() as subscriber:
                 subscriber.execute(f"CREATE DATABASE remote_reports FROM {tenants[0]} PUBLICATION lake_pub")
                 denied(subscriber, "SELECT id FROM remote_reports.events", ("hive catalog aliases through a subscription",))
+                denied(subscriber, "SELECT id FROM remote_reports.stage_paths", ("through a subscription",))
                 subscriber.execute("DROP DATABASE remote_reports")
             with login(tenants[0], "admin", password) as source, source.cursor() as publisher:
                 publisher.execute("DROP PUBLICATION lake_pub")
@@ -78,6 +83,11 @@ def check(root):
                 # A local CREATE TABLE grant permits a normal table but cannot
                 # map an ungranted HMS table, including during planning.
                 reader.execute("CREATE TABLE reports.local_write (n int)")
+                # An ordinary local CREATE TABLE grantee can use existing Stage
+                # file access. Path discovery includes unregistered directories.
+                reader.execute(stage_table.replace("reports.stage_paths", "reports.reader_stage"))
+                reader.execute("SELECT id,region FROM reports.reader_stage ORDER BY id")
+                assert reader.fetchall() == ((22, "east"), (33, "orphan"))
                 private_alias = ("CREATE EXTERNAL TABLE reports.ungranted FROM HIVE CATALOG lake "
                                  "DATABASE hive34069 TABLE plain")
                 denied(reader, private_alias, ("account admin",))

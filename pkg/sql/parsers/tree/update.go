@@ -274,6 +274,7 @@ type ExParamConst struct {
 	Tail                  *TailParameter
 	StageName             Identifier
 
+	HiveStageAccountID    *uint32       `json:",omitempty"`
 	HiveTable             *HiveTableRef `json:",omitempty"`
 	HivePartitioning      bool
 	HivePartitionCols     []string
