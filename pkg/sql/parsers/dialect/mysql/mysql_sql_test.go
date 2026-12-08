@@ -6853,10 +6853,24 @@ func TestTemporalUnitSyntaxParseFormatParse(t *testing.T) {
 			rejects:  []string{"extract(hour,"},
 			opts:     []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier()},
 		},
+		{
+			name: "SQL_TSI aliases",
+			sql: `select interval 1 SQL_TSI_SECOND, interval 2 SQL_TSI_MINUTE,
+timestampadd(SQL_TSI_HOUR, 3, ts), timestampdiff(sQl_TsI_dAy, ts, te),
+extract(SQL_TSI_WEEK from ts), interval 6 SQL_TSI_MONTH,
+timestampadd(SQL_TSI_QUARTER, 7, ts), timestampdiff(SQL_TSI_YEAR, ts, te) as sql_tsi_day from t`,
+			contains: []string{
+				"INTERVAL 1 second,", "INTERVAL 2 minute,", "timestampadd(hour, 3, ts)",
+				"timestampdiff(day, ts, te)", "extract(week from ts)", "INTERVAL 6 month,",
+				"timestampadd(quarter, 7, ts)", "timestampdiff(year, ts, te) as sql_tsi_day",
+			},
+			opts: []tree.FmtCtxOption{tree.WithSingleQuoteString()},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stmt, err := ParseOne(context.Background(), test.sql, 1)
 			require.NoError(t, err)
+			defer stmt.Free()
 			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, test.opts...)
 			for _, fragment := range test.contains {
 				require.Contains(t, formatted, fragment)
@@ -6866,6 +6880,7 @@ func TestTemporalUnitSyntaxParseFormatParse(t *testing.T) {
 			}
 			reparsed, err := ParseOne(context.Background(), formatted, 1)
 			require.NoError(t, err)
+			defer reparsed.Free()
 			require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, test.opts...))
 		})
 	}

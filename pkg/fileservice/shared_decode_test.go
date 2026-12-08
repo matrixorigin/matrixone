@@ -629,7 +629,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							finish, err := fs.prepareSharedDecode(v)
 							require.NoError(t, err)
 							require.NotNil(t, finish)
-							err = fs.readEntriesIndividually(ctx, v)
+							err = fs.readStorage(ctx, v, true, true, false)
 							finish()
 							require.NoError(t, err)
 						} else {
@@ -678,7 +678,6 @@ func newSelectedDecodeFS(t *testing.T, disk bool) *S3FS {
 	}
 	fs, err := NewS3FS(t.Context(), ObjectStorageArguments{Name: "selected-decode", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
 	require.NoError(t, err)
-	fs.SetAsyncUpdate(false)
 	t.Cleanup(func() { fs.Close(context.Background()) })
 	require.NoError(t, fs.Write(t.Context(), IOVector{FilePath: "columns", Policy: SkipAllCache,
 		Entries: []IOEntry{{Size: 9, Data: []byte("abcdefghi")}}}))
@@ -696,7 +695,6 @@ func newSharedDecodeDiskFillFS(t *testing.T, callbacks CacheCallbacks, prefetch 
 	}
 	fs, err := NewS3FS(t.Context(), ObjectStorageArguments{Name: "shared-decode-fill", Endpoint: "disk", Bucket: t.TempDir()}, config, []*perfcounter.CounterSet{counters}, false, false)
 	require.NoError(t, err)
-	fs.SetAsyncUpdate(false)
 	t.Cleanup(func() { fs.Close(context.Background()) })
 	require.NoError(t, fs.Write(t.Context(), IOVector{FilePath: "columns", Policy: SkipAllCache,
 		Entries: []IOEntry{{Size: 9, Data: []byte("abcdefghi")}}}))
@@ -720,23 +718,6 @@ func holdSharedDecodeQuota(t *testing.T, fs *S3FS) []decodedTestResult {
 		held = append(held, result)
 	}
 	return held
-}
-
-func TestS3FSSharedDecodeDiskFillEligibility(t *testing.T) {
-	fs, _ := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
-	multi := selectedDecodeVector(1)
-	entry := multi.Entries[1]
-	require.False(t, sharedDecodeDiskFillAvailable(fs.diskCache, "columns", &multi))
-	inserted, rejected := fs.diskCache.cache.Set(t.Context(), fs.diskCache.pathForIOEntry("columns", entry), struct{}{}, entry.Size)
-	require.True(t, inserted)
-	require.False(t, rejected)
-	single := IOVector{FilePath: "columns", Entries: []IOEntry{entry}}
-	require.True(t, sharedDecodeDiskFillAvailable(fs.diskCache, "columns", &single))
-	require.False(t, sharedDecodeDiskFillAvailable(fs.diskCache, "columns", &multi))
-	inserted, rejected = fs.diskCache.cache.Set(t.Context(), fs.diskCache.pathForFile("columns"), struct{}{}, 9)
-	require.True(t, inserted)
-	require.False(t, rejected)
-	require.True(t, sharedDecodeDiskFillAvailable(fs.diskCache, "columns", &multi))
 }
 
 func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {

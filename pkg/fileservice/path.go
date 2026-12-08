@@ -178,7 +178,7 @@ func canonicalFilePaths(paths []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		canonical = append(canonical, path.File)
+		canonical = append(canonical, cleanObjectPath(path.File))
 	}
 	return canonical, nil
 }

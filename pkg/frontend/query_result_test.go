@@ -906,18 +906,25 @@ func TestCursorRetryAbortAttemptPreservesPlanForPublication(t *testing.T) {
 			defer stagedRetryBlock.Clean(proc.Mp())
 			require.NoError(t, stagePreparedCursorQueryResult(execCtx, crs, stagedRetryBlock))
 			require.NoError(t, stagePreparedCursorQueryResult(execCtx, crs, nil))
+			_, err = getPu("").FileService.StatFile(ctx, blockPath)
+			require.Error(t, err, "the retried generation does not write the deleted block's name again")
+			retriedPath := catalog.BuildQueryResultPath(sysAccountName, testUUID.String(), 2)
+			_, err = getPu("").FileService.StatFile(ctx, retriedPath)
+			require.NoError(t, err)
 			require.NoError(t, saveMeta(ctx, ses))
 			reader, err := ioutil.NewFileReader(getPu("").FileService,
 				catalog.BuildQueryResultMetaPath(sysAccountName, testUUID.String()))
 			require.NoError(t, err)
 			metas, closeCB, err := reader.LoadAllColumns(ctx,
-				[]uint16{catalog.PLAN_IDX, catalog.TABLES_IDX}, ses.GetMemPool())
+				[]uint16{catalog.PLAN_IDX, catalog.TABLES_IDX, catalog.RESULT_PATH_IDX}, ses.GetMemPool())
 			require.NoError(t, err)
 			defer func() {
 				if closeCB != nil {
 					closeCB()
 				}
 			}()
+			require.Equal(t, retriedPath, metas[0].Vecs[2].GetStringAt(0),
+				"the meta names exactly the retried generation's block")
 			savedPlan := metas[0].Vecs[0].UnsafeGetStringAt(0)
 			require.NotEmpty(t, savedPlan, "publication serializes the preserved plan")
 			require.Equal(t, "orders", metas[0].Vecs[1].GetStringAt(0))
@@ -1042,21 +1049,26 @@ func TestRetryDiscardOutputAbortsPerformSavedResult(t *testing.T) {
 			require.NoError(t, defResultSaver.Write(execCtx, crs, retriedBlock))
 			require.NoError(t, defResultSaver.Write(execCtx, crs, nil),
 				"finalization writes the meta from the retried generation's counters")
+			_, err = getPu("").FileService.StatFile(ctx, blockPath)
+			require.Error(t, err, "the retried generation does not write the deleted block's name again")
+			retriedPath := catalog.BuildQueryResultPath(sysAccountName, testUUID.String(), 2)
 			_, err = getPu("").FileService.StatFile(ctx,
-				catalog.BuildQueryResultPath(sysAccountName, testUUID.String(), 2))
+				catalog.BuildQueryResultPath(sysAccountName, testUUID.String(), 3))
 			require.Error(t, err, "no stale extra block blends into the saved result")
 
 			metaReader, err := ioutil.NewFileReader(getPu("").FileService,
 				catalog.BuildQueryResultMetaPath(sysAccountName, testUUID.String()))
 			require.NoError(t, err)
 			metas, closeMeta, err := metaReader.LoadAllColumns(ctx,
-				[]uint16{catalog.SAVED_ROW_COUNT_IDX, catalog.QUERY_ROW_COUNT_IDX}, ses.GetMemPool())
+				[]uint16{catalog.SAVED_ROW_COUNT_IDX, catalog.QUERY_ROW_COUNT_IDX, catalog.RESULT_PATH_IDX}, ses.GetMemPool())
 			require.NoError(t, err)
 			defer func() {
 				if closeMeta != nil {
 					closeMeta()
 				}
 			}()
+			require.Equal(t, retriedPath, metas[0].Vecs[2].GetStringAt(0),
+				"the meta names exactly the retried generation's block")
 			require.Equal(t, uint64(3),
 				vector.MustFixedColWithTypeCheck[uint64](metas[0].Vecs[0])[0],
 				"SaveRowCount counts exactly the retried generation")
@@ -1064,7 +1076,7 @@ func TestRetryDiscardOutputAbortsPerformSavedResult(t *testing.T) {
 				vector.MustFixedColWithTypeCheck[uint64](metas[0].Vecs[1])[0],
 				"QueryRowCount counts exactly the retried generation")
 
-			dataReader, err := ioutil.NewFileReader(getPu("").FileService, blockPath)
+			dataReader, err := ioutil.NewFileReader(getPu("").FileService, retriedPath)
 			require.NoError(t, err)
 			data, closeData, err := dataReader.LoadAllColumns(ctx, []uint16{0}, ses.GetMemPool())
 			require.NoError(t, err)

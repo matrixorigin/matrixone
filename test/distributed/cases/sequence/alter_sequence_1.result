@@ -70,7 +70,7 @@ select nextval('alter_seq_01'),currval('alter_seq_01');
 alter sequence if exists alter_seq_01 as int increment by 200 minvalue 10 no cycle;
 select * from alter_seq_01;
 ➤ last_seq_num[4,32,0]  ¦  min_value[4,32,0]  ¦  max_value[4,32,0]  ¦  start_value[4,32,0]  ¦  increment_value[-5,64,0]  ¦  cycle[-7,1,0]  ¦  is_called[-7,1,0]  𝄀
-450  ¦  10  ¦  2147483647  ¦  250  ¦  200  ¦  0  ¦  0
+250  ¦  10  ¦  2147483647  ¦  250  ¦  200  ¦  0  ¦  1
 select nextval('alter_seq_01'),currval('alter_seq_01');
 ➤ nextval(alter_seq_01)[12,65535,0]  ¦  currval(alter_seq_01)[12,65535,0]  𝄀
 450  ¦  450

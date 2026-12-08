@@ -185,8 +185,10 @@ func observeArrowError(err error) {
 // so its record is not retained and the next read does not hold two records'
 // ranges at once.
 type ArrowReader struct {
-	param                 *ExternalParam
-	reader                arrowio.Reader
+	param  *ExternalParam
+	reader arrowio.Reader
+	// ownedFS is the file service Open created for the file, closed by Close.
+	ownedFS               fileservice.FileService
 	plan                  *arrowbridge.Plan
 	pending               arrow.RecordBatch
 	rowOffset             int64
@@ -285,6 +287,9 @@ func (r *ArrowReader) Open(param *ExternalParam, proc *process.Process) (_ bool,
 	fs, readPath, err := plan2.GetForETLWithType(param.Extern, param.Fileparam.Filepath)
 	if err != nil {
 		return false, err
+	}
+	if plan2.OwnsETLWithType(param.Extern, param.Fileparam.Filepath) {
+		r.ownedFS = fs
 	}
 	container, err := arrowContainer(param.Extern.ArrowContainer)
 	if err != nil {
@@ -787,17 +792,22 @@ func (r *ArrowReader) Close() error {
 	r.pending = nil
 	r.rowOffset = 0
 	r.plan = nil
-	if r.reader == nil {
-		return nil
+	var err error
+	if r.reader != nil {
+		reader := r.reader
+		r.reader = nil
+		// The last published batch may still be the operator's output; its
+		// ReleaseBatch frees the descriptor scratch then.
+		if r.published == nil {
+			r.descriptors.Free()
+		}
+		err = reader.Close()
 	}
-	reader := r.reader
-	r.reader = nil
-	// The last published batch may still be the operator's output; its
-	// ReleaseBatch frees the descriptor scratch then.
-	if r.published == nil {
-		r.descriptors.Free()
+	if r.ownedFS != nil {
+		r.ownedFS.Close(context.Background())
+		r.ownedFS = nil
 	}
-	return reader.Close()
+	return err
 }
 
 func arrowContainer(value string) (arrowio.Container, error) {

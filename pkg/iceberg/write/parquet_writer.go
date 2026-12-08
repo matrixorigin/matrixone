@@ -433,7 +433,7 @@ func vectorValue(ctx context.Context, vec *vector.Vector, row int, typ api.Icebe
 	if vec == nil {
 		return nil, false, api.NewError(api.ErrMetadataInvalid, "Iceberg writer batch contains a nil vector", nil)
 	}
-	if vec.GetNulls().Contains(uint64(row)) {
+	if vec.IsNull(uint64(row)) {
 		return nil, true, nil
 	}
 	switch typ.Kind {

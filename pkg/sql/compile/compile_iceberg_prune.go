@@ -169,7 +169,19 @@ func icebergPrunePredicateFromBinary(colExpr, litExpr *plan.Expr, op icebergapi.
 	if !ok {
 		return icebergapi.PrunePredicate{}, false
 	}
+	if literal.Kind == icebergapi.TypeString &&
+		(!icebergUsesBytewiseTextComparison(colExpr.Typ) || !icebergUsesBytewiseTextComparison(litExpr.Typ)) {
+		return icebergapi.PrunePredicate{}, false
+	}
 	return icebergapi.PrunePredicate{FieldID: fieldIDs[colPos], Op: op, Literal: literal}, true
+}
+
+func icebergUsesBytewiseTextComparison(typ plan.Type) bool {
+	// Iceberg string bounds use raw bytes. Only push comparisons on known
+	// unpadded byte domains and let SQL evaluate all other text comparisons.
+	return (typ.Id == int32(types.T_varchar) || typ.Id == int32(types.T_text)) &&
+		(typ.Charset == uint32(types.CharsetLegacy) || typ.Charset == uint32(types.CharsetBinary)) &&
+		typ.CollationVersion == uint32(types.CollationVersionLegacy)
 }
 
 func icebergPruneOpFromFuncName(name string) (icebergapi.PruneOp, bool) {

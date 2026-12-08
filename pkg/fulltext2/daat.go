@@ -351,7 +351,7 @@ func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlg
 		} else {
 			localDF := 0
 			if gs == nil {
-				s.visitExactPhrase(c.phrase, func(int64, int) { localDF++ })
+				s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
 			}
 			idf = gs.phraseIdfFor(s, c.phrase, localDF)
 		}
