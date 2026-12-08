@@ -1,6 +1,6 @@
 # MatrixOne 只读 Hive Catalog 设计
 
-关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22，M2 和 M3 为后续里程碑。
+关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22。M2 从 M1 提交 9225240398 开发；M3 为后续里程碑。
 
 ## 用户目标与首发范围
 
@@ -39,7 +39,29 @@ SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 
 M1 在每次扫描中顺序列举已登记位置；扫描文件最多 100,000 个，任务索引使用 64 MiB 估算预算，HMS 单次 RPC 期限 10 秒，HMS 和文件枚举合用最长 60 秒的规划上下文。达到预算须明确失败；取消要向 HMS、LIST、Reader 和有界队列传播。分页请求出错前不可提交残缺的成员集合。不要缓存权限失败或半页结果。协议升级期间将新扫描限制在具备相应能力的 CN；旧节点忽略新字段会产生错误行时必须禁止混部下发。别名的持久化版本选项会使旧协调 CN 直接报错；运往执行 CN 的任务还带有旧 Reader 无法识别的格式标识。
 
-M2 复用 MO 的 SQL 类型和比较语义。只有证明不匹配才能裁剪，保留原谓词。覆盖 DATE、前导零、尾空格、排序规则、NULL、溢出、AND/OR。行组先用 footer 中可信的 min/max 与 null count；优先提取 Iceberg 行组实现中与表格式无关的逻辑，在执行 CN 复用一次 footer 读取。统计缺失或与 SQL 排序不兼容就保留。Stage 的授权根、相对路径和读凭据由推断、LIST 和打开文件共用。
+### M2 静态裁剪与 Stage 路径外表
+
+分区裁剪发生在协调 CN。路径外表在每一级 key=value 目录得到该级分区值，能排除的子目录不会再发起 LIST。Catalog 查询先检查 HMS 登记的位置、重叠和授权，再用登记值筛选需要列举的位置。HMS 的表及分区元数据在每次执行时仍要读取。两种入口都保留 SQL 行过滤。裸列与常量的等值、IN、范围以及可以安全拆分的 AND/OR 使用绑定后的类型；DATE 用 Reader 相同的日期解析器，文本比较沿用 SQL 的排序规则及 CHAR 补空格语义。无法确定比较域的表达式保留原扫描范围。
+
+路径外表支持指向 S3 的 Stage 和嵌套 Stage。可显式声明分区键，也可在建表时推断。持久化元数据记录租户及逻辑路径，执行时重新检查 Stage 的启用状态、根目录和凭据。该入口依目录发现数据，适合没有 HMS 的文件集合。示例中的 year 和 month 列由目录提供。
+
+```sql
+CREATE EXTERNAL TABLE orders_by_path (amount BIGINT, year INT, month VARCHAR(2))
+INFILE{'filepath'='stage://warehouse_read/orders/',
+       'format'='parquet', 'hive_partitioning'='true',
+       'hive_partition_columns'='year,month'};
+```
+
+Parquet 行组裁剪发生在读文件的 CN。Reader 打开文件、读取一次 footer，并在分配给自己的行组内检查数据列的有类型 min/max。支持类型匹配的有符号整数、DATE、BOOLEAN 和符合条件的 FLOAT/DOUBLE 的等值、大小比较及其合取。统计缺失、类型注解或排序方式不匹配、NaN 边界、复杂表达式都回退到读取。Catalog 的 schema 校验和 SQL 行过滤继续生效。带候选谓词的 S3 文件使用范围读取，以便跳过的行组能够实际减少传输。出现裁剪时，`EXPLAIN PHYPLAN ANALYZE` 的 `ParquetRowGroupsSelectedTotal` 与 `ParquetRowGroupsPrunedTotal` 汇总本地和远端算子。
+
+| 验收场景 | 两个 SQL 入口的实测结果 |
+| --- | --- |
+| 六个文件，字符串分区 code='01' | 路径表的 S3 LIST 由 13 次降到 3 次，Catalog 由 6 次降到 1 次；两者均由打开 6 个文件降到 1 个。 |
+| 日期、IN、NULL、混合 OR、预编译重执行 | 与 MO 原生对照表逐行一致，S3 观察器逐条核对实际列举和打开的文件。已登记但越权的位置在分区谓词全不匹配时仍使查询报错，S3 请求为零。 |
+| 单文件 20 个行组，2,502,815 字节 | 选择性范围查询读 2 组、实际 GET 140,460 字节；无匹配时只读 footer 等元数据 7,037 字节。无法安全裁剪的混合 OR 对照读取完整文件。 |
+| 两个 CN 读取 20 文件、400 个行组 | 无匹配时执行计划合计选中 0 组、跳过 400 组，S3 逐对象记录每个文件读取 7,037 字节。 |
+
+Hive 目录表的 Stage 首版限定 S3 后端。物理字符串列的 Parquet 统计、Page Index、Bloom Filter 和 JOIN 运行时跳读仍需各自的类型语义和 I/O 验收。
 
 M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义允许的 probe 侧跳过。迟到或缺失时继续扫描，不等待全局过滤器，也不裁外连接保留侧。Page Index 需要跨列对齐行范围；Bloom 适合排除等值候选。分别记录冷暖缓存下的读取字节和远端请求，不以 SQL 返回行数推断 I/O。
 
@@ -69,9 +91,9 @@ M3 先在读取前消费完整的 JOIN build 侧过滤器，仅在连接语义�
 
 | 截图中的能力 | 核对结果及设计影响 |
 | --- | --- |
-| MO 接入 HMS，Stage 查询 | 截图描述主线基线的路径外表。M1 增加显式 Catalog 绑定，存储身份来自 Stage。已有路径语法中的 stage:// 与 Hive 选项组合是 M2 的独立工作。 |
-| 整数、STRING、DATE 分区裁剪 | 原路径外表的整数等值、集合与范围可用于排除目录；STRING 和 DATE 的 SQL 过滤结果正确并不保证少列目录。M1 Catalog 会按登记项枚举，完整 SQL 谓词在查询中执行。 |
-| Parquet 行组、Page Index、Bloom 与 JOIN 动态跳过 | 截图中 MO 普通 Hive 路径的限制不能外推到 Iceberg。M1 的 JOIN 验证的是结果和执行完成；后续要分别用 LIST、文件打开、行组及读取字节证明每层节省的 I/O。 |
+| MO 接入 HMS，Stage 查询 | 截图描述主线基线的路径外表。M1 增加显式 Catalog 绑定，存储身份来自 Stage。M2 同时支持 INFILE 中的 stage:// 与 Hive 分区选项。 |
+| 整数、STRING、DATE 分区裁剪 | 原路径外表的整数等值、集合与范围可用于排除目录；STRING 和 DATE 的 SQL 过滤结果正确并不保证少列目录。M1 Catalog 会按登记项枚举。M2 在列举数据文件之前使用可判定的 STRING 和 DATE 谓词排除分区。 |
+| Parquet 行组、Page Index、Bloom 与 JOIN 动态跳过 | 截图中 MO 普通 Hive 路径的限制不能外推到 Iceberg。M2 已用实际 GET 字节和行组计数验证普通列的静态过滤；JOIN 运行时跳读安排在 M3。 |
 | StarRocks | Hive Catalog 通过 HMS 或 Glue 暴露已登记对象；直接按文件查询另有 FILES 接口。比较时应选定入口。[Hive Catalog](https://docs.starrocks.io/docs/data_source/catalog/hive_catalog/) · [FILES](https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/files/) |
 | ClickHouse | s3() 支持 Hive 风格目录与对应分区列。通配符枚举、文件过滤和 Parquet Reader 的行组/页级设置各有不同条件。截图里的勾不能推出每个谓词都减少 LIST。[s3 函数](https://clickhouse.com/docs/sql-reference/table-functions/s3) · [格式设置](https://clickhouse.com/docs/operations/settings/formats) |
 | Snowflake | 外表基于外部 Stage 和已登记文件，可定义类型化分区表达式。官方也说明了 Parquet 行组统计可用于普通列或分区列过滤。Hive connector 同步外表元数据有独立的事件和位置限制。[外表](https://docs.snowflake.com/en/user-guide/tables-external-intro) · [HMS 集成](https://docs.snowflake.com/en/user-guide/tables-external-hive) |

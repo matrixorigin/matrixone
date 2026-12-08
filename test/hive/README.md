@@ -101,3 +101,17 @@ multi-row-group Parquet file, queries the file through a Hive path and an HMS
 alias on both MO CNs, and compares results with Spark. Each scan checks
 selected/skipped row groups in its physical plan. The selective and no-match
 scans also check actual GET response bytes at the S3 endpoint.
+
+Use the same lab variables to run the M2 checks. The strict partition oracle
+compares both CNs to a native MO table and checks the exact LIST and opened-file
+counts for each predicate. A passive loopback proxy records S3 response bytes.
+The Stage oracle checks replay, nested stages, and live credential changes.
+The row-group oracle compares MO with Spark and verifies distributed totals.
+
+```sh
+"$PYSPARK_PYTHON" test/hive/stage_reference.py "$lab"
+REQUIRE_PARTITION_PRUNING=1 "$spark" --master 'local[2]' --jars "$jars" \
+  --py-files test/hive/partition_pruning_observer.py test/hive/partition_pruning_reference.py "$lab"
+"$spark" --master 'local[2]' --jars "$jars" \
+  --py-files test/hive/partition_pruning_observer.py test/hive/row_group_pruning_reference.py "$lab"
+```
