@@ -742,7 +742,7 @@ func (d *DiskCache) removeEntry(diskPath string) error {
 		return err
 	}
 	if d.retirements.has(diskPath) {
-		if err := syncRemovedCacheParents([]string{diskPath}); err != nil {
+		if err := d.syncRetirementAncestors(diskPath); err != nil {
 			d.ranges.stale.Store(diskPath, diskPath)
 			return err
 		}
@@ -751,8 +751,8 @@ func (d *DiskCache) removeEntry(diskPath string) error {
 	d.cache.Delete(context.Background(), diskPath)
 	// Unlike a range sweep, removal of the sole index directory proves
 	// that even pending evictions cannot expose an old physical entry.
-	return d.retirements.cleaned(diskPath, func() bool {
-		return d.loadComplete.Load() && !d.cache.Contains(diskPath)
+	return d.retirements.cleaned(diskPath, func(bool) (bool, error) {
+		return !d.loadDeletes.isLoading() && !d.cache.Contains(diskPath), nil
 	})
 }
 
@@ -1227,7 +1227,7 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 		d.cache.Set(ctx, diskPath, struct{}{}, size)
 	}
 	if d.retirements.has(diskPath) {
-		if err := syncRemovedCacheParents([]string{diskPath}); err != nil {
+		if err := d.syncRetirementAncestors(diskPath); err != nil {
 			return false, err
 		}
 		if err := d.retirements.replaced(diskPath, fc); err != nil {

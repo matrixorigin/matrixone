@@ -15,15 +15,16 @@
 package fileservice
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -47,6 +48,10 @@ type diskRetirements struct {
 
 type diskRetirement struct {
 	active atomic.Int32
+	// Protected by diskRetirements.mu. A proof begun before a later
+	// mutation cannot authorize forgetting that mutation's intent.
+	generation uint64
+	recovered  bool
 }
 
 func retirementName(key string) string {
@@ -95,7 +100,7 @@ func openDiskRetirements(root string) (*diskRetirements, error) {
 		if file.Name() != retirementName(rel) || !validRetirementKey(rel) {
 			return nil, moerr.NewInternalErrorNoCtx("invalid disk cache retirement marker")
 		}
-		r.entries[rel] = &diskRetirement{}
+		r.entries[rel] = &diskRetirement{recovered: true}
 		r.visible.Store(rel, r.entries[rel])
 	}
 	r.count.Store(int64(len(r.entries)))
@@ -215,6 +220,7 @@ func (r *diskRetirements) begin(paths []string) (func(), error) {
 	}
 	for _, key := range keys {
 		entry := r.entries[key]
+		entry.generation++
 		entry.active.Add(1)
 	}
 	return sync.OnceFunc(func() {
@@ -230,7 +236,7 @@ func (r *diskRetirements) begin(paths []string) (func(), error) {
 // cleaned records a completed physical removal. Do not drop an intent while
 // another storage mutation still owns it, or while another cache instance
 // shares the directory and may know more ranges for the object.
-func (r *diskRetirements) cleaned(path string, verified func() bool) error {
+func (r *diskRetirements) cleaned(path string, verified func(recovered bool) (bool, error)) error {
 	if r == nil || r.count.Load() == 0 {
 		return nil
 	}
@@ -239,9 +245,24 @@ func (r *diskRetirements) cleaned(path string, verified func() bool) error {
 		return err
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	entry := r.entries[key]
-	if entry == nil || r.users != 1 || r.shared || entry.active.Load() != 0 || !verified() {
+	if entry == nil || r.users != 1 || r.shared || entry.active.Load() != 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	generation, recovered := entry.generation, entry.recovered
+	r.mu.Unlock()
+
+	// Filesystem verification belongs to the object's publisher, not the
+	// global intent lock. Revalidate the mutation generation afterward.
+	ok, err := verified(recovered)
+	if err != nil || !ok {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries[key] != entry || r.users != 1 || r.shared ||
+		entry.active.Load() != 0 || entry.generation != generation {
 		return nil
 	}
 	return r.forgetLocked(key)
@@ -283,49 +304,196 @@ func (d *DiskCache) prepareRetirement(paths []string) (func(), error) {
 	return d.beginRetirements(keys)
 }
 
-// syncRemovedCacheParents confirms that the removal cannot reappear on a
-// later mount. If an entire parent disappeared, sync its nearest ancestor.
-func syncRemovedCacheParents(paths []string) error {
-	dirs := make(map[string]struct{}, len(paths))
-	for _, path := range paths {
-		dirs[filepath.Dir(path)] = struct{}{}
-	}
-	var err error
-	for dir := range dirs {
-		for {
-			e := syncLocalDir(dir)
-			if os.IsNotExist(e) && filepath.Dir(dir) != dir {
-				dir = filepath.Dir(dir)
-				continue
-			}
-			err = errors.Join(err, e)
-			break
-		}
+// Sync the directory that owned the removed name. If it disappeared,
+// establish durability through the surviving ancestors as well.
+func (d *DiskCache) syncRemovedCacheParent(path string) error {
+	err := d.retirementSyncDir(filepath.Dir(path))
+	if os.IsNotExist(err) {
+		return d.syncRetirementAncestors(path)
 	}
 	return err
 }
 
-// finishRetirement is called only after removal by the object's publisher. A
-// successful complete startup scan is also required, since files not yet
-// indexed (or inaccessible to the loader) may still contain old data.
+// syncRetirementAncestors establishes durable absence even when a previously
+// removed parent is missing. Sync every surviving ancestor up to the cache
+// root, not just the nearest one: otherwise that parent's own disappearance
+// may not survive a crash.
+func (d *DiskCache) syncRetirementAncestors(path string) error {
+	root := filepath.Clean(d.path)
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		err := d.retirementSyncDir(dir)
+		if err != nil && (!os.IsNotExist(err) || dir == root) {
+			return err
+		}
+		if dir == root {
+			return nil
+		}
+		if filepath.Dir(dir) == dir {
+			return moerr.NewInternalErrorNoCtx("retirement path outside cache root")
+		}
+	}
+}
+
+// proveRangeRetirement handles old extents not reflected in the in-memory
+// index (reopened intents or an incomplete initial load). V2 puts the range
+// prefix on the first component of the object path. Enumerate only that
+// object's shard; for a nested object, probe the exact suffix of each matching
+// prefix directory, not the whole subtree. The caller owns the object
+// publisher and the loader has stopped.
+func (d *DiskCache) proveRangeRetirement(key string) error {
+	rel, err := filepath.Rel(d.path, key)
+	if err != nil {
+		return err
+	}
+	sep := string(filepath.Separator)
+	shard, object, ok := strings.Cut(rel, sep)
+	if !ok || !isDiskCacheShard(shard) || !strings.HasSuffix(object, cacheFileSuffix) {
+		return moerr.NewInternalErrorNoCtx("invalid range retirement key")
+	}
+	first, tail, _ := strings.Cut(object, sep)
+	dir := filepath.Join(d.path, shard)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	ranges := d.ranges.of(key)
+	liveRanges := make(map[string]struct{}, len(ranges))
+	for _, extent := range ranges {
+		liveRanges[extent.diskPath] = struct{}{}
+	}
+	for _, entry := range entries {
+		prefix, name, ok := strings.Cut(entry.Name(), rangeFileSeparator)
+		if !ok || name != first {
+			continue
+		}
+		offset, size, ok := strings.Cut(strings.TrimPrefix(prefix, rangeFilePrefix), "-")
+		if !ok || !strings.HasPrefix(prefix, rangeFilePrefix) {
+			continue
+		}
+		if _, ok := parseCanonicalHex(offset); !ok {
+			continue
+		}
+		if _, ok := parseCanonicalHex(size); !ok {
+			continue
+		}
+		if tail != "" && !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name(), tail)
+		// Known live ranges were published after retirement. Do not
+		// discard them just because older extents needed recovery.
+		if _, live := liveRanges[path]; !live {
+			if err := d.removeRange(path, key); err != nil {
+				return err
+			}
+		}
+		if err := d.syncRetirementAncestors(path); err != nil {
+			return err
+		}
+	}
+	// Even an empty or missing shard needs a durability proof. Its
+	// namespace may have changed before a previous fsync failed.
+	return d.syncRetirementAncestors(filepath.Join(dir, first))
+}
+
+// finishRetirement is called by the object's publisher. A complete initial
+// load and known removals suffice for ordinary retirements. Otherwise obtain
+// a fresh, per-object filesystem proof, without reindexing the cache or
+// depending on an unrelated directory becoming readable.
 func (d *DiskCache) finishRetirement(key string) error {
-	return d.retirements.cleaned(key, func() bool {
-		// Live ranges may already belong to the rewritten object. Old
-		// ranges are retired before the mutation reservation ends, while
-		// startup indexing is blocked by the intent.
-		return d.loadComplete.Load() && len(d.ranges.staleOf(key)) == 0 &&
-			!d.cache.Contains(key) && !d.hasPendingEviction(key)
+	if !d.retirements.hasAny() || d.loadDeletes.isLoading() || d.dirEntries && strings.HasSuffix(key, cacheDirSuffix) {
+		return nil
+	}
+	return d.retirements.cleaned(key, func(recovered bool) (bool, error) {
+		if len(d.ranges.staleOf(key)) != 0 || d.hasPendingEviction(key) {
+			return false, nil
+		}
+		if recovered || !d.loadComplete.Load() {
+			if err := d.proveRangeRetirement(key); err != nil {
+				return false, err
+			}
+		}
+		return len(d.ranges.staleOf(key)) == 0 && !d.cache.Contains(key) && !d.hasPendingEviction(key), nil
 	})
 }
 
+const (
+	retirementRetryInterval = 30 * time.Second
+	retirementRetryBatch    = 64
+)
+
+func (d *DiskCache) retryRetirement(key string) error {
+	if !d.retirements.has(key) || d.retirements.active(key) {
+		return nil
+	}
+	if d.dirEntries && strings.HasSuffix(key, cacheDirSuffix) {
+		return d.removeEntry(key)
+	}
+	// Remove known failed extents first, then prove any unindexed ones.
+	return d.removeStale([]string{key})
+}
+
 func (d *DiskCache) recoverRetirements() {
-	for _, key := range d.retirementKeys() {
+	for i, key := range d.retirementKeys() {
+		if i == retirementRetryBatch {
+			break
+		}
 		d.pub.queue(key, queuedJob{"retirement", key}, func() error {
-			if d.dirEntries && strings.HasSuffix(key, cacheDirSuffix) {
-				return d.removeEntry(key)
-			}
-			return d.removeRanges(key)
+			return d.retryRetirement(key)
 		})
+	}
+}
+
+// retryRetirements runs one bounded batch per interval, with at most one
+// outstanding retry publication. Snapshot iteration gives every pending key
+// a chance even when a particular directory remains inaccessible. The
+// publisher's lifetime cancels the worker; Close joins it.
+func (d *DiskCache) retryRetirements(ctx context.Context, interval time.Duration) {
+	defer close(d.retirementRetryDone)
+	select {
+	case <-d.load.done:
+	case <-ctx.Done():
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var keys []string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		d.retirements.mu.Lock()
+		shared := d.retirements.shared
+		d.retirements.mu.Unlock()
+		if shared || !d.retirements.hasAny() {
+			keys = nil
+			continue
+		}
+		if len(keys) == 0 {
+			keys = d.retirementKeys()
+		}
+		for i := 0; i < retirementRetryBatch && len(keys) > 0; i++ {
+			key := keys[0]
+			keys[0] = ""
+			keys = keys[1:]
+			if !d.retirements.has(key) || d.retirements.active(key) {
+				continue
+			}
+			done := make(chan struct{})
+			if !d.pub.queue(key, queuedJob{"retry-retirement", key}, func() error {
+				defer close(done)
+				return d.retryRetirement(key)
+			}) {
+				return
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
