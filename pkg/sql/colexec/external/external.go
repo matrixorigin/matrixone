@@ -372,6 +372,13 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 			param.Fileparam.FileIndex++
 		}
 
+		if external.HiveRuntimeEnabled && external.skipHiveFile(proc) {
+			external.finishCurrentFile(param)
+			if param.Fileparam.End {
+				break
+			}
+			continue
+		}
 		fileEmpty, err := external.reader.Open(param, proc)
 		if err != nil {
 			external.reader.Close()
