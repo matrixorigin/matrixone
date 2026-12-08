@@ -523,7 +523,8 @@ func TestMemCacheReservationHandoffFitsAtSetReturn(t *testing.T) {
 
 	const request = 1 << 20
 	unit := int64(DefaultCacheDataAllocator().BackingSize(request))
-	capacity := 4 * unit
+	// Four values, and the window's hundredth beside them: main's share holds all four.
+	capacity := 4*unit + unit/16
 
 	cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
 	defer cache.Close(context.Background())
@@ -1076,6 +1077,12 @@ func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
 		unblock: releaseUnblock,
 	})
 
+	// key2, looked up more often than key1, takes key1's place.
+	for range 3 {
+		if d, ok := cache.cache.Get(ctx, key2); ok {
+			d.Release()
+		}
+	}
 	setDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
@@ -1198,6 +1205,12 @@ func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
 	requireDataCacheSet(t, cache.cache, ctx, key1, staticTestData([]byte("a")))
 	assert.Equal(t, "set", <-events)
 
+	// key2, looked up more often than key1, takes key1's place.
+	for range 3 {
+		if d, ok := cache.cache.Get(ctx, key2); ok {
+			d.Release()
+		}
+	}
 	firstSetDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
@@ -1673,7 +1686,9 @@ func TestMemoryCachePressureTargetOwnerIsolation(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
+// Under a pressure target, a new entry is admitted only if it was looked up at least twice
+// recently; it then takes the place of a less frequently looked-up resident.
+func TestMemoryCachePressureAdmissionAdmitsFrequentEntry(t *testing.T) {
 	ctx := context.Background()
 	clearMemoryCachePressureTargetForTest()
 	defer clearMemoryCachePressureTargetForTest()
@@ -1732,6 +1747,7 @@ func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
 	coldVec.Release()
 	assert.Equal(t, 2*unit, cache.cache.Used())
 	assert.False(t, hasCacheData(key3))
+	assert.False(t, hasCacheData(key0), "key0's second lookup")
 
 	ghostVec := &IOVector{
 		FilePath: "foo",

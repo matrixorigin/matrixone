@@ -88,6 +88,12 @@ func NewDataCache(opts DataOptions) *DataCache {
 
 func (d *DataCache) Capacity() int64 { return d.c.Capacity() }
 
+// Admits reports whether a missed value of size bytes for key is worth putting into cache
+// memory, pending bytes being about to be set by others: see Cache.Admits.
+func (d *DataCache) Admits(key fscache.CacheKey, size, pending int64) bool {
+	return d.c.Admits(key, size, pending)
+}
+
 func (d *DataCache) Used() int64 { return d.c.Used() }
 
 func (d *DataCache) Available() int64 { return max(d.c.Capacity()-d.c.Used(), 0) }

@@ -54,7 +54,6 @@ type MemCache struct {
 	statsRefreshPending atomic.Bool
 	closed              atomic.Bool
 	transientDecoder    transientDecodeAllocator
-	nonEvictingDecoder  nonEvictingDecodeAllocator
 
 	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
 	// Releases only decrease reservedBytes/backingBytes and must not reacquire
@@ -306,7 +305,6 @@ func newMemCacheWithMetricScope(
 		metricKey:         memoryCacheMetricKey{scope: metricScope, name: name},
 	}
 	ret.transientDecoder.cache = ret
-	ret.nonEvictingDecoder.cache = ret
 
 	onInsert := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64) {
 		inuseBytes.Add(float64(size))
@@ -814,25 +812,6 @@ func (m *MemCache) Update(
 		}
 		if !m.cacheAdmissionAllowed(entry.CachedData) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
-			continue
-		}
-
-		if vector.Policy.Any(MemoryCacheNoEvict) {
-			owned, owns := entry.CachedData.(fscache.DataOwnership)
-			_, reserved := entry.CachedData.(fscache.DataCacheReservation)
-			cache, supports := m.cache.(*s3fifo.DataCache)
-			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
-				continue
-			}
-			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, m.nonEvictingPublicationAllowed)
-			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
-				metric.FSCachePressureMemorySkipCounter.Inc()
-				continue
-			}
-			if err != nil {
-				return err
-			}
 			continue
 		}
 
