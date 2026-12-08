@@ -218,14 +218,41 @@ func (m *branchMetaInfo) lcaProbeSnapshot(tarSP, baseSP types.TS) types.TS {
 	return b
 }
 
+// lcaStartFromVisibility uses an already opened physical ancestor to bound
+// its creation commit. A valid proof must precede both sides' probe and
+// collection bounds so substituting it preserves their change windows.
+func (m *branchMetaInfo) lcaStartFromVisibility(
+	tarSP, baseSP, tarAncestorSP, baseAncestorSP types.TS,
+) types.TS {
+	oldestProbe := m.lcaProbeSnapshot(tarSP, baseSP)
+	for _, visibleAt := range [...]types.TS{tarAncestorSP, baseAncestorSP} {
+		// A side without a fork clamps the other side's LCA history at
+		// its endpoint snapshot, even when its probe uses the other fork.
+		if visibleAt.IsEmpty() || visibleAt.GT(&oldestProbe) ||
+			visibleAt.GT(&tarSP) || visibleAt.GT(&baseSP) {
+			continue
+		}
+		// A physical ALTER transition can end the ancestor's collection
+		// window earlier than the first logical fork.
+		if (len(m.pathFromLCAToTarTS) > 1 && visibleAt.GT(&m.pathFromLCAToTarTS[1])) ||
+			(len(m.pathFromLCAToBaseTS) > 1 && visibleAt.GT(&m.pathFromLCAToBaseTS[1])) {
+			continue
+		}
+		return visibleAt
+	}
+	return types.TS{}
+}
+
 type tableStuff struct {
 	tarRel   engine.Relation
 	baseRel  engine.Relation
 	tarSnap  *plan.Snapshot
 	baseSnap *plan.Snapshot
 
-	lcaRel            engine.Relation
-	lcaCTS            types.TS
+	lcaRel engine.Relation
+	// lcaStart bounds LCA collection by its creation commit or a snapshot
+	// that proves the same physical table existed before collection begins.
+	lcaStart          types.TS
 	lcaHasZeroHistory bool
 
 	def struct {
@@ -307,6 +334,7 @@ type retBatchList struct {
 }
 
 type compositeOption struct {
+	merge                 bool
 	conflictOpt           *tree.ConflictOpt
 	outputSQL             bool
 	expandUpdate          bool
