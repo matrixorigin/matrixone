@@ -33,6 +33,10 @@ func TestEnumComparisonUsesOperandCollation(t *testing.T) {
 		db.SetMaxOpenConns(1)
 		execSQLDB(t, ctx, db, "create table t(e enum('A') collate utf8mb4_general_ci, v varchar(4))")
 		execSQLDB(t, ctx, db, "insert into t values ('A','a'),(null,null)")
+		execSQLDB(t, ctx, db, "create table labels(id int primary key, e enum('','2','1') collate utf8mb4_general_ci)")
+		execSQLDB(t, ctx, db, "insert ignore into labels values (1,0),(2,1),(3,2),(4,null)")
+		execSQLDB(t, ctx, db, "create table binary_labels(e enum('A') collate utf8mb4_bin)")
+		execSQLDB(t, ctx, db, "insert into binary_labels values ('A'),(null)")
 
 		t.Run("numeric membership through distinct", func(t *testing.T) {
 			var got sql.NullBool
@@ -98,8 +102,6 @@ func TestEnumComparisonUsesOperandCollation(t *testing.T) {
 			}
 		})
 		t.Run("distinct preserves empty and numeric labels", func(t *testing.T) {
-			execSQLDB(t, ctx, db, "create table labels(id int primary key, e enum('','2','1') collate utf8mb4_general_ci)")
-			execSQLDB(t, ctx, db, "insert ignore into labels values (1,0),(2,1),(3,2),(4,null)")
 			stmt, err := db.PrepareContext(ctx, "select ? in (select distinct e from labels where id=?)")
 			require.NoError(t, err)
 			defer stmt.Close()
@@ -125,6 +127,54 @@ func TestEnumComparisonUsesOperandCollation(t *testing.T) {
 					require.Equal(t, tc.want, got)
 				})
 			}
+		})
+		t.Run("literal subquery comparisons", func(t *testing.T) {
+			for _, tc := range []struct {
+				query string
+				want  sql.NullBool
+			}{
+				{"select 'z' in (select e from t)", sql.NullBool{}},
+				{"select 'z' not in (select e from t)", sql.NullBool{}},
+				{"select 'z' in (select e from t where e is not null)", sql.NullBool{Valid: true}},
+				{"select 'z' not in (select e from t where e is not null)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'z' in (select e from t where 1=0)", sql.NullBool{Valid: true}},
+				{"select 'z' not in (select e from t where 1=0)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'a' in (select e from t)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'á' in (select e from t)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'a  ' in (select e from t)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'a' = any (select e from t)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'z' <> all (select e from t)", sql.NullBool{}},
+				{"select 'z' in (select distinct e from t where e is not null)", sql.NullBool{Valid: true}},
+				{"select 'a' in (select e from (select e from t where e is not null) d)", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'a' in (select i.e from t i where i.v=o.v) from t o where o.v is not null", sql.NullBool{Bool: true, Valid: true}},
+				{"select ('z',7) in (select e,7 from t where e is not null)", sql.NullBool{Valid: true}},
+				{"select ('a',7) in (select e,7 from t where e is not null)", sql.NullBool{Bool: true, Valid: true}},
+				{"select '' in (select e from labels where id=1)", sql.NullBool{Bool: true, Valid: true}},
+				{"select '' in (select e from labels where id=2)", sql.NullBool{Bool: true, Valid: true}},
+				{"select '' in (select distinct e from labels where id in (1,2))", sql.NullBool{Bool: true, Valid: true}},
+				{"select '' not in (select distinct e from labels where id in (1,2,4))", sql.NullBool{Valid: true}},
+				{"select binary '2' in (select distinct e from labels where id=3)", sql.NullBool{Bool: true, Valid: true}},
+				{"select binary '0' in (select distinct e from labels where id=1)", sql.NullBool{Valid: true}},
+				{"select binary 'a' in (select distinct e from t where e is not null)", sql.NullBool{Valid: true}},
+				{"select 'a' in (select distinct e from binary_labels where e is not null)", sql.NullBool{Valid: true}},
+				{"select '2' in (select e from labels where id=3)", sql.NullBool{Bool: true, Valid: true}},
+				{"select '1' < any (select e from labels where id=3)", sql.NullBool{Bool: true, Valid: true}},
+				{"select binary 'a' in (select e from t where e is not null)", sql.NullBool{Valid: true}},
+				{"select 'z' in (select e from t where e is not null union all select cast('z' as char))", sql.NullBool{Bool: true, Valid: true}},
+				{"select 'z' in (select cast(e as char) from t where e is not null)", sql.NullBool{Valid: true}},
+			} {
+				t.Run(tc.query, func(t *testing.T) {
+					var got sql.NullBool
+					require.NoError(t, db.QueryRowContext(ctx, tc.query).Scan(&got))
+					require.Equal(t, tc.want, got)
+				})
+			}
+		})
+		t.Run("text column comparison through distinct", func(t *testing.T) {
+			var direct, membership sql.NullBool
+			err := db.QueryRowContext(ctx, "select v=e, v in (select distinct e from t where e is not null) from t where v is not null").Scan(&direct, &membership)
+			require.NoError(t, err)
+			require.Equal(t, direct, membership)
 		})
 
 		for _, tc := range []struct {

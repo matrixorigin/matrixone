@@ -53,6 +53,13 @@ select id from t where e like @p order by id;
 select 1 in (select e from t where id=1), 1 in (select distinct e from t where id=1);
 select 0 in (select distinct e from t where id=5), 3 in (select distinct e from t where id=3);
 select 1 in (select distinct e from t where id=4), 1 in (select distinct e from t where id=-1);
+-- A nonmatching label is still UNKNOWN when the subquery contains NULL.
+select 'missing' in (select e from t), 'missing' not in (select e from t);
+select 'missing' in (select e from t where id=-1), 'missing' not in (select e from t where id=-1);
+select 'red' in (select e from t where id=1), 'missing' in (select distinct e from t where id=1);
+select '' in (select e from t where id=3), '' in (select e from t where id=5);
+select '' in (select distinct e from t where id in (3,5)), '' not in (select distinct e from t where id in (3,5,4));
+select binary 'Green' in (select distinct e from t where id=2);
 prepare s from 'select ? in (select distinct e from t where id=?)';
 set @p=1;
 set @id=1;
