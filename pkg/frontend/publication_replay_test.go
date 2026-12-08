@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -101,7 +102,7 @@ func TestCreatePublicationReplayRetainsTableSelection(t *testing.T) {
 		t.Run("tables="+tables, func(t *testing.T) {
 			bh, ctx, _ := newCreatePublicationIfNotExistsTest(t, false, false)
 			pub := &pubsub.PubInfo{PubName: "pub1", DbName: "db1", TablesStr: tables, SubAccountsStr: pubsub.AccountAll}
-			bh.sql2result[buildTableInfoListSQL("db1", "", 42, sysAccountID)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"},
+			bh.sql2result[buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, sysAccountID)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"},
 				[][]interface{}{{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
 			want, err := getSqlForInsertIntoMoPubs(ctx, sysAccountID, sysAccountName, "pub1", "db1", 7,
 				tables == pubsub.TableAll, tables, pubsub.AccountAll, "", true)
@@ -129,7 +130,7 @@ func TestPublicationReplayOmitsOnlyBulkSkippedTables(t *testing.T) {
 			pub := &pubsub.PubInfo{PubAccountId: 7, PubName: "pub1", DbName: "db1", TablesStr: tc.tables,
 				SubAccountsStr: pubsub.AccountAll, Comment: "owner's copy"}
 			original := *pub
-			query := buildTableInfoListSQL("db1", "", 42, 7)
+			query := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)
 			bh.sql2result[query] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"ext-t", "BASE TABLE", catalog.SystemExternalRel, ""},
@@ -175,7 +176,7 @@ func TestPublicationReplayRequiresCaseModeForRetainedSelection(t *testing.T) {
 			bh := &backgroundExecTest{}
 			bh.init()
 			pub := &pubsub.PubInfo{PubAccountId: 7, PubName: "pub1", DbName: "db1", TablesStr: tables, SubAccountsStr: pubsub.AccountAll}
-			query := buildTableInfoListSQL("db1", "", 42, 7)
+			query := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)
 			bh.sql2result[query] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"ext-t", "BASE TABLE", catalog.SystemExternalRel, ""},
@@ -209,7 +210,7 @@ func TestPublicationReplayOmitsOnlyKnownUnservableViews(t *testing.T) {
 			bh.init()
 			pub := &pubsub.PubInfo{PubAccountId: 7, DbName: "db1", TablesStr: tc.tables, SubAccountsStr: "selected_sub"}
 			original := *pub
-			bh.sql2result[buildTableInfoListSQL("db1", "", 42, 7)] = newMrsForRestoreStringRows(
+			bh.sql2result[buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)] = newMrsForRestoreStringRows(
 				[]string{"name", "type", "kind", "view"}, [][]interface{}{
 					{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 					{"ext-t", "BASE TABLE", catalog.SystemExternalRel, ""},
@@ -229,7 +230,7 @@ func TestPublicationReplayPropagatesHistoricalTableError(t *testing.T) {
 	bh := &backgroundExecTest{}
 	bh.init()
 	pub := &pubsub.PubInfo{PubAccountId: 7, DbName: "db1", TablesStr: "ext-t"}
-	query := buildTableInfoListSQL("db1", "", 42, 7)
+	query := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 7)
 	failure := errors.New("historical table metadata unavailable")
 	bh.sql2err[query] = failure
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)

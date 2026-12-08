@@ -4,7 +4,13 @@
 # - Binary is built inside container using local make build
 # - Much faster iteration cycle for development
 
+FROM golang:1.27.1-bookworm AS go-toolchain
+
 FROM matrixorigin/golang:1.27.0-ubuntu22.04-matrixone-native-1
+
+# Match the go.mod minimum (same approach as optools/images/Dockerfile).
+RUN rm -rf /usr/local/go
+COPY --from=go-toolchain /usr/local/go /usr/local/go
 
 # Install build dependencies and runtime libraries
 RUN apt-get update && apt-get install -y \

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
@@ -166,6 +167,7 @@ func TestSingleExactPhraseTopKParity(t *testing.T) {
 					t.Run(phrase, func(t *testing.T) {
 						checkBooleanPhraseTopK(t, idx, &local, lang.parser, phrase, filter, included)
 						checkNLPhraseTopK(t, idx, &local, lang.parser, phrase, slots, filter, included)
+						checkPhraseWorkerParity(t, idx, lang.parser, phrase, slots, filter, len(included)+2)
 					})
 				}
 				if lang.parser == ParserNgram {
@@ -188,6 +190,44 @@ func TestSingleExactPhraseTopKParity(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func checkPhraseWorkerParity(t *testing.T, idx *Index, parser, phrase string, slots []phraseSlot, includeFilter *prefilter, df int) {
+	t.Helper()
+	serial, candidate := *idx, *idx
+	serial.threadsSearch = 1
+	pk, err := encodePk(int32(types.T_int64), int64(106))
+	require.NoError(t, err)
+	where := *includeFilter
+	where.docFilter = noAllocMembershipFilter{target: pk}
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		for _, filter := range []*prefilter{nil, includeFilter, &where} {
+			for _, mode := range []struct {
+				name, pattern string
+				boolean       bool
+			}{
+				{"B+", fmt.Sprintf("+%q", phrase), true},
+				{"B", fmt.Sprintf("%q", phrase), true},
+				{"NL", phrase, false},
+			} {
+				all, err := serial.SearchQuery([]byte(mode.pattern), mode.boolean, parser, algo, math.MaxInt32, filter)
+				require.NoError(t, err)
+				if filter == &where {
+					require.Equal(t, []any{int64(106)}, pkslice(all))
+				}
+				for _, threads := range []int{1, 2, 4, 8} {
+					candidate.threadsSearch = threads
+					for _, k := range []int{1, 3, 8, math.MaxInt32} {
+						top := candidate.collectPhraseTopK(slots, algo, k, filter)
+						require.Equalf(t, df, top.df, "threads=%d k=%d", threads, k)
+						got, err := candidate.SearchQuery([]byte(mode.pattern), mode.boolean, parser, algo, k, filter)
+						require.NoError(t, err)
+						requireExactPhraseTopK(t, got, all, k)
+					}
+				}
+			}
 		}
 	}
 }
@@ -361,9 +401,11 @@ func TestExactPhraseTopKCorruptLaterSlot(t *testing.T) {
 	}, ParserDefault)
 	require.NoError(t, err)
 	idx := NewIndex([]*Segment{bad, roundtrip(t, good)}, nil)
+	idx.threadsSearch = 8
 	slots, err := phraseSlots("alpha beta", ParserDefault)
 	require.NoError(t, err)
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		require.Equal(t, 1, idx.collectPhraseTopK(slots, algo, 10, nil).df)
 		want := []Result{{Pk: int64(3), Score: float32(idfSquared(3, 1))}}
 		for _, pattern := range []string{`+"alpha beta"`, `"alpha beta"`} {
 			got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, 10, nil)
@@ -373,6 +415,30 @@ func TestExactPhraseTopKCorruptLaterSlot(t *testing.T) {
 		requireExactPhraseTopK(t, idx.SearchPhrase(slots, algo, 10, nil), want, 10)
 		require.Empty(t, bad.SearchPhrase(slots, algo, 10))
 	}
+}
+
+type panickingPhraseFilter struct {
+	docfilter.MembershipFilter
+}
+
+func (panickingPhraseFilter) Test([]byte) bool { panic("phrase filter probe") }
+
+func TestExactPhraseWorkerPanic(t *testing.T) {
+	segments := make([]*Segment, 2)
+	for i := range segments {
+		b := NewBuilder(fmt.Sprintf("seg%d", i), int32(types.T_int64))
+		feed(t, b, int64(i), "alpha", "beta")
+		segments[i] = loadedSeg(t, b)
+	}
+	idx := NewIndex(segments, nil)
+	idx.threadsSearch = 8
+	filter := &prefilter{docFilter: panickingPhraseFilter{}}
+	require.PanicsWithValue(t, "phrase filter probe", func() {
+		_, _ = idx.SearchQuery([]byte("alpha beta"), false, ParserDefault, BM25, 1, filter)
+	})
+	got, err := idx.SearchQuery([]byte("alpha beta"), false, ParserDefault, BM25, 10, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []any{int64(0), int64(1)}, pkslice(got))
 }
 
 func TestBooleanPhraseTopKFallbacks(t *testing.T) {

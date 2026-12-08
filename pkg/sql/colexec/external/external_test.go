@@ -1287,8 +1287,11 @@ func Test_Prepare(t *testing.T) {
 }
 
 func TestIcebergParquetProfileStats(t *testing.T) {
+	const path = "warehouse/orders/part-0.parquet"
 	stats := icebergParquetProfileStats(&ExternalParam{
 		ExParamConst: ExParamConst{
+			FileList: []string{path, path},
+			FileSize: []int64{100, 100},
 			Attrs: []plan.ExternAttr{
 				{ColName: "id", ColIndex: 0},
 				{ColName: "name", ColIndex: 1},
@@ -1304,8 +1307,8 @@ func TestIcebergParquetProfileStats(t *testing.T) {
 				{MoColIndex: 2, IcebergFieldId: 3, CurrentFieldName: "hidden", IsHidden: true},
 			},
 			IcebergDataTasks: []*pipeline.IcebergDataFileTask{
-				{FilePath: "warehouse/orders/part-0.parquet", FileSize: 100},
-				{FilePath: "warehouse/orders/part-1.parquet", FileSize: 200},
+				{FilePath: path, RowGroupStart: 0, RowGroupEnd: 1, FileSize: 20},
+				{FilePath: path, RowGroupStart: 2, RowGroupEnd: 3, FileSize: 30},
 			},
 			IcebergPlanningStats: process.ParquetProfileStats{
 				IcebergMetadataBytes:         10,
@@ -1313,9 +1316,9 @@ func TestIcebergParquetProfileStats(t *testing.T) {
 				IcebergManifestBytes:         30,
 				IcebergManifestsSelected:     2,
 				IcebergManifestsPruned:       1,
-				IcebergDataFilesSelected:     2,
+				IcebergDataFilesSelected:     1,
 				IcebergDataFilesPruned:       3,
-				IcebergDataFileBytesSelected: 300,
+				IcebergDataFileBytesSelected: 100,
 				IcebergDataFileBytesPruned:   400,
 				IcebergPlanningCacheHits:     4,
 				IcebergPlanningCacheMiss:     5,
@@ -1329,15 +1332,15 @@ func TestIcebergParquetProfileStats(t *testing.T) {
 	require.Equal(t, int64(2), stats.TotalColumns)
 	require.Equal(t, int64(1), stats.ProjectedColumns)
 	require.Equal(t, int64(2), stats.SelectedFiles)
-	require.Equal(t, int64(300), stats.SelectedFileBytes)
+	require.Equal(t, int64(50), stats.SelectedFileBytes)
 	require.Equal(t, int64(10), stats.IcebergMetadataBytes)
 	require.Equal(t, int64(20), stats.IcebergManifestListBytes)
 	require.Equal(t, int64(30), stats.IcebergManifestBytes)
 	require.Equal(t, int64(2), stats.IcebergManifestsSelected)
 	require.Equal(t, int64(1), stats.IcebergManifestsPruned)
-	require.Equal(t, int64(2), stats.IcebergDataFilesSelected)
+	require.Equal(t, int64(1), stats.IcebergDataFilesSelected)
 	require.Equal(t, int64(3), stats.IcebergDataFilesPruned)
-	require.Equal(t, int64(300), stats.IcebergDataFileBytesSelected)
+	require.Equal(t, int64(100), stats.IcebergDataFileBytesSelected)
 	require.Equal(t, int64(400), stats.IcebergDataFileBytesPruned)
 	require.Equal(t, int64(4), stats.IcebergPlanningCacheHits)
 	require.Equal(t, int64(5), stats.IcebergPlanningCacheMiss)
@@ -2692,6 +2695,12 @@ func TestGetColDataEmptyDomains(t *testing.T) {
 		for _, parallel := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/parallel=%v", tc.name, parallel), func(t *testing.T) {
 				col := &plan.ColDef{Name: "v", Typ: plan.Type{Id: int32(tc.oid), Enumvalues: tc.domain}}
+				if tc.oid == types.T_enum {
+					var err error
+					col.Typ.Enumvalues, col.Typ.Charset, err = types.EncodeEnumMembers([]string{""})
+					require.NoError(t, err)
+					col.Typ.EnumCollation = types.EnumCollationGeneralCI
+				}
 				param := &ExternalParam{ExParamConst: ExParamConst{ParallelLoad: parallel, Cols: []*plan.ColDef{col}, Extern: &tree.ExternParam{ExParam: tree.ExParam{ExternType: int32(plan.ExternType_LOAD)}}}, ExParam: ExParam{Fileparam: &ExFileparam{}}}
 				typ := tc.oid.ToType()
 				if parallel {

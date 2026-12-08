@@ -248,17 +248,21 @@ func TestViewColumnsStartRejectsCancelledContext(t *testing.T) {
 func TestSkippableViewDescriptionError(t *testing.T) {
 	ctx := t.Context()
 	for _, err := range []error{
+		moerr.NewBadView(ctx, "db", "v"),
 		moerr.NewNoDB(ctx),
 		moerr.NewNoSuchTable(ctx, "db", "source"),
 		moerr.NewBadFieldError(ctx, "missing", "field list"),
 		moerr.NewBadDB(ctx, "source_db"),
+		moerr.NewFtMatchingKeyNotFound(ctx),
 	} {
-		require.True(t, skippableViewDescriptionError(err), err)
+		require.True(t, plan.IsInvalidViewDefinitionError(err), err)
 	}
 	for _, err := range []error{
 		nil,
 		moerr.NewNotSupported(ctx, "protocol gate"),
 		moerr.NewInternalError(ctx, "binding budget"),
+		moerr.NewInvalidInput(ctx, "invalid metadata input"),
+		moerr.NewInternalError(ctx, "do not have privilege to execute the statement"),
 		moerr.NewParseError(ctx, "corrupt definition"),
 		context.Canceled,
 		context.DeadlineExceeded,
@@ -266,6 +270,6 @@ func TestSkippableViewDescriptionError(t *testing.T) {
 		plan.ErrViewSchemaChanged,
 		plan.ErrViewSchemaClosed,
 	} {
-		require.False(t, skippableViewDescriptionError(err), err)
+		require.False(t, plan.IsInvalidViewDefinitionError(err), err)
 	}
 }

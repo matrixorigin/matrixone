@@ -44,16 +44,28 @@ type CacheConfig struct {
 	DiskCapacity         *toml.ByteSize `toml:"disk-capacity"`
 	DiskMinEvictInterval *toml.Duration `toml:"disk-min-evict-interval"`
 	DiskEvictTarget      *float64       `toml:"disk-evict-target"`
-	// DiskDownloadMaxExtraWait bounds how much later than a range read from object
-	// storage a read may get its bytes by waiting for the download of their object to
-	// the disk cache. A read waits only if the download will write its bytes within that
-	// margin, otherwise it reads its range at once. Larger values make fewer object
-	// storage requests and slower reads; 0 makes the fastest reads. Default
-	// DefaultDiskDownloadMaxExtraWait.
-	DiskDownloadMaxExtraWait *toml.Duration `toml:"disk-download-max-extra-wait"`
-	RemoteCacheEnabled       bool           `toml:"remote-cache-enabled"`
-	RPC                      morpc.Config   `toml:"rpc"`
-	CheckOverlaps            bool           `toml:"check-overlaps"`
+	// DiskPrefetchObjectSplit is how many parts, from 1 to 4, the download of a whole
+	// object, or a prefetch run, of at least DiskPrefetchObjectSplitMin bytes reads at
+	// once; 1 reads it as one part. Default DefaultDiskPrefetchObjectSplit.
+	DiskPrefetchObjectSplit *int `toml:"disk-prefetch-object-split"`
+	// DiskPrefetchObjectSplitMin is the size of the smallest object download or prefetch
+	// run that is split. Default DefaultDiskPrefetchObjectSplitMin.
+	DiskPrefetchObjectSplitMin *toml.ByteSize `toml:"disk-prefetch-object-split-min"`
+	// DiskPrefetchObjectSplitDownloads and DiskDownloadMaxExtraWait are accepted and
+	// ignored.
+	DiskPrefetchObjectSplitDownloads *int           `toml:"disk-prefetch-object-split-downloads"`
+	DiskDownloadMaxExtraWait         *toml.Duration `toml:"disk-download-max-extra-wait"`
+	// DiskPrefetchMemoryMax is the most bytes a prefetch downloads into memory, as a
+	// MemoryPrefetchObject; a larger one downloads to a file, as a FilePrefetchObject.
+	// Default DefaultDiskPrefetchMemoryMax, at least minDiskPrefetchMemoryMax.
+	DiskPrefetchMemoryMax *toml.ByteSize `toml:"disk-prefetch-memory-max"`
+	// DiskOpenFilesMax is the most cache files the disk cache, and apart the index-file
+	// cache, keep open for later reads; 0 keeps none. Default DefaultDiskOpenFilesMax. A
+	// disk cache keeps none while another disk cache of the process uses its directory.
+	DiskOpenFilesMax   *int         `toml:"disk-open-files-max"`
+	RemoteCacheEnabled bool         `toml:"remote-cache-enabled"`
+	RPC                morpc.Config `toml:"rpc"`
+	CheckOverlaps      bool         `toml:"check-overlaps"`
 
 	// IndexFileDiskCapacity is the capacity of the index-file cache, separate from
 	// DiskCapacity; DisableCacheCapacity or less disables it. Default
@@ -110,6 +122,14 @@ func newFileServiceCaches(
 			caches.close(context.WithoutCancel(ctx))
 		}
 	}()
+	for setting, set := range map[string]bool{
+		"disk-prefetch-object-split-downloads": config.DiskPrefetchObjectSplitDownloads != nil,
+		"disk-download-max-extra-wait":         config.DiskDownloadMaxExtraWait != nil,
+	} {
+		if set {
+			logutil.Warn("fileservice: setting ignored", zap.String("name", name), zap.String("setting", setting))
+		}
+	}
 
 	if config.RemoteCacheEnabled && config.QueryClient == nil {
 		return fileServiceCaches{}, moerr.NewInternalError(ctx, "query client is nil")
@@ -158,6 +178,7 @@ func newFileServiceCaches(
 			rebuildPolicy:  rebuildPolicy,
 			idleTTL:        idleTTL,
 			checkOnStartup: config.IndexFileCheckOnStartup,
+			openFilesMax:   config.diskOpenFilesMax(),
 		}, name+"-index-file", config.MetricScope)
 		if err != nil {
 			return caches, err
@@ -179,7 +200,12 @@ func newFileServiceCaches(
 			cacheDataAllocator,
 			name,
 			config.MetricScope,
-			diskCacheOptions{downloadMaxExtraWait: config.diskDownloadMaxExtraWait()},
+			diskCacheOptions{
+				prefetchRange:     prefetchRangeConfig{on: true},
+				objectSplit:       config.diskObjectSplit(),
+				memoryPrefetchMax: config.diskPrefetchMemoryMax(),
+				openFilesMax:      config.diskOpenFilesMax(),
+			},
 		)
 		if err != nil {
 			return caches, err
@@ -215,14 +241,49 @@ func checkIndexFileDiskPath(diskPath, indexPath string) error {
 	return nil
 }
 
-// DefaultDiskDownloadMaxExtraWait is the default DiskDownloadMaxExtraWait.
-const DefaultDiskDownloadMaxExtraWait = 200 * time.Millisecond
+const (
+	// DefaultDiskPrefetchObjectSplit is the default DiskPrefetchObjectSplit.
+	DefaultDiskPrefetchObjectSplit = 2
+	// DefaultDiskPrefetchObjectSplitMin is the default DiskPrefetchObjectSplitMin.
+	DefaultDiskPrefetchObjectSplitMin = 16 << 20
+	// diskPrefetchObjectSplitMax is the most ranges a whole-object download reads at once.
+	diskPrefetchObjectSplitMax = 4
+	// DefaultDiskPrefetchMemoryMax is the default DiskPrefetchMemoryMax.
+	DefaultDiskPrefetchMemoryMax = 32 << 20
+	// minDiskPrefetchMemoryMax is the least DiskPrefetchMemoryMax.
+	minDiskPrefetchMemoryMax = 8 << 20
+)
 
-func (c *CacheConfig) diskDownloadMaxExtraWait() time.Duration {
-	if c.DiskDownloadMaxExtraWait == nil {
-		return DefaultDiskDownloadMaxExtraWait
+// DefaultDiskOpenFilesMax is the default DiskOpenFilesMax.
+const DefaultDiskOpenFilesMax = 128
+
+// diskOpenFilesMax returns the openFilesMax option of DiskOpenFilesMax: -1 keeps none.
+func (c *CacheConfig) diskOpenFilesMax() int {
+	if c.DiskOpenFilesMax == nil {
+		return DefaultDiskOpenFilesMax
 	}
-	return c.DiskDownloadMaxExtraWait.Duration
+	if *c.DiskOpenFilesMax <= 0 {
+		return -1
+	}
+	return *c.DiskOpenFilesMax
+}
+
+func (c *CacheConfig) diskPrefetchMemoryMax() int64 {
+	if c.DiskPrefetchMemoryMax != nil && *c.DiskPrefetchMemoryMax > 0 {
+		return max(int64(*c.DiskPrefetchMemoryMax), minDiskPrefetchMemoryMax)
+	}
+	return DefaultDiskPrefetchMemoryMax
+}
+
+func (c *CacheConfig) diskObjectSplit() objectSplitConfig {
+	split := objectSplitConfig{parts: DefaultDiskPrefetchObjectSplit, min: DefaultDiskPrefetchObjectSplitMin}
+	if c.DiskPrefetchObjectSplit != nil {
+		split.parts = min(max(*c.DiskPrefetchObjectSplit, 1), diskPrefetchObjectSplitMax)
+	}
+	if c.DiskPrefetchObjectSplitMin != nil {
+		split.min = int64(*c.DiskPrefetchObjectSplitMin)
+	}
+	return split
 }
 
 // indexFileDiskCapacity returns the capacity of the index-file cache, 0 when the cache is
@@ -254,13 +315,14 @@ func (c *CacheConfig) indexFileIdleTTL() (time.Duration, error) {
 }
 
 func (c *fileServiceCaches) close(ctx context.Context) {
-	if c.index != nil {
-		releaseIndexFileCache(ctx, c.index)
-		c.index = nil
-	}
+	// The disk cache's fills, which publish into the index-file cache, end first.
 	if c.disk != nil {
 		c.disk.Close(ctx)
 		c.disk = nil
+	}
+	if c.index != nil {
+		releaseIndexFileCache(ctx, c.index)
+		c.index = nil
 	}
 	if c.memory != nil {
 		c.memory.Close(ctx)

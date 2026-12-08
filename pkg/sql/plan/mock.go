@@ -480,6 +480,19 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 		},
 		pks: []int{0},
 	}
+	// RuneX fixture (docs/design/20261204-rune-types.md): columns no DDL
+	// produces yet. Scale is the declared kind, 0 = CHAR, 1 = VARCHAR.
+	tpchSchema["runes"] = &Schema{
+		cols: []col{
+			{"r_id", types.T_int32, false, 0, 0},
+			{"c1", types.T_rune1, true, 1, types.RuneKindChar},
+			{"v1", types.T_rune1, true, 1, types.RuneKindVarchar},
+			{"c3", types.T_rune3, true, 3, types.RuneKindChar},
+			{"s", types.T_varchar, true, 10, 0},
+			rowIDColumn,
+		},
+		pks: []int{0},
+	}
 	tpchSchema["lineitem"] = &Schema{
 		cols: []col{
 			{"l_orderkey", types.T_int64, false, 0, 0},

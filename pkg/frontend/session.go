@@ -333,6 +333,8 @@ type Session struct {
 	queryId []string
 
 	blockIdx int
+	// blockBase is the number of blocks earlier attempts of the statement wrote.
+	blockBase int
 
 	p *plan.Plan
 
@@ -628,6 +630,12 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 ) error {
 	if typ.Id == 0 {
 		typ = inferUserDefinedVarType(value)
+	}
+	if types.T(typ.Id).IsRune() {
+		// A value read from a RuneX column is the text of the CHAR / VARCHAR
+		// the column declares; the variable holds it as that type.
+		declared := plan2.MakeTypeByPlan2Type(typ).DeclaredType()
+		typ = plan2.MakePlan2Type(&declared)
 	}
 	runtimeDomain := types.RuntimeStringInherit
 	if len(runtimeDomains) > 0 {
@@ -2323,10 +2331,18 @@ func (ses *Session) Clear() {
 
 func (ses *Session) GetIncBlockIdx() int {
 	ses.blockIdx++
-	return ses.blockIdx
+	return ses.blockBase + ses.blockIdx
 }
 
 func (ses *Session) ResetBlockIdx() {
+	ses.blockIdx = 0
+	ses.blockBase = 0
+}
+
+// retireBlockIdx starts a new attempt of the statement after the blocks of the
+// current one, so the next attempt writes its blocks under new names.
+func (ses *Session) retireBlockIdx() {
+	ses.blockBase += ses.blockIdx
 	ses.blockIdx = 0
 }
 
@@ -2511,6 +2527,20 @@ func (ses *Session) invalidateForeignKeyDeletePlans() {
 	for _, stmt := range ses.prepareStmts {
 		if deletePlanDependsOnForeignKeyChecks(stmt.PreparePlan.GetDcl().GetPrepare().GetPlan()) {
 			stmt.needsRebuild = true
+		}
+	}
+}
+
+// A parameter-specialized TP pipeline is compiled for its first EXECUTE
+// before the frontend promotes it to a reusable Compile. Its output limit is
+// therefore static. Expire only that cache key; the next EXECUTE replaces the
+// pipeline through its normal owner, without closing the prepared handle.
+func (ses *Session) invalidateStaticSelectLimitSpecializations() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	for _, stmt := range ses.prepareStmts {
+		if stmt.runtimeCompile != nil && stmt.runtimePlan.GetQuery().GetApplySqlSelectLimit() {
+			stmt.runtimeSpecializationKey = ""
 		}
 	}
 }
@@ -2905,6 +2935,14 @@ func (ses *Session) appendWarningDiagnostic(code uint16, msg string) {
 // warning storage.
 func (ses *Session) AppendWarningDiagnostic(code uint16, msg string) {
 	ses.appendWarningDiagnostic(code, msg)
+}
+
+func (ses *Session) AppendNoteDiagnostic(code uint16, msg string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo != nil {
+		ses.errInfo.pushWithLevel(code, msg, "Note")
+	}
 }
 
 // AppendWarningCount adds warnings whose diagnostic records were omitted by

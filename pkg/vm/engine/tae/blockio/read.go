@@ -1266,7 +1266,8 @@ func blockDataReadWithFilter(
 		publishSelection := applyFilter.PublishSelection && deleteMask.IsEmpty() &&
 			physicalRows == nil
 		if !filterResult.All {
-			if publishSelection && selectedRows > 0 {
+			// A dense selection is published; a sparse one is compacted.
+			if publishSelection && batch.KeepSelection(selectedRows, liveRows) {
 				if err := publishBatchSelection(outputBat, earlyColumns, filterResult, liveRows, applyFilter, mp); err != nil {
 					return err
 				}

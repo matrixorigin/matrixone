@@ -61,6 +61,9 @@ type TableEntry struct {
 	db        *DBEntry
 	tableData data.Table
 	rows      atomic.Uint64
+	// createRolledBack is terminal for an uncommitted table creation. It lets
+	// merge-notification consumers distinguish rollback from pending registration.
+	createRolledBack atomic.Bool
 
 	// latestKnownDMLPrepare is the greatest visibility timestamp of accepted
 	// epoch-aware DML. An AUTO_INCREMENT reset uses it to reject a snapshot
@@ -941,6 +944,10 @@ func (entry *TableEntry) PrepareRollback() (err error) {
 		err = entry.GetDB().RemoveEntry(entry)
 		if err != nil {
 			return
+		}
+		entry.createRolledBack.Store(true)
+		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
+			notifier.OnCreateTableRollback(ToMergeTable(entry))
 		}
 	}
 	return

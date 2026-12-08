@@ -47,8 +47,13 @@ type Config struct {
 	Cache CacheConfig `toml:"cache"`
 	// DataDir used to create fileservice using DISK as the backend
 	DataDir string `toml:"data-dir"`
-	// FixMissing inidicates the file service to try its best to fix missing files
-	FixMissing bool `toml:"fix-missing"`
+	// DropPageCacheOnRead makes the DISK / DISK-V2 backends advise the kernel
+	// to drop the page cache of every range they read. Off by default: the
+	// page cache is what keeps repeated scans of a local-disk store off the
+	// device. Enabling it lowers the page cache charged to a memory-limited
+	// container; the advice is best effort, not a limit. Fixed when the file
+	// service is created.
+	DropPageCacheOnRead bool `toml:"drop-page-cache-on-read"`
 }
 
 // NewFileServicesFunc creates a new *FileServices
@@ -107,6 +112,7 @@ func newDiskFileService(ctx context.Context, cfg Config, perfCounters []*perfcou
 	if err != nil {
 		return nil, err
 	}
+	fs.dropPageCacheOnRead = cfg.DropPageCacheOnRead
 	return fs, nil
 }
 
@@ -124,6 +130,7 @@ func newDiskV2FileService(ctx context.Context, cfg Config, perfCounters []*perfc
 	if err != nil {
 		return nil, err
 	}
+	fs.dropPageCacheOnRead = cfg.DropPageCacheOnRead
 	return fs, nil
 }
 
@@ -166,6 +173,7 @@ func newMinioFileService(
 	if err != nil {
 		return nil, err
 	}
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	return fs, nil
 }
 
@@ -185,11 +193,6 @@ func newS3FileService(
 	if err != nil {
 		return nil, err
 	}
-
-	if cfg.FixMissing || *fixMissingFlag || fixMissingFromEnv {
-		//TODO use context.WithoutCancel(ctx)
-		go fs.restoreFromDiskCache(context.Background())
-	}
-
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	return fs, nil
 }

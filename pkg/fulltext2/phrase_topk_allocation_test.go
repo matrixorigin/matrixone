@@ -70,3 +70,30 @@ func TestExactPhraseTopKAllocation(t *testing.T) {
 		})
 	}
 }
+
+func TestParallelExactPhraseTopKCandidateBudget(t *testing.T) {
+	const segments, docsPerSegment, k = 8, 8192, 4096
+	idx := loadedBooleanPhraseCorpus(t, segments, docsPerSegment)
+	slots := phr("alpha", "beta")
+	measure := func(threads int) int64 {
+		idx.threadsSearch = threads
+		result := testing.Benchmark(func(b *testing.B) {
+			for b.Loop() {
+				top := idx.collectPhraseTopK(slots, BM25, k, nil)
+				if len(top.hits) != k || top.df != segments*docsPerSegment/2 {
+					b.Fatalf("got %d candidates and df %d", len(top.hits), top.df)
+				}
+			}
+		})
+		return result.AllocedBytesPerOp()
+	}
+
+	serial, parallel := measure(1), measure(segments)
+	// Every loaded segment can fill a heap of size k on its own. Allow
+	// worker scratch and batches, but reject a separate k-sized heap per worker.
+	require.LessOrEqual(t, parallel, serial+int64(128<<10),
+		"parallel candidate collection used %d B/op vs %d serial", parallel, serial)
+
+	want := fullIndexNLResults(idx, slots, BM25, nil)
+	requireExactPhraseTopK(t, idx.SearchPhrase(slots, BM25, k, nil), want, k)
+}

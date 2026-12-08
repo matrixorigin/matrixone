@@ -64,25 +64,30 @@ func releaseWandIters(iters []*wandIter) {
 	}
 }
 
-// phraseBuf is a phraseCursor's decoded-block buffers: docIDs + per-doc positions.
+// phraseBuf holds one block of doc IDs. Keep the positions pool separate so
+// cursors that only seek doc IDs never pin a decoded position list.
 type phraseBuf struct {
-	docs []int64
-	pos  [][]int32
+	docs [BlockSize]int64
 }
 
-var phraseBufPool = sync.Pool{
-	New: func() any {
-		return &phraseBuf{
-			docs: make([]int64, BlockSize),
-			pos:  make([][]int32, BlockSize),
-		}
-	},
-}
+var phraseBufPool = sync.Pool{New: func() any { return &phraseBuf{} }}
 
 func getPhraseBuf() *phraseBuf { return phraseBufPool.Get().(*phraseBuf) }
 
+type phrasePositionBuf struct {
+	pos []int32
+}
+
+var phrasePositionPool = sync.Pool{New: func() any { return &phrasePositionBuf{} }}
+
+func releasePhrasePositionBuf(b *phrasePositionBuf) {
+	if b != nil {
+		phrasePositionPool.Put(b)
+	}
+}
+
 // releasePhraseCursors returns every cursor's block buffers to the pool; skips nil
-// entries so it is safe to defer over a partially-built cursors slice (matchPhraseCursor
+// entries so it is safe to defer over a partially-built cursors slice (matchPhrase
 // bails out mid-build when a slot's term is absent).
 func releasePhraseCursors(cursors []*phraseCursor) {
 	for _, c := range cursors {
@@ -91,6 +96,9 @@ func releasePhraseCursors(cursors []*phraseCursor) {
 		}
 		phraseBufPool.Put(c.buf)
 		c.buf = nil
+		c.curPos = nil
+		releasePhrasePositionBuf(c.posBuf)
+		c.posBuf = nil
 	}
 }
 

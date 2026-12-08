@@ -135,40 +135,6 @@ func (s *stateMachine) pendingDynamicBootstraps() map[string]pb.CommandBatch {
 
 // An admitted initial command belongs to the store's current disk, including
 // before its first report has bound the replica incarnation in LogShardInfo.
-func (s *stateMachine) discardReplacedStoreBootstraps(uuid string) {
-	batch, exists := s.state.ScheduleCommands[uuid]
-	if !exists {
-		return
-	}
-	hasIDs := len(batch.CommandIDs) == len(batch.Commands)
-	var n int
-	for i, cmd := range batch.Commands {
-		if cmd.ServiceType == pb.LogService && cmd.BootstrapShard != nil {
-			continue
-		}
-		batch.Commands[n] = cmd
-		if hasIDs {
-			batch.CommandIDs[n] = batch.CommandIDs[i]
-		}
-		n++
-	}
-	if n == len(batch.Commands) {
-		return
-	}
-	clear(batch.Commands[n:])
-	batch.Commands = batch.Commands[:n]
-	if hasIDs {
-		batch.CommandIDs = batch.CommandIDs[:n]
-	} else {
-		batch.CommandIDs = nil
-	}
-	if n == 0 {
-		delete(s.state.ScheduleCommands, uuid)
-	} else {
-		s.state.ScheduleCommands[uuid] = batch
-	}
-}
-
 func (s *stateMachine) startHasPendingBootstrap(cmd pb.ScheduleCommand, batch pb.CommandBatch) bool {
 	change := cmd.ConfigChange
 	if cmd.ServiceType != pb.LogService || cmd.Bootstrapping || change == nil ||

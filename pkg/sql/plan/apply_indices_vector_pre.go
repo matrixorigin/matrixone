@@ -84,6 +84,11 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		replaceColRefTag(producerFilter, oldTag, newTag)
 		secondScanNode.FilterList = append(secondScanNode.FilterList, producerFilter)
 	}
+	// No index candidate has a NULL vector: the producer does not read the vector
+	// column for its IS NOT NULL filter, which the row-fetch scan keeps.
+	if pos := vectorSortColumnPos(vecCtx); pos >= 0 {
+		secondScanNode.FilterList, _ = splitVectorNotNull(secondScanNode.FilterList, newTag, pos)
+	}
 
 	// The copied scan is an internal producer. Keep its regular-index remaps local so
 	// they cannot affect the original row-fetch side, while preserving any mappings
@@ -305,6 +310,10 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 			increaseRefCntForExprList(membershipOnlyFilters, -1, in.colRefCnt)
 		}
 	}
+
+	// The outer join reads only the candidate rows of the base table; the copied scan
+	// reads the whole table.
+	readColumnRanges(scanNode)
 
 	// Outer join doesn't add extra project, let global column pruning optimizer handle it
 	return outerJoinNodeID, true, nil

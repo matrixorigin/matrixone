@@ -44,12 +44,12 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		defer subscriber.Close()
 		for _, tc := range []struct {
-			name, comment, database, publication, table string
-			externalFK                                  bool
-			explicitTables                              bool
-			emptyAccounts                               bool
-			viewScope, incompleteViewScope              bool
-			caseSensitive, caseCollision                bool
+			name, comment, database, publication, table    string
+			externalFK                                     bool
+			explicitTables                                 bool
+			emptyAccounts                                  bool
+			viewScope, privateViewSource, invalidViewScope bool
+			caseSensitive, caseCollision                   bool
 		}{
 			{name: "quoted_database_publication_and_comment", comment: `owner's C:\new\table\`, database: "review-db", publication: "review-pub"},
 			{name: "external_fk", comment: "live publication", externalFK: true},
@@ -57,7 +57,8 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 			{name: "empty_accounts", comment: "owner's empty authorization", emptyAccounts: true},
 			{name: "empty_quoted_tables", database: "review-empty-db", publication: "review-empty-pub", table: "review-items", explicitTables: true, emptyAccounts: true},
 			{name: "complete_view_scope", explicitTables: true, viewScope: true},
-			{name: "incomplete_view_scope", explicitTables: true, viewScope: true, incompleteViewScope: true},
+			{name: "private_view_source", explicitTables: true, viewScope: true, privateViewSource: true},
+			{name: "invalid_view_scope", explicitTables: true, viewScope: true, invalidViewScope: true},
 			{name: "case_sensitive_noncollision", table: "PublishedT", explicitTables: true, caseSensitive: true},
 			{name: "case_sensitive_collision", table: "PublishedT", explicitTables: true, caseSensitive: true, caseCollision: true},
 		} {
@@ -159,12 +160,16 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 					exec("create table " + external + ".child_t(id int primary key,parent_id int,foreign key(parent_id) references " + db + ".parent_t(id))")
 					exec("insert into " + external + ".child_t values(1,1)")
 				}
-				if tc.incompleteViewScope {
-					// CREATE was valid. The saved publication now contains a
-					// redefined view that needs an unselected table: replay must
-					// retain main's scope validation and reject atomically.
+				if tc.privateViewSource || tc.invalidViewScope {
 					exec("create table private_t(id int primary key)")
-					exec("alter view scope_v as select id from private_t")
+					exec("insert into private_t values(7)")
+					source := "private_t"
+					if tc.invalidViewScope {
+						// Valid in the publisher database, but not a supported
+						// reference in a published view. Replay must reject atomically.
+						source = db + "." + source
+					}
+					exec("alter view scope_v as select id from " + source)
 				}
 				exec("create snapshot " + snapshot + " for database " + db)
 				exec("insert into " + db + "." + table + " values(2)")
@@ -186,9 +191,9 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 				}
 				for range 2 {
 					restoreSQL := fmt.Sprintf("restore database %s{snapshot='%s'}", db, snapshot)
-					if tc.incompleteViewScope {
+					if tc.invalidViewScope {
 						_, err := admin.ExecContext(ctx, restoreSQL)
-						require.ErrorContains(t, err, "private_t")
+						require.ErrorContains(t, err, "with a qualified name, which its subscriber accounts cannot resolve")
 						var rows int
 						require.NoError(t, admin.QueryRowContext(ctx, "select count(*) from "+db+"."+table).Scan(&rows))
 						require.Equal(t, 2, rows, "scope rejection must roll back restored data")
@@ -231,8 +236,13 @@ func TestSnapshotDatabasePublicationReplayBoundaries(t *testing.T) {
 							require.Equal(t, 1, subscribedRows)
 						}
 						if tc.viewScope {
-							require.NoError(t, subscriber.QueryRowContext(ctx, "select id from subscribed.scope_v").Scan(&subscribedRows))
-							require.Equal(t, 1, subscribedRows)
+							var viewID int
+							require.NoError(t, subscriber.QueryRowContext(ctx, "select id from subscribed.scope_v").Scan(&viewID))
+							if tc.privateViewSource {
+								require.Equal(t, 7, viewID)
+							} else {
+								require.Equal(t, 1, viewID)
+							}
 						}
 					}
 					func() {

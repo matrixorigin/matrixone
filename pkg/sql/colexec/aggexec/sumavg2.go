@@ -820,7 +820,7 @@ func (exec *sumAvgExec[T, A]) Flush() (_ []*vector.Vector, retErr error) {
 			sums := vector.MustFixedColNoTypeCheck[T](sumVec)
 
 			// transfer sumVec
-			vecs[i] = sumVec
+			vecs[i] = resultRows(sumVec)
 			exec.state[i].vecs[0] = nil
 
 			if !exec.isSum {
@@ -1459,16 +1459,32 @@ func (exec *sumAvgDecExec[A, S]) bulkFillAvgRange(groupIndex, offset, n int, vec
 	return nil
 }
 
+// denseFillApplies reports whether a call takes batchFillDense. The legacy
+// combiner buffers only 255 groups and updates later groups directly. A
+// checked large call must keep that order: a local subtotal may overflow
+// even when adding each row to the existing state succeeds. With at most
+// 256 rows, the 256th group can have only one input row.
+func (exec *sumAvgDecExec[A, S]) denseFillApplies(groups []uint64) bool {
+	return len(exec.state) == 1 && exec.state[0].length <= 256 &&
+		(exec.localAddSafe || len(groups) <= 256)
+}
+
+// BatchFillCounted is BatchFill taking the rows of each group from counts
+// on its narrow path.
+func (exec *sumAvgDecExec[A, S]) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
+	if !exec.IsDistinct() && exec.denseFillApplies(groups) && !vectors[0].IsConstNull() && len(groups) > 0 {
+		if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], counts); done {
+			return err
+		}
+	}
+	return exec.BatchFill(offset, groups, vectors)
+}
+
 func (exec *sumAvgDecExec[A, S]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if exec.IsDistinct() {
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
-	// The legacy combiner buffers only 255 groups and updates later groups
-	// directly. A checked large call must keep that order: a local subtotal
-	// may overflow even when adding each row to the existing state succeeds.
-	// With at most 256 rows, the 256th group can have only one input row.
-	if len(exec.state) == 1 && exec.state[0].length <= 256 &&
-		(exec.localAddSafe || len(groups) <= 256) {
+	if exec.denseFillApplies(groups) {
 		return exec.batchFillDense(offset, groups, vectors[0])
 	}
 	if exec.isSum {
@@ -2161,7 +2177,7 @@ func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
 			*sumVec.GetType() = resultType
 
 			// transfer sumVec
-			vecs[i] = sumVec
+			vecs[i] = resultRows(sumVec)
 			exec.state[i].vecs[0] = nil
 			exec.state[i].length = 0
 			exec.state[i].capacity = 0

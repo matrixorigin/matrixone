@@ -112,7 +112,7 @@ cost that must be measured, not assumed free.
 
 Old sampled backing is only credited while that backing remains retained.
 Pending allocations, allocate-copy-free replacement capacity, unbacked capacity
-leases and unused recovery floors consume growth headroom; freeing sampled
+leases, unused recovery floors and recovery slack consume growth headroom; freeing sampled
 backing invalidates that credit. Refresh cannot manufacture headroom in the
 gap before an admitted allocation becomes backing. A runtime safety reserve
 is also subtracted. A failed physical observation disables that observation
@@ -128,6 +128,7 @@ one live generation; reuse requires retirement of the old binding.
 | Transition | Charge and owner obligation |
 | --- | --- |
 | Activate / ensure floor | Admit additional capacity before retaining input. Unused floor consumes budget even though it has no physical backing yet. |
+| Ensure floor in steps | The floor stays exact. A raise draws on the generation's recovery slack (at most one step, charged but owned by no slot) under the budget lock; a raise the slack cannot cover admits the shortfall plus a new step when the cached cap and sample admit both, and otherwise the shortfall exactly. Any admission that would be rejected releases all slack first, as do generation close and any slot close; readers do not report slack. |
 | Borrow for physical allocation | Transfer admitted unused floor to physical use; do not charge twice. Uncovered growth must first pass hard admission. |
 | Free borrowed backing | Return capacity to that slot's unused floor, not to another worker and not immediately to general headroom. |
 | Trim unused floor | Release only `capacity - borrowed`; borrowed capacity remains owned and charged. |

@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
@@ -125,6 +126,10 @@ func (c *Compile) compileTableSource(node *plan.Node) func(*plan.Expr) dependent
 		if node.ObjRef.PubInfo != nil {
 			ctx = defines.AttachAccountId(ctx, uint32(node.ObjRef.PubInfo.TenantId))
 		}
+		policy := scanReadPolicy(node)
+		if policy != 0 {
+			ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|policy)
+		}
 		db, err := c.e.Database(ctx, node.ObjRef.SchemaName, txn)
 		if err != nil {
 			return nil, err
@@ -157,6 +162,7 @@ func (c *Compile) compileTableSource(node *plan.Node) func(*plan.Expr) dependent
 		op.OutputAllocation = sourceAllocation
 		op.FilterExprs = ranges.BlockFilters
 		op.Reader, op.Attrs, op.TableID = readers[0], attrs, node.TableDef.TblId
+		op.ReadPolicy = policy
 		op.SetAnalyzeControl(int(node.NodeId), true)
 		return op, nil
 	}
@@ -212,6 +218,11 @@ type dependentNativeSource struct {
 	charged  uint64
 	closeErr error
 }
+
+var _ dependent.NativeSource = (*dependentNativeSource)(nil)
+
+// NativeOperator returns the operator Read runs.
+func (s *dependentNativeSource) NativeOperator() vm.Operator { return s.op }
 
 func (s *dependentNativeSource) Read(ctx context.Context) (*batch.Batch, error) {
 	if err := context.Cause(ctx); err != nil {

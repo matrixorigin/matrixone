@@ -94,10 +94,48 @@ type ExpressionExecutor interface {
 	TypeName() string
 }
 
+// NarrowDecimalEvaluator is implemented by an executor that can deliver its
+// decimal result as int64: the exact coefficients at the result type's scale.
+type NarrowDecimalEvaluator interface {
+	// EvalNarrow evaluates every row of batches, as Eval does with no
+	// selection, and returns the result's coefficients. ok is false when the
+	// executor cannot: some row is NULL or does not fit int64, or the input is
+	// not one it admits. The caller then uses Eval, which gives the same
+	// values or raises the same error. vals is read-only and valid until the
+	// executor next evaluates.
+	EvalNarrow(proc *process.Process, batches []*batch.Batch) (vals []int64, ok bool, err error)
+}
+
+// narrowDecimalWidener is implemented by a NarrowDecimalEvaluator that can
+// produce Eval's result from its last successful EvalNarrow without
+// evaluating again.
+type narrowDecimalWidener interface {
+	widenLastNarrow() (*vector.Vector, error)
+}
+
+// fusedExpressionExecutor is a specialized executor for an expression that
+// computes the same rows as its generic root, the executor it falls back to.
+// Analyses of an executor tree see through it to that root.
+type fusedExpressionExecutor interface {
+	genericRoot() *FunctionExpressionExecutor
+}
+
 type memoExpressionState struct {
 	executor ExpressionExecutor
 	cached   *vector.Vector
-	refs     refs.LockedCount
+	// narrow caches the executor's EvalNarrow result once narrowDone.
+	narrow     []int64
+	narrowDone bool
+	narrowOK   bool
+	refs       refs.LockedCount
+}
+
+// clear forgets the cached results, before the owner's next evaluation.
+func (s *memoExpressionState) clear() {
+	s.cached = nil
+	s.narrow = nil
+	s.narrowDone = false
+	s.narrowOK = false
 }
 
 type memoExpressionExecutor struct {
@@ -107,14 +145,45 @@ type memoExpressionExecutor struct {
 func (expr *memoExpressionExecutor) Eval(
 	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	if expr.state.cached != nil {
-		return expr.state.cached, nil
+	state := expr.state
+	if state.cached != nil {
+		return state.cached, nil
 	}
-	result, err := expr.state.executor.Eval(proc, batches, selectList)
+	if state.narrowOK {
+		// Another reader took the result as int64; reuse that evaluation.
+		if w, ok := state.executor.(narrowDecimalWidener); ok {
+			result, err := w.widenLastNarrow()
+			if err == nil {
+				state.cached = result
+			}
+			return result, err
+		}
+	}
+	result, err := state.executor.Eval(proc, batches, selectList)
 	if err == nil {
-		expr.state.cached = result
+		state.cached = result
 	}
 	return result, err
+}
+
+// EvalNarrow evaluates the shared expression as int64 at most once per
+// evaluation of its owner. After Eval has run it reports false: the caller
+// then takes the cached vector from Eval.
+func (expr *memoExpressionExecutor) EvalNarrow(
+	proc *process.Process, batches []*batch.Batch,
+) ([]int64, bool, error) {
+	state := expr.state
+	if !state.narrowDone {
+		if p, ok := state.executor.(NarrowDecimalEvaluator); ok && state.cached == nil {
+			vals, ok, err := p.EvalNarrow(proc, batches)
+			if err != nil {
+				return nil, false, err
+			}
+			state.narrow, state.narrowOK = vals, ok
+		}
+		state.narrowDone = true
+	}
+	return state.narrow, state.narrowOK, nil
 }
 
 func (expr *memoExpressionExecutor) EvalWithoutResultReusing(
@@ -129,7 +198,7 @@ func (expr *memoExpressionExecutor) Free() {
 	if expr.state.refs.TryRelease() {
 		expr.state.executor.Free()
 		expr.state.executor = nil
-		expr.state.cached = nil
+		expr.state.clear()
 	}
 }
 
@@ -143,7 +212,7 @@ type memoRootExpressionExecutor struct {
 
 func (expr *memoRootExpressionExecutor) resetCachedValues() {
 	for _, state := range expr.states {
-		state.cached = nil
+		state.clear()
 	}
 }
 
@@ -1452,6 +1521,8 @@ func scalarIntegerArgumentSource(executor ExpressionExecutor) bool {
 	switch source := executor.(type) {
 	case *memoExpressionExecutor:
 		return scalarIntegerArgumentSource(source.state.executor)
+	case fusedExpressionExecutor:
+		return scalarIntegerArgumentSource(source.genericRoot())
 	case *FixedVectorExpressionExecutor:
 		return source.resultVector.IsConst()
 	case *ParamExpressionExecutor, *VarExpressionExecutor:
@@ -1485,6 +1556,8 @@ func scalarExpressionValue(executor ExpressionExecutor) (scalar, diagnostic bool
 		return scalarExpressionValue(source.state.executor)
 	case *memoRootExpressionExecutor:
 		return scalarExpressionValue(source.executor)
+	case fusedExpressionExecutor:
+		return scalarExpressionValue(source.genericRoot())
 	case *FixedVectorExpressionExecutor:
 		return source.resultVector.IsConst(), false
 	case *ParamExpressionExecutor:
@@ -1681,6 +1754,8 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 			executor = source.state.executor
 		case *memoRootExpressionExecutor:
 			executor = source.executor
+		case fusedExpressionExecutor:
+			executor = source.genericRoot()
 		case *ColumnExpressionExecutor, *ExternalRoutineEval:
 			return true
 		case *FunctionExpressionExecutor:
@@ -1830,6 +1905,20 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	return result, nil
 }
 
+// evaluatesArgumentsOnSubsets reports whether Eval may evaluate an argument
+// on fewer rows than it was given: the branches of IFF, CASE, COALESCE and
+// JSON ELT. Every other function evaluates each argument on its own rows and
+// selection. Keep in step with Eval's dispatch below.
+func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
+	switch expr.fid {
+	case function.IFF, function.CASE, function.COALESCE:
+		return true
+	case function.ELT:
+		return int32(expr.overloadID) == 1
+	}
+	return false
+}
+
 func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	if len(batches) == 0 {
 		batches = []*batch.Batch{batch.EmptyForConstFoldBatch}
@@ -1928,8 +2017,13 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	// evalSelectedRows above.
 	parameters := expr.parameterResults
 	expr.publishArgumentIsBin(expr.resultVector)
-	if err = expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount); err != nil {
+	parameters = expr.semanticParameterVectors(parameters)
+	if expr.fid == function.IFF && parameters[0] == expr.parameterResults[0] {
+		err = function.IffWithTruth(parameters, expr.resultVector, proc, rowCount, &expr.branchRows)
+	} else {
+		err = expr.evalFn(parameters, expr.resultVector, proc, rowCount)
+	}
+	if err != nil {
 		return nil, err
 	}
 	// Partial selections returned through evalSelectedRows above.
@@ -2758,6 +2852,10 @@ func foldedScalarBytes(expr *plan.Expr) ([]byte, bool) {
 		return nil, false
 	}
 	oid := types.T(expr.Typ.Id)
+	if oid.IsRune() {
+		// a RuneX constant folds to its fixed-width code points
+		return fold.Data, len(fold.Data) == oid.TypeLen()
+	}
 	switch oid {
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_text, types.T_blob, types.T_datalink:

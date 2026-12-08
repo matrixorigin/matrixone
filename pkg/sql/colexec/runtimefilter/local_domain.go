@@ -17,7 +17,6 @@ package runtimefilter
 import (
 	"context"
 	"math"
-	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -59,30 +58,29 @@ type LocalDomainSnapshot struct {
 type LocalDomain struct {
 	mu            sync.Mutex
 	typ           types.T
-	bits          uint64
-	hashes        uint32
-	seed          uint64
 	peak          uint64
-	filterBytes   uint64
 	estimatedRows int64
 	maxProbeNDV   float64
-	maxSources    int
-	expected      int
-	finished      int
-	sources       []*LocalDomainSource
-	generation    *process.ExecutionResourceGeneration
-	board         *message.MessageBoard
-	reservation   *process.ExecutionTransientMemoryReservation
-	bloom         *bloomfilter.CBloomFilter
-	pass          bool
-	passReason    LocalDomainPassReason
-	sealed        bool
-	closed        bool
-	err           error
-	nonempty      bool
-	buildRows     int64
-	buildTime     time.Duration
-	done          chan struct{}
+	// maxPass is the largest fraction of probe keys the domain may pass and
+	// still be worth probing: build keys / probe NDV must stay below it.
+	maxPass     float64
+	maxSources  int
+	expected    int
+	finished    int
+	sources     []*LocalDomainSource
+	generation  *process.ExecutionResourceGeneration
+	board       *message.MessageBoard
+	reservation *process.ExecutionTransientMemoryReservation
+	bloom       *bloomfilter.BlockedFilter
+	pass        bool
+	passReason  LocalDomainPassReason
+	sealed      bool
+	closed      bool
+	err         error
+	nonempty    bool
+	buildRows   int64
+	buildTime   time.Duration
+	done        chan struct{}
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -108,17 +106,29 @@ func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV fl
 		maxProbeNDV <= 1 || math.IsNaN(maxProbeNDV) || math.IsInf(maxProbeNDV, 0) {
 		return nil, 0
 	}
-	bytes, ok := bloomfilter.EstimateCBloomFilterMemoryBytes(rows, .01)
-	if !ok || bytes < 0 {
+	bytes, ok := bloomfilter.BlockedFilterBytes(rows)
+	if !ok {
 		return nil, 0
 	}
-	peak := uint64(bytes) + uint64(probes)*(LocalDomainBatchRows*9+256) + uint64(sources)*128
+	peak := bytes + uint64(probes)*(LocalDomainBatchRows*9+256) + uint64(sources)*128
 	if peak > LocalDomainQueryCap {
 		return nil, 0
 	}
-	bits, hashes := bloomfilter.ComputeMemAndHashCountC(rows, .01)
-	return &LocalDomain{typ: typ, bits: bits, hashes: hashes, seed: rand.Uint64(), peak: peak, filterBytes: uint64(bytes),
-		estimatedRows: rows, maxProbeNDV: maxProbeNDV, maxSources: sources, done: make(chan struct{})}, peak
+	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, maxProbeNDV: maxProbeNDV, maxSources: sources,
+		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
+}
+
+// ScanDomainMaxPass bounds a scan-sourced domain: its probe scan would
+// otherwise start at once, so waiting for the source must reject most rows.
+const ScanDomainMaxPass = .1
+
+// SetMaxPass sets the largest fraction of probe keys the domain may pass
+// (build keys / probe NDV) before it gives up as unprofitable. Call it
+// before any source or probe uses the domain.
+func (d *LocalDomain) SetMaxPass(fraction float64) {
+	if fraction > 0 && fraction < 1 {
+		d.maxPass = fraction
+	}
 }
 
 func (d *LocalDomain) prepare(proc *process.Process) error {
@@ -153,7 +163,7 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 		return nil
 	}
 	var ok bool
-	d.bloom, ok = bloomfilter.TryNewCBloomFilterWithSeed(d.bits, d.hashes, d.seed)
+	d.bloom, ok = bloomfilter.NewBlockedFilter(d.estimatedRows)
 	if !ok {
 		d.disableLocked(LocalDomainAllocationRefused)
 	}
@@ -236,15 +246,19 @@ func (p *LocalDomainSource) AddVector(ctx context.Context, vec *vector.Vector, r
 		keys -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
 	d.buildRows += int64(keys)
-	if float64(d.buildRows)/d.maxProbeNDV >= .1 {
+	if float64(d.buildRows)/d.maxProbeNDV >= d.maxPass {
 		// PASS needs no complete-domain proof. Stop optional work as soon
 		// as every target is already unprofitable; normal query work continues.
 		d.disableLocked(LocalDomainUnprofitable)
 		return nil
 	}
 	start := time.Now()
-	d.bloom.AddVector(vec)
+	added := d.bloom.AddVector(vec)
 	d.buildTime += time.Since(start)
+	if !added {
+		d.disableLocked(LocalDomainUnsupported)
+		return nil
+	}
 	if keys > 0 {
 		d.nonempty = true
 	}
@@ -267,12 +281,17 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		d.disableLocked(LocalDomainPartial)
 	}
 	if d.finished == d.expected && !d.sealed {
+		// The filter was sized from the planner's estimate before any key
+		// arrived; fit it to the keys added, so probes touch less memory.
+		start := time.Now()
+		d.bloom.Shrink(d.buildRows)
+		d.buildTime += time.Since(start)
 		d.sealed = true
 		close(d.done)
 	}
 }
 
-func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.CBloomFilter, bool, error) {
+func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, bool, error) {
 	select {
 	case <-ctx.Done():
 		return nil, false, context.Cause(ctx)
@@ -301,7 +320,7 @@ func (d *LocalDomain) ProbeEligible(ndv float64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return ndv > 1 && !math.IsNaN(ndv) && !math.IsInf(ndv, 0) && !d.closed && !d.pass &&
-		d.expected > 0 && d.finished == d.expected && float64(d.buildRows)/ndv < .1
+		d.expected > 0 && d.finished == d.expected && float64(d.buildRows)/ndv < d.maxPass
 }
 
 func (d *LocalDomain) Snapshot() LocalDomainSnapshot {
@@ -309,7 +328,7 @@ func (d *LocalDomain) Snapshot() LocalDomainSnapshot {
 	defer d.mu.Unlock()
 	bytes := uint64(0)
 	if d.bloom != nil {
-		bytes = d.filterBytes
+		bytes = d.bloom.Bytes()
 	}
 	return LocalDomainSnapshot{EstimatedRows: d.estimatedRows, ObservedRows: d.buildRows,
 		FilterBytes: bytes, PeakBytes: d.peak, Expected: d.expected, Finished: d.finished, PassReason: d.passReason}

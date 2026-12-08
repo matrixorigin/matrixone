@@ -1127,6 +1127,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		}
 		in.SpillMem = t.SpillThreshold
 	case *apply.Apply:
+		if len(t.Conditions) != 0 {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("APPLY with ON predicates must execute on the coordinator")
+		}
 		relList, colList := getRelColList(t.Result)
 		applySpec, err := remoteIndexSearchScan(t.IndexSearchScan, proc)
 		if err != nil {
