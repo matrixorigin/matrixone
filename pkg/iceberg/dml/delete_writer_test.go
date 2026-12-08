@@ -30,6 +30,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	icebergwrite "github.com/matrixorigin/matrixone/pkg/iceberg/write"
+	"github.com/matrixorigin/matrixone/pkg/testutil/parquettest"
 )
 
 func TestWritePositionDeleteFileUsesIcebergReservedSchemaAndSortedRows(t *testing.T) {
@@ -64,6 +65,7 @@ func TestWritePositionDeleteFileUsesIcebergReservedSchemaAndSortedRows(t *testin
 
 	pf, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
+	parquettest.RequireNoDataPageStatistics(t, buf.Bytes(), pf)
 	require.Equal(t, int64(2), pf.NumRows())
 	require.Equal(t, positionDeleteFilePathFieldID, pf.Root().Column("file_path").ID())
 	require.Equal(t, positionDeletePosFieldID, pf.Root().Column("pos").ID())
@@ -71,6 +73,7 @@ func TestWritePositionDeleteFileUsesIcebergReservedSchemaAndSortedRows(t *testin
 	rows := readDeleteRows(t, buf.Bytes(), 2)
 	require.Equal(t, "s3://warehouse/orders/data/a.parquet", string(rows[0][0].ByteArray()))
 	require.Equal(t, int64(2), rows[0][1].Int64())
+	require.Equal(t, "s3://warehouse/orders/data/a.parquet", string(rows[1][0].ByteArray()))
 	require.Equal(t, int64(8), rows[1][1].Int64())
 }
 
@@ -142,6 +145,7 @@ func TestWriteEqualityDeleteFileUsesTableFieldIDsAndMetadata(t *testing.T) {
 
 	pf, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
+	parquettest.RequireNoDataPageStatistics(t, buf.Bytes(), pf)
 	require.Equal(t, int64(2), pf.NumRows())
 	require.Equal(t, 1, pf.Root().Column("id").ID())
 	require.Equal(t, 2, pf.Root().Column("region").ID())
