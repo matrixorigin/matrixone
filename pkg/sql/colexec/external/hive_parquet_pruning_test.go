@@ -131,3 +131,47 @@ func TestHiveParquetRowGroupSelection(t *testing.T) {
 	p.Extern.ExternType = int32(plan.ExternType_ICEBERG_TB)
 	require.Empty(t, hiveParquetComparisons(p))
 }
+
+func TestHiveParquetFloatBounds(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	groups := [][]float64{{negZero, 0}, {math.Inf(-1), -2, -1}, {math.SmallestNonzeroFloat64, 2, math.Inf(1)}}
+	for _, group := range groups {
+		lo := parquet.DoubleValue(group[0]).Bytes()
+		hi := parquet.DoubleValue(group[len(group)-1]).Bytes()
+		for _, literal := range []float64{math.Inf(-1), -1, negZero, 0, math.SmallestNonzeroFloat64, 1, math.Inf(1)} {
+			for _, op := range []PartitionOp{PartOpEq, PartOpLt, PartOpLe, PartOpGt, PartOpGe} {
+				b := hiveParquetBound{hiveParquetComparison: hiveParquetComparison{op: op, hiveType: "double", value: parquet.DoubleValue(literal)}, typ: parquet.DoubleType}
+				// A footer can omit NaN from its extrema. SQL's ordinary
+				// ordered comparisons never match that extra value.
+				for _, value := range append(append([]float64(nil), group...), math.NaN()) {
+					matches := map[PartitionOp]bool{PartOpEq: value == literal, PartOpLt: value < literal, PartOpLe: value <= literal, PartOpGt: value > literal, PartOpGe: value >= literal}
+					if matches[op] {
+						require.False(t, b.rangeExcludes(lo, hi), "%v %v %v", value, op, literal)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestHiveParquetStringAndExceptionalFloatComparisonFallback(t *testing.T) {
+	p := &ExternalParam{ExParamConst: ExParamConst{
+		Extern: &tree.ExternParam{ExParamConst: tree.ExParamConst{HivePartitioning: true}, ExParam: tree.ExParam{ExternType: int32(plan.ExternType_EXTERNAL_TB)}},
+		Cols:   []*plan.ColDef{{Name: "x"}},
+	}, ExParam: ExParam{Filter: &FilterParam{}}}
+	for _, tc := range []struct {
+		typ plan.Type
+		lit *plan.Literal
+	}{
+		{plan.Type{Id: int32(types.T_text)}, &plan.Literal{Value: &plan.Literal_Sval{Sval: "Aa "}}},
+		{plan.Type{Id: int32(types.T_float64)}, &plan.Literal{Value: &plan.Literal_Dval{Dval: math.NaN()}}},
+		{plan.Type{Id: int32(types.T_float32), Scale: 2}, &plan.Literal{Value: &plan.Literal_Fval{Fval: 1.25}}},
+	} {
+		col := makeColExpr(0, "x")
+		col.Typ = tc.typ
+		p.Cols[0].Typ = tc.typ
+		literal := &plan.Expr{Typ: tc.typ, Expr: &plan.Expr_Lit{Lit: tc.lit}}
+		p.Filter.FilterExpr = makeEqExpr(col, literal)
+		require.Empty(t, hiveParquetComparisons(p))
+	}
+}

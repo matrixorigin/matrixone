@@ -33,9 +33,13 @@ def run(lab, baseline):
     base=f"s3a://{cfg['bucket']}/{tag}"
     try:
         with tempfile.TemporaryDirectory(dir=lab) as tmp:
-            for name,keyexpr in (("ordered","id*4"),("unordered","(id*97 % 32768)*2"),("unindexed","id*4")):
-                df=spark.range(32768,numPartitions=1).selectExpr(
-                    "sha2(CAST(id AS STRING), 256) AS payload",keyexpr+" AS amount")
+            datasets = (("ordered", "id*4"), ("unordered", "(id*97 % 32768)*2"), ("unindexed", "id*4"),
+                        ("nullable", "CASE WHEN id>=2048 AND id<30720 AND MOD(id,7)<>0 THEN id*4 END"))
+            for name,keyexpr in datasets:
+                payload = "sha2(CAST(id AS STRING), 256)"
+                if name == "nullable":
+                    payload = f"CASE WHEN MOD(id,3)<>0 THEN {payload} END"
+                df=spark.range(32768,numPartitions=1).selectExpr(payload+" AS payload",keyexpr+" AS amount")
                 out=Path(tmp)/name
                 writer=(df.write.option("parquet.block.size","16777216").option("parquet.page.size","8192")
                         .option("parquet.page.row.count.limit","768").option("parquet.enable.dictionary","false")
@@ -71,8 +75,14 @@ def run(lab, baseline):
                         bloom=reader.readBloomFilter(col)
                         assert bloom is not None
                         specs.extend([(name,"bloom_miss","=",201),(name,"bloom_hit","=",200)])
-                    else:
+                    elif name=="unindexed":
                         specs.append((name,"missing_index","<",2000))
+                    else:
+                        flags = list(ci.getNullPages())
+                        counts = list(ci.getNullCounts())
+                        assert any(flags) and any(not flag and n > 0 for flag,n in zip(flags,counts))
+                        print("NULL PAGE FIXTURE", sum(flags), "all-null pages and",
+                              sum(not flag and n > 0 for flag,n in zip(flags,counts)), "mixed pages", flush=True)
                     print("FIXTURE",name,"size",file.stat().st_size,"pages",offset.getPageCount(),
                           "payload pages",payload_offsets.getPageCount(),flush=True)
                 finally:
@@ -82,11 +92,20 @@ def run(lab, baseline):
                 objects.append(key)
                 df.createOrReplaceTempView(name)
         spark.sql(f"CREATE DATABASE {tag} LOCATION :p",args={"p":base})
-        for name in ("ordered","unordered","unindexed"):
+        for name,_ in datasets:
             spark.sql(f"CREATE EXTERNAL TABLE {tag}.{name} (payload STRING,amount BIGINT) PARTITIONED BY (batch STRING) "
                       "STORED AS PARQUET LOCATION :p",args={"p":base+"/"+name})
             spark.sql(f"ALTER TABLE {tag}.{name} ADD PARTITION (batch='one') LOCATION :p",
                       args={"p":base+"/"+name+"/batch=one"})
+        # Compare every value with Spark. The first predicate includes rows
+        # with a NULL payload while the predicate column spans mixed and
+        # all-NULL pages. The second checks all NULL-key rows separately.
+        nullable_predicates = ("amount < 12000", "amount IS NULL")
+        nullable_rows = {}
+        for pred in nullable_predicates:
+            rows = spark.sql("SELECT amount,payload FROM nullable WHERE "+pred+" ORDER BY amount,payload").collect()
+            nullable_rows[pred] = tuple(tuple(row) for row in rows)
+            assert any(row[1] is None for row in rows) and any(row[1] is not None for row in rows)
         with observe_reads(cfg["endpoint"]) as (ep,events):
             with conn(16001) as c,c.cursor() as cur:
                 cur.execute("CREATE DATABASE "+tag)
@@ -96,7 +115,7 @@ def run(lab, baseline):
                             (f"s3://{cfg['bucket']}/{tag}/",cfg["access_key"],cfg["secret_key"],ep))
                 cur.execute(f"CREATE HIVE CATALOG {tag}_catalog WITH (metastore_uri='thrift://127.0.0.1:19083',"
                             f"storage_stage='{tag}_stage')")
-                for name in ("ordered","unordered","unindexed"):
+                for name,_ in datasets:
                     cur.execute(f"CREATE EXTERNAL TABLE hms_{name} FROM HIVE CATALOG {tag}_catalog DATABASE {tag} TABLE {name}")
                     cur.execute(f"CREATE EXTERNAL TABLE {name} (payload TEXT,amount BIGINT,batch TEXT) URL S3OPTION "
                                 "{'endpoint'=%s,'access_key_id'=%s,'secret_access_key'=%s,'bucket'=%s,'region'='us-east-1',"
@@ -138,6 +157,22 @@ def run(lab, baseline):
                             print("MEASURE",json.dumps(metrics),flush=True)
                         if not baseline and labcase in ("page_gap","page_partial","bloom_miss"):
                             assert report[-2]["bytes"]<report[-1]["bytes"]*0.4,(labcase,report[-2:])
+                    for source in ("path","hms"):
+                        table = "nullable" if source == "path" else "hms_nullable"
+                        for pred in nullable_predicates:
+                            sql = f"SELECT amount,payload FROM {table} WHERE {pred} ORDER BY amount,payload"
+                            cur.execute(sql)
+                            actual = cur.fetchall()
+                            assert actual == nullable_rows[pred], (port,source,pred,len(actual),len(nullable_rows[pred]))
+                            cur.execute("EXPLAIN PHYPLAN ANALYZE "+sql)
+                            plan = "\n".join(str(r[0]) for r in cur.fetchall())
+                            skipped = sum(map(int,re.findall(r"\bParquetPageIndexRowsSkipped:(\d+)",plan)))
+                            if not baseline and pred == nullable_predicates[0]:
+                                assert skipped > 20000, (port,source,pred,skipped)
+                            evidence = dict(port=port,source=source,case="nullable_rows",predicate=pred,
+                                            rows=len(actual),ParquetPageIndexRowsSkipped=skipped)
+                            report.append(evidence)
+                            print("NULL ORACLE",json.dumps(evidence),flush=True)
     finally:
         path=lab/(tag+"-report.json")
         path.write_text(json.dumps(report,indent=2));print("ARTIFACT",path,flush=True)
