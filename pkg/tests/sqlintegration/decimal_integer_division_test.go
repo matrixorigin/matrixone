@@ -44,7 +44,11 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 		_, err = conn.ExecContext(setupCtx, "drop database if exists "+schema)
 		require.NoError(t, err)
 		cancelSetup()
-		for round := 0; round < 2; round++ {
+		startRound := 0
+		if testing.Short() {
+			startRound = 1
+		}
+		for round := startRound; round < 2; round++ {
 			t.Run(fmt.Sprintf("round_%d", round), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 				defer cancel()
@@ -79,7 +83,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 				signed := "d div i as narrow,w div i as wide"
 				signedColumns := "narrow,wide"
 				signedTypes := []string{"int", "bigint"}
-				if round == 0 {
+				if round == 0 || testing.Short() {
 					signed += ",cast(d as decimal(11,3)) div i as threshold_result"
 					signedColumns += ",threshold_result"
 					signedTypes = append(signedTypes, "bigint")
@@ -95,7 +99,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 					{"derived", "select q from (select d div i as q from src) s", "q", []string{"int"}, false},
 					{"ordered", "select d div i as q from src order by id desc limit 1", "q", []string{"int"}, false},
 				} {
-					if round == 1 && !tc.recheck {
+					if round == 1 && !testing.Short() && !tc.recheck {
 						continue
 					}
 					for _, object := range []string{"table", "view"} {
@@ -112,7 +116,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 					}
 				}
 				requireSQLColumnTypes(t, ctx, conn, schema, objectTypes)
-				if round == 0 {
+				if round == 0 || testing.Short() {
 					exec("insert into src values(3,null,null,2,2)")
 					for _, peer := range []string{"i", "u"} {
 						name := "null_" + peer
@@ -129,7 +133,7 @@ func TestDecimalIntegerDivPublicContracts(t *testing.T) {
 				exec("create view negative_unsigned as select d div u as q from src where id=2")
 				var negative int64
 				require.ErrorContains(t, conn.QueryRowContext(ctx, "select q from negative_unsigned").Scan(&negative), "out of range")
-				if round == 0 {
+				if round == 0 || testing.Short() {
 					// The unsigned overload shares SELECT diagnostics with scalar DIV.
 					for _, mode := range []string{"", "ERROR_FOR_DIVISION_BY_ZERO"} {
 						exec("set session sql_mode='" + mode + "'")
