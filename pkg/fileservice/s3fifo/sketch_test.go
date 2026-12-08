@@ -72,9 +72,48 @@ func TestSketchAges(t *testing.T) {
 	require.Equal(t, 12, s.estimate(old))
 	s.additions.Store(sketchMinSample - 1)
 	s.increment(now, sketchMinSample)
+	finishAging(s)
 	require.Equal(t, 6, s.estimate(old))
 	require.Equal(t, 2, s.estimate(now), "(4+1)/2")
 	require.Equal(t, int64(sketchMinSample/2), s.additions.Load())
+}
+
+func finishAging(s *sketch) {
+	for s.aging.Load() != sketchIdle {
+		s.ageBlock()
+	}
+}
+
+// Halving is spread over the lookups that follow the sample: each halves one block, so a
+// lookup's work does not grow with the table, and the sweep ends after a lookup per block.
+func TestSketchAgesIncrementally(t *testing.T) {
+	s := newSketch(64 << 30)
+	words := int64(len(s.table))
+	for i := range s.table {
+		s.table[i].Store(0x2222222222222222)
+	}
+	s.additions.Store(sketchMinSample - 1)
+	h := hashInt(3)
+	s.increment(h, sketchMinSample)
+	require.Equal(t, int64(sketchBlockWords), s.aging.Load(), "the lookup that completes the sample halves one block")
+	require.Equal(t, uint64(0x1111111111111111), s.table[0].Load())
+	require.Equal(t, uint64(0x2222222222222222), s.table[sketchBlockWords].Load())
+	s.additions.Store(sketchMinSample - 1)
+	s.increment(h, sketchMinSample)
+	require.Equal(t, int64(2*sketchBlockWords), s.aging.Load(), "a sample completed during a sweep does not restart it")
+	for range words/sketchBlockWords - 3 {
+		s.ageBlock()
+	}
+	require.Equal(t, words-sketchBlockWords, s.aging.Load())
+	s.ageBlock()
+	require.Equal(t, int64(sketchIdle), s.aging.Load())
+	differ := 0
+	for i := range s.table {
+		if s.table[i].Load() != 0x1111111111111111 {
+			differ++
+		}
+	}
+	require.LessOrEqual(t, differ, 4, "every word is halved once; only h's four counters were counted besides")
 }
 
 // Concurrent increments of one key are all counted, up to saturation.

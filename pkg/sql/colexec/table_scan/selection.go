@@ -214,11 +214,31 @@ func (s *selectionState) free(mp *mpool.MPool) {
 	s.freeCompact(mp)
 }
 
-// clearSurvivors drops the survivor batch's views when the chain returns;
-// the vectors keep their data for the next block's gathers.
-func (s *selectionState) clearSurvivors() {
+// retainSurvivors drops the survivor batch's views when the chain returns.
+// The vectors keep their data for the next block's gathers, unless their pool
+// charges an account whose free bytes are fewer than they hold: the reader is
+// about to fill the same account with the block's output, so retained
+// survivors never take more of the budget than they leave it.
+func (s *selectionState) retainSurvivors() {
 	clear(s.survivors.Vecs)
 	s.survivors.SetRowCount(0)
+	account := s.survivorMP.ViewAccount()
+	if account == nil {
+		return
+	}
+	held := uint64(0)
+	for _, vec := range s.survivorVecs {
+		if vec != nil {
+			held += uint64(vec.Allocated())
+		}
+	}
+	if held == 0 {
+		return
+	}
+	snapshot := account.Snapshot()
+	if snapshot.Used > snapshot.Limit || snapshot.Limit-snapshot.Used < held {
+		s.releaseSurvivorData()
+	}
 }
 
 // releaseSurvivorData returns the survivors' data to the pool it came from
