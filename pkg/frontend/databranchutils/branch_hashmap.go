@@ -176,6 +176,7 @@ const (
 	defaultSpillSegmentMaxSize = 128 * mpool.MB
 	spillPointReadBufferSize   = 4 * mpool.KB
 	spillBatchReadBufferSize   = 64 * mpool.KB
+	spillBatchWriteBufferSize  = 64 * mpool.KB
 	spillEntryHeaderSize       = 16
 )
 
@@ -2896,7 +2897,7 @@ func newSpillStore(dir string, bucketCount uint32, maxSegmentBytes uint64) (*spi
 	}
 	store := &spillStore{
 		file:            file,
-		writer:          bufio.NewWriter(nil),
+		writer:          bufio.NewWriterSize(nil, spillBatchWriteBufferSize),
 		bucketCount:     bucketCount,
 		bucketMask:      uint64(bucketCount - 1),
 		maxSegmentBytes: maxSegmentBytes,
