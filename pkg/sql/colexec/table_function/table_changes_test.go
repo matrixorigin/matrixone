@@ -272,12 +272,17 @@ func TestTableChangesStartAndCallSuccess(t *testing.T) {
 		require.NotNil(t, resources)
 		store, err := resources.NewVisibleStateStore()
 		require.NoError(t, err)
-		require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{{Key: []byte("id"), Value: []byte("row")}}))
-		value, ok, err := store.Pop([]byte("id"))
-		require.NoError(t, err)
-		require.True(t, ok)
+		defer func() {
+			require.NoError(t, store.Close())
+		}()
+		key := []byte("id")
+		require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{{Key: key, Value: []byte("row")}}))
+		var value []byte
+		require.NoError(t, store.PopBatch(ctx, [][]byte{key}, func(_ int, row []byte) error {
+			value = row
+			return nil
+		}))
 		require.Equal(t, []byte("row"), value)
-		require.NoError(t, store.Close())
 		return handle, nil
 	})
 
