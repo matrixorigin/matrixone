@@ -22,48 +22,44 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTenantReadsLocalLogtailApplyWatermark(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	cluster, err := StartTestCluster(WithCNCount(1), WithTestAdmissionContext(ctx), WithPreStart(func(service ServiceOperator) {
-		if service.ServiceType() == metadata.ServiceType_CN {
-			service.Adjust(func(config *ServiceConfig) {
-				config.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", config.CN.Frontend.Port)
-			})
-		}
-	}))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
 
-	cn, err := cluster.GetCNService(0)
-	require.NoError(t, err)
-	port := cn.GetServiceConfig().CN.Frontend.Port
-	admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, admin.Close()) })
-	_, err = admin.ExecContext(ctx, "create account logtail_watermark_test admin_name 'admin' identified by 'watermark-test'")
-	require.NoError(t, err)
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		admin, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, admin.Close()) }()
+		_, err = admin.ExecContext(ctx, "create account logtail_watermark_test admin_name 'admin' identified by 'watermark-test'")
+		require.NoError(t, err)
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_, err := admin.ExecContext(cleanup, "drop account logtail_watermark_test")
+			require.NoError(t, err)
+		}()
 
-	tenant, err := sql.Open("mysql", fmt.Sprintf("logtail_watermark_test#admin#accountadmin:watermark-test@tcp(127.0.0.1:%d)/", port))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, tenant.Close()) })
-	require.NoError(t, tenant.PingContext(ctx))
+		tenant, err := sql.Open("mysql", fmt.Sprintf("logtail_watermark_test#admin#accountadmin:watermark-test@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tenant.Close()) }()
+		require.NoError(t, tenant.PingContext(ctx))
 
-	engine := cn.RawService().(cnservice.Service).GetEngine()
-	before := engine.LatestLogtailAppliedTime()
-	var value string
-	require.NoError(t, tenant.QueryRowContext(ctx, "select mo_logtail_applied_time()").Scan(&value))
-	after := engine.LatestLogtailAppliedTime()
-	applied, err := timestamp.ParseTimestamp(value)
-	require.NoError(t, err)
-	require.False(t, applied.IsEmpty())
-	require.True(t, applied.GreaterEq(before))
-	require.True(t, after.GreaterEq(applied))
+		engine := cn.RawService().(cnservice.Service).GetEngine()
+		before := engine.LatestLogtailAppliedTime()
+		var value string
+		require.NoError(t, tenant.QueryRowContext(ctx, "select mo_logtail_applied_time()").Scan(&value))
+		after := engine.LatestLogtailAppliedTime()
+		applied, err := timestamp.ParseTimestamp(value)
+		require.NoError(t, err)
+		require.False(t, applied.IsEmpty())
+		require.True(t, applied.GreaterEq(before))
+		require.True(t, after.GreaterEq(applied))
+	})
 }
