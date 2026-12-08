@@ -1,0 +1,70 @@
+name: Seven PR twenty-one-runner startup probe
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-seven-pr-startup-once.yml]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == 'ee29fc9548ab3b9778d9624afdad48483656a0ae'
+    name: Read four-site capacity and select twenty-one positions
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 5
+    outputs:
+      plan: ${{ steps.check.outputs.plan }}
+      captured_at: ${{ steps.check.outputs.captured_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: |
+            probe/sca_headroom.py
+            probe/seven_pr_startup_plan.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
+          path: capacity-reader
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: check
+        name: Read-only resource check
+        timeout-minutes: 3
+        env:
+          CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+        run: python3 -I probe/seven_pr_startup_plan.py
+  startup:
+    name: Startup ${{ matrix.kind }}
+    needs: preflight
+    if: needs.preflight.outputs.plan != '[]' && needs.preflight.outputs.plan != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.preflight.outputs.plan) }}
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 8
+    steps:
+      - name: Verify runner and hold briefly for overlap
+        env:
+          EXPECTED_POOL: ${{ matrix.label }}
+          ASSIGNED_RUNNER: ${{ runner.name }}
+          PROBE_KIND: ${{ matrix.kind }}
+          CAPTURED_AT: ${{ needs.preflight.outputs.captured_at }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_POOL" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n[012](-pr)?-v1$ ]]
+          [[ "$ASSIGNED_RUNNER" == "$EXPECTED_POOL"-*-runner-* ]]
+          [[ "$CAPTURED_AT" =~ ^[0-9]+$ ]] && (( $(date +%s) - CAPTURED_AT <= 300 ))
+          printf 'STARTUP_PROBE start=%s kind=%s runner=%s\n' "$(date -u +%FT%TZ)" "$PROBE_KIND" "$ASSIGNED_RUNNER"
+          sleep 300
+          printf 'STARTUP_PROBE finish=%s kind=%s runner=%s\n' "$(date -u +%FT%TZ)" "$PROBE_KIND" "$ASSIGNED_RUNNER"
