@@ -328,26 +328,24 @@ func TestAdmissionSubprocessHelper(t *testing.T) {
 		require.NoError(t, err)
 		slots = parsed
 	}
-	timeout := 5 * time.Second
-	if mode == "blocked" || mode == "exclusive-blocked" {
-		timeout = 100 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	var lease *Lease
-	var err error
+	var acquire func(context.Context) (*Lease, error)
 	if mode == "exclusive-blocked" || mode == "exclusive-acquired" {
 		path := os.Getenv(helperPathEnv)
 		processAdmission = newManagerWithSlots(path, time.Millisecond, slots)
-		lease, err = AcquireExclusive(ctx)
+		acquire = AcquireExclusive
 	} else {
 		manager := newManagerWithSlots(os.Getenv(helperPathEnv), time.Millisecond, slots)
-		lease, err = manager.acquire(ctx)
+		acquire = manager.acquire
 	}
+	if mode == "blocked" || mode == "exclusive-blocked" {
+		checkAdmissionWaitAndCancel(t, acquire)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lease, err := acquire(ctx)
 
 	switch mode {
-	case "blocked", "exclusive-blocked":
-		require.ErrorIs(t, err, context.DeadlineExceeded)
 	case "acquired", "exclusive-acquired":
 		require.NoError(t, err)
 		require.NoError(t, lease.Release())
