@@ -322,10 +322,14 @@ func (s *relationScanner) selectReaderRows(
 		return filterRelationBatchRows(proc, filterExecutor, filtered, loadedColumns, &keep)
 	}}
 	if !memory {
-		filter.SelectedRows = func(info *objectio.BlockInfo, rows *bitmap.Bitmap, passing *batch.Batch) error {
+		filter.SelectedRows = func(read *objectio.BlockInfo, rows *bitmap.Bitmap, passing *batch.Batch) error {
 			n := passing.RowCount()
 			if n == 0 {
 				return nil
+			}
+			info := blocks[read.BlockID]
+			if info == nil {
+				return moerr.NewInternalErrorNoCtxf("relation select row of unlisted block %s", read.BlockID.String())
 			}
 			if rows == nil {
 				offsets = offsets[:0]
