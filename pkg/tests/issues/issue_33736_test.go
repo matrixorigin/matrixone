@@ -74,3 +74,49 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 		}
 	})
 }
+
+func TestIssue33736LiteralFalseRecursiveMemberPreservesProgress(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		db.SetMaxOpenConns(1)
+		defer db.Close()
+
+		query := func(falsePredicate string) string {
+			return fmt.Sprintf(`WITH RECURSIVE r(n) AS (
+  SELECT 0
+  UNION ALL
+  SELECT n + 1 FROM r WHERE %s
+  UNION ALL
+  SELECT n + 1 FROM r WHERE n < 3
+)
+SELECT n FROM r ORDER BY n`, falsePredicate)
+		}
+		logical, err := testutils.QueryTextResult(ctx, db, "EXPLAIN "+query("1=0"))
+		require.NoError(t, err)
+		require.Contains(t, logical.Text, "Filter Cond: false", logical.Text)
+
+		queryRows := func(sqlText string) []int {
+			rows, err := db.QueryContext(ctx, sqlText)
+			require.NoError(t, err)
+			defer rows.Close()
+			var got []int
+			for rows.Next() {
+				var n int
+				require.NoError(t, rows.Scan(&n))
+				got = append(got, n)
+			}
+			require.NoError(t, rows.Err())
+			return got
+		}
+		want := []int{0, 1, 2, 3}
+		require.Equal(t, want, queryRows(query("n < 0")))
+		for _, predicate := range []string{"1=0", "null"} {
+			require.Equal(t, want, queryRows(query(predicate)), predicate)
+		}
+	})
+}

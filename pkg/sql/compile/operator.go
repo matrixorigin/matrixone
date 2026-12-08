@@ -348,6 +348,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.RuntimeFilterExprs = t.RuntimeFilterExprs
 		op.IsAssert = t.IsAssert
 		op.OwnsConstantCastWarnings = t.OwnsConstantCastWarnings
+		op.CanSkipChildInput = t.CanSkipChildInput
 		op.SetInfo(&info)
 		return op
 	case vm.Top:

@@ -6044,6 +6044,37 @@ func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Sc
 	return c.compileProjection(node, ss)
 }
 
+// canSkipFilterChildInput reports whether the compiled input is transparent
+// and cannot carry recursive Last control batches. Opaque leaves, including
+// merge and remote boundaries, fail closed to the legacy child-pulling path.
+func canSkipFilterChildInput(root vm.Operator) bool {
+	if root == nil {
+		return false
+	}
+	pending := []vm.Operator{root}
+	for len(pending) > 0 {
+		op := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if op == nil || op.GetOperatorBase() == nil {
+			return false
+		}
+		if op.OpType() == vm.MergeRecursive || op.OpType() == vm.MergeCTE {
+			return false
+		}
+		children := op.GetOperatorBase().Children
+		if len(children) == 0 {
+			switch op.OpType() {
+			case vm.TableScan, vm.TableFunction, vm.ValueScan, vm.External, vm.MongoScan:
+				continue
+			default:
+				return false
+			}
+		}
+		pending = append(pending, children...)
+	}
+	return true
+}
+
 func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 	if len(node.FilterList) == 0 && len(node.RuntimeFilterProbeList) == 0 {
 		return ss
@@ -6053,6 +6084,7 @@ func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 	var op *filter.Filter
 	for i := range ss {
 		op = constructRestrict(node, plan2.DeepCopyExprList(node.FilterList))
+		op.CanSkipChildInput = canSkipFilterChildInput(ss[i].RootOp)
 		op.OwnsConstantCastWarnings = c.needsCoordinatorConstantFilterDiagnostic(node)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)

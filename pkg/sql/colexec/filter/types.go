@@ -33,6 +33,9 @@ type Filter struct {
 	IsEnd                    bool
 	IsAssert                 bool
 	OwnsConstantCastWarnings bool
+	// CanSkipChildInput is set only when the input cannot carry recursive
+	// control batches. Its zero value keeps the legacy child-pulling behavior.
+	CanSkipChildInput bool
 
 	vm.OperatorBase
 }

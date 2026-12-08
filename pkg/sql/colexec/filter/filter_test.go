@@ -273,6 +273,7 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 		filterExprs        []*plan.Expr
 		runtimeFilterExprs []*plan.Expr
 		isAssert           bool
+		recursiveInput     bool
 		wantChildCalls     int
 		wantStop           bool
 		wantEmpty          bool
@@ -302,6 +303,12 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 			wantEmpty:          true,
 		},
 		{
+			name:           "recursive input preserves Last",
+			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			recursiveInput: true,
+			wantChildCalls: 1,
+		},
+		{
 			name:           "assert consumes child",
 			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
 			isAssert:       true,
@@ -322,14 +329,19 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			childCalls := 0
+			input := MakeFilterMockBatchs(proc.Mp())
+			if tt.recursiveInput {
+				input.SetLast()
+			}
 			child := colexec.NewMockOperator().
-				WithBatchs([]*batch.Batch{MakeFilterMockBatchs(proc.Mp())}).
+				WithBatchs([]*batch.Batch{input}).
 				WithBatchCallback(func(int) { childCalls++ }).
 				WithEndOfDataCallback(func() { childCalls++ })
 			arg := &Filter{
 				FilterExprs:        tt.filterExprs,
 				RuntimeFilterExprs: tt.runtimeFilterExprs,
 				IsAssert:           tt.isAssert,
+				CanSkipChildInput:  !tt.recursiveInput,
 			}
 			arg.AppendChild(child)
 			require.NoError(t, arg.Prepare(proc))
@@ -367,6 +379,9 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 					require.Zero(t, result.Batch.RowCount())
 				} else {
 					require.NotZero(t, result.Batch.RowCount())
+				}
+				if tt.recursiveInput {
+					require.True(t, result.Batch.Last())
 				}
 			}
 
