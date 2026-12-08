@@ -31,6 +31,7 @@ def run(lab):
     predicates = {"full": "1=1", "selective": "amount>=32000 AND MOD(amount, 3)=1", "none": "amount<0",
                   "unknown": "amount<0 OR MOD(amount, 3)=1"}
     report = []
+    extra_objects = []
     try:
         source = spark.range(0, 32768, numPartitions=1).selectExpr(
             "sha2(CAST(id AS STRING), 256) AS payload", "id AS amount")
@@ -97,6 +98,39 @@ def run(lab):
                             else:
                                 assert selected == groups and skipped == 0, result
                     print("PASS row group footer pruning CN", port, flush=True)
+            # Exceed the per-CN whole-file fanout cap so at least one reader
+            # receives the predicate through the remote pipeline codec.
+            for i in range(19):
+                target = f"{prefix}/fanout-{i}.parquet"
+                s3.copy_object(Bucket=cfg["bucket"], Key=target,
+                               CopySource={"Bucket":cfg["bucket"], "Key":key})
+                extra_objects.append(target)
+            for port in (16001,16002):
+                with connect(port) as conn, conn.cursor() as cur:
+                    sql = query(tag+".hms", predicates["none"])
+                    start=len(events)
+                    cur.execute("EXPLAIN PHYPLAN ANALYZE "+sql)
+                    plan = "\n".join(str(r[0]) for r in cur.fetchall())
+                    for addr in ("127.0.0.1:28100","127.0.0.1:28200"):
+                        assert "Magic: Remote, addr:"+addr in plan, (port,addr)
+                    selected = sum(map(int,re.findall(r"\bParquetRowGroups:(\d+)",plan)))
+                    skipped = sum(map(int,re.findall(r"\bParquetRowGroupsPruned:(\d+)",plan)))
+                    # The coordinator prints counters for its local operators. The
+                    # S3 observer sees every file opened by either CN.
+                    assert selected==0 and 0<skipped<=groups*(1+len(extra_objects)), (port,selected,skipped)
+                    objects = {"/"+cfg["bucket"]+"/"+obj:0 for obj in [key]+extra_objects}
+                    for e in events[start:]:
+                        if e["method"]=="GET" and e["path"] in objects:
+                            objects[e["path"]] += e["bytes"]
+                    footer_bytes = next(r["observed_bytes"] for r in report if r.get("port")==port and
+                                        r.get("table")=="hms" and r.get("predicate")=="none")
+                    assert all(n==footer_bytes for n in objects.values()), (port,footer_bytes,objects)
+                    cur.execute(sql)
+                    assert cur.fetchone()==reference["none"]
+                    report.append(dict(port=port,table="hms",predicate="distributed_none",
+                                       files=1+len(extra_objects),selected=selected,profile_skipped=skipped,
+                                       all_file_read_bytes=list(objects.values())))
+                    print("PASS distributed scopes on both CNs",port,"observed",len(objects),"footers at",footer_bytes,"bytes",flush=True)
     finally:
         (lab/(tag+"-report.json")).write_text(json.dumps(report,indent=2))
         try:
@@ -107,7 +141,8 @@ def run(lab):
         finally:
             spark.sql(f"DROP DATABASE IF EXISTS {tag} CASCADE")
             spark.stop()
-            s3.delete_object(Bucket=cfg["bucket"],Key=key)
+            for obj in [key]+extra_objects:
+                s3.delete_object(Bucket=cfg["bucket"],Key=obj)
 
 
 if __name__ == "__main__":
