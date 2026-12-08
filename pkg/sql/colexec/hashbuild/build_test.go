@@ -1164,6 +1164,80 @@ func TestShuffleDedupAdmissionAfterRewriteDoesNotSpillPartialInput(
 	require.Zero(t, tc.proc.Mp().CurrNB())
 }
 
+func TestIVFPhysicalFloatJoinOptionalPruning(t *testing.T) {
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		for _, lateNaN := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/late_nan=%v", oid, lateNaN), func(t *testing.T) {
+				typ := oid.ToType()
+				tc := newTestCase(t, []types.Type{typ}, nil)
+				defer func() {
+					tc.arg.Free(tc.proc, false, nil)
+					tc.proc.GetMessageBoard().Reset()
+					tc.proc.Free()
+					require.Zero(t, tc.proc.Mp().CurrNB())
+				}()
+				key, err := plan2.BindFuncExprImplByPlanExpr(tc.proc.Ctx, "serial", []*plan.Expr{newExpr(0, typ)})
+				require.NoError(t, err)
+				tc.arg.Conditions = []*plan.Expr{key}
+				spec := &plan.RuntimeFilterSpec{Tag: 104, UpperLimit: 20000, BuildExpr: newExpr(0, typ),
+					KeyEncoding: plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_FLOAT_ZERO_CLOSED_V1,
+					ProbeType:   runtimeFilterPlanType(typ)}
+				tc.arg.RuntimeFilterSpec = spec
+				tc.arg.SetChildren([]vm.Operator{tc.marg})
+				require.NoError(t, tc.marg.Prepare(tc.proc))
+				require.NoError(t, tc.arg.Prepare(tc.proc))
+				rows := 8
+				if lateNaN {
+					rows = keycodec.KeyChunkRows + 3
+				}
+				for start := 0; start < rows; {
+					b := batch.NewWithSize(1)
+					b.Vecs[0] = vector.NewVec(typ, tc.proc.Mp())
+					n := min(rows-start, keycodec.KeyChunkRows)
+					for i := range n {
+						x := float64(start + i + 1)
+						if lateNaN && start+i == rows-1 {
+							x = math.NaN()
+						}
+						if oid == types.T_float32 {
+							require.NoError(t, vector.AppendFixed(b.Vecs[0], float32(x), false, tc.proc.Mp()))
+						} else {
+							require.NoError(t, vector.AppendFixed(b.Vecs[0], x, false, tc.proc.Mp()))
+						}
+					}
+					b.SetRowCount(n)
+					tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(b, nil, tc.proc.Mp())
+					start += n
+				}
+				tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(nil, nil, tc.proc.Mp())
+				_, err = vm.Exec(tc.arg, tc.proc)
+				require.NoError(t, err)
+				rcv := message.NewMessageReceiver([]int32{spec.Tag}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+				msgs, _, err := rcv.ReceiveMessage(false, tc.proc.Ctx)
+				require.NoError(t, err)
+				require.Len(t, msgs, 1)
+				msg := msgs[0].(message.RuntimeFilterMessage)
+				defer msg.Destroy()
+				if lateNaN {
+					require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ)
+				} else {
+					require.EqualValues(t, message.RuntimeFilter_IN, msg.Typ)
+					var payload vector.Vector
+					require.NoError(t, payload.UnmarshalBinary(msg.Data))
+					require.Equal(t, oid, payload.GetType().Oid)
+					require.Equal(t, rows, payload.Length())
+					payload.Free(tc.proc.Mp())
+				}
+				jm, err := message.ReceiveJoinMapResult(tc.arg.JoinMapTag, false, 0, tc.proc.GetMessageBoard(), tc.proc.Ctx)
+				require.NoError(t, err)
+				require.True(t, jm.IsSuccess())
+				require.EqualValues(t, rows, jm.JoinMap().GetGroupCount())
+				jm.JoinMap().Free()
+			})
+		}
+	}
+}
+
 func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 	tests := []struct {
 		name         string

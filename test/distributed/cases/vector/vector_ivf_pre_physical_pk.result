@@ -1,0 +1,108 @@
+drop database if exists ivf_pre_physical_pk;
+create database ivf_pre_physical_pk;
+use ivf_pre_physical_pk;
+set probe_limit=4;
+create table sink(seq int);
+create table docs(id float primary key, seq int, v vecf32(2));
+insert into docs select result,result,cast(concat('[',result,',0]') as vecf32(2)) from generate_series(1,340) g;
+insert into docs values(serial_extract(x'20ffc00001',0 as float),0,'[0,0]'),(serial_extract(x'20ffc00002',0 as float),-1,'[0,1]'),(341,-2,null);
+create index ix using ivfflat on docs(v) lists=4 op_type 'vector_l2_ops';
+explain select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on ix", true)
+➤ AP QUERY PLAN ON ONE CN(3 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (serial(docs.id) = serial(#[1,0]))  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivf_pre_physical_pk.docs  𝄀
+                    Filter Cond: (docs.seq <= 0)  𝄀
+                    Block Filter Cond: (docs.seq <= 0)  𝄀
+                    Runtime Filter Probe: docs.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (serial(#[0,0]) = serial(docs.id))  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on ix [l2_distance]  𝄀
+                          Runtime Filter Probe: serial(#[8,0])  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 3, NProbe: 4  𝄀
+                    ->  Table Scan on ivf_pre_physical_pk.docs  𝄀
+                          Filter Cond: (docs.seq <= 0)  𝄀
+                          Block Filter Cond: (docs.seq <= 0)
+select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+➤ seq[4,32,0]  𝄀
+0  𝄀
+-1
+select mo_ctl('dn','flush','ivf_pre_physical_pk.docs') is not null as flushed;
+➤ flushed[-6,8,0]  𝄀
+1
+select seq from docs where seq=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+➤ seq[4,32,0]  𝄀
+0
+select seq from docs where seq=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=force';
+➤ seq[4,32,0]  𝄀
+0
+begin;
+insert into sink select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+commit;
+select seq from sink order by seq;
+➤ seq[4,32,0]  𝄀
+-1  𝄀
+0
+truncate table sink;
+drop table docs;
+create table docs(id double primary key, seq int, v vecf32(2));
+insert into docs select result,result,cast(concat('[',result,',0]') as vecf32(2)) from generate_series(1,340) g;
+insert into docs values(serial_extract(x'21fff8000000000001',0 as double),0,'[0,0]'),(serial_extract(x'21fff8000000000002',0 as double),-1,'[0,1]'),(341,-2,null);
+create index ix using ivfflat on docs(v) lists=4 op_type 'vector_l2_ops';
+explain select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+-- @regex("Vector Index Scan on ix", true)
+➤ AP QUERY PLAN ON ONE CN(3 core)[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 3  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (serial(docs.id) = serial(#[1,0]))  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivf_pre_physical_pk.docs  𝄀
+                    Filter Cond: (docs.seq <= 0)  𝄀
+                    Block Filter Cond: (docs.seq <= 0)  𝄀
+                    Runtime Filter Probe: docs.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (serial(#[0,0]) = serial(docs.id))  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on ix [l2_distance]  𝄀
+                          Runtime Filter Probe: serial(#[8,0])  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 3, NProbe: 4  𝄀
+                    ->  Table Scan on ivf_pre_physical_pk.docs  𝄀
+                          Filter Cond: (docs.seq <= 0)  𝄀
+                          Block Filter Cond: (docs.seq <= 0)
+select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+➤ seq[4,32,0]  𝄀
+0  𝄀
+-1
+select mo_ctl('dn','flush','ivf_pre_physical_pk.docs') is not null as flushed;
+➤ flushed[-6,8,0]  𝄀
+1
+select seq from docs where seq=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+➤ seq[4,32,0]  𝄀
+0
+select seq from docs where seq=0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=force';
+➤ seq[4,32,0]  𝄀
+0
+begin;
+insert into sink select seq from docs where seq<=0 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+commit;
+select seq from sink order by seq;
+➤ seq[4,32,0]  𝄀
+-1  𝄀
+0
+truncate table sink;
+drop table docs;
+drop database ivf_pre_physical_pk;
