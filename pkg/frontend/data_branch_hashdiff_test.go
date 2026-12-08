@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -705,22 +706,45 @@ func TestDataBranchFiltersSnapshotKeysFromSpilledRowsAndTombstones(t *testing.T)
 }
 
 func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		spillData       bool
+		spillTombstones bool
+	}{
+		{name: "spilled data", spillData: true},
+		{name: "spilled tombstones", spillTombstones: true},
+		{name: "both spilled", spillData: true, spillTombstones: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testDataBranchReconcilesVersions(t, tc.spillData, tc.spillTombstones)
+		})
+	}
+}
+
+func testDataBranchReconcilesVersions(t *testing.T, spillData, spillTombstones bool) {
+	t.Helper()
 	mp := mpool.MustNewZeroNoFixed()
 	defer mpool.DeleteMPool(mp)
-	allocator := &branchHashmapAllocator{
-		upstream: &trackingHashmapAllocator{},
-		throttler: rscthrottler.NewMemThrottler(t.Name(), 1,
-			rscthrottler.WithConstLimit(1), rscthrottler.WithMemorySampleForTesting(1, 0)),
+	newHashmap := func(name string, spill bool) databranchutils.BranchHashmap {
+		var options []databranchutils.BranchHashmapOption
+		if spill {
+			allocator := &branchHashmapAllocator{
+				upstream: &trackingHashmapAllocator{},
+				throttler: rscthrottler.NewMemThrottler(t.Name()+"/"+name, 1,
+					rscthrottler.WithConstLimit(1), rscthrottler.WithMemorySampleForTesting(1, 0)),
+			}
+			options = append(options,
+				databranchutils.WithBranchHashmapAllocator(allocator),
+				databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
+			)
+		}
+		hashmap, err := databranchutils.NewBranchHashmap(options...)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, hashmap.Close()) })
+		return hashmap
 	}
-	data, err := databranchutils.NewBranchHashmap(
-		databranchutils.WithBranchHashmapAllocator(allocator),
-		databranchutils.WithBranchHashmapSpillRoot(t.TempDir()),
-	)
-	require.NoError(t, err)
-	defer data.Close()
-	tombstones, err := databranchutils.NewBranchHashmap()
-	require.NoError(t, err)
-	defer tombstones.Close()
+	data := newHashmap("data", spillData)
+	tombstones := newHashmap("tombstones", spillTombstones)
 
 	ts1, ts2, ts3 := commitTSBytes(types.BuildTS(1, 0)), commitTSBytes(types.BuildTS(2, 0)), commitTSBytes(types.BuildTS(3, 0))
 	dataRows := buildHashDiffDataBatch(t, mp, [][]any{
@@ -735,6 +759,7 @@ func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
 	tombstoneRows := buildHashDiffTombstoneBatch(t, mp, [][]any{
 		{int64(1), ts2},
 		{int64(1), ts3},
+		{int64(1), ts3},
 		{int64(2), ts2},
 		{int64(2), ts3},
 		{int64(3), ts3},
@@ -743,13 +768,27 @@ func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
 	defer tombstoneRows.Clean(mp)
 	require.NoError(t, data.PutByVectors(dataRows.Vecs, []int{1}))
 	require.NoError(t, tombstones.PutByVectors(tombstoneRows.Vecs, []int{1}))
-	require.False(t, data.CanProbeInMemory())
-
-	require.NoError(t, reconcileDataBranchTombstones(t.Context(), data, tombstones, 2))
+	require.Equal(t, !spillData, data.CanProbeInMemory())
+	require.Equal(t, !spillTombstones, tombstones.CanProbeInMemory())
 
 	keys := vector.NewVec(types.T_int64.ToType())
 	defer keys.Free(mp)
 	require.NoError(t, vector.AppendFixedList(keys, []int64{1, 2, 3, 4}, nil, mp))
+	before, err := tombstones.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	var firstLatest []byte
+	for _, row := range before[0].Rows {
+		tuple, _, err := tombstones.DecodeRow(row)
+		require.NoError(t, err)
+		if bytes.Equal(ts3, tuple[2].([]byte)) {
+			firstLatest = bytes.Clone(row)
+			break
+		}
+	}
+	require.NotEmpty(t, firstLatest)
+
+	require.NoError(t, reconcileDataBranchTombstones(t.Context(), data, tombstones, 2))
+
 	live, err := data.GetByVectors([]*vector.Vector{keys})
 	require.NoError(t, err)
 	for i, want := range []string{"latest update", "latest insert"} {
@@ -770,6 +809,7 @@ func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ts3, tuple[2])
 	}
+	require.Equal(t, firstLatest, deleted[0].Rows[0])
 	require.False(t, deleted[1].Exists)
 	require.False(t, deleted[3].Exists)
 }

@@ -354,12 +354,12 @@ func TestBranchHashmapPopByVectorsSpilled(t *testing.T) {
 }
 
 func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
-	const bucket = 0
-	store, err := newSpillStore(t.TempDir(), 1, 3*(spillEntryHeaderSize+2))
+	const bucket, otherBucket uint32 = 0, 1
+	store, err := newSpillStore(t.TempDir(), 2, 3*(spillEntryHeaderSize+2))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.close()) })
 
-	appendRow := func(key, value string) {
+	appendRow := func(bucket uint32, key, value string) {
 		t.Helper()
 		encoded := []byte(key)
 		require.NoError(t, store.appendEntries(bucket, []spillEntry{
@@ -374,7 +374,7 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 			newRemovalPlan(false), true, scanReasonPop))
 		require.Equal(t, [][]byte{[]byte(value)}, rows)
 	}
-	collect := func() map[string]string {
+	collect := func(bucket uint32) map[string]string {
 		t.Helper()
 		rows := make(map[string]string)
 		var scan spillScanBuffer
@@ -385,21 +385,39 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 		return rows
 	}
 
-	appendRow("a", "1")
-	appendRow("b", "2")
+	appendRow(bucket, "a", "1")
+	appendRow(otherBucket, "x", "8")
+	appendRow(bucket, "b", "2")
 	pop("a", "1")
 	pop("b", "2")
 
-	appendRow("c", "3")
-	appendRow("d", "4")
-	require.Equal(t, map[string]string{"c": "3", "d": "4"}, collect())
+	appendRow(bucket, "c", "3")
+	appendRow(bucket, "d", "4")
+	appendRow(otherBucket, "y", "9")
+	require.Equal(t, map[string]string{"c": "3", "d": "4"}, collect(bucket))
 	pop("d", "4")
-	require.Equal(t, map[string]string{"c": "3"}, collect())
+	require.Equal(t, map[string]string{"c": "3"}, collect(bucket))
 	pop("c", "3")
-	require.Empty(t, collect())
+	require.Empty(t, collect(bucket))
 
-	appendRow("e", "5")
-	require.Equal(t, map[string]string{"e": "5"}, collect())
+	appendRow(bucket, "e", "5")
+	require.Equal(t, map[string]string{"e": "5"}, collect(bucket))
+	require.Equal(t, map[string]string{"x": "8", "y": "9"}, collect(otherBucket))
+}
+
+func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 0)
+	require.NoError(t, err)
+	rows := []spillEntry{{hash: hashKey([]byte("a")), key: []byte("a"), value: []byte("1")}}
+	require.NoError(t, store.appendEntries(0, rows))
+	require.NoError(t, store.file.Close())
+
+	require.ErrorIs(t, store.appendEntries(0, rows), os.ErrClosed)
+	var scan spillScanBuffer
+	require.ErrorIs(t, store.forEachEntry(0, &scan, func(_, _ []byte) error {
+		t.Error("read returned a row after a spill write failed")
+		return nil
+	}), os.ErrClosed)
 }
 
 func TestBranchHashmapPopByVectorsPartialSpilled(t *testing.T) {
