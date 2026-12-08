@@ -260,10 +260,22 @@ func (db *crossingFakeDB) mutations() []string {
 	return out
 }
 
+// initFrozenV407 models a CN whose final durable target is the released 4.0.7.
+func initFrozenV407(s *service) {
+	s.initUpgrade()
+	for i, h := range s.handles {
+		if h == v4_0_7.Handler {
+			s.handles = s.handles[:i+1]
+			return
+		}
+	}
+	panic("4.0.7 must remain registered")
+}
+
 func newCrossingService(t *testing.T, db *crossingFakeDB) *service {
 	t.Helper()
 	s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, db,
-		(*service).initUpgrade)
+		initFrozenV407)
 	t.Cleanup(s.stopper.Stop)
 	return s
 }
