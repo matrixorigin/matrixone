@@ -93,3 +93,11 @@ python3 test/hive/mo_reference.py "$lab"
 "$spark" --master 'local[2]' --jars "$jars" test/hive/typed_reference.py "$lab"
 python3 test/hive/tenant_reference.py "$lab"
 ```
+
+
+Run `row_group_pruning_reference.py LAB` with the same Spark arguments and
+`--py-files test/hive/partition_pruning_observer.py`. It writes one ordered,
+multi-row-group Parquet file, queries the file through a Hive path and an HMS
+alias on both MO CNs, and compares results with Spark. Each scan checks
+selected/skipped row groups in its physical plan. The selective and no-match
+scans also check actual GET response bytes at the S3 endpoint.

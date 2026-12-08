@@ -76,7 +76,14 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 			h.closeFS()
 		}
 	}()
-	err := h.openFile(param, hasPhysicalParquetAttrs(param))
+	hints := hiveParquetComparisons(param)
+	var options []parquet.FileOption
+	if len(hints) > 0 {
+		// Footer statistics suffice; reading file-wide page indexes and bloom
+		// filters would fetch metadata for groups that the scan skips.
+		options = []parquet.FileOption{parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true)}
+	}
+	err := h.openFile(param, len(hints) == 0 && hasPhysicalParquetAttrs(param), options...)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +92,7 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 			return nil, err
 		}
 	}
-	if err := h.initRowGroupSelection(param); err != nil {
+	if err := h.selectRowGroups(param, hints); err != nil {
 		return nil, err
 	}
 
@@ -130,10 +137,37 @@ func (h *ParquetHandler) closeFS() {
 	}
 }
 
-func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
+func (h *ParquetHandler) selectRowGroups(param *ExternalParam, hints []hiveParquetComparison) error {
 	all := h.file.RowGroups()
+	bound := bindHiveParquetComparisons(param, h.file, hints)
+	metadata := h.file.Metadata().RowGroups
+	var pruned int64
+	selectRange := func(start, end int) {
+		if len(bound) == 0 {
+			h.rowGroups = append(h.rowGroups, all[start:end]...)
+			return
+		}
+		for i := start; i < end; i++ {
+			excluded := false
+			for _, b := range bound {
+				if b.excludes(&metadata[i]) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				pruned++
+			} else {
+				h.rowGroups = append(h.rowGroups, all[i])
+			}
+		}
+	}
 	if len(param.ParquetRowGroupShards) == 0 {
-		h.rowGroups = all
+		if len(bound) == 0 {
+			h.rowGroups = all
+		} else {
+			selectRange(0, len(all))
+		}
 	} else {
 		rowGroupStarts := parquetRowGroupStartOrdinals(all)
 		currentFileIndex := 0
@@ -160,7 +194,7 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 					"iceberg row ordinal requires contiguous parquet row group shards for file index %d",
 					currentFileIndex)
 			}
-			h.rowGroups = append(h.rowGroups, all[start:end]...)
+			selectRange(start, end)
 			lastEnd = end
 			matched++
 		}
@@ -168,6 +202,16 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 		if matched == 0 && isIcebergWholeFileTask(param, currentFileIndex) {
 			h.rowGroups = all
 		}
+	}
+	if pruned > 0 {
+		// An empty selection must still validate every projected column and its mapper.
+		if len(h.rowGroups) == 0 {
+			h.rowGroup = all[0]
+			if err := h.prepareColumns(param, true); err != nil {
+				return err
+			}
+		}
+		param.addParquetProfile(process.ParquetProfileStats{RowGroupsPruned: pruned})
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -225,7 +269,7 @@ func hasPhysicalParquetAttrs(param *ExternalParam) bool {
 	return false
 }
 
-func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
+func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool, options ...parquet.FileOption) error {
 	var r io.ReaderAt
 	var fileSize int64
 	switch {
@@ -288,7 +332,7 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
 		}
 	}
 	var err error
-	h.file, err = parquet.OpenFile(r, fileSize, parquetLoadFileOptions(param)...)
+	h.file, err = parquet.OpenFile(r, fileSize, append(options, parquetLoadFileOptions(param)...)...)
 	return moerr.ConvertGoError(param.Ctx, err)
 }
 
@@ -436,6 +480,10 @@ func (h *ParquetHandler) findColumnIgnoreCase(ctx context.Context, name string) 
 }
 
 func (h *ParquetHandler) prepare(param *ExternalParam) error {
+	return h.prepareColumns(param, false)
+}
+
+func (h *ParquetHandler) prepareColumns(param *ExternalParam, schemaOnly bool) error {
 	isLoad := param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
 	h.timeAssignment = isLoad
 	if h.rowGroup == nil && h.file != nil {
@@ -586,6 +634,9 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 		}
 	}
 
+	if schemaOnly {
+		return nil
+	}
 	if !h.hasPhysicalCol {
 		h.rowCountOnly = true
 	}
