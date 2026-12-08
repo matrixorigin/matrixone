@@ -510,3 +510,14 @@ func TestStageFilesOfNamedServiceLeaveItOpen(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, shared.closed)
 }
+
+func TestHiveStageRejectsAmbiguousDirectoryBeforeNormalization(t *testing.T) {
+	for _, raw := range []string{
+		"stage://base/../elsewhere", "stage://base/%2e%2e/other", "stage://base/%252e%252e/other",
+		"stage://base/a%2fb", "stage://u@base/sub", "stage://base/sub#x", "stage://base/sub?", "stage://base/a%5cb",
+	} {
+		_, err := ResolveHiveStage(raw, nil)
+		require.Error(t, err, raw)
+		require.NotContains(t, err.Error(), "initialized process", raw)
+	}
+}
