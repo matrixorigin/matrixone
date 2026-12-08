@@ -843,6 +843,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("publication revoked before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		// The create is parked between classification and its first
 		// admission lock, so the revoke (which takes the SNAPSHOT gate FOR
@@ -923,6 +926,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("publication retargeted before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		// Parked between classification and the first admission lock (the
 		// retarget's gate FOR UPDATE is free to commit), the resumed
@@ -994,6 +1000,9 @@ func runIssue30949PublicationSnapshotLifecycle(t *testing.T, c embed.Cluster) {
 	})
 
 	t.Run("alias replaced by another publication before the first admission lock fails closed", func(t *testing.T) {
+		if testing.Short() {
+			t.Skip("alternate admission trigger retained in full mode")
+		}
 		usage0 := f.pubSnapshotUsage()
 		pacer := newAdmissionPacer(t, f.i30949IdentityLabel(), false)
 		create := startAsync(t, f, f.sub, "create snapshot sn_al3 for table "+i30949SubDB+" t")

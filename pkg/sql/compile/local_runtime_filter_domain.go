@@ -134,6 +134,7 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			if domain == nil || peak > runtimefilter.LocalDomainQueryCap-reserved {
 				continue
 			}
+			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
 			reserved += peak
 			c.localRuntimeDomains = append(c.localRuntimeDomains, domain)
 			for i, source := range sources {

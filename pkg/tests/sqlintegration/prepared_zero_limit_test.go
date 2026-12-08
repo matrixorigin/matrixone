@@ -53,7 +53,11 @@ func TestPreparedZeroLimitReuse(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return n
 		}
-		for round := 0; round < 2; round++ {
+		rounds := 2
+		if testing.Short() {
+			rounds = 1
+		}
+		for round := 0; round < rounds; round++ {
 			exec("create database prepared_zero_limit")
 			exec("use prepared_zero_limit")
 			exec("create table t(k int primary key,v int)")
