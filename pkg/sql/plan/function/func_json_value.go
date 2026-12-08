@@ -926,15 +926,31 @@ func jsonValueExpandShortYear(s string) string {
 }
 
 func parseJSONValueTime(e jsonValueExtracted, target types.Type) (types.Time, error) {
-	s, err := jsonValueTemporalText(e)
-	if err != nil {
-		return 0, err
+	s := strings.TrimSpace(e.text)
+	switch e.value.Type {
+	case bytejson.TpCodeTime:
+		return parseJSONValueTimeText(s, target)
+	case bytejson.TpCodeString:
+	default:
+		return 0, moerr.NewInvalidInputNoCtx("JSON_VALUE TIME conversion requires a JSON string or TIME scalar")
 	}
+
 	if wall, _, ok := jsonValueDatetimeOffset(s); ok {
 		s = wall
 	}
-	// Extracted JSON strings use MySQL's strict-colon TIME conversion.
-	if e.value.Type == bytejson.TpCodeString && !strings.ContainsRune(s, ':') {
+	// MySQL accepts an empty fractional field in textual TIME inputs.
+	whole, fraction, hasFraction := strings.Cut(s, ".")
+	if hasFraction && fraction == "" {
+		s = whole
+	}
+	compactDatetime := (len(whole) == 12 || len(whole) == 14) && strings.Trim(whole, "0123456789") == ""
+	if compactDatetime || (len(whole) >= 12 && strings.ContainsAny(whole, " T")) {
+		if wall, err := jsonValueDatetime(s, target.Scale, false, false); err == nil {
+			return jsonValueWallClock(wall), nil
+		}
+	}
+	// The strict-colon rule applies to durations, after the datetime attempt.
+	if !strings.ContainsRune(s, ':') {
 		return 0, moerr.NewTruncatedWrongValue(moerr.Context(), "time", s)
 	}
 	return parseJSONValueTimeText(s, target)
@@ -1258,12 +1274,16 @@ func jsonValueCalendarDefault(ctx context.Context, wall types.Datetime, text str
 	if target.Oid == types.T_datetime {
 		return wall, nil
 	}
+	return jsonValueWallClock(wall), nil
+}
+
+func jsonValueWallClock(wall types.Datetime) types.Time {
 	const microsPerDay = types.SecsPerDay * types.MicroSecsPerSec
 	clock := int64(wall) % microsPerDay
 	if clock < 0 {
 		clock += microsPerDay
 	}
-	return types.Time(clock), nil
+	return types.Time(clock)
 }
 
 func jsonValueDefaultTimeZone(proc *process.Process) *time.Location {

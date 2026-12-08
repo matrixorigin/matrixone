@@ -192,6 +192,39 @@ func TestJSONValueTimeExtractionRequiresColon(t *testing.T) {
 	require.Equal(t, "12:34:56.000", value.(types.Time).String2(target.Scale))
 }
 
+func TestJSONValueTimeExtractionTextAndNativeScalars(t *testing.T) {
+	target := types.New(types.T_time, 0, 3)
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{`"20240102123456"`, "12:34:56.000"},
+		{`"240102123456.1239"`, "12:34:56.123"},
+		{`"12:34:56."`, "12:34:56.000"},
+		{`"-12:34:56."`, "-12:34:56.000"},
+		{`"1 12:34:56"`, "36:34:56.000"},
+		{`"` + time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02") + ` 12:34:56"`, "12:34:56.000"},
+	} {
+		got, err := parseJSONValueTime(jsonValueTestExtracted(t, tc.input), target)
+		if assert.NoError(t, err, tc.input) {
+			assert.Equal(t, tc.want, got.String2(target.Scale), tc.input)
+		}
+	}
+	for _, input := range []string{`"20241302123456"`, `"12:34:56.123."`} {
+		_, err := parseJSONValueTime(jsonValueTestExtracted(t, input), target)
+		assert.Error(t, err, input)
+	}
+	for _, code := range []bytejson.TpCode{bytejson.TpCodeDate, bytejson.TpCodeDatetime} {
+		value := newTypedByteJson(code, "2024-01-02 12:34:56")
+		_, err := parseJSONValueTime(jsonValueExtracted{value: value, text: "2024-01-02 12:34:56"}, target)
+		assert.Error(t, err, code)
+	}
+	value := newTypedByteJson(bytejson.TpCodeTime, "12:34:56.123456")
+	got, err := parseJSONValueTime(jsonValueExtracted{value: value, text: "12:34:56.123456"}, target)
+	require.NoError(t, err)
+	assert.Equal(t, "12:34:56.123", got.String2(target.Scale))
+}
+
 func TestJSONValueMySQLTemporalAndDecimalBounds(t *testing.T) {
 	timeType := types.New(types.T_time, 0, 6)
 	for _, input := range []string{`"900:00:00"`, `"-838:59:59.000001"`} {
