@@ -28,10 +28,10 @@ import (
 // query has, and finishes AVG from their results when it outputs its groups.
 //
 // COUNT(x) is the rows of a group less those where x is NULL. Where it runs
-// two or more counts, COUNT(*) or COUNT over different arguments, the
-// operator counts the rows once, and for each COUNT(x) only the rows where x
-// is NULL (AggIdOfCountNullRows), which costs nothing for a batch of x with
-// no NULLs.
+// two or more counts, COUNT(*) or COUNT over different arguments declared NOT
+// NULL, the operator counts the rows once, and for each such COUNT(x) only
+// the rows where x is NULL (AggIdOfCountNullRows), which costs nothing for a
+// batch of x with no NULLs.
 //
 // Every operator of a query derives its GroupAggregates from the same list,
 // so a partial state means the same on both sides of a merge, a spill or a
@@ -131,6 +131,13 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 // only the rows where x is NULL, instead of every row once per count. It
 // reports whether it did. The count of rows does not depend on the values
 // of an argument, so it can use any evaluation, repeatable or not.
+//
+// Only a COUNT(x) whose argument is declared NOT NULL takes part. Counting
+// the NULL rows costs a step per NULL row, where COUNT(x) costs a step per
+// non-NULL row, so a mostly NULL argument would make the shared count
+// slower. A NULL counter still counts every NULL it is given, so a
+// declaration that does not hold, as on the outer side of a join, costs time
+// but not correctness.
 func (p *GroupAggregates) shareCounts() bool {
 	rows, counts := -1, 0
 	for i := range p.Run {
@@ -138,7 +145,7 @@ func (p *GroupAggregates) shareCounts() bool {
 		case agg.extraConfig != nil || agg.isDistinct:
 		case agg.aggID == AggIdOfCountStar && rows < 0:
 			rows = i
-		case agg.aggID == AggIdOfCountColumn && len(agg.argExpressions) == 1:
+		case sharesCount(agg):
 			counts++
 		}
 	}
@@ -146,7 +153,7 @@ func (p *GroupAggregates) shareCounts() bool {
 		return false
 	}
 	for i := range p.Run {
-		if agg := &p.Run[i]; agg.aggID == AggIdOfCountColumn && agg.extraConfig == nil && !agg.isDistinct && len(agg.argExpressions) == 1 {
+		if agg := &p.Run[i]; sharesCount(agg) {
 			if rows < 0 {
 				// COUNT(*) over the first COUNT's argument, which uses that
 				// COUNT's evaluation of it.
@@ -159,6 +166,13 @@ func (p *GroupAggregates) shareCounts() bool {
 	}
 	p.rows = rows
 	return true
+}
+
+// sharesCount reports whether agg is a COUNT(x) that shareCounts turns into a
+// count of the rows where x is NULL: one argument, declared NOT NULL.
+func sharesCount(agg *AggFuncExecExpression) bool {
+	return agg.aggID == AggIdOfCountColumn && agg.extraConfig == nil && !agg.isDistinct &&
+		len(agg.argExpressions) == 1 && agg.argExpressions[0] != nil && agg.argExpressions[0].Typ.NotNullable
 }
 
 // sumOrCount returns the aggregate of Run that is the SUM or COUNT aggID over

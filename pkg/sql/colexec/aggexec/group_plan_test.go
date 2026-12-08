@@ -36,6 +36,15 @@ func groupPlanColumn(pos int, typ types.Type) []*plan.Expr {
 	}}
 }
 
+// groupPlanNotNull declares an argument NOT NULL, as a plan does for a NOT
+// NULL column. Only such counts share a count of rows.
+func groupPlanNotNull(args []*plan.Expr) []*plan.Expr {
+	for _, arg := range args {
+		arg.Typ.NotNullable = true
+	}
+	return args
+}
+
 // groupPlanRepeatable treats an argument in a column from 8 up as one that is
 // not repeatable, such as rand().
 func groupPlanRepeatable(expr *plan.Expr) bool {
@@ -75,7 +84,9 @@ func groupPlanNames(aggs []AggFuncExecExpression) string {
 // TestPlanGroupAggregates: what the operator runs for a list, and that the
 // results of the run, turned into outputs, are what running the list itself
 // returns, vector for vector. The columns are 0: DECIMAL(15,2) with NULLs,
-// 1: DECIMAL(15,2), 2: INT with NULLs, 3: DOUBLE, 4: DECIMAL(18,2).
+// 1: DECIMAL(15,2), 2: INT with NULLs, 3: DOUBLE, 4: DECIMAL(18,2), and 5:
+// DECIMAL(15,2) with NULLs though declared NOT NULL, as the outer side of a
+// join can be. Columns 1, 3, 4 and 5 are declared NOT NULL.
 func TestPlanGroupAggregates(t *testing.T) {
 	columns := []avgFromSumArg{
 		avgFromSumDecimalArg(types.T_decimal64, 15, 2),
@@ -83,19 +94,25 @@ func TestPlanGroupAggregates(t *testing.T) {
 		{typ: types.T_int32.ToType(), value: func(rng *rand.Rand) any { return int64(rng.Intn(2001) - 1000) }},
 		{typ: types.T_float64.ToType(), value: func(rng *rand.Rand) any { return float64(rng.Intn(1<<20)) / 4 }},
 		avgFromSumDecimalArg(types.T_decimal64, 18, 2),
+		avgFromSumDecimalArg(types.T_decimal64, 15, 2),
 	}
 	agg := func(id int64, column int) AggFuncExecExpression {
-		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, columns[column].typ), nil)
+		args := groupPlanColumn(column, columns[column].typ)
+		if column != 0 && column != 2 {
+			args = groupPlanNotNull(args)
+		}
+		return MakeAggFunctionExpression(id, false, args, nil)
 	}
 	distinct := MakeAggFunctionExpression(AggIdOfCountColumn, true, groupPlanColumn(1, columns[1].typ), nil)
 	executeShort := map[string]bool{
-		"sum, avg and count of one column":       true,
-		"avg before its sum":                     true,
-		"two columns and other aggregates":       true,
-		"avg alone of an int and a wide decimal": true,
-		"avg beside the wider sum":               true,
-		"counts of two columns":                  true,
-		"count star and a count":                 true,
+		"sum, avg and count of one column":                      true,
+		"avg before its sum":                                    true,
+		"two columns and other aggregates":                      true,
+		"avg alone of an int and a wide decimal":                true,
+		"avg beside the wider sum":                              true,
+		"counts of two columns":                                 true,
+		"count star and a count":                                true,
+		"counts of a column declared not null that holds nulls": true,
 	}
 	for _, tc := range []struct {
 		name string
@@ -109,23 +126,32 @@ func TestPlanGroupAggregates(t *testing.T) {
 		{"the same sum twice beside its avg", []AggFuncExecExpression{agg(AggIdOfSum, 1), agg(AggIdOfSum, 1), agg(AggIdOfAvg, 1)}, "sum(1) count(1)"},
 		{"two columns and other aggregates", []AggFuncExecExpression{
 			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
-		}, "min(0) sum(0) nulls(0) starcount(1) sum(1) nulls(1) max(3) sum(3) nulls(3)"},
+		}, "min(0) sum(0) count(0) starcount(1) sum(1) nulls(1) max(3) sum(3) nulls(3)"},
 		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
 		// SUM over INT runs on a count-free executor, though in Decimal128
 		// where AVG keeps an int64. SUM over DECIMAL(18,2) is a Decimal256
 		// on the executor AVG has, which keeps a count of its own.
 		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) avg(4)"},
-		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) nulls(2) sum(4) nulls(4) starcount(2)"},
+		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
 		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
 		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
-		// Two or more counts share one count of rows; one count runs alone.
-		{"one count", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0)}, "count(0)"},
-		{"one count beside a sum", []AggFuncExecExpression{agg(AggIdOfSum, 2), agg(AggIdOfCountColumn, 2)}, "sum(2) count(2)"},
-		{"counts of two columns", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 2)}, "nulls(0) nulls(2) starcount(0)"},
-		{"count star and a count", []AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0)}, "starcount(1) nulls(0)"},
+		// Two or more counts share one count of rows; one count runs alone,
+		// and so does a count of an argument that may be NULL.
+		{"one count", []AggFuncExecExpression{agg(AggIdOfCountColumn, 1)}, "count(1)"},
+		{"one count beside a sum", []AggFuncExecExpression{agg(AggIdOfSum, 3), agg(AggIdOfCountColumn, 3)}, "sum(3) count(3)"},
+		{"counts of two columns", []AggFuncExecExpression{agg(AggIdOfCountColumn, 1), agg(AggIdOfCountColumn, 3)}, "nulls(1) nulls(3) starcount(1)"},
+		{"counts of two nullable columns", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 2)}, "count(0) count(2)"},
+		{"count star and a count", []AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 3)}, "starcount(1) nulls(3)"},
+		{"count star and a count of a nullable column", []AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0)}, "starcount(1) count(0)"},
+		{"counts of a nullable and a not null column", []AggFuncExecExpression{
+			agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 1), agg(AggIdOfCountColumn, 3),
+		}, "count(0) nulls(1) nulls(3) starcount(1)"},
 		{"count star twice and a count twice", []AggFuncExecExpression{
-			agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0), agg(AggIdOfCountStar, 3), agg(AggIdOfCountColumn, 0),
-		}, "starcount(1) nulls(0) starcount(3)"},
+			agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 3), agg(AggIdOfCountStar, 3), agg(AggIdOfCountColumn, 3),
+		}, "starcount(1) nulls(3) starcount(3)"},
+		{"counts of a column declared not null that holds nulls", []AggFuncExecExpression{
+			agg(AggIdOfCountColumn, 5), agg(AggIdOfCountColumn, 1),
+		}, "nulls(5) nulls(1) starcount(5)"},
 		{"counts of columns without nulls and an avg", []AggFuncExecExpression{
 			agg(AggIdOfCountColumn, 1), agg(AggIdOfAvg, 3), agg(AggIdOfCountColumn, 3), agg(AggIdOfMax, 1),
 		}, "nulls(1) sum(3) nulls(3) max(1) starcount(1)"},
@@ -157,7 +183,7 @@ func TestPlanGroupAggregates(t *testing.T) {
 			for c, column := range columns {
 				inputs[c] = vector.NewVec(column.typ, mp)
 				for i := 0; i < rows; i++ {
-					isNull := c == 0 && (ids[i] == 3 || rng.Intn(5) == 0) || c == 2 && rng.Intn(7) == 0
+					isNull := (c == 0 || c == 5) && (ids[i] == 3 || rng.Intn(5) == 0) || c == 2 && rng.Intn(7) == 0
 					appendAvgFromSumValue(t, inputs[c], column.typ, column.value(rng), isNull, mp)
 				}
 			}
@@ -202,7 +228,8 @@ func TestPlanGroupAggregates(t *testing.T) {
 // not repeatable, such as rand(), is evaluated for each aggregate of the
 // query that has it, as the query asks, and a SUM or COUNT of the query over
 // it is not the one an AVG runs. The SUM and the COUNT of an AVG share the
-// AVG's own evaluation. Columns 8 and 9 are not repeatable, 3 is.
+// AVG's own evaluation. Columns 8 and 9 are not repeatable, 3 is. Every
+// argument is declared NOT NULL, so counts share a count of rows.
 func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
 	double := types.T_float64.ToType()
 	wide := types.New(types.T_decimal64, 18, 2)
@@ -211,7 +238,7 @@ func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
 		if column == 8 {
 			typ = wide
 		}
-		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+		return MakeAggFunctionExpression(id, false, groupPlanNotNull(groupPlanColumn(column, typ)), nil)
 	}
 	for _, tc := range []struct {
 		name    string
@@ -345,11 +372,13 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 // the value of blocks summed from their metadata. With counts shared, the
 // values the plan gives the count of rows and the NULL counts must make each
 // COUNT the rows it scanned plus its value, with and without a COUNT(*) in
-// the query. One group; column 0 has NULLs, column 1 none.
+// the query. One group; column 0 has NULLs, column 1 none. Both are
+// declared NOT NULL, so their counts are shared; column 0 holds NULLs anyway,
+// as the outer side of a join can.
 func TestRunPartialsOfSharedCounts(t *testing.T) {
 	typ := types.New(types.T_decimal64, 15, 2)
 	agg := func(id int64, column int) AggFuncExecExpression {
-		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+		return MakeAggFunctionExpression(id, false, groupPlanNotNull(groupPlanColumn(column, typ)), nil)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -423,8 +452,9 @@ func TestRunPartialsOfSharedCounts(t *testing.T) {
 // partial result, and a shared COUNT without one would be counted wrong.
 func TestRunPartialsRejectsWhatItCannotMap(t *testing.T) {
 	typ := types.New(types.T_decimal64, 15, 2)
+	// Declared NOT NULL, so the counts below are shared.
 	agg := func(id int64, column int) AggFuncExecExpression {
-		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+		return MakeAggFunctionExpression(id, false, groupPlanNotNull(groupPlanColumn(column, typ)), nil)
 	}
 	plan := PlanGroupAggregates([]AggFuncExecExpression{agg(AggIdOfAvg, 0)}, groupPlanRepeatable)
 	_, err := plan.RunPartials([]any{int64(1)})

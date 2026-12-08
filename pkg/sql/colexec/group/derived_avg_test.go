@@ -54,7 +54,17 @@ func derivedAvgInput(t *testing.T, proc *process.Process, first, rows int) *batc
 }
 
 func derivedAvgAgg(id int64, pos int32) aggexec.AggFuncExecExpression {
-	return aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{colExprWithType(pos, derivedAvgDecimal)}, nil)
+	return derivedAvgAggOf(id, pos, pos == 1)
+}
+
+// derivedAvgAggOf is an aggregate over column pos, whose argument is
+// declared NOT NULL when notNull is set. Column 1 holds no NULLs, so
+// derivedAvgAgg declares it NOT NULL; declaring column 2 NOT NULL describes
+// a column that holds NULLs anyway, as the outer side of a join can.
+func derivedAvgAggOf(id int64, pos int32, notNull bool) aggexec.AggFuncExecExpression {
+	arg := colExprWithType(pos, derivedAvgDecimal)
+	arg.Typ.NotNullable = notNull
+	return aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{arg}, nil)
 }
 
 // derivedAvgRows renders the output rows, sorted, as text: one string per
@@ -87,11 +97,12 @@ func derivedAvgRows(t *testing.T, batches []*batch.Batch, columns int) []string 
 }
 
 // TestGroupDerivesAvgFromSumAndCount: the operator runs SUM and COUNT once
-// for a column and finishes AVG from them, and runs two or more counts as
-// one count of rows and the NULL rows of each column. Its output must be the
-// output of running the query's aggregates as they are, which a DISTINCT
-// aggregate in the list makes it do: with and without GROUP BY, in one stage
-// and through partial states into a merge. Column 2 has NULLs, column 1 none.
+// for a column and finishes AVG from them, and runs two or more counts of
+// arguments declared NOT NULL as one count of rows and the NULL rows of each
+// column. Its output must be the output of running the query's aggregates as
+// they are, which a DISTINCT aggregate in the list makes it do: with and
+// without GROUP BY, in one stage and through partial states into a merge.
+// Column 2 has NULLs, column 1 none and is declared NOT NULL.
 func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 	avgs := []aggexec.AggFuncExecExpression{
 		derivedAvgAgg(aggexec.AggIdOfAvg, 2),
@@ -106,14 +117,21 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		query []aggexec.AggFuncExecExpression
 		run   int
 	}{
-		// The counts of the AVGs share a count of rows the operator adds.
-		{"avgs", avgs, 6},
-		// The query's COUNT(*) is the count of rows.
+		// One count of a column declared NOT NULL: nothing to share.
+		{"avgs", avgs, 5},
+		// The query's COUNT(*) is the count of rows for the count of column
+		// 1; column 2 may be NULL and keeps its COUNT.
 		{"avgs and counts", append(append([]aggexec.AggFuncExecExpression{}, avgs...),
 			derivedAvgAgg(aggexec.AggIdOfCountStar, 1), derivedAvgAgg(aggexec.AggIdOfCountColumn, 1)), 6},
 		{"counts", []aggexec.AggFuncExecExpression{
 			derivedAvgAgg(aggexec.AggIdOfCountColumn, 2), derivedAvgAgg(aggexec.AggIdOfCountStar, 2), derivedAvgAgg(aggexec.AggIdOfCountColumn, 1),
 		}, 3},
+		// Column 2 declared NOT NULL though it holds NULLs: both counts of
+		// the AVGs count NULL rows beside a count of rows the operator adds,
+		// and the results still count the NULLs.
+		{"avgs of a column declared not null that holds nulls", []aggexec.AggFuncExecExpression{
+			derivedAvgAggOf(aggexec.AggIdOfAvg, 2, true), derivedAvgAggOf(aggexec.AggIdOfCountColumn, 2, true), derivedAvgAgg(aggexec.AggIdOfAvg, 1),
+		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkGroupDerivesAggregates(t, tc.query, tc.run)
@@ -223,7 +241,10 @@ func TestGroupEvaluatesArgumentsThatAreNotRepeatableApart(t *testing.T) {
 			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: f.GetEncodedOverloadID(), ObjName: "rand"}}},
 		}
 	}
+	// Every argument is declared NOT NULL, so the two COUNTs share a count of
+	// rows: rand() never returns NULL, and column 0 holds none.
 	agg := func(id int64, arg *plan.Expr) aggexec.AggFuncExecExpression {
+		arg.Typ.NotNullable = true
 		return aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{arg}, nil)
 	}
 	query := []aggexec.AggFuncExecExpression{

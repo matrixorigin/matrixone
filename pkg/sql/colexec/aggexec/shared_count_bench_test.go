@@ -25,7 +25,7 @@ import (
 )
 
 // BenchmarkSharedCountFill measures, per input row, what a group operator
-// runs for two lists over three DECIMAL(15,2) columns:
+// runs for two lists over three DECIMAL(15,2) columns declared NOT NULL:
 //   - "avgs": COUNT(*) and SUM(x), AVG(x) of each column, whose AVGs are
 //     finished from SUM(x) and COUNT(x);
 //   - "counts": COUNT(*) and COUNT(x) of each column.
@@ -33,13 +33,14 @@ import (
 // "shared" is the run the operator now makes (PlanGroupAggregates): one
 // count of rows, and for each column only its NULL rows. "unshared" is the
 // same run with each COUNT(x) counting its rows itself, as before. Fills are
-// of hashmap.UnitLimit rows over groups in a random order; "plain" columns
-// have no NULLs, "nullable" ones a NULL every 17th row.
+// of hashmap.UnitLimit rows over groups in a random order. A count of a
+// column that may be NULL is not shared, so it runs as before and is not
+// measured here.
 func BenchmarkSharedCountFill(b *testing.B) {
 	const rows, columns = 8192, 3
 	typ := types.New(types.T_decimal64, 15, 2)
 	agg := func(id int64, column int) AggFuncExecExpression {
-		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+		return MakeAggFunctionExpression(id, false, groupPlanNotNull(groupPlanColumn(column, typ)), nil)
 	}
 	lists := []struct {
 		name string
@@ -64,23 +65,21 @@ func BenchmarkSharedCountFill(b *testing.B) {
 				unshared[i].aggID = AggIdOfCountColumn
 			}
 		}
-		for _, mode := range []string{"plain", "nullable"} {
-			for _, groups := range []int{1, 4, 256, 8192} {
-				for _, kind := range []struct {
-					name string
-					run  []AggFuncExecExpression
-				}{{"shared", shared}, {"unshared", unshared}} {
-					name := fmt.Sprintf("%s/%s/groups=%d/%s", list.name, mode, groups, kind.name)
-					b.Run(name, func(b *testing.B) {
-						benchmarkRunFill(b, kind.run, typ, columns, rows, groups, mode == "nullable")
-					})
-				}
+		for _, groups := range []int{1, 4, 256, 8192} {
+			for _, kind := range []struct {
+				name string
+				run  []AggFuncExecExpression
+			}{{"shared", shared}, {"unshared", unshared}} {
+				name := fmt.Sprintf("%s/groups=%d/%s", list.name, groups, kind.name)
+				b.Run(name, func(b *testing.B) {
+					benchmarkRunFill(b, kind.run, typ, columns, rows, groups)
+				})
 			}
 		}
 	}
 }
 
-func benchmarkRunFill(b *testing.B, run []AggFuncExecExpression, typ types.Type, columns, rows, groups int, nullable bool) {
+func benchmarkRunFill(b *testing.B, run []AggFuncExecExpression, typ types.Type, columns, rows, groups int) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	inputs := make([]*vector.Vector, columns)
@@ -88,7 +87,7 @@ func benchmarkRunFill(b *testing.B, run []AggFuncExecExpression, typ types.Type,
 		inputs[c] = vector.NewVec(typ, mp)
 		defer inputs[c].Free(mp)
 		for row := range rows {
-			if err := vector.AppendFixed(inputs[c], types.Decimal64(row%1000+c), nullable && (row+c)%17 == 0, mp); err != nil {
+			if err := vector.AppendFixed(inputs[c], types.Decimal64(row%1000+c), false, mp); err != nil {
 				b.Fatal(err)
 			}
 		}
