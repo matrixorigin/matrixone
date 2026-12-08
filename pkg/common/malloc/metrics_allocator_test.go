@@ -34,27 +34,49 @@ type blockingGauge struct {
 	mu      sync.Mutex
 	started chan struct{}
 	release chan struct{}
+	applied chan struct{}
 }
 
-func (g *blockingGauge) blockNextAdd() (<-chan struct{}, func()) {
+func (g *blockingGauge) blockNextAdd(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.started = make(chan struct{})
 	g.release = make(chan struct{})
-	release := g.release
-	return g.started, func() { close(release) }
+	g.applied = make(chan struct{})
+	release, applied := g.release, g.applied
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	return g.started, func() {
+		t.Helper()
+		unblock()
+		waitForGaugeSignal(t, applied, "apply")
+	}
 }
 
 func (g *blockingGauge) Add(v float64) {
 	g.mu.Lock()
-	started, release := g.started, g.release
-	g.started, g.release = nil, nil
+	started, release, applied := g.started, g.release, g.applied
+	g.started, g.release, g.applied = nil, nil, nil
 	g.mu.Unlock()
 	if started != nil {
 		close(started)
 		<-release
 	}
 	g.Gauge.Add(v)
+	if applied != nil {
+		close(applied)
+	}
+}
+
+func waitForGaugeSignal(t *testing.T, signal <-chan struct{}, phase string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for gauge Add to %s", phase)
+	}
 }
 
 func TestMetricsAllocator(t *testing.T) {
@@ -89,10 +111,10 @@ func TestMetricsAllocatorRefreshRearmsAfterAllocateDuringPublish(t *testing.T) {
 	gauge := &blockingGauge{Gauge: base}
 	allocator := NewMetricsAllocator(fixedRequestTestAllocator{}, nil, gauge, nil, nil, nil)
 
-	started, release := gauge.blockNextAdd()
+	started, release := gauge.blockNextAdd(t)
 	_, first, err := allocator.Allocate(100, NoHints)
 	requireNoError(t, err)
-	<-started
+	waitForGaugeSignal(t, started, "start")
 	_, second, err := allocator.Allocate(100, NoHints)
 	requireNoError(t, err)
 	release()
@@ -108,19 +130,15 @@ func TestMetricsAllocatorRefreshRearmsAfterReleaseDuringPublish(t *testing.T) {
 	gauge := &blockingGauge{Gauge: base}
 	allocator := NewMetricsAllocator(fixedRequestTestAllocator{}, nil, gauge, nil, nil, nil)
 
-	_, first, err := allocator.Allocate(100, NoHints)
+	started, release := gauge.blockNextAdd(t)
+	_, deallocator, err := allocator.Allocate(100, NoHints)
 	requireNoError(t, err)
-	assertGaugeValue(t, base, 100)
-
-	started, release := gauge.blockNextAdd()
-	_, second, err := allocator.Allocate(100, NoHints)
-	requireNoError(t, err)
-	<-started
-	first.Deallocate()
+	waitForGaugeSignal(t, started, "start")
+	deallocator.Deallocate()
 	release()
 
-	assertGaugeValue(t, base, 100)
-	second.Deallocate()
+	// The allocation is now published. Only the rearmed refresh can return
+	// the gauge to zero, and no later mutation can schedule that refresh.
 	assertGaugeValue(t, base, 0)
 }
 
