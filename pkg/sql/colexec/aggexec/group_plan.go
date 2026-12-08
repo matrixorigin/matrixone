@@ -85,17 +85,24 @@ type groupOutput struct {
 func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Expr) bool) GroupAggregates {
 	asIs := GroupAggregates{Run: aggs}
 	shared := make([]bool, len(aggs))
-	derives := false
+	derives, counts, countStar := false, 0, false
 	for i := range aggs {
-		if aggs[i].isDistinct {
+		agg := &aggs[i]
+		if agg.isDistinct {
 			return asIs
 		}
-		shared[i] = repeatableArguments(aggs[i].argExpressions, repeatable)
+		shared[i] = repeatableArguments(agg.argExpressions, repeatable)
 		derives = derives || avgFromSumOf(aggs, i, shared[i])
+		switch {
+		case sharesCount(agg):
+			counts++
+		case agg.aggID == AggIdOfCountStar && agg.extraConfig == nil:
+			countStar = true
+		}
 	}
 	// Without a derived AVG, the run has no count the list lacks, so counts
 	// that cannot share in the list cannot share in the run either.
-	if !derives && !countsShare(aggs) {
+	if !derives && counts < 2 && (counts == 0 || !countStar) {
 		return asIs
 	}
 	derived := GroupAggregates{

@@ -123,6 +123,9 @@ type countColumnExec struct {
 	// (AggIdOfCountNullRows): a COUNT(x) is then the rows of its group less
 	// those, and a column without NULLs costs nothing per row.
 	nullRows bool
+	// plain is neither DISTINCT nor nullRows, so a fill of a plain COUNT(x)
+	// tests one flag before it counts, as it did before nullRows.
+	plain bool
 }
 
 func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
@@ -130,15 +133,30 @@ func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vec
 }
 
 func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.bulkFillDistinctArgs(groupIndex, vectors)
-	}
-	// Every row goes to one group, so the count is the rows that are not NULL.
-	// A constant's rows are all NULL or all not; its bitmap says nothing.
-	// SetLength shortens a vector and leaves the NULLs of the rows it drops in
-	// the bitmap, so only the NULLs of the rows the vector still has count.
-	// A bitmap without NULLs is not read.
 	vec := vectors[0]
+	rows := 0
+	if exec.plain {
+		// Every row goes to one group, so the count is its rows that are
+		// not NULL.
+		rows = bulkNonNullRows(vec)
+	} else if exec.IsDistinct() {
+		return exec.bulkFillDistinctArgs(groupIndex, vectors)
+	} else {
+		// nullRows
+		rows = vec.Length() - bulkNonNullRows(vec)
+	}
+	x, y := exec.getXY(uint64(groupIndex))
+	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
+	vals[y] += int64(rows)
+	return nil
+}
+
+// bulkNonNullRows is the number of rows of vec that are not NULL.
+// A constant's rows are all NULL or all not; its bitmap says nothing.
+// SetLength shortens a vector and leaves the NULLs of the rows it drops in
+// the bitmap, so only the NULLs of the rows the vector still has count.
+// A bitmap without NULLs is not read.
+func bulkNonNullRows(vec *vector.Vector) int {
 	rows := vec.Length()
 	switch {
 	case vec.IsConstNull():
@@ -147,18 +165,16 @@ func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) 
 	case vec.HasNull():
 		rows -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
-	if exec.nullRows {
-		rows = vec.Length() - rows
-	}
-	x, y := exec.getXY(uint64(groupIndex))
-	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += int64(rows)
-	return nil
+	return rows
 }
 
 func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.IsDistinct() {
-		return exec.batchFillArgs(offset, groups, vectors, true)
+	if !exec.plain {
+		if exec.IsDistinct() {
+			return exec.batchFillArgs(offset, groups, vectors, true)
+		}
+		exec.batchFillNullRows(offset, groups, vectors[0])
+		return nil
 	}
 
 	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
@@ -166,14 +182,6 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	// none, whatever its bitmap holds.
 	vec := vectors[0]
 	switch {
-	case exec.nullRows:
-		switch {
-		case vec.IsConstNull():
-			exec.countRows(groups)
-		case vec.IsConst() || !vec.HasNull():
-		default:
-			exec.countNullRows(groups, offset, vec.GetNulls().GetBitmap())
-		}
 	case vec.IsConstNull():
 	case vec.IsConst() || !vec.HasNull():
 		exec.countRows(groups)
@@ -183,12 +191,24 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	return nil
 }
 
+// batchFillNullRows is BatchFill of a count of NULL rows: a batch without
+// NULLs adds nothing.
+func (exec *countColumnExec) batchFillNullRows(offset int, groups []uint64, vec *vector.Vector) {
+	switch {
+	case vec.IsConstNull():
+		exec.countRows(groups)
+	case vec.IsConst() || !vec.HasNull():
+	default:
+		exec.countNullRows(groups, offset, vec.GetNulls().GetBitmap())
+	}
+}
+
 // BatchFillCounted is BatchFill given the rows of each group: a batch with
 // no NULLs counts them as COUNT(*) does. A count of NULL rows never takes
 // them: BatchFill adds nothing for a batch without NULLs.
 func (exec *countColumnExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
 	vec := vectors[0]
-	if exec.nullRows || exec.IsDistinct() || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
+	if !exec.plain || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
 		return exec.BatchFill(offset, groups, vectors)
 	}
 	exec.addCounts(counts)
@@ -582,6 +602,7 @@ func newCountColumnExec(mp *mpool.MPool, aggID int64, isDistinct bool, params []
 	var exec countColumnExec
 	exec.mp = mp
 	exec.nullRows = aggID == AggIdOfCountNullRows
+	exec.plain = !isDistinct && !exec.nullRows
 	exec.aggInfo = aggInfo{
 		aggId:      aggID,
 		isDistinct: isDistinct,
