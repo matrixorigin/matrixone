@@ -28,6 +28,10 @@ select result,
 from generate_series(1, 50000) g;
 
 -- Read the three persisted key columns before the first competing lookup.
+-- Once the memory cache is full it admits a block only after it has been read
+-- more often than the block it would displace, so read them three times.
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 
 -- @regex("Index Table Scan on runs[.]ix_task",true)
@@ -78,6 +82,10 @@ select result,
 from generate_series(1, 50000) g;
 
 -- Read the three persisted key columns before the first competing lookup.
+-- Once the memory cache is full it admits a block only after it has been read
+-- more often than the block it would displace, so read them three times.
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 
 -- @regex("Index Table Scan on runs[.]ix_flow",true)

@@ -25,6 +25,12 @@ from generate_series(1, 50000) g;
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 ➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
 315518753  ¦  315518754  ¦  6256922
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
+315518753  ¦  315518754  ¦  6256922
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
+315518753  ¦  315518754  ¦  6256922
 explain select * from runs
 where workspace_id = 1 and workflow_id = 1 and task_id = 100010
 order by created_at, id limit 1;
@@ -100,6 +106,12 @@ when result = 6000 or mod(result * 79, 50000) < 37500 then 100010 else result + 
 case when result = 4 then 0 else mod(result * 173, 20003) + 1 end,
 repeat('x', 200)
 from generate_series(1, 50000) g;
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
+304999  ¦  304995  ¦  6565856251
+select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
+➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
+304999  ¦  304995  ¦  6565856251
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 ➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
 304999  ¦  304995  ¦  6565856251

@@ -277,4 +277,3 @@ func (tableScan *TableScan) prepareColumnUses() {
 	}
 	tableScan.ctr.columnUses = uses
 }
-
