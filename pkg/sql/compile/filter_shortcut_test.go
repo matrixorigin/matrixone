@@ -17,7 +17,9 @@ package compile
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/stretchr/testify/require"
 )
@@ -40,8 +42,16 @@ func newFilterShortcutTestOperator(opType vm.OpType, children ...vm.Operator) *f
 }
 
 func TestCanSkipFilterChildInput(t *testing.T) {
-	safeSource := func() vm.Operator {
-		return newFilterShortcutTestOperator(vm.TableFunction)
+	literal := func() *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+			Value: &plan.Literal_I64Val{I64Val: 1},
+		}}}
+	}
+	safeSource := func() *table_function.TableFunction {
+		return &table_function.TableFunction{
+			FuncName: "generate_series",
+			Args:     []*plan.Expr{literal(), literal()},
+		}
 	}
 	recursiveSource := func() vm.Operator {
 		return newFilterShortcutTestOperator(vm.MergeRecursive)
@@ -49,15 +59,25 @@ func TestCanSkipFilterChildInput(t *testing.T) {
 
 	require.False(t, canSkipFilterChildInput(nil))
 	require.True(t, canSkipFilterChildInput(safeSource()))
-	require.True(t, canSkipFilterChildInput(newFilterShortcutTestOperator(vm.Projection, safeSource())))
+	require.False(t, canSkipFilterChildInput(newFilterShortcutTestOperator(vm.Projection, safeSource())))
 	require.False(t, canSkipFilterChildInput(recursiveSource()))
 	require.False(t, canSkipFilterChildInput(newFilterShortcutTestOperator(vm.MergeCTE)))
 	require.False(t, canSkipFilterChildInput(newFilterShortcutTestOperator(vm.Merge)))
-
-	// Every leaf must be proven safe. In particular, a safe first child must
-	// not hide a recursive sibling in a multi-input operator.
 	require.False(t, canSkipFilterChildInput(newFilterShortcutTestOperator(
 		vm.Product, safeSource(), recursiveSource())))
-	require.True(t, canSkipFilterChildInput(newFilterShortcutTestOperator(
+	require.False(t, canSkipFilterChildInput(newFilterShortcutTestOperator(
 		vm.Product, safeSource(), safeSource())))
+
+	nonLiteralArg := safeSource()
+	nonLiteralArg.Args[0] = &plan.Expr{}
+	require.False(t, canSkipFilterChildInput(nonLiteralArg))
+	nonLiteralLimit := safeSource()
+	nonLiteralLimit.Limit = &plan.Expr{}
+	require.False(t, canSkipFilterChildInput(nonLiteralLimit))
+	otherFunction := safeSource()
+	otherFunction.FuncName = "unnest"
+	require.False(t, canSkipFilterChildInput(otherFunction))
+	withChild := safeSource()
+	withChild.AppendChild(safeSource())
+	require.False(t, canSkipFilterChildInput(withChild))
 }

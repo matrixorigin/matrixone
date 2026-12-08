@@ -120,3 +120,48 @@ SELECT n FROM r ORDER BY n`, falsePredicate)
 		}
 	})
 }
+
+func TestIssue33736FalseFilterPreservesTableFunctionArgumentEffects(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		db.SetMaxOpenConns(1)
+		defer db.Close()
+
+		_, err = db.ExecContext(ctx, "create database argument_effects")
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "use argument_effects")
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "create sequence argument_plan_seq start with 1")
+		require.NoError(t, err)
+		logical, err := testutils.QueryTextResult(ctx, db, `EXPLAIN SELECT COUNT(*) FROM UNNEST(CAST(CONCAT('[', CAST(NEXTVAL('argument_plan_seq') AS VARCHAR), ']') AS JSON)) n WHERE 1=0`)
+		require.NoError(t, err)
+		require.Contains(t, logical.Text, "Filter Cond: false", logical.Text)
+
+		for _, tc := range []struct {
+			name      string
+			sequence  string
+			predicate string
+		}{
+			{name: "nonliteral control", sequence: "argument_control_seq", predicate: "n.path is null"},
+			{name: "literal false", sequence: "argument_false_seq", predicate: "1=0"},
+			{name: "literal null", sequence: "argument_null_seq", predicate: "null"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err = db.ExecContext(ctx, "create sequence "+tc.sequence+" start with 1")
+				require.NoError(t, err)
+				query := fmt.Sprintf(`SELECT COUNT(*) FROM UNNEST(CAST(CONCAT('[', CAST(NEXTVAL('%s') AS VARCHAR), ']') AS JSON)) n WHERE %s`, tc.sequence, tc.predicate)
+				var count int
+				require.NoError(t, db.QueryRowContext(ctx, query).Scan(&count))
+				require.Zero(t, count)
+				var current string
+				require.NoError(t, db.QueryRowContext(ctx, "select currval('"+tc.sequence+"')").Scan(&current))
+				require.Equal(t, "1", current, "table-function argument must evaluate exactly once")
+			})
+		}
+	})
+}

@@ -86,6 +86,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
@@ -6044,35 +6045,21 @@ func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Sc
 	return c.compileProjection(node, ss)
 }
 
-// canSkipFilterChildInput reports whether the compiled input is transparent
-// and cannot carry recursive Last control batches. Opaque leaves, including
-// merge and remote boundaries, fail closed to the legacy child-pulling path.
+// canSkipFilterChildInput reports whether skipping input cannot drop recursive
+// control batches, expression effects, or diagnostics. Only a literal-argument
+// generate_series directly below the filter has that proof; every other shape
+// keeps the legacy child-pulling behavior.
 func canSkipFilterChildInput(root vm.Operator) bool {
-	if root == nil {
+	tableFunction, ok := root.(*table_function.TableFunction)
+	if !ok || tableFunction.FuncName != "generate_series" || len(tableFunction.Children) != 0 {
 		return false
 	}
-	pending := []vm.Operator{root}
-	for len(pending) > 0 {
-		op := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		if op == nil || op.GetOperatorBase() == nil {
+	for _, arg := range tableFunction.Args {
+		if arg == nil || arg.GetLit() == nil {
 			return false
 		}
-		if op.OpType() == vm.MergeRecursive || op.OpType() == vm.MergeCTE {
-			return false
-		}
-		children := op.GetOperatorBase().Children
-		if len(children) == 0 {
-			switch op.OpType() {
-			case vm.TableScan, vm.TableFunction, vm.ValueScan, vm.External, vm.MongoScan:
-				continue
-			default:
-				return false
-			}
-		}
-		pending = append(pending, children...)
 	}
-	return true
+	return tableFunction.Limit == nil || tableFunction.Limit.GetLit() != nil
 }
 
 func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
