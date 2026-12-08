@@ -998,7 +998,7 @@ func hashDiff(
 	// represent row versions and still require full destination comparison.
 	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
 	var mergeHashmapOptions []databranchutils.BranchHashmapOption
-	if buildSourceFirst {
+	if copt.merge && dagInfo.hasLCA() {
 		// Reconciliation and insert matching probe keys in batches. Use the
 		// same spill buckets on both sides to keep those probes local.
 		mergeHashmapOptions = append(mergeHashmapOptions, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets))
@@ -2339,13 +2339,13 @@ func diffDataHelper(
 			newHashmap databranchutils.BranchHashmap
 		)
 
-		if newHashmap, err = migrateAndCloseSourceHashmap(baseDataHashmap, keyIdxes, -1); err != nil {
+		if newHashmap, err = migrateAndCloseSourceHashmap(ctx, baseDataHashmap, keyIdxes, -1); err != nil {
 			return err
 		}
 		baseDataHashmap = newHashmap
 		migratedHashmaps = append(migratedHashmaps, baseDataHashmap)
 
-		if newHashmap, err = migrateAndCloseSourceHashmap(tarDataHashmap, keyIdxes, -1); err != nil {
+		if newHashmap, err = migrateAndCloseSourceHashmap(ctx, tarDataHashmap, keyIdxes, -1); err != nil {
 			return err
 		}
 		tarDataHashmap = newHashmap
@@ -2625,11 +2625,11 @@ func forEachDataBranchInsertMatch(
 }
 
 func migrateAndCloseSourceHashmap(
-	source databranchutils.BranchHashmap,
+	ctx context.Context, source databranchutils.BranchHashmap,
 	keyIdxes []int,
 	parallelism int,
 ) (databranchutils.BranchHashmap, error) {
-	newHashmap, err := source.Migrate(keyIdxes, parallelism)
+	newHashmap, err := source.Migrate(ctx, keyIdxes, parallelism)
 	if err != nil {
 		return nil, err
 	}

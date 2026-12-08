@@ -96,8 +96,8 @@ type BranchHashmap interface {
 	// Migrate rebuilds a new hashmap using the provided keyCols while freeing
 	// rows from the current map during the process. This reduces peak memory
 	// when Project would duplicate data. parallelism follows ForEachShardParallel
-	// semantics.
-	Migrate(keyCols []int, parallelism int) (BranchHashmap, error)
+	// semantics. Cancellation can leave the source partially consumed.
+	Migrate(ctx context.Context, keyCols []int, parallelism int) (BranchHashmap, error)
 	// ItemCount reports the number of rows currently stored in the hashmap.
 	ItemCount() int64
 	// CanProbeInMemory reports whether lookups can avoid reading spill files
@@ -170,6 +170,7 @@ const (
 	minShardCount              = 4
 	maxShardCount              = 128
 	putBatchSize               = 8192
+	projectBatchBytes          = 32 * mpool.MB
 	defaultMemIndexSize        = 1024
 	defaultSpillBucketCount    = 1024
 	defaultSpillSegmentMaxSize = 128 * mpool.MB
@@ -1013,6 +1014,12 @@ func (bh *branchHashmap) ForEachShardParallel(fn func(cursor ShardCursor) error,
 	if fn == nil {
 		return nil
 	}
+	return bh.forEachShardParallel(func(shard *hashShard) error {
+		return fn(&shardCursor{shard: shard})
+	}, parallelism)
+}
+
+func (bh *branchHashmap) forEachShardParallel(fn func(*hashShard) error, parallelism int) error {
 	bh.metaMu.RLock()
 	if bh.closed {
 		bh.metaMu.RUnlock()
@@ -1068,8 +1075,7 @@ func (bh *branchHashmap) ForEachShardParallel(fn func(cursor ShardCursor) error,
 			defer wg.Done()
 			hs.beginIteration()
 			defer hs.endIteration()
-			cursor := shardCursor{shard: hs}
-			if err := fn(&cursor); err != nil {
+			if err := fn(hs); err != nil {
 				setError(err)
 			}
 		}); err != nil {
@@ -1084,14 +1090,17 @@ func (bh *branchHashmap) ForEachShardParallel(fn func(cursor ShardCursor) error,
 }
 
 func (bh *branchHashmap) Project(keyCols []int, parallelism int) (BranchHashmap, error) {
-	return bh.projectInternal(keyCols, parallelism, false)
+	return bh.projectInternal(context.Background(), keyCols, parallelism, false)
 }
 
-func (bh *branchHashmap) Migrate(keyCols []int, parallelism int) (BranchHashmap, error) {
-	return bh.projectInternal(keyCols, parallelism, true)
+func (bh *branchHashmap) Migrate(ctx context.Context, keyCols []int, parallelism int) (BranchHashmap, error) {
+	return bh.projectInternal(ctx, keyCols, parallelism, true)
 }
 
-func (bh *branchHashmap) projectInternal(keyCols []int, parallelism int, consume bool) (BranchHashmap, error) {
+func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, parallelism int, consume bool) (BranchHashmap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if bh.ItemCount() == 0 {
 		return NewBranchHashmap()
 	}
@@ -1149,19 +1158,25 @@ func (bh *branchHashmap) projectInternal(keyCols []int, parallelism int, consume
 	target.keyCols = cloneInts(keyCols)
 	target.metaMu.Unlock()
 
-	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
+	batchBytes := projectBatchBytes / max(1, shardCount)
+	err = bh.forEachShardParallel(func(shard *hashShard) error {
 		shardEntries := make([][]int, target.shardCount)
 		keyPacker := target.getPacker()
 		chunk := target.getPreparedEntryBatch(0)
+		var chunkBytes int
 		flushChunk := func() error {
 			if len(chunk) == 0 {
 				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if err := target.flushPreparedEntries(shardEntries, chunk); err != nil {
 				return err
 			}
 			target.putPreparedEntryBatch(chunk)
 			chunk = target.getPreparedEntryBatch(0)
+			chunkBytes = 0
 			return nil
 		}
 		defer func() {
@@ -1169,55 +1184,38 @@ func (bh *branchHashmap) projectInternal(keyCols []int, parallelism int, consume
 			target.putPreparedEntryBatch(chunk)
 		}()
 
-		err := cursor.ForEach(func(key []byte, row []byte) error {
-			var sourceRows [][]byte
-			if consume {
-				res, err := cursor.PopByEncodedKey(key, true)
-				if err != nil {
+		copyRow := consume || shard.spill != nil
+		err := shard.iterateUnsafe(func(_, row []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			tuple, err := types.Unpack(row)
+			if err != nil {
+				return err
+			}
+			if len(tuple) != len(valueTypes) {
+				return moerr.NewInvalidInputNoCtxf("unexpected row width %d, want %d", len(tuple), len(valueTypes))
+			}
+			keyPacker.Reset()
+			for _, colIdx := range keyCols {
+				if err := encodeDecodedValue(keyPacker, valueTypes[colIdx], tuple[colIdx]); err != nil {
 					return err
 				}
-				sourceRows = res.Rows
-			} else {
-				sourceRows = [][]byte{row}
 			}
-			if len(sourceRows) == 0 {
-				return nil
-			}
-			for _, row := range sourceRows {
-				tuple, err := types.Unpack(row)
-				if err != nil {
+			rowBytes := len(keyPacker.Bytes()) + len(row)
+			if len(chunk) >= putBatchSize || len(chunk) > 0 && chunkBytes+rowBytes > batchBytes {
+				if err := flushChunk(); err != nil {
 					return err
 				}
-				if len(tuple) != len(valueTypes) {
-					return moerr.NewInvalidInputNoCtxf("unexpected row width %d, want %d", len(tuple), len(valueTypes))
-				}
-
-				keyPacker.Reset()
-				for _, colIdx := range keyCols {
-					if err := encodeDecodedValue(keyPacker, valueTypes[colIdx], tuple[colIdx]); err != nil {
-						return err
-					}
-				}
-				keyCopy := make([]byte, len(keyPacker.Bytes()))
-				copy(keyCopy, keyPacker.Bytes())
-				valueBytes := row
-				if consume {
-					valueCopy := make([]byte, len(row))
-					copy(valueCopy, row)
-					valueBytes = valueCopy
-				}
-				chunk = append(chunk, preparedEntry{
-					key:   keyCopy,
-					value: valueBytes,
-				})
-				if len(chunk) >= putBatchSize {
-					if err := flushChunk(); err != nil {
-						return err
-					}
-				}
 			}
+			valueBytes := row
+			if copyRow {
+				valueBytes = bytes.Clone(row)
+			}
+			chunk = append(chunk, preparedEntry{key: bytes.Clone(keyPacker.Bytes()), value: valueBytes})
+			chunkBytes += rowBytes
 			return nil
-		})
+		}, consume)
 		if err != nil {
 			return err
 		}
@@ -1293,7 +1291,7 @@ func (sc *shardCursor) ForEach(fn func(key []byte, row []byte) error) error {
 	if fn == nil || sc == nil || sc.shard == nil {
 		return nil
 	}
-	return sc.shard.iterateUnsafe(fn)
+	return sc.shard.iterateUnsafe(fn, false)
 }
 
 func (sc *shardCursor) ForEachBySpillBucket(fn func(key []byte, row []byte) error) error {
@@ -1305,7 +1303,7 @@ func (sc *shardCursor) ForEachBySpillBucket(fn func(key []byte, row []byte) erro
 		return moerr.NewInternalErrorNoCtx("shard iteration context required")
 	}
 	if shard.spill == nil || shard.mem.count == 0 {
-		return shard.iterateUnsafe(fn)
+		return shard.iterateUnsafe(fn, false)
 	}
 
 	// Keep small probe batches local to a spill bucket even when the
@@ -2617,22 +2615,6 @@ func (ms *memStore) collectStream(hash uint64, key []byte, plan *removalPlan, fn
 	return removedBytes, removedCount, nil
 }
 
-func (ms *memStore) forEach(fn func(entry *memEntry) error) error {
-	if fn == nil {
-		return nil
-	}
-	for idx := range ms.entries {
-		entry := &ms.entries[idx]
-		if !entry.inUse {
-			continue
-		}
-		if err := fn(entry); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (ms *memStore) pickEvictionEntries(required uint64) ([]int32, uint64) {
 	var (
 		selected []int32
@@ -3471,7 +3453,7 @@ func (rp *removalPlan) matchesValue(value []byte) bool {
 	return !rp.matchValueSet || bytes.Equal(value, rp.matchValue)
 }
 
-func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error) error {
+func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consume bool) error {
 	if fn == nil {
 		return nil
 	}
@@ -3479,10 +3461,19 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error) error 
 		return moerr.NewInternalErrorNoCtx("shard iteration context required")
 	}
 	if hs.mem != nil {
-		if err := hs.mem.forEach(func(entry *memEntry) error {
-			return fn(entry.keyBytes(), entry.valueBytes())
-		}); err != nil {
-			return err
+		for idx := range hs.mem.entries {
+			entry := &hs.mem.entries[idx]
+			if !entry.inUse {
+				continue
+			}
+			if err := fn(entry.keyBytes(), entry.valueBytes()); err != nil {
+				return err
+			}
+			if consume {
+				n, _ := hs.mem.removeEntry(int32(idx))
+				hs.memInUse -= n
+				atomic.AddInt64(&hs.items, -1)
+			}
 		}
 	}
 	if hs.spill == nil {
@@ -3490,8 +3481,16 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error) error 
 	}
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucketID := uint32(0); bucketID < hs.spill.bucketCount; bucketID++ {
-		err := hs.spill.forEachEntry(bucketID, &scan, func(key []byte, value []byte) error {
-			return fn(key, value)
+		err := hs.spill.scanBucket(bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
+			if err := fn(key, row); err != nil {
+				return false, err
+			}
+			if consume {
+				hs.spill.buckets[bucketID].setTombstone(rid)
+				hs.spill.stats.recordMatch(len(row), true)
+				atomic.AddInt64(&hs.items, -1)
+			}
+			return false, nil
 		})
 		if err != nil {
 			return err
