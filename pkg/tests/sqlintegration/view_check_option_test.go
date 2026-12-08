@@ -221,6 +221,29 @@ func TestViewCheckOptionCanonicalization(t *testing.T) {
 							require.Equal(t, columnTypes[names[0]], columnTypes[name], name)
 						}
 					}
+				} else {
+					// Keep one inexpensive source/replay pair in the second short
+					// round so same-CN teardown and name reuse remain covered.
+					const sourceName = "name_const_source_0"
+					const replayName = "name_const_replayed_0_1"
+					execSQLRequire(t, ctx, db, "create view "+schema+"."+sourceName+" as select 'ab' as c")
+					var definition string
+					require.NoError(t, db.QueryRowContext(ctx,
+						"select mo_view_definition(viewdef) from mo_catalog.mo_tables where account_id=0 and reldatabase=? and relname=?",
+						schema, sourceName).Scan(&definition))
+					execSQLRequire(t, ctx, db, "create view "+schema+"."+replayName+" as "+definition)
+					columnTypes := make(map[string]string, 2)
+					for _, name := range []string{sourceName, replayName} {
+						var value, columnType string
+						require.NoError(t, db.QueryRowContext(ctx, "select c from "+schema+"."+name).Scan(&value))
+						require.Equal(t, "ab", value, name)
+						require.NoError(t, db.QueryRowContext(ctx,
+							"select column_type from information_schema.columns where table_schema=? and table_name=? and column_name='c'",
+							schema, name).Scan(&columnType))
+						require.NotEmpty(t, columnType, name)
+						columnTypes[name] = columnType
+					}
+					require.Equal(t, columnTypes[sourceName], columnTypes[replayName])
 				}
 				execSQLRequire(t, ctx, db, "drop database "+schema)
 				var remaining int
