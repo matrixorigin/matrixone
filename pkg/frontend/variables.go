@@ -4093,14 +4093,6 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
 		Default:           int64(100),
 	},
-	"vector_auto_post_selectivity": {
-		Name:              "vector_auto_post_selectivity",
-		Scope:             ScopeBoth,
-		Dynamic:           true,
-		SetVarHintApplies: false,
-		Type:              InitSystemVariableDoubleType("vector_auto_post_selectivity", 0, 1),
-		Default:           float64(0.8),
-	},
 	"fulltext_bloom_filter_pushdown": {
 		Name:              "fulltext_bloom_filter_pushdown",
 		Scope:             ScopeSession,

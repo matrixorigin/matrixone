@@ -861,7 +861,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			// an absent filter and scan the index unrestricted.
 			return []any{}, []float64{}, nil
 		}
-		if auto := rt.AutoExact; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
+		if auto := rt.FilterSelection; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
 			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
 			auto.Decided = true
 			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
@@ -880,11 +880,11 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			}
 		}
 		var selection *entrySelection
-		if rt.AutoExact != nil {
-			selection, _ = rt.AutoExact.Selection.(*entrySelection)
+		if rt.FilterSelection != nil {
+			selection, _ = rt.FilterSelection.Selection.(*entrySelection)
 		}
 		exactAllLists := directExactMembership ||
-			(rt.ExactAllLists || rt.AutoExact != nil && rt.AutoExact.Exact) &&
+			(rt.ExactAllLists || rt.FilterSelection != nil && rt.FilterSelection.Exact) &&
 				sqlproc != nil && sqlproc.RelationScanner != nil
 		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
 			if err = idx.getBloomFilter(sqlproc); err != nil {
@@ -895,7 +895,8 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		var sql string
 		var res executor.Result
 		if selection != nil {
-			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, cursor, exactAllLists, includeCols, roundLimit)
+			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, cursor, exactAllLists,
+				rt.FilterSelection.ExtendLists, includeCols, roundLimit)
 		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
 			if exactAllLists {

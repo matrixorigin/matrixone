@@ -173,8 +173,6 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 		return int64(5000), nil
 	case "vector_auto_exact_rows":
 		return int64(100), nil
-	case "vector_auto_post_selectivity":
-		return 0.8, nil
 	case "div_precision_increment":
 		if isSystemVar {
 			return int64(function.DefaultDivPrecisionIncrement), nil

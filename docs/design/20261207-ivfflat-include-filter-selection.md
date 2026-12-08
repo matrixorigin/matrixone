@@ -3,7 +3,7 @@
 Owner issue: #34036. Builds on `20261012-filtered-vector-search.md` (modes, `auto`, the
 short-page matrix).
 
-Status: proposed.
+Status: implemented in #34041.
 
 ## Problem
 
@@ -44,6 +44,9 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
   (default 100), replacing `vector_auto_exact_selectivity` (a share of the table's rows). The
   planner's estimate is not used for INCLUDE filters; for other filters, the plan-time choice
   compares the estimated rows with the same variable.
+- 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
+  its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
+  filter, `auto` runs the index search over the selection or the exact search, never `post`.
 
 ## Design
 
@@ -176,6 +179,16 @@ scan runs.
   the GC TTL, which is already required of any long scan.
 - **Row positions:** they are valid only within the statement and the snapshot. They are never
   stored.
+
+## Open: the exact search's block decoding
+
+The exact search's cost follows the blocks that hold a passing row, not the rows: a block read
+decodes the block's whole vector column, about 25 MB at 768 dimensions. On 1M rows, 100 passing
+rows in 64 blocks decoded 1.59 GB for 300 KB of vectors (about 80 ms warm). The selected-row read
+already uses the storage vector Top-N, which decodes only the chunks of selected rows when the
+column is chunked; TN flush and merge do not write chunked columns, and vector columns barely
+compress (0.98). Chunked or uncompressed vector columns are a storage change, to investigate
+separately. Until then `vector_auto_exact_rows` stays small.
 
 ## Memory admission
 

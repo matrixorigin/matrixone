@@ -282,7 +282,6 @@ insert into ivf_char_retry values ('hit1', 1, '[20,0]'), ('hit2', 1, '[21,0]');
 create index char_idx using ivfflat on ivf_char_retry(v)
 lists=1 op_type 'vector_l2_ops';
 set probe_limit = 1;
-set vector_auto_post_selectivity = 1;
 select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=force';
 select id from ivf_char_retry where grp<>0
@@ -296,7 +295,6 @@ order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto';
 -- @regex("Vector Index Scan", true)
 explain analyze verbose select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto';
-set vector_auto_post_selectivity = 0.8;
 drop table ivf_char_retry;
 
 -- Cross one collected-key chunk with the minimum non-empty tail. The globally

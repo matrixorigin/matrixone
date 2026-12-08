@@ -557,11 +557,14 @@ func searchPlanReader[T types.RealNumbers](
 		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
-	var autoExact *vectorindex.IvfAutoExact
-	if r.opts.AutoSelect && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+	var selection *vectorindex.IvfFilterSelection
+	if r.opts.Select && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
 		r.req.Identity.PartitionCount <= 1 && (r.generation == nil || r.generation.parallelism == 1) {
-		autoExact = &vectorindex.IvfAutoExact{ExactRows: uint64(max(r.opts.AutoExactRows, 0))}
-		defer autoExact.Release()
+		selection = &vectorindex.IvfFilterSelection{
+			ExactRows:   uint64(max(r.opts.ExactRows, 0)),
+			ExtendLists: r.opts.ExtendLists,
+		}
+		defer selection.Release()
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
 	r.includeNulls = make(map[string][]bool, len(r.spec.IncludedColumns))
@@ -583,7 +586,7 @@ func searchPlanReader[T types.RealNumbers](
 			SearchRoundLimit:        uint(round.ITopK),
 			SearchCursor:            cursor,
 			IvfRoutePrepared:        r.generation != nil,
-			AutoExact:               autoExact,
+			FilterSelection:         selection,
 		}
 		keys, distances, err := cache.Cache.Search(sqlproc, key, algo, query, rt)
 		if err != nil {
@@ -593,10 +596,10 @@ func searchPlanReader[T types.RealNumbers](
 		if !ok {
 			return moerr.NewInternalErrorNoCtx("ivfflat keys are not []any")
 		}
-		if autoExact != nil && autoExact.Counted {
-			stats.Members = autoExact.Count
+		if selection != nil && selection.Counted {
+			stats.Members = selection.Count
 		}
-		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice), autoExact)
+		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice), selection)
 		r.keys = append(r.keys, keySlice...)
 		r.distances = append(r.distances, distances...)
 		for _, name := range r.spec.IncludedColumns {
@@ -649,7 +652,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 	configuredRoundLimit uint,
 	resultLimit uint,
 	outputRows int,
-	autoExact *vectorindex.IvfAutoExact,
+	selection *vectorindex.IvfFilterSelection,
 ) {
 	if r == nil || !r.recordExplainDiagnostics || cursor == nil ||
 		cursor.Round == 0 || cursor.CurrentBucketCount == 0 {
@@ -678,10 +681,10 @@ func (r *planReader) recordSearchRoundDiagnostic(
 		Exhausted:    cursor.Exhausted,
 		Partitioned:  r.req.Identity.PartitionCount > 1,
 	}
-	if autoExact != nil && autoExact.Counted && cursor.Round == 1 {
+	if selection != nil && selection.Counted && cursor.Round == 1 {
 		diagnostic.AutoCounted = true
-		diagnostic.AutoCount = autoExact.Count
-		diagnostic.AutoExact = autoExact.Exact
+		diagnostic.AutoCount = selection.Count
+		diagnostic.AutoExact = selection.Exact
 	}
 	r.explainDiagnostics = append(r.explainDiagnostics,
 		vectorindex.EncodeIvfSearchRoundDiagnostic(diagnostic))

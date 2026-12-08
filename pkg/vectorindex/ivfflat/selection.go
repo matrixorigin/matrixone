@@ -311,11 +311,11 @@ func (sel *entrySelection) extendLists(cursor *vectorindex.IvfSearchCursor, need
 
 // searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
 // returns them. With allLists it searches every list. Otherwise it searches the lists
-// of cursor's round, extended until they hold at least limit passing rows; when that
-// covers every list, it searches every list.
+// of cursor's round, with extend extended until they hold at least limit passing rows;
+// when they cover every list, it searches every list.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
-	query []T, sel *entrySelection, cursor *vectorindex.IvfSearchCursor, allLists bool,
+	query []T, sel *entrySelection, cursor *vectorindex.IvfSearchCursor, allLists, extend bool,
 	includeCols []string, limit uint,
 ) (executor.Result, error) {
 	mp := sqlproc.Proc.Mp()
@@ -353,7 +353,11 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	listStart := time.Now()
 	var probed map[int64]struct{}
 	if !allLists {
-		ids, all := sel.extendLists(cursor, uint64(limit))
+		need := uint64(0)
+		if extend {
+			need = uint64(limit)
+		}
+		ids, all := sel.extendLists(cursor, need)
 		if all {
 			allLists = true
 		} else {

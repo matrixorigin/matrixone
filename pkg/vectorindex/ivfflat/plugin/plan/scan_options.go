@@ -37,11 +37,13 @@ type ScanOptions struct {
 	// the whole search widens in rounds.
 	Iterative     bool  `json:"iterative,omitempty"`
 	ThreadsSearch int64 `json:"threads_search,omitempty"`
-	// AutoSelect asks the search to select the entries that pass its pushed-down filters
-	// before the first round, and to search every list exactly when they are at most
-	// AutoExactRows.
-	AutoSelect    bool  `json:"auto_select,omitempty"`
-	AutoExactRows int64 `json:"auto_exact_rows,omitempty"`
+	// Select asks the search to select the entries that pass its pushed-down filters
+	// before the first round and to search that selection in every round, every list
+	// exactly when they are at most ExactRows. ExtendLists extends each round's lists
+	// until they hold the round's row limit.
+	Select      bool  `json:"select,omitempty"`
+	ExactRows   int64 `json:"exact_rows,omitempty"`
+	ExtendLists bool  `json:"extend_lists,omitempty"`
 }
 
 // EncodeScanOptions returns the algo_options bytes of opts.

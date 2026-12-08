@@ -170,10 +170,10 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 }
 
 // ivfAutoSearchMode returns the search an auto query runs: post when the scan has no
-// filter but `v IS NOT NULL` and distance ranges the index search applies; force when the
+// filter but `v IS NOT NULL` and distance ranges the index search applies; iterative when
+// its filters read only INCLUDE columns and the primary key; otherwise force when the
 // filter's estimated rows (selectivity × table rows) are at most vector_auto_exact_rows,
-// or when shouldUseForceMode holds; post when its selectivity is at least
-// vector_auto_post_selectivity; iterative otherwise.
+// or when shouldUseForceMode holds, and iterative otherwise.
 func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includeColumns []string) (string, error) {
 	scan := vecCtx.scanNode
 	if !builder.ivfAutoHasFilter(vecCtx) {
@@ -189,17 +189,9 @@ func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includ
 	if err != nil {
 		return "", err
 	}
-	post, err := builder.resolveFloat64Variable("vector_auto_post_selectivity", 0.8)
-	if err != nil {
-		return "", err
-	}
-	if stats := scan.Stats; stats != nil && stats.Selectivity > 0 {
-		if stats.Selectivity*stats.TableCnt <= float64(exactRows) {
-			return "force", nil
-		}
-		if stats.Selectivity >= post {
-			return "post", nil
-		}
+	if stats := scan.Stats; stats != nil && stats.Selectivity > 0 &&
+		stats.Selectivity*stats.TableCnt <= float64(exactRows) {
+		return "force", nil
 	}
 	return "iterative", nil
 }
@@ -626,7 +618,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	// An auto query runs one search, selected here from its filter and selectivity.
 	autoQuery := builder.ivfAutoRequested(vecCtx)
-	autoSelect := false
 	var autoExactRows int64
 	if autoQuery {
 		autoIncludeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
@@ -638,7 +629,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			return nodeID, err
 		}
 		if auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns) {
-			autoSelect = true
 			if autoExactRows, err = builder.resolveInt64Variable("vector_auto_exact_rows", 100); err != nil {
 				return nodeID, err
 			}
@@ -650,8 +640,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		case "iterative":
 			builder.setVectorRankMode(vecCtx, "iterative")
 		}
-		// post keeps the auto mode, which evaluates filters on INCLUDE columns in the
-		// index search; prepareIvfIndexContext resolves it to the same post search.
+		// post, for a query without a filter, keeps the auto mode;
+		// prepareIvfIndexContext resolves it to the post search.
 	}
 
 	ivfCtx, err := builder.prepareIvfIndexContext(vecCtx, multiTableIndex)
@@ -797,9 +787,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
 	}
-	if autoSelect && iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
-		scanOptions.AutoSelect = true
-		scanOptions.AutoExactRows = autoExactRows
+	// pre and iterative searches whose filters all run in the index search select the
+	// entries that pass them once; iterative rounds extend their lists to the row limit.
+	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
+		scanOptions.Select = true
+		scanOptions.ExtendLists = iterative
+		scanOptions.ExactRows = autoExactRows
 	}
 	algoOptions, err := ivfflatplan.EncodeScanOptions(scanOptions)
 	if err != nil {

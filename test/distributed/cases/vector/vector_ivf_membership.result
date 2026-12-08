@@ -942,7 +942,6 @@ insert into ivf_char_retry values ('hit1', 1, '[20,0]'), ('hit2', 1, '[21,0]');
 create index char_idx using ivfflat on ivf_char_retry(v)
 lists=1 op_type 'vector_l2_ops';
 set probe_limit = 1;
-set vector_auto_post_selectivity = 1;
 select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=force';
 ➤ id[1,8,0]  𝄀
@@ -997,7 +996,6 @@ Project[6] (cost=1.00 outcnt=1.00 selectivity=0.1984 dop=1 blockNum=1 rowsize=10
   Vector Index Search Round 1: bucket_window=0:1 row_limit=11 output_rows=2 exhausted=true  𝄀
   Vector Index Search Summary: search_count=1 round_count=1 buckets_searched=1 bucket_windows=0:1 row_limits=11 empty_rounds=0  𝄀
   Vector Index Execution: search_count=1 readers=1 metadata_blocks=1 metadata_rows=1 metadata_time_ns=38959 centroid_blocks=0 centroid_rows=0 centroid_time_ns=0 entry_blocks_selected=1 entry_blocks_read=0 entry_output_rows=2 entry_time_ns=57875 storage_filter_rows=0:0 vector_rows_scored=2 vector_chunks=0 vector_chunk_cache_hits=0 vector_compressed_bytes=0 vector_decoded_bytes=0 block_topk_rows=2 output_rows=2
-set vector_auto_post_selectivity = 0.8;
 drop table ivf_char_retry;
 create table ivf_chunk_domain(id int primary key, grp int, v vecf32(2));
 insert into ivf_chunk_domain

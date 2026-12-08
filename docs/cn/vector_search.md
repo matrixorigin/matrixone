@@ -32,8 +32,9 @@ BY RANK WITH OPTION 'mode=auto';
 IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
 用 `iterative`，运行时先统计通过过滤的索引条目数，不超过 `vector_auto_exact_rows`
 （默认 100）行时一次扫描全部列表做精确搜索，否则按索引轮次搜索；其他过滤条件在规划时按估算选择率：
-估算行数不超过 `vector_auto_exact_rows` 时精确扫描（`force`），不低于 `vector_auto_post_selectivity`（默认 0.8）时 `post`，
-其余 `iterative`。
+估算行数不超过 `vector_auto_exact_rows` 时精确扫描（`force`），其余 `iterative`。有过滤条件时 `auto` 不使用 `post`。
+过滤条件只涉及 INCLUDE 列和主键时，`pre` 和 `iterative` 也先一次性选出通过过滤的索引条目再搜索；
+`pre` 只搜索 `nprobe` 个列表一次，`iterative` 每轮扩展列表直到其中通过过滤的条目达到本轮行数上限。
 `enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。
 
 AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `LIMIT` 的页。

@@ -286,20 +286,23 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   membership producer scan applies every filter, those the index search evaluates included, so
   the key set holds only rows that pass all of them. A membership set of 100 keys or fewer
   (`exactPkFilterThreshold`) scans those keys in every list.
-- `pre`, `post` and the default mode search one round of `nprobe` lists.
+- `pre`, `post` and the default mode search one round of `nprobe` lists. With filters only on
+  INCLUDE columns and the primary key, `pre` and `iterative` select the entries that pass them
+  once, as `20261207-ivfflat-include-filter-selection.md` describes, and search that selection;
+  `iterative` rounds extend their lists until they hold the round's row limit.
 - `auto`: one search; no `ADAPTIVE_TOP` is built:
   - no filter but `v IS NOT NULL` and distance ranges on the sort's distance function, which the
     index search applies: `post`;
   - filters only on INCLUDE columns and the primary key: `iterative`, deciding at run time. The
-    first round counts the entries of the index version that pass the filters, reading the
+    first round selects the entries of the index version that pass the filters, reading the
     entries' INCLUDE and key columns, not their vectors. A count of 0 returns no rows. A count
     at most `vector_auto_exact_rows` (default 100) searches every
     list in one round, an exact search over the entries that pass. Otherwise the index rounds
     run. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`.
   - other filters, from their estimated selectivity `s` (`Stats.Selectivity`), at plan time:
-    `s` × the table's rows at most `vector_auto_exact_rows`, or fewer than `LIMIT × 2` rows estimated to pass,
-    `force`; `s` at least `vector_auto_post_selectivity` (default 0.8), `post`; otherwise
-    `iterative`.
+    `s` × the table's rows at most `vector_auto_exact_rows`, or fewer than `LIMIT × 2` rows
+    estimated to pass, `force`; otherwise `iterative`. `auto` never runs `post` for a query with
+    a filter.
 
   A query without a `BY RANK` option runs `auto` while `enable_vector_auto_mode_by_default`
   is on (the default). For filters on other columns the estimate decides speed, not the rows:
@@ -568,11 +571,15 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   INCLUDE columns and the primary key: `iterative`, which counts the entries that pass them and
   searches every list exactly when the count is at most `vector_auto_exact_rows` (100).
   Other filters, from their estimated selectivity at plan time: estimated rows at most
-  `vector_auto_exact_rows` `force`, at least `vector_auto_post_selectivity` (0.8) `post`, otherwise `iterative`. It
+  `vector_auto_exact_rows` `force`, otherwise `iterative`. It
   no longer builds `ADAPTIVE_TOP` or scales `nprobe` by the selectivity.
   `enable_vector_auto_mode_by_default` is on by default, so a query without `BY RANK` on an
   ivfflat index runs `auto`. hnsw, cagra and ivfpq keep `post` as the default and
   `ADAPTIVE_TOP` for `auto` until their part of #34036.
+- 2026-12-08 (#34036): with a filter, ivfflat `auto` never runs `post`; `vector_auto_post_selectivity`
+  is removed. With the filter selected once, the index search over the selection is faster than
+  `post` at every selectivity measured (0.1% to 99% on 1M rows) and returns full pages. `pre` and
+  `iterative` with filters only on INCLUDE columns and the primary key search the selection too.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

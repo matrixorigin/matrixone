@@ -316,10 +316,13 @@ type IndexConfig struct {
 	CuvsIvfpq     CuvsIvfpqIndexConfig
 }
 
-// IvfAutoExact is the run-time exact decision of an IVF-Flat search: an exact search over
-// the entries that pass the filters when Count is at most ExactRows.
-type IvfAutoExact struct {
-	ExactRows uint64
+// IvfFilterSelection asks an IVF-Flat search to select the entries that pass its
+// pushed-down filters once, before the first round, and to search that selection in every
+// round. The search searches every list exactly when Count is at most ExactRows, and with
+// ExtendLists extends each round's lists until they hold the round's row limit.
+type IvfFilterSelection struct {
+	ExactRows   uint64
+	ExtendLists bool
 	// Decided is set once the first round counted; Counted is false when the filters
 	// could not be counted, and the search runs its rounds.
 	Decided bool
@@ -331,7 +334,7 @@ type IvfAutoExact struct {
 }
 
 // Release closes the selection.
-func (a *IvfAutoExact) Release() {
+func (a *IvfFilterSelection) Release() {
 	if a != nil && a.Selection != nil {
 		a.Selection.Close()
 		a.Selection = nil
@@ -358,15 +361,15 @@ type RuntimeConfig struct {
 	// scanner, reads every list of the index version in one round with the pushed-down
 	// filters: an exact search over the entries that pass them.
 	ExactAllLists bool
-	// AutoExact, when non-nil on an IVF-Flat search, makes the first round count the
-	// entries that pass the pushed-down filters and decide between an exact search over
+	// FilterSelection, when non-nil on an IVF-Flat search, makes the first round select
+	// the entries that pass the pushed-down filters and decide between an exact search over
 	// them and the rounds of the index search. The search records the count and the
 	// decision in it, so later rounds of the same search see them.
-	AutoExact   *IvfAutoExact
-	Iterative   bool
-	ResultLimit uint
-	MaxLimit    uint
-	MaxProbe    uint
+	FilterSelection *IvfFilterSelection
+	Iterative       bool
+	ResultLimit     uint
+	MaxLimit        uint
+	MaxProbe        uint
 
 	// FilterJSON is a JSON predicate array forwarded verbatim to CGo
 	// (gpu_<idx>_search_with_filter). Empty → unfiltered search path.
