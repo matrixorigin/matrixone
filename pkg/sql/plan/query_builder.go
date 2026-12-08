@@ -7658,10 +7658,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			if item == nil || item.Expr == nil {
 				continue
 			}
-			root := item.Expr
-			if pe, pok := root.(*tree.ParenExpr); pok && pe.Expr != nil {
-				root = pe.Expr
-			}
+			root := unwrapParenExpr(item.Expr)
 			rootName := ""
 			if bun, bok := root.(*tree.UnresolvedName); bok && !bun.Star && bun.NumParts == 1 && bun.CStrParts[0] != nil {
 				rootName = strings.ToLower(bun.ColName())
@@ -8816,10 +8813,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					// the name) are never rewritten.
 					if un.NumParts == 1 {
 						if alias, rw := stageQualRenames["\x00"+strings.ToLower(un.ColName())]; rw {
-							root := orderClone.Expr
-							if pe, pok := root.(*tree.ParenExpr); pok && pe.Expr != nil {
-								root = pe.Expr
-							}
+							root := unwrapParenExpr(orderClone.Expr)
 							if bun, bkok := root.(*tree.UnresolvedName); !bkok || bun.Star || bun.NumParts != 1 || !strings.EqualFold(bun.ColName(), un.ColName()) {
 								un.CStrParts[0] = tree.NewCStr(alias, 1)
 							}

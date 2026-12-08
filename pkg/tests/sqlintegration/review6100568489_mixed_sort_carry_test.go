@@ -1060,6 +1060,19 @@ func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
 		rows, headings = runQ(coll)
 		require.Equal(t, []int{2}, rows, "a projected alias shadowing the bare spelling never merges identities with x.b")
 		require.Equal(t, []string{"a"}, headings)
+
+		// Both ordinary and wrapped pagination must give a top-level output
+		// alias precedence through any number of parentheses. The second key
+		// is an expression, so it still binds the input column and requires a
+		// hidden carry in the wrapper. Opposite a/b order distinguishes them.
+		ordinaryAlias := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) select a as b from x order by ((b)), b + (select max(v) from k147x) limit 1"
+		rows, headings = runQ(ordinaryAlias)
+		require.Equal(t, []int{1}, rows, "ordinary ORDER BY unwraps the top-level alias")
+		require.Equal(t, []string{"b"}, headings)
+		wrappedAlias := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a as b from x) order by ((b)), b + (select max(v) from k147x) limit 2) limit 1) as b from (select 0 as b) o"
+		rows, headings = runQ(wrappedAlias)
+		require.Equal(t, []int{1}, rows, "wrapped ORDER BY keeps the ordinary top-level alias precedence")
+		require.Equal(t, []string{"b"}, headings)
 		q0coll := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a as ordinary_carry_q0 from x) order by x.b + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
 		rows, headings = runQ(q0coll)
 		require.Equal(t, []int{2}, rows, "the hidden alias selection never collides with an authored projection of the same spelling")
