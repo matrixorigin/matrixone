@@ -727,6 +727,7 @@ func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
 		{int64(1), "intermediate update", "", ts1},
 		{int64(1), "latest update", "", ts3},
 		{int64(2), "intermediate insert", "", ts1},
+		{int64(2), "intermediate replacement", "", ts2},
 		{int64(2), "latest insert", "", ts3},
 		{int64(4), "deleted on the branch", "", ts1},
 	})
@@ -734,6 +735,7 @@ func TestDataBranchReconcilesSpilledVersionsByCommitTime(t *testing.T) {
 	tombstoneRows := buildHashDiffTombstoneBatch(t, mp, [][]any{
 		{int64(1), ts2},
 		{int64(1), ts3},
+		{int64(2), ts2},
 		{int64(2), ts3},
 		{int64(3), ts3},
 		{int64(4), ts3},
@@ -1014,7 +1016,9 @@ func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ []byte) (databranchutils.
 	return databranchutils.GetResult{}, nil
 }
 
-func (h *closeTrackingBranchHashmap) GetByEncodedKeys(_ context.Context, _ [][]byte) ([]databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) RemoveEncodedKeysMatching(
+	_ context.Context, _ [][]byte, _ func(int, []byte) (bool, error),
+) ([]int, error) {
 	return nil, nil
 }
 

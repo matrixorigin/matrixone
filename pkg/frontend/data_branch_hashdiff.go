@@ -994,21 +994,25 @@ func hashDiff(
 		sourceKeys = dataBranchKeySet{pickKeyHashmap}
 		destinationKeys = sourceKeys
 	}
+	// MERGE writes only keys affected on the source. Fake primary keys
+	// represent row versions and still require full destination comparison.
+	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
+	var sourceDataOptions []databranchutils.BranchHashmapOption
+	if buildSourceFirst {
+		// Source versions are reconciled in batches and then streamed into the
+		// diff. Fewer spill files reduce opens and small writes during ingest.
+		sourceDataOptions = append(sourceDataOptions, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSourceSpillBuckets))
+	}
 	buildSource := func(stuff *tableStuff) error {
 		start := time.Now()
 		var buildErr error
 		tarDataHashmap, tarTombstoneHashmap, buildErr = buildHashmapForTable(
-			ctx, ses.proc.Mp(), stuff, tarHandle, "target", sourceKeys,
+			ctx, ses.proc.Mp(), stuff, tarHandle, "target", sourceKeys, sourceDataOptions...,
 		)
 		buildTargetCost = time.Since(start)
 		return buildErr
 	}
 
-	// MERGE writes only keys affected on the source. Keep both row keys and
-	// tombstone keys so destination updates can still conflict with source
-	// deletes and primary-key changes. Fake primary keys represent row
-	// versions, so those tables still compare all destination rows.
-	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory && tblStuff.def.pkKind != fakeKind
 	sourceBatchLimit := 0
 	if buildSourceFirst {
 		sourceStuff := tblStuff
@@ -1016,6 +1020,8 @@ func hashDiff(
 			return
 		}
 		sourceBatchLimit = sourceStuff.maxTombstoneBatchCnt
+		// Include both live-row and tombstone keys when checking destination
+		// conflicts with source deletes and primary-key changes.
 		var changedKeys dataBranchKeySet
 		if tarDataHashmap.ItemCount() > 0 {
 			changedKeys = append(changedKeys, tarDataHashmap)
@@ -2771,6 +2777,7 @@ func buildHashmapForTable(
 	handles []engine.ChangesHandle,
 	side string,
 	keySet dataBranchKeySet,
+	dataOptions ...databranchutils.BranchHashmapOption,
 ) (
 	dataHashmap databranchutils.BranchHashmap,
 	tombstoneHashmap databranchutils.BranchHashmap,
@@ -2826,9 +2833,10 @@ func buildHashmapForTable(
 		logutil.Info("DataBranch-Hashmap-Build-Done", fields...)
 	}()
 
-	if dataHashmap, err = databranchutils.NewBranchHashmap(
+	dataOptions = append([]databranchutils.BranchHashmapOption{
 		databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
-	); err != nil {
+	}, dataOptions...)
+	if dataHashmap, err = databranchutils.NewBranchHashmap(dataOptions...); err != nil {
 		return
 	}
 
@@ -3047,152 +3055,156 @@ func reconcileDataBranchTombstones(
 	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
 	batchLimit int,
 ) error {
-	batchProbes := batchLimit > 1 && !dataHashmap.CanProbeInMemory()
+	dataInMemory := dataHashmap.CanProbeInMemory()
 	return tombstoneHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		reconcile := func(key []byte, prefetched *databranchutils.GetResult) error {
+		if dataInMemory {
+			return cursor.ForEach(func(key, _ []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				cutoff, count, err := collapseBranchTombstones(cursor, tombstoneHashmap, key)
+				if err != nil || count == 0 {
+					return err
+				}
+				rows, err := dataHashmap.GetByEncodedKey(key)
+				if err != nil {
+					return err
+				}
+				var removed int
+				for _, row := range rows.Rows {
+					ts, err := branchChangeRowTime(dataHashmap, row)
+					if err != nil {
+						return err
+					}
+					if ts.LT(&cutoff) {
+						n, err := dataHashmap.PopByEncodedKeyValue(key, row, false)
+						if err != nil {
+							return err
+						}
+						removed += n
+					}
+				}
+				if removed >= count {
+					_, err = cursor.PopByEncodedKey(key, true)
+				}
+				return err
+			})
+		}
+		return reconcileSpilledBranchVersions(ctx, cursor, dataHashmap, tombstoneHashmap, max(1, batchLimit))
+	}, -1)
+}
+
+// Keep the latest tombstone and report the original version count. A stale
+// insert consumes one tombstone, so that count is needed to distinguish a
+// change to an ancestor row from an intermediate update to a new row.
+func collapseBranchTombstones(
+	cursor databranchutils.ShardCursor, tombstoneHashmap databranchutils.BranchHashmap, key []byte,
+) (types.TS, int, error) {
+	versions, err := cursor.GetByEncodedKey(key)
+	if err != nil {
+		return types.TS{}, 0, err
+	}
+	var latest int
+	cutoff := types.MinTs()
+	for idx, row := range versions.Rows {
+		ts, err := branchChangeRowTime(tombstoneHashmap, row)
+		if err != nil {
+			return types.TS{}, 0, err
+		}
+		if ts.GT(&cutoff) {
+			cutoff, latest = ts, idx
+		}
+	}
+	for idx, row := range versions.Rows {
+		if idx != latest {
+			if _, err = cursor.PopByEncodedKeyValue(key, row, false); err != nil {
+				return types.TS{}, 0, err
+			}
+		}
+	}
+	return cutoff, len(versions.Rows), nil
+}
+
+func branchChangeRowTime(hashmap databranchutils.BranchHashmap, row []byte) (types.TS, error) {
+	tuple, _, err := hashmap.DecodeRow(row)
+	if err != nil {
+		return types.TS{}, err
+	}
+	return types.TS(tuple[len(tuple)-1].([]byte)), nil
+}
+
+func reconcileSpilledBranchVersions(
+	ctx context.Context,
+	cursor databranchutils.ShardCursor,
+	dataHashmap, tombstoneHashmap databranchutils.BranchHashmap,
+	batchLimit int,
+) error {
+	type tombstoneVersions struct {
+		cutoff types.TS
+		count  int
+	}
+	var keys [][]byte
+	seen := make(map[string]struct{})
+	keyBytes := 0
+	flush := func() error {
+		if len(keys) == 0 {
+			return nil
+		}
+		versions := make([]tombstoneVersions, len(keys))
+		for idx, key := range keys {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var (
-				err     error
-				tuple   types.Tuple
-				dataRet databranchutils.GetResult
-			)
-			var tombstoneRet databranchutils.GetResult
-			if tombstoneRet, err = cursor.GetByEncodedKey(key); err != nil {
-				return err
-			}
-			if len(tombstoneRet.Rows) == 0 {
-				return nil
-			}
-
-			maxIdx := 0
-			maxTs := types.MinTs()
-			for i := 0; i < len(tombstoneRet.Rows); i++ {
-				if tuple, _, err = tombstoneHashmap.DecodeRow(tombstoneRet.Rows[i]); err != nil {
-					return err
-				}
-				cur := types.TS(tuple[len(tuple)-1].([]uint8))
-				if cur.GT(&maxTs) {
-					maxTs = cur
-					maxIdx = i
-				}
-			}
-
-			totalTombstones := len(tombstoneRet.Rows)
-
-			// Remove stale tombstone entries (only needed when multiple exist)
-			if len(tombstoneRet.Rows) > 1 {
-				for i := range tombstoneRet.Rows {
-					if i != maxIdx {
-						if _, err = cursor.PopByEncodedKeyValue(
-							key, tombstoneRet.Rows[i], false,
-						); err != nil {
-							return err
-						}
-					}
-				}
-			}
-
-			// Remove data entries older than the latest tombstone.
-			// Count how many stale data entries are removed — each one
-			// "consumes" one tombstone from an intermediate operation
-			// (e.g., insert→update creates 1 tombstone + 1 stale data entry).
-			staleDataCount := 0
-			if prefetched != nil {
-				dataRet = *prefetched
-			} else if dataRet, err = dataHashmap.GetByEncodedKey(key); err != nil {
-				return err
-			}
-
-			if dataRet.Exists {
-				for i := range dataRet.Rows {
-					if tuple, _, err = dataHashmap.DecodeRow(dataRet.Rows[i]); err != nil {
-						return err
-					}
-					cur := types.TS(tuple[len(tuple)-1].([]uint8))
-					if cur.LT(&maxTs) {
-						if _, err = dataHashmap.PopByEncodedKeyValue(
-							key, dataRet.Rows[i], false,
-						); err != nil {
-							return err
-						}
-						staleDataCount++
-					}
-				}
-			}
-
-			// If all tombstones are consumed by stale data entries, the net
-			// effect is a pure INSERT (not a delete). Remove the remaining
-			// tombstone so that findDeleteAndUpdateBat doesn't incorrectly
-			// cancel the surviving data entry.
-			//
-			// Example: insert(1,1) → update→(1,11) produces 1 tombstone +
-			// 1 stale data (1,1) + 1 live data (1,11). staleDataCount=1
-			// matches totalTombstones=1, so the tombstone is intermediate.
-			//
-			// Contrast: update LCA row (0,0)→(0,10) produces 1 tombstone +
-			// 0 stale data (the original (0,0) is outside the change range).
-			// staleDataCount=0 < totalTombstones=1, so the tombstone stays
-			// and findDeleteAndUpdateBat correctly detects UPDATE on the LCA.
-			if staleDataCount >= totalTombstones {
-				if _, err = cursor.PopByEncodedKeyValue(
-					key, tombstoneRet.Rows[maxIdx], false,
-				); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if !batchProbes {
-			return cursor.ForEach(func(key, _ []byte) error { return reconcile(key, nil) })
-		}
-
-		// Each key belongs to one tombstone shard. Read its data once per
-		// batch so the results stay valid while stale versions are removed.
-		var keys [][]byte
-		seen := make(map[string]struct{})
-		keyBytes := 0
-		flush := func() error {
-			if len(keys) == 0 {
-				return nil
-			}
-			results, err := dataHashmap.GetByEncodedKeys(ctx, keys)
+			cutoff, count, err := collapseBranchTombstones(cursor, tombstoneHashmap, key)
 			if err != nil {
 				return err
 			}
-			for idx, key := range keys {
-				if err := reconcile(key, &results[idx]); err != nil {
-					return err
-				}
-			}
-			clear(keys)
-			keys = keys[:0]
-			clear(seen)
-			keyBytes = 0
-			return nil
+			versions[idx] = tombstoneVersions{cutoff: cutoff, count: count}
 		}
-		if err := cursor.ForEach(func(key, _ []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
+		removed, err := dataHashmap.RemoveEncodedKeysMatching(ctx, keys, func(idx int, row []byte) (bool, error) {
+			version := &versions[idx]
+			if version.count == 0 {
+				return false, nil
 			}
-			if _, exists := seen[string(key)]; exists {
-				return nil
-			}
-			if len(keys) >= batchLimit || keyBytes+len(key) > maxSqlBatchSize {
-				if err := flush(); err != nil {
-					return err
-				}
-			}
-			seen[string(key)] = struct{}{}
-			keys = append(keys, bytes.Clone(key))
-			keyBytes += len(key)
-			return nil
-		}); err != nil {
+			ts, err := branchChangeRowTime(dataHashmap, row)
+			return err == nil && ts.LT(&version.cutoff), err
+		})
+		if err != nil {
 			return err
 		}
-		return flush()
-	}, -1)
+		for idx, key := range keys {
+			if count := versions[idx].count; count != 0 && removed[idx] >= count {
+				if _, err = cursor.PopByEncodedKey(key, true); err != nil {
+					return err
+				}
+			}
+		}
+		clear(keys)
+		keys = keys[:0]
+		clear(seen)
+		keyBytes = 0
+		return nil
+	}
+	if err := cursor.ForEach(func(key, _ []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, exists := seen[string(key)]; exists {
+			return nil
+		}
+		if len(keys) >= batchLimit || keyBytes+len(key) > maxSqlBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		seen[string(key)] = struct{}{}
+		keys = append(keys, bytes.Clone(key))
+		keyBytes += len(key)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return flush()
 }
 
 // projectBaseBatchToTarget projects a base-side data batch to match the target
