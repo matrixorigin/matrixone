@@ -90,14 +90,20 @@ func (builder *QueryBuilder) subtreeContainsCorrelation(root int32) bool {
 // row-preserving UNION operands. Non-equality and uncorrelated operands prefer
 // mark joins; other operands can use the outer-domain set path when available.
 func (builder *QueryBuilder) correlatedUnionExistenceInputs(subID int32, kind plan.SubqueryRef_Type) (inputs []int32, preferMark, commonKeys bool) {
-	return builder.correlatedExistenceInputs(subID, kind, false)
+	inputs, preferMark, commonKeys, _ = builder.correlatedExistenceInputs(subID, kind, false)
+	return
+}
+
+type correlatedUnionExistenceProof struct {
+	inputs                 []int32
+	preferMark, commonKeys bool
 }
 
 // The same totality proof also applies to a standalone DISTINCT, including a
 // UNION whose identical inputs were folded to DISTINCT during binding.
-func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.SubqueryRef_Type, includeDistinct bool) (inputs []int32, preferMark, commonKeys bool) {
+func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.SubqueryRef_Type, includeDistinct bool) (inputs []int32, preferMark, commonKeys, hasUnion bool) {
 	if kind != plan.SubqueryRef_EXISTS && kind != plan.SubqueryRef_NOT_EXISTS {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	foundSet := false
 	nonEquality := false
@@ -133,6 +139,7 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 				return false
 			}
 			foundSet = true
+			hasUnion = true
 			first := len(inputs)
 			if !collect(node.Children[0]) {
 				return false
@@ -176,7 +183,7 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 		return true
 	}
 	if !collect(subID) || !foundSet {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	if !nonEquality {
 		uncorrelated := false
@@ -190,11 +197,11 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 			uncorrelated = uncorrelated || !correlated
 		}
 		if sameCorrelatedSetFilters(filters) {
-			return inputs, false, true
+			return inputs, false, true, hasUnion
 		}
-		return inputs, uncorrelated, false
+		return inputs, uncorrelated, false, hasUnion
 	}
-	return inputs, true, false
+	return inputs, true, false, hasUnion
 }
 
 // EXISTS distributes over UNION. MARK joins avoid materializing every match.

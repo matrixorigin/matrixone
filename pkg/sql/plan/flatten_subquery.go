@@ -287,9 +287,13 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		ownsSet := ref.Typ != plan.SubqueryRef_SCALAR &&
 			builder.ctxByNode[ref.NodeId].isCorrelated && builder.subtreeContainsSet(ref.NodeId)
 		canReuseSet := false
+		var unionProof *correlatedUnionExistenceProof
 		if ownsSet && (!selective || demand != nil || !builder.hasCorrelatedSet) {
-			inputs, _, _ := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, true)
+			inputs, preferMark, commonKeys, hasUnion := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, true)
 			canReuseSet = len(inputs) > 0 && ref.Child == nil
+			if canReuseSet && hasUnion && (ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS) {
+				unionProof = &correlatedUnionExistenceProof{inputs, preferMark, commonKeys}
+			}
 			if len(inputs) > 0 && ref.Child != nil && !hasCorrCol(ref.Child) &&
 				repeatableUnionExpr(ref.Child) && paginationExpressionSafeWithLiteralCasts(ref.Child, true) {
 				op := "="
@@ -302,7 +306,7 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			}
 		}
 		unmaskedSet := false
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, demand, &unmaskedSet)
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, demand, &unmaskedSet, unionProof)
 		if err == nil && ownsSet {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -555,6 +559,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	selective bool,
 	demand *plan.Expr,
 	unmaskedSet *bool,
+	unionProof *correlatedUnionExistenceProof,
 ) (int32, *plan.Expr, error) {
 	if subquery.Child != nil && hasSubquery(subquery.Child) {
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
@@ -724,7 +729,15 @@ func (builder *QueryBuilder) flattenSubquery(
 			}
 			return root, result, decomposeErr
 		}
-		existenceInputs, preferMark, commonKeys := builder.correlatedUnionExistenceInputs(subID, subquery.Typ)
+		var existenceInputs []int32
+		var preferMark, commonKeys bool
+		if unionProof != nil {
+			// The proof admits no pagination, scalar projection, or other node
+			// that can be rewritten before this point, so its inputs remain valid.
+			existenceInputs, preferMark, commonKeys = unionProof.inputs, unionProof.preferMark, unionProof.commonKeys
+		} else {
+			existenceInputs, preferMark, commonKeys = builder.correlatedUnionExistenceInputs(subID, subquery.Typ)
+		}
 		totalExistence = len(existenceInputs) > 0
 		if preferMark {
 			root, result, err := builder.flattenCorrelatedUnionExists(nodeID, existenceInputs, subquery.Typ, ctx)
