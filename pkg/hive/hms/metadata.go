@@ -229,7 +229,10 @@ func getPartitions(ctx context.Context, uri string, t *Table, limit int16) ([]Pa
 				if err != nil {
 					return nil, err
 				}
-				if !slices.Equal(physical, t.Columns) {
+				// ADD COLUMNS without CASCADE leaves older partition descriptors
+				// with the original prefix. Hive Parquet readers still use the
+				// table schema for these appended columns.
+				if len(physical) == 0 || len(physical) > len(t.Columns) || !slices.Equal(physical, t.Columns[:len(physical)]) {
 					return nil, errors.New("Hive partition physical schema differs from table")
 				}
 				result = append(result, Partition{p.Sd.Location, p.Values})
