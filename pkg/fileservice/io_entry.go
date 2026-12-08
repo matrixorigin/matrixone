@@ -487,13 +487,3 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 }
 
 func noopFinally(*error) {}
-
-// writeAll writes data to w, and returns io.ErrShortWrite when w takes fewer bytes without
-// an error.
-func writeAll(w io.Writer, data []byte) error {
-	n, err := w.Write(data)
-	if err == nil && n < len(data) {
-		err = io.ErrShortWrite
-	}
-	return err
-}
