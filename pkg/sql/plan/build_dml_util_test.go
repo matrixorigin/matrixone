@@ -296,7 +296,6 @@ func TestMakeInsertValueConstExprBitIgnoreTruncates(t *testing.T) {
 }
 
 func TestMakeInsertIgnoreMySQLSpecialTypeConstExpr(t *testing.T) {
-	ctx := context.Background()
 	tests := []struct {
 		name     string
 		target   plan.Type
@@ -312,17 +311,11 @@ func TestMakeInsertIgnoreMySQLSpecialTypeConstExpr(t *testing.T) {
 			wantType: types.T_uint64,
 			wantSet:  1,
 		},
-		{
-			name:     "invalid year becomes zero",
-			target:   plan.Type{Id: int32(types.T_year)},
-			value:    tree.NewNumVal(int64(2156), "2156", false, tree.P_int64),
-			wantType: types.T_year,
-		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(ctx, tt.value, tt.target)
+			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tt.value, tt.target)
 			require.NoError(t, err)
 			require.True(t, handled)
 			require.Equal(t, int32(tt.wantType), expr.Typ.Id)

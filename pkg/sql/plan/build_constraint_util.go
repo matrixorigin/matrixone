@@ -968,7 +968,7 @@ var ForceAssignmentCastExpr = forceAssignmentCastExpr
 
 func useAssignmentStrictCast(targetType Type) bool {
 	switch targetType.Id {
-	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp):
+	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp), int32(types.T_year):
 		return true
 	default:
 		return false
@@ -984,6 +984,12 @@ func forceAssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (
 }
 
 func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Process) string {
+	if targetType.Id == int32(types.T_year) {
+		if isIgnore {
+			return "cast_ignore"
+		}
+		return "cast_assign"
+	}
 	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
@@ -1051,7 +1057,7 @@ func (builder *QueryBuilder) projectedEnumForAssignment(
 	distinctInputs *map[int32]struct{},
 ) (*Expr, error) {
 	if !isEnumPlanType(&target) &&
-		(selectCtx == nil || !isNumericAssignmentTarget(target) || isSetPlanType(&target)) {
+		(selectCtx == nil || !usesMySQLSpecialStorageOnAssignment(target) || isSetPlanType(&target)) {
 		return expr, nil
 	}
 	if selectCtx != nil && !isEnumPlanType(selectCtx.mysqlSpecialOrderTypeForProject(pos)) {
@@ -1778,7 +1784,7 @@ func buildValueScan(
 			binder.builder = builder
 			for _, r := range slt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
-					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(builder.GetContext(), nv, col.Typ)
+					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
 						return err
 					}

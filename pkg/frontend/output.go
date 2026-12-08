@@ -809,7 +809,8 @@ func convertVectorToSlice(ctx context.Context, ses FeSession, vec *vector.Vector
 		colSlices.arrInt16 = append(colSlices.arrInt16, vector.ToSliceNoTypeCheck2[int16](vec))
 	case types.T_year:
 		colSlices.colIdx2SliceIdx[i] = len(colSlices.arrInt16)
-		colSlices.arrInt16 = append(colSlices.arrInt16, vector.ToSliceNoTypeCheck2[int16](vec))
+		values := vector.ToSliceNoTypeCheck2[types.MoYear](vec)
+		colSlices.arrInt16 = append(colSlices.arrInt16, commonutil.UnsafeSliceCast[int16](values))
 	case types.T_uint16:
 		colSlices.colIdx2SliceIdx[i] = len(colSlices.arrUint16)
 		colSlices.arrUint16 = append(colSlices.arrUint16, vector.ToSliceNoTypeCheck2[uint16](vec))
