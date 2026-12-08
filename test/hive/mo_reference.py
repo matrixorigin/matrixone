@@ -1,7 +1,7 @@
 """MO SQL integration oracle against the dedicated S3/HMS fixture.
 
 Usage: MO_USER=... MO_PASSWORD=... python mo_reference.py LAB_ROOT
-Tests both CN SQL entry points. Remote task placement needs separate evidence.
+Validates both CN SQL entry points and the actual placement of reader scopes.
 """
 import json
 import os
@@ -30,6 +30,9 @@ def main(root):
     with connect(16001) as conn, conn.cursor() as cur:
         cur.execute('CREATE DATABASE IF NOT EXISTS hive_lab')
         cur.execute('USE hive_lab')
+        cur.execute('DROP TABLE IF EXISTS hive_join_keys')
+        cur.execute('CREATE TABLE hive_join_keys (id INT PRIMARY KEY)')
+        cur.execute('INSERT INTO hive_join_keys VALUES (22), (44)')
         for name in ('events', 'plain', 'empty_events', 'null_events', 'fanout'):
             cur.execute('DROP TABLE IF EXISTS ' + name)
         cur.execute('DROP HIVE CATALOG IF EXISTS hive_lab_catalog')
@@ -61,11 +64,20 @@ def main(root):
                 ("SELECT id FROM events WHERE region='west'", ((11,),)),
                 ("SELECT id FROM events WHERE region='orphan'", ()),
                 ('SELECT e.id FROM events e JOIN (SELECT 11 AS id) m ON e.id=m.id', ((11,),)),
+                ('SELECT e.region FROM events e JOIN hive_join_keys k ON e.id=k.id', (('east',),)),
+                ('SELECT k.id,e.region FROM hive_join_keys k LEFT JOIN events e ON e.id=k.id ORDER BY k.id',
+                 ((22, 'east'), (44, None))),
             ]:
                 cur.execute(query)
                 actual = cur.fetchall()
                 if actual != expected:
                     raise AssertionError((port, query, actual, expected))
+            cur.execute('PREPARE by_region FROM "SELECT id FROM events WHERE region=?"')
+            for value, expected in [('east', ((22,),)), ('west', ((11,),)), ('orphan', ())]:
+                cur.execute('SET @region = %s', (value,))
+                cur.execute('EXECUTE by_region USING @region')
+                assert cur.fetchall() == expected
+            cur.execute('DEALLOCATE PREPARE by_region')
             cur.execute('EXPLAIN PHYPLAN ANALYZE SELECT sum(id) FROM fanout')
             plan = '\n'.join(str(row) for row in cur.fetchall())
             (root / f'fanout-plan-{port}.txt').write_text(plan)
