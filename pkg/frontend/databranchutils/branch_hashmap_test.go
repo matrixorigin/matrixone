@@ -15,6 +15,7 @@
 package databranchutils
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -722,7 +723,7 @@ func TestBranchHashmapMigrate(t *testing.T) {
 
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
 
-	projectedIface, err := bh.Migrate([]int{1}, runtime.NumCPU())
+	projectedIface, err := bh.Migrate(t.Context(), []int{1}, runtime.NumCPU())
 	require.NoError(t, err)
 	projected := projectedIface
 	defer projected.Close()
@@ -784,6 +785,16 @@ func TestBranchHashmapProjectParallelism(t *testing.T) {
 }
 
 func TestBranchHashmapProjectSpilled(t *testing.T) {
+	t.Run("project", func(t *testing.T) {
+		testBranchHashmapRekeySpilled(t, false)
+	})
+	t.Run("migrate", func(t *testing.T) {
+		testBranchHashmapRekeySpilled(t, true)
+	})
+}
+
+func testBranchHashmapRekeySpilled(t *testing.T, consume bool) {
+	t.Helper()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
@@ -809,8 +820,14 @@ func TestBranchHashmapProjectSpilled(t *testing.T) {
 	defer valVec.Free(mp)
 
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
+	require.False(t, bh.CanProbeInMemory())
 
-	projectedIface, err := bh.Project([]int{1}, runtime.NumCPU())
+	var projectedIface BranchHashmap
+	if consume {
+		projectedIface, err = bh.Migrate(t.Context(), []int{1}, runtime.NumCPU())
+	} else {
+		projectedIface, err = bh.Project([]int{1}, runtime.NumCPU())
+	}
 	require.NoError(t, err)
 	defer projectedIface.Close()
 
@@ -820,6 +837,54 @@ func TestBranchHashmapProjectSpilled(t *testing.T) {
 		probe.Free(mp)
 		require.NoError(t, err)
 		require.True(t, results[0].Exists)
+		var got []int64
+		for _, row := range results[0].Rows {
+			tuple, _, err := projectedIface.DecodeRow(row)
+			require.NoError(t, err)
+			require.Equal(t, int64(i), tuple[1])
+			got = append(got, tuple[0].(int64))
+		}
+		var want []int64
+		for row := i; row < rowCnt; row += 3 {
+			want = append(want, int64(row))
+		}
+		require.ElementsMatch(t, want, got)
+	}
+
+	sourceKeys := buildInt64Vector(t, mp, []int64{0, 3, 14})
+	defer sourceKeys.Free(mp)
+	source, err := bh.GetByVectors([]*vector.Vector{sourceKeys})
+	require.NoError(t, err)
+	for i, result := range source {
+		require.Equal(t, !consume, result.Exists, "source probe %d", i)
+	}
+}
+
+func TestBranchHashmapMigrateStopsOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	keys := buildInt64Vector(t, mp, []int64{1, 2})
+	defer keys.Free(mp)
+	values := buildStringVector(t, mp, []string{"one", "two"})
+	defer values.Free(mp)
+
+	bh, err := NewBranchHashmap()
+	require.NoError(t, err)
+	defer bh.Close()
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{keys, values}, []int{0}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	target, err := bh.Migrate(ctx, []int{1}, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, target)
+	result, err := bh.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	for i, expected := range []string{"one", "two"} {
+		require.True(t, result[i].Exists)
+		tuple, _, err := bh.DecodeRow(result[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, []byte(expected), tuple[1])
 	}
 }
 
@@ -2489,7 +2554,7 @@ func BenchmarkBranchHashmapMigrate(b *testing.B) {
 			source, err := NewBranchHashmap()
 			require.NoError(b, err)
 			require.NoError(b, source.PutByVectors([]*vector.Vector{keyVec, altVec}, []int{0}))
-			projected, err := source.Migrate([]int{1}, runtime.NumCPU())
+			projected, err := source.Migrate(b.Context(), []int{1}, runtime.NumCPU())
 			if err != nil {
 				b.Fatalf("Migrate failed: %v", err)
 			}
