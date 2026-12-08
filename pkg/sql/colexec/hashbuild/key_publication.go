@@ -310,7 +310,7 @@ func (hb *HashmapBuilder) membershipKeyVectors(col int, oid types.T) ([]*vector.
 }
 
 // membershipBuild is the membership runtime filter built from the build batches
-// before build releases them: the message type, and for UNIQUEJOINKEYS the filter
+// before build releases them: the message type, and for MEMBERSHIP the filter
 // and its key count, or the build error.
 type membershipBuild struct {
 	built  bool
@@ -370,7 +370,7 @@ func (hashBuild *HashBuild) buildMembershipFromBatches(proc *process.Process) {
 			return nil
 		}, card, admission)
 	}
-	m.typ, m.filter, m.card, m.err = message.RuntimeFilter_UNIQUEJOINKEYS, filter, card, err
+	m.typ, m.filter, m.card, m.err = message.RuntimeFilter_MEMBERSHIP, filter, card, err
 }
 
 // handleMembershipRuntimeFilter publishes one membership filter of the build keys:
@@ -406,7 +406,7 @@ func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process,
 		if !built.built {
 			return send(message.RuntimeFilter_PASS)
 		}
-		if built.err == nil && built.typ != message.RuntimeFilter_UNIQUEJOINKEYS {
+		if built.err == nil && built.typ != message.RuntimeFilter_MEMBERSHIP {
 			return send(built.typ)
 		}
 		filter, card, err = built.filter, built.card, built.err
@@ -437,7 +437,7 @@ func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process,
 	msg.Filter = filter
 	msg.KeyType = oid
 	msg.SetMemoryRelease(filter.Free)
-	return send(message.RuntimeFilter_UNIQUEJOINKEYS)
+	return send(message.RuntimeFilter_MEMBERSHIP)
 }
 
 // membershipFromUniqueKeys builds the membership filter of the collected unique keys.

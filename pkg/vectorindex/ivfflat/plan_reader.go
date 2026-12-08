@@ -288,7 +288,7 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		return nil
 	}
 	if r.req.HasMembershipFilter && (r.req.MembershipFilter == nil || r.req.MembershipCount == 0) {
-		// UNIQUEJOINKEYS with no payload is an exact empty build side. RF PASS
+		// MEMBERSHIP with no payload is an exact empty build side. RF PASS
 		// is represented by HasMembershipFilter=false and must still search.
 		return nil
 	}

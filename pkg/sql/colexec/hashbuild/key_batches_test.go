@@ -63,7 +63,7 @@ func TestHashBuildPublishesCompleteChunkedMembership(t *testing.T) {
 	require.False(t, done)
 	require.Len(t, messages, 1)
 	msg := messages[0].(message.RuntimeFilterMessage)
-	require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+	require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
 	require.EqualValues(t, 8193, msg.Card)
 	require.Equal(t, types.T_int64, msg.KeyType)
 	require.Empty(t, msg.Data, "membership has one authoritative representation")
@@ -185,7 +185,7 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			admission := &countingMembershipAdmission{}
 			_, msg := buildMembershipFilter(t, types.T_int64.ToType(), int64Keys(test.keys...), &plan.RuntimeFilterSpec{Tag: 180, MustApply: true}, admission, false)
-			require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+			require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
 			require.Equal(t, test.card, msg.Card)
 			require.IsType(t, test.want, msg.Filter)
 			require.True(t, msg.Filter.Exact())
@@ -214,7 +214,7 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 func TestHashBuildMembershipVarcharKeysAreExactArray(t *testing.T) {
 	admission := &countingMembershipAdmission{}
 	_, msg := buildMembershipFilter(t, types.T_varchar.ToType(), varcharKeys("a", "b", "a", "c"), &plan.RuntimeFilterSpec{Tag: 181}, admission, false)
-	require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+	require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
 	require.EqualValues(t, 3, msg.Card)
 	require.Equal(t, types.T_varchar, msg.KeyType)
 	require.True(t, msg.Filter.Exact())
@@ -238,7 +238,7 @@ func TestHashBuildMembershipBloomOnlyForOptionalRefusal(t *testing.T) {
 			require.Nil(t, msg.Filter)
 
 			_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 183}, &refuseFirstAdmission{}, false)
-			require.EqualValues(t, message.RuntimeFilter_UNIQUEJOINKEYS, msg.Typ)
+			require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
 			require.EqualValues(t, 3, msg.Card)
 			require.False(t, msg.Filter.Exact())
 			_, err := docfilter.CExactMembershipOf(msg.Filter)

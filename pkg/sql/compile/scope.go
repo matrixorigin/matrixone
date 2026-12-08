@@ -1406,7 +1406,7 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 					inExpr := util.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
 					runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{spec: spec, expr: inExpr})
 					requiredSatisfied = true
-				case message.RuntimeFilter_UNIQUEJOINKEYS:
+				case message.RuntimeFilter_MEMBERSHIP:
 					if spec.UseMembershipFilter {
 						if msg.Filter == nil {
 							continue
@@ -1441,7 +1441,7 @@ func validateRequiredVectorMembership(spec *plan.RuntimeFilterSpec, msg message.
 		// The caller handles terminal DROP and rejects required PASS.
 		return nil
 	}
-	if msg.Typ != message.RuntimeFilter_UNIQUEJOINKEYS || msg.Card <= 0 || spec.Expr == nil {
+	if msg.Typ != message.RuntimeFilter_MEMBERSHIP || msg.Card <= 0 || spec.Expr == nil {
 		return moerr.NewInvalidStateNoCtx("required vector membership is unavailable or malformed")
 	}
 	if msg.Filter == nil || !msg.Filter.Valid() || !msg.Filter.Exact() ||

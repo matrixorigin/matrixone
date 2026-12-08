@@ -138,7 +138,7 @@ func (r *reader) start() error {
 		return err
 	}
 
-	// The unique-join-keys runtime filter (pre-filter pushdown) restricts the doc_ids
+	// The membership runtime filter (pre-filter pushdown) restricts the doc_ids
 	// the index table reads return.
 	if r.req.HasMembershipFilter && r.req.MembershipFilter != nil {
 		payload, err := fulltext.BuildMembershipFilter(proc, r.req.MembershipFilter)
