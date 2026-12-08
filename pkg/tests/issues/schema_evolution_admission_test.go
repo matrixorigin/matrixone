@@ -937,6 +937,73 @@ func TestCDCAccountAdmissionWithClusterPITR(t *testing.T) {
 	}
 }
 
+func TestCDCAdmissionUsesCurrentTablePITR(t *testing.T) {
+	var fault atomic.Pointer[remoteUnlockFault]
+	cluster := startSchemaEvolutionUnlockTestCluster(t, &fault)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cn, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	service := cn.RawService().(cnservice.Service)
+	require.Eventually(t, func() bool {
+		_, ok := service.GetTaskService()
+		return ok
+	}, 30*time.Second, 20*time.Millisecond)
+
+	port := cn.GetServiceConfig().CN.Frontend.Port
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+	require.NoError(t, err)
+	defer db.Close()
+	execSQLRequire(t, ctx, db, "create database cdc_current_pitr")
+	execSQLRequire(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
+	execSQLRequire(t, ctx, db, "create pitr cdc_old_table_pitr for table cdc_current_pitr src range 1 'h' internal")
+	execSQLRequire(t, ctx, db, "drop table cdc_current_pitr.src")
+	execSQLRequire(t, ctx, db, "create table cdc_current_pitr.src (id int primary key)")
+	execSQLRequire(t, ctx, db, "create pitr cdc_current_table_pitr for table cdc_current_pitr src range 3 'h' internal")
+
+	var oldRows, currentRows int
+	require.NoError(t, db.QueryRowContext(ctx, "select "+
+		"(select count(*) from mo_catalog.mo_pitr where pitr_name = 'cdc_old_table_pitr' and pitr_status = 0 and pitr_length = 1), "+
+		"(select count(*) from mo_catalog.mo_pitr where pitr_name = 'cdc_current_table_pitr' and pitr_status = 1 and pitr_length = 3)").
+		Scan(&oldRows, &currentRows))
+	require.Equal(t, 1, oldRows)
+	require.Equal(t, 1, currentRows)
+
+	readTaskCounts := func(t *testing.T) (coverage, daemon int) {
+		t.Helper()
+		require.NoError(t, db.QueryRowContext(ctx, "select "+
+			"(select count(*) from mo_catalog.mo_cdc_task where task_name like 'cdc_current_%'), "+
+			"(select count(*) from mo_task.sys_daemon_task where task_type = 'CreateCdc')").
+			Scan(&coverage, &daemon))
+		return
+	}
+	uri := fmt.Sprintf("mysql://dump:111@127.0.0.1:%d", port)
+	for _, endpoint := range []struct{ name, suffix, insufficient string }{
+		{"frontend", "", "minimum required length: 4 hours"},
+		{"internal", " internal", "PITR config of cdc_current_pitr.src insufficient (<4h)"},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			statement := func(taskName, frequency string) string {
+				return fmt.Sprintf("create cdc %s '%s' 'matrixone' '%s' 'cdc_current_pitr.src:cdc_current_pitr.dst' {'Level'='table','NoFull'='true','Frequency'='%s'}%s",
+					taskName, uri, uri, frequency, endpoint.suffix)
+			}
+			beforeCoverage, beforeDaemon := readTaskCounts(t)
+			covered := "cdc_current_covered_" + endpoint.name
+			execSQLRequire(t, ctx, db, statement(covered, "1h"))
+			coverage, daemon := readTaskCounts(t)
+			require.Equal(t, beforeCoverage+1, coverage)
+			require.Equal(t, beforeDaemon+1, daemon)
+
+			insufficient := "cdc_current_insufficient_" + endpoint.name
+			_, err := db.ExecContext(ctx, statement(insufficient, "3h"))
+			require.ErrorContains(t, err, endpoint.insufficient)
+			afterCoverage, afterDaemon := readTaskCounts(t)
+			require.Equal(t, coverage, afterCoverage)
+			require.Equal(t, daemon, afterDaemon)
+		})
+	}
+}
+
 func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)

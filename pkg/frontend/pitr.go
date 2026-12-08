@@ -25,7 +25,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -79,8 +78,6 @@ var (
 
 	// update mo_pitr object id
 	updateMoPitrAccountObjectIdFmt = `update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = %d where account_name = '%s' and pitr_status = 1 and obj_id = %d;`
-
-	getLengthAndUnitFmt = `select pitr_length, pitr_unit from mo_catalog.mo_pitr where account_id = %d and level = '%s'`
 )
 
 type pitrRecord struct {
@@ -187,21 +184,6 @@ func getPubInfoWithPitr(ts int64, accountId uint32, dbName string) string {
 
 func getSqlForUpdateMoPitrAccountObjectId(accountName string, objId uint64, ts int64) string {
 	return fmt.Sprintf(updateMoPitrAccountObjectIdFmt, ts, sqlquote.EscapeString(accountName), objId)
-}
-
-func getSqlForGetLengthAndUnitFmt(accountId uint32, level, accName, dbName, tblName string) string {
-	if level == cdc.CDCPitrGranularity_Cluster {
-		return cdc.ClusterPITRRetentionSQL
-	}
-	sql := fmt.Sprintf(getLengthAndUnitFmt, accountId, level)
-	if level == "account" {
-		sql += fmt.Sprintf(" and account_name = '%s'", sqlquote.EscapeString(accName))
-	} else if level == "database" {
-		sql += fmt.Sprintf(" and database_name = '%s'", sqlquote.EscapeString(dbName))
-	} else if level == "table" {
-		sql += fmt.Sprintf(" and table_name = '%s'", sqlquote.EscapeString(tblName))
-	}
-	return sql
 }
 
 func checkPitrDup(ctx context.Context, bh BackgroundExec, createAccount string, createAccountId uint64, stmt *tree.CreatePitr) (bool, error) {
@@ -2719,44 +2701,5 @@ func updatePitrObjectId(ctx context.Context,
 	if err != nil {
 		return
 	}
-	return
-}
-
-var getPitrLengthAndUnit = func(
-	ctx context.Context,
-	bh BackgroundExec,
-	level string,
-	accName, dbName, tblName string,
-) (length int64, unit string, ok bool, err error) {
-	accountId, err := defines.GetAccountId(ctx)
-	if err != nil {
-		return
-	}
-
-	sql := getSqlForGetLengthAndUnitFmt(accountId, level, accName, dbName, tblName)
-	ctx = defines.AttachAccountId(ctx, sysAccountID)
-	bh.ClearExecResultSet()
-	if err = bh.Exec(ctx, sql); err != nil {
-		return
-	}
-
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return
-	}
-
-	if !execResultArrayHasData(erArray) {
-		return
-	}
-
-	if length, err = erArray[0].GetInt64(ctx, 0, 0); err != nil {
-		return
-	}
-
-	if unit, err = erArray[0].GetString(ctx, 0, 1); err != nil {
-		return
-	}
-
-	ok = true
 	return
 }

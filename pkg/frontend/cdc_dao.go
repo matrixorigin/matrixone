@@ -140,6 +140,11 @@ func (t *CDCDao) CreateTask(
 		if err := cdc.ValidateTaskSourceEligibility(
 			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
 		); err != nil {
+			if retention, ok := err.(*cdc.InsufficientPITRRetentionError); ok {
+				return 0, moerr.NewInternalErrorf(ctx,
+					"no valid PITR configuration found for pattern: %s, minimum required length: %d hours",
+					opts.sourcePatterns.Pts[retention.PatternIndex].OriginString, retention.MinHours)
+			}
 			return 0, err
 		}
 		insert, err := opts.ToInsertTaskSQL(ctx, tx, t.ses.GetService())

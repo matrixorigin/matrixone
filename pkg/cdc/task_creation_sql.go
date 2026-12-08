@@ -214,9 +214,18 @@ func requiredTaskPitrHours(extraOptsJSON string) (int64, error) {
 	return minPitrLen, nil
 }
 
-// ClusterPITRRetentionSQL reads active cluster policies, which cover all accounts.
-const ClusterPITRRetentionSQL = "SELECT pitr_length, pitr_unit FROM " +
+// clusterPITRRetentionSQL reads active cluster policies, which cover all accounts.
+const clusterPITRRetentionSQL = "SELECT pitr_length, pitr_unit FROM " +
 	catalog.MO_CATALOG + "." + catalog.MO_PITR + " WHERE level = 'cluster' AND " + catalog.MO_PITR_STATUS + " = 1"
+
+// InsufficientPITRRetentionError identifies the source pattern that lacks coverage.
+type InsufficientPITRRetentionError struct {
+	error
+	PatternIndex int
+	MinHours     int64
+}
+
+func (e *InsufficientPITRRetentionError) Unwrap() error { return e.error }
 
 func validateTaskSourcePitrRetention(
 	ctx context.Context,
@@ -252,7 +261,7 @@ func validateTaskSourcePitrRetention(
 		return satisfied, readErr
 	}
 
-	if ok, err := checkQuery(ClusterPITRRetentionSQL); err != nil {
+	if ok, err := checkQuery(clusterPITRRetentionSQL); err != nil {
 		return err
 	} else if ok {
 		return nil
@@ -297,6 +306,15 @@ func validateTaskSourcePitrRetention(
 		return true, nil
 	}
 
+	insufficient := func(idx int, source PatternTable) error {
+		return &InsufficientPITRRetentionError{
+			error: moerr.NewInternalErrorf(ctx, "PITR config of %s.%s insufficient (<%dh)",
+				source.Database, source.Table, minPitrLen),
+			PatternIndex: idx,
+			MinHours:     minPitrLen,
+		}
+	}
+
 	for idx, pt := range pts.Pts {
 		if pt == nil {
 			continue
@@ -305,8 +323,7 @@ func validateTaskSourcePitrRetention(
 		isAccountPattern := pt.Source.Database == CDCPitrGranularity_All && pt.Source.Table == CDCPitrGranularity_All
 		if isAccountPattern {
 			// Only the account or cluster policy can cover all databases.
-			return moerr.NewInternalErrorf(ctx,
-				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+			return insufficient(idx, pt.Source)
 		}
 
 		if pt.Source.Table == CDCPitrGranularity_All {
@@ -315,14 +332,12 @@ func validateTaskSourcePitrRetention(
 			} else if ok {
 				continue
 			}
-			return moerr.NewInternalErrorf(ctx,
-				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+			return insufficient(idx, pt.Source)
 		}
 
 		objs := resolvedObjects[idx]
 		if len(objs) == 0 {
-			return moerr.NewInternalErrorf(ctx,
-				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+			return insufficient(idx, pt.Source)
 		}
 		allCovered := true
 		for _, obj := range objs {
@@ -343,8 +358,7 @@ func validateTaskSourcePitrRetention(
 			continue
 		}
 
-		return moerr.NewInternalErrorf(ctx,
-			"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
+		return insufficient(idx, pt.Source)
 	}
 	return nil
 }

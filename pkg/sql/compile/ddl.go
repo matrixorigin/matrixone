@@ -7409,6 +7409,9 @@ func (s *Scope) CreateCDC(c *Compile) error {
 		if err := cdc.ValidateTaskSourceEligibility(
 			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
 		); err != nil {
+			if retention, ok := err.(*cdc.InsufficientPITRRetentionError); ok {
+				return 0, retention.Unwrap()
+			}
 			return 0, err
 		}
 		insert, err := opts.ToInsertTaskSQL(ctx, tx)
@@ -7823,7 +7826,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 	var (
 		startTs, endTs time.Time
 		extraOpts      = make(map[string]any)
-		level          string
 	)
 
 	for _, key := range cdc.CDCRequestOptions {
@@ -7835,7 +7837,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 			if err = opts.handleLevel(ctx, c, value, planCDC.Tables); err != nil {
 				return
 			}
-			level = value
 		case cdc.CDCRequestOptions_Exclude:
 			if _, err = regexp.Compile(value); err != nil {
 				err = moerr.NewInternalErrorf(ctx, "invalid exclude: %s, err: %v", value, err)
@@ -7884,11 +7885,9 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 				opts.ConfigFile = value
 			}
 		case cdc.CDCRequestOptions_Frequency:
-			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = ""
-			if value != "" {
-				if err = opts.handleFrequency(ctx, c, level, value, planCDC.Tables); err != nil {
-					return
-				}
+			if value != "" && !cdc.IsValidFrequency(value) {
+				err = moerr.NewInternalErrorf(ctx, "invalid frequency: %s", value)
+				return
 			}
 			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = value
 		}
@@ -8020,9 +8019,9 @@ func (opts *CDCCreateTaskOptions) handleLevel(
 		return
 	}
 
-	// ensure PITR checks run with the target tenant account id
+	// Check source primary keys using the target account.
 	ctx = defines.AttachAccountId(ctx, opts.UserInfo.AccountId)
-	if err = c.checkPitrGranularity(ctx, patterTupples, opts.ExcludePattern); err != nil {
+	if err = c.checkCDCSourcePrimaryKeys(ctx, patterTupples, opts.ExcludePattern); err != nil {
 		return
 	}
 
@@ -8030,11 +8029,10 @@ func (opts *CDCCreateTaskOptions) handleLevel(
 	return
 }
 
-func (c *Compile) checkPitrGranularity(
+func (c *Compile) checkCDCSourcePrimaryKeys(
 	ctx context.Context,
 	pts *cdc.PatternTuples,
 	exclude string,
-	minLength ...int64,
 ) error {
 	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
@@ -8150,160 +8148,6 @@ func (c *Compile) checkPitrGranularity(
 		if !valid {
 			return moerr.NewInternalErrorf(ctx, "source table %s has no primary key; CDC does not support tables without a user-visible primary key", pt.Source)
 		}
-	}
-	var minPitrLen int64 = 2
-	if len(minLength) > 1 {
-		return moerr.NewInternalErrorf(ctx, "only one length parameter allowed")
-	}
-	if len(minLength) > 0 {
-		minPitrLen = max(minLength[0]+1, minPitrLen)
-	}
-	if res, err := c.runSqlWithResultAndOptions(cdc.ClusterPITRRetentionSQL, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog()); err == nil {
-		if len(res.Batches) > 0 && res.Batches[0].Vecs[0].Length() > 0 {
-			val := int64(vector.MustFixedColNoTypeCheck[uint8](res.Batches[0].Vecs[0])[0])
-			unit := strings.ToLower(res.Batches[0].Vecs[1].GetStringAt(0))
-			if toHours(val, unit) >= minPitrLen {
-				res.Close()
-				return nil
-			}
-		}
-		res.Close()
-	}
-
-	for _, pt := range pts.Pts {
-		// normalize names to lowercase to match stored mo_pitr values
-		dbNameLower := strings.ToLower(pt.Source.Database)
-		tblNameLower := strings.ToLower(pt.Source.Table)
-		isAccountPattern := pt.Source.Database == cdc.CDCPitrGranularity_All && pt.Source.Table == cdc.CDCPitrGranularity_All
-		// helper to run query and evaluate requirement
-		checkQuery := func(q string) (bool, error) {
-			res, err := c.runSqlWithResultAndOptions(q, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
-			if err != nil {
-				return false, err
-			}
-			defer res.Close()
-			if len(res.Batches) > 0 && res.Batches[0].Vecs[0].Length() > 0 {
-				val := int64(vector.MustFixedColNoTypeCheck[uint8](res.Batches[0].Vecs[0])[0])
-				unit := strings.ToLower(res.Batches[0].Vecs[1].GetStringAt(0))
-				return toHours(val, unit) >= minPitrLen, nil
-			}
-			return false, nil
-		}
-
-		checkDBByName := func(nameLower string) (bool, error) {
-			qDB := getPitrDatabaseGranularitySql(nameLower, accountId, true)
-			if ok, err := checkQuery(qDB); err != nil {
-				return false, err
-			} else if ok {
-				return true, nil
-			}
-			qDB2 := getPitrDatabaseGranularitySql(nameLower, accountId, false)
-			return checkQuery(qDB2)
-		}
-
-		// 1) account level always checked first for any pattern
-		qAcc := fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='account' and account_id = %d`,
-			catalog.MO_CATALOG, catalog.MO_PITR, accountId)
-		if ok, err := checkQuery(qAcc); err != nil {
-			return err
-		} else if ok {
-			continue
-		}
-
-		// determine if db/table
-		isDB := pt.Source.Table == cdc.CDCPitrGranularity_All
-		// Special handling: account-level pattern ("*.*"). If account-level is not configured,
-		// allow a database-level PITR of the current database to satisfy the requirement.
-		if isAccountPattern {
-			if c.db != "" {
-				if ok, err := checkDBByName(strings.ToLower(c.db)); err != nil {
-					return err
-				} else if ok {
-					continue
-				}
-			}
-		}
-		// 2) db level if applicable
-		if isDB || !isDB { // both db and table pattern can be satisfied by db-level PITR
-			if ok, err := checkDBByName(dbNameLower); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
-		}
-
-		// 3) table level only for table pattern
-		if !isDB {
-			qTbl := getPitrTableGranularitySql(dbNameLower, tblNameLower, accountId)
-			if ok, err := checkQuery(qTbl); err != nil {
-				return err
-			} else if ok {
-				continue
-			}
-		}
-
-		return moerr.NewInternalErrorf(ctx,
-			"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
-	}
-	return nil
-}
-
-func getPitrDatabaseGranularitySql(nameLower string, accountId uint32, withAccount bool) string {
-	nameLit := sqlquote.EscapeString(nameLower)
-	if withAccount {
-		return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='database' and lower(database_name) = '%s' and account_id = %d`,
-			catalog.MO_CATALOG, catalog.MO_PITR, nameLit, accountId)
-	}
-	return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='database' and lower(database_name) = '%s'`,
-		catalog.MO_CATALOG, catalog.MO_PITR, nameLit)
-}
-
-func getPitrTableGranularitySql(dbNameLower, tblNameLower string, accountId uint32) string {
-	return fmt.Sprintf(`select pitr_length,pitr_unit from %s.%s where level='table' and lower(database_name)='%s' and lower(table_name)='%s' and account_id = %d`,
-		catalog.MO_CATALOG, catalog.MO_PITR,
-		sqlquote.EscapeString(dbNameLower), sqlquote.EscapeString(tblNameLower), accountId)
-}
-
-func toHours(val int64, unit string) int64 {
-	switch unit {
-	case "h":
-		return val
-	case "d":
-		return val * 24
-	case "mo":
-		return val * 24 * 30
-	case "y":
-		return val * 24 * 365
-	default:
-		return val
-	}
-}
-func (opts *CDCCreateTaskOptions) handleFrequency(
-	ctx context.Context,
-	c *Compile,
-	level, frequency, tables string,
-) (err error) {
-	if level != cdc.CDCPitrGranularity_Account && level != cdc.CDCPitrGranularity_DB && level != cdc.CDCPitrGranularity_Table {
-		err = moerr.NewInternalErrorf(ctx, "invalid level: %s", level)
-		return
-	}
-	if !cdc.IsValidFrequency(frequency) {
-		return moerr.NewInternalErrorf(ctx, "invalid frequency: %s", frequency)
-	}
-
-	normalized := cdc.FrequencyHours(frequency)
-	var patterTupples *cdc.PatternTuples
-	if patterTupples, err = CDCParsePitrGranularity(
-		ctx, level, tables,
-	); err != nil {
-		return
-	}
-	if err = cdc.NormalizeCDCSourcePatternCase(patterTupples, c.getLower()); err != nil {
-		return
-	}
-
-	if err = c.checkPitrGranularity(ctx, patterTupples, opts.ExcludePattern, normalized); err != nil {
-		return err
 	}
 	return nil
 }

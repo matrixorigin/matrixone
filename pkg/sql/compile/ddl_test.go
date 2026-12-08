@@ -2975,40 +2975,6 @@ func Test_CDCStrToTime(t *testing.T) {
 	}
 }
 
-func Test_toHours(t *testing.T) {
-	cases := []struct {
-		val  int64
-		unit string
-		want int64
-	}{
-		{1, "h", 1},
-		{2, "d", 48},
-		{1, "mo", 24 * 30},
-		{1, "y", 24 * 365},
-		{5, "unknown", 5},
-	}
-	for _, c := range cases {
-		if got := toHours(c.val, c.unit); got != c.want {
-			t.Fatalf("toHours(%d,%q)=%d, want %d", c.val, c.unit, got, c.want)
-		}
-	}
-}
-
-func TestPitrGranularitySqlEscapesStringLiterals(t *testing.T) {
-	dbWithAccount := getPitrDatabaseGranularitySql("db'name", 7, true)
-	require.Contains(t, dbWithAccount, "lower(database_name) = 'db''name'")
-	require.Contains(t, dbWithAccount, "account_id = 7")
-
-	dbWithoutAccount := getPitrDatabaseGranularitySql("db\\name", 7, false)
-	require.Contains(t, dbWithoutAccount, "lower(database_name) = 'db\\\\name'")
-	require.NotContains(t, dbWithoutAccount, "account_id")
-
-	tbl := getPitrTableGranularitySql("db'name", "tbl\\name", 9)
-	require.Contains(t, tbl, "lower(database_name)='db''name'")
-	require.Contains(t, tbl, "lower(table_name)='tbl\\\\name'")
-	require.Contains(t, tbl, "account_id = 9")
-}
-
 // TestDropDatabaseKeepsFixedSISnapshot preserves the fixed-SI snapshot on the
 // legacy path. RC admission and its frontier are covered by lifecycle tests
 // and public-SQL concurrency checks.

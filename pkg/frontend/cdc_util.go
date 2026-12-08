@@ -140,29 +140,6 @@ func WithBackgroundExec(
 	return fn(ctx, ses, bh)
 }
 
-// PitrConfig represents the PITR configuration for a specific level
-type PitrConfig struct {
-	Level  string
-	Length int64
-	Unit   string
-	Exists bool
-}
-
-// NewPitrConfig creates a new PitrConfig instance
-func NewPitrConfig(level string) *PitrConfig {
-	return &PitrConfig{
-		Level: level,
-	}
-}
-
-// IsValid checks if the PITR configuration meets the minimum requirements
-func (pc *PitrConfig) IsValid(minLength int64) bool {
-	if !pc.Exists {
-		return false
-	}
-	return !(pc.Unit == "h" && pc.Length < minLength)
-}
-
 func checkCDCSourcePrimaryKey(ctx context.Context, bh BackgroundExec, dbName, tableName string, sourceCaseMode ...int64) error {
 	return checkCDCSourcePrimaryKeyWithExclude(ctx, bh, dbName, tableName, "", sourceCaseMode...)
 }
@@ -250,27 +227,12 @@ func checkCDCSourcePrimaryKeyWithExclude(ctx context.Context, bh BackgroundExec,
 	return moerr.NewInternalErrorf(ctx, "source table %s.%s has no primary key; CDC does not support tables without a user-visible primary key", dbName, tableName)
 }
 
-// CDCCheckPitrGranularity checks if the PITR (Point-in-Time Recovery) granularity settings
-// meet the minimum requirements for CDC tasks at different levels (cluster/account/db/table)
-// It verifies the PITR configuration in descending order of priority (cluster > account > database > table)
-// to ensure that at least one level satisfies the minimum time requirement (2 hours).
-//
-// Parameters:
-// - ctx: Context for managing the lifecycle of the function.
-// - bh: Background handler for executing database queries.
-// - accName: The account name associated with the CDC task.
-// - pts: Pattern tuples representing the database and table patterns to be checked.
-// - minLength: the minimum time requirement of pitr
-//
-// Returns:
-// - error: Returns an error if no PITR configuration meets the minimum requirement, otherwise nil.
-var CDCCheckPitrGranularityWithExclude = func(
+// checkCDCSourcePrimaryKeys checks source shape before registration.
+var checkCDCSourcePrimaryKeys = func(
 	ctx context.Context,
 	bh BackgroundExec,
-	accName string,
 	pts *cdc.PatternTuples,
 	exclude string,
-	minLength ...int64,
 ) error {
 	// Validate concrete source tables before persisting the CDC task. A CDC
 	// stream needs a user-visible primary key to identify UPDATE/DELETE rows;
@@ -356,90 +318,7 @@ var CDCCheckPitrGranularityWithExclude = func(
 			}
 		}
 	}
-	var minPitrLen int64 = 2
-	if len(minLength) > 1 {
-		return moerr.NewInternalErrorf(ctx, "only one length parameter allowed")
-	}
-	if len(minLength) > 0 {
-		minPitrLen = max(minLength[0]+1, minPitrLen)
-	}
-
-	// Helper function to get PITR config for a specific level
-	getPitrConfig := func(level, dbName, tblName string) (*PitrConfig, error) {
-		config := NewPitrConfig(level)
-		length, unit, ok, err := getPitrLengthAndUnit(ctx, bh, level, accName, dbName, tblName)
-		if err != nil {
-			return nil, err
-		}
-		config.Length = length
-		config.Unit = unit
-		config.Exists = ok
-		return config, nil
-	}
-
-	// Check cluster level first
-	if config, err := getPitrConfig(cdc.CDCPitrGranularity_Cluster, "", ""); err != nil {
-		return err
-	} else if config.IsValid(minPitrLen) {
-		return nil
-	}
-
-	// Check other levels for each pattern tuple
-	for _, pt := range pts.Pts {
-		dbName := pt.Source.Database
-		tblName := pt.Source.Table
-
-		// Determine the level based on pattern
-		level := cdc.CDCPitrGranularity_Table
-		if dbName == cdc.CDCPitrGranularity_All && tblName == cdc.CDCPitrGranularity_All {
-			level = cdc.CDCPitrGranularity_Account
-		} else if tblName == cdc.CDCPitrGranularity_All {
-			level = cdc.CDCPitrGranularity_DB
-		}
-
-		// Check account level
-		if config, err := getPitrConfig(cdc.CDCPitrGranularity_Account, dbName, tblName); err != nil {
-			return err
-		} else if config.IsValid(minPitrLen) {
-			continue
-		}
-
-		// Check DB level if needed
-		if level == cdc.CDCPitrGranularity_DB || level == cdc.CDCPitrGranularity_Table {
-			if config, err := getPitrConfig(cdc.CDCPitrGranularity_DB, dbName, tblName); err != nil {
-				return err
-			} else if config.IsValid(minPitrLen) {
-				continue
-			}
-		}
-
-		// Check table level if needed
-		if level == cdc.CDCPitrGranularity_Table {
-			if config, err := getPitrConfig(cdc.CDCPitrGranularity_Table, dbName, tblName); err != nil {
-				return err
-			} else if config.IsValid(minPitrLen) {
-				continue
-			}
-		}
-
-		return moerr.NewInternalErrorf(ctx,
-			"no valid PITR configuration found for pattern: %s, minimum required length: %d hours",
-			pt.OriginString, minPitrLen)
-	}
 	return nil
-}
-
-// CDCCheckPitrGranularity is kept for callers that have no Exclude option.
-// CREATE CDC uses CDCCheckPitrGranularityWithExclude so admission sees the
-// same source set as the runtime scanner.
-var CDCCheckPitrGranularity = func(
-	ctx context.Context,
-	bh BackgroundExec,
-	accName string,
-	pts *cdc.PatternTuples,
-	minLength ...int64,
-) error {
-	return CDCCheckPitrGranularityWithExclude(ctx, bh, accName, pts, "", minLength...)
 }
 
 var (

@@ -48,6 +48,7 @@ type CDCCreateTaskOptions struct {
 	EndTs               string
 	MaxSqlLength        int64
 	PitrTables          string // json encoded pitr tables: cdc2.PatternTuples
+	sourcePatterns      *cdc.PatternTuples
 	SrcUri              string // json encoded source uri: cdc2.UriInfo
 	SrcUriInfo          cdc.UriInfo
 	SinkUri             string // json encoded sink uri: cdc2.UriInfo
@@ -191,7 +192,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 	var (
 		startTs, endTs time.Time
 		extraOpts      = make(map[string]any)
-		level          string
 	)
 
 	for _, key := range cdc.CDCRequestOptions {
@@ -203,7 +203,6 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 			if err = opts.handleLevel(ctx, ses, req, value); err != nil {
 				return
 			}
-			level = value
 		case cdc.CDCRequestOptions_Exclude:
 			// Validated and prepared before Level above.
 		case cdc.CDCRequestOptions_StartTs:
@@ -248,11 +247,9 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 				opts.ConfigFile = value
 			}
 		case cdc.CDCRequestOptions_Frequency:
-			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = ""
-			if value != "" {
-				if err = opts.handleFrequency(ctx, ses, req, level, value); err != nil {
-					return
-				}
+			if value != "" && !cdc.IsValidFrequency(value) {
+				err = moerr.NewInternalErrorf(ctx, "invalid frequency: %s", value)
+				return
 			}
 			extraOpts[cdc.CDCTaskExtraOptions_Frequency] = value
 		}
@@ -383,7 +380,7 @@ func (opts *CDCCreateTaskOptions) ToInsertTaskSQL(
 
 // handleLevel validates the CDC task level and processes the pattern tuples for PITR.
 // It checks if the level is valid (account/db/table level), gets pattern tuples based on the level,
-// verifies PITR configuration, and encodes the pattern tuples as JSON.
+// checks source primary keys, and encodes the patterns for registration.
 func (opts *CDCCreateTaskOptions) handleLevel(
 	ctx context.Context,
 	ses *Session,
@@ -408,57 +405,13 @@ func (opts *CDCCreateTaskOptions) handleLevel(
 		ses,
 		func(ctx context.Context, ses *Session, bh BackgroundExec) error {
 			ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
-			if opts.ExcludePattern == "" {
-				return CDCCheckPitrGranularity(ctx, bh, ses.GetTenantName(), patterTupples)
-			}
-			return CDCCheckPitrGranularityWithExclude(ctx, bh, ses.GetTenantName(), patterTupples, opts.ExcludePattern)
-		},
-	); err != nil {
-		return
-	}
-	opts.PitrTables, err = cdc.JsonEncode(patterTupples)
-	return
-}
+			return checkCDCSourcePrimaryKeys(ctx, bh, patterTupples, opts.ExcludePattern)
 
-// handleFrequency validates the format of frequency
-// It also ensures that there exists a pitr that support this frequency
-// For example, if frequency is 24h, pitr should be >= 24 + 2 = 26h
-func (opts *CDCCreateTaskOptions) handleFrequency(
-	ctx context.Context,
-	ses *Session,
-	req *CDCCreateTaskRequest,
-	level string,
-	frequency string,
-) (err error) {
-	if level != cdc.CDCPitrGranularity_Account && level != cdc.CDCPitrGranularity_DB && level != cdc.CDCPitrGranularity_Table {
-		err = moerr.NewInternalErrorf(ctx, "invalid level: %s", level)
-		return
-	}
-	if !cdc.IsValidFrequency(frequency) {
-		return moerr.NewInternalErrorf(ctx, "invalid frequency: %s", frequency)
-	}
-	normalized := cdc.FrequencyHours(frequency)
-	var patterTupples *cdc.PatternTuples
-	if patterTupples, err = CDCParsePitrGranularity(
-		ctx, level, req.Tables,
-	); err != nil {
-		return
-	}
-	if err = cdc.NormalizeCDCSourcePatternCase(patterTupples, parserLowerCaseTableNames(ses)); err != nil {
-		return
-	}
-	if err = WithBackgroundExec(
-		ctx,
-		ses,
-		func(ctx context.Context, ses *Session, bh BackgroundExec) error {
-			ctx = defines.AttachAccountId(ctx, ses.GetTenantInfo().GetTenantID())
-			if opts.ExcludePattern == "" {
-				return CDCCheckPitrGranularity(ctx, bh, ses.GetTenantName(), patterTupples, normalized)
-			}
-			return CDCCheckPitrGranularityWithExclude(ctx, bh, ses.GetTenantName(), patterTupples, opts.ExcludePattern, normalized)
 		},
 	); err != nil {
 		return
 	}
+	opts.sourcePatterns = patterTupples
+	opts.PitrTables, err = cdc.JsonEncode(patterTupples)
 	return
 }
