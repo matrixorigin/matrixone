@@ -18,10 +18,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
+	"strings"
 	"testing"
 )
 
@@ -68,4 +70,46 @@ func TestHiveRuntimePartitionFilter(t *testing.T) {
 	}
 	e.Free(proc, false, nil)
 	require.Nil(t, e.hiveRuntime.receiver)
+}
+
+func TestHiveRuntimeFilterReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		count, width int
+		prune        bool
+	}{
+		{"key boundary", 1, runtimefilter.HiveMaxKeyBytes, true},
+		{"oversized single key", 1, runtimefilter.HiveMaxKeyBytes + 1, false},
+		{"full count and width", runtimefilter.HiveMaxKeys, runtimefilter.HiveMaxKeyBytes, true},
+		{"over count", runtimefilter.HiveMaxKeys + 1, 2, false},
+		{"over wire bound", 1, runtimefilter.HiveMaxPayloadBytes, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			proc.SetMessageBoard(message.NewMessageBoard())
+			typ := types.T_text.ToType()
+			col := makeColExpr(0, "e.p")
+			col.Typ = typ.PlanType()
+			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Filepath: "/data", HivePartitioning: true, HivePartitionCols: []string{"p"},
+				HivePartitionColTypes: []tree.HivePartColType{{Id: col.Typ.Id, Charset: col.Typ.Charset, NullAbility: true}}}}
+			e := NewArgument()
+			defer e.Release()
+			e.HiveRuntimeProbe = &plan.RuntimeFilterSpec{Tag: 7, Expr: col}
+			e.Es = &ExternalParam{ExParamConst: ExParamConst{Extern: param, Cols: []*plan.ColDef{{Name: "p", Typ: col.Typ}}},
+				ExParam: ExParam{Fileparam: &ExFileparam{Filepath: "/data/p=red/a.parquet"}}}
+			v := vector.NewVec(typ, proc.Mp())
+			value := []byte(strings.Repeat("x", tc.width))
+			for i := 0; i < tc.count; i++ {
+				require.NoError(t, vector.AppendBytes(v, value, false, proc.Mp()))
+			}
+			encoded, err := v.MarshalBinary()
+			require.NoError(t, err)
+			v.Free(proc.Mp())
+			message.SendMessage(message.RuntimeFilterMessage{Tag: 7, Typ: message.RuntimeFilter_IN, Card: int32(tc.count), Data: encoded}, proc.GetMessageBoard())
+			require.Equal(t, tc.prune, e.skipHiveFile(proc))
+			require.Equal(t, tc.prune, e.hiveRuntime.predicate != nil)
+			e.Reset(proc, false, nil)
+			require.Nil(t, e.hiveRuntime.predicate)
+		})
+	}
 }

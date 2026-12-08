@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
@@ -1064,15 +1065,10 @@ func (builder *QueryBuilder) addHivePartitionRuntimeFilter(join, scan *plan.Node
 		return
 	}
 	name := scan.TableDef.Cols[col.ColPos].Name
-	var opts struct {
-		HivePartitioning  bool
-		HivePartitionCols []string
-	}
-	if json.Unmarshal([]byte(scan.TableDef.Createsql), &opts) != nil || !opts.HivePartitioning ||
-		!slices.Contains(opts.HivePartitionCols, name) {
+	if !isHiveRuntimePartition(scan.TableDef, name) {
 		return
 	}
-	limit := min(GetInFilterCardLimit(sid), 1024)
+	limit := min(GetInFilterCardLimit(sid), runtimefilter.HiveMaxKeys)
 	if limit <= 0 {
 		return
 	}
@@ -1083,4 +1079,49 @@ func (builder *QueryBuilder) addHivePartitionRuntimeFilter(join, scan *plan.Node
 	}
 	scan.RuntimeFilterProbeList = append(scan.RuntimeFilterProbeList, probeSpec)
 	join.RuntimeFilterBuildList = append(join.RuntimeFilterBuildList, buildSpec)
+}
+
+func isHiveRuntimePartition(def *plan.TableDef, name string) bool {
+	var opts struct {
+		HivePartitioning  bool
+		HivePartitionCols []string
+	}
+	return def != nil && json.Unmarshal([]byte(def.Createsql), &opts) == nil &&
+		opts.HivePartitioning && slices.Contains(opts.HivePartitionCols, name)
+}
+
+// HivePartitionRuntimeFilterTags recognizes the exact optional pairs emitted
+// by addHivePartitionRuntimeFilter after column remapping. A scan's tag alone
+// does not authorize dropping its producer or changing its collection budget.
+func HivePartitionRuntimeFilterTags(q *plan.Query) []int32 {
+	var tags []int32
+	for _, j := range q.Nodes {
+		if j.GetNodeType() != plan.Node_JOIN || (j.JoinType != plan.Node_INNER && j.JoinType != plan.Node_SEMI) || j.IsRightJoin ||
+			j.GetStats().GetHashmapStats().GetShuffle() || len(j.Children) != 2 || len(j.RuntimeFilterBuildList) != 1 || len(j.OnList) != 1 {
+			continue
+		}
+		id := j.Children[0]
+		if id < 0 || int(id) >= len(q.Nodes) {
+			continue
+		}
+		scan := q.Nodes[id]
+		if scan.GetNodeType() != plan.Node_EXTERNAL_SCAN || len(scan.RuntimeFilterProbeList) != 1 || scan.TableDef == nil {
+			continue
+		}
+		build, probe := j.RuntimeFilterBuildList[0], scan.RuntimeFilterProbeList[0]
+		if !ordinaryRuntimeFilterSpec(probe) || !ordinaryRuntimeFilterSpec(build) || probe.Tag != build.Tag ||
+			!probe.NotOnPk || !build.NotOnPk || probe.MatchPrefix || build.MatchPrefix ||
+			build.KeyEncoding != plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_RAW_V1 || build.BuildExpr.GetCol() == nil ||
+			build.UpperLimit <= 0 || build.UpperLimit > runtimefilter.HiveMaxKeys {
+			continue
+		}
+		col := probe.Expr.GetCol()
+		if col == nil || col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.Cols) {
+			continue
+		}
+		if isHiveRuntimePartition(scan.TableDef, scan.TableDef.Cols[col.ColPos].GetName()) {
+			tags = append(tags, build.Tag)
+		}
+	}
+	return tags
 }

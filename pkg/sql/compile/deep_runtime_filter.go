@@ -17,6 +17,7 @@ package compile
 import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -91,11 +92,11 @@ func (c *Compile) validateDeepRuntimeFilterTopology(tags []int32, logicalSafe bo
 // A runtime-filter message can only reach readers on its own CN. Remote
 // workers receive the ordinary scan and continue independently.
 func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
-	if len(tags) == 0 || c.proc == nil || c.proc.GetMessageBoard() == nil || len(c.dependentSourceScopes) != 0 {
+	if len(tags) == 0 {
 		return
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
-	var local []*Scope
+	readers := make(map[int32][]*external.External)
 	seen := make(map[*Scope]bool)
 	var walk func(*Scope)
 	walk = func(s *Scope) {
@@ -104,45 +105,52 @@ func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
 			return
 		}
 		seen[s] = true
-		local = append(local, s)
+		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+			if e, ok := op.(*external.External); ok && e.HiveRuntimeProbe != nil {
+				readers[e.HiveRuntimeProbe.Tag] = append(readers[e.HiveRuntimeProbe.Tag], e)
+			}
+			return nil
+		})
 		for _, pre := range s.PreScopes {
 			walk(pre)
 		}
 	}
-	for _, root := range roots {
-		walk(root)
+	if c.proc != nil && c.proc.GetMessageBoard() != nil && len(c.dependentSourceScopes) == 0 {
+		for _, root := range roots {
+			walk(root)
+		}
 	}
-	admitted := make(map[int32]bool)
 	for _, tag := range tags {
-		// Remote CNs have their own message boards. A complete build on a
-		// different CN neither supplies nor conflicts with the local producer.
-		var producer *Scope
-		for _, candidate := range topology.producers[tag] {
-			if candidate.NodeInfo.Addr != "" && candidate.NodeInfo.Addr != c.addr {
+		var soleLocal *Scope
+		for _, s := range topology.producers[tag] {
+			if s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr {
 				continue
 			}
-			if producer != nil || !seen[candidate] || candidate.NodeInfo.Mcpu != 1 {
-				producer = nil
+			if soleLocal != nil || !seen[s] || s.NodeInfo.Mcpu != 1 {
+				soleLocal = nil
 				break
 			}
-			producer = candidate
+			soleLocal = s
 		}
-		if producer == nil {
-			continue
+		for _, s := range topology.producers[tag] {
+			_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
+				b, ok := op.(*hashbuild.HashBuild)
+				if !ok || b.RuntimeFilterSpec == nil || b.RuntimeFilterSpec.Tag != tag ||
+					b.RuntimeFilterSpec.MustApply || b.RuntimeFilterSpec.UseMembershipFilter || b.RuntimeFilterSpec.ScalarPredicate {
+					return nil
+				}
+				if s != soleLocal || len(readers[tag]) == 0 || b.IsShuffle || !c.completeDeepRuntimeFilterBuilds[op] {
+					// This optional Hive message has no reader on its board.
+					// Suppress key materialization before remote serialization.
+					b.RuntimeFilterSpec = nil
+					return nil
+				}
+				b.OptionalRuntimeFilterMaxKeyBytes = runtimefilter.HiveMaxKeyBytes
+				for _, reader := range readers[tag] {
+					reader.HiveRuntimeEnabled = true
+				}
+				return nil
+			})
 		}
-		_ = vm.HandleAllOp(producer.RootOp, func(_ vm.Operator, op vm.Operator) error {
-			if b, ok := op.(*hashbuild.HashBuild); ok && b.RuntimeFilterSpec != nil && b.RuntimeFilterSpec.Tag == tag && !b.IsShuffle && c.completeDeepRuntimeFilterBuilds[op] {
-				admitted[tag] = true
-			}
-			return nil
-		})
-	}
-	for _, s := range local {
-		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-			if e, ok := op.(*external.External); ok && e.HiveRuntimeProbe != nil {
-				e.HiveRuntimeEnabled = admitted[e.HiveRuntimeProbe.Tag]
-			}
-			return nil
-		})
 	}
 }

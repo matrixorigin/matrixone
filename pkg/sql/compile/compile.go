@@ -1474,16 +1474,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.auxiliaryProductScopes = nil
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
-	var hiveTags []int32
-	for _, n := range qry.Nodes {
-		if n.GetNodeType() == plan.Node_EXTERNAL_SCAN {
-			for _, spec := range n.RuntimeFilterProbeList {
-				if spec != nil {
-					hiveTags = append(hiveTags, spec.Tag)
-				}
-			}
-		}
-	}
+	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
 	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
 	c.deepRuntimeFilterTags = nil
 	c.completeDeepRuntimeFilterBuilds = nil
