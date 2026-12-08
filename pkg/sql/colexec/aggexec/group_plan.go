@@ -15,6 +15,7 @@
 package aggexec
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -25,6 +26,12 @@ import (
 // query. AVG(x) is SUM(x) divided by the number of non-NULL x, so the operator
 // runs those two, each once however many of SUM(x), COUNT(x) and AVG(x) the
 // query has, and finishes AVG from their results when it outputs its groups.
+//
+// COUNT(x) is the rows of a group less those where x is NULL. Where it runs
+// two or more counts, COUNT(*) or COUNT over different arguments declared NOT
+// NULL, the operator counts the rows once, and for each such COUNT(x) only
+// the rows where x is NULL (AggIdOfCountNullRows), which costs nothing for a
+// batch of x with no NULLs.
 //
 // Every operator of a query derives its GroupAggregates from the same list,
 // so a partial state means the same on both sides of a merge, a spill or a
@@ -39,13 +46,20 @@ type GroupAggregates struct {
 	// evaluation of the arguments it uses: itself, or an earlier one. It is
 	// nil when Run is the query's list itself.
 	argSource []int
+	// rows is the COUNT(*) of Run that counts the rows of each group for the
+	// counts of nullRows, the aggregates of Run that count NULL rows; their
+	// results become COUNT(x) in Outputs. nullRows is empty when no counts
+	// are shared.
+	rows     int
+	nullRows []int
 }
 
 type groupOutput struct {
 	// run is the aggregate of Run whose result this is, or for an AVG the
 	// SUM over its argument.
 	run int
-	// count is, for an AVG, the COUNT over its argument, and -1 otherwise.
+	// count is, for an AVG, the COUNT over its argument (the count of NULL
+	// rows where counts are shared), and -1 otherwise.
 	count int
 	// arg is an AVG's argument type.
 	arg types.Type
@@ -60,6 +74,7 @@ type groupOutput struct {
 // SUM and the COUNT together cost no more per row than the AVG executor did:
 // the query has the SUM anyway, or the SUM runs on an executor with no count
 // and no per-row table of its own (groupSum128, groupSum64).
+// Counts are shared where there are two or more of them (shareCounts).
 // A list with a DISTINCT aggregate runs as it is.
 //
 // Aggregates over the same repeatable arguments share one evaluation of
@@ -70,15 +85,24 @@ type groupOutput struct {
 func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Expr) bool) GroupAggregates {
 	asIs := GroupAggregates{Run: aggs}
 	shared := make([]bool, len(aggs))
-	derives := false
+	derives, counts, countStar := false, 0, false
 	for i := range aggs {
-		if aggs[i].isDistinct {
+		agg := &aggs[i]
+		if agg.isDistinct {
 			return asIs
 		}
-		shared[i] = repeatableArguments(aggs[i].argExpressions, repeatable)
+		shared[i] = repeatableArguments(agg.argExpressions, repeatable)
 		derives = derives || avgFromSumOf(aggs, i, shared[i])
+		switch {
+		case sharesCount(agg):
+			counts++
+		case agg.aggID == AggIdOfCountStar && agg.extraConfig == nil:
+			countStar = true
+		}
 	}
-	if !derives {
+	// Without a derived AVG, the run has no count the list lacks, so counts
+	// that cannot share in the list cannot share in the run either.
+	if !derives && counts < 2 && (counts == 0 || !countStar) {
 		return asIs
 	}
 	derived := GroupAggregates{
@@ -107,7 +131,73 @@ func PlanGroupAggregates(aggs []AggFuncExecExpression, repeatable func(*plan.Exp
 			derived.outputs[i] = groupOutput{run: derived.add(*agg, source), count: -1}
 		}
 	}
+	if !derived.shareCounts() && !derives {
+		return asIs
+	}
 	return derived
+}
+
+// shareCounts makes the counts of p.Run share one count of rows, where it
+// has two or more: a COUNT(*) and a COUNT(x), or COUNTs over different
+// arguments. Then the operator counts every row once and, for each COUNT(x),
+// only the rows where x is NULL, instead of every row once per count. It
+// reports whether it did. The count of rows does not depend on the values
+// of an argument, so it can use any evaluation, repeatable or not.
+//
+// Only a COUNT(x) whose argument is declared NOT NULL takes part. Counting
+// the NULL rows costs a step per NULL row, where COUNT(x) costs a step per
+// non-NULL row, so a mostly NULL argument would make the shared count
+// slower. A NULL counter still counts every NULL it is given, so a
+// declaration that does not hold, as on the outer side of a join, costs time
+// but not correctness.
+func (p *GroupAggregates) shareCounts() bool {
+	if !countsShare(p.Run) {
+		return false
+	}
+	rows := countStarOf(p.Run)
+	for i := range p.Run {
+		if agg := &p.Run[i]; sharesCount(agg) {
+			if rows < 0 {
+				// COUNT(*) over the first COUNT's argument, which uses that
+				// COUNT's evaluation of it.
+				rows = p.add(MakeAggFunctionExpression(AggIdOfCountStar, false, agg.argExpressions, nil), p.argSource[i])
+				agg = &p.Run[i]
+			}
+			p.Run[i] = MakeAggFunctionExpression(AggIdOfCountNullRows, false, agg.argExpressions, nil)
+			p.nullRows = append(p.nullRows, i)
+		}
+	}
+	p.rows = rows
+	return true
+}
+
+// countsShare reports whether aggs has counts to share: two or more COUNT(x)
+// that shareCounts takes, or one beside a COUNT(*).
+func countsShare(aggs []AggFuncExecExpression) bool {
+	counts := 0
+	for i := range aggs {
+		if sharesCount(&aggs[i]) {
+			counts++
+		}
+	}
+	return counts > 1 || counts == 1 && countStarOf(aggs) >= 0
+}
+
+// countStarOf returns the first plain COUNT(*) of aggs, or -1.
+func countStarOf(aggs []AggFuncExecExpression) int {
+	for i := range aggs {
+		if agg := &aggs[i]; agg.aggID == AggIdOfCountStar && agg.extraConfig == nil && !agg.isDistinct {
+			return i
+		}
+	}
+	return -1
+}
+
+// sharesCount reports whether agg is a COUNT(x) that shareCounts turns into a
+// count of the rows where x is NULL: one argument, declared NOT NULL.
+func sharesCount(agg *AggFuncExecExpression) bool {
+	return agg.aggID == AggIdOfCountColumn && agg.extraConfig == nil && !agg.isDistinct &&
+		len(agg.argExpressions) == 1 && agg.argExpressions[0] != nil && agg.argExpressions[0].Typ.NotNullable
 }
 
 // sumOrCount returns the aggregate of Run that is the SUM or COUNT aggID over
@@ -202,13 +292,67 @@ func (p GroupAggregates) Derived() bool {
 	return p.outputs != nil
 }
 
-// RunIndex returns the aggregate of Run that computes the query's aggregate
-// i by itself, and false for an AVG that is finished from a SUM.
-func (p GroupAggregates) RunIndex(i int) (int, bool) {
+// RunPartials turns partials, a value for each aggregate of the query that
+// a merge adds to its result (the rows of blocks summed from their metadata,
+// nil for none), into the values to add to the aggregates of Run.
+//
+// Where counts are shared, the rows count gets the value r of the query's
+// COUNT(*), or of the first shared COUNT(x) when the query has none, and the
+// NULL count of a COUNT(x) with value v gets r - v: the rows less the NULL
+// rows are then v more. Every shared COUNT(x) needs a value then: blocks
+// summed from their metadata are so for every aggregate of the query.
+func (p GroupAggregates) RunPartials(partials []any) ([]any, error) {
 	if p.outputs == nil {
-		return i, true
+		return partials, nil
 	}
-	return p.outputs[i].run, p.outputs[i].count < 0
+	values := make([]any, len(p.Run))
+	shared := make(map[int]bool, len(p.nullRows))
+	for _, i := range p.nullRows {
+		shared[i] = true
+	}
+	for i, partial := range partials {
+		if partial == nil || i >= len(p.outputs) {
+			continue
+		}
+		if p.outputs[i].count >= 0 {
+			return nil, moerr.NewInternalErrorNoCtxf("partial result for aggregate %d, an AVG finished from a SUM", i)
+		}
+		if run := p.outputs[i].run; !shared[run] {
+			values[run] = partial
+		}
+	}
+	if len(p.nullRows) == 0 {
+		return values, nil
+	}
+	countOf := make(map[int]int64, len(p.nullRows))
+	for i, partial := range partials {
+		if partial == nil || i >= len(p.outputs) || !shared[p.outputs[i].run] {
+			continue
+		}
+		v, ok := partial.(int64)
+		if !ok {
+			return nil, moerr.NewInternalErrorNoCtxf("partial result %T for COUNT %d", partial, i)
+		}
+		countOf[p.outputs[i].run] = v
+	}
+	if len(countOf) == 0 && values[p.rows] == nil {
+		return values, nil
+	}
+	if values[p.rows] == nil {
+		values[p.rows] = countOf[p.nullRows[0]]
+	}
+	rows, ok := values[p.rows].(int64)
+	if !ok {
+		return nil, moerr.NewInternalErrorNoCtxf("partial result %T for COUNT(*)", values[p.rows])
+	}
+	for _, run := range p.nullRows {
+		v, ok := countOf[run]
+		if !ok {
+			return nil, moerr.NewInternalErrorNoCtxf("no partial result for the COUNT that aggregate %d of the run shares", run)
+		}
+		values[run] = rows - v
+	}
+	return values, nil
 }
 
 // ArgumentSource returns the aggregate of Run whose evaluation of the
@@ -234,6 +378,17 @@ func (p GroupAggregates) Outputs(mp *mpool.MPool, results [][]*vector.Vector) (_
 			return own
 		}
 		return mp
+	}
+	// A shared count holds the NULL rows of its group; the rows less those
+	// are the COUNT.
+	for _, run := range p.nullRows {
+		for chunk, vec := range results[run] {
+			counts := vector.MustFixedColNoTypeCheck[int64](vec)
+			rows := vector.MustFixedColNoTypeCheck[int64](results[p.rows][chunk])
+			for j := range counts {
+				counts[j] = rows[j] - counts[j]
+			}
+		}
 	}
 	outputs := make([][]*vector.Vector, len(p.outputs))
 	defer func() {
