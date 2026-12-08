@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -93,6 +94,33 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 	}
 }
 
+func TestRestoredForkOriginsRetainCompletedParentBatch(t *testing.T) {
+	ctx := t.Context()
+	bh := &backgroundExecTest{}
+	bh.init()
+	snapshot := types.BuildTS(123, 0)
+	ids := make([]uint64, restoreHistoryBatchSize+1)
+	forks := make(map[restoreBranchFork][]int, len(ids))
+	for i := range ids {
+		ids[i] = uint64(i + 1)
+		forks[restoreBranchFork{parent: ids[i]}] = nil
+	}
+	for chunk := range slices.Chunk(ids, restoreHistoryBatchSize) {
+		sql := fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (%s)", snapshot.ToString(), restoreHistoryIDList(chunk))
+		if chunk[0] == ids[0] {
+			bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"rel_id", "logical_id"}, [][]interface{}{{"1", "501"}})
+		} else {
+			bh.sql2err[sql] = moerr.NewFileNotFound(ctx, "historical catalog object")
+		}
+	}
+	priorSQL := fmt.Sprintf("select logical_id,root_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (501)", catalog.MO_BRANCH_ORIGIN, snapshot.ToString())
+	bh.sql2result[priorSQL] = newMrsForRestoreStringRows([]string{"logical_id", "root_logical_id"}, [][]interface{}{{"501", "701"}})
+
+	roots, err := resolveRestoredForkOrigins(ctx, bh, &restoreBranchHistory{snapshot: snapshot}, forks)
+	require.NoError(t, err)
+	require.Equal(t, map[restoreBranchFork]uint64{{parent: 1}: 701}, roots)
+}
+
 func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 42)
 	ses := newValidateSession(t)
@@ -131,8 +159,8 @@ func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
 		return fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (1,2)", at.ToString())
 	}
 	columns := []string{"rel_id", "logical_id"}
-	bh.sql2result[parentSQL(snapshot)] = newMrsForRestoreStringRows(columns, nil)
-	bh.sql2result[parentSQL(forked)] = newMrsForRestoreStringRows(columns, nil)
+	bh.sql2err[parentSQL(snapshot)] = moerr.NewFileNotFound(ctx, "historical catalog object")
+	bh.sql2err[parentSQL(forked)] = moerr.NewErrStaleReadNoCtx(created.ToString(), forked.ToString())
 	bh.sql2result[parentSQL(created)] = newMrsForRestoreStringRows(columns, [][]interface{}{{"1", "101"}, {"2", "202"}})
 	priorSQL := fmt.Sprintf("select logical_id,root_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (101,202)",
 		catalog.MO_BRANCH_ORIGIN, created.ToString())

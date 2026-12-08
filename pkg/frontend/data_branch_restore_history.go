@@ -348,14 +348,6 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 			slices.Sort(ids)
 			ids = slices.Compact(ids)
 			found, err := readRestoredForkParents(ctx, bh, at, ids)
-			if restoreBranchHistoryUnavailable(err) {
-				// A missing historical view is unknown for this group. It
-				// is not evidence that any particular parent was absent.
-				for _, fork := range group {
-					parents[fork] = restoredForkParent{}
-				}
-				continue
-			}
 			if err != nil {
 				return err
 			}
@@ -376,7 +368,7 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 	}
 	atFork := make(map[types.TS][]restoreBranchFork)
 	for fork := range forks {
-		if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && fork.at != state.snapshot {
+		if _, found := parents[fork]; !found && !fork.at.IsEmpty() && fork.at != state.snapshot {
 			atFork[fork.at] = append(atFork[fork.at], fork)
 		}
 	}
@@ -385,7 +377,7 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 	}
 	after := make(map[uint64]types.TS)
 	for fork := range forks {
-		if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && fork.at.LT(&state.snapshot) {
+		if _, found := parents[fork]; !found && !fork.at.IsEmpty() && fork.at.LT(&state.snapshot) {
 			if prev, found := after[fork.child]; !found || fork.at.LT(&prev) {
 				after[fork.child] = fork.at
 			}
@@ -399,7 +391,7 @@ func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *r
 		atCreation := make(map[types.TS][]restoreBranchFork)
 		for fork := range forks {
 			at := created[fork.child]
-			if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && at.GT(&fork.at) {
+			if _, found := parents[fork]; !found && !fork.at.IsEmpty() && at.GT(&fork.at) {
 				atCreation[at] = append(atCreation[at], fork)
 			}
 		}
@@ -443,7 +435,19 @@ func readRestoredForkParents(ctx context.Context, bh BackgroundExec, at types.TS
 		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
 			"select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (%s)",
 			at.ToString(), restoreHistoryIDList(chunk)))
+		if id, time, inject := fault.TriggerFaultWithContext(ctx, "restore-fork-parent-history-gap"); err == nil &&
+			inject && uint64(id) == chunk[0] && (time == "" || time == at.ToString()) {
+			err = moerr.NewFileNotFound(ctx, "fork parent history")
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
+			if restoreBranchHistoryUnavailable(err) {
+				// Keep verified parents from completed batches. Unresolved
+				// IDs can still be verified at another catalog timestamp.
+				continue
+			}
 			return nil, err
 		}
 		for _, result := range results {
@@ -463,23 +467,45 @@ func readRestoredForkParents(ctx context.Context, bh BackgroundExec, at types.TS
 	return parents, nil
 }
 
-func readBranchForkParentLogicalID(ctx context.Context, ses FeSession, bh BackgroundExec,
+// lookupPickForkParent tries the same historical views as batched restore.
+// A parent created in the fork transaction first appears at the child's commit.
+func lookupPickForkParent(ctx context.Context, ses FeSession, bh BackgroundExec,
 	parentID, childID uint64, snapshot, forkSnapshot types.TS,
-) (uint64, types.TS, error) {
+) (uint64, error) {
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	defer bh.ClearExecResultSet()
-	var logical uint64
-	at, err := lookupPickForkParent(ctx, ses, childID, snapshot, forkSnapshot,
-		func(at types.TS) (bool, error) {
-			query := fmt.Sprintf("select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), parentID)
-			rows, err := getStringColsList(ctx, bh, query, 0)
-			if err != nil || len(rows) == 0 {
-				return false, err
-			}
-			logical, err = parseCatalogID(rows[0], 1)
-			return logical != 0, err
-		})
-	return logical, at, err
+	lookup := func(at types.TS) (uint64, error) {
+		found, err := readRestoredForkParents(ctx, bh, at, []uint64{parentID})
+		return found[parentID], err
+	}
+	if !snapshot.IsEmpty() {
+		if id, err := lookup(snapshot); id != 0 || err != nil {
+			return id, err
+		}
+	}
+	if !forkSnapshot.IsEmpty() && forkSnapshot != snapshot {
+		if id, err := lookup(forkSnapshot); id != 0 || err != nil {
+			return id, err
+		}
+	}
+	if ses != nil && !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
+		created, err := getTableCreationCommitTSByCollectChanges(
+			ctx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
+		)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		if restoreBranchHistoryUnavailable(err) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if created.GT(&forkSnapshot) {
+			return lookup(created)
+		}
+	}
+	return 0, nil
 }
 
 type pickRestoreSide struct {
@@ -514,7 +540,7 @@ func pickLogicalRoot(ctx context.Context, ses *Session, bh BackgroundExec, dag *
 			continue
 		}
 		snapshot := types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
-		logical, _, err := readBranchForkParentLogicalID(
+		logical, err := lookupPickForkParent(
 			ctx, ses, bh, side.path[i-1], side.path[i], snapshot, side.times[i])
 		if err != nil {
 			return 0
