@@ -23,7 +23,7 @@ type RepeatStmt struct {
 
 func (node *RepeatStmt) Format(ctx *FmtCtx) {
 	if node.Name != "" {
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 		ctx.WriteString(": ")
 	}
 	ctx.WriteString("repeat ")
@@ -38,7 +38,7 @@ func (node *RepeatStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString(" end repeat")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 	}
 }
 
@@ -54,7 +54,7 @@ type WhileStmt struct {
 
 func (node *WhileStmt) Format(ctx *FmtCtx) {
 	if node.Name != "" {
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 		ctx.WriteString(": ")
 	}
 	ctx.WriteString("while ")
@@ -69,7 +69,7 @@ func (node *WhileStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("end while")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 	}
 }
 
@@ -84,7 +84,7 @@ type LoopStmt struct {
 
 func (node *LoopStmt) Format(ctx *FmtCtx) {
 	if node.Name != "" {
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 		ctx.WriteString(": ")
 	}
 	ctx.WriteString("loop ")
@@ -97,7 +97,7 @@ func (node *LoopStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("end loop")
 	if node.Name != "" {
 		ctx.WriteByte(' ')
-		ctx.WriteString(string(node.Name))
+		ctx.WriteIdentifier(node.Name)
 	}
 }
 
@@ -111,7 +111,7 @@ type IterateStmt struct {
 
 func (node *IterateStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("iterate ")
-	ctx.WriteString(string(node.Name))
+	ctx.WriteIdentifier(node.Name)
 }
 
 func (node *IterateStmt) GetStatementType() string { return "Iterate Statement" }
@@ -124,7 +124,7 @@ type LeaveStmt struct {
 
 func (node *LeaveStmt) Format(ctx *FmtCtx) {
 	ctx.WriteString("leave ")
-	ctx.WriteString(string(node.Name))
+	ctx.WriteIdentifier(node.Name)
 }
 
 func (node *LeaveStmt) GetStatementType() string { return "Leave Statement" }
