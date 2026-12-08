@@ -57,6 +57,49 @@ func TestDataBranchMerge(t *testing.T) {
 	)
 }
 
+func TestDataBranchMergeScopesDestinationBySourceKeys(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		db, _ := openBranchTestDatabase(t, c)
+		ctx := t.Context()
+
+		execSQLDB(t, ctx, db, "create table origin (region varchar(8), id int, v int, primary key (region, id))")
+		execSQLDB(t, ctx, db, "insert into origin values ('a',1,10),('a',2,20),('a',3,30),('a',4,40),('a',5,50),('a',6,60),('a',7,70),('a',9,90),('b',2,200)")
+		execSQLDB(t, ctx, db, "data branch create table src from origin")
+		execSQLDB(t, ctx, db, "data branch create table dst_accept from origin")
+		execSQLDB(t, ctx, db, "update src set v = v + id where region = 'a' and id in (1,2,6)")
+		execSQLDB(t, ctx, db, "delete from src where region = 'a' and id in (3,7,9)")
+		execSQLDB(t, ctx, db, "insert into src values ('a',8,80)")
+
+		for _, dst := range []string{"origin", "dst_accept"} {
+			execSQLDB(t, ctx, db, "update "+dst+" set v = 99 where region = 'a' and id = 1")
+			execSQLDB(t, ctx, db, "update "+dst+" set v = 10 where region = 'a' and id = 1")
+			execSQLDB(t, ctx, db, "update "+dst+" set v = 23 where region = 'a' and id = 2")
+			execSQLDB(t, ctx, db, "update "+dst+" set v = v + id where region = 'a' and id in (3,4)")
+			execSQLDB(t, ctx, db, "update "+dst+" set v = 201 where region = 'b' and id = 2")
+			execSQLDB(t, ctx, db, "delete from "+dst+" where region = 'a' and id in (5,6,9)")
+		}
+
+		rows := func(dst string) [][]string {
+			return queryStringRows(t, ctx, db, "select region, id, v from "+dst+" order by region, id")
+		}
+		errMsg := execExpectError(t, ctx, db, "data branch merge src into origin")
+		require.Contains(t, errMsg, "conflict:")
+		require.Equal(t, [][]string{
+			{"a", "1", "10"}, {"a", "2", "23"}, {"a", "3", "33"}, {"a", "4", "44"}, {"a", "7", "70"}, {"b", "2", "201"},
+		}, rows("origin"))
+
+		execSQLDB(t, ctx, db, "data branch merge src into origin when conflict skip")
+		require.Equal(t, [][]string{
+			{"a", "1", "11"}, {"a", "2", "23"}, {"a", "3", "33"}, {"a", "4", "44"}, {"a", "8", "80"}, {"b", "2", "201"},
+		}, rows("origin"))
+
+		execSQLDB(t, ctx, db, "data branch merge src into dst_accept when conflict accept")
+		require.Equal(t, [][]string{
+			{"a", "1", "11"}, {"a", "2", "22"}, {"a", "4", "44"}, {"a", "6", "66"}, {"a", "8", "80"}, {"b", "2", "201"},
+		}, rows("dst_accept"))
+	})
+}
+
 func runMergeSimpleLCARegression(t *testing.T, parentCtx context.Context, db *sql.DB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parentCtx, 90*time.Second)
