@@ -82,7 +82,17 @@ def check(root):
                                  "DATABASE hive34069 TABLE plain")
                 denied(reader, private_alias, ("account admin",))
                 denied(reader, "PREPARE map_private FROM '" + private_alias + "'", ("account admin",))
-                denied(reader, "EXPLAIN " + private_alias, ("account admin", "syntax", "not support"))
+                denied(reader, "PREPARE map_missing FROM '" + private_alias.replace("CATALOG lake", "CATALOG no_such_catalog") + "'",
+                       ("account admin",))
+                denied(reader, "EXPLAIN " + private_alias, ("syntax",))
+                # Preparation under an admin role does not carry that grant if
+                # the same session changes role before execution.
+                mgr.execute("GRANT lake_reader TO admin")
+                mgr.execute("PREPARE admin_map FROM '" + private_alias + "'")
+                mgr.execute("SET ROLE lake_reader")
+                denied(mgr, "EXECUTE admin_map", ("account admin", "privilege"))
+                mgr.execute("SET ROLE accountadmin")
+                mgr.execute("DEALLOCATE PREPARE admin_map")
                 mgr.execute("ALTER STAGE hive_store SET ENABLE=false")
                 denied(reader, scan, ("disabled", "not enabled"))
                 mgr.execute("ALTER STAGE hive_store SET ENABLE=true")
