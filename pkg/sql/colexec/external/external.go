@@ -695,15 +695,13 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		// subsequent ranges even when their suffix probes consume less.
 		requiresVerifiedBoundaries = requiresVerifiedBoundaries || limit-attempt.remaining >= strictProbeSoftBytes
 		if !legacyBoundary || requiresVerifiedBoundaries {
+			// Keep the original replay origin and budget from the soft limit onward.
 			start := param.FileStartOff
 			var framingPrefix int64
-			if !legacyBoundary {
-				// Each published CSV boundary is a safe parser restart point.
+			if !requiresVerifiedBoundaries {
+				// Verify short CSV candidates from the last confirmed restart point.
 				start = offsets[i-1]
-				if !requiresVerifiedBoundaries {
-					// Only the added framing before the guess has its own allowance.
-					framingPrefix = batchSize
-				}
+				framingPrefix = batchSize
 			}
 			if start < 0 || next-start-framingPrefix > attempt.remaining {
 				break

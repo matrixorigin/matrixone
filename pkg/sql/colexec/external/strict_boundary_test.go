@@ -157,25 +157,53 @@ func TestStrictVerifiedBoundaryPropagation(t *testing.T) {
 		got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(1))
 		require.NoError(t, err)
 		require.Equal(t, []int64{0, 3 * long, 3 * long, -1}, got)
-		require.Equal(t, []int64{batch, 0, 3*long + batch, 3 * long}, strictBoundaryStarts(fs))
-		require.LessOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes, "short suffix must still be verified")
+		require.Equal(t, []int64{batch, 0, 3*long + batch, 0}, strictBoundaryStarts(fs))
+		require.GreaterOrEqual(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.Less(t, fs.stages[2].bytes, strictProbeSoftBytes, "short suffix must still be verified")
 		requireStrictRangesEqual(t, p, data, got)
 		t.Logf("ranges=%v opens=%v suffix_reads=%d/%d", got, strictBoundaryStarts(fs), fs.stages[0].bytes, fs.stages[2].bytes)
 	})
-	t.Run("short then extended starts at the confirmed boundary", func(t *testing.T) {
+	t.Run("short then extended verifies from file start offset", func(t *testing.T) {
 		const batch = 1000 * 1024
+		const header = "ignored\n"
+		const start = int64(len(header))
 		data := strings.Repeat(strings.Repeat("x", 400*1024-1)+"\n", 3)
 		data += strings.Repeat("y", 1536*1024-1) + "\n"
 		data += strings.Repeat("z", 3*batch-len(data)-1) + "\n"
+		data = header + data
 		p, fs := strictBoundaryParam(t, data)
+		p.FileStartOff = start
 		got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(1))
 		require.NoError(t, err)
 		require.Len(t, got, 6)
-		require.Equal(t, []int64{batch, 0, 3*400*1024 + batch, 3 * 400 * 1024}, strictBoundaryStarts(fs))
-		require.LessOrEqual(t, fs.stages[0].bytes, strictProbeSoftBytes)
-		require.Greater(t, fs.stages[2].bytes, strictProbeSoftBytes)
+		require.Equal(t, []int64{start + batch, start, start + 3*400*1024 + batch, start}, strictBoundaryStarts(fs))
+		require.Less(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.GreaterOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes)
 		requireStrictRangesEqual(t, p, data, got)
 		t.Logf("ranges=%v opens=%v", got, strictBoundaryStarts(fs))
+	})
+	t.Run("extended proof preserves the final field's internal BOM", func(t *testing.T) {
+		const batch = 800 * 1024
+		const middleSize = 1130 * 1024
+		first := "\"" + strings.Repeat("a", 500) + "\n" + strings.Repeat("a", 520) + "\"\n"
+		first += strings.Repeat(strings.Repeat("a", 1023)+"\n", 800)
+		middle := strings.Repeat("b", middleSize-1) + "\n"
+		// An extra cut after middle would start the final field on a fresh
+		// parser, which can mistake this second block's BOM for a stream BOM.
+		block := int(csvparser.ReadBlockSize * csvparser.BufferSizeScale)
+		last := strings.Repeat("z", block) + "\ufeff"
+		last += strings.Repeat("z", 3*batch-len(first)-len(middle)-len(last)-1) + "\n"
+		data := first + middle + last
+		p, fs := strictBoundaryParam(t, data)
+		got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(1))
+		require.NoError(t, err)
+		requireStrictRangesEqual(t, p, data, got)
+		firstEnd := int64(len(first))
+		require.Equal(t, []int64{0, firstEnd, firstEnd, -1}, got)
+		require.Equal(t, []int64{batch, 0, firstEnd + batch, 0}, strictBoundaryStarts(fs))
+		require.Less(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.GreaterOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes)
+		require.Equal(t, 1, fs.stages[3].closes)
 	})
 }
 
