@@ -796,6 +796,12 @@ func (builder *QueryBuilder) replaceLegacyDMLSourceStep(sourceStep int32) {
 func (builder *QueryBuilder) assignCorrelationStages() error {
 	q := builder.qry
 	spec := q.Correlation
+	// A plan without correlated programs has no stages to assign; the merge
+	// tail re-anchors after the winner rework for correlated and uncorrelated
+	// statements alike, so the no-correlation case is a valid no-op here.
+	if spec == nil {
+		return nil
+	}
 	spec.Stages = nil
 	occurrence := uint32(0)
 	type stageBinding struct {
