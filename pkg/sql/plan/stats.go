@@ -195,6 +195,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Total rows in objects sampled for column stats
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -409,9 +410,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				r := info.ShuffleRanges[i]
+				r.Eval()
+				// A late start can omit earlier sampled objects. Preserve the
+				// legacy estimate and require full sample coverage for exact ranges.
+				if r.IsStrType && r.Sz != info.SampledRowCount {
+					r.StringResult = nil
+				}
+				r.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = r
 			}
 			info.ShuffleRanges[i] = nil
 		}
