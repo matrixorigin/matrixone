@@ -45,7 +45,7 @@ func handleGetLogtailAppliedTime(
 	_ requestSender,
 ) (Result, error) {
 	if service != cn {
-		return Result{}, moerr.NewWrongService(proc.Ctx, string(cn), string(service))
+		return Result{}, moerr.NewWrongServiceNoCtx(string(cn), string(service))
 	}
 	if parameter != "" {
 		return Result{}, moerr.NewInvalidInput(proc.Ctx, "GETLOGTAILAPPLIEDTIME requires an empty parameter")

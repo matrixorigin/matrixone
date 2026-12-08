@@ -19,14 +19,15 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -90,8 +91,12 @@ func TestMoCtlGetLogtailAppliedTime(t *testing.T) {
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
 
-			ctx := context.WithValue(t.Context(), defines.EngineKey{}, tc.eng)
-			err := MoCtl(args, result, &process.Process{Ctx: ctx}, 1)
+			proc := testutil.NewProc(t)
+			ctx := defines.AttachAccount(t.Context(), catalog.System_Account, catalog.System_User, catalog.System_Role)
+			proc.ReplaceTopCtx(ctx)
+			proc.BuildPipelineContext(context.WithValue(ctx, defines.EngineKey{}, tc.eng))
+			defer proc.Cancel(nil)
+			err := MoCtl(args, result, proc, 1)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
