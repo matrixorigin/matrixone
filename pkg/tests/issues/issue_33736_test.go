@@ -49,9 +49,9 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 
 		rows, err := db.QueryContext(ctx, "select g.result from generate_series(1,16384) g where 1=0")
 		require.NoError(t, err)
+		defer func() { require.NoError(t, rows.Close()) }()
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
-		require.NoError(t, rows.Close())
 		var sum sql.NullInt64
 		require.NoError(t, db.QueryRowContext(ctx,
 			"select sum(g.result) from generate_series(1,16384) g where 1=0").Scan(&sum))
@@ -132,8 +132,16 @@ func TestIssue33736FalseFilterPreservesTableFunctionArgumentEffects(t *testing.T
 		db.SetMaxOpenConns(1)
 		defer db.Close()
 
+		_, err = db.ExecContext(ctx, "drop database if exists argument_effects")
+		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, "create database argument_effects")
 		require.NoError(t, err)
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := db.ExecContext(cleanupCtx, "drop database if exists argument_effects")
+			require.NoError(t, err)
+		}()
 		_, err = db.ExecContext(ctx, "use argument_effects")
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, "create sequence argument_plan_seq start with 1")
