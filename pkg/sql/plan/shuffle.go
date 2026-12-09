@@ -1084,7 +1084,10 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	// Any logical group-by column is constant for a physical equality key, so
 	// it remains a valid distribution key even when it is omitted from the
 	// local hash table. Preserve the highest-NDV choice to avoid skewing a
-	// composite primary key on one of its lower-cardinality components.
+	// composite primary key on one of its lower-cardinality components. On a
+	// tie prefer a physical key: boundDeterminedGroupNDVs caps a dependent at
+	// its single-column key's NDV, and the key is what a join below may
+	// already be partitioned on.
 	idx := -1
 	highestNDV := float64(0)
 	for i := range node.GroupBy {
@@ -1097,7 +1100,8 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 		if i < len(node.GroupingFlag) && !node.GroupingFlag[i] {
 			continue
 		}
-		if idx < 0 || node.GroupBy[i].Ndv > highestNDV {
+		if idx < 0 || node.GroupBy[i].Ndv > highestNDV ||
+			node.GroupBy[i].Ndv == highestNDV && isPhysicalGroupByKey(node, i) && !isPhysicalGroupByKey(node, idx) {
 			highestNDV = node.GroupBy[i].Ndv
 			idx = i
 		}

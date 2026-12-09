@@ -200,6 +200,42 @@ func (builder *QueryBuilder) determineGroupByHashKey(node *pbplan.Node) {
 	}
 }
 
+// boundDeterminedGroupNDVs caps the NDV of each group key that a grouped
+// single-column primary key determines at that key's NDV: a column determined
+// by one column cannot have more distinct values. ANALYZE estimates each
+// column's NDV from its own sample, so a dependent can come out above its key,
+// and the group shuffle would then distribute on the dependent instead of the
+// key a join below may already partition on. A key is capped only when it is
+// left out of GroupByHashKey and the primary key of its own table instance is
+// a grouped physical key; that key determines every column of its row. A
+// composite key is left alone: a dependent may have more values than any one
+// of its columns.
+func (builder *QueryBuilder) boundDeterminedGroupNDVs(node *pbplan.Node) {
+	if len(node.GroupByHashKey) == 0 {
+		return
+	}
+	for i, expr := range node.GroupBy {
+		col := expr.GetCol()
+		if col == nil || isPhysicalGroupByKey(node, i) {
+			continue
+		}
+		pkColumns, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(builder.tag2Table[col.RelPos])
+		if !ok || len(pkColumns) != 1 {
+			continue
+		}
+		for j, keyExpr := range node.GroupBy {
+			key := keyExpr.GetCol()
+			if key == nil || key.RelPos != col.RelPos || key.ColPos != pkColumns[0] || !isPhysicalGroupByKey(node, j) {
+				continue
+			}
+			if keyExpr.Ndv > 1 && expr.Ndv > keyExpr.Ndv {
+				expr.Ndv = keyExpr.Ndv
+			}
+			break
+		}
+	}
+}
+
 func hasInactiveGroupingColumn(flags []bool) bool {
 	for _, flag := range flags {
 		if !flag {
