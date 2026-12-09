@@ -14,15 +14,6 @@
 
 package malloc
 
-import "runtime"
-
 func newUpstreamAllocatorForTest() Allocator {
-	return NewShardedAllocator(
-		runtime.GOMAXPROCS(0),
-		func() Allocator {
-			return NewClassAllocator(
-				NewFixedSizeMmapAllocator,
-			)
-		},
-	)
+	return NewCAllocator()
 }
