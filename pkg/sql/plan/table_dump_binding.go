@@ -285,6 +285,7 @@ const (
 	tableDumpBindingReleasedFloatCasts       tableDumpBindingMode = 1 << 22
 	tableDumpBindingLegacyClock              tableDumpBindingMode = 1 << 23
 	tableDumpBindingPreRadixMagnitude        tableDumpBindingMode = 1 << 24
+	tableDumpBindingReleasedRadixMetadata    tableDumpBindingMode = 1 << 25
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -543,7 +544,14 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude)
+	if mode&tableDumpBindingReleasedRadixMetadata != 0 {
+		// Actual v4.2 radix casts predate the binary-literal provenance
+		// fields and the folded decimal string-source flag. Reconstruct
+		// that producer; never erase metadata from an untrusted payload.
+		bindCtx = context.WithValue(bindCtx, releasedRadixMetadataKey{}, true)
+		mode |= tableDumpBindingPrePowerNullResults
+	}
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata)
 	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
@@ -1650,7 +1658,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					// persisted binding migrations. Never infer from text alone.
 					sensitive = true
 					for _, mode := range modes {
-						modes = append(modes, mode|tableDumpBindingPreRadixMagnitude)
+						legacy := mode | tableDumpBindingPreRadixMagnitude
+						modes = append(modes, legacy, legacy|tableDumpBindingReleasedRadixMetadata)
 					}
 				}
 			}

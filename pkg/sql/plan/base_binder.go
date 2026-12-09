@@ -13443,7 +13443,16 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 		isBin := form == plan.StringLiteralForm_STRING_LITERAL_HEX ||
 			form == plan.StringLiteralForm_STRING_LITERAL_BIT
 		expr := makePlan2StringConstExprWithType(val, isBin)
-		expr.GetLit().LiteralForm = form
+		ctx := b.GetContext()
+		if isBin && ctx != nil && ctx.Value(releasedRadixMetadataKey{}) != nil {
+			// Released radix literals carried IsBin but no charset or
+			// literal-form provenance. Scope this reconstruction to a
+			// table-dump proof of the actual historical syntax.
+			expr.Typ.Charset = 0
+			expr.GetLit().LiteralForm = plan.StringLiteralForm_STRING_LITERAL_NONE
+		} else {
+			expr.GetLit().LiteralForm = form
+		}
 		if !typ.IsEmpty() {
 			isFloat := types.T(typ.Id).IsFloat()
 			return appendCastBeforeExpr(b.GetContext(), expr, typ, isBin, isFloat)

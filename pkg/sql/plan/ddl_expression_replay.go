@@ -31,6 +31,7 @@ import (
 type persistedDDLReplayKey struct{}
 type legacyTableExpressionReplayKey struct{}
 type tableDumpRadixReplayKey struct{}
+type releasedRadixMetadataKey struct{}
 
 // WithTableDumpRadixReplay starts archive DDL under the historical radix
 // policy. Bound archives may recreate an expression under the other policy
