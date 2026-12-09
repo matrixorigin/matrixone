@@ -337,6 +337,20 @@ inline uint32_t clamp_k_to_index_size(uint32_t limit, uint64_t shard_sz) {
         std::min<uint64_t>(static_cast<uint64_t>(limit), shard_sz));
 }
 
+// ivf_probed_rows_lower_bound returns the fewest rows that n_probes lists of an IVF index
+// hold: the sum of its n_probes smallest lists. accum_sorted is the index's list sizes summed
+// in descending order (n_lists + 1 entries, accum_sorted[i] = the i largest lists), as cuVS
+// keeps it on the host. A search must not request more neighbors than its probed lists hold:
+// cuVS then returns slots that are not neighbors, which may carry valid-looking ids.
+template <typename IdxT>
+inline uint64_t ivf_probed_rows_lower_bound(const IdxT* accum_sorted, uint32_t n_lists, uint32_t n_probes) {
+    if (accum_sorted == nullptr || n_lists == 0) return 0;
+    const uint32_t p = std::min(n_probes, n_lists);
+    const IdxT total = accum_sorted[n_lists];
+    const IdxT largest = accum_sorted[n_lists - p];
+    return total > largest ? static_cast<uint64_t>(total - largest) : 0;
+}
+
 // Scatter a tightly-packed (num_queries × effective_k) device->host result
 // into a strided (num_queries × limit) destination, padding each row's tail
 // [effective_k, limit) with (neighbor_sentinel, FLT_MAX). NeighborT is

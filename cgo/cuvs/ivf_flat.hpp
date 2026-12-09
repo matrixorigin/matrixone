@@ -941,8 +941,12 @@ public:
             // Clamp cuVS top-k to shard_sz (cuVS rejects k > index_size).
             // See index_base.hpp for clamp_k_to_index_size / scatter_with_padding;
             // rationale documented in ivf_pq.hpp search_internal.
+            // Also clamp k to the rows the probed lists hold (ivf_probed_rows_lower_bound).
+            const uint64_t probed_rows = matrixone::ivf_probed_rows_lower_bound(
+                local_index->accum_sorted_sizes().data_handle(), local_index->n_lists(),
+                static_cast<uint32_t>(search_params.n_probes));
             const uint32_t effective_k = matrixone::clamp_k_to_index_size(
-                static_cast<uint32_t>(limit), shard_sz);
+                static_cast<uint32_t>(limit), std::min<uint64_t>(shard_sz, probed_rows));
 
             if (effective_k == 0) {
                 matrixone::fill_all_sentinel<int64_t>(
@@ -1156,8 +1160,12 @@ public:
             }
 
             // See search_internal above (and ivf_pq.hpp) for the rationale.
+            // Also clamp k to the rows the probed lists hold (ivf_probed_rows_lower_bound).
+            const uint64_t probed_rows = matrixone::ivf_probed_rows_lower_bound(
+                local_index->accum_sorted_sizes().data_handle(), local_index->n_lists(),
+                static_cast<uint32_t>(search_params.n_probes));
             const uint32_t effective_k = matrixone::clamp_k_to_index_size(
-                static_cast<uint32_t>(limit), shard_sz);
+                static_cast<uint32_t>(limit), std::min<uint64_t>(shard_sz, probed_rows));
 
             if (effective_k == 0) {
                 matrixone::fill_all_sentinel<int64_t>(
