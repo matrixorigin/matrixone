@@ -17,6 +17,7 @@
 package keycodec
 
 import (
+	"bytes"
 	"math"
 	"unsafe"
 
@@ -192,6 +193,32 @@ func CanonicalFloat64Bits(value float64) uint64 {
 func CanonicalFloat64Bytes(value float64) [8]byte {
 	bits := CanonicalFloat64Bits(value)
 	return *(*[8]byte)(unsafe.Pointer(&bits))
+}
+
+// EqualGroupValue compares two values of the same physical grouping type.
+// NULLs and GROUPING placeholders each represent one distinct key.
+func EqualGroupValue(left *vector.Vector, leftRow int, right *vector.Vector, rightRow int) bool {
+	leftGrouping := left.GetGrouping().Contains(uint64(leftRow))
+	rightGrouping := right.GetGrouping().Contains(uint64(rightRow))
+	if leftGrouping || rightGrouping {
+		return leftGrouping == rightGrouping
+	}
+	leftNull := left.IsNull(uint64(leftRow))
+	rightNull := right.IsNull(uint64(rightRow))
+	if leftNull || rightNull {
+		return leftNull == rightNull
+	}
+	switch left.GetType().Oid {
+	case types.T_float32:
+		codec := NewFloat32Codec(left.GetType().Scale)
+		return codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](left, leftRow)) ==
+			codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](right, rightRow))
+	case types.T_float64:
+		return CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](left, leftRow)) ==
+			CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](right, rightRow))
+	default:
+		return bytes.Equal(left.GetRawBytesAt(leftRow), right.GetRawBytesAt(rightRow))
+	}
 }
 
 // HashCombine merges one column hash into the hash state for a composite key.

@@ -1425,6 +1425,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		if node.SingleJoinDistinctKey != nil {
+			increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
+		}
 		if node.DedupJoinCtx != nil {
 			for _, col := range node.DedupJoinCtx.OldColList {
 				colRefCnt[[2]int32{col.RelPos, col.ColPos}]++
@@ -1488,6 +1491,17 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			!markJoinSupportsShuffle(node, builder, nil, nil, true) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
+		}
+
+		if key := node.SingleJoinDistinctKey; key != nil {
+			remapInfo.tip = "SingleJoinDistinctKey"
+			increaseRefCnt(key, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(key, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+			if col := key.GetCol(); col == nil || col.RelPos != 1 {
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar DISTINCT key is not a build column")
+			}
 		}
 
 		remapInfo.tip = "DedupJoinCtx"
@@ -6987,7 +7001,7 @@ func (builder *QueryBuilder) bindWhere(
 	ctx.whereFilters = whereList
 	var expr *plan.Expr
 	for _, cond := range whereList {
-		if nodeID, expr, err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+		if nodeID, expr, err = builder.flattenWhereSubqueries(nodeID, cond, ctx); err != nil {
 			return
 		}
 		boundFilterList = append(boundFilterList, expr)

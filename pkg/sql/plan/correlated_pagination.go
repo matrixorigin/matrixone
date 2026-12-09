@@ -917,8 +917,10 @@ func paginationExpressionSafeWithLiteralCasts(expr *plan.Expr, allowLiteralCasts
 		return false
 	}
 	switch item := expr.Expr.(type) {
-	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_Lit, *plan.Expr_P:
+	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P:
 		return true
+	case *plan.Expr_Lit:
+		return item.Lit != nil && (item.Lit.Src == nil || paginationExpressionSafeWithLiteralCasts(item.Lit.Src, allowLiteralCasts))
 	case *plan.Expr_List:
 		if item.List == nil {
 			return false
@@ -966,13 +968,19 @@ func paginationBooleanOperator(name string) bool {
 func paginationIntegerLiteralCastSafe(expr *plan.Expr) bool {
 	f := expr.GetF()
 	if f == nil || f.Func == nil || len(f.Args) != 2 || f.Args[0] == nil || f.Args[1] == nil ||
-		f.Args[1].GetT() == nil || f.Args[0].GetLit() == nil || f.Args[0].GetLit().Isnull {
+		f.Args[1].GetT() == nil || f.Args[0].GetLit() == nil {
 		return false
 	}
 	fid, _ := function.DecodeOverloadID(f.Func.Obj)
 	source, target := makeTypeByPlan2Expr(f.Args[0]), makeTypeByPlan2Expr(expr)
-	return fid == function.CAST && source.Oid.IsInteger() && target.Oid.IsInteger() &&
-		target.Eq(makeTypeByPlan2Expr(f.Args[1])) && checkNoNeedCast(source, target, f.Args[0])
+	if fid != function.CAST || !target.Oid.IsInteger() || !target.Eq(makeTypeByPlan2Expr(f.Args[1])) {
+		return false
+	}
+	if f.Args[0].GetLit().Isnull {
+		// Integer casts propagate NULL without converting a value.
+		return source.Oid == types.T_any || source.Oid.IsInteger()
+	}
+	return source.Oid.IsInteger() && checkNoNeedCast(source, target, f.Args[0])
 }
 
 // Prove the conversion itself is total; callers separately prove the input.

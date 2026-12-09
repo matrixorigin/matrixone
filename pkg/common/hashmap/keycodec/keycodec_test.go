@@ -136,6 +136,12 @@ func TestComputeXXHashScaledFloat32Contract(t *testing.T) {
 	require.Equal(t, hashes[4], hashes[5])
 	require.NotEqual(t, hashes[0], hashes[4])
 
+	require.True(t, EqualGroupValue(vec, 0, vec, 1))
+	require.False(t, EqualGroupValue(vec, 0, vec, 4))
+	require.True(t, EqualGroupValue(vec, 0, constVec, 2))
+	require.True(t, EqualGroupValue(constNull, 0, constNull, 2))
+	require.False(t, EqualGroupValue(vec, 0, constNull, 2))
+
 	require.NoError(t, vector.AppendFixed(nullable, float32(1.234), false, m))
 	require.NoError(t, vector.AppendFixed(nullable, float32(99), true, m))
 	require.NoError(t, vector.AppendFixed(nullable, float32(1.23), false, m))

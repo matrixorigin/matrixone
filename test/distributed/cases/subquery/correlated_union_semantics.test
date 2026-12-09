@@ -172,10 +172,33 @@ insert into membership_i values (1,10),(2,10),(3,null),(4,5);
 select id,probe in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
+select 7 not in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.id+1) as hit from membership_o o where o.id=3;
 -- Integer arithmetic keys remain wide enough for their original SQL result type.
 create table int_o(id int);
 insert into int_o values (2),(2147483647),(null);
 create table int_i(k int);
 insert into int_i values (3),(102),(-2147483648),(null);
 select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as hit,not exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as miss from int_o o order by o.id;
+-- Folded DISTINCT must deduplicate the result for each correlated input.
+create table scalar_o(id int);
+create table scalar_i(k int,v int,e enum('one','two'));
+create table scalar_aux(id int);
+insert into scalar_o values (0),(2),(3),(4),(null);
+insert into scalar_i values (1,7,'one'),(2,7,'one'),(3,8,'two');
+insert into scalar_aux values (3),(3),(6);
+select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
+select (select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v from scalar_o o where o.id=4;
+select a.id,coalesce((select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id),-1) as v from scalar_aux a left join scalar_o o on a.id=o.id order by a.id;
+select (select v from scalar_i i where i.k<o.id and i.k<a.id union select v from scalar_i i where i.k<o.id and i.k<a.id) as v from scalar_o o join scalar_aux a on true where o.id=3 and a.id=3;
+select (select v from scalar_i i where i.k<o.id+a.id union select v from scalar_i i where i.k<o.id+a.id) as v from scalar_o o join scalar_aux a on true where o.id=0 and a.id=3;
+insert into scalar_aux values (null);
+select 9 not in (select v from scalar_i i where i.k<o.id and i.k<a.id union all select v from scalar_i i where i.k<o.id and i.k<a.id) as hit from scalar_o o join scalar_aux a on true where o.id=3 and a.id <=> null;
+-- Each UNION arm's grandparent-only predicate gates that arm independently.
+select o.id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists ((select y.e from inner_t y where o.id=3) union (select z.e from inner_t z where o.id=2))) order by o.id;
+-- A deeper outer predicate changes the existence value, including under NOT and OR.
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and not exists (select 1 from inner_t b where b.k=2 and o.id=3)) order by id;
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and (x.v=1 or exists (select 1 from inner_t b where b.k=2 and o.id=3))) order by id;
+-- A branch with an ancestor gate still needs a row of its own.
+select o.id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by o.id;
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and not exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by id;
 drop database correlated_union_semantics;
