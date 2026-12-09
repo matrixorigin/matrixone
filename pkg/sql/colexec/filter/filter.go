@@ -43,7 +43,7 @@ func (filter *Filter) OpType() vm.OpType {
 // rejectsAllWithoutInput reports whether the first static predicate rejects
 // every row without evaluating the input. Runtime filters and ASSERT must run.
 func (filter *Filter) rejectsAllWithoutInput() bool {
-	if !filter.CanSkipChildInput || filter.IsAssert || len(filter.RuntimeFilterExprs) > 0 || len(filter.FilterExprs) == 0 {
+	if filter.IsAssert || len(filter.RuntimeFilterExprs) > 0 || len(filter.FilterExprs) == 0 || len(filter.Children) != 1 {
 		return false
 	}
 	expr := filter.FilterExprs[0]
@@ -55,10 +55,10 @@ func (filter *Filter) rejectsAllWithoutInput() bool {
 		return false
 	}
 	if lit.Isnull {
-		return true
+		return vm.CanPruneInputForRejectAll(filter.GetChildren(0))
 	}
 	value, ok := lit.Value.(*plan.Literal_Bval)
-	return ok && !value.Bval
+	return ok && !value.Bval && vm.CanPruneInputForRejectAll(filter.GetChildren(0))
 }
 
 func (filter *Filter) Prepare(proc *process.Process) (err error) {

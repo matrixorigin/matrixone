@@ -263,6 +263,15 @@ func TestFilter(t *testing.T) {
 	}
 }
 
+type rejectAllPrunableMockOperator struct {
+	*colexec.MockOperator
+	canPrune bool
+}
+
+func (op *rejectAllPrunableMockOperator) CanPruneInputForRejectAll() bool {
+	return op.canPrune
+}
+
 func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 	nullPredicate := plan2.MakePlan2BoolConstExprWithType(false)
 	nullPredicate.Expr.(*plan.Expr_Lit).Lit.Isnull = true
@@ -333,15 +342,17 @@ func TestFilterLiteralFalseSkipsChild(t *testing.T) {
 			if tt.recursiveInput {
 				input.SetLast()
 			}
-			child := colexec.NewMockOperator().
-				WithBatchs([]*batch.Batch{input}).
-				WithBatchCallback(func(int) { childCalls++ }).
-				WithEndOfDataCallback(func() { childCalls++ })
+			child := &rejectAllPrunableMockOperator{
+				MockOperator: colexec.NewMockOperator().
+					WithBatchs([]*batch.Batch{input}).
+					WithBatchCallback(func(int) { childCalls++ }).
+					WithEndOfDataCallback(func() { childCalls++ }),
+				canPrune: !tt.recursiveInput,
+			}
 			arg := &Filter{
 				FilterExprs:        tt.filterExprs,
 				RuntimeFilterExprs: tt.runtimeFilterExprs,
 				IsAssert:           tt.isAssert,
-				CanSkipChildInput:  !tt.recursiveInput,
 			}
 			arg.AppendChild(child)
 			require.NoError(t, arg.Prepare(proc))

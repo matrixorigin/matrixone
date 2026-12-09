@@ -86,7 +86,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
@@ -6045,42 +6044,6 @@ func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Sc
 	return c.compileProjection(node, ss)
 }
 
-func generateSeriesInt64Literal(expr *plan.Expr) (int64, bool) {
-	if expr == nil {
-		return 0, false
-	}
-	lit := expr.GetLit()
-	if lit == nil || lit.Isnull {
-		return 0, false
-	}
-	switch value := lit.Value.(type) {
-	case *plan.Literal_I32Val:
-		return int64(value.I32Val), true
-	case *plan.Literal_I64Val:
-		return value.I64Val, true
-	default:
-		return 0, false
-	}
-}
-
-// canSkipFilterChildInput reports whether skipping input cannot drop recursive
-// control batches, expression effects, or diagnostics. Only a direct numeric
-// generate_series with non-NULL literal arguments and no Limit has that proof.
-func canSkipFilterChildInput(root vm.Operator) bool {
-	tableFunction, ok := root.(*table_function.TableFunction)
-	if !ok || tableFunction.FuncName != "generate_series" || len(tableFunction.Children) != 0 ||
-		tableFunction.Limit != nil || len(tableFunction.Args) == 0 || len(tableFunction.Args) > 3 {
-		return false
-	}
-	for i, arg := range tableFunction.Args {
-		value, ok := generateSeriesInt64Literal(arg)
-		if !ok || (i == 2 && value == 0) {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 	if len(node.FilterList) == 0 && len(node.RuntimeFilterProbeList) == 0 {
 		return ss
@@ -6090,7 +6053,6 @@ func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 	var op *filter.Filter
 	for i := range ss {
 		op = constructRestrict(node, plan2.DeepCopyExprList(node.FilterList))
-		op.CanSkipChildInput = canSkipFilterChildInput(ss[i].RootOp)
 		op.OwnsConstantCastWarnings = c.needsCoordinatorConstantFilterDiagnostic(node)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)

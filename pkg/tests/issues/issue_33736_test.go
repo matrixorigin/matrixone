@@ -43,6 +43,8 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 		}
 		require.Zero(t, count("select count(*) from generate_series(1,16384) g where 1=0"))
 		require.Zero(t, count("select count(*) from generate_series(1,16384) g where null"))
+		require.Zero(t, count("select count(x) from (values row(1), row(2), row(3)) v(x) where 1=0"))
+		require.Zero(t, count("select count(x) from (values row(1), row(2), row(3)) v(x) where null"))
 		require.Zero(t, count("select count(*) from generate_series(1,0,1) g"))
 		require.Equal(t, 4, count("select count(*) from generate_series(1,4) g where 1=1"))
 		require.Equal(t, 2, count("select count(*) from generate_series(1,4) g where 1=0 or g.result>2"))
@@ -72,6 +74,10 @@ func TestIssue33736ConstantFalseFilterSkipsInput(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, physical.Text, "tablefunction CallNum:0", physical.Text)
 		}
+		physical, err := testutils.QueryTextResult(ctx, db,
+			"explain phyplan analyze select count(x) from (values row(1), row(2), row(3)) v(x) where 1=0")
+		require.NoError(t, err)
+		require.Contains(t, physical.Text, "valuescan CallNum:0", physical.Text)
 	})
 }
 
