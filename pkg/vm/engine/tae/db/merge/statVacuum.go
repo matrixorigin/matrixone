@@ -321,6 +321,9 @@ func CalculateVacuumStats(ctx context.Context,
 	opts *VacuumOpts,
 	now time.Time,
 ) (*VacuumStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if opts.testInject != nil {
 		if opts.testInject.err != nil {
 			return nil, opts.testInject.err
@@ -340,7 +343,14 @@ func CalculateVacuumStats(ctx context.Context,
 		bufferBatch        any
 		bufferBatchCleanup func()
 		objDelCounter      = make(map[types.Objectid]int)
-		each               = func(rowid types.Rowid, _ bool, _ int) error {
+		each               = func(rowid types.Rowid, _ bool, rowIdx int) error {
+			// Check cancellation during long scans without polling the context
+			// for every row in the tombstone block.
+			if rowIdx&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			objDelCounter[*rowid.BorrowObjectID()]++
 			return nil
 		}
@@ -350,6 +360,9 @@ func CalculateVacuumStats(ctx context.Context,
 
 	// collect stats
 	for item := range tbl.IterTombstoneItem() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		stat := item.GetObjectStats()
 		oSize := stat.OriginSize()
 		if opts.CheckBigOnly && oSize < common.DefaultMaxOsizeObjBytes {
@@ -388,6 +401,9 @@ func CalculateVacuumStats(ctx context.Context,
 		totalDataRows := uint64(0)
 		hittedDelRows := uint64(0)
 		for item := range tbl.IterDataItem() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			stat := item.GetObjectStats()
 			totalDataRows += uint64(stat.Rows())
 			del := objDelCounter[*stat.ObjectName().ObjectId()]
