@@ -770,7 +770,7 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if targetType.Id != int32(types.T_enum) {
 		return expr, nil
 	}
-	if _, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.EnumEncoding); err != nil {
+	if err := types.ValidateEnumMembers(targetType.Enumvalues, targetType.EnumEncoding); err != nil {
 		return nil, err
 	}
 	if err := types.ValidateEnumCollation(targetType.EnumCollation); err != nil {

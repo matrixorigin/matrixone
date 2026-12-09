@@ -221,6 +221,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op := hashjoin.NewArgument()
 		op.JoinType = t.JoinType
 		op.IsRightJoin = t.IsRightJoin
+		op.SingleDistinctKey = t.SingleDistinctKey
 		op.NonEqCond = t.NonEqCond
 		op.ResultCols = t.ResultCols
 		op.LeftTypes = t.LeftTypes
@@ -258,6 +259,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
 		op.MarkPos = t.MarkPos
+		op.SingleDistinctKey = t.SingleDistinctKey
 		op.SetInfo(&info)
 		return op
 
@@ -1377,6 +1379,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.RightTypes = right_types
 	arg.ResultCols = result
 	arg.NonEqCond = nonEqCond
+	if key := node.SingleJoinDistinctKey; key != nil {
+		arg.SingleDistinctKey = key.GetCol().ColPos + 1
+	}
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
@@ -2038,6 +2043,9 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.RightTypes = rightTypes
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.JoinType = node.JoinType
+	if key := node.SingleJoinDistinctKey; key != nil {
+		arg.SingleDistinctKey = key.GetCol().ColPos + 1
+	}
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag

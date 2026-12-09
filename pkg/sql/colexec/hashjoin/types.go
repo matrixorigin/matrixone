@@ -136,6 +136,8 @@ type HashJoin struct {
 	RightTypes []types.Type
 	NonEqCond  *plan.Expr
 	EqConds    [][]*plan.Expr
+	// SingleDistinctKey is the one-based build column for left SINGLE.
+	SingleDistinctKey int32
 
 	Mailbox *BitmapMailbox
 	NumCPU  uint64
@@ -217,7 +219,7 @@ func (hashJoin *HashJoin) GetOperatorBase() *vm.OperatorBase {
 }
 
 func (hashJoin *HashJoin) NeedBuildBatches() bool {
-	if hashJoin.NonEqCond != nil {
+	if hashJoin.NonEqCond != nil || hashJoin.SingleDistinctKey != 0 {
 		return true
 	}
 	for _, rp := range hashJoin.ResultCols {
