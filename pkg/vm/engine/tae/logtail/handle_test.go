@@ -79,7 +79,7 @@ func TestHandleSyncLogTailReqSlowCheckpointReturn(t *testing.T) {
 
 func TestBoundTableOperatorReport(t *testing.T) {
 	var operator *BoundTableOperator
-	require.Empty(t, operator.Report())
+	require.Equal(t, "not scanned", operator.Report())
 
 	operator = &BoundTableOperator{dAScanCnt: 1, dSScanCnt: 2, tAScanCnt: 3, tSScanCnt: 4}
 	require.Equal(t, "dAScanCnt: 1, dSScanCnt: 2, tAScanCnt: 3, tSScanCnt: 4", operator.Report())
