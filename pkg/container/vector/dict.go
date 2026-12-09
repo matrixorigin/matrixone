@@ -21,7 +21,6 @@ import (
 	"math/bits"
 	"slices"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -128,7 +127,7 @@ func dictFixedAt[T any](v *Vector, i int) T {
 	if code == DictNullCode {
 		return value
 	}
-	return *(*T)(unsafe.Pointer(&v.area[dictHeaderSize+int(code)*int(unsafe.Sizeof(value))]))
+	return valueAt[T](v.area, dictHeaderSize+int(code)*sizeOf[T]())
 }
 
 // dictNullVarlena is the descriptor read for a NULL row of a DICT vector. It
@@ -142,7 +141,7 @@ func (v *Vector) dictVarlenaAt(i int) *types.Varlena {
 	if code == DictNullCode {
 		return &dictNullVarlena
 	}
-	return (*types.Varlena)(unsafe.Pointer(&v.area[dictHeaderSize+int(code)*types.VarlenaSize]))
+	return varlenaAt(v.area, dictHeaderSize+int(code)*types.VarlenaSize)
 }
 
 // dictRawBytesAt returns the bytes of row i: the payload for a varlen type,
@@ -235,7 +234,7 @@ func (b *dictBuilder) scan(src *Vector, codes []uint8, limit int) bool {
 		}
 		var val []byte
 		if varlen {
-			val = (*types.Varlena)(unsafe.Pointer(&src.data[i*types.VarlenaSize])).GetByteSlice(src.area)
+			val = varlenaAt(src.data, i*types.VarlenaSize).GetByteSlice(src.area)
 		} else {
 			val = src.data[i*size : (i+1)*size]
 		}
@@ -257,8 +256,8 @@ func (b *dictBuilder) scan(src *Vector, codes []uint8, limit int) bool {
 func dictScanInt[T uint32 | uint64](b *dictBuilder, src *Vector, codes []uint8, limit int) bool {
 	n := src.length
 	var prev T
-	size := int(unsafe.Sizeof(prev))
-	vals := unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(src.data))), n)
+	size := sizeOf[T]()
+	vals := viewAs[T](src.data, n)
 	var keys [DictMaxEntries]T
 	hasNull := !src.nsp.IsEmpty()
 	prevCode := uint8(DictNullCode)
@@ -340,7 +339,7 @@ func (b *dictBuilder) write(typ types.Type, area []byte, codes []uint8) {
 	tail := dictHeaderSize + b.ndv*types.VarlenaSize
 	for _, oldCode := range order {
 		val := b.entries[oldCode]
-		desc := (*types.Varlena)(unsafe.Pointer(&area[off]))
+		desc := varlenaAt(area, off)
 		*desc = types.Varlena{}
 		if len(val) <= types.VarlenaInlineSize {
 			desc[0] = byte(len(val))
@@ -529,9 +528,9 @@ func dictExpand(dst []byte, codes []uint8, area []byte, size int) {
 
 func dictExpandFixed[T any](dst []byte, codes []uint8, entries []byte) {
 	var zero T
-	size := int(unsafe.Sizeof(zero))
-	out := unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(dst))), len(codes))
-	dict := unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(entries))), len(entries)/size)
+	size := sizeOf[T]()
+	out := viewAs[T](dst, len(codes))
+	dict := viewAs[T](entries, len(entries)/size)
 	for i, c := range codes {
 		if c == DictNullCode {
 			out[i] = zero
@@ -643,13 +642,12 @@ func dictEntriesInline(w *Vector) bool {
 // The table maps every code, the NULL code to the zero value, so the loops
 // have no branch and no bounds check.
 func dictGather[T any](dst []byte, w *Vector, rs dictRows) {
-	var zero T
-	size := int(unsafe.Sizeof(zero))
+	size := sizeOf[T]()
 	var table [256]T
 	if ndv := dictNdv(w.area); ndv > 0 {
-		copy(table[:], unsafe.Slice((*T)(unsafe.Pointer(&w.area[dictHeaderSize])), ndv))
+		copy(table[:], viewAs[T](w.area[dictHeaderSize:], ndv))
 	}
-	out := unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(dst))), len(dst)/size)
+	out := viewAs[T](dst, len(dst)/size)
 	codes := w.data
 	switch {
 	case rs.sels != nil:
@@ -827,7 +825,7 @@ func validateDictBinary(
 // varlen type, the value's bytes otherwise.
 func (v *Vector) dictEntryBytes(c int) []byte {
 	if v.typ.IsVarlen() {
-		return (*types.Varlena)(unsafe.Pointer(&v.data[c*types.VarlenaSize])).GetByteSlice(v.area)
+		return varlenaAt(v.data, c*types.VarlenaSize).GetByteSlice(v.area)
 	}
 	size := v.typ.TypeSize()
 	return v.data[c*size : (c+1)*size]
@@ -864,7 +862,7 @@ func (v *Vector) dictBytesAtChecked(i int) ([]byte, error) {
 	if int(c) >= dictNdv(v.area) || off+types.VarlenaSize > len(v.area) {
 		return nil, moerr.NewInvalidInputNoCtx("invalid dictionary vector code")
 	}
-	descriptor := (*types.Varlena)(unsafe.Pointer(&v.area[off]))
+	descriptor := varlenaAt(v.area, off)
 	if !descriptor.IsSmall() {
 		offset, size := descriptor.OffsetLen()
 		if uint64(offset) > uint64(len(v.area)) || uint64(size) > uint64(len(v.area))-uint64(offset) {

@@ -16,7 +16,6 @@ package vector
 
 import (
 	"fmt"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -995,6 +994,7 @@ type FunctionParameterDict[T types.FixedSizeT] struct {
 func dictParameterUsable[T types.FixedSizeT](t *types.Type) bool {
 	var anyT T
 	if _, ok := any(anyT).(types.Decimal128); ok {
+		// typeswitch:partial mirrors the Decimal128 conversions in GenerateFunctionFixedTypeParameter, which read only decimal64, float64 and float32
 		return t.Oid != types.T_decimal64 && t.Oid != types.T_float64 && t.Oid != types.T_float32
 	}
 	return true
@@ -1008,7 +1008,7 @@ func (p *FunctionParameterDict[T]) reset(v *Vector) {
 	p.hasNull = !v.nsp.IsEmpty()
 	p.flat, p.flatNsp = nil, nil
 	if ndv := dictNdv(v.area); ndv > 0 {
-		p.entries = unsafe.Slice((*T)(unsafe.Pointer(&v.area[dictHeaderSize])), ndv)
+		p.entries = viewAs[T](v.area[dictHeaderSize:], ndv)
 	} else {
 		p.entries = nil
 	}
@@ -1047,13 +1047,13 @@ func (p *FunctionParameterDict[T]) GetStrValue(idx uint64) ([]byte, bool) {
 		if p.flatNsp.Contains(idx) {
 			return nil, true
 		}
-		return (*types.Varlena)(unsafe.Pointer(&p.flat[idx])).GetByteSlice(p.area), false
+		return asVarlena(&p.flat[idx]).GetByteSlice(p.area), false
 	}
 	c := p.codes[idx]
 	if c == DictNullCode {
 		return nil, true
 	}
-	return (*types.Varlena)(unsafe.Pointer(&p.entries[c])).GetByteSlice(p.area), false
+	return asVarlena(&p.entries[c]).GetByteSlice(p.area), false
 }
 
 // UnSafeGetAllValue flattens the source vector: the values must be a slice.
