@@ -216,63 +216,31 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 
 		rowIdx := i
 		if param.Extern.Format == tree.JSONLINE {
-			raw := row[0].Val
-			open := byte('{')
-			if param.Extern.JsonData == tree.ARRAY {
-				open = '['
-			}
 			if param.ErrorMode.Tolerate {
-				param.ErrorMode.RawText = raw
+				param.ErrorMode.RawText = row[0].Val
 			}
-			if len(r.pending.data) != 0 {
-				if err = r.pending.append(raw, csvReader.MaxRecordSize()); err != nil {
-					return false, err
-				}
-				if !r.pending.closed {
-					if curBatchSize >= param.maxBatchSize {
-						break
-					}
-					continue
-				}
-				raw = string(r.pending.data)
+			record, complete, rowErr := r.parseJSONLineFragment(ctx, row[0].Val)
+			if complete {
+				row, rowErr = record.mapFields(ctx, param, param.Attrs, param.Cols)
 			}
-			row, err = r.transJson2Lines(ctx, raw, param.Attrs, param.Cols, param.Extern.JsonData)
-			if err != nil {
-				truncated := jsonLineTruncated(err, raw, open)
-				if truncated && !param.ErrorMode.Tolerate {
-					if len(r.pending.data) == 0 {
-						if err = r.pending.append(raw, csvReader.MaxRecordSize()); err != nil {
-							return false, err
-						}
-						if r.pending.closed {
-							r.pending.closed = false
-							r.pending.sealed = true
-						}
-					} else {
-						// A closed root reported as truncated cannot be repaired by a suffix.
-						r.pending.closed = false
-						r.pending.sealed = true
-					}
-					if curBatchSize >= param.maxBatchSize {
-						break
-					}
-					continue
-				}
+			if rowErr != nil {
 				if !param.ErrorMode.Tolerate {
+					return false, rowErr
+				}
+				if errors.Is(rowErr, io.ErrUnexpectedEOF) {
+					rowErr = moerr.NewInvalidInput(ctx, "incomplete json record")
+				}
+				if err = appendErrorRow(proc, bat, nil, i, param, rowErr); err != nil {
 					return false, err
 				}
-				if truncated {
-					err = moerr.NewInvalidInput(ctx, "incomplete json record")
-				}
-				if err = appendErrorRow(proc, bat, nil, i, param, err); err != nil {
-					return false, err
-				}
+				complete = false
+			}
+			if !complete {
 				if curBatchSize >= param.maxBatchSize {
 					break
 				}
 				continue
 			}
-			r.pending = jsonLinePending{}
 		}
 
 		if err = getOneRowData(proc, bat, row, rowIdx, param); err != nil {
@@ -286,6 +254,41 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 
 	bat.SetRowCount(bat.Vecs[0].Length())
 	return fileFinished, nil
+}
+
+// parseJSONLineFragment resolves a CSV field against the file's pending JSON.
+// A false result with no error means the record needs another CSV field.
+func (r *CsvReader) parseJSONLineFragment(ctx context.Context, raw string) (parsedJSONLine, bool, error) {
+	if len(r.pending.data) != 0 {
+		if err := r.pending.append(raw, r.plh.csvReader.MaxRecordSize()); err != nil {
+			return parsedJSONLine{}, false, err
+		}
+		if !r.pending.closed {
+			return parsedJSONLine{}, false, nil
+		}
+		raw = string(r.pending.data)
+	}
+
+	param := r.param
+	record, err := parseJSONLine(ctx, param, raw, param.Attrs, param.Cols, param.Extern.JsonData)
+	if err == nil {
+		r.pending = jsonLinePending{}
+		return record, true, nil
+	}
+	if param.ErrorMode.Tolerate || !errors.Is(err, io.ErrUnexpectedEOF) {
+		return parsedJSONLine{}, false, err
+	}
+	if len(r.pending.data) == 0 {
+		if err := r.pending.append(raw, r.plh.csvReader.MaxRecordSize()); err != nil {
+			return parsedJSONLine{}, false, err
+		}
+	}
+	if r.pending.closed {
+		// A closed root reported as truncated cannot be repaired by a suffix.
+		r.pending.closed = false
+		r.pending.sealed = true
+	}
+	return parsedJSONLine{}, false, nil
 }
 
 // jsonLineTruncated reports whether a failed parse means "truncated" rather
@@ -304,74 +307,115 @@ func jsonLineTruncated(err error, str string, open byte) bool {
 
 // transJson2Lines converts JSON string to CSV fields.
 func (r *CsvReader) transJson2Lines(ctx context.Context, str string, attrs []plan.ExternAttr, cols []*plan.ColDef, jsonData string) ([]csvparser.Field, error) {
-	switch jsonData {
-	case tree.OBJECT:
-		return r.transJsonObject2Lines(ctx, str, attrs, cols)
-	case tree.ARRAY:
-		return r.transJsonArray2Lines(ctx, str, attrs, cols)
-	default:
-		return nil, moerr.NewNotSupportedf(ctx, "the jsonline format '%s' is not support now", jsonData)
+	record, err := parseJSONLine(ctx, r.param, str, attrs, cols, jsonData)
+	if err != nil {
+		return nil, err
 	}
+	return record.mapFields(ctx, r.param, attrs, cols)
 }
 
-func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
+// parsedJSONLine owns node and borrows raw from the caller. A raw field from
+// CSVParser.Read can be overwritten by the next read. mapFields consumes node
+// using the same column metadata supplied at parse time. A caller discarding
+// the record frees node itself.
+type parsedJSONLine struct {
+	raw          string
+	node         bytejson.Node
+	object       bool
+	fieldCount   int
+	requiredKeys int
+}
+
+func parseJSONLine(ctx context.Context, param *ExternalParam, raw string, attrs []plan.ExternAttr, cols []*plan.ColDef, jsonData string) (parsedJSONLine, error) {
+	record := parsedJSONLine{raw: raw}
+	var open byte
+	switch jsonData {
+	case tree.OBJECT:
+		record.object = true
+		open = '{'
+		// Preserve configuration errors ahead of errors parsing the object.
+		var err error
+		record.fieldCount, record.requiredKeys, err = jsonLineObjectLayout(ctx, param, attrs, cols)
+		if err != nil {
+			return parsedJSONLine{}, err
+		}
+	case tree.ARRAY:
+		open = '['
+	default:
+		return parsedJSONLine{}, moerr.NewNotSupportedf(ctx, "the jsonline format '%s' is not support now", jsonData)
+	}
+	node, err := bytejson.ParseNodeString(raw)
+	if err != nil {
+		if record.object {
+			logutil.Errorf("json unmarshal err:%v", err)
+		}
+		if jsonLineTruncated(err, raw, open) {
+			return parsedJSONLine{}, err
+		}
+		return parsedJSONLine{}, moerr.NewInvalidInput(ctx, "the line is not a well-formed json "+jsonData)
+	}
+	record.node = node
+	return record, nil
+}
+
+func jsonLineObjectLayout(ctx context.Context, param *ExternalParam, attrs []plan.ExternAttr, cols []*plan.ColDef) (int, int, error) {
 	resultSize := 0
 	realCnt := 0
 	for idx, attr := range attrs {
-		if catalog.ContainExternalHidenCol(attr.ColName) || isKafkaSyntheticAttr(r.param, attr.ColName) ||
+		if catalog.ContainExternalHidenCol(attr.ColName) || isKafkaSyntheticAttr(param, attr.ColName) ||
 			isExternalErrorAttr(attr, cols) {
 			continue
 		}
 		if idx >= len(cols) || cols[idx] == nil {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return 0, 0, moerr.NewInternalErrorf(ctx,
 				"missing external column definition for attribute %s", attr.ColName)
 		}
 		if cols[idx].Hidden {
 			continue
 		}
 		if attr.ColFieldIndex < 0 || attr.ColFieldIndex >= int32(plan.TableColumnCountLimit) {
-			return nil, moerr.NewInternalErrorf(ctx,
+			return 0, 0, moerr.NewInternalErrorf(ctx,
 				"invalid external field index %d for column %s", attr.ColFieldIndex, attr.ColName)
 		}
 		resultSize = max(resultSize, int(attr.ColFieldIndex)+1)
 		realCnt++
 	}
-	kafkaJSON := r.param != nil && r.param.KafkaScan != nil
-	if kafkaJSON {
+	if param != nil && param.KafkaScan != nil {
 		// The JSON object carries the declared data columns even when the scan
 		// projects only an early field or synthetic message metadata.
-		if r.param.ColumnListLen < 0 || r.param.ColumnListLen > int32(plan.TableColumnCountLimit) {
-			return nil, moerr.NewInternalErrorf(ctx,
-				"invalid Kafka data column count %d", r.param.ColumnListLen)
+		if param.ColumnListLen < 0 || param.ColumnListLen > int32(plan.TableColumnCountLimit) {
+			return 0, 0, moerr.NewInternalErrorf(ctx,
+				"invalid Kafka data column count %d", param.ColumnListLen)
 		}
+		realCnt = max(realCnt, int(param.ColumnListLen))
 	}
-	res := make([]csvparser.Field, resultSize)
-	jsonNode, err := bytejson.ParseNodeString(str)
-	if err != nil {
-		logutil.Errorf("json unmarshal err:%v", err)
-		if jsonLineTruncated(err, str, '{') {
-			return nil, err
-		}
-		return nil, moerr.NewInvalidInput(ctx, "the line is not a well-formed json object")
+	return resultSize, realCnt, nil
+}
+
+func (record parsedJSONLine) mapFields(ctx context.Context, param *ExternalParam, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
+	defer record.node.Free()
+	if record.object {
+		return record.mapObject(ctx, param, attrs, cols)
 	}
-	defer jsonNode.Free()
-	g, ok := jsonNode.V.(*bytejson.Group)
+	return record.mapArray(ctx, param, attrs, cols)
+}
+
+func (record parsedJSONLine) mapObject(ctx context.Context, param *ExternalParam, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
+	g, ok := record.node.V.(*bytejson.Group)
 	if !ok || !g.Obj {
 		return nil, moerr.NewInvalidInput(ctx, "not a object")
 	}
-	requiredKeys := realCnt
-	if kafkaJSON {
-		requiredKeys = max(requiredKeys, int(r.param.ColumnListLen))
-	}
-	if len(g.Keys) < requiredKeys {
+	kafkaJSON := param != nil && param.KafkaScan != nil
+	if len(g.Keys) < record.requiredKeys {
 		if kafkaJSON {
 			return nil, moerr.NewInvalidInput(ctx, "kafka json object has fewer fields than input columns")
 		}
 		return nil, moerr.NewInternalError(ctx, ColumnCntLargerErrorInfo)
 	}
+	res := make([]csvparser.Field, record.fieldCount)
 	for idx, attr := range attrs {
 		if catalog.ContainExternalHidenCol(attr.ColName) || cols[idx].Hidden ||
-			isKafkaSyntheticAttr(r.param, attr.ColName) || isExternalErrorAttr(attr, cols) {
+			isKafkaSyntheticAttr(param, attr.ColName) || isExternalErrorAttr(attr, cols) {
 			continue
 		}
 		ki := slices.Index(g.Keys, attr.ColName)
@@ -401,7 +445,7 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 			continue
 		}
 
-		val, err := jsonLineScalarText(ctx, valN, types.T(tp), r.legacyJSONBinary())
+		val, err := jsonLineScalarText(ctx, valN, types.T(tp), legacyJSONBinary(param))
 		if err != nil {
 			return nil, err
 		}
@@ -418,24 +462,12 @@ func (r *CsvReader) transJsonObject2Lines(ctx context.Context, str string, attrs
 	return res, nil
 }
 
-func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
-	var (
-		err error
-		res = make([]csvparser.Field, 0, len(attrs))
-	)
+func (record parsedJSONLine) mapArray(ctx context.Context, param *ExternalParam, attrs []plan.ExternAttr, cols []*plan.ColDef) ([]csvparser.Field, error) {
 	// Kafka consumes the same array records, but #30653's export contract
 	// covers file JSONLINE sources only; Kafka BIT columns keep the byte
 	// conversion.
-	kafkaJSON := r.param != nil && r.param.KafkaScan != nil
-	jsonNode, err := bytejson.ParseNodeString(str)
-	if err != nil {
-		if jsonLineTruncated(err, str, '[') {
-			return nil, err
-		}
-		return nil, moerr.NewInvalidInput(ctx, "the line is not a well-formed json array")
-	}
-	defer jsonNode.Free()
-	g, ok := jsonNode.V.(*bytejson.Group)
+	kafkaJSON := param != nil && param.KafkaScan != nil
+	g, ok := record.node.V.(*bytejson.Group)
 	if !ok || g.Obj {
 		return nil, moerr.NewInvalidInput(ctx, "not a json array")
 	}
@@ -448,9 +480,10 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 	if len(g.Values) < realCnt {
 		return nil, moerr.NewInternalError(ctx, ColumnCntLargerErrorInfo)
 	}
+	res := make([]csvparser.Field, 0, len(attrs))
 	for idx, valN := range g.Values {
 		if idx >= realCnt || idx >= len(cols) {
-			return nil, moerr.NewInvalidInput(ctx, str+" , wrong number of colunms")
+			return nil, moerr.NewInvalidInput(ctx, record.raw+" , wrong number of colunms")
 		}
 
 		if valN.V == nil {
@@ -474,7 +507,7 @@ func (r *CsvReader) transJsonArray2Lines(ctx context.Context, str string, attrs 
 			continue
 		}
 
-		val, err := jsonLineScalarText(ctx, valN, types.T(tp), r.legacyJSONBinary())
+		val, err := jsonLineScalarText(ctx, valN, types.T(tp), legacyJSONBinary(param))
 		if err != nil {
 			return nil, err
 		}
@@ -544,8 +577,8 @@ func writeJSONLexemes(text *strings.Builder, node bytejson.Node) error {
 	return nil
 }
 
-func (r *CsvReader) legacyJSONBinary() bool {
-	return r.param != nil && r.param.Extern != nil && r.param.Extern.JsonBinary == plan.JSONBinaryLegacyBase64
+func legacyJSONBinary(param *ExternalParam) bool {
+	return param != nil && param.Extern != nil && param.Extern.JsonBinary == plan.JSONBinaryLegacyBase64
 }
 
 // scalarIsJSONNumber reports whether the node holds an unquoted JSON NUMBER

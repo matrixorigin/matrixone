@@ -627,7 +627,7 @@ func TestJSONArrayJSONColumnKeepsRawJSON(t *testing.T) {
 		{Name: "j", Typ: plan.Type{Id: int32(types.T_json)}},
 	}
 	r := &CsvReader{}
-	line, err := r.transJsonArray2Lines(proc.Ctx, `[1,{"k":"v"}]`, attrs, cols)
+	line, err := r.transJson2Lines(proc.Ctx, `[1,{"k":"v"}]`, attrs, cols, tree.ARRAY)
 	require.NoError(t, err)
 	require.Len(t, line, 2)
 	require.Equal(t, "1", line[0].Val)

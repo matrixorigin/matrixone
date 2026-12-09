@@ -367,7 +367,7 @@ func TestJSONLineBitNonCanonicalNumberControls(t *testing.T) {
 }
 
 // TestJSONLineBitKafkaJSONKeepsBytes proves the file-JSONLINE-only gate: a
-// Kafka external read consumes the same JSON records through transJsonObject2Lines
+// Kafka external read consumes the same JSON records through transJson2Lines
 // but must keep the pre-existing byte conversion for BIT, so this repair never
 // broadens into Kafka behavior.
 func TestJSONLineBitKafkaJSONKeepsBytes(t *testing.T) {
