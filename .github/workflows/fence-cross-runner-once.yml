@@ -1,0 +1,132 @@
+name: Isolated shared fencing cross-runner race
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/fence-cross-runner-once.yml]
+permissions:
+  contents: read
+jobs:
+  setup:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == 'c3e97cee3a438583336ab4452a905b865d39eaa7'
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    outputs:
+      claim: ${{ steps.setup.outputs.claim }}
+      site: ${{ steps.setup.outputs.site }}
+      start_at: ${{ steps.setup.outputs.start_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/fence_cross_runner_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 6b2c25886af76bc2c2d029bbc3a5b0b14ce7b990
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - id: setup
+        name: Create isolated synthetic ticket
+        env:
+          PROBE_MODE: setup
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/fence_cross_runner_once.py
+  contend:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        actor: [start, handoff]
+    name: Fencing contender ${{ matrix.actor }}
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/fence_cross_runner_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 6b2c25886af76bc2c2d029bbc3a5b0b14ce7b990
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Race start against timeout handoff
+        env:
+          PROBE_MODE: ${{ matrix.actor }}
+          OLD_CLAIM: ${{ needs.setup.outputs.claim }}
+          OLD_SITE: ${{ needs.setup.outputs.site }}
+          START_AT: ${{ needs.setup.outputs.start_at }}
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/fence_cross_runner_once.py
+  verify:
+    needs: contend
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/fence_cross_runner_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 6b2c25886af76bc2c2d029bbc3a5b0b14ce7b990
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Verify exactly one path owns execution rights
+        env:
+          PROBE_MODE: verify
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/fence_cross_runner_once.py
+  cleanup:
+    needs: [setup, contend, verify]
+    if: ${{ always() && needs.setup.result != 'skipped' }}
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/fence_cross_runner_once.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 6b2c25886af76bc2c2d029bbc3a5b0b14ce7b990
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Remove only this synthetic test's ledger
+        env:
+          PROBE_MODE: cleanup
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/fence_cross_runner_once.py
