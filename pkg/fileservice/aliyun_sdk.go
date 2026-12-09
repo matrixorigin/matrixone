@@ -259,7 +259,7 @@ func (a *AliyunSDK) Exists(
 		// No PUT has started. Only a definitive existence result supersedes
 		// the original EOF; a failed probe must not change the caller's policy.
 		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
-		_, probeErr := a.getObjectMeta(probeCtx, key, false)
+		_, probeErr := a.probeObjectMeta(probeCtx, key, false)
 		cancel()
 		if probeErr == nil || a.is404(probeErr) {
 			err = probeErr
@@ -449,6 +449,13 @@ const (
 	aliyunEOFProbeTimeout = 2 * time.Second
 )
 
+// Keep credential-provider throws from a supplemental HEAD inside the probe.
+// The original EOF still determines whether the caller may retry the write.
+func (a *AliyunSDK) probeObjectMeta(ctx context.Context, key string, detailed bool) (_ http.Header, err error) {
+	defer catch(&err)
+	return a.getObjectMeta(ctx, key, detailed)
+}
+
 func (a *AliyunSDK) getObjectMeta(ctx context.Context, key string, detailed bool) (http.Header, error) {
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Head.Add(1)
@@ -492,7 +499,7 @@ func (a *AliyunSDK) confirmPut(ctx context.Context, key, id string, size int64, 
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
 	defer cancel()
-	h, err := a.getObjectMeta(ctx, key, true)
+	h, err := a.probeObjectMeta(ctx, key, true)
 	if err != nil || h.Get("X-Oss-Meta-"+aliyunWriteID) != id || h.Get(oss.HTTPHeaderContentLength) != strconv.FormatInt(size, 10) {
 		return false
 	}
