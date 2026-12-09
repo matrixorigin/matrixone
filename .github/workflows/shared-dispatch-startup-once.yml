@@ -1,4 +1,4 @@
-name: Shared Coverage and Race startup 1 then 3 PRs
+name: Isolated timeout handoff and assigned-queued safety
 on:
   push:
     branches: [weilu-runner-test]
@@ -7,12 +7,19 @@ permissions:
   contents: read
   actions: write
 jobs:
-  one-pr:
+  fault:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'e57281ce310c0c979f22544e307ce2e188d98400'
+      github.run_attempt == 1 && github.event.before == 'c5ed798db5d93e93d03aa0fc4324ef28e4608eb7'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        case: [timeout-coverage, timeout-race, queued-coverage, queued-race]
+    name: ${{ matrix.case }}
     env:
       PR_COUNT: '1'
+      FAULT_CASE: ${{ matrix.case }}
       ACTIONS_TOKEN: ${{ github.token }}
       CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
       CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
@@ -46,65 +53,15 @@ jobs:
           sparse-checkout: scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Reserve shared capacity and dispatch actual startup workers
-        run: python3 -I probe/shared_dispatch_startup.py select
-      - name: Publish the unique admission grants
+      - name: Exercise isolated fault against real worker identities
+        run: python3 -I probe/shared_dispatch_faults.py select
+      - name: Publish exactly one execution grant
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shared-grants-${{ env.PR_COUNT }}
+          name: shared-grants-${{ matrix.case }}
           path: grants.json
           if-no-files-found: error
           retention-days: 1
-      - name: Confirm terminal workers and reclaim shared reservations
+      - name: Cleanup unserviceable fixture only and verify terminal reclamation
         if: always()
-        run: python3 -I probe/shared_dispatch_startup.py reap
-
-  three-pr:
-    needs: one-pr
-    env:
-      PR_COUNT: '3'
-      ACTIONS_TOKEN: ${{ github.token }}
-      CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
-      CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
-      CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
-      CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
-      PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
-      PROBE_S3_REGION: ${{ secrets.S3REGION }}
-      PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
-      PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
-      PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
-    runs-on: amd64-mo-shanghai-8c16g
-    environment: ci
-    timeout-minutes: 22
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          sparse-checkout: probe
-          persist-credentials: false
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: matrixorigin/CI
-          ref: f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
-          path: ci-scheduler
-          sparse-checkout: scripts
-          persist-credentials: false
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: matrixorigin/CI
-          ref: 60a1f1fb7263247fd3b702f88f7cd8f975e6bf98
-          path: capacity-reader
-          sparse-checkout: scripts/coverage_cs_capacity.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Reserve shared capacity and dispatch actual startup workers
-        run: python3 -I probe/shared_dispatch_startup.py select
-      - name: Publish the unique admission grants
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: shared-grants-${{ env.PR_COUNT }}
-          path: grants.json
-          if-no-files-found: error
-          retention-days: 1
-      - name: Confirm terminal workers and reclaim shared reservations
-        if: always()
-        run: python3 -I probe/shared_dispatch_startup.py reap
+        run: python3 -I probe/shared_dispatch_faults.py reap

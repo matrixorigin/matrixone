@@ -29,11 +29,15 @@ BRANCH = 'weilu-runner-test'
 REV = os.environ['GITHUB_SHA']
 PARENT = int(os.environ['GITHUB_RUN_ID'])
 BATCH = int(os.environ['PR_COUNT'])
+CASE = os.environ.get('FAULT_CASE', '')
+if CASE and CASE not in ('timeout-coverage', 'timeout-race', 'queued-coverage', 'queued-race'):
+    raise ValueError('unknown isolated fault case')
+SUFFIX = CASE or str(BATCH)
 assert BATCH in (1, 3) and os.environ['GITHUB_REF'] == 'refs/heads/' + BRANCH
 assert os.environ['GITHUB_RUN_ATTEMPT'] == '1'
-STATE = Path(os.environ['RUNNER_TEMP']) / ('shared-startup-' + str(BATCH) + '.json')
+STATE = Path(os.environ['RUNNER_TEMP']) / ('shared-startup-' + SUFFIX + '.json')
 store = S3CAS(os.environ['PROBE_S3_ENDPOINT'], os.environ['PROBE_S3_BUCKET'],
-    f'ci-isolated-race-admission/entry-{PARENT}-{BATCH}', os.environ['PROBE_S3_REGION'],
+    f'ci-isolated-race-admission/entry-{PARENT}-{SUFFIX}', os.environ['PROBE_S3_REGION'],
     os.environ['PROBE_S3_ACCESS'], os.environ['PROBE_S3_SECRET'])
 admission, fence = SharedAdmission(store), Fence(store)
 configs = {s: os.environ.get('CONFIG_' + s.upper(), '') for s in preflight.SITES}
@@ -79,8 +83,12 @@ def snapshot():
 def dispatch(plan):
     assert api('/git/ref/heads/' + BRANCH)['object']['sha'] == REV
     nonce = uuid.uuid4().hex
-    ticket = dict(id=nonce, isolated=True, shared=True, kind=plan['kind'], label=plan['pool'],
-                  parent=PARENT, revision=REV, batch=BATCH, claim=plan['claim'], generation=plan['generation'],
+    fixture = plan.get('fixture_label')
+    if fixture:
+        assert CASE.startswith('timeout-') and fixture.startswith('isolated-never-')
+    ticket = dict(id=nonce, isolated=True, shared=True, kind='timeout-fixture' if fixture else plan['kind'],
+                  label=fixture or plan['pool'],
+                  parent=PARENT, revision=REV, batch=SUFFIX, claim=plan['claim'], generation=plan['generation'],
                   group=plan.get('group', 0))
     state['unknown'] = True
     save()  # Keep every claim if POST outcome is ambiguous.
@@ -118,7 +126,8 @@ def observation(child):
         else:
             assert run[field] == value
     jobs = api('/actions/runs/' + str(child['id']) + '/jobs?per_page=100')['jobs']
-    leaves = [j for j in jobs if j['name'].endswith('gated-startup') and j['status'] != 'completed']
+    leaf_name = 'timeout_fixture' if child.get('fixture_label') else 'gated-startup'
+    leaves = [j for j in jobs if j['name'].endswith(leaf_name) and j['status'] != 'completed']
     if len(leaves) != 1:
         return run, None
     job = leaves[0]
