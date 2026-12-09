@@ -1,0 +1,81 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+// An exact IN runtime filter on an ordinary column publishes PASS once its
+// build has more keys than the IN limit, so it filters nothing; planned anyway,
+// it also keeps the probe scan from taking its join's Bloom-filter domain.
+// TPC-H Q17 at SF100 builds 20,031 part keys against the 10,000-key limit for
+// lineitem.l_partkey: on the Spark both lineitem scans returned all 600M rows
+// and the hash probe took 47% of the CPU.
+func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
+	sql, err := os.ReadFile("tpch/q17.sql")
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name, sql string
+		// Whether the part keys expected past part's predicates fit an IN.
+		exactIN bool
+	}{
+		// 20M parts / (25 brands * 40 containers) = 20,000 keys.
+		{name: "build above the IN limit", sql: string(sql), exactIN: false},
+		// Control: a part key range small enough for an exact IN.
+		{name: "build within the IN limit", sql: strings.Replace(string(sql),
+			"and p_container = 'LG BAG'", "and p_container = 'LG BAG' and p_partkey <= 1000", 1), exactIN: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Contains(t, test.sql, "p_container")
+			require.Equal(t, test.exactIN, strings.Contains(test.sql, "p_partkey <="))
+			query := optimizeTPCHWithStats(t, test.sql, nil)
+			scans := 0
+			for _, n := range query.Nodes {
+				if n.NodeType != planpb.Node_TABLE_SCAN || n.TableDef.Name != "lineitem" {
+					continue
+				}
+				scans++
+				var join *planpb.Node
+				for _, j := range query.Nodes {
+					if j.NodeType == planpb.Node_JOIN && j.Children[0] == n.NodeId {
+						join = j
+					}
+				}
+				require.NotNil(t, join)
+				require.Equal(t, test.exactIN, join.Stats.HashmapStats.HashmapSize <= InFilterCardLimitNonPK,
+					"the case must put the expected part keys on its side of the IN limit")
+				require.Equal(t, test.exactIN, len(n.RuntimeFilterProbeList) == 1,
+					"lineitem scan %d: exact IN runtime filter", n.NodeId)
+				domain := false
+				for _, d := range query.LocalRuntimeFilterDomains {
+					for _, target := range d.Targets {
+						if target.ScanNodeId == n.NodeId && target.ColumnName == "l_partkey" {
+							domain = true
+						}
+					}
+				}
+				require.Equal(t, !test.exactIN, domain, "lineitem scan %d: l_partkey domain", n.NodeId)
+			}
+			require.Equal(t, 2, scans)
+			require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains))
+		})
+	}
+}
