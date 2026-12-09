@@ -1,0 +1,49 @@
+DROP DATABASE IF EXISTS mo_issue_34091;
+CREATE DATABASE mo_issue_34091;
+USE mo_issue_34091;
+CREATE TABLE rank_fixture (id INT PRIMARY KEY, bucket INT, body VARCHAR(3000));
+INSERT INTO rank_fixture
+SELECT result, MOD(result,8), RPAD(CAST(result AS CHAR), 1024+MOD(result,257),'x')
+FROM generate_series(1,4096) g;
+WITH ranked AS (
+SELECT id,bucket,ROW_NUMBER() OVER (ORDER BY CHAR_LENGTH(body) DESC,id) AS rn
+FROM rank_fixture
+), picked AS (
+SELECT id,bucket FROM ranked WHERE rn<=6
+), counts AS (
+SELECT p.id, COUNT(*) AS n FROM picked p
+JOIN rank_fixture d ON d.bucket=p.bucket GROUP BY p.id
+), totals AS (
+SELECT p.id,SUM(d.id) AS s FROM picked p
+JOIN rank_fixture d ON d.bucket=p.bucket GROUP BY p.id
+)
+SELECT p.id,c.n,t.s FROM picked p
+JOIN counts c ON c.id=p.id JOIN totals t ON t.id=p.id ORDER BY p.id;
+➤ id[4,32,0]  ¦  n[-5,64,0]  ¦  s[3,32,0]  𝄀
+256  ¦  512  ¦  1050624  𝄀
+513  ¦  512  ¦  1047040  𝄀
+770  ¦  512  ¦  1047552  𝄀
+1027  ¦  512  ¦  1048064  𝄀
+1284  ¦  512  ¦  1048576  𝄀
+1541  ¦  512  ¦  1049088
+EXPLAIN ANALYZE
+WITH ranked AS (
+SELECT id,bucket,ROW_NUMBER() OVER (ORDER BY CHAR_LENGTH(body) DESC,id) AS rn
+FROM rank_fixture
+), picked AS (
+SELECT id,bucket FROM ranked WHERE rn<=6
+), counts AS (
+SELECT p.id, COUNT(*) AS n FROM picked p
+JOIN rank_fixture d ON d.bucket=p.bucket GROUP BY p.id
+), totals AS (
+SELECT p.id,SUM(d.id) AS s FROM picked p
+JOIN rank_fixture d ON d.bucket=p.bucket GROUP BY p.id
+)
+SELECT p.id,c.n,t.s FROM picked p
+JOIN counts c ON c.id=p.id JOIN totals t ON t.id=p.id ORDER BY p.id;
+-- @regex("->[ \t]*Window[^\r\n]*\r?\n[ \t]*Analyze:[^\r\n]*\binputRows=4096\b[^\r\n]*\boutputRows=6\b[^\r\n]*\r?\n[ \t]*Window Function: row_number[(][)]", true)
+-- @regex("(?s)Window Function: row_number[(][)].*?Window Function: row_number[(][)]", false)
+-- @regex("(?s)(?:Table Scan on mo_issue_34091[.]rank_fixture\b.*?){3}", true)
+-- @regex("(?s)(?:Table Scan on mo_issue_34091[.]rank_fixture\b.*?){4}", false)
+➤ tp query plan[12,-1,0]
+DROP DATABASE mo_issue_34091;

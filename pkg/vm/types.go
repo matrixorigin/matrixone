@@ -280,6 +280,18 @@ type Operator interface {
 	ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error)
 }
 
+// RejectAllInputPruner reports whether a parent that rejects every row may
+// return an empty result without calling this operator subtree. Prepare, Reset,
+// and Free still run normally; unknown operators must retain legacy behavior.
+type RejectAllInputPruner interface {
+	CanPruneInputForRejectAll() bool
+}
+
+func CanPruneInputForRejectAll(op Operator) bool {
+	pruner, ok := op.(RejectAllInputPruner)
+	return ok && pruner.CanPruneInputForRejectAll()
+}
+
 type OperatorBase struct {
 	OperatorInfo
 	OpAnalyzer process.Analyzer

@@ -276,7 +276,6 @@ func TestNewReaderConsumesSourceAndFilterOnConstructionError(t *testing.T) {
 		timestamp.Timestamp{},
 		expr,
 		source,
-		0,
 		engine.FilterHint{BF: filter},
 	)
 	require.Error(t, err)
@@ -311,7 +310,6 @@ func TestNewReaderTransfersSourceAndFilterToReader(t *testing.T) {
 		timestamp.Timestamp{},
 		nil,
 		source,
-		0,
 		engine.FilterHint{BF: filter},
 	)
 	require.NoError(t, err)
@@ -323,13 +321,6 @@ func TestNewReaderTransfersSourceAndFilterToReader(t *testing.T) {
 }
 
 func TestReaderLateMaterializationSkipsPersistedPayload(t *testing.T) {
-	for _, tc := range []struct {
-		readers int
-		want    uint64
-	}{{1, 1024}, {3, 341}, {8, 128}, {9, 128}} {
-		require.Equal(t, tc.want, GetThresholdForReader(tc.readers), "readers=%d", tc.readers)
-	}
-
 	for _, skipWrites := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal_admission", true: "explicit_skip"}[skipWrites], func(t *testing.T) {
 			policy := fileservice.Policy(fileservice.SkipFullFilePreloads | fileservice.SkipDiskCacheWrites)
@@ -383,11 +374,9 @@ func TestReaderLateMaterializationSkipsPersistedPayload(t *testing.T) {
 				timestamp.Timestamp{},
 				nil,
 				source,
-				GetThresholdForReader(8),
 				engine.FilterHint{},
 			)
 			require.NoError(t, err)
-			r.readBlockCnt = r.threshHold
 			observed := &policyObservingFS{FileService: fs}
 			r.fs = observed
 			mr := NewMergeReader([]engine.Reader{r})
@@ -424,15 +413,12 @@ func TestReaderLateMaterializationSkipsPersistedPayload(t *testing.T) {
 				require.Zero(t, output.Vecs[0].Length())
 				require.Zero(t, output.Vecs[1].Length())
 
-				want := policy
-				if read > 0 {
-					want |= fileservice.MemoryCacheNoEvict
-				}
 				columnReads := 0
 				for _, got := range observed.policies {
-					// Metadata has its own policy; column reads inherit this caller bit.
+					// Metadata has its own policy; every column read, however many
+					// blocks the reader has read, carries the caller's policy unchanged.
 					if got&fileservice.SkipDiskCacheWrites != 0 {
-						require.Equal(t, want, got, "read=%d", read)
+						require.Equal(t, policy, got, "read=%d", read)
 						columnReads++
 					}
 				}
@@ -458,7 +444,7 @@ func TestReaderAppliesInMemoryFilterBeforeVectorTopK(t *testing.T) {
 	}
 	source := &singleInMemoryVectorSource{}
 	r, err := NewReader(
-		ctx, queryMP, nil, nil, tableDef, timestamp.Timestamp{}, nil, source, 0, engine.FilterHint{},
+		ctx, queryMP, nil, nil, tableDef, timestamp.Timestamp{}, nil, source, engine.FilterHint{},
 	)
 	require.NoError(t, err)
 
@@ -1172,7 +1158,7 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 			defer base.Cleanup()
 			require.Equal(t, !failOpen, base.Valid)
 			source := &singlePersistedBlockSource{info: stats.ConstructBlockInfo(0)}
-			r, err := NewReader(ctx, proc.Mp(), nil, fs, table, timestamp.Timestamp{}, storage, source, 0, engine.FilterHint{})
+			r, err := NewReader(ctx, proc.Mp(), nil, fs, table, timestamp.Timestamp{}, storage, source, engine.FilterHint{})
 			require.NoError(t, err)
 			defer func() {
 				require.NoError(t, r.Close())

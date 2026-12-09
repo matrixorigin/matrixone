@@ -159,8 +159,8 @@ func TestPlanReaderWidensMembership(t *testing.T) {
 		{"one reader", true, 0, nil, true},
 		{"one reader of a generation", true, 1, single, true},
 		{"local readers of a generation", true, 1, parallel, false},
-		{"one partition", true, 2, nil, false},
-		{"one partition of a generation", true, 2, single, false},
+		{"one partition", true, 2, nil, true},
+		{"one partition of a generation", true, 2, single, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &planReader{generation: tc.generation}

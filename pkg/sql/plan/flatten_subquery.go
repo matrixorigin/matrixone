@@ -1187,6 +1187,13 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		return nodeID, retExpr, nil
 
 	case plan.SubqueryRef_EXISTS:
+		if consumer == existentialFilterTrue && len(preds) == 0 && subID == subquery.NodeId {
+			var guaranteedWitness bool
+			subID, guaranteedWitness = builder.optimizeUncorrelatedExists(subID)
+			if guaranteedWitness {
+				return nodeID, newSubqueryBoolConst(true), nil
+			}
+		}
 		// Uncorrelated subquery
 		if len(joinPreds) == 0 {
 			joinPreds = append(joinPreds, newSubqueryBoolConst(true))

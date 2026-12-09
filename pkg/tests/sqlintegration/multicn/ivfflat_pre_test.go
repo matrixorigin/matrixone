@@ -257,4 +257,35 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 	t.Run("two CNs", func(t *testing.T) {
 		checkPages(t, 2)
 	})
+
+	// An uncapped auto search with an uncovered filter above the exact cutoff widens
+	// past its initial list to a full page.
+	exec("insert into docs select result+2000,0,1,'[100,0]' from generate_series(1,20000,1) g")
+	flushOwner(0)
+	scalar("select mo_ctl('dn','flush',?)", schema+".docs")
+	autoPage := func(t *testing.T) {
+		statement := fmt.Sprintf("select id from docs where eligible=1 order by l2_distance(v,'[0,0]') limit %d by rank with option 'nprobe=1'", len(want)+5)
+		got := query(t, statement)
+		explain := strings.Join(query(t, "explain analyze "+statement), "\n")
+		require.Len(t, got, len(want)+5, explain)
+	}
+	t.Run("auto two CNs", autoPage)
+	// An explicit max_nprobe below the number of lists keeps the page to those lists.
+	t.Run("auto capped two CNs", func(t *testing.T) {
+		statement := fmt.Sprintf("select id from docs where eligible=1 order by l2_distance(v,'[0,0]') limit %d by rank with option 'nprobe=1', 'max_nprobe=1'", len(want)+5)
+		require.Equal(t, want, query(t, statement))
+	})
+	t.Run("auto one CN", func(t *testing.T) {
+		defer func() {
+			cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			assert.NoError(t, updater.DebugUpdateCNWorkStateWithContext(cleanup, peer.ServiceID(), int(metadata.WorkState_Working)))
+		}()
+		require.NoError(t, updater.DebugUpdateCNWorkStateWithContext(ctx, peer.ServiceID(), int(metadata.WorkState_Draining)))
+		waitWorkers(t, 1)
+		autoPage(t)
+		exec("set optimizer_hints='vectorLocalDOP=1'")
+		defer exec("set optimizer_hints=''")
+		autoPage(t)
+	})
 }

@@ -45,22 +45,18 @@ type DataOwnership interface {
 	RehomeCacheData(copyData func([]byte) Data) Data
 }
 
-// DataCacheReservation is implemented by data whose allocation has reserved
-// cache capacity before the data can be retained by the FIFO. Cache insertion
-// commits the reservation; Release handles the uninserted path.
+// DataCacheReservation is implemented by data whose allocation already charged
+// its bytes to the cache's usage before the data was set. Setting the data
+// claims those bytes for its cache entry, so they are never counted twice;
+// Release gives back bytes that no entry claimed.
 type DataCacheReservation interface {
 	Data
-	// CommitCacheReservation runs after FIFO usage is charged, under the
-	// admission accounting guard. It must be bounded, non-blocking, and must
-	// not re-enter the cache or invoke user callbacks.
-	CommitCacheReservation()
-}
-
-// DataCachePendingReservation is DataCacheReservation data that tells whether it still holds
-// a reservation for CommitCacheReservation to commit.
-type DataCachePendingReservation interface {
-	DataCacheReservation
-	CacheReservationPending() bool
+	// CacheReservationBytes returns the bytes still reserved and unclaimed.
+	CacheReservationBytes() int64
+	// ClaimCacheReservation hands the reserved bytes to the cache entry being
+	// set and returns them, or zero once they are claimed or given back. Both
+	// methods must be bounded, non-blocking, and must not re-enter the cache.
+	ClaimCacheReservation() int64
 }
 
 // DataCacheAdmission identifies data that must not be admitted into a

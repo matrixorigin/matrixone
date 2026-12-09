@@ -741,13 +741,11 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 				t.Cleanup(func() { ClearMemoryCachePressureTargetByOwner(owner) })
 				SetMemoryCachePressureTargetPercentByOwner(owner, 50, time.Now().Add(time.Minute))
 			}
-			m.capacityMu.Lock()
 			reserved := m.reservedBytes.Load()
-			m.capacityMu.Unlock()
 			used := m.cache.Used()
 			if kind == "reserved" {
 				require.Equal(t, int64(capacity), reserved)
-				require.Zero(t, used)
+				require.Equal(t, int64(capacity), used, "a reservation counts in Used")
 			} else {
 				require.Zero(t, reserved)
 				if kind == "used" {
@@ -769,9 +767,7 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			} else {
 				require.Nil(t, ticket)
 			}
-			m.capacityMu.Lock()
 			afterReserved := m.reservedBytes.Load()
-			m.capacityMu.Unlock()
 			require.Equal(t, reserved, afterReserved, "the hint must not reserve capacity")
 			require.Equal(t, used, m.cache.Used(), "the hint must not evict data")
 		})
