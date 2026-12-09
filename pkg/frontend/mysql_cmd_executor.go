@@ -1235,35 +1235,45 @@ func discardPreparedCursorRetryOutput(execCtx *ExecCtx) error {
 	return abortPreparedCursorAttemptStaging(execCtx)
 }
 
-func doUse(ctx context.Context, ses FeSession, db string) (err error) {
+// normalizeSystemDatabaseName keeps MySQL system DBs case-insensitive even
+// when lower_case_table_names preserves ordinary identifiers.
+func normalizeSystemDatabaseName(db string) string {
+	if lower := strings.ToLower(db); slices.Contains(mysql.CaseInsensitiveDbs, lower) {
+		return lower
+	}
+	return db
+}
+
+func validateDatabaseSelection(ctx context.Context, ses FeSession, db string, txn TxnOperator, bh BackgroundExec) error {
+	dbMeta, err := getPu(ses.GetService()).StorageEngine.Database(ctx, db, txn)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return moerr.NewBadDB(ctx, db)
+		}
+		return err
+	}
+	if !dbMeta.IsSubscription(ctx) {
+		return nil
+	}
+	if bh == nil {
+		bh = ses.GetShareTxnBackgroundExec(ctx, false)
+		defer bh.Close()
+	}
+	_, err = checkSubscriptionValid(ctx, ses, db, bh)
+	return err
+}
+
+func doUse(ctx context.Context, ses FeSession, db string) error {
 	defer RecordStatementTxnID(ctx, ses)
 
-	// In order to be compatible with various GUI clients and BI tools, lower case db name if it's a mysql system db
-	if slices.Contains(mysql.CaseInsensitiveDbs, strings.ToLower(db)) {
-		db = strings.ToLower(db)
-	}
-
-	var dbMeta engine.Database
-	txnHandler := ses.GetTxnHandler()
-	txn := txnHandler.GetTxn()
-	//TODO: check meta data
-	if dbMeta, err = getPu(ses.GetService()).StorageEngine.Database(ctx, db, txn); err != nil {
-		//echo client. no such database
-		return moerr.NewBadDB(ctx, db)
-	}
-
-	if dbMeta.IsSubscription(ctx) {
-		bh := ses.GetShareTxnBackgroundExec(ctx, false)
-		defer bh.Close()
-		if _, err = checkSubscriptionValid(ctx, ses, db, bh); err != nil {
-			return
-		}
+	db = normalizeSystemDatabaseName(db)
+	if err := validateDatabaseSelection(ctx, ses, db, ses.GetTxnHandler().GetTxn(), nil); err != nil {
+		return err
 	}
 	oldDB := ses.GetDatabaseName()
 	ses.SetDatabaseName(db)
-
-	ses.Debugf(ctx, "User %s change database from [%s] to [%s]", ses.GetUserName(), oldDB, ses.GetDatabaseName())
-	return
+	ses.Debugf(ctx, "User %s change database from [%s] to [%s]", ses.GetUserName(), oldDB, db)
+	return nil
 }
 
 func handleChangeDB(ses FeSession, execCtx *ExecCtx, db string) error {
@@ -6079,6 +6089,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	execCtx.txnOpt.activeTxnAtStart = ses.GetTxnHandler().InActiveTxn()
 	execCtx.txnOpt.activeTxnAtStartKnown = true
 	switch execCtx.stmt.(type) {
+	case *tree.SetConnectionID:
+		// Proxy assigns the client ID after reauthentication. This changes
+		// only protocol state and must preserve the session's transaction status.
+		return dispatchStmt(ses, statsArr, execCtx)
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
