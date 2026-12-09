@@ -525,10 +525,14 @@ func TestExecutionSpillDiskAbandonIsTerminal(t *testing.T) {
 	for _, bytes := range []uint64{0, 13} {
 		t.Run(fmt.Sprint(bytes), func(t *testing.T) {
 			budget := MustNewExecutionResourceBudget(64, 64)
+			t.Cleanup(budget.Close)
+			require.NoError(t, budget.SetSpillCaps(32, 2))
 			generation, err := budget.OpenGeneration(1)
 			require.NoError(t, err)
+			t.Cleanup(generation.Close)
 			disk, err := generation.ReserveSpillDisk(bytes)
 			require.NoError(t, err)
+			t.Cleanup(func() { disk.Release() })
 			copied := *disk
 			generation.Close()
 			require.True(t, disk.Abandon())
@@ -539,6 +543,16 @@ func TestExecutionSpillDiskAbandonIsTerminal(t *testing.T) {
 			require.ErrorIs(t, err, ErrExecutionSpillReservationInactive)
 			require.Equal(t, bytes, budget.SpillDiskUsed())
 			require.Equal(t, bytes, generation.SpillDiskUsed())
+
+			// The planning hint for a different query must include the
+			// abandoned CN charge, even after the original query closes.
+			next, err := budget.OpenGeneration(2)
+			require.NoError(t, err)
+			t.Cleanup(next.Close)
+			availableDisk, availableFDs, err := next.AvailableSpillResources()
+			require.NoError(t, err)
+			require.Equal(t, uint64(32)-bytes, availableDisk)
+			require.Equal(t, uint64(2), availableFDs)
 		})
 	}
 }
