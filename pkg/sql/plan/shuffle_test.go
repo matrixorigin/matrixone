@@ -2936,10 +2936,17 @@ func TestDetermineShuffleTypeRejectsStringRangeForAggregate(t *testing.T) {
 		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{ShuffleColIdx: 0}},
 	}
 
-	determineShuffleType(&plan.ColRef{RelPos: 0, ColPos: 0}, node, builder)
-
-	require.Equal(t, plan.ShuffleType_Hash, node.Stats.HashmapStats.ShuffleType)
-	require.Nil(t, node.Stats.HashmapStats.Ranges)
+	check := func(t *testing.T) {
+		determineShuffleType(&plan.ColRef{RelPos: 0, ColPos: 0}, node, builder)
+		require.Equal(t, plan.ShuffleType_Hash, node.Stats.HashmapStats.ShuffleType)
+		require.Nil(t, node.Stats.HashmapStats.Ranges)
+		require.Nil(t, node.Stats.HashmapStats.StringRanges)
+	}
+	t.Run("legacy float ranges", check)
+	histogram := stats.ShuffleRangeMap["url"]
+	histogram.Result = nil
+	histogram.StringResult = []uint64{1, 2, 3}
+	t.Run("exact string ranges", check)
 }
 
 func TestDetermineShuffleTypeDoesNotReuseStringRangeForAggregate(t *testing.T) {
@@ -2971,6 +2978,7 @@ func TestDetermineShuffleTypeDoesNotReuseStringRangeForAggregate(t *testing.T) {
 			Shuffle:       true,
 			ShuffleColIdx: 0,
 			ShuffleType:   plan.ShuffleType_Range,
+			StringRanges:  []uint64{1, 2, 3},
 		}},
 	}
 	node := &plan.Node{
@@ -2989,4 +2997,5 @@ func TestDetermineShuffleTypeDoesNotReuseStringRangeForAggregate(t *testing.T) {
 	require.Equal(t, plan.ShuffleType_Hash, node.Stats.HashmapStats.ShuffleType)
 	require.Equal(t, plan.ShuffleMethod_Normal, node.Stats.HashmapStats.ShuffleMethod)
 	require.Nil(t, node.Stats.HashmapStats.Ranges)
+	require.Nil(t, node.Stats.HashmapStats.StringRanges)
 }
