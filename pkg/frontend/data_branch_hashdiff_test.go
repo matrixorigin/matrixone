@@ -4142,10 +4142,6 @@ func (d *trackingHashmapDeallocator) Deallocate() {
 	d.allocator.outstanding.Add(-int64(d.size))
 }
 
-func (d *trackingHashmapDeallocator) As(malloc.Trait) bool {
-	return false
-}
-
 func buildHashDiffDataBatch(t *testing.T, mp *mpool.MPool, rows [][]any) *batch.Batch {
 	rowIDs := make([]types.Rowid, len(rows))
 	for i := range rows {

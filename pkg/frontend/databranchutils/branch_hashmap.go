@@ -2511,6 +2511,12 @@ type memStore struct {
 	tombstones int
 	lruHead    int32
 	lruTail    int32
+
+	// While an iteration callback runs, the key and row it was given are views
+	// of an entry block, and the callback may remove that entry. Blocks freed
+	// meanwhile are released only after the callback returns.
+	deferRelease   bool
+	pendingRelease []*entryBlock
 }
 
 func newMemStore() *memStore {
@@ -2715,10 +2721,31 @@ func (ms *memStore) removeEntry(idx int32) (entryBytes, bufferBytes uint64) {
 	ms.lruRemove(idx)
 	entry.inUse = false
 	entryBytes = entry.size()
-	bufferBytes = entry.block.release()
+	if entry.block != nil {
+		if ms.deferRelease {
+			ms.pendingRelease = append(ms.pendingRelease, entry.block)
+		} else {
+			bufferBytes = entry.block.release()
+		}
+	}
 	*entry = memEntry{}
 	ms.freeList = append(ms.freeList, idx)
 	return
+}
+
+// visit calls fn with the entry's key and row. They stay valid until fn
+// returns, even if fn removes the entry.
+func (ms *memStore) visit(entry *memEntry, fn func(key []byte, row []byte) error) error {
+	ms.deferRelease = true
+	defer func() {
+		ms.deferRelease = false
+		for i, block := range ms.pendingRelease {
+			block.release()
+			ms.pendingRelease[i] = nil
+		}
+		ms.pendingRelease = ms.pendingRelease[:0]
+	}()
+	return fn(entry.keyBytes(), entry.valueBytes())
 }
 
 func (ms *memStore) collect(hash uint64, key []byte, plan *removalPlan, copyValues bool, collectValues bool) ([][]byte, int) {
@@ -3679,17 +3706,17 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consum
 	if hs.spill != nil && hs.spill.failed != nil {
 		return hs.spill.failed
 	}
-	if hs.mem != nil {
-		for idx := range hs.mem.entries {
-			entry := &hs.mem.entries[idx]
+	if mem := hs.mem; mem != nil {
+		for idx := range mem.entries {
+			entry := &mem.entries[idx]
 			if !entry.inUse {
 				continue
 			}
-			if err := fn(entry.keyBytes(), entry.valueBytes()); err != nil {
+			if err := mem.visit(entry, fn); err != nil {
 				return err
 			}
 			if consume {
-				hs.mem.removeEntry(int32(idx))
+				mem.removeEntry(int32(idx))
 				atomic.AddInt64(&hs.items, -1)
 			}
 		}
