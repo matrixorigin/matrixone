@@ -311,7 +311,8 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 			year := types.T_year.ToType()
 			tcc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{input, NewFunctionTestInput(year, []types.MoYear{}, nil)},
-				NewFunctionTestResult(year, false, []types.MoYear{0}, nil), NewCast)
+				NewFunctionTestResult(year, false, []types.MoYear{0}, nil), NewAssignIgnoreCast)
+			defer tcc.Free()
 			require.NoError(t, tcc.result.PreExtendAndReset(1))
 			result, err := tcc.DebugRun()
 			require.NoError(t, err)

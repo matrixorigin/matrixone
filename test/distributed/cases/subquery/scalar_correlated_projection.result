@@ -16,6 +16,10 @@ create table `Author` (`id` int primary key, `name` varchar(32));
 create table `Post` (`id` int primary key, `title` varchar(32), `authorId` int);
 insert into `Author` values (1, 'Zero'), (2, 'One'), (3, 'Many');
 insert into `Post` values (20, 'Only', 2), (30, 'First', 3), (31, null, 3);
+select a, (a,b) in (select a,b) as matched, (a,b) not in (select a,null) as unknown_value from t1 order by a;
+➤ a[4,32,0]  ¦  matched[-7,1,0]  ¦  unknown_value[-7,1,0]  𝄀
+1  ¦  1  ¦  null  𝄀
+11  ¦  1  ¦  null
 select t1.*, (select t1.a from t2 where t2.d > t1.a) as x from t1 order by t1.a;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  x[4,32,0]  𝄀
 1  ¦  2  ¦  3  ¦  null  𝄀

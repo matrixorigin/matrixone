@@ -481,6 +481,32 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	require.Len(t, cantPushdown, 1)
 }
 
+func TestJoinPushdownRetainsListJoinCondition(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	leftTag, rightTag := builder.genNewBindTag(), builder.genNewBindTag()
+	col := func(tag int32) *plan.Expr {
+		return &plan.Expr{Typ: Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
+	}
+	filter := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "in"},
+		Args: []*plan.Expr{col(leftTag), {Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+			col(rightTag), makePlan2Int64ConstExprWithType(1),
+		}}}}},
+	}}}
+	builder.qry.Nodes = []*plan.Node{
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{leftTag}, Stats: &plan.Stats{Outcnt: 10}},
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{rightTag}, Stats: &plan.Stats{Outcnt: 10}},
+		{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{0, 1}},
+	}
+
+	_, remaining := builder.pushdownFilters(2, []*plan.Expr{filter}, false)
+	require.Empty(t, remaining)
+	require.Equal(t, []*plan.Expr{filter}, builder.qry.Nodes[2].OnList)
+	require.Empty(t, builder.qry.Nodes[0].FilterList)
+	require.Empty(t, builder.qry.Nodes[1].FilterList)
+}
+
 func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoin(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)

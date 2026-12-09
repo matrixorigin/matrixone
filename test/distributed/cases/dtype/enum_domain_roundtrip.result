@@ -281,6 +281,16 @@ select e+0,s from distinct_mixed_dst order by e+0,s;
 2  ¦  0
 truncate table distinct_mixed_dst;
 insert into distinct_mixed_dst select e,s from (select distinct e,s from distinct_mixed_src union all select e,s from distinct_mixed_src) q;
+invalid argument cast to int, bad value
+select count(*) from distinct_mixed_dst;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into distinct_mixed_dst
+select e,s from (
+select e,cast(s as unsigned) as s from (select distinct e,s from distinct_mixed_src) d
+union all
+select e,cast(s as unsigned) from distinct_mixed_src
+) q;
 select e+0,s from distinct_mixed_dst order by e+0,s;
 ➤ e + 0[-5,64,0]  ¦  s[-5,64,0]  𝄀
 2  ¦  0  𝄀

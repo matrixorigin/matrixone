@@ -651,6 +651,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			JoinType:               t.JoinType,
 			IsRightJoin:            t.IsRightJoin,
 			HashOnPk:               t.HashOnPK,
+			SingleDistinctKey:      t.SingleDistinctKey,
 			CanSkipProbe:           t.CanSkipProbe,
 			IsShuffle:              t.IsShuffle,
 			ShuffleIdx:             t.ShuffleIdx,
@@ -668,13 +669,14 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *loopjoin.LoopJoin:
 		relList, colList := getRelColList(t.ResultCols)
 		in.LoopJoin = &pipeline.LoopJoin{
-			JoinType:   t.JoinType,
-			RelList:    relList,
-			ColList:    colList,
-			NonEqCond:  t.NonEqCond,
-			LeftTypes:  convertToPlanTypes(t.LeftTypes),
-			RightTypes: convertToPlanTypes(t.RightTypes),
-			JoinMapTag: t.JoinMapTag,
+			JoinType:          t.JoinType,
+			RelList:           relList,
+			ColList:           colList,
+			NonEqCond:         t.NonEqCond,
+			LeftTypes:         convertToPlanTypes(t.LeftTypes),
+			RightTypes:        convertToPlanTypes(t.RightTypes),
+			JoinMapTag:        t.JoinMapTag,
+			SingleDistinctKey: t.SingleDistinctKey,
 		}
 	case *offset.Offset:
 		in.Offset = t.OffsetExpr
@@ -1142,6 +1144,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := hashjoin.NewArgument()
 		arg.JoinType = t.JoinType
 		arg.IsRightJoin = t.IsRightJoin
+		arg.SingleDistinctKey = t.SingleDistinctKey
 		arg.ResultCols = convertToResultPos(t.RelList, t.ColList)
 		arg.LeftTypes = convertToTypes(t.LeftTypes)
 		arg.RightTypes = convertToTypes(t.RightTypes)
@@ -1166,6 +1169,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.NonEqCond = t.NonEqCond
 		arg.JoinMapTag = t.JoinMapTag
 		arg.JoinType = t.JoinType
+		arg.SingleDistinctKey = t.SingleDistinctKey
 		op = arg
 	case vm.IndexJoin:
 		t := opr.GetIndexJoin()

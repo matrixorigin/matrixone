@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -29,6 +28,105 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSetAssignmentUsesTargetDomain(t *testing.T) {
+	target := plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b,c"}
+	for _, tc := range []struct {
+		name    string
+		source  func() *plan.Expr
+		want    uint64
+		wantErr bool
+	}{
+		{"text", func() *plan.Expr { return makePlan2StringConstExprWithType("b,c") }, 6, false},
+		{"numeric", func() *plan.Expr { return makePlan2Uint64ConstExprWithType(5) }, 5, false},
+		{"out of range", func() *plan.Expr { return makePlan2Uint64ConstExprWithType(8) }, 0, true},
+		{"reordered domain", func() *plan.Expr {
+			e := makePlan2Uint64ConstExprWithType(1)
+			e.Typ.Enumvalues = "c,b,a"
+			return e
+		}, 4, false},
+		{"missing member", func() *plan.Expr {
+			e := makePlan2Uint64ConstExprWithType(1)
+			e.Typ.Enumvalues = "missing,b,a"
+			return e
+		}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			assigned, err := forceAssignmentCastExprWithProcess(t.Context(), tc.source(), target, false, proc)
+			require.NoError(t, err)
+			executor, err := colexec.NewExpressionExecutor(proc, assigned)
+			require.NoError(t, err)
+			defer executor.Free()
+			out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[uint64](out, 0))
+		})
+	}
+	t.Run("empty member identity", func(t *testing.T) {
+		source := makePlan2Uint64ConstExprWithType(1)
+		source.Typ.Enumvalues = ",x"
+		same, err := forceAssignmentCastExprWithProcess(t.Context(), DeepCopyExpr(source), source.Typ, false, nil)
+		require.NoError(t, err)
+		require.NotNil(t, same.GetLit(), "same-domain assignment should reuse the bitmap")
+		target := plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,"}
+		assigned, err := forceAssignmentCastExprWithProcess(t.Context(), source, target, false, nil)
+		require.NoError(t, err)
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		executor, err := colexec.NewExpressionExecutor(proc, assigned)
+		require.NoError(t, err)
+		defer executor.Free()
+		out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), vector.GetFixedAtWithTypeCheck[uint64](out, 0))
+	})
+	t.Run("displayed column in the same domain", func(t *testing.T) {
+		typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
+		column := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), column)
+		require.NoError(t, err)
+		assigned, err := forceAssignmentCastExprWithProcess(t.Context(), display, typ, false, nil)
+		require.NoError(t, err)
+		require.Equal(t, column, assigned)
+	})
+	t.Run("displayed empty member preserves its bitmap", func(t *testing.T) {
+		typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: ",x"}
+		column := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), column)
+		require.NoError(t, err)
+		assigned, err := forceAssignmentCastExprWithProcess(t.Context(), display, typ, false, nil)
+		require.NoError(t, err)
+		require.Equal(t, column, assigned)
+	})
+}
+
+func TestOndupYearConsumesSpecialTypeStorage(t *testing.T) {
+	compiler := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_INSERT, compiler, false, true)
+	for _, source := range []plan.Type{
+		{Id: int32(types.T_uint64), Enumvalues: "x,3"},
+		{Id: int32(types.T_enum), Enumvalues: "x,3"},
+	} {
+		table := &plan.TableDef{
+			Cols:          []*plan.ColDef{{Name: "s", Typ: source}},
+			Name2ColIndex: map[string]int32{"s": 0},
+		}
+		binder := NewOndupUpdateBinder(t.Context(), builder, NewBindContext(builder, nil), 1, 2, table)
+		raw, err := binder.BindAssignmentExpr(tree.NewUnresolvedColName("s"), plan.Type{Id: int32(types.T_year)})
+		require.NoError(t, err)
+		require.NotNil(t, raw.GetCol())
+		require.Equal(t, source, raw.Typ)
+		display, err := binder.BindAssignmentExpr(tree.NewUnresolvedColName("s"), plan.Type{Id: int32(types.T_varchar)})
+		require.NoError(t, err)
+		require.True(t, isEnumOrSetDisplayValueExpr(display))
+	}
+}
 
 func TestEnumConversionAssignmentUsesSourceDomain(t *testing.T) {
 	for _, tc := range []struct {
@@ -125,6 +223,12 @@ func TestEnumConversionResultRequiresStableDomain(t *testing.T) {
 	})
 	require.NoError(t, err)
 	_, ok := enumConversionResultType(expr)
+	require.True(t, ok)
+	withParamKind, err := BindFuncExprImplByPlanExpr(t.Context(), moEnumCastValueToIndexFun, append(
+		append([]*plan.Expr(nil), expr.GetF().Args...), makePlan2StringConstExprWithType("parameter kind"),
+	))
+	require.NoError(t, err)
+	_, ok = enumConversionResultType(withParamKind)
 	require.True(t, ok)
 	for _, index := range []int{0, 2, 3} {
 		unstable := DeepCopyExpr(expr)
@@ -236,24 +340,28 @@ func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 }
 
 func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
-	typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
-	stored := &plan.Expr{
-		Typ: typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 2,
-			ColPos: 3,
-		}},
-	}
-	display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
-	require.NoError(t, err)
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_uint64), Enumvalues: ",a"},
+		{Id: int32(types.T_uint64), Enumvalues: "", EnumCollation: types.EnumCollationUTF8Bin},
+		{Id: int32(types.T_uint64), Enumvalues: ",a", EnumCollation: types.EnumCollationGeneralCI},
+	} {
+		stored := &plan.Expr{
+			Typ: typ,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: 2,
+				ColPos: 3,
+			}},
+		}
+		display, err := makeEnumOrSetDisplayValue(context.Background(), stored)
+		require.NoError(t, err)
 
-	got, err := normalizeDeleteOldValueExpr(context.Background(), display, typ)
-	require.NoError(t, err)
-	require.Equal(t, stored, got)
+		got, err := normalizeDeleteOldValueExpr(context.Background(), display, typ)
+		require.NoError(t, err)
+		require.Equal(t, stored, got)
+	}
 }
 
 func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
-	ctx := context.Background()
 	enumType := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
 	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,y,z"}
 	yearType := plan.Type{Id: int32(types.T_year)}
@@ -273,12 +381,12 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		{"set label drops invalid member", setType, tree.NewNumVal("x,bad", "x,bad", false, tree.P_char), 0, 1, true},
 		{"set numeric masks unknown bits", setType, tree.NewNumVal(uint64(99), "99", false, tree.P_uint64), 0, 3, true},
 		{"set negative numeric becomes empty", setType, tree.NewNumVal(int64(-1), "-1", false, tree.P_int64), 0, 0, true},
-		{"invalid year becomes zero", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, true},
+		{"invalid year defers to the assignment converter", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, false},
 		{"valid year uses normal conversion", yearType, tree.NewNumVal("2024", "2024", false, tree.P_char), 0, 0, false},
 		{"null uses normal conversion", enumType, tree.NewNumVal("", "", false, tree.P_null), 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(ctx, tc.value, tc.target)
+			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tc.value, tc.target)
 			require.NoError(t, err)
 			require.Equal(t, tc.handled, handled)
 			if !handled {
@@ -295,11 +403,10 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		})
 	}
 
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal(int64(2024), "2024", false, tree.P_int64)))
-	require.False(t, mysqlYearLiteralIsValid(tree.NewNumVal(uint64(^uint64(0)), "18446744073709551615", false, tree.P_uint64)))
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal("ignored", "ignored", false, tree.P_hexnum)))
-	require.Equal(t, uint64(7), mysqlSetValidBitmap("x,y,z"))
-	require.Equal(t, ^uint64(0), mysqlSetValidBitmap(strings.Repeat("x,", types.MaxSetMembers-1)+"x"))
+	invalid := plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b", EnumCollation: 255}
+	_, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tree.NewNumVal("a", "a", false, tree.P_char), invalid)
+	require.True(t, handled)
+	require.Error(t, err)
 }
 
 func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {

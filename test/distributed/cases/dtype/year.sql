@@ -752,8 +752,14 @@ select cast('' as year);
 
 drop table if exists t_year_empty;
 create table t_year_empty (y year);
+set @year_previous_mode = @@session.sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
 insert into t_year_empty values ('');
-select * from t_year_empty;
+select count(*) from t_year_empty;
+insert into t_year_empty values (null);
+insert ignore into t_year_empty values ('');
+select cast(y as char) from t_year_empty order by y;
+set session sql_mode = @year_previous_mode;
 drop table t_year_empty;
 
 -- =====================================================
@@ -935,3 +941,21 @@ drop table t_year_temp;
 
 -- Cleanup
 drop table if exists t_year;
+
+-- Numeric YEAR conversion uses the same rounding for typed and prepared values.
+drop table if exists t_year_numeric_paths;
+create table t_year_numeric_paths (id int, d double, n decimal(10,1), y year);
+insert into t_year_numeric_paths (id, d, n) values (1, -0.1, -0.1), (2, 2.5, 2.5), (3, 69.9, 69.9);
+update t_year_numeric_paths set y = d;
+select id, cast(y as char) from t_year_numeric_paths order by id;
+update t_year_numeric_paths set y = n;
+select id, cast(y as char) from t_year_numeric_paths order by id;
+prepare year_numeric_cast from 'select cast(cast(? as year) as char)';
+set @year_numeric_arg = cast(-0.1 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+set @year_numeric_arg = cast(2.5 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+set @year_numeric_arg = cast(-0.5 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+deallocate prepare year_numeric_cast;
+drop table t_year_numeric_paths;

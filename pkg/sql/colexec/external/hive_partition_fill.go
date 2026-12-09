@@ -251,9 +251,9 @@ func fillConstantVector(
 		return vector.SetConstFixed(vec, uint32(v), rowCount, mp)
 
 	case types.T_uint64:
-		if col.Typ.Enumvalues != "" {
+		if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
 			// SET type stored as uint64 with Enumvalues
-			v, err := types.ParseSet(col.Typ.Enumvalues, strVal)
+			v, err := types.ParseSet(col.Typ.Enumvalues, strVal, col.Typ.EnumCollation)
 			if err != nil {
 				return wrapErr(err)
 			}

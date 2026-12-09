@@ -871,8 +871,8 @@ func selectUpdateTables(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.
 			updateKey := updateKeys[colName]
 			for _, coldef := range tableDef.Cols {
 				if coldef.Name == colName {
-					deferSpecial := builder.isPreparedSpecialUpdateParam(coldef.Typ, updateKey)
-					if !deferSpecial && isNumericAssignmentTarget(coldef.Typ) {
+					deferSpecial := builder.isPreparedSpecialAssignmentParam(coldef.Typ, updateKey)
+					if !deferSpecial && usesMySQLSpecialStorageOnAssignment(coldef.Typ) {
 						legacyNumericTargets[len(selectList)] = coldef.Typ
 					}
 				}

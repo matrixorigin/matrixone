@@ -1298,7 +1298,9 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 		fallthrough
 	default:
 		var rs *Scope
-		if c.IsSingleScope(ss) {
+		// Output owns a coordinator-local result callback and cannot be sent
+		// to a remote worker, even when the worker is the only query scope.
+		if len(ss) == 1 && c.IsSingleScope(ss) && ss[0].ipAddrMatch(c.addr) {
 			rs = ss[0]
 		} else {
 			ss = c.mergeShuffleScopesIfNeeded(ss, false)
@@ -4658,28 +4660,12 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			return nil, err
 		}
 	} else {
-		// A special-type key may differ from the visible column used by the
-		// shuffle planner. Gather these inputs until routing uses the same key.
-		dispatchNode := node
-		workers := int(node.Stats.Dop)
-		if len(hashKey) != 0 {
-			workers = 1
-			if node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle {
-				copyNode, copyStats, copyHash := *node, *node.Stats, *node.Stats.HashmapStats
-				copyHash.Shuffle = false
-				copyStats.HashmapStats = &copyHash
-				copyNode.Stats = &copyStats
-				dispatchNode = &copyNode
-			}
-		}
-		rs = c.newScopeListOnSingleWorkerStage(2, workers)
-		rs = c.newScopeListForMinusAndIntersect(rs, left, right, dispatchNode)
-
-		c.hasMergeOp = true
-		for _, scope := range rs {
-			if err := c.attachSetMembership(scope, nodeType, hashKey); err != nil {
-				return nil, err
-			}
+		// Both inputs must reach one membership owner. This stage has no
+		// shared set-key partitioning, so keep parallelism in the input scopes.
+		rs = c.newScopeListOnSingleWorkerStage(2, 1)
+		c.gatherSetMembershipInputs(rs[0], left, right)
+		if err := c.attachSetMembership(rs[0], nodeType, hashKey); err != nil {
+			return nil, err
 		}
 		c.anal.isFirst = false
 	}
@@ -4946,10 +4932,8 @@ func canUseHashMarkJoinWithInputs(node, left, right *plan.Node) bool {
 		if fn == nil || !plan2.IsEqualFunc(fn.Func.GetObj()) || len(fn.Args) != 2 {
 			return false
 		}
-		leftRel, leftSingleRel := hashMarkOperandRel(fn.Args[0])
-		rightRel, rightSingleRel := hashMarkOperandRel(fn.Args[1])
-		if !leftSingleRel || !rightSingleRel ||
-			!((leftRel == 0 && rightRel == 1) || (leftRel == 1 && rightRel == 0)) {
+		leftRel, rightRel := plan2.HasColExpr(fn.Args[0], -1), plan2.HasColExpr(fn.Args[1], -1)
+		if !((leftRel == 0 && rightRel == 1) || (leftRel == 1 && rightRel == 0)) {
 			return false
 		}
 		if left != nil && right != nil {
@@ -4995,40 +4979,6 @@ func canUseShuffleHashMarkJoinWithInputs(node, left, right *plan.Node) bool {
 		}
 	}
 	return true
-}
-
-// hashMarkOperandRel returns the single relation referenced by an equality
-// operand. MARK cannot hash an operand that mixes probe and build columns: the
-// resulting residual condition needs row-aware evaluation by LoopJoin.
-func hashMarkOperandRel(expr *plan.Expr) (int32, bool) {
-	relPos := int32(-1)
-	singleRel := true
-
-	var visit func(*plan.Expr)
-	visit = func(current *plan.Expr) {
-		if current == nil || !singleRel {
-			return
-		}
-		switch impl := current.Expr.(type) {
-		case *plan.Expr_Col:
-			if relPos == -1 {
-				relPos = impl.Col.RelPos
-			} else if relPos != impl.Col.RelPos {
-				singleRel = false
-			}
-		case *plan.Expr_F:
-			for _, arg := range impl.F.Args {
-				visit(arg)
-			}
-		case *plan.Expr_List:
-			for _, item := range impl.List.List {
-				visit(item)
-			}
-		}
-	}
-
-	visit(expr)
-	return relPos, singleRel && relPos >= 0
 }
 
 func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node, rs []*Scope, isEq bool) []*Scope {
@@ -6756,25 +6706,15 @@ func (c *Compile) newScopeListWithNode(mcpu, childrenCount int, node engine.Node
 	return ss
 }
 
-func (c *Compile) newScopeListForMinusAndIntersect(rs, left, right []*Scope, node *plan.Node) []*Scope {
-	// construct left
-	left = c.mergeShuffleScopesIfNeeded(left, false)
-	leftMerge := c.newMergeScope(left)
-	leftDispatch := constructDispatch(0, rs, leftMerge, node, false)
-	leftDispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	leftMerge.setRootOperator(leftDispatch)
-	leftMerge.IsEnd = true
-
-	// construct right
-	right = c.mergeShuffleScopesIfNeeded(right, false)
-	rightMerge := c.newMergeScope(right)
-	rightDispatch := constructDispatch(1, rs, rightMerge, node, false)
-	leftDispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	rightMerge.setRootOperator(rightDispatch)
-	rightMerge.IsEnd = true
-
-	rs[0].PreScopes = append(rs[0].PreScopes, leftMerge, rightMerge)
-	return rs
+func (c *Compile) gatherSetMembershipInputs(owner *Scope, left, right []*Scope) {
+	for i, input := range [2][]*Scope{left, right} {
+		feeder := c.newMergeScope(c.mergeShuffleScopesIfNeeded(input, false))
+		send := constructBroadcastDispatch(i, []*Scope{owner}, feeder)
+		send.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		feeder.setRootOperator(send)
+		feeder.IsEnd = true
+		owner.PreScopes = append(owner.PreScopes, feeder)
+	}
 }
 
 func (c *Compile) mergeShuffleScopesIfNeeded(ss []*Scope, force bool) []*Scope {

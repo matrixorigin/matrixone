@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -111,15 +112,27 @@ func SimpleInt64HashToRange(i uint64, upperLimit uint64) uint64 {
 	return hashtable.Int64HashWithFixedSeed(i) % upperLimit
 }
 
+func initObjectBoundaries(rsp *engine.RangesShuffleParam, typ types.T, buckets int) {
+	stats := rsp.Node.Stats
+	histogram := stats.HashmapStats
+	rows := int64(stats.TableCnt)
+	if (typ == types.T_char || typ == types.T_varchar || typ == types.T_text) && len(histogram.StringRanges) > 0 {
+		rsp.ShuffleRangeInt64 = nil
+		rsp.ShuffleRangeUint64 = sampleBoundaries[uint64](histogram.StringRanges, buckets, histogram.Nullcnt, rows)
+	} else {
+		switch typ {
+		case types.T_int64, types.T_int32, types.T_int16:
+			rsp.ShuffleRangeInt64 = ShuffleRangeReEvalSigned(histogram.Ranges, buckets, histogram.Nullcnt, rows)
+		case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
+			rsp.ShuffleRangeUint64 = ShuffleRangeReEvalUnsigned(histogram.Ranges, buckets, histogram.Nullcnt, rows)
+		}
+	}
+	rsp.Init = true
+}
+
 func shuffleByZonemap(rsp *engine.RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) uint64 {
 	if !rsp.Init {
-		rsp.Init = true
-		switch zm.GetType() {
-		case types.T_int64, types.T_int32, types.T_int16:
-			rsp.ShuffleRangeInt64 = ShuffleRangeReEvalSigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, int64(rsp.Node.Stats.TableCnt))
-		case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-			rsp.ShuffleRangeUint64 = ShuffleRangeReEvalUnsigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, int64(rsp.Node.Stats.TableCnt))
-		}
+		initObjectBoundaries(rsp, zm.GetType(), bucketNum)
 	}
 
 	var shuffleIDX uint64
@@ -136,13 +149,7 @@ func shuffleByZonemap(rsp *engine.RangesShuffleParam, zm objectio.ZoneMap, bucke
 func shuffleByValueExtractedFromZonemap(rsp *engine.RangesShuffleParam, zm objectio.ZoneMap, bucketNum int) uint64 {
 	t := types.T(rsp.Node.Stats.HashmapStats.ShuffleColIdx) // actually this is specially used for sort key column type
 	if !rsp.Init {
-		rsp.Init = true
-		switch t {
-		case types.T_int64, types.T_int32, types.T_int16:
-			rsp.ShuffleRangeInt64 = ShuffleRangeReEvalSigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, int64(rsp.Node.Stats.TableCnt))
-		case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-			rsp.ShuffleRangeUint64 = ShuffleRangeReEvalUnsigned(rsp.Node.Stats.HashmapStats.Ranges, bucketNum, rsp.Node.Stats.HashmapStats.Nullcnt, int64(rsp.Node.Stats.TableCnt))
-		}
+		initObjectBoundaries(rsp, t, bucketNum)
 	}
 
 	var shuffleIDX uint64
@@ -451,6 +458,7 @@ func resetShuffleStrategy(hashmapStats *plan.HashMapStats) {
 	hashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
 	hashmapStats.Nullcnt = 0
 	hashmapStats.Ranges = nil
+	hashmapStats.StringRanges = nil
 }
 
 func reuseShuffleStrategy(hashmapStats *plan.HashMapStats, child *plan.Node) {
@@ -870,6 +878,7 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 			rightChild.Stats.HashmapStats.ShuffleColMin = node.Stats.HashmapStats.ShuffleColMin
 			rightChild.Stats.HashmapStats.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 			rightChild.Stats.HashmapStats.Ranges = node.Stats.HashmapStats.Ranges
+			rightChild.Stats.HashmapStats.StringRanges = nil
 		}
 	}
 }
@@ -939,21 +948,22 @@ func markJoinSupportsShuffle(
 
 func (builder *QueryBuilder) exprEffectivelyNotNullableBeforeRemap(expr *plan.Expr, nodeID int32) bool {
 	return exprProvenNotNullableWithColResolver(expr, func(colExpr *plan.Expr) bool {
-		if colExpr == nil || !colExpr.Typ.NotNullable {
+		if colExpr == nil {
 			return false
 		}
-		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr.GetCol(), nodeID)
+		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr, nodeID)
 	})
 }
 
 func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
-	col *plan.ColRef,
+	colExpr *plan.Expr,
 	nodeID int32,
 ) bool {
-	if builder == nil || builder.qry == nil || col == nil ||
+	if builder == nil || builder.qry == nil || colExpr == nil || colExpr.GetCol() == nil ||
 		nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
 		return false
 	}
+	col := colExpr.GetCol()
 
 	node := builder.qry.Nodes[nodeID]
 	if node == nil {
@@ -976,10 +986,51 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 			return node.ProjectList[col.ColPos].Typ.NotNullable
 		}
 	}
+	if isSetOperation(node.NodeType) && len(node.BindingTags) > 0 && node.BindingTags[0] == col.RelPos {
+		if len(node.Children) != 2 || col.ColPos < 0 {
+			return false
+		}
+		inputs := node.Children[:1]
+		if node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_UNION_ALL {
+			inputs = node.Children
+		}
+		for _, childID := range inputs {
+			if !builder.outputSlotEffectivelyNotNullableBeforeRemap(childID, int(col.ColPos)) {
+				return false
+			}
+		}
+		return true
+	}
 
 	if expr, childID, materialized := materializedOutputExprBeforeRemap(node, col); materialized {
 		if expr == nil || childID < 0 {
 			return false
+		}
+		if node.NodeType == plan.Node_AGG && len(node.BindingTags) > 1 {
+			if node.BindingTags[0] == col.RelPos && len(node.GroupingFlag) > 0 &&
+				(int(col.ColPos) >= len(node.GroupingFlag) || !node.GroupingFlag[col.ColPos]) {
+				return false
+			}
+			if node.BindingTags[1] == col.RelPos {
+				fn := expr.GetF()
+				if fn == nil || fn.Func == nil {
+					return false
+				}
+				id := fn.Func.Obj & function.DistinctMask
+				if function.ProducesNoNull(id) {
+					return true
+				}
+				if len(fn.Args) == 0 || len(node.GroupBy) == 0 || len(node.GroupingFlag) != len(node.GroupBy) ||
+					slices.Contains(node.GroupingFlag, false) || !aggexec.NonNullForNonEmptyInput(id) {
+					return false
+				}
+				for _, arg := range fn.Args {
+					if !builder.exprEffectivelyNotNullableBeforeRemap(arg, childID) {
+						return false
+					}
+				}
+				return true
+			}
 		}
 		return builder.exprEffectivelyNotNullableBeforeRemap(
 			expr,
@@ -997,7 +1048,7 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 		node.NodeType != plan.Node_FILL {
 		for _, bindingTag := range node.BindingTags {
 			if bindingTag == col.RelPos {
-				return true
+				return colExpr.Typ.NotNullable
 			}
 		}
 	}
@@ -1009,7 +1060,7 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 		if nodeNullExtendsChild(node, childIdx) {
 			return false
 		}
-		return builder.colRefEffectivelyNotNullableBeforeRemap(col, childID)
+		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr, childID)
 	}
 
 	return false
@@ -1361,6 +1412,7 @@ func estimateNDVAfterSelection(ndv float64, stats *plan.Stats) float64 {
 // for table with primary key, and ndv of first column in primary key is high enough, use range shuffle
 // only support integer type
 func determineShuffleForScan(node *plan.Node, builder *QueryBuilder) {
+	node.Stats.HashmapStats.StringRanges = nil
 	node.Stats.HashmapStats.Shuffle = true
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
 	if builder.optimizerHints != nil && builder.optimizerHints.determineShuffle == 2 { // always go hashshuffle for scan
@@ -1388,14 +1440,22 @@ func determineShuffleForScan(node *plan.Node, builder *QueryBuilder) {
 	if !ok {
 		return
 	}
-	switch types.T(node.TableDef.Cols[firstSortColID].Typ.Id) {
+	columnType := types.T(node.TableDef.Cols[firstSortColID].Typ.Id)
+	switch columnType {
 	case types.T_int64, types.T_int32, types.T_int16, types.T_uint64,
 		types.T_uint32, types.T_uint16, types.T_char, types.T_varchar, types.T_text:
 		node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Range
 		node.Stats.HashmapStats.ShuffleColIdx = node.TableDef.Cols[firstSortColID].Typ.Id // actually this is specially used for sort key column type
 		node.Stats.HashmapStats.ShuffleColMin = int64(s.MinValMap[firstSortColName])
 		node.Stats.HashmapStats.ShuffleColMax = int64(s.MaxValMap[firstSortColName])
-		node.Stats.HashmapStats.Ranges = shouldUseShuffleRanges(s.ShuffleRangeMap[firstSortColName], firstSortColName)
+		histogram := s.ShuffleRangeMap[firstSortColName]
+		if columnType.IsMySQLString() && histogram != nil && histogram.IsStrType &&
+			histogram.Uniform < uniformThreshold && len(histogram.StringResult) > 0 {
+			node.Stats.HashmapStats.StringRanges = histogram.StringResult
+			node.Stats.HashmapStats.Ranges = nil
+		} else {
+			node.Stats.HashmapStats.Ranges = shouldUseShuffleRanges(histogram, firstSortColName)
+		}
 		node.Stats.HashmapStats.Nullcnt = int64(s.NullCntMap[firstSortColName])
 	}
 }

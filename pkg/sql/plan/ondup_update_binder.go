@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -60,7 +61,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", col.ColNameOrigin())
 			}
 
-			return &plan.Expr{
+			return b.bindColumnValue(&plan.Expr{
 				Typ: b.tableDef.Cols[idx].Typ,
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
@@ -69,7 +70,7 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 						Name:   colName,
 					},
 				},
-			}, nil
+			})
 		}
 	}
 
@@ -77,6 +78,13 @@ func (b *OndupUpdateBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool
 }
 
 func (b *OndupUpdateBinder) BindAssignmentExpr(astExpr tree.Expr, target Type) (*plan.Expr, error) {
+	if target.Id == int32(types.T_year) {
+		// YEAR consumes a direct ENUM ordinal or SET bitmap; expressions such
+		// as CONCAT still establish their own string context.
+		return b.bindWithRawMySQLSpecialTypes(func() (*plan.Expr, error) {
+			return b.BindExpr(astExpr, 0, true)
+		})
+	}
 	if !isNumericAssignmentTarget(target) {
 		return b.BindExpr(astExpr, 0, true)
 	}
@@ -109,7 +117,7 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())
 	}
 
-	return &plan.Expr{
+	return b.bindColumnValue(&plan.Expr{
 		Typ: b.tableDef.Cols[idx].Typ,
 		Expr: &plan.Expr_Col{
 			Col: &plan.ColRef{
@@ -118,7 +126,14 @@ func (b *OndupUpdateBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32
 				Name:   colName,
 			},
 		},
-	}, nil
+	})
+}
+
+func (b *OndupUpdateBinder) bindColumnValue(expr *plan.Expr) (*plan.Expr, error) {
+	if !b.bindRawMySQLSpecialType && isEnumOrSetPlanType(&expr.Typ) {
+		return makeEnumOrSetDisplayValue(b.GetContext(), expr)
+	}
+	return expr, nil
 }
 
 func (b *OndupUpdateBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {

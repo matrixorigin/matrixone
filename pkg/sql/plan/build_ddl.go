@@ -1427,7 +1427,7 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 		if !slices.Equal(strings.Split(source.Enumvalues, ","), decl.InternalType.EnumValues) {
 			return Type{}, moerr.NewInternalErrorf(ctx, "member mismatch for inherited SET column %q", col.Name.ColName())
 		}
-		return Type{Id: source.Id, Enumvalues: source.Enumvalues}, nil
+		return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumCollation: source.EnumCollation}, nil
 	}
 	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
 		return Type{}, moerr.NewInternalErrorf(ctx, "unexpected type for inherited ENUM column %q", col.Name.ColName())

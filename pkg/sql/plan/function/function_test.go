@@ -794,6 +794,20 @@ func TestDeduceNotNullableForZeroDivisorFunctions(t *testing.T) {
 	require.True(t, DeduceNotNullable(EncodeOverloadID(ISNULL, 0), []*plan.Expr{{}}))
 }
 
+func TestDeduceNotNullableForAggregates(t *testing.T) {
+	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
+	for _, fid := range []int32{MIN, MAX, SUM, AVG} {
+		require.False(t, DeduceNotNullable(EncodeOverloadID(fid, 0), []*plan.Expr{notNull}),
+			"aggregate %d can return NULL on empty input", fid)
+	}
+	for _, fid := range []int32{COUNT, STARCOUNT} {
+		require.True(t, DeduceNotNullable(EncodeOverloadID(fid, 0), []*plan.Expr{notNull}),
+			"count has a non-null empty-input result")
+	}
+	distinctCount := int64(uint64(EncodeOverloadID(COUNT, 0)) | Distinct)
+	require.True(t, DeduceNotNullable(distinctCount, []*plan.Expr{notNull}))
+}
+
 func TestDeduceNotNullableForValueWindowFunctions(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
 	nullable := &plan.Expr{Typ: plan.Type{NotNullable: false}}

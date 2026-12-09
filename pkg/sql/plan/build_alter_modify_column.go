@@ -43,7 +43,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	if !isEnumPlanType(&nTy) && !applyColumnCharset(&nTy, nColSpec.Attributes) {
+	if !isEnumOrSetPlanType(&nTy) && !applyColumnCharset(&nTy, nColSpec.Attributes) {
 		return moerr.NewNotSupported(ctx, "only utf8mb4 and utf8mb4_bin are supported on CHAR, VARCHAR and TEXT columns")
 	}
 

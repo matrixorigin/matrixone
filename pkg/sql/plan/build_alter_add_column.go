@@ -67,7 +67,7 @@ func AddColumn(
 	}
 	// Preserve the supported declaration while retaining ADD's acceptance of
 	// other charset declarations, as with CREATE TABLE.
-	if !isEnumPlanType(&colType) {
+	if !isEnumOrSetPlanType(&colType) {
 		applyColumnCharset(&colType, specNewColumn.Attributes)
 	}
 	if err = checkTypeCapSize(ctx.GetContext(), &colType, newColName); err != nil {

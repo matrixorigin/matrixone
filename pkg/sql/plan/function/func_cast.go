@@ -456,6 +456,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_bit: {
+		types.T_year,
 		types.T_bool,
 		types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -558,13 +559,13 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_time, types.T_timestamp,
 		types.T_time, types.T_timestamp, types.T_year,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_enum,
 	},
 
 	types.T_float32: {
+		types.T_year,
 		types.T_bool,
 		types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -576,6 +577,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_float64: {
+		types.T_year,
 		types.T_bool,
 		types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -803,6 +805,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_enum: {
+		types.T_year,
 		types.T_enum,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint16, types.T_uint8, types.T_uint32, types.T_uint64, types.T_uint128,
@@ -908,11 +911,8 @@ func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 	return newCast(parameters, result, proc, length, selectList, castModeStrictStringWidth, false)
 }
 
-// NewAssignCast is used by DML assignment paths (INSERT/UPDATE projection) for
-// CHAR/VARCHAR targets. It honors sql_mode at runtime: strict mode rejects
-// over-length writes (1406), non-strict mode truncates. Over-length values
-// whose excess is only trailing spaces are accepted (truncated) even in strict
-// mode, matching MySQL.
+// NewAssignCast applies the runtime SQL mode to assignment conversions.
+// For strings it controls width checks; for YEAR it controls invalid values.
 func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	mode := castModeAssignment
 	if isStrictSqlMode(proc) {
@@ -972,6 +972,11 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	fromType := parameters[0].GetType()
 	toType := parameters[1].GetType()
 	from := parameters[0]
+	if toType.Oid == types.T_year {
+		if handled, err := castToYear(proc, from, result, length, selectList, mode); handled {
+			return err
+		}
+	}
 	if fromType.Oid.IsMySQLString() && toType.Oid.IsMySQLString() &&
 		(toType.Charset == types.CharsetUTF8 || toType.Charset == types.CharsetUTF8MB4Bin) &&
 		(fromType.Oid == types.T_binary || fromType.Oid == types.T_varbinary || fromType.Oid == types.T_blob ||
@@ -1450,9 +1455,6 @@ func int8ToOthers(proc *process.Process,
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
 		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int8 to %s", toType))
 }
@@ -1518,9 +1520,6 @@ func int16ToOthers(proc *process.Process,
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
 		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int16 to %s", toType))
 }
@@ -1586,9 +1585,6 @@ func int32ToOthers(proc *process.Process,
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
 		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int32 to %s", toType))
 }
@@ -1657,9 +1653,6 @@ func int64ToOthers(proc *process.Process,
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
 		return integerToEnum(ctx, source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int64 to %s", toType))
 }
@@ -1727,9 +1720,6 @@ func uint8ToOthers(proc *process.Process,
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
 		return integerToEnum(ctx, source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint8 to %s", toType))
 }
@@ -1797,9 +1787,6 @@ func uint16ToOthers(proc *process.Process,
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
 		return integerToEnum(ctx, source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint16 to %s", toType))
 }
@@ -1867,9 +1854,6 @@ func uint32ToOthers(proc *process.Process,
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
 		return integerToEnum(ctx, source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint32 to %s", toType))
 }
@@ -2326,9 +2310,6 @@ func decimal64ToOthers(proc *process.Process,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return decimal64ToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal64ToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from decimal64 to %s", toType))
 }
@@ -2402,9 +2383,6 @@ func decimal128ToOthers(proc *process.Process,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return decimal128ToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal128ToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from decimal128 to %s", toType))
 }
@@ -2472,9 +2450,6 @@ func decimal256ToOthersWithContext(
 			return nil
 		}
 		return decimal256ToDecimal256(source, rs, length, selectList)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal256ToYear(ctx, proc, source, rs, length, selectList)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return decimal256ToFloat(source, rs, length)
@@ -2703,9 +2678,6 @@ func strTypeToOthers(proc *process.Process,
 	case types.T_array_uint8:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return strToArray[uint8](ctx, source, rs, length, toType)
-	case types.T_year:
-		rs := vector.MustFunctionResult[types.MoYear](result)
-		return strToYear(ctx, proc, source, rs, length, selectList)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from %s to %s", source.GetType(), toType))
 }
@@ -4923,144 +4895,6 @@ func decimal128ToSigned[T constraints.Signed](
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-// decimal64ToYear converts decimal64 to YEAR type
-func decimal64ToYear(
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	var i uint64
-	l := uint64(length)
-	fromTyp := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			x, err := v.Scale(-fromTyp.Scale)
-			if err != nil {
-				return err
-			}
-			xStr := x.Format(0)
-			result, err := strconv.ParseInt(xStr, 10, 16)
-			if err != nil {
-				if statementIgnore(proc) {
-					if err = to.Append(0, false); err != nil {
-						return err
-					}
-					continue
-				}
-				return moerr.NewOutOfRangef(ctx, "year", "value '%v'", xStr)
-			}
-			year, err := types.ParseMoYearFromInt(result)
-			if err != nil {
-				if statementIgnore(proc) {
-					if err = to.Append(0, false); err != nil {
-						return err
-					}
-					continue
-				}
-				return err
-			}
-			if err = to.Append(year, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// decimal128ToYear converts decimal128 to YEAR type
-func decimal128ToYear(
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	var i uint64
-	l := uint64(length)
-	fromTyp := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			x, err := v.Scale(-fromTyp.Scale)
-			if err != nil {
-				return err
-			}
-			xStr := x.Format(0)
-			result, err := strconv.ParseInt(xStr, 10, 16)
-			if err != nil {
-				if statementIgnore(proc) {
-					if err = to.Append(0, false); err != nil {
-						return err
-					}
-					continue
-				}
-				return moerr.NewOutOfRangef(ctx, "year", "value '%v'", xStr)
-			}
-			year, err := types.ParseMoYearFromInt(result)
-			if err != nil {
-				if statementIgnore(proc) {
-					if err = to.Append(0, false); err != nil {
-						return err
-					}
-					continue
-				}
-				return err
-			}
-			if err = to.Append(year, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// decimal256ToYear converts decimal256 to YEAR type.
-func decimal256ToYear(
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	fromTyp := from.GetType()
-	for i := uint64(0); i < uint64(length); i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		x, err := v.Scale(-fromTyp.Scale)
-		if err != nil {
-			return err
-		}
-		xStr := x.Format(0)
-		result, err := strconv.ParseInt(xStr, 10, 16)
-		if err == nil {
-			var year types.MoYear
-			year, err = types.ParseMoYearFromInt(result)
-			if err == nil {
-				err = to.Append(year, false)
-			}
-		}
-		if err == nil {
-			continue
-		}
-		if statementIgnore(proc) {
-			if err = to.Append(0, false); err != nil {
-				return err
-			}
-			continue
-		}
-		return moerr.NewOutOfRangef(ctx, "year", "value '%v'", xStr)
 	}
 	return nil
 }
@@ -8874,60 +8708,260 @@ func yearToNull[T types.FixedSizeT](
 	return nil
 }
 
-// integerToYear converts integer types to YEAR
-func integerToYear[T constraints.Integer](ctx context.Context, proc *process.Process,
-	source vector.FunctionParameterWrapper[T],
-	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	for i := 0; i < length; i++ {
-		v, isnull := source.GetValue(uint64(i))
-		if isnull {
+// castToYear owns scalar YEAR conversion. Temporal sources continue through
+// their existing date and timestamp converters.
+func castToYear(proc *process.Process, from *vector.Vector, result vector.FunctionResultWrapper,
+	length int, selectList *FunctionSelectList, mode castMode) (bool, error) {
+	rs := vector.MustFunctionResult[types.MoYear](result)
+	switch from.GetType().Oid {
+	case types.T_int8:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[int8](from), rs, length, selectList, mode)
+	case types.T_int16:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[int16](from), rs, length, selectList, mode)
+	case types.T_int32:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[int32](from), rs, length, selectList, mode)
+	case types.T_int64:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[int64](from), rs, length, selectList, mode)
+	case types.T_uint8:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[uint8](from), rs, length, selectList, mode)
+	case types.T_uint16:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[uint16](from), rs, length, selectList, mode)
+	case types.T_uint32:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[uint32](from), rs, length, selectList, mode)
+	case types.T_uint64, types.T_bit:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[uint64](from), rs, length, selectList, mode)
+	case types.T_enum:
+		return true, integerToYear(proc, vector.GenerateFunctionFixedTypeParameter[types.Enum](from), rs, length, selectList, mode)
+	case types.T_float32:
+		return true, floatToYear(proc, vector.GenerateFunctionFixedTypeParameter[float32](from), rs, length, selectList, mode)
+	case types.T_float64:
+		return true, floatToYear(proc, vector.GenerateFunctionFixedTypeParameter[float64](from), rs, length, selectList, mode)
+	case types.T_decimal64:
+		return true, decimalToYear(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), rs, length, selectList, mode)
+	case types.T_decimal128:
+		return true, decimalToYear(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), rs, length, selectList, mode)
+	case types.T_decimal256:
+		return true, decimalToYear(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), rs, length, selectList, mode)
+	case types.T_char, types.T_varchar, types.T_text:
+		return true, strToYear(proc, vector.GenerateFunctionStrParameter(from), rs, length, selectList, mode)
+	default:
+		return false, nil
+	}
+}
+
+// appendInvalidYear distinguishes an ordinary expression CAST from a write.
+// The warning batch is attempt-owned and formats details only if retained.
+func appendInvalidYear(proc *process.Process, rs *vector.FunctionResult[types.MoYear],
+	mode castMode, value any, warningCode uint16) error {
+	switch mode {
+	case castModeAssignment, castModeAssignmentIgnore:
+		if proc != nil {
+			if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+				warnings.AddWarning(warningCode, func() string {
+					return fmt.Sprintf("Invalid YEAR value %q", process.BoundWarningMessage(fmt.Sprint(value)))
+				})
+			}
+		}
+		return rs.Append(0, false)
+	case castModeStrictStringWidth:
+		ctx := context.Background()
+		if proc != nil && proc.Ctx != nil {
+			ctx = proc.Ctx
+		}
+		return moerr.NewOutOfRangef(ctx, "YEAR", "value %q", fmt.Sprint(value))
+	default:
+		return rs.Append(0, true)
+	}
+}
+
+func integerToYear[T constraints.Integer](proc *process.Process, source vector.FunctionParameterWrapper[T],
+	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
+	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := source.GetValue(i)
+		if null || (skipRows && functionRowSkipped(selectList, i)) {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
-		} else {
-			year, err := types.ParseMoYearFromInt(int64(v))
-			if err != nil {
-				// INSERT IGNORE adjusts an invalid YEAR to 0000. Ordinary casts
-				// retain their established NULL-on-invalid behavior.
-				if err := rs.Append(0, !statementIgnore(proc)); err != nil {
-					return err
-				}
-			} else {
-				if err := rs.Append(year, false); err != nil {
-					return err
-				}
+			continue
+		}
+		year, err := types.ParseMoYearFromInt(int64(value))
+		if err != nil {
+			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+				return err
 			}
+		} else if err = rs.Append(year, false); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// strToYear converts string to YEAR type
-func strToYear(ctx context.Context, proc *process.Process,
-	source vector.FunctionParameterWrapper[types.Varlena],
-	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	for i := 0; i < length; i++ {
-		v, isnull := source.GetStrValue(uint64(i))
-		if isnull {
+// yearFloatInRange bounds the input before converting it to int64. Ordered
+// comparisons reject NaN; ParseMoYearFromInt validates the rounded year.
+func yearFloatInRange(value float64) bool {
+	return value >= -0.5 && value <= float64(types.MaxYearValue)+0.5
+}
+
+func floatToYear[T constraints.Float](proc *process.Process, source vector.FunctionParameterWrapper[T],
+	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
+	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := source.GetValue(i)
+		if null || (skipRows && functionRowSkipped(selectList, i)) {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
-		} else {
-			year, err := types.ParseMoYear(string(v))
-			if err != nil {
-				// INSERT IGNORE adjusts an invalid YEAR to 0000. Ordinary casts
-				// retain their established NULL-on-invalid behavior.
-				if err := rs.Append(0, !statementIgnore(proc)); err != nil {
-					return err
-				}
-			} else {
-				if err := rs.Append(year, false); err != nil {
-					return err
-				}
+			continue
+		}
+		n := float64(value)
+		if !yearFloatInRange(n) {
+			if err := appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+				return err
 			}
+			continue
+		}
+		year, err := types.ParseMoYearFromInt(int64(math.Round(n)))
+		if err != nil {
+			if err = appendInvalidYear(proc, rs, mode, value, moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+				return err
+			}
+		} else if err = rs.Append(year, false); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+type yearDecimal[T any] interface {
+	types.Decimal64 | types.Decimal128 | types.Decimal256
+	Scale(int32) (T, error)
+	Format(int32) string
+}
+
+func decimalToYear[T yearDecimal[T]](proc *process.Process, source vector.FunctionParameterWrapper[T],
+	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
+	scale := source.GetType().Scale
+	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := source.GetValue(i)
+		if null || (skipRows && functionRowSkipped(selectList, i)) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		rounded, err := value.Scale(-scale)
+		if err != nil {
+			return err
+		}
+		n, err := strconv.ParseInt(rounded.Format(0), 10, 64)
+		if err == nil {
+			var year types.MoYear
+			year, err = types.ParseMoYearFromInt(n)
+			if err == nil {
+				if err = rs.Append(year, false); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err = appendInvalidYear(proc, rs, mode, value.Format(scale), moerr.ER_WARN_DATA_OUT_OF_RANGE); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func strToYear(proc *process.Process, source vector.FunctionParameterWrapper[types.Varlena],
+	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList, mode castMode) error {
+	kind := source.GetSourceVector().GetPrepareParamKind()
+	if kind > vector.PrepareParamBinaryString {
+		return moerr.NewInternalErrorNoCtxf("unsupported prepared YEAR input kind %d", kind)
+	}
+	skipRows := selectList != nil && (selectList.IgnoreAllRow() || !selectList.ShouldEvalAllRow())
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := source.GetStrValue(i)
+		if null || (skipRows && functionRowSkipped(selectList, i)) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		// The source is read synchronously; retained diagnostics copy their text.
+		text := strings.TrimSpace(convertByteSliceToString(value))
+		var year types.MoYear
+		var err error
+		if kind.IsString() {
+			year, err = types.ParseMoYear(text)
+		} else {
+			year, err = preparedValueToYear(text, kind)
+		}
+		if err != nil {
+			code := moerr.ER_WARN_DATA_OUT_OF_RANGE
+			if _, parseErr := strconv.ParseInt(text, 10, 64); kind.IsString() && parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
+				code = moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+			}
+			if err = appendInvalidYear(proc, rs, mode, text, code); err != nil {
+				return err
+			}
+		} else if err = rs.Append(year, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Prepared numeric inputs use a text vector for transport. Recover their
+// numeric category before applying YEAR rules (notably numeric 0 versus '0').
+func preparedValueToYear(input string, kind vector.PrepareParamKind) (types.MoYear, error) {
+	var n int64
+	var err error
+	switch kind {
+	case vector.PrepareParamInteger:
+		n, err = strconv.ParseInt(input, 10, 64)
+	case vector.PrepareParamFloat, vector.PrepareParamFloat32:
+		value, parseErr := parsePreparedFloat(input, kind)
+		if parseErr != nil {
+			return 0, parseErr
+		}
+		if !yearFloatInRange(value) {
+			return 0, moerr.NewInvalidInputNoCtx("YEAR value out of range")
+		}
+		n = int64(math.Round(value))
+	case vector.PrepareParamDecimal:
+		var value big.Rat
+		if _, ok := value.SetString(input); !ok {
+			err = moerr.NewInvalidInputNoCtx("invalid YEAR decimal")
+		} else {
+			var quotient, remainder big.Int
+			quotient.QuoRem(value.Num(), value.Denom(), &remainder)
+			if remainder.Abs(&remainder).Lsh(&remainder, 1).Cmp(value.Denom()) >= 0 {
+				if value.Sign() < 0 {
+					quotient.Sub(&quotient, big.NewInt(1))
+				} else {
+					quotient.Add(&quotient, big.NewInt(1))
+				}
+			}
+			if !quotient.IsInt64() {
+				err = moerr.NewInvalidInputNoCtx("YEAR value out of range")
+			} else {
+				n = quotient.Int64()
+			}
+		}
+	case vector.PrepareParamBoolean:
+		var value bool
+		value, err = strconv.ParseBool(input)
+		if value {
+			n = 1
+		}
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("unsupported prepared YEAR input kind %d", kind)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return types.ParseMoYearFromInt(n)
 }
 
 // dateToYear converts Date to Year by extracting the year component

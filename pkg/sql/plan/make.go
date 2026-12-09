@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -771,7 +770,7 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if targetType.Id != int32(types.T_enum) {
 		return expr, nil
 	}
-	if _, err := types.DecodeEnumMembers(targetType.Enumvalues, targetType.EnumEncoding); err != nil {
+	if err := types.ValidateEnumMembers(targetType.Enumvalues, targetType.EnumEncoding); err != nil {
 		return nil, err
 	}
 	if err := types.ValidateEnumCollation(targetType.EnumCollation); err != nil {
@@ -846,39 +845,54 @@ func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr
 	if !isSetPlanType(&targetType) {
 		return expr, nil
 	}
-	if isSetPlanType(&expr.Typ) && expr.Typ.Enumvalues == targetType.Enumvalues {
-		expr.Typ = targetType
-		return expr, nil
+	if raw := mysqlSpecialDisplayColumn(expr); raw != nil && isSetPlanType(&raw.Typ) {
+		expr = DeepCopyExpr(raw)
 	}
-	sourceExpr := expr
-
-	astArgs := []tree.Expr{
-		tree.NewNumVal(targetType.Enumvalues, targetType.Enumvalues, false, tree.P_char),
-	}
-
-	args := make([]*Expr, len(astArgs)+1)
-	binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
-	for idx, arg := range astArgs {
-		if idx == len(args)-1 {
-			continue
+	if isSetPlanType(&expr.Typ) {
+		if sameTypeMemberDomain(&expr.Typ, &targetType) {
+			expr.Typ = targetType
+			return expr, nil
 		}
-		argExpr, err := binder.BindExpr(arg, 0, false)
-		if err != nil {
-			return nil, err
+		// Bit positions belong to the source domain. Preserve the selected
+		// members when mapping to a different domain, including empty labels.
+		args := []*Expr{
+			mysqlSpecialDomainConst(targetType.Enumvalues), expr,
+			mysqlSpecialDomainConst(expr.Typ.Enumvalues),
+			makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)),
+			makePlan2Int64ConstExprWithType(int64(expr.Typ.EnumCollation)),
 		}
-		args[idx] = argExpr
-	}
-	args[len(args)-1] = sourceExpr
-	if types.T(sourceExpr.Typ.Id).IsInteger() {
-		expr, err = BindFuncExprImplByPlanExpr(ctx, moSetCastIndexValueToIndexFun, args)
-		if err != nil {
-			return nil, err
-		}
-	} else {
 		expr, err = BindFuncExprImplByPlanExpr(ctx, moSetCastValueToIndexFun, args)
 		if err != nil {
 			return nil, err
 		}
+		expr.Typ = targetType
+		return expr, nil
+	}
+	funcName := moSetCastValueToIndexFun
+	source := types.T(expr.Typ.Id)
+	if source.IsInteger() || source.IsFloat() || source.IsDecimal() || source == types.T_bit || source == types.T_bool {
+		funcName = moSetCastIndexValueToIndexFun
+		numeric := types.T_uint64
+		switch {
+		case source.IsFloat() || source.IsDecimal():
+			numeric = types.T_float64
+		case source.IsSignedInt():
+			numeric = types.T_int64
+		}
+		if numeric != source {
+			expr, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(numeric)})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	args := mysqlSpecialTypeArgs(&targetType, expr)
+	if len(args) == 2 {
+		args = append(args, makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)))
+	}
+	expr, err = BindFuncExprImplByPlanExpr(ctx, funcName, args)
+	if err != nil {
+		return nil, err
 	}
 	expr.Typ = targetType
 	return expr, nil

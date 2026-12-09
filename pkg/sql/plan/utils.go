@@ -51,7 +51,8 @@ import (
 )
 
 func GetBindings(expr *plan.Expr) []int32 {
-	bindingSet := doGetBindings(expr)
+	bindingSet := make(map[int32]bool)
+	doGetBindings(expr, bindingSet)
 	bindings := make([]int32, 0, len(bindingSet))
 	for id := range bindingSet {
 		bindings = append(bindings, id)
@@ -59,108 +60,78 @@ func GetBindings(expr *plan.Expr) []int32 {
 	return bindings
 }
 
-func doGetBindings(expr *plan.Expr) map[int32]bool {
-	res := make(map[int32]bool)
+func doGetBindings(expr *plan.Expr, res map[int32]bool) {
+	if col := expr.GetCol(); col != nil {
+		res[col.RelPos] = true
+	}
+	for _, child := range scalarExprChildren(expr) {
+		doGetBindings(child, res)
+	}
+}
 
-	switch expr := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		res[expr.Col.RelPos] = true
-
+// scalarExprChildren returns the mutable children of ordinary scalar
+// containers. Subqueries, windows, and literal sources require their own
+// scope or evaluation rules and are intentionally not traversed here.
+func scalarExprChildren(expr *plan.Expr) []*plan.Expr {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		for _, child := range expr.F.Args {
-			for id := range doGetBindings(child) {
-				res[id] = true
-			}
+		if e.F != nil {
+			return e.F.Args
+		}
+	case *plan.Expr_List:
+		if e.List != nil {
+			return e.List.List
 		}
 	}
-
-	return res
+	return nil
 }
 
 func hasCorrCol(expr *plan.Expr) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Corr:
+	if _, ok := expr.Expr.(*plan.Expr_Corr); ok {
 		return true
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if hasCorrCol(arg) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if hasCorrCol(arg) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if hasCorrCol(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSubquery(expr *plan.Expr) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Sub:
+	if _, ok := expr.Expr.(*plan.Expr_Sub); ok {
 		return true
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if hasSubquery(arg) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if hasSubquery(arg) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if hasSubquery(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 func HasTag(expr *plan.Expr, tag int32) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return exprImpl.Col.RelPos == tag
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if HasTag(arg, tag) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if HasTag(arg, tag) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+	if col := expr.GetCol(); col != nil {
+		return col.RelPos == tag
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if HasTag(arg, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func decreaseDepthAndDispatch(preds []*plan.Expr) ([]*plan.Expr, []*plan.Expr) {
 	filterPreds := make([]*plan.Expr, 0, len(preds))
 	joinPreds := make([]*plan.Expr, 0, len(preds))
 
+	var adjuster correlationDepthAdjuster
 	for _, pred := range preds {
-		newPred, correlated := decreaseDepth(pred)
+		newPred, correlated := adjuster.decreaseDepth(pred)
 		if !correlated {
 			joinPreds = append(joinPreds, newPred)
 			continue
@@ -172,11 +143,50 @@ func decreaseDepthAndDispatch(preds []*plan.Expr) ([]*plan.Expr, []*plan.Expr) {
 }
 
 func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
+	var adjuster correlationDepthAdjuster
+	return adjuster.decreaseDepth(expr)
+}
+
+type correlationDepthAdjuster struct {
+	inline   [4]*plan.CorrColRef
+	count    int
+	overflow map[*plan.CorrColRef]struct{}
+}
+
+func (a *correlationDepthAdjuster) wasAdjusted(col *plan.CorrColRef) bool {
+	for _, seen := range a.inline[:a.count] {
+		if seen == col {
+			return true
+		}
+	}
+	_, ok := a.overflow[col]
+	return ok
+}
+
+func (a *correlationDepthAdjuster) remember(col *plan.CorrColRef) {
+	if a.count < len(a.inline) {
+		a.inline[a.count] = col
+		a.count++
+		return
+	}
+	if a.overflow == nil {
+		a.overflow = make(map[*plan.CorrColRef]struct{})
+	}
+	a.overflow[col] = struct{}{}
+}
+
+func (a *correlationDepthAdjuster) decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 	var correlated bool
 
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Corr:
+		// Expressions can share a column reference within or across predicates.
+		// Each reference must cross this scope boundary only once.
+		if a.wasAdjusted(exprImpl.Corr) {
+			return expr, true
+		}
 		if exprImpl.Corr.Depth > 1 {
+			a.remember(exprImpl.Corr)
 			exprImpl.Corr.Depth--
 			correlated = true
 		} else {
@@ -188,10 +198,11 @@ func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 			}
 		}
 
-	case *plan.Expr_F:
+	default:
 		var tmp bool
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i], tmp = decreaseDepth(arg)
+		children := scalarExprChildren(expr)
+		for i, arg := range children {
+			children[i], tmp = a.decreaseDepth(arg)
 			correlated = correlated || tmp
 		}
 	}
@@ -199,42 +210,23 @@ func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 	return expr, correlated
 }
 
-func getJoinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) (side int8) {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			side |= getJoinSide(arg, leftTags, rightTags, markTag)
-		}
-
-	case *plan.Expr_Col:
-		if leftTags[exprImpl.Col.RelPos] {
-			side = JoinSideLeft
-		} else if rightTags[exprImpl.Col.RelPos] {
-			side = JoinSideRight
-		} else if exprImpl.Col.RelPos == markTag {
-			side = JoinSideMark
-		}
-
-	case *plan.Expr_Corr:
-		side = JoinSideCorrelated
-	}
-
-	return
+func getJoinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) int8 {
+	return joinSide(expr, leftTags, rightTags, markTag, false)
 }
 
-func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) (side int8) {
+func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) int8 {
+	return joinSide(expr, leftTags, rightTags, markTag, true)
+}
+
+func joinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32, includeOuter bool) (side int8) {
+	if expr == nil {
+		return JoinSideBoth | JoinSideOuter
+	}
 	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			side |= getJoinSideWithOuterScope(arg, leftTags, rightTags, markTag)
-		}
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			side |= getJoinSideWithOuterScope(arg, leftTags, rightTags, markTag)
-		}
-
 	case *plan.Expr_Col:
+		if exprImpl.Col == nil {
+			return JoinSideBoth | JoinSideOuter
+		}
 		tag := exprImpl.Col.RelPos
 		if leftTags[tag] {
 			side = JoinSideLeft
@@ -242,12 +234,26 @@ func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bo
 			side = JoinSideRight
 		} else if tag == markTag {
 			side = JoinSideMark
-		} else {
+		} else if includeOuter {
 			side = JoinSideOuter
 		}
 
 	case *plan.Expr_Corr:
 		side = JoinSideCorrelated
+	case *plan.Expr_F, *plan.Expr_List:
+		if expr.GetF() == nil && expr.GetList() == nil {
+			return JoinSideBoth | JoinSideOuter
+		}
+		for _, arg := range scalarExprChildren(expr) {
+			side |= joinSide(arg, leftTags, rightTags, markTag, includeOuter)
+		}
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
+		*plan.Expr_Vec, *plan.Expr_Max, *plan.Expr_Fold:
+		// Values without column references do not belong to either input.
+	default:
+		// Subqueries, windows, raw references, and unknown forms require a
+		// separate scope or evaluation contract. Do not move them past a join.
+		side = JoinSideBoth | JoinSideOuter
 	}
 
 	return
@@ -1572,41 +1578,32 @@ func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varA
 	return expr, nil
 }
 
-func unwindTupleComparison(ctx context.Context, nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int) (*plan.Expr, error) {
+func (builder *QueryBuilder) unwindTupleComparison(nonEqOp, op string, leftExprs, rightExprs []*plan.Expr, idx int, ctx *BindContext) (*plan.Expr, error) {
 	if idx == len(leftExprs)-1 {
-		return BindFuncExprImplByPlanExpr(ctx, op, []*plan.Expr{
-			leftExprs[idx],
-			rightExprs[idx],
-		})
+		return builder.bindSubqueryComparison(op, leftExprs[idx], rightExprs[idx], ctx)
 	}
 
-	expr, err := BindFuncExprImplByPlanExpr(ctx, nonEqOp, []*plan.Expr{
-		DeepCopyExpr(leftExprs[idx]),
-		DeepCopyExpr(rightExprs[idx]),
-	})
+	expr, err := builder.bindSubqueryComparison(nonEqOp, DeepCopyExpr(leftExprs[idx]), DeepCopyExpr(rightExprs[idx]), ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{
-		leftExprs[idx],
-		rightExprs[idx],
-	})
+	eqExpr, err := builder.bindSubqueryComparison("=", leftExprs[idx], rightExprs[idx], ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	tailExpr, err := unwindTupleComparison(ctx, nonEqOp, op, leftExprs, rightExprs, idx+1)
+	tailExpr, err := builder.unwindTupleComparison(nonEqOp, op, leftExprs, rightExprs, idx+1, ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	tailExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*plan.Expr{eqExpr, tailExpr})
+	tailExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{eqExpr, tailExpr})
 	if err != nil {
 		return nil, err
 	}
 
-	return BindFuncExprImplByPlanExpr(ctx, "or", []*plan.Expr{expr, tailExpr})
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{expr, tailExpr})
 }
 
 // decimalLiteralCoefficient returns the exact integer coefficient. A cast
@@ -1779,6 +1776,41 @@ func decimal256FitsPrecision(value types.Decimal256, width int32) bool {
 func decimal256IsZero(value types.Decimal256) bool {
 	return value.B0_63 == 0 && value.B64_127 == 0 &&
 		value.B128_191 == 0 && value.B192_255 == 0
+}
+
+// losslessIntegerCastInput proves that every cast in a chain preserves the
+// full domain of its original integer input, including round-trip casts.
+func losslessIntegerCastInput(expr *plan.Expr) (*plan.Expr, bool) {
+	var targets []types.T
+	current := expr
+	for current != nil {
+		fn := current.GetF()
+		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" {
+			break
+		}
+		id, _ := function.DecodeOverloadID(fn.Func.Obj)
+		if id != function.CAST || len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil ||
+			fn.Args[1].GetT() == nil || fn.Args[1].Typ.Id != current.Typ.Id {
+			return nil, false
+		}
+		targets = append(targets, types.T(current.Typ.Id))
+		current = fn.Args[0]
+	}
+	if current == nil || len(targets) == 0 {
+		return nil, false
+	}
+	sourceWidth, sourceSigned, sourceOK := integerTypeWidth(types.T(current.Typ.Id))
+	if !sourceOK {
+		return nil, false
+	}
+	for _, target := range targets {
+		width, signed, ok := integerTypeWidth(target)
+		if !ok || (signed == sourceSigned && width < sourceWidth) ||
+			(signed != sourceSigned && (!signed || width <= sourceWidth)) {
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 // decimalDomainContains proves that every source value can be represented
@@ -1997,7 +2029,7 @@ func validateHiveOptionConsistency(param *tree.ExternParam) error {
 func InitInfileParam(param *tree.ExternParam) error {
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2046,14 +2078,14 @@ func InitInfileParam(param *tree.ExternParam) error {
 	if len(param.Format) == 0 {
 		param.Format = tree.CSV
 	}
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 }
 
 func InitS3Param(param *tree.ExternParam) error {
 	param.S3Param = &tree.S3Parameter{}
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2115,27 +2147,36 @@ func InitS3Param(param *tree.ExternParam) error {
 	if len(param.Format) == 0 {
 		param.Format = tree.CSV
 	}
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 }
 
-func parseEnumOrdinalOption(param *tree.ExternParam, key, value string) (bool, error) {
-	if key != tree.EnumOrdinalOption {
+func parseStoredEnumSetOption(param *tree.ExternParam, key, value string) (bool, error) {
+	var enabled *bool
+	switch key {
+	case tree.EnumOrdinalOption:
+		enabled = &param.EnumAsOrdinal
+	case tree.SetBitmapOption:
+		enabled = &param.SetAsBitmap
+	default:
 		return false, nil
 	}
 	switch strings.ToLower(value) {
 	case "true":
-		param.EnumAsOrdinal = true
+		*enabled = true
 	case "false":
-		param.EnumAsOrdinal = false
+		*enabled = false
 	default:
-		return true, moerr.NewBadConfigf(param.Ctx, "%s must be true or false", tree.EnumOrdinalOption)
+		return true, moerr.NewBadConfigf(param.Ctx, "%s must be true or false", key)
 	}
 	return true, nil
 }
 
-func validateEnumOrdinalFormat(param *tree.ExternParam) error {
+func validateStoredEnumSetFormat(param *tree.ExternParam) error {
 	if param.EnumAsOrdinal && param.Format != tree.CSV {
 		return moerr.NewBadConfig(param.Ctx, "enum_as_ordinal requires CSV format")
+	}
+	if param.SetAsBitmap && param.Format != tree.CSV {
+		return moerr.NewBadConfig(param.Ctx, "set_as_bitmap requires CSV format")
 	}
 	return nil
 }
@@ -2245,7 +2286,7 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 	// that snuck hive keys past validation.
 	for i := 0; i < len(param.Option); i += 2 {
 		key := strings.ToLower(param.Option[i])
-		if handled, err := parseEnumOrdinalOption(param, key, param.Option[i+1]); handled {
+		if handled, err := parseStoredEnumSetOption(param, key, param.Option[i+1]); handled {
 			if err != nil {
 				return err
 			}
@@ -2294,7 +2335,7 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		param.Format = tree.CSV
 	}
 
-	return validateEnumOrdinalFormat(param)
+	return validateStoredEnumSetFormat(param)
 
 }
 

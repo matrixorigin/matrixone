@@ -980,6 +980,37 @@ func TestLoopJoinConditionEvaluationWindowsOnlyOversizedBuildBatches(t *testing.
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestLoopJoinConstantConditionAcrossBuildRows(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		joinType  plan.Node_JoinType
+		condition *plan.Literal
+		rows      int
+		markNull  bool
+	}{
+		{"inner true", plan.Node_INNER, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}, 3, false},
+		{"mark null", plan.Node_MARK, &plan.Literal{Isnull: true}, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			join, proc, _ := newLoopJoinCancellationFixture(t, tc.joinType, [][]int32{{1, 2, 3}})
+			join.NonEqCond = &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_Lit{Lit: tc.condition},
+			}
+			require.NoError(t, join.Prepare(proc))
+			result, err := join.Call(proc)
+			require.NoError(t, err)
+			require.NotNil(t, result.Batch)
+			require.Equal(t, tc.rows, result.Batch.RowCount())
+			if tc.markNull {
+				require.True(t, result.Batch.Vecs[1].IsNull(0))
+			} else {
+				require.Equal(t, []int32{1, 2, 3}, vector.MustFixedColNoTypeCheck[int32](result.Batch.Vecs[1])[:tc.rows])
+			}
+		})
+	}
+}
+
 func TestLoopJoinConditionWindowAccountsForWideNullableBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	const columns = 128
@@ -1360,6 +1391,91 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 	join.Free(proc, true, err)
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+func TestLoopJoinSingleDistinctKeyAcrossBuildBatches(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	buildBatches := []*batch.Batch{
+		makeInt32LoopJoinBatch(proc.Mp(), []int32{7}),
+		makeInt32LoopJoinBatch(proc.Mp(), []int32{7}),
+	}
+	joinMap := message.NewJoinMap(
+		message.GroupSels{}, nil, nil, nil, buildBatches, proc.Mp())
+	joinMap.IncRef(1)
+
+	join := &LoopJoin{
+		ResultCols: []colexec.ResultPos{
+			colexec.NewResultPos(0, 0),
+			colexec.NewResultPos(1, 0),
+		},
+		LeftTypes:         []types.Type{types.T_int32.ToType()},
+		RightTypes:        []types.Type{types.T_int32.ToType()},
+		JoinType:          plan.Node_SINGLE,
+		SingleDistinctKey: 1,
+	}
+	installLoopJoinTestAllocation(t, join)
+	join.ctr.state = Probe
+	join.ctr.mp = joinMap
+	join.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+		makeInt32LoopJoinBatch(proc.Mp(), []int32{1}),
+	}))
+	defer func() {
+		join.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+	require.NoError(t, join.Prepare(proc))
+	result, err := join.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Batch.RowCount())
+	require.Equal(t, int32(7), vector.GetFixedAtNoTypeCheck[int32](result.Batch.Vecs[1], 0))
+}
+
+func TestSingleProbeMemoOwnsExactKeysThroughReset(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	input := makeInt32LoopJoinBatch(proc.Mp(), []int32{0, 0, 1, -1, 1, 2})
+	input.Vecs[0].SetNull(1)
+	join := &LoopJoin{
+		LeftTypes: []types.Type{types.T_int32.ToType()},
+		NonEqCond: &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
+	}
+	account := installLoopJoinTestAllocation(t, join)
+	defer func() {
+		join.Free(proc, false, nil)
+		input.Clean(proc.Mp())
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	}()
+
+	memo := newSingleProbeMemo(join, proc, 2)
+	require.NotNil(t, memo)
+	join.ctr.singleProbeMemo = memo
+	require.Positive(t, account.Snapshot().Used)
+	require.ErrorIs(t, join.ClearAllocationAccount(account), mpool.ErrAllocationAccountInvariant)
+	slot := func(row int) *singleProbeWitness {
+		return memo.slot(input, row, proc.Mp(), join.allocationAccount)
+	}
+	for _, row := range []int{0, 1, 2, 3, 5} {
+		require.False(t, slot(row).valid)
+		*slot(row) = singleProbeWitness{valid: true, matches: 1, row: row}
+	}
+	require.Equal(t, 0, slot(0).row)
+	require.Equal(t, 1, slot(1).row)
+	require.Equal(t, 2, slot(4).row)
+	require.Equal(t, 3, slot(3).row)
+	require.Equal(t, 5, slot(5).row)
+	join.Reset(proc, false, nil)
+	require.Nil(t, join.ctr.singleProbeMemo)
+	require.False(t, join.ctr.singleProbeMemoChecked)
+	require.Zero(t, account.Snapshot().Used)
+	require.NoError(t, join.ClearAllocationAccount(account))
+
+	require.NoError(t, join.SetAllocationAccount(account))
+	join.ctr.singleProbeMemo = newSingleProbeMemo(join, proc, 2)
+	require.NotNil(t, join.ctr.singleProbeMemo)
+	join.Free(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+	require.NoError(t, join.ClearAllocationAccount(account))
 }
 
 func TestLoopJoinResultBatchAdmissionMatrix(t *testing.T) {

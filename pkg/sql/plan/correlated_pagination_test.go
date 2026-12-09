@@ -45,6 +45,20 @@ func TestPaginationExpressionSafeDecimalLiteralCast(t *testing.T) {
 	require.False(t, paginationExpressionSafe(cast(column, 38, 0)))
 }
 
+func TestPaginationLiteralSourceSafety(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int64)}
+	parameter := &plan.Expr{Typ: typ, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	variable := &plan.Expr{Typ: typ, Expr: &plan.Expr_V{V: &plan.VarRef{Name: "v"}}}
+	literal := func(source *plan.Expr) *plan.Expr {
+		value := makePlan2Int64ConstExprWithType(1)
+		value.GetLit().Src = source
+		return value
+	}
+	require.True(t, paginationExpressionSafeWithLiteralCasts(literal(nil), true))
+	require.True(t, paginationExpressionSafeWithLiteralCasts(literal(parameter), true))
+	require.False(t, paginationExpressionSafeWithLiteralCasts(literal(variable), true))
+}
+
 func TestPaginationOuterIntegerLiteralCasts(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -60,6 +74,9 @@ func TestPaginationOuterIntegerLiteralCasts(t *testing.T) {
 		{"unsigned overflow", makePlan2Uint64ConstExprWithType(256), types.T_uint8, false},
 		{"negative to unsigned", makePlan2Int64ConstExprWithType(-1), types.T_uint64, false},
 		{"unsigned to signed overflow", makePlan2Uint64ConstExprWithType(^uint64(0)), types.T_int64, false},
+		{"untyped null", makePlan2NullConstExprWithType(), types.T_int8, true},
+		{"typed null", &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}, types.T_int8, true},
+		{"null to noninteger", makePlan2NullConstExprWithType(), types.T_varchar, false},
 		{"parameter", &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_P{P: &plan.ParamRef{}}}, types.T_int8, false},
 		{"string", makePlan2StringConstExprWithType("bad"), types.T_int8, false},
 	} {
@@ -371,7 +388,6 @@ func TestCorrelatedPaginationRejectsUnsafeShapes(t *testing.T) {
 		{"outer projection across aggregate", `select (select n.n_nationkey from tpch.region r where r.r_regionkey=n.n_regionkey having count(*)>=0 limit 1) from tpch.nation n`},
 		{"aggregate with disjunction", `select (select count(*) from tpch.region r where r.r_regionkey=n.n_regionkey or r.r_regionkey=n.n_nationkey limit 1) from tpch.nation n`},
 		{"narrowing cast", `select (select cast(r.r_regionkey as tinyint) from tpch.region r where r.r_regionkey=n.n_regionkey order by r.r_regionkey limit 1) from tpch.nation n`},
-		{"implicit narrowing after widening", `select (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_regionkey<=cast(n.n_nationkey as bigint) order by r.r_regionkey desc limit 1) from tpch.nation n`},
 		{"empty with dynamic offset", `select (select n.n_nationkey limit 0 offset @pagination_offset) from tpch.nation n`},
 		{"aggregate can overflow before join", `select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey=n.n_regionkey limit 1) from tpch.nation n`},
 		{"prepared empty subquery keeps parameter metadata", `prepare p from 'select (select ? limit 0)'`},
@@ -386,6 +402,11 @@ func TestCorrelatedPaginationRejectsUnsafeShapes(t *testing.T) {
 			require.ErrorContains(t, err, "not yet implemented")
 		})
 	}
+}
+
+func TestCorrelatedPaginationAllowsWidenedOuterComparison(t *testing.T) {
+	_, err := runOneStmt(NewMockOptimizer(true), t, `select (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_regionkey<=cast(n.n_nationkey as bigint) order by r.r_regionkey desc limit 1) from tpch.nation n`)
+	require.NoError(t, err)
 }
 
 // OFFSET must use the first window's unique row number for the second sort;

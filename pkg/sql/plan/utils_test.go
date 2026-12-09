@@ -609,6 +609,30 @@ func TestEnumOrdinalExternalOption(t *testing.T) {
 	}
 }
 
+func TestSetBitmapExternalOption(t *testing.T) {
+	for _, initParam := range []func(*tree.ExternParam) error{InitInfileParam, InitS3Param} {
+		for _, tc := range []struct {
+			options []string
+			want    bool
+			bad     bool
+		}{
+			{[]string{"filepath", "/data", tree.SetBitmapOption, "true"}, true, false},
+			{[]string{"filepath", "/data", tree.SetBitmapOption, "false"}, false, false},
+			{[]string{"filepath", "/data", tree.SetBitmapOption, "maybe"}, false, true},
+			{[]string{"filepath", "/data", "format", "parquet", tree.SetBitmapOption, "true"}, false, true},
+		} {
+			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Option: tc.options}}
+			err := initParam(param)
+			if tc.bad {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, param.SetAsBitmap)
+			}
+		}
+	}
+}
+
 // TestGetCSVComment covers the COMMENT option accessor.
 func TestGetCSVComment(t *testing.T) {
 	assert.Equal(t, "", GetCSVComment(nil))

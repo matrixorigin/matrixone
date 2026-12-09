@@ -195,6 +195,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Total rows in objects sampled for column stats
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -409,9 +410,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				r := info.ShuffleRanges[i]
+				r.Eval()
+				// A late start can omit earlier sampled objects. Preserve the
+				// legacy estimate and require full sample coverage for exact ranges.
+				if r.IsStrType && r.Sz != info.SampledRowCount {
+					r.StringResult = nil
+				}
+				r.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = r
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -1967,7 +1974,7 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 
 	case plan.Node_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE:
 		//right joins does not support non equal join for now
-		if builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
+		if node.SingleJoinDistinctKey != nil || builder.optimizerHints != nil && builder.optimizerHints.disableRightJoin != 0 {
 			node.IsRightJoin = false
 		} else if builder.IsEquiJoin(node) && leftChild.Stats.Outcnt*1.2 < rightChild.Stats.Outcnt {
 			node.IsRightJoin = true
@@ -2519,6 +2526,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

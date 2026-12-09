@@ -909,17 +909,27 @@ select cast('' as year);
 null
 drop table if exists t_year_empty;
 create table t_year_empty (y year);
+set @year_previous_mode = @@session.sql_mode;
+set session sql_mode = 'STRICT_TRANS_TABLES';
 insert into t_year_empty values ('');
-select * from t_year_empty;
-➤ y[91,2147483647,0]  𝄀
-null
+Data truncation: data out of range: data type YEAR, value ""
+select count(*) from t_year_empty;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into t_year_empty values (null);
+insert ignore into t_year_empty values ('');
+select cast(y as char) from t_year_empty order by y;
+➤ cast(y as varchar)[12,-1,0]  𝄀
+null  𝄀
+0000
+set session sql_mode = @year_previous_mode;
 drop table t_year_empty;
 select cast('  ' as year);
 ➤ cast(   as year)[91,2147483647,0]  𝄀
 null
 select cast(' 2024 ' as year);
 ➤ cast( 2024  as year)[91,2147483647,0]  𝄀
-null
+2024-01-01
 select cast('0024' as year);
 ➤ cast(0024 as year)[91,2147483647,0]  𝄀
 2024-01-01
@@ -1095,3 +1105,33 @@ select * from t_year_temp order by y;
 2022-01-01
 drop table t_year_temp;
 drop table if exists t_year;
+drop table if exists t_year_numeric_paths;
+create table t_year_numeric_paths (id int, d double, n decimal(10,1), y year);
+insert into t_year_numeric_paths (id, d, n) values (1, -0.1, -0.1), (2, 2.5, 2.5), (3, 69.9, 69.9);
+update t_year_numeric_paths set y = d;
+select id, cast(y as char) from t_year_numeric_paths order by id;
+➤ id[4,32,0]  ¦  cast(y as varchar)[12,-1,0]  𝄀
+1  ¦  0000  𝄀
+2  ¦  2003  𝄀
+3  ¦  1970
+update t_year_numeric_paths set y = n;
+select id, cast(y as char) from t_year_numeric_paths order by id;
+➤ id[4,32,0]  ¦  cast(y as varchar)[12,-1,0]  𝄀
+1  ¦  0000  𝄀
+2  ¦  2003  𝄀
+3  ¦  1970
+prepare year_numeric_cast from 'select cast(cast(? as year) as char)';
+set @year_numeric_arg = cast(-0.1 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+➤ cast(cast(? as year) as varchar)[12,-1,0]  𝄀
+0000
+set @year_numeric_arg = cast(2.5 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+➤ cast(cast(? as year) as varchar)[12,-1,0]  𝄀
+2003
+set @year_numeric_arg = cast(-0.5 as decimal(10,1));
+execute year_numeric_cast using @year_numeric_arg;
+➤ cast(cast(? as year) as varchar)[12,-1,0]  𝄀
+null
+deallocate prepare year_numeric_cast;
+drop table t_year_numeric_paths;

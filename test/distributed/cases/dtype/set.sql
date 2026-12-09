@@ -153,4 +153,24 @@ optionally enclosed by '"';
 select * from set_load_err;
 drop table set_load_err;
 
+-- Assignments use the target SET's members, not the source bitmap positions.
+drop table if exists set_assignment_domain;
+create table set_assignment_domain (
+    id int primary key,
+    s set('a','b','c'),
+    source_set set('c','b','a'),
+    key idx_s(s)
+);
+insert into set_assignment_domain values (1,'a','c');
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s='b,c';
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=source_set;
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=if(id=1,source_set,source_set);
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+select id from set_assignment_domain force index(idx_s) where s='c';
+insert into set_assignment_domain values (1,'a','c') on duplicate key update s=5;
+select s, cast(s as unsigned) from set_assignment_domain where id=1;
+drop table set_assignment_domain;
+
 drop table set01;

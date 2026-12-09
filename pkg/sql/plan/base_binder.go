@@ -2318,7 +2318,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForNumericSubquery(leftArg, rightArg)
+				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
 				if err != nil {
 					return nil, err
 				}
@@ -2369,7 +2369,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 					}
 				}
 
-				leftArg, err = b.useStoredMySQLSpecialTypesForNumericSubquery(leftArg, rightArg)
+				leftArg, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(leftArg, rightArg, "=")
 				if err != nil {
 					return nil, err
 				}
@@ -2425,7 +2425,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 				}
 			}
 
-			child, err = b.useStoredMySQLSpecialTypesForNumericSubquery(child, expr)
+			child, err = b.useStoredMySQLSpecialTypesForSubqueryComparison(child, expr, op)
 			if err != nil {
 				return nil, err
 			}
@@ -3252,15 +3252,9 @@ func visitExecutablePlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) 
 		if sub := expr.GetSub(); sub != nil {
 			pending = append(pending, sub.Child)
 		}
-		if list := expr.GetList(); list != nil {
-			for i := len(list.List) - 1; i >= 0; i-- {
-				pending = append(pending, list.List[i])
-			}
-		}
-		if fn := expr.GetF(); fn != nil {
-			for i := len(fn.Args) - 1; i >= 0; i-- {
-				pending = append(pending, fn.Args[i])
-			}
+		children := scalarExprChildren(expr)
+		for i := len(children) - 1; i >= 0; i-- {
+			pending = append(pending, children[i])
 		}
 	}
 	return nil
@@ -3300,15 +3294,9 @@ func visitPlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) error {
 		if sub := expr.GetSub(); sub != nil {
 			pending = append(pending, sub.Child)
 		}
-		if list := expr.GetList(); list != nil {
-			for i := len(list.List) - 1; i >= 0; i-- {
-				pending = append(pending, list.List[i])
-			}
-		}
-		if fn := expr.GetF(); fn != nil {
-			for i := len(fn.Args) - 1; i >= 0; i-- {
-				pending = append(pending, fn.Args[i])
-			}
+		children := scalarExprChildren(expr)
+		for i := len(children) - 1; i >= 0; i-- {
+			pending = append(pending, children[i])
 		}
 		if literal := expr.GetLit(); literal != nil {
 			pending = append(pending, literal.Src)
@@ -3881,7 +3869,7 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 		left, right = operands[0], operands[1]
 	}
 	args := []*Expr{left, right}
-	if result, ok, err := rewriteEnumParameterComparison(ctx, operator, args, nil, builder, binaryText); ok || err != nil {
+	if result, ok, err := rewriteEnumValueComparison(ctx, operator, args, nil, builder, binaryText, false); ok || err != nil {
 		if err != nil {
 			return nil, err
 		}
@@ -4498,6 +4486,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						// Use checkNoNeedCast to verify value range
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(otherType, colType, otherExpr)
+						}
+						if otherExpr != nil && hasCorrCol(otherExpr) {
+							otherWidth, otherSigned, otherOK := integerTypeWidth(otherOid)
+							colWidth, colSigned, colOK := integerTypeWidth(colOid)
+							return otherOK && colOK &&
+								(otherSigned == colSigned && otherWidth <= colWidth ||
+									!otherSigned && colSigned && otherWidth < colWidth)
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -5369,13 +5364,16 @@ func appendCastBeforeExprWithOverload(
 }
 
 func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType Type) (*Expr, bool, error) {
-	if isSetDisplayValueExpr(expr) && types.T(toType.Id).IsInteger() && !isSetPlanType(&toType) {
-		// SET columns are wrapped with cast_set_index_to_value during column
-		// binding so ordinary projections expose their labels. Integer casts
-		// require the stored bitmap instead; casting the label is both incorrect
-		// and lossy for SET definitions that contain an empty member.
-		if bitmap, ok := storedSetBitmapExpr(expr); ok {
-			return bitmap, false, nil
+	if isEnumOrSetDisplayValueExpr(expr) && isNumericAssignmentTarget(toType) {
+		// Column binding wraps ENUM/SET storage for display. Numeric casts
+		// consume the stored ordinal or bitmap rather than the member label.
+		if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
+			if raw.Typ.Id == int32(types.T_enum) && toType.Id == int32(types.T_bit) {
+				// BIT has no direct ENUM cast overload.
+				converted, err := appendCastBeforeExpr(ctx, raw, Type{Id: int32(types.T_uint64)})
+				return converted, false, err
+			}
+			return raw, false, nil
 		}
 	}
 	if toType.Id != int32(types.T_json) {
@@ -5408,9 +5406,7 @@ func makeEnumOrSetDisplayValue(ctx context.Context, expr *Expr) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if isEnumPlanType(&expr.Typ) {
-		(stringCollation{identity: expr.Typ.EnumCollation, rank: 2}).apply(&display.Typ)
-	}
+	(stringCollation{identity: expr.Typ.EnumCollation, rank: 2}).apply(&display.Typ)
 	return display, nil
 }
 
@@ -5419,7 +5415,7 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if len(fn.Args) != 2 || fn.Args[1] == nil {
+	if (len(fn.Args) != 2 && len(fn.Args) != 3) || fn.Args[1] == nil {
 		return expr, false
 	}
 	bitmap := DeepCopyExpr(fn.Args[1])
@@ -5550,12 +5546,10 @@ func mysqlSpecialNumericInList(name string, args []*Expr) bool {
 	return hasNumeric
 }
 
-// useStoredMySQLSpecialTypesForNumericSubquery applies the numeric operand
-// contract in both directions. Subquery references expose one scalar type for
-// single-column results, so tuple comparisons inspect the original bound
-// operands position-by-position rather than the tuple type itself.
-func (b *baseBinder) useStoredMySQLSpecialTypesForNumericSubquery(
-	left, subqueryExpr *Expr,
+// useStoredMySQLSpecialTypesForSubqueryComparison preserves the operand
+// contract in both directions, inspecting tuple elements independently.
+func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
+	left, subqueryExpr *Expr, op string,
 ) (*Expr, error) {
 	if left == nil {
 		return nil, nil
@@ -5639,15 +5633,31 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericSubquery(
 
 	var rewrittenProjects []*Expr
 	for i, project := range projectList {
-		if project == nil || !numericSubqueryOperandAt(left, i) {
+		if project == nil || i >= len(leftItems) {
 			continue
 		}
-		if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), subCtx, project); err != nil {
-			return nil, err
+		var recovered *Expr
+		var changed bool
+		var err error
+		switch {
+		case numericSubqueryOperandAt(left, i):
+			if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), subCtx, project); err != nil {
+				return nil, err
+			}
+			recovered, changed, err = storedMySQLSpecialNumericProject(b.GetContext(), subCtx, project, int32(i))
+		case enumRuntimeParameter(leftItems[i]):
+			// The parameter's runtime kind selects ordinal or label comparison.
+			// Keep the ordinal available until the comparison is bound.
+			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			if !found || selected.identity != types.EnumCollationGeneralCI {
+				continue
+			}
+			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+		default:
+			continue
 		}
-		recovered, changed, err := storedMySQLSpecialNumericProject(
-			b.GetContext(), subCtx, project, int32(i),
-		)
 		if err != nil {
 			return nil, err
 		}
@@ -5731,7 +5741,8 @@ func storedMySQLSpecialNumericProject(
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return raw, true, nil
 	}
-	if bindCtx == nil {
+	// DISTINCT and other projections may already expose the stored value.
+	if bindCtx == nil || expr == nil || isEnumOrSetPlanType(&expr.Typ) {
 		return expr, false, nil
 	}
 	storageType := bindCtx.mysqlSpecialNumericTypeForProject(projectPos)
@@ -6327,13 +6338,18 @@ func isDecimalLiteralCast(arg *plan.Expr) bool {
 // DefaultBinder or ReplaceValueBinder. For other binder implementations it
 // returns an empty Type so literal binding falls back to the generic path.
 func (b *baseBinder) defaultValueBindType() plan.Type {
+	var typ plan.Type
 	if d, ok := b.impl.(*DefaultBinder); ok {
-		return d.typ
+		typ = d.typ
+	} else if r, ok := b.impl.(*ReplaceValueBinder); ok {
+		typ = r.typ
 	}
-	if r, ok := b.impl.(*ReplaceValueBinder); ok {
-		return r.typ
+	if typ.Id == int32(types.T_year) {
+		// Preserve the literal's source type until the YEAR assignment cast;
+		// a target-typed generic cast would turn an invalid decimal into NULL.
+		return plan.Type{}
 	}
-	return plan.Type{}
+	return typ
 }
 
 func (b *baseBinder) defaultNumericOuterType() *plan.Type {

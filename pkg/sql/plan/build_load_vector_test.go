@@ -46,3 +46,12 @@ func TestMakeCastExprKeepsStoredEnumOrdinal(t *testing.T) {
 	result := makeCastExpr(stmt, "data.csv", tableDef, node)
 	require.Equal(t, []*plan.Expr{original}, result)
 }
+
+func TestMakeCastExprKeepsStoredSetBitmap(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_uint64), Enumvalues: "2,1", EnumCollation: types.EnumCollationUTF8Bin}
+	original := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "s"}}}
+	stmt := &tree.Load{Param: &tree.ExternParam{ExParamConst: tree.ExParamConst{SetAsBitmap: true}}}
+	node := &plan.Node{ProjectList: []*plan.Expr{original}}
+	tableDef := &plan.TableDef{Cols: []*plan.ColDef{{Name: "s", Typ: typ}}}
+	require.Same(t, original, makeCastExpr(stmt, "data.csv", tableDef, node)[0])
+}

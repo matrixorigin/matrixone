@@ -15,6 +15,7 @@
 package loopjoin
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -254,13 +255,9 @@ func (ctr *container) conditionResult(
 	return vec, end, nil
 }
 
-func conditionMatchAt(vec *vector.Vector, row int) (match, isNull bool) {
-	rs := vector.GenerateFunctionFixedTypeParameter[bool](vec)
-	idx := uint64(row)
-	if vec.IsConst() {
-		idx = 0
-	}
-	value, null := rs.GetValue(idx)
+// Callers construct the reader once per condition window; it allocates.
+func conditionMatchAt(values vector.FunctionParameterWrapper[bool], row int) (match, isNull bool) {
+	value, null := values.GetValue(uint64(row))
 	return !null && value, null
 }
 
@@ -287,8 +284,15 @@ func (ctr *container) scanProbeMatches(
 			ctr.probeScanHasNull,
 			nil
 	}
+	var memo *singleProbeWitness
+	if ctr.singleProbeMemo != nil {
+		memo = ctr.singleProbeMemo.slot(inBat, probeRow, proc.Mp(), ap.allocationAccount)
+	}
 	defer func() {
 		if err == nil {
+			if memo != nil && !memo.valid && matchCount <= 1 {
+				*memo = singleProbeWitness{valid: true, matches: matchCount, batch: firstBatch, row: firstRow}
+			}
 			ctr.probeScanValid = true
 			ctr.probeScanIdx = probeRow
 			ctr.probeScanMatches = matchCount
@@ -297,18 +301,32 @@ func (ctr *container) scanProbeMatches(
 			ctr.probeScanHasNull = hasNull
 		}
 	}()
+	if memo != nil && memo.valid {
+		return memo.matches, memo.batch, memo.row, false, nil
+	}
 	firstBatch, firstRow = -1, -1
+	key := int(ap.SingleDistinctKey) - 1
+	var firstKey keycodec.GroupValue
+	recordMatch := func(bat *batch.Batch, batchIndex, row int) bool {
+		if key >= 0 && firstBatch >= 0 && firstKey.Equal(bat.Vecs[key], row) {
+			return false
+		}
+		matchCount++
+		if firstBatch < 0 {
+			firstBatch, firstRow = batchIndex, row
+			if key >= 0 {
+				firstKey = keycodec.ReadGroupValue(bat.Vecs[key], row)
+			}
+		}
+		return stopAfter > 0 && matchCount >= stopAfter
+	}
 	for idx, bat := range mpbat {
 		if err, canceled := vm.CancelCheck(proc); canceled {
 			return 0, -1, -1, false, err
 		}
 		if ctr.expr == nil {
 			for row := 0; row < bat.RowCount(); row++ {
-				matchCount++
-				if firstBatch < 0 {
-					firstBatch, firstRow = idx, row
-				}
-				if stopAfter > 0 && matchCount >= stopAfter {
+				if recordMatch(bat, idx, row) {
 					return
 				}
 			}
@@ -328,17 +346,11 @@ func (ctr *container) scanProbeMatches(
 				return
 			}
 			stop := false
+			values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
 			for row := start; row < end; row++ {
-				match, null := conditionMatchAt(vec, row-start)
+				match, null := conditionMatchAt(values, row-start)
 				hasNull = hasNull || null
-				if !match {
-					continue
-				}
-				matchCount++
-				if firstBatch < 0 {
-					firstBatch, firstRow = idx, row
-				}
-				if stopAfter > 0 && matchCount >= stopAfter {
+				if match && recordMatch(bat, idx, row) {
 					stop = true
 					break
 				}
@@ -381,6 +393,10 @@ func (ctr *container) probe(
 
 	inbat := ctr.inBat
 	mpbat := ctr.mp.GetBatches()
+	if ap.SingleDistinctKey > 0 && !ctr.singleProbeMemoChecked && inbat.RowCount() > 1 {
+		ctr.singleProbeMemoChecked = true
+		ctr.singleProbeMemo = newSingleProbeMemo(ap, proc, inbat.RowCount())
+	}
 	if ctr.joinBat == nil {
 		ctr.joinBat, ctr.cfs = colexec.NewJoinBatch(inbat, proc.Mp())
 	}
@@ -496,8 +512,9 @@ func (ctr *container) probe(
 							return evalErr
 						}
 						windowStart := ctr.condStart
+						values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
 						for ; row < windowEnd; row++ {
-							match, _ := conditionMatchAt(vec, row-windowStart)
+							match, _ := conditionMatchAt(values, row-windowStart)
 							if !match {
 								continue
 							}

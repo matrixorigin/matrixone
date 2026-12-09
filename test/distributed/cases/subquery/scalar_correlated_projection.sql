@@ -19,6 +19,9 @@ create table `Post` (`id` int primary key, `title` varchar(32), `authorId` int);
 insert into `Author` values (1, 'Zero'), (2, 'One'), (3, 'Many');
 insert into `Post` values (20, 'Only', 2), (30, 'First', 3), (31, null, 3);
 
+-- Row comparisons lower the correlated result columns at the same scope.
+select a, (a,b) in (select a,b) as matched, (a,b) not in (select a,null) as unknown_value from t1 order by a;
+
 -- @case
 -- @desc:direct outer column projected by a correlated scalar subquery
 -- @label:bvt

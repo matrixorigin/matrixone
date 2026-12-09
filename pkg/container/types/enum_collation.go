@@ -24,7 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
-// These values describe ENUM member lookup, not the physical string type.
+// These values describe ENUM/SET member lookup, not the physical string type.
 const (
 	EnumCollationLegacy    uint32 = 0
 	EnumCollationUTF8Bin   uint32 = uint32(CharsetUTF8MB4Bin)
@@ -63,13 +63,14 @@ func ValidateEnumCollation(id uint32) error {
 	case EnumCollationLegacy, EnumCollationUTF8Bin, EnumCollationGeneralCI:
 		return nil
 	default:
-		return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
+		return moerr.NewInvalidInputNoCtxf("unsupported ENUM/SET collation %d", id)
 	}
 }
 
-// GetEnumCollation only interprets the physical charset byte for ENUM values.
+// GetEnumCollation interprets the otherwise unused charset byte for ENUM and
+// SET (stored as uint64). Untagged released SETs retain identity zero.
 func (t Type) GetEnumCollation() uint32 {
-	if t.Oid != T_enum {
+	if t.Oid != T_enum && t.Oid != T_uint64 {
 		return 0
 	}
 	return uint32(t.Charset)
@@ -78,7 +79,7 @@ func (t Type) GetEnumCollation() uint32 {
 // SetEnumCollation retains invalid wide tags as invalid instead of narrowing
 // them into a supported identity. Admission must call ValidateEnumCollation.
 func (t *Type) SetEnumCollation(id uint32) {
-	if t.Oid != T_enum {
+	if t.Oid != T_enum && t.Oid != T_uint64 {
 		return
 	}
 	if id > math.MaxUint8 {

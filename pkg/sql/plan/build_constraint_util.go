@@ -968,7 +968,7 @@ var ForceAssignmentCastExpr = forceAssignmentCastExpr
 
 func useAssignmentStrictCast(targetType Type) bool {
 	switch targetType.Id {
-	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp):
+	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_datetime), int32(types.T_timestamp), int32(types.T_year):
 		return true
 	default:
 		return false
@@ -984,6 +984,12 @@ func forceAssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (
 }
 
 func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Process) string {
+	if targetType.Id == int32(types.T_year) {
+		if isIgnore {
+			return "cast_ignore"
+		}
+		return "cast_assign"
+	}
 	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
@@ -1027,6 +1033,9 @@ func forceAssignmentCastExprWithProcess(
 	if isEnumPlanType(&targetType) {
 		return funcCastForEnumType(ctx, expr, targetType)
 	}
+	if isSetPlanType(&targetType) {
+		return funcCastForSetType(ctx, expr, targetType)
+	}
 	return forceCastExprWithName(ctx, expr, targetType, assignmentCastFunctionName(targetType, isIgnore, proc))
 }
 
@@ -1051,14 +1060,14 @@ func (builder *QueryBuilder) projectedEnumForAssignment(
 	distinctInputs *map[int32]struct{},
 ) (*Expr, error) {
 	if !isEnumPlanType(&target) &&
-		(selectCtx == nil || !isNumericAssignmentTarget(target) || isSetPlanType(&target)) {
+		(selectCtx == nil || !usesMySQLSpecialStorageOnAssignment(target) || isSetPlanType(&target)) {
 		return expr, nil
 	}
 	if selectCtx != nil && !isEnumPlanType(selectCtx.mysqlSpecialOrderTypeForProject(pos)) {
 		return expr, nil
 	}
 	if *distinctInputs == nil {
-		*distinctInputs = builder.distinctInputNodes(rootID)
+		*distinctInputs = builder.specialStorageEqualityBoundaries(rootID, false)
 	}
 	var sourceDomain *plan.Type
 	compatibleSource := func(display *Expr) bool {
@@ -1103,9 +1112,9 @@ func (builder *QueryBuilder) projectedEnumForAssignment(
 		}
 		return expr, nil
 	}
-	var boundary *distinctSpecialStorage
+	var boundary *specialStorageBoundary
 	if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
-		boundary = &distinctSpecialStorage{inputs: *distinctInputs, enumType: sourceDomain}
+		boundary = &specialStorageBoundary{nodes: *distinctInputs, enumType: sourceDomain}
 	}
 	raw, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, sourceDomain)
 	if err != nil {
@@ -1122,6 +1131,28 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if builder.isPrepareStatement && isEnumOrSetPlanType(&targetType) {
+		// A projection can drop a parameter's runtime numeric kind. The
+		// projected value must still supply NULLs introduced by an outer join.
+		var param *Expr
+		forwardsParam := builder.projectedExprMatches(sourceExpr, func(source *Expr) bool {
+			if isNullLiteralExpr(source) {
+				return true
+			}
+			ref := source.GetP()
+			if ref == nil {
+				return false
+			}
+			if param == nil {
+				param = source
+				return true
+			}
+			return param.GetP().Pos == ref.Pos && param.Typ.Id == source.Typ.Id
+		}, true, nil, nil)
+		if forwardsParam && param != nil {
+			return builder.forceProjectedParamAssignment(expr, param, targetType, isIgnore)
+		}
+	}
 	if expr.Typ.Id == int32(types.T_enum) && targetType.Id == int32(types.T_bit) {
 		var err error
 		expr, err = appendCastBeforeExpr(builder.GetContext(), expr, Type{Id: int32(types.T_uint64)})
@@ -1138,9 +1169,6 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 			expr = &projected
 		}
 	}
-	if isSetPlanType(&targetType) {
-		return funcCastForSetType(builder.GetContext(), expr, targetType)
-	}
 	if isGeometryPlanType(&targetType) {
 		return funcCastForGeometryType(builder.GetContext(), expr, targetType)
 	}
@@ -1153,60 +1181,81 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	return builder.forceAssignmentCastExpr(expr, targetType, isIgnore)
 }
 
+// forceProjectedParamAssignment reads values and nulls from the projection,
+// while obtaining the original parameter kind from the bare parameter.
+func (builder *QueryBuilder) forceProjectedParamAssignment(expr, param *Expr, target Type, isIgnore bool) (*Expr, error) {
+	converted, err := builder.forceAssignmentCastExpr(expr, target, isIgnore)
+	if err != nil || !types.T(expr.Typ.Id).IsMySQLString() {
+		return converted, err
+	}
+	fn := converted.GetF()
+	if fn == nil || fn.Func == nil || (fn.Func.ObjName != moEnumCastValueToIndexFun && fn.Func.ObjName != moSetCastValueToIndexFun) {
+		return nil, moerr.NewInternalError(builder.GetContext(), "expected a string-to-ENUM/SET assignment conversion")
+	}
+	// This argument supplies metadata only. Avoid a string cast, which would
+	// discard the parameter kind before the assignment converter reads it.
+	marker := DeepCopyExpr(param)
+	marker.Typ.Id = int32(types.T_varchar)
+	args := append([]*Expr(nil), fn.Args...)
+	if fn.Func.ObjName == moSetCastValueToIndexFun && len(args) > 2 {
+		// The optional collation remains after the parameter-kind marker.
+		args = append(args[:2], marker, args[2])
+	} else {
+		args = append(args, marker)
+	}
+	converted, err = BindFuncExprImplByPlanExpr(builder.GetContext(), fn.Func.ObjName, args)
+	if err != nil {
+		return nil, err
+	}
+	converted.Typ = target
+	return converted, nil
+}
+
 func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type) (*Expr, bool, error) {
 	if builder == nil || expr == nil || sourceExpr == nil {
 		return expr, false, nil
 	}
-	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.projectedExprMatches(expr, isSetDisplayValueExpr, true, nil, nil) {
-		var boundary *distinctSpecialStorage
-		if col := expr.GetCol(); col != nil {
-			if rootID, ok := builder.tag2NodeID[col.RelPos]; ok {
-				inputs := builder.distinctInputNodes(rootID)
-				if len(inputs) > 0 {
-					crossesDistinct, ambiguous, compatible := false, false, true
-					setTypes := make(map[[2]int32]*plan.Type)
-					var sourceType *plan.Type
-					isSetSource := func(display *Expr) bool {
-						if !isSetDisplayValueExpr(display) {
-							return false
-						}
-						typ := &display.GetF().Args[1].Typ
-						if sourceType == nil {
-							sourceType = typ
-						} else if !sameTypeMemberDomain(sourceType, typ) {
-							ambiguous = true
-						}
-						ambiguous = ambiguous || !mysqlSpecialOrderTypeReversible(typ)
-						return true
-					}
-					acceptNode := func(node *plan.Node, colPos int32) bool {
-						if _, ok := inputs[node.NodeId]; ok {
-							crossesDistinct = true
-							typ, ok := builder.projectedSetTypeAtNode(node.NodeId, colPos)
-							if !ok {
-								compatible = false
-							} else {
-								setTypes[[2]int32{node.NodeId, colPos}] = typ
-							}
-						}
-						return true
-					}
-					if builder.projectedExprMatches(expr, isSetSource, true, acceptNode, nil) && crossesDistinct && ambiguous {
-						if !compatible {
-							return expr, false, nil
-						}
-						boundary = &distinctSpecialStorage{inputs: inputs, setTypes: setTypes}
+	var setSourceType *plan.Type
+	if usesMySQLSpecialStorageOnAssignment(targetType) || isSetPlanType(&targetType) {
+		setSourceType = builder.projectedSetStorageType(expr)
+	}
+	if setSourceType != nil {
+		var bitmap *Expr
+		var ok bool
+		var err error
+		if builder.isGroupedSetProjection(expr) {
+			// The aggregate has already merged equal display values, so use
+			// the canonical bitmap of that result rather than adding a group key.
+			bitmap, err = funcCastForSetType(builder.GetContext(), expr, *setSourceType)
+			if err != nil {
+				return nil, false, err
+			}
+			bitmap.Typ.Enumvalues = ""
+			bitmap.Typ.EnumEncoding = 0
+			bitmap.Typ.EnumCollation = 0
+			ok = true
+		} else {
+			var boundary *specialStorageBoundary
+			if col := expr.GetCol(); col != nil && !mysqlSpecialOrderTypeReversible(setSourceType) {
+				if rootID, found := builder.tag2NodeID[col.RelPos]; found {
+					nodes := builder.specialStorageEqualityBoundaries(rootID, true)
+					if len(nodes) > 0 {
+						boundary = &specialStorageBoundary{nodes: nodes, setType: setSourceType}
 					}
 				}
 			}
-		}
-		bitmap, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, nil)
-		if err != nil {
-			return nil, false, err
+			bitmap, ok, err = builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, &Type{Id: int32(types.T_uint64)})
+			if err != nil {
+				return nil, false, err
+			}
 		}
 		if !ok {
 			return nil, false, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven SET bitmap projection")
+		}
+		if isSetPlanType(&targetType) {
+			bitmap.Typ.Enumvalues = setSourceType.Enumvalues
+			bitmap.Typ.EnumEncoding = setSourceType.EnumEncoding
+			bitmap.Typ.EnumCollation = setSourceType.EnumCollation
 		}
 		return bitmap, false, nil
 	}
@@ -1218,6 +1267,58 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		return quoted, err == nil, err
 	}
 	return expr, false, nil
+}
+
+func (builder *QueryBuilder) isGroupedSetProjection(expr *Expr) bool {
+	// Reconstruct only after grouping or set equality: adding a hidden bitmap
+	// before either boundary could change which rows are considered equal.
+	grouped := func(value *Expr) bool {
+		value = unwrapSpecialDisplayWidening(value)
+		if isNullLiteralExpr(value) {
+			return true
+		}
+		col := value.GetCol()
+		if col == nil {
+			return false
+		}
+		nodeID, ok := builder.tag2NodeID[col.RelPos]
+		if !ok || nodeID < 0 || int(nodeID) >= len(builder.ctxByNode) {
+			return false
+		}
+		ctx := builder.ctxByNode[nodeID]
+		if ctx != nil && ctx.groupTag == col.RelPos && col.ColPos >= 0 && int(col.ColPos) < len(ctx.groups) {
+			return true
+		}
+		if ctx == nil || ctx.projectTag != col.RelPos || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+			return false
+		}
+		groupCol := ctx.projects[col.ColPos].GetCol()
+		return groupCol != nil && groupCol.RelPos == ctx.groupTag && groupCol.ColPos >= 0 && int(groupCol.ColPos) < len(ctx.groups)
+	}
+	return builder.projectedExprMatches(expr, grouped, true, nil, nil)
+}
+
+// Use the bound projection's resolved type. The inputs of a set operation can
+// have a SET domain even when the output is an ordinary string.
+func (builder *QueryBuilder) projectedSetStorageType(expr *Expr) *plan.Type {
+	col := expr.GetCol()
+	if col == nil {
+		return nil
+	}
+	nodeID, ok := builder.tag2NodeID[col.RelPos]
+	if !ok || nodeID < 0 || int(nodeID) >= len(builder.ctxByNode) {
+		return nil
+	}
+	ctx := builder.ctxByNode[nodeID]
+	// DISTINCT, ORDER BY, or LIMIT can add a result projection under a new
+	// tag while retaining the same visible column positions and types.
+	if ctx == nil || (ctx.projectTag != col.RelPos && ctx.resultTag != col.RelPos) {
+		return nil
+	}
+	if typ := ctx.mysqlSpecialOrderTypeForProject(col.ColPos); isSetPlanType(typ) {
+		return typ
+	}
+	return nil
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
@@ -1296,11 +1397,11 @@ func (builder *QueryBuilder) projectedExprAtNodeMatches(
 	return builder.projectedExprMatches(node.ProjectList[colPos], matches, requireAllSetInputs, acceptNode, visited)
 }
 
-// distinctInputNodes identifies projections whose complete output becomes a
-// DISTINCT key. Adding a hidden storage column there changes the query's rows.
-// DISTINCT has no binding tag, so following column references alone skips it.
-func (builder *QueryBuilder) distinctInputNodes(rootID int32) map[int32]struct{} {
-	inputs := make(map[int32]struct{})
+// specialStorageEqualityBoundaries identifies nodes where adding a hidden
+// value can change row equality. Set operations are boundaries for SET display
+// values when their bitmap cannot be recovered uniquely from the label.
+func (builder *QueryBuilder) specialStorageEqualityBoundaries(rootID int32, includeSetOperations bool) map[int32]struct{} {
+	boundaries := make(map[int32]struct{})
 	seen := make(map[int32]struct{})
 	pending := []int32{rootID}
 	for len(pending) > 0 {
@@ -1316,7 +1417,13 @@ func (builder *QueryBuilder) distinctInputNodes(rootID int32) map[int32]struct{}
 		seen[nodeID] = struct{}{}
 		node := builder.qry.Nodes[nodeID]
 		if node.NodeType == plan.Node_DISTINCT && len(node.Children) == 1 {
-			inputs[node.Children[0]] = struct{}{}
+			boundaries[node.Children[0]] = struct{}{}
+		}
+		if includeSetOperations {
+			switch node.NodeType {
+			case plan.Node_UNION, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+				boundaries[nodeID] = struct{}{}
+			}
 		}
 		pending = append(pending, node.Children...)
 		for _, step := range node.SourceStep {
@@ -1325,41 +1432,23 @@ func (builder *QueryBuilder) distinctInputNodes(rootID int32) map[int32]struct{}
 			}
 		}
 	}
-	return inputs
+	return boundaries
 }
 
-type distinctSpecialStorage struct {
-	inputs   map[int32]struct{}
+type specialStorageBoundary struct {
+	nodes    map[int32]struct{}
 	enumType *plan.Type
-	setTypes map[[2]int32]*plan.Type
+	setType  *plan.Type
 }
 
-func (builder *QueryBuilder) projectedSetTypeAtNode(nodeID, colPos int32) (*plan.Type, bool) {
-	var setType *plan.Type
-	isCompatibleSet := func(display *Expr) bool {
-		if !isSetDisplayValueExpr(display) {
-			return false
-		}
-		typ := &display.GetF().Args[1].Typ
-		if setType == nil {
-			setType = typ
-			return true
-		}
-		return sameTypeMemberDomain(setType, typ)
-	}
-	ok := builder.projectedExprAtNodeMatches(nodeID, colPos, isCompatibleSet, true, nil, nil)
-	return setType, ok && setType != nil
-}
-
-// canonicalValue recovers storage from a visible DISTINCT output without
-// introducing that storage as an extra grouping key.
-func (boundary *distinctSpecialStorage) canonicalValue(builder *QueryBuilder, expr *Expr, nodeID, colPos int32) (*Expr, error) {
+// canonicalValue recovers storage from a visible equality-boundary output
+// without introducing that storage as an extra grouping key.
+func (boundary *specialStorageBoundary) canonicalValue(builder *QueryBuilder, expr *Expr) (*Expr, error) {
 	if boundary.enumType == nil {
-		setType := boundary.setTypes[[2]int32{nodeID, colPos}]
-		if setType == nil {
-			return nil, moerr.NewInternalError(builder.GetContext(), "missing SET domain for DISTINCT output")
+		if boundary.setType == nil {
+			return nil, moerr.NewInternalError(builder.GetContext(), "missing SET domain for equality output")
 		}
-		value, err := funcCastForSetType(builder.GetContext(), DeepCopyExpr(expr), *setType)
+		value, err := funcCastForSetType(builder.GetContext(), DeepCopyExpr(expr), *boundary.setType)
 		if err != nil {
 			return nil, err
 		}
@@ -1401,7 +1490,7 @@ func unwrapSpecialDisplayWidening(expr *Expr) *Expr {
 func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 	expr *Expr,
 	visited map[[2]int32]struct{},
-	boundary *distinctSpecialStorage,
+	boundary *specialStorageBoundary,
 	nullType *plan.Type,
 ) (*Expr, bool, error) {
 	if nullType != nil {
@@ -1425,8 +1514,8 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 		return expr, false, nil
 	}
 	if boundary != nil {
-		if _, isDistinctInput := boundary.inputs[nodeID]; isDistinctInput {
-			value, err := boundary.canonicalValue(builder, expr, nodeID, col.ColPos)
+		if _, isBoundary := boundary.nodes[nodeID]; isBoundary {
+			value, err := boundary.canonicalValue(builder, expr)
 			return value, err == nil, err
 		}
 	}
@@ -1436,7 +1525,7 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 	nodeID, colPos, outputTag int32,
 	visited map[[2]int32]struct{},
-	boundary *distinctSpecialStorage,
+	boundary *specialStorageBoundary,
 	nullType *plan.Type,
 ) (*Expr, bool, error) {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
@@ -1448,9 +1537,9 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 		return nil, false, nil
 	}
 	if boundary != nil {
-		if _, isDistinctInput := boundary.inputs[nodeID]; isDistinctInput {
-			// A caller needs a projection above DISTINCT to hold the converted
-			// value; never add a hidden column to the DISTINCT input itself.
+		if _, isBoundary := boundary.nodes[nodeID]; isBoundary {
+			// Conversion needs a projection above the equality boundary; a
+			// hidden column inside it would change the grouped rows.
 			return nil, false, nil
 		}
 	}
@@ -1484,6 +1573,29 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 			child := builder.qry.Nodes[childID]
 			if len(child.BindingTags) == 0 {
 				return nil, false, nil
+			}
+			if boundary != nil {
+				if _, atBoundary := boundary.nodes[childID]; atBoundary {
+					// Reconstruct the value in a projection above the equality
+					// operation, never as another input to its equality key.
+					childTag := child.BindingTags[0]
+					projectTag := builder.genNewBindTag()
+					projects := make([]*Expr, len(child.ProjectList))
+					for pos, project := range child.ProjectList {
+						projects[pos] = GetColExpr(project.Typ, childTag, int32(pos))
+					}
+					childID = builder.appendNode(&plan.Node{
+						NodeType: plan.Node_PROJECT, Children: []int32{childID},
+						BindingTags: []int32{projectTag}, ProjectList: projects,
+					}, nil)
+					node.Children[i] = childID
+					if i == 0 {
+						for _, project := range node.ProjectList {
+							replaceColRefTag(project, childTag, projectTag)
+						}
+					}
+					child = builder.qry.Nodes[childID]
+				}
 			}
 			storage, found, err := builder.materializeProjectedMySQLSpecialStorageAtNode(childID, colPos, child.BindingTags[0], visited, boundary, nullType)
 			if err != nil {
@@ -1778,7 +1890,7 @@ func buildValueScan(
 			binder.builder = builder
 			for _, r := range slt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
-					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(builder.GetContext(), nv, col.Typ)
+					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
 					if err != nil {
 						return err
 					}

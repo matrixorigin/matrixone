@@ -65,6 +65,9 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 
 	increaseRefCntForExprList(node.ProjectList, 1, colRefCnt)
 	increaseRefCntForExprList(node.OnList, 1, colRefCnt)
+	if node.SingleJoinDistinctKey != nil {
+		increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
+	}
 	increaseRefCntForExprList(node.FilterList, 1, colRefCnt)
 	increaseRefCntForExprList(node.GroupBy, 1, colRefCnt)
 	increaseRefCntForExprList(node.AggList, 1, colRefCnt)
@@ -120,7 +123,12 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 		}
 
 		origRightID := node.Children[1]
-		newChildID, childProjMap = builder.removeSimpleProjections(node.Children[1], plan.Node_JOIN, rightFlag, colRefCnt)
+		rightParentType := plan.Node_JOIN
+		if node.SingleJoinDistinctKey != nil {
+			// The executor reads the key as a column of the build input.
+			rightParentType = plan.Node_UNKNOWN
+		}
+		newChildID, childProjMap = builder.removeSimpleProjections(origRightID, rightParentType, rightFlag, colRefCnt)
 		// When OldColCaptureList is set, the build-side (right child) PROJECT
 		// contains NULL placeholder slots that the DEDUP JOIN writes captured
 		// values into at runtime. Removing this PROJECT would lose those
@@ -367,6 +375,7 @@ func replaceColumnsForNode(node *plan.Node, projMap map[[2]int32]*plan.Expr) {
 	replaceODKUSourceColumns(node.PreInsertUkCtx.GetOdkuActions(), projMap)
 	replaceColumnsForExprList(node.ProjectList, projMap)
 	replaceColumnsForExprList(node.OnList, projMap)
+	node.SingleJoinDistinctKey = replaceColumnsForExpr(node.SingleJoinDistinctKey, projMap)
 	replaceColumnsForExprList(node.FilterList, projMap)
 	replaceColumnsForExprList(node.GroupBy, projMap)
 	replaceColumnsForExprList(node.AggList, projMap)
@@ -993,11 +1002,34 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 		return nil
 	}
 
+	groups, hashKeys, err := builder.distinctGroupKeys(project)
+	if err != nil {
+		return err
+	}
+	node.NodeType = plan.Node_AGG
+	node.GroupBy = groups
+	node.GroupByHashKey = hashKeys
+	if len(hashKeys) > 0 {
+		node.ProjectList = make([]*plan.Expr, len(project.ProjectList))
+		for i, expr := range project.ProjectList {
+			node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
+		}
+	}
+	node.BindingTags = project.BindingTags
+	node.BindingTags = append(node.BindingTags, builder.genNewBindTag())
+	node.Children[0] = project.Children[0]
+	node.SpillMem = builder.aggSpillMem
+	return nil
+}
+
+// distinctGroupKeys supplies both DISTINCT aggregation and consumers of its
+// physical equality. Raw ENUM shadows refer to the same logical group.
+func (builder *QueryBuilder) distinctGroupKeys(project *plan.Node) ([]*Expr, []int32, error) {
 	var physical []*plan.Expr
 	for i, expr := range project.ProjectList {
 		key, ok, err := PhysicalEqualityKey(builder.GetContext(), expr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if ok && key != expr {
 			if physical == nil {
@@ -1022,28 +1054,7 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 		}
 	}
 	groups := project.ProjectList
-	var hashKeys []int32
-	if physical != nil {
-		var err error
-		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
-		if err != nil {
-			return err
-		}
-	}
-	node.NodeType = plan.Node_AGG
-	node.GroupBy = groups
-	node.GroupByHashKey = hashKeys
-	if len(hashKeys) > 0 {
-		node.ProjectList = make([]*plan.Expr, len(project.ProjectList))
-		for i, expr := range project.ProjectList {
-			node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
-		}
-	}
-	node.BindingTags = project.BindingTags
-	node.BindingTags = append(node.BindingTags, builder.genNewBindTag())
-	node.Children[0] = project.Children[0]
-	node.SpillMem = builder.aggSpillMem
-	return nil
+	return CompactPhysicalGroupKeys(groups, physical)
 }
 
 // reuse removeSimpleProjections to delete this plan node

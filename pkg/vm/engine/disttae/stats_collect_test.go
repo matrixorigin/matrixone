@@ -15,17 +15,123 @@
 package disttae
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
+
+func TestCollectTableStatsStringHistogramCoverage(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	const lowRows, highRows = 8000, 96000
+	key := func(row int) []byte { return fmt.Appendf(nil, "%08x", 0x41000012+64*row) }
+	writeObject := func(t *testing.T, segment *objectio.Segmentid, number uint16, rows int, lowNDV bool) objectio.ObjectStats {
+		t.Helper()
+		w := ioutil.ConstructWriterWithSegmentID(segment, number, 0, []uint16{0}, 0, false, false, fs, nil)
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+		defer b.Clean(mp)
+		for offset := 0; offset < rows; offset += objectio.BlockMaxRows {
+			n := min(objectio.BlockMaxRows, rows-offset)
+			for i := range n {
+				row := offset + i
+				if lowNDV {
+					row = (row / (lowRows / 2)) * (highRows - 1)
+				}
+				require.NoError(t, vector.AppendBytes(b.Vecs[0], key(row), false, mp))
+			}
+			b.SetRowCount(n)
+			_, err := w.WriteBatch(b)
+			require.NoError(t, err)
+			b.CleanOnlyData()
+		}
+		_, _, err := w.Sync(ctx)
+		require.NoError(t, err)
+		stats := w.GetObjectStats()
+		loc := stats.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		require.NoError(t, err)
+		ndv := meta.MustDataMeta().MustGetColumn(0).Ndv()
+		if lowNDV {
+			require.EqualValues(t, 2, ndv)
+		} else {
+			require.GreaterOrEqual(t, ndv, uint32(plan2.ShuffleThreshHoldOfNDV))
+		}
+		return stats
+	}
+
+	for _, tc := range []struct {
+		name       string
+		lowOrdinal uint16
+		wantRows   int64
+		wantExact  bool
+	}{
+		{name: "late initialization", lowOrdinal: 0, wantRows: highRows},
+		{name: "immediate initialization", lowOrdinal: 1, wantRows: lowRows + highRows, wantExact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The synchronous collector visits object names in order.
+			segment := objectio.NewSegmentid()
+			low := writeObject(t, segment, tc.lowOrdinal, lowRows, true)
+			high := writeObject(t, segment, 1-tc.lowOrdinal, highRows, false)
+			state := logtailreplay.NewPartitionState("", true, 1, false)
+			ts := types.BuildTS(1, 0)
+			for _, obj := range []objectio.ObjectStats{low, high} {
+				require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: obj, CreateTime: ts}, false))
+			}
+			req := &updateStatsRequest{
+				statsInfo: plan2.NewStatsInfo(),
+				tableDef: &plan.TableDef{
+					Name: "t",
+					Cols: []*plan.ColDef{
+						{Name: "k", Typ: plan.Type{Id: int32(types.T_varchar)}},
+						{Name: "rowid", Typ: plan.Type{Id: int32(types.T_Rowid)}},
+					},
+				},
+				partitionState:  state,
+				fs:              fs,
+				ts:              ts,
+				approxObjectNum: 2,
+				samplingMode:    "full",
+			}
+			_, err := CollectAndCalculateStats(ctx, req, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, lowRows+highRows, req.statsInfo.TableCnt)
+			r := req.statsInfo.ShuffleRangeMap["k"]
+			require.NotNil(t, r)
+			require.Equal(t, tc.wantRows, r.Sz)
+			require.Len(t, r.Result, statsinfo.DefaultEvalSize-1)
+			if tc.wantExact {
+				require.Len(t, r.StringResult, statsinfo.DefaultEvalSize-1)
+			} else {
+				require.Zero(t, len(r.StringResult), "an incomplete histogram must use the legacy result")
+			}
+		})
+	}
+}
 
 // TestCollectTableStats_ShuffleRanges_DynamicCreation tests that ShuffleRanges
 // can be created dynamically in subsequent objects even if the first object

@@ -907,6 +907,11 @@ func writeRestoreScript(
 
 		omitForeignKeys := restoreOrder.cyclicFKTables[table.TableID]
 		dumpData := dumpDataByTable[table.TableID]
+		if !includeLoad && restoreHasLegacySet(dumpData) {
+			if _, err := fmt.Fprintln(&script, "-- Legacy SET collation requires explicit offline conversion; this DDL uses the target collation."); err != nil {
+				return "", err
+			}
+		}
 		ddl, err := restoreCreateTableDDLWithOptions(ctx, reader, table, dumpData, snapshotTS, restoreCreateTableDDLOptions{
 			omitForeignKeys: omitForeignKeys,
 		})
@@ -944,7 +949,8 @@ func writeRestoreScript(
 			return "", err
 		}
 		if shouldWriteLoadData(includeLoad, table) {
-			if _, err := fmt.Fprintf(&script, "\n%s\n", loadPathResolver.loadDataSource(csvRoot, table, restoreHasEnum(dumpData))); err != nil {
+			enumOrdinals, setBitmaps := restoreStoredValues(dumpData)
+			if _, err := fmt.Fprintf(&script, "\n%s\n", loadPathResolver.loadDataSource(csvRoot, table, enumOrdinals, setBitmaps)); err != nil {
 				return "", err
 			}
 			if _, err := fmt.Fprintf(&script, "INTO TABLE %s\n", quoteSQLIdent(table.TableName)); err != nil {
@@ -1508,20 +1514,39 @@ func validateRestoreLoadData(includeLoad bool, table checkpointtool.TableCatalog
 		if strings.EqualFold(strings.TrimSpace(col.SQLType), "enum") && col.EnumCollation == types.EnumCollationLegacy {
 			return fmt.Errorf("restore script table %d (%s.%s): legacy ENUM column %q requires physical restore or an explicit conversion; use --no-load for DDL only", table.TableID, table.DatabaseName, table.TableName, col.Name)
 		}
+		if checkpointSetColumn(col) && col.EnumCollation == types.EnumCollationLegacy {
+			return fmt.Errorf("restore script table %d (%s.%s): legacy SET column %q requires physical restore or an explicit offline conversion; use --no-load for DDL only", table.TableID, table.DatabaseName, table.TableName, col.Name)
+		}
 	}
 	return nil
 }
 
-func restoreHasEnum(data *checkpointtool.TableDumpData) bool {
+func checkpointSetColumn(col checkpointtool.TableColumn) bool {
+	sqlType := strings.TrimSpace(col.SQLType)
+	return strings.EqualFold(sqlType, "set") ||
+		(strings.EqualFold(sqlType, "bigint unsigned") && (col.EnumValues != "" || col.EnumCollation != types.EnumCollationLegacy))
+}
+
+func restoreHasLegacySet(data *checkpointtool.TableDumpData) bool {
 	if data == nil || data.Schema == nil {
 		return false
 	}
 	for _, col := range data.Schema.Columns {
-		if strings.EqualFold(strings.TrimSpace(col.SQLType), "enum") {
+		if checkpointSetColumn(col) && col.EnumCollation == types.EnumCollationLegacy {
 			return true
 		}
 	}
 	return false
+}
+
+func restoreStoredValues(data *checkpointtool.TableDumpData) (enumOrdinals, setBitmaps bool) {
+	if data != nil && data.Schema != nil {
+		for _, col := range data.Schema.Columns {
+			enumOrdinals = enumOrdinals || strings.EqualFold(strings.TrimSpace(col.SQLType), "enum")
+			setBitmaps = setBitmaps || checkpointSetColumn(col)
+		}
+	}
+	return
 }
 
 func shouldWriteLoadData(includeLoad bool, table checkpointtool.TableCatalogEntry) bool {
@@ -2374,7 +2399,7 @@ func newLoadDataPathResolver(storage toolfs.StorageOptions) (loadDataPathResolve
 	return loadDataPathResolver{s3Args: args, s3Backend: backend}, nil
 }
 
-func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointtool.TableCatalogEntry, enumOrdinals bool) string {
+func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointtool.TableCatalogEntry, enumOrdinals, setBitmaps bool) string {
 	csvPath := tableCSVPath(outputDir, table)
 	if r.s3Args.Bucket == "" {
 		if r.localRoot != "" {
@@ -2383,8 +2408,10 @@ func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointt
 		if absPath, err := filepath.Abs(csvPath); err == nil {
 			csvPath = absPath
 		}
-		if enumOrdinals {
-			return "LOAD DATA INFILE {" + formatLoadDataOptions([]string{"filepath", csvPath, tree.EnumOrdinalOption, "true"}) + "}"
+		if enumOrdinals || setBitmaps {
+			options := []string{"filepath", csvPath}
+			options = appendRestoreStoredOptions(options, enumOrdinals, setBitmaps)
+			return "LOAD DATA INFILE {" + formatLoadDataOptions(options) + "}"
 		}
 		return "LOAD DATA INFILE " + quoteSQLString(csvPath)
 	}
@@ -2393,9 +2420,7 @@ func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointt
 		"bucket", r.s3Args.Bucket,
 		"filepath", outputS3ObjectKey(r.s3Args.KeyPrefix, csvPath),
 	}
-	if enumOrdinals {
-		options = append(options, tree.EnumOrdinalOption, "true")
-	}
+	options = appendRestoreStoredOptions(options, enumOrdinals, setBitmaps)
 	if r.s3Args.Endpoint != "" {
 		options = append(options, "endpoint", r.s3Args.Endpoint)
 	}
@@ -2418,6 +2443,16 @@ func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointt
 		options = append(options, "provider", "minio")
 	}
 	return "LOAD DATA URL s3option{" + formatLoadDataOptions(options) + "}"
+}
+
+func appendRestoreStoredOptions(options []string, enumOrdinals, setBitmaps bool) []string {
+	if enumOrdinals {
+		options = append(options, tree.EnumOrdinalOption, "true")
+	}
+	if setBitmaps {
+		options = append(options, tree.SetBitmapOption, "true")
+	}
+	return options
 }
 
 func outputS3ObjectKey(keyPrefix string, csvPath string) string {

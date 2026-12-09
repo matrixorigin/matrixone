@@ -138,7 +138,16 @@ select cast(s as unsigned) from (select distinct s from distinct_mixed_src) q;
 insert into distinct_mixed_dst select distinct e,s from distinct_mixed_src;
 select e+0,s from distinct_mixed_dst order by e+0,s;
 truncate table distinct_mixed_dst;
+-- Two concrete SET branches yield text; an empty label is not a bigint.
 insert into distinct_mixed_dst select e,s from (select distinct e,s from distinct_mixed_src union all select e,s from distinct_mixed_src) q;
+select count(*) from distinct_mixed_dst;
+-- Recover each bitmap after DISTINCT, but before the set operation changes type.
+insert into distinct_mixed_dst
+select e,s from (
+    select e,cast(s as unsigned) as s from (select distinct e,s from distinct_mixed_src) d
+    union all
+    select e,cast(s as unsigned) from distinct_mixed_src
+) q;
 select e+0,s from distinct_mixed_dst order by e+0,s;
 
 -- With incompatible SET domains, use the visible value after DISTINCT.

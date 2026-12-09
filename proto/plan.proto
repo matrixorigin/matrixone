@@ -43,7 +43,7 @@ message Type {
   // SQL coercibility uses ranks 0 to 6, including zero for explicit COLLATE.
   // Keep the wire representation shared with main.
   uint32 collation_coercibility = 10;
-  // ENUM member-assignment identity; zero retains legacy lookup.
+  // ENUM/SET member-assignment identity; zero retains released lookup.
   uint32 enum_collation = 15;
 }
 
@@ -541,6 +541,8 @@ message HashMapStats {
   ShuffleMethod shuffleMethod = 9;
   int64 nullcnt = 10;
   repeated double ranges = 11;
+  // Exact eight-byte string prefixes. Older plans use ranges for strings.
+  repeated fixed64 stringRanges = 12;
 }
 
 message Stats {
@@ -1040,6 +1042,9 @@ message Node {
 
   UpdateUniqueCtx update_unique_ctx = 98;
   UpdateCountCtx update_count_ctx = 99;
+
+  // SINGLE JOIN only. Compare keys of matching right rows for scalar DISTINCT.
+  Expr single_join_distinct_key = 100;
 
   // Field 79 is the optimizer-only filter marker on main.
   reserved 79;

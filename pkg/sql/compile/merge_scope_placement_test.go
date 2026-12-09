@@ -114,6 +114,52 @@ func TestNewMergeScopePreservesIndependentRemoteInputs(t *testing.T) {
 		"independent remote pipelines should not pay for an extra per-CN merge")
 }
 
+func TestCompileStepsKeepsResultOnCoordinator(t *testing.T) {
+	local := engine.Node{Id: "cn-local", Addr: "cn-local:6001", Mcpu: 1}
+	remote := engine.Node{Id: "cn-remote", Addr: "cn-remote:6001", Mcpu: 1}
+	for _, tc := range []struct {
+		name      string
+		producer  engine.Node
+		wantMerge bool
+	}{
+		{name: "local", producer: local},
+		{name: "remote", producer: remote, wantMerge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, engine.Nodes{local, remote})
+			input := newScope(Remote)
+			input.NodeInfo = tc.producer
+			input.Proc = c.proc.NewNoContextChildProc(0)
+			input.setRootOperator(merge.NewArgument())
+			var result []*Scope
+			t.Cleanup(func() {
+				if len(result) == 0 {
+					input.release()
+					return
+				}
+				for _, scope := range result {
+					scope.release()
+				}
+			})
+			query := &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{{NodeType: plan.Node_TABLE_SCAN}}}
+			var err error
+			result, err = c.compileSteps(query, []*Scope{input}, 0)
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.True(t, result[0].ipAddrMatch(c.addr))
+			require.Equal(t, vm.Output, result[0].RootOp.OpType())
+			if tc.wantMerge {
+				require.NotSame(t, input, result[0])
+				require.Len(t, result[0].PreScopes, 1)
+				require.Same(t, input, result[0].PreScopes[0])
+				require.Equal(t, vm.Connector, input.RootOp.OpType())
+			} else {
+				require.Same(t, input, result[0])
+			}
+		})
+	}
+}
+
 func TestCompileWindowKeepsDistributedShuffleJoinTreesStandalone(t *testing.T) {
 	const dop = int32(2)
 	nodes := engine.Nodes{

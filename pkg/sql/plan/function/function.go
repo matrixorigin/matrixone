@@ -302,7 +302,7 @@ func GetAggFunctionNameByID(overloadID int64) string {
 // sql select c1+1, abs(c2), cast(c3 as varchar(10)) from t1 where c1=c3;
 // we can deduce that c1+1, cast c3 and c1=c3 is notNullable, abs(c2) is nullable.
 func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
-	fid, _ := DecodeOverloadID(overloadID)
+	fid, _ := DecodeOverloadID(overloadID & DistinctMask)
 	switch fid {
 	case DIV, INTEGER_DIV, MOD:
 		// A zero divisor produces NULL even when both operands are NOT NULL.
@@ -335,6 +335,12 @@ func DeduceNotNullable(overloadID int64, args []*plan.Expr) bool {
 	}
 	if allSupportedFunctions[fid].testFlag(plan.Function_PRODUCE_NO_NULL) {
 		return true
+	}
+	// An aggregate can observe an empty input even when its argument is
+	// non-nullable. Only aggregates with an explicit no-NULL contract above
+	// may propagate a non-null result through that boundary.
+	if allSupportedFunctions[fid].isAggregate() {
+		return false
 	}
 
 	for _, arg := range args {

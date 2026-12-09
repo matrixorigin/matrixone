@@ -7,6 +7,47 @@ create table inner_t(k int, b int, v int, e enum('zero','one','two'));
 insert into outer_t values (1,1),(2,1),(3,1),(4,1),(null,1);
 insert into inner_t values (1,1,1,'one'),(1,1,2,'two'),(1,2,3,'one'),(2,1,2,'two'),(3,1,null,'zero');
 select o.id, exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where o.id=i.k)) as hit from outer_t o order by o.id;
+-- Each UNION operand keeps its own correlation, including an uncorrelated arm.
+select exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.b)) as hit from outer_t o where o.id=4;
+select exists ((select 1 from inner_t i where i.k=o.id) union (select 2 from inner_t i where i.k=1)) as hit from outer_t o where o.id=4;
+select o.id, o.id in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b) as hit from outer_t o order by o.id;
+select 9 not in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b) as hit from outer_t o where o.id=3;
+-- An independent UNION ALL operand preserves SQL UNKNOWN without an outer-row domain.
+select o.id, o.id in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=2) as hit from outer_t o where o.id is not null order by o.id;
+select 9 not in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=3) as hit from outer_t o where o.id=4;
+select (o.id,o.b) not in (select i.k,i.v from inner_t i where i.k=o.id union all select i.k,i.v from inner_t i where i.k=3) as hit from outer_t o where o.id=4;
+-- Eliminating duplicate values must not change quantified comparisons.
+select o.id, o.id in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=2) as hit from outer_t o where o.id is not null order by o.id;
+select (o.id,o.b) not in (select i.k,i.v from inner_t i where i.k=o.id union select i.k,i.v from inner_t i where i.k=3) as hit from outer_t o where o.id=4;
+-- SQL UDF expansion may refer to the same bound subquery more than once.
+create function repeated_membership(a bool) returns int language sql as 'case when $1 then 1 when $1 is null then 2 else 3 end';
+select o.id,repeated_membership(o.id in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=2)) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,if(o.id<3,repeated_membership(o.id not in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=2)),88) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,repeated_membership(o.id in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.b)) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,if(o.id<3,repeated_membership(o.id in (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.b)),88) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,repeated_membership(o.id in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.id)) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,if(o.id<3,repeated_membership(o.id in (select distinct i.v from inner_t i where i.k=o.id)),88) as hit from outer_t o where o.id is not null order by o.id;
+select o.id,repeated_membership(exists ((select 1 from inner_t i where i.k=o.id) union all (select 1 from inner_t i where i.k=999))) as hit from outer_t o where o.id is not null order by o.id;
+drop function repeated_membership(bool);
+-- Empty aggregate branches remain nullable even when their inputs are NOT NULL.
+create table nn_outer(id int primary key, alt int not null);
+create table nn_inner(k int not null, v int not null);
+insert into nn_outer values (1,2);
+insert into nn_inner values (1,7);
+select 9 not in (select min(i.v) from nn_inner i where i.k=o.id union select min(i.v) from nn_inner i where i.k=o.alt) as hit from nn_outer o;
+select count(*) as matched from nn_outer o where 9 not in (select min(i.v) from nn_inner i where i.k=o.id union select min(i.v) from nn_inner i where i.k=o.alt);
+-- Grouped aggregates have no output on empty input; scalar aggregates do.
+select 9 not in (select min(v) from nn_inner where k=999 group by k) as hit;
+select 9 not in (select min(v) from nn_inner where k=999) as hit;
+select 9 not in (select any_value(v) from nn_inner where k=999 group by k) as hit;
+select 9 not in (select any_value(v) from nn_inner where k=999) as hit;
+select count(*) as matched from nn_outer o where 9 not in (select any_value(v) from nn_inner group by k);
+-- A NOT NULL input can become NULL before aggregation or in a set operand.
+select count(*) as matched from nn_outer o where 9 not in (select min(i.v) from nn_outer l left join nn_inner i on i.k=l.alt group by l.id);
+select count(*) as matched from nn_outer o where cast(o.alt as signed) not in (select min(v) from nn_inner group by k);
+select count(*) as matched from nn_outer o where cast(o.alt as signed) not in (select min(i.v) from nn_outer l left join nn_inner i on i.k=l.alt group by l.id);
+select count(*) as matched from (select o.id as k,7 as x from nn_outer o union all select i.k,7 as x from nn_outer o left join nn_inner i on i.k=o.alt union all select o.id,7 from nn_outer o) a where (a.k,a.x) not in (select k,min(v) from nn_inner group by k);
+select count(*) as matched from nn_outer o where 9 not in (select stddev_samp(v) from nn_inner group by k);
 select o.id, o.id in (select i.v from inner_t i where i.k=o.id union select i.k from inner_t i where i.k=o.id) as hit from outer_t o order by o.id;
 select o.id, o.id in (select max(i.v) from inner_t i where i.k=o.id group by i.b union select sum(i.v) from inner_t i where i.k=o.id group by i.b) as hit from outer_t o order by o.id;
 select o.id, o.id in (select count(*) from inner_t i where i.k=o.id group by i.b union all select min(i.v) from inner_t i where i.k=o.id group by i.b) as hit from outer_t o order by o.id;
@@ -24,6 +65,39 @@ select o.id, (select count(distinct i.v) from inner_t i where i.k=o.id union sel
 select o.id, (select count(distinct i.v,i.e)+1 from inner_t i where i.k=o.id union select count(distinct i.v,i.e)+1 from inner_t i where i.k=o.id) as cnt from outer_t o order by o.id;
 select o.id, (select sum(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id is null or o.id>=2 order by o.id;
 select (select sum(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id=1;
+-- An ungrouped aggregate produces a NULL row for an empty input. It must not
+-- disappear when the other UNION operand has a value, in either operand order.
+select (select min(i.v) from inner_t i where i.k=o.id union select min(i.v) from inner_t i where i.k=o.id and i.b=999) as value from outer_t o where o.id=2;
+select (select min(i.v) from inner_t i where i.k=o.id and i.b=999 union select min(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id=2;
+-- UNION ALL retains both aggregate rows even when both results are NULL.
+select (select min(i.v) from inner_t i where i.k=o.id union all select min(i.v) from inner_t i where i.k=o.id) as value from outer_t o where o.id=4;
+-- Empty aggregation, HAVING, conditional demand and existing DISTINCT paths.
+select (select count(*) from (select i.v from inner_t i where i.k=o.id and i.b=999 union all select i.v from inner_t i where i.k=o.b and i.b=999) d having count(*)>0) as cnt from outer_t o where o.id=2;
+select (select count(*) from (select i.v from inner_t i where i.k=o.id and i.b=999 union all select i.v from inner_t i where i.k=o.b and i.b=999) d having count(*)=0) as cnt from outer_t o where o.id=2;
+select (select min(v) from (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.b and i.b=999) d having count(*)=1) as value from outer_t o where o.id=3;
+select (select count(*) from (select distinct i.v from inner_t i where i.k=o.id) d having count(*)>0) as cnt from outer_t o where o.id=4;
+-- @metacmp(true)
+select sum(if(o.id=2,(select min(i.v) from inner_t i where i.k=o.id union select max(i.v) from inner_t i where i.k=o.id),0)) as value from outer_t o;
+select o.id, if(o.id=1,exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.id)),exists ((select 3 from inner_t i where i.k=o.id) union all (select 4 from inner_t i where i.k=o.id))) as hit from outer_t o where o.id in (1,2) order by o.id;
+select o.id, exists (select distinct i.v from inner_t i where i.k<o.id) as hit from outer_t o where o.id in (1,2,3) and exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.id)) order by o.id;
+select (o.id,o.b) in (select i.k,i.b from inner_t i where i.k=o.id union all select i.k,i.b from inner_t i where i.k=o.b) as hit from outer_t o where o.id=2;
+-- An aggregate over a correlated set observes DISTINCT, ALL and empty input.
+select (select count(*) from (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=1;
+select (select count(*) from (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=1;
+select (select count(*) from (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.id) d) as cnt from outer_t o where o.id=4;
+select (select count(*) from (select i.v from inner_t i where i.k=o.id intersect select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=3;
+select (select count(*) from (select i.v from inner_t i where i.k=o.id except select i.v from inner_t i where i.k=o.b) d) as cnt from outer_t o where o.id=3;
+-- Conditional scalar consumers must check cardinality only for selected rows.
+-- @metacmp(true)
+select if(o.id=0,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),99) as value from outer_t o where o.id=3;
+select if(o.id=3,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),99) as value from outer_t o where o.id=3;
+-- @metacmp(true)
+select case when o.id=3 then 99 when o.b=1 then (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b) else 0 end as value from outer_t o where o.id=3;
+select coalesce(o.id,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b)) as value from outer_t o where o.id=3;
+select coalesce(o.id,(select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b)) as value from outer_t o where o.id is null;
+select if(o.id=0,3 in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),false) as hit from outer_t o where o.id=3;
+select if(o.id=3,3 in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),false) as hit from outer_t o where o.id=3;
+select if(o.id=3,9 in (select i.v from inner_t i where i.k=o.id union select i.v from inner_t i where i.k=o.b),false) as hit from outer_t o where o.id=3;
 prepare p from 'select o.id, o.id in (select ? from inner_t i where i.k=o.id union select ? from inner_t i where i.k=o.id) as hit from outer_t o order by o.id';
 set @enum_correlated_p1=1;
 set @enum_correlated_p2=2;
@@ -34,6 +108,9 @@ create table inner_string(k varchar(20), v int);
 insert into outer_string values ('a',1),('b',2),('c',3),(null,4);
 insert into inner_string values ('a',1),('a',2),('b',2),('c',null),(null,4);
 select o.k, o.v in (select max(i.v) from inner_string i where i.k=o.k group by i.k union select min(i.v) from inner_string i where o.k=i.k group by i.k) as hit from outer_string o order by o.v;
+-- Identical repeatable input filters keep the existing common-key path.
+select (select min(i.v) from inner_string i where i.k=o.k and length(i.k)>0 union select max(i.v) from inner_string i where i.k=o.k and length(i.k)>0) as value from outer_string o where o.v=2;
+select (select min(i.v) from inner_string i where i.k=o.k and i.v>0 and i.v<10 union select max(i.v) from inner_string i where i.k=o.k and i.v<10 and i.v>0) as value from outer_string o where o.v=2;
 select n from (select v+1 as n from inner_t where k<=2 union select v+1 as n from inner_t where k<=2) q order by n;
 select k,v from (select k,v from inner_t where b=1 union select k,v from inner_t where b=1) q order by k,v;
 prepare p from 'select k from inner_t where k=? union select k from inner_t where k=? order by k';
@@ -41,6 +118,91 @@ set @enum_union_p1=1;
 set @enum_union_p2=2;
 execute p using @enum_union_p1,@enum_union_p2;
 deallocate prepare p;
+-- Independent scan copies keep index hints; a failing scalar DML remains atomic.
+create table hint_outer(id int primary key, alt int not null, bucket int not null, unique key ix_pick(bucket));
+insert into hint_outer values (1,2,20);
+select o.id,(select count(*) from (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.alt) d) as n from hint_outer as o force index(ix_pick) where o.bucket=20;
+select o.id,(select count(*) from (select i.v from inner_t i where i.k=o.id union all select i.v from inner_t i where i.k=o.alt) d) as n from hint_outer as o ignore index(ix_pick) where o.bucket=20;
+create table rollback_dml(id int primary key, hits int);
+insert into rollback_dml values (1,2);
+update rollback_dml set hits=(select i.v from inner_t i where i.k=rollback_dml.id union all select i.v from inner_t i where i.k=rollback_dml.hits) where id=1;
+select id,hits from rollback_dml;
+-- Correlated set predicates retain their semantics in INSERT, UPDATE and DELETE.
+create table set_dml(id int primary key, hits int);
+insert into set_dml values (1,0),(2,0),(3,0),(4,0),(5,0);
+create table set_inserted(id int);
+insert into set_inserted select o.id from outer_t o where exists ((select 1 from inner_t i where i.k=o.id) union all (select 2 from inner_t i where i.k=o.b));
+select count(*) as cnt from set_inserted;
+update set_dml set hits=hits+1 where exists ((select 1 from inner_t i where i.k=set_dml.id) union all (select 2 from inner_t i where i.k=set_dml.hits));
+select id,hits from set_dml order by id;
+delete from set_dml where exists ((select 1 from inner_t i where i.k=set_dml.id and i.b=999) union all (select 2 from inner_t i where i.k=set_dml.hits));
+select id,hits from set_dml order by id;
+-- Keep the local EXISTS marker below the scalar aggregate.
+insert into set_dml values (1,0);
+update set_dml as dst set hits=(select max(src.v) from inner_t src where exists (select 1 from nn_inner where src.k=dst.id));
+select id,hits from set_dml order by id;
+-- Reject newly admitted paths when physical equality cannot preserve SQL equality.
+create table unsafe_outer(id int primary key, alt int not null, j json not null, f double not null);
+create table unsafe_inner(k int not null, j json not null, f double not null);
+insert into unsafe_outer values (1,2,'1.0',cast('NaN' as double));
+insert into unsafe_inner values (1,'2',cast('NaN' as double)),(2,'1',1);
+select cast('1' as json)=cast('1.0' as json) as eq;
+select cast('NaN' as double)=cast('NaN' as double) as eq;
+-- MARK predicates that cannot use a raw hash key compare JSON values logically.
+select exists ((select 1 from unsafe_inner i where i.j=o.j or i.k<o.id) union all (select 2 from unsafe_inner i where i.k=o.id and i.k<0)) as hit from unsafe_outer o;
+select exists ((select 1 from unsafe_inner i where i.k=o.alt and i.j=o.j) union all (select 1 from unsafe_inner i where i.k=o.alt and i.j=o.j)) as hit from unsafe_outer o;
+select count(*) as matched from unsafe_outer o where not exists ((select 1 from unsafe_inner i where i.k=o.alt and i.j=o.j) union all (select 1 from unsafe_inner i where i.k=o.alt and i.j=o.j));
+select count(*) as matched from unsafe_outer o left join unsafe_inner m on m.k=999 where not exists ((select 1 from unsafe_inner i where i.k=m.k and (i.j=m.j or i.k>0)) union all (select 2 from unsafe_inner i where i.k=m.k and i.k<0));
+select o.j in (select i.j from unsafe_inner i where i.k=o.id union all select i.j from unsafe_inner i where i.k=o.alt) as hit from unsafe_outer o;
+select (select count(*) from (select distinct i.k from unsafe_inner i where i.j=o.j) d) as cnt from unsafe_outer o;
+select (select count(*) from (select distinct i.k from unsafe_inner i where i.f=o.f) d) as cnt from unsafe_outer o;
 create sequence enum_union_seq start with 1;
 select count(*) from (select nextval('enum_union_seq') from inner_t where k<=2 union select nextval('enum_union_seq') from inner_t where k<=2) q;
+-- A correlation below the null-extending side of an outer join cannot be pulled above that join.
+create table join_o(k int);
+insert into join_o values (1),(2);
+create table join_a(v int);
+insert into join_a values (7);
+create table join_i(k int, v int);
+insert into join_i values (2,7);
+-- A right-side null-rejecting filter makes this LEFT JOIN equivalent to INNER JOIN.
+select o.k,exists(select 1 from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where d.v is not null) as hit from join_o o order by o.k;
+select (select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v union all select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where a.v<0) from join_o o;
+-- Correlated IN and NOT IN preserve each UNION arm's key and UNKNOWN result.
+create table membership_o(id int, alt int, probe int);
+insert into membership_o values (1,2,10),(3,4,99),(5,6,99);
+create table membership_i(k int, v int);
+insert into membership_i values (1,10),(2,10),(3,null),(4,5);
+select id,probe in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
+select 7 not in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.id+1) as hit from membership_o o where o.id=3;
+-- Integer arithmetic keys remain wide enough for their original SQL result type.
+create table int_o(id int);
+insert into int_o values (2),(2147483647),(null);
+create table int_i(k int);
+insert into int_i values (3),(102),(-2147483648),(null);
+select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as hit,not exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as miss from int_o o order by o.id;
+-- Folded DISTINCT must deduplicate the result for each correlated input.
+create table scalar_o(id int);
+create table scalar_i(k int,v int,e enum('one','two'));
+create table scalar_aux(id int);
+insert into scalar_o values (0),(2),(3),(4),(null);
+insert into scalar_i values (1,7,'one'),(2,7,'one'),(3,8,'two');
+insert into scalar_aux values (3),(3),(6);
+select o.id,(select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v,(select e from scalar_i i where i.k<o.id union select e from scalar_i i where i.k<o.id) as e from scalar_o o where o.id<=3 order by o.id;
+select (select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id) as v from scalar_o o where o.id=4;
+select a.id,coalesce((select v from scalar_i i where i.k<o.id union select v from scalar_i i where i.k<o.id),-1) as v from scalar_aux a left join scalar_o o on a.id=o.id order by a.id;
+select (select v from scalar_i i where i.k<o.id and i.k<a.id union select v from scalar_i i where i.k<o.id and i.k<a.id) as v from scalar_o o join scalar_aux a on true where o.id=3 and a.id=3;
+select (select v from scalar_i i where i.k<o.id+a.id union select v from scalar_i i where i.k<o.id+a.id) as v from scalar_o o join scalar_aux a on true where o.id=0 and a.id=3;
+insert into scalar_aux values (null);
+select 9 not in (select v from scalar_i i where i.k<o.id and i.k<a.id union all select v from scalar_i i where i.k<o.id and i.k<a.id) as hit from scalar_o o join scalar_aux a on true where o.id=3 and a.id <=> null;
+-- Each UNION arm's grandparent-only predicate gates that arm independently.
+select o.id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists ((select y.e from inner_t y where o.id=3) union (select z.e from inner_t z where o.id=2))) order by o.id;
+-- A deeper outer predicate changes the existence value, including under NOT and OR.
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and not exists (select 1 from inner_t b where b.k=2 and o.id=3)) order by id;
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and (x.v=1 or exists (select 1 from inner_t b where b.k=2 and o.id=3))) order by id;
+-- A branch with an ancestor gate still needs a row of its own.
+select o.id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by o.id;
+select ifnull(o.id,-1) as id from outer_t o where exists (select 1 from inner_t x where x.k=1 and exists (select 1 from inner_t b where b.k=2 and not exists (select y.e from inner_t y where y.k=1 and o.id=3 and x.k=1 union all select z.e from inner_t z where z.k<0 and o.id=2 and x.k=1))) order by id;
 drop database correlated_union_semantics;

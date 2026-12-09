@@ -202,15 +202,20 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 			return
 		}
 		var source *plan.Type
-		if bindCtx != nil {
+		if isEnumPlanType(&expr.Typ) {
+			source = &expr.Typ
+		} else if bindCtx != nil {
 			source = bindCtx.mysqlSpecialNumericTypeForExpr(expr)
 		} else if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 			source = &raw.Typ
 		}
-		candidate, ok := expressionStringCollationForComparison(expr, bindCtx, connection)
+		var candidate stringCollation
+		var ok bool
 		if isEnumPlanType(source) {
 			found = true
 			candidate, ok = stringCollation{identity: source.EnumCollation, rank: 2}, true
+		} else {
+			candidate, ok = expressionStringCollationForComparison(expr, bindCtx, connection)
 		}
 		if !ok {
 			return
@@ -467,7 +472,22 @@ func enumRuntimeParameter(expr *Expr) bool {
 	return expr != nil && (expr.GetP() != nil || expr.GetV() != nil)
 }
 
-func enumParameterOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (*Expr, bool, error) {
+func enumPlainTextLiteral(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || lit.IsBin || lit.Src != nil {
+		return false
+	}
+	if _, ok := lit.Value.(*plan.Literal_Sval); !ok {
+		return false
+	}
+	coll, ok := expressionStringCollation(expr)
+	return !ok || coll.identity != uint32(types.CharsetBinary)
+}
+
+func enumComparisonOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuilder) (*Expr, bool, error) {
 	if isEnumPlanType(&expr.Typ) {
 		return expr, true, nil
 	}
@@ -481,9 +501,9 @@ func enumParameterOrdinal(expr *Expr, bindCtx *BindContext, builder *QueryBuilde
 	return builder.projectedEnumOrdinal(expr, bindCtx.mysqlSpecialNumericTypeForExpr(expr))
 }
 
-// A parameter is transported as text, but its runtime kind determines
-// whether ENUM comparison consumes an ordinal or a displayed label.
-func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder, binary bool) ([]*Expr, bool, error) {
+// A parameter retains its runtime kind; a text literal has a fixed text kind.
+// Both can compare directly with an ordinal without generating collation keys.
+func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder, binary, allowLiteral bool) ([]*Expr, bool, error) {
 	if len(args) != 2 {
 		return nil, false, nil
 	}
@@ -493,10 +513,14 @@ func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Ex
 		return nil, false, nil
 	}
 	for column := range 2 {
-		if !enumRuntimeParameter(args[1-column]) {
+		if args[column] == nil {
 			continue
 		}
-		raw, ok, err := enumParameterOrdinal(args[column], bindCtx, builder)
+		isParameter := enumRuntimeParameter(args[1-column])
+		if !isParameter && (!allowLiteral || !isEnumPlanType(&args[column].Typ) || !enumPlainTextLiteral(args[1-column])) {
+			continue
+		}
+		raw, ok, err := enumComparisonOrdinal(args[column], bindCtx, builder)
 		if err != nil {
 			return nil, false, err
 		}
@@ -504,20 +528,19 @@ func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Ex
 			continue
 		}
 		identity, found := enumComparisonIdentity(args, bindCtx)
-		if !found {
+		if !found || (!isParameter && (binary || identity != types.EnumCollationGeneralCI)) {
 			continue
 		}
 		collationID := int64(identity)
 		if binary {
 			collationID = -1
 		}
-		param := DeepCopyExpr(args[1-column])
-		// Do not insert a cast: the direct parameter vector carries its
-		// runtime numeric and binary metadata.
-		param.Typ.Id = int32(types.T_varchar)
+		value := DeepCopyExpr(args[1-column])
+		// A cast would discard a parameter's runtime numeric and binary kind.
+		value.Typ.Id = int32(types.T_varchar)
 		boundKind := int64(-1)
 		var warningID int64
-		if variable := param.GetV(); variable != nil && variable.ValueKindBound {
+		if variable := value.GetV(); variable != nil && variable.ValueKindBound {
 			boundKind = int64(variable.ValueKind)
 			if builder != nil && builder.isPrepareStatement && !vector.PrepareParamKind(boundKind).IsString() {
 				builder.qry.WarningExpressionCount++
@@ -525,7 +548,7 @@ func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Ex
 			}
 		}
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, "_enum_param_compare", []*Expr{
-			raw, param, makePlan2StringConstExprWithType(raw.Typ.Enumvalues),
+			raw, value, makePlan2StringConstExprWithType(raw.Typ.Enumvalues),
 			makePlan2Int64ConstExprWithType(int64(raw.Typ.EnumEncoding)),
 			makePlan2Int64ConstExprWithType(collationID),
 			makePlan2BoolConstExprWithType(name == "<=>"),
@@ -545,8 +568,25 @@ func rewriteEnumParameterComparison(ctx context.Context, name string, args []*Ex
 }
 
 func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, bindCtx *BindContext, builder *QueryBuilder) ([]*Expr, error) {
-	if result, ok, err := rewriteEnumParameterComparison(ctx, name, args, bindCtx, builder, false); ok || err != nil {
+	if result, ok, err := rewriteEnumValueComparison(ctx, name, args, bindCtx, builder, false, true); ok || err != nil {
 		return result, err
+	}
+	if len(args) == 2 {
+		switch name {
+		case "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "in", "not_in", "like":
+			for i, arg := range args {
+				other := args[1-i]
+				if arg == nil || !isEnumPlanType(&arg.Typ) || !enumTextOperand(other) || enumRuntimeParameter(other) {
+					continue
+				}
+				display, err := makeEnumOrSetDisplayValue(ctx, arg)
+				if err != nil {
+					return nil, err
+				}
+				args = append([]*Expr(nil), args...)
+				args[i] = display
+			}
+		}
 	}
 	if (name == "in" || name == "not_in") && len(args) == 2 {
 		if list := args[1].GetList(); list != nil {
@@ -556,7 +596,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 						// Keep the operands intact; the IN binder expands runtime
 						// parameters into individually typed comparisons.
 						if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct && !isEnumPlanType(&args[0].Typ) {
-							raw, ok, err := enumParameterOrdinal(args[0], bindCtx, builder)
+							raw, ok, err := enumComparisonOrdinal(args[0], bindCtx, builder)
 							if err != nil {
 								return nil, err
 							}

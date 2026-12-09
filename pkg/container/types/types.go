@@ -187,6 +187,8 @@ func (t *Type) MarshalToSizedBuffer(data []byte) (int, error) {
 		if err := ValidateEnumEncoding(t.GetEnumEncoding()); err != nil {
 			return 0, err
 		}
+	}
+	if t.Oid == T_enum || t.Oid == T_uint64 {
 		if err := ValidateEnumCollation(t.GetEnumCollation()); err != nil {
 			return 0, err
 		}
@@ -222,10 +224,13 @@ func (t *Type) Unmarshal(data []byte) error {
 	if len(data) < t.ProtoSize() {
 		return moerr.NewInvalidInputNoCtx("short type encoding")
 	}
-	if T(binary.BigEndian.Uint16(data[0:])) == T_enum {
+	oid := T(binary.BigEndian.Uint16(data[0:]))
+	if oid == T_enum {
 		if err := ValidateEnumEncoding(uint32(binary.BigEndian.Uint16(data[6:]))); err != nil {
 			return err
 		}
+	}
+	if oid == T_enum || oid == T_uint64 {
 		if err := ValidateEnumCollation(uint32(binary.BigEndian.Uint16(data[2:]))); err != nil {
 			return err
 		}

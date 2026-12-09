@@ -46,6 +46,7 @@ func TestEnumMemberEncoding(t *testing.T) {
 		}
 		decoded, err := DecodeEnumMembers(payload, encoding)
 		require.NoError(t, err)
+		require.NoError(t, ValidateEnumMembers(payload, encoding))
 		require.Equal(t, EnumMembers(tc.members), decoded)
 		for i, want := range tc.members {
 			got, err := decoded.Value(Enum(i + 1))
@@ -67,6 +68,7 @@ func TestEnumMemberEncoding(t *testing.T) {
 	require.NoError(t, err)
 	members, err := DecodeEnumMembers(payload, encoding)
 	require.NoError(t, err)
+	require.NoError(t, ValidateEnumMembers(payload, encoding))
 	ordinal, err := members.ParseValue(MaxEnumLen)
 	require.NoError(t, err)
 	require.Equal(t, Enum(MaxEnumLen), ordinal)
@@ -102,14 +104,48 @@ func TestEnumMemberEncodingRejectsMalformed(t *testing.T) {
 	} {
 		_, err := DecodeEnumMembers(payload, 1)
 		require.Error(t, err, "payload=%q", payload)
+		require.Error(t, ValidateEnumMembers(payload, 1), "payload=%q", payload)
 	}
 	for _, encoding := range []uint32{2, 255, 256, ^uint32(0)} {
 		_, err := DecodeEnumMembers("a,b", encoding)
 		require.Error(t, err)
+		require.Error(t, ValidateEnumMembers("a,b", encoding))
 	}
 	members, err := DecodeEnumMembers("2#3:a,b1:c", 0)
 	require.NoError(t, err)
 	require.Equal(t, EnumMembers{"2#3:a", "b1:c"}, members)
+}
+
+func BenchmarkEnumMemberValidation(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{{"small", 8}, {"large", 8192}} {
+		members := make([]string, tc.count)
+		for i := range members {
+			members[i] = "member"
+		}
+		payload, encoding, err := EncodeEnumMembers(members)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name+"/validate", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if err := ValidateEnumMembers(payload, encoding); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/decode", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, err := DecodeEnumMembers(payload, encoding); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 func TestEnumTypeEncodingRoundTrip(t *testing.T) {
@@ -143,6 +179,29 @@ func TestEnumTypeEncodingRoundTrip(t *testing.T) {
 		require.Error(t, decoded.Unmarshal(corrupt))
 		require.Equal(t, before, decoded)
 	}
+}
+
+func TestSetTypeCollationRoundTrip(t *testing.T) {
+	for _, identity := range []uint32{0, EnumCollationUTF8Bin, EnumCollationGeneralCI} {
+		typ := T_uint64.ToType()
+		typ.SetEnumCollation(identity)
+		encoded, err := typ.Marshal()
+		require.NoError(t, err)
+		var decoded Type
+		require.NoError(t, decoded.Unmarshal(encoded))
+		require.Equal(t, typ, decoded)
+		require.Equal(t, typ, DecodeType(EncodeType(&typ)))
+	}
+	typ := T_uint64.ToType()
+	typ.SetEnumCollation(255)
+	_, err := typ.Marshal()
+	require.Error(t, err)
+	valid := T_uint64.ToType()
+	encoded, err := valid.Marshal()
+	require.NoError(t, err)
+	binary.BigEndian.PutUint16(encoded[2:4], 256)
+	var decoded Type
+	require.Error(t, decoded.Unmarshal(encoded))
 }
 
 func FuzzEnumMemberEncoding(f *testing.F) {

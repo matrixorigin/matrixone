@@ -50,6 +50,8 @@ message ShuffleRange {
   double Uniform = 13;
   repeated double Result = 14;
   double SampleRatio = 15;
+  // String histogram boundaries are big-endian, zero-padded eight-byte prefixes.
+  repeated fixed64 StringResult = 17;
 }
 
 message StatsInfo {

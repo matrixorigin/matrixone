@@ -63,3 +63,12 @@ func TestGetEmptyResultKind(t *testing.T) {
 
 	require.Equal(t, EmptyResultUnsupported, GetEmptyResultKind(-1))
 }
+
+func TestNonNullForNonEmptyInput(t *testing.T) {
+	for _, id := range []int64{AggIdOfAny, AggIdOfFirstRow, AggIdOfMin, AggIdOfMax, AggIdOfSum, AggIdOfAvg} {
+		require.True(t, NonNullForNonEmptyInput(id))
+	}
+	// A one-row sample aggregate can still return NULL.
+	require.False(t, NonNullForNonEmptyInput(AggIdOfStdDevSample))
+	require.False(t, NonNullForNonEmptyInput(-1))
+}

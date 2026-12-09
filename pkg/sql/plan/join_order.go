@@ -20,6 +20,8 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -188,30 +190,127 @@ func IsEqualFunc(id int64) bool {
 	return fid == function.EQUAL
 }
 
+func hashJoinEncodingCompatible(left, right *plan.Expr) bool {
+	return left != nil && right != nil && hashEqualityKeySupported(&right.Typ) &&
+		keycodec.ExactRuntimeFilterEncodingForPair(makeTypeByPlan2Type(left.Typ), makeTypeByPlan2Type(right.Typ)) != keycodec.ExactRuntimeFilterUnsupported
+}
+
+// Partition keys must have the same equality as the hash codec. The shared
+// codec also canonicalizes floating-point signed zero. ENUM/SET comparisons
+// may use member or collation semantics and need separate provenance.
+func hashEqualityKeySupported(typ *plan.Type) bool {
+	return typ != nil && types.T(typ.Id) != types.T_enum && !isSetPlanType(typ) &&
+		keycodec.ExactRuntimeFilterEncodingForPair(makeTypeByPlan2Type(*typ), makeTypeByPlan2Type(*typ)) != keycodec.ExactRuntimeFilterUnsupported
+}
+
+// A runtime-filter encoding only guarantees no false negatives. A join key
+// must also exclude false positives, such as equal bit patterns for NaNs.
+func exactHashJoinEquality(left, right *Expr) bool {
+	if left == nil || right == nil || !hashJoinEncodingCompatible(left, right) {
+		return false
+	}
+	if t := types.T(left.Typ.Id); t == types.T_float32 || t == types.T_float64 {
+		return false
+	}
+	if types.T(left.Typ.Id).IsMySQLString() {
+		l, leftOK := expressionStringCollation(left)
+		r, rightOK := expressionStringCollation(right)
+		if !leftOK || !rightOK {
+			return false
+		}
+		id := mergeStringCollation(l, r).identity
+		return id == types.EnumCollationLegacy || id == uint32(types.CharsetBinary)
+	}
+	return true
+}
+
+// markPredicatesNeverUnknown proves that a MARK join cannot produce UNKNOWN.
+// It checks the actual producers, including null extension, and the equality
+// keys before enabling an ANTI join that may use hash equality.
+func (builder *QueryBuilder) markPredicatesNeverUnknown(left, right int32, predicates []*plan.Expr) bool {
+	leftTags, rightTags := make(map[int32]bool), make(map[int32]bool)
+	for _, tag := range builder.enumerateTags(left) {
+		leftTags[tag] = true
+	}
+	for _, tag := range builder.enumerateTags(right) {
+		rightTags[tag] = true
+	}
+	valueNotNull := func(expr *plan.Expr) bool {
+		switch getJoinSide(expr, leftTags, rightTags, 0) {
+		case JoinSideLeft:
+			return builder.exprEffectivelyNotNullableBeforeRemap(expr, left)
+		case JoinSideRight:
+			return builder.exprEffectivelyNotNullableBeforeRemap(expr, right)
+		case JoinSideNone:
+			return exprProvenNotNullableWithColResolver(expr, func(*plan.Expr) bool { return false })
+		default:
+			return false
+		}
+	}
+	for _, pred := range splitPlanConjunctions(predicates) {
+		if pred == nil {
+			return false
+		}
+		fn := pred.GetF()
+		if fn == nil {
+			if !valueNotNull(pred) {
+				return false
+			}
+			continue
+		}
+		if fn.Func == nil {
+			return false
+		}
+		if fn.Func.ObjName == "istrue" && function.ProducesNoNull(fn.Func.Obj) {
+			continue
+		}
+		if !IsEqualFunc(fn.Func.Obj) || len(fn.Args) != 2 ||
+			!exactHashJoinEquality(fn.Args[0], fn.Args[1]) ||
+			!valueNotNull(fn.Args[0]) || !valueNotNull(fn.Args[1]) {
+			return false
+		}
+	}
+	return true
+}
+
 func HasColExpr(expr *plan.Expr, pos int32) int32 {
+	if !collectSingleInput(expr, &pos) {
+		return -1
+	}
+	return pos
+}
+
+// collectSingleInput keeps "no column" distinct from "multiple inputs" while
+// walking an expression. A mixed expression cannot be used as a hash key for
+// one side of a join.
+func collectSingleInput(expr *plan.Expr, pos *int32) bool {
+	if expr == nil {
+		return false
+	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		if pos == -1 {
-			return e.Col.RelPos
+		if e.Col == nil || e.Col.RelPos < 0 {
+			return false
 		}
-		if pos != e.Col.RelPos {
-			return -1
+		if *pos == -1 {
+			*pos = e.Col.RelPos
 		}
-		return pos
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			pos0 := HasColExpr(e.F.Args[i], pos)
-			switch {
-			case pos0 == -1:
-			case pos == -1:
-				pos = pos0
-			case pos != pos0:
-				return -1
+		return *pos == e.Col.RelPos
+	case *plan.Expr_F, *plan.Expr_List:
+		if expr.GetF() == nil && expr.GetList() == nil {
+			return false
+		}
+		for _, arg := range scalarExprChildren(expr) {
+			if !collectSingleInput(arg, pos) {
+				return false
 			}
 		}
-		return pos
+		return true
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
+		*plan.Expr_Vec, *plan.Expr_Max, *plan.Expr_Fold:
+		return true
 	default:
-		return pos
+		return false
 	}
 }
 

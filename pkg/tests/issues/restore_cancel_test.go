@@ -23,13 +23,30 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/frontend"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
 type cancelRestoreExec struct {
 	frontend.BackgroundExec
 	after func(context.Context, string) error
+}
+
+type cancelRestoreFactory func(context.Context, frontend.FeSession, ...*frontend.BackgroundExecOption) frontend.BackgroundExec
+
+var (
+	cancelRestoreBaseFactory   = frontend.NewBackgroundExec
+	activeCancelRestoreFactory atomic.Pointer[cancelRestoreFactory]
+)
+
+// Install the dispatcher before any test server starts. Individual cancellation
+// tests only replace the atomic hook, never the process-global function value.
+func init() {
+	frontend.NewBackgroundExec = func(c context.Context, s frontend.FeSession, o ...*frontend.BackgroundExecOption) frontend.BackgroundExec {
+		if factory := activeCancelRestoreFactory.Load(); factory != nil {
+			return (*factory)(c, s, o...)
+		}
+		return cancelRestoreBaseFactory(c, s, o...)
+	}
 }
 
 func (b *cancelRestoreExec) Exec(ctx context.Context, q string) error {
@@ -50,9 +67,8 @@ func cancelRestoreAtGrantDeletion(t *testing.T, ctx context.Context, sys *sql.DB
 	require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&id))
 	reached, release := make(chan struct{}), make(chan struct{})
 	var fired atomic.Bool
-	original := frontend.NewBackgroundExec
-	stub := gostub.Stub(&frontend.NewBackgroundExec, func(c context.Context, s frontend.FeSession, o ...*frontend.BackgroundExecOption) frontend.BackgroundExec {
-		return &cancelRestoreExec{BackgroundExec: original(c, s, o...), after: func(c context.Context, q string) error {
+	factory := cancelRestoreFactory(func(c context.Context, s frontend.FeSession, o ...*frontend.BackgroundExecOption) frontend.BackgroundExec {
+		return &cancelRestoreExec{BackgroundExec: cancelRestoreBaseFactory(c, s, o...), after: func(c context.Context, q string) error {
 			if q != "delete from mo_catalog.mo_role_privs" || !fired.CompareAndSwap(false, true) {
 				return nil
 			}
@@ -65,14 +81,15 @@ func cancelRestoreAtGrantDeletion(t *testing.T, ctx context.Context, sys *sql.DB
 			}
 		}}
 	})
-	defer stub.Reset()
+	activeCancelRestoreFactory.Store(&factory)
+	defer activeCancelRestoreFactory.Store(nil)
 	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	finished := make(chan struct{})
 	go func() { defer close(finished); _, e := conn.ExecContext(deadline, statement); done <- e }()
-	// Join the request before resetting the shared factory, even if an
-	// assertion fails while its executor is paused at the barrier.
+	// Join the request before clearing the atomic hook, even if an assertion
+	// fails while its executor is paused at the barrier.
 	defer func() {
 		cancel()
 		close(release)
