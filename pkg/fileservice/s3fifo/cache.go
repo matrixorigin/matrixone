@@ -76,6 +76,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"golang.org/x/sys/cpu"
 )
 
 // Value is a value the cache holds a reference to while it is cached.
@@ -134,6 +135,15 @@ type Options[K comparable, V Value] struct {
 	OnRemove func(key K, value V, size int64, seq uint64, reason Reason)
 }
 
+// cachedVictim holds main's last identified victim for lock-free Admits checks.
+// It remains valid while mainEpoch has not changed, the entry has not been hit
+// since it was chosen, and protected stays within its share.
+type cachedVictim[K comparable, V Value] struct {
+	e     *entry[K, V]
+	hash  uint64
+	epoch uint64
+}
+
 // Cache is a W-TinyLFU cache. Its methods are safe for concurrent use.
 type Cache[K comparable, V Value] struct {
 	opts           Options[K, V]
@@ -148,6 +158,12 @@ type Cache[K comparable, V Value] struct {
 	sketch  *sketch
 	seq     atomic.Uint64
 	order   atomic.Uint64
+	_       cpu.CacheLinePad
+	// cachedVictim and mainEpoch allow Admits to avoid taking evictor on every
+	// full-cache miss when main's victim has not changed.
+	cachedVictim atomic.Pointer[cachedVictim[K, V]]
+	mainEpoch    atomic.Uint64
+	_            cpu.CacheLinePad
 	// evictor is held by the goroutine evicting.
 	evictor sync.Mutex
 }
@@ -313,8 +329,23 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	if c.used.Load()+size <= c.mainLimit(capacity) {
 		return true
 	}
+	if cv := c.cachedVictim.Load(); cv != nil &&
+		c.mainEpoch.Load() == cv.epoch &&
+		cv.e.freq.Load() == 0 &&
+		c.protectedBytes.Load() <= c.protectedLimit(capacity) {
+		return c.sketch.estimate(c.opts.Hash(key)) > c.sketch.estimate(cv.hash)
+	}
 	c.evictor.Lock()
 	v, found := c.mainVictim(capacity)
+	if found && c.mainEpoch.Load() == v.epoch {
+		c.cachedVictim.Store(&cachedVictim[K, V]{
+			e:     v.e,
+			hash:  v.e.hash,
+			epoch: v.epoch,
+		})
+	} else {
+		c.cachedVictim.Store(nil)
+	}
 	c.evictor.Unlock()
 	return !found || c.sketch.estimate(c.opts.Hash(key)) > c.sketch.estimate(v.e.hash)
 }
@@ -446,6 +477,9 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 			return
 		}
 		ps.queueByID(q).push(e, c.order.Add(1))
+		if q != inWindow {
+			c.mainEpoch.Add(1)
+		}
 	}()
 	if c.opts.OnInsert != nil {
 		c.opts.OnInsert(e.key, value, size, seq)
@@ -561,6 +595,12 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if from := ps.queueOf(e); from != nil {
 		q = e.queue
 		from.forget(e)
+		if q != inWindow {
+			c.mainEpoch.Add(1)
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
@@ -732,6 +772,7 @@ func (c *Cache[K, V]) moveFront(ps *policyShard[K, V], head uint64, mainLimit in
 	ps.window.pop()
 	e.freq.Store(0)
 	ps.probation.push(e, c.order.Add(1))
+	c.mainEpoch.Add(1)
 	return true, true
 }
 
@@ -758,6 +799,7 @@ type victim[K comparable, V Value] struct {
 	e     *entry[K, V]
 	queue queueID
 	order uint64
+	epoch uint64
 }
 
 // evictOne evicts one value to free need bytes. When need more bytes in the window would take it
@@ -800,6 +842,7 @@ func (c *Cache[K, V]) compete(wps *policyShard[K, V], whead uint64, v victim[K, 
 		wps.window.pop()
 		cand.freq.Store(0)
 		wps.probation.push(cand, c.order.Add(1))
+		c.mainEpoch.Add(1)
 		wps.mu.Unlock()
 		if !found {
 			return removal[K, V]{}, false
@@ -867,15 +910,18 @@ func (c *Cache[K, V]) examine(ps *policyShard[K, V], q queueID, head uint64, dem
 		queue.pop()
 		e.freq.Store(0)
 		ps.protected.push(e, c.order.Add(1))
+		c.mainEpoch.Add(1)
 	case q == inProtected && e.freq.Load() > 0:
 		queue.pop()
 		e.freq.Add(-1)
 		ps.protected.push(e, c.order.Add(1))
+		c.mainEpoch.Add(1)
 	case demote:
 		queue.pop()
 		ps.probation.push(e, c.order.Add(1))
+		c.mainEpoch.Add(1)
 	default:
-		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order}, true
+		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order, epoch: c.mainEpoch.Load()}, true
 	}
 	return v, false
 }
@@ -910,7 +956,14 @@ func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], 
 	delete(ix.index, e.key)
 	ix.removeFromGroup(c.opts.Group, e)
 	if q := ps.queueOf(e); q != nil {
+		fromQ := e.queue
 		q.forget(e)
+		if fromQ != inWindow {
+			c.mainEpoch.Add(1)
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	e.removed = true
 	c.used.Add(-e.size)
