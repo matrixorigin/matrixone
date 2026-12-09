@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -41,10 +43,22 @@ import (
 // - SQL size limits (splits large statements into multiple)
 // - All MatrixOne data types serialization
 type CDCStatementBuilder struct {
-	// Column types (excluding internal columns like __mo_rowid)
+	// Column types of the columns replicated by INSERT/REPLACE statements
+	// (excluding internal columns like __mo_rowid and generated columns,
+	// which the target computes from the replicated base columns).
 	insertColTypes []*types.Type
-	enumColumns    []cdcEnumColumn
-	enumZeroDonor  string
+	// Non-finite FLOAT/DOUBLE are admitted only for MatrixOne non-key
+	// inserts in generated-source mappings. These slots share the projected statement column order.
+	insertAllowNonFinite []bool
+	enumColumns          []cdcEnumColumn
+	enumZeroDonor        string
+
+	// insertColSrcIdx maps each replicated column slot to its vector position
+	// within the user-defined prefix of a source batch. Rows are extracted
+	// through this projection, so generated columns occupy a batch position
+	// but are never decoded: some admissible generated payloads (geometry)
+	// have no extractor case, and their values never reach the SQL anyway.
+	insertColSrcIdx []int
 
 	// Primary key information
 	pkColTypes []*types.Type
@@ -55,6 +69,14 @@ type CDCStatementBuilder struct {
 	insertSuffix []byte
 	deleteStem   []byte
 
+	// Only the MatrixOne upsert path needs a physical float correction.
+	// These positions refer to the projected INSERT row, never the source layout.
+	exactFloatSlots []int
+	exactPKSlots    []int
+	exactColumns    []string
+	exactTable      string
+	exactKeyColumns string
+
 	// SQL size limit
 	maxSQLSize uint64
 }
@@ -64,24 +86,51 @@ type cdcEnumColumn struct {
 	count int
 }
 
+// cdcTargetInsertUsesReplace is shared by guarded admission and the SQL
+// builder so a newly admitted generated target cannot reach a destructive
+// REPLACE path. A fully writable target keeps the original index policy.
+func cdcTargetInsertUsesReplace(tableDef *plan.TableDef, copyColumns []bool) (bool, error) {
+	useReplace := false
+	for i, indexDef := range tableDef.Indexes {
+		if indexDef == nil {
+			return false, moerr.NewInternalErrorNoCtx(fmt.Sprintf("index %d is nil", i))
+		}
+		useReplace = useReplace || indexDef.Unique
+	}
+	if useReplace && slices.Contains(copyColumns, false) {
+		return false, moerr.NewNotSupportedNoCtx("CDC cannot safely replay generated target columns with REPLACE; pre-create an ordinary writable target")
+	}
+	return useReplace, nil
+}
+
 // NewCDCStatementBuilder creates a new SQL statement builder for a specific table
 func NewCDCStatementBuilder(
 	dbName, tableName string,
 	tableDef *plan.TableDef,
 	maxSQLSize uint64,
-	_ bool,
+	isMO bool,
+	contract *CDCTargetGenerationContract,
 ) (*CDCStatementBuilder, error) {
 	if tableDef == nil {
 		return nil, moerr.NewInternalErrorNoCtx("tableDef is required")
 	}
-
+	if contract == nil {
+		return nil, moerr.NewInternalErrorNoCtx("generation contract is required: run the target admission verify first")
+	}
 	b := &CDCStatementBuilder{
 		maxSQLSize: maxSQLSize,
 	}
 	qualifiedTable := quoteSQLIdentifier(dbName) + "." + quoteSQLIdentifier(tableName)
 	insertColNames := make([]string, 0, len(tableDef.Cols))
+	visibleCols := 0
 
-	// Extract column types (excluding internal columns)
+	// Extract column types (excluding internal columns). The admission-captured
+	// generation contract owns the per-column fate: a contract-copied column
+	// is replicated with its source materialized value (an ordinary writable
+	// target, including a source-generated slot whose value the sinker must
+	// keep), while a contract-omitted column is a proven compatible generated
+	// target column computed by the target and never named in INSERT or the
+	// upsert assignments, and its batch vector is never decoded either.
 	for i, col := range tableDef.Cols {
 		if col == nil {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("column %d is nil", i))
@@ -90,6 +139,16 @@ func NewCDCStatementBuilder(
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("column %d has an empty name", i))
 		}
 		if _, ok := catalog.InternalColumns[col.Name]; ok || col.Hidden {
+			continue
+		}
+		srcIdx := visibleCols
+		if srcIdx >= len(contract.Copy) {
+			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf(
+				"generation contract has %d columns for table %q; expected at least %d",
+				len(contract.Copy), tableName, srcIdx+1))
+		}
+		visibleCols++
+		if !contract.Copy[srcIdx] {
 			continue
 		}
 		if types.T(col.Typ.Id) == types.T_enum {
@@ -107,10 +166,14 @@ func NewCDCStatementBuilder(
 			Width: col.Typ.Width,
 			Scale: col.Typ.Scale,
 		})
+		b.insertColSrcIdx = append(b.insertColSrcIdx, srcIdx)
 		insertColNames = append(insertColNames, col.Name)
 	}
-	if len(b.insertColTypes) == 0 {
+	if visibleCols == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("tableDef has no visible columns")
+	}
+	if len(b.insertColTypes) == 0 {
+		return nil, moerr.NewInternalErrorNoCtx("tableDef has no insertable columns: every visible column is generated")
 	}
 	if len(b.enumColumns) > 0 {
 		donor := "__mo_cdc_enum_zero"
@@ -156,17 +219,40 @@ func NewCDCStatementBuilder(
 	}
 	b.isSinglePK = len(pkColNames) == 1
 
-	useReplace := false
-	for i, indexDef := range tableDef.Indexes {
-		if indexDef == nil {
-			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("index %d is nil", i))
+	// Replaying a recomputed primary key through REPLACE is not safe:
+	// its delete side can cascade to target-only children, while ODKU
+	// cannot assign dependencies of the generated key. Fail closed until
+	// a non-destructive upsert contract is supported. A copied generated
+	// source key remains an ordinary writable key on the target.
+	for _, name := range pkColNames {
+		if !slices.Contains(insertColNames, name) {
+			return nil, moerr.NewNotSupportedNoCtxf("CDC cannot safely replay generated target primary key %q; pre-create an ordinary writable primary key", name)
 		}
-		useReplace = useReplace || indexDef.Unique
+	}
+
+	useReplace, err := cdcTargetInsertUsesReplace(tableDef, contract.Copy[:visibleCols])
+	if err != nil {
+		return nil, err
+	}
+	keyColumns := make(map[string]struct{}, len(pkColNames))
+	for _, name := range pkColNames {
+		keyColumns[name] = struct{}{}
+	}
+	for _, indexDef := range tableDef.Indexes {
+		if indexDef.Unique {
+			for _, name := range indexDef.Parts {
+				keyColumns[catalog.ResolveAlias(name)] = struct{}{}
+			}
+		}
 	}
 
 	quotedColumns := make([]string, len(insertColNames))
+	hasGeneratedSource := CDCSourceHasGeneratedColumn(tableDef.Cols)
+	b.insertAllowNonFinite = make([]bool, len(insertColNames))
 	for i, name := range insertColNames {
 		quotedColumns[i] = quoteSQLIdentifier(name)
+		_, isKey := keyColumns[name]
+		b.insertAllowNonFinite[i] = isMO && hasGeneratedSource && !isKey
 	}
 	columnList := " (" + strings.Join(quotedColumns, ",") + ") VALUES "
 	if useReplace {
@@ -175,6 +261,29 @@ func NewCDCStatementBuilder(
 	} else {
 		b.insertStem = []byte("INSERT INTO " + qualifiedTable + columnList)
 		b.insertSuffix = buildUpsertSuffix(insertColNames)
+		if isMO && hasGeneratedSource {
+			for i, typ := range b.insertColTypes {
+				if b.insertAllowNonFinite[i] && typ.Oid.IsFloat() && !typ.Oid.IsLowPrecisionFloat() {
+					b.exactFloatSlots = append(b.exactFloatSlots, i)
+				}
+			}
+			if len(b.exactFloatSlots) != 0 {
+				b.exactTable = qualifiedTable
+				b.exactColumns = quotedColumns
+				b.exactKeyColumns = buildPKColumnList(pkColNames)
+				for _, name := range pkColNames {
+					for i, insertName := range insertColNames {
+						if insertName == name {
+							b.exactPKSlots = append(b.exactPKSlots, i)
+							break
+						}
+					}
+				}
+				if len(b.exactPKSlots) != len(pkColNames) {
+					return nil, moerr.NewInternalErrorNoCtx("CDC upsert lacks a projected primary key")
+				}
+			}
+		}
 	}
 	b.deleteStem = []byte("DELETE FROM " + qualifiedTable + " WHERE " + buildPKColumnList(pkColNames) + " IN (")
 
@@ -314,7 +423,7 @@ func (b *CDCStatementBuilder) BuildInsertSQL(
 	if bat == nil || bat.RowCount() == 0 {
 		return nil, nil
 	}
-	return b.buildInsertSQL(ctx, newBatchRowIterator(bat), fromTs, toTs, strictEnumZero)
+	return b.buildInsertSQL(ctx, newBatchRowIterator(bat, b.insertColSrcIdx), fromTs, toTs, strictEnumZero)
 }
 
 // buildAtomicInsertSQL constructs bounded INSERT statements from the ordered,
@@ -331,7 +440,7 @@ func (b *CDCStatementBuilder) buildAtomicInsertSQL(
 	if bat == nil || bat.RowCount() == 0 {
 		return nil, nil
 	}
-	return b.buildInsertSQL(ctx, bat.GetRowIterator(), fromTs, toTs, strictEnumZero)
+	return b.buildInsertSQL(ctx, bat.GetProjectedRowIterator(b.insertColSrcIdx), fromTs, toTs, strictEnumZero)
 }
 
 func (b *CDCStatementBuilder) buildInsertSQL(
@@ -352,6 +461,43 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 		}
 	}
 
+	// One correction UPDATE covers a bounded ordered group, rather than
+	// fragmenting every insert row. The group includes later non-sensitive
+	// rows so repeated keys cannot revive an earlier physical value.
+	var repairs []cdcFloatRepairRow
+	var repairBytes uint64
+	fixedRepairBytes := b.exactFloatRepairFixedSize()
+	fitsRepair := func(cost uint64) bool {
+		remaining := b.maxSQLSize
+		for _, n := range []uint64{v2SQLBufReserved, fixedRepairBytes, repairBytes, cost} {
+			if n > remaining {
+				return false
+			}
+			remaining -= n
+		}
+		return true
+	}
+	flushRepairs := func() error {
+		if len(repairs) == 0 {
+			return nil
+		}
+		// All owning upserts, including strict ENUM donors, must execute
+		// before the correction and before any later input row.
+		finishDonor()
+		assembler.flush()
+		correction := newStatementAssembler(ctx, nil, nil, b.maxSQLSize)
+		if err := correction.appendRow(b.renderExactFloatRepair(repairs)); err != nil {
+			return err
+		}
+		assembler.completed = append(assembler.completed, correction.finish()...)
+		clear(repairs)
+		repairs = repairs[:0]
+		repairBytes = 0
+		return nil
+	}
+
+	// Rows are extracted through the column projection, so only replicated
+	// slots are decoded and dropped generated payloads are never touched.
 	row := make([]any, len(b.insertColTypes))
 	modeKnown, useDonor := false, false
 	for iter.Next() {
@@ -386,6 +532,25 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 		if err != nil {
 			return nil, err
 		}
+		repair, err := b.makeExactFloatRepairRow(ctx, row, len(repairs) > 0)
+		if err != nil {
+			return nil, err
+		}
+		if repair != nil {
+			if len(repairs) >= cdcFloatRepairMaxRows || !fitsRepair(repair.size) {
+				if err = flushRepairs(); err != nil {
+					return nil, err
+				}
+				// A non-sensitive row only matters as a last-write
+				// blocker for an earlier correction in the same group.
+				if !repair.sensitive {
+					repair = nil
+				}
+			}
+			if repair != nil && !fitsRepair(repair.size) {
+				return nil, moerr.NewInternalError(ctx, "CDC float correction row exceeds max SQL size")
+			}
+		}
 		if zero {
 			// MySQL strict mode rejects a literal zero. A typed temporary
 			// donor keeps the stored error member without relaxing the target
@@ -409,25 +574,203 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 			if err = donorAssembler.appendRow(statement); err != nil {
 				return nil, err
 			}
-			continue
+		} else {
+			finishDonor()
+			if err = assembler.appendRow(rowSQL); err != nil {
+				return nil, err
+			}
 		}
-
-		finishDonor()
-		if err = assembler.appendRow(rowSQL); err != nil {
-			return nil, err
+		if repair != nil {
+			repairs = append(repairs, *repair)
+			repairBytes += repair.size
 		}
+	}
+	if err := flushRepairs(); err != nil {
+		return nil, err
 	}
 	finishDonor()
 	return assembler.finish(), nil
 }
 
+// exactFloatLiteral returns a typed representation only where SQL equality
+// can conflate physically distinct stored values. Ordinary ODKU semantics are
+// deliberately unchanged (signed zeros/NaNs and scaled FLOAT compare equal).
+func exactFloatLiteral(value any, typ *types.Type) string {
+	switch v := value.(type) {
+	case float32:
+		if v == 0 || math.IsNaN(float64(v)) || typ.Scale > 0 {
+			return fmt.Sprintf("bit_cast(unhex('%x') AS FLOAT)", types.EncodeFloat32(&v))
+		}
+	case float64:
+		if v == 0 || math.IsNaN(v) {
+			return fmt.Sprintf("bit_cast(unhex('%x') AS DOUBLE)", types.EncodeFloat64(&v))
+		}
+	}
+	return ""
+}
+
+// Bound both packet size and the number of CASE branches independently.
+// This is a work-count bound, not a required number of rows per statement.
+const cdcFloatRepairMaxRows = 256
+
+type cdcFloatRepairRow struct {
+	key       string
+	keyTuple  string
+	literals  []string // aligned with exactFloatSlots; empty retains target value
+	guard     string
+	size      uint64
+	sensitive bool
+}
+
+// makeExactFloatRepairRow materializes only owned SQL text. Before the first
+// sensitive row there is no correction to block. After it, include later
+// ordinary rows so the last SQL-equal primary key wins even across source
+// commit timestamps, collation aliases and packet splits.
+func (b *CDCStatementBuilder) makeExactFloatRepairRow(ctx context.Context, row []any, includeOrdinary bool) (*cdcFloatRepairRow, error) {
+	if len(b.exactFloatSlots) == 0 {
+		return nil, nil
+	}
+	r := &cdcFloatRepairRow{literals: make([]string, len(b.exactFloatSlots))}
+	var guard strings.Builder
+	for i, slot := range b.exactFloatSlots {
+		lit := exactFloatLiteral(row[slot], b.insertColTypes[slot])
+		r.literals[i] = lit
+		if lit == "" {
+			continue
+		}
+		if r.sensitive {
+			guard.WriteString(" OR ")
+		}
+		r.sensitive = true
+		guard.WriteString("NOT (SERIAL(" + b.exactColumns[slot] + ") <=> SERIAL(" + lit + "))")
+	}
+	if !r.sensitive && !includeOrdinary {
+		return nil, nil
+	}
+	if r.sensitive {
+		r.guard = "(" + guard.String() + ")"
+	} else {
+		r.guard = "FALSE"
+	}
+
+	// Use the same ordered composite-key literal and SQL predicate as the
+	// existing CDC DELETE. No omitted generated columns are decoded.
+	var key strings.Builder
+	key.WriteByte('(')
+	for i, slot := range b.exactPKSlots {
+		if i != 0 {
+			key.WriteByte(',')
+		}
+		value, err := convertColIntoSql(ctx, row[slot], b.insertColTypes[slot], nil, false)
+		if err != nil {
+			return nil, err
+		}
+		key.Write(value)
+	}
+	key.WriteByte(')')
+	r.keyTuple = key.String()
+	r.key = b.exactKeyColumns + " IN (" + r.keyTuple + ")"
+
+	arm := uint64(len(" WHEN ") + len(r.key) + len(" THEN "))
+	r.size = arm + uint64(len(r.guard))
+	if r.sensitive {
+		r.size += uint64(len(r.keyTuple) + 1) // include a conservative separator
+	}
+	for i, slot := range b.exactFloatSlots {
+		value := r.literals[i]
+		if value == "" {
+			value = b.exactColumns[slot]
+		}
+		r.size += arm + uint64(len(value))
+	}
+	return r, nil
+}
+
+// exactFloatRepairFixedSize accounts for all non-row SQL fragments. Row
+// contributions include every CASE arm and the WHERE guard. Both this bound
+// and statementAssembler's final actual packet check are applied.
+func (b *CDCStatementBuilder) exactFloatRepairFixedSize() uint64 {
+	n := uint64(len("UPDATE ") + len(b.exactTable) + len(" SET ") + len(" WHERE ") + len(b.exactKeyColumns) + len(" IN () AND CASE ELSE FALSE END;"))
+	f := 0
+	for i, name := range b.exactColumns {
+		if i > 0 {
+			n++
+		}
+		n += uint64(len(name) + 1)
+		if f < len(b.exactFloatSlots) && b.exactFloatSlots[f] == i {
+			n += uint64(len("CASE ELSE ") + len(name) + len(" END"))
+			f++
+		} else {
+			n += uint64(len(name))
+		}
+	}
+	return n
+}
+
+// renderExactFloatRepair updates the final row image after successful upserts.
+// CASE arms run in reverse input order, including ordinary rows as blockers;
+// the last SQL-equal key wins even when encoded key spellings differ. The
+// WHERE selects only final rows whose physical SERIAL values differ. Explicit
+// self-assignments retain all other copied columns (notably destination-only
+// ON UPDATE timestamps). Omitted generated columns are never named.
+func (b *CDCStatementBuilder) renderExactFloatRepair(rows []cdcFloatRepairRow) []byte {
+	var sql strings.Builder
+	sql.WriteString("UPDATE " + b.exactTable + " SET ")
+	f := 0
+	for i, name := range b.exactColumns {
+		if i != 0 {
+			sql.WriteByte(',')
+		}
+		sql.WriteString(name + "=")
+		if f >= len(b.exactFloatSlots) || b.exactFloatSlots[f] != i {
+			sql.WriteString(name)
+			continue
+		}
+		sql.WriteString("CASE")
+		for j := len(rows) - 1; j >= 0; j-- {
+			value := rows[j].literals[f]
+			if value == "" {
+				value = name
+			}
+			sql.WriteString(" WHEN " + rows[j].key + " THEN " + value)
+		}
+		sql.WriteString(" ELSE " + name + " END")
+		f++
+	}
+	// A standalone primary-key IN predicate preserves the existing
+	// point/range pruning opportunity even when the row-specific guard
+	// contains CASE branches.
+	sql.WriteString(" WHERE " + b.exactKeyColumns + " IN (")
+	first := true
+	for _, row := range rows {
+		if !row.sensitive {
+			continue
+		}
+		if !first {
+			sql.WriteByte(',')
+		}
+		first = false
+		sql.WriteString(row.keyTuple)
+	}
+	sql.WriteString(") AND CASE")
+	for j := len(rows) - 1; j >= 0; j-- {
+		sql.WriteString(" WHEN " + rows[j].key + " THEN " + rows[j].guard)
+	}
+	sql.WriteString(" ELSE FALSE END;")
+	return []byte(sql.String())
+}
+
+// batchRowIterator walks a snapshot batch through the builder's column
+// projection: srcIdx maps each replicated row slot to its source vector, so
+// generated columns are skipped without ever being decoded.
 type batchRowIterator struct {
 	bat    *batch.Batch
 	offset int
+	srcIdx []int
 }
 
-func newBatchRowIterator(bat *batch.Batch) *batchRowIterator {
-	return &batchRowIterator{bat: bat, offset: -1}
+func newBatchRowIterator(bat *batch.Batch, srcIdx []int) *batchRowIterator {
+	return &batchRowIterator{bat: bat, offset: -1, srcIdx: srcIdx}
 }
 
 func (iter *batchRowIterator) Next() bool {
@@ -436,7 +779,7 @@ func (iter *batchRowIterator) Next() bool {
 }
 
 func (iter *batchRowIterator) Row(ctx context.Context, row []any) error {
-	return extractRowFromEveryVector(ctx, iter.bat, iter.offset, row)
+	return extractProjectedRowFromEveryVector(ctx, iter.bat, iter.offset, row, iter.srcIdx)
 }
 
 func (iter *batchRowIterator) Close() {}
@@ -497,6 +840,8 @@ func (b *CDCStatementBuilder) buildDeletePrefix(fromTs, toTs types.TS) []byte {
 }
 
 // formatInsertRow formats a row for INSERT statement: (val1,val2,...)
+// row already carries only the replicated slots, in statement column order:
+// the projection has dropped generated columns at extraction time.
 func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any, zeroDonor bool) ([]byte, error) {
 	buf := make([]byte, 0, 256) // Estimated row size
 	if !zeroDonor {
@@ -513,7 +858,7 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any, ze
 			continue
 		}
 		var err error
-		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
+		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf, b.insertAllowNonFinite[i])
 		if err != nil {
 			return nil, err
 		}
@@ -536,7 +881,7 @@ func (b *CDCStatementBuilder) formatDeleteRow(ctx context.Context, pkValue any) 
 		// Single PK: (value)
 		buf = append(buf, '(')
 		var err error
-		buf, err = convertColIntoSql(ctx, pkValue, b.pkColTypes[0], buf)
+		buf, err = convertColIntoSql(ctx, pkValue, b.pkColTypes[0], buf, false)
 		if err != nil {
 			return nil, err
 		}
@@ -565,7 +910,7 @@ func (b *CDCStatementBuilder) formatDeleteRow(ctx context.Context, pkValue any) 
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf, err = convertColIntoSql(ctx, val, b.pkColTypes[i], buf)
+		buf, err = convertColIntoSql(ctx, val, b.pkColTypes[i], buf, false)
 		if err != nil {
 			return nil, err
 		}

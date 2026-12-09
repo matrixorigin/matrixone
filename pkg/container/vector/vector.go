@@ -1591,7 +1591,98 @@ func decodeVectorBinaryLayout(
 	if cursor.offset != len(cursor.data) {
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("trailing vector wire data")
 	}
-	if sorted[0] > 1 {
+	return finishVectorBinaryLayout(class[0], typData, length, vectorData, area, nullData, sorted[0], validateValues)
+}
+
+// BinaryDataSection returns where the data section of a vector wire encoding
+// starts and ends: data[:start] is the fixed-size header and data[end:] holds
+// the area, the null bitmap and the sorted flag. It checks only the framing
+// it reads.
+func BinaryDataSection(data []byte) (start, end int, err error) {
+	cursor := vectorBinaryCursor{data: data}
+	if _, err = cursor.read(1 + types.TSize + 4); err != nil {
+		return 0, 0, err
+	}
+	size, err := cursor.readUint32()
+	if err != nil {
+		return 0, 0, err
+	}
+	start = cursor.offset
+	if _, err = cursor.read(int(size)); err != nil {
+		return 0, 0, err
+	}
+	return start, cursor.offset, nil
+}
+
+// decodeVectorBinarySplitLayout decodes a wire encoding held in three pieces
+// cut at its data section, as BinaryDataSection reports it: head is the
+// header, data the data section and tail the rest.
+func decodeVectorBinarySplitLayout(
+	head, data, tail []byte,
+	validateValues bool,
+) (vectorBinaryLayout, error) {
+	cursor := vectorBinaryCursor{data: head}
+	class, err := cursor.read(1)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	typData, err := cursor.read(types.TSize)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	length, err := cursor.readUint32()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if uint64(length) > uint64(math.MaxInt) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("vector length exceeds platform limit")
+	}
+	size, err := cursor.readUint32()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if cursor.offset != len(head) || uint64(size) != uint64(len(data)) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid split vector data section")
+	}
+	cursor = vectorBinaryCursor{data: tail}
+	readSized := func() ([]byte, error) {
+		size, err := cursor.readUint32()
+		if err != nil {
+			return nil, err
+		}
+		if uint64(size) > uint64(math.MaxInt) {
+			return nil, moerr.NewInvalidInputNoCtx("vector buffer exceeds platform limit")
+		}
+		return cursor.read(int(size))
+	}
+	area, err := readSized()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	nullData, err := readSized()
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	sorted, err := cursor.read(1)
+	if err != nil {
+		return vectorBinaryLayout{}, err
+	}
+	if cursor.offset != len(tail) {
+		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("trailing vector wire data")
+	}
+	return finishVectorBinaryLayout(class[0], typData, length, data, area, nullData, sorted[0], validateValues)
+}
+
+func finishVectorBinaryLayout(
+	class byte,
+	typData []byte,
+	length uint32,
+	vectorData, area, nullData []byte,
+	sorted byte,
+	validateValues bool,
+) (vectorBinaryLayout, error) {
+	var err error
+	if sorted > 1 {
 		return vectorBinaryLayout{}, moerr.NewInvalidInputNoCtx("invalid vector sorted flag")
 	}
 	if err = validateVectorNullBitmap(nullData, validateValues); err != nil {
@@ -1608,7 +1699,7 @@ func decodeVectorBinaryLayout(
 		return vectorBinaryLayout{}, err
 	}
 	if err = validateVectorBinary(
-		class[0],
+		class,
 		typ,
 		length,
 		vectorData,
@@ -1619,13 +1710,13 @@ func decodeVectorBinaryLayout(
 		return vectorBinaryLayout{}, err
 	}
 	return vectorBinaryLayout{
-		class:  class[0],
+		class:  class,
 		typ:    typ,
 		length: int(length),
 		data:   vectorData,
 		area:   area,
 		nulls:  nullData,
-		sorted: sorted[0] != 0,
+		sorted: sorted != 0,
 	}, nil
 }
 
@@ -1646,6 +1737,44 @@ func (v *Vector) unmarshalBinary(data []byte, validateValues bool) error {
 	if err != nil {
 		return err
 	}
+	return v.bindBinaryLayout(layout)
+}
+
+// UnmarshalBinarySplit is UnmarshalBinary for an encoding held in three
+// pieces cut at its data section, as BinaryDataSection reports it. A vector
+// with a pool copies; otherwise it references the pieces, which the caller
+// keeps alive and unmodified for as long as v is read.
+func (v *Vector) UnmarshalBinarySplit(head, data, tail []byte) error {
+	return v.unmarshalBinarySplit(head, data, tail, true)
+}
+
+// UnmarshalBinarySplitTrusted is UnmarshalBinaryTrusted for an encoding held
+// in three pieces, as UnmarshalBinarySplit takes it.
+func (v *Vector) UnmarshalBinarySplitTrusted(head, data, tail []byte) error {
+	return v.unmarshalBinarySplit(head, data, tail, false)
+}
+
+func (v *Vector) unmarshalBinarySplit(head, data, tail []byte, validateValues bool) error {
+	if v == nil {
+		return io.ErrClosedPipe
+	}
+	if v.mp != nil {
+		whole := make([]byte, 0, len(head)+len(data)+len(tail))
+		whole = append(append(append(whole, head...), data...), tail...)
+		return v.unmarshalBinaryCopy(whole, validateValues, v.mp)
+	}
+	if v.hasBackingStorage() {
+		return moerr.NewInternalErrorNoCtx("cannot replace vector storage without Free")
+	}
+	layout, err := decodeVectorBinarySplitLayout(head, data, tail, validateValues)
+	if err != nil {
+		return err
+	}
+	return v.bindBinaryLayout(layout)
+}
+
+func (v *Vector) bindBinaryLayout(layout vectorBinaryLayout) error {
+	var err error
 	// The data, area and null bitmap are all read-only references to data.
 	// The null bitmap has no pool, so a write to it panics instead of
 	// reaching memory the vector does not own (for example the FileService

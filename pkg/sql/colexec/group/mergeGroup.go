@@ -160,19 +160,24 @@ func (mergeGroup *MergeGroup) Call(proc *process.Process) (vm.CallResult, error)
 		}
 
 		// has partial results, merge them.
-		// A partial result belongs to an aggregate of the query, which
-		// computes it by itself: an AVG has none.
-		for i, partial := range mergeGroup.PartialResults {
-			if partial == nil || i >= len(mergeGroup.Aggs) {
-				continue
-			}
-			run, direct := mergeGroup.ctr.aggPlan.RunIndex(i)
-			if !direct || run >= len(mergeGroup.ctr.aggList) {
-				return vm.CancelResult, moerr.NewInternalErrorNoCtxf(
-					"partial result for aggregate %d, which the operator does not run by itself", i)
-			}
-			if err := mergeGroup.ctr.aggList[run].SetExtraInformation(partial, 0); err != nil {
+		// A partial result belongs to an aggregate of the query; the plan
+		// says what each aggregate it runs adds for it.
+		if mergeGroup.PartialResults != nil {
+			partials, err := mergeGroup.ctr.aggPlan.RunPartials(mergeGroup.PartialResults)
+			if err != nil {
 				return vm.CancelResult, err
+			}
+			for run, partial := range partials {
+				if partial == nil {
+					continue
+				}
+				if run >= len(mergeGroup.ctr.aggList) {
+					return vm.CancelResult, moerr.NewInternalErrorNoCtxf(
+						"partial result for aggregate %d of %d", run, len(mergeGroup.ctr.aggList))
+				}
+				if err := mergeGroup.ctr.aggList[run].SetExtraInformation(partial, 0); err != nil {
+					return vm.CancelResult, err
+				}
 			}
 		}
 

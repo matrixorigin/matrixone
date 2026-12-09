@@ -277,7 +277,7 @@ func TestSchemaEvolutionDisttaeOracle(t *testing.T) {
 		}
 		source, err := NewLocalDataSource(ctx, table, 0, state, blocks, nil, false, engine.Policy_SkipAll, engine.GeneralLocalDataSource)
 		require.NoError(t, err)
-		r, err := readutil.NewReader(ctx, mp, nil, fs, table.tableDef, snapshot.ToTimestamp(), nil, source, 0, engine.FilterHint{})
+		r, err := readutil.NewReader(ctx, mp, nil, fs, table.tableDef, snapshot.ToTimestamp(), nil, source, engine.FilterHint{})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, r.Close()) }()
 		data := batch.NewWithSize(2)

@@ -322,7 +322,8 @@ func TestMemCacheRehomeReservesCapacityBeforeCopy(t *testing.T) {
 	rehomed := cache.admitCacheData(ctx, foreign)
 	rehomedBytes := rehomed.(*Bytes)
 	require.Same(t, cache.allocator.owner, rehomedBytes.CacheDataOwner())
-	require.Equal(t, int64(0), cache.cache.Used())
+	require.Equal(t, int64(backing), cache.cache.Used(), "the seed was evicted for the reservation")
+	require.Zero(t, cachedBytes(cache))
 
 	stats, err := cache.arenaAllocator.Stats()
 	require.NoError(t, err)
@@ -331,6 +332,7 @@ func TestMemCacheRehomeReservesCapacityBeforeCopy(t *testing.T) {
 
 	rehomed.Release()
 	require.Equal(t, int64(0), cache.reservedBytes.Load())
+	require.Zero(t, cache.cache.Used())
 }
 
 func TestMemCacheCapacityReservationBypassesPendingAllocation(t *testing.T) {
@@ -523,7 +525,8 @@ func TestMemCacheReservationHandoffFitsAtSetReturn(t *testing.T) {
 
 	const request = 1 << 20
 	unit := int64(DefaultCacheDataAllocator().BackingSize(request))
-	capacity := 4 * unit
+	// Four values, and the window's hundredth beside them: main's share holds all four.
+	capacity := 4*unit + unit/16
 
 	cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
 	defer cache.Close(context.Background())
@@ -1076,6 +1079,12 @@ func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
 		unblock: releaseUnblock,
 	})
 
+	// key2, looked up more often than key1, takes key1's place.
+	for range 3 {
+		if d, ok := cache.cache.Get(ctx, key2); ok {
+			d.Release()
+		}
+	}
 	setDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
@@ -1198,6 +1207,12 @@ func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
 	requireDataCacheSet(t, cache.cache, ctx, key1, staticTestData([]byte("a")))
 	assert.Equal(t, "set", <-events)
 
+	// key2, looked up more often than key1, takes key1's place.
+	for range 3 {
+		if d, ok := cache.cache.Get(ctx, key2); ok {
+			d.Release()
+		}
+	}
 	firstSetDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
@@ -1453,7 +1468,7 @@ func TestMemoryCachePressureStopsBeforeBatch(t *testing.T) {
 			armed = true
 			EvictMemoryCachesToCapacityPercent(ctx, 50)
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
-			require.Equal(t, int64(80), cache.cache.Used())
+			require.Equal(t, int64(80), cachedBytes(cache))
 			require.Zero(t, evictions)
 			if cancelAt.read == 2 && cancelAt.idle {
 				require.EqualValues(t, 1, tracking.reclaims.Load(), "idle page release was already admitted")
@@ -1583,9 +1598,7 @@ func TestMemoryCacheReservationReleaseDoesNotAllocate(t *testing.T) {
 	defer cache.Close(context.Background())
 
 	allocations := testing.AllocsPerRun(1000, func() {
-		cache.capacityMu.Lock()
 		cache.reservedBytes.Store(1)
-		cache.capacityMu.Unlock()
 		cache.releaseReservedBytes(1)
 	})
 	assert.Zero(t, allocations)
@@ -1632,7 +1645,7 @@ func TestMemoryCachePressureAdmissionSkipsWritesAboveTarget(t *testing.T) {
 	}
 	defer vec.Release()
 	assert.NoError(t, cache.Update(ctx, vec, false))
-	assert.Equal(t, 5*unit, cache.cache.Used())
+	assert.Equal(t, 5*unit, cachedBytes(cache), "the copy made for the rejected entry is idle, not cached")
 
 	_, ok := cache.cache.Get(ctx, fscache.CacheKey{Path: "foo", Offset: 5, Sz: 1})
 	assert.False(t, ok)
@@ -1673,7 +1686,9 @@ func TestMemoryCachePressureTargetOwnerIsolation(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
+// Under a pressure target, a new entry is admitted only if it was looked up at least twice
+// recently; it then takes the place of a less frequently looked-up resident.
+func TestMemoryCachePressureAdmissionAdmitsFrequentEntry(t *testing.T) {
 	ctx := context.Background()
 	clearMemoryCachePressureTargetForTest()
 	defer clearMemoryCachePressureTargetForTest()
@@ -1730,8 +1745,9 @@ func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
 	}
 	assert.NoError(t, cache.Update(ctx, coldVec, false))
 	coldVec.Release()
-	assert.Equal(t, 2*unit, cache.cache.Used())
+	assert.Equal(t, 2*unit, cachedBytes(cache), "the copy made for the rejected entry is idle, not cached")
 	assert.False(t, hasCacheData(key3))
+	assert.False(t, hasCacheData(key0), "key0's second lookup")
 
 	ghostVec := &IOVector{
 		FilePath: "foo",
@@ -1807,4 +1823,10 @@ func TestMemCacheHitGivesStreamEntriesTheirStream(t *testing.T) {
 	require.Equal(t, "ABCD", string(got))
 	require.Equal(t, "ABCD", w.String())
 	v.Release()
+}
+
+// cachedBytes is the part of a MemCache's Used held by cached entries: Used also counts the
+// reservations of allocated data not yet cached, idle buffers kept for reuse included.
+func cachedBytes(m *MemCache) int64 {
+	return m.cache.Used() - m.reservedBytes.Load()
 }
