@@ -44,6 +44,9 @@ const (
 	bigDataTaskCntThreshold   = 4
 	objectOpsTriggerThreshold = 5
 	manualMergeRetryWindow    = time.Minute
+	maxVacuumBatchCandidates  = 10
+	vacuumDenialBackoff       = time.Minute
+	mergePauseHeadroom        = 500 * mpool.MB
 	maxIdleMergeInterval      = 24 * time.Hour
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
@@ -103,6 +106,9 @@ type MergeScheduler struct {
 	stopped     atomic.Bool
 	// Only tables with queued one-shot work need release notifications or retry timers.
 	pendingOneShots map[*todoSupporter]struct{}
+
+	// One scan (including its unread result) across scheduler generations.
+	vacuumInFlight atomic.Pointer[vacuumScan]
 
 	msgChan      chan *MMsg
 	bootstrapMsg *MMsg
@@ -184,6 +190,7 @@ func (a *MergeScheduler) Stop() {
 		generation := a.generation.Load()
 		if generation != nil {
 			close(generation.stopCh)
+			a.cancelVacuum(generation)
 		}
 		<-a.stopRecv
 	}
@@ -387,11 +394,6 @@ type MMsgTableChange struct {
 	EstSize   int
 }
 
-type MMsgVacuumCheck struct {
-	Table catalog.MergeTable
-	opts  *VacuumOpts
-}
-
 type MMsgConfigBootstrap struct {
 	ReadSettingsBatch func() (*batch.Batch, func())
 }
@@ -412,9 +414,10 @@ var DefaultTrigger = &MMsgTaskTrigger{
 }
 
 type MMsgTaskTrigger struct {
-	expire     time.Time
-	retryUntil time.Time // final scheduled check for already gathered, denied one-shot tasks
-	byUser     bool
+	expire      time.Time
+	retryUntil  time.Time // deadline for deferred one-shot tasks or vacuum requests
+	vacuumAfter time.Time // scan cooldown, independent of the table merge schedule
+	byUser      bool
 
 	table catalog.MergeTable
 
@@ -441,6 +444,7 @@ func (b *MMsgTaskTrigger) Clone() *MMsgTaskTrigger {
 	return &MMsgTaskTrigger{
 		expire:       b.expire,
 		retryUntil:   b.retryUntil,
+		vacuumAfter:  b.vacuumAfter,
 		byUser:       b.byUser,
 		table:        b.table,
 		l0:           b.l0.Clone(),
@@ -654,6 +658,8 @@ func (a *MergeScheduler) sendIOForGeneration(
 		return true
 	case <-generation.stopCh:
 		return false
+	default:
+		return false
 	}
 }
 
@@ -819,70 +825,333 @@ func (m *todoSupporter) AddTask() {
 	m.mergingTaskCnt.Add(1)
 }
 
-func (a *MergeScheduler) ioVacuumCheck(
-	generation *mergeSchedulerGeneration,
-	msg MMsgVacuumCheck,
-) {
-	stats, err := CalculateVacuumStats(context.Background(),
-		msg.Table,
-		msg.opts,
-		a.clock.Now(),
-	)
+// region: vacuum scans
+
+// vacuumScan is the scheduler-wide slot, from dispatch through consumption of
+// the result. The main loop owns the intent in supp.triggers; the I/O loop
+// reads only the captured table and options. No second scan can be queued while
+// the slot contains a result, even across Stop/Start.
+type vacuumScan struct {
+	generation  *mergeSchedulerGeneration
+	supp        *todoSupporter
+	trigger     *MMsgTaskTrigger
+	table       catalog.MergeTable
+	opts        VacuumOpts
+	ctx         context.Context
+	cancel      context.CancelFunc
+	result      chan vacuumResult
+	ordinaryDue bool // main-loop owned: an ordinary table check was postponed by this scan
+}
+
+type vacuumResult struct {
+	scan           *vacuumScan
+	tasks          []mergeTask
+	mergeTombstone bool
+	err            error
+}
+
+func (b *MMsgTaskTrigger) isVacuumRequest() bool {
+	return b.expire.IsZero() && b.vacuum != nil &&
+		b.l0 == nil && b.ln == nil && b.tomb == nil && len(b.assigns) == 0
+}
+
+// Coalesce recurring requests separately from explicit policy requests.
+// Their lifetimes differ: an expired patch must not consume an automatic
+// request. Manual commands are independent one-shots.
+func (a *MergeScheduler) queueVacuumRequest(supp *todoSupporter, request *MMsgTaskTrigger) {
+	if !request.byUser {
+		for _, pending := range supp.triggers {
+			if pending.byUser || !pending.isVacuumRequest() ||
+				pending.retryUntil.IsZero() != request.retryUntil.IsZero() {
+				continue
+			}
+			if !request.retryUntil.IsZero() {
+				// Update a pending patch check, without restarting a scan
+				// just because its deadline changed.
+				if *pending.vacuum != *request.vacuum {
+					pending.vacuum = request.vacuum
+					pending.vacuumAfter = request.vacuumAfter
+					if scan := a.vacuumInFlight.Load(); scan != nil && scan.trigger == pending {
+						scan.cancel()
+					}
+				}
+				pending.retryUntil = request.retryUntil
+			}
+			if request.vacuumAfter.After(pending.vacuumAfter) {
+				pending.vacuumAfter = request.vacuumAfter
+			}
+			return
+		}
+	}
+	if request.vacuumAfter.IsZero() {
+		request.vacuumAfter = a.clock.Now()
+	}
+	if request.byUser || !request.retryUntil.IsZero() {
+		supp.triggers = append(supp.triggers, request)
+	} else {
+		supp.requeueManualRetry(request)
+	}
+	a.pendingOneShots[supp] = struct{}{}
+}
+
+func (a *MergeScheduler) vacuumRetryDelay() time.Duration {
+	return min(max(a.baseInterval, time.Second), 10*time.Second)
+}
+
+func (m *todoSupporter) hasOrdinaryOneShot() bool {
+	for _, trigger := range m.triggers {
+		if trigger.expire.IsZero() && !trigger.isVacuumRequest() {
+			return true
+		}
+	}
+	return false
+}
+
+// Background scans must not consume a manual request's retry window.
+func (m *todoSupporter) hasManualOneShot() bool {
+	return slices.ContainsFunc(m.triggers, func(t *MMsgTaskTrigger) bool {
+		return t.byUser && t.expire.IsZero()
+	})
+}
+
+// An already-started manual scan can finish beyond the retry deadline.
+// Policy patches still expire strictly while an in-flight scan is running.
+func (a *MergeScheduler) oneShotExpiry(trigger *MMsgTaskTrigger) time.Time {
+	if trigger.retryUntil.IsZero() {
+		return time.Time{}
+	}
+	if trigger.isVacuumRequest() {
+		if scan := a.vacuumInFlight.Load(); trigger.byUser && scan != nil &&
+			scan.trigger == trigger && scan.ctx.Err() == nil {
+			return time.Time{}
+		}
+		return trigger.retryUntil.Add(time.Nanosecond)
+	}
+	return trigger.retryUntil.Add(manualMergeRetryGrace)
+}
+
+// Pick one pending scan only when the slot is free. Vacuum cooldowns use
+// the existing loop timer, not a table's ordinary merge deadline.
+func (a *MergeScheduler) schedulePendingVacuum(generation *mergeSchedulerGeneration, now time.Time) time.Time {
+	if a.vacuumInFlight.Load() != nil {
+		// Check memory while I/O is running, without waking table work.
+		return now.Add(a.vacuumRetryDelay())
+	}
+	if len(a.pendingOneShots) == 0 || a.rc.Available() < mergePauseHeadroom {
+		return time.Time{}
+	}
+	selected, selectedSupp, next := a.pickPendingVacuum(now)
+	if selected != nil {
+		a.scheduleVacuum(generation, selectedSupp, selected, false)
+		// If the I/O mailbox is full, retry only the scan, not policy gathering.
+		return now.Add(a.vacuumRetryDelay())
+	}
+	return next
+}
+
+// Give ready manual scans the slot before background scans. Among manual
+// requests, serve the oldest ready request, including its final retry.
+func (a *MergeScheduler) pickPendingVacuum(now time.Time) (*MMsgTaskTrigger, *todoSupporter, time.Time) {
+	var next time.Time
+	var selected *MMsgTaskTrigger
+	var selectedSupp *todoSupporter
+	for supp := range a.pendingOneShots {
+		if supp.mergingTaskCnt.Load() > 0 || supp.todo.table.HasDropCommitted() {
+			continue
+		}
+		manualPending := supp.hasManualOneShot()
+		for i := len(supp.triggers) - 1; i >= 0; i-- {
+			request := supp.triggers[i]
+			if !request.isVacuumRequest() || !request.byUser && (supp.paused || manualPending) ||
+				!request.byUser && !request.retryUntil.IsZero() && now.After(request.retryUntil) {
+				continue
+			}
+			if now.Before(request.vacuumAfter) {
+				if next.IsZero() || request.vacuumAfter.Before(next) {
+					next = request.vacuumAfter
+				}
+				continue
+			}
+			if selected == nil || request.byUser && !selected.byUser ||
+				request.byUser == selected.byUser && request.vacuumAfter.Before(selected.vacuumAfter) {
+				selected, selectedSupp = request, supp
+			}
+			if !request.byUser {
+				break // preserve the table's background one-shot priority
+			}
+		}
+	}
+	return selected, selectedSupp, next
+}
+
+func (a *MergeScheduler) scheduleVacuum(generation *mergeSchedulerGeneration, supp *todoSupporter, request *MMsgTaskTrigger, ordinaryDue bool) bool {
+	if generation == nil || a.allPaused || !request.byUser && (supp.paused || supp.hasManualOneShot()) || a.rc.Available() < mergePauseHeadroom ||
+		a.clock.Now().Before(request.vacuumAfter) || a.vacuumInFlight.Load() != nil {
+		return false
+	}
+
+	// A due ordinary table must not take the slot ahead of a ready manual
+	// Vacuum. Start the selected scan instead, leaving the original table
+	// free to do ordinary work if it is a different table.
+	callerSupp := supp
+	if ordinaryDue {
+		if selected, selectedSupp, _ := a.pickPendingVacuum(a.clock.Now()); selected != nil && selected.byUser {
+			ordinaryDue = supp == selectedSupp
+			request, supp = selected, selectedSupp
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	scan := &vacuumScan{
+		generation:  generation,
+		supp:        supp,
+		trigger:     request,
+		table:       supp.todo.table,
+		opts:        *request.vacuum,
+		ctx:         ctx,
+		cancel:      cancel,
+		result:      make(chan vacuumResult, 1),
+		ordinaryDue: ordinaryDue,
+	}
+	if !request.byUser {
+		scan.opts.HollowTopK = min(scan.opts.HollowTopK, maxVacuumBatchCandidates)
+	}
+	if !a.vacuumInFlight.CompareAndSwap(nil, scan) {
+		cancel()
+		return false
+	}
+	if !a.sendIOForGeneration(generation, &MMsg{Kind: MMsgKindVacuumCheck, Value: scan}) {
+		a.finishVacuum(scan)
+		return false
+	}
+	supp.lastVacuumCheckTime = a.clock.Now()
+	if ordinaryDue {
+		a.pq.Update(supp.todo, a.clock.Now().Add(a.vacuumRetryDelay()))
+	}
+	return supp == callerSupp
+}
+
+func (a *MergeScheduler) cancelVacuum(generation *mergeSchedulerGeneration) {
+	if scan := a.vacuumInFlight.Load(); scan != nil && scan.generation == generation {
+		scan.cancel()
+	}
+}
+
+func (a *MergeScheduler) finishVacuum(scan *vacuumScan) {
+	scan.cancel()
+	a.vacuumInFlight.CompareAndSwap(scan, nil)
+}
+
+func (a *MergeScheduler) ioVacuumCheck(scan *vacuumScan) {
+	result := vacuumResult{scan: scan}
+	// One producer, one buffered result: never block the I/O loop waiting for
+	// the main loop, including when it is stopping or the message queue is full.
+	defer func() { scan.result <- result }()
+	stats, err := CalculateVacuumStats(scan.ctx, scan.table, &scan.opts, a.clock.Now())
 	if err != nil {
-		logutil.Warn("MergeExecutorEvent",
-			zap.String("warn", "calculate vacuum stats"),
-			zap.String("table", msg.Table.GetNameDesc()),
-			zap.Error(err),
-		)
+		result.err = err
+		if scan.ctx.Err() == nil {
+			logutil.Warn("MergeExecutorEvent",
+				zap.String("warn", "calculate vacuum stats"),
+				zap.String("table", scan.table.GetNameDesc()), zap.Error(err))
+		}
 		return
 	}
 
-	compactTasks := GatherCompactTasks(context.Background(), stats)
-	if len(compactTasks) > 0 {
-		if !a.sendMsgForGeneration(generation, &MMsg{
-			Kind: MMsgKindTrigger,
-			Value: NewMMsgTaskTrigger(msg.Table).
-				WithAssignedTasks(compactTasks),
-		}) {
-			return
-		}
-
-		// if the compact tasks is equal to the hollow top k,
-		// it means the table is full of hollow objects,
-		// so we need to trigger the vacuum check
-		if len(compactTasks) == msg.opts.HollowTopK {
-			f := func() {
-				a.sendMsgForGeneration(generation, &MMsg{
-					Kind: MMsgKindTrigger,
-					Value: NewMMsgTaskTrigger(msg.Table).
-						WithVacuumCheck(msg.opts),
-				})
-			}
-			a.clock.AfterFunc(time.Second*10, f)
-		}
-	}
-
-	if stats.DelVacuumPercent > 0.5 {
-		oneshotOpts := DefaultTombstoneOpts.Clone().WithOneShot(true)
-		if !a.sendMsgForGeneration(generation, &MMsg{
-			Kind: MMsgKindTrigger,
-			Value: NewMMsgTaskTrigger(msg.Table).
-				WithTombstone(oneshotOpts),
-		}) {
-			return
-		}
-	}
-
-	logutil.Info(
-		"MergeExecutorEvent-VacuumCheck",
-		zap.String("table", msg.Table.GetNameDesc()),
+	result.tasks = GatherCompactTasks(scan.ctx, stats)
+	result.mergeTombstone = stats.DelVacuumPercent > 0.5
+	logutil.Info("MergeExecutorEvent-VacuumCheck",
+		zap.String("table", scan.table.GetNameDesc()),
 		zap.String("tombstone", fmt.Sprintf("%.2g", stats.DelVacuumPercent)),
 		zap.String("data", fmt.Sprintf("%.2g", stats.DataVacuumPercent)),
 		zap.Duration("max-age", stats.MaxCreateAgo.Round(time.Second)),
 		zap.Int("compact-threshold", stats.DataVacuumScoreToCompact),
-		zap.Int("compact-tasks", len(compactTasks)),
-	)
+		zap.Int("compact-tasks", len(result.tasks)))
 }
+
+func (a *MergeScheduler) handleVacuumResult(generation *mergeSchedulerGeneration, result vacuumResult) {
+	scan := result.scan
+	if scan.generation != generation || a.vacuumInFlight.Load() != scan {
+		return
+	}
+	defer a.finishVacuum(scan)
+	supp, request := scan.supp, scan.trigger
+	if a.supps[scan.table.ID()] != supp || supp.todo.table.HasDropCommitted() {
+		return
+	}
+	// Do not advance the ordinary deadline solely because a scan ended.
+	defer func() {
+		if !supp.hasPendingOneShot() {
+			delete(a.pendingOneShots, supp)
+		}
+		if scan.ordinaryDue {
+			a.pq.Update(supp.todo, a.clock.Now())
+		}
+	}()
+	i := slices.Index(supp.triggers, request)
+	if i < 0 {
+		return
+	}
+
+	now := a.clock.Now()
+	expired := !request.retryUntil.IsZero() && now.After(request.retryUntil)
+	blocked := scan.ctx.Err() != nil || a.allPaused || supp.paused && !request.byUser ||
+		supp.mergingTaskCnt.Load() > 0 || a.rc.Available() < mergePauseHeadroom
+	if expired && (!request.byUser || blocked) {
+		supp.triggers = slices.Delete(supp.triggers, i, i+1)
+		return
+	}
+	if blocked {
+		return // The lightweight intent is already queued.
+	}
+	supp.triggers = slices.Delete(supp.triggers, i, i+1)
+	if result.err != nil {
+		return
+	}
+
+	trigger := NewMMsgTaskTrigger(supp.todo.table).WithAssignedTasks(result.tasks)
+	if result.mergeTombstone {
+		trigger.WithTombstone(DefaultTombstoneOpts.Clone().WithOneShot(true))
+	}
+	tasks := a.pad.gatherByTrigger(context.Background(), trigger, supp.lastMergeTime, a.rc)
+	defer a.pad.Reset()
+	now = a.clock.Now()
+	expired = !request.retryUntil.IsZero() && now.After(request.retryUntil)
+	if expired && !request.byUser {
+		return
+	}
+	admitted, denied := a.admitTasks(supp, tasks, now, nil)
+	if admitted {
+		supp.nextDue = a.baseInterval
+	}
+	more := scan.opts.HollowTopK > 0 && len(result.tasks) >= scan.opts.HollowTopK
+	if !denied && !more {
+		return
+	}
+	if request.byUser {
+		if denied && !expired {
+			if request.retryUntil.IsZero() {
+				request.retryUntil = now.Add(manualMergeRetryWindow)
+			}
+		} else if more && (admitted || !denied) {
+			// Full batches continue as ordinary background work.
+			request = NewMMsgTaskTrigger(supp.todo.table).WithVacuumCheck(request.vacuum)
+		} else {
+			return
+		}
+	}
+
+	// Keep only the intent. A denied batch with no progress backs off,
+	// independently of ordinary merge wakeups.
+	delay := a.vacuumRetryDelay()
+	if !admitted && !request.byUser {
+		delay = vacuumDenialBackoff
+	}
+	request.vacuumAfter = now.Add(delay)
+	a.queueVacuumRequest(supp, request)
+}
+
+// endregion: vacuum scans
 
 func (a *MergeScheduler) ioConfigBootstrap(
 	generation *mergeSchedulerGeneration,
@@ -923,6 +1192,14 @@ func (a *MergeScheduler) ioConfigBootstrap(
 }
 
 func (a *MergeScheduler) handleIOLoop(generation *mergeSchedulerGeneration) {
+	// If stopped before the main loop consumes the result, the old I/O
+	// loop owns releasing the slot. A new generation cannot overlap its scan.
+	defer func() {
+		if scan := a.vacuumInFlight.Load(); scan != nil && scan.generation == generation {
+			a.finishVacuum(scan)
+			a.notifyReservationReleased()
+		}
+	}()
 	for {
 		select {
 		case <-generation.stopCh:
@@ -943,7 +1220,7 @@ func (a *MergeScheduler) handleIOLoop(generation *mergeSchedulerGeneration) {
 			}
 			switch msg.Kind {
 			case MMsgKindVacuumCheck:
-				a.ioVacuumCheck(generation, msg.Value.(MMsgVacuumCheck))
+				a.ioVacuumCheck(msg.Value.(*vacuumScan))
 			case MMsgKindConfigBootstrap:
 				a.ioConfigBootstrap(generation, msg.Value.(MMsgConfigBootstrap))
 			}
@@ -962,12 +1239,9 @@ func (a *MergeScheduler) fallbackSchedVacuumCheck(
 		if size > 2*options.DefaultMaxOsizeObjBytes {
 			table := supp.todo.table
 			a.clock.AfterFunc(time.Duration(rand.Intn(10))*time.Minute, func() {
-				a.sendIOForGeneration(generation, &MMsg{
-					Kind: MMsgKindVacuumCheck,
-					Value: MMsgVacuumCheck{
-						Table: table,
-						opts:  DefaultVacuumOpts,
-					},
+				a.sendMsgForGeneration(generation, &MMsg{
+					Kind:  MMsgKindTrigger,
+					Value: NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts),
 				})
 			})
 		}
@@ -1011,8 +1285,9 @@ func (a *MergeScheduler) handleMainLoop(
 				}
 				available := a.rc.Available()
 				v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
-				if available < 500*mpool.MB {
+				if available < mergePauseHeadroom {
 					memoryBlocked = true
+					a.cancelVacuum(generation)
 					v2.TaskMergeOOMPauseCounter.Inc()
 					logutil.Info(
 						"MergeExecutorEvent-PauseDueToOOMAlert",
@@ -1030,40 +1305,46 @@ func (a *MergeScheduler) handleMainLoop(
 				a.doSched(generation, todo)
 			}
 		}
+		if a.allPaused {
+			a.cancelVacuum(generation)
+		}
 		// A retry owns object metadata until it is admitted or expires. Release it
 		// even when the global memory guard (or PauseAll) prevents scheduling.
 		now = a.clock.Now()
 		nextRetryExpiry := a.pruneExpiredManualRetries(now)
+		next := nextRetryExpiry
 		if !a.allPaused {
-			// set the timer for the next task
 			if a.pq.Len() > 0 {
-				nextReadyAtTimer.Stop()
-				next := a.pq.Peek().readyAt.Sub(now)
-				if memoryBlocked {
-					// A due manual retry must be checked again before its one-minute
-					// window expires, even if no other scheduler message arrives.
-					if retryDue, ok := a.nextPendingManualRetryDue(now); ok {
-						retryDelay := retryDue.Sub(now)
-						if next <= 0 || retryDelay < next {
-							next = retryDelay
-						}
-					}
-				}
-				if next > 0 {
-					nextReadyAtTimer.Reset(next)
-					nextReadyAt = nextReadyAtTimer.Chan()
+				ordinary := a.pq.Peek().readyAt
+				if ordinary.After(now) && (next.IsZero() || ordinary.Before(next)) {
+					next = ordinary
 				}
 			}
-		} else if !nextRetryExpiry.IsZero() {
-			// PauseAll suppresses admission, but it must not suppress expiration.
-			nextReadyAtTimer.Stop()
-			nextReadyAtTimer.Reset(nextRetryExpiry.Sub(now))
+			if memoryBlocked {
+				if retryDue, ok := a.nextPendingManualRetryDue(now); ok && (next.IsZero() || retryDue.Before(next)) {
+					next = retryDue
+				}
+			} else if len(a.msgChan) <= 50 {
+				if due := a.schedulePendingVacuum(generation, now); !due.IsZero() && (next.IsZero() || due.Before(next)) {
+					next = due
+				}
+			}
+		}
+		nextReadyAtTimer.Stop()
+		if next.After(now) {
+			nextReadyAtTimer.Reset(next.Sub(now))
 			nextReadyAt = nextReadyAtTimer.Chan()
 		}
 
+		var vacuumResults <-chan vacuumResult
+		if scan := a.vacuumInFlight.Load(); scan != nil && scan.generation == generation {
+			vacuumResults = scan.result
+		}
 		select {
 		case <-generation.stopCh:
 			return
+		case result := <-vacuumResults:
+			a.handleVacuumResult(generation, result)
 		case <-generation.reservationReleased:
 			a.handleReservationReleased()
 		case <-nextReadyAt:
@@ -1106,7 +1387,7 @@ func (a *MergeScheduler) dispatchMsg(
 	case MMsgKindQuery:
 		a.handleQuery(msg.Value.(MMsgQuery))
 	case MMsgKindTrigger:
-		a.handleTaskTrigger(generation, msg.Value.(*MMsgTaskTrigger))
+		a.handleTaskTrigger(msg.Value.(*MMsgTaskTrigger))
 	case MMsgKindConfig:
 		a.handleConfig(msg.Value.(MMsgConfig))
 	case MMsgKindTableChange:
@@ -1124,35 +1405,47 @@ func (a *MergeScheduler) dispatchMsg(
 func (a *MergeScheduler) handleReservationReleased() {
 	now := a.clock.Now()
 	for supp := range a.pendingOneShots {
-		if supp.mergingTaskCnt.Load() == 0 {
+		if supp.mergingTaskCnt.Load() == 0 && supp.hasOrdinaryOneShot() {
 			a.pq.Update(supp.todo, now)
 		}
 	}
 }
 
 func (a *MergeScheduler) nextManualRetryDue(supp *todoSupporter, now time.Time) (time.Time, bool) {
+	return a.nextRetryDue(supp, now, false)
+}
+
+func (a *MergeScheduler) nextRetryDue(supp *todoSupporter, now time.Time, includeVacuum bool) (time.Time, bool) {
 	delay := min(max(a.baseInterval, time.Second), manualMergeRetryWindow/4)
 	var due time.Time
 	for _, trigger := range supp.triggers {
-		expiry := trigger.retryUntil.Add(manualMergeRetryGrace)
-		if trigger.retryUntil.IsZero() || !now.Before(expiry) {
+		if !includeVacuum && trigger.isVacuumRequest() {
 			continue
 		}
-		if !now.Before(trigger.retryUntil) || (supp.paused && !trigger.byUser) {
-			if due.IsZero() || expiry.Before(due) {
-				due = expiry
+		expiry := a.oneShotExpiry(trigger)
+		if expiry.IsZero() || !now.Before(expiry) {
+			continue
+		}
+		candidate := expiry
+		if now.Before(trigger.retryUntil) && (!supp.paused || trigger.byUser) {
+			// Leave a check before expiry for recovery without completion notifications.
+			candidate = now.Add(delay)
+			lastCheck := trigger.retryUntil.Add(-time.Second)
+			if !lastCheck.After(now) {
+				lastCheck = trigger.retryUntil
 			}
-			continue
-		}
-		candidate := now.Add(delay)
-		// Leave a check before expiry, since ordinary headroom recovery does
-		// not send a merge-completion notification to wake the scheduler.
-		lastCheck := trigger.retryUntil.Add(-time.Second)
-		if !lastCheck.After(now) {
-			lastCheck = trigger.retryUntil
-		}
-		if lastCheck.Before(candidate) {
-			candidate = lastCheck
+			if lastCheck.Before(candidate) {
+				candidate = lastCheck
+			}
+			if trigger.vacuumAfter.After(candidate) {
+				candidate = trigger.vacuumAfter
+				if expiry.Before(candidate) {
+					candidate = expiry
+				}
+			}
+			if scan := a.vacuumInFlight.Load(); scan != nil && scan.trigger == trigger {
+				candidate = expiry
+			}
 		}
 		if due.IsZero() || candidate.Before(due) {
 			due = candidate
@@ -1173,12 +1466,26 @@ func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
 	for supp := range a.pendingOneShots {
 		kept := supp.triggers[:0]
 		for _, trigger := range supp.triggers {
-			if !trigger.retryUntil.IsZero() {
-				expiry := trigger.retryUntil.Add(manualMergeRetryGrace)
+			if expiry := a.oneShotExpiry(trigger); !expiry.IsZero() {
 				if !now.Before(expiry) {
+					// A manual Vacuum waiting for the global slot deserves one final
+					// scan even past its deadline, provided other admission gates are
+					// open. Do not extend retryUntil: denial or cancellation of that
+					// final scan is terminal. No candidates are retained while waiting.
+					if trigger.byUser && trigger.isVacuumRequest() && !a.allPaused &&
+						supp.mergingTaskCnt.Load() == 0 && !supp.todo.table.HasDropCommitted() &&
+						a.rc.Available() >= mergePauseHeadroom {
+						if scan := a.vacuumInFlight.Load(); scan == nil || scan.trigger != trigger {
+							kept = append(kept, trigger)
+							continue
+						}
+					}
 					logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
 						zap.String("table", supp.todo.table.GetNameDesc()),
 						zap.Int("tasks", len(trigger.assigns)))
+					if scan := a.vacuumInFlight.Load(); scan != nil && scan.trigger == trigger {
+						scan.cancel()
+					}
 					clear(trigger.assigns)
 					trigger.assigns = nil
 					continue
@@ -1201,7 +1508,7 @@ func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
 func (a *MergeScheduler) nextPendingManualRetryDue(now time.Time) (time.Time, bool) {
 	var due time.Time
 	for supp := range a.pendingOneShots {
-		candidate, ok := a.nextManualRetryDue(supp, now)
+		candidate, ok := a.nextRetryDue(supp, now, true)
 		if ok && (due.IsZero() || candidate.Before(due)) {
 			due = candidate
 		}
@@ -1221,27 +1528,21 @@ func (m *todoSupporter) requeueManualRetry(retry *MMsgTaskTrigger) {
 	m.triggers[index] = retry
 }
 
-func (a *MergeScheduler) handleTaskTrigger(
-	generation *mergeSchedulerGeneration,
-	msg *MMsgTaskTrigger,
-) {
+func (a *MergeScheduler) handleTaskTrigger(msg *MMsgTaskTrigger) {
 	supp := a.supps[msg.table.ID()]
 	if supp == nil {
 		// this table has been dropped and removed from the priority queue
 		return
 	}
 
-	if msg.vacuum != nil {
-		if !a.sendIOForGeneration(generation, &MMsg{
-			Kind: MMsgKindVacuumCheck,
-			Value: MMsgVacuumCheck{
-				Table: msg.table,
-				opts:  msg.vacuum,
-			},
-		}) {
-			return
-		}
-		supp.lastVacuumCheckTime = a.clock.Now()
+	if msg.isVacuumRequest() {
+		a.queueVacuumRequest(supp, msg)
+		return
+	}
+	if msg.vacuum != nil && msg.expire.IsZero() {
+		// Split combined disposable commands into their scan and merge work.
+		request := NewMMsgTaskTrigger(msg.table).WithVacuumCheck(msg.vacuum).WithByUser(msg.byUser)
+		a.queueVacuumRequest(supp, request)
 	}
 
 	if msg.IsEmptyTrigger() {
@@ -1251,6 +1552,11 @@ func (a *MergeScheduler) handleTaskTrigger(
 	}
 
 	if !msg.expire.IsZero() {
+		now := a.clock.Now()
+		if now.After(msg.expire) {
+			return // expired before the scheduler received the patch
+		}
+		hadLivePatch := len(supp.triggers) > 0 && !supp.triggers[0].expire.IsZero() && !now.After(supp.triggers[0].expire)
 		defaultTrigger := a.defaultTrigger
 		if supp.baseTrigger != nil {
 			defaultTrigger = supp.baseTrigger
@@ -1265,9 +1571,22 @@ func (a *MergeScheduler) handleTaskTrigger(
 			base := defaultTrigger.Clone().Merge(msg)
 			base.table = msg.table
 			supp.triggers = append([]*MMsgTaskTrigger{base}, supp.triggers...)
+		} else if !hadLivePatch {
+			base := defaultTrigger.Clone().Merge(msg)
+			base.table = msg.table
+			supp.triggers[0] = base
 		} else {
 			// there is patch already, merge it in place
 			supp.triggers[0] = supp.triggers[0].Merge(msg)
+		}
+		// Renew an existing patch check, or enqueue a new explicit one.
+		if msg.vacuum != nil || hadLivePatch && slices.ContainsFunc(supp.triggers, func(t *MMsgTaskTrigger) bool {
+			return t.isVacuumRequest() && !t.byUser && !t.retryUntil.IsZero()
+		}) {
+			patch := supp.triggers[0]
+			request := NewMMsgTaskTrigger(supp.todo.table).WithVacuumCheck(patch.vacuum)
+			request.retryUntil = patch.expire
+			a.queueVacuumRequest(supp, request)
 		}
 		logutil.Info(
 			"MergeExecutorEvent-PatchTrigger",
@@ -1310,6 +1629,9 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 				zap.String("table", msg.Table.GetNameDesc()),
 			)
 			supp.paused = true
+			if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == supp && !scan.trigger.byUser {
+				scan.cancel()
+			}
 			now := a.clock.Now()
 			due := now.Add(time.Hour * 24)
 			if retryDue, ok := a.nextManualRetryDue(supp, now); ok {
@@ -1317,6 +1639,13 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 				if supp.todo.readyAt.Before(due) {
 					due = supp.todo.readyAt
 				}
+			}
+			// Keep the original deadline for manual ordinary work;
+			// vacuum requests are scheduled independently.
+			if supp.todo.readyAt.Before(due) && slices.ContainsFunc(supp.triggers, func(t *MMsgTaskTrigger) bool {
+				return t.expire.IsZero() && t.byUser && !t.isVacuumRequest()
+			}) {
+				due = supp.todo.readyAt
 			}
 			a.pq.Update(supp.todo, due)
 		}
@@ -1509,6 +1838,9 @@ func (a *MergeScheduler) doSched(
 ) {
 	// this table is dropped
 	if todo.table.HasDropCommitted() {
+		if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == a.supps[todo.table.ID()] {
+			scan.cancel()
+		}
 		delete(a.pendingOneShots, a.supps[todo.table.ID()])
 		delete(a.supps, todo.table.ID())
 		heap.Pop(&a.pq)
@@ -1529,9 +1861,15 @@ func (a *MergeScheduler) doSched(
 
 	now := a.clock.Now()
 
-	// this table is merging, postpone the task
-	if supp.mergingTaskCnt.Load() > 0 {
+	// Do not start another merge for the table while its vacuum scan is
+	// producing candidates. Other tables remain schedulable.
+	scan := a.vacuumInFlight.Load()
+	if supp.mergingTaskCnt.Load() > 0 || (scan != nil && scan.supp == supp) {
 		due := now.Add(a.baseInterval / 2)
+		if scan != nil && scan.supp == supp {
+			scan.ordinaryDue = true
+			due = now.Add(a.vacuumRetryDelay())
+		}
 		if retryDue, ok := a.nextManualRetryDue(supp, now); ok {
 			if retryDue.Before(due) {
 				due = retryDue
@@ -1579,27 +1917,42 @@ func (a *MergeScheduler) doSchedTrigger(
 	}
 	trigger.table = todo.table
 
-	// A live policy patch remains in the queue. One-shot triggers are
-	// consumed unless admission defers some of their tasks below.
-	for len(supp.triggers) > 0 {
-		i := len(supp.triggers) - 1
+	// A paused or cooling-down intent is not runnable and must not hide
+	// other one-shots or normal merge policy.
+	skippedVacuum := false
+	selectedOneShot := false
+	for i := len(supp.triggers) - 1; i >= 0; i-- {
 		last := supp.triggers[i]
 		if !last.expire.IsZero() && !last.expire.Before(now) {
 			trigger = last
 			break
 		}
-		supp.triggers[i] = nil
-		supp.triggers = supp.triggers[:i]
+		if last.isVacuumRequest() && (last.byUser || last.retryUntil.IsZero() || !now.After(last.retryUntil)) {
+			skippedVacuum = true
+			if supp.paused && !last.byUser {
+				continue
+			}
+			if a.scheduleVacuum(generation, supp, last, true) {
+				return true
+			}
+			if a.allPaused || a.rc.Available() < mergePauseHeadroom {
+				a.pq.Update(todo, now.Add(a.vacuumRetryDelay()))
+				return true
+			}
+			continue
+		}
+		supp.triggers = slices.Delete(supp.triggers, i, i+1)
 		if !last.expire.IsZero() {
 			continue
 		}
-		if !last.retryUntil.IsZero() && !now.Before(last.retryUntil.Add(manualMergeRetryGrace)) {
+		if last.isVacuumRequest() || (!last.retryUntil.IsZero() && !now.Before(last.retryUntil.Add(manualMergeRetryGrace))) {
 			logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
 				zap.String("table", todo.table.GetNameDesc()),
 				zap.Int("tasks", len(last.assigns)))
 			continue
 		}
 		trigger = last
+		selectedOneShot = true
 		break
 	}
 
@@ -1614,7 +1967,7 @@ func (a *MergeScheduler) doSchedTrigger(
 			due = retryDue
 		}
 		a.pq.Update(todo, due)
-		return false
+		return skippedVacuum && !selectedOneShot
 	}
 
 	rc := a.rc
@@ -1632,38 +1985,11 @@ func (a *MergeScheduler) doSchedTrigger(
 
 	afterGather := a.clock.Now()
 	retryable := trigger.expire.IsZero() && (trigger.byUser || len(trigger.assigns) > 0)
-	admitted := false
-	// Schedule tasks
-	for _, task := range tasks {
-		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
-			if retryable {
-				denied = append(denied, task)
-			}
-			continue
+	admitted, _ := a.admitTasks(supp, tasks, afterGather, func(task mergeTask) {
+		if retryable {
+			denied = append(denied, task)
 		}
-		task.doneCB = a.taskObserverFactory(supp, task.eSize, rc)
-		if a.executor.ExecuteFor(todo.table, task) {
-			admitted = true
-			supp.AddTask()
-			task.doneCB.Admit()
-			if task.isTombstone {
-				supp.totalTombstoneMergeCnt++
-			} else {
-				supp.totalDataMergeCnt++
-			}
-			if !task.isTombstone && task.oSize > options.DefaultMaxOsizeObjBytes {
-				supp.vaccumTrigCount++
-			}
-			supp.lastMergeTime = afterGather
-		} else {
-			rc.Release(int64(task.eSize))
-			if retryable {
-				// The completion wake may arrive before dispatcher scopes are
-				// released. Retain the complete request for a bounded retry.
-				denied = append(denied, task)
-			}
-		}
-	}
+	})
 
 	if !trigger.retryUntil.IsZero() {
 		clear(tasks[len(denied):])
@@ -1686,25 +2012,19 @@ func (a *MergeScheduler) doSchedTrigger(
 		}
 	}
 
-	// Postprocess tasks: issue new vacuum task or adjust the next due time
+	// Big data merges request an ordinary check, independent of a temporary policy.
 	if supp.vaccumTrigCount >= bigDataTaskCntThreshold {
-		supp.vaccumTrigCount = supp.vaccumTrigCount % bigDataTaskCntThreshold
-		// 2-minute debouncer
+		supp.vaccumTrigCount %= bigDataTaskCntThreshold
 		if a.clock.Since(supp.lastVacuumCheckTime) > 2*time.Minute {
-			vacuumOpts := DefaultVacuumOpts
-			if trigger.vacuum != nil {
-				vacuumOpts = trigger.vacuum
+			source := trigger
+			if !source.expire.IsZero() {
+				source = supp.baseTrigger
 			}
-			if !a.sendIOForGeneration(generation, &MMsg{
-				Kind: MMsgKindVacuumCheck,
-				Value: MMsgVacuumCheck{
-					Table: todo.table,
-					opts:  vacuumOpts,
-				},
-			}) {
-				return true
+			opts := DefaultVacuumOpts
+			if source != nil && source.vacuum != nil {
+				opts = source.vacuum
 			}
-			supp.lastVacuumCheckTime = afterGather
+			a.queueVacuumRequest(supp, NewMMsgTaskTrigger(todo.table).WithVacuumCheck(opts))
 		}
 	}
 
@@ -1724,7 +2044,44 @@ func (a *MergeScheduler) doSchedTrigger(
 		}
 	}
 	a.pq.Update(todo, due)
-	return admitted
+	return admitted || (skippedVacuum && !selectedOneShot)
+}
+
+// Admit tasks using the shared reservation lifecycle. The caller decides
+// whether a denied task needs an exact manual retry or only a fresh scan.
+func (a *MergeScheduler) admitTasks(supp *todoSupporter, tasks []mergeTask, now time.Time, onDenied func(mergeTask)) (admitted, denied bool) {
+	rc := a.rc
+	for _, task := range tasks {
+		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
+			denied = true
+			if onDenied != nil {
+				onDenied(task)
+			}
+			continue
+		}
+		task.doneCB = a.taskObserverFactory(supp, task.eSize, rc)
+		if a.executor.ExecuteFor(supp.todo.table, task) {
+			admitted = true
+			supp.AddTask()
+			task.doneCB.Admit()
+			if task.isTombstone {
+				supp.totalTombstoneMergeCnt++
+			} else {
+				supp.totalDataMergeCnt++
+			}
+			if !task.isTombstone && task.oSize > options.DefaultMaxOsizeObjBytes {
+				supp.vaccumTrigCount++
+			}
+			supp.lastMergeTime = now
+		} else {
+			rc.Release(int64(task.eSize))
+			denied = true
+			if onDenied != nil {
+				onDenied(task)
+			}
+		}
+	}
+	return
 }
 
 type launchPad struct {

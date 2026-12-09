@@ -83,7 +83,7 @@ func TestObjectOpsDoesNotPostponeEarlierTrigger(t *testing.T) {
 	for i := 0; i <= objectOpsTriggerThreshold; i++ {
 		sched.OnCreateNonAppendObject(table)
 	}
-	sched.handleTaskTrigger(sched.generation.Load(), NewMMsgTaskTrigger(table).WithByUser(true))
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithByUser(true))
 	readyAt := supp.todo.readyAt
 
 	sched.drainPendingObjectOps()
