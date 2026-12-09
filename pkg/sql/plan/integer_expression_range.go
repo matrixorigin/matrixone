@@ -26,6 +26,8 @@ type integerExpressionRange struct {
 	min, max *big.Int
 }
 
+type integerColumnRanges map[[2]int32]integerExpressionRange
+
 func integerTypeRange(typ types.T) (integerExpressionRange, bool) {
 	bits, signed, ok := integerTypeWidth(typ)
 	if !ok {
@@ -47,6 +49,10 @@ func (r integerExpressionRange) within(domain integerExpressionRange) bool {
 // its bound execution type, so moving it across a relational boundary cannot
 // introduce an overflow error.
 func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
+	return integerExpressionBoundsWithColumns(expr, nil)
+}
+
+func integerExpressionBoundsWithColumns(expr *plan.Expr, columns integerColumnRanges) (integerExpressionRange, bool) {
 	if expr == nil {
 		return integerExpressionRange{}, false
 	}
@@ -55,7 +61,21 @@ func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
 		return integerExpressionRange{}, false
 	}
 	switch item := expr.Expr.(type) {
-	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P:
+	case *plan.Expr_Col:
+		if item.Col != nil {
+			if bound, ok := columns[[2]int32{item.Col.RelPos, item.Col.ColPos}]; ok && bound.within(domain) {
+				return bound, true
+			}
+		}
+		return domain, true
+	case *plan.Expr_Corr:
+		if item.Corr != nil && item.Corr.Depth == 1 {
+			if bound, ok := columns[[2]int32{item.Corr.RelPos, item.Corr.ColPos}]; ok && bound.within(domain) {
+				return bound, true
+			}
+		}
+		return domain, true
+	case *plan.Expr_P:
 		return domain, true
 	case *plan.Expr_Lit:
 		if item.Lit == nil || item.Lit.Isnull || item.Lit.Src != nil {
@@ -81,14 +101,14 @@ func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
 			if item.F.Func.ObjName != "cast" || len(args) != 2 || args[1] == nil || args[1].GetT() == nil || args[1].Typ.Id != expr.Typ.Id {
 				return integerExpressionRange{}, false
 			}
-			rangeValue, ok := integerExpressionBounds(args[0])
+			rangeValue, ok := integerExpressionBoundsWithColumns(args[0], columns)
 			return rangeValue, ok && rangeValue.within(domain)
 		}
 		if len(args) != 2 {
 			return integerExpressionRange{}, false
 		}
-		left, leftOK := integerExpressionBounds(args[0])
-		right, rightOK := integerExpressionBounds(args[1])
+		left, leftOK := integerExpressionBoundsWithColumns(args[0], columns)
+		right, rightOK := integerExpressionBoundsWithColumns(args[1], columns)
 		if !leftOK || !rightOK {
 			return integerExpressionRange{}, false
 		}
@@ -107,22 +127,121 @@ func integerExpressionBounds(expr *plan.Expr) (integerExpressionRange, bool) {
 }
 
 func correlatedSetExpressionSafe(expr *plan.Expr) bool {
+	return correlatedSetExpressionSafeWithColumns(expr, nil)
+}
+
+func correlatedSetExpressionSafeWithColumns(expr *plan.Expr, columns integerColumnRanges) bool {
 	if paginationExpressionSafeWithLiteralCasts(expr, true) {
 		return true
 	}
 	if expr == nil || expr.GetF() == nil || expr.GetF().Func == nil {
 		return false
 	}
-	if _, ok := integerExpressionBounds(expr); ok {
+	if _, ok := integerExpressionBoundsWithColumns(expr, columns); ok {
 		return true
 	}
 	if !paginationBooleanOperator(expr.GetF().Func.ObjName) {
 		return false
 	}
 	for _, arg := range expr.GetF().Args {
-		if !correlatedSetExpressionSafe(arg) {
+		if !correlatedSetExpressionSafeWithColumns(arg, columns) {
 			return false
 		}
 	}
 	return true
+}
+
+// integerRangesFromFilters derives only bounds guaranteed by conjunctive,
+// already-admitted filters. Unknown or contradictory bounds stay conservative.
+func integerRangesFromFilters(filters []*plan.Expr) integerColumnRanges {
+	var ranges integerColumnRanges
+	for _, filter := range filters {
+		if filter == nil || filter.GetF() == nil || filter.GetF().Func == nil || len(filter.GetF().Args) != 2 {
+			continue
+		}
+		fn := filter.GetF()
+		op := fn.Func.ObjName
+		right := fn.Args[1]
+		column := integerRangeColumn(fn.Args[0])
+		if column == nil {
+			column = integerRangeColumn(right)
+			right = fn.Args[0]
+			switch op {
+			case "<":
+				op = ">"
+			case "<=":
+				op = ">="
+			case ">":
+				op = "<"
+			case ">=":
+				op = "<="
+			}
+		}
+		if column == nil {
+			continue
+		}
+		constant, ok := integerExpressionBounds(right)
+		if !ok || constant.min.Cmp(constant.max) != 0 {
+			continue
+		}
+		domain, ok := integerTypeRange(types.T(column.Typ.Id))
+		if !ok {
+			continue
+		}
+		ref := column.GetCol()
+		key := [2]int32{ref.RelPos, ref.ColPos}
+		if previous, exists := ranges[key]; exists {
+			domain = previous
+		}
+		value := constant.min
+		switch op {
+		case "=", "<=>":
+			if value.Cmp(domain.min) < 0 || value.Cmp(domain.max) > 0 {
+				continue
+			}
+			domain = integerExpressionRange{value, value}
+		case "<", "<=":
+			if op == "<" {
+				value = new(big.Int).Sub(value, big.NewInt(1))
+			}
+			if value.Cmp(domain.max) < 0 {
+				domain.max = value
+			}
+		case ">", ">=":
+			if op == ">" {
+				value = new(big.Int).Add(value, big.NewInt(1))
+			}
+			if value.Cmp(domain.min) > 0 {
+				domain.min = value
+			}
+		default:
+			continue
+		}
+		if domain.min.Cmp(domain.max) > 0 {
+			continue
+		}
+		if ranges == nil {
+			ranges = make(integerColumnRanges)
+		}
+		ranges[key] = domain
+	}
+	return ranges
+}
+
+// A lossless integer cast preserves the ordering of its input column.
+func integerRangeColumn(expr *plan.Expr) *plan.Expr {
+	if _, ok := integerExpressionBounds(expr); !ok {
+		return nil
+	}
+	for expr != nil {
+		if col := expr.GetCol(); col != nil {
+			return expr
+		}
+		fn := expr.GetF()
+		if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
+			return nil
+		}
+		expr = fn.Args[0]
+	}
+	return nil
 }

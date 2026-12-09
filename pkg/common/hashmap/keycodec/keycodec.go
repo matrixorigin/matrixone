@@ -17,6 +17,7 @@
 package keycodec
 
 import (
+	"bytes"
 	"math"
 	"unsafe"
 
@@ -192,6 +193,70 @@ func CanonicalFloat64Bits(value float64) uint64 {
 func CanonicalFloat64Bytes(value float64) [8]byte {
 	bits := CanonicalFloat64Bits(value)
 	return *(*[8]byte)(unsafe.Pointer(&bits))
+}
+
+type groupValueKind uint8
+
+const (
+	groupValueRaw groupValueKind = iota
+	groupValueNull
+	groupValueGrouping
+	groupValueFloat32
+	groupValueFloat64
+)
+
+// GroupValue holds the comparison key of a retained grouping value. For raw
+// types it borrows bytes from the source vector.
+type GroupValue struct {
+	raw     []byte
+	bits    uint64
+	float32 Float32Codec
+	kind    groupValueKind
+}
+
+// ReadGroupValue prepares one witness for comparisons against values from the
+// same physical grouping type. The source vector must stay live and unchanged.
+func ReadGroupValue(vec *vector.Vector, row int) GroupValue {
+	if vec.GetGrouping().Contains(uint64(row)) {
+		return GroupValue{kind: groupValueGrouping}
+	}
+	if vec.IsNull(uint64(row)) {
+		return GroupValue{kind: groupValueNull}
+	}
+	switch vec.GetType().Oid {
+	case types.T_float32:
+		codec := NewFloat32Codec(vec.GetType().Scale)
+		return GroupValue{
+			kind:    groupValueFloat32,
+			bits:    uint64(codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](vec, row))),
+			float32: codec,
+		}
+	case types.T_float64:
+		return GroupValue{kind: groupValueFloat64, bits: CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](vec, row))}
+	default:
+		return GroupValue{raw: vec.GetRawBytesAt(row), kind: groupValueRaw}
+	}
+}
+
+// Equal compares a row with the prepared key. NULLs and GROUPING placeholders
+// each represent one distinct value.
+func (key *GroupValue) Equal(vec *vector.Vector, row int) bool {
+	grouping := vec.GetGrouping().Contains(uint64(row))
+	if grouping || key.kind == groupValueGrouping {
+		return grouping == (key.kind == groupValueGrouping)
+	}
+	null := vec.IsNull(uint64(row))
+	if null || key.kind == groupValueNull {
+		return null == (key.kind == groupValueNull)
+	}
+	switch key.kind {
+	case groupValueFloat32:
+		return key.bits == uint64(key.float32.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](vec, row)))
+	case groupValueFloat64:
+		return key.bits == CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](vec, row))
+	default:
+		return bytes.Equal(key.raw, vec.GetRawBytesAt(row))
+	}
 }
 
 // HashCombine merges one column hash into the hash state for a composite key.

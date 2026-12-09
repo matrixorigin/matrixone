@@ -97,6 +97,38 @@ func TestEnumGroupingUsesPhysicalEquality(t *testing.T) {
 	require.Equal(t, []int32{1}, group.GroupByHashKey)
 }
 
+func TestScalarDistinctProbeUsesCompletePhysicalKey(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_SELECT, newMySQLSpecialOrderMock().CurrentContext(), false, true)
+	payload, encoding, err := types.EncodeEnumMembers([]string{"one", "ONE", "two"})
+	require.NoError(t, err)
+	typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: encoding, EnumCollation: types.EnumCollationGeneralCI}
+	for _, tc := range []struct {
+		name       string
+		secondSlot int32
+		wantProbe  bool
+	}{
+		{name: "shared physical key", secondSlot: 0, wantProbe: true},
+		{name: "independent physical keys", secondSlot: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			project := &planpb.Node{
+				BindingTags: []int32{1},
+				ProjectList: []*Expr{GetColExpr(typ, 0, 0), GetColExpr(typ, 0, tc.secondSlot)},
+			}
+			key, err := builder.appendScalarDistinctProbeKey(scalarDistinctProbeInput{project: project})
+			require.NoError(t, err)
+			if tc.wantProbe {
+				require.NotNil(t, key.GetCol())
+				require.Equal(t, int32(2), key.GetCol().ColPos)
+				require.Len(t, project.ProjectList, 3)
+			} else {
+				require.Nil(t, key)
+				require.Len(t, project.ProjectList, 2)
+			}
+		})
+	}
+}
+
 func TestIdenticalUnionReuseRequiresRepeatableInputsAndRawEquality(t *testing.T) {
 	for _, tc := range []struct {
 		query       string

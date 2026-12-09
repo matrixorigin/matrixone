@@ -103,6 +103,11 @@ func TestEnumDisplayWrapperEncoding(t *testing.T) {
 		require.False(t, ok)
 		if wantArgs == 3 {
 			malformed = DeepCopyExpr(display)
+			malformed.GetF().Args[0] = makePlan2StringConstExprWithType("2#9:bad")
+			malformed.GetF().Args[1].Typ.Enumvalues = "2#9:bad"
+			_, ok = storedMySQLSpecialTypeExpr(malformed)
+			require.False(t, ok, "matching malformed domains must not be unwrapped")
+			malformed = DeepCopyExpr(display)
 			malformed.GetF().Args[2] = makePlan2Int64ConstExprWithType(257)
 			_, ok = storedMySQLSpecialTypeExpr(malformed)
 			require.False(t, ok)

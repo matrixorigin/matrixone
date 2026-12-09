@@ -18,6 +18,7 @@ import (
 	"bytes"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -71,6 +72,10 @@ func (hashJoin *HashJoin) OpType() vm.OpType {
 }
 
 func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
+	if key := hashJoin.SingleDistinctKey; key != 0 &&
+		(key < 0 || int(key) > len(hashJoin.RightTypes) || !hashJoin.IsLeftSingle()) {
+		return moerr.NewInternalError(proc.Ctx, "invalid hash SINGLE DISTINCT key")
+	}
 	if hashJoin.IsMark() {
 		if err := hashJoin.validateMarkJoin(proc); err != nil {
 			return err
@@ -557,6 +562,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	leftRowCnt := ctr.leftBat.RowCount()
 	resRowCnt := 0
 	outputLimit := ctr.maxOutputRows()
+	distinctKey := int(hashJoin.SingleDistinctKey) - 1
 	probeColumnsCopied, err := ctr.copyUniqueLeftProbeColumns(hashJoin, proc, outputLimit)
 	if err != nil {
 		return err
@@ -701,7 +707,16 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				ctr.sels = ctr.mp.GetSels(uint64(idx))
 				ctr.leftRowMatched = false
 
-				if hashJoin.NonEqCond == nil {
+				if distinctKey >= 0 {
+					match, err := ctr.singleDistinctMatch(hashJoin, proc, row, distinctKey)
+					if err != nil {
+						return err
+					}
+					ctr.sels = nil
+					if err = emit(match); err != nil {
+						return err
+					}
+				} else if hashJoin.NonEqCond == nil {
 					if ctr.probeLeftSingle {
 						if len(ctr.sels) > 1 {
 							return moerr.NewErrSubqueryNo1Row(proc.Ctx)
@@ -779,7 +794,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				for _, sel := range sels {
 					ctr.sels = ctr.sels[1:]
 					idx1, idx2 := ctr.locateBuildRow(int64(sel))
-					ok, err := ctr.evalNonEqCondition(ctr.leftBat, int64(row), proc, idx1, idx2)
+					ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, idx1, idx2)
 					if err != nil {
 						return err
 					}
@@ -835,6 +850,38 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	ctr.resBat.AddRowCount(resRowCnt)
 	result.Batch = ctr.resBat
 	return nil
+}
+
+// Complete the cardinality check before publishing a row. An enclosing LIMIT
+// may stop the pipeline as soon as it receives that row.
+func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process, row int64, key int) (outputRow, error) {
+	match := outputRow{left: ctr.leftBat, leftRow: row}
+	var firstKey keycodec.GroupValue
+	for i, sel := range ctr.sels {
+		if i%hashmap.UnitLimit == 0 {
+			if err, canceled := vm.CancelCheck(proc); canceled {
+				return outputRow{}, err
+			}
+		}
+		batchIndex, buildRow := ctr.locateBuildRow(int64(sel))
+		if join.NonEqCond != nil {
+			ok, err := ctr.evalNonEqCondition(ctr.leftBat, row, proc, batchIndex, buildRow)
+			if err != nil {
+				return outputRow{}, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		build := ctr.rightBats[batchIndex]
+		if match.right == nil {
+			match.right, match.rightRow = build, buildRow
+			firstKey = keycodec.ReadGroupValue(build.Vecs[key], int(buildRow))
+		} else if !firstKey.Equal(build.Vecs[key], int(buildRow)) {
+			return outputRow{}, moerr.NewErrSubqueryNo1Row(proc.Ctx)
+		}
+	}
+	return match, nil
 }
 
 func (ctr *container) emptyProbe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
