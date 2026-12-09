@@ -7920,3 +7920,29 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 		})
 	}
 }
+
+func TestEmptyRadixLiteralDeparseRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		sql, quoted string
+		valType     tree.P_TYPE
+	}{
+		{"select cast(X'' as decimal(6,4))", "X''", tree.P_hexnum},
+		{"select cast(B'' as decimal(6,4))", "B''", tree.P_bit},
+		{"select cast((X'') as decimal(6,4))", "X''", tree.P_hexnum},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			text := tree.StringWithOpts(stmt, dialect.MYSQL, tree.WithSingleQuoteString())
+			require.Contains(t, text, tc.quoted)
+			reparsed, err := ParseOne(t.Context(), text, 1)
+			require.NoError(t, err)
+			defer reparsed.Free()
+			cast := reparsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.CastExpr)
+			num := cast.Expr.(*tree.NumVal)
+			require.Equal(t, tc.valType, num.ValType)
+			require.Equal(t, text, tree.StringWithOpts(reparsed, dialect.MYSQL, tree.WithSingleQuoteString()))
+		})
+	}
+}
