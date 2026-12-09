@@ -19,6 +19,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -68,4 +69,80 @@ func TestLineitemTakesTheTighterOrderKeyDomain(t *testing.T) {
 				"compilation revalidates every planned domain")
 		})
 	}
+}
+
+// Compilation has no statistics, so it must not repeat the planner's choice
+// between a scan-sourced domain and a join-build domain: without the NDV gate
+// it would admit a build the planner rejected, let it take a target of the scan
+// domain, and then reject the planned scan domain whole, losing its other,
+// selective target. The fixture's scan domain passes 4 keys to probe scans 0
+// and 3; the lower join builds on 3 of them and probes scan 0.
+func TestLocalDomainRevalidationKeepsThePlannerChoice(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		ndv     float64 // of scan 0's key; scan 3's is 1000
+		sources []int32
+	}{
+		// 3 build keys / 3 = 1 is above JoinBuildDomainMaxPass, so the
+		// planner keeps the scan domain on both targets.
+		{"planner rejects the build", 3, []int32{1}},
+		// 3 / 1000 passes, and the build's 3 keys beat the scan's 4.
+		{"planner takes the build", 1000, []int32{1, 2}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			q := localDomainTestQuery()
+			typ := planpb.Type{Id: int32(types.T_int64)}
+			q.Nodes = append(q.Nodes, &planpb.Node{NodeId: 5, NodeType: planpb.Node_PROJECT, Children: []int32{1},
+				ProjectList: []*planpb.Expr{GetColExpr(typ, 0, 0), GetColExpr(typ, 0, 1)},
+				Stats:       &planpb.Stats{Outcnt: 3}})
+			q.Nodes[2].Children[1] = 5
+			q.Nodes[2].Stats = &planpb.Stats{HashmapStats: &planpb.HashMapStats{}}
+			q.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(q, func(n *planpb.Node, _ string) float64 {
+				if n.NodeId == 0 {
+					return test.ndv
+				}
+				return 1000
+			})
+			var sources []int32
+			targets := 0
+			for _, d := range q.LocalRuntimeFilterDomains {
+				sources = append(sources, d.SourceScanNodeId)
+				targets += len(d.Targets)
+			}
+			require.Equal(t, test.sources, sources)
+			require.Equal(t, 2, targets, "scans 0 and 3 are each filtered once")
+			require.Equal(t, q.LocalRuntimeFilterDomains, ValidLocalRuntimeFilterDomains(q),
+				"compilation revalidates every planned domain")
+		})
+	}
+}
+
+// Compilation keeps the hints' sources independent: a hint that targets
+// another hint's source scan is dropped, as planning drops such a target. In the
+// fixture, scan 0 is a filtered source on its primary key "other", which scan 3
+// joins, while the "key" domain sourced at scan 1 also targets scan 0.
+func TestLocalDomainRevalidationKeepsSourcesIndependent(t *testing.T) {
+	q := localDomainTestQuery()
+	probe := q.Nodes[0]
+	probe.TableDef.Pkey = &planpb.PrimaryKeyDef{PkeyColName: "other", Names: []string{"other"}}
+	probe.FilterList = []*planpb.Expr{makePlan2BoolConstExprWithType(true)}
+	probe.Stats.Outcnt = 100
+	ndv := func(*planpb.Node, string) float64 { return 1000 }
+
+	q.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(q, ndv)
+	require.Len(t, q.LocalRuntimeFilterDomains, 2)
+	for _, d := range q.LocalRuntimeFilterDomains {
+		require.Len(t, d.Targets, 1, "planning dropped scan 0 from the key domain")
+		require.Equal(t, int32(3), d.Targets[0].ScanNodeId)
+	}
+	require.Equal(t, q.LocalRuntimeFilterDomains, ValidLocalRuntimeFilterDomains(q))
+
+	// Each candidate alone is a valid hint; together, the key domain would
+	// make source scan 0 wait for scan 1's domain.
+	scans, _ := localRuntimeFilterDomainCandidates(q, ndv)
+	require.Len(t, scans, 2)
+	q.LocalRuntimeFilterDomains = scans
+	valid := ValidLocalRuntimeFilterDomains(q)
+	require.Len(t, valid, 1)
+	require.Equal(t, int32(0), valid[0].SourceScanNodeId)
 }

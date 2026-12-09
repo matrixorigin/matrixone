@@ -249,9 +249,18 @@ func localDomainSourcePredicate(expr *planpb.Expr) bool {
 }
 
 // LocalRuntimeFilterDomains derives optional hints from finalized structural
-// lineage. ndv supplies the planner's existing per-column statistics; nil is
-// used only to revalidate semantic eligibility during physical compilation.
+// lineage and selects the ones to run. ndv supplies the planner's existing
+// per-column statistics.
 func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
+	scans, builds := localRuntimeFilterDomainCandidates(q, ndv)
+	return selectLocalRuntimeFilterDomains(q, scans, builds)
+}
+
+// localRuntimeFilterDomainCandidates derives every eligible scan-sourced and
+// join-build domain. A nil ndv skips the statistics gates, so its candidates
+// are a superset of those planned with statistics: compilation uses it to
+// revalidate semantic eligibility.
+func localRuntimeFilterDomainCandidates(q *planpb.Query, ndv func(*planpb.Node, string) float64) (scans, builds []*planpb.LocalRuntimeFilterDomain) {
 	p := newLocalDomainProof(q)
 	classes := make(map[localDomainColumn][]localDomainColumn)
 	if p != nil {
@@ -317,6 +326,12 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 			domains = append(domains, domain)
 		}
 	}
+	return domains, joinBuildLocalDomains(q, ndv)
+}
+
+// selectLocalRuntimeFilterDomains chooses among the candidates by estimated
+// cost and keeps the chosen sources independent.
+func selectLocalRuntimeFilterDomains(q *planpb.Query, domains, builds []*planpb.LocalRuntimeFilterDomain) []*planpb.LocalRuntimeFilterDomain {
 	// A scan column needs one domain, not a scan-sourced domain and its join's
 	// build domain both. Keep the one expected to pass fewer keys: the scan
 	// source's when the join builds on the same keys (a selective dimension
@@ -340,7 +355,7 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 			scanFiltered[scanColumn{target.ScanNodeId, target.ColumnName}] = scanFilter{i, keys}
 		}
 	}
-	for _, d := range joinBuildLocalDomains(q, ndv) {
+	for _, d := range builds {
 		column := scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}
 		if filter, ok := scanFiltered[column]; ok {
 			// Both estimates are the row counts entering the candidates: the
@@ -357,10 +372,7 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 		domains = append(domains, d)
 	}
 	// Sources remain independent: none may acquire another optional domain wait.
-	sources := make(map[int32]bool)
-	for _, d := range domains {
-		sources[d.SourceScanNodeId] = true
-	}
+	sources := localDomainSources(domains)
 	filtered := domains[:0]
 	for _, d := range domains {
 		d.Targets = slices.DeleteFunc(d.Targets, func(t *planpb.LocalRuntimeFilterTarget) bool { return sources[t.ScanNodeId] })
@@ -377,13 +389,25 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 	return filtered
 }
 
+func localDomainSources(domains []*planpb.LocalRuntimeFilterDomain) map[int32]bool {
+	sources := make(map[int32]bool, len(domains))
+	for _, d := range domains {
+		sources[d.SourceScanNodeId] = true
+	}
+	return sources
+}
+
 // ValidLocalRuntimeFilterDomains returns only annotated subsets of independently
 // rederived semantic domains. An annotation never authorizes a new predicate.
+// The planner's choice among candidates depends on statistics compilation does
+// not have, so it is not repeated here: a hint is checked against every
+// candidate, and only the hints themselves must keep their sources independent.
 func ValidLocalRuntimeFilterDomains(q *planpb.Query) []*planpb.LocalRuntimeFilterDomain {
 	if q == nil || len(q.LocalRuntimeFilterDomains) == 0 || len(q.LocalRuntimeFilterDomains) > 4096 {
 		return nil
 	}
-	proved := LocalRuntimeFilterDomains(q, nil)
+	scans, builds := localRuntimeFilterDomainCandidates(q, nil)
+	proved := append(scans, builds...)
 	var result []*planpb.LocalRuntimeFilterDomain
 	for _, hint := range q.LocalRuntimeFilterDomains {
 		if hint == nil || len(hint.Targets) == 0 || len(hint.Targets) > 4096 {
@@ -410,7 +434,10 @@ func ValidLocalRuntimeFilterDomains(q *planpb.Query) []*planpb.LocalRuntimeFilte
 			break
 		}
 	}
-	return result
+	sources := localDomainSources(result)
+	return slices.DeleteFunc(result, func(hint *planpb.LocalRuntimeFilterDomain) bool {
+		return slices.ContainsFunc(hint.Targets, func(t *planpb.LocalRuntimeFilterTarget) bool { return sources[t.ScanNodeId] })
+	})
 }
 
 // ValidLocalDomainNDV admits a cost hint only. Equality/source completion own
