@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -108,7 +109,7 @@ func TestGroupTerminalDiscardedBuckets(t *testing.T) {
 				require.NoError(t, bucket.flushWriter())
 				if path == "wave_rollback" {
 					wave := [spillNumBuckets]*spillBucket{bucket}
-					freeDistinctWave(&wave)
+					require.ErrorIs(t, freeDistinctWave(&wave), groupUnlinkFailure)
 					require.Nil(t, wave[0])
 				} else {
 					ctr.spillBkts = append(ctr.spillBkts, bucket)
@@ -138,6 +139,39 @@ func TestGroupTerminalDiscardedBuckets(t *testing.T) {
 			generation.Close()
 			require.Equal(t, attempts, fault.attempts, "terminal cleanup must retain no callback for future retry")
 			require.Equal(t, disk, generation.SpillDiskUsed())
+		})
+	}
+}
+
+func TestDistinctRepartitionReportsDiscardFailure(t *testing.T) {
+	for _, tc := range []string{"no progress", "malformed next record"} {
+		t.Run(tc, func(t *testing.T) {
+			proc, fault, _, _ := groupTerminalFixture(t)
+			g, err := proc.GetExecutionResourceBudget()
+			require.NoError(t, err)
+			ctr := container{mp: proc.Mp(), budget: g}
+			t.Cleanup(func() { ctr.free(proc.Mp()) })
+			c := &distinctSpillController{ctr: &ctr, rootName: "repartition"}
+			t.Cleanup(c.close)
+			groups := batch.NewWithSize(0)
+			groups.SetRowCount(1)
+			parent := distinctTestFile(t, nil)
+			t.Cleanup(func() { _ = parent.Close() })
+			_, err = c.writeRecord(parent, 0, 0, 0, groups, 0, []byte("key"))
+			require.NoError(t, err)
+			if tc == "malformed next record" {
+				require.NoError(t, types.WriteUint64(parent, 0))
+			}
+			fault.blocked = true
+			children, progress, err := c.repartition(proc, &spillBucket{file: parent, cnt: 1}, groups)
+			require.ErrorIs(t, err, groupUnlinkFailure)
+			if tc == "malformed next record" {
+				require.ErrorContains(t, err, "invalid distinct spill header")
+			}
+			require.False(t, progress)
+			require.Zero(t, children)
+			require.Equal(t, 1, fault.attempts)
+			require.Zero(t, g.SpillFDUsed())
 		})
 	}
 }

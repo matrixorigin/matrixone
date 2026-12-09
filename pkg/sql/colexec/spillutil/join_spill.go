@@ -518,6 +518,26 @@ func (w *BucketWriter) handOffSpillFile(
 	), nil
 }
 
+// A child enters the queue only when both writers have handed off ownership.
+func handOffSpillBucket(ctx context.Context, build, probe *BucketWriter, depth int) (SpillBucket, error) {
+	buildFile, err := build.handOffSpillFile(ctx)
+	if err != nil {
+		return SpillBucket{}, err
+	}
+	probeFile, err := probe.handOffSpillFile(ctx)
+	if err != nil {
+		return SpillBucket{}, moerr.JoinWithCleanup(err, buildFile.Close())
+	}
+	child := SpillBucket{BuildFd: buildFile, ProbeFd: probeFile, Depth: depth}
+	if buildFile != nil {
+		child.BuildRows = buildFile.Rows()
+	}
+	if probeFile != nil {
+		child.ProbeRows = probeFile.Rows()
+	}
+	return child, nil
+}
+
 // MakeBucketWriters creates SpillNumBuckets writers with derived names.
 func MakeBucketWriters(prefix string) []BucketWriter {
 	uid := uuid.New().String()
@@ -2428,32 +2448,11 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 					Message: fmt.Sprintf("spill queue limit exceeded: limit=%d", e.cfg.MaxQueue),
 				}
 			}
-			buildFile, err := buildWriters[i].handOffSpillFile(proc.Ctx)
+			child, err := handOffSpillBucket(proc.Ctx, &buildWriters[i], &probeWriters[i], bucket.Depth+1)
 			if err != nil {
 				return nil, err
 			}
-			probeFile, err := probeWriters[i].handOffSpillFile(proc.Ctx)
-			if err != nil {
-				if buildFile != nil {
-					buildFile.Close()
-				}
-				return nil, err
-			}
-			buildRowsChild := int64(0)
-			probeRowsChild := int64(0)
-			if buildFile != nil {
-				buildRowsChild = buildFile.Rows()
-			}
-			if probeFile != nil {
-				probeRowsChild = probeFile.Rows()
-			}
-			subBuckets = append(subBuckets, SpillBucket{
-				BuildFd:   buildFile,
-				ProbeFd:   probeFile,
-				BuildRows: buildRowsChild,
-				ProbeRows: probeRowsChild,
-				Depth:     bucket.Depth + 1,
-			})
+			subBuckets = append(subBuckets, child)
 		}
 	}
 	// With no probe side and no outer-join retention requirement, this bucket
@@ -2461,25 +2460,9 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 	// set after closing the parent; no child progress is required because the
 	// entire bucket is semantically unreachable.
 	if bucket.ProbeFd == nil && !e.cfg.NeedsBuildForEmptyProbe && !e.cfg.NeedsProbeForEmptyBuild {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				_ = subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				_ = subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, nil
 	}
 	if childBuildRows != buildRows {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, moerr.NewInternalErrorf(
 			proc.Ctx,
 			"join spill build-row conservation failed at depth %d (source=%d, children=%d)",
@@ -2501,14 +2484,6 @@ func (e *SpillEngine) reSpillBucket(proc *process.Process, analyzer process.Anal
 		(childProbeRows > bucket.ProbeRows ||
 			(e.cfg.NeedsProbeForEmptyBuild && childProbeRows != bucket.ProbeRows))
 	if probeConservationFailed {
-		for i := range subBuckets {
-			if subBuckets[i].BuildFd != nil {
-				subBuckets[i].BuildFd.Close()
-			}
-			if subBuckets[i].ProbeFd != nil {
-				subBuckets[i].ProbeFd.Close()
-			}
-		}
 		return nil, moerr.NewInternalErrorf(
 			proc.Ctx,
 			"join spill probe-row conservation failed at depth %d (source=%d, children=%d, exact=%t)",

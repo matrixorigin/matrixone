@@ -313,6 +313,23 @@ func TestJoinTerminalScatterPreservesUpstreamAndCleanupErrors(t *testing.T) {
 	require.Equal(t, 1, fault.attempts)
 }
 
+func TestJoinRespillProbeHandoffReportsBuildRemovalFailure(t *testing.T) {
+	proc, fault, _, g, _ := joinTerminalFixture(t)
+	build := BucketWriter{Name: "build", Budget: g}
+	t.Cleanup(func() { _ = build.Close() })
+	require.NoError(t, writeBucketPayload(proc, []byte("payload"), 1, &build, nil))
+	probe := BucketWriter{created: true} // no budget for probe handoff
+	fault.blocked = true
+	child, err := handOffSpillBucket(proc.Ctx, &build, &probe, 1)
+	require.ErrorIs(t, err, process.ErrExecutionResourceInvalid)
+	require.ErrorIs(t, err, joinUnlinkFailure)
+	require.Zero(t, child)
+	require.False(t, build.Created())
+	require.Equal(t, 1, fault.attempts)
+	require.EqualValues(t, len("payload"), g.SpillDiskUsed())
+	require.Zero(t, g.SpillFDUsed())
+}
+
 func TestJoinTerminalRespillQueueFailureCleansTemporaryOwners(t *testing.T) {
 	proc, fault, view, g, _ := joinTerminalFixture(t)
 	values := make([]int32, 100)

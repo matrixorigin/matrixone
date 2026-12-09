@@ -776,16 +776,18 @@ func (c *distinctSpillController) newPrivateWave() ([spillNumBuckets]*spillBucke
 	return wave, nil
 }
 
-func freeDistinctWave(wave *[spillNumBuckets]*spillBucket) {
+func freeDistinctWave(wave *[spillNumBuckets]*spillBucket) error {
 	if wave == nil {
-		return
+		return nil
 	}
+	var err error
 	for bucket := range wave {
 		if wave[bucket] != nil {
-			_ = wave[bucket].free()
+			err = moerr.JoinWithCleanup(err, wave[bucket].free())
 			wave[bucket] = nil
 		}
 	}
+	return err
 }
 
 func (c *distinctSpillController) ensureCopyBuffer() error {
@@ -879,7 +881,7 @@ func (c *distinctSpillController) repartition(
 	success := false
 	defer func() {
 		if !success {
-			freeDistinctWave(&children)
+			retErr = moerr.JoinWithCleanup(retErr, freeDistinctWave(&children))
 		}
 	}()
 	for bucket := range children {
@@ -945,7 +947,6 @@ func (c *distinctSpillController) repartition(
 	}
 	progress = nonEmpty > 1 && largest < partition.cnt
 	if !progress {
-		freeDistinctWave(&children)
 		return children, false, nil
 	}
 	c.repartitions++
@@ -1551,7 +1552,7 @@ func (ctr *container) drainExactCountDistinct(
 	if err != nil {
 		return false, err
 	}
-	defer freeDistinctWave(&wave)
+	defer func() { retErr = moerr.JoinWithCleanup(retErr, freeDistinctWave(&wave)) }()
 	spillfs, err := proc.GetSpillFileService()
 	if err != nil {
 		return false, err
@@ -1835,9 +1836,7 @@ func (ctr *container) finalizeH0DistinctPartition(
 	owned := true
 	defer func() {
 		if owned {
-			if err := partition.free(); retErr == nil && err != nil {
-				retErr = err
-			}
+			retErr = moerr.JoinWithCleanup(retErr, partition.free())
 		}
 	}()
 	if err := partition.flushWriter(); err != nil {
@@ -1867,8 +1866,7 @@ func (ctr *container) finalizeH0DistinctPartition(
 		}
 		if progress {
 			if err := partition.free(); err != nil {
-				freeDistinctWave(&children)
-				return err
+				return moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 			}
 			owned = false
 			for bucket := range children {
@@ -1879,8 +1877,7 @@ func (ctr *container) finalizeH0DistinctPartition(
 				if err := ctr.finalizeH0DistinctPartition(
 					proc, controller, child, groups); err != nil {
 					children[bucket] = nil
-					freeDistinctWave(&children)
-					return err
+					return moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 				}
 				children[bucket] = nil
 			}
@@ -2109,9 +2106,7 @@ func (ctr *container) finalizeGroupedDistinctPartition(
 	owned := true
 	defer func() {
 		if owned {
-			if err := partition.free(); retErr == nil && err != nil {
-				retErr = err
-			}
+			retErr = moerr.JoinWithCleanup(retErr, partition.free())
 		}
 	}()
 	if err := partition.flushWriter(); err != nil {
@@ -2129,8 +2124,7 @@ func (ctr *container) finalizeGroupedDistinctPartition(
 		}
 		if progress {
 			if err := partition.free(); err != nil {
-				freeDistinctWave(&children)
-				return err
+				return moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 			}
 			owned = false
 			for bucket := range children {
@@ -2141,8 +2135,7 @@ func (ctr *container) finalizeGroupedDistinctPartition(
 				if err := ctr.finalizeGroupedDistinctPartition(
 					proc, controller, child, groups, toResultSpool); err != nil {
 					children[bucket] = nil
-					freeDistinctWave(&children)
-					return err
+					return moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 				}
 				children[bucket] = nil
 			}
@@ -2173,8 +2166,7 @@ func (ctr *container) finalizeGroupedDistinctPartition(
 		}
 		if progress {
 			if freeErr := partition.free(); freeErr != nil {
-				freeDistinctWave(&children)
-				return freeErr
+				return moerr.JoinWithCleanup(freeErr, freeDistinctWave(&children))
 			}
 			owned = false
 			for bucket := range children {
@@ -2185,8 +2177,7 @@ func (ctr *container) finalizeGroupedDistinctPartition(
 				if err := ctr.finalizeGroupedDistinctPartition(
 					proc, controller, child, groups, toResultSpool); err != nil {
 					children[bucket] = nil
-					freeDistinctWave(&children)
-					return err
+					return moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 				}
 				children[bucket] = nil
 			}
@@ -2586,7 +2577,7 @@ func (c *distinctSpillController) repartitionContributions(
 	var children [spillNumBuckets]*spillBucket
 	defer func() {
 		if retErr != nil {
-			freeDistinctWave(&children)
+			retErr = moerr.JoinWithCleanup(retErr, freeDistinctWave(&children))
 		}
 	}()
 	for bucket := range children {
@@ -3016,7 +3007,7 @@ func (ctr *container) loadNextDistinctPartialLeaf(
 	owned := false
 	defer func() {
 		if retErr != nil && owned && partition != nil {
-			_ = partition.free()
+			retErr = moerr.JoinWithCleanup(retErr, partition.free())
 		}
 	}()
 	if controller.partialActive != nil {
@@ -3055,14 +3046,12 @@ func (ctr *container) loadNextDistinctPartialLeaf(
 			break
 		}
 		if err := partition.free(); err != nil {
-			freeDistinctWave(&children)
-			return false, err
+			return false, moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 		}
 		owned = false
 		partition = nil
 		if err := controller.pushPartialChildren(&children); err != nil {
-			freeDistinctWave(&children)
-			return false, err
+			return false, moerr.JoinWithCleanup(err, freeDistinctWave(&children))
 		}
 	}
 
