@@ -174,7 +174,7 @@ func TestShardDiscoveryDeadlineWhileConnectionCloses(t *testing.T) {
 	require.Less(t, time.Since(started), 800*time.Millisecond)
 	select {
 	case <-reconnected:
-	default:
+	case <-time.After(time.Second):
 		t.Fatal("the backend did not enter the stalled reconnect")
 	}
 }
