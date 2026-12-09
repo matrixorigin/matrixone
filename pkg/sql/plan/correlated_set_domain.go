@@ -22,6 +22,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// The input of a plain pagination node is a superset of its output. Callers
+// must prove the correlated set expressions are total before using it as a
+// domain, since it may contain rows that pagination will discard.
+func correlatedSetInputBeforePage(node *plan.Node) (int32, bool) {
+	if node == nil || node.NodeType != plan.Node_SORT || len(node.Children) != 1 ||
+		(node.Limit == nil && node.Offset == nil) || node.RankOption != nil || node.NotCacheable || node.IsEnd ||
+		len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 || len(node.ProjectList) != 0 ||
+		len(node.OnList) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+		return 0, false
+	}
+	return node.Children[0], true
+}
+
 // correlatedSetScanDomain finds a source identity that survives the outer
 // input. The boolean reports whether the scan alone is the full domain; an
 // inner join can filter source rows and must remain in the copied input.
@@ -31,6 +44,11 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 		return nil, nil, nil, false
 	}
 	scan := builder.qry.Nodes[scanID]
+	// Copying a limited scan can select a different set of rows on the two
+	// reads. Only an unbounded scan can provide a complete source domain.
+	if scan.Limit != nil || scan.Offset != nil || scan.RankOption != nil {
+		return nil, nil, nil, false
+	}
 	key := builder.paginationOuterIdentity(scanID)
 	if key == nil {
 		return nil, nil, nil, false
@@ -39,6 +57,13 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 	scanOnly := true
 	for outerID != scanID {
 		node := builder.qry.Nodes[outerID]
+		// The input below pagination contains the selected source rows, even
+		// when an earlier SINGLE join sits above the boundary. The caller
+		// completes the safety proof before it copies this candidate domain.
+		if input, ok := correlatedSetInputBeforePage(node); ok {
+			outerID = input
+			continue
+		}
 		if node.Limit != nil || node.Offset != nil || node.NotCacheable {
 			return nil, nil, nil, false
 		}

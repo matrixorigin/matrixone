@@ -227,7 +227,8 @@ func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 		if hasSubquery(expr) || !containsOnlyTags(expr, inputTags) || exprMayChangeWhenRepeated(expr) {
 			return nil, false
 		}
-		preProjectionOrderBys[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(expr), Flag: orderBy.Flag}
+		preProjectionOrderBys[i] = DeepCopyOrderBySpec(orderBy)
+		preProjectionOrderBys[i].Expr = DeepCopyExpr(expr)
 	}
 	for i := resultLen; i < len(ctx.projects); i++ {
 		if !usedProjects[i] {
@@ -844,7 +845,10 @@ func (builder *QueryBuilder) flattenSubquery(
 			!subCtx.hasSingleRow && scalarMatch == nil && builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate {
 			probe = builder.scalarDistinctProbe(subID)
 		}
-		if probe.project != nil && builder.distinctProbeNeedsActualInput(nodeID, ctx) {
+		pagedInput := probe.project != nil && builder.subtreeContains(nodeID, func(node *plan.Node) bool {
+			return node.Limit != nil || node.Offset != nil
+		})
+		if probe.project != nil && (pagedInput || builder.distinctProbeNeedsActualInput(nodeID, ctx)) {
 			singleDistinctKey, err = builder.appendScalarDistinctProbeKey(probe)
 			if err != nil {
 				return 0, nil, err

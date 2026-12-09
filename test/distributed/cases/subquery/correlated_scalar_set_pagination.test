@@ -11,6 +11,18 @@ select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_
 -- Repeated correlated scalar expressions keep the same selected-row result.
 -- @metacmp(true)
 select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as second_value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- Non-identical UNION branches preserve the per-outer-row DISTINCT key.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=3 order by o.k limit 1;
+-- Pagination without ORDER BY must not copy a limited scan as the domain.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=3 limit 1;
+-- A previous scalar join must not prevent the next scalar from finding its domain.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as second_value from outer_t o where o.k>=3 order by o.k limit 1;
+-- Non-identical branches with two values must still raise a cardinality error.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=4 order by o.k limit 1;
 -- An empty scalar result for a NULL outer key remains NULL.
 -- @metacmp(true)
 select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k is null order by o.k limit 1;
@@ -23,6 +35,9 @@ select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_
 -- Conditional scalar branches are evaluated only when selected.
 -- @metacmp(true)
 select o.k,case when o.k=4 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+-- The same conditional demand applies to non-identical UNION branches.
+-- @metacmp(true)
+select o.k,case when o.k=4 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) end as value from outer_t o where o.k>=3 order by o.k limit 2;
 -- A selected branch keeps the genuine multi-value error.
 -- @metacmp(true)
 select o.k,case when o.k=4 then (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) else 0 end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
@@ -35,9 +50,12 @@ select o.k,(select distinct i.v from inner_t i where i.k<o.k) as value from oute
 -- The sort key can be hidden from the final projection and still be evaluated before the scalar.
 -- @metacmp(true)
 select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
--- UNION ALL keeps duplicate rows, but outer pagination still skips later input rows.
+-- UNION ALL retains duplicates and must raise a cardinality error for the selected row.
 -- @metacmp(true)
-select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k=2 order by o.k limit 1;
+-- An empty UNION ALL is still a NULL scalar.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=0 order by o.k limit 1;
 -- A repeatable hidden sort expression is computed before limiting, then discarded.
 -- @metacmp(true)
 select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k+1 limit 1;
@@ -47,4 +65,25 @@ select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i 
 -- LIMIT 0 must not evaluate the scalar expression.
 -- @metacmp(true)
 select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o order by o.k limit 0;
+-- Correlation can use both sides of a LEFT JOIN, including duplicate and null-extended rows.
+create table aux_t(k int, ceiling int);
+insert into aux_t values (3,10);
+insert into outer_t values (3);
+-- @metacmp(true)
+select o.k,a.ceiling,(select i.v from inner_t i where i.k<o.k and i.k<a.ceiling union select i.v from inner_t i where i.k<o.k and i.k<a.ceiling and i.k>0) as value from outer_t o left join aux_t a on o.k=a.k where o.k>=2 and o.k<=3 order by o.k limit 3;
+-- A right SINGLE join can emit matches before unmatched rows; restore ORDER BY afterwards.
+create table outer_order(k int primary key);
+create table inner_order(k int,v int);
+insert into outer_order values (1),(2);
+insert into inner_order select result+100,result from generate_series(1,10000) g;
+insert into inner_order values (2,7);
+-- @ignore:0
+analyze table outer_order;
+-- @ignore:0,1
+analyze table inner_order;
+-- @metacmp(true)
+select o.k,(select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k limit 2;
+-- A hidden descending sort key must survive the scalar join too.
+-- @metacmp(true)
+select (select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k desc limit 2;
 drop database correlated_scalar_set_pagination;

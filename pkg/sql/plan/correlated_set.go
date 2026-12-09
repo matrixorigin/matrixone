@@ -1089,6 +1089,12 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	if !check(subID, false) || !foundSet || len(columns) == 0 {
 		return subID, nil, false, false, nil
 	}
+	// Consider the input below pagination as a candidate domain. The checks
+	// below must prove it safe before copying it; the final join still
+	// enforces cardinality on the actual selected rows.
+	if input, ok := correlatedSetInputBeforePage(builder.qry.Nodes[outerID]); ok {
+		outerID = input
+	}
 	// A domain is keyed either by one source row or by the values of all
 	// correlated columns. The latter also handles joined and null-extended
 	// outer inputs while preserving duplicate outer rows.

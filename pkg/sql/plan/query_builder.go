@@ -5103,16 +5103,20 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if deferScalarProjection {
 		// ORDER BY is proven to use only the current input. Select the output
 		// rows first, then evaluate scalar-set projections for those rows.
-		if len(preProjectionOrderBys) > 0 {
-			nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
-		}
+		// Keep pagination on its own node even without ORDER BY. The domain
+		// builder may need the complete input below this boundary.
+		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
 		if boundCountExpr != nil || boundOffsetExpr != nil {
 			node := builder.qry.Nodes[nodeID]
 			node.Limit = boundCountExpr
 			node.Offset = boundOffsetExpr
 		}
-		ctx.projects = ctx.projects[:resultLen]
 		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		if err == nil && len(boundOrderBys) > 0 {
+			// Flattening the scalar creates joins that may reorder the selected
+			// rows. Restore the user-visible order after those joins.
+			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
+		}
 	} else {
 		// append PROJECT node
 		if ctx.normalizeGroupingSetDistinct {
