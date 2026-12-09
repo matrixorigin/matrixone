@@ -52,7 +52,7 @@ func newContractCache(capacity int64, opts func(*s3fifo.Options[string, *refValu
 
 // "The cache retains a value when it inserts it and releases it after the value leaves
 // the cache; a Get retains the value for its caller, who releases it."
-func TestDesignS3FIFOCacheOwnsReferences(t *testing.T) {
+func TestDesignCacheOwnsReferences(t *testing.T) {
 	c := newContractCache(10, nil)
 	v := new(refValue)
 	inserted, _ := c.Set("a", v, 1)
@@ -87,7 +87,7 @@ func TestDesignS3FIFOCacheOwnsReferences(t *testing.T) {
 
 // "An insert that succeeds has made its value findable, counted it in used bytes and
 // made it evictable. An insert that fails cached nothing."
-func TestDesignS3FIFOPublication(t *testing.T) {
+func TestDesignCachePublication(t *testing.T) {
 	c := newContractCache(10, nil)
 	v := new(refValue)
 	inserted, _ := c.Set("a", v, 4)
@@ -104,7 +104,7 @@ func TestDesignS3FIFOPublication(t *testing.T) {
 }
 
 // "A value larger than the capacity replaced into an existing key deletes the key."
-func TestDesignS3FIFOReplaceLargerThanCapacityDeletes(t *testing.T) {
+func TestDesignCacheReplaceLargerThanCapacityDeletes(t *testing.T) {
 	c := newContractCache(10, nil)
 	old := new(refValue)
 	c.Set("a", old, 2)
@@ -118,7 +118,7 @@ func TestDesignS3FIFOReplaceLargerThanCapacityDeletes(t *testing.T) {
 
 // "Used bytes exceed the capacity only while inserts run, by at most a sixteenth plus the
 // values being inserted."
-func TestDesignS3FIFOUsedBound(t *testing.T) {
+func TestDesignCacheUsedBound(t *testing.T) {
 	const capacity, size, workers, perWorker = 1 << 20, 1 << 10, 16, 4000
 	c := newContractCache(capacity, nil)
 	var maxUsed atomic.Int64
@@ -155,7 +155,7 @@ func TestDesignS3FIFOUsedBound(t *testing.T) {
 }
 
 // "Notifications and releases run outside the cache's locks and may call into the cache."
-func TestDesignS3FIFONotificationsMayUseTheCache(t *testing.T) {
+func TestDesignCacheNotificationsMayUseTheCache(t *testing.T) {
 	var c *s3fifo.Cache[string, *refValue]
 	c = newContractCache(4, func(o *s3fifo.Options[string, *refValue]) {
 		o.OnInsert = func(key string, _ *refValue, _ int64, _ uint64) { c.Contains(key) }
@@ -180,17 +180,18 @@ func TestDesignS3FIFONotificationsMayUseTheCache(t *testing.T) {
 	}
 }
 
-// "A ghost queue of recently evicted keys whose re-insertion goes to main."
-func TestDesignS3FIFOGhostReinsertionSurvivesNewKeys(t *testing.T) {
+// "Admission on frequency: a key looked up often survives keys never looked up."
+func TestDesignFrequentKeySurvivesNewKeys(t *testing.T) {
 	c := newContractCache(20, nil)
 	c.Set("hot", new(refValue), 1)
+	for range 2 {
+		if v, _, ok, _ := c.Get("hot", nil); ok {
+			v.Release()
+		}
+	}
 	for i := 0; i < 40; i++ {
 		c.Set(fmt.Sprint("a", i), new(refValue), 1)
 	}
-	require.False(t, c.Contains("hot"), "evicted from the small queue")
-	c.Set("hot", new(refValue), 1)
-	for i := 0; i < 10; i++ {
-		c.Set(fmt.Sprint("b", i), new(refValue), 1)
-	}
-	require.True(t, c.Contains("hot"), "re-inserted from the ghost queue into main")
+	require.True(t, c.Contains("hot"))
+	require.LessOrEqual(t, c.Used(), int64(20))
 }

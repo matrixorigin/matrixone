@@ -83,7 +83,7 @@ func TestReaderBorrowedPinsStayBoundedAcrossBlocks(t *testing.T) {
 	require.NoError(t, err)
 
 	r, err := NewReader(ctx, queryMP, nil, fs, tableDef, timestamp.Timestamp{}, nil, source,
-		GetThresholdForReader(1), engine.FilterHint{})
+		engine.FilterHint{})
 	require.NoError(t, err)
 	mr := NewMergeReader([]engine.Reader{r})
 	t.Cleanup(func() { require.NoError(t, mr.Close()) })

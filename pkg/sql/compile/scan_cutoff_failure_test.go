@@ -178,7 +178,7 @@ func TestScanCutoffRemoteReaderPrunesThenWitnessFails(t *testing.T) {
 	ready, published, pruned := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	source := &cutoffBarrierSource{DataSource: readutil.NewRemoteDataSource(ctx, fs, timestamp.Timestamp{}, data),
 		ready: ready, published: published, pruned: pruned}
-	rd, err := readutil.NewReader(ctx, c.proc.Mp(), nil, fs, tableDef, timestamp.Timestamp{}, nil, source, 0, engine.FilterHint{})
+	rd, err := readutil.NewReader(ctx, c.proc.Mp(), nil, fs, tableDef, timestamp.Timestamp{}, nil, source, engine.FilterHint{})
 	require.NoError(t, err)
 	defer func() {
 		if !source.closed {

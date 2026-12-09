@@ -103,20 +103,18 @@ func (d *validatedVectorCacheData) Release() {
 	d.data.Release()
 }
 
-func (d *validatedVectorCacheData) CommitCacheReservation() {
+func (d *validatedVectorCacheData) CacheReservationBytes() int64 {
 	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
-		reserved.CommitCacheReservation()
+		return reserved.CacheReservationBytes()
 	}
+	return 0
 }
 
-func (d *validatedVectorCacheData) CacheReservationPending() bool {
-	switch reserved := d.data.(type) {
-	case fscache.DataCachePendingReservation:
-		return reserved.CacheReservationPending()
-	case fscache.DataCacheReservation:
-		return true
+func (d *validatedVectorCacheData) ClaimCacheReservation() int64 {
+	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
+		return reserved.ClaimCacheReservation()
 	}
-	return false
+	return 0
 }
 
 func (d *validatedVectorCacheData) CacheAdmissionAllowed(owner *fscache.DataOwner) bool {
@@ -156,11 +154,18 @@ type validatedVectorCacheDataMarker interface {
 }
 
 func isValidatedVectorCacheData(data fscache.Data) bool {
+	if _, _, _, validated, ok := splitColumn(data); ok {
+		return validated
+	}
 	_, ok := data.(validatedVectorCacheDataMarker)
 	return ok
 }
 
 func vectorCacheDataBytes(data fscache.Data) (buf []byte, trusted bool) {
+	if _, _, _, validated, ok := splitColumn(data); ok {
+		// A copy: a validated varlen consumer gets an independent snapshot.
+		return data.Bytes(), validated
+	}
 	if marked, ok := data.(validatedVectorCacheDataMarker); ok {
 		return marked.validatedVectorSnapshot(), true
 	}
@@ -187,11 +192,19 @@ func constructCacheData(ctx context.Context, reader io.Reader, data []byte, allo
 
 	// no compress
 	if algo == compress.None {
-		cacheData = allocator.CopyToCacheData(ctx, data)
-		return cacheData, nil
+		return toColumnCacheData(ctx, data, allocator), nil
 	}
 
 	// lz4 compress
+	if splitColumnWorthTrying(int(size), allocator) {
+		scratch := getSplitColumnScratch(int(size))
+		defer putSplitColumnScratch(scratch)
+		bs, err := compress.Decompress(data, *scratch, compress.Lz4)
+		if err != nil {
+			return nil, err
+		}
+		return toColumnCacheData(ctx, bs, allocator), nil
+	}
 	decompressedData := allocator.AllocateCacheDataWithHint(ctx, int(size), malloc.NoClear)
 	bs, err := compress.Decompress(data, decompressedData.Bytes(), compress.Lz4)
 	if err != nil {
@@ -261,6 +274,9 @@ func validateVectorCacheData(data fscache.Data) (fscache.Data, error) {
 	if isValidatedVectorCacheData(data) {
 		return data, nil
 	}
+	if isSplitColumn(data) {
+		return validateSplitColumn(data)
+	}
 	buf := data.Bytes()
 	if len(buf) < IOEntryHeaderSize {
 		return nil, io.ErrUnexpectedEOF
@@ -300,6 +316,13 @@ func DecodeCached(data fscache.Data) (any, error) {
 	if data == nil {
 		return nil, moerr.NewInvalidInputNoCtx("nil object cache data")
 	}
+	if _, _, _, validated, ok := splitColumn(data); ok && !validated {
+		vec := vector.NewVec(types.Type{}, nil)
+		if err := bindSplitColumn(vec, data); err != nil {
+			return nil, err
+		}
+		return vec, nil
+	}
 	buf, trusted := vectorCacheDataBytes(data)
 	return decode(buf, trusted)
 }
@@ -333,6 +356,10 @@ func MustVectorToCached(toVec *vector.Vector, data fscache.Data) error {
 	if data == nil {
 		return moerr.NewInvalidInputNoCtx("nil object cache data")
 	}
+	if _, _, _, validated, ok := splitColumn(data); ok && !validated {
+		warnVectorDestinationNotEmpty(toVec, int(data.Size()))
+		return bindSplitColumn(toVec, data)
+	}
 	buf, trusted := vectorCacheDataBytes(data)
 	return mustVectorTo(toVec, buf, trusted)
 }
@@ -343,6 +370,19 @@ func MustVectorToCached(toVec *vector.Vector, data fscache.Data) error {
 func MustVectorToCachedWithMpool(toVec *vector.Vector, data fscache.Data, mp *mpool.MPool) error {
 	if data == nil {
 		return moerr.NewInvalidInputNoCtx("nil object cache data")
+	}
+	if _, _, _, validated, ok := splitColumn(data); ok && validated && mp != nil {
+		warnVectorDestinationNotEmpty(toVec, int(data.Size()))
+		var borrowed vector.Vector
+		if err := bindSplitColumn(&borrowed, data); err != nil {
+			return err
+		}
+		owned, err := borrowed.Dup(mp)
+		if err != nil {
+			return err
+		}
+		*toVec = *owned
+		return nil
 	}
 	marked, ok := data.(validatedVectorCacheDataMarker)
 	if !ok || mp == nil {
@@ -1016,7 +1056,9 @@ func bindCachedVectorForScope(toVec *vector.Vector, data fscache.Data) error {
 	// the cache bytes.
 	var bound vector.Vector
 	var err error
-	if marked, ok := data.(validatedVectorCacheDataMarker); ok {
+	if isSplitColumn(data) {
+		err = bindSplitColumn(&bound, data)
+	} else if marked, ok := data.(validatedVectorCacheDataMarker); ok {
 		err = mustVectorTo(&bound, marked.validatedVectorBackingForScope(), true)
 	} else {
 		err = mustVectorTo(&bound, data.Bytes(), false)

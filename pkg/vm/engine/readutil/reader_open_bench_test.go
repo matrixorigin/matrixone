@@ -117,7 +117,7 @@ func benchmarkReaderOneBlock(b *testing.B, kind string, ncols int) {
 	for b.Loop() {
 		source.emitted = false
 		r, err := NewReader(ctx, mp, nil, fs, tableDef, timestamp.Timestamp{}, expr, source,
-			GetThresholdForReader(1), engine.FilterHint{})
+			engine.FilterHint{})
 		if err != nil {
 			b.Fatal(err)
 		}
