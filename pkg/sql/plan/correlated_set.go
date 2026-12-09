@@ -407,26 +407,6 @@ func (builder *QueryBuilder) applyExistenceGates(mark *Expr, gates []*Expr, nega
 	return result, err
 }
 
-// EXISTS only observes TRUE. Keep each total conjunct at its own binding
-// boundary so an outer-dependent term does not pull up local filters.
-func splitTotalExistenceConjunctions(predicates []*Expr) []*Expr {
-	var split []*Expr
-	for i, pred := range predicates {
-		if pred.GetF().GetFunc().GetObjName() == "and" && correlatedSetExpressionSafe(pred) {
-			if split == nil {
-				split = slices.Clone(predicates[:i])
-			}
-			split = append(split, splitPlanConjunction(pred)...)
-		} else if split != nil {
-			split = append(split, pred)
-		}
-	}
-	if split == nil {
-		return predicates
-	}
-	return split
-}
-
 // EXISTS reduces a MARK result to true or false, so it can keep exact nullable
 // integer equalities as hash keys. Membership must retain UNKNOWN instead.
 // Other predicates stay ISTRUE-qualified unless their inputs prove they cannot

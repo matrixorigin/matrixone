@@ -137,6 +137,10 @@ update set_dml set hits=hits+1 where exists ((select 1 from inner_t i where i.k=
 select id,hits from set_dml order by id;
 delete from set_dml where exists ((select 1 from inner_t i where i.k=set_dml.id and i.b=999) union all (select 2 from inner_t i where i.k=set_dml.hits));
 select id,hits from set_dml order by id;
+-- Keep the local EXISTS marker below the scalar aggregate.
+insert into set_dml values (1,0);
+update set_dml as dst set hits=(select max(src.v) from inner_t src where exists (select 1 from nn_inner where src.k=dst.id));
+select id,hits from set_dml order by id;
 -- Reject newly admitted paths when physical equality cannot preserve SQL equality.
 create table unsafe_outer(id int primary key, alt int not null, j json not null, f double not null);
 create table unsafe_inner(k int not null, j json not null, f double not null);

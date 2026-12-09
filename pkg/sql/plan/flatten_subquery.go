@@ -17,6 +17,7 @@ package plan
 import (
 	"bytes"
 	"math"
+	"slices"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -2695,6 +2696,26 @@ func replaceGroupTagRefs(expr *plan.Expr, groupTag int32, groupBy []*plan.Expr) 
 	return expr
 }
 
+// A filter accepts only TRUE. Separate total correlated conjunctions so
+// pull-up leaves the local terms at their original binding boundary.
+func splitTotalCorrelatedConjunctions(predicates []*Expr) []*Expr {
+	var split []*Expr
+	for i, pred := range predicates {
+		if pred.GetF().GetFunc().GetObjName() == "and" && hasCorrCol(pred) && correlatedSetExpressionSafe(pred) {
+			if split == nil {
+				split = slices.Clone(predicates[:i])
+			}
+			split = append(split, splitPlanConjunction(pred)...)
+		} else if split != nil {
+			split = append(split, pred)
+		}
+	}
+	if split == nil {
+		return predicates
+	}
+	return split
+}
+
 func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	nodeID int32, ctx *BindContext, subqueryType plan.SubqueryRef_Type, isSubqueryRoot, safeUngrouped, demandUnmet bool, pagination *postJoinPagination, byteKeyBoundary, preserveBoundary int32,
 ) (int32, []*plan.Expr, error) {
@@ -2813,12 +2834,8 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		}
 
 	case plan.Node_FILTER:
-		filters := node.FilterList
-		if subqueryType == plan.SubqueryRef_EXISTS || subqueryType == plan.SubqueryRef_NOT_EXISTS {
-			filters = splitTotalExistenceConjunctions(filters)
-		}
 		var newFilterList []*plan.Expr
-		for _, cond := range filters {
+		for _, cond := range splitTotalCorrelatedConjunctions(node.FilterList) {
 			if hasCorrCol(cond) {
 				preds = append(preds, cond)
 			} else {
