@@ -1298,7 +1298,9 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 		fallthrough
 	default:
 		var rs *Scope
-		if c.IsSingleScope(ss) {
+		// Output owns a coordinator-local result callback and cannot be sent
+		// to a remote worker, even when the worker is the only query scope.
+		if len(ss) == 1 && c.IsSingleScope(ss) && ss[0].ipAddrMatch(c.addr) {
 			rs = ss[0]
 		} else {
 			ss = c.mergeShuffleScopesIfNeeded(ss, false)

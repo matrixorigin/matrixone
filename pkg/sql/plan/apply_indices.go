@@ -171,6 +171,11 @@ func (builder *QueryBuilder) copyScanForIndexPrefilter(ctx *BindContext, scan *N
 	builder.rebindScanNode(producer)
 	id := builder.appendNode(producer, ctx)
 	builder.inheritIndexHints(id, scan.NodeId)
+	if _, ok := builder.indexHintOwnerByNode[id]; ok && !producer.IndexScanInfo.IsIndexScan {
+		// This is an independent read with its own bindings and filters. Its
+		// index accesses must return to this scan, not to the original owner.
+		builder.indexHintOwnerByNode[id] = id
+	}
 	return id
 }
 

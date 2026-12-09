@@ -205,4 +205,11 @@ create table update_target(seq int primary key, id int, ceiling bigint, result b
 insert into update_target values (1,0,2,null),(2,2,2,null),(3,2,1,null),(4,4,1,null);
 update update_target p set result=(select c.event_idx from child c where c.parent_id=p.id and c.event_idx<=p.ceiling order by c.event_idx desc limit 1);
 select seq,result from update_target order by seq;
+
+-- A widened correlated bound must not be narrowed to the inner integer type.
+create table wide_parent(id int primary key, bound bigint);
+create table wide_child(k int);
+insert into wide_parent values (1,2147483648),(2,-2147483649),(3,null),(4,2147483647);
+insert into wide_child values (1),(2),(3),(4);
+select p.id,(select c.k from wide_child c where c.k=p.id and c.k<=cast(p.bound as signed) order by c.k desc limit 1) as value from wide_parent p order by p.id;
 drop database test_correlated_pagination;
