@@ -66,7 +66,7 @@ func routineNamespacesSQL(ids []uint64, snapshot *planpb.Snapshot) string {
 	}
 	suffix := ""
 	if snapshot != nil && snapshot.TS != nil {
-		suffix = fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		suffix = moTimestampSQL(*snapshot.TS)
 	}
 	// Read both base and revision metadata: legacy SQL resolves the base, typed
 	// SQL/Python resolves the immutable revision. Never drop an unmatching sibling.
@@ -156,7 +156,7 @@ func pinRoutineCatalogReads(bh BackgroundExec) func() {
 func routineCatalogDatabaseID(ctx context.Context, bh BackgroundExec, database string, accountID uint32, snapshot *planpb.Snapshot) (uint64, error) {
 	table := "mo_catalog.mo_database"
 	if snapshot != nil && snapshot.TS != nil {
-		table += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		table += moTimestampSQL(*snapshot.TS)
 	}
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, fmt.Sprintf("select dat_id from %s where datname = '%s' and account_id = %d;", table, strings.ReplaceAll(database, "'", "''"), accountID)); err != nil {

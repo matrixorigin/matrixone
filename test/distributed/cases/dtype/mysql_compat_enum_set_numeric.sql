@@ -152,8 +152,11 @@ insert into special_single_empty_copy select * from special_single_empty;
 select id,e+0 as ordinal,s+0 as bitmap from special_single_empty_copy order by id;
 create table special_single_empty_clone clone special_single_empty;
 select id,e+0 as ordinal,s+0 as bitmap from special_single_empty_clone order by id;
--- Transparent forwarding preserves ordinals; materialization and explicit strings keep display semantics.
+-- DISTINCT keeps the error ordinal and the declared empty member as two rows.
+-- A duplicate target key must roll back the whole statement.
 insert into special_single_empty_copy(id,e,s,u) select 12,e,0,12 from (select distinct e from special_single_empty where id in (1,4)) d;
+insert into special_single_empty_copy(id,e,s,u) select 20+(e+0),e,0,20+(e+0) from (select distinct e from special_single_empty where id in (1,4)) d;
+-- Transparent forwarding preserves ordinals; explicit strings keep display semantics.
 insert into special_single_empty_copy(id,e,s,u) select 13,e,0,13 from special_single_empty where id=1 union select 13,e,0,13 from special_single_empty where id=4;
 insert into special_single_empty_copy(id,e) select 14,e from special_single_empty where id in (1,4) group by 2;
 insert into special_single_empty_copy(id,e) select 15,(e) from (select e from special_single_empty where id=4) d;

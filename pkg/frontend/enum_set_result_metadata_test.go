@@ -25,6 +25,8 @@ import (
 )
 
 func TestEnumSetColumnDefinitionMetadata(t *testing.T) {
+	framed, encoding, err := types.EncodeEnumMembers([]string{"甲乙", "a,b", ""})
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		name   string
 		source *pb.Type
@@ -36,6 +38,7 @@ func TestEnumSetColumnDefinitionMetadata(t *testing.T) {
 		{"enum", &pb.Type{Id: int32(types.T_enum), Enumvalues: "a,bb,"}, types.T_varchar, defines.MYSQL_TYPE_STRING, 8, defines.ENUM_FLAG},
 		{"set", &pb.Type{Id: int32(types.T_uint64), Enumvalues: "x,yy"}, types.T_varchar, defines.MYSQL_TYPE_STRING, 16, defines.SET_FLAG},
 		{"unicode enum", &pb.Type{Id: int32(types.T_enum), Enumvalues: "甲乙,😀"}, types.T_varchar, defines.MYSQL_TYPE_STRING, 8, defines.ENUM_FLAG},
+		{"framed enum", &pb.Type{Id: int32(types.T_enum), Enumvalues: framed, Charset: encoding}, types.T_varchar, defines.MYSQL_TYPE_STRING, 12, defines.ENUM_FLAG},
 		{"unicode set", &pb.Type{Id: int32(types.T_uint64), Enumvalues: "x,😀"}, types.T_varchar, defines.MYSQL_TYPE_STRING, 12, defines.SET_FLAG},
 		{"empty enum", &pb.Type{Id: int32(types.T_enum)}, types.T_varchar, defines.MYSQL_TYPE_STRING, 0, defines.ENUM_FLAG},
 		{"empty set", &pb.Type{Id: int32(types.T_uint64), Enumvalues: ","}, types.T_varchar, defines.MYSQL_TYPE_STRING, 0, defines.SET_FLAG},
@@ -103,7 +106,7 @@ func TestEnumSetResultMetadataCollation(t *testing.T) {
 }
 
 func TestEnumSetResultMetadataInvalidDomain(t *testing.T) {
-	for _, source := range []*pb.Type{{Id: int32(types.T_varchar)}, {Id: int32(types.T_uint64)}} {
+	for _, source := range []*pb.Type{{Id: int32(types.T_varchar)}, {Id: int32(types.T_uint64)}, {Id: int32(types.T_enum), Enumvalues: "2#1:a", Charset: types.EnumEncodingFramed}} {
 		_, err := colDef2MysqlColumn(t.Context(), &pb.ColDef{
 			Typ: pb.Type{Id: int32(types.T_varchar)}, EnumSetResultType: source,
 		})

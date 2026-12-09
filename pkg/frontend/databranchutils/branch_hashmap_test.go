@@ -2378,10 +2378,6 @@ func (d *blockingDeallocator) Deallocate() {
 	d.allocator.mu.Unlock()
 }
 
-func (d *blockingDeallocator) As(malloc.Trait) bool {
-	return false
-}
-
 func newLimitedAllocator(limit uint64) *limitedAllocator {
 	return &limitedAllocator{limit: limit}
 }
@@ -2687,10 +2683,6 @@ func (d *limitedDeallocator) Deallocate() {
 	d.allocator.mu.Unlock()
 }
 
-func (d *limitedDeallocator) As(malloc.Trait) bool {
-	return false
-}
-
 func TestEncodeDecodedValue_AllTypes(t *testing.T) {
 	p := types.NewPacker()
 	defer p.Close()
@@ -2819,4 +2811,102 @@ func TestBranchHashmapDefaultCPUShape(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, bh.Close()) })
 		require.Equal(t, tc.want, bh.ShardCount())
 	}
+}
+
+// TestEncodeRuneValue: a RuneX key packs as the text of the CHAR(N) /
+// VARCHAR(N) it stands for, and its decoded form packs the same way again.
+func TestEncodeRuneValue(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ, _ := types.NewRuneType(3, true, types.CharsetUTF8)
+	runes := vector.NewVec(typ, mp)
+	text := vector.NewVec(typ.RuneStringType(), mp)
+	appendText, err := vector.TextAppender(typ, types.TextParseOptions{})
+	require.NoError(t, err)
+	for _, s := range []string{"", "a", "中é", "ab "} {
+		require.NoError(t, appendText(runes, s, mp))
+		require.NoError(t, vector.AppendBytes(text, []byte(s), false, mp))
+	}
+	for i := 0; i < runes.Length(); i++ {
+		got, want := types.NewPacker(), types.NewPacker()
+		require.NoError(t, encodeValue(got, runes, i))
+		require.NoError(t, encodeValue(want, text, i))
+		require.Equal(t, want.Bytes(), got.Bytes())
+		again := types.NewPacker()
+		require.NoError(t, encodeDecodedValue(again, typ, text.GetBytesAt(i)))
+		require.Equal(t, want.Bytes(), again.Bytes())
+		got.Close()
+		want.Close()
+		again.Close()
+	}
+	runes.Free(mp)
+	text.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
+// poisoningAllocator overwrites every buffer when it is freed, the way a
+// native allocator may reuse freed memory at once.
+type poisoningAllocator struct{}
+
+func (poisoningAllocator) Allocate(size uint64, _ malloc.Hints) ([]byte, malloc.Deallocator, error) {
+	buf := make([]byte, int(size))
+	return buf, poisoningDeallocator(buf), nil
+}
+
+type poisoningDeallocator []byte
+
+func (d poisoningDeallocator) Deallocate() {
+	for i := range d {
+		d[i] = 0xFF
+	}
+}
+
+// A ForEach callback may remove the entry it visits; the key and row it was
+// given must stay valid until it returns.
+func TestBranchHashmapCursorViewsSurviveRemovingVisitedEntry(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	bh, err := NewBranchHashmap(WithBranchHashmapAllocator(poisoningAllocator{}))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, bh.Close())
+	}()
+	// Two puts give each row its own block, so removing one row frees its block.
+	for _, value := range []string{"old", "new"} {
+		keyVec := buildInt64Vector(t, mp, []int64{1})
+		valVec := buildStringVector(t, mp, []string{value})
+		require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
+		keyVec.Free(mp)
+		valVec.Free(mp)
+	}
+
+	var visitedOld bool
+	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
+		return cursor.ForEach(func(key []byte, row []byte) error {
+			tuple, _, err := bh.DecodeRow(row)
+			require.NoError(t, err)
+			if string(tuple[1].([]byte)) != "old" {
+				return nil
+			}
+			visitedOld = true
+
+			removed, err := cursor.PopByEncodedKeyValue(key, row, false)
+			require.NoError(t, err)
+			require.Equal(t, 1, removed)
+
+			tuple, _, err = bh.DecodeRow(row)
+			require.NoError(t, err)
+			require.Equal(t, "old", string(tuple[1].([]byte)))
+			got, err := cursor.GetByEncodedKey(key)
+			require.NoError(t, err)
+			require.Len(t, got.Rows, 1)
+			tuple, _, err = bh.DecodeRow(got.Rows[0])
+			require.NoError(t, err)
+			require.Equal(t, "new", string(tuple[1].([]byte)))
+			return nil
+		})
+	}, 1)
+	require.NoError(t, err)
+	require.True(t, visitedOld)
+	require.EqualValues(t, 1, bh.ItemCount())
 }

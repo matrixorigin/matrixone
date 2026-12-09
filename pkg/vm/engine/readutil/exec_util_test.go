@@ -18,7 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -135,4 +138,113 @@ func TestFilterObjectsUncommittedStillFiltered(t *testing.T) {
 			require.Equal(t, want, blocks.Len())
 		})
 	}
+}
+
+func TestFilterObjectsLoadsMetadataConcurrentlyInOrder(t *testing.T) {
+	objects := make([]objectio.ObjectStats, 20)
+	for i := range objects {
+		objects[i] = filterTestObject(t, byte(i+1))
+	}
+	started := make(chan struct{}, len(objects))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	var active, peak atomic.Int32
+	load := func(ctx context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		current := active.Add(1)
+		for old := peak.Load(); current > old && !peak.CompareAndSwap(old, current); old = peak.Load() {
+		}
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			active.Add(-1)
+			return nil, nil, ctx.Err()
+		}
+		active.Add(-1)
+		return nil, nil, nil
+	}
+	var blocks objectio.BlockInfoSlice
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, _, _, _, err := FilterObjects(
+			context.Background(), engine.RangesParam{}, nil, load, nil, nil, nil,
+			nil, nil, objects, &blocks, false, nil, nil,
+		)
+		done <- err
+	}()
+	for i := 0; i < 16; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("metadata loads did not start concurrently")
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("metadata batch did not finish")
+	}
+	require.Equal(t, int32(16), peak.Load())
+	require.Equal(t, 40, blocks.Len())
+	for i := range objects {
+		for blk := uint16(0); blk < 2; blk++ {
+			require.Equal(t, objects[i].ConstructBlockInfo(blk).BlockID, blocks.Get(i*2+int(blk)).BlockID)
+		}
+	}
+}
+
+func TestFilterObjectsCancelsPeerMetadataLoadsOnError(t *testing.T) {
+	objects := make([]objectio.ObjectStats, 16)
+	for i := range objects {
+		objects[i] = filterTestObject(t, byte(i+1))
+	}
+	started := make(chan struct{}, len(objects))
+	releaseFailure := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseFailure) }) })
+	wantErr := errors.New("metadata read failed")
+	var active atomic.Int32
+	load := func(ctx context.Context, stats *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+		active.Add(1)
+		defer active.Add(-1)
+		started <- struct{}{}
+		if stats.ObjectName().ObjectId()[0] == 1 {
+			select {
+			case <-releaseFailure:
+				return nil, nil, wantErr
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	var blocks objectio.BlockInfoSlice
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, _, _, _, err := FilterObjects(
+			context.Background(), engine.RangesParam{}, nil, load, nil, nil, nil,
+			nil, nil, objects, &blocks, false, nil, nil,
+		)
+		done <- err
+	}()
+	for range objects {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("metadata loads did not start")
+		}
+	}
+	releaseOnce.Do(func() { close(releaseFailure) })
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, wantErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer metadata loads were not canceled")
+	}
+	require.Zero(t, active.Load())
+	require.Zero(t, blocks.Len())
 }

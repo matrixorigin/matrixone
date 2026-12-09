@@ -38,14 +38,17 @@ message Type {
   int32 scale = 5;
   string table = 6;
   string enumvalues = 7;
+  // For ENUM this field is the member encoding, as in 4.2; character
+  // types use it for their charset/collation identity.
   uint32 charset = 8;
   // Internal semantic marker for VARCHAR/TEXT values that can carry
   // representation-only CHAR padding through a transparent query boundary.
   bool pad_space = 9;
-  // Expression provenance; explicit COLLATE has coercibility zero.
-  uint32 collation_coercibility = 10;
   bool collation_coercibility_set = 11;
   bool collation_merge_conflict = 12;
+  // Expression provenance; explicit COLLATE has coercibility zero.
+  // Keep the booleans together to avoid padding every embedded plan Type.
+  uint32 collation_coercibility = 10;
   // Zero retains the historical meaning of charset. New semantics stay gated.
   uint32 collation_version = 13;
   // Numeric type attribute bitmask; bit 0 = UNSIGNED, bit 1 = ZEROFILL.
@@ -53,6 +56,8 @@ message Type {
   // Declared ZEROFILL is normalized to 3 at authoring (unsigned is implied),
   // so bit 1 never appears without bit 0 in persisted metadata.
   uint32 numeric_attributes = 14;
+  // Effective member-lookup collation of an ENUM column.
+  uint32 enum_collation = 15;
 }
 
 message msgHeader {
@@ -275,9 +280,7 @@ message Function {
   // overload while optimizers still distinguish it from an implicit cast.
   // Older CNs safely ignore this unknown field and execute the legacy overload.
   bool syntax_explicit_cast = 5;
-  // Selects main's conversion rules for an untagged ENUM call when its
-  // operands do not identify the writer. 4.2 used release-specific rules.
-  bool mysql_enum_conversion = 7;
+  reserved 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
 }
@@ -699,6 +702,7 @@ message TableDef {
   uint32 key_format = 41;
   // Semantic revision of default_charset, independent of physical key format.
   uint32 collation_version = 42;
+  EnumUnsupportedDefault enum_unsupported_default = 43;
 }
 
 message TableFunction {
@@ -742,6 +746,8 @@ message HashMapStats {
   ShuffleMethod shuffleMethod = 9;
   int64 nullcnt = 10;
   repeated double ranges = 11;
+  // Exact eight-byte string prefixes. Older plans use ranges for strings.
+  repeated fixed64 stringRanges = 12;
 }
 
 message Stats {
@@ -1409,8 +1415,11 @@ message Node {
   // Permits Boolean membership lowering; the generated IS TRUE consumer stays.
   bool mark_existence_only = 96;
 
-  // TABLE_SCAN only: the scan reads a small share of each object it touches.
-  bool narrow_scan = 97;
+  // Unused: kept so its number is not reused.
+  bool unused1 = 97;
+
+  // TABLE_SCAN only: the fileservice.Policy bits the scan adds to its reads.
+  uint64 read_policy = 98;
 }
 
 message SnapshotExtraInfo {
@@ -2214,6 +2223,8 @@ message CreateTable {
   // Execution-only requirement for retained CTAS population SQL.
   // Zero means no additional requirement; this is not a catalog format floor.
   int64 ctas_execution_protocol_version = 19;
+  // Execution-only: reject this default after checking IF NOT EXISTS.
+  string invalid_enum_default_column = 20;
 }
 
 message AlterTableDrop {
@@ -2785,4 +2796,10 @@ message LocalRuntimeFilterDomain {
   string source_column_name = 2;
   int32 key_type = 3;
   repeated LocalRuntimeFilterTarget targets = 4;
+}
+
+// A table default that the 4.2 ENUM implementation could not inherit.
+message EnumUnsupportedDefault {
+  string charset = 1;
+  string collation = 2;
 }

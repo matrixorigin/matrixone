@@ -256,16 +256,9 @@ order by ordinal_position`
 	})
 }
 
-// TestIssue30936DeclaredLabelEncodingBoundary covers the section-2.3 encoding
-// oracle from the approved design: the persisted attr_enum format cannot
-// distinguish ENUM('a,b') from ENUM('a','b') (a pre-existing comma-escaping
-// catalog defect with its own follow-up), so both colliding declarations
-// deterministically report the boundary interpretation - the two-member
-// lengths 1/4 with no numeric metadata - the same reading every existing
-// attr_enum consumer (SHOW COLUMNS, SHOW CREATE TABLE) renders, while the
-// unambiguous control ENUM('ab','c') reports exactly 2/8, and a comma inside
-// a SET member is rejected at declaration, keeping the SET encoding
-// unambiguous by construction.
+// TestIssue30936DeclaredLabelEncodingBoundary checks character metadata and
+// SHOW CREATE against distinct ENUM domains containing a comma or separate
+// members. SET still rejects commas inside a member at declaration.
 func TestIssue30936DeclaredLabelEncodingBoundary(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -294,10 +287,9 @@ func TestIssue30936DeclaredLabelEncodingBoundary(t *testing.T) {
 		require.Contains(t, err.Error(), "set member",
 			"the declaration rejection must name the offending set member")
 
-		// The boundary values: both colliding declarations persist "a,b" and
-		// both report the two-member interpretation; the control is exact.
+		// The declared members, not the serialized domain bytes, determine width.
 		charMeta := map[string][2]sql.NullInt64{
-			"e_collide": {{Int64: 1, Valid: true}, {Int64: 4, Valid: true}},
+			"e_collide": {{Int64: 3, Valid: true}, {Int64: 12, Valid: true}},
 			"e_split":   {{Int64: 1, Valid: true}, {Int64: 4, Valid: true}},
 			"e_control": {{Int64: 2, Valid: true}, {Int64: 8, Valid: true}},
 		}
@@ -328,13 +320,10 @@ and column_name in ('e_collide', 'e_split', 'e_control')`
 				got[columnName] = [2]sql.NullInt64{charLen, octetLen}
 			}
 			require.NoError(t, rows.Err())
-			require.Equal(t, charMeta, got,
-				"CN %d: the colliding declarations keep the boundary interpretation and the control stays exact", cnIdx)
+			require.Equal(t, charMeta, got, "CN %d: character metadata follows the declared members", cnIdx)
 		}
 
-		// The boundary agrees with what the system itself renders for the
-		// ambiguous class: SHOW CREATE TABLE reads the same persisted string
-		// through the same split interpretation.
+		// SHOW CREATE preserves the distinction across both CNs.
 		for _, cnIdx := range []int{0, 1} {
 			cn, err := c.GetCNService(cnIdx)
 			require.NoError(t, err)
@@ -350,8 +339,8 @@ and column_name in ('e_collide', 'e_split', 'e_control')`
 			require.NoError(t, showRows.Scan(&table, &createSQL))
 			require.False(t, showRows.Next(), "CN %d: SHOW CREATE TABLE must return exactly one row", cnIdx)
 			require.NoError(t, showRows.Err())
-			require.Contains(t, strings.ToLower(createSQL), "enum('a','b')",
-				"CN %d: the colliding and split columns render the split interpretation identically", cnIdx)
+			require.Contains(t, strings.ToLower(createSQL), "`e_collide` enum('a,b')", "CN %d", cnIdx)
+			require.Contains(t, strings.ToLower(createSQL), "`e_split` enum('a','b')", "CN %d", cnIdx)
 		}
 	})
 }

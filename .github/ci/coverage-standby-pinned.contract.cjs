@@ -24,8 +24,15 @@ test('the protected caller and both worker routes agree with the pinned selector
   assert.ok(!worker.includes('CS_COVERAGE_CAPACITY'),
     'the worker must never receive the capacity read credential');
   assert.match(pin, /^[a-f0-9]{40}$/);
-  assert.ok(entry.includes(`uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@${pin}\n`));
-  assert.ok(workflow('coverage-identity-contract.yml').includes(`repository: matrixorigin/CI\n          ref: ${pin}\n`),
+  const pinnedUses = (text, name) => [...text.matchAll(new RegExp(
+    `^[ \\t]*uses:[ \\t]+matrixorigin/CI/\\.github/workflows/${name}\\.yaml@([^ \\t\\r\\n]+)[ \\t]*$`, 'gm'))]
+    .map(([, ref]) => ref);
+  assert.deepEqual(pinnedUses(entry, 'coverage-ut'), [pin]);
+  assert.deepEqual(pinnedUses(entry, 'coverage-merge'), [pin]);
+  assert.deepEqual(pinnedUses(worker, 'coverage-worker'), [pin, pin]);
+  const checkouts = [...workflow('coverage-identity-contract.yml').matchAll(
+    /^[ \t]*repository: matrixorigin\/CI\n[ \t]*ref:[ \t]*([^ \t\r\n]+)[ \t]*$/gm)].map(([, ref]) => ref);
+  assert.deepEqual(checkouts, [pin],
     'the contract must run against the same CI pin as the production caller and both workers');
   assert.ok(worker.includes('uses: ./.github/workflows/coverage-standby-identity.yaml'));
 });

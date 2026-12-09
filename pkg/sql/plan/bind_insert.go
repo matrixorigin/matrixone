@@ -1977,6 +1977,16 @@ func implicitFilledChildDefaultExpr(ctx context.Context, typ plan.Type) (*plan.E
 	fallback := func() (*plan.Expr, implicitFillMode) {
 		return nil, implicitFillRejected
 	}
+	if types.T(typ.Id).IsRune() {
+		// A RuneX column stores the implicit default of the CHAR / VARCHAR
+		// it declares, '', packed by the same assignment cast an INSERT of
+		// '' uses, so the checked value and the stored fill agree.
+		cast, err := makePlan2AssignmentCastExpr(ctx, makePlan2StringConstExprWithType(""), typ)
+		if err != nil {
+			return nil, implicitFillUnmirrored
+		}
+		return result(cast)
+	}
 	switch types.T(typ.Id) {
 	case types.T_bool:
 		return result(makePlan2BoolConstExprWithType(false))
@@ -4203,6 +4213,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[part]].Typ
 			}
 
+			builder.markDedupTargetScan(scanNodeID)
 			dedupJoinNode := &plan.Node{
 				NodeType:          plan.Node_JOIN,
 				Children:          []int32{scanNodeID, lastNodeID},
@@ -4560,6 +4571,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				dedupColName = idxDef.IndexName
 			}
 
+			builder.markDedupTargetScan(idxTableNodeID)
 			lastNodeID = builder.appendNode(&plan.Node{
 				NodeType:          plan.Node_JOIN,
 				Children:          []int32{idxTableNodeID, lastNodeID},
@@ -5314,6 +5326,13 @@ func buildODKUPKIdentityGuard(builder *QueryBuilder, oldPrimaryKey, candidate *p
 	})
 	if err != nil {
 		return nil, err
+	}
+	if guard.Typ.Id != oldPrimaryKey.Typ.Id {
+		// IF computes a RuneX key as the string it stands for; the guard
+		// returns the key at its own type.
+		if guard, err = appendCastBeforeExpr(builder.GetContext(), guard, oldPrimaryKey.Typ); err != nil {
+			return nil, err
+		}
 	}
 	// A successful assert can only return true; false or NULL comparisons fail
 	// before the IF can select its NULL branch. The old value is a primary key,

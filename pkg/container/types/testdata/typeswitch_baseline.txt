@@ -459,7 +459,6 @@ pkg/sql/plan/function/operatorSet.go		temporal list	1	T_year
 pkg/sql/plan/function/operatorSet.go	caseFn	temporal	1	T_year
 pkg/sql/plan/function/operatorSet.go	conditionalTemporalCommonType	temporal	1	T_year
 pkg/sql/plan/function/operatorSet.go	conditionalTemporalCommonType	temporal chain	1	T_date,T_year
-pkg/sql/plan/function/operatorSet.go	iffFn	temporal	1	T_year
 pkg/sql/plan/function/operatorSet.go	strCaseFn	float list	1	T_bf16,T_float16,T_float4,T_float8
 pkg/sql/plan/function/operatorSet.go	strCaseFn	temporal list	1	T_year
 pkg/sql/plan/function/operatorSet.go	strCaseFn	vector list	1	T_array_float4,T_array_float8

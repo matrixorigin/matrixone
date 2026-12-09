@@ -12,11 +12,37 @@ package plan
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
+
+func CloneEnumUnsupportedDefault(value *EnumUnsupportedDefault) *EnumUnsupportedDefault {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	clone.XXX_unrecognized = slices.Clone(value.XXX_unrecognized)
+	return &clone
+}
+
+func ValidateEnumUnsupportedDefault(charset uint32, value *EnumUnsupportedDefault) error {
+	if value != nil && (charset != 0 || (value.Charset == "" && value.Collation == "")) {
+		return moerr.NewInvalidInputNoCtx("invalid ENUM table default metadata")
+	}
+	return nil
+}
+
+// Field 8 denotes the member encoding on ENUM and the collation identity on
+// character types. The type OID selects its meaning at this wire boundary.
+func (t Type) GetEnumEncoding() uint32 {
+	if t.Id == 66 { // types.T_enum; this package is below container/types.
+		return t.Charset
+	}
+	return 0
+}
 
 func (t Type) ValidateCollation() error {
 	if t.Id < 0 || t.Id > 255 || t.Charset > 255 || t.CollationVersion > uint32(collation.RevisionV1) {
@@ -24,6 +50,15 @@ func (t Type) ValidateCollation() error {
 	}
 	if t.CollationCoercibility > 6 || (!t.CollationCoercibilitySet && t.CollationCoercibility != 0) {
 		return moerr.NewInvalidInputNoCtx("invalid collation coercibility")
+	}
+	if t.Id == 66 {
+		if t.GetEnumEncoding() > 1 || t.CollationVersion != 0 {
+			return moerr.NewInvalidInputNoCtx("invalid ENUM type metadata")
+		}
+		return collation.ValidateEnumIdentity(t.EnumCollation)
+	}
+	if t.EnumCollation != 0 {
+		return moerr.NewInvalidInputNoCtx("ENUM collation on a non-ENUM type")
 	}
 	if isPlanMySQLStringType(t.Id) {
 		return collation.ValidateMetadata(t.Charset, t.CollationVersion)
@@ -41,6 +76,7 @@ func (t Type) ValidateCollation() error {
 // when the current physical vector types happen to match.
 func (t Type) SameCollation(other Type) bool {
 	return t.Charset == other.Charset && t.CollationVersion == other.CollationVersion &&
+		t.EnumCollation == other.EnumCollation &&
 		t.CollationCoercibility == other.CollationCoercibility &&
 		t.CollationCoercibilitySet == other.CollationCoercibilitySet &&
 		t.CollationMergeConflict == other.CollationMergeConflict
@@ -48,6 +84,9 @@ func (t Type) SameCollation(other Type) bool {
 
 func (t *TableDef) ValidateCollation() error {
 	if err := collation.ValidateMetadata(t.DefaultCharset, t.CollationVersion); err != nil {
+		return err
+	}
+	if err := ValidateEnumUnsupportedDefault(t.DefaultCharset, t.EnumUnsupportedDefault); err != nil {
 		return err
 	}
 	if err := collation.ValidateKeyFormat(t.KeyFormat); err != nil {

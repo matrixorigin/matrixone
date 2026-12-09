@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -365,7 +366,7 @@ func Test_createPubByPitrTableScopeModeResolution(t *testing.T) {
 	})
 	// Replay first reconciles the historical selection with bulk-restore
 	// exclusions, then resolves the mode needed by the retained table scope.
-	historicalTablesSQL := buildTableInfoListSQL("test", "", ts, sysAccountID)
+	historicalTablesSQL := buildTableInfoListSQL("test", "", timestamp.Timestamp{PhysicalTime: ts}, sysAccountID)
 	bh.sql2result[historicalTablesSQL] = newMrsForRestoreStringRows(
 		[]string{"name", "type", "kind", "view"}, [][]interface{}{{"test1", "BASE TABLE", "r", ""}})
 
@@ -1665,7 +1666,7 @@ func Test_doRestorePitr_Account(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -1791,7 +1792,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -1914,7 +1915,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2031,7 +2032,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2155,7 +2156,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2273,7 +2274,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2401,7 +2402,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2523,7 +2524,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
@@ -2645,14 +2646,14 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		sql = buildTableInfoListSQL("db1", "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForPitrRecord([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
 		_, err = doRestorePitr(ctx, ses, stmt)
 		assert.Error(t, err)
 
-		sql = buildTableInfoListSQL(moCatalog, "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"mo_user", "BASE TABLE", "r"},
 		})
@@ -2670,7 +2671,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 		err = restoreSystemDatabaseWithPitr(ctx, "", bh, "pitr01", resovleTs, 0)
 		assert.ErrorIs(t, err, cloneFailure)
 
-		sql = buildTableInfoListSQL(moCatalog, "", resovleTs, uint32(sysAccountID))
+		sql = buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
 		mrs = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
 			{"mo_user", "BASE TABLE", "r"},
 		})

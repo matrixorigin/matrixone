@@ -558,7 +558,7 @@ function cleanup_check() {
   if ut_process_group_alive "$pid"; then kill -KILL -- -"$pid" 2>/dev/null || true; status=91; fi
  fi
  if [[ "$PHASE" == shards ]]; then
-  [[ $(wc -l < "$CASE_DIR/child.pids") == 2 ]] || status=94
+  [[ $(awk 'NF { count++ } END { print count + 0 }' "$CASE_DIR/child.pids") == 2 ]] || status=94
   while read -r pid; do
    if ut_process_group_alive "$pid"; then kill -KILL -- -"$pid" 2>/dev/null || true; status=95; fi
   done < "$CASE_DIR/child.pids"
@@ -583,7 +583,7 @@ function terminate_ut_process_groups() {
 function ut_test_publication() {
  if [[ "$PHASE" == shards ]]; then
   printf '%s\n' "$1" >> "$CASE_DIR/child.pids"
-  if [[ $(wc -l < "$CASE_DIR/child.pids") == 2 ]]; then
+  if [[ $(awk 'NF { count++ } END { print count + 0 }' "$CASE_DIR/child.pids") == 2 ]]; then
    read -r -t 10 _ <&8 || exit 97
    read -r -t 10 _ <&8 || exit 97
    kill -TERM $$

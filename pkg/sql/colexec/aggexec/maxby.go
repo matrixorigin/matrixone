@@ -455,7 +455,7 @@ func (exec *maxByExec) SetExtraInformation(any, int) error { return nil }
 func (exec *maxByExec) Flush() ([]*vector.Vector, error) {
 	result := make([]*vector.Vector, len(exec.state))
 	for i := range exec.state {
-		result[i] = exec.state[i].vecs[0]
+		result[i] = resultRows(exec.state[i].vecs[0])
 		exec.state[i].vecs[0] = nil
 		for j := 1; j < len(exec.state[i].vecs); j++ {
 			exec.state[i].vecs[j].Free(exec.mp)

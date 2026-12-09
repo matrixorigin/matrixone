@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
@@ -131,4 +132,22 @@ func BenchmarkMemoryFSWithMemoryCacheLowCapacity(b *testing.B) {
 	read := counterSet.FileService.Cache.Memory.Read.Load()
 	hit := counterSet.FileService.Cache.Memory.Hit.Load()
 	fmt.Printf("hit rate: %v / %v = %.4v\n", hit, read, float64(hit)/float64(read))
+}
+
+// A stream entry's Data, which the stream does not read into, is not converted to cached
+// data.
+func TestMemoryFSStreamEntryGetsNoCachedDataFromItsData(t *testing.T) {
+	ctx := context.Background()
+	fs, err := NewMemoryFS("memory", DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "s", Entries: []IOEntry{{Size: 4, Data: []byte("ABCD")}}}))
+	var r io.ReadCloser
+	v := &IOVector{FilePath: "s", Entries: []IOEntry{{Size: 4, Data: []byte("XXXX"), ReadCloserForRead: &r, ToCacheData: CacheOriginalData}}}
+	require.NoError(t, fs.Read(ctx, v))
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.Equal(t, "ABCD", string(got))
+	require.Nil(t, v.Entries[0].CachedData)
+	v.Release()
 }

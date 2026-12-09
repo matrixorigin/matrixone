@@ -276,16 +276,36 @@ null  ¦  1  ¦  5  𝄀
 0  ¦  1  ¦  2  𝄀
 0  ¦  2  ¦  1  𝄀
 1  ¦  1  ¦  4
-select if(v, 1, 0) as d_if from (select e as v from te group by e) d;
-not supported: boolean truth of an ENUM/SET value from declaration ,a cannot recover the stored value across a query boundary; use the stored value in the same query block
-select if(v, 1, 0) as d_if from (select distinct e as v from te) d;
-not supported: boolean truth of an ENUM/SET value from declaration ,a cannot recover the stored value across a query boundary; use the stored value in the same query block
-select v and 1 as d_and from (select e as v from te group by e) d;
-not supported: boolean truth of an ENUM/SET value from declaration ,a cannot recover the stored value across a query boundary; use the stored value in the same query block
-select cast(v as bool) as d_cast from (select e as v from te group by e) d;
-not supported: boolean truth of an ENUM/SET value from declaration ,a cannot recover the stored value across a query boundary; use the stored value in the same query block
-select cast(v as bool) as d_cast from (select distinct e as v from te) d;
-not supported: boolean truth of an ENUM/SET value from declaration ,a cannot recover the stored value across a query boundary; use the stored value in the same query block
+select if(v, 1, 0) as d_if, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+➤ d_if[-5,64,0]  ¦  ordi[-5,64,0]  𝄀
+0  ¦  null  𝄀
+0  ¦  0  𝄀
+1  ¦  1  𝄀
+1  ¦  2
+select if(v, 1, 0) as d_if, v + 0 as ordi from (select distinct e as v from te) d order by ordi;
+➤ d_if[-5,64,0]  ¦  ordi[-5,64,0]  𝄀
+0  ¦  null  𝄀
+0  ¦  0  𝄀
+1  ¦  1  𝄀
+1  ¦  2
+select v and 1 as d_and, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+➤ d_and[-6,8,0]  ¦  ordi[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  0  𝄀
+1  ¦  1  𝄀
+1  ¦  2
+select cast(v as bool) as d_cast, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+➤ d_cast[-6,8,0]  ¦  ordi[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  0  𝄀
+1  ¦  1  𝄀
+1  ¦  2
+select cast(v as bool) as d_cast, v + 0 as ordi from (select distinct e as v from te) d order by ordi;
+➤ d_cast[-6,8,0]  ¦  ordi[-5,64,0]  𝄀
+null  ¦  null  𝄀
+0  ¦  0  𝄀
+1  ¦  1  𝄀
+1  ¦  2
 create table ti (id int primary key, e enum('a','b'));
 insert into ti values (1, 'a'), (2, 'b');
 set @saved_mode = @@session.sql_mode;

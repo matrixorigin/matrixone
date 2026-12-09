@@ -77,6 +77,10 @@ var rawCompareRows = []rawCompareRow{
 
 	{T_enum, rawCompareOrdered[Enum]},
 	{T_uuid, rawCompare(CompareUuid)},
+	{T_rune1, rawCompareRunes},
+	{T_rune2, rawCompareRunes},
+	{T_rune3, rawCompareRunes},
+	{T_rune4, rawCompareRunes},
 	{T_TS, rawCompare(TxntsAscCompare)},
 	{T_Rowid, rawCompareRowid},
 	{T_Blockid, rawCompare(BlockidAscCompare)},
@@ -129,6 +133,11 @@ func buildRawCompareFuncs(rows []rawCompareRow) (tbl [256]RawCompareFunc) {
 // RawComparator returns the function that orders raw values of type t. A loop
 // resolves it once, before the loop. It panics for a type with no order on
 // raw bytes.
+// HasRawComparator reports whether RawComparator(t) exists.
+func HasRawComparator(t T) bool {
+	return rawCompareFuncs[t] != nil
+}
+
 func RawComparator(t T) RawCompareFunc {
 	fn := rawCompareFuncs[t]
 	if fn == nil {

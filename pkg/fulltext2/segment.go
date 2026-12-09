@@ -70,12 +70,11 @@ type termPostings struct {
 	// resident positions buffer. Positions are the largest section (~48%) and are
 	// needed ONLY for phrase verification / MERGE — never for WAND ranking — so they
 	// are NOT expanded into RAM at load; callers decode on demand via
-	// materializePositions() (whole list) or fillBlockPositions() (one block, for the
-	// phrase cursor). nil on a build-side segment.
+	// materializePositions() (whole list) or the phrase cursor (one doc at a time).
 	posRaw []byte
 	// blockPosOff[b] is block b's byte offset within posRaw (len nblk+1, cumulative),
 	// so a block's positions are seekable without decoding the prior blocks — the
-	// position analogue of blockOff. nil on a build-side segment (positions is flat there).
+	// position analogue of blockOff. nil when positions are stored flat.
 	blockPosOff []int64
 
 	// Term-level score-UB inputs (raw, scorer-agnostic).
@@ -135,7 +134,7 @@ func (p *termPostings) fillBlock(b int, outDocs []int64, outTfs []uint8) int {
 		// Guard corrupt/torn block bytes that survive the CRC: a malformed docID varint
 		// (n<=0) or one that over-consumes would otherwise make the tf copy below slice
 		// out of range and panic the query goroutine. Return the docs decoded so far —
-		// the sibling fillBlockPositions degrades the same way rather than crashing.
+		// the position decoder likewise stops at malformed varints.
 		if off >= len(data) {
 			return i
 		}
@@ -191,65 +190,69 @@ func decodeBlockDocs(data []byte, prev int64, out []int64) int {
 	return len(out)
 }
 
-// fillBlockPositions decodes block b's per-doc token positions into out[:blen],
-// returning the block length. loaded-side varint-decodes only block b's slice of posRaw
-// (via blockPosOff) — the per-block analogue of fillBlock, so the phrase cursor holds ONE
-// block's positions (O(BlockSize)) instead of the whole list.
-//
-// out[i] is REUSED in place (out[i] = append(out[i][:0], …)): out is a pooled phraseBuf
-// buffer (getPhraseBuf), and reallocating a fresh []int32 per doc per block both churned
-// the allocator under concurrent phrase load and left the pool holding stale per-doc
-// arrays. Reusing keeps each slot at its high-water capacity and makes the pool actually
-// pool. The build-side branch COPIES the flat slice into the owned out[i] (rather than
-// aliasing p.positions) so a buffer reused later on a loaded segment can never write back
-// into build data. Phrase matching treats nil and empty positions identically, so
-// slots with no usable position data leave out[i] empty for reuse.
-func (p *termPostings) fillBlockPositions(b int, out [][]int32) int {
-	blen := p.blockLen(b)
-	if p.positions != nil { // build-side: copy the flat slice into the buffer's own arrays
-		lo := b * BlockSize
-		for i := 0; i < blen; i++ {
-			out[i] = append(out[i][:0], p.positions[lo+i]...)
-		}
-		return blen
+// docPositionCount consumes the count and bounds it by the available bytes.
+// A malformed count consumes nothing, as in the original block decoder.
+func docPositionCount(data []byte) (int, []byte) {
+	pc, n := binary.Uvarint(data)
+	if n <= 0 {
+		return 0, data
 	}
-	data := p.posRaw[p.blockPosOff[b]:p.blockPosOff[b+1]]
-	decodeBlockPositions(data, out[:blen])
-	return blen
+	data = data[n:]
+	return int(min(pc, uint64(len(data)))), data
 }
 
-func decodeBlockPositions(data []byte, out [][]int32) {
-	for i := range out {
-		pos := out[i][:0]
-		out[i] = pos
-		pc, n := binary.Uvarint(data)
-		if n <= 0 {
-			continue
-		}
-		data = data[n:]
-		pc = min(pc, uint64(len(data))) // each gap is at least one byte
-		var pp int32
-		for m := uint64(0); m < pc && len(data) != 0; m++ {
-			gap := int32(data[0])
-			width := 1
-			if gap >= 0x80 {
-				if len(data) > 1 && data[1] < 0x80 {
-					gap = gap&0x7f | int32(data[1])<<7
-					width = 2
-				} else {
-					g, k := binary.Uvarint(data)
-					if k <= 0 {
-						break
-					}
-					gap, width = int32(g), k
-				}
+func skipDocPositions(data []byte) []byte {
+	pc, data := docPositionCount(data)
+	for i := 0; i < pc && len(data) != 0; i++ {
+		if data[0] < 0x80 {
+			data = data[1:]
+		} else if len(data) > 1 && data[1] < 0x80 {
+			data = data[2:]
+		} else {
+			_, n := binary.Uvarint(data)
+			if n <= 0 {
+				break // leave the malformed gap for the next slot, as in decoding
 			}
-			data = data[width:]
-			pp += gap
-			pos = append(pos, pp)
+			data = data[n:]
 		}
-		out[i] = pos
 	}
+	return data
+}
+
+func decodeDocPositions(data []byte, pos []int32) ([]int32, []byte) {
+	pc, data := docPositionCount(data)
+	if cap(pos) < pc {
+		// Successive documents can have slightly larger position counts.
+		// Grow geometrically without copying the previous document's data.
+		pos = make([]int32, pc, max(pc, cap(pos)+cap(pos)/2))
+	}
+	return decodeDocPositionGaps(data, pos[:pc])
+}
+
+// decodeDocPositionGaps writes one document's gaps into caller-provided space.
+func decodeDocPositionGaps(data []byte, pos []int32) ([]int32, []byte) {
+	var pp int32
+	i := 0
+	for ; i < len(pos) && len(data) != 0; i++ {
+		gap := int32(data[0])
+		width := 1
+		if gap >= 0x80 {
+			if len(data) > 1 && data[1] < 0x80 {
+				gap = gap&0x7f | int32(data[1])<<7
+				width = 2
+			} else {
+				g, n := binary.Uvarint(data)
+				if n <= 0 {
+					break
+				}
+				gap, width = int32(g), n
+			}
+		}
+		data = data[width:]
+		pp += gap
+		pos[i] = pp
+	}
+	return pos[:i], data
 }
 
 // materializeDocIDs returns this term's full ascending doc ords (df entries): the

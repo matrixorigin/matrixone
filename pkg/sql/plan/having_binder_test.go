@@ -53,24 +53,27 @@ func TestRemapAggToTimeWindowResultAggUsesRegularSumForPartialSums(t *testing.T)
 }
 
 func TestGroupConcatOrderKeyUsesEnumAndSetStorageValue(t *testing.T) {
-	for _, name := range []string{moEnumCastIndexToValueFun, moSetCastIndexToValueFun} {
-		t.Run(name, func(t *testing.T) {
+	payload, encoding, err := types.EncodeEnumMembers([]string{"a,b", "c"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		typ  plan.Type
+	}{
+		{"enum", plan.Type{Id: int32(types.T_enum), Enumvalues: payload, Charset: encoding}},
+		{"set", plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			raw := &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_uint16)},
+				Typ:  tc.typ,
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}},
 			}
-			display := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_varchar)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: name},
-					Args: []*plan.Expr{{}, raw},
-				}},
-			}
+			display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+			require.NoError(t, err)
 
 			binder := &HavingBinder{baseBinder: baseBinder{sysCtx: context.Background()}}
 			orderKey, err := binder.groupConcatOrderKey(display)
 			require.NoError(t, err)
-			require.Same(t, raw, orderKey)
+			require.Equal(t, raw, orderKey)
 		})
 	}
 }

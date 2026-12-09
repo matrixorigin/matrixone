@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -1398,7 +1399,10 @@ func processInitSQL(
 			}
 			sqlctx := sqlexec.NewSqlContext(runCtx, cnUUID, txn, accountId, resolver)
 			sqlproc := sqlexec.NewSqlProcessWithContext(sqlctx)
-			stmts := splitInitSQL(sql)
+			stmts, err := initSQLStatements(sql, dbName, tableName, indexName)
+			if err != nil {
+				return err
+			}
 			maintenance, err := resolveInitSQLMaintenance(runCtx, cnEngine, txn, dbName, tableName, indexName, expectedSourceID, stmts)
 			if err != nil {
 				return err
@@ -1425,6 +1429,30 @@ func processInitSQL(
 		},
 		complete,
 	)
+}
+
+// initSQLStatements returns the statements of InitSQL payload s: an InitSQL template
+// rendered with the job's database, table and index names, or splitInitSQL(s).
+func initSQLStatements(s, dbName, tableName, indexName string) ([]string, error) {
+	t, ok, err := compileplugin.DecodeInitSQLTemplate(s)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return splitInitSQL(s), nil
+	}
+	t.Vars.DB, t.Vars.Table, t.Vars.Index = dbName, tableName, indexName
+	stmts, err := t.Render()
+	if err != nil {
+		return nil, err
+	}
+	logutil.Info("ISCP-Task rendered init sql",
+		zap.String("db", dbName),
+		zap.String("table", tableName),
+		zap.String("index", indexName),
+		zap.Strings("sql", stmts),
+	)
+	return stmts, nil
 }
 
 // splitInitSQL parses a decoded InitSQL payload into individual statements. The

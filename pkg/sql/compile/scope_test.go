@@ -28,8 +28,6 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
-	"github.com/parquet-go/parquet-go"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -40,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -74,11 +73,13 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -623,37 +624,49 @@ func TestPreparedScopeRunReleasesCompletedReader(t *testing.T) {
 func TestScopeRunAppliesScanReadPolicy(t *testing.T) {
 	for _, skip := range []bool{false, true} {
 		for _, fromObjRef := range []bool{false, true} {
-			proc := testutil.NewProcess(t)
-			proc.BuildPipelineContext(context.Background())
-			reader := &mockReaderForParallelOrderBy{}
-			node := &plan.Node{NodeType: plan.Node_TABLE_SCAN, NarrowScan: skip}
-			tableDef := &plan.TableDef{TblId: 42}
-			if fromObjRef {
-				// A rewritten scan can carry its table only in the object reference.
-				tableDef.TblId = 0
-				node.ObjRef = &plan.ObjectRef{Obj: 42}
+			for _, entries := range []bool{false, true} {
+				proc := testutil.NewProcess(t)
+				proc.BuildPipelineContext(context.Background())
+				reader := &mockReaderForParallelOrderBy{}
+				node := &plan.Node{NodeType: plan.Node_TABLE_SCAN}
+				if skip {
+					node.ReadPolicy = uint64(fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads)
+				}
+				if entries {
+					node.TableDef = &plan.TableDef{TableType: catalog.SystemSI_IVFFLAT_TblType_Entries}
+				}
+				tableDef := &plan.TableDef{TblId: 42}
+				if fromObjRef {
+					// A rewritten scan can carry its table only in the object reference.
+					tableDef.TblId = 0
+					node.ObjRef = &plan.ObjectRef{Obj: 42}
+				}
+				scope := &Scope{
+					RootOp: table_scan.NewArgument(),
+					Proc:   proc,
+					DataSource: &Source{
+						R:        reader,
+						Rel:      &mockRelationForMembershipFilter{},
+						TableDef: tableDef,
+						node:     node,
+					},
+				}
+				require.NoError(t, scope.Run(&Compile{proc: proc}))
+				want := fileservice.Policy(0)
+				if skip {
+					want = fileservice.SkipFullFilePreloads | fileservice.ColumnPrefetch
+				}
+				if entries {
+					// An entries table reads whole objects into the index-file cache.
+					want = fileservice.IndexFileObject
+				}
+				require.Equal(t, []fileservice.Policy{want}, reader.readPolicies)
+				wantGroup := uint64(0)
+				if want != 0 {
+					wantGroup = 42
+				}
+				require.Equal(t, []uint64{wantGroup}, reader.readGroups, "the reads of a scan with a policy are grouped by their table")
 			}
-			scope := &Scope{
-				RootOp: table_scan.NewArgument(),
-				Proc:   proc,
-				DataSource: &Source{
-					R:        reader,
-					Rel:      &mockRelationForMembershipFilter{},
-					TableDef: tableDef,
-					node:     node,
-				},
-			}
-			require.NoError(t, scope.Run(&Compile{proc: proc}))
-			want := fileservice.Policy(0)
-			if skip {
-				want = fileservice.NarrowRead
-			}
-			require.Equal(t, []fileservice.Policy{want}, reader.readPolicies)
-			wantGroup := uint64(0)
-			if skip {
-				wantGroup = 42
-			}
-			require.Equal(t, []uint64{wantGroup}, reader.readGroups, "narrow reads are grouped by their table")
 		}
 	}
 }
@@ -1929,14 +1942,18 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 	}
 	columns := []*pipeline.IcebergColumnMapping{{MoColIndex: 0, IcebergFieldId: 1, CurrentFieldName: "order_id"}}
 	snapshot := &pipeline.IcebergSnapshotRuntime{SnapshotId: 42, SchemaId: 7}
+	fileList := []string{dataTasks[0].FilePath, dataTasks[1].FilePath, dataTasks[2].FilePath}
+	physicalFileSizes := []int64{500, 310, 270}
 	runtime := icebergExternalScanRuntime{
-		dataTasks:      dataTasks,
-		deleteTasks:    deleteTasks,
-		columns:        columns,
-		snapshot:       snapshot,
-		objectIORef:    registerCompileTestObjectIO(t),
-		hiddenReadCols: []int32{3},
-		needRowOrdinal: true,
+		dataTasks:         dataTasks,
+		fileList:          fileList,
+		physicalFileSizes: physicalFileSizes,
+		deleteTasks:       deleteTasks,
+		columns:           columns,
+		snapshot:          snapshot,
+		objectIORef:       registerCompileTestObjectIO(t),
+		hiddenReadCols:    []int32{3},
+		needRowOrdinal:    true,
 	}
 
 	ss, err := testCompile.compileExternScanIcebergCoordinator(n, param, runtime, true)
@@ -1954,9 +1971,11 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 		require.True(t, ok)
 		require.False(t, ext.Es.Extern.Parallel)
 		require.Equal(t, int32(plan.ExternType_ICEBERG_TB), ext.Es.Extern.ExternType)
-		require.Len(t, ext.Es.FileList, len(ext.Es.IcebergDataTasks))
-		require.Len(t, ext.Es.FileSize, len(ext.Es.IcebergDataTasks))
+		require.Equal(t, dataTasks, ext.Es.IcebergDataTasks)
+		require.Equal(t, fileList, ext.Es.FileList)
+		require.Equal(t, physicalFileSizes, ext.Es.FileSize)
 		require.Len(t, ext.Es.FileOffsetTotal, len(ext.Es.IcebergDataTasks))
+		require.Len(t, ext.Es.ParquetRowGroupShards, len(dataTasks))
 		require.Equal(t, columns, ext.Es.IcebergColumns)
 		require.Equal(t, snapshot, ext.Es.IcebergSnapshot)
 		require.Equal(t, runtime.objectIORef, ext.Es.IcebergObjectIORef)
@@ -1964,7 +1983,8 @@ func TestCompileExternScanIcebergCoordinator(t *testing.T) {
 		require.True(t, ext.Es.NeedRowOrdinal)
 		for i, task := range ext.Es.IcebergDataTasks {
 			require.Equal(t, task.FilePath, ext.Es.FileList[i])
-			require.Equal(t, task.FileSize, ext.Es.FileSize[i])
+			require.Equal(t, int32(i), ext.Es.ParquetRowGroupShards[i].FileIndex)
+			require.Equal(t, task.FileSize, ext.Es.ParquetRowGroupShards[i].Bytes)
 			require.Equal(t, []int64{0, -1}, ext.Es.FileOffsetTotal[i].Offset)
 			require.True(t, task.HasResidualFilter)
 			require.NotEmpty(t, task.ResidualFilterHash)
@@ -3867,4 +3887,139 @@ func TestRetainedExternalSourceRechecksRole(t *testing.T) {
 	c.proc.Base.SessionInfo.Role = "public"
 	_, err = c.getExternParam(c.proc, scan, string(encoded))
 	require.ErrorContains(t, err, "only the sys account moadmin role")
+}
+
+// rangesPolicyRelation records the read policy of the context its Ranges runs under.
+type rangesPolicyRelation struct {
+	*stubRelation
+	policy fileservice.Policy
+}
+
+func (r *rangesPolicyRelation) Ranges(ctx context.Context, _ engine.RangesParam) (engine.RelData, error) {
+	r.policy = fileservice.GetFileServicePolicy(ctx)
+	return nil, moerr.NewInternalErrorNoCtx("ranges recorded")
+}
+
+// The block pruning of a narrow scan, which reads object metadata and bloom filters,
+// runs under the scan's read policy.
+func TestScopeGetRelDataAppliesScanReadPolicy(t *testing.T) {
+	catalog.SetupDefines("")
+	for _, narrow := range []bool{false, true} {
+		rel := &rangesPolicyRelation{stubRelation: newStubRelation("t")}
+		e := newStubEngine()
+		db := newStubDatabase("db")
+		e.databaseFn = func(context.Context, string, client.TxnOperator) (engine.Database, error) {
+			return &rangesPolicyDatabase{stubDatabase: db, rel: rel}, nil
+		}
+		s := newScope(Normal)
+		s.Proc = testutil.NewProcess(t)
+		s.NodeInfo = engine.Node{Mcpu: 1, CNCNT: 1}
+		s.DataSource = &Source{node: &plan.Node{
+			NodeType: plan.Node_TABLE_SCAN,
+			Stats:    &plan.Stats{},
+			ObjRef:   &plan.ObjectRef{SchemaName: "db", ObjName: "t"},
+			TableDef: &plan.TableDef{Name: "t"},
+		}}
+		if narrow {
+			s.DataSource.node.ReadPolicy = uint64(fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads)
+		}
+		c := NewMockCompile(t)
+		c.proc = s.Proc
+		c.e = e
+		require.ErrorContains(t, s.getRelData(c, nil), "ranges recorded")
+		want := fileservice.Policy(0)
+		if narrow {
+			want = fileservice.SkipFullFilePreloads | fileservice.ColumnPrefetch
+		}
+		require.Equal(t, want, rel.policy)
+	}
+}
+
+type rangesPolicyDatabase struct {
+	*stubDatabase
+	rel engine.Relation
+}
+
+func (db *rangesPolicyDatabase) Relation(context.Context, string, any) (engine.Relation, error) {
+	return db.rel, nil
+}
+
+// A dependent table scan reads with its node's read policy: the context of its
+// resolution, ranges and readers carries the policy, and so does its operator.
+func TestDependentSourceAppliesScanReadPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		policy    fileservice.Policy
+		tableType string
+		want      fileservice.Policy
+	}{
+		{"node policy", fileservice.SkipFullFilePreloads, "", fileservice.SkipFullFilePreloads},
+		{"ivf entries", fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads,
+			catalog.SystemSI_IVFFLAT_TblType_Entries, fileservice.IndexFileObject},
+		{"control", 0, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			defer p.Free()
+			budget, err := p.GetExecutionResourceBudget()
+			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(1, 1024)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(1<<26, budget)
+			require.NoError(t, err)
+			defer func() {
+				account.Seal()
+				_, err := registry.Finalize(account)
+				require.NoError(t, err)
+			}()
+			allocation, err := p.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 1, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+
+			ctrl := gomock.NewController(t)
+			var seen []fileservice.Policy
+			record := func(ctx context.Context) { seen = append(seen, fileservice.GetFileServicePolicy(ctx)) }
+			reader := mock_frontend.NewMockReader(ctrl)
+			reader.EXPECT().Close().Return(nil).AnyTimes()
+			rel := mock_frontend.NewMockRelation(ctrl)
+			rel.EXPECT().Ranges(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ engine.RangesParam) (engine.RelData, error) {
+					record(ctx)
+					return nil, nil
+				})
+			rel.EXPECT().BuildReaders(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ any, _ *plan.Expr, _ engine.RelData, _, _ int, _ bool, _ engine.TombstoneApplyPolicy, _ engine.FilterHint) ([]engine.Reader, error) {
+					record(ctx)
+					return []engine.Reader{reader}, nil
+				})
+			db := mock_frontend.NewMockDatabase(ctrl)
+			db.EXPECT().Relation(gomock.Any(), "t", gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ string, _ any) (engine.Relation, error) {
+					record(ctx)
+					return rel, nil
+				})
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ string, _ any) (engine.Database, error) {
+					record(ctx)
+					return db, nil
+				})
+
+			typ := types.T_int32.ToType().PlanType()
+			n := &plan.Node{NodeType: plan.Node_TABLE_SCAN, ReadPolicy: uint64(tc.policy),
+				ObjRef:   &plan.ObjectRef{SchemaName: "db", ObjName: "t"},
+				TableDef: &plan.TableDef{Name: "t", TableType: tc.tableType, Cols: []*plan.ColDef{{Name: "k", Typ: typ}}},
+			}
+			c := &Compile{proc: p, e: eng}
+			factory, err := c.compileDependentSource(n)
+			require.NoError(t, err)
+			source, err := factory(p, allocation, account)
+			require.NoError(t, err)
+			defer source.Close()
+			require.Equal(t, []fileservice.Policy{tc.want, tc.want, tc.want, tc.want}, seen)
+			op, ok := source.(*dependentNativeSource).op.(*table_scan.TableScan)
+			require.True(t, ok)
+			require.Equal(t, tc.want, op.ReadPolicy)
+			require.NoError(t, source.Close())
+		})
+	}
 }

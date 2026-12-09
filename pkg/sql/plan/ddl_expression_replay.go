@@ -78,6 +78,14 @@ type persistedDDLReplay struct {
 	// Inverse of the visible CREATE coordinates, used by in-place MODIFY.
 	rawPositions map[int32]int32
 	err          error
+	// exactStorage: every column keeps target's storage type (a CLONE, whose
+	// data objects are copied as they are, or a partition, which stores its
+	// rows as its parent does), so no CHAR / VARCHAR becomes RuneX.
+	exactStorage bool
+	// declaresAnew: the replay is a CREATE TABLE ... LIKE, a new table whose
+	// short CHAR / VARCHAR columns are stored as the current session's
+	// map_short_char_type says, whatever stores the source's.
+	declaresAnew bool
 }
 
 type replayedColumnExpressions struct {
@@ -212,8 +220,7 @@ func WithPersistedDDLReplay(ctx context.Context, original, target *planpb.TableD
 		if oldCol.Typ.Id == newCol.Typ.Id && oldCol.Typ.Width == newCol.Typ.Width &&
 			oldCol.Typ.Scale == newCol.Typ.Scale && oldCol.Typ.AutoIncr == newCol.Typ.AutoIncr &&
 			oldCol.Typ.Enumvalues == newCol.Typ.Enumvalues {
-			switch types.T(oldCol.Typ.Id) {
-			case types.T_char, types.T_varchar, types.T_text:
+			if isCharacterColumnType(oldCol.Typ) {
 				characterTypes[int32(i)] = newCol.Typ
 			}
 		}

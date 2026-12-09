@@ -154,6 +154,11 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 			// handled before the dispatch, by code this change does not touch
 			continue
 		}
+		if oid.IsRune() {
+			// added after the legacy switches, so there is nothing to
+			// match; TestRuneTypeOps checks them
+			continue
+		}
 		typ, ok := oid.TryToType()
 		if !ok {
 			typ = types.Type{Oid: oid}
@@ -257,6 +262,10 @@ func TestTypeOpsConstructorsMatchLegacy(t *testing.T) {
 
 	for i := 0; i < 256; i++ {
 		oid := types.T(i)
+		if oid.IsRune() {
+			// added after the legacy switches; see TestRuneTypeOps
+			continue
+		}
 		typ, ok := oid.TryToType()
 		if !ok {
 			typ = types.Type{Oid: oid}

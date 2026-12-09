@@ -12,6 +12,7 @@ create procedure db0.p_double(in input_value int, out output_value int) 'begin s
 create procedure db0.p_source_qualified() 'begin select count(*) as answer from db0.s1; end';
 create procedure db0.p_labeled_repeat() 'begin declare n int default 0; repeat_label: repeat set n = n + 1; select count(*) as answer from db0.s1; until n >= 1 end repeat repeat_label; end';
 create procedure db0.p_labeled_loop() 'begin loop_label: loop select count(*) as answer from db0.s1; if true then leave loop_label; end if; iterate loop_label; end loop loop_label; end';
+create procedure db0.p_quoted_loop() 'begin declare i int default 0; `loop-name`: loop set i = i + 1; if i = 1 then iterate `loop-name`; end if; leave `loop-name`; end loop; select a as answer from db0.s1 where a = i; end';
 set sql_mode = 'PIPES_AS_CONCAT';
 create procedure db0.p_sql_mode() 'begin select ''a'' || ''b'' as answer; end';
 set sql_mode = default;
@@ -45,6 +46,7 @@ use db0_copy_0;
 call p_source_qualified();
 call p_labeled_repeat();
 call p_labeled_loop();
+call p_quoted_loop();
 select f_clone_answer();
 select * from v_clone_answer;
 

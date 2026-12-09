@@ -89,7 +89,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 			namingOptions[i] = &copy
 		}
 	}
-	namingAlgorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), namingOptions, source)
+	namingAlgorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, source), namingOptions, source)
 	if err != nil {
 		return nil, err
 	}

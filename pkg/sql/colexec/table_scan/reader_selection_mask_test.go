@@ -15,9 +15,11 @@
 package table_scan
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -116,4 +118,189 @@ func TestSelectReaderFilterMaskMatchesApply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// One scan filters a sequence of blocks of different sizes through a chain
+// whose later predicates read the refilled survivor batch. Every block keeps
+// exactly the rows where all predicates hold, the survivors come from the
+// scan's output allocation, so they are charged to the statement's account
+// when one is bound, and Free returns everything, to the process pool or to
+// the statement's account.
+func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
+	intType := types.T_int32.ToType()
+	for _, accounted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accounted=%t", accounted), func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			scan := &TableScan{
+				Attrs: []string{"a", "b"},
+				Types: []pbplan.Type{plan.MakePlan2Type(&intType), plan.MakePlan2Type(&intType)},
+				FilterExprs: []*pbplan.Expr{
+					lateTestCompare(t, ">", 0, 300),
+					lateTestCompare(t, "<", 1, 700),
+					lateTestCompare(t, "<", 0, 900),
+				},
+			}
+			pool := proc.Mp()
+			if accounted {
+				registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+				require.NoError(t, err)
+				account, err := registry.Open(1 << 24)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					require.Zero(t, account.Snapshot().Used)
+					_, _, err := registry.CompleteTerminal(account)
+					require.NoError(t, err)
+				})
+				pool, err = proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				scan.OutputAllocation = pool
+			}
+			require.NoError(t, scan.Prepare(proc))
+			rng := rand.New(rand.NewSource(7))
+			for _, rows := range []int{8192, 1000, 3, 4096, 0, 8192} {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(intType, pool)
+				bat.Vecs[1] = vector.NewVec(intType, pool)
+				var want []int64
+				for i := 0; i < rows; i++ {
+					a, b := int32(rng.Intn(1000)), int32(rng.Intn(1000))
+					aNull, bNull := rng.Intn(13) == 0, rng.Intn(17) == 0
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], a, aNull, pool))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], b, bNull, pool))
+					if !aNull && !bNull && a > 300 && b < 700 && a < 900 {
+						want = append(want, int64(i))
+					}
+				}
+				bat.SetRowCount(rows)
+				res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+				require.NoError(t, err)
+				if survivors := scan.ctr.selection.survivorMP; survivors != nil {
+					require.Same(t, scan.gatherMP(proc), survivors, "rows=%d: survivors come from the output allocation", rows)
+				}
+				require.Zero(t, scan.ctr.selection.survivors.RowCount(), "rows=%d: the survivor batch is cleared past the chain", rows)
+				var got []int64
+				if res.All {
+					for i := 0; i < rows; i++ {
+						got = append(got, int64(i))
+					}
+				} else {
+					got = res.RowList(nil)
+				}
+				if len(want) == 0 {
+					require.Empty(t, got, "rows=%d", rows)
+				} else {
+					require.Equal(t, want, got, "rows=%d", rows)
+				}
+				bat.Clean(pool)
+			}
+			scan.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, proc.GetMPool().CurrNB())
+		})
+	}
+}
+
+// The reader materializes a block's output through the scan's allocation
+// after the filter callback returns. The chain's survivors are charged to the
+// same account and kept for the next block only while that leaves the account
+// at least as many free bytes as they hold; otherwise they are given back, so
+// that an output filling what the chain found free is still admitted. A first
+// block every predicate keeps sizes the filter executors' results, which the
+// scan keeps across blocks, without gathering survivors.
+func TestSelectReaderFilterAdmitsOutputAfterTheChain(t *testing.T) {
+	intType := types.T_int32.ToType()
+	proc := testutil.NewProc(t)
+	const limit, rows = 1 << 20, 8192
+	registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	allocation, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	scan := &TableScan{
+		Attrs: []string{"a", "b"},
+		Types: []pbplan.Type{plan.MakePlan2Type(&intType), plan.MakePlan2Type(&intType)},
+		FilterExprs: []*pbplan.Expr{
+			lateTestCompare(t, ">", 0, 300),
+			lateTestCompare(t, "<", 1, 700),
+			lateTestCompare(t, "<", 0, 900),
+		},
+		OutputAllocation: allocation,
+	}
+	require.NoError(t, scan.Prepare(proc))
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(intType, allocation)
+	bat.Vecs[1] = vector.NewVec(intType, allocation)
+	for i := 0; i < rows; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32((i*7919)%1000), false, allocation))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32((i*104729)%1000), false, allocation))
+	}
+	bat.SetRowCount(rows)
+	kept := batch.NewWithSize(2)
+	kept.Vecs[0] = vector.NewVec(intType, allocation)
+	kept.Vecs[1] = vector.NewVec(intType, allocation)
+	for i := 0; i < rows; i++ {
+		require.NoError(t, vector.AppendFixed(kept.Vecs[0], int32(500), false, allocation))
+		require.NoError(t, vector.AppendFixed(kept.Vecs[1], int32(500), false, allocation))
+	}
+	kept.SetRowCount(rows)
+	res, err := scan.selectReaderFilter(proc, kept, []int{0, 1})
+	require.NoError(t, err)
+	require.True(t, res.All)
+	used := account.Snapshot().Used
+	survivorBytes := func() uint64 {
+		held := uint64(0)
+		for _, vec := range scan.ctr.selection.survivorVecs {
+			if vec != nil {
+				held += uint64(vec.Allocated())
+			}
+		}
+		return held
+	}
+
+	// With room to spare, the survivors are kept and charged, and leave the
+	// output at least as much room as they hold.
+	for block := 0; block < 3; block++ {
+		res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+		require.NoError(t, err)
+		require.False(t, res.All)
+		require.NotZero(t, res.Count(rows))
+		held := survivorBytes()
+		require.NotZero(t, held, "block %d: the survivors are kept for the next block", block)
+		snapshot := account.Snapshot()
+		require.GreaterOrEqual(t, snapshot.Used, used+held, "block %d: the survivors are charged", block)
+		require.GreaterOrEqual(t, snapshot.Limit-snapshot.Used, held, "block %d", block)
+		output, err := allocation.Alloc(int(snapshot.Limit-snapshot.Used), true)
+		require.NoError(t, err, "block %d: the output is admitted after the chain", block)
+		allocation.Free(output)
+	}
+	held := survivorBytes()
+	scan.ctr.selection.releaseSurvivorData()
+	require.Equal(t, used, account.Snapshot().Used, "released survivors leave the account")
+
+	// With less room than twice what the survivors take, keeping them would
+	// leave the output less than they hold: they are given back when the
+	// chain returns, and the output gets everything the chain found free.
+	filler, err := allocation.Alloc(int(limit-used-held*3/2), true)
+	require.NoError(t, err)
+	before := account.Snapshot().Used
+	for block := 0; block < 3; block++ {
+		res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+		require.NoError(t, err)
+		require.False(t, res.All)
+		require.Zero(t, survivorBytes(), "block %d: a tight budget does not keep the survivors", block)
+		require.Equal(t, before, account.Snapshot().Used, "block %d", block)
+		output, err := allocation.Alloc(int(limit-before), true)
+		require.NoError(t, err, "block %d: the output is admitted after the chain", block)
+		allocation.Free(output)
+	}
+	allocation.Free(filler)
+
+	bat.Clean(allocation)
+	kept.Clean(allocation)
+	scan.Free(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
+	proc.Free()
 }

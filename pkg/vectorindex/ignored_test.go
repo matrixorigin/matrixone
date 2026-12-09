@@ -30,8 +30,14 @@ import (
 
 // An ENUM key keeps its stored number, 0 included, which names no member.
 func TestEnumPkLiteral(t *testing.T) {
-	require.Equal(t, "SERIAL_EXTRACT(X'503d14', 0 AS ENUM('a','b'))", EnumPkLiteral(0, "a,b"))
-	require.Equal(t, "SERIAL_EXTRACT(X'503d1502', 0 AS ENUM('a','it''s'))", EnumPkLiteral(2, "a,it's"))
+	zero, err := EnumPkLiteral(0, []string{"a", "b"})
+	require.NoError(t, err)
+	require.Equal(t, "SERIAL_EXTRACT(X'503d14', 0 AS ENUM('a','b'))", zero)
+	second, err := EnumPkLiteral(2, []string{"a,b", "it's"})
+	require.NoError(t, err)
+	require.Equal(t, "SERIAL_EXTRACT(X'503d1502', 0 AS ENUM('a,b','it''s'))", second)
+	_, err = EnumPkLiteral(3, []string{"a", "b"})
+	require.Error(t, err)
 }
 
 func TestIgnoredRowsSql(t *testing.T) {

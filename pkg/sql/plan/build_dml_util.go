@@ -4036,6 +4036,13 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 		if err != nil {
 			return -1, err
 		}
+		var pkMembers types.EnumMembers
+		if types.T(typeOriginPk.Id) == types.T_enum {
+			pkMembers, err = types.DecodeEnumMembers(typeOriginPk.Enumvalues, typeOriginPk.GetEnumEncoding())
+			if err != nil {
+				return -1, err
+			}
+		}
 		cfg, err := json.Marshal(vectorindex.IndexTableConfig{
 			DbName:        idxRefs[0].SchemaName,
 			MetadataTable: indexTableDefs[0].Name,
@@ -4043,7 +4050,7 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 			MaxBadRecords: limit,
 			PKey:          tableDef.Cols[posOriginPk].Name,
 			PKeyType:      typeOriginPk.Id,
-			PKeyEnum:      typeOriginPk.Enumvalues,
+			PKeyEnum:      pkMembers,
 			KeyPartType:   typeOriginVecColumn.Id,
 		})
 		if err != nil {

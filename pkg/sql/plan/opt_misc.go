@@ -745,6 +745,13 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 	node := builder.qry.Nodes[nodeID]
+	if node.NodeType == plan.Node_APPLY && node.ApplyType == plan.Node_OUTERAPPLY {
+		// Only equalities from the preserved input hold on null-extended rows.
+		// Keep ON predicates intact, including nullable self-comparisons.
+		colGroup = builder.removeRedundantJoinCond(node.Children[0], colMap, colGroup)
+		builder.removeRedundantJoinCond(node.Children[1], make(map[[2]int32]int), nil)
+		return colGroup
+	}
 	for i := range node.Children {
 		colGroup = builder.removeRedundantJoinCond(node.Children[i], colMap, colGroup)
 	}
@@ -1243,6 +1250,48 @@ func checkExprInTags(expr *plan.Expr, tags []int32) bool {
 		}
 	}
 	return false
+}
+
+// A direct SELECT DISTINCT of a fixed tuple only needs one witness from the
+// scan. Retain both projections so empty input and result bindings are preserved.
+func (builder *QueryBuilder) rewriteLiteralDistinctToLimit(rootID int32) {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate ||
+		builder.sqlCalcFoundRows || builder.persistedViewTarget != "" {
+		return
+	}
+	root := builder.qry.Nodes[rootID]
+	if root.NodeType != plan.Node_PROJECT || len(root.Children) != 1 || !plainUnboundedInputNode(root) {
+		return
+	}
+	distinct := builder.qry.Nodes[root.Children[0]]
+	if distinct.NodeType != plan.Node_DISTINCT || len(distinct.Children) != 1 ||
+		distinct.Offset != nil || distinct.RankOption != nil || len(distinct.PhysicalEqualityKeyList) != 0 {
+		return
+	}
+	projectID := distinct.Children[0]
+	project := builder.qry.Nodes[projectID]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.ProjectList) == 0 || !plainUnboundedInputNode(project) ||
+		!builder.isPlainOrdinaryScan(project.Children[0], builder.ctxByNode[projectID]) {
+		return
+	}
+	for _, expr := range project.ProjectList {
+		literal := expr.GetLit()
+		if literal == nil || literal.Src != nil || expr.PreparedNumeric != nil {
+			return
+		}
+	}
+	if distinct.Limit != nil {
+		count, ok := getLiteralUint64(distinct.Limit)
+		if !ok || count == 0 || distinct.Limit.GetLit().Src != nil || distinct.Limit.PreparedNumeric != nil {
+			return
+		}
+	}
+	limit, _, ok := composePagination(makePlan2Uint64ConstExprWithType(1), nil, distinct.Limit, nil)
+	if ok {
+		project.Limit = limit
+		root.Children[0] = projectID
+	}
 }
 
 func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
@@ -1810,8 +1859,39 @@ func isTruncationSafeRowExpr(expr *plan.Expr) bool {
 	if !ok || overload.CannotFold() || overload.IsRealTimeRelated() {
 		return false
 	}
+	if types.T(expr.Typ.Id).IsRune() {
+		return runeLiteralCastIsTotal(fn.Args[0], expr.Typ)
+	}
 	return isTruncationSafeRowExpr(fn.Args[0]) &&
 		singleRowCastIsTotal(fn.Args[0].Typ, expr.Typ)
+}
+
+// runeLiteralCastIsTotal proves a cast of a string literal to a RuneX, the
+// shape a RuneX column compared with a constant binds to. The cast is the
+// string cast to the RuneX's CHAR(N) / VARCHAR(N), which transcodes nothing
+// and fails only on a value wider than N, then packing the code points, which
+// fails only on invalid UTF-8 or more code points than slots. The literal's
+// value rules out all three; a non-literal source is not proven.
+func runeLiteralCastIsTotal(source *plan.Expr, target plan.Type) bool {
+	lit := source.GetLit()
+	if lit == nil || lit.Isnull {
+		return false
+	}
+	sval, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false
+	}
+	switch types.T(source.Typ.Id) {
+	case types.T_char, types.T_varchar, types.T_text:
+	default:
+		return false
+	}
+	if source.Typ.Charset == uint32(types.CharsetBinary) || !utf8.ValidString(sval.Sval) {
+		return false
+	}
+	slots := int(types.T(target.Id)-types.T_rune1) + 1
+	n := utf8.RuneCountInString(sval.Sval)
+	return target.Width > 0 && n <= int(target.Width) && n <= slots
 }
 
 // isTruncationSafePredicateExpr proves that a row predicate below a blocking
@@ -1934,6 +2014,9 @@ func comparisonEvaluationIsTotal(functionID int32, left, right plan.Type) bool {
 		types.T_array_bf16, types.T_array_float16,
 		types.T_array_int8, types.T_array_uint8,
 		types.T_year:
+		return true
+	case types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4:
+		// Two RuneX of one type compare their code-point slots; nothing fails.
 		return true
 	case types.T_geometry, types.T_geometry32:
 		return isTruncationSafeEquality(functionID)

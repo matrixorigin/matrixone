@@ -14,6 +14,8 @@
 
 package types
 
+import "encoding/binary"
+
 // RawToFloat64 maps the encoded value raw of type t (a zone map bound, for
 // example) onto a float64 that preserves its order, for statistics and range
 // estimates. Integers, floats and temporal values are their numeric
@@ -62,6 +64,12 @@ func RawToFloat64(t Type, raw []byte) (value float64, ok bool) {
 		return float64(DecodeMoYear(raw)), true
 	case T_char, T_varchar, T_text, T_datalink:
 		return float64(prefixToUint64(raw)), true
+	case T_rune1, T_rune2, T_rune3, T_rune4:
+		slots := [MaxRuneLen]rune{RuneFill, RuneFill, RuneFill, RuneFill}
+		for i := 0; i < len(slots) && 4*i+4 <= len(raw); i++ {
+			slots[i] = rune(binary.LittleEndian.Uint32(raw[4*i:]))
+		}
+		return runeOrderKey(slots[:]), true
 	case T_decimal64:
 		return Decimal64ToFloat64(DecodeDecimal64(raw), t.Scale), true
 	case T_decimal128:

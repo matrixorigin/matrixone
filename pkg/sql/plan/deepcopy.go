@@ -457,7 +457,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		}
 	}
 	newNode.Uuid = append(newNode.Uuid, node.Uuid...)
-	newNode.NarrowScan = node.NarrowScan
+	newNode.ReadPolicy = node.ReadPolicy
 
 	for idx, target := range node.LockTargets {
 		newNode.LockTargets[idx] = DeepCopyLockTarget(target)
@@ -767,34 +767,35 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		return nil
 	}
 	newTable := &plan.TableDef{
-		TblId:            table.TblId,
-		Name:             table.Name,
-		Hidden:           table.Hidden,
-		TableType:        table.TableType,
-		LogicalId:        table.LogicalId,
-		Createsql:        table.Createsql,
-		Version:          table.Version,
-		Pkey:             DeepCopyPrimaryKeyDef(table.Pkey),
-		Indexes:          make([]*IndexDef, len(table.Indexes)),
-		Fkeys:            make([]*plan.ForeignKeyDef, len(table.Fkeys)),
-		RefChildTbls:     slices.Clone(table.RefChildTbls),
-		Checks:           make([]*plan.CheckDef, len(table.Checks)),
-		Props:            make([]*plan.PropertyDef, len(table.Props)),
-		Defs:             make([]*plan.TableDef_DefType, len(table.Defs)),
-		Name2ColIndex:    maps.Clone(table.Name2ColIndex),
-		IsLocked:         table.IsLocked,
-		TableLockType:    table.TableLockType,
-		IsTemporary:      table.IsTemporary,
-		AutoIncrOffset:   table.AutoIncrOffset,
-		AutoIncrEpoch:    table.AutoIncrEpoch,
-		AutoIdCache:      table.AutoIdCache,
-		DefaultCharset:   table.DefaultCharset,
-		CollationVersion: table.CollationVersion,
-		KeyFormat:        table.KeyFormat,
-		XXX_unrecognized: slices.Clone(table.XXX_unrecognized),
-		DbName:           table.DbName,
-		DbId:             table.DbId,
-		FeatureFlag:      table.FeatureFlag,
+		TblId:                  table.TblId,
+		Name:                   table.Name,
+		Hidden:                 table.Hidden,
+		TableType:              table.TableType,
+		LogicalId:              table.LogicalId,
+		Createsql:              table.Createsql,
+		Version:                table.Version,
+		Pkey:                   DeepCopyPrimaryKeyDef(table.Pkey),
+		Indexes:                make([]*IndexDef, len(table.Indexes)),
+		Fkeys:                  make([]*plan.ForeignKeyDef, len(table.Fkeys)),
+		RefChildTbls:           slices.Clone(table.RefChildTbls),
+		Checks:                 make([]*plan.CheckDef, len(table.Checks)),
+		Props:                  make([]*plan.PropertyDef, len(table.Props)),
+		Defs:                   make([]*plan.TableDef_DefType, len(table.Defs)),
+		Name2ColIndex:          maps.Clone(table.Name2ColIndex),
+		IsLocked:               table.IsLocked,
+		TableLockType:          table.TableLockType,
+		IsTemporary:            table.IsTemporary,
+		AutoIncrOffset:         table.AutoIncrOffset,
+		AutoIncrEpoch:          table.AutoIncrEpoch,
+		AutoIdCache:            table.AutoIdCache,
+		DefaultCharset:         table.DefaultCharset,
+		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(table.EnumUnsupportedDefault),
+		CollationVersion:       table.CollationVersion,
+		KeyFormat:              table.KeyFormat,
+		XXX_unrecognized:       slices.Clone(table.XXX_unrecognized),
+		DbName:                 table.DbName,
+		DbId:                   table.DbId,
+		FeatureFlag:            table.FeatureFlag,
 	}
 
 	if withCols {
@@ -1405,13 +1406,12 @@ func DeepCopyExpr(expr *Expr) *Expr {
 		}
 		newExpr.Expr = &plan.Expr_F{
 			F: &plan.Function{
-				Func:                DeepCopyObjectRef(item.F.Func),
-				Args:                newArgs,
-				AggConfig:           bytes.Clone(item.F.AggConfig),
-				AggConfigType:       item.F.AggConfigType,
-				SyntaxExplicitCast:  item.F.SyntaxExplicitCast,
-				MysqlEnumConversion: item.F.MysqlEnumConversion,
-				RoutineCall:         routineCall,
+				Func:               DeepCopyObjectRef(item.F.Func),
+				Args:               newArgs,
+				AggConfig:          bytes.Clone(item.F.AggConfig),
+				AggConfigType:      item.F.AggConfigType,
+				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
+				RoutineCall:        routineCall,
 			},
 		}
 

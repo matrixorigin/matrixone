@@ -338,6 +338,57 @@ func (v *Vector) PermuteWithScratch(rows []int64, mp *mpool.MPool, scratch *[]by
 	return nil
 }
 
+// PermutationScratch is private to one ordering. Unlike heap scratch it is
+// charged to the vector's pool and can be used with operator view pools.
+type PermutationScratch struct {
+	mp  *mpool.MPool
+	buf []byte
+}
+
+func (s *PermutationScratch) Free() {
+	if s != nil && s.mp != nil {
+		s.mp.Free(s.buf)
+		*s = PermutationScratch{}
+	}
+}
+
+func (s *PermutationScratch) Permute(v *Vector, rows []int64, mp *mpool.MPool) error {
+	const maxBytes = 64 << 10
+	if s == nil {
+		return v.Permute(rows, mp)
+	}
+	width := v.typ.TypeSize()
+	if !mp.IsView() || !v.typ.IsFixedLen() || width <= 0 || v.IsConst() || v.nsp.Any() ||
+		len(rows) == 0 || len(rows) != v.length || len(rows) > maxBytes/width || cap(v.data) > maxBytes {
+		s.Free()
+		return v.Permute(rows, mp)
+	}
+	if err := v.checkMP(mp); err != nil {
+		return err
+	}
+	if isIdentity(rows, v.length) {
+		return nil
+	}
+	size := len(rows) * width
+	normal, _ := mpool.GrowCapacity(0, int64(size))
+	if int64(cap(v.data)) > normal {
+		s.Free()
+		return v.Permute(rows, mp)
+	}
+	if s.mp != mp || cap(s.buf) < size {
+		s.Free()
+		buf, err := v.alloc(mp, size)
+		if err != nil {
+			return err
+		}
+		s.buf, s.mp = buf, mp
+	}
+	gatherFixedBytes(s.buf[:size], v.data[:size], width, rows)
+	copy(v.data[:size], s.buf[:size])
+	v.sorted = v.sorted && slices.IsSorted(rows)
+	return nil
+}
+
 // isIdentity reports whether rows is 0, 1, ..., n-1: the permutation of an
 // input that is already in order, common when a sort sees sorted data. It
 // stops at the first row out of place.

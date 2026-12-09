@@ -54,6 +54,8 @@ type columnLoader struct {
 	id       types.T
 	typ      types.Type
 	typeName string // the SQL type in error messages
+	enum     *types.EnumLookup
+	enumErr  error
 
 	trim, isSet, enumOrSet, isBit, esqlTemporal  bool
 	emptyNumericAsZero, numericPrefix, stageText bool
@@ -161,6 +163,9 @@ func newColumnLoader(key columnLoaderKey, param *ExternalParam) *columnLoader {
 	// member name).
 	l.isSet = id == types.T_uint64 && len(col.Typ.Enumvalues) > 0
 	l.enumOrSet = id == types.T_enum || l.isSet
+	if id == types.T_enum {
+		l.enum, l.enumErr = newEnumInputLookup(col.Typ)
+	}
 	l.isBit = id == types.T_bit
 	l.bitWidth = col.Typ.Width
 	// Text types keep their whitespace. T_bit carries raw bytes (parsed
@@ -234,11 +239,13 @@ func newColumnLoader(key columnLoaderKey, param *ExternalParam) *columnLoader {
 			return vector.AppendFixed(vec, d, false, mp)
 		}
 	case id == types.T_enum:
-		members := col.Typ.Enumvalues
-		l.appendValue = func(_ *columnLoader, vec *vector.Vector, field csvparser.Field, _ *ExternalParam, _ *process.Process, mp *mpool.MPool) error {
-			v, err := types.ParseEnum(members, field.Val)
+		l.appendValue = func(l *columnLoader, vec *vector.Vector, field csvparser.Field, param *ExternalParam, _ *process.Process, mp *mpool.MPool) error {
+			v, truncated, err := l.enum.Assign(field.Val)
 			if err != nil {
 				return err
+			}
+			if truncated {
+				return l.valueError(param, field.Val)
 			}
 			return vector.AppendFixed(vec, v, false, mp)
 		}
@@ -300,8 +307,17 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 func (l *columnLoader) load(vec *vector.Vector, line []csvparser.Field, rowIdx int, param *ExternalParam, proc *process.Process, mp *mpool.MPool) error {
 	field := getFieldFromLine(line, l.colName, l.colId, param, l.key.fieldIndex)
 	emptyIsNull := false
-	if l.enumOrSet {
-		field.Val, emptyIsNull = normalizeEnumSetCSVValue(l.id, param.Cols[l.colIdx].Typ.Enumvalues, field.Val)
+	if l.id == types.T_enum {
+		if l.enumErr != nil {
+			return l.enumErr
+		}
+		var err error
+		field.Val, emptyIsNull, err = normalizeEnumCSVValue(l.enum, field.Val)
+		if err != nil {
+			return err
+		}
+	} else if l.isSet {
+		field.Val = normalizeSetCSVValueWithContext(param.Ctx, param.Cols[l.colIdx].Typ.Enumvalues, field.Val)
 	} else if l.trim {
 		field.Val = strings.TrimSpace(field.Val)
 	}

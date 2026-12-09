@@ -53,6 +53,7 @@ func TestMoIndexStatsSQL(t *testing.T) {
 		exec("use index_stats_test")
 		for _, tc := range []struct{ name, columns, pk, rows, newRow string }{
 			{"enum_keys", "s enum('red','blue','green','black')", "s", "('red','[1]'),('blue','[2]'),('green','[3]')", "('black','[4]')"},
+			{"enum_binary_keys", "s enum('','a','A','a,b') collate utf8mb4_bin", "s", "('','[1]'),('a','[2]'),('A','[3]')", "('a,b','[4]')"},
 			{"string_keys", "s varchar(20) collate utf8mb4_bin", "s", "('A','[1]'),('a','[2]'),('é','[3]')", "('e','[4]')"},
 			{"tuple_keys", "s varchar(20) collate utf8mb4_bin,n bigint", "s,n", "('A',1,'[1]'),('A',2,'[2]'),('a',1,'[3]')", "('a',2,'[4]')"},
 		} {

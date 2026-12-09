@@ -1172,6 +1172,9 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	// Cast Parameter1 as Type Parameter2
 	fromType := parameters[0].GetType()
 	toType := parameters[1].GetType()
+	if fromType.Oid.IsRune() || toType.Oid.IsRune() {
+		return castRune(parameters, result, proc, length, mode, allowTrailingSpaceTrim)
+	}
 	if mode == castModeExplicit && toType.Oid == types.T_date {
 		switch fromType.Oid {
 		case types.T_date:
@@ -3977,7 +3980,7 @@ func floatNumToFixFloat[T1 constraints.Float](
 func widenIntegerBatch[T1, T2 constraints.Integer | constraints.Float](
 	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int) bool {
 	source := from.GetSourceVector()
-	if length <= 0 || source.IsConst() || !source.GetNulls().IsEmpty() {
+	if length <= 0 || source.IsConstNull() || !source.GetNulls().IsEmpty() {
 		return false
 	}
 	sourceOID, targetOID := source.GetType().Oid, to.GetType().Oid
@@ -3987,8 +3990,15 @@ func widenIntegerBatch[T1, T2 constraints.Integer | constraints.Float](
 	}
 	values := vector.MustFixedColWithTypeCheck[T1](source)
 	dst := vector.MustFixedColWithTypeCheck[T2](to.GetResultVector())
-	_ = values[length-1]
 	_ = dst[length-1]
+	if source.IsConst() {
+		value := T2(values[0])
+		for i := 0; i < length; i++ {
+			dst[i] = value
+		}
+		return true
+	}
+	_ = values[length-1]
 	for i := 0; i < length; i++ {
 		dst[i] = T2(values[i])
 	}
@@ -10213,6 +10223,16 @@ func strToStr(
 	if mode == castModeSetOperation && toType.Oid == types.T_char {
 		var err error
 		if padSetOperationChar, err = process.ResolvePadCharToFullLength(proc); err != nil {
+			return err
+		}
+	}
+	// Without padding or assignment diagnostics a CHAR value that already
+	// fits needs no conversion. Byte length is a sufficient (not necessary)
+	// proof of the rune bound, including for malformed UTF-8.
+	if toType.Oid == types.T_char && destLen > 0 && !padSetOperationChar &&
+		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) &&
+		from.GetSourceVector().GetType().Eq(toType) && totype == toType {
+		if done, err := to.TryAppendInlineBytes(from.GetSourceVector(), length, destLen); done {
 			return err
 		}
 	}

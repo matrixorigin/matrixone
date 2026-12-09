@@ -198,7 +198,7 @@ func TestBitPkComparable(t *testing.T) {
 
 // TestResultCarriesInclude pins the covering primitive: a top-k search Result carries the
 // doc's INCLUDE column values (in index order, NULL-aware) across the WAND/boolean path
-// (heapToResults) and the NL phrase path (boundedTopK) — so a covering query is served from
+// (heapToResults) and the NL phrase path (phraseTopK) — so a covering query is served from
 // the index. Uses the incIdx fixture (col0 status varchar, col1 prio int64).
 func TestResultCarriesInclude(t *testing.T) {
 	idx := incIdx(t)
@@ -218,7 +218,7 @@ func TestResultCarriesInclude(t *testing.T) {
 	require.Equal(t, []any{[]byte("active"), int64(10)}, mw[1])
 	require.Equal(t, []any{nil, int64(40)}, mw[4]) // NULL status preserved
 
-	// NL phrase path (boundedTopK).
+	// NL phrase path (phraseTopK).
 	nl, err := idx.SearchQuery([]byte("x"), false, ParserDefault, BM25, 100, nil)
 	require.NoError(t, err)
 	mn := byPk(nl)

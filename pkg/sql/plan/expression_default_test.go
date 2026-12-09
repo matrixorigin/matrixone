@@ -822,6 +822,7 @@ func TestSequentialUpdateDefaultReadsCurrentRowImage(t *testing.T) {
 			{Column: "b", Expr: &tree.DefaultVal{}},
 		},
 		false,
+		-1,
 		oldColName2Idx,
 		newColName2Idx,
 	)

@@ -32,7 +32,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -118,16 +118,17 @@ func TestGeneratedCloneRestoreSnapshotTS(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		optionBits uint32
-		want       int64
+		want       timestamp.Timestamp
 	}{
-		{name: "autocommit keeps generated timestamp", want: 42},
+		{name: "autocommit keeps generated timestamp", want: timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7}},
 		{name: "explicit transaction keeps shared visibility", optionBits: OPTION_BEGIN},
+		{name: "autocommit disabled keeps shared visibility", optionBits: OPTION_NOT_AUTOCOMMIT},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ses := &Session{feSessionImpl: feSessionImpl{
 				txnHandler: &TxnHandler{optionBits: test.optionBits},
 			}}
-			require.Equal(t, test.want, generatedCloneRestoreSnapshotTS(ses, 42))
+			require.Equal(t, test.want, generatedCloneRestoreSnapshotTS(ses, timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7}))
 		})
 	}
 }
@@ -765,7 +766,6 @@ func TestGetBackExecutorClosesWhenBeginFails(t *testing.T) {
 	t.Cleanup(ses.Close)
 
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(2)
 	ses.proc.Base.TxnOperator = txnOp
 
 	beginErr := errors.New("begin failed")
@@ -797,27 +797,32 @@ func TestGetBackExecutorClosesWhenBeginFails(t *testing.T) {
 	require.Equal(t, 2, backExec.closeCalls)
 }
 
-func TestGetBackExecutorWithTxnHandlerUsesTxnHandlerBeginState(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
-	t.Cleanup(ses.Close)
+func TestGetBackExecutorUsesSessionTransactionMode(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		bits uint32
+	}{{"begin", OPTION_BEGIN}, {"autocommit_disabled", OPTION_NOT_AUTOCOMMIT}} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			t.Cleanup(ses.Close)
+			staleTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			sharedTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			sharedTxn.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+			ses.proc.Base.TxnOperator = staleTxn
+			ses.GetTxnHandler().txnOp = sharedTxn
+			ses.GetTxnHandler().SetOptionBits(mode.bits)
 
-	staleTxn := mock_frontend.NewMockTxnOperator(ctrl)
-	sharedTxn := mock_frontend.NewMockTxnOperator(ctrl)
-	sharedTxn.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
-	ses.proc.Base.TxnOperator = staleTxn
-	ses.GetTxnHandler().txnOp = sharedTxn
-	ses.GetTxnHandler().SetOptionBits(OPTION_BEGIN)
-
-	bh, cleanup, err := getBackExecutorWithTxnHandler(context.Background(), ses)
-	require.NoError(t, err)
-	require.NotNil(t, bh)
-	require.NotNil(t, cleanup)
-	back := bh.(*backExec)
-	require.Same(t, sharedTxn, back.backSes.GetTxnHandler().GetTxn())
-	require.True(t, back.backSes.GetTxnHandler().IsShareTxn())
-	require.Same(t, staleTxn, ses.proc.GetTxnOperator())
-	require.NoError(t, cleanup(nil))
+			bh, cleanup, err := getBackExecutor(context.Background(), ses)
+			require.NoError(t, err)
+			require.NotNil(t, cleanup)
+			back := bh.(*backExec)
+			require.Same(t, sharedTxn, back.backSes.GetTxnHandler().GetTxn())
+			require.True(t, back.backSes.GetTxnHandler().IsShareTxn())
+			require.Same(t, staleTxn, ses.proc.GetTxnOperator())
+			require.NoError(t, cleanup(nil))
+		})
+	}
 }
 
 func TestHandleCloneDatabaseWithSourceIfNotExistsSkipsExistingTarget(t *testing.T) {
@@ -1231,7 +1236,7 @@ func Test_prepareCloneViewSnapshot(t *testing.T) {
 		Tenant: &plan.SnapshotTenant{TenantID: 1001},
 	}
 
-	rewritten := prepareCloneViewSnapshot(original, 42)
+	rewritten := prepareCloneViewSnapshot(original, timestamp.Timestamp{PhysicalTime: 42})
 	require.NotNil(t, rewritten)
 	require.NotNil(t, rewritten.TS)
 	require.Equal(t, int64(42), rewritten.TS.PhysicalTime)
@@ -1242,15 +1247,15 @@ func Test_prepareCloneViewSnapshot(t *testing.T) {
 		TS:     &timestamp.Timestamp{PhysicalTime: 99},
 		Tenant: &plan.SnapshotTenant{TenantID: 2002},
 	}
-	require.Same(t, valid, prepareCloneViewSnapshot(valid, 42))
+	require.Same(t, valid, prepareCloneViewSnapshot(valid, timestamp.Timestamp{PhysicalTime: 42}))
 
-	fromNil := prepareCloneViewSnapshot(nil, 24)
+	fromNil := prepareCloneViewSnapshot(nil, timestamp.Timestamp{PhysicalTime: 24})
 	require.NotNil(t, fromNil)
 	require.NotNil(t, fromNil.TS)
 	require.Equal(t, int64(24), fromNil.TS.PhysicalTime)
 	require.Nil(t, fromNil.Tenant)
 
-	require.Nil(t, prepareCloneViewSnapshot(nil, 0))
+	require.Nil(t, prepareCloneViewSnapshot(nil, timestamp.Timestamp{PhysicalTime: 0}))
 }
 
 func Test_rewriteCloneViewInfos(t *testing.T) {
@@ -1460,4 +1465,40 @@ func Test_rewriteCloneCreateSQL_PreservesModeTwoNames(t *testing.T) {
 		"create view `DstDB`.`ViewName` as select `DstDB`.`TableName`.`ID` from `DstDB`.`TableName`;",
 		got,
 	)
+}
+
+func TestTryToIncreaseTxnPhysicalTSUsesWorkspace(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		tenant    bool
+		isolation pbtxn.TxnIsolation
+		want      int64
+	}{
+		{name: "without tenant", isolation: pbtxn.TxnIsolation_RC, want: 1000},
+		{name: "RC crosses physical boundary", tenant: true, isolation: pbtxn.TxnIsolation_RC, want: 2000},
+		{name: "SI retains original read point", tenant: true, isolation: pbtxn.TxnIsolation_SI, want: 1000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			op := mock_frontend.NewMockTxnOperator(ctrl)
+			ctx := context.Background()
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000, LogicalTime: 100})
+			if test.tenant {
+				ctx = defines.AttachAccountId(ctx, 0)
+				op.EXPECT().Txn().Return(pbtxn.TxnMeta{Isolation: test.isolation})
+				if test.isolation == pbtxn.TxnIsolation_RC {
+					ws := mock_frontend.NewMockWorkspace(ctrl)
+					gomock.InOrder(
+						op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000}),
+						op.EXPECT().GetWorkspace().Return(ws),
+						ws.EXPECT().AdvanceSnapshot(ctx, timestamp.Timestamp{PhysicalTime: 2000}).Return(nil),
+						op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 2001}),
+					)
+				}
+			}
+			physical, err := tryToIncreaseTxnPhysicalTS(ctx, op)
+			require.NoError(t, err)
+			require.Equal(t, test.want, physical)
+		})
+	}
 }

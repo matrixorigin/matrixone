@@ -384,10 +384,8 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
 	// Prepare can fail or stop before visiting every reused operator. Clear
 	// their previous calls before admitting this execution generation.
-	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
-		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			analyzer.Reset()
-		}
+	forEachLocalAnalyzer(c.scopes, c.addr, func(analyzer process.Analyzer) {
+		analyzer.Reset()
 	})
 
 	if c.lockMeta != nil {
@@ -2184,6 +2182,17 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
 			return nil, err
 		}
+		if part := c.windowGroupPartition(node, nodes); part != nil {
+			ss, err = c.compilePlanScope(step, part.Children[0], nodes)
+			if err != nil {
+				return nil, err
+			}
+			joinDop := 0
+			if project := nodes[part.Children[0]]; project.NodeType == plan.Node_PROJECT {
+				joinDop = int(nodes[project.Children[0]].Stats.Dop)
+			}
+			return c.compileGroupPartitionWindow(node, part, ss, joinDop), nil
+		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
@@ -2266,14 +2275,24 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
 		return ss, nil
 	case plan.Node_PARTITION:
-		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		spec := c.unionBatchRank(step, node, nodes, outerUnionAllDemand)
+		if spec == nil {
+			ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		} else {
+			child := nodes[node.Children[0]]
+			ss, err = c.compileParallelUnionAllInput(step, child.Children[0], nodes)
+			if err == nil {
+				c.setAnalyzeCurrent(ss, int(node.Children[0]))
+				ss = c.compileProjection(child, ss)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartition(node, ss)))
+		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartitionWithBatchRank(node, ss, spec)))
 		return ss, nil
 	case plan.Node_UNION:
 		return c.compileUnionInput(step, curNodeIdx, nodes, false)
@@ -2889,7 +2908,8 @@ func (c *Compile) getHivePartitionFileList(node *plan.Node, param *tree.ExternPa
 
 	pruneExpr := external.ExtractPartitionPruneExprFromExprs(node.TableDef, partFilters, partColSet)
 
-	listDir := external.NewListDirFunc(param)
+	listDir, closeListDir := external.NewListDirFunc(param)
+	defer closeListDir()
 	options, err := c.getHivePartitionDiscoverOptions(param)
 	if err != nil {
 		return nil, nil, err
@@ -3922,7 +3942,12 @@ func (c *Compile) planArrowCompileRuntime(
 	if err != nil {
 		return nil, err
 	}
+	var openFS fileservice.FileService
+	var openPath string
+	defer func() { plan2.CloseETLWithType(param, openPath, openFS) }()
 	for fileIndex, filePath := range fileList {
+		plan2.CloseETLWithType(param, openPath, openFS)
+		openFS = nil
 		if fileIndex >= len(fileSize) || fileSize[fileIndex] < 0 {
 			return nil, moerr.NewInvalidInputf(ctx, "Arrow file %d has no valid planned size", fileIndex)
 		}
@@ -3930,6 +3955,7 @@ func (c *Compile) planArrowCompileRuntime(
 		if err != nil {
 			return nil, err
 		}
+		openFS, openPath = fs, filePath
 		identityFS, ok := fs.(fileservice.ObjectIdentityFileService)
 		if !ok {
 			if param.ScanType == tree.S3 {
@@ -4156,6 +4182,8 @@ func (c *Compile) compileExternScanArrowRecordBatchFanout(
 
 type icebergExternalScanRuntime struct {
 	dataTasks            []*pipeline.IcebergDataFileTask
+	fileList             []string
+	physicalFileSizes    []int64
 	deleteTasks          []*pipeline.IcebergDeleteFileTask
 	columns              []*pipeline.IcebergColumnMapping
 	snapshot             *pipeline.IcebergSnapshotRuntime
@@ -4370,8 +4398,6 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	runtime icebergExternalScanRuntime,
 	strictSqlMode bool,
 ) ([]*Scope, error) {
-	runtime.dataTasks = compactIcebergDataTasks(runtime.dataTasks)
-	fileList, fileSize := icebergDataTaskFiles(runtime.dataTasks)
 	shardParam := new(tree.ExternParam)
 	*shardParam = *param
 	shardParam.Parallel = false
@@ -4384,12 +4410,12 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	currentFirstFlag := c.anal.isFirst
 	op := constructExternal(
 		node, shardParam, c.proc.Ctx,
-		fileList, fileSize,
-		makeWholeFileOffsets(len(fileList)),
+		runtime.fileList, runtime.physicalFileSizes,
+		makeWholeFileOffsets(len(runtime.fileList)),
 		strictSqlMode,
 		c.arrowExecutionScope(node, shardParam),
 	)
-	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime, runtime.dataTasks); err != nil {
+	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime); err != nil {
 		return nil, err
 	}
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -4463,7 +4489,12 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 	start := time.Now()
 	stats := parquetFooterStats{Files: len(fileList)}
 	metas := make([]parquetRowGroupMeta, 0)
+	var openFS fileservice.FileService
+	var openPath string
+	defer func() { plan2.CloseETLWithType(param, openPath, openFS) }()
 	for fileIdx, filePath := range fileList {
+		plan2.CloseETLWithType(param, openPath, openFS)
+		openFS = nil
 		size := hiveFileSizeAt(fileSize, fileIdx)
 		var reader io.ReaderAt
 		var footerReader *compileParquetFooterReaderAt
@@ -4475,6 +4506,7 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 			if err != nil {
 				return nil, stats, err
 			}
+			openFS, openPath = fs, filePath
 			if size <= 0 {
 				st, err := fs.StatFile(ctx, readPath)
 				if err != nil {
@@ -4771,45 +4803,18 @@ func splitHiveFileShards(fileList []string, fileSize []int64, nodes []engine.Nod
 	return nonEmpty
 }
 
-func compactIcebergDataTasks(tasks []*pipeline.IcebergDataFileTask) []*pipeline.IcebergDataFileTask {
-	if len(tasks) == 0 {
-		return nil
-	}
-	out := tasks[:0]
-	for _, task := range tasks {
-		if task != nil {
-			out = append(out, task)
-		}
-	}
-	return out
-}
-
-func icebergDataTaskFiles(tasks []*pipeline.IcebergDataFileTask) ([]string, []int64) {
-	fileList := make([]string, 0, len(tasks))
-	fileSize := make([]int64, 0, len(tasks))
-	for _, task := range tasks {
-		if task == nil {
-			continue
-		}
-		fileList = append(fileList, task.FilePath)
-		fileSize = append(fileSize, task.FileSize)
-	}
-	return fileList, fileSize
-}
-
 func attachIcebergRuntimeToExternal(
 	ctx context.Context,
 	op *external.External,
 	runtime icebergExternalScanRuntime,
-	dataTasks []*pipeline.IcebergDataFileTask,
 ) error {
 	if ref := strings.TrimSpace(runtime.objectIORef); ref != "" && !icebergio.RetainObjectIORef(ref) {
 		return moerr.NewInternalError(ctx, "Iceberg object IO ref is not registered or expired")
 	}
 	ensureIcebergHiddenReadColumns(op.Es, runtime.columns)
 	op.Es.Attrs = icebergProjectedAttrs(op.Es.Attrs, runtime.columns, runtime.hiddenReadCols)
-	op.Es.IcebergDataTasks = dataTasks
-	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, dataTasks)
+	op.Es.IcebergDataTasks = runtime.dataTasks
+	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, runtime.dataTasks)
 	op.Es.IcebergColumns = runtime.columns
 	op.Es.IcebergSnapshot = runtime.snapshot
 	op.Es.IcebergObjectIORef = runtime.objectIORef
@@ -4818,7 +4823,7 @@ func attachIcebergRuntimeToExternal(
 	op.Es.NeedRowOrdinal = runtime.needRowOrdinal
 	op.Es.IcebergDeleteMaxMemoryBytes = runtime.deleteMaxMemoryBytes
 	op.Es.IcebergDeleteSpillEnabled = runtime.deleteSpillEnabled
-	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(dataTasks)
+	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(runtime.dataTasks)
 	return nil
 }
 
@@ -6139,11 +6144,15 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if (!nodeHasUserLevelLockFunction(node) && !nodeHasCoordinatorSessionFunction(node) &&
-		!c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
+	if !c.requiresCoordinator(node) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
+}
+
+func (c *Compile) requiresCoordinator(node *plan.Node) bool {
+	return nodeHasUserLevelLockFunction(node) || nodeHasCoordinatorSessionFunction(node) ||
+		c.needsCoordinatorConstantFilterDiagnostic(node)
 }
 
 func (c *Compile) needsCoordinatorConstantFilterDiagnostic(node *plan.Node) bool {
@@ -6872,7 +6881,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
-	return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	c.projectSelectiveInBackfill(node, left, right, rs)
+	return rs
 }
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
@@ -7697,8 +7708,7 @@ func hasMultiScopeGroup(groups [][]*Scope) bool {
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
 	name := right.GetTableDef().GetTblFunc().GetName()
-	derivedSubscription := name == "mo_subscription_view_columns" && len(right.TblFuncExprList) == 3
-	if name == "mo_view_columns" || derivedSubscription || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
+	if name == plan2.ViewColumnsFunctionName || name == plan2.SubscriptionViewColumnsFunctionName || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
 		// Session-bound functions and index writers must use the origin process:
 		// a remote mirror workspace cannot publish writes in its transaction.
 		// Gather inputs here without changing the source scans' placement.
@@ -7745,10 +7755,24 @@ func (c *Compile) compilePostDml(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
+	return c.compilePartitionWithBatchRank(node, ss, nil)
+}
+
+func (c *Compile) compilePartitionWithBatchRank(node *plan.Node, ss []*Scope, spec *partition.BatchRankSpec) []*Scope {
 	if node.Limit != nil {
 		currentFirstFlag := c.anal.isFirst
+		if spec != nil {
+			// In aggregate all local prefilters may borrow at most the capacity
+			// of a standard pipeline credit window. No allocation until needed.
+			lanes := 0
+			for _, s := range ss {
+				lanes += max(1, s.NodeInfo.Mcpu)
+			}
+			spec.MaxBytes = int(pipelineBatchCreditBytes) / max(1, lanes)
+		}
 		for i := range ss {
 			op := constructPartition(node)
+			op.BatchRank = spec
 			op.PreReduce = true
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
@@ -8593,6 +8617,9 @@ func (c *Compile) compileMergeGroup(
 		}
 		c.anal.isFirst = false
 
+		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
+			return []*Scope{final}
+		}
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 

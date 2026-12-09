@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,7 +52,7 @@ func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 					if scenario == "sequence read failure" {
 						kind = catalog.SystemSequenceRel
 					}
-					list := buildTableInfoListSQL(moCatalog, "", 123, 42)
+					list := buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: 123}, 42)
 					bh.sql2result[list] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 						{"mo_user", "BASE TABLE", kind, ""},
 						{"mo_user_defined_function", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
@@ -149,7 +150,7 @@ func TestClusterTableCleanup(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), tc.account)
 			bh := &backgroundExecTest{}
 			bh.init()
-			list := buildTableInfoListSQL(moCatalog, "", 0, tc.account)
+			list := buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{}, tc.account)
 			bh.sql2result[list] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
 				{"mo_user", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{catalog.MO_VIEW_DEPENDENCIES, "CLUSTER TABLE", catalog.SystemClusterRel, ""},

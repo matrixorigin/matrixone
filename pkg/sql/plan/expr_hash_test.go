@@ -70,6 +70,22 @@ func TestExprStructuralHashDistinguishesObjectRef(t *testing.T) {
 	require.True(t, exprStructuralEqual(a, c))
 }
 
+func TestExprStructuralHashIncludesEnumDomain(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:a1:b", Charset: 1, EnumCollation: types.EnumCollationUTF8Bin}
+	a := GetColExpr(typ, 1, 0)
+	for _, change := range []func(*planpb.Type){
+		func(typ *planpb.Type) { typ.Enumvalues = "2#1:b1:a" },
+		func(typ *planpb.Type) { typ.Charset = 0 },
+		func(typ *planpb.Type) { typ.EnumCollation = types.EnumCollationGeneralCI },
+	} {
+		b := DeepCopyExpr(a)
+		change(&b.Typ)
+		require.False(t, exprStructuralEqual(a, b))
+		require.NotEqual(t, exprStructuralHash(a), exprStructuralHash(b))
+	}
+	require.True(t, exprStructuralEqual(a, DeepCopyExpr(a)))
+}
+
 func TestExprStructuralHashIncludesRoutineIdentity(t *testing.T) {
 	call := func(revision uint64) *planpb.RoutineCall {
 		return &planpb.RoutineCall{

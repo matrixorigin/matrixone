@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -33,7 +32,11 @@ func setEnumSetResultMetadata(ctx context.Context, source *plan.Type, charset ui
 	switch {
 	case source.Id == int32(types.T_enum):
 		flag = defines.ENUM_FLAG
-		for label := range strings.SplitSeq(source.Enumvalues, ",") {
+		labels, err := types.DecodeEnumMembers(source.Enumvalues, source.GetEnumEncoding())
+		if err != nil {
+			return err
+		}
+		for _, label := range labels {
 			width = max(width, int32(utf8.RuneCountInString(label)))
 		}
 	case source.Id == int32(types.T_uint64) && source.Enumvalues != "":

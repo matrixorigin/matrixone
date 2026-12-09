@@ -589,6 +589,7 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	if err != nil {
 		return nil, err
 	}
+	defer plan2.CloseETLWithType(param, param.Filepath, fs)
 	// A field token can hide a physical line terminator, including one
 	// completed by the following field. Keep such files in one range so
 	// the CSV tokenizer retains the context needed to consume that token.
@@ -1146,6 +1147,8 @@ func isLegalLine(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparse
 type fieldValidator struct {
 	name            string
 	enumValues      string
+	enum            *types.EnumLookup
+	enumErr         error
 	id              types.T
 	enumOrSet, trim bool
 	emptyIsNull     bool
@@ -1177,9 +1180,14 @@ func newFieldValidators(ctx context.Context, param *tree.ExternParam, cols []*pl
 				return err == nil
 			}
 		case id == types.T_enum:
+			v.enum, v.enumErr = newEnumInputLookup(col.Typ)
+			lookup, lookupErr := v.enum, v.enumErr
 			v.valid = func(ctx context.Context, field csvparser.Field) bool {
-				_, err := types.ParseEnumWithContext(ctx, col.Typ.Enumvalues, field.Val)
-				return err == nil
+				if lookupErr != nil {
+					return false
+				}
+				_, truncated, err := lookup.Assign(field.Val)
+				return err == nil && !truncated
 			}
 		case id == types.T_bit:
 			width := col.Typ.Width
@@ -1231,8 +1239,17 @@ func isLegalLineWithValidators(ctx context.Context, param *tree.ExternParam, val
 		v := &validators[idx]
 		field := fields[idx]
 		emptyIsNull := false
-		if v.enumOrSet {
-			field.Val, emptyIsNull = normalizeEnumSetCSVValueWithContext(ctx, v.id, v.enumValues, field.Val)
+		if v.id == types.T_enum {
+			if v.enumErr != nil {
+				return false
+			}
+			var err error
+			field.Val, emptyIsNull, err = normalizeEnumCSVValue(v.enum, field.Val)
+			if err != nil {
+				return false
+			}
+		} else if v.enumOrSet {
+			field.Val = normalizeSetCSVValueWithContext(ctx, v.enumValues, field.Val)
 		} else if v.trim {
 			field.Val = strings.TrimSpace(field.Val)
 		}
@@ -1351,31 +1368,6 @@ func getNullFlag(nullMap map[string][]string, attr, field string) bool {
 	return false
 }
 
-// isEnumMember reports, without allocating, whether name is a declared member
-// of the ENUM definition, using the same comma split and case folding as
-// types.ParseEnum.
-func isEnumMember(enumValues, name string) bool {
-	// A raw padded legacy label wins before the trailing-space spelling.
-	for {
-		remaining := enumValues
-		for {
-			item, rest, more := strings.Cut(remaining, ",")
-			if strings.EqualFold(item, name) {
-				return true
-			}
-			if !more {
-				break
-			}
-			remaining = rest
-		}
-		trimmed := strings.TrimRight(name, " ")
-		if trimmed == name {
-			return false
-		}
-		name = trimmed
-	}
-}
-
 // isPaddedSetInput reports whether val has outer whitespace, as
 // strings.TrimSpace (unicode.IsSpace) would remove it, and is already valid
 // input for the SET definition, as native INSERT parses it. Trimming such a
@@ -1399,26 +1391,45 @@ func isPaddedSetInputWithContext(ctx context.Context, setValues, val string) boo
 	return types.MatchSetNameWithContext(ctx, setValues, val)
 }
 
-// normalizeEnumSetCSVValue shares the member-aware trim and empty-to-NULL
-// policy between row conversion and strict parallel-read boundary detection.
-// Callers use it only for ENUM or uint64 with SET domain metadata, and apply
-// explicit NULL markers to the returned text before parsing it.
-func normalizeEnumSetCSVValue(id types.T, definition, val string) (text string, emptyIsNull bool) {
-	return normalizeEnumSetCSVValueWithContext(moerr.Context(), id, definition, val)
+// Each scan or probe owns one lookup per ENUM column. Both use the same domain
+// semantics, and decode definitions once rather than splitting them per row.
+func newEnumInputLookup(typ plan.Type) (*types.EnumLookup, error) {
+	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+	if err != nil {
+		return nil, err
+	}
+	lookup, err := types.NewEnumLookup(members, typ.EnumCollation, len(members) >= 16)
+	if err != nil {
+		return nil, err
+	}
+	return &lookup, nil
 }
 
-func normalizeEnumSetCSVValueWithContext(ctx context.Context, id types.T, definition, val string) (text string, emptyIsNull bool) {
-	if id == types.T_enum {
-		if isEnumMember(definition, val) {
-			return val, false
+func normalizeEnumCSVValue(lookup *types.EnumLookup, value string) (string, bool, error) {
+	if value != "" {
+		first, _ := utf8.DecodeRuneInString(value)
+		last, _ := utf8.DecodeLastRuneInString(value)
+		if !unicode.IsSpace(first) && !unicode.IsSpace(last) {
+			return value, false, nil
 		}
-		val = strings.TrimSpace(val)
-		return val, len(val) == 0 && !isEnumMember(definition, "")
 	}
+	member, err := lookup.Match(value)
+	if err != nil || member != 0 {
+		return value, false, err
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		member, err = lookup.Match(value)
+		return value, member == 0, err
+	}
+	return value, false, nil
+}
+
+func normalizeSetCSVValueWithContext(ctx context.Context, definition, val string) string {
 	if !isPaddedSetInputWithContext(ctx, definition, val) {
 		val = strings.TrimSpace(val)
 	}
-	return val, false
+	return val
 }
 
 func shouldLoadEmptyNumericAsZero(param *ExternalParam, id types.T) bool {

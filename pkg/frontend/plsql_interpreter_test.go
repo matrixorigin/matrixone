@@ -120,7 +120,7 @@ func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
 
 	status, err := interpreter.interpret(statements[0])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Equal(t, "6.00", valueScopes[0]["v1"])
 	decimalType := typeScopes[0]["v1"]
 	require.Equal(t, int32(types.T_decimal64), decimalType.Id)
@@ -129,13 +129,13 @@ func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
 
 	status, err = interpreter.interpret(statements[1])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Nil(t, valueScopes[0]["n1"])
 	require.Equal(t, decimalType, typeScopes[0]["n1"])
 
 	status, err = interpreter.interpret(statements[2])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Equal(t, "10.00", valueScopes[0]["v1"])
 }
 
@@ -181,7 +181,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		for _, statement := range statements {
 			status, err := interpreter.interpret(statement)
 			require.NoError(t, err)
-			require.Equal(t, SpOk, status)
+			require.Equal(t, SpOk, status.status)
 			require.Equal(t, "0000", scopes[0]["y"])
 		}
 	})
@@ -194,7 +194,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		)
 		status, err := interpreter.interpret(statements[0])
 		require.ErrorContains(t, err, "year value out of range")
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 	})
 
 	t.Run("strict set rejects invalid year", func(t *testing.T) {
@@ -205,12 +205,12 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		)
 		status, err := interpreter.interpret(statements[0])
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.Equal(t, "1901", scopes[0]["y"])
 
 		status, err = interpreter.interpret(statements[1])
 		require.ErrorContains(t, err, "year value out of range")
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		require.Equal(t, "1901", scopes[0]["y"])
 	})
 }
@@ -309,7 +309,7 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 
 	status, err := interpreter.interpret(stmt)
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Empty(t, back.executedSQLs)
 	userVar, err := ses.GetUserDefinedVar("sql")
 	require.NoError(t, err)
@@ -347,6 +347,45 @@ func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
 	require.True(t, backSes.RemovePrepareStmt(prepared.Name))
 	_, err = owner.GetPrepareStmt(ctx, prepared.Name)
 	require.Error(t, err)
+}
+
+func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
+		"begin r: repeat if 1 then iterate r; end if; leave r; until 1 end repeat r; end", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	back := &backgroundExecTest{}
+	back.init()
+	conditionEvaluated := false
+	back.beforeExec = func(sql string) {
+		if sql != "select 1" {
+			return
+		}
+		// Cancel during the first iteration, then allow the procedure to
+		// finish on the second iteration if the cancellation check is missing.
+		if conditionEvaluated {
+			back.resultSets = []interface{}{&evalCondResult{value: 0}}
+			return
+		}
+		conditionEvaluated = true
+		back.resultSets = []interface{}{&evalCondResult{value: 1}}
+		cancel()
+	}
+
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	interpreter := &Interpreter{
+		ctx:    ctx,
+		ses:    ses,
+		bh:     back,
+		fmtctx: tree.NewFmtCtx(dialect.MYSQL),
+	}
+	require.ErrorIs(t, interpreter.ExecuteSp(stmt, "test_db", false), context.Canceled)
+	require.Equal(t, []string{"use test_db", "begin;", "select 1", "rollback;"}, back.executedSQLs)
 }
 
 // From issue #33194: a simple CASE whose WHEN condition fails to evaluate must
@@ -457,7 +496,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.ErrorIs(t, err, condErr)
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		// Only the initial write before the CASE ran: no branch is entered
 		// and the statement after the CASE must not execute.
 		require.NotEmpty(t, executedWithMarker(back, "before"))
@@ -477,7 +516,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.NotEmpty(t, executedWithMarker(back, "then"))
 		require.Empty(t, executedWithMarker(back, "else"))
@@ -495,7 +534,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "else"))
@@ -516,7 +555,7 @@ end`
 		// the WHEN is skipped in order and, with no remaining WHEN, the
 		// ELSE branch runs as the documented CASE contract requires.
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "else"))
@@ -537,7 +576,7 @@ end`
 		// The NULL WHEN is skipped in order and the later matching WHEN
 		// runs its own branch.
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "second"))
@@ -561,7 +600,7 @@ end`
 		// A genuine evaluation error on a later WHEN must stop the procedure
 		// with the original error even when earlier WHENs evaluated to NULL.
 		require.ErrorIs(t, err, condErr)
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.Empty(t, executedWithMarker(back, "second"))
@@ -569,23 +608,70 @@ end`
 		require.Empty(t, executedWithMarker(back, "after"))
 	})
 
-	t.Run("no match without else falls through", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
-		respondTo(back, map[string]ExecResult{
-			"select 1 = 9": &evalCondResult{value: 0},
-		})
+	t.Run("no match without else stops procedure", func(t *testing.T) {
+		for _, test := range []struct {
+			name   string
+			result ExecResult
+		}{
+			{name: "false", result: &evalCondResult{value: 0}},
+			{name: "null", result: &nullCondResult{}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				back := &backgroundExecTest{}
+				back.init()
+				respondTo(back, map[string]ExecResult{"select 1 = 9": test.result})
 
-		interpreter, stmt := statementsWith(back, noElseBody)
-		status, err := interpreter.interpret(stmt)
+				interpreter, stmt := statementsWith(back, noElseBody)
+				status, err := interpreter.interpret(stmt)
 
-		// No WHEN matches and there is no ELSE: the CASE itself succeeds
-		// and the procedure continues with the statement after it.
-		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
-		require.NotEmpty(t, executedWithMarker(back, "before"))
-		require.Empty(t, executedWithMarker(back, "then"))
-		require.NotEmpty(t, executedWithMarker(back, "after"))
+				var caseErr *moerr.Error
+				require.ErrorAs(t, err, &caseErr)
+				require.Equal(t, uint16(1339), caseErr.MySQLCode())
+				require.Equal(t, "20000", caseErr.SqlState())
+				require.Equal(t, "Case not found for CASE statement", caseErr.Error())
+				require.Equal(t, SpNotOk, status.status)
+				require.NotEmpty(t, executedWithMarker(back, "before"))
+				require.Empty(t, executedWithMarker(back, "then"))
+				require.Empty(t, executedWithMarker(back, "after"))
+			})
+		}
+	})
+
+	t.Run("procedure transaction completion on missing case", func(t *testing.T) {
+		commitErr := moerr.NewInternalError(ctx, "commit failed")
+		for _, test := range []struct {
+			name       string
+			client     bool
+			commitErr  error
+			wantFinish []string
+		}{
+			{name: "autocommit client", client: true, wantFinish: []string{"commit;"}},
+			{name: "internal caller", wantFinish: []string{"rollback;"}},
+			{name: "commit failure", client: true, commitErr: commitErr, wantFinish: []string{"commit;", "rollback;"}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				if test.client {
+					ses.setRoutine(&Routine{})
+					t.Cleanup(func() { ses.setRoutine(nil) })
+				}
+				back := &backgroundExecTest{}
+				back.init()
+				respondTo(back, map[string]ExecResult{"select 1 = 9": &evalCondResult{value: 0}})
+				if test.commitErr != nil {
+					back.sql2err["commit;"] = test.commitErr
+				}
+				interpreter, stmt := statementsWith(back, noElseBody)
+
+				err := interpreter.ExecuteSp(stmt, "case_test", false)
+
+				if test.commitErr != nil {
+					require.ErrorIs(t, err, test.commitErr)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrSPCaseNotFound))
+				}
+				require.Equal(t, test.wantFinish, back.executedSQLs[len(back.executedSQLs)-len(test.wantFinish):])
+			})
+		}
 	})
 }
 

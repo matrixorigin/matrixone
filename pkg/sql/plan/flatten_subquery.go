@@ -1187,6 +1187,13 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		return nodeID, retExpr, nil
 
 	case plan.SubqueryRef_EXISTS:
+		if consumer == existentialFilterTrue && len(preds) == 0 && subID == subquery.NodeId {
+			var guaranteedWitness bool
+			subID, guaranteedWitness = builder.optimizeUncorrelatedExists(subID)
+			if guaranteedWitness {
+				return nodeID, newSubqueryBoolConst(true), nil
+			}
+		}
 		// Uncorrelated subquery
 		if len(joinPreds) == 0 {
 			joinPreds = append(joinPreds, newSubqueryBoolConst(true))
@@ -1902,7 +1909,7 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 	for i := range projects {
 		projects[i] = getProjectExpr(i, ctx, strip)
 	}
-	return builder.generateRowComparisonWithProjects(op, child, projects, guardVolatile)
+	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, ctx)
 }
 
 func (builder *QueryBuilder) generateRowComparisonWithProjects(
@@ -1911,6 +1918,23 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 	projects []*plan.Expr,
 	guardVolatile bool,
 ) (*plan.Expr, error) {
+	return builder.generateRowComparisonWithSource(op, child, projects, guardVolatile, nil)
+}
+
+func (builder *QueryBuilder) generateRowComparisonWithSource(
+	op string,
+	child *plan.Expr,
+	projects []*plan.Expr,
+	guardVolatile bool,
+	source *BindContext,
+) (*plan.Expr, error) {
+	bindComparison := func(left, right *plan.Expr) (*plan.Expr, error) {
+		args, err := rewriteEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, right}, source)
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(builder.GetContext(), op, args)
+	}
 	switch childImpl := child.Expr.(type) {
 	case *plan.Expr_List:
 		childList := childImpl.List.List
@@ -1929,10 +1953,7 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 
 			comparisons := make([]*plan.Expr, len(childList))
 			for i := range childList {
-				comparison, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{
-					childList[i],
-					projects[i],
-				})
+				comparison, err := bindComparison(childList[i], projects[i])
 				if err != nil {
 					return nil, err
 				}
@@ -1961,10 +1982,7 @@ func (builder *QueryBuilder) generateRowComparisonWithProjects(
 		if len(projects) != 1 {
 			return nil, moerr.NewInternalError(builder.GetContext(), "scalar comparison requires exactly one subquery column")
 		}
-		return BindFuncExprImplByPlanExpr(builder.GetContext(), op, []*plan.Expr{
-			child,
-			projects[0],
-		})
+		return bindComparison(child, projects[0])
 	}
 }
 

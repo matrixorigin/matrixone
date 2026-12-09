@@ -4431,6 +4431,7 @@ type compactRepublication struct {
 	tnStore             DNStore
 	autoIncrEpoch       uint32
 	autoIncrEpochKnown  bool
+	cloneSourceObjects  bool
 }
 
 // publishStagedRepublicationLocked is the second, failure-free half of the
@@ -4474,6 +4475,7 @@ func (txn *Transaction) publishStagedRepublicationLocked(
 		tableName:          r.tableName,
 		databaseName:       r.databaseName,
 		fileName:           r.name,
+		cloneSourceObjects: r.cloneSourceObjects,
 		bat:                r.bat,
 		attrs:              catalog.ObjectInsertAttrs,
 		tnStore:            r.tnStore,
@@ -4482,6 +4484,127 @@ func (txn *Transaction) publishStagedRepublicationLocked(
 		autoIncrEpoch:      r.autoIncrEpoch,
 		autoIncrEpochKnown: r.autoIncrEpochKnown,
 	})
+}
+
+// mergeCloneRowDeletesLocked snapshots inherited in-memory tombstones into
+// objects already scheduled for rewriting. CLONE imports these as TN DELETE
+// entries, not deletedBlocks: eagerly compacting them would defeat object
+// sharing. A later DELETE must nevertheless apply them before assigning new
+// RowIDs to the surviving rows. The caller holds txn.Lock, before workers start.
+func (txn *Transaction) mergeCloneRowDeletesLocked(objects map[cnObjectKey]map[objectio.Blockid][]int64) {
+	if len(objects) == 0 {
+		return
+	}
+	for _, blocks := range objects {
+		for block, offsets := range blocks {
+			// These slices may alias deletedBlocks. Keep its marks unchanged
+			// until all rewrites succeed, including on the error path.
+			blocks[block] = slices.Clone(offsets)
+		}
+	}
+	for _, entry := range txn.writes {
+		if entry.typ != DELETE || entry.fileName != "" || entry.bat == nil || entry.bat.IsEmpty() ||
+			entry.bat.Vecs[0].GetType().Oid != types.T_Rowid {
+			continue
+		}
+		selected := txn.batchSelectList[entry.bat]
+		nextSelected := 0
+		for i, row := range vector.MustFixedColWithTypeCheck[types.Rowid](entry.bat.Vecs[0]) {
+			if nextSelected < len(selected) && selected[nextSelected] == int64(i) {
+				nextSelected++
+				continue
+			}
+			key := cnObjectKey{tableID: entry.tableId, objectID: *row.BorrowObjectID()}
+			if blocks := objects[key]; blocks != nil {
+				block := *row.BorrowBlockID()
+				blocks[block] = append(blocks[block], int64(row.GetRowOffset()))
+			}
+		}
+	}
+	for _, blocks := range objects {
+		for block, offsets := range blocks {
+			slices.Sort(offsets)
+			blocks[block] = slices.Compact(offsets)
+		}
+	}
+}
+
+// retireCloneRowDeletesLocked consumes only deletes embodied in replacement
+// objects. Stage compacted copies before changing any workspace entry, so an
+// allocation failure preserves every old RowID, selection and accounting value.
+// The caller holds txn.Lock and has finished every other fallible rewrite step.
+func (txn *Transaction) retireCloneRowDeletesLocked(objects map[cnObjectKey]struct{}) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	type retirement struct {
+		index int
+		copy  *batch.Batch
+	}
+	wmp := txn.workspaceMP()
+	var keep bitmap.Bitmap
+	keep.Init(wmp)
+	defer keep.Free()
+	var retirements []retirement
+	defer func() {
+		for _, pending := range retirements {
+			if pending.copy != nil {
+				pending.copy.Clean(wmp)
+			}
+		}
+	}()
+	for i := range txn.writes {
+		entry := &txn.writes[i]
+		if entry.typ != DELETE || entry.fileName != "" || entry.bat == nil || entry.bat.IsEmpty() ||
+			entry.bat.Vecs[0].GetType().Oid != types.T_Rowid {
+			continue
+		}
+		var sels []int64
+		for j, row := range vector.MustFixedColWithTypeCheck[types.Rowid](entry.bat.Vecs[0]) {
+			if _, ok := objects[cnObjectKey{tableID: entry.tableId, objectID: *row.BorrowObjectID()}]; ok {
+				sels = append(sels, int64(j))
+			}
+		}
+		if len(sels) == 0 {
+			continue
+		}
+		sels = append(sels, txn.batchSelectList[entry.bat]...)
+		slices.Sort(sels)
+		sels = slices.Compact(sels)
+		pending := retirement{index: i}
+		if len(sels) != entry.bat.RowCount() {
+			if err := keep.InitWithRows(int64(entry.bat.RowCount()), sels, wmp); err != nil {
+				return err
+			}
+			keep.Negate()
+			// This local view borrows both vectors and the reusable mask.
+			// CompactInto copies only surviving rows into workspace-owned
+			// vectors; it never renumbers the physical source RowIDs.
+			var view batch.Batch
+			entry.bat.ViewInto(&view)
+			view.SetSelection(&keep)
+			copy := batch.NewWithTypes(entry.bat.Types(), wmp)
+			if err := view.CompactInto(copy, wmp); err != nil {
+				copy.Clean(wmp)
+				return err
+			}
+			pending.copy = copy
+		}
+		retirements = append(retirements, pending)
+	}
+	// Every allocation has succeeded. Publish the replacements together
+	// with their RowID/PK accounting, preserving all unrelated entries.
+	for i := range retirements {
+		pending := &retirements[i]
+		txn.releaseWorkspaceEntryBatchLocked(pending.index)
+		if pending.copy != nil {
+			entry := &txn.writes[pending.index]
+			entry.bat = pending.copy
+			pending.copy = nil
+			txn.accountWorkspaceEntryLocked(entry)
+		}
+	}
+	return nil
 }
 
 // CN blocks compaction for txn
@@ -4549,6 +4672,10 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 
 			return true
 		})
+
+	if txn.isCloneTxn.Load() {
+		txn.mergeCloneRowDeletesLocked(objBlkDeletion)
+	}
 
 	// round-19 restructure (issue #25590 round-19 review, finding 1): the
 	// compaction keeps its fallible-prefix / infallible-tail discipline
@@ -4719,6 +4846,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 					tnStore:            entry.tnStore,
 					autoIncrEpoch:      entry.autoIncrEpoch,
 					autoIncrEpochKnown: entry.autoIncrEpochKnown,
+					cloneSourceObjects: entry.cloneSourceObjects,
 				})
 			} else {
 				dirtyObject = append(dirtyObject, stats)
@@ -4861,6 +4989,16 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 			continue
 		}
 		recordStages = append(recordStages, st)
+	}
+
+	if compactErr == nil && txn.isCloneTxn.Load() {
+		retiredObjects := make(map[cnObjectKey]struct{}, len(dirtyObjectKeys))
+		for _, key := range dirtyObjectKeys {
+			retiredObjects[key] = struct{}{}
+		}
+		// All replacement records are staged. Retire old RowID deletes as
+		// the final fallible step, before the infallible publication tail.
+		compactErr = txn.retireCloneRowDeletesLocked(retiredObjects)
 	}
 
 	if compactErr != nil {
@@ -5214,6 +5352,14 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 	// merge-combined nil slots are compacted only after the fallible
 	// dump, before the commit payload is assembled from the workspace.
 	txn.compactNilWorkspaceSlotsLocked()
+	if txn.isCloneTxn.Load() {
+		// Compaction can re-append unchanged imported objects after their
+		// inherited deletes. TN must attach them before applying deletes.
+		if err := txn.adjustUpdateOrderLocked(0); err != nil {
+			txn.Unlock()
+			return nil, err
+		}
+	}
 	txn.Unlock()
 
 	if msg, injected := objectio.CNCommitAfterWorkspaceDumpFailedInjected(); injected {

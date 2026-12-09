@@ -50,6 +50,9 @@ func (c *Compile) productL2Ignored(node *plan.Node) (*productl2.Ignored, error) 
 	if err = json.Unmarshal([]byte(opt.Config), &cfg); err != nil {
 		return nil, moerr.NewInvalidInputNoCtxf("invalid CENTROIDX index table config: %v", err)
 	}
+	if cfg.IgnoredTable != "" && types.T(cfg.PKeyType) == types.T_enum && (len(cfg.PKeyEnum) == 0 || len(cfg.PKeyEnum) > types.MaxEnumLen) {
+		return nil, moerr.NewInvalidInputNoCtx("CENTROIDX ENUM key requires a valid member domain")
+	}
 
 	q := strings.ToLower(params[catalog.Quantization])
 	var min, max float64

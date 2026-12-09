@@ -37,15 +37,33 @@ select c.id,channels.channel from jt_checkpoints c,json_table(json_keys(c.checkp
 -- Correlated CROSS, ON, USING and NATURAL must not silently become Cartesian.
 create table jt_sources(id int,doc text);
 insert into jt_sources values(1,'[1,2]'),(2,'[2,3]'),(3,'[]'),(4,null);
+-- Independent LEFT JOIN preserves all left rows with an empty or filtered right side.
+select t.id,jt.n from jt_sources t left join json_table('[]', '$[*]' columns(n int path '$')) jt on true order by t.id;
+select t.id,jt.n from jt_sources t left join json_table('[1,2,2]', '$[*]' columns(n int path '$')) jt on jt.n=t.id order by t.id,jt.n;
 select t.id,jt.n from jt_sources t,json_table(t.doc, '$[*]' columns(n int path '$')) jt order by t.id,jt.n;
 select t.id,jt.n from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on t.id=jt.n order by t.id,jt.n;
 select count(*) as rejected_rows from jt_sources t join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n<0;
 select id from jt_sources t join json_table(t.doc, '$[*]' columns(id int path '$')) jt using(id) order by id;
+select t.id,jt.ord from jt_sources t left join json_table(t.doc, '$[*]' columns(ord for ordinality,v int path '$.missing' null on empty)) jt on jt.v=jt.v where t.id=1 order by jt.ord;
 select id from jt_sources t natural join json_table(t.doc, '$[*]' columns(id int path '$')) jt order by id;
--- G3 LEFT/reversed syntax/view compatibility are explicitly rejected.
-select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on true;
+-- Unconditional LEFT preserves empty inputs. Conditional LEFT preserves rows when all candidates fail ON.
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on true order by t.id,jt.n;
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id and jt.n>1 order by t.id,jt.n;
+-- The scalar subquery's APPLY predicate captures the enclosing query's key.
+select o.id,(select jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=o.id where t.id=1) as n from jt_sources o order by o.id;
+insert into jt_sources values(5,concat('[',repeat('null,',8192),'5]')),(6,concat('[',repeat('null,',8192),'null]'));
+select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id where t.id>=5 order by t.id;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
-create view jt_unsupported_view as select * from json_table('[1]', '$[*]' columns(n int path '$')) jt;
+-- Quoted column names survive star expansion and replay of the exported definition.
+create view jt_values_view as select * from json_table('[1]', '$[*]' columns(`a-b` int path '$')) jt;
+select `a-b` as n from jt_values_view;
+set @jt_replay_sql=(select concat('create view jt_values_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_values_view');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select `a-b` as n from jt_values_replay;
+drop view jt_values_replay;
+set @jt_replay_sql=null;
 -- Default admission cannot depend on whether a source row will be emitted.
 select jt.n from json_table('[{}]', '$[*]' columns(n int path '$.n' default '7' on empty)) jt;
 select jt.n from json_table('["bad"]', '$[*]' columns(n int path '$' default '8' on error)) jt;
@@ -101,11 +119,78 @@ show count(*) warnings;
 -- Correct string literal bytes under both modes, without CAST in PATH/DEFAULT.
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n int path '$')) jt;
+-- Star expansion preserves string tokens under the view's own SQL mode.
+create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c/*keep*/"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
 set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+drop view jt_literal_replay;
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\b''c',7), '$."a\\b''c"' columns(n int path '$')) jt;
+select n,hex(v) as encoded from jt_literal_view;
+alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c/*keep*/"' on empty)) jt;
+set @jt_replay_sql=(select concat('create view jt_literal_replay as ',view_definition) from information_schema.views where table_schema=database() and table_name='jt_literal_view');
 set sql_mode='';
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select n,hex(v) as encoded from jt_literal_replay;
+drop view jt_literal_replay;
+set @jt_replay_sql=null;
+select n,hex(v) as encoded from jt_literal_view;
+-- A source literal beyond VARCHAR width survives CREATE and ALTER view replay.
+set sql_mode='NO_BACKSLASH_ESCAPES';
+set @jt_long_doc=concat('["\n","',repeat('x',65536),'",7]');
+set @jt_long_source=concat('json_table(''',@jt_long_doc,''', ''$[2]'' columns(n int path ''$'')) jt');
+set @jt_long_sql=concat('create view jt_long_view as select * from ',@jt_long_source);
+prepare jt_long from @jt_long_sql;
+execute jt_long;
+deallocate prepare jt_long;
+select n from jt_long_view;
+set @jt_long_sql=concat('alter view jt_long_view as select * from ',replace(@jt_long_source,',7]',',8]'));
+prepare jt_long from @jt_long_sql;
+execute jt_long;
+deallocate prepare jt_long;
+set sql_mode='';
+select n from jt_long_view;
+drop view jt_long_view;
+set @jt_long_doc=null,@jt_long_source=null,@jt_long_sql=null;
 -- Direct and correlated stage-DATALINK, plus reader failure and next-query health.
+create view jt_comment_literal as select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt;
+select hex(v) as encoded from jt_comment_literal;
+drop view jt_comment_literal;
+-- Clone and snapshot replay use the view's creation SQL mode.
+drop snapshot if exists jt_view_replay_snap;
+drop database if exists jt_view_replay_src;
+drop database if exists jt_view_replay_copy;
+create database jt_view_replay_src;
+create table jt_view_replay_src.t(id int primary key);
+insert into jt_view_replay_src.t values (1);
+set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
+create view jt_view_replay_src.v as select jt.v from jt_view_replay_src.t, json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b"' on empty)) jt;
+set sql_mode='';
+select hex(v) as encoded from jt_view_replay_src.v;
+create database jt_view_replay_copy clone jt_view_replay_src;
+select hex(v) as encoded from jt_view_replay_copy.v;
+create snapshot jt_view_replay_snap for database jt_view_replay_src;
+drop view jt_view_replay_src.v;
+restore database sys.jt_view_replay_src{snapshot="jt_view_replay_snap"};
+select hex(v) as encoded from jt_view_replay_src.v;
+set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
+set @jt_replay_sql=(select concat('create view jt_restored_replay as ',view_definition) from information_schema.views where table_schema='jt_view_replay_src' and table_name='v');
+prepare jt_replay from @jt_replay_sql;
+execute jt_replay;
+deallocate prepare jt_replay;
+select hex(v) as encoded from jt_restored_replay;
+drop view jt_restored_replay;
+set @jt_replay_sql=null;
+set sql_mode='';
+drop snapshot jt_view_replay_snap;
+drop database jt_view_replay_copy;
+drop database jt_view_replay_src;
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;
 create table jt_links(id int,doc datalink);

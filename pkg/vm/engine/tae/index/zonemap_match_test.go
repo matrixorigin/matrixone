@@ -55,6 +55,34 @@ func TestZoneMapMatchThreeValuedLogic(t *testing.T) {
 
 // Independent scalar predicates establish exact block existence in the ordinary
 // domain; uninitialized or differently typed metadata must remain unknown.
+func TestPrefixZoneMapMatcher(t *testing.T) {
+	typ := types.T_varchar.ToType()
+	zm := BuildZM(types.T_varchar, []byte("abc\x00suffix"))
+	match, ok := MakePrefixZoneMapMatcher(typ, []byte("abc"), typ)
+	require.True(t, ok)
+	require.Equal(t, ZoneMapMatch{Match: true, Known: true}, match(zm))
+	require.False(t, match(NewZM(types.T_varchar, 0)).Known)
+	require.False(t, match(NewZM(types.T_int32, 0)).Known)
+
+	reject, ok := MakePrefixZoneMapMatcher(typ, []byte("abd"), typ)
+	require.True(t, ok)
+	require.Equal(t, ZoneMapMatch{Known: true}, reject(zm))
+
+	_, ok = MakePrefixZoneMapMatcher(typ, nil, typ)
+	require.False(t, ok)
+	_, ok = MakePrefixZoneMapMatcher(types.T_int32.ToType(), []byte("abc"), typ)
+	require.False(t, ok)
+	unicodeType := typ
+	unicodeType.Charset = uint8(types.CharsetUTF8MB4UnicodeCI)
+	_, ok = MakePrefixZoneMapMatcher(unicodeType, []byte("abc"), unicodeType)
+	require.False(t, ok)
+
+	binaryType := types.T_varbinary.ToType()
+	binaryMatch, ok := MakePrefixZoneMapMatcher(binaryType, []byte("abc"), binaryType)
+	require.True(t, ok)
+	require.Equal(t, ZoneMapMatch{Match: true, Known: true}, binaryMatch(BuildZM(types.T_varbinary, []byte("abcdef"))))
+}
+
 func TestScalarZoneMapMatcherOrdinary(t *testing.T) {
 	values := []int64{-5, 0, 9}
 	for _, decimal := range []bool{false, true} {

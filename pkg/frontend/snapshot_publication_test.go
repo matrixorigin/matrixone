@@ -645,7 +645,7 @@ func TestBindPublicationSnapshotRecordForDropTable(t *testing.T) {
 		}
 	}
 	currentSQL := func(db, table string) string {
-		sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, db, table, phys, 0)
+		sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, db, table, phys, timestamp.Timestamp{})
 		require.NoError(t, err)
 		return sql
 	}

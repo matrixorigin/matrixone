@@ -176,7 +176,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 				"id": 0, "b1": 1, "b5": 2, "b8": 3, "b64": 4, "k_txt": 5, "v": 6, "j": 7,
 			},
 		}
-		singleBuilder, err := cdc.NewCDCStatementBuilder("cdc_nbe_e2e", "t_single", singleDef, 1<<20, false)
+		singleBuilder, err := cdc.NewCDCStatementBuilder("cdc_nbe_e2e", "t_single", singleDef, 1<<20, false, cdc.CDCOmitGeneratedContractFor(singleDef))
 		require.NoError(t, err)
 
 		type singleRow struct {
@@ -241,7 +241,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 
 			fromTS := types.BuildTS(100, 0)
 			toTS := types.BuildTS(200, 0)
-			sqls, buildErr := singleBuilder.BuildInsertSQL(ctx, insBat, fromTS, toTS)
+			sqls, buildErr := singleBuilder.BuildInsertSQL(ctx, insBat, fromTS, toTS, nil)
 			require.NoError(t, buildErr)
 			require.NotEmpty(t, sqls)
 			for _, s := range sqls {
@@ -323,7 +323,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 			Pkey:          &plan.PrimaryKeyDef{Names: []string{"bpk", "spk"}},
 			Name2ColIndex: map[string]int32{"bpk": 0, "spk": 1, "v": 2},
 		}
-		compBuilder, err := cdc.NewCDCStatementBuilder("cdc_nbe_e2e", "t_comp", compDef, 1<<20, false)
+		compBuilder, err := cdc.NewCDCStatementBuilder("cdc_nbe_e2e", "t_comp", compDef, 1<<20, false, cdc.CDCOmitGeneratedContractFor(compDef))
 		require.NoError(t, err)
 
 		compRows := []struct {
@@ -346,7 +346,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(insComp.Vecs[2], []byte(r.v), false, mp))
 			}
 			insComp.SetRowCount(len(compRows))
-			sqls, buildErr := compBuilder.BuildInsertSQL(ctx, insComp, types.BuildTS(500, 0), types.BuildTS(600, 0))
+			sqls, buildErr := compBuilder.BuildInsertSQL(ctx, insComp, types.BuildTS(500, 0), types.BuildTS(600, 0), nil)
 			require.NoError(t, buildErr)
 			for _, s := range sqls {
 				require.NoError(t, exec.ExecSQL(ctx, nil, s, false))

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -82,6 +83,59 @@ func TestNilTableFunctionLifecycle(t *testing.T) {
 	require.NotPanics(t, func() {
 		arg.Free(proc, false, nil)
 	})
+}
+
+func TestApplyPredicateReusesReferencedLeftValues(t *testing.T) {
+	proc := testutil.NewProc(t)
+	mp := proc.Mp()
+	typ := types.T_varchar.ToType()
+	value := strings.Repeat("value", 20)
+	input := batch.NewWithSize(2)
+	input.Vecs[0] = testutil.MakeJsonVector([]string{`["` + strings.Repeat("unused", 1024) + `"]`}, nil, mp)
+	input.Vecs[1] = vector.NewVec(typ, mp)
+	require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte(value), false, mp))
+	input.SetRowCount(1)
+	right := batch.NewWithSize(1)
+	right.Vecs[0] = vector.NewVec(typ, mp)
+	require.NoError(t, vector.AppendBytes(right.Vecs[0], []byte(value), false, mp))
+	require.NoError(t, vector.AppendBytes(right.Vecs[0], nil, true, mp))
+	right.SetRowCount(2)
+
+	condition, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "=", []*plan.Expr{
+		plan2.GetColExpr(typ.PlanType(), 0, 1),
+		plan2.GetColExpr(typ.PlanType(), 1, 0),
+	})
+	require.NoError(t, err)
+	arg := NewArgument()
+	arg.Source = &scriptedAppliedSource{}
+	arg.Conditions = []*plan.Expr{condition}
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		arg.Release()
+		input.Clean(mp)
+		right.Clean(mp)
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	})
+	require.NoError(t, arg.Prepare(proc))
+	ctr := &arg.ctr
+	ctr.inbat = input
+	selected, err := ctr.selectRows(right, 0, proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, selected)
+	require.Nil(t, ctr.conditionLeft.Vecs[0], "the unreferenced JSON document must stay unbound")
+	require.Len(t, ctr.conditionColumns, 1)
+
+	// The next right batch for the same row must only update vector lengths.
+	ctr.conditionColumns[0].set = func(*vector.Vector, *vector.Vector, int64, int) error {
+		return errors.New("left column was rebound for the same left row")
+	}
+	right.Vecs[0].SetLength(1)
+	right.SetRowCount(1)
+	selected, err = ctr.selectRows(right, 0, proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, selected)
+	require.Equal(t, 1, ctr.conditionLeft.Vecs[1].Length())
 }
 
 func TestOuterApplyNullExtendsEmptyGenerateSeries(t *testing.T) {

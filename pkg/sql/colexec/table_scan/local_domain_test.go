@@ -338,7 +338,11 @@ func TestLocalDomainMaskCompositionAndCounters(t *testing.T) {
 				for row := range 4 {
 					// Scalar membership is the independent mask-consumer oracle;
 					// Bloom false positives remain permitted.
-					keep := row != 3 && bloom.Test(input.Vecs[0].GetData()[row*8:row*8+8])
+					key := testutil.MakeInt64Vector([]int64{vector.MustFixedColNoTypeCheck[int64](input.Vecs[0])[row]}, nil, proc.Mp())
+					member := make([]uint8, 1)
+					require.True(t, bloom.TestFixedVectorInto(key, member))
+					key.Free(proc.Mp())
+					keep := row != 3 && member[0] == 1
 					want[row] = want[row] && keep
 					if !keep {
 						rejected++

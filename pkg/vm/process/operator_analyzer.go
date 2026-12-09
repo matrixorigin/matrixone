@@ -128,6 +128,12 @@ func StopAnalyzerWait(analyzer Analyzer, start time.Time, kind resource.WaitKind
 	stopAnalyzerWait(analyzer, start, kind)
 }
 
+// StopAnalyzerWaitDuration is StopAnalyzerWait for a wait known by its
+// duration, such as one another analyzer measured inside this one's interval.
+func StopAnalyzerWaitDuration(analyzer Analyzer, duration time.Duration, kind resource.WaitKind) {
+	stopAnalyzerWaitDuration(analyzer, duration, kind)
+}
+
 func stopAnalyzerWait(analyzer Analyzer, start time.Time, kind resource.WaitKind) {
 	if classified, ok := analyzer.(classifiedWaitAnalyzer); ok {
 		classified.WaitStopKind(start, kind)

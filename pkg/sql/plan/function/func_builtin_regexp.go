@@ -17,6 +17,7 @@ package function
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"regexp/syntax"
@@ -95,15 +96,9 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 				return err
 			}
 		}
-		specialFnForV := func(i []byte) []byte {
-			return i
-		}
-		if fold == likeFoldGeneralCI {
-			// general_ci weights are single canonical runes, so the byte
-			// fast paths see exactly the collation's weight stream.
-			specialFnForV = generalCILikeFold
-		}
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, specialFnForV)
+		// general_ci weights are single canonical runes, so the byte fast
+		// paths see exactly the collation's weight stream.
+		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, fold)
 		if canOptimize {
 			return err
 		}
@@ -125,7 +120,7 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 
 	// optimize rule for some special case.
 	if parameters[1].IsConst() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, ilikeFold)
+		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, likeFoldILike)
 		if canOptimize {
 			return err
 		}
@@ -292,23 +287,52 @@ func likeFoldModeFor(charset uint8) likeFoldMode {
 	}
 }
 
-func likeAllASCII(value []byte) bool {
-	for _, b := range value {
-		if b >= utf8.RuneSelf {
-			return false
+// appendASCIICaseFold appends value's leading ASCII bytes to dst, toggling
+// the case of the 26 letters that start at from ('a' folds to upper case,
+// 'A' to lower case). It stops at the first non-ASCII byte and returns how
+// many bytes it consumed, so a caller folds the rest by character: every
+// byte before that point was a whole character.
+func appendASCIICaseFold(dst, value []byte, from byte) ([]byte, int) {
+	start := len(dst)
+	dst = slices.Grow(dst, len(value))[:start+len(value)]
+	out := dst[start:]
+	// Eight bytes at a time: adding 0x80-from sets a byte's high bit when
+	// the byte is at least from, and adding 0x80-from-26 when it is past
+	// the last letter. No ASCII byte carries into its neighbour.
+	const ones, highs = 0x0101010101010101, 0x8080808080808080
+	atLeast := ones * uint64(0x80-from)
+	pastLast := ones * uint64(0x80-from-26)
+	i := 0
+	for ; i+8 <= len(value); i += 8 {
+		w := binary.LittleEndian.Uint64(value[i:])
+		if w&highs != 0 {
+			break
 		}
+		letters := (w + atLeast) &^ (w + pastLast) & highs
+		binary.LittleEndian.PutUint64(out[i:], w^(letters>>2))
 	}
-	return true
+	for ; i < len(value); i++ {
+		b := value[i]
+		if b >= utf8.RuneSelf {
+			return dst[:start+i], i
+		}
+		if b-from < 26 {
+			b ^= 'a' - 'A'
+		}
+		out[i] = b
+	}
+	return dst, len(value)
 }
 
-// generalCILikeFold maps a value to its utf8mb4_general_ci weight stream.
-// Every weight is one canonical rune, so the byte-oriented LIKE paths keep
-// working on the folded form; the ASCII path matches bytes.ToUpper exactly.
-func generalCILikeFold(value []byte) []byte {
-	if likeAllASCII(value) {
-		return bytes.ToUpper(value)
+// appendGeneralCILikeFold appends value's utf8mb4_general_ci weight stream
+// to dst. Every weight is one canonical rune, so the byte-oriented LIKE
+// paths keep working on the folded form; ASCII folds as bytes.ToUpper does.
+func appendGeneralCILikeFold(dst, value []byte) []byte {
+	dst, n := appendASCIICaseFold(dst, value, 'a')
+	if n == len(value) {
+		return dst
 	}
-	return collation.AppendGeneralCIFold(nil, value)
+	return collation.AppendGeneralCIFold(dst, value[n:])
 }
 
 // ilikeFoldRune folds r to the smallest lowercase rune in its Unicode
@@ -326,37 +350,58 @@ func ilikeFoldRune(r rune) rune {
 	return folded
 }
 
-// ilikeFold folds a value rune-wise with ilikeFoldRune, preserving invalid
-// bytes so they can only match themselves.
-func ilikeFold(value []byte) []byte {
-	if likeAllASCII(value) {
-		return bytes.ToLower(value)
-	}
-	folded := make([]byte, 0, len(value))
+// appendILikeFold appends value folded rune-wise with ilikeFoldRune to dst,
+// preserving invalid bytes so they can only match themselves. ASCII folds as
+// bytes.ToLower does.
+func appendILikeFold(dst, value []byte) []byte {
+	dst, n := appendASCIICaseFold(dst, value, 'A')
+	value = value[n:]
 	for len(value) > 0 {
 		r, size := utf8.DecodeRune(value)
 		if r == utf8.RuneError && size == 1 {
-			folded = append(folded, value[0])
+			dst = append(dst, value[0])
 			value = value[1:]
 			continue
 		}
-		folded = utf8.AppendRune(folded, ilikeFoldRune(r))
+		dst = utf8.AppendRune(dst, ilikeFoldRune(r))
 		value = value[size:]
 	}
-	return folded
+	return dst
 }
 
-// likeFoldValue applies a fold mode to a LIKE subject. likeFoldNone and
-// likeFoldUnicodeCI never reach the regexp translation: the former needs no
-// fold and the latter is owned by the weight-stream matcher.
+// likeFoldValue applies a fold mode to a LIKE subject or pattern, in new
+// storage when a fold applies. likeFoldNone and likeFoldUnicodeCI never
+// reach the regexp translation: the former needs no fold and the latter is
+// owned by the weight-stream matcher.
 func likeFoldValue(fold likeFoldMode, value []byte) []byte {
 	switch fold {
 	case likeFoldGeneralCI:
-		return generalCILikeFold(value)
+		return appendGeneralCILikeFold(nil, value)
 	case likeFoldILike:
-		return ilikeFold(value)
+		return appendILikeFold(nil, value)
 	default:
 		return value
+	}
+}
+
+// likeRowFolder returns likeFoldValue for the rows of one batch. It folds
+// every row into one buffer, so a result is valid only until the next call.
+func likeRowFolder(fold likeFoldMode) func([]byte) []byte {
+	switch fold {
+	case likeFoldGeneralCI:
+		var folded []byte
+		return func(value []byte) []byte {
+			folded = appendGeneralCILikeFold(folded[:0], value)
+			return folded
+		}
+	case likeFoldILike:
+		var folded []byte
+		return func(value []byte) []byte {
+			folded = appendILikeFold(folded[:0], value)
+			return folded
+		}
+	default:
+		return func(value []byte) []byte { return value }
 	}
 }
 
@@ -927,13 +972,28 @@ func likeBatchCanceled(ctx context.Context, row uint64) bool {
 }
 
 func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWrapper[types.Varlena], rs *vector.FunctionResult[bool], length int,
-	specialFnForV func([]byte) []byte) (bool, error) {
+	fold likeFoldMode) (bool, error) {
 	pat, null := p2.GetStrValue(0)
 	if null {
 		rs.GetResultVector().GetNulls().AddRange(0, uint64(length))
 		return true, nil
 	}
-	pat = specialFnForV(pat)
+	// This fast path uses the default escape. A nonempty raw pattern made
+	// entirely of percent wildcards matches every non-NULL subject.
+	if len(pat) != 0 && len(bytes.TrimLeft(pat, "%")) == 0 {
+		subjects := p1.GetSourceVector()
+		for i := uint64(0); i < uint64(length); i++ {
+			if likeBatchCanceled(ctx, i) {
+				return true, ctx.Err()
+			}
+			if err := rs.Append(true, subjects.IsNull(i)); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+	pat = likeFoldValue(fold, pat)
+	specialFnForV := likeRowFolder(fold)
 
 	n := len(pat)
 	// opt rule #1: if expr is empty string, only empty string like empty string.
@@ -950,20 +1010,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.1: anything matches %
-	if n == 1 && pat[0] == '%' {
-		for i := uint64(0); i < uint64(length); i++ {
-			if likeBatchCanceled(ctx, i) {
-				return true, ctx.Err()
-			}
-			_, null1 := p1.GetStrValue(i)
-			if err := rs.Append(true, null1); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	// opt rule #2.2: single char matches _
+	// opt rule #2.1: single char matches _
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -978,7 +1025,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.3: single char, no wild card, so it is a simple compare eq.
+	// opt rule #2.2: single char, no wild card, so it is a simple compare eq.
 	if n == 1 && pat[0] != '_' && pat[0] != '%' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -2431,6 +2478,7 @@ func (rs *regexpSet) regularMatchForLikeOpWithEscape(
 func (rs *regexpSet) likeMatchFn(ctx context.Context, constantPattern bool, escape rune, escapeEnabled bool, fold likeFoldMode) func([]byte, []byte) (bool, error) {
 	var reg *regexp.Regexp
 	ready := false
+	foldRow := likeRowFolder(fold)
 	return func(value, pattern []byte) (bool, error) {
 		select {
 		case <-ctx.Done():
@@ -2448,7 +2496,7 @@ func (rs *regexpSet) likeMatchFn(ctx context.Context, constantPattern bool, esca
 		if reg == nil {
 			return false, nil
 		}
-		return reg.Match(likeFoldValue(fold, value)), nil
+		return reg.Match(foldRow(value)), nil
 	}
 }
 

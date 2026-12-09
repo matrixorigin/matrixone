@@ -2377,7 +2377,14 @@ function run_prebuilt_race_commands(){
     fi
     previous_term_trap=$(trap -p TERM)
     function stop_prebuilt_race_commands(){
-        local expired_file
+        local expired_file index
+        # A pre-drain copy is explicitly live and potentially partial. Hard
+        # links stay attached to the writer; copy fallbacks are finalized below.
+        for index in ${!test_pids[@]}; do
+            if [[ "${test_pids[index]:-0}" != 0 ]]; then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}" live-potentially-partial
+            fi
+        done
         # Failed ownership is terminal: keep TERM ignored until the parent
         # receives 125, rather than restoring a trap that can replace it.
         trap '' TERM
@@ -2387,6 +2394,14 @@ function run_prebuilt_race_commands(){
         # after a later successful sweep or another error.
         for expired_file in ${expired[@]+"${expired[@]}"}; do
             if [[ -e "${expired_file}.drain" ]]; then exit 125; fi
+        done
+        # Drain succeeded: copied snapshots now include every shutdown write.
+        # Hard-linked targets already share the drained inode; only metadata is
+        # appended for them.
+        for index in ${!test_pids[@]}; do
+            if [[ "${test_pids[index]:-0}" != 0 ]]; then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}" complete
+            fi
         done
     }
     function cancel_prebuilt_race_commands(){
@@ -2400,6 +2415,45 @@ function run_prebuilt_race_commands(){
         (( term_pending != 0 )) ||
             batched_race_cancel_requested ||
             [[ -n "${UT_HELPER_COMPLETION:-}" && -e "${UT_HELPER_COMPLETION:-}.cancel" ]]
+    }
+    function retain_prebuilt_race_failure(){
+        local source=$1 index=$2 destination target report_name=${report##*/} state=${3:-complete}
+        [[ -f "${source}" ]] || return 0
+        if [[ -z "${UT_DIAGNOSTIC_DIR:-}" ]]; then
+            logger "ERR" "full failed batch report remains at ${source}" >&2
+            return 0
+        fi
+        destination="${UT_DIAGNOSTIC_DIR}/failed-prebuilt-${G_TS}"
+        target="${destination}/batch-$(printf '%02d' "${index}").jsonl"
+        mkdir -p "${destination}" || {
+            logger "ERR" "cannot create failed batch diagnostic directory; original remains at ${source}" >&2
+            return 0
+        }
+        if [[ -e "${target}" && ! "${source}" -ef "${target}" ]]; then
+            target=$(mktemp "${destination}/${report_name}-batch-$(printf '%02d' "${index}").jsonl.XXXXXX") || {
+                logger "ERR" "cannot allocate a unique failed batch report name; original remains at ${source}" >&2
+                return 0
+            }
+            rm -f "${target}" || {
+                logger "ERR" "cannot prepare unique failed batch report ${target}; original remains at ${source}" >&2
+                return 0
+            }
+        fi
+        if [[ ! -e "${target}" ]]; then
+            if ! ln "${source}" "${target}" 2>/dev/null; then
+                if ! cp "${source}" "${target}"; then
+                    logger "ERR" "cannot retain full failed batch report; original remains at ${source}" >&2
+                    return 0
+                fi
+            fi
+        fi
+        printf 'package=%s batch=%s source=%s state=%s\n' \
+            "${race_packages[index]}" "${index}" "${source}" "${state}" >> "${destination}/origin.txt"
+        if [[ "${state}" == complete ]]; then
+            logger "ERR" "full failed batch report retained: ${target} (source ${source})" >&2
+        else
+            logger "ERR" "live/potentially partial batch report retained: ${target} (source ${source})" >&2
+        fi
     }
     # Keep one sticky TERM latch for the entire admission/drain lifetime.
     # Swapping traps around each $! publication creates a signal handoff
@@ -2458,6 +2512,7 @@ function run_prebuilt_race_commands(){
                     break
                 fi
                 status=1
+                retain_prebuilt_race_failure "${reports[index]}" "${index}"
                 scheduled=${#race_packages[@]}
                 break
             fi
@@ -2548,6 +2603,7 @@ function run_prebuilt_race_commands(){
             fi
             rm -f "${expired[index]}"
             if (( child_status != 0 )); then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}"
                 status=1
                 logger "ERR" "prebuilt ${stage} package ${race_packages[index]} failed with status ${child_status}" >&2
             fi

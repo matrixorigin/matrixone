@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1561,13 +1562,87 @@ var blockScaledWideningFunctions = map[int]bool{
 	JSON_ARRAY: true, JSON_OBJECT: true,
 }
 
+// runeNativeFunctions are the functions that take a RuneX argument as
+// itself: the comparisons, IN, BETWEEN, MIN / MAX / ANY_VALUE, COUNT, the
+// NULL tests, the serial key builders and GROUPING (whose arguments must stay
+// the group key columns). Every other function takes it as
+// the CHAR / VARCHAR it stands for (see TakesRuneAs).
+var runeNativeFunctions = map[int32]RuneUse{
+	EQUAL: RuneCompared, NOT_EQUAL: RuneCompared, GREAT_THAN: RuneCompared, GREAT_EQUAL: RuneCompared,
+	LESS_THAN: RuneCompared, LESS_EQUAL: RuneCompared, NULL_SAFE_EQUAL: RuneCompared,
+	IN: RuneCompared, NOT_IN: RuneCompared, BETWEEN: RuneCompared, IN_RANGE: RuneCompared,
+	MIN: RuneNative, MAX: RuneNative, ANY_VALUE: RuneNative, COUNT: RuneNative, STARCOUNT: RuneNative,
+	ISNULL: RuneNative, ISNOTNULL: RuneNative, GROUPING: RuneNative,
+	SERIAL: RuneNative, SERIAL_FULL: RuneNative, SERIAL_EXTRACT: RuneNative,
+}
+
+// RuneUse says how a function takes a RuneX argument.
+type RuneUse uint8
+
+const (
+	// RuneAsString: as the CHAR / VARCHAR it stands for.
+	RuneAsString RuneUse = iota
+	// RuneNative: as itself.
+	RuneNative
+	// RuneCompared: as itself when compared with RuneX or string operands
+	// only, else as its string (a number, temporal or JSON operand compares
+	// with a CHAR as with a string).
+	RuneCompared
+)
+
+// TakesRuneAs returns how the function name takes a RuneX argument. The
+// binder casts a RuneX argument to its RuneStringType unless the function
+// takes it natively, before it looks at the argument types, so no special
+// case of a function's binding has to know about RuneX.
+func TakesRuneAs(name string) RuneUse {
+	if fid, ok := functionIdRegister[name]; ok {
+		return runeNativeFunctions[fid]
+	}
+	return RuneAsString
+}
+
+// checkRuneArgumentsAsStrings retries a resolution with every RuneX argument
+// retyped as the CHAR(N) / VARCHAR(N) it stands for.
+func (fn FuncNew) checkRuneArgumentsAsStrings(inputs []types.Type, modes []StringDomainCheckMode) (checkResult, bool) {
+	var asStrings []types.Type
+	for i, t := range inputs {
+		if t.Oid.IsRune() {
+			if asStrings == nil {
+				asStrings = slices.Clone(inputs)
+			}
+			asStrings[i] = t.RuneStringType()
+		}
+	}
+	if asStrings == nil {
+		return checkResult{}, false
+	}
+	switch retry := fn.checkArgumentTypes(asStrings, modes); retry.status {
+	case succeedMatched:
+		return newCheckResultWithCast(retry.idx, asStrings), true
+	case succeedWithCast:
+		return retry, true
+	}
+	return checkResult{}, false
+}
+
 // checkArgumentTypesWidening retries a failed resolution with bf16, float16, float8 and
 // float4 arguments widened to float32, which holds them exactly, so a function without
 // an overload for them runs on float32 as their arithmetic does; for the functions in
 // blockScaledWideningFunctions, vecf8/vecf4 arguments are dequantized to vecf32.
 func (fn FuncNew) checkArgumentTypesWidening(inputs []types.Type, modes []StringDomainCheckMode) checkResult {
 	check := fn.checkArgumentTypes(inputs, modes)
-	if check.status == succeedMatched || check.status == succeedWithCast {
+	if check.status == succeedMatched ||
+		(check.status == succeedWithCast && slices.ContainsFunc(check.finalType, func(t types.Type) bool { return t.Oid.IsRune() })) {
+		// matched, or a RuneX operand widened to another RuneX
+		return check
+	}
+	// A RuneX argument without an overload of its own binds as the CHAR(N) /
+	// VARCHAR(N) it stands for, so it picks the overload, casts and result
+	// width that string would.
+	if retry, ok := fn.checkRuneArgumentsAsStrings(inputs, modes); ok {
+		return retry
+	}
+	if check.status == succeedWithCast {
 		return check
 	}
 	var widened []types.Type

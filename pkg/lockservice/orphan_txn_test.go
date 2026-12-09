@@ -15,6 +15,7 @@
 package lockservice
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"sync/atomic"
@@ -1285,6 +1286,120 @@ func TestCanUnlockRemoteTxnWithNotifyFoundCommitting(t *testing.T) {
 	).(*mapBasedTxnHolder)
 	canUnlock, _ := hold.canUnlockRemoteTxn(pb.WaitTxn{TxnID: []byte{1}, CreatedOn: "s0"})
 	require.False(t, canUnlock)
+}
+
+func TestActiveRemoteTxnSurvivesOrphanCheck(t *testing.T) {
+	holder, remote, follower := []byte("holder"), []byte("remote"), []byte("follower")
+	var active atomic.Bool
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second,
+		func(_ *lockTableAllocator, services []*service) {
+			owner, origin := services[0], services[1]
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			const table = uint64(30361)
+			opts := newTestRowExclusiveOptions()
+
+			cleanup := func(s *service, txn []byte) {
+				assert.NoError(t, s.Unlock(context.Background(), txn, timestamp.Timestamp{}))
+			}
+			_, err := owner.Lock(ctx, table, newTestRows(9), holder, opts)
+			require.NoError(t, err)
+			defer cleanup(owner, holder)
+			value, err := owner.getLockTable(ctx, 0, table)
+			require.NoError(t, err)
+			lt := value.(*localLockTable)
+
+			remoteWaiting, followerWaiting := make(chan struct{}), make(chan struct{})
+			var remoteOnce, followerOnce sync.Once
+			restore := SetWaiterEnqueuedHookForTest(func(id uint64, txn []byte, holders [][]byte) {
+				if id != table || len(holders) != 1 {
+					return
+				}
+				switch {
+				case bytes.Equal(txn, remote) && bytes.Equal(holders[0], holder):
+					remoteOnce.Do(func() { close(remoteWaiting) })
+				case bytes.Equal(txn, follower) && bytes.Equal(holders[0], remote):
+					followerOnce.Do(func() { close(followerWaiting) })
+				}
+			})
+			defer restore()
+
+			startLock := func(s *service, txn []byte, rows ...byte) (<-chan error, func()) {
+				requestCtx, cancelRequest := context.WithCancel(ctx)
+				result, stopped := make(chan error, 1), make(chan struct{})
+				go func() {
+					defer close(stopped)
+					_, err := s.Lock(requestCtx, table, newTestRows(rows...), txn, opts)
+					result <- err
+				}()
+				return result, func() {
+					cancelRequest()
+					<-stopped
+					cleanup(s, txn)
+				}
+			}
+			waitForQueue := func(txn []byte, enqueued <-chan struct{}, result <-chan error) {
+				t.Helper()
+				select {
+				case <-enqueued:
+				case err := <-result:
+					t.Fatalf("txn %s returned before waiting: %v", txn, err)
+				case <-ctx.Done():
+					t.Fatalf("txn %s did not enter the wait queue: %v", txn, ctx.Err())
+				}
+			}
+			waitForGrant := func(txn []byte, result <-chan error) {
+				t.Helper()
+				select {
+				case err := <-result:
+					require.NoError(t, err, "txn %s", txn)
+				case <-ctx.Done():
+					t.Fatalf("txn %s was not granted the lock: %v", txn, ctx.Err())
+				}
+			}
+
+			// Keep the source transaction visible for the entire Lock/Unlock round.
+			active.Store(true)
+			defer active.Store(false)
+			remoteResult, stopRemote := startLock(origin, remote, 7, 9)
+			defer stopRemote()
+			waitForQueue(remote, remoteWaiting, remoteResult)
+			followerResult, stopFollower := startLock(owner, follower, 7)
+			defer stopFollower()
+			waitForQueue(follower, followerWaiting, followerResult)
+
+			require.True(t, owner.activeTxnHolder.hasRemoteLockBind(
+				origin.serviceID, lt.bind, owner.cfg.RemoteLockTimeout.Duration))
+			probe := pb.WaitTxn{TxnID: remote, CreatedOn: origin.serviceID}
+			valid, live, err := sendRemoteActiveTxnCheck(ctx, owner.remote.client, probe)
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.True(t, live)
+			// The follower makes row 7 a probe target while the remote transaction
+			// holds it and waits on row 9.
+			owner.events.checkOrphan(checkOrphan{lt: lt, key: []byte{7}})
+
+			require.NoError(t, owner.Unlock(ctx, holder, timestamp.Timestamp{}))
+			waitForGrant(remote, remoteResult)
+			require.NoError(t, origin.Unlock(ctx, remote, timestamp.Timestamp{}))
+			active.Store(false)
+			waitForGrant(follower, followerResult)
+			require.NoError(t, owner.Unlock(ctx, follower, timestamp.Timestamp{}))
+			lt.mu.RLock()
+			remaining := lt.mu.store.Len()
+			lt.mu.RUnlock()
+			require.Zero(t, remaining)
+		},
+		func(cfg *Config) {
+			if cfg.ServiceID == "s2" {
+				iterate := newTestTxnIterFunc(remote)
+				cfg.TxnIterFunc = func(visit func([]byte) bool) {
+					if active.Load() {
+						iterate(visit)
+					}
+				}
+			}
+		})
 }
 
 func TestOrphanCleanupCompletesPendingRemoteLock(t *testing.T) {

@@ -105,6 +105,14 @@ func legacyString(t T) string {
 		return "ROWID"
 	case T_uuid:
 		return "UUID"
+	case T_rune1:
+		return "RUNE1"
+	case T_rune2:
+		return "RUNE2"
+	case T_rune3:
+		return "RUNE3"
+	case T_rune4:
+		return "RUNE4"
 	case T_Blockid:
 		return "BLOCKID"
 	case T_interval:
@@ -137,6 +145,14 @@ func legacyOidString(t T) string {
 	switch t {
 	case T_uuid:
 		return "T_uuid"
+	case T_rune1:
+		return "T_rune1"
+	case T_rune2:
+		return "T_rune2"
+	case T_rune3:
+		return "T_rune3"
+	case T_rune4:
+		return "T_rune4"
 	case T_json:
 		return "T_json"
 	case T_geometry:
@@ -273,6 +289,8 @@ func legacyTypeLen(t T) int {
 		return 32
 	case T_uuid:
 		return 16
+	case T_rune1, T_rune2, T_rune3, T_rune4:
+		return 4 * int(t-T_rune1+1)
 	case T_TS:
 		return TxnTsSize
 	case T_Rowid:
@@ -311,6 +329,8 @@ func legacyFixedLength(t T) int {
 		return 32
 	case T_uuid:
 		return 16
+	case T_rune1, T_rune2, T_rune3, T_rune4:
+		return 4 * int(t-T_rune1+1)
 	case T_TS:
 		return TxnTsSize
 	case T_Rowid:
@@ -461,6 +481,9 @@ func legacyTryToType(t T) (Type, bool) {
 		typ.Width = 76
 	case T_uuid:
 		typ.Size = 16
+	case T_rune1, T_rune2, T_rune3, T_rune4:
+		typ.Size = 4 * int32(t-T_rune1+1)
+		typ.Width = int32(t - T_rune1 + 1)
 	case T_TS:
 		typ.Size = TxnTsSize
 	case T_Rowid:

@@ -188,33 +188,38 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 		require.Contains(t, explain("explain analyze ", idOnly), "Index Table Scan on events.idx_d")
 		require.Equal(t, ids("select id from events ignore index(idx_d) where d > now(6)"), ids(idOnly))
 
-		// The same value distribution can need only one BASE block when dates
-		// correlate with the PK. Object overlap alone cannot distinguish this
-		// layout from events; AUTO must keep the cheaper physical scan.
-		exec("create table ordered_events(id int primary key, d datetime(6), n bigint, key idx_d(d), key idx_n(n))")
-		exec("insert into ordered_events select result, case when result < 99901 then date_add('2020-01-01 00:00:00', interval result second) else date_add(now(6), interval 1 day) end, result from generate_series(0,100000) g")
-		var orderedIndex string
-		require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='ordered_events') limit 1", schema).Scan(&orderedIndex))
-		exec("select mo_ctl('dn','flush','" + schema + ".ordered_events')")
-		exec("select mo_ctl('dn','flush','" + schema + "." + orderedIndex + "')")
-		var ordered_eventsIntegerIndex string
-		require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_n' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='ordered_events') limit 1", schema).Scan(&ordered_eventsIntegerIndex))
-		exec("select mo_ctl('dn','flush','" + schema + "." + ordered_eventsIntegerIndex + "')")
-		exec("analyze table ordered_events(d,n) fullscan")
-		const orderedQuery = "select id,d from ordered_events where d > now(6)"
-		orderedPlan := explain("explain analyze ", orderedQuery)
-		require.Contains(t, orderedPlan, "Table Scan on "+schema+".ordered_events", orderedPlan)
-		require.NotContains(t, orderedPlan, "Index Table Scan on ordered_events.idx_d", orderedPlan)
-		orderedExpected := ids("select id,d from ordered_events ignore index(idx_d) where d > now(6)")
-		require.Len(t, orderedExpected, 100)
-		require.Equal(t, orderedExpected, ids(orderedQuery))
-		for id := range orderedExpected {
-			require.GreaterOrEqual(t, id, int64(99901))
+		if !testing.Short() {
+			// The same value distribution can need only one BASE block when dates
+			// correlate with the PK. Object overlap alone cannot distinguish this
+			// layout from events; AUTO must keep the cheaper physical scan.
+			exec("create table ordered_events(id int primary key, d datetime(6), n bigint, key idx_d(d), key idx_n(n))")
+			exec("insert into ordered_events select result, case when result < 99901 then date_add('2020-01-01 00:00:00', interval result second) else date_add(now(6), interval 1 day) end, result from generate_series(0,100000) g")
+			var orderedIndex string
+			require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_d' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='ordered_events') limit 1", schema).Scan(&orderedIndex))
+			exec("select mo_ctl('dn','flush','" + schema + ".ordered_events')")
+			exec("select mo_ctl('dn','flush','" + schema + "." + orderedIndex + "')")
+			var ordered_eventsIntegerIndex string
+			require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_n' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='ordered_events') limit 1", schema).Scan(&ordered_eventsIntegerIndex))
+			exec("select mo_ctl('dn','flush','" + schema + "." + ordered_eventsIntegerIndex + "')")
+			exec("analyze table ordered_events(d,n) fullscan")
+			const orderedQuery = "select id,d from ordered_events where d > now(6)"
+			orderedPlan := explain("explain analyze ", orderedQuery)
+			require.Contains(t, orderedPlan, "Table Scan on "+schema+".ordered_events", orderedPlan)
+			require.NotContains(t, orderedPlan, "Index Table Scan on ordered_events.idx_d", orderedPlan)
+			orderedExpected := ids("select id,d from ordered_events ignore index(idx_d) where d > now(6)")
+			require.Len(t, orderedExpected, 100)
+			require.Equal(t, orderedExpected, ids(orderedQuery))
+			for id := range orderedExpected {
+				require.GreaterOrEqual(t, id, int64(99901))
+			}
 		}
 
 		// Ordinary integer costing uses the same cached-block observation. The
 		// two layouts must return the complete independently derived row map.
 		for _, table := range []string{"events", "ordered_events"} {
+			if testing.Short() && table == "ordered_events" {
+				continue
+			}
 			t.Run("integer observed access/"+table, func(t *testing.T) {
 				query := "select id,n from " + table + " where n >= 99901"
 				want := make(map[int64]string)
@@ -239,23 +244,25 @@ func TestTemporalExplainIndexParity(t *testing.T) {
 			})
 		}
 
-		// A cast on the original DATETIME bound has not been proved safe for
-		// eager evaluation. Keep this mixed-domain query on the ordinary path
-		// and compare complete results against an explicit index-disabled scan.
-		exec("create table reverse_events(id int primary key, ts timestamp(6), key idx_ts(ts))")
-		exec("insert into reverse_events select id,cast(d as timestamp(6)) from events")
-		var reverseIndex string
-		require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_ts' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='reverse_events') limit 1", schema).Scan(&reverseIndex))
-		exec("select mo_ctl('dn','flush','" + schema + ".reverse_events')")
-		exec("select mo_ctl('dn','flush','" + schema + "." + reverseIndex + "')")
-		exec("analyze table reverse_events(ts) fullscan")
-		const reverse = "select id,ts from reverse_events where ts > cast('2026-04-30 23:59:59' as datetime(6))"
-		reversePlan := explain("explain analyze ", reverse)
-		require.Contains(t, reversePlan, "Table Scan on "+schema+".reverse_events", reversePlan)
-		require.NotContains(t, reversePlan, "Index Table Scan on reverse_events.idx_ts", reversePlan)
-		reverseExpected := ids("select id,ts from reverse_events ignore index(idx_ts) where ts > cast('2026-04-30 23:59:59' as datetime(6))")
-		require.Len(t, reverseExpected, 100)
-		require.Equal(t, reverseExpected, ids(reverse))
+		if !testing.Short() {
+			// A cast on the original DATETIME bound has not been proved safe for
+			// eager evaluation. Keep this mixed-domain query on the ordinary path
+			// and compare complete results against an explicit index-disabled scan.
+			exec("create table reverse_events(id int primary key, ts timestamp(6), key idx_ts(ts))")
+			exec("insert into reverse_events select id,cast(d as timestamp(6)) from events")
+			var reverseIndex string
+			require.NoError(t, conn.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name='idx_ts' and table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='reverse_events') limit 1", schema).Scan(&reverseIndex))
+			exec("select mo_ctl('dn','flush','" + schema + ".reverse_events')")
+			exec("select mo_ctl('dn','flush','" + schema + "." + reverseIndex + "')")
+			exec("analyze table reverse_events(ts) fullscan")
+			const reverse = "select id,ts from reverse_events where ts > cast('2026-04-30 23:59:59' as datetime(6))"
+			reversePlan := explain("explain analyze ", reverse)
+			require.Contains(t, reversePlan, "Table Scan on "+schema+".reverse_events", reversePlan)
+			require.NotContains(t, reversePlan, "Index Table Scan on reverse_events.idx_ts", reversePlan)
+			reverseExpected := ids("select id,ts from reverse_events ignore index(idx_ts) where ts > cast('2026-04-30 23:59:59' as datetime(6))")
+			require.Len(t, reverseExpected, 100)
+			require.Equal(t, reverseExpected, ids(reverse))
+		}
 
 		// The same dynamic SQL must remain eligible for a fresh cost decision
 		// after a previously selective index choice becomes dense, and back.

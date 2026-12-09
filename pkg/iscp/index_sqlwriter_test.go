@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
@@ -518,17 +517,23 @@ func TestNewIvfflatSqlWriterDelete(t *testing.T) {
 
 func TestIvfflatSqlWriterEnumReplay(t *testing.T) {
 	for _, tc := range []struct {
-		name, pkMembers, includeMembers string
+		name                      string
+		pkMembers, includeMembers []string
 	}{
-		{"distinct domains", "cold,hot,warm", "warm,cold,hot"},
-		{"numeric and escaped labels", "2,1", "a'b,c\\d"},
-		{"empty and numeric labels", ",2,1", ",2,1"},
+		{"distinct domains", []string{"cold", "hot", "warm"}, []string{"warm", "cold", "hot"}},
+		{"comma and escaped labels", []string{"a,b", ""}, []string{"a'b", `c\d`}},
+		{"empty and numeric labels", []string{"", "2", "1"}, []string{"", "2", "1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tabledef := newTestIvfflatTableDef("pk", types.T_enum, "vec", types.T_array_float32, 2,
 				ivfflatIncludeColSpec{name: "status", typ: types.T_enum})
-			tabledef.Cols[0].Typ.Enumvalues = tc.pkMembers
-			tabledef.Cols[3].Typ.Enumvalues = tc.includeMembers
+			for i, members := range map[int][]string{0: tc.pkMembers, 3: tc.includeMembers} {
+				payload, encoding, err := types.EncodeEnumMembers(members)
+				require.NoError(t, err)
+				tabledef.Cols[i].Typ.Enumvalues = payload
+				tabledef.Cols[i].Typ.Charset = encoding
+				tabledef.Cols[i].Typ.EnumCollation = types.EnumCollationUTF8Bin
+			}
 			// Exercise the catalog reload path, without runtime INCLUDE metadata.
 			for _, idx := range tabledef.Indexes {
 				idx.IncludedColumns = nil
@@ -554,7 +559,8 @@ func TestIvfflatSqlWriterEnumReplay(t *testing.T) {
 				stmt.Free()
 				// Inspect parsed domains from the actual generated tuple decoders.
 				for _, col := range []struct {
-					pattern, members string
+					pattern string
+					members []string
 				}{
 					{`(SERIAL_EXTRACT\(__mo_index_pri_col, 0 as ENUM\(.*?\)\))`, tc.pkMembers},
 					{`(SERIAL_EXTRACT\(src2, 0 as ENUM\(.*?\)\))`, tc.includeMembers},
@@ -564,7 +570,7 @@ func TestIvfflatSqlWriterEnumReplay(t *testing.T) {
 					parsed, err := mysql.ParseOne(t.Context(), "SELECT "+match[1], 1)
 					require.NoError(t, err)
 					decode := parsed.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.SerialExtractExpr)
-					require.Equal(t, strings.Split(col.members, ","), decode.ResultType.(*tree.T).InternalType.EnumValues)
+					require.Equal(t, col.members, decode.ResultType.(*tree.T).InternalType.EnumValues)
 					parsed.Free()
 				}
 			}
@@ -576,6 +582,18 @@ func TestIvfflatSqlWriterEnumReplay(t *testing.T) {
 			require.Equal(t, "DELETE FROM `test_db`.`entries_tbl` WHERE `__mo_index_pri_col` IN (1,0)", string(deleted))
 		})
 	}
+}
+
+func TestIvfflatSqlWriterRejectsMalformedEnumDomain(t *testing.T) {
+	tabledef := newTestIvfflatTableDef("pk", types.T_enum, "vec", types.T_array_float32, 2)
+	tabledef.Cols[0].Typ.Enumvalues = "1#9:x"
+	tabledef.Cols[0].Typ.Charset = types.EnumEncodingFramed
+	tabledef.Cols[0].Typ.EnumCollation = types.EnumCollationUTF8Bin
+	writer, err := NewIvfflatSqlWriter("ivfflat", newTestJobID(), newTestConsumerInfo(), tabledef, tabledef.Indexes)
+	require.NoError(t, err)
+	require.NoError(t, writer.Insert(t.Context(), []any{types.Enum(1), []float32{1, 2}, nil}))
+	_, err = writer.ToSql()
+	require.Error(t, err)
 }
 
 // The hnsw writer of a vecf16/vecbf16/vecint8/vecuint8 column keeps its vectors in the column's

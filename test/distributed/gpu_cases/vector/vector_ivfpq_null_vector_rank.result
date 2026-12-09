@@ -1,0 +1,339 @@
+SET experimental_ivfpq_index = 1;
+set @saved_pre = @@enable_vector_prefilter_by_default;
+set @saved_auto = @@enable_vector_auto_mode_by_default;
+set session enable_vector_prefilter_by_default = 0;
+set session enable_vector_auto_mode_by_default = 0;
+drop database if exists ivfpq_null_vector_rank;
+create database ivfpq_null_vector_rank;
+use ivfpq_null_vector_rank;
+create table docs (id bigint primary key, category int, tag int, v vecf32(8));
+insert into docs select result, result % 2, result, if(result <= 200 and result % 3 != 0, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)), null) from generate_series(1, 300) g;
+create index ix using ivfpq on docs (v) op_type 'vector_l2_ops' lists=2 m=2 bits_per_code=8 INCLUDE (category);
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 'docs' and reldatabase = 'ivfpq_null_vector_rank') and name = 'ix' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+select abs(id - 77) <= 5 as near from docs order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1 by rank with option 'mode=post';
+➤ near[-6,8,0]  𝄀
+1
+explain select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=auto';
+-- @regex("Adaptive Top", true)
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Adaptive Top  𝄀
+  Limit: 5  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: #[0,1] INTERNAL  𝄀
+              Limit: 5  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                          Filter Cond: (docs.v IS NOT NULL)  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Vector Index Scan on ix [l2_distance]  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 5  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: l2_distance(docs.v, 0x0000000000000000000000000000000000000000000000000000000000000000) INTERNAL, docs.id INTERNAL  𝄀
+              Limit: 5  𝄀
+              ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                    Filter Cond: (docs.v IS NOT NULL)
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=auto';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=post';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+4  𝄀
+5  𝄀
+7
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') desc limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+200  𝄀
+199  𝄀
+197  𝄀
+196  𝄀
+194
+select v is null as vnull from docs order by cosine_distance(v, '[1,1,1,1,1,1,1,1]') limit 5 by rank with option 'mode=force';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select id, l2_distance(v, '[0,0,0,0,0,0,0,0]') as d from docs order by d limit 5 by rank with option 'mode=force';
+➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
+1  ¦  2.8284270763397217  𝄀
+2  ¦  5.656854152679443  𝄀
+4  ¦  11.313708305358887  𝄀
+5  ¦  14.142135620117188  𝄀
+7  ¦  19.79899024963379
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+select id from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1  𝄀
+5  𝄀
+7
+explain select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+-- @regex("Adaptive Top", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Adaptive Top  𝄀
+  Limit: 3  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: #[0,2] INTERNAL  𝄀
+              Limit: 3  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                          Filter Cond: (docs.tag > 150), (docs.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (docs.tag > 150)  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Vector Index Scan on ix [l2_distance]  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 3  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: #[0,2] INTERNAL  𝄀
+              Limit: 3  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                          Filter Cond: (docs.tag > 150), (docs.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (docs.tag > 150)  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Join  𝄀
+                          Join Type: SEMI  𝄀
+                          Join Cond: (#[0,0] = docs.id)  𝄀
+                          Runtime Filter Build: #[11,0]  𝄀
+                          ->  Vector Index Scan on ix [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: ix, Metric: l2_distance, Candidate Limit: 3  𝄀
+                          ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                                Filter Cond: (docs.tag > 150)  𝄀
+                                Block Filter Cond: (docs.tag > 150)  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: l2_distance(docs.v, 0x0000000000000000000000000000000000000000000000000000000000000000) INTERNAL, docs.id INTERNAL  𝄀
+              Limit: 3  𝄀
+              ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                    Filter Cond: (docs.tag > 150), (docs.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (docs.tag > 150)
+select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+➤ id[-5,64,0]
+select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+151  𝄀
+152  𝄀
+154
+explain select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
+-- @regex("Adaptive Top", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Adaptive Top  𝄀
+  Limit: 10  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: #[0,1] INTERNAL  𝄀
+              Limit: 10  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                          Filter Cond: (docs.tag > 190), (docs.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (docs.tag > 190)  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Vector Index Scan on ix [l2_distance]  𝄀
+                          Vector Index: ix, Metric: l2_distance, Candidate Limit: 10  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: #[0,1] INTERNAL  𝄀
+              Limit: 10  𝄀
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (docs.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                          Filter Cond: (docs.tag > 190), (docs.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (docs.tag > 190)  𝄀
+                          Runtime Filter Probe: docs.id  𝄀
+                    ->  Join  𝄀
+                          Join Type: SEMI  𝄀
+                          Join Cond: (#[0,0] = docs.id)  𝄀
+                          Runtime Filter Build: #[11,0]  𝄀
+                          ->  Vector Index Scan on ix [l2_distance]  𝄀
+                                Runtime Filter Probe: #[9,0]  𝄀
+                                Vector Index: ix, Metric: l2_distance, Candidate Limit: 10  𝄀
+                          ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                                Filter Cond: (docs.tag > 190)  𝄀
+                                Block Filter Cond: (docs.tag > 190)  𝄀
+  ->  Project  𝄀
+        ->  Sort  𝄀
+              Sort Key: l2_distance(docs.v, 0x0000000000000000000000000000000000000000000000000000000000000000) INTERNAL, docs.id INTERNAL  𝄀
+              Limit: 10  𝄀
+              ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                    Filter Cond: (docs.tag > 190), (docs.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (docs.tag > 190)
+select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
+➤ id[-5,64,0]  𝄀
+191  𝄀
+193  𝄀
+194  𝄀
+196  𝄀
+197  𝄀
+199  𝄀
+200
+select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+191  𝄀
+193  𝄀
+194  𝄀
+196  𝄀
+197  𝄀
+199  𝄀
+200
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=post';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=pre';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+4  𝄀
+5
+select id from docs order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 3 offset 133 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1
+explain select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 5  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (docs.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_null_vector_rank.docs  𝄀
+                    Filter Cond: (docs.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: docs.id  𝄀
+              ->  Vector Index Scan on ix [l2_distance]  𝄀
+                    Vector Index: ix, Metric: l2_distance, Candidate Limit: 5
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+set session enable_vector_prefilter_by_default = 1;
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+➤ ok[-6,8,0]  𝄀
+1  𝄀
+1  𝄀
+1
+set session enable_vector_prefilter_by_default = 0;
+set session enable_vector_auto_mode_by_default = 1;
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+➤ ok[-6,8,0]
+set session enable_vector_auto_mode_by_default = 0;
+insert into docs values (1001, 1, 1001, null), (1002, 1, 1002, '[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]');
+update docs set v = null where id = 1;
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 3 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1002  𝄀
+2  𝄀
+4
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1002
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+1002
+select id from docs where category = 1 order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+1002
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1;
+➤ id[-5,64,0]  𝄀
+1002
+select v is null as vnull from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 5 by rank with option 'mode=post';
+➤ vnull[-6,8,0]  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0  𝄀
+0
+select id, v is null as vnull from docs order by cosine_distance(v, '[1,1,1,1,1,1,1,1]'), id limit 3;
+➤ id[-5,64,0]  ¦  vnull[-6,8,0]  𝄀
+1  ¦  1  𝄀
+3  ¦  1  𝄀
+6  ¦  1
+select count(*) from (select id from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]')) q;
+➤ count(*)[-5,64,0]  𝄀
+152
+set session enable_vector_prefilter_by_default = @saved_pre;
+set session enable_vector_auto_mode_by_default = @saved_auto;
+drop database ivfpq_null_vector_rank;

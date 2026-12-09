@@ -351,6 +351,7 @@ func (hr *ResHashRelated) BuildHashTable(
 	ctx context.Context, mp *mpool.MPool,
 	rebuild bool,
 	isStrHash bool, keyNullable bool, preAllocated uint64,
+	directIndex bool,
 	hashAllocation *hashtable.AllocationAccountSelection,
 	iteratorAllocation *hashmap.IteratorAllocation,
 ) error {
@@ -409,6 +410,12 @@ func (hr *ResHashRelated) BuildHashTable(
 		}
 		if err != nil {
 			return err
+		}
+		if directIndex {
+			if err = h.EnableDirectIndex(); err != nil {
+				h.Free()
+				return err
+			}
 		}
 		hr.Hash = h
 		if !reuseIterator {
@@ -1404,15 +1411,19 @@ func (ctr *container) getNextFinalResult(
 
 	if curr == 0 {
 		// flush aggs final result to vectors, all aggs follow groupby columns.
-		for _, ag := range ctr.aggList {
-			vecs, err := aggexec.FlushWithContext(proc.Ctx, ag)
-			if err != nil {
-				return vm.CancelResult, err
+		if !ctr.aggPlan.Derived() {
+			for _, ag := range ctr.aggList {
+				vecs, err := aggexec.FlushWithContext(proc.Ctx, ag)
+				if err != nil {
+					return vm.CancelResult, err
+				}
+				for j := range vecs {
+					ctr.groupByBatches[j].Vecs = append(
+						ctr.groupByBatches[j].Vecs, vecs[j])
+				}
 			}
-			for j := range vecs {
-				ctr.groupByBatches[j].Vecs = append(
-					ctr.groupByBatches[j].Vecs, vecs[j])
-			}
+		} else if err := ctr.flushDerivedAggregates(proc); err != nil {
+			return vm.CancelResult, err
 		}
 		// Collect diagnostics only after every final vector has materialized; a
 		// later vector/allocation error must not expose warnings for a failed
@@ -1430,6 +1441,37 @@ func (ctr *container) getNextFinalResult(
 	res := vm.NewCallResult()
 	res.Batch = batch
 	return res, nil
+}
+
+// flushDerivedAggregates is the final flush of a list that differs from the
+// query's aggregates: the results of what the operator ran become the
+// query's columns, in its order, after the group-by columns.
+func (ctr *container) flushDerivedAggregates(proc *process.Process) error {
+	results := make([][]*vector.Vector, len(ctr.aggList))
+	for i, ag := range ctr.aggList {
+		vecs, err := aggexec.FlushWithContext(proc.Ctx, ag)
+		if err != nil {
+			// The flushed results are no aggregate's any more.
+			for _, flushed := range results[:i] {
+				for _, vec := range flushed {
+					ctr.freeGroupVector(vec)
+				}
+			}
+			return err
+		}
+		results[i] = vecs
+	}
+	outputs, err := ctr.aggPlan.Outputs(ctr.mp, results)
+	if err != nil {
+		return err
+	}
+	for _, vecs := range outputs {
+		for j := range vecs {
+			ctr.groupByBatches[j].Vecs = append(
+				ctr.groupByBatches[j].Vecs, vecs[j])
+		}
+	}
+	return nil
 }
 
 func (ctr *container) outputOneBatchFinal(proc *process.Process, opAnalyzer process.Analyzer, aggExprs []aggexec.AggFuncExecExpression) (vm.CallResult, error) {

@@ -18,6 +18,7 @@ import (
 	"math"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -1558,72 +1559,88 @@ func IffConditionTruthyAt(vec *vector.Vector, row uint64, isBin bool, mode SQLCo
 	}
 }
 
+func iffTruthAt(rows *bitmap.Bitmap, cond *vector.Vector, i uint64, isBin bool, mode SQLCompatibilityMode) (bool, error) {
+	if rows != nil {
+		return rows.Contains(i), nil
+	}
+	return IffConditionTruthyAt(cond, i, isBin, mode)
+}
+
 func iffFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return IffWithTruth(parameters, result, proc, length, nil)
+}
+
+// IffWithTruth consumes the executor's branch decisions only in their original
+// row domain. A nil mask keeps standalone and compacted kernel calls exact.
+func IffWithTruth(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
 	rett := result.GetResultVector().GetType()
+	// typeswitch:partial Covers SQL IF result types and storage-typed UPDATE guards.
 	switch rett.Oid {
 	case types.T_bit:
-		return generalIffFn[uint64](parameters, result, proc, length)
+		return generalIffFn[uint64](parameters, result, proc, length, rows)
 	case types.T_int8:
-		return generalIffFn[int8](parameters, result, proc, length)
+		return generalIffFn[int8](parameters, result, proc, length, rows)
 	case types.T_int16:
-		return generalIffFn[int16](parameters, result, proc, length)
+		return generalIffFn[int16](parameters, result, proc, length, rows)
 	case types.T_int32:
-		return generalIffFn[int32](parameters, result, proc, length)
+		return generalIffFn[int32](parameters, result, proc, length, rows)
 	case types.T_int64:
-		return generalIffFn[int64](parameters, result, proc, length)
+		return generalIffFn[int64](parameters, result, proc, length, rows)
 	case types.T_uint8:
-		return generalIffFn[uint8](parameters, result, proc, length)
+		return generalIffFn[uint8](parameters, result, proc, length, rows)
 	case types.T_uint16:
-		return generalIffFn[uint16](parameters, result, proc, length)
+		return generalIffFn[uint16](parameters, result, proc, length, rows)
 	case types.T_uint32:
-		return generalIffFn[uint32](parameters, result, proc, length)
+		return generalIffFn[uint32](parameters, result, proc, length, rows)
 	case types.T_uint64:
-		return generalIffFn[uint64](parameters, result, proc, length)
+		return generalIffFn[uint64](parameters, result, proc, length, rows)
 	case types.T_float32:
-		return generalIffFn[float32](parameters, result, proc, length)
+		return generalIffFn[float32](parameters, result, proc, length, rows)
 	case types.T_float64:
-		return generalIffFn[float64](parameters, result, proc, length)
+		return generalIffFn[float64](parameters, result, proc, length, rows)
 	case types.T_bf16:
-		return generalIffFn[types.BF16](parameters, result, proc, length)
+		return generalIffFn[types.BF16](parameters, result, proc, length, rows)
 	case types.T_float16:
-		return generalIffFn[types.Float16](parameters, result, proc, length)
+		return generalIffFn[types.Float16](parameters, result, proc, length, rows)
 	case types.T_float8:
-		return generalIffFn[types.Float8](parameters, result, proc, length)
+		return generalIffFn[types.Float8](parameters, result, proc, length, rows)
 	case types.T_float4:
-		return generalIffFn[types.Float4](parameters, result, proc, length)
+		return generalIffFn[types.Float4](parameters, result, proc, length, rows)
 	case types.T_uuid:
-		return generalIffFn[types.Uuid](parameters, result, proc, length)
+		return generalIffFn[types.Uuid](parameters, result, proc, length, rows)
 	case types.T_bool:
-		return generalIffFn[bool](parameters, result, proc, length)
+		return generalIffFn[bool](parameters, result, proc, length, rows)
 	case types.T_date:
-		return generalIffFn[types.Date](parameters, result, proc, length)
+		return generalIffFn[types.Date](parameters, result, proc, length, rows)
 	case types.T_datetime:
-		return generalIffFn[types.Datetime](parameters, result, proc, length)
+		return generalIffFn[types.Datetime](parameters, result, proc, length, rows)
 	case types.T_decimal64:
-		return generalIffFn[types.Decimal64](parameters, result, proc, length)
+		return generalIffFn[types.Decimal64](parameters, result, proc, length, rows)
 	case types.T_decimal128:
-		return generalIffFn[types.Decimal128](parameters, result, proc, length)
+		return generalIffFn[types.Decimal128](parameters, result, proc, length, rows)
 	case types.T_decimal256:
-		return generalIffFn[types.Decimal256](parameters, result, proc, length)
+		return generalIffFn[types.Decimal256](parameters, result, proc, length, rows)
 	case types.T_time:
-		return generalIffFn[types.Time](parameters, result, proc, length)
+		return generalIffFn[types.Time](parameters, result, proc, length, rows)
 	case types.T_timestamp:
-		return generalIffFn[types.Timestamp](parameters, result, proc, length)
+		return generalIffFn[types.Timestamp](parameters, result, proc, length, rows)
 	case types.T_enum:
-		return generalIffFn[types.Enum](parameters, result, proc, length)
+		return generalIffFn[types.Enum](parameters, result, proc, length, rows)
+	case types.T_year:
+		return generalIffFn[types.MoYear](parameters, result, proc, length, rows)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_blob, types.T_text, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_geometry32,
 		types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
 		types.T_array_float8, types.T_array_float4:
-		return strIffFn(parameters, result, proc, length)
+		return strIffFn(parameters, result, proc, length, rows)
 	}
 	panic("unreached code")
 }
 
 func generalIffFn[T constraints.Integer | constraints.Float | bool | types.Date | types.Datetime |
-	types.Decimal64 | types.Decimal128 | types.Decimal256 | types.Timestamp | types.Uuid](vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	types.Decimal64 | types.Decimal128 | types.Decimal256 | types.Timestamp | types.Uuid](vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
 	p2 := vector.GenerateFunctionFixedTypeParameter[T](vecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[T](vecs[2])
 
@@ -1631,7 +1648,7 @@ func generalIffFn[T constraints.Integer | constraints.Float | bool | types.Date 
 	mode := CompatibilityModeFromProcess(proc)
 	conditionIsBin := result.ArgumentIsBin(0)
 	for i := uint64(0); i < uint64(length); i++ {
-		truth, err := IffConditionTruthyAt(vecs[0], i, conditionIsBin, mode)
+		truth, err := iffTruthAt(rows, vecs[0], i, conditionIsBin, mode)
 		if err != nil {
 			return err
 		}
@@ -1648,7 +1665,7 @@ func generalIffFn[T constraints.Integer | constraints.Float | bool | types.Date 
 	return nil
 }
 
-func strIffFn(vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+func strIffFn(vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
 	p2 := vector.GenerateFunctionStrParameter(vecs[1])
 	p3 := vector.GenerateFunctionStrParameter(vecs[2])
 
@@ -1656,7 +1673,7 @@ func strIffFn(vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	mode := CompatibilityModeFromProcess(proc)
 	conditionIsBin := result.ArgumentIsBin(0)
 	for i := uint64(0); i < uint64(length); i++ {
-		truth, err := IffConditionTruthyAt(vecs[0], i, conditionIsBin, mode)
+		truth, err := iffTruthAt(rows, vecs[0], i, conditionIsBin, mode)
 		if err != nil {
 			return err
 		}
@@ -1672,7 +1689,6 @@ func strIffFn(vecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	}
 	return nil
 }
-
 func operatorUnaryPlus[T constraints.Integer | constraints.Float | types.Decimal64 | types.Decimal128 | types.Decimal256](parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	rs := vector.MustFunctionResult[T](result)

@@ -226,6 +226,11 @@ type WarningDiagnosticAppender interface {
 	AppendWarningDiagnostic(code uint16, msg string)
 }
 
+// NoteDiagnosticAppender retains the SQL diagnostic level for statement notes.
+type NoteDiagnosticAppender interface {
+	AppendNoteDiagnostic(code uint16, msg string)
+}
+
 // WarningDiagnosticCountAppender adds warnings which have no retained record.
 // The caller passes only the unrepresented part of a batch, so a sink that
 // implements both this interface and WarningDiagnosticAppender can preserve

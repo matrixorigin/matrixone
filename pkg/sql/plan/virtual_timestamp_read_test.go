@@ -218,6 +218,26 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	require.Equal(t, lastLevel+1, projectCount)
 	require.Less(t, exprNodes, 2000)
 
+	t.Run("ordered primary key update retains duplicate check", func(t *testing.T) {
+		compiler.isDml = true
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "update legacydag set id=id+10, val=val+1 order by id", 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		update, err := BuildPlan(compiler, stmt, false, nil)
+		require.NoError(t, err)
+		for _, node := range update.GetQuery().Nodes {
+			if node == nil || !node.FilterIsBarrier {
+				continue
+			}
+			for _, expr := range node.FilterList {
+				if exprContainsFunc(expr, "assert") {
+					return
+				}
+			}
+		}
+		t.Fatal("ordered primary key update must retain the duplicate-key assertion")
+	})
+
 	// The index stores the writer-time key. A staged reader-time value must
 	// never replace the physical OLD key used to find and maintain its row.
 	const indexTableName = "__mo_index_legacydag_g0"

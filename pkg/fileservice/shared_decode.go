@@ -454,10 +454,8 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // This is only an admission hint. Used cache data may be evicted, but pending
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
-	m.capacityMu.Lock()
 	capacity := m.cache.Capacity()
 	available := capacity - m.reservedBytes.Load()
-	m.capacityMu.Unlock()
 	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
 		return false
 	}
@@ -469,10 +467,29 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 	if d == nil || d.cache == nil {
 		return false
 	}
-	if d.cache.Contains(d.pathForFile(path)) {
+	if len(vector.Entries) == 1 && d.cache.Contains(d.pathForIOEntry(path, vector.Entries[0])) {
 		return true
 	}
-	return len(vector.Entries) == 1 && d.cache.Contains(d.pathForIOEntry(path, vector.Entries[0]))
+	key := d.objectKey(path)
+	for _, e := range vector.Entries {
+		if e.Size <= 0 {
+			return false
+		}
+		if _, ok := d.ranges.containing(key, e.Offset, e.Size, nil); !ok {
+			return false
+		}
+	}
+	return len(vector.Entries) > 0
+}
+
+// sharedDecodeIndexFillAvailable reports whether the index-file cache holds the object of
+// an index-object read, which then fills the memory cache as a read of the disk cache does.
+func (s *S3FS) sharedDecodeIndexFillAvailable(vector *IOVector) bool {
+	if !s.indexObjectReadable(vector.Policy) {
+		return false
+	}
+	_, ok := s.indexObjectCached(vector.FilePath)
+	return ok
 }
 
 // prepareSharedDecode is called only after a memory-cache miss. The wrapper
@@ -528,12 +545,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
 	var fill *decodedFillTicket
 	fillAttempted := false
-	if coordinateFill && !vector.Policy.Any(SkipDiskCacheReads) &&
-		sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
+	if coordinateFill && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
+		s.sharedDecodeIndexFillAvailable(vector)) {
 		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		if vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(entry.CachedDataSize) {
-			mayStart = false
-		}
 		fill, err = s.decodedReads.acquireFill(key, mayStart)
 		fillAttempted = mayStart || fill != nil
 		if err != nil {

@@ -345,12 +345,15 @@ func prepareTableDumpRestoredExpressions(target *plan.TableDef, payload []byte, 
 }
 
 func tableDumpLegacyTextCollation(source, target plan.Type) bool {
-	switch types.T(source.Id) {
-	case types.T_char, types.T_varchar, types.T_text:
-		return source.Charset == uint32(types.CharsetLegacy) && target.Charset == uint32(types.CharsetUTF8MB4Bin)
-	default:
-		return false
-	}
+	return isTableDumpTextType(source) &&
+		source.Charset == uint32(types.CharsetLegacy) && target.Charset == uint32(types.CharsetUTF8MB4Bin)
+}
+
+// isTableDumpTextType reports whether typ is a CHAR, VARCHAR or TEXT column,
+// a RuneX column included (it stands for a CHAR(N) / VARCHAR(N)).
+func isTableDumpTextType(typ plan.Type) bool {
+	id := types.T(typ.Id)
+	return id == types.T_char || id == types.T_varchar || id == types.T_text || id.IsRune()
 }
 
 func sameTableDumpValueType(a, b plan.Type) bool {

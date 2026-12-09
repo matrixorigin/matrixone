@@ -2068,6 +2068,49 @@ func findRegexpCacheHashCollision(t *testing.T, cache map[regexpCacheKey]*regexp
 	return ""
 }
 
+type likeSubjectReader struct {
+	vector.FunctionParameterWrapper[types.Varlena]
+	reads int
+}
+
+func (r *likeSubjectReader) GetStrValue(row uint64) ([]byte, bool) {
+	r.reads++
+	return r.FunctionParameterWrapper.GetStrValue(row)
+}
+
+func Test_BuiltIn_LikeRepeatedPercentSkipsSubject(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	strType := types.T_varchar.ToType()
+	subjects := vector.NewVec(strType, proc.Mp())
+	defer subjects.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytesList(subjects, [][]byte{nil, []byte("é中\n"), nil}, []bool{false, false, true}, proc.Mp()))
+
+	for _, pattern := range []string{"%%", "%%%"} {
+		t.Run(pattern, func(t *testing.T) {
+			length := subjects.Length()
+			pat, err := vector.NewConstBytes(strType, []byte(pattern), length, proc.Mp())
+			require.NoError(t, err)
+			defer pat.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(length))
+			reader := &likeSubjectReader{FunctionParameterWrapper: vector.GenerateFunctionStrParameter(subjects)}
+
+			handled, err := optimizeRuleForLike(proc.Ctx, reader, vector.GenerateFunctionStrParameter(pat), vector.MustFunctionResult[bool](result), length, likeFoldGeneralCI)
+			require.NoError(t, err)
+			require.True(t, handled, "all-percent pattern must use the vector fast path")
+			require.Zero(t, reader.reads, "match-all must skip the subject bytes")
+			require.Equal(t, length, result.ResultLength())
+			values := result.GetResultVector()
+			require.True(t, vector.GetFixedAtNoTypeCheck[bool](values, 0))
+			require.True(t, vector.GetFixedAtNoTypeCheck[bool](values, 1))
+			require.False(t, values.IsNull(0))
+			require.False(t, values.IsNull(1))
+			require.True(t, values.IsNull(2))
+		})
+	}
+}
+
 func Test_BuiltIn_LikeUTF8Underscore(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
@@ -3199,18 +3242,20 @@ func Test_BuiltIn_UnicodeLikeResourceLimit(t *testing.T) {
 // Test_BuiltIn_LikeAllocationMeasurement records the representative
 // per-row allocations of the ci LIKE paths on constant patterns (the
 // independent r4 design review's P3 action): constant-pattern preparation
-// is cached per batch, and each row allocates O(subject length) storage —
-// the general_ci path's folded subject buffer and the unicode_ci path's
-// per-character subject weight slices. Informational: the figures back the
-// hot-path-cost contract in the design and carry no fixed byte bound.
+// is cached per batch. The general_ci path folds every row of a batch into
+// one buffer, so a row allocates nothing once the buffer has grown; the
+// unicode_ci path allocates per-character subject weight slices, an
+// informational figure with no fixed byte bound.
 func Test_BuiltIn_LikeAllocationMeasurement(t *testing.T) {
-	subject := []byte("Die Strassenfestlichkeit")
-	asciiAllocs := testing.AllocsPerRun(200, func() {
-		if got := generalCILikeFold(subject); len(got) != len(subject) {
-			t.Fatalf("ASCII general_ci fold length drifted: %d", len(got))
+	subject := []byte("Die Straßenfestlichkeit")
+	foldRow := likeRowFolder(likeFoldGeneralCI)
+	foldRow(subject)
+	foldAllocs := testing.AllocsPerRun(200, func() {
+		if got := foldRow(subject); string(got) != "DIE STRASENFESTLICHKEIT" {
+			t.Fatalf("general_ci fold drifted: %q", got)
 		}
 	})
-	t.Logf("general_ci LIKE subject fold: %.1f allocations/row for a %d-byte subject", asciiAllocs, len(subject))
+	require.Zero(t, foldAllocs, "a general_ci LIKE row fold must reuse the batch buffer")
 	unicodeSubject := []byte("Die Straßenfeste")
 	matchFn := unicodeLikeMatchFn(context.Background(), true, '\\', true)
 	if _, err := matchFn(unicodeSubject, []byte("%straßen%fest_")); err != nil {

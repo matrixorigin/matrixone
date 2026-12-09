@@ -4546,5 +4546,49 @@ except Exception:
         self.assertEqual((2, 2, 2), state.sequences())
 
 
+    def test_activation_observes_initialized_state(self):
+        observed = []
+        original_activate = worker.RoutineFlightServer._activate_flight_server
+
+        def checked_activate(server, location):
+            action = flight.Action(
+                "GetPythonCapabilities",
+                json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
+            )
+            results = list(server.do_action(None, action))
+            observed.append(json.loads(bytes(results[0].body)))
+            original_activate(server, location)
+
+        with mock.patch.object(
+            worker.RoutineFlightServer, "_activate_flight_server", checked_activate
+        ):
+            server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        try:
+            self.assertEqual(1, len(observed))
+            self.assertEqual(worker.PROTOCOL_VERSION, observed[0]["protocol_version"])
+            self.assertEqual(1, observed[0]["lease_epoch"])
+        finally:
+            server.shutdown()
+
+    def test_real_flight_action_after_construction(self):
+        server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        client = flight.FlightClient(("127.0.0.1", server.port))
+        serve_thread = threading.Thread(target=server.serve, daemon=True)
+        serve_thread.start()
+        try:
+            action = flight.Action(
+                "GetPythonCapabilities",
+                json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
+            )
+            results = list(client.do_action(action))
+            self.assertEqual(1, len(results))
+            response = json.loads(bytes(results[0].body))
+            self.assertEqual(worker.PROTOCOL_VERSION, response["protocol_version"])
+        finally:
+            client.close()
+            server.shutdown()
+            serve_thread.join(5)
+
+
 if __name__ == "__main__":
     unittest.main()

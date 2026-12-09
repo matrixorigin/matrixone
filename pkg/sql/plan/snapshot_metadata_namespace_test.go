@@ -56,8 +56,9 @@ func TestSnapshotMetadataNamespace(t *testing.T) {
 				if tc.wantAdapt {
 					require.Contains(t, got, "WHERE tbl.account_id = 17 AND (current_account_id() = 0")
 				} else {
-					require.Equal(t, sysview.InformationSchemaColumnsDDL, got)
+					require.Equal(t, subscriptionViewCandidateSQL(sysview.InformationSchemaColumnsDDL), got)
 				}
+				require.Contains(t, got, "mo_subscription_view_columns(mt.reldatabase, mt.relname, mt.publisher_account_id, mt.rel_id)")
 			}
 			require.Same(t, original, compiler.GetContext())
 			require.Equal(t, before, snapshot)

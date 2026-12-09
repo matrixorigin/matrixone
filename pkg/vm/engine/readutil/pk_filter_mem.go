@@ -360,6 +360,14 @@ func encodeMemSortKeySpecs(
 				ubVal = types.DecodeUuid(basePKFilter.UB)
 			}
 		default:
+			if basePKFilter.Oid.IsRune() {
+				// packed as its UTF-8 text (see EncodePrimaryKey)
+				lbVal = types.AppendRawRuneUTF8(nil, basePKFilter.LB)
+				if len(basePKFilter.UB) > 0 {
+					ubVal = types.AppendRawRuneUTF8(nil, basePKFilter.UB)
+				}
+				break
+			}
 			logutil.Warn("encodeMemSortKeySpecs skipped data type",
 				zap.Int("expr op", basePKFilter.Op),
 				zap.String("data type", basePKFilter.Oid.String()))

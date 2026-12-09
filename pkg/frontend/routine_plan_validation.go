@@ -235,7 +235,7 @@ func validateRoutinePlanDependencies(ctx context.Context, ses FeSession, p *plan
 	if snapshot != nil && snapshot.TS != nil {
 		for _, table := range []string{"mo_user_defined_function", "mo_database", "mo_function_revisions"} {
 			name := "mo_catalog." + table
-			query = strings.ReplaceAll(query, name+" ", fmt.Sprintf("%s {MO_TS = %d} ", name, snapshot.TS.PhysicalTime))
+			query = strings.ReplaceAll(query, name+" ", name+moTimestampSQL(*snapshot.TS)+" ")
 		}
 	}
 	if err = bh.Exec(ctx, query); err != nil {

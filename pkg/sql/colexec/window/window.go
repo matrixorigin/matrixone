@@ -3141,7 +3141,9 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 		ctr.os = nil
 	}
 
-	if err := bat.Permute(ctr.sels, vecMP); err != nil {
+	var scratch vector.PermutationScratch
+	defer scratch.Free()
+	if err := bat.PermuteWithPoolScratch(ctr.sels, vecMP, &scratch); err != nil {
 		return false, err
 	}
 
@@ -3149,7 +3151,7 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 	for k := idx; k < len(ctr.aggVecs); k++ {
 		for v := range ctr.aggVecs[k].Vec {
 			if ctr.aggVecs[k].Vec[v] != nil && !ctr.aggVecs[k].Vec[v].IsConst() {
-				if err := ctr.aggVecs[k].Vec[v].Permute(ctr.sels, vecMP); err != nil {
+				if err := scratch.Permute(ctr.aggVecs[k].Vec[v], ctr.sels, vecMP); err != nil {
 					return false, err
 				}
 			}
@@ -3158,7 +3160,7 @@ func (ctr *container) processOrder(idx int, ap *Window, bat *batch.Batch, proc *
 
 	t := len(ctr.orderVecs) - 1
 	if len(ctr.orderVecs[t].Vec) > 0 {
-		if err := ctr.orderVecs[t].Vec[0].Permute(ctr.sels, vecMP); err != nil {
+		if err := scratch.Permute(ctr.orderVecs[t].Vec[0], ctr.sels, vecMP); err != nil {
 			return false, err
 		}
 	}

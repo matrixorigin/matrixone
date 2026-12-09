@@ -471,4 +471,12 @@ select count(*) as rounding_between_force from t10 force index(idx_price_owner) 
 select count(*) as rounding_between_ignore from t10 ignore index(idx_price_owner) where price between 10.255000 and 15.755000;
 
 -- Cleanup
+-- A union of two open intervals on a unique BIGINT key keeps the exact SQL
+-- result, including excluded endpoints and NULL, with and without index access.
+drop table if exists t12;
+create table t12 (id int primary key, k bigint, unique key uk_k(k));
+insert into t12 values (1,9),(2,10),(3,11),(4,19),(5,20),(6,21),(7,29),(8,30),(9,null);
+select id from t12 force index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+select id from t12 ignore index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+
 drop database d1;
