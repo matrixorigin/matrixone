@@ -10,7 +10,7 @@ jobs:
   controller:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'c1688dc62067bcd68b780a1c60154ce77d18a2c7'
+      github.run_attempt == 1 && github.event.before == '3cafd42a489cf4b61fc0a59c2cacb6054e3967cf'
     strategy:
       fail-fast: false
       max-parallel: 3
