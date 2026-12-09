@@ -75,14 +75,10 @@ jobs:
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
       fromJSON(inputs.ticket).isolated == true && fromJSON(inputs.ticket).shared == true &&
       fromJSON(inputs.ticket).kind == 'coverage'
-    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
+    uses: matrixorigin/CI/.github/workflows/isolated-startup-gate.yaml@6b781eaed9f8c319abca9623ceea7920219035dd
     with:
-      group: ${{ fromJSON(inputs.ticket).group }}
-      source: matrixorigin/matrixone
-      head: ${{ github.sha }}
       runner_label: ${{ fromJSON(inputs.ticket).label }}
       ticket: ${{ inputs.ticket }}
-      startup_only: true
   shared-race:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
