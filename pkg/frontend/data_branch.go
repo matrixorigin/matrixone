@@ -3150,8 +3150,12 @@ func decideCollectRange(
 	}
 
 	lcaIdent := tables.resolvedLCAIdentity(ctx, ses)
+	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
 	resolveEndpoint := func(ident branchIdentity, rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
-		if !dagInfo.hasLCA() && len(path) == 1 {
+		// An explicit transaction can resolve its own uncommitted catalog
+		// writes. Preserve the committed-endpoint check before collecting
+		// changes, which only sees committed rows.
+		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
 			return types.TS{}, nil
 		}
 		// At an endpoint snapshot a checkpoint may only retain an ALTER's
