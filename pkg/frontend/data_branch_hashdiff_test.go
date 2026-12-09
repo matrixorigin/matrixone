@@ -1076,6 +1076,10 @@ func (h *closeTrackingBranchHashmap) GetByVectors(_ []*vector.Vector) ([]databra
 	return nil, nil
 }
 
+func (h *closeTrackingBranchHashmap) GetByVectorsWithContext(_ context.Context, _ []*vector.Vector) ([]databranchutils.GetResult, error) {
+	return nil, nil
+}
+
 func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ []byte) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
