@@ -40,6 +40,7 @@ import (
 	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -101,6 +102,7 @@ type analyzeColumnState struct {
 	column       *plan.ColDef
 	tableVersion uint32
 	name         string
+	seqnum       uint16
 	typ          types.Type
 	ndv          *analyzestats.NDVAccumulator
 	sampleNulls  uint64
@@ -243,9 +245,10 @@ func (tbl *txnTable) AnalyzeTable(
 				ndv = analyzestats.NewFullScanNDVAccumulator()
 			}
 			states[i] = analyzeColumnState{
-				name: column.Name,
-				typ:  types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
-				ndv:  ndv,
+				name:   column.Name,
+				seqnum: uint16(column.Seqnum),
+				typ:    types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
+				ndv:    ndv,
 			}
 			if stringSlots > 0 && !column.Typ.PadSpace && analyzestats.SupportsByteRange(types.NewWithCharset(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale, uint8(column.Typ.Charset))) {
 				states[i].distribution = analyzestats.NewByteRangeSampler(stringSlots)
@@ -354,7 +357,7 @@ func analyzeScanReadContext(ctx context.Context, tableDef *plan.TableDef, column
 		}
 	}
 	// ColumnPrefetch may fetch unselected blocks of an object's column.
-	// Preserve caller cache restrictions while disabling speculative reads.
+	// The collector prefetches only its selected extents instead.
 	policy := fileservice.GetFileServicePolicy(ctx) &^ fileservice.ColumnPrefetch
 	return fileservice.WithFileServicePolicy(ctx, policy|fileservice.ExactColumnsRead)
 }
@@ -710,7 +713,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		}
 		p := &parts[i]
 		typ := states[0].typ
-		p.s = []analyzeColumnState{{name: states[0].name, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
+		p.s = []analyzeColumnState{{name: states[0].name, seqnum: states[0].seqnum, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
 		shard := data.DataSlice(lo, hi)
 		memo := analyzeDecisionShard(decisions, lo, hi)
 		g.Go(func() error {
@@ -764,7 +767,16 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 
 	data := batch.NewWithTypes(attrTypes, proc.Mp())
 	defer data.Clean(proc.Mp())
+	fs := tbl.getTxn().engine.fs
+	var prefetch fileservice.PrefetchScan
+	defer prefetch.End()
+	policy := fileservice.GetFileServicePolicy(ctx)
+	prefetcher, canPrefetch := fs.(fileservice.ObjectPrefetcher)
+	canPrefetch = canPrefetch && policy.Any(fileservice.ExactRead) && policy.SkipsFullFilePreloads() && !policy.Any(fileservice.SkipDiskCache)
 	for rangeIndex := range selected {
+		if canPrefetch && rangeIndex%readutil.BatchPrefetchSize == 0 {
+			prefetchAnalyzeBlocks(ctx, fs, prefetcher, &prefetch, selected[rangeIndex:min(rangeIndex+readutil.BatchPrefetchSize, len(selected))], states)
+		}
 		descriptor := &selected[rangeIndex]
 		var cache *analyzeRowDecisions
 		if rangeIndex < len(decisions) && !descriptor.block.IsMemBlk() {

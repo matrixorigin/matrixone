@@ -287,6 +287,42 @@ func TestAnalyzeScanReadContextUsesExactRangesForSparseSelection(t *testing.T) {
 	}
 }
 
+func TestAnalyzePrefetchOnlySelectedBlockColumns(t *testing.T) {
+	// Reuse a real legacy-format object with three blocks and two columns.
+	// Its object-level column extents are absent, but block extents are valid.
+	ls, fs, stats := newColumnPrefetchSource(t, false)
+	ctx := t.Context()
+	defer fs.Close(ctx)
+	selected := []analyzeSelectedRange{{}, {block: *ls.rangeSlice.Get(0)}, {block: *ls.rangeSlice.Get(2)}}
+	states := []analyzeColumnState{{seqnum: 0}, {seqnum: 7}} // absent evolved column
+	var scan fileservice.PrefetchScan
+	defer scan.End()
+	prefetchAnalyzeBlocks(ctx, fs, fs, &scan, selected, states)
+	reqs := fs.requests()
+	require.Len(t, reqs, 1, "one prefetch descriptor for the object")
+	require.Equal(t, stats.ObjectName().String(), reqs[0].FilePath)
+	require.Same(t, &scan, reqs[0].Scan)
+	require.Equal(t, 2, reqs[0].Reads)
+	require.Equal(t, 3, reqs[0].Blocks)
+	loc := selected[1].block.MetaLocation()
+	meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+	require.NoError(t, err)
+	data := meta.MustDataMeta()
+	want := make([]fileservice.PrefetchRange, 0, 2)
+	var size int64
+	for _, block := range []uint32{0, 2} {
+		ext := data.GetBlockMeta(block).ColumnMeta(0).Location()
+		want = append(want, fileservice.PrefetchRange{Offset: int64(ext.Offset()), Size: int64(ext.Length())})
+		size += int64(ext.Length())
+	}
+	require.Equal(t, want, reqs[0].Ranges)
+	require.Equal(t, size, reqs[0].Size)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	prefetchAnalyzeBlocks(cancelled, fs, fs, &scan, selected, states)
+	require.Len(t, fs.requests(), 1, "no work after cancellation")
+}
+
 func TestFinalizeAnalyzeColumnsUsesVisiblePopulationBounds(t *testing.T) {
 	accumulator := analyzestats.NewNDVAccumulator(16)
 	require.NoError(t, accumulator.BeginIncidenceBlock())
