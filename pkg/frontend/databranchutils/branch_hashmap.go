@@ -65,8 +65,8 @@ type BranchHashmap interface {
 	// PopByVectorsStream removes rows like PopByVectors but streams each matched
 	// row to the callback. The callback receives the original key row index plus
 	// the encoded key/value; the slices are detached copies and safe to keep.
-	// The returned integer counts removed rows.
-	PopByVectorsStream(keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error)
+	// The returned integer counts rows already removed, including on cancellation.
+	PopByVectorsStream(ctx context.Context, keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error)
 	// PopByEncodedKey removes rows using a pre-encoded key such as one obtained
 	// from ForEachShardParallel. It mirrors PopByVectors semantics.
 	PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error)
@@ -601,7 +601,10 @@ func (bh *branchHashmap) PopByVectors(keyVecs []*vector.Vector, removeAll bool) 
 	return bh.lookupByVectors(keyVecs, &removeAll)
 }
 
-func (bh *branchHashmap) PopByVectorsStream(keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error) {
+func (bh *branchHashmap) PopByVectorsStream(ctx context.Context, keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if len(keyVecs) == 0 {
 		return 0, nil
 	}
@@ -643,6 +646,9 @@ func (bh *branchHashmap) PopByVectorsStream(keyVecs []*vector.Vector, removeAll 
 	defer bh.putPacker(packer)
 	probesByShard := make(map[*hashShard][]*keyProbe, shardCount)
 	for idx := 0; idx < rowCount; idx++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		packer.Reset()
 		if err := encodeRow(packer, keyVecs, keyIndexes, idx); err != nil {
 			return 0, err
@@ -661,7 +667,7 @@ func (bh *branchHashmap) PopByVectorsStream(keyVecs []*vector.Vector, removeAll 
 		}
 		probesByShard[shard] = append(probesByShard[shard], probe)
 	}
-	return bh.popProbesStream(context.Background(), probesByShard, removeAll, fn)
+	return bh.popProbesStream(ctx, probesByShard, removeAll, fn)
 }
 
 func newEncodedProbes(keys [][]byte) []keyProbe {
@@ -734,7 +740,7 @@ func (bh *branchHashmap) popProbesStream(
 			return totalRemoved, err
 		}
 	}
-	return totalRemoved, nil
+	return totalRemoved, ctx.Err()
 }
 
 func (hs *hashShard) popProbesStreamLocked(
@@ -3081,7 +3087,7 @@ type spillScanBuffer struct {
 }
 
 func (ss *spillStore) forEachEntry(bucketID uint32, scan *spillScanBuffer, fn func(key []byte, value []byte) error) error {
-	return ss.scanBucket(bucketID, scanReasonForEach, scan, func(_ uint64, key []byte, value []byte, _ uint64) (bool, error) {
+	return ss.scanBucket(context.Background(), bucketID, scanReasonForEach, scan, func(_ uint64, key []byte, value []byte, _ uint64) (bool, error) {
 		return false, fn(key, value)
 	})
 }
@@ -3096,7 +3102,7 @@ func (ss *spillStore) collect(bucketID uint32, hash uint64, key []byte, dst *[][
 	}
 	ss.stats.recordProbe(reason, 1, 1)
 	var scan spillScanBuffer
-	return ss.scanBucket(bucketID, reason, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+	return ss.scanBucket(context.Background(), bucketID, reason, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
 		if entryHash != hash || !bytes.Equal(entryKey, key) {
 			return false, nil
 		}
@@ -3125,7 +3131,7 @@ func (ss *spillStore) collect(bucketID uint32, hash uint64, key []byte, dst *[][
 	})
 }
 
-func (ss *spillStore) scanBucket(bucketID uint32, reason scanReason, scan *spillScanBuffer, fn func(hash uint64, key []byte, value []byte, rid uint64) (bool, error)) error {
+func (ss *spillStore) scanBucket(ctx context.Context, bucketID uint32, reason scanReason, scan *spillScanBuffer, fn func(hash uint64, key []byte, value []byte, rid uint64) (bool, error)) error {
 	if ss.failed != nil {
 		return ss.failed
 	}
@@ -3155,6 +3161,9 @@ func (ss *spillStore) scanBucket(bucketID uint32, reason scanReason, scan *spill
 		}
 		reader := scan.reader
 		for offset < seg.size {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if _, err := io.ReadFull(reader, header[:]); err != nil {
 				return err
 			}
@@ -3266,7 +3275,7 @@ func visitSpilledRows(
 			groups[probe.keyStr] = append(groups[probe.keyStr], probe.idx)
 		}
 
-		err := shard.spill.scanBucket(bucketID, scanReasonGet, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, _ uint64) (bool, error) {
+		err := shard.spill.scanBucket(ctx, bucketID, scanReasonGet, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, _ uint64) (bool, error) {
 			groups := groupsByHash[entryHash]
 			if groups == nil {
 				return false, nil
@@ -3274,9 +3283,6 @@ func visitSpilledRows(
 			indices := groups[string(entryKey)]
 			if len(indices) == 0 {
 				return false, nil
-			}
-			if err := ctx.Err(); err != nil {
-				return false, err
 			}
 			shard.spill.stats.recordMatch(len(entryValue), false)
 			return false, visit(indices, entryValue)
@@ -3331,7 +3337,7 @@ func collectSpillPop(shard *hashShard, probes []*keyProbe, results []GetResult, 
 			}
 		}
 
-		err := shard.spill.scanBucket(bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+		err := shard.spill.scanBucket(context.Background(), bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
 			groups := groupsByHash[entryHash]
 			if len(groups) == 0 {
 				return false, nil
@@ -3434,7 +3440,7 @@ func collectSpillPopStream(ctx context.Context, shard *hashShard, probes []*keyP
 			}
 		}
 
-		err := shard.spill.scanBucket(bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+		err := shard.spill.scanBucket(ctx, bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
 			groups := groupsByHash[entryHash]
 			if len(groups) == 0 {
 				return false, nil
@@ -3587,7 +3593,7 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consum
 	}
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucketID := uint32(0); bucketID < hs.spill.bucketCount; bucketID++ {
-		err := hs.spill.scanBucket(bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
+		err := hs.spill.scanBucket(context.Background(), bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
 			if err := fn(key, row); err != nil {
 				return false, err
 			}

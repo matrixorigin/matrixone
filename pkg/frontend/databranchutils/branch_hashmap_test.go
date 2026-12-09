@@ -328,6 +328,18 @@ func (f failingSpillFile) Truncate(size int64) error {
 	return f.spillFile.Truncate(size)
 }
 
+type cancellationCheckingSpillFile struct {
+	spillFile
+	ctx context.Context
+}
+
+func (f cancellationCheckingSpillFile) ReadAt(p []byte, offset int64) (int, error) {
+	if f.ctx.Err() != nil {
+		return 0, errors.New("spill read attempted after cancellation")
+	}
+	return f.spillFile.ReadAt(p, offset)
+}
+
 func TestBranchHashmapFailedSpillDoesNotDuplicate(t *testing.T) {
 	var keys [][]byte
 	for i := 0; i < 10000 && len(keys) < 2; i++ {
@@ -405,7 +417,7 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	require.Equal(t, oldSize, info.Size())
 	var keys []string
 	var scan spillScanBuffer
-	require.NoError(t, store.scanBucket(0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
+	require.NoError(t, store.scanBucket(t.Context(), 0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
 		keys = append(keys, string(key))
 		return false, nil
 	}))
@@ -413,7 +425,7 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	store.file = file
 	require.NoError(t, store.appendEntries(0, next))
 	keys = nil
-	require.NoError(t, store.scanBucket(0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
+	require.NoError(t, store.scanBucket(t.Context(), 0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
 		keys = append(keys, string(key))
 		return false, nil
 	}))
@@ -470,7 +482,7 @@ func TestBranchHashmapPoisonedShardDoesNotPartiallyConsume(t *testing.T) {
 		require.Len(t, got.Rows, 1)
 	}
 	checkHealthy()
-	_, err = bh.PopByVectorsStream([]*vector.Vector{probe}, true, nil)
+	_, err = bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, nil)
 	require.ErrorIs(t, err, store.failed)
 	checkHealthy()
 	_, err = bh.Migrate(t.Context(), []int{0}, 2)
@@ -1646,7 +1658,7 @@ func TestBranchHashmapPopByVectorsStreamInMemory(t *testing.T) {
 		callbackCount int
 		removedByIdx  = map[int]int{}
 	)
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(idx int, key []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(idx int, key []byte, row []byte) error {
 		callbackCount++
 		removedByIdx[idx]++
 		require.NotEmpty(t, key)
@@ -1687,7 +1699,7 @@ func TestBranchHashmapPopByVectorsStreamInMemoryCallbackError(t *testing.T) {
 	callbackErr := errors.New("callback failed")
 	callbackCount := 0
 	var deliveredValue string
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
 		callbackCount++
 		tuple, _, err := bh.DecodeRow(row)
 		require.NoError(t, err)
@@ -1737,7 +1749,7 @@ func TestBranchHashmapPopByVectorsStreamSpilled(t *testing.T) {
 	defer probe.Free(mp)
 
 	var callbackCount int
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, key []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, key []byte, row []byte) error {
 		callbackCount++
 		require.NotEmpty(t, key)
 		require.NotEmpty(t, row)
@@ -1751,6 +1763,84 @@ func TestBranchHashmapPopByVectorsStreamSpilled(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, after[0].Exists)
 	require.False(t, after[1].Exists)
+}
+
+func TestBranchHashmapSpillProbeCancelsBeforeUnmatchedRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// Put each row in the same spill bucket. The first match is followed
+	// by a spilled row that matches neither probe.
+	const shardCount = 4
+	var keys []int64
+	var shardID uint64
+	packer := types.NewPacker()
+	defer packer.Close()
+	for key := int64(1); key <= 256 && len(keys) < 4; key++ {
+		packer.Reset()
+		packer.EncodeInt64(key)
+		shard := hashKey(packer.GetBuf()) % shardCount
+		if len(keys) == 0 {
+			shardID = shard
+		}
+		if shard == shardID {
+			keys = append(keys, key)
+		}
+	}
+	require.Len(t, keys, 4)
+
+	spillRoot := t.TempDir()
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(newLimitedAllocator(80)),
+		WithBranchHashmapSpillRoot(spillRoot),
+		WithBranchHashmapShardCount(shardCount),
+		WithBranchHashmapSpillBucketCount(1),
+		WithBranchHashmapSpillSegmentMaxBytes(1),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	value := buildStringVector(t, mp, []string{"force one resident row so the first two rows spill to disk"})
+	defer value.Free(mp)
+	for _, key := range keys[:3] {
+		vec := buildInt64Vector(t, mp, []int64{key})
+		err := bh.PutByVectors([]*vector.Vector{vec, value}, []int{0})
+		vec.Free(mp)
+		require.NoError(t, err)
+	}
+	require.False(t, bh.CanProbeInMemory())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	probe := buildInt64Vector(t, mp, []int64{keys[0], keys[3]})
+	defer probe.Free(mp)
+	store := bh.(*branchHashmap).shards[shardID].spill
+	require.NotNil(t, store)
+	file := store.file
+	store.file = cancellationCheckingSpillFile{spillFile: file, ctx: ctx}
+	removed, err := bh.PopByVectorsStream(ctx, []*vector.Vector{probe}, false, func(index int, _ []byte, row []byte) error {
+		require.Equal(t, 0, index)
+		tuple, _, err := bh.DecodeRow(row)
+		require.NoError(t, err)
+		require.Equal(t, keys[0], tuple[0])
+		cancel()
+		return nil
+	})
+	store.file = file
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, removed)
+
+	left := buildInt64Vector(t, mp, keys[:3])
+	defer left.Free(mp)
+	got, err := bh.GetByVectors([]*vector.Vector{left})
+	require.NoError(t, err)
+	require.False(t, got[0].Exists)
+	require.True(t, got[1].Exists)
+	require.True(t, got[2].Exists)
+	require.NoError(t, bh.Close())
+	entries, err := os.ReadDir(spillRoot)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestBranchHashmapPopByVectorsStreamSpilledCallbackError(t *testing.T) {
@@ -1785,7 +1875,7 @@ func TestBranchHashmapPopByVectorsStreamSpilledCallbackError(t *testing.T) {
 	callbackErr := errors.New("callback failed")
 	callbackCount := 0
 	var deliveredValue string
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
 		callbackCount++
 		tuple, _, err := bh.DecodeRow(row)
 		require.NoError(t, err)

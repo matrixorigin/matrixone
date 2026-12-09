@@ -1697,7 +1697,7 @@ func hashDiffIfHasLCA(
 			matches := tblStuff.retPool.acquireRetBatch(tblStuff, false, ses.proc.Mp())
 			defer tblStuff.retPool.releaseRetBatch(matches, false)
 			pk := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
-			_, err := rows.PopByVectorsStream([]*vector.Vector{pk}, false, func(_ int, _ []byte, row []byte) error {
+			_, err := rows.PopByVectorsStream(ctx, []*vector.Vector{pk}, false, func(_ int, _ []byte, row []byte) error {
 				tuple, _, err := rows.DecodeRow(row)
 				if err != nil {
 					return err
@@ -1986,7 +1986,7 @@ func hashDiffIfHasLCA(
 					err2 = handleTarDeleteAndUpdates(wrapped)
 				}
 
-				if errors.Is(err2, context.Canceled) {
+				if errors.Is(err2, context.Canceled) && ctx.Err() == nil {
 					err2 = nil
 					cancel()
 				}
@@ -2347,7 +2347,7 @@ func findDeleteAndUpdateBat(
 							return err
 						}
 					}
-					if _, err := dataHashmap.PopByVectorsStream([]*vector.Vector{probe}, false, nil); err != nil {
+					if _, err := dataHashmap.PopByVectorsStream(ctx, []*vector.Vector{probe}, false, nil); err != nil {
 						return err
 					}
 					if err := shrinkBatchByRowList(tombBat, skipped, true, ses.proc.Mp()); err != nil {

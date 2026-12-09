@@ -413,7 +413,7 @@ func reconcileDataBranchBaselineRows(
 		}
 	}
 	seen := make([]bool, baseline.RowCount())
-	_, err := data.PopByVectorsStream(keys, false, func(idx int, _ []byte, row []byte) error {
+	_, err := data.PopByVectorsStream(ctx, keys, false, func(idx int, _ []byte, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -554,7 +554,7 @@ func matchDataBranchFakeClearDeletes(
 		keys[i] = wrapped.batch.Vecs[col]
 	}
 	seen := make([]bool, wrapped.batch.RowCount())
-	_, err := rows.PopByVectorsStream(keys, false, func(idx int, _ []byte, row []byte) error {
+	_, err := rows.PopByVectorsStream(ctx, keys, false, func(idx int, _ []byte, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
