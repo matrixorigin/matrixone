@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
@@ -100,4 +101,34 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	_, err = AnalyzeTableDumpBindings(compiler, forged, forged)
 	require.ErrorContains(t, err, "cannot verify bound default expression d",
 		"a forged or mismatched manifest must remain rejected")
+}
+
+// These exact Default/GeneratedCol protobufs were read from mo_columns on
+// a database created by the released v4.2.9 binary and reopened by current
+// main. They predate the binary-literal provenance and folded string-source
+// metadata. An upgraded table can mix them with newly authored magnitude
+// expressions after ALTER; DUMP must accept each authentic complete tree.
+func TestTableDumpReleasedRadixCatalogWire(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	def := tableDumpDDLCreate(t, compiler,
+		"create table t(id int primary key, d decimal(6,4) default (cast(0x41 as decimal(6,4))), g decimal(6,4) as (cast(0x41 as decimal(6,4))) stored, new_d decimal(6,4) default (cast(0x41 as decimal(6,4))))")
+	d, err := hex.DecodeString("0A110A08082010012006280412058A01020841121D2863617374283078343120617320646563696D616C28362C20342929291801")
+	require.NoError(t, err)
+	g, err := hex.DecodeString("0A3B0A0808201001200628043A2F0A0D2081808080D00242046361737412100A06083D1001200112065A0141C80101120C0A0808201001200628045A00121B63617374283078343120617320646563696D616C28362C203429291801")
+	require.NoError(t, err)
+	require.NoError(t, def.Cols[1].Default.Unmarshal(d))
+	require.NoError(t, def.Cols[2].GeneratedCol.Unmarshal(g))
+	before := proto.Clone(def).(*pb.TableDef)
+	sensitive, err := AnalyzeTableDumpBindings(compiler, def, def)
+	require.NoError(t, err)
+	require.True(t, sensitive)
+	require.True(t, proto.Equal(before, def))
+	target := tableDumpDDLCreate(t, compiler,
+		"create table t(id int primary key, d decimal(6,4) default (cast(0x41 as decimal(6,4))), g decimal(6,4) as (cast(0x41 as decimal(6,4))) stored, new_d decimal(6,4) default (cast(0x41 as decimal(6,4))))")
+	_, err = AnalyzeTableDumpBindings(compiler, target, def)
+	require.NoError(t, err)
+	forged := DeepCopyTableDef(def, true)
+	forged.Cols[1].Default.Expr.GetLit().GetDecimal64Val().A = 66
+	_, err = AnalyzeTableDumpBindings(compiler, target, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression d")
 }
