@@ -178,8 +178,8 @@ func preflightTenantViewsForDerivedMode(ctx context.Context, bh BackgroundExec, 
 			return err
 		}
 		pageSQL := fmt.Sprintf(
-			"select rel_id, reldatabase, relname, cast(coalesce(octet_length(viewdef), 0) as unsigned), case when coalesce(octet_length(viewdef), 0) > %d then '' else viewdef end from mo_catalog.mo_tables where account_id = %d and relkind = '%s' and rel_id > %d order by rel_id asc limit %d",
-			viewMetadataActivationMaxDefBytes, accountID, catalog.SystemViewRel, lastRelID, viewMetadataActivationPageSize,
+			"select rel_id, reldatabase, relname, cast(coalesce(octet_length(viewdef), 0) as unsigned) from mo_catalog.mo_tables where account_id = %d and relkind = '%s' and rel_id > %d order by rel_id asc limit %d",
+			accountID, catalog.SystemViewRel, lastRelID, viewMetadataActivationPageSize,
 		)
 		erArray, err := executeSQLInBackgroundSession(ctx, bh, pageSQL)
 		if err != nil {
@@ -210,7 +210,18 @@ func preflightTenantViewsForDerivedMode(ctx context.Context, bh BackgroundExec, 
 			if defBytes > viewMetadataActivationMaxDefBytes {
 				return plan2.ErrViewSchemaLimit
 			}
-			createSQL, err := erArray[0].GetString(ctx, i, 4)
+			defSQL := fmt.Sprintf(
+				"select viewdef from mo_catalog.mo_tables where account_id = %d and rel_id = %d",
+				accountID, relID,
+			)
+			defArray, err := executeSQLInBackgroundSession(ctx, bh, defSQL)
+			if err != nil {
+				return err
+			}
+			if !execResultArrayHasData(defArray) || defArray[0].GetRowCount() == 0 {
+				continue
+			}
+			createSQL, err := defArray[0].GetString(ctx, 0, 0)
 			if err != nil {
 				return err
 			}

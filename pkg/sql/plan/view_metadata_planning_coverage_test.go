@@ -155,6 +155,7 @@ func TestViewSchemaModeProbeAndRequestStatementKinds(t *testing.T) {
 		"select 1",
 		"values row(1)",
 		"insert into t values (1)",
+		"replace into t values (1)",
 		"update t set a = 1",
 		"delete from t",
 		"create view v as select 1",

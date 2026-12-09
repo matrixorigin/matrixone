@@ -1072,6 +1072,27 @@ func preparePlanNeedsRebuild(schemaChanged, modeMismatch, protocolMismatch bool)
 	return schemaChanged || modeMismatch || protocolMismatch
 }
 
+func buildPlanWithViewMetadataSwitch(
+	ctx context.Context,
+	ses FeSession,
+	tcc plan2.CompilerContext,
+	stmt tree.Statement,
+	buildFn func(context.Context, FeSession, plan2.CompilerContext, tree.Statement) (*plan2.Plan, error),
+) (*plan2.Plan, error) {
+	built, err := buildFn(ctx, ses, tcc, stmt)
+	if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
+		if txnCC, ok := tcc.(*TxnCompilerContext); ok && txnCC != nil {
+			metaReq := txnCC.NewViewMetadataRequest(ctx, txnCC.NewViewMetadataAuthorizer(ViewAdmissionSurfaceInfoSchema))
+			defer metaReq.Close()
+			prevTccCtx := txnCC.GetContext()
+			txnCC.SetContext(metaReq.Context())
+			defer txnCC.SetContext(prevTccCtx)
+			return buildFn(metaReq.Context(), ses, tcc, stmt)
+		}
+	}
+	return built, err
+}
+
 func rebuildPreparePlan(
 	execCtx *ExecCtx,
 	executionSes FeSession,
@@ -1108,7 +1129,7 @@ func rebuildPreparePlan(
 		defer compilerCtx.SetContext(currentContext)
 		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
 		defer compilerCtx.SetDatabase(currentDatabase)
-		newPlan, err = buildFn(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt)
+		newPlan, err = buildPlanWithViewMetadataSwitch(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt, buildFn)
 		return err
 	})
 	return newPlan, err

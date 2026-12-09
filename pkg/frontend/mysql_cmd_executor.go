@@ -3227,17 +3227,11 @@ func createPrepareStmtInSession(
 		previousStmt := execCtx.stmt
 		execCtx.stmt = stmt
 		defer func() { execCtx.stmt = previousStmt }()
-		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil)
-		if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
-			if tcc := executionSes.GetTxnCompileCtx(); tcc != nil {
-				metaReq := tcc.NewViewMetadataRequest(execCtx.reqCtx, tcc.NewViewMetadataAuthorizer(ViewAdmissionSurfaceInfoSchema))
-				defer metaReq.Close()
-				prevTccCtx := tcc.GetContext()
-				tcc.SetContext(metaReq.Context())
-				defer tcc.SetContext(prevTccCtx)
-				preparePlan, err = buildPlanWithAuthorization(metaReq.Context(), executionSes, tcc, stmt, nil)
-			}
-		}
+		preparePlan, err = buildPlanWithViewMetadataSwitch(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt,
+			func(buildCtx context.Context, buildSes FeSession, buildCompiler plan2.CompilerContext, buildStmt tree.Statement) (*plan.Plan, error) {
+				return buildPlanWithAuthorization(buildCtx, buildSes, buildCompiler, buildStmt, nil)
+			},
+		)
 		return err
 	})
 	if err != nil {

@@ -16,9 +16,11 @@ package embed
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/stretchr/testify/require"
 )
 
@@ -217,18 +219,96 @@ func TestViewMetadataCrossCNAndExplicitTxnAcceptance(t *testing.T) {
 		require.NoError(t, err)
 
 		// Under Compat (0) on CN0, account version is 0 and queries succeed.
+		var accID uint64
 		var accVer uint64
 		require.NoError(t, sys0.QueryRowContext(ctx,
-			"select view_metadata_version from mo_catalog.mo_account where account_name = ?", account).Scan(&accVer))
+			"select account_id, view_metadata_version from mo_catalog.mo_account where account_name = ?", account).Scan(&accID, &accVer))
 		require.Equal(t, uint64(0), accVer)
 
-		// Activate on CN1; CN0's existing session switches to Derived on the very next statement.
+		// Prepare an INFORMATION_SCHEMA.COLUMNS handle while still in Compat (0)
+		// to verify execute-time rebuild after activation switches to Derived (1).
+		compatConn, err := tenant0.Conn(ctx)
+		require.NoError(t, err)
+		defer compatConn.Close()
+		_, err = compatConn.ExecContext(ctx, "set @compat_db = 'app'")
+		require.NoError(t, err)
+		_, err = compatConn.ExecContext(ctx, "set @compat_tbl = 'v'")
+		require.NoError(t, err)
+		_, err = compatConn.ExecContext(ctx, "set @compat_col = 'b'")
+		require.NoError(t, err)
+		_, err = compatConn.ExecContext(ctx, "prepare s_compat_is from 'select column_type from information_schema.columns where table_schema = ? and table_name = ? and column_name = ?'")
+		require.NoError(t, err)
+		defer func() { _, _ = compatConn.ExecContext(context.Background(), "deallocate prepare s_compat_is") }()
+
+		// S5/V09: Hold an in-flight CN0 statement after it freezes its Compat
+		// authorization snapshot, commit activation on CN1, then verify the
+		// in-flight statement finishes in Compat while the next CN0 statement
+		// immediately chooses Derived.
+		enteredCompat := make(chan struct{})
+		releaseCompat := make(chan struct{})
+		var pauseOnce sync.Once
+		var modeMu sync.Mutex
+		var observedModes []frontend.ViewMetadataMode
+		restoreHook := frontend.SetViewMetadataModeFreezeHookForTest(func(hookCtx context.Context, accountID uint32, mode frontend.ViewMetadataMode) {
+			if accountID != uint32(accID) {
+				return
+			}
+			modeMu.Lock()
+			observedModes = append(observedModes, mode)
+			modeMu.Unlock()
+			if mode == frontend.ViewMetadataModeCompat {
+				pauseOnce.Do(func() {
+					close(enteredCompat)
+					select {
+					case <-releaseCompat:
+					case <-hookCtx.Done():
+					}
+				})
+			}
+		})
+		defer restoreHook()
+
+		var inFlightColType string
+		var inFlightErr error
+		inFlightDone := make(chan struct{})
+		go func() {
+			defer close(inFlightDone)
+			inFlightErr = tenant0.QueryRowContext(ctx,
+				"select column_type from information_schema.columns where table_schema='app' and table_name='v' and column_name='b'").Scan(&inFlightColType)
+		}()
+
+		select {
+		case <-enteredCompat:
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for in-flight statement to freeze Compat mode")
+		}
+
+		// Activate on CN1 while CN0's in-flight statement is held.
 		_, err = sys1.ExecContext(ctx, "alter account "+account+" set view_metadata = 'DERIVED'")
 		require.NoError(t, err)
 
 		require.NoError(t, sys0.QueryRowContext(ctx,
 			"select view_metadata_version from mo_catalog.mo_account where account_name = ?", account).Scan(&accVer))
 		require.Equal(t, uint64(1), accVer)
+
+		close(releaseCompat)
+		<-inFlightDone
+		require.NoError(t, inFlightErr)
+		require.Equal(t, "varchar(30)", inFlightColType)
+
+		// Verify CN0 immediately selects Derived on the next statement and
+		// Compat-prepared handle rebuilds cleanly under Derived on EXECUTE.
+		var rebuiltColType string
+		require.NoError(t, compatConn.QueryRowContext(ctx, "execute s_compat_is using @compat_db, @compat_tbl, @compat_col").Scan(&rebuiltColType))
+		require.Equal(t, "varchar(30)", rebuiltColType)
+
+		modeMu.Lock()
+		gotModes := append([]frontend.ViewMetadataMode(nil), observedModes...)
+		modeMu.Unlock()
+		require.Contains(t, gotModes, frontend.ViewMetadataModeCompat)
+		require.Contains(t, gotModes, frontend.ViewMetadataModeDerived)
+		require.Equal(t, frontend.ViewMetadataModeCompat, gotModes[0])
+		require.Equal(t, frontend.ViewMetadataModeDerived, gotModes[len(gotModes)-1])
 
 		// Verify CN0 immediately uses the Derived S3/S4 pipeline (I_S.COLUMNS, DESC, CTAS reflect varchar(30)).
 		var colType string
@@ -468,12 +548,20 @@ func TestViewMetadataPreparedISAndDMLAndUncommittedShowAcceptance(t *testing.T) 
 		_, err = conn.ExecContext(ctx, "deallocate prepare s_ins")
 		require.NoError(t, err)
 
-		// 3. Explicit transaction CREATE VIEW followed by DESC before COMMIT.
+		// 2b. REPLACE INTO ... SELECT FROM view in DERIVED mode.
+		_, err = conn.ExecContext(ctx, "replace into app.sink select a, b from app.v where a = 1")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from app.sink").Scan(&sinkCount))
+		require.Equal(t, 2, sinkCount)
+
+		// 3. Explicit transaction CREATE VIEW followed by DESC before COMMIT (including empty schema).
+		_, err = conn.ExecContext(ctx, "create database empty_app")
+		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "begin")
 		require.NoError(t, err)
-		_, err = conn.ExecContext(ctx, "create view app.v_uncommitted as select a, b from app.t")
+		_, err = conn.ExecContext(ctx, "create view empty_app.v_uncommitted as select a, b from app.t")
 		require.NoError(t, err)
-		descRows, err := conn.QueryContext(ctx, "desc app.v_uncommitted")
+		descRows, err := conn.QueryContext(ctx, "desc empty_app.v_uncommitted")
 		require.NoError(t, err)
 		defer descRows.Close()
 		var descCols []string

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -170,8 +171,28 @@ func (e *authorizationEpoch) ViewMetadataMode(ctx context.Context) (ViewMetadata
 			e.viewModePending = nil
 		}
 		e.mu.Unlock()
+		if err == nil {
+			if hookPtr := viewMetadataModeFreezeHook.Load(); hookPtr != nil && *hookPtr != nil {
+				(*hookPtr)(ctx, e.identity.account, mode)
+			}
+		}
 		return mode, err
 	}
+}
+
+type ViewMetadataModeFreezeHook func(ctx context.Context, accountID uint32, mode ViewMetadataMode)
+
+var viewMetadataModeFreezeHook atomic.Pointer[ViewMetadataModeFreezeHook]
+
+// SetViewMetadataModeFreezeHookForTest installs a test-only callback invoked
+// right after an authorizationEpoch freezes a ViewMetadataMode.
+func SetViewMetadataModeFreezeHookForTest(hook ViewMetadataModeFreezeHook) func() {
+	if hook == nil {
+		prev := viewMetadataModeFreezeHook.Swap(nil)
+		return func() { viewMetadataModeFreezeHook.Store(prev) }
+	}
+	prev := viewMetadataModeFreezeHook.Swap(&hook)
+	return func() { viewMetadataModeFreezeHook.Store(prev) }
 }
 
 func (e *authorizationEpoch) loadViewMetadataMode(ctx context.Context) (_ ViewMetadataMode, retErr error) {

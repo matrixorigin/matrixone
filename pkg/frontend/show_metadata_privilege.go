@@ -364,3 +364,63 @@ func subscriptionCoversTable(sub *plan.SubscriptionMeta, table string) bool {
 	}
 	return false
 }
+
+func verifyUncommittedLocalRelationInAuthSnapshot(ctx context.Context, ses *Session, database, table string) (allowed bool, retErr error) {
+	if ses == nil || database == "" || table == "" {
+		return false, nil
+	}
+	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
+	if optErr != nil {
+		return false, optErr
+	}
+	bh := ses.GetBackgroundExec(ctx, readOption)
+	defer bh.Close()
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		return false, err
+	}
+	defer func() { retErr = finishTxn(ctx, bh, retErr) }()
+
+	dbLiteral := escapeSQLString(database)
+	tblLiteral := escapeSQLString(table)
+	committedSQL := fmt.Sprintf(
+		"SELECT 1 FROM mo_catalog.mo_tables WHERE account_id = current_account_id() AND reldatabase = %s AND relname = %s LIMIT 1",
+		dbLiteral, tblLiteral,
+	)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, committedSQL); err != nil {
+		return false, err
+	}
+	committedRes, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	if execResultArrayHasData(committedRes) {
+		// Already committed in domain A: visibility denial came from revoked privileges, not an uncommitted object.
+		return false, nil
+	}
+
+	if tenant := ses.GetTenantInfo(); tenant != nil && tenant.IsAdminRole() {
+		return true, nil
+	}
+
+	protocol := currentProtocolVersion(ses.GetProc())
+	activeRolesSQL := "SELECT role_id FROM mo_current_roles() role_closure"
+	if protocol < defines.MORPCVersion41 {
+		activeRolesSQL = "SELECT current_role_id() UNION SELECT rg.granted_id FROM mo_catalog.mo_role_grant rg WHERE rg.grantee_id = current_role_id()"
+	}
+	privSQL := fmt.Sprintf(
+		"WITH __mo_active_roles(role_id) AS (%s) "+
+			"SELECT 1 FROM mo_catalog.mo_role_privs p JOIN __mo_active_roles ar ON p.role_id = ar.role_id "+
+			"WHERE p.account_id = current_account_id() AND (p.obj_type = 'account' OR (p.obj_type = 'database' AND lower(p.obj_name) = lower(%s))) LIMIT 1",
+		activeRolesSQL, dbLiteral,
+	)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, privSQL); err != nil {
+		return false, err
+	}
+	privRes, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	return execResultArrayHasData(privRes), nil
+}

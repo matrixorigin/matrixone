@@ -553,12 +553,16 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	})
 	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
 
+	var dbLookupErr atomic.Pointer[error]
 	stubEng := &stubSubscriptionEngine{
 		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			if errPtr := dbLookupErr.Load(); errPtr != nil && *errPtr != nil {
+				return nil, *errPtr
+			}
 			if name == "app" {
 				return &stubLocalViewDatabase{
 					relFn: func(ctx context.Context, relName string, _ any) (engine.Relation, error) {
-						if relName == "v_uncommitted" {
+						if relName == "v_uncommitted" || relName == "v_revoked" {
 							return &stubLocalViewRelation{}, nil
 						}
 						return nil, moerr.NewNoSuchTable(ctx, name, relName)
@@ -570,24 +574,33 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	}
 	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
 
-	var allowDBShow atomic.Bool
+	var allowDBPriv atomic.Bool
+	var sawPointRelFilter atomic.Bool
 	bh := &backgroundExecTest{}
 	bh.init()
 	wrapper := &viewModeExecWrapper{
 		backgroundExecTest: bh,
 		onQuery: func(sql string) (*MysqlResultSet, error) {
 			if strings.Contains(sql, "__mo_visible_tables") {
+				if strings.Contains(sql, "relname =") {
+					sawPointRelFilter.Store(true)
+				}
 				mrs := &MysqlResultSet{}
 				col := &MysqlColumn{}
-				col.SetName("relname")
-				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				col.SetName("1")
+				col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 				mrs.AddColumn(col)
-				// Uncommitted view v_uncommitted is NOT in __mo_visible_tables yet,
-				// but ShowTables DB-level check (without relname filter) sees existing table in app.
-				if allowDBShow.Load() && !strings.Contains(sql, "relname =") {
-					mrs.AddRow([]any{"existing_t"})
-				}
+				// Neither v_uncommitted nor v_revoked is visible in __mo_visible_tables.
 				return mrs, nil
+			}
+			if strings.Contains(sql, "FROM mo_catalog.mo_tables") {
+				if strings.Contains(sql, "relname = 'v_revoked'") {
+					return newSingleInt64ResultSet(1, true), nil
+				}
+				return newSingleInt64ResultSet(1, false), nil
+			}
+			if strings.Contains(sql, "FROM mo_catalog.mo_role_privs p JOIN __mo_active_roles") {
+				return newSingleInt64ResultSet(1, allowDBPriv.Load()), nil
 			}
 			return newSingleInt64ResultSet(0, false), nil
 		},
@@ -595,19 +608,35 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
 	defer stub.Reset()
 
-	// 1. Caller has DB-level SHOW grant -> uncommitted view in user txn is admitted for DESC/SHOW.
-	allowDBShow.Store(true)
+	// 1. Caller has DB-level grant in an empty schema (no sibling tables) -> uncommitted view is admitted,
+	//    and point SHOW uses target-filtered visibility SQL rather than whole-schema enumeration.
+	allowDBPriv.Store(true)
 	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
 	defer epoch.end()
 	out, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v_uncommitted", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
+	require.True(t, sawPointRelFilter.Load())
 
-	// 2. Caller lacks DB-level SHOW grant -> still denied even if uncommitted view exists in txn.
-	allowDBShow.Store(false)
+	// 2. Committed view whose privilege was revoked (present in mo_tables, absent from __mo_visible_tables)
+	//    is denied even when the caller holds DB-level grants.
+	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v_revoked", nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, out)
+
+	// 3. Caller lacks DB-level grant -> uncommitted view is denied.
+	allowDBPriv.Store(false)
 	ctxDenied, epochDenied := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
 	defer epochDenied.end()
 	out, err = AdmitViewSurface(ctxDenied, ses, ViewAdmissionSurfaceShow, "app", "v_uncommitted", nil)
 	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, out)
+
+	// 4. Operational storage error in local-relation fallback is propagated, not swallowed as invisible.
+	allowDBPriv.Store(true)
+	var boom error = moerr.NewInternalErrorNoCtx("storage read failed")
+	dbLookupErr.Store(&boom)
+	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v_uncommitted", nil)
+	require.ErrorIs(t, err, boom)
 	require.Equal(t, ViewAdmissionDenied, out)
 }
