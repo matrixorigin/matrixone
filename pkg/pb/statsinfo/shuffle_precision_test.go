@@ -23,6 +23,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStringShuffleRangeOwnsSampleBounds(t *testing.T) {
+	histogram := ShuffleRange{IsStrType: true, SampleRatio: 1}
+	minBound := []byte("41000012-tail")
+	maxBound := []byte("41000fed-tail")
+	histogram.UpdateString(minBound, maxBound, 8192, 0)
+
+	// Widen the reused buffers in both directions before the histogram is read.
+	copy(minBound, "01000000")
+	copy(maxBound, "51000000")
+	histogram.UpdateString(minBound, maxBound, 8192, 0)
+
+	require.Equal(t, [][]byte{[]byte("41000012"), []byte("01000000")}, histogram.Mins)
+	require.Equal(t, [][]byte{[]byte("41000fed"), []byte("51000000")}, histogram.Maxs)
+}
+
 func TestStringShuffleRangePrecision(t *testing.T) {
 	for _, tc := range []struct {
 		name string

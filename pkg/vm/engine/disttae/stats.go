@@ -2318,7 +2318,7 @@ func collectTableStats(
 	var exactObjectNumber int64
 
 	// Phase 2: Sampled stats from ObjectMeta (requires IO)
-	var sampledRowCount float64
+	var sampledRowCount int64
 	var sampledObjectCount int64
 
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
@@ -2363,7 +2363,7 @@ func collectTableStats(
 		meta := objMeta.MustDataMeta()
 		sampledObjectCount++
 		objectRowCount := meta.BlockHeader().Rows()
-		sampledRowCount += float64(objectRowCount)
+		sampledRowCount += int64(objectRowCount)
 
 		if !init {
 			init = true
@@ -2520,6 +2520,7 @@ func collectTableStats(
 	//   would be semantically incorrect (different objects)
 	// - Keeping sampled Max/MinObjectRowCount maintains consistency with NDV extremes
 	info.TableRowCount = exactRowCount
+	info.SampledRowCount = sampledRowCount
 	info.BlockNumber = exactBlockNumber
 	info.AccurateObjectNumber = exactObjectNumber
 
@@ -2532,13 +2533,13 @@ func collectTableStats(
 		if r != nil {
 			r.SampleRatio = actualSamplingRatio
 			if sampledRowCount > 0 {
-				r.BlockSpanRatio /= sampledRowCount
+				r.BlockSpanRatio /= float64(sampledRowCount)
 			}
 		}
 	}
 	// ===== Scale column-level stats if sampling =====
 	if isSampling && sampledRowCount > 0 {
-		rowScaleFactor := exactRowCount / sampledRowCount
+		rowScaleFactor := exactRowCount / float64(sampledRowCount)
 
 		for i := range info.ColumnSize {
 			info.ColumnSize[i] = int64(float64(info.ColumnSize[i]) * rowScaleFactor)
