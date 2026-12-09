@@ -285,9 +285,6 @@ type reader struct {
 	source   engine.DataSource
 	readSpec *objectio.ColumnReadSpec
 
-	readBlockCnt uint64 // count of blocks this reader has read
-	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
-
 	// cacheVecs are the vectors of the scratch batch block reads load columns
 	// into, kept for reuse; nil until a read loads one. They hold no memory
 	// between reads.
@@ -508,7 +505,6 @@ func NewReader(
 	expr *plan.Expr,
 	//orderedScan bool, // it should be included in filter or expr.
 	source engine.DataSource,
-	threshHold uint64,
 	filterHint engine.FilterHint,
 ) (r *reader, err error) {
 	defer func() {
@@ -590,7 +586,6 @@ func NewReader(
 	r.filterState.filter = blockFilter
 	r.filterState.memFilter = memFilter
 	r.filterState.hasBF = filterHint.BF != nil && filterHint.BF.Valid()
-	r.threshHold = threshHold
 	return r, nil
 }
 
@@ -927,11 +922,6 @@ func (r *reader) read(
 
 	policy := fileservice.GetFileServicePolicy(ctx)
 
-	if r.readBlockCnt > r.threshHold {
-		policy |= fileservice.MemoryCacheNoEvict
-	}
-	r.readBlockCnt++
-
 	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
 		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
@@ -1019,11 +1009,4 @@ func (r *reader) read(
 	}
 
 	return false, lateMaterialized, nil
-}
-
-func GetThresholdForReader(readerNum int) uint64 {
-	if readerNum <= 8 {
-		return uint64(1024 / readerNum)
-	}
-	return 128
 }

@@ -16,34 +16,73 @@
 
 package malloc
 
+/*
+#cgo CFLAGS: -I${SRCDIR}/../../../thirdparties/install/include
+#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -ljemalloc
+#cgo linux LDFLAGS: -lpthread -ldl
+
+#include <stdlib.h>
+
+#ifdef MO_NATIVE_JEMALLOC
+#define JEMALLOC_NO_DEMANGLE
+#include <jemalloc.h>
+static void *mo_native_malloc(size_t n) { return je_malloc(n); }
+static void *mo_native_calloc(size_t n) { return je_calloc(n, 1); }
+static void *mo_native_realloc(void *p, size_t n) { return je_realloc(p, n); }
+static void mo_native_free(void *p) { je_free(p); }
+// jemalloc returns dirty pages itself, by decay.
+static int mo_native_trim(void) { return 0; }
+#else
+static void *mo_native_malloc(size_t n) { return malloc(n); }
+static void *mo_native_calloc(size_t n) { return calloc(n, 1); }
+static void *mo_native_realloc(void *p, size_t n) { return realloc(p, n); }
+static void mo_native_free(void *p) { free(p); }
+#if defined(__GLIBC__)
+#include <malloc.h>
+static int mo_native_trim(void) { return malloc_trim(0); }
+#else
+static int mo_native_trim(void) { return 0; }
+#endif
+#endif
+*/
+import "C"
+
 import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
-/*
-#include <stdlib.h>
-*/
-import "C"
+// Native memory comes from NativeBackend, fixed at build time: memory must be
+// freed by the allocator that returned it, and package initializers allocate
+// before any configuration is read.
+func nativeMalloc(size uint64) unsafe.Pointer { return C.mo_native_malloc(C.size_t(size)) }
+
+func nativeCalloc(size uint64) unsafe.Pointer { return C.mo_native_calloc(C.size_t(size)) }
+
+func nativeRealloc(ptr unsafe.Pointer, size uint64) unsafe.Pointer {
+	return C.mo_native_realloc(ptr, C.size_t(size))
+}
+
+func nativeFree(ptr unsafe.Pointer) { C.mo_native_free(ptr) }
+
+// nativeTrim returns free pages the native allocator keeps to the OS. Only
+// glibc keeps them indefinitely; elsewhere it does nothing.
+func nativeTrim() { C.mo_native_trim() }
 
 type CAllocator struct {
-	deallocatorPool *ClosureDeallocatorPool[cDeallocatorArgs, *cDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[cDeallocatorArgs]
 }
 
 type cDeallocatorArgs struct {
 	ptr unsafe.Pointer
 }
 
-func (cDeallocatorArgs) As(Trait) bool {
-	return false
-}
-
 func NewCAllocator() *CAllocator {
 	return &CAllocator{
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *cDeallocatorArgs) {
-				C.free(args.ptr)
+			func(args *cDeallocatorArgs) {
+				nativeFree(args.ptr)
 			},
 		),
 	}
@@ -52,19 +91,21 @@ func NewCAllocator() *CAllocator {
 var _ Allocator = new(CAllocator)
 
 func (c *CAllocator) Allocate(size uint64, hints Hints) ([]byte, Deallocator, error) {
-	ptr := C.malloc(C.ulong(size))
+	var ptr unsafe.Pointer
+	if hints&NoClear == 0 {
+		ptr = nativeCalloc(size)
+	} else {
+		ptr = nativeMalloc(size)
+	}
 	if ptr == nil {
 		return nil, nil, moerr.NewOOMNoCtx()
 	}
 	slice := unsafe.Slice((*byte)(ptr), size)
-	if hints&NoClear == 0 {
-		clear(slice)
-	}
 	return slice, c.deallocatorPool.Get(cDeallocatorArgs{
 		ptr: ptr,
 	}), nil
 }
 
 func (c *CAllocator) Deallocate(slice []byte) {
-	C.free(unsafe.Pointer(unsafe.SliceData(slice)))
+	nativeFree(unsafe.Pointer(unsafe.SliceData(slice)))
 }
