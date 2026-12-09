@@ -398,9 +398,17 @@ the `IndexSearchScan`, passed to the reader as `Request.MembershipFilter`. One b
 `buildVectorPreFilterJoin` (`pkg/sql/plan/apply_indices_vector_pre.go`), serves every vector
 index; ivfflat passes its IVF-only steps as hooks. ivfflat, cagra and ivfpq pass the filters
 their index search evaluates to the copied scan too (`producerFilters`), so the key set holds
-only rows that pass every filter. The hash build of the membership join builds one exact key
-set and every reader shares it: the hnsw, cagra and ivfpq readers take it with
-`vectorindex.ShareMembership` and reject `MembershipFilterRequired` without a filter.
+only rows that pass every filter. The hash build of the membership join builds one key set
+and every reader shares it: the hnsw, cagra and ivfpq readers take it with
+`vectorindex.ShareMembership` and reject `MembershipFilterRequired` without a filter. An
+integer primary key (every hnsw, cagra and ivfpq index) gets an exact set, and the membership
+is required; an integer key never gets a bloom filter, and memory admission refusing its set
+publishes no membership when it is optional and fails the statement when it is required. Any
+other key (ivfflat only) gets a bloom filter, and the membership is optional:
+the join removes its false positives, so a page can be short (2026-12-09 decision: no exact
+non-integer key set; the set is as large as the hash table and slow to test). The fulltext
+readers keep their pushed top-K with a bloom membership too: the rows they return are the
+leading rows of the exact answer, and a page can be short (2026-12-09 decision).
 
 The PRE shape evaluates the scan's filters twice, in the membership producer and on the
 row-fetch scan, and the membership join in both. When either reads a sequence function or a

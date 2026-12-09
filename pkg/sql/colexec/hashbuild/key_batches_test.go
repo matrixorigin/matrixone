@@ -211,44 +211,33 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 	}
 }
 
-func TestHashBuildMembershipVarcharKeysAreExactArray(t *testing.T) {
+func TestHashBuildMembershipVarcharKeysAreBloom(t *testing.T) {
 	admission := &countingMembershipAdmission{}
 	_, msg := buildMembershipFilter(t, types.T_varchar.ToType(), varcharKeys("a", "b", "a", "c"), &plan.RuntimeFilterSpec{Tag: 181}, admission, false)
 	require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
 	require.EqualValues(t, 3, msg.Card)
 	require.Equal(t, types.T_varchar, msg.KeyType)
-	require.True(t, msg.Filter.Exact())
-	_, err := docfilter.CMembershipOf(msg.Filter)
-	require.Error(t, err, "the key array is not a C set")
-	require.True(t, msg.Filter.Test([]byte("c")))
-	require.False(t, msg.Filter.Test([]byte("d")))
+	require.False(t, msg.Filter.Exact())
+	for _, key := range []string{"a", "b", "c"} {
+		require.True(t, msg.Filter.Test([]byte(key)))
+	}
 	msg.Destroy()
 	require.Equal(t, admission.acquired, admission.released)
+
+	_, msg = buildMembershipFilter(t, types.T_varchar.ToType(), varcharKeys("a"), &plan.RuntimeFilterSpec{Tag: 185, MustApply: true}, nil, true)
+	require.Nil(t, msg.Filter, "a required membership is integer only")
 }
 
-func TestHashBuildMembershipBloomOnlyForOptionalRefusal(t *testing.T) {
-	for _, oid := range []types.T{types.T_int64, types.T_varchar} {
-		t.Run(oid.String(), func(t *testing.T) {
-			typ, keys := types.T_int64.ToType(), int64Keys(1, 2, 3)
-			if oid == types.T_varchar {
-				typ, keys = types.T_varchar.ToType(), varcharKeys("a", "b", "c")
-			}
-			_, msg := buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 182}, &countingMembershipAdmission{refuse: true}, false)
-			require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ, "the bloom fallback is refused too")
-			require.Nil(t, msg.Filter)
+func TestHashBuildMembershipIntegerKeysNeverBloom(t *testing.T) {
+	typ, keys := types.T_int64.ToType(), int64Keys(1, 2, 3)
+	admission := &refuseFirstAdmission{}
+	_, msg := buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 182}, admission, false)
+	require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ, "an optional refused set publishes PASS, not bloom")
+	require.Nil(t, msg.Filter)
+	require.Equal(t, 1, admission.calls)
 
-			_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 183}, &refuseFirstAdmission{}, false)
-			require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
-			require.EqualValues(t, 3, msg.Card)
-			require.False(t, msg.Filter.Exact())
-			_, err := docfilter.CExactMembershipOf(msg.Filter)
-			require.Error(t, err)
-			msg.Destroy()
-
-			_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 184, MustApply: true}, &refuseFirstAdmission{}, true)
-			require.Nil(t, msg.Filter)
-		})
-	}
+	_, msg = buildMembershipFilter(t, typ, keys, &plan.RuntimeFilterSpec{Tag: 184, MustApply: true}, &refuseFirstAdmission{}, true)
+	require.Nil(t, msg.Filter)
 }
 
 // refuseFirstAdmission refuses only its first reservation.

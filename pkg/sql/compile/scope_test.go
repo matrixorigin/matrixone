@@ -3603,7 +3603,7 @@ func TestOptionalMembershipAcceptsBloomAndReleasesShare(t *testing.T) {
 	require.False(t, filters[0].filter.Valid())
 }
 
-func TestRequiredVectorDomainAcceptsNormalizedCharMembership(t *testing.T) {
+func TestRequiredVectorDomainRejectsCharBloomMembership(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	keys := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer keys.Free(proc.Mp())
@@ -3621,7 +3621,7 @@ func TestRequiredVectorDomainAcceptsNormalizedCharMembership(t *testing.T) {
 		Filter:  filter,
 		KeyType: types.T_varchar,
 	})
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "not an exact set")
 }
 
 func TestWaitForRuntimeFiltersRejectsCanceledRequiredFilter(t *testing.T) {

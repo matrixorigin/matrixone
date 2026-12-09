@@ -39,25 +39,17 @@ import (
 func TestRequiredMembershipStoragePaths(t *testing.T) {
 	proc := testutil.NewProc(t)
 	for _, tc := range []struct {
-		name                          string
-		integer, residual, full, desc bool
+		name                 string
+		residual, full, desc bool
 	}{
-		{"integer", true, false, false, false}, {"integer_full", true, false, true, false},
-		{"integer_residual", true, true, false, false}, {"string", false, false, false, false},
-		{"string_full", false, false, true, false}, {"descending_fallback", true, false, false, true},
+		{"integer", false, false, false}, {"integer_full", false, true, false},
+		{"integer_residual", true, false, false}, {"descending_fallback", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			typ := types.T_varchar
-			if tc.integer {
-				typ = types.T_int64
-			}
+			typ := types.T_int64
 			keys := vector.NewVec(typ.ToType(), proc.Mp())
 			defer keys.Free(proc.Mp())
-			if tc.integer {
-				require.NoError(t, vector.AppendFixed(keys, int64(7), false, proc.Mp()))
-			} else {
-				require.NoError(t, vector.AppendBytes(keys, []byte("member"), false, proc.Mp()))
-			}
+			require.NoError(t, vector.AppendFixed(keys, int64(7), false, proc.Mp()))
 			data, err := keys.MarshalBinary()
 			require.NoError(t, err)
 			p := sqlexec.NewSqlProcess(proc)

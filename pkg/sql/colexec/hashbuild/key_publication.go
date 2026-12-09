@@ -360,24 +360,13 @@ func (hashBuild *HashBuild) buildMembershipFromBatches(proc *process.Process) {
 	}
 	admission := docfilter.AdmissionForService(proc.GetService())
 	filter, err := docfilter.NewForCVectors(proc.Ctx, vecs, card, admission)
-	if useMembershipBloom(err, spec) {
-		filter, err = docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
-			for _, v := range vecs {
-				if err := fn(v); err != nil {
-					return err
-				}
-			}
-			return nil
-		}, card, admission)
-	}
 	m.typ, m.filter, m.card, m.err = message.RuntimeFilter_MEMBERSHIP, filter, card, err
 }
 
 // handleMembershipRuntimeFilter publishes one membership filter of the build keys:
-// an exact set (cbitmap, CRoaring or sorted64 for integer keys, the key array
-// otherwise), or a bloom filter only when the filter is optional and memory admission
-// refuses the exact set. Empty keys publish DROP; spill, composite keys and missing
-// key state publish PASS.
+// an exact set (cbitmap, CRoaring or sorted64) for integer keys, a bloom filter for an
+// optional filter on other keys. Empty keys publish DROP; spill, composite keys, missing
+// key state and an optional filter memory admission refuses publish PASS.
 func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec) error {
 	hb := &hashBuild.ctr.hashmapBuilder
 	built := hashBuild.ctr.membership
@@ -449,31 +438,14 @@ func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec
 		return nil, err
 	}
 	defer keys.Release()
-	bloom := func() (docfilter.MembershipFilter, error) {
+	switch {
+	case docfilter.SupportsBitset(typ):
+		return docfilter.NewForCKeys(proc.Ctx, keys, admission)
+	case spec.MustApply:
+		return nil, moerr.NewNotSupportedNoCtxf("exact membership filter on %s keys", typ.String())
+	default:
 		return docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
 			return keys.Visit(proc.Ctx, fn)
 		}, keys.Rows(), admission)
 	}
-	var filter docfilter.MembershipFilter
-	switch {
-	case docfilter.SupportsBitset(typ):
-		filter, err = docfilter.NewForCKeys(proc.Ctx, keys, admission)
-	case docfilter.ExactKeysSupported(typ):
-		filter, err = docfilter.NewExactKeys(proc.Ctx, keys, typ, admission)
-	case spec.MustApply:
-		return nil, moerr.NewNotSupportedNoCtxf("exact membership filter on %s keys", typ.String())
-	default:
-		return bloom()
-	}
-	if useMembershipBloom(err, spec) {
-		return bloom()
-	}
-	return filter, err
-}
-
-// useMembershipBloom reports whether an optional filter falls back to a bloom filter
-// after memory admission refused its exact set.
-func useMembershipBloom(err error, spec *plan.RuntimeFilterSpec) bool {
-	var admissionErr *docfilter.MemoryAdmissionError
-	return err != nil && !spec.MustApply && errors.As(err, &admissionErr)
 }

@@ -72,7 +72,7 @@ func AssertInvalidRuntimeKeys(t testing.TB, data []byte) {
 
 // RuntimeMembership builds the membership filter a runtime filter producer sends for
 // an encoded key vector fixture and its number of keys: an exact C set for integer
-// keys, the exact key array otherwise. The test owns it through Cleanup.
+// keys, a bloom filter otherwise. The test owns it through Cleanup.
 func RuntimeMembership(t testing.TB, data []byte) (docfilter.MembershipFilter, uint64) {
 	t.Helper()
 	keys := RuntimeKeyPayload(t, data)
@@ -86,7 +86,9 @@ func RuntimeMembership(t testing.TB, data []byte) (docfilter.MembershipFilter, u
 	if docfilter.SupportsBitset(keys.Type()) {
 		filter, err = docfilter.NewForCKeys(context.Background(), keys, nil)
 	} else {
-		filter, err = docfilter.NewExactKeys(context.Background(), keys, keys.Type(), nil)
+		filter, err = docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
+			return keys.Visit(context.Background(), fn)
+		}, keys.Rows(), nil)
 	}
 	require.NoError(t, err)
 	t.Cleanup(filter.Free)

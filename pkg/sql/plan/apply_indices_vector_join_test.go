@@ -429,13 +429,13 @@ func TestApplyIndicesForSortUsingIvfflat_SemiMembership(t *testing.T) {
 	require.True(t, reachable[vectorScan.NodeId])
 	require.Len(t, vectorScan.RuntimeFilterProbeList, 1)
 	require.True(t, vectorScan.RuntimeFilterProbeList[0].UseMembershipFilter)
-	require.True(t, vectorScan.RuntimeFilterProbeList[0].MustApply)
+	require.False(t, vectorScan.RuntimeFilterProbeList[0].MustApply, "a varchar key gets an optional bloom membership")
 	buildCount := 0
 	for nodeID := range reachable {
 		for _, spec := range tc.builder.qry.Nodes[nodeID].RuntimeFilterBuildList {
 			buildCount++
 			require.True(t, spec.UseMembershipFilter)
-			require.True(t, spec.MustApply)
+			require.False(t, spec.MustApply)
 		}
 	}
 	require.Equal(t, 1, buildCount)

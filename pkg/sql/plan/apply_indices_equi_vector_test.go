@@ -190,7 +190,7 @@ func TestEquiVectorTopKPreservesJoinAndPagination(t *testing.T) {
 			require.Equal(t, uint64(5), vector.IndexSearchScan.CandidateLimit.GetLit().GetU64Val())
 			require.True(t, vector.Stats.ForceOneCN)
 			require.Len(t, vector.RuntimeFilterProbeList, 1)
-			require.True(t, vector.RuntimeFilterProbeList[0].MustApply)
+			require.False(t, vector.RuntimeFilterProbeList[0].MustApply, "a varchar key gets an optional bloom membership")
 			// 完整可达图必须是树，不能复用 B 节点或重新执行带旧消息的节点。
 			seen := make(map[int32]bool)
 			var walk func(int32)

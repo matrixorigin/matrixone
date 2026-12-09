@@ -295,18 +295,20 @@ func (f *cbloomFilter) CHandle() unsafe.Pointer {
 // CKind reports the bloom structure tag.
 func (f *cbloomFilter) CKind() byte { return TagBloom }
 
+// Free drops one reference; the C bloom filter and its memory are released when the
+// last is freed.
 func (f *cbloomFilter) Free() {
-	if f != nil && f.bf != nil {
+	if f != nil && f.bf.Valid() {
 		f.bf.Free()
 		f.memory.free()
-		f.bf = nil
-		f.memory = nil
 	}
 }
 
+// Share returns f with one more reference.
 func (f *cbloomFilter) Share() MembershipFilter {
 	f.memory.share()
-	return &cbloomFilter{bf: f.bf.SharePointer(), memory: f.memory}
+	f.bf.SharePointer()
+	return f
 }
 
 // NewBloom builds an approximate membership of the keys visit yields, sized for count
@@ -354,8 +356,6 @@ func TryShare(f MembershipFilter) MembershipFilter {
 			return t
 		}
 		return nil
-	case *exactKeys:
-		return t.Share()
 	}
 	if !f.Valid() {
 		return nil
@@ -364,9 +364,7 @@ func TryShare(f MembershipFilter) MembershipFilter {
 }
 
 // MarshalWithMemoryAdmission serializes f as the tagged bytes New reconstructs. A
-// cbitmap, CRoaring, sorted64 or bloom filter keeps its own structure; an exact key
-// array becomes the bloom filter of its keys, reserved with admission while it is
-// built.
+// cbitmap, CRoaring, sorted64 or bloom filter keeps its own structure.
 func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) ([]byte, error) {
 	switch t := f.(type) {
 	case *CbitmapFilter:
@@ -380,8 +378,6 @@ func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) (
 			return nil, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
 		}
 		return t.bf.MarshalWithPrefix(TagBloom)
-	case *exactKeys:
-		return t.bloomBytes(admission)
 	default:
 		return nil, moerr.NewInternalErrorNoCtxf("docfilter: cannot serialize membership filter %T", f)
 	}

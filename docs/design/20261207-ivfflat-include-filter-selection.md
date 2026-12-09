@@ -29,8 +29,7 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 - `pre` with no filter on INCLUDE columns or the primary key applies its membership while its
   probed lists are scanned, as in `20261012-filtered-vector-search.md`: it neither counts nor
   extends, so a pass over every entry would only add cost.
-- Only an exact membership reaches step 1. A bloom membership (a provider-row query vector, or
-  an exact set refused by memory admission) keeps the path of
+- Only an exact membership reaches step 1. A bloom membership (a non-integer primary key) keeps the path of
   `20261012-filtered-vector-search.md`: it is applied while the probed lists are scanned, and
   no selection, count or exact decision is made.
 - The planner's `auto` choice for other filters is unchanged (`force` on a small estimate,
@@ -70,6 +69,9 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
   rows the PRE join removes.
 - 2026-12-08: `pre` with only a membership keeps applying it while scanning its probed lists. At
   1M entries step 1 added 1.2–2.6 ms to it and returned the same rows.
+- 2026-12-09: a non-integer primary key gets a bloom membership, never an exact key set. Its
+  filters on other columns are applied while scanning, with no count or exact decision, and a
+  page can be short.
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
   its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
   filter, `auto` runs the index search over the selection or the exact search, never `post`.

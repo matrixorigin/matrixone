@@ -405,3 +405,24 @@ func TestNewDecodeFailureReleasesAdmission(t *testing.T) {
 	require.Nil(t, f)
 	require.Equal(t, admission.acquired, admission.released)
 }
+
+func TestBloomMembershipSharesOneReference(t *testing.T) {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendBytes(v, []byte("a"), false, mp))
+	admission := &recordingMemoryAdmission{grant: true}
+	owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, admission)
+	require.NoError(t, err)
+	reader := TryShare(owner)
+	require.NotNil(t, reader)
+	owner.Free()
+	again := TryShare(owner)
+	require.NotNil(t, again, "a holder's reference keeps every handle valid")
+	require.True(t, again.Test([]byte("a")))
+	again.Free()
+	require.Empty(t, admission.released)
+	reader.Free()
+	require.Nil(t, TryShare(owner))
+	require.Len(t, admission.released, 1)
+}
