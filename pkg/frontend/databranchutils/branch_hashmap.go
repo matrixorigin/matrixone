@@ -23,11 +23,11 @@ import (
 	"io"
 	"math"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -2461,10 +2461,14 @@ func newMemStore() *memStore {
 	}
 }
 
-func memMetadataBytes(slots, entries int) int64 {
+var (
+	memIndexSlotBytes = int64(reflect.TypeFor[int32]().Size())
 	// A resident entry can retain its own block and one freelist slot.
-	const bytesPerEntry = unsafe.Sizeof(memEntry{}) + unsafe.Sizeof(entryBlock{}) + unsafe.Sizeof(int32(0))
-	return int64(slots)*int64(unsafe.Sizeof(int32(0))) + int64(entries)*int64(bytesPerEntry)
+	memMetadataEntryBytes = int64(reflect.TypeFor[memEntry]().Size()+reflect.TypeFor[entryBlock]().Size()) + memIndexSlotBytes
+)
+
+func memMetadataBytes(slots, entries int) int64 {
+	return int64(slots)*memIndexSlotBytes + int64(entries)*memMetadataEntryBytes
 }
 
 func (ms *memStore) ensureCapacity(additional int) bool {
