@@ -40,12 +40,14 @@ import (
 )
 
 func TestStarCountSealedBlocksAndCachePlacement(t *testing.T) {
-	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), 3*time.Minute)
-	defer cancel()
+	// Admission can queue behind other embedded fixtures. Keep that wait
+	// separate from the budget for the actual cache-placement assertions.
+	admissionCtx, admissionCancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer admissionCancel()
 	require.NoError(t, embed.CloseBaseClusterTests())
 	cacheRoot := t.TempDir()
 	var fixtureDataDir string
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(ctx), embed.WithPreStart(func(svc embed.ServiceOperator) {
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(admissionCtx), embed.WithPreStart(func(svc embed.ServiceOperator) {
 		if svc.ServiceType() == metadata.ServiceType_TN {
 			// Leave the row inserted after the explicit flush in memory
 			// even if the test runs under an instrumented scheduler.
@@ -81,6 +83,8 @@ func TestStarCountSealedBlocksAndCachePlacement(t *testing.T) {
 		}
 	})
 	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), 3*time.Minute)
+	defer cancel()
 	coldCN, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	warmCN, err := cluster.GetCNService(1)

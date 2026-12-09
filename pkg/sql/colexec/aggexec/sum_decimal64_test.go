@@ -88,6 +88,11 @@ func TestSumDecimal64MatchesFastExec(t *testing.T) {
 		for _, groupCount := range groupCounts {
 			for _, rows := range rowCounts {
 				for _, order := range []string{"mixed", "runs", "long runs"} {
+					if rows <= 1 && order != "mixed" {
+						// Zero or one keyed row has no ordering dimension. Keep every
+						// offset because BulkFill/Fill still read rows+offset values.
+						continue
+					}
 					for _, tc := range unmatchedOffsets {
 						checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
 					}
