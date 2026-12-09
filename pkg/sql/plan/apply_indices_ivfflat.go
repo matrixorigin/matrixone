@@ -159,13 +159,14 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 	return mode, false, false, nil
 }
 
-// ivfAutoSearchMode returns the search an auto query runs: post when the scan has no
-// filter but `v IS NOT NULL` and distance ranges the index search applies; iterative when
-// its filters read only INCLUDE columns and the primary key; otherwise force when
-// shouldUseForceMode holds, and iterative otherwise.
+// ivfAutoSearchMode returns the search an auto query runs: iterative when the scan has no
+// filter but `v IS NOT NULL` and distance ranges the index search applies (its first round
+// is post's, and further rounds run only while the page is short), and when its filters
+// read only INCLUDE columns and the primary key; otherwise force when shouldUseForceMode
+// holds, and iterative otherwise.
 func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includeColumns []string) (string, error) {
 	if !builder.ivfAutoHasFilter(vecCtx) {
-		return "post", nil
+		return "iterative", nil
 	}
 	if builder.ivfAutoCovered(vecCtx, includeColumns) {
 		return "iterative", nil

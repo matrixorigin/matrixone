@@ -919,8 +919,8 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 		factor      int64   // ivf_candidate_factor
 		want        string  // "post", "pre", "iterative" or "force"
 	}{
-		{"no filter", "auto", 0, "", 0.00005, 4, "post"},
-		{"distance range only", "auto", 0, "distance", 0.00005, 4, "post"},
+		{"no filter", "auto", 0, "", 0.00005, 4, "iterative"},
+		{"distance range only", "auto", 0, "distance", 0.00005, 4, "iterative"},
 		{"INCLUDE filter decides at run time", "auto", 0, "category", 0.00005, 4, "iterative"},
 		{"INCLUDE filter, session candidate factor", "auto", 0, "category", 0.9, 8, "iterative"},
 		{"other filter, few estimated rows", "auto", 0, "note", 0.00005, 4, "iterative"},

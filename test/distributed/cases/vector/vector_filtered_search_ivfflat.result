@@ -382,6 +382,15 @@ select group_concat(id order by id) as auto_ids from (select id from t_auto wher
 select count(*) as auto_capped_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
 ➤ auto_capped_rows[-5,64,0]  𝄀
 1
+select count(*) as unfiltered_post_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=post', 'nprobe=1') p;
+➤ unfiltered_post_rows[-5,64,0]  𝄀
+257
+select count(*) as unfiltered_auto_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1') a;
+➤ unfiltered_auto_rows[-5,64,0]  𝄀
+300
+select count(*) as unfiltered_capped_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
+➤ unfiltered_capped_rows[-5,64,0]  𝄀
+257
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 501,502,503,504,505,506,507,508,509,510
