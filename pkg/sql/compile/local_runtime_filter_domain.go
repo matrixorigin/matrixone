@@ -113,30 +113,105 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	if !safe {
 		return
 	}
+	// A target the planner moved from a scan domain to a join-build domain
+	// runs there only if the split fits the query's domain budget; otherwise
+	// the shared scan domain, which needs one filter fewer, keeps it.
+	displaced := plan2.LocalDomainDisplaced(q, domains)
+	deferred := make(map[*plan.LocalRuntimeFilterDomain]bool)
+	for _, builds := range displaced {
+		for _, build := range builds {
+			deferred[build] = true
+		}
+	}
 	var reserved uint64
+	admit := func(admissions ...localDomainAdmission) bool {
+		var peak uint64
+		for _, a := range admissions {
+			if a.domain == nil {
+				return false
+			}
+			peak += a.peak
+		}
+		if peak > runtimefilter.LocalDomainQueryCap-reserved {
+			return false
+		}
+		reserved += peak
+		for _, a := range admissions {
+			c.localRuntimeDomains = append(c.localRuntimeDomains, a.domain)
+			a.bind()
+		}
+		return true
+	}
+	prepare := func(descriptor *plan.LocalRuntimeFilterDomain) localDomainAdmission {
+		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
+	}
 	for _, descriptor := range domains {
-		probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
-		if !ok {
+		if deferred[descriptor] {
 			continue
 		}
-		node := q.Nodes[descriptor.SourceScanNodeId]
-		if node.NodeType == plan.Node_JOIN {
-			sources := builds[descriptor.SourceScanNodeId]
-			maxSources := joinBuildDomainSources(sources, descriptor.KeyType)
-			if maxSources == 0 {
-				continue
+		moved := displaced[descriptor]
+		if len(moved) == 0 {
+			admit(prepare(descriptor))
+			continue
+		}
+		var split []localDomainAdmission
+		rest := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: descriptor.SourceScanNodeId,
+			SourceColumnName: descriptor.SourceColumnName, KeyType: descriptor.KeyType}
+		for _, target := range descriptor.Targets {
+			if !slices.ContainsFunc(moved, func(build *plan.LocalRuntimeFilterDomain) bool {
+				return build.Targets[0].ScanNodeId == target.ScanNodeId && build.Targets[0].ColumnName == target.ColumnName
+			}) {
+				rest.Targets = append(rest.Targets, target)
 			}
-			rows := node.Stats.HashmapStats.HashmapSize
-			if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
-				rows = build.Stats.Outcnt
-			}
-			domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
-			if domain == nil || peak > runtimefilter.LocalDomainQueryCap-reserved {
-				continue
-			}
-			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
-			reserved += peak
-			c.localRuntimeDomains = append(c.localRuntimeDomains, domain)
+		}
+		if len(rest.Targets) != 0 {
+			split = append(split, prepare(rest))
+		}
+		for _, build := range moved {
+			split = append(split, prepare(build))
+		}
+		if admit(split...) || admit(prepare(descriptor)) {
+			continue
+		}
+		for _, a := range split {
+			admit(a)
+		}
+	}
+}
+
+// localDomainAdmission is a domain ready to bind and its memory peak. A nil
+// domain cannot run.
+type localDomainAdmission struct {
+	domain *runtimefilter.LocalDomain
+	peak   uint64
+	bind   func()
+}
+
+// prepareLocalDomain checks that a planned domain can run on the compiled
+// scopes and sizes it, without binding it to any operator.
+func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan,
+	builds map[int32][]localDomainBuild, receivers map[*process.WaitRegister]*Scope) localDomainAdmission {
+	probes, maxProbeNDV, ok := localDomainTargets(q, descriptor, scans)
+	if !ok {
+		return localDomainAdmission{}
+	}
+	node := q.Nodes[descriptor.SourceScanNodeId]
+	if node.NodeType == plan.Node_JOIN {
+		sources := builds[descriptor.SourceScanNodeId]
+		maxSources := joinBuildDomainSources(sources, descriptor.KeyType)
+		if maxSources == 0 {
+			return localDomainAdmission{}
+		}
+		rows := node.Stats.HashmapStats.HashmapSize
+		if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
+			rows = build.Stats.Outcnt
+		}
+		domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), maxSources, probes, maxProbeNDV)
+		if domain == nil {
+			return localDomainAdmission{}
+		}
+		domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
+		return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 			for i, source := range sources {
 				// A single build identifies its runtime copies by parallelism;
 				// several builds are each one source, in compiled order.
@@ -147,28 +222,26 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
 			}
 			bindLocalDomainProbes(descriptor, scans, domain)
-			continue
-		}
-		source := scans[descriptor.SourceScanNodeId]
-		if len(source) != 1 || len(source[0].scope.PreScopes) != 0 || source[0].scope.DataSource == nil ||
-			len(source[0].scope.DataSource.RuntimeFilterSpecs) != 0 || !independentLocalDomainSource(source[0].scope, receivers) {
-			continue
-		}
-		if !localDomainScanColumn(q, descriptor.SourceScanNodeId, descriptor.SourceColumnName, descriptor.KeyType) {
-			continue
-		}
-		rows := node.Stats.Outcnt
-		domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(rows)), source[0].worker, probes, maxProbeNDV)
-		if domain == nil || peak > runtimefilter.LocalDomainQueryCap-reserved {
-			continue
-		}
-		reserved += peak
-		c.localRuntimeDomains = append(c.localRuntimeDomains, domain)
+		}}
+	}
+	source := scans[descriptor.SourceScanNodeId]
+	if len(source) != 1 || len(source[0].scope.PreScopes) != 0 || source[0].scope.DataSource == nil ||
+		len(source[0].scope.DataSource.RuntimeFilterSpecs) != 0 || !independentLocalDomainSource(source[0].scope, receivers) {
+		return localDomainAdmission{}
+	}
+	if !localDomainScanColumn(q, descriptor.SourceScanNodeId, descriptor.SourceColumnName, descriptor.KeyType) {
+		return localDomainAdmission{}
+	}
+	domain, peak := runtimefilter.NewLocalDomain(types.T(descriptor.KeyType), int64(math.Ceil(node.Stats.Outcnt)), source[0].worker, probes, maxProbeNDV)
+	if domain == nil {
+		return localDomainAdmission{}
+	}
+	return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 		source[0].scan.LocalDomainBuilds = append(source[0].scan.LocalDomainBuilds, runtimefilter.LocalDomainBinding{
 			Domain: domain, Column: descriptor.SourceColumnName,
 		})
 		bindLocalDomainProbes(descriptor, scans, domain)
-	}
+	}}
 }
 
 // localDomainTargets checks that every target is one compiled scan with the

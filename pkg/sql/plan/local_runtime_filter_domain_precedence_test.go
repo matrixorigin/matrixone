@@ -63,8 +63,22 @@ func TestLineitemTakesTheTighterOrderKeyDomain(t *testing.T) {
 			require.NoError(t, err)
 			query := optimizeTPCHWithStats(t, string(sql), nil)
 			sources := scanColumnDomains(query, "lineitem", "l_orderkey")
-			require.Len(t, sources, 1, "one domain filters lineitem.l_orderkey")
-			require.Equal(t, test.source, sources[0].NodeType)
+			displaced := LocalDomainDisplaced(query, query.LocalRuntimeFilterDomains)
+			if test.source == planpb.Node_TABLE_SCAN {
+				require.Len(t, sources, 1, "one domain filters lineitem.l_orderkey")
+				require.Equal(t, test.source, sources[0].NodeType)
+				require.Empty(t, displaced)
+			} else {
+				// The orders scan domain keeps lineitem only as the fallback
+				// should the join's domain not fit the budget.
+				require.Len(t, sources, 2)
+				require.Len(t, displaced, 1)
+				for scan, builds := range displaced {
+					require.Equal(t, planpb.Node_TABLE_SCAN, query.Nodes[scan.SourceScanNodeId].NodeType)
+					require.Len(t, builds, 1, "the join build is preferred for lineitem.l_orderkey")
+					require.Equal(t, test.source, query.Nodes[builds[0].SourceScanNodeId].NodeType)
+				}
+			}
 			require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains),
 				"compilation revalidates every planned domain")
 		})
@@ -82,12 +96,15 @@ func TestLocalDomainRevalidationKeepsThePlannerChoice(t *testing.T) {
 		name    string
 		ndv     float64 // of scan 0's key; scan 3's is 1000
 		sources []int32
+		targets int
 	}{
 		// 3 build keys / 3 = 1 is above JoinBuildDomainMaxPass, so the
 		// planner keeps the scan domain on both targets.
-		{"planner rejects the build", 3, []int32{1}},
-		// 3 / 1000 passes, and the build's 3 keys beat the scan's 4.
-		{"planner takes the build", 1000, []int32{1, 2}},
+		{"planner rejects the build", 3, []int32{1}, 2},
+		// 3 / 1000 passes, and the build's 3 keys beat the scan's 4. Scan 0
+		// stays in the scan domain too, as the fallback should compilation
+		// find no room for two filters.
+		{"planner takes the build", 1000, []int32{1, 2}, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			q := localDomainTestQuery()
@@ -110,7 +127,17 @@ func TestLocalDomainRevalidationKeepsThePlannerChoice(t *testing.T) {
 				targets += len(d.Targets)
 			}
 			require.Equal(t, test.sources, sources)
-			require.Equal(t, 2, targets, "scans 0 and 3 are each filtered once")
+			require.Equal(t, test.targets, targets)
+			displaced := LocalDomainDisplaced(q, q.LocalRuntimeFilterDomains)
+			if len(test.sources) == 1 {
+				require.Empty(t, displaced)
+			} else {
+				require.Len(t, displaced, 1)
+				builds := displaced[q.LocalRuntimeFilterDomains[0]]
+				require.Len(t, builds, 1, "the scan domain yields scan 0 to the build")
+				require.Same(t, q.LocalRuntimeFilterDomains[1], builds[0])
+				require.Equal(t, int32(0), builds[0].Targets[0].ScanNodeId)
+			}
 			require.Equal(t, q.LocalRuntimeFilterDomains, ValidLocalRuntimeFilterDomains(q),
 				"compilation revalidates every planned domain")
 		})
