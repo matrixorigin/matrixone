@@ -112,10 +112,19 @@ func (c *tableCache) getTxn() client.TxnOperator {
 	return c.mu.txnOp
 }
 
-func (c *tableCache) getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error) {
-	cc := c.getColumnCache(colName)
+func (c *tableCache) columnAt(colIndex int) *columnCache {
+	for _, col := range c.cols {
+		if col.ColIndex == colIndex {
+			return c.getColumnCache(col.ColName)
+		}
+	}
+	return nil
+}
+
+func (c *tableCache) getLastAllocateTS(ctx context.Context, colIndex int) (timestamp.Timestamp, error) {
+	cc := c.columnAt(colIndex)
 	if cc == nil {
-		panic("column cache should not be nil, " + colName)
+		return timestamp.Timestamp{}, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	cc.RLock()
 	ts := cc.oldestAllocateAtLocked()
@@ -129,7 +138,7 @@ func (c *tableCache) getLastAllocateTS(ctx context.Context, colName string) (tim
 	if ts.IsEmpty() && c.logger.Enabled(zap.DebugLevel) {
 		c.logger.Debug("auto-increment getLastAllocateTS: returning empty timestamp",
 			zap.Uint64("table-id", c.tableID),
-			zap.String("col-name", colName))
+			zap.Int("col-index", colIndex))
 	}
 	return ts, nil
 }
@@ -183,32 +192,25 @@ func (c *tableCache) insertAutoValues(
 func (c *tableCache) currentValue(
 	ctx context.Context,
 	tableID uint64,
-	targetCol string,
+	colIndex int,
 	store IncrValueStore) (uint64, error) {
-	for _, col := range c.cols {
-		if col.ColName == targetCol {
-			cc := c.getColumnCache(col.ColName)
-			if cc == nil {
-				panic("column cache should not be nil, " + col.ColName)
-			}
-			value, err := cc.current(ctx)
-			if err != nil || value != 0 || !cc.cfg.demandOnly {
-				return value, err
-			}
-			// An uncommitted CREATE owns private allocator rows. Observe through
-			// that cache's transaction, not a new committed snapshot. getTxn
-			// releases its lock before I/O and returns nil after cache commit.
-			offset, step, err := store.GetColumnValue(ctx, tableID, targetCol, c.getTxn())
-			if err != nil {
-				return 0, err
-			}
-			if step == 0 || offset > math.MaxUint64-step {
-				return 0, moerr.NewOutOfRange(ctx, "AUTO_INCREMENT", "no next value is representable")
-			}
-			return offset + step, nil
-		}
+	cc := c.columnAt(colIndex)
+	if cc == nil {
+		return 0, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	return 0, nil
+	value, err := cc.current(ctx)
+	if err != nil || value != 0 || !cc.cfg.demandOnly {
+		return value, err
+	}
+	// The allocator row keeps its storage name when the SQL column is renamed.
+	offset, step, err := store.GetColumnValue(ctx, tableID, cc.col.ColName, c.getTxn())
+	if err != nil {
+		return 0, err
+	}
+	if step == 0 || offset > math.MaxUint64-step {
+		return 0, moerr.NewOutOfRange(ctx, "AUTO_INCREMENT", "no next value is representable")
+	}
+	return offset + step, nil
 }
 
 func (c *tableCache) table() uint64 {

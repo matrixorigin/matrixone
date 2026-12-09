@@ -29,11 +29,12 @@ func TestGetTableAutoIncrCol(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		def  *plan.TableDef
-		want string
+		want int
 	}{
 		{
 			name: "hidden fake primary key only",
 			def:  &plan.TableDef{Cols: []*plan.ColDef{{Name: "payload"}, fakePK}},
+			want: -1,
 		},
 		{
 			name: "first user allocator",
@@ -44,16 +45,17 @@ func TestGetTableAutoIncrCol(t *testing.T) {
 				userColumn,
 				{Name: "another", Typ: auto},
 			}},
-			want: "id",
+			want: 3,
 		},
 		{
 			name: "visible fake primary key name",
 			def:  &plan.TableDef{Cols: []*plan.ColDef{{Name: catalog.FakePrimaryKeyColName, Typ: auto}}},
-			want: catalog.FakePrimaryKeyColName,
+			want: 0,
 		},
 		{
 			name: "view over an auto increment column",
 			def:  &plan.TableDef{ViewSql: &plan.ViewDef{View: "select ID from t"}, Cols: []*plan.ColDef{userColumn}},
+			want: -1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

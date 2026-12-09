@@ -326,7 +326,7 @@ func (s *service) GetLastAllocateTS(
 	tableID uint64,
 	autoIncrEpoch uint32,
 	txnOp client.TxnOperator,
-	colName string,
+	colIndex int,
 ) (timestamp.Timestamp, error) {
 	tc, err := s.acquireTableCacheForEpoch(
 		ctx,
@@ -337,12 +337,12 @@ func (s *service) GetLastAllocateTS(
 		return timestamp.Timestamp{}, err
 	}
 	defer tc.release()
-	ts, err := tc.getLastAllocateTS(ctx, colName)
+	ts, err := tc.getLastAllocateTS(ctx, colIndex)
 	if err != nil {
 		return timestamp.Timestamp{}, err
 	}
 
-	if ts.IsEmpty() && tableColumnDemandOnly(tc, colName) {
+	if ts.IsEmpty() && tableColumnDemandOnly(tc, colIndex) {
 		// A demand-only cache has no speculative allocation in flight. If
 		// the locked observation found no consumable range, future reservations
 		// commit after this transaction snapshot (private ones use that snapshot).
@@ -385,7 +385,7 @@ func (s *service) InsertValues(
 func (s *service) CurrentValue(
 	ctx context.Context,
 	tableID uint64,
-	col string) (uint64, error) {
+	colIndex int) (uint64, error) {
 	ts, err := s.acquireCommittedTableCache(
 		ctx,
 		tableID)
@@ -393,12 +393,12 @@ func (s *service) CurrentValue(
 		return 0, err
 	}
 	defer ts.release()
-	return ts.currentValue(ctx, tableID, col, s.store)
+	return ts.currentValue(ctx, tableID, colIndex, s.store)
 }
 
-func tableColumnDemandOnly(cache incrTableCache, name string) bool {
+func tableColumnDemandOnly(cache incrTableCache, colIndex int) bool {
 	for _, col := range cache.columns() {
-		if col.ColName == name {
+		if col.ColIndex == colIndex {
 			return col.CacheSize == 1
 		}
 	}

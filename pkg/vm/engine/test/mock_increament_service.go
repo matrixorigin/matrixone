@@ -181,14 +181,14 @@ func (m *MockAutoIncrementService) InsertValues(
 func (m *MockAutoIncrementService) CurrentValue(
 	ctx context.Context,
 	tableID uint64,
-	col string,
+	colIndex int,
 ) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if counters, ok := m.counters[tableID]; ok {
-		if val, ok := counters[col]; ok {
-			return val, nil
+	for _, col := range m.columns[tableID] {
+		if col.ColIndex == colIndex {
+			return m.counters[tableID][col.ColName], nil
 		}
 	}
 	return 0, nil
@@ -222,24 +222,17 @@ func (m *MockAutoIncrementService) SetOffset(
 		return moerr.NewInternalErrorf(ctx, "table %d not found in mock auto-increment counters", tableID)
 	}
 	var oldColName string
-	for i, col := range m.columns[tableID] {
+	for _, col := range m.columns[tableID] {
 		if col.ColIndex == colIndex {
 			oldColName = col.ColName
-			m.columns[tableID][i].ColName = colName
 			break
 		}
 	}
 	if oldColName == "" {
 		return moerr.NewInternalErrorf(ctx, "column index %d not found in mock auto-increment counters for table %d", colIndex, tableID)
 	}
-	if oldColName != colName {
-		if current, ok := counters[oldColName]; ok {
-			counters[colName] = current
-			delete(counters, oldColName)
-		}
-	}
-	if current, ok := counters[colName]; !ok || current < offset {
-		counters[colName] = offset
+	if current, ok := counters[oldColName]; !ok || current < offset {
+		counters[oldColName] = offset
 	}
 	return nil
 }
@@ -268,7 +261,7 @@ func (m *MockAutoIncrementService) GetLastAllocateTS(
 	tableID uint64,
 	tableVersion uint32,
 	txnOp client.TxnOperator,
-	colName string,
+	colIndex int,
 ) (timestamp.Timestamp, error) {
 	return timestamp.Timestamp{}, nil
 }

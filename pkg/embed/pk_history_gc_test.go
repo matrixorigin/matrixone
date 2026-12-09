@@ -87,7 +87,7 @@ func TestAutoIncrementAfterHistoryGC(t *testing.T) {
 	require.NoError(t, db0.QueryRowContext(ctx, "select reldatabase_id,rel_id from mo_catalog.mo_tables where reldatabase='pk_history_probe' and relname='t'").Scan(&dbID, &tableID))
 	allocator := incrservice.GetAutoIncrementService(cn0.ServiceID())
 	require.NotNil(t, allocator)
-	allocated, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, "id")
+	allocated, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, 0)
 	require.NoError(t, err)
 	from := types.TimestampToTS(allocated)
 	t.Logf("reserved generated=%d from=%s table=%d", generated, from.ToString(), tableID)
@@ -174,12 +174,12 @@ func TestAutoIncrementAfterHistoryGC(t *testing.T) {
 	for _, tx := range controls {
 		require.NoError(t, tx.Rollback())
 	}
-	before, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, "id")
+	before, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, allocated, before)
 	_, err = db0.ExecContext(ctx, "insert into pk_history_probe.t(v) values(5)")
 	require.NoError(t, err, "automatic insert after reclaiming %v", obsolete)
-	after, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, "id")
+	after, err := allocator.GetLastAllocateTS(ctx, tableID, 0, nil, 0)
 	require.NoError(t, err)
 	fresh := types.TimestampToTS(after)
 	require.True(t, fresh.GT(&from), "retry must replace the stale allocation")

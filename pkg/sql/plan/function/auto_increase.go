@@ -60,7 +60,7 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 			return err
 		}
 		autoIncrCol := getTableAutoIncrCol(tableDef)
-		if autoIncrCol != "" {
+		if autoIncrCol >= 0 {
 			tableID := relation.GetTableID(proc.Ctx)
 			ctx := observationCtx
 			if extra := relation.GetExtraInfo(); extra != nil {
@@ -87,11 +87,11 @@ func builtInInternalAutoIncrement(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func getTableAutoIncrCol(tableDef *plan.TableDef) string {
+func getTableAutoIncrCol(tableDef *plan.TableDef) int {
 	if tableDef.GetViewSql().GetView() != "" {
-		return ""
+		return -1
 	}
-	for _, col := range tableDef.Cols {
+	for i, col := range tableDef.Cols {
 		if col == nil || !col.Typ.AutoIncr {
 			continue
 		}
@@ -99,20 +99,19 @@ func getTableAutoIncrCol(tableDef *plan.TableDef) string {
 		if name == catalog.Row_ID || (col.Hidden && catalog.IsFakePkName(name)) {
 			continue
 		}
-		// Allocator rows are keyed by the planner column name.
-		return col.Name
+		return i
 	}
-	return ""
+	return -1
 }
 
 func getCurrentValue(
 	ctx context.Context,
 	sid string,
 	tableID uint64,
-	col string) (uint64, error) {
+	colIndex int) (uint64, error) {
 	return incrservice.GetAutoIncrementService(sid).CurrentValue(
 		ctx,
 		tableID,
-		col,
+		colIndex,
 	)
 }

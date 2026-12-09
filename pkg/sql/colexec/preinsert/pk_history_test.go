@@ -56,7 +56,7 @@ func TestGenAutoIncrColUnavailableHistoryRecovery(t *testing.T) {
 			eng.EXPECT().Database(gomock.Any(), "d", op).Return(db, nil)
 			db.EXPECT().Relation(gomock.Any(), "t", nil).Return(rel, nil)
 			incr := mock_frontend.NewMockAutoIncrementService(ctrl)
-			incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(3), op, "id").Return(timestamp.Timestamp{PhysicalTime: 10}, nil)
+			incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(3), op, 0).Return(timestamp.Timestamp{PhysicalTime: 10}, nil)
 			incr.EXPECT().InsertValues(gomock.Any(), uint64(42), uint32(3), op, gomock.Any(), 1, int64(1)).Return(uint64(7), nil)
 			probeErr := tc.probeErr
 			if tc.signal {

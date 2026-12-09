@@ -54,7 +54,7 @@ func TestAutoIDCacheDisabledHasNoAllocatorSideEffects(t *testing.T) {
 		require.NoError(t, store.Create(t.Context(), 42, cols, nil))
 		_, err = s.InsertValues(t.Context(), 42, 0, nil, nil, 1, 0)
 		require.ErrorContains(t, err, "AUTO_ID_CACHE is disabled")
-		_, err = s.CurrentValue(t.Context(), 42, "id")
+		_, err = s.CurrentValue(t.Context(), 42, 0)
 		require.ErrorContains(t, err, "AUTO_ID_CACHE is disabled")
 		require.Empty(t, store.requests())
 		got, err = store.GetColumns(t.Context(), 42, nil)
