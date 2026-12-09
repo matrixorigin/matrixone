@@ -1407,7 +1407,9 @@ func TestS3FSRangeCacheWaitStopsOnCancel(t *testing.T) {
 
 			cache := store.diskCache
 			locker := &diskCacheWaitLocker{unlocked: make(chan struct{}, 1)}
-			cache.updatingPaths.Cond = sync.NewCond(locker)
+			for i := range cache.updatingPaths {
+				cache.updatingPaths[i].cond = sync.Cond{L: locker}
+			}
 			vector := &IOVector{
 				FilePath: path,
 				Entries:  []IOEntry{{Offset: 1, Size: 3}},
