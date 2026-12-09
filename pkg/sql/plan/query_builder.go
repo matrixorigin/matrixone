@@ -470,6 +470,14 @@ func exprProvenNotNullableWithColResolver(
 		if function.ProducesNoNull(impl.F.Func.Obj) {
 			return true
 		}
+		if impl.F.Func.ObjName == "cast" {
+			if paginationCastConversionSafe(expr) {
+				return exprProvenNotNullableWithColResolver(impl.F.Args[0], resolveCol)
+			}
+			if input, ok := losslessIntegerCastInput(expr); ok {
+				return exprProvenNotNullableWithColResolver(input, resolveCol)
+			}
+		}
 		if impl.F.Func.ObjName != "serial" && impl.F.Func.ObjName != "serial_full" {
 			return false
 		}
@@ -647,6 +655,9 @@ func (builder *QueryBuilder) copyNode(ctx *BindContext, nodeId int32) int32 {
 	}
 	newNodeId := builder.appendNode(newNode, ctx)
 	builder.inheritIndexHints(newNodeId, nodeId)
+	if _, ok := builder.correlatedDerivedSetBoundary[nodeId]; ok {
+		builder.correlatedDerivedSetBoundary[newNodeId] = struct{}{}
+	}
 	return newNodeId
 }
 
@@ -4303,6 +4314,16 @@ func (builder *QueryBuilder) outputSlotEffectivelyNotNullableBeforeRemap(
 	if node == nil || colPos < 0 || colPos >= len(node.ProjectList) {
 		return false
 	}
+	if isSetOperation(node.NodeType) {
+		if len(node.BindingTags) == 0 {
+			return false
+		}
+		ref := GetColExpr(node.ProjectList[colPos].Typ, node.BindingTags[0], int32(colPos))
+		return builder.colRefEffectivelyNotNullableBeforeRemap(ref, nodeID)
+	}
+	if node.NodeType == plan.Node_JOIN {
+		return builder.exprEffectivelyNotNullableBeforeRemap(node.ProjectList[colPos], nodeID)
+	}
 	if len(node.Children) == 1 {
 		return builder.exprEffectivelyNotNullableBeforeRemap(
 			node.ProjectList[colPos],
@@ -5008,9 +5029,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 
 	// Flatten aggregate argument subqueries before building the AGG node.
+	allowDemand := boundCountExpr == nil && boundOffsetExpr == nil && rankOption == nil
 	if !ctx.sampleFunc.hasSampleFunc && !ctx.bindingRecurStmt() {
 		for i, agg := range ctx.aggregates {
-			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueries(nodeID, agg, ctx); err != nil {
+			if nodeID, ctx.aggregates[i], err = builder.flattenSubqueriesWithDemand(nodeID, agg, ctx, allowDemand); err != nil {
 				return
 			}
 		}
@@ -5061,9 +5083,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// append PROJECT node
 	if ctx.normalizeGroupingSetDistinct {
-		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable)
+		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
 	} else {
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable)
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
 	}
 	if err != nil {
 		return
@@ -8465,9 +8487,10 @@ func (builder *QueryBuilder) appendProjectionNode(
 	ctx *BindContext,
 	nodeID int32,
 	notCacheable bool,
+	allowDemand bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx); err != nil {
+		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -8490,9 +8513,10 @@ func (builder *QueryBuilder) appendGroupingSetDistinctProjectionNode(
 	nodeID int32,
 	resultLen int,
 	notCacheable bool,
+	allowDemand bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx); err != nil {
+		if nodeID, proj, err = builder.flattenSubqueriesWithDemand(nodeID, proj, ctx, allowDemand); err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -9330,8 +9354,8 @@ type tableFunctionInput struct {
 }
 
 // normalizeTransparentCorrelatedDerivedTable lets a correlation pass through
-// one derived-table query block when that block is only a transparent unary
-// PROJECT/FILTER chain over one TABLE_SCAN.  It deliberately does not make a
+// one derived-table query block when that block contains transparent
+// PROJECT/FILTER and set-operation nodes over TABLE_SCANs. It does not make a
 // same-level FROM reference lateral: a correlation owned by the immediate FROM
 // context remains rejected.  Binder-less derived contexts do not increment
 // CorrColRef.Depth, so ownership, rather than depth alone, distinguishes that
@@ -9344,7 +9368,8 @@ func (builder *QueryBuilder) normalizeTransparentCorrelatedDerivedTable(
 	ctx *BindContext,
 ) error {
 	corrRefs := make(map[*plan.CorrColRef]struct{})
-	if !builder.analyzeTransparentCorrelatedDerivedTable(nodeID, ctx, corrRefs) || len(corrRefs) == 0 {
+	var setBoundaries []int32
+	if !builder.analyzeTransparentCorrelatedDerivedTable(nodeID, ctx, corrRefs, &setBoundaries) || len(corrRefs) == 0 {
 		return moerr.NewNYI(builder.GetContext(), "correlated subquery in FROM clause")
 	}
 
@@ -9354,6 +9379,17 @@ func (builder *QueryBuilder) normalizeTransparentCorrelatedDerivedTable(
 		}
 	}
 	ctx.isCorrelated = true
+	// Retain the boundaries newly admitted by this normalization so later
+	// planning can apply their correlation and hash-equality requirements.
+	if len(setBoundaries) > 0 {
+		builder.hasCorrelatedSet = true
+		if builder.correlatedDerivedSetBoundary == nil {
+			builder.correlatedDerivedSetBoundary = make(map[int32]struct{}, len(setBoundaries))
+		}
+		for _, id := range setBoundaries {
+			builder.correlatedDerivedSetBoundary[id] = struct{}{}
+		}
+	}
 	return nil
 }
 
@@ -9361,6 +9397,7 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 	nodeID int32,
 	ctx *BindContext,
 	corrRefs map[*plan.CorrColRef]struct{},
+	setBoundaries *[]int32,
 ) bool {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
 		return false
@@ -9374,7 +9411,7 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 	}
 
 	switch node.NodeType {
-	case plan.Node_PROJECT:
+	case plan.Node_PROJECT, plan.Node_DISTINCT:
 		if len(node.Children) != 1 || len(node.FilterList) > 0 || len(node.BlockFilterList) > 0 {
 			return false
 		}
@@ -9383,7 +9420,10 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 				return false
 			}
 		}
-		return builder.analyzeTransparentCorrelatedDerivedTable(node.Children[0], ctx, corrRefs)
+		if node.NodeType == plan.Node_DISTINCT {
+			*setBoundaries = append(*setBoundaries, nodeID)
+		}
+		return builder.analyzeTransparentCorrelatedDerivedTable(node.Children[0], ctx, corrRefs, setBoundaries)
 
 	case plan.Node_FILTER:
 		if len(node.Children) != 1 || len(node.ProjectList) > 0 || len(node.BlockFilterList) > 0 {
@@ -9394,7 +9434,7 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 				return false
 			}
 		}
-		return builder.analyzeTransparentCorrelatedDerivedTable(node.Children[0], ctx, corrRefs)
+		return builder.analyzeTransparentCorrelatedDerivedTable(node.Children[0], ctx, corrRefs, setBoundaries)
 
 	case plan.Node_TABLE_SCAN:
 		if len(node.Children) != 0 || len(node.ProjectList) > 0 || len(node.BlockFilterList) > 0 {
@@ -9406,6 +9446,19 @@ func (builder *QueryBuilder) analyzeTransparentCorrelatedDerivedTable(
 			}
 		}
 		return true
+
+	case plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL, plan.Node_MINUS:
+		if len(node.Children) != 2 || len(node.FilterList) > 0 || len(node.BlockFilterList) > 0 {
+			return false
+		}
+		for _, expr := range node.ProjectList {
+			if !transparentDerivedLocalExpr(expr) {
+				return false
+			}
+		}
+		*setBoundaries = append(*setBoundaries, nodeID)
+		return builder.analyzeTransparentCorrelatedDerivedTable(node.Children[0], ctx, corrRefs, setBoundaries) &&
+			builder.analyzeTransparentCorrelatedDerivedTable(node.Children[1], ctx, corrRefs, setBoundaries)
 
 	default:
 		return false

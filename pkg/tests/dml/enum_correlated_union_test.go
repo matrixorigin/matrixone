@@ -16,6 +16,7 @@ package dml
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -40,6 +41,8 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 		reversed := "select distinct e from union_inner i where o.k>i.k"
 		ordinary := "select distinct k from union_inner i where i.k<o.k"
 		notEqual := "select distinct e from union_inner i where i.k<>o.k"
+		tuple := "select distinct e,g from union_inner i where i.k<o.k"
+		upperOnly := "select distinct e from union_inner i where i.k<o.k and i.k=2"
 		for _, test := range []struct {
 			name, predicate string
 			want            int
@@ -50,6 +53,10 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 			{"exists ordinary values", "exists ((" + ordinary + ") union all (" + ordinary + "))", 3},
 			{"exists not equal", "exists ((" + notEqual + ") union (" + notEqual + "))", 4},
 			{"in", "'one' in (" + branch + " union " + branch + ")", 3},
+			{"in case insensitive", "'ONE' in (" + branch + " union " + branch + ")", 3},
+			{"in binary", "binary 'ONE' in (" + upperOnly + " union " + upperOnly + ")", 2},
+			{"in binary mismatch", "binary 'one' in (" + upperOnly + " union " + upperOnly + ")", 0},
+			{"tuple in case insensitive", "('ONE',1) in (" + tuple + " union " + tuple + ")", 3},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				var count int
@@ -85,6 +92,20 @@ func TestEnumCorrelatedUnionWithEquivalentMembers(t *testing.T) {
 			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&rows, &values))
 			require.Equal(t, 5, rows)
 			require.Equal(t, 3, values)
+		})
+		t.Run("prepared text membership", func(t *testing.T) {
+			var value bool
+			query := "select ? in (" + branch + " union " + branch + ") from union_outer o where o.k=2"
+			require.NoError(t, db.QueryRowContext(ctx, query, "ONE").Scan(&value))
+			require.True(t, value)
+		})
+		t.Run("not in preserves null", func(t *testing.T) {
+			execSQLDB(t, ctx, db, "insert into union_inner values (4,null,1)")
+			branch := "select e from union_inner i where i.k=o.k"
+			var value sql.NullBool
+			query := "select 'ONE' not in (" + branch + " union " + branch + ") from union_outer o where o.k=4"
+			require.NoError(t, db.QueryRowContext(ctx, query).Scan(&value))
+			require.False(t, value.Valid)
 		})
 	})
 }

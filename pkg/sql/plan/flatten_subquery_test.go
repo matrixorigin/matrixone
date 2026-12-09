@@ -587,6 +587,30 @@ func TestTransparentCorrelatedDerivedTableChain(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
+			name:     "distinct",
+			wantKeys: 1,
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT DISTINCT n2.N_NATIONKEY
+			                         FROM NATION n2
+			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
+			name:     "set operation",
+			wantKeys: 1,
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT n2.N_NATIONKEY
+			                         FROM NATION n2
+			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY
+			                       UNION ALL
+			                       SELECT r.R_REGIONKEY
+			                         FROM REGION r
+			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
 			name:     "prisma json aggregate shape",
 			wantKeys: 1,
 			sql: `SELECT n1.N_NATIONKEY,
@@ -676,15 +700,6 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
-			name: "distinct",
-			sql: `SELECT n1.N_NATIONKEY,
-			              (SELECT COUNT(*)
-			                 FROM (SELECT DISTINCT n2.N_NATIONKEY
-			                         FROM NATION n2
-			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY) d)
-			         FROM NATION n1`,
-		},
-		{
 			name: "window",
 			sql: `SELECT n1.N_NATIONKEY,
 			              (SELECT COUNT(*)
@@ -694,15 +709,24 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
-			name: "set operation",
+			name: "set operand with non-equality correlation",
 			sql: `SELECT n1.N_NATIONKEY,
 			              (SELECT COUNT(*)
-			                 FROM (SELECT n2.N_NATIONKEY
-			                         FROM NATION n2
+			                 FROM (SELECT n2.N_NATIONKEY FROM NATION n2
+			                        WHERE n1.N_REGIONKEY < n2.N_REGIONKEY
+			                       UNION ALL
+			                       SELECT r.R_REGIONKEY FROM REGION r
+			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
+			name: "set operand with correlated projection",
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT n1.N_REGIONKEY FROM NATION n2
 			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY
 			                       UNION ALL
-			                       SELECT r.R_REGIONKEY
-			                         FROM REGION r
+			                       SELECT r.R_REGIONKEY FROM REGION r
 			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
 			         FROM NATION n1`,
 		},
@@ -1135,6 +1159,34 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 			forbidMark: true,
 		},
 		{
+			name:       "non-empty group aggregate permits anti join",
+			sql:        "select n_name from tpch.nation where n_regionkey not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name:       "non-empty group any value permits anti join",
+			sql:        "select n_name from tpch.nation where n_regionkey not in (select any_value(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name:       "lossless round-trip cast permits anti join",
+			sql:        "select n_name from tpch.nation where cast(n_regionkey as signed) not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name: "narrowing cast retains null-aware mark join",
+			sql:  "select n_name from tpch.nation where cast(n_regionkey as tinyint) not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want: plan.Node_MARK,
+		},
+		{
+			name: "scalar aggregate can be null on empty input",
+			sql:  "select n_name from tpch.nation where n_regionkey not in (select min(r_regionkey) from tpch.region)",
+			want: plan.Node_MARK,
+		},
+		{
 			name: "projected in keeps mark result",
 			sql:  "select n_regionkey in (select r_regionkey from tpch.region) from tpch.nation",
 			want: plan.Node_MARK,
@@ -1157,6 +1209,29 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 			if tt.forbidMark {
 				require.False(t, hasJoinType(query, plan.Node_MARK))
 			}
+		})
+	}
+}
+
+func TestIndependentUnionMembershipDoesNotReplicateOuterScan(t *testing.T) {
+	for _, op := range []string{"union all", "union"} {
+		t.Run(op, func(t *testing.T) {
+			sql := `select n.n_regionkey in (
+				select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey ` + op + `
+				select r.r_regionkey from tpch.region r where r.r_regionkey>1
+			) from tpch.nation n`
+			logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+			require.NoError(t, err)
+			query := logical.GetQuery()
+			require.NotNil(t, query)
+			outerScans := 0
+			for id := range reachablePlanNodes(query) {
+				node := query.Nodes[id]
+				if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "nation" {
+					outerScans++
+				}
+			}
+			require.Equal(t, 1, outerScans, "the independent arm must not be joined with an outer-row copy")
 		})
 	}
 }

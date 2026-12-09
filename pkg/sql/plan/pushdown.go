@@ -253,20 +253,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		joinSides := make([]int8, len(filters))
 
 		for i, filter := range filters {
-			canTurnInner := true
-
 			joinSides[i] = getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
-			if f := filter.GetF(); f != nil {
-				for _, arg := range f.Args {
-					argSide := getJoinSideForPushdown(arg, leftTags, rightTags, markTag)
-					if argSide == JoinSideBoth || argSide&JoinSideOuter != 0 {
-						canTurnInner = false
-						break
-					}
-				}
-			}
-
-			if canTurnInner && node.JoinType == plan.Node_LEFT && joinSides[i] == JoinSideRight && rejectsNull(filter, builder.compCtx.GetProcess()) {
+			if builder.rejectsNullExtendedRightSide(node, filter, leftTags, rightTags, separateNonEquiConds) {
 				for _, cond := range node.OnList {
 					filters = append(filters, splitPlanConjunction(applyDistributivity(builder.GetContext(), cond))...)
 				}
@@ -671,6 +659,33 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			fmt.Sprintf("pushdownFilters:after (nodeID: %d, no change, cantPushdown: %d)", nodeID, len(cantPushdown)))
 	}
 	return nodeID, cantPushdown
+}
+
+func (builder *QueryBuilder) rejectsNullExtendedRightSide(
+	node *plan.Node,
+	filter *plan.Expr,
+	leftTags, rightTags map[int32]bool,
+	separateNonEquiConds bool,
+) bool {
+	if node == nil || node.JoinType != plan.Node_LEFT {
+		return false
+	}
+	joinSide := getJoinSide
+	if separateNonEquiConds {
+		joinSide = getJoinSideWithOuterScope
+	}
+	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight {
+		return false
+	}
+	if f := filter.GetF(); f != nil {
+		for _, arg := range f.Args {
+			argSide := joinSide(arg, leftTags, rightTags, 0)
+			if argSide == JoinSideBoth || argSide&JoinSideOuter != 0 {
+				return false
+			}
+		}
+	}
+	return rejectsNull(filter, builder.compCtx.GetProcess())
 }
 
 // referencesSyntheticGroupKey reports whether expr cannot be rewritten below

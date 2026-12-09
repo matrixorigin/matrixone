@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -947,21 +948,22 @@ func markJoinSupportsShuffle(
 
 func (builder *QueryBuilder) exprEffectivelyNotNullableBeforeRemap(expr *plan.Expr, nodeID int32) bool {
 	return exprProvenNotNullableWithColResolver(expr, func(colExpr *plan.Expr) bool {
-		if colExpr == nil || !colExpr.Typ.NotNullable {
+		if colExpr == nil {
 			return false
 		}
-		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr.GetCol(), nodeID)
+		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr, nodeID)
 	})
 }
 
 func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
-	col *plan.ColRef,
+	colExpr *plan.Expr,
 	nodeID int32,
 ) bool {
-	if builder == nil || builder.qry == nil || col == nil ||
+	if builder == nil || builder.qry == nil || colExpr == nil || colExpr.GetCol() == nil ||
 		nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
 		return false
 	}
+	col := colExpr.GetCol()
 
 	node := builder.qry.Nodes[nodeID]
 	if node == nil {
@@ -984,10 +986,51 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 			return node.ProjectList[col.ColPos].Typ.NotNullable
 		}
 	}
+	if isSetOperation(node.NodeType) && len(node.BindingTags) > 0 && node.BindingTags[0] == col.RelPos {
+		if len(node.Children) != 2 || col.ColPos < 0 {
+			return false
+		}
+		inputs := node.Children[:1]
+		if node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_UNION_ALL {
+			inputs = node.Children
+		}
+		for _, childID := range inputs {
+			if !builder.outputSlotEffectivelyNotNullableBeforeRemap(childID, int(col.ColPos)) {
+				return false
+			}
+		}
+		return true
+	}
 
 	if expr, childID, materialized := materializedOutputExprBeforeRemap(node, col); materialized {
 		if expr == nil || childID < 0 {
 			return false
+		}
+		if node.NodeType == plan.Node_AGG && len(node.BindingTags) > 1 {
+			if node.BindingTags[0] == col.RelPos && len(node.GroupingFlag) > 0 &&
+				(int(col.ColPos) >= len(node.GroupingFlag) || !node.GroupingFlag[col.ColPos]) {
+				return false
+			}
+			if node.BindingTags[1] == col.RelPos {
+				fn := expr.GetF()
+				if fn == nil || fn.Func == nil {
+					return false
+				}
+				id := fn.Func.Obj & function.DistinctMask
+				if function.ProducesNoNull(id) {
+					return true
+				}
+				if len(fn.Args) == 0 || len(node.GroupBy) == 0 || len(node.GroupingFlag) != len(node.GroupBy) ||
+					slices.Contains(node.GroupingFlag, false) || !aggexec.NonNullForNonEmptyInput(id) {
+					return false
+				}
+				for _, arg := range fn.Args {
+					if !builder.exprEffectivelyNotNullableBeforeRemap(arg, childID) {
+						return false
+					}
+				}
+				return true
+			}
 		}
 		return builder.exprEffectivelyNotNullableBeforeRemap(
 			expr,
@@ -1005,7 +1048,7 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 		node.NodeType != plan.Node_FILL {
 		for _, bindingTag := range node.BindingTags {
 			if bindingTag == col.RelPos {
-				return true
+				return colExpr.Typ.NotNullable
 			}
 		}
 	}
@@ -1017,7 +1060,7 @@ func (builder *QueryBuilder) colRefEffectivelyNotNullableBeforeRemap(
 		if nodeNullExtendsChild(node, childIdx) {
 			return false
 		}
-		return builder.colRefEffectivelyNotNullableBeforeRemap(col, childID)
+		return builder.colRefEffectivelyNotNullableBeforeRemap(colExpr, childID)
 	}
 
 	return false
