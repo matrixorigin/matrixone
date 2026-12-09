@@ -10,6 +10,7 @@ create database ivf_topk_consumers;
 use ivf_topk_consumers;
 
 set experimental_ivf_index = 1;
+set enable_vector_auto_mode_by_default = 0;
 
 create table t_ivf(id bigint primary key, v vecf32(4), tag int);
 insert into t_ivf values
@@ -329,4 +330,5 @@ with knn as (
     order by l2_distance(v,'[1,1,1,1]') limit 3 by rank with option 'mode=force'
 ) select knn.id, knn.d, m.name from knn join meta m on m.id = knn.id order by knn.d;
 
+set enable_vector_auto_mode_by_default = 1;
 drop database ivf_topk_consumers;
