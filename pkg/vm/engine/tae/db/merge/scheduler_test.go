@@ -695,8 +695,14 @@ func TestStoppedGenerationIOCannotCrossRestart(t *testing.T) {
 	db := catalog.MockDBEntryWithAccInfo(1, 1001)
 	table := &observedVacuumTable{MergeTable: catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))}
 	stoppedGeneration.ioChan <- &MMsg{
-		Kind:       MMsgKindVacuumCheck,
-		Value:      MMsgVacuumCheck{Table: table, opts: DefaultVacuumOpts},
+		Kind: MMsgKindVacuumCheck,
+		Value: &vacuumScan{
+			generation: stoppedGeneration,
+			table:      table,
+			opts:       *DefaultVacuumOpts,
+			ctx:        t.Context(),
+			result:     make(chan vacuumResult, 1),
+		},
 		generation: stoppedGeneration,
 	}
 
