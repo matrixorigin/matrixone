@@ -1080,6 +1080,9 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	if !standardShuffle && !distinctStateShuffle && !spillPressureShuffle {
 		return
 	}
+	// A new hash distribution must pay for itself unless the group state does.
+	hashAdmitted := node.Stats.HashmapStats.HashmapSize >= threshHoldForHashShuffle ||
+		distinctStateShuffle || spillPressureShuffle
 
 	// Any logical group-by column is constant for a physical equality key, so
 	// it remains a valid distribution key even when it is omitted from the
@@ -1108,9 +1111,9 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 			continue
 		}
 		if rank == groupShuffleKeyUnranked {
-			rank = groupShuffleKeyRank(node, builder, idx, afterRemap)
+			rank = groupShuffleKeyRank(node, builder, idx, afterRemap, hashAdmitted)
 		}
-		if r := groupShuffleKeyRank(node, builder, i, afterRemap); r > rank {
+		if r := groupShuffleKeyRank(node, builder, i, afterRemap, hashAdmitted); r > rank {
 			idx, rank = i, r
 		}
 	}
@@ -1139,9 +1142,7 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
 	node.Stats.HashmapStats.Shuffle = true
 	determineShuffleTypeWithColRefMode(hashCol, node, builder, afterRemap)
-	if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash &&
-		node.Stats.HashmapStats.HashmapSize < threshHoldForHashShuffle &&
-		!distinctStateShuffle && !spillPressureShuffle {
+	if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash && !hashAdmitted {
 		node.Stats.HashmapStats.Shuffle = false
 	}
 }
@@ -1160,8 +1161,8 @@ func groupShuffleSupportsType(typ int32) bool {
 // highest rank becomes the distribution key.
 const (
 	groupShuffleKeyUnranked = iota - 1
-	// The group shuffle cannot distribute on the key, so choosing it would
-	// give up the shuffle.
+	// The group shuffle cannot distribute on the key, or the strategy it would
+	// use is rejected, so choosing it would give up the shuffle.
 	groupShuffleKeyUnusable
 	groupShuffleKeyDependent
 	// A physical key is what a join below is most likely partitioned on.
@@ -1170,16 +1171,29 @@ const (
 	groupShuffleKeyReused
 )
 
-func groupShuffleKeyRank(node *plan.Node, builder *QueryBuilder, groupByPos int, afterRemap bool) int {
+// groupShuffleKeyRank ranks a key by the strategy the group shuffle would
+// actually use on it. The strategy is derived as the final decision derives it,
+// then the node's strategy is put back.
+func groupShuffleKeyRank(
+	node *plan.Node,
+	builder *QueryBuilder,
+	groupByPos int,
+	afterRemap bool,
+	hashAdmitted bool,
+) int {
 	col, typ := GetHashColumn(node.GroupBy[groupByPos])
 	if col == nil || !groupShuffleSupportsType(typ) {
 		return groupShuffleKeyUnusable
 	}
-	// Same condition as determineShuffleTypeWithColRefMode: an aggregate does
-	// not inherit a range distribution on a string key.
-	if child, ok := reusableShuffleChild(col, node, builder, afterRemap); ok &&
-		(!isStringAggregateShuffleKey(node, col) ||
-			child.Stats.HashmapStats.ShuffleType != plan.ShuffleType_Range) {
+	hashmapStats := node.Stats.HashmapStats
+	saved := *hashmapStats
+	determineShuffleTypeWithColRefMode(col, node, builder, afterRemap)
+	shuffleType, method := hashmapStats.ShuffleType, hashmapStats.ShuffleMethod
+	*hashmapStats = saved
+	if shuffleType == plan.ShuffleType_Hash && !hashAdmitted {
+		return groupShuffleKeyUnusable
+	}
+	if method == plan.ShuffleMethod_Reuse {
 		return groupShuffleKeyReused
 	}
 	if isPhysicalGroupByKey(node, groupByPos) {

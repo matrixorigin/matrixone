@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -170,17 +172,25 @@ func TestGroupShuffleKeyTieBreak(t *testing.T) {
 		name         string
 		keyType      types.T
 		keyNDV       float64
-		joinShuffled bool // the join below is partitioned on the dependent
-		want         int32
-		wantMethod   planpb.ShuffleMethod
+		joinShuffled bool // the join below is hash-partitioned on the dependent
+		// Below threshHoldForHashShuffle a new or reused hash distribution is
+		// rejected; only a range distribution is admitted.
+		groups     float64
+		keyRange   bool // the key has the statistics for a range distribution
+		want       int32
+		wantMethod planpb.ShuffleMethod
+		wantType   planpb.ShuffleType
 	}{
-		{"the physical key wins a plain tie", types.T_int64, 100_000, false, key, planpb.ShuffleMethod_Normal},
-		{"the key the join is partitioned on wins", types.T_int64, 100_000, true, dependent, planpb.ShuffleMethod_Reuse},
-		{"an unsupported physical key loses", types.T_uuid, 100_000, false, dependent, planpb.ShuffleMethod_Normal},
-		{"an unsupported physical key loses to the join's key", types.T_uuid, 100_000, true, dependent, planpb.ShuffleMethod_Reuse},
-		// Controls: only a tie is broken.
-		{"a higher-NDV key beats the join's key", types.T_int64, 200_000, true, key, planpb.ShuffleMethod_Normal},
-		{"a higher-NDV unsupported key still gives up the shuffle", types.T_uuid, 200_000, false, noShuffle, planpb.ShuffleMethod_Normal},
+		{"the physical key wins a plain tie", types.T_int64, 100_000, false, 3_000_000, false, key, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Hash},
+		{"the key the join is partitioned on wins", types.T_int64, 100_000, true, 3_000_000, false, dependent, planpb.ShuffleMethod_Reuse, planpb.ShuffleType_Hash},
+		{"the join's key wins over a range key", types.T_int64, 100_000, true, 3_000_000, true, dependent, planpb.ShuffleMethod_Reuse, planpb.ShuffleType_Hash},
+		{"a range key wins over a rejected reuse", types.T_int64, 100_000, true, 1_000_000, true, key, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Range},
+		{"an unsupported physical key loses", types.T_uuid, 100_000, false, 3_000_000, false, dependent, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Hash},
+		{"an unsupported physical key loses to the join's key", types.T_uuid, 100_000, true, 3_000_000, false, dependent, planpb.ShuffleMethod_Reuse, planpb.ShuffleType_Hash},
+		// Controls: only a tie is broken, and only toward an admitted strategy.
+		{"a higher-NDV key beats the join's key", types.T_int64, 200_000, true, 3_000_000, false, key, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Hash},
+		{"a higher-NDV unsupported key still gives up the shuffle", types.T_uuid, 200_000, false, 3_000_000, false, noShuffle, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Hash},
+		{"no admitted strategy gives up the shuffle", types.T_int64, 100_000, true, 1_000_000, false, noShuffle, planpb.ShuffleMethod_Normal, planpb.ShuffleType_Hash},
 	} {
 		for _, dependentFirst := range []bool{false, true} {
 			name := test.name
@@ -214,12 +224,29 @@ func TestGroupShuffleKeyTieBreak(t *testing.T) {
 					GroupBy:        groupBy,
 					GroupByHashKey: hashKey,
 					Stats: &planpb.Stats{Outcnt: 10_000_000, Selectivity: 1, HashmapStats: &planpb.HashMapStats{
-						HashmapSize: 3_000_000,
+						HashmapSize: test.groups,
 					}},
 				}
-				builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{
+				statsCache := NewStatsCache()
+				if test.keyRange {
+					stats := NewStatsInfo()
+					stats.TableCnt = 10_000_000
+					stats.MinValMap["k"] = 1
+					stats.MaxValMap["k"] = 10_000_000
+					stats.ShuffleRangeMap["k"] = &pbstats.ShuffleRange{Overlap: 0.1, Uniform: 0.1}
+					statsCache.Set(1, stats)
+				}
+				builder := NewQueryBuilder(planpb.Query_SELECT, &statsCacheCompilerContext{
+					MockCompilerContext: &MockCompilerContext{ctx: context.Background()},
+					statsCache:          statsCache,
+				}, false, false)
+				builder.qry.Nodes = []*planpb.Node{
 					makeShuffleJoinTestChild(10, 10_000_000), makeShuffleJoinTestChild(20, 3_000_000), join, agg,
-				}}}
+				}
+				builder.tag2Table[10] = &planpb.TableDef{TblId: 1, Cols: []*planpb.ColDef{
+					{Name: "k", Typ: planpb.Type{Id: int32(test.keyType)}},
+					{Name: "d", Typ: planpb.Type{Id: int32(types.T_int64)}},
+				}}
 
 				determineShuffleForGroupBy(agg, builder, false)
 
@@ -231,6 +258,7 @@ func TestGroupShuffleKeyTieBreak(t *testing.T) {
 				col := agg.GroupBy[agg.Stats.HashmapStats.ShuffleColIdx].GetCol()
 				require.Equal(t, test.want, col.ColPos)
 				require.Equal(t, test.wantMethod, agg.Stats.HashmapStats.ShuffleMethod)
+				require.Equal(t, test.wantType, agg.Stats.HashmapStats.ShuffleType)
 			})
 		}
 	}
