@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -9950,4 +9951,28 @@ func TestGroupingSetOutputNullability(t *testing.T) {
 			require.NotContains(t, expr.String(), "grouping", "ordinary GROUP BY gains no normalization")
 		}
 	}
+}
+
+func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
+	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	clusterColumn := util.GetClusterTableAttributeName()
+	mock.tables["paging_cluster"] = &plan.TableDef{
+		Name: "paging_cluster", TableType: catalog.SystemClusterRel,
+		Cols: []*plan.ColDef{
+			{Name: clusterColumn, Typ: plan.Type{Id: int32(types.T_uint32)}},
+			{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "hidden", Hidden: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+		},
+	}
+	mock.objects["paging_cluster"] = &plan.ObjectRef{ObjName: "paging_cluster"}
+	tn := &tree.TableName{}
+	tn.ObjectName = tree.Identifier("paging_cluster")
+	builder := NewQueryBuilder(plan.Query_SELECT, mock, false, true)
+	bindCtx := NewBindContext(builder, nil)
+	mock.GetAccountIdFunc = func() (uint32, error) { return catalog.System_Account, nil }
+	require.Equal(t, []string{clusterColumn, "a"}, builder.catalogRelationColumns(bindCtx, tn))
+	mock.GetAccountIdFunc = func() (uint32, error) { return 1, nil }
+	require.Equal(t, []string{"a"}, builder.catalogRelationColumns(bindCtx, tn))
+	mock.GetAccountIdFunc = func() (uint32, error) { return 0, moerr.NewInternalErrorNoCtx("account unavailable") }
+	require.Empty(t, builder.catalogRelationColumns(bindCtx, tn))
 }

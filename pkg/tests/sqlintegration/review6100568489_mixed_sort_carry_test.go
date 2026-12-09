@@ -1421,3 +1421,103 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 
 	})
 }
+
+func TestReview6255500336BareStarSortCarry(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r625550_db")
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		query := func(t *testing.T, q string, headings []string, want [][]int) {
+			t.Helper()
+			rs, err := conn.QueryContext(ctx, q)
+			require.NoError(t, err, q)
+			defer rs.Close()
+			cols, err := rs.Columns()
+			require.NoError(t, err)
+			require.Equal(t, headings, cols)
+			var got [][]int
+			for rs.Next() {
+				row := make([]int, len(cols))
+				args := make([]any, len(cols))
+				for i := range row {
+					args[i] = &row[i]
+				}
+				require.NoError(t, rs.Scan(args...))
+				got = append(got, row)
+			}
+			require.NoError(t, rs.Err())
+			require.Equal(t, want, got)
+		}
+		exec(t, "create database r625550_db")
+		exec(t, "use r625550_db")
+		exec(t, "create table nation(n_nationkey int)")
+		exec(t, "insert into nation values (1)")
+		const source = "select * from (select 1 as a,2 as b union all select 2 as a,1 as b) t"
+		// Outer +1 versus inner -1 makes a scalar scope capture change
+		// the first row, not merely add a constant to both sort keys.
+		const page = "with x as (%s), nation as (select 1 as n_nationkey), q as (((with nation as (select -1 as n_nationkey) select %s from x) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q"
+		t.Run("qualified_star_control", func(t *testing.T) {
+			query(t, fmt.Sprintf(page, source, "x.*"), []string{"a", "b"}, [][]int{{2, 1}})
+		})
+		t.Run("bare_star_single_source", func(t *testing.T) {
+			query(t, fmt.Sprintf(page, source, "*"), []string{"a", "b"}, [][]int{{2, 1}})
+		})
+		t.Run("bare_star_join_preserves_order_and_duplicate_headings", func(t *testing.T) {
+			query(t, "with x as ("+source+"), y as (select 1 as j,9 as b union all select 2,8), nation as (select 1 as n_nationkey), q(a,b,j,other_b) as (((with nation as (select -1 as n_nationkey) select * from x join y on x.a=y.j) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q", []string{"a", "b", "j", "other_b"}, [][]int{{2, 1, 2, 8}})
+		})
+		t.Run("bare_star_view_replay", func(t *testing.T) {
+			exec(t, "create view p as with x as ("+source+"), y as (select 1 as j,9 as c union all select 2,8), nation as (select 1 as n_nationkey), q as (((with nation as (select -1 as n_nationkey) select * from x join y on x.a=y.j) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q")
+			query(t, "select * from p", []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}})
+			var raw string
+			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r625550_db' and relname='p'").Scan(&raw))
+			var def struct{ Stmt, Definition string }
+			require.NoError(t, json.Unmarshal([]byte(raw), &def))
+			for _, sql := range []string{def.Stmt, def.Definition} {
+				require.NotEmpty(t, sql)
+				require.NotContains(t, sql, "ordinary_trim_")
+				require.NotContains(t, sql, "ordinary_carry_")
+			}
+		})
+		t.Run("physical_source_visible_heading_control", func(t *testing.T) {
+			exec(t, "create table physical_x(`A` int,`B` int)")
+			exec(t, "insert into physical_x values (1,2),(2,1)")
+			// Compare the actual visible headings of the ordinary CTE
+			// consumer, not guessed case-folded catalog keys.
+			headings := func() []string {
+				control, err := conn.QueryContext(ctx, "with q as (select * from physical_x) select * from q order by b limit 1")
+				require.NoError(t, err)
+				defer control.Close()
+				cols, err := control.Columns()
+				require.NoError(t, err)
+				require.True(t, control.Next())
+				var a, b int
+				require.NoError(t, control.Scan(&a, &b))
+				require.Equal(t, []int{2, 1}, []int{a, b})
+				require.False(t, control.Next())
+				require.NoError(t, control.Err())
+				return cols
+			}()
+			query(t, "with nation as (select 1 as n_nationkey), q as (((with nation as (select -1 as n_nationkey) select * from physical_x) order by physical_x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q", headings, [][]int{{2, 1}})
+		})
+		t.Run("invalid_visible_ordinal", func(t *testing.T) {
+			var got int
+			err := conn.QueryRowContext(ctx, "with x as ("+source+"), nation as (select 1 as n_nationkey), q as (((with nation as (select -1 as n_nationkey) select * from x) order by x.b*(select max(n_nationkey) from nation),3 limit 2) limit 1) select * from q").Scan(&got)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1149, mysqlErr.Number)
+		})
+	})
+}

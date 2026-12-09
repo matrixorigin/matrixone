@@ -6965,12 +6965,21 @@ func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.T
 			return nil
 		}
 	}
+	tenantClusterTable := false
+	if tableDef.TableType == catalog.SystemClusterRel {
+		accountID, err := builder.compCtx.GetAccountId()
+		if err != nil {
+			return nil
+		}
+		tenantClusterTable = accountID != catalog.System_Account
+	}
 	cols := make([]string, 0, len(tableDef.Cols))
 	for _, col := range tableDef.Cols {
 		if col == nil || col.Hidden || col.Name == "" ||
 			catalog.ContainExternalHidenCol(col.Name) ||
 			catalog.IsForeignQueryCol(col.Name, col.ColId) ||
-			catalog.IsKafkaHiddenCol(col.Name, col.ColId) {
+			catalog.IsKafkaHiddenCol(col.Name, col.ColId) ||
+			(tenantClusterTable && util.IsClusterTableAttribute(col.Name)) {
 			continue
 		}
 		cols = append(cols, string(col.Name))
@@ -8373,12 +8382,107 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 			}
 		}
-		var starCloneExpansions []struct {
+		type starColumn struct {
+			qual, name string
+		}
+		type starExpansion struct {
 			slot    int
-			qual    string
-			cols    []string
+			cols    []starColumn
 			aliases []string
 		}
+		var starCloneExpansions []starExpansion
+		// A bare star is an ordered concatenation of the visible FROM
+		// bindings, except for USING/NATURAL (which merge/reorder slots).
+		// Prove every source's complete output first; a partial proof must
+		// never shorten a projection or change a merged-column expression.
+		resolveBareStar := func(tables tree.TableExprs) ([]starColumn, bool) {
+			var cols []starColumn
+			seenQualifiers := map[string]struct{}{}
+			var collect func(tree.TableExpr) bool
+			collect = func(te tree.TableExpr) bool {
+				var qualifier string
+				switch tbl := te.(type) {
+				case *tree.JoinTableExpr:
+					if tbl.Right == nil {
+						return collect(tbl.Left)
+					}
+					switch tbl.JoinType {
+					case "", tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_CROSS, tree.JOIN_TYPE_STRAIGHT,
+						tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_FULL:
+					default:
+						return false
+					}
+					if tbl.Cond != nil {
+						if _, on := tbl.Cond.(*tree.OnJoinCond); !on {
+							return false
+						}
+					}
+					return collect(tbl.Left) && collect(tbl.Right)
+				case *tree.ParenTableExpr:
+					return collect(tbl.Expr)
+				case *tree.AliasedTableExpr:
+					qualifier = string(tbl.As.Alias)
+					switch source := tbl.Expr.(type) {
+					case *tree.TableName:
+						if qualifier == "" {
+							qualifier = string(source.ObjectName)
+						}
+					case *tree.ParenTableExpr:
+						if qualifier == "" {
+							return collect(source.Expr)
+						}
+						if _, derived := source.Expr.(*tree.Select); !derived {
+							return false
+						}
+					case *tree.JoinTableExpr:
+						return qualifier == "" && collect(source)
+					default:
+						return false
+					}
+				case *tree.TableName:
+					qualifier = string(tbl.ObjectName)
+				default:
+					return false
+				}
+				if qualifier == "" {
+					return false
+				}
+				if _, duplicate := seenQualifiers[qualifier]; duplicate {
+					return false
+				}
+				seenQualifiers[qualifier] = struct{}{}
+				starOrdered = nil
+				starCapturing = true
+				resolveTableExpr(te)
+				names := starOrdered
+				starCapturing = false
+				starOrdered = nil
+				if len(names) == 0 {
+					return false
+				}
+				// Qualifying an ambiguous heading within a single binding
+				// cannot identify an individual original slot.
+				seenNames := map[string]struct{}{}
+				for _, name := range names {
+					if name == "" {
+						return false
+					}
+					if _, duplicate := seenNames[name]; duplicate {
+						return false
+					}
+					seenNames[name] = struct{}{}
+					cols = append(cols, starColumn{qual: qualifier, name: name})
+				}
+				return true
+			}
+			for _, table := range tables {
+				if !collect(table) {
+					return nil, false
+				}
+			}
+			return cols, len(cols) > 0
+		}
+
 		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
 		projected := map[string]struct{}{}
 		seenHeadings := map[string]struct{}{}
@@ -8388,62 +8492,66 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				return nil, nil, nil, nil, false
 			}
 			var nm string
+			var starCols []starColumn
 			switch expr := sc.Exprs[i].Expr.(type) {
 			case tree.UnqualifiedStar:
-				return nil, nil, nil, nil, false
+				var ok bool
+				starCols, ok = resolveBareStar(sc.From.Tables)
+				if !ok {
+					return nil, nil, nil, nil, false
+				}
 			case *tree.UnresolvedName:
 				if expr.Star {
-					// Review 6105226098 star carry: expand the authored qualified
-					// star through the SAME resolution the plain binder unfolds -
-					// the qualifier names ONE FROM entry (never a same-heading
-					// sibling) with the ORDERED capture on. The final trim's FROM
-					// is the synthetic wrapper alone, so the origin qualification
-					// lives in the TERMINAL CLONE (the qualifier is in scope
-					// there) as stable collision-free alias slots this trim
-					// restores positionally; an unproven source declines whole.
+					// The qualified star already has one authored FROM
+					// owner. Use the same complete ordered schema proof.
 					if expr.NumParts < 1 || expr.CStrParts[0] == nil {
 						return nil, nil, nil, nil, false
 					}
 					qual := expr.CStrParts[0].Compare()
 					starOrdered = nil
 					starCapturing = true
-					starMatched := resolveQualifiedStarSource(sc.From.Tables, qual)
+					matched := resolveQualifiedStarSource(sc.From.Tables, qual)
 					starCapturing = false
-					starCols := starOrdered
+					names := starOrdered
 					starOrdered = nil
-					if !starMatched {
+					if !matched || len(names) == 0 {
 						return nil, nil, nil, nil, false
 					}
-					if len(starCols) == 0 {
-						return nil, nil, nil, nil, false
-					}
-					for _, sc_ := range starCols {
-						if sc_ == "" {
+					starCols = make([]starColumn, 0, len(names))
+					for _, name := range names {
+						if name == "" {
 							return nil, nil, nil, nil, false
 						}
+						starCols = append(starCols, starColumn{qual: qual, name: name})
 					}
-					starAliases := make([]string, 0, len(starCols))
-					for _, sc_ := range starCols {
-						cand := fmt.Sprintf("ordinary_trim_%d", trimCursor)
-						trimCursor++
-						for _, busy := trimReserve[cand]; busy; {
-							cand = fmt.Sprintf("ordinary_trim_%d", trimCursor)
-							trimCursor++
-						}
-						trimReserve[cand] = struct{}{}
-						starAliases = append(starAliases, cand)
-						trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(cand), As: tree.NewCStr(sc_, 1)})
-					}
-					starCloneExpansions = append(starCloneExpansions, struct {
-						slot    int
-						qual    string
-						cols    []string
-						aliases []string
-					}{slot: i, qual: qual, cols: starCols, aliases: starAliases})
-					continue
+				} else {
+					nm = expr.ColName()
 				}
-				nm = expr.ColName()
 			}
+			if len(starCols) > 0 {
+				// Keep one shared name per visible slot, even where two
+				// FROM bindings expose the same heading. The trim restores
+				// the original sequence and names after sorting.
+				aliases := make([]string, 0, len(starCols))
+				for _, col := range starCols {
+					var alias string
+					for {
+						alias = fmt.Sprintf("ordinary_trim_%d", trimCursor)
+						trimCursor++
+						if _, busy := trimReserve[alias]; !busy {
+							break
+						}
+					}
+					trimReserve[alias] = struct{}{}
+					aliases = append(aliases, alias)
+					trimExprs = append(trimExprs, tree.SelectExpr{
+						Expr: tree.NewUnresolvedColName(alias), As: tree.NewCStr(col.name, 1),
+					})
+				}
+				starCloneExpansions = append(starCloneExpansions, starExpansion{slot: i, cols: starCols, aliases: aliases})
+				continue
+			}
+
 			// Every authored slot has one stable internal identity. Keep the
 			// first named output for ordinary ORDER alias resolution; use a
 			// private name for subsequent occurrences and anonymous outputs.
@@ -8594,8 +8702,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			expanded := make([]tree.SelectExpr, 0, len(e.cols))
 			for j, col := range e.cols {
 				ref := &tree.UnresolvedName{NumParts: 2}
-				ref.CStrParts[1] = tree.NewCStr(e.qual, 1)
-				ref.CStrParts[0] = tree.NewCStr(col, 1)
+				ref.CStrParts[1] = tree.NewCStr(col.qual, 1)
+				ref.CStrParts[0] = tree.NewCStr(col.name, 1)
 				expanded = append(expanded, tree.SelectExpr{Expr: ref, As: tree.NewCStr(e.aliases[j], 1)})
 			}
 			scClone.Exprs = append(scClone.Exprs[:e.slot], append(expanded, scClone.Exprs[e.slot+1:]...)...)
