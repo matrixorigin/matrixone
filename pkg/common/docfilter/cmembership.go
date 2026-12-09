@@ -657,6 +657,15 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 	return filter, count, nil
 }
 
+// Merge ORs the pages of other into p, reserving the pages p gains, and frees other.
+func (p *PagedBitmap) Merge(other *PagedBitmap) error {
+	defer other.Free()
+	if status := C.mo_pbitmap_merge(p.ptr, other.ptr); status != C.MO_CBITMAP_OK {
+		return moerr.NewInternalErrorNoCtxf("paged bitmap: merge failed with status %d", int(status))
+	}
+	return p.charge()
+}
+
 // membership hands the pages, and their reservation, to an exact membership; p is
 // then empty.
 func (p *PagedBitmap) membership() *CPagedBitmapFilter {

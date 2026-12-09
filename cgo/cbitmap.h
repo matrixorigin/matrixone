@@ -149,6 +149,8 @@ void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), v
 // [npages u64] then, in ascending page order, [idx u64][2^MO_PBITMAP_PAGE_BITS bits].
 uint8_t *mo_pbitmap_serialize(const void *pb, size_t *len);
 int mo_pbitmap_deserialize(const void *data, size_t len, void **out);
+// ORs every page of src into dst, allocating the pages dst lacks.
+int mo_pbitmap_merge(void *dst, const void *src);
 
 #ifdef __cplusplus
 }

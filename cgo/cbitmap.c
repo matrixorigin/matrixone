@@ -739,3 +739,25 @@ int mo_pbitmap_deserialize(const void *data, size_t len, void **out) {
   *out = pb;
   return MO_CBITMAP_OK;
 }
+
+int mo_pbitmap_merge(void *dst, const void *src) {
+  mo_pbitmap_t *d = dst;
+  const mo_pbitmap_t *s = src;
+  if (!d || !s) return MO_CBITMAP_INVALID_INPUT;
+  for (size_t i = 0; i < s->cap; i++) {
+    const uint64_t *w = s->slots[i].words;
+    if (!w) continue;
+    uint64_t *to = (uint64_t *)mo_pb_find(d, s->slots[i].idx);
+    if (!to) {
+      int status = MO_CBITMAP_OK;
+      if (!(to = mo_pb_new_page(d, s->slots[i].idx, &status))) return status;
+    }
+    for (size_t j = 0; j < MO_PB_PAGE_WORDS; j++) to[j] |= w[j];
+  }
+  if (s->added) {
+    d->lo = s->lo < d->lo ? s->lo : d->lo;
+    d->hi = s->hi > d->hi ? s->hi : d->hi;
+    d->added += s->added;
+  }
+  return MO_CBITMAP_OK;
+}

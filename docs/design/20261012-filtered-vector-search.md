@@ -411,7 +411,12 @@ readers keep their pushed top-K with a bloom membership too: the rows they retur
 leading rows of the exact answer, and a page can be short (2026-12-09 decision).
 
 The exact integer set is collected from every input batch of the hash build, before the
-batch is retained, into a paged bitmap: 2^16-bit pages allocated when a key first falls in
+batch is retained, into a paged bitmap. When the join runs on one CN with several build
+pipelines, a `MembershipCollect` at the top of each build pipeline collects instead, in
+parallel, and passes its batches on; the hash build ORs their pages (or joins their keys) once
+its input ends, and fails a required membership, or publishes none for an optional one, when a
+collector failed or did not report. On several CNs each CN's hash build collects what it
+receives, and the set never leaves its CN. Each set is a paged bitmap: 2^16-bit pages allocated when a key first falls in
 them, reserved with memory admission. When the pages would exceed 8 bytes per key added, the
 keys are kept as key vectors instead. At the end the set is a cbitmap when its span bitmap is
 no larger than a sorted key array, else the pages themselves when they are no larger than a

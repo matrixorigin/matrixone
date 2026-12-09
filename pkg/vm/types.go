@@ -124,6 +124,9 @@ const (
 	VectorQuery
 	// Dependent owns coordinator-local parameter programs and continuations.
 	Dependent
+	// MembershipCollect collects the membership keys of one build pipeline for its local
+	// hash build; it is never encoded for a remote CN.
+	MembershipCollect
 	// OpTypeEnd is the exclusive upper bound for executable operator types.
 	// New operator types must be added before it.
 	OpTypeEnd
@@ -203,6 +206,7 @@ func init() {
 		AdaptiveTop:             "AdaptiveTop",
 		VectorQuery:             "VectorQuery",
 		Dependent:               "Dependent",
+		MembershipCollect:       "MembershipCollect",
 		MinusAll:                "MinusAll",
 	}
 

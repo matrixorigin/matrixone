@@ -628,6 +628,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	if op.OpType() == vm.Dependent {
 		return -1, nil, moerr.NewNotSupportedNoCtx("dependent programs require the coordinator execution owner")
 	}
+	if op.OpType() == vm.MembershipCollect {
+		return -1, nil, moerr.NewNotSupportedNoCtx("membership collectors run with their local hash build")
+	}
 	opBase := op.GetOperatorBase()
 	in := &pipeline.Instruction{
 		Op:      int32(op.OpType()),

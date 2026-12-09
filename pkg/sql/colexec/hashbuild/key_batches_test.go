@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
+
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -643,4 +645,62 @@ func TestHashBuildMembershipUnpublishedFilterReleasedByReset(t *testing.T) {
 	require.Nil(t, tc.arg.ctr.membership.filter)
 	require.Equal(t, built+1, admission.releases)
 	require.Equal(t, admission.acquired, admission.released)
+}
+
+func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
+	typ := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name      string
+		mustApply bool
+		missing   bool
+	}{
+		{"merged", true, false},
+		{"required collector missing", true, true},
+		{"optional collector missing", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc2 := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			defer func() {
+				tc2.arg.Free(tc2.proc, false, nil)
+				tc2.proc.GetMessageBoard().Reset()
+				tc2.proc.Free()
+			}()
+			group := membershipcollect.NewGroup()
+			tc2.arg.MembershipGroup = group
+			tc2.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 191, Expr: newExpr(0, typ), UseMembershipFilter: true, MustApply: tc.mustApply}
+			require.NoError(t, tc2.arg.Prepare(tc2.proc))
+			publish := func(keys ...int64) {
+				c, err := membershipcollect.NewKeyCollector(tc2.proc.Mp(), nil)
+				require.NoError(t, err)
+				v := testutil.MakeInt64Vector(keys, nil, tc2.proc.Mp())
+				defer v.Free(tc2.proc.Mp())
+				require.NoError(t, c.Add(v))
+				group.Publish(c, nil)
+			}
+			group.Register()
+			group.Register()
+			publish(1, 5)
+			if !tc.missing {
+				publish(5, 70000)
+			}
+			require.NoError(t, tc2.arg.startMembershipKeys(tc2.proc))
+			tc2.arg.ctr.hashmapBuilder.InputBatchRowCount = 4
+			tc2.arg.buildMembershipFromKeys(tc2.proc)
+			m := &tc2.arg.ctr.membership
+			switch {
+			case !tc.missing:
+				require.NoError(t, m.err)
+				require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, m.typ)
+				require.EqualValues(t, 3, m.card)
+				for _, k := range []int64{1, 5, 70000} {
+					require.True(t, m.filter.Test(types.EncodeFixed(k)))
+				}
+			case tc.mustApply:
+				require.ErrorContains(t, m.err, "published 1 of 2")
+			default:
+				require.NoError(t, m.err)
+				require.EqualValues(t, message.RuntimeFilter_PASS, m.typ)
+			}
+		})
+	}
 }

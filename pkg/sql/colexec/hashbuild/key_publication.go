@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -295,18 +296,13 @@ func (hashBuild *HashBuild) membershipKeyColumn() int {
 	return int(col.ColPos)
 }
 
-// membershipKeyChunkRows bounds the rows of one collected key vector.
-const membershipKeyChunkRows = 1 << 20
-
 // membershipBuild is the membership runtime filter of an integer key column: the keys
-// of every input batch, in a paged bitmap until it would exceed 8 bytes per key and
-// then as key vectors; then the message type, and for MEMBERSHIP the filter and its
-// key count, or the build error.
+// of every input batch, collected by the hash build or by the collectors of its group;
+// then the message type, and for MEMBERSHIP the filter and its key count, or the build
+// error.
 type membershipBuild struct {
 	collecting bool
-	mp         *mpool.MPool
-	pages      *docfilter.PagedBitmap
-	keys       []*vector.Vector
+	keys       *membershipcollect.KeyCollector
 	built      bool
 	typ        int32
 	filter     docfilter.MembershipFilter
@@ -315,11 +311,7 @@ type membershipBuild struct {
 }
 
 func (m *membershipBuild) freeKeys() {
-	m.pages.Free()
-	m.pages = nil
-	for _, v := range m.keys {
-		v.Free(m.mp)
-	}
+	m.keys.Free()
 	m.keys = nil
 }
 
@@ -338,18 +330,23 @@ func (hashBuild *HashBuild) membershipFromKeys() bool {
 		(hashBuild.JoinDiagnostic == nil || hashBuild.RuntimeFilterSpec.MustApply)
 }
 
-// startMembershipKeys starts collecting the keys of an integer membership.
+// startMembershipKeys starts collecting the keys of an integer membership, unless the
+// collectors of its group collect them.
 func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 	m := &hashBuild.ctr.membership
 	m.release()
 	if !hashBuild.membershipFromKeys() {
 		return nil
 	}
-	pages, err := docfilter.NewPagedBitmap(docfilter.AdmissionForService(proc.GetService()))
+	m.collecting = true
+	if hashBuild.MembershipGroup != nil {
+		return nil
+	}
+	keys, err := membershipcollect.NewKeyCollector(proc.Mp(), docfilter.AdmissionForService(proc.GetService()))
 	if err != nil {
 		return hashBuild.stopMembershipKeys(err)
 	}
-	m.collecting, m.mp, m.pages = true, proc.Mp(), pages
+	m.keys = keys
 	return nil
 }
 
@@ -357,45 +354,17 @@ func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 // whose keys cannot be kept publishes PASS; a required one fails the build.
 func (hashBuild *HashBuild) collectMembershipKeys(bat *batch.Batch) error {
 	m := &hashBuild.ctr.membership
-	if !m.collecting {
+	if !m.collecting || m.keys == nil {
 		return nil
 	}
 	src := bat.Vecs[hashBuild.membershipKeyColumn()]
 	if src.GetType().Oid != types.T(hashBuild.Conditions[0].Typ.Id) {
 		return hashBuild.stopMembershipKeys(moerr.NewInternalErrorNoCtx("membership key column type mismatch"))
 	}
-	if m.pages != nil {
-		sparse, err := m.pages.Add(src)
-		if err != nil {
-			return hashBuild.stopMembershipKeys(err)
-		}
-		if !sparse {
-			return nil
-		}
-		keys, free, err := m.pages.Keys()
-		m.pages.Free()
-		m.pages = nil
-		if err == nil {
-			err = m.appendKeys(keys)
-			free()
-		}
-		if err != nil {
-			return hashBuild.stopMembershipKeys(err)
-		}
-	}
-	if err := m.appendKeys(src); err != nil {
+	if err := m.keys.Add(src); err != nil {
 		return hashBuild.stopMembershipKeys(err)
 	}
 	return nil
-}
-
-func (m *membershipBuild) appendKeys(src *vector.Vector) error {
-	n := len(m.keys)
-	if n == 0 || m.keys[n-1].Length()+src.Length() > membershipKeyChunkRows ||
-		m.keys[n-1].GetType().Oid != src.GetType().Oid {
-		m.keys = append(m.keys, vector.NewVec(*src.GetType(), m.mp))
-	}
-	return vector.GetUnionAllFunction(*src.GetType(), m.mp)(m.keys[len(m.keys)-1], src)
 }
 
 func (hashBuild *HashBuild) stopMembershipKeys(err error) error {
@@ -408,6 +377,20 @@ func (hashBuild *HashBuild) stopMembershipKeys(err error) error {
 	return nil
 }
 
+// takeGroupKeys merges the keys the collectors of the group published.
+func (hashBuild *HashBuild) takeGroupKeys() error {
+	m := &hashBuild.ctr.membership
+	parts, err := hashBuild.MembershipGroup.Take()
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return moerr.NewInternalErrorNoCtx("membership group has no collector")
+	}
+	m.keys = parts[0]
+	return m.keys.Merge(parts[1:])
+}
+
 // buildMembershipFromKeys builds the integer membership filter of the collected keys,
 // for handleRuntimeFilter to publish, and frees them.
 func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
@@ -417,6 +400,15 @@ func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 	}
 	defer m.freeKeys()
 	m.built, m.typ = true, message.RuntimeFilter_PASS
+	if m.collecting && hashBuild.MembershipGroup != nil {
+		if err := hashBuild.takeGroupKeys(); err != nil {
+			if hashBuild.RuntimeFilterSpec.MustApply {
+				m.typ, m.err = message.RuntimeFilter_MEMBERSHIP, err
+			}
+			m.collecting = false
+			return
+		}
+	}
 	if !m.collecting {
 		return
 	}
@@ -424,20 +416,7 @@ func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 		m.typ = message.RuntimeFilter_DROP
 		return
 	}
-	admission := docfilter.AdmissionForService(proc.GetService())
-	var (
-		filter docfilter.MembershipFilter
-		card   uint64
-		err    error
-	)
-	if m.pages != nil {
-		filter, card, err = m.pages.Build(proc.Ctx, admission)
-	} else if filter, err = docfilter.NewForCVectors(proc.Ctx, m.keys, 0, admission); err == nil {
-		if card, err = docfilter.ExactKeyCount(filter); err != nil {
-			filter.Free()
-			filter = nil
-		}
-	}
+	filter, card, err := m.keys.Build(proc.Ctx, docfilter.AdmissionForService(proc.GetService()))
 	switch {
 	case err != nil:
 		m.typ, m.err = message.RuntimeFilter_MEMBERSHIP, err

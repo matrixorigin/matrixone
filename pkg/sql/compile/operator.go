@@ -62,6 +62,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/loopjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -806,6 +807,11 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*postdml.PostDml)
 		op := postdml.NewArgument()
 		op.PostDmlCtx = t.PostDmlCtx
+		op.SetInfo(&info)
+		return op
+	case vm.MembershipCollect:
+		t := sourceOp.(*membershipcollect.MembershipCollect)
+		op := membershipcollect.NewArgument(t.KeyCol, t.KeyType, t.Required, t.Group)
 		op.SetInfo(&info)
 		return op
 	}

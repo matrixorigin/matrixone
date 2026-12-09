@@ -16,12 +16,14 @@ package hashbuild
 
 import (
 	"context"
-	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"io"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -496,7 +498,10 @@ type HashBuild struct {
 	NeedHashMap bool
 	// MembershipProbe marks a build whose join probes only for key presence: an exact
 	// integer membership replaces its hash map.
-	MembershipProbe               bool
+	MembershipProbe bool
+	// MembershipGroup, when set, holds the membership keys its collectors gathered
+	// from the build pipelines; the hash build then does not collect them.
+	MembershipGroup               *membershipcollect.Group
 	HashOnPK                      bool
 	NeedBatches                   bool
 	NeedAllocateSels              bool
@@ -826,6 +831,9 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 
 	hashBuild.ctr.membership.release()
 	hashBuild.ctr.releaseJoinMembership()
+	if hashBuild.MembershipGroup != nil {
+		hashBuild.MembershipGroup.Reset()
+	}
 	hashBuild.ctr.hashmapBuilder.Reset(proc, !mapSucceed)
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
@@ -874,6 +882,9 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.membership.release()
 	hashBuild.ctr.releaseJoinMembership()
+	if hashBuild.MembershipGroup != nil {
+		hashBuild.MembershipGroup.Free()
+	}
 	hashBuild.ctr.hashmapBuilder.Free(proc)
 	hashBuild.ctr.freeSpillExprExecs()
 	hashBuild.ctr.dropSpillScratchBuffers()

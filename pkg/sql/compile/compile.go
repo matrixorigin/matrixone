@@ -35,6 +35,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -69,9 +70,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersectall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergeblock"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
@@ -7416,14 +7419,21 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
+	var group *membershipcollect.Group
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+		if len(rs) == 1 {
+			group = addMembershipCollectors(node, rs[0], buildScopes)
+		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 	}
 
 	if len(rs) == 1 { // broadcast join on single cn
-		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
-			c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
+		build := constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
+		if hb, ok := build.(*hashbuild.HashBuild); ok && group != nil {
+			hb.MembershipGroup = group
+		}
+		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
@@ -7507,6 +7517,35 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	buildScopes[0].setRootOperator(dispatchArg)
 	return rs
+}
+
+// addMembershipCollectors adds a MembershipCollect to each build pipeline of a
+// broadcast hash join on one CN whose hash build publishes an integer membership of a
+// key column, and returns their group; nil when the join does not qualify.
+func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope) *membershipcollect.Group {
+	join, ok := probe.RootOp.(*hashjoin.HashJoin)
+	if !ok || join.AsofBuildLeft || len(node.RuntimeFilterBuildList) == 0 || len(join.EqConds) != 2 || len(join.EqConds[1]) != 1 {
+		return nil
+	}
+	spec := node.RuntimeFilterBuildList[0]
+	key := join.EqConds[1][0]
+	col := key.GetCol()
+	if spec == nil || !spec.UseMembershipFilter || col == nil || col.ColPos < 0 ||
+		!docfilter.SupportsBitset(types.T(key.Typ.Id).ToType()) {
+		return nil
+	}
+	for _, s := range buildScopes {
+		if s.RootOp == nil || !sameExecutionNode(s.NodeInfo, probe.NodeInfo) {
+			return nil
+		}
+	}
+	group := membershipcollect.NewGroup()
+	for _, s := range buildScopes {
+		op := membershipcollect.NewArgument(col.ColPos, types.T(key.Typ.Id), spec.MustApply, group)
+		op.SetIdx(s.RootOp.GetOperatorBase().GetIdx())
+		s.setRootOperator(op)
+	}
+	return group
 }
 
 // pendingProductBuild owns detached shared HashBuild producers only during compilation.
