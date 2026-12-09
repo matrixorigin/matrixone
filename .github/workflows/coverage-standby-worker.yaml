@@ -54,6 +54,7 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
       github.run_attempt == 1 && inputs.pool == 'cs' && fromJSON(inputs.ticket).isolated == true &&
+      fromJSON(inputs.ticket).shared != true &&
       contains(fromJSON('["coverage","race"]'), fromJSON(inputs.ticket).kind) &&
       contains(fromJSON('["cs-jed-nc-n0-pr-v1","cs-mty-nc-n0-pr-v1","cs-mnl2-nc-n0-pr-v1","cs-ruh-nc-n0-pr-v1","cs-jed-nc-n0-v1","cs-mty-nc-n0-v1","cs-mnl2-nc-n0-v1","cs-ruh-nc-n0-v1"]'), fromJSON(inputs.ticket).label)
     runs-on: ${{ fromJSON(inputs.ticket).label }}
@@ -69,6 +70,40 @@ jobs:
           printf 'ISOLATED_WORKER started kind=%s runner=%s\n' "$KIND" "$RUNNER_NAME"
           sleep 90
           printf 'ISOLATED_WORKER finished kind=%s\n' "$KIND"
+  shared-coverage:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
+      fromJSON(inputs.ticket).isolated == true && fromJSON(inputs.ticket).shared == true &&
+      fromJSON(inputs.ticket).kind == 'coverage'
+    uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
+    with:
+      group: ${{ fromJSON(inputs.ticket).group }}
+      source: matrixorigin/matrixone
+      head: ${{ github.sha }}
+      runner_label: ${{ fromJSON(inputs.ticket).label }}
+      ticket: ${{ inputs.ticket }}
+      startup_only: true
+  shared-race:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
+      fromJSON(inputs.ticket).isolated == true && fromJSON(inputs.ticket).shared == true &&
+      fromJSON(inputs.ticket).kind == 'race'
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
+    with:
+      cs_race_runner: ${{ fromJSON(inputs.ticket).label }}
+      ut_startup_probe: true
+      shared_startup_ticket: ${{ inputs.ticket }}
+    secrets:
+      S3ENDPOINT: ''
+      S3REGION: ''
+      S3APIKEY: ''
+      S3APISECRET: ''
+      S3BUCKET: ''
+      EE_DB_ADDR: ''
+      EE_DB_PORT: ''
+      EE_DB_USER: ''
+      EE_DB_PASSWORD: ''
+      EE_DB_DB: ''
   timeout_fixture:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
