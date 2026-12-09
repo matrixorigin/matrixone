@@ -24,15 +24,11 @@ type SizeBoundedAllocator[U Allocator] struct {
 	upstream        U
 	max             uint64
 	counter         *atomic.Uint64
-	deallocatorPool *ClosureDeallocatorPool[sizeBoundedDeallocatorArgs, *sizeBoundedDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[sizeBoundedDeallocatorArgs]
 }
 
 type sizeBoundedDeallocatorArgs struct {
 	size uint64
-}
-
-func (sizeBoundedDeallocatorArgs) As(Trait) bool {
-	return false
 }
 
 func NewSizeBoundedAllocator[U Allocator](
@@ -50,7 +46,7 @@ func NewSizeBoundedAllocator[U Allocator](
 		counter:  counter,
 
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *sizeBoundedDeallocatorArgs) {
+			func(args *sizeBoundedDeallocatorArgs) {
 				ret.counter.Add(-args.size)
 			},
 		),

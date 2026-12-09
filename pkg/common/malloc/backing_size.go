@@ -24,8 +24,7 @@ type BackingSizer interface {
 }
 
 // BackingSizeContract identifies an immutable backing-size mapping. Unknown
-// values are rejected, which limits sharded allocators to built-in,
-// verifiable mappings rather than accepting an arbitrary caller-provided key.
+// values are rejected.
 type BackingSizeContract uint8
 
 const (
@@ -49,8 +48,7 @@ func (c BackingSizeContract) String() string {
 }
 
 // BackingSizeContracter exposes the stable backing-size mapping of an
-// allocator. ShardedAllocator requires this contract so it can validate all
-// shards once without memoizing per-request predictions.
+// allocator.
 type BackingSizeContracter interface {
 	BackingSizeContract() (BackingSizeContract, error)
 }
@@ -101,72 +99,12 @@ func backingSizeContract(allocator Allocator) (BackingSizeContract, error) {
 	return contract, nil
 }
 
-func (c *ClassAllocator[T]) BackingSize(size uint64) (uint64, error) {
-	backingSize, ok := ClassAllocationSize(size)
-	if !ok {
-		if size == 0 {
-			return 0, moerr.NewInvalidInputNoCtx("backing size requires a positive request")
-		}
-		return 0, moerr.NewInternalErrorNoCtxf("cannot allocate %d bytes: too large", size)
-	}
-	return backingSize, nil
-}
-
-func (*ClassAllocator[T]) BackingSizeContract() (BackingSizeContract, error) {
-	return BackingSizeContractClass, nil
-}
-
 func (c *CAllocator) BackingSize(size uint64) (uint64, error) {
 	return size, nil
 }
 
 func (*CAllocator) BackingSizeContract() (BackingSizeContract, error) {
 	return BackingSizeContractExact, nil
-}
-
-func (s ShardedAllocator[T]) BackingSize(size uint64) (uint64, error) {
-	if len(s.shards) == 0 {
-		return 0, moerr.NewInternalErrorNoCtx("backing size requested from empty sharded allocator")
-	}
-	if _, err := s.BackingSizeContract(); err != nil {
-		return 0, err
-	}
-	return BackingSize(s.shards[0].allocator, size)
-}
-
-func (s ShardedAllocator[T]) BackingSizeContract() (BackingSizeContract, error) {
-	if len(s.shards) == 0 {
-		return backingSizeContractUnknown, moerr.NewInternalErrorNoCtx("backing-size contract requested from empty sharded allocator")
-	}
-	if state := s.backingSizeContractState; state != nil {
-		state.once.Do(func() {
-			state.contract, state.err = s.validateBackingSizeContract()
-		})
-		return state.contract, state.err
-	}
-	return s.validateBackingSizeContract()
-}
-
-func (s ShardedAllocator[T]) validateBackingSizeContract() (BackingSizeContract, error) {
-	contract, err := backingSizeContract(s.shards[0].allocator)
-	if err != nil {
-		return backingSizeContractUnknown, err
-	}
-	for i := 1; i < len(s.shards); i++ {
-		shardContract, err := backingSizeContract(s.shards[i].allocator)
-		if err != nil {
-			return backingSizeContractUnknown, err
-		}
-		if shardContract != contract {
-			return backingSizeContractUnknown, moerr.NewInvalidStateNoCtxf(
-				"sharded allocator backing-size contracts differ: shard 0 reports %s, shard %d reports %s",
-				contract,
-				i,
-				shardContract,
-			)
-		}
-	}
-	return contract, nil
 }
 
 func (m *MetricsAllocator[U]) BackingSize(size uint64) (uint64, error) {
@@ -209,14 +147,6 @@ func (r *RandomAllocator[A, B]) BackingSizeContract() (BackingSizeContract, erro
 	return first, nil
 }
 
-func (r *ReadOnlyAllocator[U]) BackingSize(size uint64) (uint64, error) {
-	return BackingSize(r.upstream, size)
-}
-
-func (r *ReadOnlyAllocator[U]) BackingSizeContract() (BackingSizeContract, error) {
-	return backingSizeContract(r.upstream)
-}
-
 func (c *CheckedAllocator[U]) BackingSize(size uint64) (uint64, error) {
 	return BackingSize(c.upstream, size)
 }
@@ -239,14 +169,6 @@ func (s *InuseTrackingAllocator[U]) BackingSize(size uint64) (uint64, error) {
 
 func (s *InuseTrackingAllocator[U]) BackingSizeContract() (BackingSizeContract, error) {
 	return backingSizeContract(s.upstream)
-}
-
-func (t *LeaksTrackingAllocator[U]) BackingSize(size uint64) (uint64, error) {
-	return BackingSize(t.upstream, size)
-}
-
-func (t *LeaksTrackingAllocator[U]) BackingSizeContract() (BackingSizeContract, error) {
-	return backingSizeContract(t.upstream)
 }
 
 func (s *SizeBoundedAllocator[U]) BackingSize(size uint64) (uint64, error) {
