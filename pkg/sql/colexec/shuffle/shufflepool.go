@@ -982,7 +982,14 @@ func (sp *ShufflePool) tryWriteMode(
 
 				oldReady := batchSet.ReadyCount()
 				oldLength := batchSet.Length()
-				buf := sp.getBatchFromPool(producer)
+				// Most steps append to the tail batch; only one that starts a
+				// new batch can take a pooled one, so only it fetches one. A
+				// fetched batch the set does not take goes back through
+				// putBatchToPool, which locks its memory shard twice.
+				var buf *batch.Batch
+				if batchSet.TakesNewBatch(srcBatch, writeMP, end-offset) {
+					buf = sp.getBatchFromPool(producer)
+				}
 				var consumed bool
 				var writeErr error
 				if wholeBucket {
