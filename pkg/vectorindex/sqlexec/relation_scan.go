@@ -15,8 +15,11 @@
 package sqlexec
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -57,4 +60,45 @@ type RelationScanRequest struct {
 
 type RelationScanExecutor interface {
 	ScanRelation(RelationScanRequest) (executor.Result, error)
+}
+
+// RelationSelectRequest reads every row of a relation that passes Filter.
+type RelationSelectRequest struct {
+	ReadPolicy   fileservice.Policy
+	Schema       string
+	Table        string
+	Columns      []string
+	Filter       *plan.Expr
+	BlockFilters []*plan.Expr
+	// BlockColumns, a subset of Columns, are the columns of the passing rows of a
+	// persisted block; nil for Columns. The filter may read other columns.
+	BlockColumns []string
+	// MemoryColumns are read, after Columns, only for rows that are not in a
+	// persisted block.
+	MemoryColumns []string
+	// Parallel is the number of readers of the persisted blocks.
+	Parallel int
+	// Consume receives the rows that pass Filter. Rows of a persisted block
+	// arrive with that block, their offsets in it, ascending, and a batch whose
+	// first columns are BlockColumns. Other rows arrive with a nil block, nil
+	// offsets and the columns Columns, MemoryColumns and the row id. worker is
+	// in [0, Parallel]; calls with the same worker are sequential. offsets and
+	// bat are valid until Consume returns.
+	Consume func(worker int, block *objectio.BlockInfo, offsets []uint32, bat *batch.Batch) error
+}
+
+// RelationSelection reads rows of the persisted blocks a RelationSelectRequest
+// returned, until Close.
+type RelationSelection interface {
+	// ReadRows returns columns for the rows of block in rows. With top, it
+	// returns the at most top.Limit of those rows nearest by top's order, the
+	// vector column of top's order empty, and their distance as a last vector.
+	// It is safe for concurrent use.
+	ReadRows(block *objectio.BlockInfo, columns []string, rows *bitmap.Bitmap, top *plan.IndexReaderParam, mp *mpool.MPool) (*batch.Batch, error)
+	Close()
+}
+
+// RelationSelectExecutor is an optional RelationScanExecutor capability.
+type RelationSelectExecutor interface {
+	SelectRelation(RelationSelectRequest) (RelationSelection, error)
 }

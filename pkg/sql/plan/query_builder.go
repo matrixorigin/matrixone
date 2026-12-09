@@ -4595,6 +4595,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4632,11 +4633,12 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		colRefCnt := make(map[[2]int32]int)
 		builder.countColRefs(rootID, colRefCnt)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		if builder.removeDerivedDistinctBelowScalarMinMax(rootID, i) {
+		if builder.rewriteDerivedScalarExtrema(rootID, i) {
 			clear(colRefCnt)
 			builder.countColRefs(rootID, colRefCnt)
 			rootID, _ = builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
 		}
+		builder.collapseBoundedDerivedCount(rootID, i)
 		builder.removeUnobservedCountSorts(rootID)
 		if err = builder.distributeTextDomainInQuery(); err != nil {
 			return nil, err
@@ -9911,6 +9913,16 @@ func (builder *QueryBuilder) bindWhere(
 	}
 	var expr *plan.Expr
 	for _, cond := range whereList {
+		if len(whereList) == 1 {
+			if witness, ok := builder.boundedScalarCountTruth(nodeID, cond); ok {
+				nodeID, expr, err = builder.insertMarkJoin(nodeID, witness, []*plan.Expr{newSubqueryBoolConst(true)}, nil, false, ctx)
+				if err != nil {
+					return
+				}
+				boundFilterList = append(boundFilterList, expr)
+				continue
+			}
+		}
 		// Each split conjunct can run before its siblings have filtered the
 		// outer rows. A replayed local CTE must not depend on that filtering.
 		if nodeID, expr, err = builder.flattenFilterSubqueriesGuarded(nodeID, cond, ctx, len(whereList) > 1); err != nil {
@@ -12126,6 +12138,12 @@ func (builder *QueryBuilder) appendAggNode(
 	if ctx.bindingRecurQueryBlock() {
 		err = moerr.NewInternalError(builder.GetContext(), "not support aggregate function recursive cte")
 		return
+	}
+
+	// Check the original aggregate argument before COUNT(non_null_column)
+	// can be lowered to STARCOUNT. The proof applies to the whole HAVING.
+	if !rollupFilter && isAlwaysTrueGroupedCountHaving(ctx, boundHavingList) {
+		boundHavingList = nil
 	}
 
 	groupBy := ctx.groups
