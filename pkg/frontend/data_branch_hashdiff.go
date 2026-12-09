@@ -1386,7 +1386,10 @@ func hashDiffIfHasLCA(
 					databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
 				}
 				if keyedMerge {
-					options = append(options, databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets))
+					options = append(options,
+						databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets),
+						databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.throttler),
+					)
 				}
 				rows, err := databranchutils.NewBranchHashmap(options...)
 				if err != nil {

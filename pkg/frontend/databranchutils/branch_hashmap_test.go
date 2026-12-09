@@ -2203,7 +2203,6 @@ func TestBranchHashmapRehashSingleShard(t *testing.T) {
 
 func TestMemStoreRehash(t *testing.T) {
 	ms := newMemStore()
-	ms.init(8)
 
 	for i := 0; i < 8; i++ {
 		ms.insert(memEntry{
@@ -2218,6 +2217,75 @@ func TestMemStoreRehash(t *testing.T) {
 	require.Greater(t, len(ms.index), oldCap)
 	require.Equal(t, 8, ms.count)
 	require.Equal(t, 0, ms.tombstones)
+}
+
+func TestMemStoreReusesIndexAfterEviction(t *testing.T) {
+	ms := newMemStore()
+	limit := defaultMemIndexSize * 7 / 10
+	for i := range limit {
+		ms.insert(memEntry{hash: uint64(i + 1), keyLen: 1})
+	}
+	const evicted = defaultMemIndexSize / 8
+	for i := range evicted {
+		ms.removeEntry(int32(i))
+	}
+	var inserted int32
+	for i := range evicted {
+		inserted = ms.insert(memEntry{hash: uint64(limit + 1 + i), keyLen: 1})
+	}
+
+	require.Equal(t, defaultMemIndexSize, len(ms.index))
+	require.Zero(t, ms.tombstones)
+	require.Equal(t, inserted, ms.index[limit+evicted])
+	require.True(t, ms.entries[evicted].inUse)
+}
+
+func TestBranchHashmapSpillsWhenResidentMetadataExceedsBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	const budgetBytes = 8 * mpool.KB
+	allocator := newLimitedAllocator(budgetBytes)
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(allocator),
+		WithBranchHashmapShardCount(4),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	first := buildInt64Vector(t, mp, []int64{1})
+	defer first.Free(mp)
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{first}, []int{0}))
+	require.True(t, bh.CanProbeInMemory())
+	available, _ := allocator.Acquire(0)
+	require.Less(t, available, int64(budgetBytes)-memMetadataBytes(defaultMemIndexSize, 0))
+
+	keys := make([]int64, 160)
+	for i := range keys {
+		keys[i] = int64(i) + 2
+	}
+	changes := buildInt64Vector(t, mp, keys)
+	defer changes.Free(mp)
+	// The keys fit in the remaining payload space. The extra shard indexes
+	// exceed the shared budget, so some of the new keys must spill.
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{changes}, []int{0}))
+	require.False(t, bh.CanProbeInMemory())
+
+	keys = append([]int64{1}, keys...)
+	probe := buildInt64Vector(t, mp, keys)
+	defer probe.Free(mp)
+	results, err := bh.GetByVectors([]*vector.Vector{probe})
+	require.NoError(t, err)
+	for i, key := range keys {
+		require.True(t, results[i].Exists, "missing key %d", key)
+		tuple, _, err := bh.DecodeRow(results[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, key, tuple[0])
+	}
+	require.NoError(t, bh.Close())
+	available, _ = allocator.Acquire(0)
+	require.Equal(t, int64(budgetBytes), available)
 }
 
 func TestEncodeRowCoversManyTypes(t *testing.T) {
@@ -2918,6 +2986,24 @@ func (l *limitedAllocator) Allocate(size uint64, _ malloc.Hints) ([]byte, malloc
 	buf := make([]byte, int(size))
 	l.used += size
 	return buf, &limitedDeallocator{allocator: l, size: size}, nil
+}
+
+func (l *limitedAllocator) Acquire(size int64) (int64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	available := int64(l.limit - l.used)
+	if size > available {
+		return available, false
+	}
+	l.used += uint64(size)
+	return available - size, true
+}
+
+func (l *limitedAllocator) Release(size int64) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.used -= uint64(size)
+	return int64(l.limit - l.used)
 }
 
 type limitedDeallocator struct {

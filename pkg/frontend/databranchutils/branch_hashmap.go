@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -187,7 +188,8 @@ const (
 // further allocations. Internally the dataset is sharded to guarantee that all
 // exported APIs are safe for concurrent use.
 type branchHashmap struct {
-	allocator malloc.Allocator
+	allocator      malloc.Allocator
+	metadataBudget BranchHashmapMetadataBudget
 	// strictCapacity rejects an entry that cannot fit after spilling instead of
 	// placing that entry on the unaccounted Go heap. It is used by recovery
 	// stores whose capacity contract must fail closed.
@@ -215,6 +217,20 @@ type branchHashmap struct {
 
 // BranchHashmapOption configures a branchHashmap instance.
 type BranchHashmapOption func(*branchHashmap)
+
+// BranchHashmapMetadataBudget accounts for Go-heap indexes alongside row buffers.
+type BranchHashmapMetadataBudget interface {
+	Acquire(int64) (int64, bool)
+	Release(int64) int64
+}
+
+// WithBranchHashmapMetadataBudget charges resident index growth to the supplied
+// budget. Rows whose index or payload allocation is denied are written to spill.
+func WithBranchHashmapMetadataBudget(budget BranchHashmapMetadataBudget) BranchHashmapOption {
+	return func(bh *branchHashmap) {
+		bh.metadataBudget = budget
+	}
+}
 
 // WithBranchHashmapAllocator overrides the allocator used by branchHashmap.
 func WithBranchHashmapAllocator(allocator malloc.Allocator) BranchHashmapOption {
@@ -305,6 +321,7 @@ func NewBranchHashmap(opts ...BranchHashmapOption) (BranchHashmap, error) {
 	bh.shards = make([]*hashShard, bh.shardCount)
 	for i := range bh.shards {
 		bh.shards[i] = newHashShard(i, bh.spillRoot, bh.spillBucketCount, bh.spillSegmentMaxBytes)
+		bh.shards[i].mem.budget = bh.metadataBudget
 	}
 	return bh, nil
 }
@@ -422,6 +439,9 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 			if !moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
 				return err
 			}
+			if bh.metadataBudget != nil {
+				return bh.spillPreparedEntries(chunk)
+			}
 			if len(chunk) <= 1 {
 				if bh.strictCapacity {
 					return err
@@ -448,6 +468,12 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 		deallocator: deallocator,
 	}
 	block.remaining.Store(int32(len(chunk)))
+	processed := 0
+	defer func() {
+		for range len(chunk) - processed {
+			block.release()
+		}
+	}()
 	offset := 0
 	entries := make([]memEntry, len(chunk))
 	for i := range chunk {
@@ -476,16 +502,11 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 	}
 
 	bh.metaMu.RLock()
+	defer bh.metaMu.RUnlock()
 	if bh.closed {
-		bh.metaMu.RUnlock()
-		for range entries {
-			block.release()
-		}
 		return moerr.NewInternalErrorNoCtx("branchHashmap is closed")
 	}
-	defer bh.metaMu.RUnlock()
 
-	remaining := len(entries)
 	for idx, entryIdxs := range shardEntries {
 		if len(entryIdxs) == 0 {
 			continue
@@ -495,20 +516,46 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 		if shard.spill != nil && shard.spill.failed != nil {
 			err := shard.spill.failed
 			shard.unlock()
-			for i := 0; i < remaining; i++ {
-				block.release()
-			}
 			return err
 		}
-		for _, entryIdx := range entryIdxs {
-			shard.insertEntryLocked(entries[entryIdx])
-			remaining--
-		}
+		err := shard.storeEntriesLocked(entries, entryIdxs)
 		shard.unlock()
+		processed += len(entryIdxs)
+		if err != nil {
+			return err
+		}
 		shardEntries[idx] = entryIdxs[:0]
 	}
 	return nil
 }
+
+func (bh *branchHashmap) spillPreparedEntries(chunk []preparedEntry) error {
+	rowsByShard := make([][]spillEntry, bh.shardCount)
+	for _, row := range chunk {
+		hash := hashKey(row.key)
+		idx := int(hash % uint64(bh.shardCount))
+		rowsByShard[idx] = append(rowsByShard[idx], spillEntry{hash: hash, key: row.key, value: row.value})
+	}
+	bh.metaMu.RLock()
+	defer bh.metaMu.RUnlock()
+	if bh.closed {
+		return moerr.NewInternalErrorNoCtx("branchHashmap is closed")
+	}
+	for i, rows := range rowsByShard {
+		if len(rows) == 0 {
+			continue
+		}
+		shard := bh.shards[i]
+		shard.lock()
+		err := shard.appendSpilledEntriesLocked(rows)
+		shard.unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (bh *branchHashmap) GetByVectors(keyVecs []*vector.Vector) ([]GetResult, error) {
 	return bh.lookupByVectors(keyVecs, nil)
 }
@@ -1201,6 +1248,7 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 
 	targetIface, err := NewBranchHashmap(
 		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(bh.metadataBudget),
 		WithBranchHashmapSpillRoot(spillRoot),
 		WithBranchHashmapSpillBucketCount(int(spillBucketCount)),
 		WithBranchHashmapSpillSegmentMaxBytes(spillSegmentMaxBytes),
@@ -1588,13 +1636,44 @@ func (hs *hashShard) endIteration() {
 	hs.cond.Broadcast()
 }
 
-func (hs *hashShard) insertEntryLocked(entry memEntry) {
-	if hs.mem == nil {
-		hs.mem = newMemStore()
+func (hs *hashShard) storeEntriesLocked(entries []memEntry, indices []int) error {
+	if hs.mem.budget != nil && !hs.mem.ensureCapacity(len(indices)) {
+		rows := make([]spillEntry, 0, len(indices))
+		for _, i := range indices {
+			entry := &entries[i]
+			rows = append(rows, spillEntry{hash: entry.hash, key: entry.keyBytes(), value: entry.valueBytes()})
+		}
+		err := hs.appendSpilledEntriesLocked(rows)
+		for _, i := range indices {
+			entries[i].block.release()
+		}
+		return err
 	}
-	hs.mem.insert(entry)
-	atomic.AddInt64(&hs.items, 1)
-	// TODO(monitoring): track shard-level insertion metrics.
+	for _, i := range indices {
+		entry := entries[i]
+		hs.mem.insert(entry)
+	}
+	atomic.AddInt64(&hs.items, int64(len(indices)))
+	return nil
+}
+
+func (hs *hashShard) appendSpilledEntriesLocked(rows []spillEntry) error {
+	store, err := hs.ensureSpillStore()
+	if err != nil {
+		return err
+	}
+	grouped := make(map[uint32][]spillEntry, min(len(rows), int(store.bucketCount)))
+	for _, row := range rows {
+		bucket := store.bucketID(row.hash)
+		grouped[bucket] = append(grouped[bucket], row)
+	}
+	for bucket, entries := range grouped {
+		if err := store.appendEntries(bucket, entries); err != nil {
+			return err
+		}
+		atomic.AddInt64(&hs.items, int64(len(entries)))
+	}
+	return nil
 }
 func (hs *hashShard) getRows(hash uint64, key []byte) ([][]byte, error) {
 	hs.lock()
@@ -1801,6 +1880,9 @@ func (hs *hashShard) close() error {
 			if entry.block != nil {
 				entry.block.release()
 			}
+		}
+		if hs.mem.budget != nil {
+			hs.mem.budget.Release(memMetadataBytes(len(hs.mem.index), cap(hs.mem.entries)))
 		}
 		hs.mem = newMemStore()
 	}
@@ -2421,6 +2503,7 @@ func (e *memEntry) size() uint64 {
 }
 
 type memStore struct {
+	budget     BranchHashmapMetadataBudget
 	index      []int32
 	entries    []memEntry
 	freeList   []int32
@@ -2437,42 +2520,64 @@ func newMemStore() *memStore {
 	}
 }
 
-func (ms *memStore) ensureCapacity(additional int) {
-	if ms.index == nil {
-		ms.init(defaultMemIndexSize)
-	}
-	needed := ms.count + additional
-	limit := int(float64(len(ms.index)) * 0.7)
-	if needed+ms.tombstones <= limit {
-		return
-	}
-	newCap := len(ms.index) * 2
-	if newCap == 0 {
-		newCap = defaultMemIndexSize
-	}
-	for int(float64(newCap)*0.7) < needed {
-		newCap *= 2
-	}
-	ms.rehash(newCap)
+func memMetadataBytes(slots, entries int) int64 {
+	// A resident entry can retain its own block and one freelist slot.
+	const bytesPerEntry = unsafe.Sizeof(memEntry{}) + unsafe.Sizeof(entryBlock{}) + unsafe.Sizeof(int32(0))
+	return int64(slots)*int64(unsafe.Sizeof(int32(0))) + int64(entries)*int64(bytesPerEntry)
 }
 
-func (ms *memStore) init(capacity int) {
-	if capacity < defaultMemIndexSize {
-		capacity = defaultMemIndexSize
+func (ms *memStore) ensureCapacity(additional int) bool {
+	needed := ms.count + additional
+	slots := len(ms.index)
+	// Give compaction headroom above the live-row growth threshold. Otherwise
+	// eviction and insertion near that threshold rebuild the index for each tombstone.
+	compact := needed+ms.tombstones > slots*8/10
+	if needed <= slots*7/10 && !compact && (ms.budget == nil || needed <= cap(ms.entries)) {
+		return true
 	}
-	capacity = int(normalizeBucketCount(uint32(capacity)))
-	ms.index = make([]int32, capacity)
-	for i := range ms.index {
-		ms.index[i] = memSlotEmpty
+	newSlots := max(slots, defaultMemIndexSize)
+	for needed > newSlots*7/10 {
+		newSlots *= 2
 	}
+	var released int64
+	if ms.budget != nil {
+		reserveSlots, oldSlots := 0, 0
+		if newSlots > slots {
+			reserveSlots, oldSlots = newSlots, slots
+		}
+		reserveEntries, oldEntries := 0, 0
+		if capacity := cap(ms.entries); needed > capacity {
+			reserveEntries, oldEntries = max(needed, capacity+capacity/2), capacity
+		}
+		if bytes := memMetadataBytes(reserveSlots, reserveEntries); bytes != 0 {
+			if _, ok := ms.budget.Acquire(bytes); !ok {
+				return false
+			}
+		}
+		if reserveEntries != 0 {
+			entries := make([]memEntry, len(ms.entries), reserveEntries)
+			copy(entries, ms.entries)
+			ms.entries = entries
+			freeList := make([]int32, len(ms.freeList), reserveEntries)
+			copy(freeList, ms.freeList)
+			ms.freeList = freeList
+		}
+		released = memMetadataBytes(oldSlots, oldEntries)
+	}
+	if newSlots != slots || compact {
+		ms.rehash(newSlots)
+	}
+	if released != 0 {
+		ms.budget.Release(released)
+	}
+	return true
 }
 
 func (ms *memStore) rehash(capacity int) {
-	if capacity < defaultMemIndexSize {
-		capacity = defaultMemIndexSize
+	if capacity != len(ms.index) {
+		ms.index = make([]int32, capacity)
 	}
-	capacity = int(normalizeBucketCount(uint32(capacity)))
-	newIndex := make([]int32, capacity)
+	newIndex := ms.index
 	for i := range newIndex {
 		newIndex[i] = memSlotEmpty
 	}
@@ -2492,7 +2597,6 @@ func (ms *memStore) rehash(capacity int) {
 			slot = (slot + 1) & (capacity - 1)
 		}
 	}
-	ms.index = newIndex
 	ms.tombstones = 0
 }
 
@@ -2507,7 +2611,9 @@ func (ms *memStore) allocateEntryIndex() int32 {
 }
 
 func (ms *memStore) insert(entry memEntry) int32 {
-	ms.ensureCapacity(1)
+	if ms.budget == nil {
+		ms.ensureCapacity(1)
+	}
 	slot, usedTombstone := ms.findSlot(entry.hash)
 	idx := ms.allocateEntryIndex()
 	entry.slot = int32(slot)
