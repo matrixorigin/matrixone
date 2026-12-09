@@ -1803,3 +1803,98 @@ func TestAutoVacuumWaitsForManualVacuumRetry(t *testing.T) {
 	sched.handleVacuumResult(generation, <-scan.result)
 	require.Empty(t, supp.triggers)
 }
+
+// A slot owner may spend longer in I/O than the entire manual retry window.
+// Keep only the manual intent and give it one final scan before new work.
+func TestManualVacuumFinalRetryAfterBusySlot(t *testing.T) {
+	for _, outcome := range []string{"admitted", "denied", "paused", "memory-pressure"} {
+		t.Run(outcome, func(t *testing.T) {
+			clock := newFakeClock()
+			table, other, queued := promotionTable(9969), promotionTable(9970), promotionTable(9971)
+			rc := &manualMergeAdmissionProbe{
+				testRscController: newTestRscController(6 * mpool.GB),
+				decisions:         make(chan reservationProbeDecision, 2),
+			}
+			executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+			sched := NewMergeScheduler(5*time.Second,
+				&dummyCatalogSource{initTables: []catalog.MergeTable{table, other, queued}}, executor, clock)
+			sched.PatchTestRscController(rc)
+			generation := newMergeSchedulerGeneration()
+			supp := sched.supps[table.ID()]
+			opts := NewVacuumOpts().WithHollowTopK(2)
+			opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: []*objectio.ObjectStats{
+				newTestObjectStats(t, 3, 4, 100*mpool.MB, 8192, 1, nil, 0),
+			}}}}
+			manual := NewMMsgTaskTrigger(table).WithVacuumCheck(opts).WithByUser(true)
+			sched.handleTaskTrigger(manual)
+			sched.schedulePendingVacuum(generation, clock.Now())
+			scan := takeVacuumScan(t, sched, generation)
+			sched.ioVacuumCheck(scan)
+			sched.handleVacuumResult(generation, <-scan.result)
+			require.False(t, (<-rc.decisions).granted)
+			deadline := manual.retryUntil
+			require.True(t, deadline.After(manual.vacuumAfter))
+
+			// During the cooldown, unrelated scans are still allowed. Hold
+			// the first one's slot and queue another older background intent.
+			sched.handleTaskTrigger(NewMMsgTaskTrigger(other).WithVacuumCheck(NewVacuumOpts()))
+			sched.schedulePendingVacuum(generation, clock.Now())
+			busy := takeVacuumScan(t, sched, generation)
+			require.Equal(t, other.ID(), busy.table.ID())
+			background := NewMMsgTaskTrigger(queued).WithVacuumCheck(NewVacuumOpts())
+			sched.handleTaskTrigger(background)
+			require.True(t, background.vacuumAfter.Before(manual.vacuumAfter))
+
+			clock.Advance(deadline.Sub(clock.Now()) + time.Second)
+			switch outcome {
+			case "admitted":
+				rc.budget = 6 * mpool.GB
+			case "paused":
+				sched.handleSwitch(MMsgSwitch{On: false})
+			case "memory-pressure":
+				rc.limit.Store(0)
+			}
+			sched.pruneExpiredManualRetries(clock.Now())
+			blocked := outcome == "paused" || outcome == "memory-pressure"
+			if blocked {
+				require.Empty(t, supp.triggers, "other admission gates still enforce expiry")
+			} else {
+				require.Equal(t, []*MMsgTaskTrigger{manual}, supp.triggers)
+				require.Equal(t, deadline, manual.retryUntil, "the retry window must not renew")
+				require.Empty(t, manual.assigns)
+			}
+			if blocked {
+				sched.handleSwitch(MMsgSwitch{On: true})
+				rc.limit.Store(6 * mpool.GB)
+			}
+			sched.ioVacuumCheck(busy)
+			sched.handleVacuumResult(generation, <-busy.result)
+
+			if !blocked {
+				// Neither entry path may let a background scan take the
+				// newly freed slot ahead of the overdue manual request.
+				if outcome == "admitted" {
+					sched.schedulePendingVacuum(generation, clock.Now())
+				} else {
+					sched.doSched(generation, sched.supps[queued.ID()].todo)
+				}
+				scan = takeVacuumScan(t, sched, generation)
+				require.Same(t, manual, scan.trigger)
+				sched.ioVacuumCheck(scan)
+				sched.handleVacuumResult(generation, <-scan.result)
+				require.Equal(t, outcome == "admitted", (<-rc.decisions).granted)
+				if outcome == "admitted" {
+					require.Len(t, executor.tasks, 1)
+					(<-executor.tasks).doneCB.OnExecDone(nil)
+				}
+				require.Empty(t, supp.triggers, "the final attempt cannot enqueue another manual retry")
+			}
+			sched.schedulePendingVacuum(generation, clock.Now())
+			scan = takeVacuumScan(t, sched, generation)
+			require.Same(t, background, scan.trigger)
+			sched.ioVacuumCheck(scan)
+			sched.handleVacuumResult(generation, <-scan.result)
+			require.Empty(t, sched.pendingOneShots)
+		})
+	}
+}
