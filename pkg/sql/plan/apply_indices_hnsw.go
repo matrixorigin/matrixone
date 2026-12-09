@@ -206,19 +206,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	if err != nil || hnswCtx == nil {
 		return nodeID, err
 	}
+	autoPost := false
 	if builder.ivfAutoRequested(vecCtx) {
 		// auto: a filtered search runs iterative PRE, which searches the membership keys
 		// exactly up to hnsw_prefilter_exact_threshold and widens the graph search above.
 		// Without a filter, with a query vector from a provider row (which receives no
 		// membership) or with a filter the PRE scans cannot both evaluate, it runs the index
-		// search once. It never scans the table: the index is maintained asynchronously, and
-		// only mode=force reads the table (#29889).
+		// search once with the post-filter candidate budget, so rows the join drops (rows
+		// deleted since the last index sync) are replaced. It never scans the table: the
+		// index is maintained asynchronously, and only mode=force reads the table (#29889).
 		filtered := vecCtx.hasMembership || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) ||
 			builder.scanHasMatchedFullTextFilter(scanNode)
 		if filtered && vecCtx.providerNodeID < 0 && builder.vectorPreFilterReplaySafe(vecCtx) {
 			builder.setVectorRankMode(vecCtx, "iterative")
 		} else {
 			builder.setVectorRankMode(vecCtx, "post")
+			autoPost = true
 		}
 	}
 
@@ -232,7 +235,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 		// leave the query to the exact sort.
 		return nodeID, nil
 	}
-	postFilterOverFetch := hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) && !usePreFilter
+	postFilterOverFetch := (autoPost || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos)) && !usePreFilter
 
 	var exactThreshold int64
 	if usePreFilter {

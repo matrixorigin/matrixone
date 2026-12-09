@@ -81,7 +81,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 | `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
-| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys); cagra, ivfpq: `ADAPTIVE_TOP [post, pre, force]`, the next branch runs when the previous one is short |
+| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `ADAPTIVE_TOP [post, pre, force]`, the next branch runs when the previous one is short |
 | `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:

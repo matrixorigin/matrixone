@@ -93,11 +93,14 @@ func TestHnswAutoRunsIterativePre(t *testing.T) {
 		sql       string
 		semi      bool
 		iterative bool
+		overFetch bool
 	}{
 		{"filter", `select id from hnsw_auto where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true, false},
 		{"no_filter", `select id from hnsw_auto
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false, true},
+		{"explicit_post", `select id from hnsw_auto
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := hnswAutoPlanFixture(t, tc.sql)
@@ -108,6 +111,7 @@ func TestHnswAutoRunsIterativePre(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.iterative, opts.Iterative)
 			require.Equal(t, tc.semi, findReachableSemiJoin(query, query.Steps[0]) != nil)
+			require.Equal(t, tc.overFetch, search.IndexSearchScan.PostFilterOverFetch)
 			if tc.semi {
 				require.EqualValues(t, 10000, opts.PrefilterExactThreshold)
 			}
