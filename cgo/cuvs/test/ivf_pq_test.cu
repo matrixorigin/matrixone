@@ -1548,6 +1548,13 @@ TEST(IvfProbedRowsLowerBound, SumsTheSmallestLists) {
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 4, 9), 100u);  // n_probes above n_lists
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(accum, 0, 1), 0u);
     ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound<int64_t>(nullptr, 4, 1), 0u);
+    // empty lists are left out: sizes 50, 30, 15, 5, 0, 0
+    const int64_t with_empty[] = {0, 50, 80, 95, 100, 100, 100};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 1), 5u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 2), 20u);
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(with_empty, 6, 6), 100u);
+    const int64_t all_empty[] = {0, 0, 0};
+    ASSERT_EQ(matrixone::ivf_probed_rows_lower_bound(all_empty, 2, 1), 0u);
 }
 
 // A k above the rows the probed lists hold returns only neighbors: each with the distance an
