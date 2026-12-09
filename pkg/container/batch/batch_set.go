@@ -87,6 +87,17 @@ func (bs *BatchSet) ReadyDelta(src *Batch, mp *mpool.MPool, count int) int {
 	return (tailRows+count)/bs.maxRows - tailRows/bs.maxRows
 }
 
+// TakesNewBatch reports whether appending count rows of src through mp starts
+// a new batch, which is when Append and AppendSels take their reuse batch. A
+// caller can then fetch a reuse batch only for the appends that may take it.
+func (bs *BatchSet) TakesNewBatch(src *Batch, mp *mpool.MPool, count int) bool {
+	if count <= 0 {
+		return false
+	}
+	tail := bs.writableTail(src, mp)
+	return tail == nil || count > bs.maxRows-tail.rowCount
+}
+
 // PopFront removes and returns the first batch, or nil.
 func (bs *BatchSet) PopFront() *Batch {
 	if len(bs.batches) == 0 {

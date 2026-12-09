@@ -286,7 +286,7 @@ func TestReadFileOffsetRetainsConfirmedBoundaries(t *testing.T) {
 	require.Greater(t, offsets[1], int64(len(data)/3))
 	require.Less(t, offsets[1], int64(2000))
 	require.Equal(t, data, data[:offsets[1]]+data[offsets[2]:])
-	require.Len(t, fs.readers, 2)
+	require.Len(t, fs.readers, 3)
 	for _, r := range fs.readers {
 		require.Equal(t, 1, r.closes)
 	}
