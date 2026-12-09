@@ -1141,10 +1141,11 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 						return true, ctx.Err()
 					}
 					v1, null1 := p1.GetStrValue(i)
-					var matched bool
+					var matched, decided bool
 					if asciiOK && isASCII(v1) {
-						matched = ascii[0].index(v1) >= 0
-					} else {
+						matched, decided = matchASCIISegments(v1, ascii)
+					}
+					if !decided {
 						matched = bytes.Contains(specialFnForV(v1), substr)
 					}
 					if err := rs.Append(matched, null1); err != nil {
@@ -1206,20 +1207,24 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				v1, null1 := p1.GetStrValue(i)
 				if null1 {
 					rs.AppendMustNull()
-				} else if asciiOK && isASCII(v1) {
-					rs.AppendMustValue(matchASCIISegments(v1, ascii))
-				} else {
-					v1 = specialFnForV(v1)
-					for _, sp := range subpats {
-						idx := bytes.Index(v1, sp)
-						if idx == -1 {
-							rs.AppendMustValue(false)
-							continue outer
-						}
-						v1 = v1[idx+len(sp):]
-					}
-					rs.AppendMustValue(true)
+					continue
 				}
+				if asciiOK && isASCII(v1) {
+					if matched, decided := matchASCIISegments(v1, ascii); decided {
+						rs.AppendMustValue(matched)
+						continue
+					}
+				}
+				v1 = specialFnForV(v1)
+				for _, sp := range subpats {
+					idx := bytes.Index(v1, sp)
+					if idx == -1 {
+						rs.AppendMustValue(false)
+						continue outer
+					}
+					v1 = v1[idx+len(sp):]
+				}
+				rs.AppendMustValue(true)
 			}
 			return true, nil
 		}
