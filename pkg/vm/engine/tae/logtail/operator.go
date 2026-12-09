@@ -32,6 +32,9 @@ type BoundTableOperator struct {
 }
 
 func (c *BoundTableOperator) Report() string {
+	if c == nil {
+		return "not scanned"
+	}
 	return fmt.Sprintf("dAScanCnt: %d, dSScanCnt: %d, tAScanCnt: %d, tSScanCnt: %d", c.dAScanCnt, c.dSScanCnt, c.tAScanCnt, c.tSScanCnt)
 }
 
