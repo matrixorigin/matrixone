@@ -24,12 +24,16 @@ import (
 )
 
 // An exact IN runtime filter on an ordinary column publishes PASS once its
-// build has more keys than the IN limit, so it filters nothing; planned anyway,
-// it also keeps the probe scan from taking its join's Bloom-filter domain.
-// TPC-H Q17 at SF100 builds 20,031 part keys against the 10,000-key limit for
+// build has more keys than the IN limit, so it filters nothing. TPC-H Q17 at
+// SF100 builds 20,031 part keys against the 10,000-key limit for
 // lineitem.l_partkey: on the Spark both lineitem scans returned all 600M rows
 // and the hash probe took 47% of the CPU.
-func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
+//
+// The planner only estimates the keys, and the join-build domain is not bound
+// for a prepared statement or a multi-CN plan. So the exact IN stays planned,
+// for HashBuild to publish when the actual keys fit, and the domain is planned
+// beside it only when the planner expects it to PASS.
+func TestRuntimeFilterOverInLimitAddsTheJoinBuildDomain(t *testing.T) {
 	sql, err := os.ReadFile("tpch/q17.sql")
 	require.NoError(t, err)
 	for _, test := range []struct {
@@ -63,13 +67,22 @@ func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
 				require.True(t, join.Stats.HashmapStats.HashOnPK, "part keys are unique in the build")
 				require.Equal(t, test.exactIN, join.Stats.HashmapStats.HashmapSize <= InFilterCardLimitNonPK,
 					"the case must put the expected part keys on its side of the IN limit")
-				require.Equal(t, test.exactIN, len(n.RuntimeFilterProbeList) == 1,
-					"lineitem scan %d: exact IN runtime filter", n.NodeId)
+				require.Len(t, n.RuntimeFilterProbeList, 1, "lineitem scan %d: exact IN runtime filter", n.NodeId)
+				require.Equal(t, "lineitem.l_partkey", n.RuntimeFilterProbeList[0].Expr.GetCol().Name)
+				require.Len(t, join.RuntimeFilterBuildList, 1)
+				require.Equal(t, n.RuntimeFilterProbeList[0].Tag, join.RuntimeFilterBuildList[0].Tag)
+				require.Equal(t, int32(InFilterCardLimitNonPK), join.RuntimeFilterBuildList[0].UpperLimit)
+				require.Equal(t, !test.exactIN, exactRuntimeFilterExpectedToPass(join, join.RuntimeFilterBuildList[0]))
+				if !test.exactIN {
+					// A filter expected to PASS takes nothing off the scan.
+					require.Equal(t, n.Stats.TableCnt, n.Stats.Outcnt, "lineitem scan %d: estimate", n.NodeId)
+				}
 				domain := false
 				for _, d := range query.LocalRuntimeFilterDomains {
 					for _, target := range d.Targets {
 						if target.ScanNodeId == n.NodeId && target.ColumnName == "l_partkey" {
 							domain = true
+							require.Equal(t, join.NodeId, d.SourceScanNodeId, "the domain of the scan's own join")
 						}
 					}
 				}
@@ -83,7 +96,8 @@ func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
 
 // HashmapSize counts build rows, but HashBuild's IN limit counts distinct keys.
 // A build with duplicate keys can exceed the limit in rows and still fit it in
-// keys: 20,000 partsupp rows carry 5,000 part keys, so the exact IN stays.
+// keys: 20,000 partsupp rows carry 5,000 part keys, so the exact IN is not
+// expected to PASS, and the scan gets no domain beside it.
 func TestRuntimeFilterDuplicateBuildKeysKeepTheExactIN(t *testing.T) {
 	query := optimizeTPCHWithStats(t, "select sum(l_extendedprice) from lineitem, partsupp "+
 		"where l_partkey = ps_partkey and ps_partkey <= 5000", nil)
@@ -106,4 +120,10 @@ func TestRuntimeFilterDuplicateBuildKeysKeepTheExactIN(t *testing.T) {
 	require.Len(t, scan.RuntimeFilterProbeList, 1)
 	require.Equal(t, "lineitem.l_partkey", scan.RuntimeFilterProbeList[0].Expr.GetCol().Name)
 	require.Len(t, join.RuntimeFilterBuildList, 1)
+	require.False(t, exactRuntimeFilterExpectedToPass(join, join.RuntimeFilterBuildList[0]))
+	for _, d := range query.LocalRuntimeFilterDomains {
+		for _, target := range d.Targets {
+			require.NotEqual(t, scan.NodeId, target.ScanNodeId, "no domain beside an IN that may filter")
+		}
+	}
 }

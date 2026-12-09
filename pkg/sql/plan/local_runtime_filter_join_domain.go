@@ -71,7 +71,7 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 		return nil
 	}
 	probe := q.Nodes[n.Children[0]]
-	if !joinBuildDomainProbe(probe) {
+	if !joinBuildDomainProbe(probe, n) {
 		return nil
 	}
 
@@ -150,12 +150,27 @@ func joinBuildDomainNode(node *planpb.Node) bool {
 
 // joinBuildDomainProbe admits a scan whose rows may be rejected before its own
 // predicates and projections run: neither can raise an error that the
-// rejection would hide.
-func joinBuildDomainProbe(probe *planpb.Node) bool {
+// rejection would hide. The scan may carry only runtime filters of this join
+// that the planner expects to PASS; a filter expected to filter is left alone.
+func joinBuildDomainProbe(probe, join *planpb.Node) bool {
 	if probe.NodeType != planpb.Node_TABLE_SCAN || probe.TableDef == nil || probe.Stats == nil || probe.Stats.Outcnt <= 0 ||
-		probe.Limit != nil || probe.Offset != nil || len(probe.RuntimeFilterProbeList) != 0 ||
+		probe.Limit != nil || probe.Offset != nil ||
 		!LocalDomainPredicatesAreTotal(probe.FilterList) || !LocalDomainPredicatesAreTotal(probe.BlockFilterList) {
 		return false
+	}
+	for _, spec := range probe.RuntimeFilterProbeList {
+		if spec == nil {
+			return false
+		}
+		var build *planpb.RuntimeFilterSpec
+		for _, b := range join.RuntimeFilterBuildList {
+			if b != nil && b.Tag == spec.Tag {
+				build = b
+			}
+		}
+		if !exactRuntimeFilterExpectedToPass(join, build) {
+			return false
+		}
 	}
 	for _, projected := range probe.ProjectList {
 		if projected == nil || projected.GetCol() == nil {

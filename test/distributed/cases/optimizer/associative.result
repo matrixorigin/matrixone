@@ -141,7 +141,9 @@ Project  𝄀
                     ->  Join  𝄀
                           Join Type: INNER   hashOnPK  𝄀
                           Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
+                          Runtime Filter Build: #[-1,0]  𝄀
                           ->  Table Scan on associative.lineitem  𝄀
+                                Runtime Filter Probe: lineitem.l_partkey  𝄀
                           ->  Table Scan on associative.part  𝄀
                                 Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')  𝄀
                     ->  Aggregate  𝄀
@@ -150,7 +152,9 @@ Project  𝄀
                           ->  Join  𝄀
                                 Join Type: SEMI   hashOnPK  𝄀
                                 Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
+                                Runtime Filter Build: #[-1,0]  𝄀
                                 ->  Table Scan on associative.lineitem  𝄀
+                                      Runtime Filter Probe: lineitem.l_partkey  𝄀
                                 ->  Table Scan on associative.part  𝄀
                                       Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')
 select table_cnt, json_extract(ndv_map, '$.l_partkey') partk from table_stats("associative.lineitem", 'patch', '{"ndv_map": {"l_partkey": 1840290, "l_quantity": 50}}') g;
