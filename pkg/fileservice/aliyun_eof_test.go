@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
+	"github.com/aliyun/credentials-go/credentials"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
@@ -407,6 +408,97 @@ func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAliyunEOFSupplementalHEADCredentialFailure(t *testing.T) {
+	payload := []byte("upload before credential refresh")
+	size := int64(len(payload))
+	unavailable := errors.New("credential refresh unavailable")
+	timeout := errors.New("credential refresh: i/o timeout")
+	for _, tc := range []struct {
+		name       string
+		request    string
+		refreshErr error
+	}{
+		{name: "PUT refresh unavailable", request: http.MethodPut, refreshErr: unavailable},
+		{name: "PUT refresh timeout", request: http.MethodPut, refreshErr: timeout},
+		{name: "Exists refresh unavailable", request: aliyunEOFBasicHEAD, refreshErr: unavailable},
+		{name: "Exists refresh timeout", request: aliyunEOFBasicHEAD, refreshErr: timeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalEOF := fmt.Errorf("lost %s response: %w", tc.request, io.EOF)
+			lostReply := false
+			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+					resp, err := next.RoundTrip(r)
+					if !lostReply && errors.Is(err, io.EOF) {
+						lostReply = true
+						return resp, originalEOF
+					}
+					return resp, err
+				})
+			}, aliyunEOFStep{tc.request, func(w http.ResponseWriter, r *http.Request) {
+				if tc.request == http.MethodPut {
+					readAliyunEOFObject(t, r, payload)
+				}
+				dropAliyunEOFReply(t, w)
+			}})
+
+			refreshFailed := false
+			id, secret := "fixture-id", "fixture-secret"
+			setAliyunEOFCredential(sdk, func() (*credentials.CredentialModel, error) {
+				// Fail only the signing callback after the lost reply. A subsequent
+				// retry would sign successfully and reach the loopback server.
+				if lostReply && !refreshFailed {
+					refreshFailed = true
+					return nil, tc.refreshErr
+				}
+				return &credentials.CredentialModel{AccessKeyId: &id, AccessKeySecret: &secret}, nil
+			})
+
+			ctx := aliyunEOFContext(t)
+			var err error
+			if tc.request == http.MethodPut {
+				err = sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+			} else {
+				var exists bool
+				require.NotPanics(t, func() { exists, err = sdk.Exists(ctx, aliyunEOFKey) })
+				require.False(t, exists)
+			}
+			require.True(t, refreshFailed, "the supplemental HEAD did not attempt to sign")
+			require.ErrorIs(t, err, originalEOF)
+			require.NotErrorIs(t, err, tc.refreshErr)
+		})
+	}
+}
+
+func TestAliyunEOFPrimaryHEADCredentialFailure(t *testing.T) {
+	sdk := newAliyunEOFFixture(t, nil)
+	refreshErr := errors.New("initial credential refresh: i/o timeout")
+	calls := 0
+	setAliyunEOFCredential(sdk, func() (*credentials.CredentialModel, error) {
+		calls++
+		return nil, refreshErr
+	})
+
+	exists, err := sdk.Exists(aliyunEOFContext(t), aliyunEOFKey)
+	require.False(t, exists)
+	require.ErrorIs(t, err, refreshErr)
+	require.Equal(t, 1, calls)
+}
+
+func setAliyunEOFCredential(sdk *AliyunSDK, get func() (*credentials.CredentialModel, error)) {
+	provider := toOSSCredentialProvider(aliyunEOFCredential{get: get})
+	oss.SetCredentialsProvider(provider)(&sdk.bucket.Client)
+}
+
+type aliyunEOFCredential struct {
+	credentials.Credential
+	get func() (*credentials.CredentialModel, error)
+}
+
+func (c aliyunEOFCredential) GetCredential() (*credentials.CredentialModel, error) {
+	return c.get()
 }
 
 func TestAliyunEOFS3FSWrite(t *testing.T) {
