@@ -22,8 +22,9 @@ own account and run `DROP CDC TASK <name>` there; a system-account session does
 not drop another account's task. `DROP CDC` removes task metadata and
 watermarks. Return to the system account and confirm the query above is empty.
 Complete the snapshot preflight below while the 4.2 system account is still
-accessible, then stop and drain every old CN and take a verified backup of the
-complete stopped deployment before starting the new version. Recreate CDC after upgrading against a clean or independent
+accessible. Then stop and drain every old CN, complete the legacy metric CSV
+preflight below, and take a verified backup of the complete stopped deployment
+before starting the new version. Recreate CDC after upgrading against a clean or independent
 target; the old watermark does not prove that target is safe to resume.
 
 Enable automatic catalog upgrade for this stopped migration. If it was disabled,
@@ -58,6 +59,21 @@ restoring a historical snapshot or PITR. Verify with the remote catalog that
 any commits with an unknown outcome have resolved; a network error can leave a
 remote commit pending after its local operation exits. Do not treat an empty
 metadata or job table as proof that remote writes have finished.
+
+## Legacy metric CSV preflight
+
+After stopping the 4.2 metric importer and draining the old producers, record
+the storage keys and SHA-256 digests of the remaining legacy metric CSV files.
+Keep this inventory with the stopped deployment backup. Check whether each file
+was already imported. A file produced after an uncertain SQL outcome, or left
+behind after a failed deletion, may already be present in the database.
+
+For every file verified as undelivered, place a digest-bound replay approval
+beside the original object using the
+[legacy metric CSV recovery procedure](../design/20261126-metric-batch-delivery.md#legacy-csv-during-a-shutdown-upgrade).
+Keep files with uncertain delivery outcomes and their inventory entries for
+reconciliation. The upgraded importer retains legacy CSV files without a
+matching approval. Use the original key and bytes for approved replays.
 
 ## Floating-point `BIT_COUNT` after upgrade
 
@@ -222,6 +238,34 @@ startup diagnostic reports at most 128 undecided snapshots per attempt; use a
 restored 4.2 backup to run the complete preflight, or assemble and republish
 the complete ordered decision file from the diagnostics while all CNs remain
 stopped. Preserve earlier decisions when retrying after partial progress.
+
+## File-service configuration
+
+Check every file-service configuration of the 4.2 deployment while it is stopped,
+before starting the new version:
+
+- `concurrency` and `max-conns-per-host` set from 1 to 7: change them to 0 (the
+  default) or to 8 or more. The new version rejects 1 to 7 and the file service does
+  not start. Other values start as before.
+- `concurrency` and `max-conns-per-host` no longer cap the connections of streams
+  (LOAD and external tables, backup, dump, export and other entries read as a stream),
+  in the configuration or in a SQL file path's options. Streams use a connection pool
+  of their own: a process has at most the room of each file service plus
+  max(256, `GOMAXPROCS` × 16) stream connections to an endpoint in use at once. If the
+  endpoint or a proxy in front of it limits connections per client, raise that limit
+  by the stream bound before starting the new version.
+- `fix-missing`: the setting is removed. A `fix-missing` key is ignored, and the
+  `-fs-fix-missing` flag and `MO_FS_FIX_MISSING` no longer exist. Lost objects are
+  recovered from the backup.
+- Disk cache: the new version removes at startup every cache file not named as a range
+  file, including the whole-object files 4.2 wrote, and the cache refills on use. Copy
+  the cache directory before starting the new version if those files are needed.
+- Index-file cache: new in this version. On each CN, the SHARED file service with a disk
+  cache also keeps index files (HNSW, IVF, CAGRA, fulltext) in an index-file cache of its
+  own, apart from `disk-capacity`: by default up to 8 GiB in `<disk-path>-index-file`.
+  Make sure the CN's volume has room for both, or set `index-file-disk-capacity` (`"1B"`
+  disables the cache) and `index-file-disk-path` (a directory that does not overlap
+  `disk-path`) in that file service's cache configuration, or lower `disk-capacity`.
 
 ## Retry and resource limits
 

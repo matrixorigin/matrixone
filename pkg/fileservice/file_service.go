@@ -121,9 +121,15 @@ type IOVector struct {
 	// Caches indicates extra caches to operate on
 	Caches []IOVectorCache
 
-	// downloadDeclined is set by the disk cache when some of the entries are in an object
-	// being downloaded, but a range read gets them sooner.
-	downloadDeclined bool
+	// fillStopped is set by the disk cache when a fill the read joined stopped without
+	// bytes of its entries.
+	fillStopped bool
+	// indexTier is set by the file service on a read whose cache on disk is the index-file
+	// cache: the disk cache joins only fills of that cache for it.
+	indexTier bool
+	// joined is the fills the read joined: one that ended with a storage error for bytes
+	// the read needs fails it.
+	joined []*cacheFill
 }
 
 type IOEntry struct {
@@ -144,7 +150,9 @@ type IOEntry struct {
 	// when reading, if Writer is not nil, write data to it instead of setting Data field
 	WriterForRead io.Writer
 
-	// when reading, if ReadCloser is not nil, set an io.ReadCloser instead of setting Data field
+	// when reading, if ReadCloser is not nil, set an io.ReadCloser instead of setting Data field.
+	// A read empties the slot when it starts: a stream it held before is neither closed nor
+	// kept. A read that fails leaves it empty.
 	ReadCloserForRead *io.ReadCloser
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
@@ -155,6 +163,7 @@ type IOEntry struct {
 	// When reading, if the ToCacheData field is not nil, the returning object's byte slice will be set to this field
 	// Data, WriterForRead, ReadCloserForRead may be empty if CachedData is not null
 	// if ToCacheData is provided, caller should always read CachedData instead of Data, WriterForRead or ReadCloserForRead
+	// an entry with WriterForRead or ReadCloserForRead may get no CachedData
 	CachedData fscache.Data
 	// admitCachedData reserves caller-owned capacity before a memory-cache hit
 	// retains its backing. releaseCachedData drops that reservation after the
@@ -194,6 +203,10 @@ type IOEntry struct {
 
 	// fromCache indicates which cache filled the entry
 	fromCache IOVectorCache
+
+	// inPrefetchRange marks an entry read within a prefetch range the disk cache
+	// stores in its place.
+	inPrefetchRange bool
 }
 
 // WasFromCache reports whether this entry was filled from a cache rather than

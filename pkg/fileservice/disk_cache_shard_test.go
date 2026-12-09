@@ -30,9 +30,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
-	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,44 +55,15 @@ func TestDiskCacheShardIsStable(t *testing.T) {
 	}
 }
 
-func TestDiskCacheSpreadsFilesAcrossShards(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-
-	const numObjects = 100_000
-	perDir := make(map[string]int)
-	for i := 0; i < numObjects; i++ {
-		path := fmt.Sprintf("01a1396b-%04x-7682-af2b-%012x_%05d", i%65536, i*7919, i%10)
-		full := cache.pathForFile(path)
-		entry := cache.pathForIOEntry(path, IOEntry{Offset: 10, Size: 20})
-
-		shardDir := filepath.Join(cache.path, diskCacheShard(path))
-		require.Equal(t, shardDir, filepath.Dir(full))
-		require.Equal(t, shardDir, filepath.Dir(entry))
-		perDir[filepath.Dir(full)]++
-	}
-
-	require.Len(t, perDir, diskCacheShardCount)
-	for dir, n := range perDir {
-		require.LessOrEqual(t, n, numObjects/1000, dir)
-	}
-
-	// Object paths with directories still land below a shard, not directly in
-	// a directory shared by every object of that prefix.
-	path := "query_result/ws_1_2_3.blk"
-	rel, err := filepath.Rel(cache.path, cache.pathForFile(path))
-	require.NoError(t, err)
-	require.Equal(t, filepath.Join(diskCacheShard(path), "fullquery_result", "ws_1_2_3.blk"+cacheFileSuffix), rel)
-}
-
 func TestDiskCachePathsNormalizeDotSegments(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
 	// "foo/./bar" and "foo/bar" name the same backing object (this mirrors
 	// how S3 and the rest of fileservice treat them, see ParsePath/path.Clean
-	// elsewhere in this package). filepath.Join cleans the "full..."/"N-N..."
+	// elsewhere in this package). filepath.Join cleans the "N-N..."
 	// filename component for free, so the shard has to be derived from the
 	// same cleaned form, or the two spellings would be sharded apart and a
 	// delete issued through one spelling would leave the other reachable.
-	require.Equal(t, cache.pathForFile("foo/bar"), cache.pathForFile("foo/./bar"))
+	require.Equal(t, cache.objectKey("foo/bar"), cache.objectKey("foo/./bar"))
 	require.Equal(t,
 		cache.pathForIOEntry("foo/bar", IOEntry{Offset: 1, Size: 2}),
 		cache.pathForIOEntry("foo/./bar", IOEntry{Offset: 1, Size: 2}),
@@ -147,49 +116,33 @@ func TestDiskCacheS3AliasDelete(t *testing.T) {
 	require.Equal(t, []byte("new"), v.Entries[0].Data, "reading rewritten S3 object must not return its deleted predecessor")
 }
 
-func TestDiskCacheDecodeFilePathAcceptsBothLayouts(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-
-	for _, path := range []string{"foo", "query_result/ws_1_2_3.blk", "a/b/c"} {
-		decoded, err := cache.decodeFilePath(cache.pathForFile(path))
-		require.NoError(t, err)
-		require.Equal(t, path, decoded)
-
-		legacy := filepath.Join(cache.path, "full"+toOSPath(path)+cacheFileSuffix)
-		decoded, err = cache.decodeFilePath(legacy)
-		require.NoError(t, err)
-		require.Equal(t, path, decoded)
-
-		_, err = cache.decodeFilePath(cache.pathForIOEntry(path, IOEntry{Offset: 1, Size: 2}))
-		require.ErrorIs(t, err, ErrNotCacheFile)
-		_, err = cache.decodeFilePath(filepath.Join(cache.path, "1-2"+toOSPath(path)+cacheFileSuffix))
-		require.ErrorIs(t, err, ErrNotCacheFile)
-	}
-}
-
-func TestDiskCacheLegacyLayoutFilesAreAgedOut(t *testing.T) {
+// Cache files of an earlier layout are removed at startup and never served.
+func TestDiskCacheOldLayoutFilesAreRemovedAtStartup(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	content := []byte("foobar")
 
-	legacyFull := filepath.Join(dir, "fullfoo"+cacheFileSuffix)
-	legacyEntry := filepath.Join(dir, "0-3foo"+cacheFileSuffix)
-	for _, path := range []string{legacyFull, legacyEntry} {
+	old := []string{
+		filepath.Join(dir, "fullfoo"+cacheFileSuffix),
+		filepath.Join(dir, "0-3foo"+cacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+cacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), rangeFilePrefix+"00-6"+rangeFileSeparator+"foo"+cacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+cacheFileSuffix),
+	}
+	for _, path := range old {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, content, 0o644))
 	}
-	stat, err := os.Stat(legacyFull)
-	require.NoError(t, err)
-	fileBytes := fileSize(stat)
 
-	// Exactly full with the two legacy files.
-	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(2*fileBytes), nil, false, nil, "")
+	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
 	defer cache.Close(ctx)
 
-	// Legacy files are accounted for, so they cannot push the cache over its
-	// capacity, but they are never served.
-	require.True(t, cache.cache.Contains(legacyFull))
-	require.True(t, cache.cache.Contains(legacyEntry))
+	for _, path := range old {
+		require.False(t, cache.cache.Contains(path), path)
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, path)
+	}
 	vector := &IOVector{
 		FilePath: "foo",
 		Entries:  []IOEntry{{Offset: 0, Size: 3}},
@@ -197,30 +150,17 @@ func TestDiskCacheLegacyLayoutFilesAreAgedOut(t *testing.T) {
 	require.NoError(t, cache.Read(ctx, vector))
 	require.False(t, vector.Entries[0].done)
 
-	setFile := func(path string) {
-		require.NoError(t, cache.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(content)), nil
-		}))
+	require.NoError(t, cache.SetFile(ctx, "foo", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(content)), nil
+	}))
+	cache.Flush(ctx)
+	vector = &IOVector{
+		FilePath: "foo",
+		Entries:  []IOEntry{{Offset: 0, Size: 3}},
 	}
-	setFile("foo")
-	setFile("bar")
-
-	// New files displace the never-read legacy files first, which removes them
-	// from disk.
-	for _, path := range []string{legacyFull, legacyEntry} {
-		require.False(t, cache.cache.Contains(path), path)
-		_, err := os.Stat(path)
-		require.ErrorIs(t, err, os.ErrNotExist, path)
-	}
-	for _, path := range []string{"foo", "bar"} {
-		vector := &IOVector{
-			FilePath: path,
-			Entries:  []IOEntry{{Offset: 0, Size: 3}},
-		}
-		require.NoError(t, cache.Read(ctx, vector))
-		require.Equal(t, content[:3], vector.Entries[0].Data, path)
-		vector.Release()
-	}
+	require.NoError(t, cache.Read(ctx, vector))
+	require.Equal(t, content[:3], vector.Entries[0].Data)
+	vector.Release()
 }
 
 func TestClassifyDiskFull(t *testing.T) {
@@ -277,70 +217,43 @@ func (d *DiskCache) withFilesystemAvailable(available func() uint64, ok bool) {
 	}
 }
 
-func TestDiskCacheENOSPCWithFreeSpaceKeepsCache(t *testing.T) {
-	cache, used := newDiskFullTestCache(t)
-	cache.withFilesystemAvailable(func() uint64 { return 1 << 40 }, true)
-
-	// The directory-index-full failure: plenty of blocks and inodes.
-	for i := 0; i < 20; i++ {
-		cache.evictForDiskFull(context.Background(), &fs.PathError{Op: "rename", Path: "x", Err: syscall.ENOSPC})
-	}
-	require.Equal(t, used, cache.cache.Used())
-}
-
-func TestDiskCacheENOSPCEvictsWhenFilesystemIsExhausted(t *testing.T) {
+// A disk-full error evicts a tenth of the cache when the filesystem is out of bytes or
+// inodes, its state is unknown, or a quota is exceeded; an ENOSPC with free bytes and
+// inodes (a full directory index) and a source error evict nothing.
+func TestDiskCacheEvictForDiskFull(t *testing.T) {
 	enospc := &fs.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}
-	n := int64(100 * diskFullTestItemBytes / 10)
-
-	t.Run("bytes", func(t *testing.T) {
-		cache, used := newDiskFullTestCache(t)
-		cache.withFilesystemAvailable(func() uint64 { return 0 }, true)
-		cache.evictForDiskFull(context.Background(), enospc)
-		require.Equal(t, used-n, cache.cache.Used())
-	})
-
-	t.Run("inodes", func(t *testing.T) {
-		cache, used := newDiskFullTestCache(t)
-		cache.statFilesystem = func(string) (diskCacheFilesystemStat, bool) {
-			return diskCacheFilesystemStat{availableBytes: 1 << 40, totalInodes: 1000, freeInodes: 0}, true
+	stat := func(bytes uint64, total, free uint64, ok bool) func(string) (diskCacheFilesystemStat, bool) {
+		return func(string) (diskCacheFilesystemStat, bool) {
+			return diskCacheFilesystemStat{availableBytes: bytes, totalInodes: total, freeInodes: free}, ok
 		}
-		cache.evictForDiskFull(context.Background(), enospc)
-		require.Equal(t, used-n, cache.cache.Used())
-	})
-
-	t.Run("unknown filesystem state", func(t *testing.T) {
-		cache, used := newDiskFullTestCache(t)
-		cache.withFilesystemAvailable(func() uint64 { return 1 << 40 }, false)
-		cache.evictForDiskFull(context.Background(), enospc)
-		require.Equal(t, used-n, cache.cache.Used())
-	})
-}
-
-// TestDiskCacheSmallInodeFilesystemTriggersEviction reproduces a review
-// finding: totalInodes/100 truncates to zero on a filesystem with under 100
-// inodes total, so freeInodes < 0 could never be true and zero free inodes
-// was never recognized as exhaustion.
-func TestDiskCacheSmallInodeFilesystemTriggersEviction(t *testing.T) {
-	cache, used := newDiskFullTestCache(t)
-	cache.statFilesystem = func(string) (diskCacheFilesystemStat, bool) {
-		return diskCacheFilesystemStat{availableBytes: 1 << 40, totalInodes: 64, freeInodes: 0}, true
 	}
-	cache.evictForDiskFull(context.Background(), &fs.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC})
-	require.Less(t, cache.cache.Used(), used, "zero free inodes must trigger eviction even when total inodes is below 100")
-}
-
-func TestDiskCacheQuotaExceededEvictsRegardlessOfFilesystem(t *testing.T) {
-	cache, used := newDiskFullTestCache(t)
-	cache.withFilesystemAvailable(func() uint64 { return 1 << 40 }, true)
-	cache.evictForDiskFull(context.Background(), &fs.PathError{Op: "write", Path: "x", Err: syscall.EDQUOT})
-	require.Equal(t, used-int64(100*diskFullTestItemBytes/10), cache.cache.Used())
-}
-
-func TestDiskCacheSourceErrorDoesNotEvict(t *testing.T) {
-	cache, used := newDiskFullTestCache(t)
-	cache.withFilesystemAvailable(func() uint64 { return 0 }, true)
-	cache.evictForDiskFull(context.Background(), &diskCacheSourceError{err: syscall.ENOSPC})
-	require.Equal(t, used, cache.cache.Used())
+	for _, c := range []struct {
+		name   string
+		stat   func(string) (diskCacheFilesystemStat, bool)
+		err    error
+		repeat int
+		evicts bool
+	}{
+		{"free space keeps cache", stat(1<<40, 1000, 1000, true), &fs.PathError{Op: "rename", Path: "x", Err: syscall.ENOSPC}, 20, false},
+		{"bytes exhausted", stat(0, 1000, 1000, true), enospc, 1, true},
+		{"inodes exhausted", stat(1<<40, 1000, 0, true), enospc, 1, true},
+		{"inodes exhausted under 100 inodes", stat(1<<40, 64, 0, true), enospc, 1, true},
+		{"unknown filesystem state", stat(1<<40, 1000, 1000, false), enospc, 1, true},
+		{"quota exceeded", stat(1<<40, 1000, 1000, true), &fs.PathError{Op: "write", Path: "x", Err: syscall.EDQUOT}, 1, true},
+		{"source error", stat(0, 1000, 1000, true), &diskCacheSourceError{err: syscall.ENOSPC}, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cache, used := newDiskFullTestCache(t)
+			cache.statFilesystem = c.stat
+			for range c.repeat {
+				cache.evictForDiskFull(context.Background(), c.err)
+			}
+			if c.evicts {
+				used -= int64(100 * diskFullTestItemBytes / 10)
+			}
+			require.Equal(t, used, cache.cache.Used())
+		})
+	}
 }
 
 func TestDiskCacheConcurrentDiskFullFailuresEvictOnce(t *testing.T) {
@@ -371,58 +284,4 @@ func TestDiskCacheConcurrentDiskFullFailuresEvictOnce(t *testing.T) {
 	cache.cache.Evict(context.Background(), done, 0)
 	<-done
 	require.Equal(t, used-n, cache.cache.Used())
-}
-
-func TestDiskCacheDeleteRemovesLegacyLayoutFile(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	// A pre-upgrade binary left a legacy, unsharded cache file on disk; the
-	// fix never migrates it, only ages it out (option B), so it is still
-	// present when the current binary starts up and indexes it.
-	legacyFull := filepath.Join(dir, "fullfoo"+cacheFileSuffix)
-	require.NoError(t, os.WriteFile(legacyFull, []byte("stale"), 0o644))
-
-	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
-	require.NoError(t, err)
-	defer cache.Close(ctx)
-	require.True(t, cache.cache.Contains(legacyFull))
-
-	require.NoError(t, cache.DeletePaths(ctx, []string{"foo"}))
-
-	_, err = os.Stat(legacyFull)
-	require.True(t, os.IsNotExist(err), "delete must remove the leftover legacy-layout file, not just the new sharded path")
-	require.False(t, cache.cache.Contains(legacyFull))
-}
-
-func TestDiskCacheDeleteInvalidatesLegacyLayoutBeforeRestore(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-
-	// Same setup as TestDiskCacheDeleteRemovesLegacyLayoutFile: a legacy
-	// full-file cache entry left over from before an upgrade.
-	legacyFull := filepath.Join(dir, "fullfoo"+cacheFileSuffix)
-	require.NoError(t, os.WriteFile(legacyFull, []byte("stale"), 0o644))
-
-	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
-	require.NoError(t, err)
-	defer cache.Close(ctx)
-	require.True(t, cache.cache.Contains(legacyFull))
-
-	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, DisabledCacheConfig, nil, true, false)
-	require.NoError(t, err)
-	t.Cleanup(func() { s.Close(ctx) })
-	s.diskCache = cache
-
-	require.NoError(t, s.Delete(ctx, "foo"))
-
-	// Without the fix, the orphaned legacy file is still on disk here, and
-	// the directory walk below treats it as live cache content.
-	counterSet := new(perfcounter.CounterSet)
-	ctx = perfcounter.WithCounterSet(ctx, counterSet)
-	s.restoreFromDiskCache(ctx)
-	require.Equal(t, int64(0), counterSet.FileService.S3.Put.Load(), "restoring from disk cache must not resurrect an explicitly deleted object from a stale legacy cache file")
-
-	err = s.Read(ctx, &IOVector{FilePath: "foo", Entries: []IOEntry{{Size: 3}}})
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 }

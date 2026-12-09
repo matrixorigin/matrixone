@@ -1,0 +1,134 @@
+drop database if exists constant_source_limit;
+create database constant_source_limit;
+use constant_source_limit;
+create table distinct_input (k bigint not null primary key, v bigint not null);
+create table distinct_empty (k bigint not null primary key);
+select distinct 1 as c, null as n, 'fixed' as s from distinct_empty;
+➤ c[-5,64,0]  ¦  n[12,1,0]  ¦  s[12,5,0]
+insert into distinct_input select result, result from generate_series(1,8192) as g;
+select distinct 1 as c from distinct_input;
+➤ c[-5,64,0]  𝄀
+1
+explain verbose select distinct 1 as c from distinct_input;
+-- @regex("Aggregate", false)
+-- @regex("Limit: 1", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project[1] (cost=1.00 outcnt=1.00 selectivity=0.0001 dop=0 blockNum=1 rowsize=100.00)  𝄀
+  Output: 1  𝄀
+  ->  Table Scan[0] on constant_source_limit.distinct_input (cost=8192.00 outcnt=1.00 selectivity=0.0001 dop=0 blockNum=1 rowsize=16.01)  𝄀
+        Output: distinct_input.k  𝄀
+        Table: 'distinct_input' (0:'k') shuffle: hash(k)  𝄀
+        Limit: 1
+explain phyplan analyze select distinct 1 as c from distinct_input;
+-- @regex("group CallNum:", false)
+-- @regex("limit CallNum:.*OutRows:1 ", true)
+➤ tp query phyplan[12,-1,0]  𝄀
+limit CallNum:1 InRows:8192 OutRows:1  𝄀
+tablescan CallNum:1 InRows:8192 OutRows:8192
+insert into distinct_input select result, result from generate_series(8193,16384) as g;
+select distinct 1 as c from distinct_input;
+➤ c[-5,64,0]  𝄀
+1
+explain phyplan analyze select distinct 1 as c from distinct_input;
+-- @regex("group CallNum:", false)
+-- @regex("limit CallNum:.*OutRows:1 ", true)
+➤ tp query phyplan[12,-1,0]  𝄀
+limit CallNum:1 InRows:8192 OutRows:1  𝄀
+tablescan CallNum:1 InRows:8192 OutRows:8192
+prepare distinct_literals from 'select distinct 1 as c, null as n, ''fixed'' as s from distinct_input';
+execute distinct_literals;
+➤ c[-5,64,0]  ¦  n[12,1,0]  ¦  s[12,5,0]  𝄀
+1  ¦  null  ¦  fixed
+execute distinct_literals;
+➤ c[-5,64,0]  ¦  n[12,1,0]  ¦  s[12,5,0]  𝄀
+1  ¦  null  ¦  fixed
+deallocate prepare distinct_literals;
+select distinct 1 as c from distinct_input limit 5;
+➤ c[-5,64,0]  𝄀
+1
+select distinct 1 as c from distinct_input limit 0;
+➤ c[-5,64,0]
+select distinct 1 as c from distinct_input limit 1 offset 1;
+➤ c[-5,64,0]
+explain select distinct 1 as c from distinct_input where k > 0;
+-- @regex("Aggregate", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: 1  𝄀
+        ->  Table Scan on constant_source_limit.distinct_input  𝄀
+              Filter Cond: (distinct_input.k > 0)  𝄀
+              Block Filter Cond: (distinct_input.k > 0)
+explain select distinct 1 as c from distinct_input order by c;
+-- @regex("Aggregate", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: 1 INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: 1  𝄀
+              ->  Table Scan on constant_source_limit.distinct_input
+explain select distinct 1 as c, v from distinct_input;
+-- @regex("Aggregate", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Group Key: 1, distinct_input.v  𝄀
+        ->  Table Scan on constant_source_limit.distinct_input
+select sum(result) as s from (select result from generate_series(1,8192) as g limit 4097) as bounded;
+➤ s[3,38,0]  𝄀
+8394753
+explain phyplan analyze select sum(result) as s from (select result from generate_series(1,8192) as g limit 4097) as bounded;
+-- @regex("tablefunction CallNum:.*InRows:0 OutRows:4097 ", true)
+➤ tp query phyplan[12,-1,0]  𝄀
+group CallNum:2 InRows:4097 OutRows:1  𝄀
+limit CallNum:2 InRows:4097 OutRows:4097  𝄀
+tablefunction CallNum:1 InRows:0 OutRows:4097
+select sum(result) as s from (select result from generate_series(1,16384) as g limit 8193) as bounded;
+➤ s[3,38,0]  𝄀
+33566721
+explain phyplan analyze select sum(result) as s from (select result from generate_series(1,16384) as g limit 8193) as bounded;
+-- @regex("tablefunction CallNum:.*InRows:0 OutRows:8193 ", true)
+➤ tp query phyplan[12,-1,0]  𝄀
+group CallNum:2 InRows:8193 OutRows:1  𝄀
+limit CallNum:3 InRows:8193 OutRows:8193  𝄀
+tablefunction CallNum:2 InRows:0 OutRows:8193
+select count(*) as n, count(distinct result) as distinct_n, min(result) >= 1 and max(result) <= 320000 as in_range from (select result from generate_series(1,320000) as g limit 8193) as bounded;
+➤ n[-5,64,0]  ¦  distinct_n[-5,64,0]  ¦  in_range[-6,8,0]  𝄀
+8193  ¦  8193  ¦  1
+prepare series_limit from 'select sum(result) as s from (select result from generate_series(16384,1) as g limit 8193) as bounded';
+execute series_limit;
+➤ s[3,38,0]  𝄀
+100675584
+execute series_limit;
+➤ s[3,38,0]  𝄀
+100675584
+deallocate prepare series_limit;
+select result from generate_series(1,2) as g limit 5;
+➤ result[-5,64,0]  𝄀
+1  𝄀
+2
+select result from generate_series(9223372036854775805,9223372036854775807) as g limit 2;
+➤ result[-5,64,0]  𝄀
+9223372036854775805  𝄀
+9223372036854775806
+select result from generate_series(1,3) as g limit 1 offset 1;
+➤ result[-5,64,0]  𝄀
+2
+select result from generate_series(1,3) as g order by result desc limit 1;
+➤ result[-5,64,0]  𝄀
+3
+select result from generate_series(1,3) as g where result > 2 limit 1;
+➤ result[-5,64,0]  𝄀
+3
+select result from generate_series(3,1,1) as g limit 1;
+➤ result[-5,64,0]
+select result from generate_series(1,3,0) as g limit 1;
+invalid input: generate_series step cannot be zero
+select sql_calc_found_rows result from generate_series(1,3) as g limit 1;
+➤ result[-5,64,0]  𝄀
+1
+select found_rows() as n;
+➤ n[-5,64,0]  𝄀
+3
+drop database constant_source_limit;

@@ -46,11 +46,11 @@ func (s *gatedStorage) Read(ctx context.Context, key string, min, max *int64) (i
 		return nil, err
 	}
 	s.opens.Add(1)
-	if max != nil {
+	if min != nil && *min > 0 {
 		s.ranges.Add(1)
 		return r, nil
 	}
-	return &gatedReader{r: r, gateAt: s.gateAt, release: s.release}, nil
+	return &gatedReader{r: r, gateAt: s.gateAt, release: s.release, done: ctx.Done(), ctx: ctx}, nil
 }
 
 type gatedReader struct {
@@ -58,11 +58,19 @@ type gatedReader struct {
 	gateAt  int64
 	read    int64
 	release chan struct{}
+	done    <-chan struct{}
+	ctx     context.Context
 }
 
+// Read stops at gateAt until release, or until the request's context ends, as an HTTP
+// response body does.
 func (g *gatedReader) Read(p []byte) (int, error) {
 	if g.read >= g.gateAt {
-		<-g.release
+		select {
+		case <-g.release:
+		case <-g.done:
+			return 0, g.ctx.Err()
+		}
 	} else if rest := g.gateAt - g.read; int64(len(p)) > rest {
 		p = p[:rest]
 	}
@@ -73,12 +81,11 @@ func (g *gatedReader) Read(p []byte) (int, error) {
 
 func (g *gatedReader) Close() error { return g.r.Close() }
 
-func newDownloadContractFS(t *testing.T, maxExtraWait time.Duration) (*S3FS, *gatedStorage, []byte) {
+func newDownloadContractFS(t *testing.T) (*S3FS, *gatedStorage, []byte) {
 	ctx := context.Background()
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
 		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
-		MemoryCapacity:           ptrTo[toml.ByteSize](0),
-		DiskDownloadMaxExtraWait: &toml.Duration{Duration: maxExtraWait},
+		MemoryCapacity: ptrTo[toml.ByteSize](0),
 	}, nil, false, false)
 	require.NoError(t, err)
 	data := make([]byte, 8<<20)
@@ -86,8 +93,8 @@ func newDownloadContractFS(t *testing.T, maxExtraWait time.Duration) (*S3FS, *ga
 		data[i] = byte(i*7 + i/1021)
 	}
 	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}, Policy: SkipDiskCache | SkipMemoryCache}))
-	storage := &gatedStorage{ObjectStorage: fs.storage, gateAt: 1 << 20, release: make(chan struct{})}
-	fs.storage = storage
+	storage := &gatedStorage{ObjectStorage: fs.server.raw, gateAt: 1 << 20, release: make(chan struct{})}
+	fs.server.raw = storage
 	t.Cleanup(func() {
 		select {
 		case <-storage.release:
@@ -140,43 +147,34 @@ func requireReturns(t *testing.T, done <-chan downloadContractRead) []byte {
 
 // The read that starts a download returns once its own bytes are written, other reads of
 // written bytes take them from the download, a read of bytes not yet written waits for
-// them when the margin allows, and the object is fetched from storage once.
+// them without reading its range, and the object is fetched from storage once.
 func TestDesignDownloadFetchedOnce(t *testing.T) {
-	fs, storage, data := newDownloadContractFS(t, time.Hour)
+	for _, gateAt := range []int64{1 << 20, 128 << 10} {
+		fs, storage, data := newDownloadContractFS(t)
+		storage.gateAt = gateAt
 
-	leader := requireReturns(t, storage.readAsync(fs, 1024, 4))
-	require.Equal(t, data[1024:1028], leader, "the first reader returned before the download finished")
-	diskPath := fs.diskCache.pathForFile("object")
-	require.NotNil(t, fs.diskCache.download(diskPath), "the download continues in the background")
+		leader := requireReturns(t, storage.readAsync(fs, 1024, 4))
+		require.Equal(t, data[1024:1028], leader, "the first reader returned before the download finished")
+		diskPath := fs.diskCache.objectKey("object")
+		require.NotNil(t, fs.diskCache.download(diskPath), "the download continues in the background")
 
-	written := requireReturns(t, storage.readAsync(fs, 4096, 13))
-	require.Equal(t, data[4096:4109], written)
+		written := requireReturns(t, storage.readAsync(fs, 4096, 13))
+		require.Equal(t, data[4096:4109], written)
+		ranges := storage.ranges.Load()
 
-	done := storage.readAsync(fs, 6<<20, 17)
-	select {
-	case result := <-done:
-		t.Fatalf("a read of bytes not yet written returned before they were: %v", result.err)
-	case <-time.After(50 * time.Millisecond):
+		done := storage.readAsync(fs, 6<<20, 17)
+		select {
+		case result := <-done:
+			t.Fatalf("a read of bytes not yet written returned before they were: %v", result.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		require.Equal(t, ranges, storage.ranges.Load(), "the read fetched no range")
+		close(storage.release)
+		pending := requireReturns(t, done)
+		require.Equal(t, data[6<<20:6<<20+17], pending)
+
+		fs.FlushCache(context.Background())
+		require.Equal(t, int64(1), storage.opens.Load(), "the object was fetched from storage once")
+		require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
 	}
-	close(storage.release)
-	pending := requireReturns(t, done)
-	require.Equal(t, data[6<<20:6<<20+17], pending)
-
-	fs.FlushCache(context.Background())
-	require.Equal(t, int64(1), storage.opens.Load(), "the object was fetched from storage once")
-	require.FileExists(t, diskPath)
-}
-
-// "Otherwise it reads its range at once": with no margin, a read far behind the download
-// fetches its range instead of waiting, and gets the right bytes.
-func TestDesignDownloadFarBehindReadsRange(t *testing.T) {
-	fs, storage, data := newDownloadContractFS(t, 0)
-
-	requireReturns(t, storage.readAsync(fs, 1024, 4))
-	ranges := storage.ranges.Load()
-
-	far := requireReturns(t, storage.readAsync(fs, 6<<20, 17))
-	require.Equal(t, data[6<<20:6<<20+17], far)
-	require.Greater(t, storage.ranges.Load(), ranges, "the read fetched its range")
-	require.NotNil(t, fs.diskCache.download(fs.diskCache.pathForFile("object")), "without waiting for the stalled download")
 }

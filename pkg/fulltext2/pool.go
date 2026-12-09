@@ -87,7 +87,7 @@ func releasePhrasePositionBuf(b *phrasePositionBuf) {
 }
 
 // releasePhraseCursors returns every cursor's block buffers to the pool; skips nil
-// entries so it is safe to defer over a partially-built cursors slice (matchPhraseCursor
+// entries so it is safe to defer over a partially-built cursors slice (matchPhrase
 // bails out mid-build when a slot's term is absent).
 func releasePhraseCursors(cursors []*phraseCursor) {
 	for _, c := range cursors {

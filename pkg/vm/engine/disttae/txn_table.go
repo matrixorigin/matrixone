@@ -3060,15 +3060,7 @@ func (tbl *txnTable) buildLocalDataSource(
 			txnOffset = tbl.getTxn().GetSnapshotWriteOffset()
 		}
 
-		forceBuildRemoteDS := false
-		if force, tbls := engine.GetForceBuildRemoteDS(); force {
-			for _, t := range tbls {
-				if t == tbl.tableId {
-					forceBuildRemoteDS = true
-				}
-			}
-		}
-		if skipReadMem && forceBuildRemoteDS {
+		if skipReadMem && tbl.forceBuildRemoteDS() {
 			source, err = buildRemoteDS(ctx, tbl, txnOffset, relData)
 		} else {
 			source, err = NewLocalDataSource(
@@ -3089,6 +3081,33 @@ func (tbl *txnTable) buildLocalDataSource(
 	}
 
 	return source, err
+}
+
+func (tbl *txnTable) forceBuildRemoteDS() bool {
+	if force, tbls := engine.GetForceBuildRemoteDS(); force {
+		for _, t := range tbls {
+			if t == tbl.tableId {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// newScanSharedBlocks returns the block queues the readers of an unordered
+// scan share, or nil when they keep their static shards alone: one reader, an
+// ordered scan (each reader sorts its own blocks), or the remote data source
+// test mode.
+func (tbl *txnTable) newScanSharedBlocks(relData engine.RelData, readers int, orderBy bool) *sharedBlocks {
+	if readers < 2 || orderBy || tbl.forceBuildRemoteDS() {
+		return nil
+	}
+	switch relData.GetType() {
+	case engine.RelDataObjList, engine.RelDataBlockList:
+	default:
+		return nil
+	}
+	return newSharedBlocks(readers)
 }
 
 // BuildReaders BuildReader creates a new list of Readers to read data from the table.
@@ -3147,6 +3166,7 @@ func (tbl *txnTable) BuildReaders(
 
 	def := tbl.GetTableDef(ctx)
 	shards := relData.Split(newNum)
+	shared := tbl.newScanSharedBlocks(relData, newNum, orderBy)
 
 	preparedHint, mainFilter, owned, err := prepareMembershipFilter(
 		filterHint,
@@ -3167,6 +3187,9 @@ func (tbl *txnTable) BuildReaders(
 			hint.BF = readerFilter
 		}
 		ds, err := tbl.buildLocalDataSource(ctx, txnOffset, shards[i], tombstonePolicy, engine.GeneralLocalDataSource)
+		if lds, ok := ds.(*LocalDisttaeDataSource); ok && shared != nil {
+			shared.attach(i, lds)
+		}
 		if err != nil {
 			if readerFilter != nil {
 				readerFilter.Free()
@@ -3183,7 +3206,6 @@ func (tbl *txnTable) BuildReaders(
 			tbl.db.op.SnapshotTS(),
 			expr,
 			ds,
-			readutil.GetThresholdForReader(newNum),
 			hint,
 		)
 		if err != nil {
@@ -3703,7 +3725,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				from,
 				to,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 		} else {
 			var release func()
@@ -3715,7 +3737,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				blk.MetaLocation(),
 				&cacheBat,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 			if err == nil {
 				matched, usable, err = searchAndCheckCommitTS(

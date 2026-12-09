@@ -251,6 +251,29 @@ func TestRangeBoundaries(t *testing.T) {
 	signed, unsigned = RangeBoundaries(types.T_int64, nil, 3)
 	require.Nil(t, signed)
 	require.Nil(t, unsigned)
+
+}
+
+func TestInitObjectStringBoundaries(t *testing.T) {
+	const base uint64 = 1 << 63
+	stats := &plan.Stats{TableCnt: 30, HashmapStats: &plan.HashMapStats{
+		Ranges:       []float64{10, 20, 30, 40, 50, 60},
+		StringRanges: []uint64{base + 1, base + 2, base + 3, base + 4, base + 5, base + 6},
+		Nullcnt:      10,
+	}}
+	_, rowBoundaries := RangeBoundaries(types.T_varchar, stats, 3)
+	require.Equal(t, []uint64{10, 30}, rowBoundaries)
+
+	rsp := engine.RangesShuffleParam{Node: &plan.Node{Stats: stats}}
+	initObjectBoundaries(&rsp, types.T_varchar, 3)
+	require.Equal(t, []uint64{base + 1, base + 3}, rsp.ShuffleRangeUint64)
+	stats.HashmapStats.Nullcnt = 9
+	initObjectBoundaries(&rsp, types.T_varchar, 3)
+	require.Equal(t, []uint64{base + 2, base + 4}, rsp.ShuffleRangeUint64)
+	initObjectBoundaries(&rsp, types.T_varchar, 1)
+	require.Nil(t, rsp.ShuffleRangeUint64)
+	initObjectBoundaries(&rsp, types.T_varchar, 4)
+	require.Nil(t, rsp.ShuffleRangeUint64)
 }
 
 func TestShouldSkipObject(t *testing.T) {

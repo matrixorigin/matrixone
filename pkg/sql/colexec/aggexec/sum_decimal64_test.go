@@ -72,14 +72,24 @@ func TestGroupSumDecimal64Selection(t *testing.T) {
 //   - unmatched rows, present or not, and the offset of the batch into the
 //     column, off and on a word boundary.
 func TestSumDecimal64MatchesFastExec(t *testing.T) {
+	groupCounts := []int{1, 3, 300, AggBatchSize + 9}
+	rowCounts := []int{0, 1, 3, 4, 5, 63, 64, 65, 257, 1000}
+	type unmatchedOffset struct {
+		unmatched bool
+		offset    int
+	}
+	unmatchedOffsets := []unmatchedOffset{{false, 5}, {false, 64}, {true, 5}, {true, 64}}
+	if testing.Short() {
+		groupCounts = []int{1, 300, AggBatchSize + 9}
+		rowCounts = []int{0, 3, 4, 5, 63, 64, 65, 257, 1000}
+		unmatchedOffsets = []unmatchedOffset{{false, 5}, {true, 64}}
+	}
 	for _, mode := range []string{"plain", "nullable", "sparse", "all nulls", "constant", "null"} {
-		for _, groupCount := range []int{1, 3, 300, AggBatchSize + 9} {
-			for _, rows := range []int{0, 1, 3, 4, 5, 63, 64, 65, 257, 1000} {
+		for _, groupCount := range groupCounts {
+			for _, rows := range rowCounts {
 				for _, order := range []string{"mixed", "runs", "long runs"} {
-					for _, unmatched := range []bool{false, true} {
-						for _, offset := range []int{5, 64} {
-							checkSumDecimal64(t, mode, groupCount, rows, order, unmatched, offset)
-						}
+					for _, tc := range unmatchedOffsets {
+						checkSumDecimal64(t, mode, groupCount, rows, order, tc.unmatched, tc.offset)
 					}
 				}
 			}

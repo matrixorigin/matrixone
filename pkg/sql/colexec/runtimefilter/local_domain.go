@@ -61,23 +61,26 @@ type LocalDomain struct {
 	peak          uint64
 	estimatedRows int64
 	maxProbeNDV   float64
-	maxSources    int
-	expected      int
-	finished      int
-	sources       []*LocalDomainSource
-	generation    *process.ExecutionResourceGeneration
-	board         *message.MessageBoard
-	reservation   *process.ExecutionTransientMemoryReservation
-	bloom         *bloomfilter.BlockedFilter
-	pass          bool
-	passReason    LocalDomainPassReason
-	sealed        bool
-	closed        bool
-	err           error
-	nonempty      bool
-	buildRows     int64
-	buildTime     time.Duration
-	done          chan struct{}
+	// maxPass is the largest fraction of probe keys the domain may pass and
+	// still be worth probing: build keys / probe NDV must stay below it.
+	maxPass     float64
+	maxSources  int
+	expected    int
+	finished    int
+	sources     []*LocalDomainSource
+	generation  *process.ExecutionResourceGeneration
+	board       *message.MessageBoard
+	reservation *process.ExecutionTransientMemoryReservation
+	bloom       *bloomfilter.BlockedFilter
+	pass        bool
+	passReason  LocalDomainPassReason
+	sealed      bool
+	closed      bool
+	err         error
+	nonempty    bool
+	buildRows   int64
+	buildTime   time.Duration
+	done        chan struct{}
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -112,7 +115,20 @@ func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV fl
 		return nil, 0
 	}
 	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, maxProbeNDV: maxProbeNDV, maxSources: sources,
-		done: make(chan struct{})}, peak
+		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
+}
+
+// ScanDomainMaxPass bounds a scan-sourced domain: its probe scan would
+// otherwise start at once, so waiting for the source must reject most rows.
+const ScanDomainMaxPass = .1
+
+// SetMaxPass sets the largest fraction of probe keys the domain may pass
+// (build keys / probe NDV) before it gives up as unprofitable. Call it
+// before any source or probe uses the domain.
+func (d *LocalDomain) SetMaxPass(fraction float64) {
+	if fraction > 0 && fraction < 1 {
+		d.maxPass = fraction
+	}
 }
 
 func (d *LocalDomain) prepare(proc *process.Process) error {
@@ -230,7 +246,7 @@ func (p *LocalDomainSource) AddVector(ctx context.Context, vec *vector.Vector, r
 		keys -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
 	d.buildRows += int64(keys)
-	if float64(d.buildRows)/d.maxProbeNDV >= .1 {
+	if float64(d.buildRows)/d.maxProbeNDV >= d.maxPass {
 		// PASS needs no complete-domain proof. Stop optional work as soon
 		// as every target is already unprofitable; normal query work continues.
 		d.disableLocked(LocalDomainUnprofitable)
@@ -304,7 +320,7 @@ func (d *LocalDomain) ProbeEligible(ndv float64) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return ndv > 1 && !math.IsNaN(ndv) && !math.IsInf(ndv, 0) && !d.closed && !d.pass &&
-		d.expected > 0 && d.finished == d.expected && float64(d.buildRows)/ndv < .1
+		d.expected > 0 && d.finished == d.expected && float64(d.buildRows)/ndv < d.maxPass
 }
 
 func (d *LocalDomain) Snapshot() LocalDomainSnapshot {

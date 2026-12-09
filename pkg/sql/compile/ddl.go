@@ -5705,7 +5705,6 @@ func makeAlterSequenceArm[T constraints.Integer](ctx context.Context, stmt *tree
 	if err != nil {
 		return def, err
 	}
-	maxV = alterEffectiveMaxBound(maxV)
 	if err := valueCheckOut(maxV, minV, startN, ctx); err != nil {
 		return def, err
 	}
@@ -6093,28 +6092,33 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		return 0, 0, 0, 0, 0, false, false, moerr.NewInvalidInput(ctx, "Incr value for sequence must not be 0")
 	}
 
-	// if alter minValue of sequence
-	preMinValue := result[1]
-	if stmt.MinValue != nil {
-		val, valErr := getSequenceValue[T](ctx, "MINVALUE", stmt.MinValue.Minus, stmt.MinValue.Num)
-		if valErr != nil {
-			return 0, 0, 0, 0, 0, false, false, valErr
-		}
-		minValue = val
-	} else {
-		minValue = getInterfaceValue[T](preMinValue)
+	_, sameType := result[0].(T)
+	preLastSeqNum, positionRange, positionErr := getStoredSequenceValue[T](ctx, "LASTVALUE", result[0])
+	preIsCalled, _ := result[6].(bool)
+	if positionErr != nil && stmt.StartWith == nil {
+		return 0, 0, 0, 0, 0, false, false, positionErr
 	}
 
-	// if alter maxValue of sequence
-	preMaxValue := result[2]
-	if stmt.MaxValue != nil {
-		val, valErr := getSequenceValue[T](ctx, "MAXVALUE", stmt.MaxValue.Minus, stmt.MaxValue.Num)
-		if valErr != nil {
-			return 0, 0, 0, 0, 0, false, false, valErr
-		}
-		maxValue = val
+	var err error
+	if stmt.MinValue != nil {
+		minValue, err = getSequenceValue[T](ctx, "MINVALUE", stmt.MinValue.Minus, stmt.MinValue.Num)
 	} else {
-		maxValue = getInterfaceValue[T](preMaxValue)
+		minValue, _, err = getStoredSequenceValue[T](ctx, "MINVALUE", result[1])
+	}
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, false, err
+	}
+
+	if stmt.MaxValue != nil {
+		maxValue, err = getSequenceValue[T](ctx, "MAXVALUE", stmt.MaxValue.Minus, stmt.MaxValue.Num)
+	} else {
+		maxValue, _, err = getStoredSequenceValue[T](ctx, "MAXVALUE", result[2])
+	}
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, false, err
+	}
+	if sameType {
+		maxValue = alterEffectiveMaxBound(maxValue)
 	}
 
 	// Cycle state of the final definition first: a declared override wins,
@@ -6129,9 +6133,6 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		}
 	}
 
-	preLastSeq := result[0]
-	preLastSeqNum := getInterfaceValue[T](preLastSeq)
-	preIsCalled, _ := result[6].(bool)
 	if stmt.StartWith != nil {
 		// START WITH follows a direction-aware restart rule (#30679): the
 		// effective increment (possibly replaced by this statement) fixes the
@@ -6144,8 +6145,17 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		if startValErr != nil {
 			return 0, 0, 0, 0, 0, false, false, startValErr
 		}
+		if positionErr != nil {
+			// A valid start is ahead of a position below the target range
+			// when ascending, or above the target range when descending.
+			// An unissued position outside the range can always restart.
+			ahead := (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
+			if positionRange == 0 || (preIsCalled && !ahead) {
+				return 0, 0, 0, 0, 0, false, false, positionErr
+			}
+		}
 		startNum = startVal
-		if (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
+		if positionErr != nil || (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
 			lastNum = startNum
 			isCalled = false
 		} else {
@@ -6168,7 +6178,7 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 				} else if incrNum < 0 && startNum > preLastSeqNum {
 					startNum = preLastSeqNum
 				}
-			} else if preLastSeqNum < minValue || preLastSeqNum > alterEffectiveMaxBound(maxValue) {
+			} else if preLastSeqNum < minValue || preLastSeqNum > maxValue {
 				// The kept pending value lies outside the final bounds.
 				// An uncalled sequence emits the stored last value as-is
 				// (the uncalled arm of the emission engine applies no
@@ -6185,21 +6195,15 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 				isCalled = false
 			}
 		}
-	} else if len(curval) != 0 {
-		// This session called NEXTVAL before, so its curval cache proves the
-		// sequence is issued; pre-advance keeps that behavior unchanged.
+	} else if sameType && len(curval) != 0 {
+		// Keep the legacy same-type ALTER behavior.
 		startNum = preLastSeqNum
 		lastNum = preLastSeqNum + T(incrNum)
-		if lastNum < startNum+T(incrNum) {
-			lastNum = startNum + T(incrNum)
-		}
 	} else {
-		// This session never called NEXTVAL for the sequence, so there is no
-		// curval cache to advance from. Preserve the issued state stored in
-		// the sequence row: forcing is_called back to false here would make
-		// the next NEXTVAL return the last already-issued value again, which
-		// breaks sequence-backed default inserts with a duplicate-key error
-		// (#30371).
+		// A type change preserves the stored frontier regardless of which
+		// session performs it. NEXTVAL applies the increment and cycle
+		// rules in the target domain. Same-type ALTERs without a cached
+		// curval also keep the persisted is_called flag (#30371).
 		startNum = preLastSeqNum
 		lastNum = preLastSeqNum
 		isCalled = preIsCalled
@@ -6208,10 +6212,8 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	return lastNum, incrNum, minValue, maxValue, startNum, cycle, isCalled, nil
 }
 
-// alterEffectiveMaxBound mirrors the persisted-max normalization of
-// makeSequenceAlterBatch: a negative stored max on a signed sequence type
-// means the type's own maximum (the CREATE default), exactly as persisted;
-// unsigned kinds cannot be negative and never normalize.
+// alterEffectiveMaxBound preserves the legacy same-type ALTER behavior
+// of normalizing negative signed maxima.
 func alterEffectiveMaxBound[T constraints.Integer](maxV T) T {
 	if maxV >= 0 {
 		return maxV
@@ -6260,32 +6262,54 @@ func getValue[T constraints.Integer](minus bool, num any) T {
 	return v
 }
 
-func getInterfaceValue[T constraints.Integer](val interface{}) T {
-	switch val := val.(type) {
-	case int16:
-		return T(val)
-	case int32:
-		return T(val)
-	case int64:
-		return T(val)
-	case uint16:
-		return T(val)
-	case uint32:
-		return T(val)
-	case uint64:
-		return T(val)
+// getStoredSequenceValue reports the side of the target range on failure.
+// A bound at its source type's limit can move to the equivalent target
+// limit when it no longer fits. The row stores the effective bound, so a
+// source limit and an explicitly supplied bound equal to it are identical.
+func getStoredSequenceValue[T constraints.Integer](ctx context.Context, clause string, val any) (T, int, error) {
+	if value, ok := val.(T); ok {
+		return value, 0, nil
 	}
-	return 0
+	var num any
+	switch v := val.(type) {
+	case int16:
+		num = int64(v)
+	case int32:
+		num = int64(v)
+	case int64:
+		num = v
+	case uint16:
+		num = uint64(v)
+	case uint32:
+		num = uint64(v)
+	case uint64:
+		num = v
+	default:
+		return 0, 0, moerr.NewInternalErrorf(ctx, "unexpected stored sequence %s type %T", clause, val)
+	}
+	value, err := getSequenceValue[T](ctx, clause, false, num)
+	if err == nil {
+		return value, 0, nil
+	}
+
+	sourceMax, sourceMinMagnitude := sequenceValueLimits(val)
+	targetMax, targetMinMagnitude := sequenceValueLimits(T(0))
+	if n, ok := num.(int64); ok && n < 0 {
+		if clause == "MINVALUE" && uint64(-n) == sourceMinMagnitude {
+			return -T(targetMinMagnitude), 0, nil
+		}
+		return 0, -1, err
+	}
+	if clause == "MAXVALUE" && (num == sourceMax || num == int64(sourceMax)) {
+		return T(targetMax), 0, nil
+	}
+	return 0, 1, err
 }
 
-// getSequenceValue converts one explicitly supplied CREATE/ALTER sequence
-// parameter to the sequence's declared integer type, rejecting any literal
-// whose magnitude or sign does not fit that domain instead of narrowing it
-// silently (#31908: smallint START WITH 70000 came back from nextval as
-// 4464, smallint unsigned START WITH -1 as 65535). The error reports the
-// value the user wrote, never a wrapped replica of it. INCREMENT stays
-// outside this contract: it is persisted as int64 with its own well-formed
-// input check and keeps accepting any representable int64 literal.
+// getSequenceValue converts a sequence parameter or stored position to the
+// declared integer type. If the magnitude or sign does not fit, the error
+// reports the original value instead of a wrapped value (#31908, #33482).
+// INCREMENT is persisted as int64 and has its own validation.
 func getSequenceValue[T constraints.Integer](ctx context.Context, clause string, minus bool, num any) (T, error) {
 	// The grammar splits a leading minus into its own token, so Num is the
 	// literal's magnitude (int64 up to MaxInt64, uint64 beyond); keep a
@@ -6309,27 +6333,12 @@ func getSequenceValue[T constraints.Integer](ctx context.Context, clause string,
 	if neg {
 		orig = "-" + orig
 	}
-	signed := false
-	var maxPos, maxNeg uint64
-	switch any(T(0)).(type) {
-	case int16:
-		signed, maxPos, maxNeg = true, math.MaxInt16, 1<<15
-	case int32:
-		signed, maxPos, maxNeg = true, math.MaxInt32, 1<<31
-	case int64:
-		signed, maxPos, maxNeg = true, math.MaxInt64, 1<<63
-	case uint16:
-		maxPos = math.MaxUint16
-	case uint32:
-		maxPos = math.MaxUint32
-	case uint64:
-		maxPos = math.MaxUint64
-	}
+	maxPos, maxNeg := sequenceValueLimits(T(0))
 	if neg && mag == 0 {
 		// -0 is exactly 0 and fits every integer domain.
 		return 0, nil
 	}
-	if (neg && (!signed || mag > maxNeg)) || (!neg && mag > maxPos) {
+	if (neg && mag > maxNeg) || (!neg && mag > maxPos) {
 		return 0, moerr.NewInvalidInputf(ctx, "%s (%s) is out of range for sequence data type %s", clause, orig, sequenceTypeName[T]())
 	}
 	if neg {
@@ -6340,6 +6349,25 @@ func getSequenceValue[T constraints.Integer](ctx context.Context, clause string,
 		return T(-int64(mag)), nil
 	}
 	return T(mag), nil
+}
+
+func sequenceValueLimits(value any) (maxValue, minMagnitude uint64) {
+	switch value.(type) {
+	case int16:
+		return math.MaxInt16, 1 << 15
+	case int32:
+		return math.MaxInt32, 1 << 31
+	case int64:
+		return math.MaxInt64, 1 << 63
+	case uint16:
+		return math.MaxUint16, 0
+	case uint32:
+		return math.MaxUint32, 0
+	case uint64:
+		return math.MaxUint64, 0
+	default:
+		return 0, 0
+	}
 }
 
 // sequenceTypeName returns the SQL name of the declared sequence integer

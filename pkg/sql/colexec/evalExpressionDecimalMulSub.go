@@ -92,11 +92,23 @@ func decimalLiteral(e *plan.Expr) bool {
 	}
 }
 
-// FuseDecimalAggregateArgument specializes only a complete aggregate argument.
-// Generic expression constructors never call it; ineligible roots retain their owner.
+// FuseDecimalAggregateArgument specializes decimal arithmetic in an aggregate
+// argument: a complete argument, or a subexpression its arguments share
+// (SharedSubexpressions). Generic expression constructors never call it;
+// ineligible executors are returned unchanged.
 func FuseDecimalAggregateArgument(e *plan.Expr, executor ExpressionExecutor) ExpressionExecutor {
 	if root, ok := executor.(*FunctionExpressionExecutor); !ok || root == nil {
 		return executor
+	}
+	// Most arguments need no specialization discovery.
+	if f := e.GetF(); f == nil || f.Func == nil || (f.Func.ObjName != "+" && f.Func.ObjName != "-" && f.Func.ObjName != "*") || !types.T(e.Typ.Id).IsDecimal() {
+		return executor
+	}
+	// A chain that runs in int64 comes first: it can also hand its result
+	// to a reader as int64 (NarrowDecimalEvaluator).
+	chain := prepareDecimalChain(e, executor)
+	if chain != nil && chain.narrow != nil {
+		return chain
 	}
 	if typed := prepareDecimalTyped(e, executor); typed != nil {
 		return typed
@@ -104,7 +116,7 @@ func FuseDecimalAggregateArgument(e *plan.Expr, executor ExpressionExecutor) Exp
 	if fused := fuseDecimalMulSubArgument(e, executor); fused != executor {
 		return fused
 	}
-	if chain := prepareDecimalChain(e, executor); chain != nil {
+	if chain != nil {
 		return chain
 	}
 	return executor
@@ -252,7 +264,8 @@ func (e *decimalMulSubExecutor) Eval(proc *process.Process, batches []*batch.Bat
 func (e *decimalMulSubExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.root.EvalWithoutResultReusing(p, b, s)
 }
-func (e *decimalMulSubExecutor) ResetForNextQuery() { e.root.ResetForNextQuery() }
-func (e *decimalMulSubExecutor) Free()              { e.root.Free() }
-func (e *decimalMulSubExecutor) IsColumnExpr() bool { return false }
-func (e *decimalMulSubExecutor) TypeName() string   { return "decimal multiply/subtract" }
+func (e *decimalMulSubExecutor) ResetForNextQuery()                       { e.root.ResetForNextQuery() }
+func (e *decimalMulSubExecutor) Free()                                    { e.root.Free() }
+func (e *decimalMulSubExecutor) IsColumnExpr() bool                       { return false }
+func (e *decimalMulSubExecutor) genericRoot() *FunctionExpressionExecutor { return e.root }
+func (e *decimalMulSubExecutor) TypeName() string                         { return "decimal multiply/subtract" }

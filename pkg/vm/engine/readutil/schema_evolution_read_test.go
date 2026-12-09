@@ -81,7 +81,7 @@ func TestSchemaEvolutionReaderAndFastPruningOracle(t *testing.T) {
 			data.AppendBlockInfo(&blk)
 		}
 		source := NewRemoteDataSource(ctx, fs, timestamp.Timestamp{}, data)
-		reader, err := NewReader(ctx, mp, nil, fs, nonNullDef, timestamp.Timestamp{}, nil, source, 0, engine.FilterHint{})
+		reader, err := NewReader(ctx, mp, nil, fs, nonNullDef, timestamp.Timestamp{}, nil, source, engine.FilterHint{})
 		require.NoError(t, err)
 		defer func() { require.NoError(t, reader.Close()) }()
 		key := MakeColExprForTest(1, types.T_bool, "flag")
@@ -102,7 +102,7 @@ func TestSchemaEvolutionReaderAndFastPruningOracle(t *testing.T) {
 		for _, late := range []bool{false, true} {
 			t.Run(fmt.Sprintf("object%d/late=%t", i, late), func(t *testing.T) {
 				src := &singlePersistedBlockSource{info: obj.ConstructBlockInfo(0)}
-				r, err := NewReader(ctx, mp, nil, fs, table, timestamp.Timestamp{}, nil, src, 0, engine.FilterHint{})
+				r, err := NewReader(ctx, mp, nil, fs, table, timestamp.Timestamp{}, nil, src, engine.FilterHint{})
 				require.NoError(t, err)
 				defer func() { require.NoError(t, r.Close()) }()
 				out := batch.NewWithSize(2)

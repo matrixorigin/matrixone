@@ -183,6 +183,38 @@ var (
 			"op",
 		},
 	)
+
+	// FSObjectStorageRequestsGauge is the requests of the object storage servers running
+	// and waiting for room, by class.
+	FSObjectStorageRequestsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "object_storage_requests",
+			Help:      "Object-storage requests running and waiting for room, by class",
+		}, []string{"class", "state"})
+	FSObjectStorageRequestsForegroundRunning = FSObjectStorageRequestsGauge.WithLabelValues("foreground", "running")
+	FSObjectStorageRequestsForegroundWaiting = FSObjectStorageRequestsGauge.WithLabelValues("foreground", "waiting")
+	FSObjectStorageRequestsBackgroundRunning = FSObjectStorageRequestsGauge.WithLabelValues("background", "running")
+	FSObjectStorageRequestsBackgroundWaiting = FSObjectStorageRequestsGauge.WithLabelValues("background", "waiting")
+
+	// FSObjectStorageRoom is the room of the object storage server of each file service.
+	FSObjectStorageRoom = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "object_storage_room",
+			Help:      "Requests the object storage server of a file service runs at once",
+		}, []string{"name"})
+
+	// FSObjectStorageMemoryGauge is the memory each object storage server holds, by class.
+	FSObjectStorageMemoryGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "object_storage_memory_bytes",
+			Help:      "Memory each object storage server holds, by class",
+		}, []string{"name", "class"})
 )
 
 var (
@@ -381,7 +413,7 @@ var (
 
 	// FSDiskCacheDownloadReadCounter counts the reads of objects being downloaded to the
 	// disk cache, by how each was served: from bytes already written, after waiting
-	// for them, or by a range read after a timed-out or declined wait.
+	// for them, or by a read of its own after the download stopped without them.
 	FSDiskCacheDownloadReadCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "mo",
@@ -389,40 +421,87 @@ var (
 			Name:      "disk_cache_download_read_total",
 			Help:      "Total number of reads of objects being downloaded to the disk cache, by outcome",
 		}, []string{"type"})
-	FSDiskCacheDownloadReadWrittenCounter  = FSDiskCacheDownloadReadCounter.WithLabelValues("written")
-	FSDiskCacheDownloadReadWaitedCounter   = FSDiskCacheDownloadReadCounter.WithLabelValues("waited")
-	FSDiskCacheDownloadReadTimedOutCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("timed-out")
-	FSDiskCacheDownloadReadDeclinedCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("declined")
+	FSDiskCacheDownloadReadWrittenCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("written")
+	FSDiskCacheDownloadReadWaitedCounter  = FSDiskCacheDownloadReadCounter.WithLabelValues("waited")
+	FSDiskCacheDownloadReadStoppedCounter = FSDiskCacheDownloadReadCounter.WithLabelValues("stopped")
 
-	// FSDiskCacheDownloadDeclinedBytesCounter counts the bytes that reads of objects being
-	// downloaded fetch again from object storage instead of waiting for the download.
-	FSDiskCacheDownloadDeclinedBytesCounter = prometheus.NewCounter(
+	// FSPrefetchReadCounter counts the reads that download whole objects themselves: no
+	// prefetch had the object, or a prefetch worker took it and had not started its
+	// download.
+	FSPrefetchReadCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "mo",
 			Subsystem: "fs",
-			Name:      "disk_cache_download_declined_bytes_total",
-			Help:      "Total bytes read from object storage by reads that did not wait for the download of their object",
+			Name:      "prefetch_read_total",
+			Help:      "Reads of whole objects by what they found of the object's prefetch",
+		}, []string{"state"})
+	FSPrefetchReadOwnDownloadCounter = FSPrefetchReadCounter.WithLabelValues("own")
+	FSPrefetchReadOwnRunningCounter  = FSPrefetchReadCounter.WithLabelValues("own_running")
+
+	// FSPrefetchObjectCounter counts the object prefetches by what became of them: queued;
+	// merged into one queued; skipped as cached or downloading; downloaded; failed;
+	// missed, as a read reached the object first and read its
+	// ranges; ended, as the reads they were for ended; dropped, as the queue was full.
+	FSPrefetchObjectCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "prefetch_object_total",
+			Help:      "Object prefetches by what became of them",
+		}, []string{"result"})
+	FSPrefetchQueuedCounter     = FSPrefetchObjectCounter.WithLabelValues("queued")
+	FSPrefetchMergedCounter     = FSPrefetchObjectCounter.WithLabelValues("merged")
+	FSPrefetchCachedCounter     = FSPrefetchObjectCounter.WithLabelValues("cached")
+	FSPrefetchDownloadedCounter = FSPrefetchObjectCounter.WithLabelValues("downloaded")
+	FSPrefetchFailedCounter     = FSPrefetchObjectCounter.WithLabelValues("failed")
+	FSPrefetchMissedCounter     = FSPrefetchObjectCounter.WithLabelValues("missed")
+	FSPrefetchEndedCounter      = FSPrefetchObjectCounter.WithLabelValues("ended")
+	FSPrefetchDroppedCounter    = FSPrefetchObjectCounter.WithLabelValues("dropped")
+
+	// FSPrefetchObjectWaitingGauge is the prefetch objects of runs waiting for their
+	// resources, by what they wait for: a slot of their prefetch or room of the object
+	// storage server.
+	FSPrefetchObjectWaitingGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "prefetch_object_waiting",
+			Help:      "Prefetch objects of runs waiting for their resources, by what they wait for",
+		}, []string{"for"})
+	FSPrefetchObjectWaitingSlot = FSPrefetchObjectWaitingGauge.WithLabelValues("slot")
+	FSPrefetchObjectWaitingRoom = FSPrefetchObjectWaitingGauge.WithLabelValues("room")
+
+	// FSPrefetchObjectWaitDuration is how long the prefetch objects of runs waited for their
+	// resources, each wait, however it ended.
+	FSPrefetchObjectWaitDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: "mo",
+			Subsystem: "fs",
+			Name:      "prefetch_object_wait_duration_seconds",
+			Help:      "Time prefetch objects of runs waited for their resources, each wait",
+			Buckets:   getDurationBuckets(),
 		})
 
-	// FSDiskCacheAsyncUpdateDroppedCounter tracks optional cache fills that are
-	// dropped when the bounded asynchronous queue cannot admit more work.
-	FSDiskCacheAsyncUpdateDroppedCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
+	// FSDiskCachePublisherGauge is the publications of the cache publishers, by state:
+	// queued, or waiting for room in the queue.
+	FSDiskCachePublisherGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
 			Namespace: "mo",
 			Subsystem: "fs",
-			Name:      "disk_cache_async_update_dropped_total",
-			Help:      "Total number of disk cache async updates dropped by admission control",
-		},
-	)
+			Name:      "disk_cache_publisher_publications",
+			Help:      "Publications of the cache publishers, queued or waiting for room in the queue",
+		}, []string{"state"})
+	FSDiskCachePublisherQueued  = FSDiskCachePublisherGauge.WithLabelValues("queued")
+	FSDiskCachePublisherWaiting = FSDiskCachePublisherGauge.WithLabelValues("waiting")
 
-	// FSDiskCacheAsyncCallbackPanicCounter tracks callback panics contained at
-	// the disk-cache-owned async goroutine boundary.
-	FSDiskCacheAsyncCallbackPanicCounter = prometheus.NewCounter(
-		prometheus.CounterOpts{
+	// FSDiskCachePublisherWaitDuration is how long each submission waited for room in the
+	// queue of its cache's publisher, however the wait ended.
+	FSDiskCachePublisherWaitDuration = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
 			Namespace: "mo",
 			Subsystem: "fs",
-			Name:      "disk_cache_async_callback_panic_total",
-			Help:      "Total number of panics contained in disk cache async callbacks",
-		},
-	)
+			Name:      "disk_cache_publisher_wait_duration_seconds",
+			Help:      "Time submissions waited for room in the queue of a cache publisher",
+			Buckets:   getDurationBuckets(),
+		})
 )

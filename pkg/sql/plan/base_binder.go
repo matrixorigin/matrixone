@@ -8752,6 +8752,15 @@ func bindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*plan.Expr, error) {
 	var err error
+	if name == "prefix_in" {
+		rowArgs, err := preparePrefixInArgs(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		if rowArgs != nil {
+			return bindFuncExprImplByPlanExpr(ctx, proc, "prefix_in_row", rowArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+		}
+	}
 	// The unsigned-DECIMAL admission entries exist only for the plan-composed
 	// assignment boundary. Their retType mirrors the source type, so a public
 	// call with an ANY-typed source (for example a bare NULL) would publish an

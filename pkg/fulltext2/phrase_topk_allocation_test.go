@@ -79,7 +79,7 @@ func TestParallelExactPhraseTopKCandidateBudget(t *testing.T) {
 		idx.threadsSearch = threads
 		result := testing.Benchmark(func(b *testing.B) {
 			for b.Loop() {
-				top := idx.collectExactPhraseTopK(slots, BM25, k, nil)
+				top := idx.collectPhraseTopK(slots, BM25, k, nil)
 				if len(top.hits) != k || top.df != segments*docsPerSegment/2 {
 					b.Fatalf("got %d candidates and df %d", len(top.hits), top.df)
 				}

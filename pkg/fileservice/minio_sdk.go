@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -25,7 +24,6 @@ import (
 	"os"
 	gotrace "runtime/trace"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -42,11 +40,18 @@ type MinioSDK struct {
 	endpoint               string
 	supportsConditionalPut bool
 	bucket                 string
-	core                   *minio.Core
-	client                 *minio.Client
-	copyCredentialDomain   objectStorageCopyCredentialDomain
-	perfCounterSets        []*perfcounter.CounterSet
-	listMaxKeys            int
+	// core and client make one attempt per call; the calls on them are retried by
+	// DoWithRetryContext.
+	core   *minio.Core
+	client *minio.Client
+	// retryingClient retries within the SDK; it makes the calls DoWithRetryContext does
+	// not retry: copies, the bucket check and object reads.
+	retryingClient       *minio.Client
+	copyCredentialDomain objectStorageCopyCredentialDomain
+	perfCounterSets      []*perfcounter.CounterSet
+	listMaxKeys          int
+	// options are the options the clients are made with.
+	options minio.Options
 }
 
 var _ objectStorageCopier = new(MinioSDK)
@@ -63,7 +68,7 @@ func (a *MinioSDK) CopyObject(
 		!a.copyCredentialDomain.matches(s.copyCredentialDomain) {
 		return false, nil
 	}
-	_, err := a.client.CopyObject(
+	_, err := a.retryingClient.CopyObject(
 		ctx,
 		minio.CopyDestOptions{Bucket: a.bucket, Object: dstKey},
 		minio.CopySrcOptions{Bucket: s.bucket, Object: srcKey},
@@ -215,12 +220,18 @@ func NewMinioSDK(
 	}
 	options.Secure = isSecure
 
-	client, err := minio.New(args.Endpoint, options)
-	if err != nil {
-		return nil, err
+	ret := &MinioSDK{
+		name:                   args.Name,
+		endpoint:               args.Endpoint,
+		supportsConditionalPut: args.IsMinio && !minioEndpointIsKnownUnsupported(args.Endpoint),
+		bucket:                 args.Bucket,
+		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
+			keyID, keySecret, sessionToken, args.RoleARN, args.ExternalID,
+		),
+		perfCounterSets: perfCounterSets,
+		options:         *options,
 	}
-	core, err := minio.NewCore(args.Endpoint, options)
-	if err != nil {
+	if err := ret.newClients(); err != nil {
 		return nil, err
 	}
 
@@ -231,7 +242,7 @@ func NewMinioSDK(
 
 	if !args.NoBucketValidation {
 		// validate
-		ok, err := client.BucketExists(ctx, args.Bucket)
+		ok, err := ret.retryingClient.BucketExists(ctx, args.Bucket)
 		if err != nil {
 			return nil, err
 		}
@@ -243,18 +254,43 @@ func NewMinioSDK(
 		}
 	}
 
-	return &MinioSDK{
-		name:                   args.Name,
-		endpoint:               args.Endpoint,
-		supportsConditionalPut: args.IsMinio && !minioEndpointIsKnownUnsupported(args.Endpoint),
-		bucket:                 args.Bucket,
-		client:                 client,
-		core:                   core,
-		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
-			keyID, keySecret, sessionToken, args.RoleARN, args.ExternalID,
-		),
-		perfCounterSets: perfCounterSets,
-	}, nil
+	return ret, nil
+}
+
+// newClients makes the clients of a from its options.
+func (a *MinioSDK) newClients() (err error) {
+	options := a.options
+	a.retryingClient, err = minio.New(a.endpoint, &options)
+	if err != nil {
+		return err
+	}
+	options.MaxRetries = 1
+	a.client, err = minio.New(a.endpoint, &options)
+	if err != nil {
+		return err
+	}
+	a.core, err = minio.NewCore(a.endpoint, &options)
+	return err
+}
+
+var _ objectStorageWithStreams = new(MinioSDK)
+
+func (a *MinioSDK) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	ret := &MinioSDK{
+		name:                   a.name,
+		endpoint:               a.endpoint,
+		supportsConditionalPut: a.supportsConditionalPut,
+		bucket:                 a.bucket,
+		copyCredentialDomain:   a.copyCredentialDomain,
+		perfCounterSets:        a.perfCounterSets,
+		listMaxKeys:            a.listMaxKeys,
+		options:                a.options,
+	}
+	ret.options.Transport = newHTTPClient(args).Transport
+	if err := ret.newClients(); err != nil {
+		return nil, err
+	}
+	return ret, nil
 }
 
 // MinIO's STS provider creates requests without a context. SQL dynamic services
@@ -428,50 +464,23 @@ func (a *MinioSDK) Write(
 ) {
 	defer wrapSizeMismatchErr(&err)
 
-	var n atomic.Int64
-	if sizeHint != nil {
-		r = &countingReader{
-			R: r,
-			C: &n,
-		}
+	body, size, err := bodyOf(r)
+	if err != nil {
+		return err
 	}
-
-	if sizeHint != nil && (*sizeHint < smallObjectThreshold || exclusiveWrite(ctx)) {
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return err
-		}
-		_, err = DoWithRetryContext(ctx, "write", func() (minio.UploadInfo, error) {
-			return a.putObject(
-				ctx,
-				key,
-				bytes.NewReader(data),
-				sizeHint,
-				expire,
-			)
-		}, maxRetryAttemps, IsRetryableError)
-		if err != nil {
-			return err
-		}
-
-	} else {
-		_, err = a.putObject(
-			ctx,
-			key,
-			r,
-			sizeHint,
-			expire,
-		)
-		if err != nil {
-			return err
-		}
-	}
-
-	if sizeHint != nil && n.Load() != *sizeHint {
+	if sizeHint != nil && size != *sizeHint {
 		return moerr.NewSizeNotMatchNoCtx(key)
 	}
-
-	return
+	_, err = DoWithRetryContext(ctx, "write", func() (minio.UploadInfo, error) {
+		return a.putObject(
+			ctx,
+			key,
+			io.NewSectionReader(body, 0, size),
+			&size,
+			expire,
+		)
+	}, maxRetryAttemps, minioRetryable())
+	return err
 }
 
 func (a *MinioSDK) Read(
@@ -552,7 +561,7 @@ func (a *MinioSDK) listObjects(ctx context.Context, prefix string, marker string
 			)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		minioRetryable(),
 	)
 }
 
@@ -574,7 +583,7 @@ func (a *MinioSDK) statObject(ctx context.Context, key string) (minio.ObjectInfo
 			)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		minioRetryable(),
 	)
 }
 
@@ -594,7 +603,10 @@ func (a *MinioSDK) putObject(
 	if sizeHint != nil {
 		size = *sizeHint
 	}
-	opts := minio.PutObjectOptions{}
+	opts := minio.PutObjectOptions{DisableMultipart: sizeHint != nil}
+	if expire != nil {
+		opts.Expires = *expire
+	}
 	if exclusiveWrite(ctx) {
 		opts.DisableMultipart = true
 		opts.SetMatchETagExcept("*")
@@ -616,6 +628,48 @@ func (a *MinioSDK) putObject(
 	return info, err
 }
 
+var _ multipartStorage = new(MinioSDK)
+
+func (a *MinioSDK) createMultipart(ctx context.Context, key string, expire *time.Time) (string, error) {
+	opts := minio.PutObjectOptions{}
+	if expire != nil {
+		opts.Expires = *expire
+	}
+	return DoWithRetryContext(ctx, "create multipart upload", func() (string, error) {
+		return a.core.NewMultipartUpload(ctx, a.bucket, key, opts)
+	}, maxRetryAttemps, minioRetryable())
+}
+
+func (a *MinioSDK) uploadPart(ctx context.Context, key, uploadID string, num int32, body io.ReaderAt, size int64) (string, error) {
+	part, err := DoWithRetryContext(ctx, "upload part", func() (minio.ObjectPart, error) {
+		recordS3PutRequest(ctx, a.perfCounterSets...)
+		return a.core.PutObjectPart(ctx, a.bucket, key, uploadID, int(num), io.NewSectionReader(body, 0, size), size, minio.PutObjectPartOptions{})
+	}, maxRetryAttemps, minioRetryable())
+	if err != nil {
+		return "", err
+	}
+	recordS3AcceptedBytes(ctx, size, a.perfCounterSets...)
+	return part.ETag, nil
+}
+
+func (a *MinioSDK) completeMultipart(ctx context.Context, key, uploadID string, parts []multipartPart) error {
+	completed := make([]minio.CompletePart, len(parts))
+	for i, p := range parts {
+		completed[i] = minio.CompletePart{PartNumber: int(p.num), ETag: p.etag}
+	}
+	_, err := DoWithRetryContext(ctx, "complete multipart upload", func() (minio.UploadInfo, error) {
+		return a.core.CompleteMultipartUpload(ctx, a.bucket, key, uploadID, completed, minio.PutObjectOptions{})
+	}, maxRetryAttemps, minioRetryable())
+	return err
+}
+
+func (a *MinioSDK) abortMultipart(ctx context.Context, key, uploadID string) error {
+	_, err := DoWithRetryContext(ctx, "abort multipart upload", func() (bool, error) {
+		return true, a.core.AbortMultipartUpload(ctx, a.bucket, key, uploadID)
+	}, maxRetryAttemps, minioRetryable())
+	return err
+}
+
 func (a *MinioSDK) getObject(ctx context.Context, key string, min *int64, max *int64) (io.ReadCloser, error) {
 	return a.getObjectWithOptions(ctx, key, min, max, minio.GetObjectOptions{})
 }
@@ -635,13 +689,31 @@ func (a *MinioSDK) getObjectWithOptions(
 	if max != nil && *max <= *min {
 		return nil, moerr.NewEmptyRangeNoCtx(key)
 	}
+	retry := &bodyRetry{ctx: ctx}
+	var last *minio.Object
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			// MinIO reads the object's info with its first request.
+			if last != nil {
+				if info, err := last.Stat(); err == nil {
+					retry.read(info.ETag)
+				}
+			}
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			if etag != "" && options.VersionID == "" && options.Header().Get("If-Match") == "" {
+				if err := options.SetMatchETag(etag); err != nil {
+					return nil, err
+				}
+			}
 			if max != nil {
 				if err := options.SetRange(offset, *max-1); err != nil {
 					return nil, err
 				}
 			}
+			reqCtx, cancel := context.WithCancel(ctx)
 			obj, err := DoWithRetryContext(
 				ctx,
 				"s3 get object",
@@ -649,31 +721,46 @@ func (a *MinioSDK) getObjectWithOptions(
 					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 						counter.FileService.S3.Get.Add(1)
 					}, a.perfCounterSets...)
-					return a.client.GetObject(ctx, a.bucket, key, options)
+					return a.retryingClient.GetObject(reqCtx, a.bucket, key, options)
 				},
 				maxRetryAttemps,
 				IsRetryableError,
 			)
 			if err != nil {
+				cancel()
 				return nil, err
+			}
+			last = obj
+			closeObj := func() error {
+				err := obj.Close()
+				cancel()
+				return err
 			}
 			if max != nil {
 				// Seek would replace the bounded Range with an open-ended one.
 				// Close the bounded response directly, without draining unread data.
-				return obj, nil
+				if etag != "" {
+					return mapReadCloserErrors(&readCloser{r: obj, closeFunc: closeObj}, mapMinioConditionalReadError), nil
+				}
+				return &readCloser{r: &minioETagNoter{obj: obj, retry: retry}, closeFunc: closeObj}, nil
 			}
 			if offset > 0 {
 				if _, err := obj.Seek(offset, 0); err != nil {
-					obj.Close()
+					_ = closeObj()
+					if etag != "" {
+						return nil, mapMinioConditionalReadError(err)
+					}
 					return nil, err
 				}
 			}
+			var body io.Reader = obj
+			if etag == "" {
+				body = &minioETagNoter{obj: obj, retry: retry}
+			}
 			return &readCloser{
-				r: obj,
+				r: body,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, obj)
-					return obj.Close()
+					return drainAndClose(obj, obj, cancel)
 				},
 			}, nil
 		},
@@ -705,7 +792,7 @@ func (a *MinioSDK) deleteObject(ctx context.Context, key string) (any, error) {
 			return nil, nil
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		minioRetryable(),
 	)
 }
 
@@ -733,8 +820,42 @@ func (a *MinioSDK) deleteObjects(ctx context.Context, keys ...string) (any, erro
 			return nil, nil
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		minioRetryable(),
 	)
+}
+
+// minioRetryableStatus and minioRetryableCodes are the response statuses and error codes
+// the MinIO SDK retries.
+var (
+	minioRetryableStatus = map[int]bool{
+		http.StatusRequestTimeout: true, http.StatusTooManyRequests: true, 499: true,
+		http.StatusInternalServerError: true, http.StatusBadGateway: true,
+		http.StatusServiceUnavailable: true, http.StatusGatewayTimeout: true, 520: true,
+	}
+	minioRetryableCodes = map[string]bool{
+		"RequestError": true, "RequestTimeout": true, "Throttling": true, "ThrottlingException": true,
+		"RequestLimitExceeded": true, "RequestThrottled": true, "InternalError": true,
+		"ExpiredToken": true, "ExpiredTokenException": true,
+		"SlowDown": true, "SlowDownWrite": true, "SlowDownRead": true,
+	}
+)
+
+// minioRetryable returns the retry check of one call: an error IsRetryableError retries
+// is retried; an error whose response has a status or an error code the MinIO SDK retries
+// is retried as often as the SDK retries it.
+func minioRetryable() func(error) bool {
+	sdkRetries := minio.MaxRetry - 1
+	return func(err error) bool {
+		if IsRetryableError(err) {
+			return true
+		}
+		resp := minio.ToErrorResponse(err)
+		if sdkRetries > 0 && (minioRetryableStatus[resp.StatusCode] || minioRetryableCodes[resp.Code]) {
+			sdkRetries--
+			return true
+		}
+		return false
+	}
 }
 
 func (a *MinioSDK) is404(err error) bool {
@@ -760,4 +881,23 @@ func minioValidateEndpoint(args *ObjectStorageArguments) (isSecure bool, err err
 	args.Endpoint = strings.TrimLeft(args.Endpoint, "/")
 
 	return
+}
+
+// minioETagNoter reads obj and notes the ETag of its response in retry once its first
+// read has made the request.
+type minioETagNoter struct {
+	obj   *minio.Object
+	retry *bodyRetry
+	noted bool
+}
+
+func (m *minioETagNoter) Read(p []byte) (int, error) {
+	n, err := m.obj.Read(p)
+	if !m.noted {
+		m.noted = true
+		if info, statErr := m.obj.Stat(); statErr == nil {
+			m.retry.read(info.ETag)
+		}
+	}
+	return n, err
 }

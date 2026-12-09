@@ -746,6 +746,8 @@ message HashMapStats {
   ShuffleMethod shuffleMethod = 9;
   int64 nullcnt = 10;
   repeated double ranges = 11;
+  // Exact eight-byte string prefixes. Older plans use ranges for strings.
+  repeated fixed64 stringRanges = 12;
 }
 
 message Stats {
@@ -1413,8 +1415,11 @@ message Node {
   // Permits Boolean membership lowering; the generated IS TRUE consumer stays.
   bool mark_existence_only = 96;
 
-  // TABLE_SCAN only: the scan reads a small share of each object it touches.
-  bool narrow_scan = 97;
+  // Unused: kept so its number is not reused.
+  bool unused1 = 97;
+
+  // TABLE_SCAN only: the fileservice.Policy bits the scan adds to its reads.
+  uint64 read_policy = 98;
 }
 
 message SnapshotExtraInfo {

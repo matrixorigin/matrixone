@@ -85,6 +85,23 @@ func TestGroupedSumPushdown(t *testing.T) {
 	}
 }
 
+func TestGroupedSumPushdownRuneDimension(t *testing.T) {
+	b, root := groupedSumTestBuilder(t)
+	runeType, ok := types.NewRuneType(1, false, types.CharsetLegacy)
+	require.True(t, ok)
+	typ := makePlan2Type(&runeType)
+	b.qry.Nodes[1].TableDef.Cols[1].Typ = typ
+	b.qry.Nodes[3].GroupBy[0].Typ = typ
+	b.qry.Nodes[root].ProjectList[0].Typ = typ
+
+	b.pushDownGroupedMeasures(root)
+	partial := b.qry.Nodes[b.qry.Nodes[2].Children[0]]
+	require.Equal(t, plan.Node_AGG, partial.NodeType)
+	require.Len(t, partial.GroupBy, 1)
+	require.Equal(t, plan.Node_AGG, b.qry.Nodes[3].NodeType)
+	require.Equal(t, typ, b.qry.Nodes[root].ProjectList[0].Typ)
+}
+
 func TestGroupedSumPushdownRejections(t *testing.T) {
 	for _, scenario := range []string{"outer", "residual", "nonunique", "distinct", "fallible", "fact-filter", "nested-fact-filter", "dimension-block-filter", "floating", "rollup", "no-benefit", "disabled", "shared", "shared-step"} {
 		t.Run(scenario, func(t *testing.T) {

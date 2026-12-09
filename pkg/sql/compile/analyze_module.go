@@ -47,6 +47,7 @@ type AnalyzeModule struct {
 	remotePhyPlans        []models.PhyPlan
 	partialExecutionPlan  *models.PhyPlan
 	partialExecutionQuery *plan.Query
+	fusedBackfillOutputs  []fusedBackfillOutput // compile topology, retained across prepared executions
 	// Added read-write lock
 	mu                              sync.RWMutex
 	retryTimes                      int

@@ -46,6 +46,14 @@ func joinBuildLocalDomains(q *planpb.Query, ndv func(*planpb.Node, string) float
 	return domains
 }
 
+// JoinBuildDomainMaxPass is the largest fraction of the probe's keys a
+// join-build domain may pass (build keys / probe NDV) and still be worth
+// probing. It is looser than a scan-sourced domain's 10%: the join's probe
+// waits for the hash build anyway, so waiting for the domain costs nothing,
+// and a rejected row saves its shuffle and a random hash-table lookup, both
+// dearer than the Bloom-filter test that rejects it.
+const JoinBuildDomainMaxPass = .5
+
 func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, string) float64) *planpb.LocalRuntimeFilterDomain {
 	n := q.Nodes[id]
 	if n.NodeType != planpb.Node_JOIN || len(n.Children) != 2 || n.Stats == nil {
@@ -112,9 +120,8 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	probeNDV := float64(0)
 	if ndv != nil {
 		probeNDV = ndv(probe, name)
-		// The probe waits for the whole build, so admit only domains expected
-		// to reject most rows; the domain rechecks the observed key count.
-		if !ValidLocalDomainNDV(probeNDV) || rows/probeNDV >= .1 {
+		// The domain rechecks the observed key count against the same bound.
+		if !ValidLocalDomainNDV(probeNDV) || rows/probeNDV >= JoinBuildDomainMaxPass {
 			return nil
 		}
 	}

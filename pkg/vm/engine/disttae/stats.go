@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -1369,25 +1370,21 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 	return nil
 }
 
-// patchStatsCache updates one published value while the caller owns gs.mu.
+// patchStatsCache applies a patch while the caller owns gs.mu.
 func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	gs.observationMu.Lock()
 	defer gs.observationMu.Unlock()
 
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
-		// Create new stats if not exists
 		stats = plan2.NewStatsInfo()
-		gs.mu.statsInfoMap[key] = stats
-	}
-
-	// Optional row distributions belong to one analyzed generation. Do not
-	// mutate a published object held by lock-free planning readers.
-	if len(stats.ByteRangeMap) > 0 {
+	} else if len(stats.ByteRangeMap) > 0 || len(patch.ShuffleRangeMap) > 0 {
+		// A reader may still hold the old histogram after dropping the lock.
+		// Keep its generation intact and invalidate analyzed row distributions
+		// in the replacement, as for any patch on analyzed statistics.
 		source := *stats
 		source.ByteRangeMap = nil
 		stats = proto.Clone(&source).(*pb.StatsInfo)
-		gs.mu.statsInfoMap[key] = stats
 	}
 
 	// Apply table-level stats
@@ -1457,8 +1454,10 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 			result := make([]float64, len(update.Result))
 			copy(result, update.Result)
 			sr.Result = result
+			sr.StringResult = nil
 		}
 	}
+	gs.mu.statsInfoMap[key] = stats
 }
 
 // broadcastStats send the table stats key to gossip manager.
@@ -2278,6 +2277,19 @@ func collectTableStats(
 	}()
 	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
 	readSpec := objectio.NewColumnReadSpecFromTableDef(req.tableDef)
+	var pointCols []int
+	if catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName()) {
+		for _, idx := range req.tableDef.Indexes {
+			if idx == nil || idx.Unique || !catalog.IsRegularIndexAlgo(idx.IndexAlgo) || len(idx.Parts) == 0 {
+				continue
+			}
+			pos, ok := req.tableDef.Name2ColIndex[idx.Parts[0]]
+			if ok && pos >= 0 && int(pos) < lenCols && types.T(req.tableDef.Cols[pos].Typ.Id).IsInteger() &&
+				!slices.Contains(pointCols, int(pos)) {
+				pointCols = append(pointCols, int(pos))
+			}
+		}
+	}
 	fs, fsErr := fileservice.Get[fileservice.FileService](req.fs, defines.SharedFileServiceName)
 	if fsErr != nil {
 		return 0, fsErr
@@ -2306,7 +2318,7 @@ func collectTableStats(
 	var exactObjectNumber int64
 
 	// Phase 2: Sampled stats from ObjectMeta (requires IO)
-	var sampledRowCount float64
+	var sampledRowCount int64
 	var sampledObjectCount int64
 
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
@@ -2351,7 +2363,7 @@ func collectTableStats(
 		meta := objMeta.MustDataMeta()
 		sampledObjectCount++
 		objectRowCount := meta.BlockHeader().Rows()
-		sampledRowCount += float64(objectRowCount)
+		sampledRowCount += int64(objectRowCount)
 
 		if !init {
 			init = true
@@ -2480,6 +2492,11 @@ func collectTableStats(
 				}
 			}
 		}
+		for _, idx := range pointCols {
+			if r := info.ShuffleRanges[idx]; r != nil {
+				r.BlockSpanRatio += float64(objectRowCount) * sampledIndexBlockSpan(meta, uint16(req.tableDef.Cols[idx].Seqnum), info.DataTypes[idx])
+			}
+		}
 		return nil
 	}
 
@@ -2503,6 +2520,7 @@ func collectTableStats(
 	//   would be semantically incorrect (different objects)
 	// - Keeping sampled Max/MinObjectRowCount maintains consistency with NDV extremes
 	info.TableRowCount = exactRowCount
+	info.SampledRowCount = sampledRowCount
 	info.BlockNumber = exactBlockNumber
 	info.AccurateObjectNumber = exactObjectNumber
 
@@ -2514,11 +2532,14 @@ func collectTableStats(
 	for _, r := range info.ShuffleRanges {
 		if r != nil {
 			r.SampleRatio = actualSamplingRatio
+			if sampledRowCount > 0 {
+				r.BlockSpanRatio /= float64(sampledRowCount)
+			}
 		}
 	}
 	// ===== Scale column-level stats if sampling =====
 	if isSampling && sampledRowCount > 0 {
-		rowScaleFactor := exactRowCount / sampledRowCount
+		rowScaleFactor := exactRowCount / float64(sampledRowCount)
 
 		for i := range info.ColumnSize {
 			info.ColumnSize[i] = int64(float64(info.ColumnSize[i]) * rowScaleFactor)
@@ -2530,6 +2551,53 @@ func collectTableStats(
 	}
 
 	return actualSamplingRatio, nil
+}
+
+// Sample already-loaded zone maps at evenly spaced block positions. Weight
+// by rows so a short tail block does not represent a full block. This is a
+// cost estimate, not a row bound, and never requires another object read.
+func sampledIndexBlockSpan(meta objectio.ObjectDataMeta, seq uint16, typ types.Type) float64 {
+	count := meta.BlockCount()
+	h := meta.BlockHeader()
+	if count == 0 || seq > h.MaxSeqnum() || seq >= h.MetaColumnCount() {
+		return 0
+	}
+	span := func(zm index.ZM) float64 {
+		if !zm.IsInited() || !zm.HasType(typ) {
+			return 0
+		}
+		lo, _ := types.RawToFloat64(typ, zm.GetMinBuf())
+		hi, _ := types.RawToFloat64(typ, zm.GetMaxBuf())
+		// Beyond this range adjacent integer bounds can round together.
+		if lo <= -(1<<53) || hi >= 1<<53 {
+			return 0
+		}
+		return hi - lo
+	}
+	outer := span(meta.MustGetColumn(seq).ZoneMap())
+	if outer <= 0 {
+		return 0
+	}
+	var sampledRows, spanRows float64
+	n := min(count, 4)
+	for i := uint32(0); i < n; i++ {
+		// BlockCount is a uint16 in the object header.
+		b := meta.GetBlockMeta(uint32(h.StartID()) + i*(count-1)/max(n-1, 1))
+		if seq > b.GetMaxSeqnum() || seq >= b.GetMetaColumnCount() {
+			return 0
+		}
+		width := span(b.MustGetColumn(seq).ZoneMap())
+		if width < 0 || width > outer {
+			return 0
+		}
+		rows := float64(b.GetRows())
+		sampledRows += rows
+		spanRows += rows * (width / outer)
+	}
+	if sampledRows == 0 {
+		return 0
+	}
+	return spanRows / sampledRows
 }
 
 // CollectAndCalculateStats is the main function to calculate and update the stats for scan node.

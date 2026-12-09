@@ -19,6 +19,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
 // CachedDataDecoder optionally supplies cache admission and scoped sharing for
@@ -63,7 +64,11 @@ func validateByteDecode(ctx context.Context, v *IOVector, data []byte) error {
 
 func decodeEntryBytes(ctx context.Context, v *IOVector, data []byte, allocator CacheDataAllocator) error {
 	e := &v.Entries[0]
-	result, err := e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+	var result fscache.Data
+	var err error
+	runCallerCode(ctx, func() {
+		result, err = e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+	})
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -84,21 +89,37 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err := validateByteDecode(ctx, v, data); err != nil {
 		return err
 	}
+	path, err := parseFilePathAtService(v.FilePath, s.name)
+	if err != nil {
+		v.ReleaseReadResultOnError()
+		return err
+	}
+	key := cleanObjectPath(path.File)
+	// A decode leaves the count after every deferred step of the decode has run.
+	count := s.ghosts.enter(key)
+	defer count.leave()
 	defer func() {
 		if err != nil {
 			v.ReleaseReadResultOnError()
 		}
 	}()
-	if _, err = parseFilePathAtService(v.FilePath, s.name); err != nil {
-		return err
-	}
+	// A decode begun while its object is being deleted reads no cache, decodes its bytes
+	// outside the memory cache and caches nothing; one begun before holds the delete's
+	// completion until it ends.
+	deleting := s.ghosts.exist(key)
 	v.resetCacheAdmission()
-	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
+	if deleting {
+		if s.memCache != nil {
+			s.memCache.setDecodeAllocation(v, cacheAllocationTransient)
+		}
+	} else if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
-	finish, err := s.prepareSharedDecode(v)
-	if err != nil {
-		return err
+	var finish func()
+	if !deleting {
+		if finish, err = s.prepareSharedDecode(v); err != nil {
+			return err
+		}
 	}
 	if finish == nil && s.decodedReads != nil {
 		if !s.decodedReads.beginRead() {
@@ -112,7 +133,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err = decodeEntryBytes(ctx, v, data, s); err != nil {
 		return err
 	}
-	if s.memCache != nil {
+	if s.memCache != nil && !deleting && !s.ghosts.exist(key) {
 		err = s.memCache.Update(ctx, v, false)
 	}
 	return err

@@ -206,7 +206,7 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 	return df
 }
 
-// SearchPhrase runs an NL exact-phrase query across all segments and returns the
+// SearchPhrase runs an NL phrase query across all segments and returns the
 // global top-k (score desc; equal scores are order-unspecified). A single term is the
 // degenerate one-term phrase. Scoring uses global N + global avgDocLen, and the
 // phrase's document frequency is the number of LIVE documents that match (dead
@@ -215,116 +215,11 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 	if k <= 0 || idx.globalN == 0 || len(slots) == 0 {
 		return nil
 	}
-	if exactPhraseSlots(slots) {
-		top := idx.collectExactPhraseTopK(slots, algo, k, filter)
-		// Preserve index NL scoring: round the factor and IDF separately
-		// before multiplying, as on the prefix path and in streamPhrase.
-		return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
-			return float32(factor) * float32(idf2)
-		})
-	}
-
-	// Prefix slots use the materializing phrase matcher one segment at a time.
-	tk := newBoundedTopK(min(k, int(idx.globalN)))
-	df := 0
-	for si, seg := range idx.segments {
-		allow := mkAllow(seg, filter) // WHERE prefilter over this segment's ords (nil = none)
-		for _, h := range seg.matchPhrase(slots) {
-			if !idx.isLive(si, h.ord) {
-				continue
-			}
-			df++ // distinct live phrase match (filter-independent, matches the old dfSet)
-			if allowed(allow, h.ord) {
-				partial := seg.scoreTerm(algo, float64(h.tf), 1.0, h.ord, idx.globalAvgDocLen)
-				tk.push(seg.pk(h.ord), partial, seg.decodeInclude(h.ord))
-			}
-		}
-	}
-	if tk.len() == 0 {
-		return nil
-	}
-	idf2 := idfSquared(idx.globalN, df) // df = live phrase-matched docs, filter-independent
-	return tk.resultsDescScaled(float32(idf2))
-}
-
-// boundedTopK keeps only the highest-scoring k (pk, score) pairs seen via push in O(k)
-// memory — a binary min-heap by score, so the current k-th best sits at the root and is
-// evicted in O(log k) when a better candidate arrives. It replaces "materialize every
-// match, then top-k", which was O(matches). Ties at the k-th place are unspecified (as
-// before — no arbitrary pk tie-break; see topKResults).
-//
-// It is deliberately keyed by the resolved `pk any` (NOT the segment `ord`), unlike the
-// ord-keyed FastMaxHeap in wand.go: SearchPhrase accumulates across ALL segments into
-// ONE heap, and each segment has its own ord space (ord 5 in seg0 != ord 5 in seg1), so
-// only the globally-unique pk is a safe key here. It also defers the single idf² scale to
-// resultsDescScaled. Those two properties are why it is not the FastMaxHeap used by the
-// per-segment WAND paths — do not "unify" them; keying this by ord reintroduces cross-
-// segment ord collisions.
-type topKItem struct {
-	pk      any
-	score   float32
-	include []any // INCLUDE values carried for a covering query (nil when no INCLUDE columns)
-}
-
-type boundedTopK struct {
-	k int
-	h []topKItem
-}
-
-// newBoundedTopK does NOT pre-allocate a cap-k backing array: push grows h lazily and
-// never past k items, so the heap is bounded by min(k, #matches) — an absurd pushed
-// LIMIT (e.g. 5e8) on a query matching a handful of docs costs a handful of slots, not
-// a k-sized (multi-GB) allocation.
-func newBoundedTopK(k int) *boundedTopK { return &boundedTopK{k: k} }
-
-func (b *boundedTopK) len() int { return len(b.h) }
-
-func (b *boundedTopK) push(pk any, score float32, include []any) {
-	if b.k <= 0 {
-		return
-	}
-	if len(b.h) < b.k {
-		b.h = append(b.h, topKItem{pk, score, include})
-		for i := len(b.h) - 1; i > 0; {
-			p := (i - 1) / 2
-			if b.h[p].score <= b.h[i].score {
-				break
-			}
-			b.h[p], b.h[i] = b.h[i], b.h[p]
-			i = p
-		}
-		return
-	}
-	if score <= b.h[0].score {
-		return // not better than the current k-th best
-	}
-	b.h[0] = topKItem{pk, score, include}
-	n := len(b.h)
-	for i := 0; ; {
-		l, r, s := 2*i+1, 2*i+2, i
-		if l < n && b.h[l].score < b.h[s].score {
-			s = l
-		}
-		if r < n && b.h[r].score < b.h[s].score {
-			s = r
-		}
-		if s == i {
-			break
-		}
-		b.h[s], b.h[i] = b.h[i], b.h[s]
-		i = s
-	}
-}
-
-// resultsDescScaled returns the retained items as Results in score-descending order,
-// each partial score multiplied by scale (the idf² deferred out of the ranking).
-func (b *boundedTopK) resultsDescScaled(scale float32) []Result {
-	out := make([]Result, len(b.h))
-	for i := range b.h {
-		out[i] = Result{Pk: b.h[i].pk, Score: b.h[i].score * scale, Include: b.h[i].include}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	return out
+	top := idx.collectPhraseTopK(slots, algo, k, filter)
+	// Preserve index NL rounding, also used by streamPhrase.
+	return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
+		return float32(factor) * float32(idf2)
+	})
 }
 
 // topKResults returns the top-k results ordered by score descending. Equal scores are
@@ -379,6 +274,9 @@ type globalStats struct {
 	n         int64
 	avgDocLen float64
 	idx       *Index
+	// The ranked DAAT path opts in. Streaming and dense scoring keep the
+	// position working set to one segment at a time.
+	parallelPhraseDF bool
 	// mu guards dfCache/phraseDfCache. The serial search path never contends; the
 	// parallel multi-segment search (SearchBoolean with threadsSearch) shares ONE gs
 	// across worker goroutines, so every cache read/write is taken under mu. Each df/
@@ -528,8 +426,7 @@ func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
 }
 
 // phraseDf memoizes the corpus-global LIVE document count for a phrase.
-// Exact slots stream through positional cursors. Prefix slots use the fallback
-// matcher one segment at a time. Both paths exclude superseded ordinals.
+// The count excludes superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
@@ -537,24 +434,38 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	if d, ok := gs.phraseDfCache[key]; ok {
 		return d
 	}
+	idx := gs.idx
+	countSegment := func(si int) int {
+		seg := idx.segments[si]
+		if len(slots) == 1 && !slots[0].star {
+			return idx.liveSinglePhraseDF(si, seg, slots[0].term)
+		}
+		count := 0
+		seg.visitPhrase(slots, func(ord int64, _ int) {
+			if idx.isLive(si, ord) {
+				count++
+			}
+		})
+		return count
+	}
+	workers := 1
+	if gs.parallelPhraseDF {
+		workers = idx.phraseDFWorkers(slots)
+	}
 	d := 0
-	exact := exactPhraseSlots(slots)
-	for si, seg := range gs.idx.segments {
-		if exact && len(slots) == 1 {
-			d += gs.idx.liveSinglePhraseDF(si, seg, slots[0].term)
-			continue
+	if workers <= 1 {
+		for si := range idx.segments {
+			d += countSegment(si)
 		}
-		count := func(ord int64, _ int) {
-			if gs.idx.isLive(si, ord) {
-				d++
-			}
+	} else {
+		order := make([]int, len(idx.segments))
+		for si := range order {
+			order[si] = si
 		}
-		if exact {
-			seg.visitExactPhrase(slots, count)
-		} else {
-			for _, h := range seg.matchPhrase(slots) {
-				count(h.ord, h.tf)
-			}
+		counts := make([]int, workers)
+		fanOut(order, workers, func(w, si int) { counts[w] += countSegment(si) })
+		for _, count := range counts {
+			d += count
 		}
 	}
 	gs.phraseDfCache[key] = d
@@ -717,7 +628,7 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	}
 	c, singlePhrase := singleExactPhrase(q)
 	if singlePhrase && c.canDeferPhraseIDF() {
-		top := idx.collectExactPhraseTopK(c.phrase, algo, k, filter)
+		top := idx.collectPhraseTopK(c.phrase, algo, k, filter)
 		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
 	}
 	gs := idx.newGlobalStats()
@@ -730,11 +641,15 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	}
 	_, conjunctive := conjunctiveTerms(q)
 	if !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
-		// Retain only the current segment's position scratch and k candidates
-		// across the query. Liveness already selects one copy of each PK.
+		// Score one segment at a time and retain only k candidates across the
+		// query. The global DF pass has its own position scratch budget.
+		gs.parallelPhraseDF = true
 		var top daatTopK
 		for si, seg := range idx.segments {
-			allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
+			allow := mkAllow(seg, filter)
+			if idx.liveOrd[si] != nil {
+				allow = andAllow(allow, &livenessMembership{idx: idx, si: si})
+			}
 			seg.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
 				top.add(k, daatHit{si: si, ord: ord, score: score})
 			})
@@ -809,13 +724,55 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	return topKResults(results, k), nil
 }
 
-func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *exactPhraseTopK {
-	top := &exactPhraseTopK{k: min(k, int(idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
-	nseg := len(idx.segments)
-	workers := min(nseg, int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
+func (idx *Index) phraseWorkers(slots []phraseSlot) int {
+	workers := min(len(idx.segments), int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
+	prefixSlots := 0
+	for _, slot := range slots {
+		if slot.star {
+			prefixSlots++
+		}
+	}
+	if prefixSlots != 0 {
+		// Bound concurrent prefix scratch across segments. A query with more
+		// prefix slots than the budget still runs, one segment at a time.
+		const concurrentPrefixSlots = 16
+		workers = min(workers, max(1, concurrentPrefixSlots/prefixSlots))
+	}
+	return workers
+}
+
+// phraseDFWorkers bounds new position buffer growth in the ranked exact-phrase
+// count pass. Single terms are cheap to count serially. Prefix terms use a
+// different cursor with merged positions, so they keep the serial path too.
+func (idx *Index) phraseDFWorkers(slots []phraseSlot) int {
+	if len(slots) <= 1 || !exactPhraseSlots(slots) {
+		return 1
+	}
+	const maxConcurrentSlots = 32
+	workers := min(idx.phraseWorkers(slots), max(1, maxConcurrentSlots/len(slots)))
+	if workers <= 1 {
+		return 1
+	}
+	maxEncoded := 1
+	for _, seg := range idx.segments {
+		if seg.dict == nil {
+			return 1
+		}
+		maxEncoded = max(maxEncoded, len(seg.positions))
+	}
+	// A position needs at least one encoded byte and four decoded bytes.
+	// Account for 1.5x buffer growth and for multiple slots reading the
+	// same posting. An oversized segment still runs alone.
+	const positionBudget = 4 << 20
+	return max(1, min(workers, positionBudget/6/len(slots)/maxEncoded))
+}
+
+func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *phraseTopK {
+	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
+	workers := idx.phraseWorkers(slots)
 	if workers <= 1 {
 		for si := range idx.segments {
-			idx.collectExactPhraseSegment(top, si, slots, filter, top.offer)
+			idx.collectPhraseSegment(top, si, slots, filter, top.offer)
 		}
 		return top
 	}
@@ -825,7 +782,7 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 	const maxBatchSize = 64
 	batchSize := min(maxBatchSize, max(1, top.k/workers))
 	var heapMu sync.Mutex
-	merge := func(batch []exactPhraseCandidate) float64 {
+	merge := func(batch []phraseCandidate) float64 {
 		heapMu.Lock()
 		defer heapMu.Unlock()
 		for _, hit := range batch {
@@ -837,7 +794,7 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 		return top.hits[0].rawFactor
 	}
 
-	order := make([]int, nseg)
+	order := make([]int, len(idx.segments))
 	for si := range order {
 		order[si] = si
 	}
@@ -845,14 +802,14 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 	for w := range states {
 		states[w] = phraseWorker{
 			local: *top,
-			batch: make([]exactPhraseCandidate, 0, batchSize),
+			batch: make([]phraseCandidate, 0, batchSize),
 			floor: math.Inf(-1),
 			merge: merge,
 		}
 	}
 	fanOut(order, workers, func(w, si int) {
 		state := &states[w]
-		idx.collectExactPhraseSegment(&state.local, si, slots, filter, state.offer)
+		idx.collectPhraseSegment(&state.local, si, slots, filter, state.offer)
 	})
 	for w := range states {
 		state := &states[w]
@@ -865,13 +822,13 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 }
 
 type phraseWorker struct {
-	local exactPhraseTopK
-	batch []exactPhraseCandidate
+	local phraseTopK
+	batch []phraseCandidate
 	floor float64
-	merge func([]exactPhraseCandidate) float64
+	merge func([]phraseCandidate) float64
 }
 
-func (w *phraseWorker) offer(hit exactPhraseCandidate) {
+func (w *phraseWorker) offer(hit phraseCandidate) {
 	// The shared floor can only rise after the heap fills, so an earlier
 	// floor remains safe to use between batches.
 	if hit.rawFactor <= w.floor {
@@ -884,7 +841,7 @@ func (w *phraseWorker) offer(hit exactPhraseCandidate) {
 	}
 }
 
-func (idx *Index) collectExactPhraseSegment(top *exactPhraseTopK, si int, slots []phraseSlot, filter *prefilter, offer func(exactPhraseCandidate)) {
+func (idx *Index) collectPhraseSegment(top *phraseTopK, si int, slots []phraseSlot, filter *prefilter, offer func(phraseCandidate)) {
 	seg := idx.segments[si]
 	top.collect(seg, si, slots, func(ord int64) bool {
 		return idx.isLive(si, ord)
