@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -149,6 +150,7 @@ func NewMergeScheduler(
 	)
 
 	sched.stopped.Store(true)
+	sched.generation.Store(newMergeSchedulerGeneration())
 
 	// init priority queue
 	for table := range cata.InitSource() {
@@ -187,8 +189,13 @@ func (a *MergeScheduler) Start() {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
 	if a.stopped.CompareAndSwap(true, false) {
-		generation := newMergeSchedulerGeneration()
-		a.generation.Store(generation)
+		generation := a.generation.Load()
+		select {
+		case <-generation.stopCh:
+			generation = newMergeSchedulerGeneration()
+			a.generation.Store(generation)
+		default:
+		}
 		// The previous generation may have stopped while an admitted task was
 		// still running. Recheck its retained one-shot work even if that task's
 		// completion notification was delivered while the scheduler was stopped.
@@ -408,8 +415,9 @@ type MMsgConfigBootstrap struct {
 }
 
 type MMsgConfig struct {
-	ID      uint64
-	Trigger *MMsgTaskTrigger
+	ID       uint64
+	Trigger  *MMsgTaskTrigger
+	CommitTS types.TS
 }
 
 var DefaultTrigger = &MMsgTaskTrigger{
@@ -736,20 +744,19 @@ func (a *MergeScheduler) SendTrigger(trigger *MMsgTaskTrigger) error {
 	return nil
 }
 
-func (a *MergeScheduler) SendConfig(id uint64, setting *MergeSettings) error {
+func (a *MergeScheduler) SendConfig(id uint64, setting *MergeSettings, commitTS types.TS) error {
 	var trigger *MMsgTaskTrigger
 	var err error
 	if setting != nil {
 		trigger, err = setting.ToMMsgTaskTrigger()
-		if err != nil {
-			return err
-		}
 	}
-	a.msgChan <- &MMsg{
+	if !a.sendMsgForGeneration(a.generation.Load(), &MMsg{
 		Kind:  MMsgKindConfig,
-		Value: MMsgConfig{ID: id, Trigger: trigger},
+		Value: MMsgConfig{ID: id, Trigger: trigger, CommitTS: commitTS},
+	}) {
+		return ErrMergeSchedulerStopped
 	}
-	return nil
+	return err
 }
 
 // region: priority queue
@@ -806,7 +813,8 @@ type todoSupporter struct {
 	// runtime triggers
 	triggers []*MMsgTaskTrigger
 	// this maybe loaded from config
-	baseTrigger *MMsgTaskTrigger
+	baseTrigger  *MMsgTaskTrigger
+	lastConfigTS types.TS
 }
 
 func (m *todoSupporter) DoneTask() {
@@ -1427,6 +1435,10 @@ func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
 	if supp == nil {
 		return
 	}
+	if msg.CommitTS.LT(&supp.lastConfigTS) {
+		return
+	}
+	supp.lastConfigTS = msg.CommitTS
 	supp.baseTrigger = msg.Trigger
 	settings := "nil"
 	if msg.Trigger != nil {

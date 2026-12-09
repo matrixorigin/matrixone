@@ -733,3 +733,48 @@ func TestXxx(t *testing.T) {
 	now := time.Now().AddDate(0, 0, 3)
 	t.Log(now.UnixNano(), " // ", now)
 }
+func TestMergeConfigCommitOrderAndMetadataEvent(t *testing.T) {
+	db := catalog.MockDBEntryWithAccInfo(1, 1001)
+	table := catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))
+	sched := NewMergeScheduler(time.Hour,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}},
+		&dummyExecutor{}, NewStdClock())
+	sched.Start()
+	t.Cleanup(sched.Stop)
+
+	old := DefaultMergeSettings.Clone()
+	old.L0MaxCountStart = 32
+	newer := DefaultMergeSettings.Clone()
+	newer.L0MaxCountStart = 99
+	oldTS := types.BuildTS(100, 0)
+	newTS := types.BuildTS(101, 0)
+	require.NoError(t, sched.SendConfig(table.ID(), newer, newTS))
+	want := requireQuery(t, sched, table).BaseTrigger
+	require.NotEmpty(t, want)
+
+	// ALTER emits another table-create event for the same table ID. It must
+	// retain both the setting and its commit watermark.
+	sched.OnCreateTableCommit(table)
+	require.Equal(t, want, requireQuery(t, sched, table).BaseTrigger)
+	require.NoError(t, sched.SendConfig(table.ID(), old, oldTS))
+	require.Equal(t, want, requireQuery(t, sched, table).BaseTrigger)
+
+	// A later delete blocks a delayed older set from resurrecting config.
+	require.NoError(t, sched.SendConfig(table.ID(), nil, types.BuildTS(102, 0)))
+	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
+	require.NoError(t, sched.SendConfig(table.ID(), old, oldTS))
+	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
+
+	// UPDATE uses delete followed by set at the same commit timestamp.
+	equalTS := types.BuildTS(103, 0)
+	require.NoError(t, sched.SendConfig(table.ID(), nil, equalTS))
+	require.NoError(t, sched.SendConfig(table.ID(), newer, equalTS))
+	require.Equal(t, want, requireQuery(t, sched, table).BaseTrigger)
+
+	invalid := DefaultMergeSettings.Clone()
+	invalid.L0MaxCountDecayControl = nil
+	require.Error(t, sched.SendConfig(table.ID(), invalid, types.BuildTS(104, 0)))
+	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
+	require.NoError(t, sched.SendConfig(table.ID(), old, oldTS))
+	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
+}
