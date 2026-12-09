@@ -30,14 +30,18 @@ REV = os.environ['GITHUB_SHA']
 PARENT = int(os.environ['GITHUB_RUN_ID'])
 BATCH = int(os.environ['PR_COUNT'])
 CASE = os.environ.get('FAULT_CASE', '')
+CONTROLLER = os.environ.get('CONTROLLER_ID', '')
+SESSION = os.environ.get('SHARED_SESSION', '')
+if CONTROLLER and (CONTROLLER not in ('a', 'b', 'c') or not SESSION.isdecimal() or int(SESSION) != PARENT):
+    raise ValueError('invalid isolated controller identity')
 if CASE and CASE not in ('timeout-coverage', 'timeout-race', 'queued-coverage', 'queued-race'):
     raise ValueError('unknown isolated fault case')
-SUFFIX = CASE or str(BATCH)
+SUFFIX = CASE or (f'controller-{CONTROLLER}' if CONTROLLER else str(BATCH))
 assert BATCH in (1, 3) and os.environ['GITHUB_REF'] == 'refs/heads/' + BRANCH
 assert os.environ['GITHUB_RUN_ATTEMPT'] == '1'
 STATE = Path(os.environ['RUNNER_TEMP']) / ('shared-startup-' + SUFFIX + '.json')
 store = S3CAS(os.environ['PROBE_S3_ENDPOINT'], os.environ['PROBE_S3_BUCKET'],
-    f'ci-isolated-race-admission/entry-{PARENT}-{SUFFIX}', os.environ['PROBE_S3_REGION'],
+    f'ci-isolated-race-admission/entry-{PARENT}-{SESSION or SUFFIX}', os.environ['PROBE_S3_REGION'],
     os.environ['PROBE_S3_ACCESS'], os.environ['PROBE_S3_SECRET'])
 admission, fence = SharedAdmission(store), Fence(store)
 configs = {s: os.environ.get('CONFIG_' + s.upper(), '') for s in preflight.SITES}
@@ -137,13 +141,13 @@ def observation(child):
 def select():
     snap = snapshot()
     def book(pr):
-        return admission.acquire_bundle('pr-' + str(pr), snap, now=time.time(), coverage_reserve=2)
+        return admission.acquire_bundle(SUFFIX + '-pr-' + str(pr), snap, now=time.time(), coverage_reserve=2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=BATCH) as pool:
         booked = list(pool.map(book, range(BATCH)))
     for pr, result in enumerate(booked):
         if result['action'] == 'dispatch':
             for index, plan in enumerate(result['plan']):
-                plan.update(ticket=f'pr-{pr}-{index}', generation=1, group=index if index < 2 else 0)
+                plan.update(ticket=f'{SUFFIX}-pr-{pr}-{index}', generation=1, group=index if index < 2 else 0)
                 state['plans'].append(plan)
     save()
     if any(r['action'] != 'dispatch' for r in booked):
@@ -219,8 +223,9 @@ def reap():
         if plan['claim'] not in dispatched:
             admission.release('unused-' + plan['claim'], plan['claim'], proof='definitely_not_dispatched')
     data, _ = store.read()
-    assert data is None or not json.loads(data)['claims']
-    print('REAP outstanding_claims=0', flush=True)
+    own = {p['claim'] for p in state['plans']}
+    assert data is None or not any(row[0] in own for row in json.loads(data)['claims'])
+    print('REAP own_outstanding_claims=0', flush=True)
     selected = [c for c in state['children'] if c['selected']]
     assert len(selected) == BATCH * 3 and all(c['conclusion'] == 'success' for c in selected)
     print(f'RESULT prs={BATCH} workers={len(selected)} startup_success=true no_ut=true', flush=True)

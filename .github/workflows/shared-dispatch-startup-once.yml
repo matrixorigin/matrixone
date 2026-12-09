@@ -1,4 +1,4 @@
-name: Isolated timeout handoff and assigned-queued safety
+name: Isolated three independent shared-capacity controllers
 on:
   push:
     branches: [weilu-runner-test]
@@ -7,19 +7,20 @@ permissions:
   contents: read
   actions: write
 jobs:
-  fault:
+  controller:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'e7c9aa36cb70d9e1f41e7c9a51a1878a46b26064'
+      github.run_attempt == 1 && github.event.before == 'd844611c8f37627a66a383a2edd58bf994f170ca'
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
-        case: [queued-race]
-    name: ${{ matrix.case }}
+        id: [a, b, c]
+    name: controller-${{ matrix.id }}
     env:
       PR_COUNT: '1'
-      FAULT_CASE: ${{ matrix.case }}
+      CONTROLLER_ID: ${{ matrix.id }}
+      SHARED_SESSION: ${{ github.run_id }}
       ACTIONS_TOKEN: ${{ github.token }}
       CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
       CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
@@ -41,7 +42,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
+          ref: 6b781eaed9f8c319abca9623ceea7920219035dd
           path: ci-scheduler
           sparse-checkout: scripts
           persist-credentials: false
@@ -53,15 +54,15 @@ jobs:
           sparse-checkout: scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Exercise isolated fault against real worker identities
-        run: python3 -I probe/shared_dispatch_faults.py select
-      - name: Publish exactly one execution grant
+      - name: Reserve one PR from a common CAS ledger and dispatch real workers
+        run: python3 -I probe/shared_dispatch_startup.py select
+      - name: Publish only this controller's exact grants
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shared-grants-${{ matrix.case }}
+          name: shared-grants-controller-${{ matrix.id }}
           path: grants.json
           if-no-files-found: error
           retention-days: 1
-      - name: Cleanup unserviceable fixture only and verify terminal reclamation
+      - name: Verify terminal workers and release only own claims
         if: always()
-        run: python3 -I probe/shared_dispatch_faults.py reap
+        run: python3 -I probe/shared_dispatch_startup.py reap
