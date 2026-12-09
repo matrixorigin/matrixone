@@ -28,12 +28,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
-	"go.uber.org/zap"
 )
 
 const (
@@ -67,37 +65,6 @@ func DecodeMergeSettings(version uint32, bs []byte) (*MergeSettings, error) {
 		return nil, moerr.NewInternalErrorNoCtxf("unknown merge settings version: %d", version)
 	}
 	return decoder(bs)
-}
-
-func DecodeMergeSettingsBatchAnd(
-	bat *batch.Batch,
-	fn func(tid uint64, setting *MergeSettings),
-) {
-	// 0 account id
-	// 1 table id
-	// 2 version
-	// 3 settings
-	// 4 extra_info
-	tids := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[1])
-	versions := vector.MustFixedColNoTypeCheck[uint32](bat.Vecs[2])
-
-	for i, tid := range tids {
-		bs := bat.Vecs[3].GetBytesAt(i)
-		version := versions[i]
-		setting, err := DecodeMergeSettings(version, bs)
-		if err != nil {
-			logutil.Error("MergeExecutorEvent",
-				zap.String("event", "decode settings"),
-				zap.String("table", fmt.Sprintf("%d", tid)),
-				zap.Error(err),
-				zap.String("settings", string(bs)),
-			)
-			// An invalid committed row still supersedes an older setting.
-			fn(tid, nil)
-			continue
-		}
-		fn(tid, setting)
-	}
 }
 
 type MergeSettings struct {
@@ -240,42 +207,59 @@ func (c *TNCatalogEventSource) readMergeSettingsBatch(ctx context.Context) (
 func decodeMergeSettingsSnapshot(
 	ctx context.Context, bat *batch.Batch,
 ) (map[uint64]*MMsgTaskTrigger, error) {
-	if err := context.Cause(ctx); err != nil {
+	settings := make(map[uint64]*MMsgTaskTrigger)
+	err := DecodeMergeSettingsBatchAnd(ctx, bat, func(tid uint64, setting *MergeSettings) error {
+		if _, exists := settings[tid]; exists {
+			return moerr.NewInternalErrorNoCtx("duplicate merge settings")
+		}
+		trigger, err := setting.ToMMsgTaskTrigger()
+		if err != nil {
+			return err
+		}
+		settings[tid] = trigger
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
+	return settings, nil
+}
+
+// DecodeMergeSettingsBatchAnd visits decoded rows until the first error.
+// Callers stage visitor results and publish them only after the full batch succeeds.
+func DecodeMergeSettingsBatchAnd(
+	ctx context.Context, bat *batch.Batch, visit func(uint64, *MergeSettings) error,
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if bat == nil || bat.RowCount() == 0 {
-		return nil, nil
+		return nil
 	}
 	expected := [...]types.T{types.T_uint64, types.T_uint32, types.T_json}
 	for i, typ := range expected {
 		col := i + 1 // skip account ID
 		if col >= len(bat.Vecs) || bat.Vecs[col] == nil ||
 			bat.Vecs[col].GetType().Oid != typ || bat.Vecs[col].Length() != bat.RowCount() {
-			return nil, moerr.NewInternalErrorNoCtxf("invalid merge settings column %d", col)
+			return moerr.NewInternalErrorNoCtxf("invalid merge settings column %d", col)
 		}
 	}
 	tids, versions, values := bat.Vecs[1], bat.Vecs[2], bat.Vecs[3]
-	settings := make(map[uint64]*MMsgTaskTrigger, bat.RowCount())
 	for i := range bat.RowCount() {
 		if err := context.Cause(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		if tids.IsNull(uint64(i)) || versions.IsNull(uint64(i)) || values.IsNull(uint64(i)) {
-			return nil, moerr.NewInternalErrorNoCtxf("NULL merge settings at row %d", i)
+			return moerr.NewInternalErrorNoCtxf("NULL merge settings at row %d", i)
 		}
 		tid := vector.GetFixedAtNoTypeCheck[uint64](tids, i)
-		if _, exists := settings[tid]; exists {
-			return nil, moerr.NewInternalErrorNoCtxf("duplicate merge settings for table %d", tid)
-		}
 		setting, err := DecodeMergeSettings(vector.GetFixedAtNoTypeCheck[uint32](versions, i), values.GetBytesAt(i))
 		if err != nil {
-			return nil, fmt.Errorf("merge settings for table %d: %w", tid, err)
+			return fmt.Errorf("merge settings for table %d: %w", tid, err)
 		}
-		trigger, err := setting.ToMMsgTaskTrigger()
-		if err != nil {
-			return nil, fmt.Errorf("merge settings for table %d: %w", tid, err)
+		if err = visit(tid, setting); err != nil {
+			return fmt.Errorf("merge settings for table %d: %w", tid, err)
 		}
-		settings[tid] = trigger
 	}
-	return settings, nil
+	return context.Cause(ctx)
 }

@@ -752,7 +752,32 @@ func TestMergeConfigCommitOrderAndMetadataEvent(t *testing.T) {
 	invalid := DefaultMergeSettings.Clone()
 	invalid.L0MaxCountDecayControl = nil
 	require.Error(t, sched.SendConfig(table.ID(), invalid, types.BuildTS(104, 0)))
-	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
-	require.NoError(t, sched.SendConfig(table.ID(), old, oldTS))
-	require.Empty(t, requireQuery(t, sched, table).BaseTrigger)
+	require.Equal(t, want, requireQuery(t, sched, table).BaseTrigger)
+	// A rejected setting does not advance the last successful commit watermark.
+	require.NoError(t, sched.SendConfig(table.ID(), old, equalTS))
+	oldTrigger, err := old.ToMMsgTaskTrigger()
+	require.NoError(t, err)
+	require.Equal(t, oldTrigger.String(), requireQuery(t, sched, table).BaseTrigger)
+}
+
+func TestQueuedMergeConfigSurvivesGenerationChange(t *testing.T) {
+	db := catalog.MockDBEntryWithAccInfo(1, 1001)
+	table := catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))
+	sched := NewMergeScheduler(time.Hour, &dummyCatalogSource{initTables: []catalog.MergeTable{table}},
+		&dummyExecutor{}, NewStdClock())
+
+	// Model a commit enqueueing a configuration just before Stop, with the
+	// old consumer already unable to dispatch that message.
+	old := newMergeSchedulerGeneration()
+	sched.generation.Store(old)
+	setting := DefaultMergeSettings.Clone()
+	setting.L0MaxCountStart = 91
+	require.NoError(t, sched.SendConfig(table.ID(), setting, types.BuildTS(100, 0)))
+	close(old.stopCh)
+
+	sched.Start()
+	defer sched.Stop()
+	want, err := setting.ToMMsgTaskTrigger()
+	require.NoError(t, err)
+	require.Equal(t, want.String(), requireQuery(t, sched, table).BaseTrigger)
 }

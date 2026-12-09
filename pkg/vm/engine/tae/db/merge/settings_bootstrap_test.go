@@ -157,8 +157,11 @@ func TestMergeSettingsBootstrapRetriesAtomically(t *testing.T) {
 	beforeStop := requireQuery(t, sched, table1).BaseTrigger
 	require.NotEqual(t, want.String(), beforeStop)
 	sched.Stop()
+	// A successfully committed runtime update may arrive while stopped.
+	require.NoError(t, sched.SendConfig(table2.ID(), setting, types.BuildTS(101, 0)))
 	sched.Start()
 	require.Equal(t, beforeStop, requireQuery(t, sched, table1).BaseTrigger)
+	require.Equal(t, want.String(), requireQuery(t, sched, table2).BaseTrigger)
 	require.EqualValues(t, 2, attempts.Load())
 }
 

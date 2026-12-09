@@ -1001,7 +1001,11 @@ func (h *Handle) HandleWrite(
 		//}
 		//Appends a batch of data into table.
 		if req.DatabaseId == pkgcatalog.MO_CATALOG_ID && req.TableName == pkgcatalog.MO_MERGE_SETTINGS {
-			postFunc = append(postFunc, parse_merge_settings_set(req.Batch, h.db.MergeScheduler))
+			var set func(types.TS)
+			if set, err = parse_merge_settings_set(ctx, req.Batch, h.db.MergeScheduler); err != nil {
+				return
+			}
+			postFunc = append(postFunc, set)
 		}
 
 		err = AppendDataToTable(ctx, tb, req.Batch)
@@ -1072,11 +1076,7 @@ func (h *Handle) HandleWrite(
 	rowIDVec := containers.ToTNVector(req.Batch.GetVector(0), common.WorkspaceAllocator)
 	pkVec := containers.ToTNVector(req.Batch.GetVector(1), common.WorkspaceAllocator)
 	if req.DatabaseId == pkgcatalog.MO_CATALOG_ID && req.TableName == pkgcatalog.MO_MERGE_SETTINGS {
-		var unset func(types.TS)
-		if unset, err = parse_merge_settings_unset(pkVec, h.db.MergeScheduler); err != nil {
-			return
-		}
-		postFunc = append(postFunc, unset)
+		postFunc = append(postFunc, parse_merge_settings_unset(pkVec, h.db.MergeScheduler))
 	}
 	inMemoryTombstoneRows += rowIDVec.Length()
 	//defer pkVec.Close()
@@ -1193,65 +1193,59 @@ func (h *Handle) HandleSoftDeleteObject(
 }
 
 func parse_merge_settings_set(
+	ctx context.Context,
 	bat *batch.Batch,
 	scheduler *merge.MergeScheduler,
-) func(types.TS) {
-	settings := make([]*merge.MergeSettings, 0, 1)
-	tids := make([]uint64, 0, 1)
-	merge.DecodeMergeSettingsBatchAnd(bat, func(tid uint64, setting *merge.MergeSettings) {
-		settings = append(settings, setting)
-		tids = append(tids, tid)
+) (func(types.TS), error) {
+	type settingRow struct {
+		id      uint64
+		setting *merge.MergeSettings
+	}
+	var rows []settingRow
+	err := merge.DecodeMergeSettingsBatchAnd(ctx, bat, func(tid uint64, setting *merge.MergeSettings) error {
+		// An UPDATE can stage a corresponding unset in the same transaction.
+		// Reject invalid replacements before either change can commit.
+		if _, err := setting.ToMMsgTaskTrigger(); err != nil {
+			return err
+		}
+		rows = append(rows, settingRow{id: tid, setting: setting})
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 	return func(ts types.TS) {
-		for i, tid := range tids {
-			err := scheduler.SendConfig(tid, settings[i], ts)
-			if err != nil {
-				setting := "<invalid>"
-				if settings[i] != nil {
-					setting = settings[i].String()
-				}
-				logutil.Error("MergeExecutorEvent",
-					zap.String("event", "send config"),
-					zap.Uint64("table-id", tid),
-					zap.Error(err),
-					zap.String("settings", setting),
-				)
+		for _, row := range rows {
+			if err := scheduler.SendConfig(row.id, row.setting, ts); err != nil {
+				logutil.Error("MergeExecutorEvent", zap.String("event", "send config"),
+					zap.Uint64("table-id", row.id), zap.Error(err))
 			}
 		}
-	}
+	}, nil
 }
 
 func parse_merge_settings_unset(
 	pkVec containers.Vector,
 	scheduler *merge.MergeScheduler,
-) (func(types.TS), error) {
+) func(types.TS) {
 	tids := make([]uint64, 0, 1)
 	for i := 0; i < pkVec.Length(); i++ {
-		bs, ok := pkVec.Get(i).([]byte)
-		if !ok {
-			return nil, moerr.NewInternalErrorNoCtxf("invalid merge setting key at row %d", i)
-		}
+		bs := pkVec.Get(i).([]byte)
 		tuple, _, _, err := types.DecodeTuple(bs)
 		if err != nil {
-			return nil, err
+			logutil.Error("MergeExecutorEvent",
+				zap.String("event", "unmarshal settings pk tuple"),
+				zap.Int("idx", i),
+				zap.Error(err),
+			)
 		}
-		if len(tuple) < 2 {
-			return nil, moerr.NewInternalErrorNoCtxf("invalid merge setting key at row %d", i)
-		}
-		tid, ok := tuple[1].(uint64)
-		if !ok {
-			return nil, moerr.NewInternalErrorNoCtxf("invalid merge setting table ID at row %d", i)
-		}
-		tids = append(tids, tid)
+		tids = append(tids, tuple[1].(uint64))
 	}
 	return func(ts types.TS) {
 		for _, tid := range tids {
-			if err := scheduler.SendConfig(tid, nil, ts); err != nil {
-				logutil.Error("MergeExecutorEvent", zap.String("event", "unset config"),
-					zap.Uint64("table-id", tid), zap.Error(err))
-			}
+			_ = scheduler.SendConfig(tid, nil, ts)
 		}
-	}, nil
+	}
 }
 
 func (h *Handle) HandleAlterTable(

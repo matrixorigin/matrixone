@@ -157,7 +157,6 @@ func NewMergeScheduler(
 	)
 
 	sched.stopped.Store(true)
-	sched.generation.Store(newMergeSchedulerGeneration())
 
 	// init priority queue
 	for table := range cata.InitSource() {
@@ -196,13 +195,8 @@ func (a *MergeScheduler) Start() {
 	a.lifecycleMu.Lock()
 	defer a.lifecycleMu.Unlock()
 	if a.stopped.CompareAndSwap(true, false) {
-		generation := a.generation.Load()
-		select {
-		case <-generation.stopCh:
-			generation = newMergeSchedulerGeneration()
-			a.generation.Store(generation)
-		default:
-		}
+		generation := newMergeSchedulerGeneration()
+		a.generation.Store(generation)
 		// The previous generation may have stopped while an admitted task was
 		// still running. Recheck its retained one-shot work even if that task's
 		// completion notification was delivered while the scheduler was stopped.
@@ -756,17 +750,18 @@ func (a *MergeScheduler) SendTrigger(trigger *MMsgTaskTrigger) error {
 
 func (a *MergeScheduler) SendConfig(id uint64, setting *MergeSettings, commitTS types.TS) error {
 	var trigger *MMsgTaskTrigger
-	var err error
 	if setting != nil {
-		trigger, err = setting.ToMMsgTaskTrigger()
+		var err error
+		if trigger, err = setting.ToMMsgTaskTrigger(); err != nil {
+			return err
+		}
 	}
-	if !a.sendMsgForGeneration(a.generation.Load(), &MMsg{
+	// Committed catalog updates use the scheduler's queue across generations.
+	a.msgChan <- &MMsg{
 		Kind:  MMsgKindConfig,
 		Value: MMsgConfig{ID: id, Trigger: trigger, CommitTS: commitTS},
-	}) {
-		return ErrMergeSchedulerStopped
 	}
-	return err
+	return nil
 }
 
 // region: priority queue
