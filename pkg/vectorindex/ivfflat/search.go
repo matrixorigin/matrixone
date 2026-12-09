@@ -882,7 +882,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		if rt.FilterSelection != nil {
 			selection, _ = rt.FilterSelection.Selection.(*entrySelection)
 		}
-		exactAllLists := directExactMembership ||
+		exact := directExactMembership ||
 			(rt.ExactAllLists || rt.FilterSelection != nil && rt.FilterSelection.Exact) &&
 				sqlproc != nil && sqlproc.RelationScanner != nil
 		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
@@ -895,10 +895,10 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		var res executor.Result
 		if selection != nil {
 			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, rt.FilterSelection,
-				cursor, exactAllLists, includeCols, roundLimit)
+				cursor, exact, includeCols, roundLimit)
 		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
-			if exactAllLists {
+			if exact {
 				scanCentroidIDs = nil
 				searchAllLists(cursor)
 			}
@@ -912,7 +912,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 				includeCols,
 				rt.PushdownFilters,
 				roundLimit,
-				exactAllLists,
+				exact,
 			)
 		} else if sqlproc != nil && sqlproc.ExactPkFilter != "" {
 			sql, err = idx.buildExactSearchSQL(
