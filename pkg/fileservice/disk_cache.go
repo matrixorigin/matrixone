@@ -101,6 +101,7 @@ type DiskCache struct {
 	loadComplete        atomic.Bool
 	retirementSyncDir   func(string) error
 	retirementRetryDone chan struct{}
+	closeDrainOnce      sync.Once
 	loadWalkDir         func(string, fs.WalkDirFunc) error
 	// An LRU eviction unregisters a range before its publisher unlinks it.
 	pendingEvictions sync.Map
@@ -1848,9 +1849,9 @@ func fileSize(info fs.FileInfo) int64 {
 }
 
 func (d *DiskCache) Close(ctx context.Context) {
-	// A canceled ctx means terminal draining is incomplete. Callers must not
-	// reuse the cache directory for a new DiskCache generation until a later
-	// Close returns with a live context.
+	// A canceled ctx bounds the caller's wait, not directory ownership.
+	// Finish draining in the background before letting a peer reclaim
+	// retirement markers from this generation.
 	d.load.cancel()
 	// The loader may still evict; its removals are queued before the publisher is sealed.
 	select {
@@ -1867,6 +1868,13 @@ func (d *DiskCache) Close(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	d.files.closeAll()
+	// A timed-out Close is not proof that this owner has drained. One
+	// terminal waiter continues the existing shutdown, even when the
+	// FileService's caller never retries Close.
+	if ctx.Err() != nil {
+		d.closeDrainOnce.Do(func() { go d.Close(context.Background()) })
+		return
+	}
 	d.leaveDir()
 	allDiskCaches.Delete(d)
 }
@@ -1898,6 +1906,7 @@ func (d *DiskCache) joinDir() {
 		d.retirements = prior[0].retirements
 		d.retirements.mu.Lock()
 		d.retirements.users++
+		d.retirements.membershipEpoch++
 		d.retirements.shared = true
 		d.retirements.mu.Unlock()
 	}
@@ -1923,6 +1932,7 @@ func (d *DiskCache) leaveDir() {
 	if len(caches) < len(prior) {
 		d.retirements.mu.Lock()
 		d.retirements.users--
+		d.retirements.membershipEpoch++
 		d.retirements.mu.Unlock()
 	}
 	switch len(caches) {

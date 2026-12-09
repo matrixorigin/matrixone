@@ -703,8 +703,16 @@ func TryReadMemoryCache(ctx context.Context, fs FileService, vector *IOVector) b
 		return false
 	}
 	path.File = cleanObjectPath(path.File)
-	if s3, ok := fs.(*S3FS); ok && s3.ghosts.exist(path.File) {
-		return false
+	switch owner := fs.(type) {
+	case *S3FS:
+		if owner.ghosts.exist(path.File) || owner.cacheRetired(path.File) {
+			return false
+		}
+	case *LocalFS:
+		if owner.diskCache != nil && owner.diskCache.retirements.hasAny() &&
+			owner.diskCache.retirements.has(owner.diskCache.objectKey(path.File)) {
+			return false
+		}
 	}
 	for i := range vector.Entries {
 		if ctx.Err() != nil {

@@ -751,7 +751,7 @@ func (d *DiskCache) removeEntry(diskPath string) error {
 	d.cache.Delete(context.Background(), diskPath)
 	// Unlike a range sweep, removal of the sole index directory proves
 	// that even pending evictions cannot expose an old physical entry.
-	return d.retirements.cleaned(diskPath, func(bool) (bool, error) {
+	return d.retirements.cleaned(diskPath, func(bool, bool) (bool, error) {
 		return !d.loadDeletes.isLoading() && !d.cache.Contains(diskPath), nil
 	})
 }
