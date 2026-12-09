@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -30,6 +29,30 @@ import (
 var errRetryUncachedProxyLock error = moerr.NewInternalErrorNoCtx(
 	"retry uncached proxy lock")
 
+// proxyMutex serializes holder transitions, including the remote handoff RPC.
+type proxyMutex chan struct{}
+
+func (m proxyMutex) Lock() {
+	m <- struct{}{}
+}
+
+func (m proxyMutex) Unlock() {
+	<-m
+}
+
+func (m proxyMutex) lockWithContext(ctx context.Context) error {
+	select {
+	case m <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			m.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type localLockTableProxy struct {
 	remote            lockTable
 	serviceID         string
@@ -37,7 +60,7 @@ type localLockTableProxy struct {
 	logger            *log.MOLogger
 
 	mu struct {
-		sync.RWMutex
+		proxyMutex
 		holders                  map[string]*sharedOps // key: row
 		currentHolder            map[string][]byte
 		pendingRemoteHolders     map[string][]byte
@@ -57,6 +80,7 @@ func newLockTableProxy(
 		protocolServiceID: protocolServiceID,
 		logger:            logger,
 	}
+	lp.mu.proxyMutex = make(proxyMutex, 1)
 	lp.mu.holders = make(map[string]*sharedOps)
 	lp.mu.currentHolder = make(map[string][]byte)
 	lp.mu.pendingRemoteHolders = make(map[string][]byte)
@@ -393,7 +417,12 @@ func (lp *localLockTableProxy) unlockWithContext(
 	forceRemoteUnlock := txn.isRemoteUnlockRequiredLocked(bind.Group, bind.Table)
 	var remoteMutations []pb.ExtraMutation
 	var updates []holderUpdate
-	lp.mu.Lock()
+	// A different transaction may be retrying its remote handoff while
+	// holding the proxy lock. The bounded caller must still be able to
+	// hand its own cleanup to the sweeper when its deadline expires.
+	if err := lp.mu.lockWithContext(ctx); err != nil {
+		return err
+	}
 	defer lp.mu.Unlock()
 	rows.iter(func(key []byte) bool {
 		row := util.UnsafeBytesToString(key)

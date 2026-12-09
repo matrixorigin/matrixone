@@ -109,6 +109,96 @@ func TestDeferredUnlockHealthyContention(t *testing.T) {
 		})
 }
 
+func TestDeferredUnlockProxyWaitRespectsDeadline(t *testing.T) {
+	var blocked atomic.Bool
+	seen := make(chan struct{}, 1)
+	runLockServiceTestsWithAdjustConfig(t, []string{"proxy-wait-owner", "proxy-wait-origin"}, time.Hour,
+		func(allocator *lockTableAllocator, services []*service) {
+			owner, origin := services[0], services[1]
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			const tableID = uint64(4205)
+			bind := allocator.Get(owner.serviceID, 0, tableID, tableID, pb.Sharding_None)
+			require.True(t, bind.Valid)
+			ordinary, bounded := []byte("ordinary-unlock"), []byte("bounded-unlock")
+			token, err := AcquireBoundedUnlock(ctx, origin)
+			require.NoError(t, err)
+			defer token.Release()
+			_, err = origin.Lock(ctx, tableID, [][]byte{{1}}, ordinary, newTestRowSharedOptions())
+			require.NoError(t, err)
+			_, err = origin.Lock(ctx, tableID, [][]byte{{2}}, bounded, newTestRowSharedOptions())
+			require.NoError(t, err)
+			require.IsType(t, &localLockTableProxy{}, origin.tableGroups.get(0, tableID))
+
+			ordinaryDone := make(chan error, 1)
+			blocked.Store(true)
+			defer blocked.Store(false)
+			go func() {
+				ordinaryDone <- origin.Unlock(ctx, ordinary, timestamp.Timestamp{})
+			}()
+			select {
+			case <-seen:
+			case <-ctx.Done():
+				t.Fatal("ordinary unlock did not reach the remote owner")
+			}
+
+			unlockCtx, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer stop()
+			boundedDone := make(chan error, 1)
+			go func() {
+				boundedDone <- token.Unlock(unlockCtx, bounded, timestamp.Timestamp{})
+			}()
+			select {
+			case err := <-boundedDone:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Error("bounded unlock did not return while another transaction held the proxy lock")
+			}
+			if !t.Failed() {
+				require.True(t, origin.externalTxns.contains(bounded))
+				require.Equal(t, 1, origin.deferredUnlock.pendingCount())
+			}
+
+			blocked.Store(false)
+			select {
+			case err := <-ordinaryDone:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("ordinary unlock did not finish after recovery")
+			}
+			if t.Failed() {
+				select {
+				case <-boundedDone:
+				case <-ctx.Done():
+				}
+				return
+			}
+			require.Eventually(t, func() bool {
+				return origin.deferredUnlock.pendingCount() == 0 && !origin.externalTxns.contains(bounded)
+			}, 5*time.Second, 20*time.Millisecond)
+			exclusive := []byte("proxy-recovery-probe")
+			_, err = owner.Lock(ctx, tableID, [][]byte{{1}, {2}}, exclusive, newTestRowExclusiveOptions())
+			require.NoError(t, err)
+			require.NoError(t, owner.Unlock(ctx, exclusive, timestamp.Timestamp{}))
+		}, func(cfg *Config) {
+			cfg.KeepBindDuration.Duration = time.Hour
+			cfg.EnableRemoteLocalProxy = true
+			if cfg.ServiceID == "proxy-wait-owner" {
+				cfg.ServerOptions = append(cfg.ServerOptions, WithServerMessageFilter(func(req *pb.Request) bool {
+					if !blocked.Load() || req.Method != pb.Method_Unlock {
+						return true
+					}
+					select {
+					case seen <- struct{}{}:
+					default:
+					}
+					return false
+				}))
+			}
+		})
+}
+
 func TestDeferredUnlockBacklogWaitCancelAndRecovery(t *testing.T) {
 	var blocked atomic.Bool
 	runLockServiceTestsWithAdjustConfig(t, []string{"backlog-owner", "backlog-origin"}, time.Hour,
