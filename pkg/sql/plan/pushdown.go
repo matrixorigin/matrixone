@@ -19,8 +19,10 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
@@ -1589,6 +1591,129 @@ END:
 			builder.pushdownTopThroughLeftJoin(child)
 		}
 	}
+}
+
+// pushDownProductDemand keeps the original pagination above Product and adds
+// bounds only to inputs whose evaluation can safely stop early.
+func (builder *QueryBuilder) pushDownProductDemand(rootID int32) {
+	if len(builder.qry.Steps) != 1 || builder.isForUpdate ||
+		builder.sqlCalcFoundRows || len(builder.qry.SelectLockReferences) != 0 {
+		return
+	}
+	hints := builder.optimizerHints
+	singleConsumer := builder.singleConsumerCheck(rootID)
+	var visit func(int32)
+	visit = func(id int32) {
+		node := builder.qry.Nodes[id]
+		for _, child := range node.Children {
+			visit(child)
+		}
+		if (node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_SORT) ||
+			len(node.Children) != 1 || len(node.FilterList) != 0 || node.RankOption != nil ||
+			node.SampleFunc != nil || node.ExtraOptions != "" || node.ValuesWarningRow() != 0 {
+			return
+		}
+		limit, literal := getLiteralUint64(node.Limit)
+		if !literal || limit == 0 || node.Limit.GetLit().Src != nil {
+			return
+		}
+		for _, expr := range node.ProjectList {
+			if !productDemandSafeOutput(expr) {
+				return
+			}
+		}
+		join := builder.qry.Nodes[node.Children[0]]
+		if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_INNER || len(join.Children) != 2 ||
+			len(join.OnList) != 0 || len(join.FilterList) != 0 || len(join.ProjectList) != 0 ||
+			len(join.OrderBy) != 0 || join.Limit != nil || join.Offset != nil ||
+			!singleConsumer(id) || !singleConsumer(join.NodeId) {
+			return
+		}
+		left, right := builder.qry.Nodes[join.Children[0]], builder.qry.Nodes[join.Children[1]]
+		if !productDemandScan(left, singleConsumer) || !productDemandScan(right, singleConsumer) {
+			return
+		}
+
+		switch node.NodeType {
+		case plan.Node_PROJECT:
+			if len(node.OrderBy) != 0 || node.Offset != nil || hints != nil && hints.pushDownLimitToScan != 0 {
+				return
+			}
+			// If both inputs are nonempty, either their product is below K
+			// and neither needs truncation, or min(L,K)*min(R,K) is still >= K.
+			left.Limit = DeepCopyExpr(node.Limit)
+			right.Limit = DeepCopyExpr(node.Limit)
+		case plan.Node_SORT:
+			if len(node.OrderBy) != 1 || hints != nil && hints.pushDownTopThroughLeftJoin != 0 {
+				return
+			}
+			builder.pushDownSingletonProductTop(node, join, left, right)
+		}
+	}
+	visit(rootID)
+}
+
+func productDemandSafeOutput(expr *plan.Expr) bool {
+	lit := expr.GetLit()
+	return expr.GetCol() != nil || lit != nil && lit.Src == nil
+}
+
+func productDemandScan(scan *plan.Node, singleConsumer func(int32) bool) bool {
+	return scan.NodeType == plan.Node_TABLE_SCAN && len(scan.Children) == 0 &&
+		scan.TableDef != nil && scan.TableDef.TableType == catalog.SystemOrdinaryRel &&
+		!scan.TableDef.IsTemporary && !features.IsPartitioned(scan.TableDef.FeatureFlag) &&
+		scan.ObjRef != nil && scan.ObjRef.SchemaName != catalog.MO_CATALOG && scan.ObjRef.PubInfo == nil &&
+		scan.ObjRef.SubscriptionName == "" && !IsSnapshotValid(scan.ObjRef.Snapshot) && !IsSnapshotValid(scan.ScanSnapshot) &&
+		!scan.IndexScanInfo.IsIndexScan && scan.IndexReaderParam == nil &&
+		len(scan.BindingTags) == 1 && len(scan.OrderBy) == 0 && len(scan.ProjectList) == 0 &&
+		scan.Limit == nil && scan.Offset == nil && scan.SampleFunc == nil &&
+		scan.RankOption == nil && !scan.FilterIsBarrier && len(scan.RuntimeFilterProbeList) == 0 &&
+		scan.ValuesWarningRow() == 0 && areTruncationSafePredicates(scan.FilterList) && singleConsumer(scan.NodeId)
+}
+
+func (builder *QueryBuilder) pushDownSingletonProductTop(sort, join, left, right *plan.Node) {
+	order := sort.OrderBy[0].Expr.GetCol()
+	if order == nil || sort.Offset.GetLit().GetSrc() != nil {
+		return
+	}
+	ordered, singleton, orderedChild := left, right, 0
+	if order.RelPos == right.BindingTags[0] {
+		ordered, singleton, orderedChild = right, left, 1
+	}
+	if order.RelPos != ordered.BindingTags[0] || !productDemandIntegerPrimaryKey(ordered, order.ColPos) {
+		return
+	}
+	positions, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(singleton.TableDef)
+	if !ok || len(positions) != 1 {
+		return
+	}
+	key := singleton.TableDef.Cols[positions[0]]
+	if !types.T(key.Typ.Id).IsInteger() || !indexPartFixedByEquality(key.Name, singleton) {
+		return
+	}
+	limit, ok := buildCandidateLimit(sort.Limit, sort.Offset)
+	if !ok {
+		return
+	}
+	// Keep the extra Top bounded even when an outer OFFSET is very large.
+	if rows, _ := getLiteralUint64(limit); rows > objectio.BlockMaxRows {
+		return
+	}
+	// A singleton contributes zero or one row to each ordered key. The
+	// primary key makes that order total, and the final sort owns OFFSET.
+	join.Children[orderedChild] = builder.appendNode(&plan.Node{
+		NodeType: plan.Node_SORT,
+		Children: []int32{ordered.NodeId},
+		OrderBy:  DeepCopyOrderBySpecList(sort.OrderBy),
+		Limit:    limit,
+		SpillMem: sort.SpillMem,
+	}, nil)
+}
+
+func productDemandIntegerPrimaryKey(scan *plan.Node, colPos int32) bool {
+	positions, ok := sqlEqualityCompatiblePrimaryKeyColumnPositions(scan.TableDef)
+	return ok && len(positions) == 1 && positions[0] == colPos &&
+		types.T(scan.TableDef.Cols[colPos].Typ.Id).IsInteger()
 }
 
 func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
