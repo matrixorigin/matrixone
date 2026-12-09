@@ -72,7 +72,7 @@ func liveBytes(c *Cache[int, *value]) int64 {
 	for i := range c.policy {
 		ps := &c.policy[i]
 		ps.mu.Lock()
-		queued += ps.small.bytes + ps.main.bytes
+		queued += ps.window.bytes + ps.probation.bytes + ps.protected.bytes
 		ps.mu.Unlock()
 	}
 	for i := range c.index {
@@ -159,36 +159,18 @@ func TestTryGet(t *testing.T) {
 		require.Equal(t, int32(2), entry.freq.Load(), "failed admission must not update frequency")
 	})
 
-	t.Run("ghost is a miss", func(t *testing.T) {
-		var misuse atomic.Int32
+	t.Run("a miss counts the lookup", func(t *testing.T) {
 		c := newCache(100)
-		v := newValue(2, &misuse)
-		t.Cleanup(func() {
-			c.Delete(2)
-			v.Release()
-			require.Zero(t, misuse.Load())
-		})
-		inserted, _ := c.Set(2, v, 10)
-		require.True(t, inserted)
-		require.Zero(t, c.EvictTo(context.Background(), 0))
-		ps := c.policyOf(hashInt(2))
-		ps.mu.Lock()
-		remembered := ps.ghost.contains(hashInt(2))
-		ps.mu.Unlock()
-		require.True(t, remembered)
+		before := c.sketch.estimate(hashInt(2))
 		got, release, ok, err := c.TryGet(2, func(int64) (func(), error) {
-			t.Fatal("admission must not run for a ghost")
+			t.Fatal("admission must not run for a miss")
 			return nil, nil
 		})
 		require.NoError(t, err)
 		require.False(t, ok)
 		require.Nil(t, got)
 		require.Nil(t, release)
-		ps.mu.Lock()
-		remembered = ps.ghost.contains(hashInt(2))
-		ps.mu.Unlock()
-		require.True(t, remembered, "a read miss must not consume the ghost")
-		require.Equal(t, int32(1), v.refs.Load())
+		require.Equal(t, before+1, c.sketch.estimate(hashInt(2)))
 	})
 
 	for _, operation := range []string{"delete", "replace", "evict"} {
@@ -308,9 +290,9 @@ func TestSetEvictsWithinCapacity(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
-// S3-FIFO: a key read more than once survives a scan of keys read once, which leave first;
-// the key evicted last goes straight to the main queue when it is set again.
-func TestScanResistanceAndGhost(t *testing.T) {
+// A key looked up often survives a scan of keys never looked up: they compete with it on
+// frequency and lose.
+func TestScanResistance(t *testing.T) {
 	var misuse atomic.Int32
 	const capacity = 64 << 20
 	c := newCache(capacity)
@@ -329,32 +311,41 @@ func TestScanResistanceAndGhost(t *testing.T) {
 	for _, k := range hot {
 		require.True(t, c.Contains(k), "hot key %d survives the scan", k)
 	}
-	require.False(t, c.Contains(0), "the oldest scanned key has left")
-
-	k := -1
-	for i := 4095; i >= 0 && k < 0; i-- {
-		if !c.Contains(i) {
-			k = i
-		}
-	}
-	require.GreaterOrEqual(t, k, 0)
-	ps, ix := c.policyOf(hashInt(k)), c.indexOf(hashInt(k))
-	ps.mu.Lock()
-	remembered := ps.ghost.contains(hashInt(k))
-	ps.mu.Unlock()
-	require.True(t, remembered)
-	c.Set(k, newValue(k, &misuse), 64<<10)
-	ps.mu.Lock()
-	ix.mu.Lock()
-	require.Equal(t, inMain, ix.index[k].queue)
-	ix.mu.Unlock()
-	ps.mu.Unlock()
+	require.LessOrEqual(t, c.Used(), int64(capacity))
 	c.EvictTo(context.Background(), 0)
 	require.Zero(t, misuse.Load())
 }
 
-// Admission rejects a new key that would take the cache over the target, admits a key the
-// ghost remembers by evicting older ones, and leaves a cached key alone.
+// A loop of lookups over twice the capacity keeps a stable half of it cached, as an optimal
+// cache does: its keys are all seen as often, and a tie keeps the cached one. A cache that
+// orders only by recency (FIFO, LRU, S3-FIFO) misses every read of such a loop.
+func TestLoopLargerThanCache(t *testing.T) {
+	var misuse atomic.Int32
+	const keys, size = 200, 10
+	c := newCache(keys / 2 * size)
+	hits := 0
+	for pass := 0; pass < 4; pass++ {
+		for k := 0; k < keys; k++ {
+			if v, _, ok, _ := c.Get(k, nil); ok {
+				v.Release()
+				if pass == 3 {
+					hits++
+				}
+				continue
+			}
+			v := newValue(k, &misuse)
+			c.Set(k, v, size)
+			v.Release()
+		}
+	}
+	require.GreaterOrEqual(t, hits, keys/2-2, "about half the loop hits")
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, misuse.Load())
+}
+
+// Admission rejects a new key that would take the cache over the target, admits a key looked
+// up at least admissionFrequency times recently by evicting older ones, and leaves a cached
+// key alone.
 func TestAdmission(t *testing.T) {
 	var misuse atomic.Int32
 	var target atomic.Int64
@@ -362,49 +353,143 @@ func TestAdmission(t *testing.T) {
 	c := newCache(1000, func(o *Options[int, *value]) {
 		o.Admission = func(int64) (int64, bool) { t := target.Load(); return t, t >= 0 }
 	})
-	for i := 0; i < 15; i++ {
+	for i := 0; i < 10; i++ {
 		c.Set(i, newValue(i, &misuse), 100)
 	}
-	evicted := -1
-	for i := 0; i < 15; i++ {
-		if !c.Contains(i) {
-			evicted = i
-			break
-		}
-	}
-	require.GreaterOrEqual(t, evicted, 0)
+	require.Equal(t, int64(900), c.Used(), "main's share, 990 bytes, holds nine; the window none")
 	target.Store(c.Used())
 
 	v := newValue(100, &misuse)
 	inserted, rejected := c.Set(100, v, 100)
 	require.False(t, inserted)
-	require.True(t, rejected)
+	require.True(t, rejected, "a key not looked up is rejected")
 	require.Equal(t, int32(1), v.refs.Load())
 
-	inserted, rejected = c.Set(evicted, newValue(evicted, &misuse), 100)
-	require.True(t, inserted, "a remembered key is admitted")
+	for range admissionFrequency {
+		_, _, ok, _ := c.Get(101, nil)
+		require.False(t, ok)
+	}
+	inserted, rejected = c.Set(101, newValue(101, &misuse), 100)
+	require.True(t, inserted, "a key looked up often is admitted")
 	require.False(t, rejected)
 	require.LessOrEqual(t, c.Used(), target.Load())
+
+	inserted, rejected = c.Set(101, newValue(101, &misuse), 100)
+	require.False(t, inserted, "a cached key keeps its value")
+	require.False(t, rejected)
 	c.EvictTo(context.Background(), 0)
 	require.Zero(t, misuse.Load())
 }
 
-// ChargeGuard is held while OnCharge runs, once per value admitted.
-func TestChargeGuard(t *testing.T) {
+// reservations gives a test cache Reserved and Claim hooks over the bytes reserved per value.
+func reservations(held map[*value]int64) func(o *Options[int, *value]) {
+	return func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 { return held[v] }
+		o.Claim = func(v *value) int64 {
+			n := held[v]
+			delete(held, v)
+			return n
+		}
+	}
+}
+
+// A value set after its bytes were reserved claims them: Used counts them once, from the
+// reservation on, and the entry gives them back when it leaves. Reserved bytes never set are
+// given back by Unreserve.
+func TestReservationClaimedOnSet(t *testing.T) {
+	var misuse atomic.Int32
+	held := map[*value]int64{}
+	c := newCache(100, reservations(held))
+
+	v1 := newValue(1, &misuse)
+	require.True(t, c.Reserve(30, c.Capacity()))
+	held[v1] = 30
+	require.Equal(t, int64(30), c.Used())
+	require.False(t, c.Reserve(80, c.Capacity()), "over the limit with the reservation")
+	inserted, _ := c.Set(1, v1, 30)
+	require.True(t, inserted)
+	require.Equal(t, int64(30), c.Used(), "claimed, not charged again")
+	require.Empty(t, held)
+
+	// A value larger than its reservation is charged the rest; a smaller one gives back the
+	// difference.
+	v2, v3 := newValue(2, &misuse), newValue(3, &misuse)
+	require.True(t, c.Reserve(10, c.Capacity()))
+	held[v2] = 10
+	c.Set(2, v2, 20)
+	require.Equal(t, int64(50), c.Used())
+	require.True(t, c.Reserve(20, c.Capacity()))
+	held[v3] = 20
+	c.Set(3, v3, 5)
+	require.Equal(t, int64(55), c.Used())
+
+	// A key already cached claims nothing: the reservation stays for its owner to give back.
+	v4 := newValue(1, &misuse)
+	require.True(t, c.Reserve(30, c.Capacity()))
+	held[v4] = 30
+	inserted, _ = c.Set(1, v4, 30)
+	require.False(t, inserted)
+	require.Equal(t, int64(30), held[v4])
+	c.Unreserve(held[v4])
+	require.Equal(t, int64(55), c.Used())
+
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+// Reservations and the Sets that claim them never count a reservation twice, so Used stays
+// exact under concurrency without a lock around the handoff.
+func TestReservationHandoffConcurrent(t *testing.T) {
 	var misuse atomic.Int32
 	var mu sync.Mutex
-	charged := 0
-	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) {
-			require.False(t, mu.TryLock(), "the guard is held")
-			charged++
+	held := map[*value]int64{}
+	c := newCache(1<<30, func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 { mu.Lock(); defer mu.Unlock(); return held[v] }
+		o.Claim = func(v *value) int64 {
+			mu.Lock()
+			defer mu.Unlock()
+			n := held[v]
+			delete(held, v)
+			return n
 		}
 	})
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(2, newValue(2, &misuse), 10)
-	require.Equal(t, 2, charged)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				k := g*1000 + i
+				v := newValue(k, &misuse)
+				require.True(t, c.Reserve(16, c.Capacity()))
+				mu.Lock()
+				held[v] = 16
+				mu.Unlock()
+				if i%3 == 0 {
+					mu.Lock()
+					delete(held, v)
+					mu.Unlock()
+					c.Unreserve(16)
+					continue
+				}
+				c.Set(k, v, 16)
+			}
+		}(g)
+	}
+	wg.Wait()
+	cached := int64(0)
+	for g := 0; g < 8; g++ {
+		for i := 0; i < 500; i++ {
+			if c.Contains(g*1000 + i) {
+				cached += 16
+			}
+		}
+	}
+	require.Equal(t, cached, c.Used())
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
 }
 
 // DeleteGroup removes exactly the keys of a group.
@@ -448,10 +533,16 @@ func TestNotifications(t *testing.T) {
 			removes[seq] = reason
 		}
 	})
+	deleted := -1
 	for i := 0; i < 5; i++ {
 		c.Set(i, newValue(i, &misuse), 100)
 	}
-	c.Delete(4)
+	for i := 0; i < 5 && deleted < 0; i++ {
+		if c.Contains(i) {
+			deleted = i
+		}
+	}
+	c.Delete(deleted)
 	c.EvictTo(context.Background(), 0)
 	require.Len(t, removes, len(inserts))
 	reasons := map[Reason]int{}
