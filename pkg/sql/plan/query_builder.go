@@ -6737,17 +6737,55 @@ func (builder *QueryBuilder) registerSyntheticPages(pages []*tree.Select) func()
 	}
 }
 
-// catalogRelationColumns returns a physical relation's actually-cataloged
-// output columns for the ownership proof: a schema-qualified name (and any
-// unqualified one a visible declaration does not supply) binds to the
-// physical table exactly as buildTable routes it, so its bound columns are
-// the terminal FROM's real local outputs. Hidden and foreign/kafka helper
-// columns are excluded, matching the projection a plain bind would expose.
+// The binder unfolds ordinary joins in left-to-right source order.
+// USING/NATURAL instead synthesize merged slots (and can reorder
+// them), so both nested heading capture and outer star expansion
+// must reject those shapes rather than concatenate partial inputs.
+func walkUnmergedStarSources(te tree.TableExpr, visit func(tree.TableExpr) bool) bool {
+	switch tbl := te.(type) {
+	case *tree.JoinTableExpr:
+		if tbl.Right == nil {
+			return walkUnmergedStarSources(tbl.Left, visit)
+		}
+		switch tbl.JoinType {
+		case "", tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_CROSS, tree.JOIN_TYPE_STRAIGHT,
+			tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_FULL:
+		default:
+			return false
+		}
+		if tbl.Cond != nil {
+			if _, on := tbl.Cond.(*tree.OnJoinCond); !on {
+				return false
+			}
+		}
+		return walkUnmergedStarSources(tbl.Left, visit) && walkUnmergedStarSources(tbl.Right, visit)
+	case *tree.ParenTableExpr:
+		return walkUnmergedStarSources(tbl.Expr, visit)
+	case *tree.AliasedTableExpr:
+		switch source := tbl.Expr.(type) {
+		case *tree.TableName, *tree.Select, *tree.Subquery:
+			return visit(te)
+		case *tree.ParenTableExpr:
+			if tbl.As.Alias == "" {
+				return walkUnmergedStarSources(source.Expr, visit)
+			}
+			if _, derived := source.Expr.(*tree.Select); derived {
+				return visit(te)
+			}
+		case *tree.JoinTableExpr:
+			return tbl.As.Alias == "" && walkUnmergedStarSources(source, visit)
+		}
+	case *tree.TableName, *tree.Select, *tree.Subquery:
+		return visit(te)
+	}
+	return false
+}
+
 // cteDeclarationOutputNames derives a CTE declaration's authored output
 // names from its AST WITHOUT binding: the explicit ref.ast.Name.Cols wins;
 // otherwise the first-set-arm expression headings follow a bare star
-// through a single derived FROM source (the same first-arm/star/alias
-// derivation the lazy declaredOutputs applies inside the carry). Anything
+// through the ordered unmerged derived FROM sources (the same
+// first-arm/star/alias derivation used inside the carry). Anything
 // that cannot be proven from the declaration AST alone returns nil - the
 // caller must not then fall through to a same-name physical relation
 // (the binder binds the CTE for an unqualified reference). No CTE body
@@ -6782,50 +6820,62 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 			if n == nil {
 				return nil
 			}
-			if len(n.Exprs) == 1 && n.From != nil && len(n.From.Tables) == 1 {
-				if _, isStar := n.Exprs[0].Expr.(tree.UnqualifiedStar); isStar {
-					// Follow the single FROM source through alias/paren wrappers
-					// to the derived Subquery; a CTE-named or physical source
-					// returns nil (not provable without the declaration scope).
-					tbl := n.From.Tables[0]
-					for tbl != nil {
-						switch tv := tbl.(type) {
-						case *tree.AliasedTableExpr:
-							if len(tv.As.Cols) > 0 {
-								cols := make([]string, 0, len(tv.As.Cols))
-								for _, c := range tv.As.Cols {
-									cols = append(cols, string(c))
+			var out []string
+			for i := range n.Exprs {
+				if _, bare := n.Exprs[i].Expr.(tree.UnqualifiedStar); bare {
+					if n.From == nil {
+						return nil
+					}
+					// BindContext.unfoldStar enumerates unmerged join leaves
+					// left-to-right. Prove each AST-derived input completely
+					// before returning any outward headings; a physical or
+					// CTE-named source is not provable in this AST-only path.
+					var starHead []string
+					for _, table := range n.From.Tables {
+						if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
+							var names []string
+							switch t := leaf.(type) {
+							case *tree.AliasedTableExpr:
+								if len(t.As.Cols) > 0 {
+									for _, c := range t.As.Cols {
+										names = append(names, string(c))
+									}
+								} else {
+									source := t.Expr
+									if paren, ok := source.(*tree.ParenTableExpr); ok {
+										source = paren.Expr
+									}
+									switch sel := source.(type) {
+									case *tree.Select:
+										names = headings(sel)
+									case *tree.Subquery:
+										if sel.Select != nil {
+											names = headings(sel.Select)
+										}
+									}
 								}
-								return cols
+							case *tree.Select:
+								names = headings(t)
+							case *tree.Subquery:
+								if t.Select != nil {
+									names = headings(t.Select)
+								}
 							}
-							tbl = tv.Expr
-						case *tree.ParenTableExpr:
-							tbl = tv.Expr
-						case *tree.JoinTableExpr:
-							if tv.Right != nil {
-								return nil
+							if len(names) == 0 {
+								return false
 							}
-							tbl = tv.Left
-						case *tree.Select:
-							// Review 6103121699 parser-shape fix: the single-table
-							// FROM subquery is ParenTableExpr{Expr:*tree.Select} per
-							// mysql_sql.y:8664 - the wrapper leads directly to a
-							// *tree.Select, not only a *tree.Subquery.
-							return headings(tv)
-						case *tree.Subquery:
-							if tv.Select != nil {
-								return headings(tv.Select)
-							}
-							return nil
-						default:
+							starHead = append(starHead, names...)
+							return true
+						}) {
 							return nil
 						}
 					}
-					return nil
+					if len(starHead) == 0 {
+						return nil
+					}
+					out = append(out, starHead...)
+					continue
 				}
-			}
-			var out []string
-			for i := range n.Exprs {
 				if n.Exprs[i].As != nil && n.Exprs[i].As.Compare() != "" {
 					out = append(out, n.Exprs[i].As.Compare())
 					continue
@@ -6919,6 +6969,12 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 	return nil
 }
 
+// catalogRelationColumns returns a physical relation's actually-cataloged
+// output columns for the ownership proof: a schema-qualified name (and any
+// unqualified one a visible declaration does not supply) binds to the
+// physical table exactly as buildTable routes it, so its bound columns are
+// the terminal FROM's real local outputs. Hidden and foreign/kafka helper
+// columns are excluded, matching the projection a plain bind would expose.
 func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.TableName) []string {
 	if tn == nil || builder.compCtx == nil {
 		return nil
@@ -8002,36 +8058,26 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					starPoolBase := len(starOrdered)
 					if (anyBareStar || len(qualStars) > 0) && sNow.From != nil {
 						if anyBareStar {
-							// Review 6105226098 (star completeness): a bare input star is
-							// provable only over ONE output source behind alias/paren/
-							// single-table join wrappers - per-arm concatenation cannot
-							// reproduce a merged join (USING coalesces and reorders), so
-							// such a star contributes nothing here and the capture guard
-							// declines the clause whole. The plain names-only carriers
-							// here as well: the names-only pass (starCapturing=false) still
-							// reads every FROM input; the single-source proof gates ONLY
-							// the ordered capture.
-							oneSrc := !starCapturing || len(sNow.From.Tables) == 1
-							if starCapturing && oneSrc {
-								tblX := sNow.From.Tables[0]
-								for tblX != nil {
-									switch tvX := tblX.(type) {
-									case *tree.AliasedTableExpr:
-										tblX = tvX.Expr
-									case *tree.ParenTableExpr:
-										tblX = tvX.Expr
-									case *tree.JoinTableExpr:
-										if tvX.Right != nil {
-											oneSrc = false
-										}
-										tblX = tvX.Left
-									default:
-										tblX = nil
+							if !starCapturing {
+								resolveFromTables(sNow.From.Tables)
+							} else {
+								// Capture each leaf's complete headings in binder order.
+								// A failing or merged input invalidates the entire star,
+								// even if earlier leaves already contributed names.
+								complete := true
+								for _, table := range sNow.From.Tables {
+									if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
+										before := len(starOrdered)
+										resolveTableExpr(leaf)
+										return len(starOrdered) > before
+									}) {
+										complete = false
+										break
 									}
 								}
-							}
-							if oneSrc {
-								resolveFromTables(sNow.From.Tables)
+								if !complete {
+									starOrdered = starOrdered[:starPoolBase]
+								}
 							}
 						} else {
 							for _, q := range qualStars {
@@ -8398,46 +8444,15 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		resolveBareStar := func(tables tree.TableExprs) ([]starColumn, bool) {
 			var cols []starColumn
 			seenQualifiers := map[string]struct{}{}
-			var collect func(tree.TableExpr) bool
-			collect = func(te tree.TableExpr) bool {
+			collect := func(te tree.TableExpr) bool {
 				var qualifier string
 				switch tbl := te.(type) {
-				case *tree.JoinTableExpr:
-					if tbl.Right == nil {
-						return collect(tbl.Left)
-					}
-					switch tbl.JoinType {
-					case "", tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_CROSS, tree.JOIN_TYPE_STRAIGHT,
-						tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_FULL:
-					default:
-						return false
-					}
-					if tbl.Cond != nil {
-						if _, on := tbl.Cond.(*tree.OnJoinCond); !on {
-							return false
-						}
-					}
-					return collect(tbl.Left) && collect(tbl.Right)
-				case *tree.ParenTableExpr:
-					return collect(tbl.Expr)
 				case *tree.AliasedTableExpr:
 					qualifier = string(tbl.As.Alias)
-					switch source := tbl.Expr.(type) {
-					case *tree.TableName:
-						if qualifier == "" {
+					if qualifier == "" {
+						if source, ok := tbl.Expr.(*tree.TableName); ok {
 							qualifier = string(source.ObjectName)
 						}
-					case *tree.ParenTableExpr:
-						if qualifier == "" {
-							return collect(source.Expr)
-						}
-						if _, derived := source.Expr.(*tree.Select); !derived {
-							return false
-						}
-					case *tree.JoinTableExpr:
-						return qualifier == "" && collect(source)
-					default:
-						return false
 					}
 				case *tree.TableName:
 					qualifier = string(tbl.ObjectName)
@@ -8476,7 +8491,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				return true
 			}
 			for _, table := range tables {
-				if !collect(table) {
+				if !walkUnmergedStarSources(table, collect) {
 					return nil, false
 				}
 			}
@@ -9196,8 +9211,7 @@ func (builder *QueryBuilder) bindCte(
 				// (bindNoRecursiveCte), so a first-use declaration has no
 				// occurrence yet; the declaration's OWN AUTHORED OUTPUT
 				// names derive from the AST (explicit Name.Cols, else the
-				// first-set-arm headings through a bare star over a single
-				// derived FROM). A ctx-visible CTE returns its own proven
+				// first-set-arm headings through ordered derived FROM stars). A ctx-visible CTE returns its own proven
 				// output here - no same-name physical fallback, because the
 				// binder binds the CTE for an unqualified reference.
 				// ctx here is bindCte's use-site entry, so a local redeclaration

@@ -1478,11 +1478,44 @@ func TestReview6255500336BareStarSortCarry(t *testing.T) {
 		t.Run("bare_star_join_preserves_order_and_duplicate_headings", func(t *testing.T) {
 			query(t, "with x as ("+source+"), y as (select 1 as j,9 as b union all select 2,8), nation as (select 1 as n_nationkey), q(a,b,j,other_b) as (((with nation as (select -1 as n_nationkey) select * from x join y on x.a=y.j) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q", []string{"a", "b", "j", "other_b"}, [][]int{{2, 1, 2, 8}})
 		})
+		t.Run("nested_join_bare_star", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			headings, want := []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}}
+			query(t, fmt.Sprintf(page, "select l.a,l.b,r.j,r.c"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(page, "select *"+from, "*"), headings, want)
+		})
+		t.Run("nested_right_join_mixed_star", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l right join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			headings, want := []string{"first", "a", "b", "j", "c", "last"}, [][]int{{7, 2, 1, 2, 8, 5}}
+			query(t, fmt.Sprintf(page, "select 7 as first,l.a,l.b,r.j,r.c,5 as last"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(page, "select 7 as first,*,5 as last"+from, "*"), headings, want)
+		})
+		t.Run("subject_local_nested_join_star", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			const local = "with nation as (select 1 as n_nationkey), q as (((with x as (%s), nation as (select -1 as n_nationkey) select * from x) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q"
+			headings, want := []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}}
+			query(t, fmt.Sprintf(local, "select l.a,l.b,r.j,r.c"+from), headings, want)
+			query(t, fmt.Sprintf(local, "select *"+from), headings, want)
+		})
 		t.Run("bare_star_view_replay", func(t *testing.T) {
 			exec(t, "create view p as with x as ("+source+"), y as (select 1 as j,9 as c union all select 2,8), nation as (select 1 as n_nationkey), q as (((with nation as (select -1 as n_nationkey) select * from x join y on x.a=y.j) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q")
 			query(t, "select * from p", []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}})
 			var raw string
 			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r625550_db' and relname='p'").Scan(&raw))
+			var def struct{ Stmt, Definition string }
+			require.NoError(t, json.Unmarshal([]byte(raw), &def))
+			for _, sql := range []string{def.Stmt, def.Definition} {
+				require.NotEmpty(t, sql)
+				require.NotContains(t, sql, "ordinary_trim_")
+				require.NotContains(t, sql, "ordinary_carry_")
+			}
+		})
+		t.Run("nested_join_star_view_replay", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			exec(t, "create view p_nested as "+fmt.Sprintf(page, "select *"+from, "*"))
+			query(t, "select * from p_nested", []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}})
+			var raw string
+			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r625550_db' and relname='p_nested'").Scan(&raw))
 			var def struct{ Stmt, Definition string }
 			require.NoError(t, json.Unmarshal([]byte(raw), &def))
 			for _, sql := range []string{def.Stmt, def.Definition} {

@@ -9953,6 +9953,32 @@ func TestGroupingSetOutputNullability(t *testing.T) {
 	}
 }
 
+func TestCTEDeclarationBareStarJoinHeadings(t *testing.T) {
+	const left = "(select 1 as a,2 as b) l"
+	const right = "(select 1 as j,3 as c) r"
+	cases := []struct {
+		name, body string
+		want       []string
+	}{
+		{"ordinary", "select * from " + left + " join " + right + " on l.a=r.j", []string{"a", "b", "j", "c"}},
+		{"right_mixed", "select 7 as first,*,5 as last from " + left + " right join " + right + " on l.a=r.j", []string{"first", "a", "b", "j", "c", "last"}},
+		{"comma_order", "select * from " + left + "," + right, []string{"a", "b", "j", "c"}},
+		{"duplicate_headings", "select * from " + left + " join (select 1 as j,9 as b) r on l.a=r.j", []string{"a", "b", "j", "b"}},
+		{"using_declines", "select * from " + left + " join (select 1 as a,3 as c) r using(a)", nil},
+		{"natural_declines", "select * from " + left + " natural join (select 1 as a,3 as c) r", nil},
+		{"unproved_late_leaf", "select 7 as first,* from " + left + " join physical r on l.a=r.j", nil},
+	}
+	builder := &QueryBuilder{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "with x as ("+tc.body+") select * from x", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(&CTERef{ast: stmt.(*tree.Select).With.CTEs[0]}))
+		})
+	}
+}
+
 func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
 	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
 	clusterColumn := util.GetClusterTableAttributeName()
