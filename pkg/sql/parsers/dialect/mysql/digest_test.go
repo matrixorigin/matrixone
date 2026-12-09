@@ -160,19 +160,19 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "utf8 multibyte ident not split when exceeding maxLen",
 			sql:      "SELECT 'x' AS 中文测试",
 			maxLen:   16,
-			wantText: "SELECT ? AS ...",
+			wantText: "SELECT ? AS",
 		},
 		{
 			name:     "token boundary truncation maxLen 2",
 			sql:      "SELECT 1",
 			maxLen:   2,
-			wantText: "SELECT ...",
+			wantText: "SELECT",
 		},
 		{
 			name:     "comments stripped and optimizer hint retained",
 			sql:      "SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* plain comment */ a -- line comment\nFROM t # hash comment",
 			maxLen:   1024,
-			wantText: "SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ `a` FROM `t`",
+			wantText: "SELECT /*+ NO_RANGE_OPTIMIZATION ( t ) */ `a` FROM `t`",
 		},
 		{
 			name:     "executable comment expanded",
@@ -215,7 +215,7 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "truncation stops at token boundary within max_digest_length",
 			sql:      "SELECT col1, col2, col3 FROM very_long_table_name",
 			maxLen:   20,
-			wantText: "SELECT `col1` , `col2` ...",
+			wantText: "SELECT `col1` , `col2`",
 		},
 		{
 			name:      "empty input errors",
@@ -396,8 +396,44 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.False(t, isNull)
 	require.True(t, storage.full)
 	require.Equal(t, 982, len(storage.data))
-	expectedLongText := "SELECT " + strings.Repeat("`"+longIdent+"` , ", 14) + "..."
+	expectedLongText := strings.TrimSuffix("SELECT "+strings.Repeat("`"+longIdent+"` , ", 14), " ")
 	require.Equal(t, expectedLongText, storage.renderText())
+
+	// Optimizer hint parameters and keywords are tokenized, uppercased, and normalized.
+	tHint1, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ max_execution_time(1000) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ MAX_EXECUTION_TIME (?) */ ?", tHint1)
+	hHint1, _, err := ComputeStatementDigest(ctx, "SELECT /*+ max_execution_time(1000) */ 1", "", 1024)
+	require.NoError(t, err)
+	hHint2, _, err := ComputeStatementDigest(ctx, "SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hHint1, hHint2)
+
+	// SET_VAR with K/M/G suffixed numeric literals and hint keywords like INDEX/MERGE.
+	tSetVar, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ set_var(sort_buffer_size = 16M) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ SET_VAR ( sort_buffer_size = ? ) */ ?", tSetVar)
+	hSetVar1, _, err := ComputeStatementDigest(ctx, "SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1", "", 1024)
+	require.NoError(t, err)
+	hSetVar2, _, err := ComputeStatementDigest(ctx, "SELECT /*+ set_var(sort_buffer_size = 32k) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSetVar1, hSetVar2)
+	tIdxHint, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ index(t idx1) merge(dt) */ 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ INDEX ( t idx1 ) MERGE ( dt ) */ ?", tIdxHint)
+
+	// Consecutive unary +/- signs before numeric literals are folded.
+	tUnary1, _, err := ComputeStatementDigestText(ctx, "SELECT - - 1, + - + 2.5, a - - 1, a - - - 2 FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?, ... , `a` - ? , `a` - ? FROM `t`", tUnary1)
+	hUnary1, _, err := ComputeStatementDigest(ctx, "SELECT - - 1", "", 1024)
+	require.NoError(t, err)
+	hUnary2, _, err := ComputeStatementDigest(ctx, "SELECT 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hUnary1, hUnary2)
+	tUnaryHint, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ MAX_EXECUTION_TIME(1000) */ - - 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ MAX_EXECUTION_TIME (?) */ ?", tUnaryHint)
 
 	// Ident exceeding uint16 max (65535) must set full=true without overflowing length.
 	oversized := newDigestStorage(1024 * 1024)

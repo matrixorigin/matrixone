@@ -15166,13 +15166,19 @@ func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) 
 			)
 		}
 
-		if isView {
+		if isView || resolvedBinding.mergeableDerivedProjection {
+			noDefaultErr := func() error {
+				if isView {
+					return moerr.NewNoDefaultForViewField(b.GetContext(), viewDb, viewName)
+				}
+				return moerr.NewNoDefaultForField(b.GetContext(), displayCol)
+			}
 			if int(colPos) >= len(resolvedBinding.outputColumnProvenance) {
-				return nil, moerr.NewNoDefaultForViewField(b.GetContext(), viewDb, viewName)
+				return nil, noDefaultErr()
 			}
 			prov := resolvedBinding.outputColumnProvenance[colPos]
-			if prov.State != ProvenanceSingleSource || prov.Source == nil {
-				return nil, moerr.NewNoDefaultForViewField(b.GetContext(), viewDb, viewName)
+			if prov.State != ProvenanceSingleSource || prov.Source == nil || prov.BlockDefaultFunc {
+				return nil, noDefaultErr()
 			}
 			srcCol := &plan.ColDef{
 				Name:    displayCol,
@@ -15191,7 +15197,7 @@ func (b *baseBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, depth int32) 
 				displayCol,
 				prov.Source.Metadata.OwnerDb,
 				proc,
-				true, viewDb, viewName,
+				isView, viewDb, viewName,
 			)
 		}
 		return nil, moerr.NewNoDefaultForField(b.GetContext(), displayCol)

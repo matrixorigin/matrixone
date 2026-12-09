@@ -50,10 +50,45 @@ SELECT DEFAULT(nn) FROM v_def_func;
 Field of view 'default_function.v_def_func' underlying table doesn't have a default value
 SELECT DEFAULT(calc_a) FROM v_def_func;
 Field of view 'default_function.v_def_func' underlying table doesn't have a default value
-SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt;
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
+➤ default(a)[4,32,0]  𝄀
+10
+SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt;
+Field 'col' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM t_def_func) dt;
 Field 'a' doesn't have a default value
-WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte;
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func LIMIT 1) dt;
 Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func GROUP BY a) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING a > 0) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING 1 = 1) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func UNION ALL SELECT a FROM t_def_func) dt;
+Field 'a' doesn't have a default value
+CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+SELECT DEFAULT(a) FROM v_dt_limit;
+Field of view 'default_function.v_dt_limit' underlying table doesn't have a default value
+CREATE VIEW v_limit AS SELECT a FROM t_def_func LIMIT 1;
+SELECT DEFAULT(a) FROM v_limit;
+Field of view 'default_function.v_limit' underlying table doesn't have a default value
+SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt;
+Field 'a' doesn't have a default value
+DROP VIEW v_dt_limit;
+DROP VIEW v_limit;
 SELECT DEFAULT(nn) FROM t_def_func;
 Field 'nn' doesn't have a default value
 SELECT DEFAULT(gen_col) FROM t_def_func;
@@ -77,18 +112,35 @@ DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 ➤ default(ts_col)[93,19,0]  ¦  default(ts_nn_col)[93,19,0]  𝄀
 null  ¦  0000-00-00 00:00:00
-CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED);
+CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);
 SELECT a, g FROM t_gen_def;
 ➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
 1  ¦  6
 ALTER TABLE t_gen_def ALTER a SET DEFAULT 6;
-INSERT INTO t_gen_def (a) VALUES (1);
-SELECT a, g FROM t_gen_def ORDER BY g;
+SELECT a, g FROM t_gen_def WHERE g = 7;
 ➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
-1  ¦  6  𝄀
 1  ¦  7
 DROP TABLE t_gen_def;
+CREATE TABLE t_gen_def_mod (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def_mod (a) VALUES (1);
+ALTER TABLE t_gen_def_mod MODIFY COLUMN a INT DEFAULT 6;
+SELECT a, g FROM t_gen_def_mod WHERE g = 7;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  7
+DROP TABLE t_gen_def_mod;
+CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
+INSERT INTO t_gen_collate (a) VALUES ('k');
+SELECT a, g FROM t_gen_collate;
+➤ a[12,8,0]  ¦  g[12,8,0]  𝄀
+k  ¦  x
+ALTER TABLE t_gen_collate ALTER a SET DEFAULT 'y';
+SELECT a, g FROM t_gen_collate;
+➤ a[12,8,0]  ¦  g[12,8,0]  𝄀
+k  ¦  y
+ALTER TABLE t_gen_collate RENAME COLUMN a TO b;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+DROP TABLE t_gen_collate;
 CREATE TABLE t_gen_fwd (g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, a INT NOT NULL DEFAULT 5);
 INSERT INTO t_gen_fwd (a) VALUES (10);
 SELECT a, g FROM t_gen_fwd;

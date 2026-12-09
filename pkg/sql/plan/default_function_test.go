@@ -173,12 +173,32 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
 	})
 
-	t.Run("no default errors (1364)", func(t *testing.T) {
+	t.Run("mergeable derived table and CTE resolve base default, non-mergeable or computed report 1364", func(t *testing.T) {
+		for _, sql := range []string{
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t) d1) d2",
+			"WITH cte AS (SELECT a FROM def_t) SELECT DEFAULT(a) FROM cte",
+		} {
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err, sql)
+			require.NotNil(t, p)
+		}
+
 		for _, sql := range []string{
 			"SELECT DEFAULT(nn) FROM def_t",
 			"SELECT DEFAULT(gen) FROM def_t",
-			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t) dt",
-			"WITH cte AS (SELECT a FROM def_t) SELECT DEFAULT(a) FROM cte",
+			"SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t LIMIT 1) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM def_t LIMIT 1) d1) d2",
+			"SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t GROUP BY a) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING a > 0) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t HAVING 1 = 1) dt",
+			"SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM def_t) dt",
+			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t UNION ALL SELECT a FROM def_t) dt",
+			"WITH RECURSIVE cte AS (SELECT a FROM def_t UNION ALL SELECT a + 1 FROM cte WHERE a < 10) SELECT DEFAULT(a) FROM cte",
 		} {
 			_, err := runOneStmt(mock, t, sql)
 			require.Error(t, err, sql)
@@ -281,9 +301,9 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField))
 
-		// View-internal queries against base table or derived table must report 1364, not 1423.
+		// View-internal queries against base table or non-mergeable derived table must report 1364, not 1423.
 		vInnerDerivedData, err := json.Marshal(ViewData{
-			Stmt:            "CREATE VIEW v_inner_dt AS SELECT DEFAULT(a) AS x FROM (SELECT a FROM def_t) dt",
+			Stmt:            "CREATE VIEW v_inner_dt AS SELECT DEFAULT(a) AS x FROM (SELECT a FROM def_t LIMIT 1) dt",
 			DefaultDatabase: "tpch",
 			SecurityType:    "DEFINER",
 		})
@@ -323,6 +343,41 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			delete(mock.ctxt.objects, "v_inner_nn")
 		})
 		_, err = runOneStmt(mock, t, "SELECT x FROM v_inner_nn")
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
+
+		// View wrapping non-mergeable derived table (1423) and non-mergeable view (1423 / 1364).
+		for _, vDef := range []struct {
+			name string
+			stmt string
+		}{
+			{"v_dt_limit", "CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM def_t LIMIT 1) dt"},
+			{"v_limit", "CREATE VIEW v_limit AS SELECT a FROM def_t LIMIT 1"},
+		} {
+			vd, err := json.Marshal(ViewData{
+				Stmt:            vDef.stmt,
+				DefaultDatabase: "tpch",
+				SecurityType:    "DEFINER",
+			})
+			require.NoError(t, err)
+			mock.ctxt.tables[vDef.name] = &planpb.TableDef{
+				Name:      vDef.name,
+				DbName:    "tpch",
+				TableType: catalog.SystemViewRel,
+				ViewSql:   &planpb.ViewDef{View: string(vd)},
+				Cols:      []*planpb.ColDef{{Name: "a", Typ: planpb.Type{Id: mock.ctxt.tables["def_t"].Cols[1].Typ.Id}}},
+			}
+			mock.ctxt.objects[vDef.name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: vDef.name}
+			name := vDef.name
+			t.Cleanup(func() {
+				delete(mock.ctxt.tables, name)
+				delete(mock.ctxt.objects, name)
+			})
+			_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM "+name)
+			require.Error(t, err, name)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForViewField), "view=%s err=%v", name, err)
+		}
+		_, err = runOneStmt(mock, t, "SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt")
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDefaultForField))
 	})
@@ -374,7 +429,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED)")
 		alterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t ALTER a SET DEFAULT 6")
 		require.NoError(t, err)
-		require.Equal(t, planpb.AlterTable_INPLACE, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		require.Equal(t, planpb.AlterTable_COPY, alterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		copyTd := alterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, copyTd)
 		require.Equal(t, "g", copyTd.Cols[1].Name)
@@ -384,13 +439,24 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		require.Contains(t, gExprJSON, "6")
 		require.NotContains(t, gExprJSON, "i64val:5")
 
-		// MODIFY COLUMN also uses INPLACE and rebinds generated columns using DEFAULT(col).
+		// MODIFY COLUMN also uses COPY and rebinds generated columns using DEFAULT(col).
 		modPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_def_t MODIFY COLUMN a INT DEFAULT 7")
 		require.NoError(t, err)
-		require.Equal(t, planpb.AlterTable_INPLACE, modPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		require.Equal(t, planpb.AlterTable_COPY, modPlan.GetDdl().GetAlterTable().GetAlgorithmType())
 		modCopyTd := modPlan.GetDdl().GetAlterTable().GetCopyTableDef()
 		require.NotNil(t, modCopyTd)
 		require.Contains(t, modCopyTd.Cols[1].GeneratedCol.Expr.String(), "7")
+
+		// COLLATE over DEFAULT(col) must be tracked for rebind and RENAME COLUMN guard.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_collate_t (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED)")
+		collateAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t ALTER a SET DEFAULT 'y'")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, collateAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		collateCopyTd := collateAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, collateCopyTd)
+		require.Contains(t, collateCopyTd.Cols[1].GeneratedCol.Expr.String(), "y")
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_collate_t RENAME COLUMN a TO b")
+		require.Error(t, err)
 
 		// RENAME COLUMN must reject renaming a column referenced only via DEFAULT(col).
 		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_def_only_t (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")

@@ -42,14 +42,32 @@ SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))'), STATEMENT
 CREATE TABLE `t` ( `a` INT DEFAULT (?) )  ¦  1
 SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
 ➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), ,), 14), REPEAT(a, 64)))[-1,16383,0]  𝄀
-SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , ...
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` ,
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
 FROM t # hash)[-1,16383,0]  𝄀
-SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ `a` FROM `t`
+SELECT /*+ NO_RANGE_OPTIMIZATION ( t ) */ `a` FROM `t`
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*!50001 DISTINCT */ a FROM t)[-1,16383,0]  𝄀
 SELECT DISTINCT `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ max_execution_time(1000) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ max_execution_time(1000) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ MAX_EXECUTION_TIME (?) */ ?
+SELECT STATEMENT_DIGEST('SELECT /*+ max_execution_time(1000) */ 1') = STATEMENT_DIGEST('SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1');
+➤ STATEMENT_DIGEST(SELECT /*+ max_execution_time(1000) */ 1) = STATEMENT_DIGEST(SELECT /*+ MAX_EXECUTION_TIME(2000) */ 1)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ set_var(sort_buffer_size = 16M) */ 1)[-1,16383,0]  𝄀
+SELECT /*+ SET_VAR ( sort_buffer_size = ? ) */ ?
+SELECT STATEMENT_DIGEST('SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1') = STATEMENT_DIGEST('SELECT /*+ set_var(sort_buffer_size = 32k) */ 1');
+➤ STATEMENT_DIGEST(SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1) = STATEMENT_DIGEST(SELECT /*+ set_var(sort_buffer_size = 32k) */ 1)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT - - 1, + - + 2.5, a - - 1 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT - - 1, + - + 2.5, a - - 1 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST('SELECT - - 1') = STATEMENT_DIGEST('SELECT 1');
+➤ STATEMENT_DIGEST(SELECT - - 1) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  𝄀
+1
 SELECT STATEMENT_DIGEST(NULL), STATEMENT_DIGEST_TEXT(NULL);
 ➤ STATEMENT_DIGEST(null)[12,64,0]  ¦  STATEMENT_DIGEST_TEXT(null)[-1,16383,0]  𝄀
 null  ¦  null

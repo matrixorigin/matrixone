@@ -76,6 +76,7 @@ type OutputColumnProvenance struct {
 	State                   ProvenanceState
 	Source                  *SourceColumn
 	CTASDefaultPolicy       CTASDefaultPolicy
+	BlockDefaultFunc        bool
 }
 
 func snapshotSourceColumnMetadata(col *plan.ColDef) SourceColumnMetadata {

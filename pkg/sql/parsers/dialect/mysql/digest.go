@@ -65,12 +65,18 @@ func init() {
 			mysqlDigestTokenStrings[id] = k
 		}
 	}
+	for k, id := range mysqlDigestHintTokens {
+		if _, exists := mysqlDigestTokenStrings[id]; !exists {
+			mysqlDigestTokenStrings[id] = k
+		}
+	}
 }
 
 type digestToken struct {
-	id      int
-	text    string
-	rawText string
+	id        int
+	text      string
+	rawText   string
+	hintTokID uint16
 }
 
 type digestStorage struct {
@@ -292,9 +298,6 @@ func (s *digestStorage) renderText() string {
 		}
 		writePart(s.tokenString(tokID))
 	}
-	if s.full {
-		writePart("...")
-	}
 	return sb.String()
 }
 
@@ -369,7 +372,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 	}
 
 	norm := normalizeDigestTokens(rawTokens, flags)
-	storage := buildDigestStorage(norm, maxDigestLength)
+	storage := buildDigestStorage(norm, flags, maxDigestLength)
 	return storage, false, nil
 }
 
@@ -396,42 +399,111 @@ func ComputeStatementDigest(ctx context.Context, sql string, sqlMode string, max
 	return hex.EncodeToString(sum[:]), false, nil
 }
 
-func buildDigestStorage(tokens []digestToken, maxDigestLength int) *digestStorage {
+func buildDigestStorage(tokens []digestToken, flags SQLModeFlags, maxDigestLength int) *digestStorage {
 	s := newDigestStorage(maxDigestLength)
 	for i := 0; i < len(tokens) && !s.full; i++ {
 		tok := tokens[i]
-		switch tok.id {
-		case VALUE_ARG:
-			s.addToken(mysqlDigestTokGenericValue)
-		case ID:
-			s.addIdent(mysqlDigestTokIdent, tok.rawText)
-		case AT_AT_ID:
-			s.addToken(uint16('@'))
-			if !s.full {
-				s.addToken(uint16('@'))
-			}
-		case COMMENT:
+		if tok.id == COMMENT {
 			if isOptimizerHintComment(tok.text) {
 				s.addToken(mysqlDigestTokHintCommentOpen)
 				if !s.full {
 					inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tok.text, "/*+"), "*/"))
 					if inner != "" {
-						s.addIdent(mysqlDigestTokIdent, inner)
+						hintTokens := scanAndNormalizeHintTokens(inner, flags)
+						for j := 0; j < len(hintTokens) && !s.full; j++ {
+							appendNormalizedDigestToken(s, hintTokens[j])
+						}
 					}
 				}
 				if !s.full {
 					s.addToken(mysqlDigestTokHintCommentClose)
 				}
 			}
-		default:
-			tokID := mapDigestTokenID(tok)
-			if tokID&0x8000 != 0 {
-				s.recordCustomText(tokID, tok.text)
-			}
-			s.addToken(tokID)
+			continue
 		}
+		appendNormalizedDigestToken(s, tok)
 	}
 	return s
+}
+
+func appendNormalizedDigestToken(s *digestStorage, tok digestToken) {
+	if tok.hintTokID != 0 {
+		s.addToken(tok.hintTokID)
+		return
+	}
+	switch tok.id {
+	case VALUE_ARG:
+		s.addToken(mysqlDigestTokGenericValue)
+	case ID:
+		s.addIdent(mysqlDigestTokIdent, tok.rawText)
+	case AT_AT_ID:
+		s.addToken(uint16('@'))
+		if !s.full {
+			s.addToken(uint16('@'))
+		}
+	default:
+		tokID := mapDigestTokenID(tok)
+		if tokID&0x8000 != 0 {
+			s.recordCustomText(tokID, tok.text)
+		}
+		s.addToken(tokID)
+	}
+}
+
+func isHintSuffixedNumericLiteral(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	switch s[len(s)-1] {
+	case 'k', 'K', 'm', 'M', 'g', 'G':
+	default:
+		return false
+	}
+	for i := 0; i < len(s)-1; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken {
+	scanner := NewScannerWithSQLMode(dialect.MYSQL, inner, flags)
+	defer PutScanner(scanner)
+
+	raw := make([]digestToken, 0, 8)
+	prevTok := 0
+	for {
+		var tok int
+		var val string
+		if prevTok == '.' {
+			tok, val = scanner.ScanWithCommentsAfterDot()
+		} else {
+			tok, val = scanner.ScanWithComments()
+		}
+		if tok == 0 || tok == LEX_ERROR {
+			break
+		}
+		if tok == COMMENT {
+			continue
+		}
+		if tok == ID && isHintSuffixedNumericLiteral(val) {
+			raw = append(raw, digestToken{id: INTEGRAL, text: val})
+			prevTok = INTEGRAL
+			continue
+		}
+		if tok != QUOTE_ID && val != "" {
+			upper := strings.ToUpper(val)
+			if hintID, ok := mysqlDigestHintTokens[upper]; ok {
+				raw = append(raw, digestToken{id: tok, text: upper, hintTokID: hintID})
+				prevTok = tok
+				continue
+			}
+		}
+		raw = append(raw, digestToken{id: tok, text: val})
+		prevTok = tok
+	}
+	return normalizeDigestTokens(raw, flags)
 }
 
 func mapDigestTokenID(tok digestToken) uint16 {
@@ -512,10 +584,6 @@ func isUnarySignPrefixToken(tok int) bool {
 	}
 }
 
-func isNumericLiteralToken(tok int) bool {
-	return tok == INTEGRAL || tok == FLOAT
-}
-
 func isSyntacticNullContext(prevPrevLogicTok, prevLogicTok int, inDDLClause bool, parenDepth, ddlExprStartDepth int) bool {
 	if prevLogicTok == IS || (prevPrevLogicTok == IS && prevLogicTok == NOT) {
 		return true
@@ -563,15 +631,10 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			inDDLClause = false
 		}
 
-		// Fold unary + / - immediately preceding a numeric literal into "?".
-		if (tok.id == '+' || tok.id == '-') &&
-			isUnarySignPrefixToken(prevLogicTok) &&
-			i+1 < len(raw) &&
-			isNumericLiteralToken(raw[i+1].id) {
-			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+		if tok.hintTokID != 0 {
+			out = append(out, tok)
 			prevPrevLogicTok = prevLogicTok
-			prevLogicTok = raw[i+1].id
-			i++
+			prevLogicTok = tok.id
 			continue
 		}
 
@@ -581,7 +644,29 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			// Comments do not change unary-sign or predicate context for adjacent tokens.
 			continue
 
-		case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, STRING, VALUE_ARG, LIST_ARG:
+		case INTEGRAL, FLOAT:
+			// Fold consecutive unary + / - immediately preceding a numeric literal
+			// (MySQL 8.4 sql/sql_digest.cc:370-428).
+			for len(out) > 0 {
+				last := out[len(out)-1].id
+				if last != '+' && last != '-' {
+					break
+				}
+				beforeLast := 0
+				for j := len(out) - 2; j >= 0; j-- {
+					if out[j].id != COMMENT {
+						beforeLast = out[j].id
+						break
+					}
+				}
+				if !isUnarySignPrefixToken(beforeLast) {
+					break
+				}
+				out = out[:len(out)-1]
+			}
+			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+
+		case HEXNUM, BIT_LITERAL, STRING, VALUE_ARG, LIST_ARG:
 			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
 
 		case NULL:

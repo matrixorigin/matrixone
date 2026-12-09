@@ -48,11 +48,44 @@ SELECT DEFAULT(nn) FROM v_def_func;
 --error 1423
 SELECT DEFAULT(calc_a) FROM v_def_func;
 
-# Derived table and CTE (no default)
+# Mergeable derived table and simple CTE resolve base column default
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt LIMIT 1;
+SELECT DEFAULT(a) FROM (SELECT a FROM (SELECT a FROM t_def_func) d1) d2 LIMIT 1;
+WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte LIMIT 1;
+
+# Non-mergeable derived tables and computed/literal projections report 1364
 --error 1364
-SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt;
+SELECT DEFAULT(col) FROM (SELECT 1 AS col) dt;
 --error 1364
-WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte;
+SELECT DEFAULT(a) FROM (SELECT a + 1 AS a FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT DISTINCT a FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func GROUP BY a) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING a > 0) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func HAVING 1 = 1) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT MAX(a) AS a FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a, ROW_NUMBER() OVER () AS rn FROM t_def_func) dt;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func UNION ALL SELECT a FROM t_def_func) dt;
+
+# Views over non-mergeable derived table and non-mergeable views
+CREATE VIEW v_dt_limit AS SELECT a FROM (SELECT a FROM t_def_func LIMIT 1) dt;
+--error 1423
+SELECT DEFAULT(a) FROM v_dt_limit;
+CREATE VIEW v_limit AS SELECT a FROM t_def_func LIMIT 1;
+--error 1423
+SELECT DEFAULT(a) FROM v_limit;
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM v_limit) dt;
+DROP VIEW v_dt_limit;
+DROP VIEW v_limit;
 
 # Base table error cases: NOT NULL without default, GENERATED, expression default
 --error 1364
@@ -70,14 +103,29 @@ SELECT DEFAULT(expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_expr_col) FROM t_def_func;
 SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
 
-# Generated column referencing DEFAULT(col) and rebinding on ALTER TABLE
-CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED);
+# Generated column referencing DEFAULT(col) and rebinding/recomputing STORED rows on ALTER TABLE
+CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
 INSERT INTO t_gen_def (a) VALUES (1);
 SELECT a, g FROM t_gen_def;
 ALTER TABLE t_gen_def ALTER a SET DEFAULT 6;
-INSERT INTO t_gen_def (a) VALUES (1);
-SELECT a, g FROM t_gen_def ORDER BY g;
+SELECT a, g FROM t_gen_def WHERE g = 7;
 DROP TABLE t_gen_def;
+
+CREATE TABLE t_gen_def_mod (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED, INDEX idx_g (g));
+INSERT INTO t_gen_def_mod (a) VALUES (1);
+ALTER TABLE t_gen_def_mod MODIFY COLUMN a INT DEFAULT 6;
+SELECT a, g FROM t_gen_def_mod WHERE g = 7;
+DROP TABLE t_gen_def_mod;
+
+# COLLATE over DEFAULT(col) in generated column: rebind and RENAME COLUMN guard
+CREATE TABLE t_gen_collate (a VARCHAR(8) DEFAULT 'x', g VARCHAR(8) GENERATED ALWAYS AS (DEFAULT(a) COLLATE utf8mb4_bin) STORED);
+INSERT INTO t_gen_collate (a) VALUES ('k');
+SELECT a, g FROM t_gen_collate;
+ALTER TABLE t_gen_collate ALTER a SET DEFAULT 'y';
+SELECT a, g FROM t_gen_collate;
+--error 20103
+ALTER TABLE t_gen_collate RENAME COLUMN a TO b;
+DROP TABLE t_gen_collate;
 
 # Forward reference to DEFAULT(col) in generated column and RENAME COLUMN guard
 CREATE TABLE t_gen_fwd (g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, a INT NOT NULL DEFAULT 5);

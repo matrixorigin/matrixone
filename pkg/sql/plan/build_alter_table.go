@@ -1904,23 +1904,27 @@ Loop:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableModifyColumnClause:
 			algorithm = plan.AlterTable_COPY
-			var ok bool
-			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
-			if err != nil {
-				return
-			}
-			if ok {
-				algorithm = plan.AlterTable_INPLACE
+			if !tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
+				var ok bool
+				ok, err = isInplaceModifyColumn(ctx, option, tableDef)
+				if err != nil {
+					return
+				}
+				if ok {
+					algorithm = plan.AlterTable_INPLACE
+				}
 			}
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
-			var ok bool
-			ok, err = isInplaceChangeColumn(ctx, option, tableDef)
-			if err != nil {
-				return
-			}
-			if ok {
-				algorithm = plan.AlterTable_INPLACE
+			if !tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
+				var ok bool
+				ok, err = isInplaceChangeColumn(ctx, option, tableDef)
+				if err != nil {
+					return
+				}
+				if ok {
+					algorithm = plan.AlterTable_INPLACE
+				}
 			}
 		case *tree.AlterTableRenameColumnClause:
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
@@ -1933,11 +1937,7 @@ Loop:
 				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableAlterColumnClause:
-			if option.OptionType != tree.AlterColumnOptionSetVisibility && tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
-				algorithm = plan.AlterTable_INPLACE
-			} else {
-				algorithm = plan.AlterTable_COPY
-			}
+			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableOrderByColumnClause:
 			algorithm = plan.AlterTable_COPY
 		case *tree.TableOptionCharset:
@@ -2409,6 +2409,8 @@ func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
 	case *tree.RangeCond:
 		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.From, targetCol) || astFindDefaultFunc(e.To, targetCol)
 	case *tree.CastExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.CollateExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)
 	case *tree.FuncExpr:
 		for _, arg := range e.Exprs {
