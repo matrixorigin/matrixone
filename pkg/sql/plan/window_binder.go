@@ -1386,9 +1386,29 @@ func rangeFrameBoundType(orderType plan.Type) *plan.Type {
 }
 
 func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT &&
-		!strings.EqualFold(funcName, NameQuantileExactWeighted) {
-		return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+	distinct := astExpr.Type == tree.FUNC_TYPE_DISTINCT
+	scalarDistinct := distinct && !strings.EqualFold(funcName, NameQuantileExactWeighted)
+	if scalarDistinct {
+		switch strings.ToLower(funcName) {
+		case "count", "sum", "avg":
+		default:
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		}
+		if len(astExpr.Exprs) != 1 {
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		}
+		switch arg := astExpr.Exprs[0].(type) {
+		case *tree.Tuple:
+			return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+		case *tree.NumVal:
+			if arg.ValType == tree.P_star {
+				return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+			}
+		case *tree.UnresolvedName:
+			if arg.Star {
+				return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+			}
+		}
 	}
 
 	if err := validateCountArgs(b.GetContext(), funcName, astExpr); err != nil {
@@ -1446,12 +1466,18 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	if err != nil {
 		return nil, err
 	}
-	// quantileExactWeighted is the one DISTINCT window aggregate: the
-	// design contract admits the combination, and constructWindow reads
-	// the distinct bit out of the bound function exactly like the group
-	// aggregate path (having_binder.go) records it.
-	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
+	if distinct {
 		if f := windowFunc.GetF(); f != nil {
+			if scalarDistinct {
+				if len(f.Args) != 1 || f.Args[0].Typ.Id == int32(types.T_tuple) {
+					return nil, moerr.NewNYI(b.GetContext(), "DISTINCT in window function")
+				}
+				functionID, _ := function.DecodeOverloadID(f.Func.Obj)
+				f.Args[0], err = normalizeDistinctAggArgument(b.GetContext(), functionID, f.Args[0])
+				if err != nil {
+					return nil, err
+				}
+			}
 			f.Func.Obj = int64(uint64(f.Func.Obj) | function.Distinct)
 		}
 	}

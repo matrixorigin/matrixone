@@ -749,10 +749,10 @@ func TestProjectionBinderBindWinFunc(t *testing.T) {
 		checkFunc     func(t *testing.T, expr *plan.Expr, err error)
 	}{
 		{
-			name:     "DISTINCT in window function - should return error",
-			funcName: "sum",
+			name:     "MIN DISTINCT window remains unsupported",
+			funcName: "min",
 			astExpr: &tree.FuncExpr{
-				Func:       tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("sum")),
+				Func:       tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName("min")),
 				Type:       tree.FUNC_TYPE_DISTINCT,
 				Exprs:      []tree.Expr{tree.NewUnresolvedColName("a")},
 				WindowSpec: &tree.WindowSpec{},

@@ -332,14 +332,18 @@ func (ctr *container) appendInput(proc *process.Process, input *batch.Batch) err
 }
 
 func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, callErr error) {
+	ctr := &window.ctr
 	defer func() {
+		if callErr != nil {
+			ctr.freeSlidingDistinct(proc)
+			ctr.freeAggregateStates(proc)
+		}
 		callErr = hashbuild.TerminalBudgetErrorForOperator(proc.Ctx, "window", callErr)
 	}()
 
 	analyzer := window.OpAnalyzer
 
 	var err error
-	ctr := &window.ctr
 	// A returned batch is valid through the caller's processing of it. Once the
 	// next Call begins, release its borrowed input windows and owned result
 	// vector before reusing any operator state.
@@ -411,6 +415,7 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 			// this also closes reuse after an interrupted or failed generation.
 			ctr.freeLocalRankIndex()
 			ctr.freeRunningAgg()
+			ctr.freeSlidingDistinct(proc)
 			ctr.freeFullPartitionResults(proc)
 			ctr.freeAggregateStates(proc)
 			if len(window.WinSpecList) > 1 {
@@ -712,6 +717,19 @@ func (ctr *container) processAggregateFuncRange(
 			idx, ap, proc, outputStart, outputEnd)
 	}
 
+	// Only the local scalar DISTINCT protocol uses the active-key table.
+	// RANGE frames that can select disjoint civil-time spans continue below.
+	ag := ap.Aggs[idx]
+	prefixRows := cumulativeRowsFrame(frame, ctr.ps, ctr.bat.RowCount())
+	if ag.IsDistinct() && len(ag.GetArgExpressions()) == 1 && ag.GetExtraInformation() == nil &&
+		(frame.Type == plan.FrameClause_ROWS && frame.Start != nil && !frame.Start.UnBounded && !prefixRows ||
+			boundedSlidingRangeFrame(frame, ctr.orderVecs)) {
+		switch ag.GetAggID() {
+		case aggexec.AggIdOfCountColumn, aggexec.AggIdOfSum, aggexec.AggIdOfAvg:
+			return ctr.processSlidingDistinctRange(idx, ap, proc, outputStart, outputEnd, frame)
+		}
+	}
+
 	if err := ctr.makeAggregateExecutor(idx, ap, proc, outputEnd-outputStart); err != nil {
 		return nil, err
 	}
@@ -728,8 +746,7 @@ func (ctr *container) processAggregateFuncRange(
 			return ctr.processSlidingAggregateFuncRange(idx, ap, proc, outputStart, outputEnd, frame, true)
 		}
 	}
-	if cumulativeRowsFrame(frame, ctr.ps, ctr.bat.RowCount()) &&
-		aggexec.MergePreservesSource(ctr.batAggs[idx]) {
+	if prefixRows && aggexec.MergePreservesSource(ctr.batAggs[idx]) {
 		return ctr.processCumulativeAggregateFuncRange(idx, ap, proc, outputStart, outputEnd)
 	}
 	if (boundedSlidingRowsFrame(frame) || boundedSlidingRangeFrame(frame, ctr.orderVecs)) &&

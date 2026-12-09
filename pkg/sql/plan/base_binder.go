@@ -4805,7 +4805,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		// count(col_name) : astExprs[0].(type) is *tree.UnresolvedName
 		switch nval := astArgs[0].(type) {
 		case *tree.NumVal:
-			if nval.String() == "*" {
+			if nval.ValType == tree.P_star {
 				if len(b.ctx.bindings) == 0 || len(b.ctx.bindings[0].cols) == 0 {
 					// sql: 'select count(*)' without from clause. we do nothing
 				} else {
