@@ -3270,6 +3270,12 @@ func (ses *Session) getPrepareStmtsForMigration() ([]*PrepareStmt, bool) {
 	ret := make([]*PrepareStmt, 0, len(ses.prepareStmts))
 	for _, stmt := range ses.prepareStmts {
 		if stmt != nil {
+			// The current migration payload replays SQL without its stored
+			// procedure's radix policy. A legacy handle must remain on this
+			// session until deallocated rather than silently changing value.
+			if stmt.legacyRadixBinding {
+				return nil, true
+			}
 			// Migration replays only SQL and cannot prove the policy of an
 			// untagged handle. Fail closed rather than exporting a handle that
 			// would bypass later generation checks.

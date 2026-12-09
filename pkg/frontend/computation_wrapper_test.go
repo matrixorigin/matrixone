@@ -7707,3 +7707,62 @@ func TestDatabaseDefaultDependencyDispatchIsMarkerBased(t *testing.T) {
 	require.True(t, plan2.IsDatabaseDefaultDependency(
 		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: plan2.DatabaseDefaultDependencyObjID}))
 }
+
+func TestRebuildPreparePlanRetainsRadixBinding(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
+			ses, prepared, _, execCtx := newPreparedExecuteEnv(t, 121)
+			defer prepared.Close()
+			prepared.legacyRadixBinding = legacy
+			caller := function.WithPersistedRadixBinding(execCtx.reqCtx, !legacy)
+			ses.GetTxnCompileCtx().SetContext(caller)
+			for _, reject := range []bool{false, true} {
+				_, err := rebuildPreparePlan(execCtx, ses, prepared, func(ctx context.Context, _ FeSession, compiler plan2.CompilerContext, _ tree.Statement) (*plan2.Plan, error) {
+					require.Equal(t, legacy, function.LegacyPersistedRadixBinding(ctx))
+					require.Equal(t, legacy, function.LegacyPersistedRadixBinding(compiler.GetContext()))
+					if reject {
+						return nil, moerr.NewInternalErrorNoCtx("rebuild rejected")
+					}
+					return &plan2.Plan{}, nil
+				})
+				if reject {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Same(t, caller, execCtx.reqCtx)
+				require.Same(t, caller, ses.GetTxnCompileCtx().GetContext())
+			}
+		})
+	}
+}
+
+func TestPreparedCompileRetryRetainsRadixBinding(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
+			ses, prepared, _, execCtx := newPreparedExecuteEnvForSQL(t, 122, "select cast(0x41 as decimal(6,4))")
+			defer prepared.Close()
+			caller := function.WithPersistedRadixBinding(execCtx.reqCtx, !legacy)
+			ses.GetTxnCompileCtx().SetContext(caller)
+			owner := legacy
+			retry := preparedExecutionBuildPlanFunc(ses, prepared.PrepareStmt, false, nil, "", false, nil, &owner)
+			owner = !owner // the callback captured a value, not a retained handle
+			p, err := retry(caller)
+			require.NoError(t, err)
+			var coeffs []int64
+			for _, n := range p.GetQuery().GetNodes() {
+				for _, e := range n.ProjectList {
+					if d := e.GetLit().GetDecimal64Val(); d != nil {
+						coeffs = append(coeffs, d.A)
+					}
+				}
+			}
+			expected := int64(650000)
+			if legacy {
+				expected = 65
+			}
+			require.Contains(t, coeffs, expected)
+			require.Same(t, caller, execCtx.reqCtx)
+		})
+	}
+}

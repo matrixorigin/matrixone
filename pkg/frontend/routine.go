@@ -876,12 +876,12 @@ func (rt *Routine) migrateConnectionFromActionWithCapabilities(
 	if ses.hasForeignConns() {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
-	// Invalidated prepared handles cannot be exported. Take the decision and
-	// snapshot under one session lock so the target cannot reset its statement-
+	// Prepared handles that cannot be replayed faithfully must not be exported.
+	// Take the decision and snapshot under one session lock so the target cannot reset its statement-
 	// ID high-water mark from a concurrently changing prepared-handle set: a
 	// later PREPARE must not reuse an invalidated ID after migration.
-	prepareStmts, hasInvalidated := ses.getPrepareStmtsForMigration()
-	if hasInvalidated {
+	prepareStmts, notReplayable := ses.getPrepareStmtsForMigration()
+	if notReplayable {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	tempTables, err := ses.snapshotTempTablesForMigration(operationCtx)

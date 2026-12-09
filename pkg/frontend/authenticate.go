@@ -13844,7 +13844,7 @@ func newStoredProcedureDefinition(ctx context.Context, ses *Session, cp *tree.Cr
 	}
 	definition.args = string(argsJSON)
 	if definition.lang == string(tree.SQL) {
-		definition.body = function.EncodeSQLRadixBody(definition.body, plan2.SQLBodyReferencesRadix(definition.body, definition.sqlMode))
+		definition.body = function.EncodeSQLRadixBody(definition.body, plan2.SQLProcedureBodyReferencesRadix(definition.body, definition.sqlMode))
 	}
 	return definition, nil
 }

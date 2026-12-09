@@ -38,6 +38,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -938,10 +940,16 @@ func TestIssue31816PersistedAuthoringCloneAndDump(t *testing.T) {
 		exec("insert into t(id) values(2)")
 		scalar("select concat(d,':',g,':',e) from t where id=2", "65.0000:65.0000:0.0000")
 		exec("use " + src)
+		// CLONE deliberately rejects routines with opaque dynamic SQL
+		// because their database references cannot be safely remapped.
+		// Same-schema snapshot replay preserves the catalog body verbatim.
+		exec("create procedure p_dynamic() 'begin prepare saved_sql from ''select cast(0x41 as decimal(6,4))''; execute saved_sql; deallocate prepare saved_sql; end'")
+		scalar("call p_dynamic()", "65.0000")
 		exec("create snapshot " + snapshot + " for database " + src)
 		exec("drop view v")
 		exec("restore database " + src + " {snapshot='" + snapshot + "'}")
 		verify(src)
+		scalar("call p_dynamic()", "65.0000")
 
 		// The physical archive must carry a complete verified bound tree,
 		// because the same source spelling was valid before the radix change.
@@ -963,5 +971,117 @@ func TestIssue31816PersistedAuthoringCloneAndDump(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "insert into restored(id) values(-1)")
 		require.Error(t, err, "the verified CHECK must be active after restore")
 		scalar("select count(*) from restored", "2")
+	})
+}
+
+// Prepared statements own the binding policy of their authoring procedure,
+// even when a later EXECUTE runs outside it or builds a new plan generation.
+func TestIssue31816PreparedProcedureAuthoringPolicy(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		defer func() {
+			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stop()
+			_, err := db.ExecContext(clean, "drop database if exists issue31816_prepare")
+			if err != nil {
+				t.Errorf("cleanup procedure fixture: %v", err)
+			}
+		}()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		value := func(t *testing.T, q string) string {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got), q)
+			return got
+		}
+		exec(t, "create database issue31816_prepare")
+		exec(t, "use issue31816_prepare")
+		exec(t, "create table t(id int)")
+		exec(t, "insert into t values (1)")
+
+		t.Run("new_quoted_prepare", func(t *testing.T) {
+			exec(t, "create procedure p_quoted() 'begin prepare q from ''select cast(0x41 as decimal(6,4))''; execute q; deallocate prepare q; end'")
+			require.Equal(t, "65.0000", value(t, "call p_quoted()"))
+			require.Equal(t, "65.0000", value(t, "select cast(0x41 as decimal(6,4))"))
+		})
+		t.Run("new_variable_prepare", func(t *testing.T) {
+			exec(t, "create procedure p_var() 'begin set @sql = ''select cast(0x41 as decimal(6,4)) as d''; prepare v from @sql; execute v; deallocate prepare v; end'")
+			require.Equal(t, "65.0000", value(t, "call p_var()"))
+		})
+		t.Run("new_runtime_sql_from_caller", func(t *testing.T) {
+			exec(t, "create procedure p_caller() 'begin prepare caller_sql from @runtime_sql; execute caller_sql; deallocate prepare caller_sql; end'")
+			exec(t, "set @runtime_sql='select cast(0b1000001 as decimal(6,4))'")
+			require.Equal(t, "65.0000", value(t, "call p_caller()"))
+		})
+		// The released catalog stores a procedure body verbatim, without a
+		// radix marker. Seed that exact record for a deterministic replay
+		// regression rather than interpreting a new definition as historical.
+		historical := func(t *testing.T, name, body string) {
+			t.Helper()
+			exec(t, "create procedure "+name+"() '"+strings.ReplaceAll(body, "'", "''")+"'")
+			// Use the fixture's internal catalog executor, not client DML
+			// permissions, to model the released stored row.
+			result, err := testutils.GetSQLExecutor(cn).Exec(ctx,
+				"update mo_catalog.mo_stored_procedure set body='"+strings.ReplaceAll(body, "'", "''")+"' where db='issue31816_prepare' and name='"+name+"'",
+				executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied())
+			require.NoError(t, err)
+			result.Close()
+			var stored string
+			require.NoError(t, conn.QueryRowContext(ctx, "select body from mo_catalog.mo_stored_procedure where db='issue31816_prepare' and name=?", name).Scan(&stored))
+			require.Equal(t, body, stored)
+		}
+		t.Run("historical_handle_survives_ddl", func(t *testing.T) {
+			historical(t, "p_old", "begin prepare retained from 'select cast(0x41 as decimal(6,4)) as d from t'; execute retained; end")
+			require.Equal(t, "0.0065", value(t, "call p_old()"))
+			require.Equal(t, "0.0065", value(t, "execute retained"))
+			exec(t, "alter table t add column extra int")
+			require.Equal(t, "0.0065", value(t, "execute retained"))
+			exec(t, "deallocate prepare retained")
+			require.Equal(t, "65.0000", value(t, "select cast(0x41 as decimal(6,4))"))
+		})
+		t.Run("historical_parameter_specialization", func(t *testing.T) {
+			historical(t, "p_old_param", "begin prepare retained_param from 'select cast(0x41 as decimal(6,4)) where ?=1'; set @p=1; execute retained_param using @p; end")
+			require.Equal(t, "0.0065", value(t, "call p_old_param()"))
+			exec(t, "set @p=1")
+			require.Equal(t, "0.0065", value(t, "execute retained_param using @p"))
+			exec(t, "alter table t add column extra_param int")
+			_, err := conn.ExecContext(ctx, "execute retained_param")
+			require.Error(t, err, "wrong EXECUTE arity must not corrupt the captured policy")
+			require.Equal(t, "65.0000", value(t, "select cast(0x41 as decimal(6,4))"))
+			require.Equal(t, "0.0065", value(t, "execute retained_param using @p"))
+			exec(t, "deallocate prepare retained_param")
+		})
+		t.Run("historical_parameterized_table_handle", func(t *testing.T) {
+			// The prepared handle survives CALL, but the procedure's physical
+			// runtime specialization must not survive its background session.
+			historical(t, "p_old_table", "begin prepare retained_table from 'select cast(0x41 as decimal(6,4)) from t where id=?'; set @p=1; execute retained_table using @p; end")
+			require.Equal(t, "0.0065", value(t, "call p_old_table()"))
+			exec(t, "set @p=1")
+			require.Equal(t, "0.0065", value(t, "execute retained_table using @p"))
+			exec(t, "alter table t add column extra_table int")
+			require.Equal(t, "0.0065", value(t, "execute retained_table using @p"))
+			exec(t, "deallocate prepare retained_table")
+		})
+		t.Run("current_handle_executed_by_historical_procedure", func(t *testing.T) {
+			exec(t, "prepare current_handle from 'select cast(0x41 as decimal(6,4)) from t'")
+			historical(t, "p_old_execute", "begin execute current_handle; end")
+			exec(t, "alter table t add column another int")
+			require.Equal(t, "65.0000", value(t, "call p_old_execute()"))
+			exec(t, "deallocate prepare current_handle")
+			require.Equal(t, "65.0000", value(t, "select cast(0x41 as decimal(6,4))"))
+		})
 	})
 }

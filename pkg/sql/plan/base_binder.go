@@ -6651,6 +6651,17 @@ func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
 // make a new stored body rebind as a historical definition. Scan the complete
 // body (including multi-statement procedures) with its authoring SQL mode.
 func SQLBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, false)
+}
+
+// SQLProcedureBodyReferencesRadix also covers dynamic PREPARE: the inner SQL
+// may be quoted, computed, or supplied by a caller at runtime. The authoring
+// policy must not depend on whether its text is visible to the outer scanner.
+func SQLProcedureBodyReferencesRadix(body, sqlMode string) bool {
+	return sqlBodyReferencesRadix(body, sqlMode, true)
+}
+
+func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
 	defer mysqlparser.PutScanner(scanner)
 	previousToken := 0
@@ -6661,6 +6672,10 @@ func SQLBodyReferencesRadix(body, sqlMode string) bool {
 			return false
 		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL, mysqlparser.LEX_ERROR:
 			return true
+		case mysqlparser.PREPARE:
+			if allowPrepare {
+				return true
+			}
 		}
 	}
 }

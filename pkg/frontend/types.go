@@ -301,6 +301,9 @@ type PrepareStmt struct {
 	proc                      *process.Process
 	remapDb                   map[string]string
 	defaultDatabase           string
+	// Immutable policy captured when the retained SQL was originally bound.
+	// EXECUTE's caller may be in a different stored-definition generation.
+	legacyRadixBinding bool
 	// A direct tenant-admin read of a physical index was admitted while this
 	// plan was bound. A caller-owned procedure must rebind before using it.
 	directIndexReadAdmitted bool
