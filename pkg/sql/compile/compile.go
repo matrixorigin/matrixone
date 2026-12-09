@@ -4670,28 +4670,12 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			return nil, err
 		}
 	} else {
-		// A special-type key may differ from the visible column used by the
-		// shuffle planner. Gather these inputs until routing uses the same key.
-		dispatchNode := node
-		workers := int(node.Stats.Dop)
-		if len(hashKey) != 0 {
-			workers = 1
-			if node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle {
-				copyNode, copyStats, copyHash := *node, *node.Stats, *node.Stats.HashmapStats
-				copyHash.Shuffle = false
-				copyStats.HashmapStats = &copyHash
-				copyNode.Stats = &copyStats
-				dispatchNode = &copyNode
-			}
-		}
-		rs = c.newScopeListOnSingleWorkerStage(2, workers)
-		rs = c.newScopeListForMinusAndIntersect(rs, left, right, dispatchNode)
-
-		c.hasMergeOp = true
-		for _, scope := range rs {
-			if err := c.attachSetMembership(scope, nodeType, hashKey); err != nil {
-				return nil, err
-			}
+		// Both inputs must reach one membership owner. This stage has no
+		// shared set-key partitioning, so keep parallelism in the input scopes.
+		rs = c.newScopeListOnSingleWorkerStage(2, 1)
+		c.gatherSetMembershipInputs(rs[0], left, right)
+		if err := c.attachSetMembership(rs[0], nodeType, hashKey); err != nil {
+			return nil, err
 		}
 		c.anal.isFirst = false
 	}
@@ -6745,25 +6729,15 @@ func (c *Compile) newScopeListWithNode(mcpu, childrenCount int, node engine.Node
 	return ss
 }
 
-func (c *Compile) newScopeListForMinusAndIntersect(rs, left, right []*Scope, node *plan.Node) []*Scope {
-	// construct left
-	left = c.mergeShuffleScopesIfNeeded(left, false)
-	leftMerge := c.newMergeScope(left)
-	leftDispatch := constructDispatch(0, rs, leftMerge, node, false)
-	leftDispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	leftMerge.setRootOperator(leftDispatch)
-	leftMerge.IsEnd = true
-
-	// construct right
-	right = c.mergeShuffleScopesIfNeeded(right, false)
-	rightMerge := c.newMergeScope(right)
-	rightDispatch := constructDispatch(1, rs, rightMerge, node, false)
-	leftDispatch.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	rightMerge.setRootOperator(rightDispatch)
-	rightMerge.IsEnd = true
-
-	rs[0].PreScopes = append(rs[0].PreScopes, leftMerge, rightMerge)
-	return rs
+func (c *Compile) gatherSetMembershipInputs(owner *Scope, left, right []*Scope) {
+	for i, input := range [2][]*Scope{left, right} {
+		feeder := c.newMergeScope(c.mergeShuffleScopesIfNeeded(input, false))
+		send := constructBroadcastDispatch(i, []*Scope{owner}, feeder)
+		send.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		feeder.setRootOperator(send)
+		feeder.IsEnd = true
+		owner.PreScopes = append(owner.PreScopes, feeder)
+	}
 }
 
 func (c *Compile) mergeShuffleScopesIfNeeded(ss []*Scope, force bool) []*Scope {

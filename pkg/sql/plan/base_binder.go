@@ -4236,7 +4236,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				return nil, err
 			}
 		}
-	case "oct", "bit_and", "bit_or", "bit_xor":
+	case "oct":
 		if len(args) == 0 {
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
@@ -4247,6 +4247,22 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			})
 			if err != nil {
 				return nil, err
+			}
+		}
+	case "bit_and", "bit_or", "bit_xor":
+		if len(args) == 0 {
+			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+		}
+		if len(args) == 1 {
+			switch types.T(args[0].Typ.Id) {
+			case types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256:
+				// Convert directly to integer bits. DECIMAL needs exact rounding
+				// and the full unsigned range, which a FLOAT64 cast would lose.
+				args[0], err = appendCastBeforeExprWithOverload(ctx, args[0],
+					makeSimplePlan2Type(types.T_int64), function.BitwiseAggregateCastOverload)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	case "like", "ilike":

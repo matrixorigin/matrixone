@@ -234,7 +234,7 @@ func enumConversionResultType(expr *plan.Expr) (plan.Type, bool) {
 		(payload.Sval == "" && encoding == int64(types.EnumEncodingLegacy)) {
 		return plan.Type{}, false
 	}
-	if _, err := types.DecodeEnumMembers(payload.Sval, uint32(encoding)); err != nil {
+	if err := types.ValidateEnumMembers(payload.Sval, uint32(encoding)); err != nil {
 		return plan.Type{}, false
 	}
 	if err := types.ValidateEnumCollation(uint32(collation)); err != nil {
@@ -673,11 +673,7 @@ func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type 
 	}
 
 	if isEnumOrSetDisplayValueExpr(expr) {
-		fn := expr.GetF()
-		if validMySQLSpecialDisplayCall(fn) && isEnumOrSetPlanType(&fn.Args[1].Typ) {
-			return DeepCopyType(&fn.Args[1].Typ)
-		}
-		return nil
+		return DeepCopyType(&expr.GetF().Args[1].Typ)
 	}
 
 	col := expr.GetCol()
@@ -1413,6 +1409,5 @@ func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
 	if encoding != typ.EnumEncoding {
 		return false
 	}
-	_, err := types.DecodeEnumMembers(value.Sval, encoding)
-	return err == nil
+	return types.ValidateEnumMembers(value.Sval, encoding) == nil
 }

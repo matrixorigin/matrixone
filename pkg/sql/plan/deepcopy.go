@@ -271,6 +271,8 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		FillVal:                 DeepCopyExprList(node.FillVal),
 		GapFillMode:             node.GapFillMode,
 
+		SingleJoinDistinctKey: DeepCopyExpr(node.SingleJoinDistinctKey),
+
 		TimeWindowPartitionBy:     DeepCopyExprList(node.TimeWindowPartitionBy),
 		TimeWindowPartitionColPos: slices.Clone(node.TimeWindowPartitionColPos),
 		FuzzyBuildSide:            node.FuzzyBuildSide,

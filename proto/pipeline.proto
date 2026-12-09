@@ -286,6 +286,8 @@ message HashJoin {
   repeated plan.Type right_types = 13 [(gogoproto.nullable) = false];
   int32 join_map_tag = 14;
   repeated plan.RuntimeFilterSpec runtime_filter_build_list = 15;
+  // One-based right input column of a left SINGLE join.
+  int32 single_distinct_key = 16;
 }
 
 message LoopJoin {
@@ -296,6 +298,8 @@ message LoopJoin {
   repeated plan.Type left_types = 5 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 6 [(gogoproto.nullable) = false];
   int32 join_map_tag = 7;
+  // One-based right input column. Zero uses ordinary SINGLE row counting.
+  int32 single_distinct_key = 8;
 }
 
 message SetOp {

@@ -1070,6 +1070,9 @@ message Node {
   UpdateUniqueCtx update_unique_ctx = 98;
   UpdateCountCtx update_count_ctx = 99;
 
+  // SINGLE JOIN only. Compare keys of matching right rows for scalar DISTINCT.
+  Expr single_join_distinct_key = 100;
+
   // Field 79 is the optimizer-only filter marker on main.
   reserved 79;
 

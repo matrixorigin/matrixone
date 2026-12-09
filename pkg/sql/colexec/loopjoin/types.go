@@ -99,12 +99,14 @@ type container struct {
 	// Bounded-cardinality joins scan the build before emitting their one result
 	// row. Keep that completed scan across a byte-limit yield so admission never
 	// causes the same condition to be evaluated again.
-	probeScanValid      bool
-	probeScanIdx        int
-	probeScanMatches    int
-	probeScanFirstBatch int
-	probeScanFirstRow   int
-	probeScanHasNull    bool
+	probeScanValid         bool
+	probeScanIdx           int
+	probeScanMatches       int
+	probeScanFirstBatch    int
+	probeScanFirstRow      int
+	probeScanHasNull       bool
+	singleProbeMemo        *singleProbeMemo
+	singleProbeMemoChecked bool
 	// FULL OUTER finalization consumes an iterator. If the next right row does
 	// not fit a non-empty result batch, keep it here rather than losing it.
 	rightPendingRow bool
@@ -139,6 +141,8 @@ type LoopJoin struct {
 	allocationAccount   *mpool.AllocationAccount
 	resultAllocation    *vector.AllocationAccountSelection
 	conditionAllocation *vector.AllocationAccountSelection
+	// SingleDistinctKey is the one-based physical build key for scalar DISTINCT.
+	SingleDistinctKey int32
 	// recursiveProbe is derived from the operator tree during Prepare. An empty
 	// INNER/SEMI build must still drain a recursive probe until its round marker.
 	recursiveProbe bool
@@ -199,7 +203,7 @@ func (loopJoin *LoopJoin) ClearAllocationAccount(
 	ctr := &loopJoin.ctr
 	if ctr.mp != nil || ctr.expr != nil || ctr.rightRowsMatched != nil ||
 		len(ctr.rightBatchOffset) != 0 || ctr.resBat != nil ||
-		ctr.condWindow != nil {
+		ctr.condWindow != nil || ctr.singleProbeMemo != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	loopJoin.allocationAccount = nil
@@ -243,6 +247,7 @@ func (loopJoin *LoopJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 	ctr := &loopJoin.ctr
 
 	ctr.clearProbeResume()
+	ctr.freeSingleProbeMemo(proc.Mp())
 	// The executor owns allocations from this execution generation. Prepared
 	// statements must rebuild it after the next account is installed instead
 	// of carrying generation-bound storage across Reset.
@@ -266,6 +271,7 @@ func (loopJoin *LoopJoin) Free(proc *process.Process, pipelineFailed bool, err e
 	ctr := &loopJoin.ctr
 
 	ctr.cleanBatch(proc.Mp())
+	ctr.freeSingleProbeMemo(proc.Mp())
 	ctr.cleanNonEqCondExecutor()
 	ctr.cleanRightMatchState(proc)
 

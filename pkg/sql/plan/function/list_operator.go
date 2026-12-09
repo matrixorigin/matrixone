@@ -2844,6 +2844,13 @@ var supportedOperators = []FuncNew{
 					return NewExplicitCast
 				},
 			},
+			// IDs 2 and 3 are comparison and set-operation casts on main.
+			// Leave them unregistered on 4.2 so CAST4 keeps its main identity.
+			BitwiseAggregateCastOverload: {
+				overloadId: int(BitwiseAggregateCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return newBitwiseAggregateCast },
+			},
 		},
 	},
 

@@ -45,6 +45,20 @@ func TestPaginationExpressionSafeDecimalLiteralCast(t *testing.T) {
 	require.False(t, paginationExpressionSafe(cast(column, 38, 0)))
 }
 
+func TestPaginationLiteralSourceSafety(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int64)}
+	parameter := &plan.Expr{Typ: typ, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	variable := &plan.Expr{Typ: typ, Expr: &plan.Expr_V{V: &plan.VarRef{Name: "v"}}}
+	literal := func(source *plan.Expr) *plan.Expr {
+		value := makePlan2Int64ConstExprWithType(1)
+		value.GetLit().Src = source
+		return value
+	}
+	require.True(t, paginationExpressionSafeWithLiteralCasts(literal(nil), true))
+	require.True(t, paginationExpressionSafeWithLiteralCasts(literal(parameter), true))
+	require.False(t, paginationExpressionSafeWithLiteralCasts(literal(variable), true))
+}
+
 func TestPaginationOuterIntegerLiteralCasts(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -60,6 +74,9 @@ func TestPaginationOuterIntegerLiteralCasts(t *testing.T) {
 		{"unsigned overflow", makePlan2Uint64ConstExprWithType(256), types.T_uint8, false},
 		{"negative to unsigned", makePlan2Int64ConstExprWithType(-1), types.T_uint64, false},
 		{"unsigned to signed overflow", makePlan2Uint64ConstExprWithType(^uint64(0)), types.T_int64, false},
+		{"untyped null", makePlan2NullConstExprWithType(), types.T_int8, true},
+		{"typed null", &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}, types.T_int8, true},
+		{"null to noninteger", makePlan2NullConstExprWithType(), types.T_varchar, false},
 		{"parameter", &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_P{P: &plan.ParamRef{}}}, types.T_int8, false},
 		{"string", makePlan2StringConstExprWithType("bad"), types.T_int8, false},
 	} {

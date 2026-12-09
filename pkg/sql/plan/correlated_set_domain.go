@@ -1,0 +1,331 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+)
+
+// correlatedSetScanDomain finds a source identity that survives the outer
+// input. The boolean reports whether the scan alone is the full domain; an
+// inner join can filter source rows and must remain in the copied input.
+func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.Node, *Expr, []*Expr, bool) {
+	scanID, ok := builder.tag2NodeID[tag]
+	if !ok || !correlatedSetScan(builder.qry.Nodes[scanID]) || builder.qry.Nodes[scanID].BindingTags[0] != tag {
+		return nil, nil, nil, false
+	}
+	scan := builder.qry.Nodes[scanID]
+	key := builder.paginationOuterIdentity(scanID)
+	if key == nil {
+		return nil, nil, nil, false
+	}
+	var filters []*Expr
+	scanOnly := true
+	for outerID != scanID {
+		node := builder.qry.Nodes[outerID]
+		if node.Limit != nil || node.Offset != nil || node.NotCacheable {
+			return nil, nil, nil, false
+		}
+		if node.NodeType == plan.Node_FILTER && len(node.Children) == 1 {
+			filters = append(filters, node.FilterList...)
+			outerID = node.Children[0]
+			continue
+		}
+		if node.NodeType != plan.Node_JOIN || len(node.Children) != 2 || len(node.FilterList) != 0 || len(node.ProjectList) != 0 {
+			return nil, nil, nil, false
+		}
+		if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT {
+			return nil, nil, nil, false
+		}
+		chosen := -1
+		for child := range 2 {
+			if !slices.Contains(builder.enumerateTags(node.Children[child]), tag) || nodeNullExtendsChild(node, child) {
+				continue
+			}
+			switch node.JoinType {
+			case plan.Node_INNER:
+				chosen = child
+				scanOnly = false
+			case plan.Node_LEFT, plan.Node_RIGHT:
+				chosen = child
+			case plan.Node_SINGLE, plan.Node_MARK:
+				if child == 0 && !node.IsRightJoin {
+					chosen = child
+				}
+			}
+			break
+		}
+		if chosen < 0 {
+			return nil, nil, nil, false
+		}
+		outerID = node.Children[chosen]
+	}
+	outerTags := map[int32]bool{tag: true}
+	for _, list := range [][]*Expr{filters, scan.FilterList, scan.BlockFilterList} {
+		for _, filter := range list {
+			if !paginationExpressionSafeWithLiteralCasts(filter, true) || !containsOnlyTags(filter, outerTags) || hasCorrCol(filter) {
+				scanOnly = false
+			}
+		}
+	}
+	if !scanOnly {
+		filters = nil
+	}
+	return scan, key, filters, scanOnly
+}
+
+// A value domain is a DISTINCT tuple of the actual outer parameters. It handles
+// several source bindings and null-extended rows without inventing row IDs.
+// Repeating a parameter tuple is safe only when the copied input and subquery
+// are total and repeatable. The regular single-scan domain remains the cheap
+// path for the common case.
+func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []*Expr) bool {
+	for _, expr := range columns {
+		if expr.GetCorr() == nil || !function.SerialTypeSupported(types.T(expr.Typ.Id)) {
+			return false
+		}
+	}
+	seen := make(map[int32]bool)
+	seenTags := make(map[int32]bool)
+	var visit func(int32) bool
+	visit = func(id int32) bool {
+		if id < 0 || int(id) >= len(builder.qry.Nodes) || seen[id] || builder.qry.Nodes[id] == nil {
+			return false
+		}
+		seen[id] = true
+		node := builder.qry.Nodes[id]
+		for _, tag := range node.BindingTags {
+			if seenTags[tag] {
+				return false
+			}
+			seenTags[tag] = true
+		}
+		if node.Limit != nil || node.Offset != nil || node.RankOption != nil || node.NotCacheable ||
+			len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			if !correlatedSetScan(node) || len(node.ProjectList) != 0 {
+				return false
+			}
+		case plan.Node_FILTER:
+			if len(node.Children) != 1 || len(node.BindingTags) != 0 {
+				return false
+			}
+		case plan.Node_PROJECT:
+			if len(node.Children) != 1 || len(node.BindingTags) != 1 {
+				return false
+			}
+		case plan.Node_JOIN:
+			if len(node.Children) != 2 || len(node.BindingTags) != 0 || len(node.ProjectList) != 0 ||
+				(node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_LEFT && node.JoinType != plan.Node_RIGHT) {
+				return false
+			}
+		default:
+			return false
+		}
+		for _, list := range [][]*Expr{node.OnList, node.FilterList, node.BlockFilterList, node.ProjectList} {
+			for _, expr := range list {
+				if expr == nil || hasCorrCol(expr) || hasSubquery(expr) ||
+					!repeatableUnionExpr(expr) || !paginationExpressionSafeWithLiteralCasts(expr, true) {
+					return false
+				}
+			}
+		}
+		for _, child := range node.Children {
+			if !visit(child) {
+				return false
+			}
+		}
+		return true
+	}
+	return visit(root)
+}
+
+// copyCorrelatedSetInput is called only after correlatedSetValueDomainSafe.
+// Every copied binding has a fresh tag; no expression or snapshot is shared
+// with the original outer input.
+func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, tags map[int32]int32) int32 {
+	node := builder.qry.Nodes[id]
+	if node.NodeType == plan.Node_TABLE_SCAN {
+		copied := builder.copyScanForIndexPrefilter(ctx, node, node.FilterList)
+		tags[node.BindingTags[0]] = builder.qry.Nodes[copied].BindingTags[0]
+		return copied
+	}
+	copy := DeepCopyNode(node)
+	for i, child := range node.Children {
+		copy.Children[i] = builder.copyCorrelatedSetInput(child, ctx, tags)
+	}
+	for _, list := range [][]*Expr{copy.OnList, copy.FilterList, copy.BlockFilterList, copy.ProjectList} {
+		for _, expr := range list {
+			remapCorrelatedSetDomainExpr(expr, tags)
+		}
+	}
+	if len(node.BindingTags) != 0 {
+		old := node.BindingTags[0]
+		tag := builder.genNewBindTag()
+		copy.BindingTags[0] = tag
+		tags[old] = tag
+		if boundary, exists := builder.queryPublicationBoundary(node); exists {
+			builder.queryPublicationBoundaries[tag] = boundary
+		}
+	}
+	return builder.appendNode(copy, ctx)
+}
+
+func remapCorrelatedSetDomainExpr(expr *Expr, tags map[int32]int32) {
+	_ = visitPlanExprTree(expr, func(expr *Expr) error {
+		if col := expr.GetCol(); col != nil {
+			if tag, ok := tags[col.RelPos]; ok {
+				col.RelPos = tag
+			}
+		}
+		return nil
+	})
+}
+
+// After correlatedSetValueDomainSafe proves the input repeatable and total, a
+// DISTINCT domain only needs to know whether each parameter tuple has a
+// match. If all parameters come from one input, an inner join or a
+// null-rejected outer join can use a semijoin without materializing duplicates.
+func (builder *QueryBuilder) correlatedSetDomainSemiJoin(root int32, columns, domainFilters []*Expr) (int32, bool, []*Expr, bool) {
+	var filters []*Expr
+	for {
+		node := builder.qry.Nodes[root]
+		if node.NodeType != plan.Node_FILTER || len(node.Children) != 1 || len(node.BlockFilterList) != 0 ||
+			len(node.ProjectList) != 0 || len(node.OnList) != 0 {
+			break
+		}
+		filters = append(filters, node.FilterList...)
+		root = node.Children[0]
+	}
+	join := builder.qry.Nodes[root]
+	if join.NodeType != plan.Node_JOIN || join.IsRightJoin ||
+		len(join.Children) != 2 || len(join.BlockFilterList) != 0 {
+		return 0, false, nil, false
+	}
+	left, right := builder.enumerateTags(join.Children[0]), builder.enumerateTags(join.Children[1])
+	allLeft, allRight := true, true
+	for _, column := range columns {
+		corr := column.GetCorr()
+		if corr == nil {
+			return 0, false, nil, false
+		}
+		allLeft = allLeft && slices.Contains(left, corr.RelPos)
+		allRight = allRight && slices.Contains(right, corr.RelPos)
+	}
+	if allLeft == allRight {
+		return 0, false, nil, false
+	}
+	switch join.JoinType {
+	case plan.Node_INNER:
+	case plan.Node_LEFT:
+		if !allLeft {
+			return 0, false, nil, false
+		}
+	case plan.Node_RIGHT:
+		if !allRight {
+			return 0, false, nil, false
+		}
+		left, right = right, left
+	default:
+		return 0, false, nil, false
+	}
+	if join.JoinType != plan.Node_INNER {
+		publicationScope := builder.queryPublicationBoundaryBelow(root)
+		leftTags, rightTags := make(map[int32]bool, len(left)), make(map[int32]bool, len(right))
+		for _, tag := range left {
+			leftTags[tag] = true
+		}
+		for _, tag := range right {
+			rightTags[tag] = true
+		}
+		leftJoin := &plan.Node{JoinType: plan.Node_LEFT}
+		for _, list := range [][]*Expr{filters, join.FilterList, domainFilters} {
+			for _, filter := range list {
+				if repeatableUnionExpr(filter) && builder.rejectsNullExtendedRightSide(leftJoin, filter, leftTags, rightTags, false, publicationScope) {
+					return root, allRight, filters, true
+				}
+			}
+		}
+		return 0, false, nil, false
+	}
+	return root, allRight, filters, true
+}
+
+func (builder *QueryBuilder) copyCorrelatedSetValueDomain(root int32, ctx *BindContext, filters, columns []*Expr, key *Expr) (int32, *Expr, map[[2]int32]*Expr) {
+	tags := make(map[int32]int32)
+	joinID, swap, joinFilters, semi := builder.correlatedSetDomainSemiJoin(root, columns, filters)
+	input := root
+	if semi {
+		input = joinID
+	}
+	input = builder.copyCorrelatedSetInput(input, ctx, tags)
+	if semi {
+		join := builder.qry.Nodes[input]
+		if swap {
+			join.Children[0], join.Children[1] = join.Children[1], join.Children[0]
+		}
+		join.JoinType = plan.Node_SEMI
+		join.OnList = append(join.OnList, join.FilterList...)
+		join.FilterList = nil
+		joinFilters = append(joinFilters, filters...)
+		copied := DeepCopyExprList(joinFilters)
+		for _, filter := range copied {
+			remapCorrelatedSetDomainExpr(filter, tags)
+		}
+		join.OnList = append(join.OnList, copied...)
+		if len(join.OnList) == 0 {
+			join.OnList = []*Expr{DeepCopyExpr(constTrue)}
+		}
+		ReCalcNodeStats(input, builder, false, true, true)
+	} else if len(filters) != 0 {
+		copied := DeepCopyExprList(filters)
+		for _, filter := range copied {
+			remapCorrelatedSetDomainExpr(filter, tags)
+		}
+		input = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{input}, FilterList: copied}, ctx)
+	}
+	projects := make([]*Expr, 0, len(columns)+1)
+	domainKey := DeepCopyExpr(key)
+	_ = visitPlanExprTree(domainKey, func(expr *Expr) error {
+		if corr := expr.GetCorr(); corr != nil {
+			expr.Expr = &plan.Expr_Col{Col: &plan.ColRef{RelPos: tags[corr.RelPos], ColPos: corr.ColPos}}
+		}
+		return nil
+	})
+	projects = append(projects, domainKey)
+	tag := builder.genNewBindTag()
+	mapping := make(map[[2]int32]*Expr, len(columns))
+	keyRef := key.GetCorr()
+	for _, column := range columns {
+		corr := column.GetCorr()
+		ref := [2]int32{corr.RelPos, corr.ColPos}
+		if keyRef != nil && keyRef.RelPos == corr.RelPos && keyRef.ColPos == corr.ColPos {
+			mapping[ref] = GetColExpr(column.Typ, tag, 0)
+			continue
+		}
+		mapping[ref] = GetColExpr(column.Typ, tag, int32(len(projects)))
+		projects = append(projects, GetColExpr(column.Typ, tags[corr.RelPos], corr.ColPos))
+	}
+	input = builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{input}, BindingTags: []int32{tag}, ProjectList: projects}, ctx)
+	input = builder.appendDistinctNode(ctx, input)
+	return input, GetColExpr(domainKey.Typ, tag, 0), mapping
+}

@@ -221,6 +221,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op := hashjoin.NewArgument()
 		op.JoinType = t.JoinType
 		op.IsRightJoin = t.IsRightJoin
+		op.SingleDistinctKey = t.SingleDistinctKey
 		op.NonEqCond = t.NonEqCond
 		op.ResultCols = t.ResultCols
 		op.LeftTypes = t.LeftTypes
@@ -258,6 +259,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.JoinMapTag = t.JoinMapTag
 		op.JoinType = t.JoinType
 		op.MarkPos = t.MarkPos
+		op.SingleDistinctKey = t.SingleDistinctKey
 		op.SetInfo(&info)
 		return op
 
@@ -1377,6 +1379,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.RightTypes = right_types
 	arg.ResultCols = result
 	arg.NonEqCond = nonEqCond
+	if key := node.SingleJoinDistinctKey; key != nil {
+		arg.SingleDistinctKey = key.GetCol().ColPos + 1
+	}
 	arg.EqConds = constructJoinConditions(eqConds, proc)
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
@@ -1934,22 +1939,26 @@ func constructShuffleArgForGroup(bucketNum int32, node *plan.Node) *shuffle.Shuf
 	return arg
 }
 
-// cross-cn dispath  will send same batch to all register
 func constructDispatch(idx int, target []*Scope, source *Scope, node *plan.Node, left bool) *dispatch.Dispatch {
-	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
-	if node.Stats.HashmapStats.Shuffle {
-		arg.FuncId = dispatch.ShuffleToAllFunc
-		if node.Stats.HashmapStats.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Hybrid {
-			if left {
-				arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
-			} else {
-				arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
-			}
-		} else {
-			arg.ShuffleType = plan2.ShuffleToRegIndex
-		}
-		return arg
+	if !node.Stats.HashmapStats.Shuffle {
+		return constructBroadcastDispatch(idx, target, source)
 	}
+	_, arg := constructDispatchLocalAndRemote(idx, target, source)
+	arg.FuncId = dispatch.ShuffleToAllFunc
+	if node.Stats.HashmapStats.ShuffleTypeForMultiCN == plan.ShuffleTypeForMultiCN_Hybrid {
+		if left {
+			arg.ShuffleType = plan2.ShuffleToLocalMatchedReg
+		} else {
+			arg.ShuffleType = plan2.ShuffleToMultiMatchedReg
+		}
+	} else {
+		arg.ShuffleType = plan2.ShuffleToRegIndex
+	}
+	return arg
+}
+
+func constructBroadcastDispatch(idx int, target []*Scope, source *Scope) *dispatch.Dispatch {
+	hasRemote, arg := constructDispatchLocalAndRemote(idx, target, source)
 	if hasRemote {
 		arg.FuncId = dispatch.SendToAllFunc
 	} else {
@@ -2034,6 +2043,9 @@ func constructLoopJoin(node *plan.Node, leftTypes, rightTypes []types.Type, proc
 	arg.RightTypes = rightTypes
 	arg.NonEqCond = colexec.RewriteFilterExprList(node.OnList)
 	arg.JoinType = node.JoinType
+	if key := node.SingleJoinDistinctKey; key != nil {
+		arg.SingleDistinctKey = key.GetCol().ColPos + 1
+	}
 	for i := range node.SendMsgList {
 		if node.SendMsgList[i].MsgType == int32(message.MsgJoinMap) {
 			arg.JoinMapTag = node.SendMsgList[i].MsgTag
