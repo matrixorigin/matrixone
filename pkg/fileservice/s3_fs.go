@@ -508,8 +508,13 @@ func (s *S3FS) newReadCloser(ctx context.Context, filePath string) (io.ReadClose
 }
 
 func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
+	var path Path
+	stage := "exists"
 	defer func() {
 		if errors.Is(err, io.EOF) {
+			// The unparsed vector path can include credentials in its service arguments.
+			logutil.Error("S3FS.Write returned EOF", zap.String("path", path.File),
+				zap.String("stage", stage), storageErrorField("error", err))
 			panic("found EOF in Write")
 		}
 	}()
@@ -526,7 +531,7 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	}()
 
 	// check existence
-	path, err := ParsePathAtService(vector.FilePath, s.name)
+	path, err = ParsePathAtService(vector.FilePath, s.name)
 	if err != nil {
 		return err
 	}
@@ -541,6 +546,7 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 		return moerr.NewFileAlreadyExistsNoCtx(vector.FilePath)
 	}
 
+	stage = "write"
 	bytesWritten, err = s.write(ctx, vector)
 	return err
 }

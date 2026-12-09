@@ -259,10 +259,13 @@ func (a *AliyunSDK) Exists(
 		// No PUT has started. Only a definitive existence result supersedes
 		// the original EOF; a failed probe must not change the caller's policy.
 		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
-		_, probeErr := a.probeObjectMeta(probeCtx, key, false)
+		_, reason, probeErr := a.probeObjectMeta(probeCtx, key, false)
 		cancel()
 		if probeErr == nil || a.is404(probeErr) {
 			err = probeErr
+		} else {
+			logutil.Warn("Aliyun Exists recheck failed", zap.String("key", key), zap.String("reason", reason),
+				storageErrorField("error", err), storageErrorField("probe-error", probeErr))
 		}
 	}
 	if err != nil {
@@ -447,13 +450,24 @@ func (a *AliyunSDK) statObject(ctx context.Context, key string, retry func(error
 const (
 	aliyunWriteID         = "mo-write-id"
 	aliyunEOFProbeTimeout = 2 * time.Second
+	aliyunPutConfirmed    = "confirmed"
 )
 
 // Keep credential-provider throws from a supplemental HEAD inside the probe.
 // The original EOF still determines whether the caller may retry the write.
-func (a *AliyunSDK) probeObjectMeta(ctx context.Context, key string, detailed bool) (_ http.Header, err error) {
+func (a *AliyunSDK) probeObjectMeta(ctx context.Context, key string, detailed bool) (h http.Header, reason string, err error) {
+	// A credential callback can leave through throw before getObjectMeta returns.
+	reason = "head-signing-failed"
 	defer catch(&err)
-	return a.getObjectMeta(ctx, key, detailed)
+	h, err = a.getObjectMeta(ctx, key, detailed)
+	if err == nil {
+		return h, "", nil
+	}
+	var serviceErr oss.ServiceError
+	if errors.As(err, &serviceErr) && serviceErr.StatusCode == http.StatusNotFound {
+		return h, "head-not-found", err
+	}
+	return h, "head-failed", err
 }
 
 func (a *AliyunSDK) getObjectMeta(ctx context.Context, key string, detailed bool) (http.Header, error) {
@@ -493,24 +507,47 @@ func (b *aliyunPutBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (a *AliyunSDK) confirmPut(ctx context.Context, key, id string, size int64, body *aliyunPutBody) bool {
-	if ctx.Err() != nil || body.read.Load() != size || body.failed.Load() {
-		return false
+func (b *aliyunPutBody) confirmationFailure(ctx context.Context, size int64) string {
+	switch {
+	case ctx.Err() != nil:
+		return "context-done"
+	case b.read.Load() != size:
+		return "body-incomplete"
+	case b.failed.Load():
+		return "body-read-error"
+	default:
+		return ""
+	}
+}
+
+func (a *AliyunSDK) confirmPut(ctx context.Context, key, id string, size int64, body *aliyunPutBody) (reason string, probeErr error) {
+	if reason := body.confirmationFailure(ctx, size); reason != "" {
+		return reason, ctx.Err()
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
 	defer cancel()
-	h, err := a.probeObjectMeta(ctx, key, true)
-	if err != nil || h.Get("X-Oss-Meta-"+aliyunWriteID) != id || h.Get(oss.HTTPHeaderContentLength) != strconv.FormatInt(size, 10) {
-		return false
+	h, reason, err := a.probeObjectMeta(ctx, key, true)
+	if err != nil {
+		return reason, err
+	}
+	if h.Get("X-Oss-Meta-"+aliyunWriteID) != id {
+		return "write-id-mismatch", nil
+	}
+	if h.Get(oss.HTTPHeaderContentLength) != strconv.FormatInt(size, 10) {
+		return "length-mismatch", nil
 	}
 	serverCRC, err := strconv.ParseUint(h.Get(oss.HTTPHeaderOssCRC64), 10, 64)
 	if err != nil {
-		return false
+		return "crc-missing-or-invalid", nil
 	}
-	if !body.matchesCRC(ctx, size, serverCRC) {
-		return false
+	matches := body.matchesCRC(ctx, size, serverCRC)
+	if reason := body.confirmationFailure(ctx, size); reason != "" {
+		return reason, ctx.Err()
 	}
-	return ctx.Err() == nil && body.read.Load() == size && !body.failed.Load()
+	if !matches {
+		return "crc-mismatch", nil
+	}
+	return aliyunPutConfirmed, nil
 }
 
 func (b *aliyunPutBody) matchesCRC(ctx context.Context, size int64, want uint64) bool {
@@ -597,9 +634,15 @@ func (a *AliyunSDK) putObject(
 		opts...,
 	)
 	if errors.Is(err, io.EOF) {
-		confirmed := writeID != "" && a.confirmPut(ctx, key, writeID, *sizeHint, body)
-		logutil.Warn("Aliyun PUT returned EOF", zap.String("write-id", writeID),
-			zap.Int64("bytes-read", body.read.Load()), zap.Bool("confirmed", confirmed))
+		reason := "ineligible-source"
+		var probeErr error
+		if writeID != "" {
+			reason, probeErr = a.confirmPut(ctx, key, writeID, *sizeHint, body)
+		}
+		confirmed := reason == aliyunPutConfirmed
+		logutil.Warn("Aliyun PUT returned EOF", zap.String("key", key), zap.String("write-id", writeID),
+			zap.Int64p("size", sizeHint), zap.Int64("bytes-read", body.read.Load()), zap.Bool("confirmed", confirmed),
+			zap.String("reason", reason), storageErrorField("error", err), storageErrorField("probe-error", probeErr))
 		if confirmed {
 			err = nil
 		}
