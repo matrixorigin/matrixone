@@ -17,3 +17,6 @@ create table fn(id int primary key, k int, v int);
 insert into fn values (1,1,10),(2,1,null),(3,1,12),(4,3,13);
 select count(fn.v) as n from c left join fn on c.k=fn.k;
 drop database left_join_count_rewrite;
+-- Teardown postcondition, asserted in-case: a failed teardown must fail this
+-- run itself, so the entry-time DROP IF EXISTS of a later run can never mask it.
+select count(*) as residue from mo_catalog.mo_database where datname = 'left_join_count_rewrite';

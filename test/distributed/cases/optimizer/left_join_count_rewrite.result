@@ -17,3 +17,6 @@ select count(fn.v) as n from c left join fn on c.k=fn.k;
 ➤ n[-5,64,0]  𝄀
 3
 drop database left_join_count_rewrite;
+select count(*) as residue from mo_catalog.mo_database where datname = 'left_join_count_rewrite';
+➤ residue[-5,64,0]  𝄀
+0

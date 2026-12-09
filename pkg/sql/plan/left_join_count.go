@@ -46,10 +46,13 @@ func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 	}
 	agg := root
 	if root.NodeType == plan.Node_PROJECT {
+		agg = nodeAt(root.Children[0])
+		if agg == nil || agg.NodeType != plan.Node_AGG {
+			return false
+		}
 		if !leftJoinCountPlainProject(root) {
 			return false
 		}
-		agg = nodeAt(root.Children[0])
 	}
 	if agg == nil || agg.NodeType != plan.Node_AGG || len(agg.Children) != 1 ||
 		len(agg.BindingTags) != 2 || len(agg.GroupBy) != 0 || len(agg.GroupingFlag) != 0 ||
