@@ -46,7 +46,18 @@ type SimpleCAllocator struct {
 	updating        atomic.Bool
 	// currentInuse mirrors allocator in-use bytes and feeds absoluteInuseGauge.
 	currentInuse atomic.Int64
+
+	// freedSinceTrim counts bytes freed since the last trim. Only the update
+	// callback touches it, so frees pay nothing for trimming.
+	freedSinceTrim uint64
+	trim           func()
 }
+
+// trimFreedBytes is how many bytes must be freed before the update callback
+// asks the native allocator to return its free pages. glibc keeps freed pages
+// in its arenas; the OS then reports them as used, and execution admission,
+// which samples available memory, rejects work for memory that is idle.
+const trimFreedBytes = 64 << 20
 
 func NewSimpleCAllocator(
 	allocateBytesCounter prometheus.Counter,
@@ -65,6 +76,7 @@ func NewSimpleCAllocator(
 		inuseBytes:             NewShardedCounter[int64, atomic.Int64](runtime.GOMAXPROCS(0)),
 		allocateObjects:        NewShardedCounter[uint64, atomic.Uint64](runtime.GOMAXPROCS(0)),
 		inuseObjects:           NewShardedCounter[int64, atomic.Int64](runtime.GOMAXPROCS(0)),
+		trim:                   nativeTrim,
 	}
 }
 
@@ -195,20 +207,20 @@ func (sca *SimpleCAllocator) triggerUpdate() {
 	const simpleCAllocatorUpdateWindow = time.Second
 	if sca.updating.CompareAndSwap(false, true) {
 		time.AfterFunc(simpleCAllocatorUpdateWindow, func() {
+			var allocated uint64
+			sca.allocateBytes.Each(func(v *atomic.Uint64) {
+				allocated += v.Swap(0)
+			})
 			if sca.allocateBytesCounter != nil {
-				var n uint64
-				sca.allocateBytes.Each(func(v *atomic.Uint64) {
-					n += v.Swap(0)
-				})
-				sca.allocateBytesCounter.Add(float64(n))
+				sca.allocateBytesCounter.Add(float64(allocated))
 			}
 
+			var inuseDelta int64
+			sca.inuseBytes.Each(func(v *atomic.Int64) {
+				inuseDelta += v.Swap(0)
+			})
 			if sca.inuseBytesGauge != nil {
-				var n int64
-				sca.inuseBytes.Each(func(v *atomic.Int64) {
-					n += v.Swap(0)
-				})
-				sca.inuseBytesGauge.Add(float64(n))
+				sca.inuseBytesGauge.Add(float64(inuseDelta))
 			}
 
 			if sca.allocateObjectsCounter != nil {
@@ -225,6 +237,15 @@ func (sca *SimpleCAllocator) triggerUpdate() {
 					n += v.Swap(0)
 				})
 				sca.inuseObjectsGauge.Add(float64(n))
+			}
+
+			// In-use bytes change by what was allocated minus what was freed.
+			if freed := int64(allocated) - inuseDelta; freed > 0 {
+				sca.freedSinceTrim += uint64(freed)
+			}
+			if sca.freedSinceTrim >= trimFreedBytes {
+				sca.freedSinceTrim = 0
+				sca.trim()
 			}
 
 			// absolute off-heap in-use across all mpools sharing this allocator

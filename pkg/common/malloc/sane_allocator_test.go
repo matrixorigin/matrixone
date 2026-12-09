@@ -18,7 +18,9 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -318,4 +320,42 @@ func makeRepeatedByteSlice(size int, value byte) []byte {
 		slice[i] = value
 	}
 	return slice
+}
+
+func TestSimpleCAllocatorTrimsAfterFreeing(t *testing.T) {
+	allocator := newTestSimpleCAllocator()
+	var trims atomic.Int32
+	allocator.trim = func() { trims.Add(1) }
+	waitIdle := func() {
+		require.Eventually(t, func() bool {
+			return !allocator.updating.Load()
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	const size = 1 << 20
+	slices := make([][]byte, trimFreedBytes/size)
+	for i := range slices {
+		var err error
+		slices[i], err = allocator.Malloc(size)
+		require.NoError(t, err)
+	}
+	waitIdle()
+
+	// Allocating, and freeing less than the threshold, does not trim.
+	for _, slice := range slices[1:] {
+		allocator.Deallocate(slice, size)
+	}
+	waitIdle()
+	require.Zero(t, trims.Load())
+
+	// The free that reaches the threshold trims once, and starts a new count.
+	allocator.Deallocate(slices[0], size)
+	require.Eventually(t, func() bool {
+		return trims.Load() == 1
+	}, 10*time.Second, 10*time.Millisecond)
+	waitIdle()
+	require.Zero(t, allocator.freedSinceTrim)
+	require.Zero(t, allocator.currentInuse.Load())
+
+	nativeTrim()
 }

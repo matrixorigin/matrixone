@@ -30,11 +30,19 @@ static void *mo_native_malloc(size_t n) { return je_malloc(n); }
 static void *mo_native_calloc(size_t n) { return je_calloc(n, 1); }
 static void *mo_native_realloc(void *p, size_t n) { return je_realloc(p, n); }
 static void mo_native_free(void *p) { je_free(p); }
+// jemalloc returns dirty pages itself, by decay.
+static int mo_native_trim(void) { return 0; }
 #else
 static void *mo_native_malloc(size_t n) { return malloc(n); }
 static void *mo_native_calloc(size_t n) { return calloc(n, 1); }
 static void *mo_native_realloc(void *p, size_t n) { return realloc(p, n); }
 static void mo_native_free(void *p) { free(p); }
+#if defined(__GLIBC__)
+#include <malloc.h>
+static int mo_native_trim(void) { return malloc_trim(0); }
+#else
+static int mo_native_trim(void) { return 0; }
+#endif
 #endif
 */
 import "C"
@@ -57,6 +65,10 @@ func nativeRealloc(ptr unsafe.Pointer, size uint64) unsafe.Pointer {
 }
 
 func nativeFree(ptr unsafe.Pointer) { C.mo_native_free(ptr) }
+
+// nativeTrim returns free pages the native allocator keeps to the OS. Only
+// glibc keeps them indefinitely; elsewhere it does nothing.
+func nativeTrim() { C.mo_native_trim() }
 
 type CAllocator struct {
 	deallocatorPool *ClosureDeallocatorPool[cDeallocatorArgs]
