@@ -6511,13 +6511,6 @@ func (v *Vector) checkPool(mp *mpool.MPool) error {
 	return nil
 }
 
-// mustCheckMP is checkMP for calls that cannot return an error.
-func (v *Vector) mustCheckMP(mp *mpool.MPool) {
-	if err := v.checkMP(mp); err != nil {
-		panic(err)
-	}
-}
-
 // mustCheckPool is checkPool for calls that cannot return an error.
 func (v *Vector) mustCheckPool(mp *mpool.MPool) {
 	if err := v.checkPool(mp); err != nil {
