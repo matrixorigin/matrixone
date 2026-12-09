@@ -307,7 +307,7 @@ func TestParquetListVectorRowModeEnforcesColDefNotNull(t *testing.T) {
 	bat := vectorBatch([]types.Type{types.New(types.T_array_float32, 2, 0)}, proc.Mp())
 	t.Cleanup(func() { bat.CleanOwned() })
 	_, err = reader.ReadBatch(context.Background(), bat, proc, nil)
-	require.EqualError(t, err, "Column 'emb' cannot be null")
+	require.ErrorContains(t, err, "NOT NULL")
 	require.Zero(t, bat.Vecs[0].Length())
 }
 

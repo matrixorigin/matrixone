@@ -124,6 +124,21 @@ select * from t7;
 1  ¦  Alice  ¦  [85, 90, 78]  ¦  {"city": "Beijing", "zip": "100000"}  ¦  {"key1": "value1", "key2": "value2"}  𝄀
 2  ¦  Bob  ¦  [92, 88]  ¦  {"city": "Shanghai", "zip": "200000"}  ¦  {"a": "b"}  𝄀
 3  ¦  Charlie  ¦  [76, 85, 90, 95]  ¦  {"city": "Guangzhou", "zip": "510000"}  ¦  {"m": "n", "x": "y", "z": "w"}
+create table pq_optional_list(id int, col_vec_f32 vecf32(3));
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+➤ id[4,32,0]  ¦  col_vec_f32[12,3,0]  𝄀
+1  ¦  [1, 2, 3]  𝄀
+2  ¦  [4.5, 5.5, 6.5]
+drop table pq_optional_list;
+create table pq_optional_list(id int primary key, col_vec_f32 vecf32(3) not null);
+insert into pq_optional_list values(-1, '[7,8,9]');
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+load LIST(optional) to VECF32 NULL is not yet implemented
+select id, col_vec_f32 from pq_optional_list order by id;
+➤ id[4,32,0]  ¦  col_vec_f32[12,3,0]  𝄀
+-1  ¦  [7, 8, 9]
+drop table pq_optional_list;
 create table pq_nested_char(id int, address char(4));
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table pq_nested_char;
 internal error: Src length 36 is larger than Dest length 4

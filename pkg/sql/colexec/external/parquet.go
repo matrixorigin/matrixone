@@ -3633,7 +3633,7 @@ func processParquetListValuesToArrayEnc[T types.ArrayElement](
 				return rollback(moerr.NewInvalidInput(ctx, "malformed parquet list page: NULL row has repeated values"))
 			}
 			if !mp.dstNull {
-				return rollback(mp.nullViolation(ctx))
+				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
 			}
 			rowNull = true
 			continue
