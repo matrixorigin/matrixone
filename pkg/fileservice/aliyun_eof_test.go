@@ -36,6 +36,7 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/aliyun/credentials-go/credentials"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -247,22 +248,23 @@ func TestAliyunEOFWriteRetry(t *testing.T) {
 	size := int64(len(payload))
 
 	for _, tc := range []struct {
-		name       string
-		retry      bool
-		eofMessage string
+		name          string
+		priorFailures int
+		eofMessage    string
 	}{
 		{name: "ordinary success"},
-		{name: "ordinary retry succeeds", retry: true},
-		{name: "wrapped EOF stops retries", retry: true, eofMessage: "connection reset by peer"},
+		{name: "ordinary retry succeeds", priorFailures: 1},
+		{name: "wrapped EOF stops retries", priorFailures: 1, eofMessage: "connection reset by peer"},
+		{name: "wrapped EOF on third PUT stops retries", priorFailures: 2, eofMessage: "connection reset by peer"},
 		{name: "EOF survives size mismatch text", eofMessage: "size does not match"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var firstID string
+			var previousID string
 			var putReplyErr error
 			var steps []aliyunEOFStep
-			if tc.retry {
+			for range tc.priorFailures {
 				steps = append(steps, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
-					firstID = readAliyunEOFObject(t, r, payload).id
+					previousID = readAliyunEOFObject(t, r, payload).id
 					// An incomplete OSS error response surfaces as io.ErrUnexpectedEOF.
 					w.Header().Set("Content-Length", "20")
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -271,8 +273,8 @@ func TestAliyunEOFWriteRetry(t *testing.T) {
 			}
 			steps = append(steps, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
 				object := readAliyunEOFObject(t, r, payload)
-				if tc.retry && object.id == firstID {
-					t.Error("the retry reused the first PUT's write ID")
+				if tc.priorFailures > 0 && object.id == previousID {
+					t.Error("the retry reused the previous PUT's write ID")
 				}
 				if tc.eofMessage != "" {
 					dropAliyunEOFReply(t, w)
@@ -281,7 +283,7 @@ func TestAliyunEOFWriteRetry(t *testing.T) {
 				w.Header().Set(aliyunEOFCRCHeader, object.crc)
 				w.WriteHeader(http.StatusOK)
 			}})
-			if tc.eofMessage != "" {
+			if tc.eofMessage != "" && tc.priorFailures == 0 {
 				steps = append(steps, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
 					aliyunEOFNotFound(w)
 				}})
@@ -306,6 +308,108 @@ func TestAliyunEOFWriteRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAliyunEOFWriteDoesNotConfirmAfterRetry(t *testing.T) {
+	ctx := aliyunEOFContext(t)
+	payload := []byte("same bytes on both PUTs")
+	size := int64(len(payload))
+	cancelFirstRequest := make(chan context.CancelFunc, 1)
+	releaseFirstCommit := make(chan struct{})
+	firstCommitDone := make(chan struct{})
+	var firstObject, published atomic.Pointer[aliyunEOFObject]
+	var physicalPUTs, confirmationHEADs atomic.Int32
+	var timedOut, sentPUT bool
+	var lostReply error
+
+	sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+		return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPut && !sentPUT {
+				sentPUT = true
+				requestCtx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				cancelFirstRequest <- cancel
+				resp, err := next.RoundTrip(r.Clone(requestCtx))
+				if errors.Is(err, context.Canceled) && r.Context().Err() == nil {
+					// The server has the full body. Surface a retryable transport
+					// timeout while leaving the caller and pending commit live.
+					timedOut = true
+					return nil, aliyunRetryTimeoutError{}
+				}
+				return resp, err
+			}
+			resp, err := next.RoundTrip(r)
+			if r.Method == http.MethodPut && errors.Is(err, io.EOF) {
+				lostReply = fmt.Errorf("second PUT response lost: %w", err)
+				return resp, lostReply
+			}
+			return resp, err
+		})
+	},
+		aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+			physicalPUTs.Add(1)
+			object := readAliyunEOFObject(t, r, payload)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("holding the first PUT reply: %v", err)
+				return
+			}
+			firstObject.Store(&object)
+			go func() {
+				defer close(firstCommitDone)
+				defer conn.Close()
+				select {
+				case <-releaseFirstCommit:
+					published.Store(&object)
+				case <-t.Context().Done():
+				}
+			}()
+			t.Cleanup(func() { <-firstCommitDone })
+			select {
+			case cancel := <-cancelFirstRequest:
+				cancel()
+			case <-ctx.Done():
+				t.Error("the first PUT did not receive a transport cancellation")
+			}
+		}},
+		aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+			physicalPUTs.Add(1)
+			if published.Load() != nil {
+				t.Error("the first PUT published before the second PUT")
+			}
+			object := readAliyunEOFObject(t, r, payload)
+			published.Store(&object)
+			dropAliyunEOFReply(t, w)
+		}},
+		aliyunEOFStep{aliyunEOFOptionalHEAD, func(w http.ResponseWriter, _ *http.Request) {
+			confirmationHEADs.Add(1)
+			published.Load().setHeaders(w.Header())
+			w.WriteHeader(http.StatusOK)
+		}},
+	)
+
+	err := sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+	require.True(t, timedOut, "the first PUT did not time out with a live caller")
+	require.NoError(t, ctx.Err())
+	first, second := firstObject.Load(), published.Load()
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.NotEqual(t, first.id, second.id)
+	require.Equal(t, first.crc, second.crc)
+	require.Equal(t, first.size, second.size)
+	close(releaseFirstCommit)
+	select {
+	case <-firstCommitDone:
+	case <-ctx.Done():
+		t.Fatal("the pending first PUT did not publish")
+	}
+	require.Equal(t, first.id, published.Load().id)
+	t.Logf("physical PUTs=%d confirmation HEADs=%d success=%t original EOF=%t late first PUT replaced the second generation",
+		physicalPUTs.Load(), confirmationHEADs.Load(), err == nil, lostReply != nil && errors.Is(err, lostReply))
+	require.Equal(t, int32(2), physicalPUTs.Load())
+	require.ErrorIs(t, lostReply, io.EOF)
+	assert.ErrorIs(t, err, lostReply)
+	assert.Zero(t, confirmationHEADs.Load())
 }
 
 func TestAliyunEOFSmallLocalSizeError(t *testing.T) {
@@ -347,7 +451,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 			source := io.LimitReader(bytes.NewReader(payload), size)
 			if tc.size != nil {
 				// Use the single-PUT path that Write takes for large opaque streams.
-				require.ErrorIs(t, sdk.putObject(ctx, aliyunEOFKey, source, tc.size, nil), io.EOF)
+				require.ErrorIs(t, sdk.putObject(ctx, aliyunEOFKey, source, tc.size, nil, 1), io.EOF)
 			} else {
 				require.ErrorIs(t, sdk.Write(ctx, aliyunEOFKey, source, nil, nil), io.EOF)
 			}
@@ -371,7 +475,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 			Reader:  io.LimitReader(bytes.NewReader(payload), size),
 			entries: []IOEntry{{Data: payload, Size: size}},
 		}
-		require.ErrorIs(t, sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, source, &size, nil), io.EOF)
+		require.ErrorIs(t, sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, source, &size, nil, 1), io.EOF)
 	})
 
 	t.Run("incomplete source", func(t *testing.T) {
@@ -404,7 +508,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 		}})
 
 		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
-		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil)
+		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil, 1)
 		require.ErrorIs(t, err, io.EOF)
 		require.Zero(t, reads.Load())
 	})
@@ -442,7 +546,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 		)
 
 		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
-		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil)
+		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil, 1)
 		require.ErrorIs(t, err, io.EOF)
 	})
 }

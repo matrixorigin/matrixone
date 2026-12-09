@@ -293,11 +293,13 @@ func (a *AliyunSDK) Write(
 			wrapSizeMismatchErr(&err)
 			return err
 		}
+		attempt := 0
 		_, err = DoWithRetryContext(ctx, "write", func() (int, error) {
-			return 0, a.putObject(ctx, key, bytes.NewReader(data), sizeHint, expire)
+			attempt++
+			return 0, a.putObject(ctx, key, bytes.NewReader(data), sizeHint, expire, attempt)
 		}, maxRetryAttemps, isRetryableAliyunNonEOF)
 	} else {
-		err = a.putObject(ctx, key, r, sizeHint, expire)
+		err = a.putObject(ctx, key, r, sizeHint, expire, 1)
 	}
 	// Preserve the original ambiguous PUT error for the S3FS EOF guard.
 	if !errors.Is(err, io.EOF) {
@@ -588,6 +590,7 @@ func (a *AliyunSDK) putObject(
 	r io.Reader,
 	sizeHint *int64,
 	expire *time.Time,
+	attempt int,
 ) (err error) {
 	defer catch(&err)
 	ctx, task := gotrace.NewTask(ctx, "AliyunSDK.putObject")
@@ -636,13 +639,18 @@ func (a *AliyunSDK) putObject(
 	if errors.Is(err, io.EOF) {
 		reason := "ineligible-source"
 		var probeErr error
-		if writeID != "" {
+		if attempt > 1 {
+			// HEAD can verify this PUT, but an earlier attempt can still publish
+			// after the caller reuses the key. Preserve the current PUT's EOF.
+			reason = "prior-put-attempt"
+		} else if writeID != "" {
 			reason, probeErr = a.confirmPut(ctx, key, writeID, *sizeHint, body)
 		}
 		confirmed := reason == aliyunPutConfirmed
 		logutil.Warn("Aliyun PUT returned EOF", zap.String("key", key), zap.String("write-id", writeID),
 			zap.Int64p("size", sizeHint), zap.Int64("bytes-read", body.read.Load()), zap.Bool("confirmed", confirmed),
-			zap.String("reason", reason), storageErrorField("error", err), storageErrorField("probe-error", probeErr))
+			zap.Int("attempt", attempt), zap.String("reason", reason),
+			storageErrorField("error", err), storageErrorField("probe-error", probeErr))
 		if confirmed {
 			err = nil
 		}
