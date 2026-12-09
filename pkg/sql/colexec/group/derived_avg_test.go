@@ -134,12 +134,12 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			checkGroupDerivesAggregates(t, tc.query, tc.run)
+			checkGroupDerivesAggregates(t, tc.query, tc.run, tc.name == "avgs")
 		})
 	}
 }
 
-func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpression, runs int) {
+func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpression, runs int, fullSizeSpill bool) {
 	asIs := append(append([]aggexec.AggFuncExecExpression{}, query...), countDistinctAgg(0))
 	require.True(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Derived())
 	require.Len(t, aggexec.PlanGroupAggregates(query, colexec.RepeatableExpression).Run, runs)
@@ -149,7 +149,17 @@ func checkGroupDerivesAggregates(t *testing.T, query []aggexec.AggFuncExecExpres
 	// the operator that outputs the groups.
 	for _, grouped := range []string{"no", "yes", "spill"} {
 		for _, stages := range []int{1, 2} {
-			for _, rows := range []int{0, 1, 5000} {
+			rowCounts := []int{0, 1, 5000}
+			if grouped == "spill" {
+				// Hundreds of near-unique groups already force repeated spills
+				// with SpillMem=8. Keep one full-size two-stage control without
+				// paying that cost for every aggregate shape.
+				rowCounts = []int{0, 1, 512}
+				if fullSizeSpill && stages == 2 {
+					rowCounts = append(rowCounts, 5000)
+				}
+			}
+			for _, rows := range rowCounts {
 				t.Run(fmt.Sprintf("grouped=%s/stages=%d/rows=%d", grouped, stages, rows), func(t *testing.T) {
 					proc := testutil.NewProcess(t)
 					var groupBy []*plan.Expr

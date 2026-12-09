@@ -19,7 +19,3 @@ type FuncDeallocator func()
 func (f FuncDeallocator) Deallocate() {
 	f()
 }
-
-func (FuncDeallocator) As(target Trait) bool {
-	return false
-}
