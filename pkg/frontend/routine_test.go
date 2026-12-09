@@ -3023,3 +3023,25 @@ func TestMigrateConnectionFromRejectsForeignConns(t *testing.T) {
 	resp := &query.MigrateConnFromResponse{}
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 }
+
+func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	t.Cleanup(ses.Close)
+	current := &PrepareStmt{Name: "current", Sql: "select cast(0x41 as decimal(6,4))", rewritePolicyCaptured: true}
+	legacy := &PrepareStmt{Name: "historical", Sql: current.Sql, rewritePolicyCaptured: true, legacyRadixBinding: true}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), current.Name, current))
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), legacy.Name, legacy))
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	err := rt.migrateConnectionFrom(&query.MigrateConnFromResponse{})
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
+	retained, err := ses.getPrepareStmtAllowInvalidated(t.Context(), legacy.Name)
+	require.NoError(t, err)
+	require.Same(t, legacy, retained, "rejected migration must not discard the live handle")
+	require.True(t, ses.RemovePrepareStmt(legacy.Name))
+	resp := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.Len(t, resp.PrepareStmts, 1)
+	require.Equal(t, current.Name, resp.PrepareStmts[0].Name)
+}
