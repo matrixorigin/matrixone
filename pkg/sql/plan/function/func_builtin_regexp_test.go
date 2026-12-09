@@ -2068,6 +2068,49 @@ func findRegexpCacheHashCollision(t *testing.T, cache map[regexpCacheKey]*regexp
 	return ""
 }
 
+type likeSubjectReader struct {
+	vector.FunctionParameterWrapper[types.Varlena]
+	reads int
+}
+
+func (r *likeSubjectReader) GetStrValue(row uint64) ([]byte, bool) {
+	r.reads++
+	return r.FunctionParameterWrapper.GetStrValue(row)
+}
+
+func Test_BuiltIn_LikeRepeatedPercentSkipsSubject(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	strType := types.T_varchar.ToType()
+	subjects := vector.NewVec(strType, proc.Mp())
+	defer subjects.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytesList(subjects, [][]byte{nil, []byte("é中\n"), nil}, []bool{false, false, true}, proc.Mp()))
+
+	for _, pattern := range []string{"%%", "%%%"} {
+		t.Run(pattern, func(t *testing.T) {
+			length := subjects.Length()
+			pat, err := vector.NewConstBytes(strType, []byte(pattern), length, proc.Mp())
+			require.NoError(t, err)
+			defer pat.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(length))
+			reader := &likeSubjectReader{FunctionParameterWrapper: vector.GenerateFunctionStrParameter(subjects)}
+
+			handled, err := optimizeRuleForLike(proc.Ctx, reader, vector.GenerateFunctionStrParameter(pat), vector.MustFunctionResult[bool](result), length, likeFoldGeneralCI)
+			require.NoError(t, err)
+			require.True(t, handled, "all-percent pattern must use the vector fast path")
+			require.Zero(t, reader.reads, "match-all must skip the subject bytes")
+			require.Equal(t, length, result.ResultLength())
+			values := result.GetResultVector()
+			require.True(t, vector.GetFixedAtNoTypeCheck[bool](values, 0))
+			require.True(t, vector.GetFixedAtNoTypeCheck[bool](values, 1))
+			require.False(t, values.IsNull(0))
+			require.False(t, values.IsNull(1))
+			require.True(t, values.IsNull(2))
+		})
+	}
+}
+
 func Test_BuiltIn_LikeUTF8Underscore(t *testing.T) {
 	proc := testutil.NewProcess(t)
 

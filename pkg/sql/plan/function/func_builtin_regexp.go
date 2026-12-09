@@ -978,6 +978,20 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		rs.GetResultVector().GetNulls().AddRange(0, uint64(length))
 		return true, nil
 	}
+	// This fast path uses the default escape. A nonempty raw pattern made
+	// entirely of percent wildcards matches every non-NULL subject.
+	if len(pat) != 0 && len(bytes.TrimLeft(pat, "%")) == 0 {
+		subjects := p1.GetSourceVector()
+		for i := uint64(0); i < uint64(length); i++ {
+			if likeBatchCanceled(ctx, i) {
+				return true, ctx.Err()
+			}
+			if err := rs.Append(true, subjects.IsNull(i)); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
 	pat = likeFoldValue(fold, pat)
 	specialFnForV := likeRowFolder(fold)
 
@@ -996,20 +1010,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.1: anything matches %
-	if n == 1 && pat[0] == '%' {
-		for i := uint64(0); i < uint64(length); i++ {
-			if likeBatchCanceled(ctx, i) {
-				return true, ctx.Err()
-			}
-			_, null1 := p1.GetStrValue(i)
-			if err := rs.Append(true, null1); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	// opt rule #2.2: single char matches _
+	// opt rule #2.1: single char matches _
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -1024,7 +1025,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.3: single char, no wild card, so it is a simple compare eq.
+	// opt rule #2.2: single char, no wild card, so it is a simple compare eq.
 	if n == 1 && pat[0] != '_' && pat[0] != '%' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
