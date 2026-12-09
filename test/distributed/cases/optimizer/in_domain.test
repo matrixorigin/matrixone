@@ -90,16 +90,16 @@ explain select a from t1 where a in (1,2,3,4) and a not in (2, null);
 -- (the explain has no `cast(... AS BIGINT) !=` clauses after the rewrite).
 create table t3 (
   code varchar(255) not null,
-  id   bigint not null auto_increment,
+  id   bigint not null,
   bveh varchar(32),
   primary key (code, id)
 );
-insert into t3 (code, bveh) values
-  ('4999999010','OTHER'),
-  ('5001010000','TFUA1000'),
-  ('5001020000','TFUA1000'),
-  ('6401010000','TFUA1000'),
-  ('7001010000','OTHER');
+insert into t3 (code, id, bveh) values
+  ('4999999010',1,'OTHER'),
+  ('5001010000',2,'TFUA1000'),
+  ('5001020000',3,'TFUA1000'),
+  ('6401010000',4,'TFUA1000'),
+  ('7001010000',5,'OTHER');
 select code, bveh from t3
 where code in ('4999999010','5001010000','5001020000','6401010000')
   and ((code in (5001010000, 5001020000, 6401010000) and bveh = 'TFUA1000')
