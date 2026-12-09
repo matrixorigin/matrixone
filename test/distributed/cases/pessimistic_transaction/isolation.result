@@ -534,7 +534,7 @@ select * from t1;
 a    b
 1    1
 update t1 set a=null where b=1;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select * from t1;
 a    b
 1    1
