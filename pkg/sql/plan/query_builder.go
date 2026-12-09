@@ -4595,6 +4595,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4632,7 +4633,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		colRefCnt := make(map[[2]int32]int)
 		builder.countColRefs(rootID, colRefCnt)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		if builder.removeDerivedDistinctBelowScalarMinMax(rootID, i) {
+		if builder.rewriteDerivedScalarExtrema(rootID, i) {
 			clear(colRefCnt)
 			builder.countColRefs(rootID, colRefCnt)
 			rootID, _ = builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
