@@ -40,9 +40,9 @@ select * from t order by id;
 2  ¦  0.100097656  ¦  0.099975586  ¦  0.1015625  ¦  0.5  ¦  [0.1015625, 0.203125, 0.3125, 0.40625]  ¦  [0.5, 1, 1.3333334, 2]  𝄀
 3  ¦  null  ¦  65504.0  ¦  -448.0  ¦  -6.0  ¦  null  ¦  [6, -6, 0, 0.5]
 insert into t (id, h, w) values (4, null, '[1,2,3,4]');
-constraint violation: Column 'h' cannot be null
+Column 'h' cannot be null
 insert into t (id, w) values (4, null);
-constraint violation: Column 'w' cannot be null
+Column 'w' cannot be null
 insert into t (id, e, w) values (4, 1000, '[1,2,3,4]');
 Data truncation: data out of range: data type FLOAT8, value 1000
 insert into t (id, v, w) values (4, '[1,2,3]', '[1,2,3,4]');
