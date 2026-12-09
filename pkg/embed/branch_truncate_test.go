@@ -33,12 +33,16 @@ import (
 )
 
 func TestDataBranchAfterTableClear(t *testing.T) {
-	RunSingleCNBaseClusterTests(t, func(c Cluster) {
-		testDataBranchAfterTableClear(t, c)
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
+	c, err := NewCluster(WithTesting(), WithPreStart(adjustBasicClusterService))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if assert.NoError(t, c.Close()) {
+			assert.NoError(t, os.RemoveAll(c.(*cluster).options.dataPath))
+		}
 	})
-}
-
-func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
+	require.NoError(t, c.Start())
 	cn, err := c.GetCNService(0)
 	require.NoError(t, err)
 	port := cn.GetServiceConfig().CN.Frontend.Port
@@ -47,13 +51,6 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
-	assertCleanup := func(query string) (sql.Result, error) {
-		t.Helper()
-		result, err := db.Exec(query)
-		// A cleanup failure must fail the test so the shared fixture is discarded.
-		assert.NoError(t, err, query)
-		return result, err
-	}
 
 	// The full statement matrices in merge_issue_32003.sql and
 	// branch_rebuild_lifecycle.sql run in distributed BVT.
@@ -232,18 +229,18 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("bounded_delete_conflicts_with_insert", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_insert_conflict")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_insert_conflict") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_insert_conflict") })
 		exec("use branch_clear_insert_conflict")
 		exec("create table dst (k int primary key, v varchar(10))")
 		exec("insert into dst values (1,'fork')")
 		exec("data branch create table src from dst")
 		exec("insert into src values (4,'old')")
 		exec("create snapshot clear_insert_lo for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_insert_lo") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_insert_lo") })
 		exec("insert into dst values (4,'local')")
 		exec("truncate table src")
 		exec("create snapshot clear_insert_hi for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_insert_hi") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_insert_hi") })
 		const pick = "data branch pick src into dst between snapshot clear_insert_lo and clear_insert_hi keys(4) when conflict "
 		for _, opt := range []string{"fail", "skip", "accept"} {
 			t.Run(opt, func(t *testing.T) {
@@ -267,7 +264,7 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("bounded_delete_of_inherited_row", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_inherited")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_inherited") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_inherited") })
 		exec("use branch_clear_inherited")
 		exec("create table ancestor (k int primary key, v varchar(10))")
 		exec("insert into ancestor values (1,'keep')")
@@ -275,16 +272,16 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 		exec("insert into src values (4,'source'),(5,'source')")
 		exec("insert into ancestor values (4,'inherited'),(5,'inherited')")
 		exec("create snapshot clear_inherited_lo for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_inherited_lo") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_lo") })
 		exec("truncate table src")
 		exec("create snapshot clear_inherited_hi for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_inherited_hi") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_hi") })
 
 		for _, opt := range []string{"fail", "skip", "accept"} {
 			t.Run(opt, func(t *testing.T) {
 				exec, query := branchClearSQL(t, db)
 				exec("data branch create table dst from ancestor")
-				t.Cleanup(func() { _, _ = assertCleanup("drop table dst") })
+				t.Cleanup(func() { _, _ = db.Exec("drop table dst") })
 				exec("update dst set v='local' where k=5")
 				const pick = "data branch pick src into dst between snapshot clear_inherited_lo and clear_inherited_hi"
 				exec(pick + " keys(4) when conflict " + opt)
@@ -309,7 +306,7 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("bounded_update_of_inherited_row", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_inherited_update")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_inherited_update") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_inherited_update") })
 		exec("use branch_clear_inherited_update")
 		exec("create table ancestor (k int primary key, v varchar(10))")
 		exec("data branch create table src from ancestor")
@@ -323,11 +320,11 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 			exec("update " + dst + " set v='local' where k=5")
 		}
 		exec("create snapshot clear_inherited_update_lo for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_inherited_update_lo") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_update_lo") })
 		exec("truncate table src")
 		exec("insert into src values (4,'new'),(5,'new')")
 		exec("create snapshot clear_inherited_update_hi for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_inherited_update_hi") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_inherited_update_hi") })
 
 		for _, strategy := range strategies {
 			t.Run(strategy, func(t *testing.T) {
@@ -359,24 +356,24 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("bounded_update_of_missing_row", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_missing")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_missing") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_missing") })
 		exec("use branch_clear_missing")
 		exec("create table ancestor (k int primary key, v varchar(10))")
 		exec("insert into ancestor values (1,'old')")
 		exec("data branch create table src from ancestor")
 		exec("insert into src values (4,'old'),(5,'old')")
 		exec("create snapshot clear_missing_lo for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_missing_lo") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_missing_lo") })
 		exec("truncate table src")
 		exec("insert into src values (1,'new'),(4,'new'),(5,'new')")
 		exec("create snapshot clear_missing_hi for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_missing_hi") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_missing_hi") })
 
 		for _, opt := range []string{"fail", "skip", "accept"} {
 			t.Run(opt, func(t *testing.T) {
 				exec, query := branchClearSQL(t, db)
 				exec("data branch create table dst from ancestor")
-				t.Cleanup(func() { _, _ = assertCleanup("drop table dst") })
+				t.Cleanup(func() { _, _ = db.Exec("drop table dst") })
 				exec("insert into dst values (5,'local')")
 				const pick = "data branch pick src into dst between snapshot clear_missing_lo and clear_missing_hi"
 				exec(pick + " keys(1,4) when conflict " + opt)
@@ -402,7 +399,7 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("fake_pk_double_truncate", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_fake_rekey")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_fake_rekey") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_fake_rekey") })
 		exec("use branch_clear_fake_rekey")
 		for _, tc := range []struct {
 			atFork, atMerge int
@@ -410,11 +407,11 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 			t.Run(fmt.Sprintf("%d_to_%d", tc.atFork, tc.atMerge), func(t *testing.T) {
 				exec, query := branchClearSQL(t, db)
 				exec("create table dst (v varchar(10))")
-				t.Cleanup(func() { _, _ = assertCleanup("drop table dst") })
+				t.Cleanup(func() { _, _ = db.Exec("drop table dst") })
 				exec("insert into dst values ('padding')" + strings.Repeat(",('a')", tc.atFork))
 				exec("delete from dst where v='padding'")
 				exec("data branch create table src from dst")
-				t.Cleanup(func() { _, _ = assertCleanup("drop table src") })
+				t.Cleanup(func() { _, _ = db.Exec("drop table src") })
 				exec("truncate table src")
 				exec("truncate table dst")
 				exec("insert into dst values ('a')" + strings.Repeat(",('a')", tc.atMerge-1))
@@ -430,7 +427,7 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("copy_added_common_default", func(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 		exec("create database branch_clear_default")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_default") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_default") })
 		exec("use branch_clear_default")
 		exec("create table root (k int primary key, v varchar(10))")
 		exec("insert into root values (1,'a')")
@@ -448,13 +445,13 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	t.Run("bounded_clear_renamed_columns", func(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 		exec("create database branch_clear_rename")
-		t.Cleanup(func() { _, _ = assertCleanup("drop database branch_clear_rename") })
+		t.Cleanup(func() { _, _ = db.Exec("drop database branch_clear_rename") })
 		exec("use branch_clear_rename")
 		exec("create table dst (k int primary key, v varchar(10), w varchar(10))")
 		exec("insert into dst values (1,'a','b')")
 		exec("data branch create table src from dst")
 		exec("create snapshot clear_rename_lo for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_rename_lo") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_rename_lo") })
 		exec("alter table src change column v renamed varchar(10), algorithm=copy")
 		exec("alter table src change column w v varchar(10), algorithm=copy")
 		exec("alter table dst change column v renamed varchar(10), algorithm=copy")
@@ -462,7 +459,7 @@ func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 		exec("truncate table src")
 		exec("insert into src values (1,'a','b')")
 		exec("create snapshot clear_rename_hi for account sys")
-		t.Cleanup(func() { _, _ = assertCleanup("drop snapshot clear_rename_hi") })
+		t.Cleanup(func() { _, _ = db.Exec("drop snapshot clear_rename_hi") })
 		for _, table := range []string{"src", "dst"} {
 			exec("alter table " + table + " change column renamed final_name varchar(10), algorithm=copy")
 			exec("alter table " + table + " change column v renamed varchar(10), algorithm=copy")
