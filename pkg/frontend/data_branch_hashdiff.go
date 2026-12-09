@@ -1186,7 +1186,9 @@ func hashDiffIfHasLCA(
 	)
 	defer func() {
 		for _, keys := range mergeConflictKeys {
-			err = errors.Join(err, keys.Close())
+			if closeErr := keys.Close(); err == nil && closeErr != nil {
+				err = closeErr
+			}
 		}
 	}()
 
