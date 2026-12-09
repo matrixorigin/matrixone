@@ -263,3 +263,69 @@ func TestGroupShuffleKeyTieBreak(t *testing.T) {
 		}
 	}
 }
+
+// The exchange hashes a CHAR key's stored bytes while the group ignores its
+// trailing spaces, so a shuffle on a CHAR key can split one group between two
+// owners. Breaking an NDV tie must never move the distribution to a CHAR key.
+func TestGroupShuffleKeyTieBreakNeverMovesToChar(t *testing.T) {
+	const (
+		chCol     = int32(0)
+		otherCol  = int32(1)
+		noShuffle = int32(-1)
+	)
+	ch := func() *planpb.Expr {
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_char), Width: 8}, Ndv: 100_000,
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: chCol}}}
+	}
+	col := func(typ types.T) *planpb.Expr {
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(typ)}, Ndv: 100_000,
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: otherCol}}}
+	}
+	rtrim := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Ndv: 100_000,
+		Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: "rtrim"},
+			Args: []*planpb.Expr{ch()},
+		}}}
+	for _, test := range []struct {
+		name    string
+		groupBy []*planpb.Expr
+		hashKey []int32
+		want    int32
+	}{
+		// GROUP BY RTRIM(ch), ch: main gives up the shuffle on the expression.
+		{"an expression is not replaced by its CHAR column", []*planpb.Expr{rtrim, ch()}, nil, noShuffle},
+		{"an unsupported key is not replaced by a CHAR key", []*planpb.Expr{col(types.T_uuid), ch()}, nil, noShuffle},
+		{"a physical key is kept over a CHAR dependent", []*planpb.Expr{col(types.T_int64), ch()}, []int32{0}, otherCol},
+		{"a physical CHAR key loses to its dependent", []*planpb.Expr{ch(), col(types.T_int64)}, []int32{0}, otherCol},
+		{"a dependent is kept over a physical CHAR key", []*planpb.Expr{col(types.T_int64), ch()}, []int32{1}, otherCol},
+		// Control: a CHAR key listed first among unusable keys is chosen as on main.
+		{"a CHAR key listed first is unchanged", []*planpb.Expr{ch(), rtrim}, nil, chCol},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			agg := &planpb.Node{
+				NodeType:       planpb.Node_AGG,
+				Children:       []int32{0},
+				GroupBy:        test.groupBy,
+				GroupByHashKey: test.hashKey,
+				Stats: &planpb.Stats{Outcnt: 10_000_000, Selectivity: 1, HashmapStats: &planpb.HashMapStats{
+					HashmapSize: 3_000_000,
+				}},
+			}
+			builder := NewQueryBuilder(planpb.Query_SELECT, &statsCacheCompilerContext{
+				MockCompilerContext: &MockCompilerContext{ctx: context.Background()},
+				statsCache:          NewStatsCache(),
+			}, false, false)
+			builder.qry.Nodes = []*planpb.Node{makeShuffleJoinTestChild(10, 10_000_000), agg}
+
+			determineShuffleForGroupBy(agg, builder, false)
+
+			if test.want == noShuffle {
+				require.False(t, agg.Stats.HashmapStats.Shuffle)
+				return
+			}
+			require.True(t, agg.Stats.HashmapStats.Shuffle)
+			require.Equal(t, test.want, agg.GroupBy[agg.Stats.HashmapStats.ShuffleColIdx].GetCol().ColPos)
+			require.Equal(t, planpb.ShuffleType_Hash, agg.Stats.HashmapStats.ShuffleType)
+		})
+	}
+}

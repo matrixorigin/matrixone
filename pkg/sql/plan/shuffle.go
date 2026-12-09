@@ -1185,6 +1185,13 @@ func groupShuffleKeyRank(
 	if col == nil || !groupShuffleSupportsType(typ) {
 		return groupShuffleKeyUnusable
 	}
+	// The exchange hashes a CHAR value's stored bytes, but the group compares
+	// CHAR values without their trailing spaces, so equal values can reach
+	// different owners. The tie-break must not move the distribution to such a
+	// key; a CHAR key listed first is still chosen as before.
+	if types.T(typ) == types.T_char {
+		return groupShuffleKeyUnusable
+	}
 	hashmapStats := node.Stats.HashmapStats
 	saved := *hashmapStats
 	determineShuffleTypeWithColRefMode(col, node, builder, afterRemap)
