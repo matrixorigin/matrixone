@@ -94,7 +94,8 @@ func TestMergeSettingsBootstrapRetriesAtomically(t *testing.T) {
 	good := settingsTestBatch(t, mp, setting, MergeSettingsVersion_Curr)
 	defer good.Clean(mp)
 	clock := &settingsRetryClock{fakeClock: newFakeClock(), waiting: make(chan struct{}, 1)}
-	table1 := catalog.ToMergeTable(catalog.MockTableEntryWithDB(catalog.MockDBEntryWithAccInfo(1, 1001), 1001))
+	table1 := &observedVacuumTable{MergeTable: catalog.ToMergeTable(
+		catalog.MockTableEntryWithDB(catalog.MockDBEntryWithAccInfo(1, 1001), 1001))}
 	table2 := catalog.ToMergeTable(catalog.MockTableEntryWithDB(catalog.MockDBEntryWithAccInfo(1, 1002), 1002))
 	var attempts, released atomic.Int32
 	secondRead := make(chan struct{}, 1)
@@ -119,6 +120,9 @@ func TestMergeSettingsBootstrapRetriesAtomically(t *testing.T) {
 	}()
 	awaitSettingsPhase(t, ctx, clock.waiting)
 
+	// A manual vacuum requested during the failed bootstrap stays queued.
+	require.NoError(t, sched.SendTrigger(NewMMsgTaskTrigger(table1).WithVacuumCheck(DefaultVacuumOpts).WithByUser(true)))
+	require.Contains(t, requireQuery(t, sched, table1).Triggers, "VacuumOpts{")
 	clock.Advance(time.Nanosecond)
 	for _, table := range []catalog.MergeTable{table1, table2} {
 		answer, err := sched.Query(ctx, table)
@@ -127,6 +131,8 @@ func TestMergeSettingsBootstrapRetriesAtomically(t *testing.T) {
 		require.Empty(t, answer.BaseTrigger)
 		require.LessOrEqual(t, answer.NextCheckDue, time.Duration(0), "due work stayed gated")
 	}
+	require.Nil(t, sched.vacuumInFlight.Load())
+	require.False(t, table1.scanned.Load())
 	require.EqualValues(t, 1, released.Load())
 	require.Error(t, sched.SendTrigger(NewMMsgTaskTrigger(table1).WithExpire(clock.Now().Add(time.Minute))))
 	// A successful runtime unset supersedes the snapshot while it is loading.
