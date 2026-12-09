@@ -10,7 +10,7 @@ jobs:
   replay:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'f04943dda8827e23f4b914b505b7f2bc2dfbecf5'
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@e203de214b060b686a4d0d7f0d588c05d1937c53
+      github.run_attempt == 1 && github.event.before == '5a341ce240be542fe1ebc0f5556e8e582f6754c6'
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@3537305d3c1b619f058370585c1a8ba9d3083d4a
     with:
       coverage_entry_probe: true
