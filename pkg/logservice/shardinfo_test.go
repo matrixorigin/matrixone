@@ -24,7 +24,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
-	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,11 +114,7 @@ func testNewClientDiscoveryCancellation(t *testing.T, useTLS bool) {
 	}
 }
 
-func TestShardDiscoveryDeadlineWhileConnectionCloses(t *testing.T) {
-	// Keep the transport's reconnect ahead of client teardown after the first
-	// connection closes, so the blocked cleanup is exercised deterministically.
-	previous := runtime.GOMAXPROCS(1)
-	defer runtime.GOMAXPROCS(previous)
+func TestShardDiscoveryCleanupHonorsCancellationDuringReconnect(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	certificate := &x509.Certificate{
@@ -130,52 +126,97 @@ func TestShardDiscoveryDeadlineWhileConnectionCloses(t *testing.T) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
 	require.NoError(t, err)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
-	stop := make(chan struct{})
+	defer listener.Close()
+	setup, cancelSetup := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelSetup()
+	setupDeadline, _ := setup.Deadline()
+	require.NoError(t, listener.SetDeadline(setupDeadline))
+
+	handshake := make(chan error, 1)
+	disconnect := make(chan struct{})
 	serverDone := make(chan struct{})
-	reconnected := make(chan struct{}, 1)
-	defer func() {
-		close(stop)
-		_ = listener.Close()
-		<-serverDone
-	}()
 	go func() {
 		defer close(serverDone)
-		first, err := listener.Accept()
+		conn, err := listener.AcceptTCP()
 		if err != nil {
+			handshake <- err
 			return
 		}
-		secure := tls.Server(first, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
-		if secure.Handshake() != nil {
-			_ = secure.Close()
+		defer conn.Close()
+		secure := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+		if err := secure.HandshakeContext(setup); err != nil {
+			handshake <- err
 			return
 		}
-		var request [1]byte
-		_, _ = secure.Read(request[:])
-		_ = secure.Close()
-		second, err := listener.Accept()
-		if err != nil {
-			return
+		handshake <- nil
+		select {
+		case <-disconnect:
+		case <-setup.Done():
 		}
-		defer second.Close()
-		reconnected <- struct{}{}
-		<-stop
 	}()
-	ctx := SetBackendOptions(context.Background(), morpc.WithBackendGoettyOptions(goetty.WithSessionTLS(&tls.Config{
-		// The ephemeral server certificate is used only by this loopback test.
-		InsecureSkipVerify: true,
-	})))
-	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	t.Cleanup(func() { <-serverDone })
+
+	// Establish a reconnect without a pending RPC that could fail with EOF and
+	// close the client before the backend starts reconnecting.
+	clientCtx := SetBackendOptions(setup,
+		morpc.WithBackendConnectTimeout(10*time.Second),
+		morpc.WithBackendGoettyOptions(goetty.WithSessionTLS(&tls.Config{
+			// The ephemeral certificate is only used by this loopback test.
+			InsecureSkipVerify: true,
+		})))
+	pool := &sync.Pool{}
+	pool.New = func() any { return &RPCResponse{pool: pool} }
+	client, err := getRPCClient(clientCtx, "", listener.Addr().String(), pool, defaultMaxMessageSize, false, 10*time.Second, "GetShardInfo")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	require.NoError(t, <-handshake)
+	close(disconnect)
+	<-serverDone
+
+	stalled, err := listener.AcceptTCP()
+	require.NoError(t, err)
+	defer stalled.Close()
+	require.NoError(t, stalled.SetReadDeadline(setupDeadline))
+	var hello [1]byte
+	_, err = stalled.Read(hello[:])
+	require.NoError(t, err, "the reconnect must start its TLS handshake")
+
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	started := time.Now()
-	_, _, err = getShardInfoWithContext(ctx, "", listener.Addr().String(), 1, true)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(started), 800*time.Millisecond)
+	closeStarted, closeFinished := make(chan struct{}), make(chan struct{})
+	returned := make(chan struct{})
+	go func() {
+		closeShardInfoClient(ctx, func() error {
+			close(closeStarted)
+			defer close(closeFinished)
+			return client.Close()
+		})
+		close(returned)
+	}()
+	t.Cleanup(func() { <-closeFinished })
 	select {
-	case <-reconnected:
-	case <-time.After(time.Second):
-		t.Fatal("the backend did not enter the stalled reconnect")
+	case <-closeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery client cleanup did not start")
+	}
+	select {
+	case <-returned:
+		t.Fatal("discovery cleanup returned before cancellation")
+	default:
+	}
+
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery cleanup waited for the stalled reconnect after cancellation")
+	}
+	select {
+	case <-closeFinished:
+		t.Fatal("the transport closed before the stalled connection was released")
+	default:
 	}
 }
 
