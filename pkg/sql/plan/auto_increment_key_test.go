@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,7 +114,6 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 
 	for _, sql := range []string{
 		"create table new_ai like legacy_ai",
-		"create table new_ai clone legacy_ai",
 		"create index spare_tail on legacy_ai(k,spare)",
 		"alter table legacy_ai drop column id, add column id int auto_increment",
 	} {
@@ -122,6 +122,33 @@ func TestAutoIncrementKeyStoredDefinition(t *testing.T) {
 			requireWrongAutoKey(t, err)
 		})
 	}
+
+	t.Run("physical clone replay", func(t *testing.T) {
+		for _, temporary := range []bool{false, true} {
+			sql := "create table copied_ai clone legacy_ai"
+			if temporary {
+				sql = "create temporary table copied_ai clone legacy_ai"
+			}
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			copy := p.GetDdl().GetCloneTable().GetCreateTable().GetDdl().GetCreateTable()
+			require.Equal(t, temporary, copy.Temporary)
+			require.Equal(t, map[string]struct{}{"id": {}}, autoIncrementTailColumns(copy.TableDef))
+			if !temporary {
+				mock.ctxt.tables["copied_ai"] = copy.TableDef
+				mock.ctxt.objects["copied_ai"] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: "copied_ai"}
+			}
+		}
+
+		for _, sql := range []string{
+			"create index spare_tail on copied_ai(k,spare)",
+			"alter table copied_ai add key spare_tail(k,spare)",
+			"create temporary table copied_ai (k int primary key, id int auto_increment, key tail_idx(k,id))",
+		} {
+			_, err := runOneStmt(mock, t, sql)
+			requireWrongAutoKey(t, err)
+		}
+	})
 
 	t.Run("copy rename and replay", func(t *testing.T) {
 		p, err := runOneStmt(mock, t, "alter table legacy_ai algorithm=copy, rename column id to renamed_id")
@@ -256,6 +283,48 @@ func TestAutoIncrementKeyCatalogDDL(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestAutoIncrementKeyCatalogClone(t *testing.T) {
+	for _, tc := range []struct {
+		table, column, ddl string
+	}{
+		{mongodb.TableConnections, "connection_id", mongodb.ConnectionsDDL},
+		{mongodb.TableMappings, "mapping_id", mongodb.MappingsDDL},
+		{icebergsql.TableCatalogs, "catalog_id", icebergsql.CatalogsDDL},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, strings.Replace(tc.ddl, " not null auto_increment", " not null", 1))
+			source := mock.ctxt.tables[tc.table]
+			source.TableType = catalog.SystemOrdinaryRel
+			FindColumn(source.Cols, tc.column).Typ.AutoIncr = true
+			source.Indexes = slices.DeleteFunc(source.Indexes, func(idx *IndexDef) bool {
+				return idx.IndexName == "catalog_id_allocator"
+			})
+			// Physical CLONE through the table entry and the child plan used
+			// by database CLONE keeps the existing allocation layout.
+			p, err := runOneStmt(mock, t, "create table first_copy clone mo_catalog."+tc.table)
+			require.NoError(t, err)
+			first := p.GetDdl().GetCloneTable().GetCreateTable().GetDdl().GetCreateTable().GetTableDef()
+			require.Equal(t, map[string]struct{}{tc.column: {}}, autoIncrementTailColumns(first))
+			first.TblId = source.TblId + 1
+			first.TableType = catalog.SystemOrdinaryRel
+			mock.ctxt.tables["first_copy"] = first
+			mock.ctxt.objects["first_copy"] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: "first_copy"}
+
+			base := mock.ctxt.GetContext()
+			mock.ctxt.SetContext(context.WithValue(base, tree.CloneLevelCtxKey{}, tree.NormalCloneLevelDatabase))
+			p, err = runOneStmt(mock, t, "create table second_copy clone first_copy")
+			mock.ctxt.SetContext(base)
+			require.NoError(t, err)
+			second := p.GetDdl().GetCloneTable().GetCreateTable().GetDdl().GetCreateTable().GetTableDef()
+			require.Equal(t, map[string]struct{}{tc.column: {}}, autoIncrementTailColumns(second))
+
+			_, err = runOneStmt(mock, t, "create table like_copy like first_copy")
+			requireWrongAutoKey(t, err)
+
 		})
 	}
 }

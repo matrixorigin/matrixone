@@ -3107,7 +3107,11 @@ func buildCreateTable(
 			originalCtx := ctx.GetContext()
 			replayCtx := WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
 			if replay := ddlReplayForTable(replayCtx, tableDef.Name); replay != nil {
-				if partitionLike || restoreReplay {
+				// A physical CLONE reconstructs the resolved source's exact
+				// storage layout from catalog metadata. TABLE and DATABASE
+				// CLONE have no user-supplied column or key declarations, so
+				// the private CREATE can carry existing auto-increment tails.
+				if cloneStmt != nil || partitionLike || restoreReplay {
 					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
 				}
 				if cloneStmt != nil || partitionLike {
