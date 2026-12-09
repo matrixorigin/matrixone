@@ -24,7 +24,6 @@ import (
 	"errors"
 	"math/big"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
@@ -114,7 +113,7 @@ func testNewClientDiscoveryCancellation(t *testing.T, useTLS bool) {
 	}
 }
 
-func TestShardDiscoveryCleanupHonorsCancellationDuringReconnect(t *testing.T) {
+func TestShardDiscoveryHonorsCancellationDuringReconnect(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	certificate := &x509.Certificate{
@@ -126,97 +125,79 @@ func TestShardDiscoveryCleanupHonorsCancellationDuringReconnect(t *testing.T) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, certificate, certificate, &key.PublicKey, key)
 	require.NoError(t, err)
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	defer listener.Close()
 	setup, cancelSetup := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelSetup()
 	setupDeadline, _ := setup.Deadline()
-	require.NoError(t, listener.SetDeadline(setupDeadline))
-
-	handshake := make(chan error, 1)
-	disconnect := make(chan struct{})
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
+	listen := func() *net.TCPListener {
+		listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+		t.Cleanup(func() { listener.Close() })
+		require.NoError(t, listener.SetDeadline(setupDeadline))
+		return listener
+	}
+	accept := func(listener *net.TCPListener) *net.TCPConn {
 		conn, err := listener.AcceptTCP()
-		if err != nil {
-			handshake <- err
-			return
-		}
-		defer conn.Close()
-		secure := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
-		if err := secure.HandshakeContext(setup); err != nil {
-			handshake <- err
-			return
-		}
-		handshake <- nil
-		select {
-		case <-disconnect:
-		case <-setup.Done():
-		}
-	}()
-	t.Cleanup(func() { <-serverDone })
-
-	// Establish a reconnect without a pending RPC that could fail with EOF and
-	// close the client before the backend starts reconnecting.
-	clientCtx := SetBackendOptions(setup,
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		require.NoError(t, conn.SetReadDeadline(setupDeadline))
+		return conn
+	}
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	acceptTLS := func(listener *net.TCPListener) *tls.Conn {
+		conn := tls.Server(accept(listener), serverTLS)
+		require.NoError(t, conn.HandshakeContext(setup))
+		return conn
+	}
+	queryPeer, idlePeer := listen(), listen()
+	queryAddress := queryPeer.Addr().String()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx = SetBackendOptions(ctx,
 		morpc.WithBackendConnectTimeout(10*time.Second),
 		morpc.WithBackendGoettyOptions(goetty.WithSessionTLS(&tls.Config{
 			// The ephemeral certificate is only used by this loopback test.
 			InsecureSkipVerify: true,
 		})))
-	pool := &sync.Pool{}
-	pool.New = func() any { return &RPCResponse{pool: pool} }
-	client, err := getRPCClient(clientCtx, "", listener.Addr().String(), pool, defaultMaxMessageSize, false, 10*time.Second, "GetShardInfo")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Close()) })
-	require.NoError(t, <-handshake)
-	close(disconnect)
-	<-serverDone
-
-	stalled, err := listener.AcceptTCP()
-	require.NoError(t, err)
-	defer stalled.Close()
-	require.NoError(t, stalled.SetReadDeadline(setupDeadline))
-	var hello [1]byte
-	_, err = stalled.Read(hello[:])
-	require.NoError(t, err, "the reconnect must start its TLS handshake")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	closeStarted, closeFinished := make(chan struct{}), make(chan struct{})
+	// Both backends belong to discovery's client. Keeping the query on one
+	// connection lets the other reconnect without failing the pending RPC.
+	ctx = SetClientOptions(ctx, morpc.WithClientInitBackends(
+		[]string{queryAddress, idlePeer.Addr().String()}, []int{1, 1},
+	))
 	returned := make(chan struct{})
+	var discoveryErr error
+	t.Cleanup(func() {
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Error("discovery did not exit after closing the test connections")
+		}
+	})
 	go func() {
-		closeShardInfoClient(ctx, func() error {
-			close(closeStarted)
-			defer close(closeFinished)
-			return client.Close()
-		})
-		close(returned)
+		defer close(returned)
+		_, _, discoveryErr = getShardInfoWithContext(ctx, "", queryAddress, 1, true)
 	}()
-	t.Cleanup(func() { <-closeFinished })
-	select {
-	case <-closeStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("discovery client cleanup did not start")
-	}
+
+	query := acceptTLS(queryPeer)
+	idle := acceptTLS(idlePeer)
+	var firstByte [1]byte
+	_, err = query.Read(firstByte[:])
+	require.NoError(t, err, "discovery must send its request before the idle connection drops")
+	require.NoError(t, idle.NetConn().Close())
+	stalled := accept(idlePeer)
+	_, err = stalled.Read(firstByte[:])
+	require.NoError(t, err, "the reconnect must start its TLS handshake")
 	select {
 	case <-returned:
-		t.Fatal("discovery cleanup returned before cancellation")
+		t.Fatalf("discovery returned before cancellation: %v", discoveryErr)
 	default:
 	}
 
 	cancel()
 	select {
 	case <-returned:
+		require.ErrorIs(t, discoveryErr, context.Canceled)
 	case <-time.After(3 * time.Second):
-		t.Fatal("discovery cleanup waited for the stalled reconnect after cancellation")
-	}
-	select {
-	case <-closeFinished:
-		t.Fatal("the transport closed before the stalled connection was released")
-	default:
+		t.Fatal("discovery waited for the stalled reconnect after cancellation")
 	}
 }
 

@@ -226,7 +226,17 @@ func queryShardInfoRPC(
 		return pb.ShardInfoQueryResult{}, false, err
 	}
 	defer func() {
-		closeShardInfoClient(ctx, cc.Close)
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			if err := cc.Close(); err != nil {
+				logutil.Error("failed to close client", zap.Error(err))
+			}
+		}()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+		}
 		if resultErr != nil && ctx.Err() != nil {
 			resultErr = ctx.Err()
 		}
@@ -356,19 +366,4 @@ func isExpiredLogStoreInState(cfg hakeeper.Config, state *pb.CheckerState, uuid 
 		return false
 	}
 	return cfg.LogStoreExpired(storeInfo.Tick, state.Tick)
-}
-
-// closeShardInfoClient waits for transport cleanup within the caller's budget.
-func closeShardInfoClient(ctx context.Context, closeClient func() error) {
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		if err := closeClient(); err != nil {
-			logutil.Error("failed to close client", zap.Error(err))
-		}
-	}()
-	select {
-	case <-closed:
-	case <-ctx.Done():
-	}
 }
