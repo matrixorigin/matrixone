@@ -3980,7 +3980,7 @@ func floatNumToFixFloat[T1 constraints.Float](
 func widenIntegerBatch[T1, T2 constraints.Integer | constraints.Float](
 	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int) bool {
 	source := from.GetSourceVector()
-	if length <= 0 || source.IsConst() || !source.GetNulls().IsEmpty() {
+	if length <= 0 || source.IsConstNull() || !source.GetNulls().IsEmpty() {
 		return false
 	}
 	sourceOID, targetOID := source.GetType().Oid, to.GetType().Oid
@@ -3990,8 +3990,15 @@ func widenIntegerBatch[T1, T2 constraints.Integer | constraints.Float](
 	}
 	values := vector.MustFixedColWithTypeCheck[T1](source)
 	dst := vector.MustFixedColWithTypeCheck[T2](to.GetResultVector())
-	_ = values[length-1]
 	_ = dst[length-1]
+	if source.IsConst() {
+		value := T2(values[0])
+		for i := 0; i < length; i++ {
+			dst[i] = value
+		}
+		return true
+	}
+	_ = values[length-1]
 	for i := 0; i < length; i++ {
 		dst[i] = T2(values[i])
 	}

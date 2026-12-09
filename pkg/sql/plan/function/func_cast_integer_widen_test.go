@@ -121,7 +121,7 @@ func TestIntegerWideningReuse(t *testing.T) {
 			source.SetClass(vector.CONSTANT)
 		}
 		require.NoError(t, fc.result.PreExtendAndReset(state.length))
-		require.Equal(t, state.length > 0 && !state.nullable && !state.constant, widenIntegerBatch(from, to, state.length))
+		require.Equal(t, state.length > 0 && !state.nullable, widenIntegerBatch(from, to, state.length))
 		// Recreate the parameter wrapper after changing const/NULL classification.
 		from = vector.GenerateFunctionFixedTypeParameter[int8](source)
 		require.NoError(t, fc.result.PreExtendAndReset(state.length))
@@ -174,6 +174,21 @@ func TestIntegerWideningConstNull(t *testing.T) {
 	for row := uint64(0); row < 3; row++ {
 		require.True(t, result.GetResultVector().IsNull(row))
 	}
+}
+
+func TestIntegerWideningConstUnsigned(t *testing.T) {
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+	source, err := vector.NewConstFixed(types.T_uint32.ToType(), uint32(math.MaxUint32), 3, proc.Mp())
+	require.NoError(t, err)
+	t.Cleanup(func() { source.Free(proc.Mp()) })
+	result := vector.NewFunctionResultWrapper(types.T_uint64.ToType(), proc.Mp())
+	t.Cleanup(result.Free)
+	require.NoError(t, result.PreExtendAndReset(3))
+	from := vector.GenerateFunctionFixedTypeParameter[uint32](source)
+	to := vector.MustFunctionResult[uint64](result)
+	require.True(t, widenIntegerBatch(from, to, 3))
+	require.Equal(t, []uint64{math.MaxUint32, math.MaxUint32, math.MaxUint32}, vector.MustFixedColWithTypeCheck[uint64](result.GetResultVector()))
 }
 
 func BenchmarkIntegerWideningCastPipeline(b *testing.B) {
