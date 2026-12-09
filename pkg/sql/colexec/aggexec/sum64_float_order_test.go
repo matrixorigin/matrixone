@@ -98,61 +98,64 @@ func TestGroupSumAddsFloatsPerFill(t *testing.T) {
 		for _, groups := range groupCounts {
 			for _, order := range []string{"random", "runs", "sorted"} {
 				for _, mode := range []string{"plain", "nulls", "sparse", "constant"} {
-					mp := mpool.MustNewZero()
-					// Two batches cover cross-batch fills; large group counts still
-					// exercise multiple state chunks and every chunk size.
-					batches := sumInput(t, mp, arg.typ, arg.value, groups, max(2*AggBatchSize, 2*groups), order, mode)
-					require.GreaterOrEqual(t, len(batches), 2)
-					for _, chunk := range chunkSizes {
-						name := fmt.Sprintf("%s/groups=%d/%s/%s/chunk=%d", arg.typ.String(), groups, order, mode, chunk)
-						t.Run(name, func(t *testing.T) {
-							got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
-							require.NoError(t, err)
-							require.NoError(t, got.GroupGrow(groups))
-							// The executor makeAgg builds keeps a table of the
-							// groups of a fill, 255 at most: past that it adds
-							// rows one by one, so compare only fills that can
-							// hold no more groups.
-							var main AggFuncExec
-							if chunk <= 256 {
-								main, err = MakeAgg(mp, AggIdOfSum, false, arg.typ)
+					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
+					t.Run(name, func(t *testing.T) {
+						mp := mpool.MustNewZero()
+						// Two batches cover cross-batch fills; large group counts still
+						// exercise multiple state chunks and every chunk size.
+						batches := sumInput(t, mp, arg.typ, arg.value, groups, max(2*AggBatchSize, 2*groups), order, mode)
+						require.GreaterOrEqual(t, len(batches), 2)
+						for _, chunk := range chunkSizes {
+							name := fmt.Sprintf("chunk=%d", chunk)
+							t.Run(name, func(t *testing.T) {
+								got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 								require.NoError(t, err)
-								require.NoError(t, main.GroupGrow(groups))
-							}
-							want := map[int]float64{}
-							for _, b := range batches {
-								vectors := []*vector.Vector{b.vec}
-								for offset := 0; offset < len(b.groups); offset += chunk {
-									end := min(offset+chunk, len(b.groups))
-									require.NoError(t, got.BatchFill(offset, b.groups[offset:end], vectors))
-									if main != nil {
-										require.NoError(t, main.BatchFill(offset, b.groups[offset:end], vectors))
-									}
-									for piece := offset; piece < end; piece += hashmap.UnitLimit {
-										fill := map[int]float64{}
-										for row := piece; row < min(piece+hashmap.UnitLimit, end); row++ {
-											if group := b.groups[row]; group != GroupNotMatched && !b.vec.IsNull(uint64(row)) {
-												fill[int(group-1)] += arg.get(b.vec, valueRow(b.vec, row))
-											}
+								require.NoError(t, got.GroupGrow(groups))
+								// The executor makeAgg builds keeps a table of the
+								// groups of a fill, 255 at most: past that it adds
+								// rows one by one, so compare only fills that can
+								// hold no more groups.
+								var main AggFuncExec
+								if chunk <= 256 {
+									main, err = MakeAgg(mp, AggIdOfSum, false, arg.typ)
+									require.NoError(t, err)
+									require.NoError(t, main.GroupGrow(groups))
+								}
+								want := map[int]float64{}
+								for _, b := range batches {
+									vectors := []*vector.Vector{b.vec}
+									for offset := 0; offset < len(b.groups); offset += chunk {
+										end := min(offset+chunk, len(b.groups))
+										require.NoError(t, got.BatchFill(offset, b.groups[offset:end], vectors))
+										if main != nil {
+											require.NoError(t, main.BatchFill(offset, b.groups[offset:end], vectors))
 										}
-										for group, sum := range fill {
-											want[group] += sum
+										for piece := offset; piece < end; piece += hashmap.UnitLimit {
+											fill := map[int]float64{}
+											for row := piece; row < min(piece+hashmap.UnitLimit, end); row++ {
+												if group := b.groups[row]; group != GroupNotMatched && !b.vec.IsNull(uint64(row)) {
+													fill[int(group-1)] += arg.get(b.vec, valueRow(b.vec, row))
+												}
+											}
+											for group, sum := range fill {
+												want[group] += sum
+											}
 										}
 									}
 								}
-							}
-							requireSums(t, mp, got, groups, want)
-							got.Free()
-							if main != nil {
-								requireSums(t, mp, main, groups, want)
-								main.Free()
-							}
-						})
-					}
-					for _, b := range batches {
-						b.vec.Free(mp)
-					}
-					require.Zero(t, mp.CurrNB())
+								requireSums(t, mp, got, groups, want)
+								got.Free()
+								if main != nil {
+									requireSums(t, mp, main, groups, want)
+									main.Free()
+								}
+							})
+						}
+						for _, b := range batches {
+							b.vec.Free(mp)
+						}
+						require.Zero(t, mp.CurrNB())
+					})
 				}
 			}
 		}
