@@ -1057,11 +1057,8 @@ func (builder *QueryBuilder) addHivePartitionRuntimeFilter(join, scan *plan.Node
 		!slices.Contains(builder.enumerateTags(join.Children[1]), build.GetCol().RelPos) {
 		return
 	}
-	switch types.T(probe.Typ.Id) {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_date, types.T_varchar, types.T_text:
-	default:
+	oid := types.T(probe.Typ.Id)
+	if !oid.IsInteger() && oid != types.T_date && oid != types.T_varchar && oid != types.T_text {
 		return
 	}
 	name := scan.TableDef.Cols[col.ColPos].Name

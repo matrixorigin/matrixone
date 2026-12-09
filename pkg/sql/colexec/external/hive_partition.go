@@ -1547,11 +1547,15 @@ func extractBoundedVecValues(litVec *plan.LiteralVec, typ plan.Type, maxKeyBytes
 
 	n := vec.Length()
 	values = make([]string, 0, n)
-	switch oid {
-	case types.T_date:
+	// Hive supports DATE partition values. Other temporal types must fall back
+	// to row filtering since they have no matching Hive partition parser.
+	if oid == types.T_date {
 		for _, d := range vector.MustFixedColNoTypeCheck[types.Date](vec) {
 			values = append(values, dateLiteralText(d))
 		}
+		return values, true
+	}
+	switch oid {
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
 		for i := 0; i < n; i++ {

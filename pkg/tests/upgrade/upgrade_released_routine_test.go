@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
@@ -40,6 +41,7 @@ func TestReleasedCatalogLoginRepairsRoutineSchema(t *testing.T) {
 		defer cancel()
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
+		finalVersion := cn.RawService().(frontend.BaseService).GetFinalVersion()
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		systemDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)
@@ -158,7 +160,7 @@ func TestReleasedCatalogLoginRepairsRoutineSchema(t *testing.T) {
 					require.NoError(t, rows.Err())
 				}
 				checkResult()
-				checkCatalog("4.0.7", true)
+				checkCatalog(finalVersion, true)
 				// Explicit replay reaches the handler; a cached second login would not
 				// prove that its DDL is idempotent against the persisted catalog.
 				for range 2 {
@@ -169,7 +171,7 @@ func TestReleasedCatalogLoginRepairsRoutineSchema(t *testing.T) {
 					}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).
 						WithAccountID(catalog.System_Account).WithWaitCommittedLogApplied()))
 					require.Zero(t, mutations)
-					checkCatalog("4.0.7", true)
+					checkCatalog(finalVersion, true)
 					checkResult()
 				}
 				t.Run("legacy_python_sibling", func(t *testing.T) {
