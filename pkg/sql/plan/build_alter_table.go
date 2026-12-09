@@ -1933,10 +1933,10 @@ Loop:
 				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableAlterColumnClause:
-			if option.OptionType == tree.AlterColumnOptionSetVisibility {
-				algorithm = plan.AlterTable_COPY
-			} else {
+			if option.OptionType != tree.AlterColumnOptionSetVisibility && tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
 				algorithm = plan.AlterTable_INPLACE
+			} else {
+				algorithm = plan.AlterTable_COPY
 			}
 		case *tree.AlterTableOrderByColumnClause:
 			algorithm = plan.AlterTable_COPY
@@ -2305,6 +2305,18 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, tableDef *Table
 		}
 	}
 	return rebound, nil
+}
+
+func tableHasGeneratedColWithDefaultFunc(ctx context.Context, tableDef *TableDef) bool {
+	if tableDef == nil {
+		return false
+	}
+	for _, col := range tableDef.Cols {
+		if col != nil && col.GeneratedCol != nil && generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, "") {
+			return true
+		}
+	}
+	return false
 }
 
 func generatedColReferencesDefaultOf(ctx context.Context, origin string, colName string) bool {
