@@ -3631,3 +3631,59 @@ func TestCopyNullChargesAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestUnmarshalBinarySplit(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, vec := range []*Vector{
+		func() *Vector {
+			v := NewVec(types.T_int64.ToType(), mp)
+			for i := 0; i < 1000; i++ {
+				require.NoError(t, AppendFixed(v, int64(i), i%10 == 0, mp))
+			}
+			return v
+		}(),
+		func() *Vector {
+			v := NewVec(types.T_varchar.ToType(), mp)
+			for i := 0; i < 1000; i++ {
+				require.NoError(t, AppendBytes(v, []byte(fmt.Sprintf("a value longer than twenty-three bytes %d", i)), false, mp))
+			}
+			return v
+		}(),
+	} {
+		wire, err := vec.MarshalBinary()
+		require.NoError(t, err)
+		start, end, err := BinaryDataSection(wire)
+		require.NoError(t, err)
+		require.Equal(t, vec.Length()*vec.GetType().TypeSize(), end-start)
+		head, data, tail := wire[:start], wire[start:end], wire[end:]
+
+		var want, got, trusted Vector
+		require.NoError(t, want.UnmarshalBinary(wire))
+		require.NoError(t, got.UnmarshalBinarySplit(head, data, tail))
+		require.NoError(t, trusted.UnmarshalBinarySplitTrusted(head, data, tail))
+		for _, v := range []*Vector{&got, &trusted} {
+			require.Equal(t, want.Length(), v.Length())
+			require.Equal(t, *want.GetType(), *v.GetType())
+			for i := 0; i < want.Length(); i++ {
+				require.Equal(t, want.IsNull(uint64(i)), v.IsNull(uint64(i)))
+				require.Equal(t, want.GetRawBytesAt(i), v.GetRawBytesAt(i))
+			}
+		}
+		require.Same(t, &data[0], &got.GetData()[0])
+
+		pooled := NewVec(types.T_any.ToType(), mp)
+		require.NoError(t, pooled.UnmarshalBinarySplit(head, data, tail))
+		require.NotSame(t, &data[0], &pooled.GetData()[0])
+		require.Equal(t, want.Length(), pooled.Length())
+		pooled.Free(mp)
+
+		var bad Vector
+		require.Error(t, bad.UnmarshalBinarySplit(head, data[:len(data)-1], tail))
+		require.Error(t, bad.UnmarshalBinarySplit(head[:len(head)-1], data, tail))
+		require.Error(t, bad.UnmarshalBinarySplit(head, data, append(append([]byte(nil), tail...), 0)))
+		require.Error(t, bad.UnmarshalBinarySplit(head, data, tail[:len(tail)-1]))
+		vec.Free(mp)
+	}
+	_, _, err := BinaryDataSection([]byte{1, 2, 3})
+	require.Error(t, err)
+}

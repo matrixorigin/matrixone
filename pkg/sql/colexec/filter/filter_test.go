@@ -263,6 +263,147 @@ func TestFilter(t *testing.T) {
 	}
 }
 
+type rejectAllPrunableMockOperator struct {
+	*colexec.MockOperator
+	canPrune bool
+}
+
+func (op *rejectAllPrunableMockOperator) CanPruneInputForRejectAll() bool {
+	return op.canPrune
+}
+
+func TestFilterLiteralFalseSkipsChild(t *testing.T) {
+	nullPredicate := plan2.MakePlan2BoolConstExprWithType(false)
+	nullPredicate.Expr.(*plan.Expr_Lit).Lit.Isnull = true
+	nullPredicate.Typ.NotNullable = false
+
+	tests := []struct {
+		name               string
+		filterExprs        []*plan.Expr
+		runtimeFilterExprs []*plan.Expr
+		isAssert           bool
+		recursiveInput     bool
+		wantChildCalls     int
+		wantStop           bool
+		wantEmpty          bool
+	}{
+		{
+			name:           "literal false skips child",
+			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			wantChildCalls: 0,
+			wantStop:       true,
+		},
+		{
+			name:           "literal null skips child",
+			filterExprs:    []*plan.Expr{nullPredicate},
+			wantChildCalls: 0,
+			wantStop:       true,
+		},
+		{
+			name:           "literal true consumes child",
+			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)},
+			wantChildCalls: 1,
+		},
+		{
+			name:               "runtime filter consumes child",
+			filterExprs:        []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			runtimeFilterExprs: []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			wantChildCalls:     1,
+			wantEmpty:          true,
+		},
+		{
+			name:           "recursive input preserves Last",
+			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			recursiveInput: true,
+			wantChildCalls: 1,
+		},
+		{
+			name:           "assert consumes child",
+			filterExprs:    []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)},
+			isAssert:       true,
+			wantChildCalls: 1,
+		},
+		{
+			name: "later literal false consumes child",
+			filterExprs: []*plan.Expr{
+				plan2.MakePlan2BoolConstExprWithType(true),
+				plan2.MakePlan2BoolConstExprWithType(false),
+			},
+			wantChildCalls: 1,
+			wantEmpty:      true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			childCalls := 0
+			input := MakeFilterMockBatchs(proc.Mp())
+			if tt.recursiveInput {
+				input.SetLast()
+			}
+			child := &rejectAllPrunableMockOperator{
+				MockOperator: colexec.NewMockOperator().
+					WithBatchs([]*batch.Batch{input}).
+					WithBatchCallback(func(int) { childCalls++ }).
+					WithEndOfDataCallback(func() { childCalls++ }),
+				canPrune: !tt.recursiveInput,
+			}
+			arg := &Filter{
+				FilterExprs:        tt.filterExprs,
+				RuntimeFilterExprs: tt.runtimeFilterExprs,
+				IsAssert:           tt.isAssert,
+			}
+			arg.AppendChild(child)
+			require.NoError(t, arg.Prepare(proc))
+
+			result, err := vm.Exec(arg, proc)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantChildCalls, childCalls)
+			if tt.wantStop {
+				require.Equal(t, vm.ExecNext, result.Status)
+				require.NotNil(t, result.Batch)
+				require.Zero(t, result.Batch.RowCount())
+				result, err = vm.Exec(arg, proc)
+				require.NoError(t, err)
+				require.Equal(t, vm.ExecStop, result.Status)
+				require.Nil(t, result.Batch)
+				require.Equal(t, tt.wantChildCalls, childCalls)
+
+				arg.Reset(proc, false, nil)
+				child.Reset(proc, false, nil)
+				require.NoError(t, arg.Prepare(proc))
+				result, err = vm.Exec(arg, proc)
+				require.NoError(t, err)
+				require.Equal(t, vm.ExecNext, result.Status)
+				require.NotNil(t, result.Batch)
+				require.Zero(t, result.Batch.RowCount())
+				result, err = vm.Exec(arg, proc)
+				require.NoError(t, err)
+				require.Equal(t, vm.ExecStop, result.Status)
+				require.Nil(t, result.Batch)
+				require.Equal(t, tt.wantChildCalls, childCalls)
+			} else {
+				require.Equal(t, vm.ExecNext, result.Status)
+				require.NotNil(t, result.Batch)
+				if tt.wantEmpty {
+					require.Zero(t, result.Batch.RowCount())
+				} else {
+					require.NotZero(t, result.Batch.RowCount())
+				}
+				if tt.recursiveInput {
+					require.True(t, result.Batch.Last())
+				}
+			}
+
+			child.Free(proc, false, nil)
+			arg.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, proc.Mp().CurrNB())
+		})
+	}
+}
+
 func TestAssertFilterFastPath(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	message := &plan.Expr{

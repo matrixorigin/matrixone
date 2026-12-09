@@ -27,6 +27,10 @@ const (
 	TableMaintenanceJobs = "mo_iceberg_maintenance_jobs"
 )
 
+// CatalogIDAllocatorUpgradeDDL is the released v4.0.5 migration, before
+// v4.0.7 added the leading allocator index.
+const CatalogIDAllocatorUpgradeDDL = "alter table mo_catalog.mo_iceberg_catalogs modify catalog_id bigint unsigned not null auto_increment"
+
 const CatalogsDDL = `create table mo_catalog.mo_iceberg_catalogs (
 	account_id int unsigned not null,
 	catalog_id bigint unsigned not null auto_increment,
