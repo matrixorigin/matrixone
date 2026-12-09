@@ -560,7 +560,7 @@ func fillOutputBatchBySelectedRows(
 		if outputColPos == phyAddrColumnPos {
 			continue
 		}
-		if orderByLimit != nil && !orderByLimit.OrderedLimit && loadedColumnPos == int(orderByLimit.ColPos) {
+		if orderByLimit != nil && !orderByLimit.OrderedLimit && outputColPos == int(orderByLimit.ColPos) {
 			loadedColumnPos++
 			continue
 		}
@@ -581,6 +581,7 @@ func fillOutputBatchBySelectedRows(
 		if len(outputBat.Vecs) == len(columns) {
 			distVec := vector.NewVec(types.T_float64.ToType())
 			if err = vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
+				distVec.Free(mp)
 				return err
 			}
 			outputBat.Vecs = append(outputBat.Vecs, distVec)
@@ -1048,7 +1049,7 @@ func BlockDataReadInner(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	ts types.TS,
-	selectRows []int64, // if selectRows is not empty, it was already filtered by filter
+	selectRows []int64, // non-nil rows have already been qualified by the filter
 	orderByLimit *objectio.IndexReaderTopOp,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
@@ -1056,6 +1057,19 @@ func BlockDataReadInner(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (err error) {
+	var ranked *objectio.RankedVectorTop
+	if orderByLimit != nil && orderByLimit.Ranked != nil {
+		ranked = orderByLimit.Ranked
+		defer func() {
+			if err != nil {
+				ranked.Reset()
+			}
+		}()
+		keyPos := int(ranked.KeyPos)
+		if keyPos < 0 || keyPos >= len(columns) || keyPos == phyAddrColumnPos || ranked.KeyPos == orderByLimit.ColPos {
+			return moerr.NewInternalError(ctx, "invalid vector topn key column position")
+		}
+	}
 	// A filter has already applied appendable visibility and tombstones to
 	// selectRows. For the common point/range lookup path, copy only those rows
 	// while the cache entries are pinned. Vector TopN still needs the complete
@@ -1071,6 +1085,7 @@ func BlockDataReadInner(
 				info,
 				phyAddrColumnPos,
 				nil,
+				mp,
 			)
 			if err != nil {
 				return err
@@ -1181,17 +1196,17 @@ func BlockDataReadInner(
 		}
 
 		var dists []float64
-		selectRows, dists, _, err = ioutil.LoadColumnDataByTopN(
-			ctx,
-			columns[topColPos],
-			colTypes[topColPos],
-			fs,
-			info.MetaLocation(),
-			inputRows,
-			orderByLimit,
-			mp,
-			policy,
-		)
+		keyPos := -1
+		if ranked == nil {
+			selectRows, dists, _, err = ioutil.LoadColumnDataByTopN(
+				ctx, columns[topColPos], colTypes[topColPos], fs, info.MetaLocation(),
+				inputRows, orderByLimit, mp, policy)
+		} else {
+			keyPos = int(ranked.KeyPos)
+			selectRows, dists, err = ioutil.LoadColumnsByRankedVectorTopN(
+				ctx, columns[topColPos], columns[keyPos], colTypes[topColPos], colTypes[keyPos],
+				fs, info.MetaLocation(), inputRows, orderByLimit, outputBat.Vecs[keyPos], mp, policy)
+		}
 		if err != nil {
 			return err
 		}
@@ -1202,6 +1217,7 @@ func BlockDataReadInner(
 			colTypes,
 			phyAddrColumnPos,
 			topColPos,
+			keyPos,
 			selectRows,
 			dists,
 			policy,
@@ -1229,13 +1245,12 @@ func BlockDataReadInner(
 	defer release()
 	defer deleteMask.Release()
 
-	// len(selectRows) > 0 means it was already filtered by pk filter
-	if len(selectRows) > 0 {
+	if selectRows != nil {
 		var dists []float64
 
 		// The selected-row fast path above already returned when orderByLimit
 		// was nil (or is an ordered-limit); this remaining path is vector TopN.
-		selectRows, dists, err = handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, info, phyAddrColumnPos, cacheVectors)
+		selectRows, dists, err = handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, info, phyAddrColumnPos, cacheVectors, mp)
 		if err != nil {
 			return err
 		}
@@ -1290,7 +1305,7 @@ func BlockDataReadInner(
 	// apply TopN on live rows (exclude tombstones first), then materialize selected rows.
 	if orderByLimit != nil {
 		var dists []float64
-		selectRows, dists, err = handleOrderByLimitOnLiveRows(ctx, orderByLimit, info, phyAddrColumnPos, deleteMask, cacheVectors)
+		selectRows, dists, err = handleOrderByLimitOnLiveRows(ctx, orderByLimit, info, phyAddrColumnPos, deleteMask, cacheVectors, mp)
 		if err != nil {
 			return err
 		}
@@ -1346,6 +1361,7 @@ func materializeVectorTopNRows(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	topColPos int,
+	keyPos int,
 	selectRows []int64,
 	dists []float64,
 	policy fileservice.Policy,
@@ -1357,7 +1373,11 @@ func materializeVectorTopNRows(
 	loadTypes := make([]types.Type, 0, len(columns)-1)
 	destinations := make([]*vector.Vector, 0, len(columns)-1)
 	for pos := range columns {
-		if pos == phyAddrColumnPos || pos == topColPos {
+		if pos == phyAddrColumnPos || pos == topColPos || pos == keyPos {
+			continue
+		}
+		if len(selectRows) == 0 {
+			outputBat.Vecs[pos].CleanOnlyData()
 			continue
 		}
 		loadColumns = append(loadColumns, columns[pos])
@@ -1566,6 +1586,7 @@ func handleOrderByLimitOnSelectRows(
 	info *objectio.BlockInfo,
 	phyAddrColumnPos int,
 	cacheVectors containers.Vectors,
+	mp *mpool.MPool,
 ) ([]int64, []float64, error) {
 	if orderByLimit.OrderedLimit {
 		if info == nil || !info.IsSorted() || uint64(len(selectRows)) <= orderByLimit.Limit {
@@ -1584,7 +1605,7 @@ func handleOrderByLimitOnSelectRows(
 	}
 	vecCol := &cacheVectors[vecColPos]
 
-	return HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, vecCol, orderByLimit)
+	return selectVectorTopRows(ctx, selectRows, vecCol, orderByLimit, phyAddrColumnPos, cacheVectors, mp)
 }
 
 func handleOrderByLimitOnLiveRows(
@@ -1594,6 +1615,7 @@ func handleOrderByLimitOnLiveRows(
 	phyAddrColumnPos int,
 	deleteMask objectio.Bitmap,
 	cacheVectors containers.Vectors,
+	mp *mpool.MPool,
 ) ([]int64, []float64, error) {
 	vecColPos := orderByLimit.ColPos
 	if phyAddrColumnPos >= 0 && vecColPos > int32(phyAddrColumnPos) {
@@ -1611,7 +1633,26 @@ func handleOrderByLimitOnLiveRows(
 
 	vecCol := &cacheVectors[vecColPos]
 	selectRows := buildTopInputRows(vecCol.Length(), deleteMask)
-	return HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, vecCol, orderByLimit)
+	return selectVectorTopRows(ctx, selectRows, vecCol, orderByLimit, phyAddrColumnPos, cacheVectors, mp)
+}
+
+func selectVectorTopRows(
+	ctx context.Context,
+	selectRows []int64,
+	embeddings *vector.Vector,
+	op *objectio.IndexReaderTopOp,
+	phyAddrColumnPos int,
+	cacheVectors containers.Vectors,
+	mp *mpool.MPool,
+) ([]int64, []float64, error) {
+	if op.Ranked == nil {
+		return HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, embeddings, op)
+	}
+	keyPos := int(op.Ranked.KeyPos)
+	if phyAddrColumnPos >= 0 && keyPos > phyAddrColumnPos {
+		keyPos--
+	}
+	return objectio.TopNVectorWithKey(ctx, selectRows, embeddings, &cacheVectors[keyPos], op, mp)
 }
 
 func shouldFallbackOrderedLimitToFullBlockRead(

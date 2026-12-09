@@ -15,6 +15,7 @@
 package sort
 
 import (
+	"bytes"
 	"math"
 	"slices"
 	"sort"
@@ -434,4 +435,29 @@ func newTestCase(t *testing.T, desc bool, m *mpool.MPool, typ types.Type) testCa
 		proc: testutil.NewProcessWithMPool(t, "", m),
 		vec:  testutil.NewVector(Rows, typ, m, true, nil),
 	}
+}
+
+func TestSortByVectorsWithComparatorsUsesOverriddenPeers(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	typ := types.T_varchar.ToType()
+	typ.Charset = uint8(types.EnumCollationGeneralCI)
+	first := vector.NewVec(typ)
+	second := vector.NewVec(types.T_int64.ToType())
+	defer first.Free(mp)
+	defer second.Free(mp)
+	for i, key := range []string{"a", "B", "A", "A"} {
+		require.NoError(t, vector.AppendBytes(first, []byte(key), false, mp))
+		require.NoError(t, vector.AppendFixed(second, int64(4-i), false, mp))
+	}
+	selectors := []int64{0, 1, 2, 3}
+	compare := func(a, b int64) int {
+		return bytes.Compare(first.GetBytesAt(int(a)), first.GetBytesAt(int(b)))
+	}
+	SortByVectorsWithComparators(selectors, []*vector.Vector{first, second},
+		[]bool{false, false}, []bool{false, false}, []func(int64, int64) int{compare, nil})
+	require.Equal(t, []int64{3, 2, 1, 0}, selectors)
 }

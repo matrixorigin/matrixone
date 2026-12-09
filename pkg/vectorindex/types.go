@@ -306,6 +306,7 @@ type RuntimeConfig struct {
 	// Search. IVF builds one exact-pk predicate or entries membership filter.
 	RuntimeFilterData *keycodec.KeyPayload
 	NThreads          uint // Brute Force Index
+	CentroidOrder     bool // Rank by distance then centroid ID; omit invalid distances.
 
 	// Query-scoped IVF search state. These fields must not be cached on the
 	// shared index object because every query can ask for different output
@@ -324,6 +325,7 @@ type RuntimeConfig struct {
 	SearchRoundLimit        uint
 	BucketExpandStep        uint
 	SearchCursor            *IvfSearchCursor
+	RawRankScores           *[]float64 // Optional raw scores, aligned with the returned candidates.
 }
 
 type IvfIncludeResult struct {

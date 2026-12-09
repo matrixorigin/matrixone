@@ -208,48 +208,24 @@ func (idx *IvfflatSearchIndex[T]) loadQuantizeBounds(proc *sqlexec.SqlProcess, t
 }
 
 func (idx *IvfflatSearchIndex[T]) rankCentroids(sqlproc *sqlexec.SqlProcess, query []T, idxcfg vectorindex.IndexConfig) ([]int64, error) {
+	return idx.findCentroids(sqlproc, query, idxcfg, idxcfg.Ivfflat.Lists, 1)
+}
+
+func (idx *IvfflatSearchIndex[T]) findCentroids(sqlproc *sqlexec.SqlProcess, query []T, idxcfg vectorindex.IndexConfig, probe uint, _ int64) ([]int64, error) {
 	if idx.Centroids == nil {
-		// empty index has id = 1
+		// Empty index has id = 1.
 		return []int64{1}, nil
 	}
-
-	limit := idxcfg.Ivfflat.Lists
-	if limit == 0 {
-		limit = 1
-	}
-	queries := [][]T{query}
-	rt := vectorindex.RuntimeConfig{Limit: limit, NThreads: 1}
-	keys, _, err := idx.Centroids.Search(sqlproc, queries, rt)
+	rt := vectorindex.RuntimeConfig{Limit: min(probe, idxcfg.Ivfflat.Lists), NThreads: 1, CentroidOrder: true}
+	keys, _, err := idx.Centroids.Search(sqlproc, [][]T{query}, rt)
 	if err != nil {
 		return nil, err
 	}
-
 	ranked, ok := keys.([]int64)
 	if !ok {
 		return nil, moerr.NewInternalErrorNoCtx("ivfflat: ranked centroid ids are not []int64")
 	}
-	return ranked, nil
-}
-
-func (idx *IvfflatSearchIndex[T]) findCentroids(sqlproc *sqlexec.SqlProcess, query []T, idxcfg vectorindex.IndexConfig, probe uint, _ int64) ([]int64, error) {
-
-	if idx.Centroids == nil {
-		// empty index has id = 1
-		return []int64{1}, nil
-	}
-
-	if probe > idxcfg.Ivfflat.Lists {
-		probe = idxcfg.Ivfflat.Lists
-	}
-
-	rtprobe := probe
-	queries := [][]T{query}
-	rt := vectorindex.RuntimeConfig{Limit: rtprobe, NThreads: 1}
-	keys, _, err := idx.Centroids.Search(sqlproc, queries, rt)
-	if err != nil {
-		return nil, err
-	}
-	return keys.([]int64), nil
+	return slices.DeleteFunc(ranked, func(id int64) bool { return id < 0 }), nil
 }
 
 func filterRequestedIncludeColumns(requested []string, configured []string) []string {
@@ -391,6 +367,11 @@ func (idx *IvfflatSearchIndex[T]) buildSearchRoundSQL(
 	if err != nil {
 		return "", err
 	}
+	if len(readerParam.GetOrderBy()) == 2 {
+		// The private planner context supplies the physical comparison for
+		// this bare column, including when reader pushdown is unavailable.
+		sql += ", " + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk)
+	}
 	return sql + fmt.Sprintf(" LIMIT %d", roundLimit), nil
 }
 
@@ -462,7 +443,8 @@ func (idx *IvfflatSearchIndex[T]) buildEntriesSearchSQL(
 	} else if rangePredicate != "" {
 		predicate += " AND " + rangePredicate
 	}
-	selectCols := []string{sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk), score + " as vec_dist"}
+	pk := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk)
+	selectCols := []string{pk, score + " as vec_dist"}
 	for _, col := range includeCols {
 		selectCols = append(selectCols, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+col))
 	}
@@ -609,16 +591,21 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			}
 		}
 		centroidIDs = buildActiveCentroidIDs(cursor, rt.Probe)
-		if len(centroidIDs) == 0 {
-			return []any{}, []float64{}, nil
+		if len(centroidIDs) != 0 {
+			cursor.Round++
 		}
-		cursor.Round++
 		limit = max(1, limit)
 	} else {
 		centroidIDs, err = idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+	if len(centroidIDs) == 0 {
+		if cursor != nil {
+			cursor.Exhausted = true
+		}
+		return []any{}, []float64{}, nil
 	}
 	if keyPayload.Rows() > 0 {
 		payload, err := docfilter.BuildKeysWithMemoryAdmission(
@@ -662,6 +649,9 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 	includeCols []string,
 	limit uint,
 ) ([]any, []float64, error) {
+	if rt.RawRankScores != nil {
+		return nil, nil, moerr.NewInternalErrorNoCtx("ivfflat: exact search does not support raw rank scores")
+	}
 	predicate := fmt.Sprintf("%s(%s, ?)", defines.IvfExactPkInName,
 		sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk))
 	// A NULL can switch scoring kernels. Only CPU float32 L2 has the same
@@ -761,12 +751,18 @@ func (idx *IvfflatSearchIndex[T]) readSearchRowsPrefix(res executor.Result, sql 
 		}
 		ids = slices.Grow(ids, rows)
 		distances = slices.Grow(distances, rows)
+		if raw := rt.RawRankScores; raw != nil {
+			*raw = slices.Grow(*raw, rows)
+		}
 		for i := 0; i < rows; i++ {
 			if bat.Vecs[1].IsNull(uint64(i)) {
 				continue
 			}
 			ids = append(ids, vector.GetAny(bat.Vecs[0], i, true))
 			dist := vector.GetFixedAtNoTypeCheck[float64](bat.Vecs[1], i)
+			if raw := rt.RawRankScores; raw != nil {
+				*raw = append(*raw, dist)
+			}
 			distances = append(distances, idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric)))
 			if r := rt.IncludeResult; r != nil {
 				for j, col := range includeCols {

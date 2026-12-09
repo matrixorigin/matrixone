@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -309,7 +310,8 @@ type withFilterMixin struct {
 type reader struct {
 	withFilterMixin
 
-	source engine.DataSource
+	source           engine.DataSource
+	invalidRankOrder bool
 
 	readBlockCnt   uint64 // count of blocks this reader has read
 	threshHold     uint64 // block-count threshold for lateScanPolicy
@@ -534,7 +536,15 @@ func NewReader(
 	return r, nil
 }
 
+func (r *reader) releaseRankedTop() {
+	if r.orderByLimit != nil && r.orderByLimit.Ranked != nil {
+		r.orderByLimit.Ranked.Reset()
+	}
+	r.orderByLimit = nil
+}
+
 func (r *reader) Close() error {
+	r.releaseRankedTop()
 	r.source.Close()
 	r.withFilterMixin.reset()
 	if r.cacheVectors.Allocated() > 0 {
@@ -549,7 +559,9 @@ func (r *reader) SetOrderBy(orderby []*plan.OrderBySpec) {
 }
 
 func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
-	r.orderByLimit = nil
+	r.releaseRankedTop()
+	order := param.GetOrderBy()
+	r.invalidRankOrder = len(order) > 1
 	if param == nil || len(param.OrderBy) == 0 || param.OrderBy[0] == nil ||
 		param.OrderBy[0].Expr == nil || param.Limit == nil {
 		return
@@ -564,6 +576,9 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		if len(order) > 1 {
+			return
+		}
 		// Optional PK pushdown may decline the expression. Only truncate
 		// qualifying positions; an upper-layer residual must see the full block.
 		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
@@ -652,8 +667,27 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 		}
 	}
 
-	// Avoid eager O(limit) allocation; blockio grows the heap as rows are accepted.
-	indexTop.DistHeap = nil
+	if len(order) > 1 {
+		if len(order) != 2 || order[0].Flag&plan.OrderBySpec_DESC != 0 ||
+			order[1].GetFlag()&plan.OrderBySpec_DESC != 0 {
+			return
+		}
+		key := order[1].GetExpr()
+		keyCol := key.GetCol()
+		if keyCol == nil || keyCol.ColPos < 0 || keyCol.ColPos == indexTop.ColPos {
+			return
+		}
+		typ := vector.ProtoTypeToType(key.Typ)
+		cmp := compare.NewOrderWithCollation(typ, false, false, order[1].Collation)
+		if cmp == nil {
+			return
+		}
+		indexTop.Ranked = &objectio.RankedVectorTop{
+			KeyPos: keyCol.ColPos, KeyType: typ, Bind: cmp.Set, Compare: cmp.Compare,
+		}
+		r.invalidRankOrder = false
+	}
+	// Blockio grows the heap as rows are accepted.
 	r.orderByLimit = indexTop
 }
 
@@ -810,7 +844,16 @@ func (r *reader) read(
 
 	}()
 
+	if r.invalidRankOrder {
+		return false, false, moerr.NewInternalError(ctx, "invalid ranked vector reader order")
+	}
 	r.tryUpdateColumns(cols)
+	if op := r.orderByLimit; op != nil && op.Ranked != nil {
+		keyPos, vecPos := int(op.Ranked.KeyPos), int(op.ColPos)
+		if keyPos >= len(cols) || vecPos < 0 || vecPos >= len(cols) {
+			return false, false, moerr.NewInternalError(ctx, "ranked vector order columns are missing from reader")
+		}
+	}
 
 	// source.Next() expects outBatch.Vecs to be aligned with cols/seqnums.
 	// For vector TopN pushdown we may have an extra distVec appended in the previous
@@ -861,7 +904,14 @@ func (r *reader) read(
 	}
 	if state == engine.InMem {
 		if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit {
-			sels, dists, err := blockio.HandleOrderByLimitOnIVFFlatIndex(ctx, nil, outBatch.Vecs[r.orderByLimit.ColPos], r.orderByLimit)
+			var sels []int64
+			var dists []float64
+			op := r.orderByLimit
+			if op.Ranked == nil {
+				sels, dists, err = blockio.HandleOrderByLimitOnIVFFlatIndex(ctx, nil, outBatch.Vecs[op.ColPos], op)
+			} else {
+				sels, dists, err = objectio.TopNVectorWithKey(ctx, nil, outBatch.Vecs[op.ColPos], outBatch.Vecs[op.Ranked.KeyPos], op, mp)
+			}
 			if err != nil {
 				return false, false, err
 			}
@@ -882,6 +932,7 @@ func (r *reader) read(
 			}
 			detachedDistVec = nil
 			if err := vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
+				distVec.Free(mp)
 				return false, false, err
 			}
 			outBatch.Vecs = append(outBatch.Vecs, distVec)

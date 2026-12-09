@@ -236,6 +236,7 @@ type IndexReaderTopOp struct {
 	UpperBound     float64
 
 	DistHeap Float64Heap
+	Ranked   *RankedVectorTop
 }
 
 type WriteOptions struct {

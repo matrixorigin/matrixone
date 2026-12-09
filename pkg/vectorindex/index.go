@@ -211,6 +211,7 @@ type FastMaxHeap[T types.RealNumbers, K HeapKeyType] struct {
 	distances []T
 	size      int
 	limit     int
+	tieByKey  bool
 }
 
 // NewFastMaxHeap initializes the FastMaxHeap using caller-provided buffer slices
@@ -224,10 +225,29 @@ func NewFastMaxHeap[T types.RealNumbers, K HeapKeyType](limit int, keysBuf []K, 
 	}
 }
 
+// BreakTiesByKey selects the smallest keys among equal distances.
+func (h *FastMaxHeap[T, K]) BreakTiesByKey() {
+	h.tieByKey = true
+}
+
+func (h *FastMaxHeap[T, K]) noWorse(i, j int) bool {
+	if h.tieByKey && h.distances[i] == h.distances[j] {
+		return h.keys[i] <= h.keys[j]
+	}
+	return h.distances[i] <= h.distances[j]
+}
+
+func (h *FastMaxHeap[T, K]) worse(i, j int) bool {
+	if h.tieByKey && h.distances[i] == h.distances[j] {
+		return h.keys[i] > h.keys[j]
+	}
+	return h.distances[i] > h.distances[j]
+}
+
 func (h *FastMaxHeap[T, K]) siftUp(j int) {
 	for {
 		i := (j - 1) / 2 // parent
-		if i == j || h.distances[j] <= h.distances[i] {
+		if i == j || h.noWorse(j, i) {
 			break
 		}
 		h.distances[i], h.distances[j] = h.distances[j], h.distances[i]
@@ -244,10 +264,10 @@ func (h *FastMaxHeap[T, K]) siftDown(i0, n int) {
 			break
 		}
 		j := j1 // left child
-		if j2 := j1 + 1; j2 < n && h.distances[j2] > h.distances[j1] {
+		if j2 := j1 + 1; j2 < n && h.worse(j2, j1) {
 			j = j2 // right child
 		}
-		if h.distances[j] <= h.distances[i] {
+		if h.noWorse(j, i) {
 			break
 		}
 		h.distances[i], h.distances[j] = h.distances[j], h.distances[i]
@@ -264,7 +284,7 @@ func (h *FastMaxHeap[T, K]) Push(key K, dist T) {
 		h.keys[h.size] = key
 		h.siftUp(h.size)
 		h.size++
-	} else if dist < h.distances[0] {
+	} else if dist < h.distances[0] || h.tieByKey && dist == h.distances[0] && key < h.keys[0] {
 		h.distances[0] = dist
 		h.keys[0] = key
 		h.siftDown(0, h.limit)
