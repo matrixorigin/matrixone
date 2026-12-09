@@ -4633,7 +4633,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		colRefCnt := make(map[[2]int32]int)
 		builder.countColRefs(rootID, colRefCnt)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		if builder.removeDerivedDistinctBelowScalarMinMax(rootID, i) {
+		if builder.rewriteDerivedScalarExtrema(rootID, i) {
 			clear(colRefCnt)
 			builder.countColRefs(rootID, colRefCnt)
 			rootID, _ = builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
