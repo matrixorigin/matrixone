@@ -628,10 +628,10 @@ func searchPlanReader[T types.RealNumbers](
 }
 
 // widensMembership reports whether the membership search of r widens: a membership
-// filter on the only reader of the search, neither one partition of it nor one of the
+// filter on the only reader of the search or of its CN's partition, not one of several
 // local readers of a generation.
 func (r *planReader) widensMembership() bool {
-	if !r.req.HasMembershipFilter || r.req.Identity.PartitionCount > 1 {
+	if !r.req.HasMembershipFilter {
 		return false
 	}
 	return r.generation == nil || r.generation.parallelism == 1

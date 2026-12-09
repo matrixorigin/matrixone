@@ -321,8 +321,10 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   reader (`plan_reader.go`). Each further round continues the cursor with twice the previous
   round's lists (at most 4096 per round) until the reader holds the candidate budget (at most
   `|S|` for an exact set), all lists are probed, or the lists probed reach `max_nprobe`. A
-  search split across readers (local DOP or one reader per CN, for large entries tables) shares
-  one route and searches one round: no reader holds the merged row count.
+  search split across CNs (one reader per CN, for large entries tables) widens on each CN's
+  reader over that CN's partition, until the reader holds the candidate budget, so `auto` is
+  short only at an explicit `max_nprobe` (2026-12-09). An iterative search never splits into
+  local readers (local DOP): it widens on one reader.
 - Centroid ranking: the rounds walk one permutation of the centroid ids
   (`completeCentroidRanking`). A query vector whose centroid distances tie or are not numbers
   (a zero vector under cosine) has its duplicate centroids dropped and the missing lists appended
