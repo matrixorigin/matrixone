@@ -1,0 +1,16 @@
+name: Isolated Coverage conservative no-withdraw replay
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/coverage-no-withdraw-replay-once.yml]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  replay:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == '3c80b5f39f1228cb8b7514353540178f60abc1cd'
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@e97b16f976b955a7b20f66b14c44055c4e94e6e8
+    with:
+      coverage_entry_probe: true
