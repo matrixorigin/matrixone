@@ -142,6 +142,69 @@ func TestLoadCSVStrictProbeFallback(t *testing.T) {
 				t.Logf("requested_readers=%d ranges=%v rows=%d valid=%t", readers, offsets, rows, tc.valid)
 			})
 		}
+		t.Run("quoted multiline near split", func(t *testing.T) {
+			// #31445: the half-file guess is inside the quoted field, where the
+			// embedded LF can make the suffix look like a complete record.
+			const content = "1,a\n1,a\n1,a\n1,a\n2,\"aaa,999\nmore,xyz\"\n3,c"
+			path := filepath.Join(t.TempDir(), "multiline.csv")
+			require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+			exec(t, "create table multiline(id varchar(16), payload varchar(64))")
+			load := fmt.Sprintf("load data infile '%s' into table multiline fields terminated by ',' enclosed by '\"' lines terminated by '\\n' parallel '",
+				strings.ReplaceAll(path, "'", "''"))
+			loadRows := func(parallel string) [][2]string {
+				t.Helper()
+				exec(t, "truncate table multiline")
+				exec(t, load+parallel+"' strict 'true'")
+				rows, err := conn.QueryContext(ctx, "select id,payload from multiline order by id,payload")
+				require.NoError(t, err)
+				defer rows.Close()
+				var got [][2]string
+				for rows.Next() {
+					var row [2]string
+					require.NoError(t, rows.Scan(&row[0], &row[1]))
+					got = append(got, row)
+				}
+				require.NoError(t, rows.Err())
+				return got
+			}
+			serial := loadRows("false")
+			require.Equal(t, [][2]string{
+				{"1", "a"}, {"1", "a"}, {"1", "a"}, {"1", "a"},
+				{"2", "aaa,999\nmore,xyz"}, {"3", "c"},
+			}, serial)
+
+			var observed struct {
+				sync.Mutex
+				readers, calls int
+				offsets        []int64
+			}
+			previous := testingContext.SetLoadDataTestConfig(moruntime.LoadDataTestConfig{
+				Filepath: path, MinSize: int64(len(content) / 2), OnRanges: func(n int, o []int64) {
+					observed.Lock()
+					defer observed.Unlock()
+					observed.calls++
+					observed.readers = n
+					observed.offsets = append([]int64(nil), o...)
+				},
+			})
+			defer testingContext.SetLoadDataTestConfig(previous)
+			parallel := loadRows("true")
+			require.Equal(t, serial, parallel)
+
+			observed.Lock()
+			defer observed.Unlock()
+			offsets := observed.offsets
+			require.Equal(t, 1, observed.calls, "exercise parallel range selection for this file")
+			require.Equal(t, 2, observed.readers)
+			require.Contains(t, []int{2, 4}, len(offsets))
+			require.Zero(t, offsets[0])
+			require.Equal(t, int64(-1), offsets[len(offsets)-1])
+			if len(offsets) == 4 {
+				require.Equal(t, offsets[1], offsets[2])
+				require.Contains(t, []int64{4, 8, 12, 16, 37}, offsets[1], "cut must end a complete record")
+			}
+			t.Logf("requested_readers=%d ranges=%v rows=%+q", observed.readers, offsets, parallel)
+		})
 		exec(t, "create table long_records(payload longtext)")
 		for _, tc := range []struct {
 			name                  string
