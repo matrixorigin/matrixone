@@ -355,7 +355,7 @@ func TestGroupedNumericSubqueryKeepsHiddenProjection(t *testing.T) {
 	binder := &baseBinder{sysCtx: context.Background(), builder: builder, ctx: &BindContext{}}
 	sub := &planpb.Expr{Expr: &planpb.Expr_Sub{Sub: &planpb.SubqueryRef{NodeId: 0, RowSize: 1}}}
 	left := MakePlan2Int64ConstExprWithType(1)
-	got, err := binder.useStoredMySQLSpecialTypesForNumericSubquery(left, sub)
+	got, err := binder.useStoredMySQLSpecialTypesForSubqueryComparison(left, sub, "=")
 	require.NoError(t, err)
 	require.Same(t, left, got)
 	require.NotSame(t, display, builder.qry.Nodes[0].ProjectList[0])

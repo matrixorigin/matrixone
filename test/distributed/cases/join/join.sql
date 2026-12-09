@@ -301,5 +301,22 @@ insert into j_dim values (1, 1), (2, 1), (3, 2), (4, 2), (5, 2);
 select a.id from j_dim a join j_dim b on b.id = (select max(id) from j_dim z where z.region_id = a.region_id) order by a.id;
 -- uncorrelated subquery
 select a.id from j_dim a join j_dim b on b.id = (select max(id) from j_dim) order by a.id;
+-- A hash key must depend on only one join input. Mixed-input expressions
+-- remain residual predicates for inner and outer joins, including NULL rows.
+insert into j_dim values (6, null);
+select a.id as aid,b.id as bid from j_dim a join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a join j_dim b on b.region_id+4=a.id+b.id order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.id+b.id=b.region_id+4 order by a.id,b.id;
+select a.id as aid,b.id as bid from j_dim a left join j_dim b on a.region_id=b.region_id and a.id+b.id=b.region_id+4 order by a.id,b.id;
+begin;
+update j_dim a join j_dim b on a.id+b.id=b.region_id+4 set a.region_id=a.region_id+10 where a.id=1;
+select id,region_id from j_dim where id=1;
+rollback;
+select id,region_id from j_dim where id=1;
+-- Mixed join conditions must retain arithmetic errors and floating-point semantics.
+insert into j_dim values (2147483647, -2147483648), (0, 0);
+select count(*) from j_dim a join j_dim b on a.id+b.region_id=b.id where a.id=2147483647 and b.id=1;
+select count(*) from j_dim a join j_dim b on a.id+b.region_id=b.id where a.id=0 and b.id=2147483647;
+select a.id,b.id from j_dim a join j_dim b on cast(a.id as double)/10+cast(b.id as double)/10=cast(0.30000000000000004 as double) where a.id=1 and b.id=2;
 drop table j_dim;
 drop table if exists region;

@@ -49,3 +49,14 @@ func GetEmptyResultKind(aggID int64) EmptyResultKind {
 		return EmptyResultUnsupported
 	}
 }
+
+// NonNullForNonEmptyInput identifies aggregates that cannot produce NULL
+// when a group has at least one row and every argument is non-NULL.
+func NonNullForNonEmptyInput(aggID int64) bool {
+	switch aggID {
+	case AggIdOfAny, AggIdOfFirstRow, AggIdOfMin, AggIdOfMax, AggIdOfSum, AggIdOfAvg:
+		return true
+	default:
+		return false
+	}
+}

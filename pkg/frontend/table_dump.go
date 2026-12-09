@@ -53,13 +53,13 @@ import (
 const (
 	tableDumpFormatVersion = 1
 	// Main already uses versions 2 and 3 for bound-table dump formats.
-	tableDumpEnumVersion  = 4
-	tableDumpManifestName = "manifest.json"
-	tableDumpReadyName    = "READY"
-	tableDumpMaxManifest  = 64 << 20
-	tableDumpMaxRelations = 4_096
-	tableDumpMaxObjects   = 250_000
-	tableDumpMaxBlocks    = 1_000_000
+	tableDumpDomainVersion = 4
+	tableDumpManifestName  = "manifest.json"
+	tableDumpReadyName     = "READY"
+	tableDumpMaxManifest   = 64 << 20
+	tableDumpMaxRelations  = 4_096
+	tableDumpMaxObjects    = 250_000
+	tableDumpMaxBlocks     = 1_000_000
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -231,14 +231,14 @@ func getTableDumpRelations(
 	return refs, nil
 }
 
-// Version 1 predates ENUM assignment identities. Version 4 supplements its
-// schema hash with the actual ordered domain and collation for each ENUM.
+// Version 1 predates ENUM/SET assignment identities. Version 4 supplements
+// its schema hash with each ordered domain and collation.
 func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) {
 	legacy, err := tableSchemaHash(def)
 	if err != nil || version == tableDumpFormatVersion {
 		return legacy, err
 	}
-	if version != tableDumpEnumVersion {
+	if version != tableDumpDomainVersion {
 		return "", moerr.NewInvalidInputNoCtxf("unsupported table dump format version %d", version)
 	}
 	hash := sha256.New()
@@ -250,13 +250,23 @@ func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) 
 		_, _ = hash.Write(length[:])
 	}
 	for i, col := range def.Cols {
-		if col == nil || col.Typ.Id != int32(types.T_enum) {
+		if col == nil {
+			continue
+		}
+		isEnum := col.Typ.Id == int32(types.T_enum)
+		isSet := types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation)
+		if !isEnum && !isSet {
 			continue
 		}
 		if err := types.ValidateEnumCollation(col.Typ.EnumCollation); err != nil {
 			return "", err
 		}
-		members, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.EnumEncoding)
+		var members []string
+		if isEnum {
+			members, err = types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.EnumEncoding)
+		} else {
+			members, err = types.NormalizeSetValues(strings.Split(col.Typ.Enumvalues, ","), col.Typ.EnumCollation)
+		}
 		if err != nil {
 			return "", err
 		}
@@ -273,8 +283,9 @@ func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) 
 
 func tableDumpVersion(def *plan.TableDef) int {
 	for _, col := range def.Cols {
-		if col != nil && col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
-			return tableDumpEnumVersion
+		if col != nil && col.Typ.EnumCollation != types.EnumCollationLegacy &&
+			(col.Typ.Id == int32(types.T_enum) || types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation)) {
+			return tableDumpDomainVersion
 		}
 	}
 	return tableDumpFormatVersion
@@ -378,9 +389,14 @@ func validateTableDumpSchema(def *plan.TableDef, version int) error {
 		if col.Typ.AutoIncr {
 			return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with auto-increment columns")
 		}
-		// The v1 schema hash does not distinguish ENUM assignment identities.
-		if version == tableDumpFormatVersion && col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
-			return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with explicit ENUM collation")
+		// A v1 archive has no reliable fingerprint for tagged assignment identities.
+		if version == tableDumpFormatVersion && col.Typ.EnumCollation != types.EnumCollationLegacy {
+			if col.Typ.Id == int32(types.T_enum) {
+				return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with explicit ENUM collation")
+			}
+			if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
+				return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with explicit SET collation")
+			}
 		}
 	}
 	if len(def.Fkeys) != 0 || len(def.RefChildTbls) != 0 {
@@ -608,7 +624,7 @@ func readTableDumpManifest(ctx context.Context, fs fileservice.FileService) (*ta
 	if err != nil {
 		return nil, moerr.NewInvalidInputNoCtxf("invalid table dump manifest: %v", err)
 	}
-	if manifest.Version != tableDumpFormatVersion && manifest.Version != tableDumpEnumVersion {
+	if manifest.Version != tableDumpFormatVersion && manifest.Version != tableDumpDomainVersion {
 		return nil, moerr.NewInvalidInputNoCtxf("unsupported table dump format version %d", manifest.Version)
 	}
 	return manifest, nil

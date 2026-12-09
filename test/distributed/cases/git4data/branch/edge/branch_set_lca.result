@@ -98,11 +98,11 @@ select * from projection_dst order by id;
 ➤ id[4,32,0]  ¦  bitmap[-5,64,0]  𝄀
 1  ¦  0  𝄀
 2  ¦  1
-select cast(name as unsigned) as bitmap
+select bitmap
 from (
-select v as name from projection_src
+select cast(v as unsigned) as bitmap from projection_src
 union all
-select v from projection_src
+select cast(v as unsigned) from projection_src
 ) src
 order by bitmap;
 ➤ bitmap[-5,64,0]  𝄀
@@ -110,6 +110,14 @@ order by bitmap;
 0  𝄀
 1  𝄀
 1
+select cast(name as unsigned) as bitmap
+from (
+select v as name from projection_src
+union all
+select v from projection_src
+) src
+order by bitmap;
+invalid argument cast to uint64, bad value
 create table mixed_projection_src(v set('a',''));
 insert into mixed_projection_src values (1);
 select cast(name as unsigned) as bitmap

@@ -5208,3 +5208,24 @@ func TestCopyNodePreservesScopedIndexRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentIndexPrefilterRetainsItsPhysicalScan(t *testing.T) {
+	builder, root, scanID, table := makeIndexHintJoinBuilder(t)
+	require.NoError(t, builder.recordIndexHints(scanID, table, []*tree.IndexHint{{
+		HintType: tree.HintForce, HintScope: tree.HintForScan, IndexNames: []string{"idx_a"},
+	}}))
+	ctx := builder.ctxByNode[root]
+	original := builder.qry.Nodes[scanID]
+	copyID := builder.copyScanForIndexPrefilter(ctx, original, original.FilterList)
+	copyScan := builder.qry.Nodes[copyID]
+	require.NotEqual(t, original.BindingTags[0], copyScan.BindingTags[0])
+	require.Same(t, copyScan, builder.baseScanForIndexAccess(copyID))
+	require.True(t, builder.scanHintsForceIndexes(copyScan))
+
+	indexID := builder.appendNode(&planpb.Node{
+		NodeType:      planpb.Node_TABLE_SCAN,
+		IndexScanInfo: planpb.IndexScanInfo{IsIndexScan: true},
+	}, ctx)
+	builder.inheritIndexHints(indexID, copyID)
+	require.Same(t, copyScan, builder.baseScanForIndexAccess(indexID))
+}

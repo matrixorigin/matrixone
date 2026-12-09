@@ -15,19 +15,37 @@
 package types
 
 import (
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 const MaxSetMembers = 64
 
-var setDescriptorCache sync.Map
+var setDescriptorCache [EnumCollationGeneralCI + 1]sync.Map
 
-func NormalizeSetValues(values []string) ([]string, error) {
+// IsSetType identifies a SET from its physical type and logical metadata.
+// A collation tag also distinguishes the singleton empty member from uint64.
+func IsSetType(oid T, definition string, identity uint32) bool {
+	return oid == T_uint64 && (definition != "" || identity != EnumCollationLegacy)
+}
+
+func setMemberKey(identity uint32, value string) (string, error) {
+	if identity == EnumCollationLegacy {
+		return sqlcompat.ToLower(value), nil
+	}
+	return EnumMemberKey(identity, value)
+}
+
+func NormalizeSetValues(values []string, identity uint32) ([]string, error) {
+	if err := ValidateEnumCollation(identity); err != nil {
+		return nil, err
+	}
 	if len(values) == 0 {
 		return nil, moerr.NewInvalidInputNoCtx("set type length err")
 	}
@@ -43,7 +61,10 @@ func NormalizeSetValues(values []string) ([]string, error) {
 		}
 
 		trimmed := strings.TrimRight(value, " ")
-		key := sqlcompat.ToLower(trimmed)
+		key, err := setMemberKey(identity, trimmed)
+		if err != nil {
+			return nil, err
+		}
 		if _, ok := normalized[key]; ok {
 			return nil, moerr.NewInvalidInputNoCtxf("duplicate set member %q", value)
 		}
@@ -54,27 +75,31 @@ func NormalizeSetValues(values []string) ([]string, error) {
 	return result, nil
 }
 
-func ParseSet(setStr string, name string) (uint64, error) {
-	descriptor, err := getSetDescriptor(setStr)
+func ParseSet(setStr, name string, identity uint32) (uint64, error) {
+	descriptor, err := GetSetDomain(setStr, identity)
 	if err != nil {
 		return 0, err
 	}
+	return descriptor.Parse(name)
+}
 
-	setBits, matched := descriptor.ParseMembers(name)
+// Parse resolves member names or, if none match, a numeric bitmap.
+func (d *SetDomain) Parse(name string) (uint64, error) {
+	setBits, matched := d.ParseMembers(name)
 	if matched {
 		return setBits, nil
 	}
 
 	number, err := strconv.ParseUint(name, 0, 64)
 	if err == nil {
-		return descriptor.ParseValue(number)
+		return d.ParseValue(number)
 	}
 
-	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: item %s is not in set [%s]", name, strings.Join(descriptor.values, ","))
+	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: item %s is not in set [%s]", name, strings.Join(d.values, ","))
 }
 
-func ParseSetValue(setStr string, bits uint64) (uint64, error) {
-	descriptor, err := getSetDescriptor(setStr)
+func ParseSetValue(setStr string, bits uint64, identity uint32) (uint64, error) {
+	descriptor, err := GetSetDomain(setStr, identity)
 	if err != nil {
 		return 0, err
 	}
@@ -82,71 +107,145 @@ func ParseSetValue(setStr string, bits uint64) (uint64, error) {
 }
 
 // MaskSetValue removes bits that are outside the declared SET domain.
-func MaskSetValue(setStr string, bits uint64) (uint64, error) {
-	descriptor, err := getSetDescriptor(setStr)
+func MaskSetValue(setStr string, bits uint64, identity uint32) (uint64, error) {
+	descriptor, err := GetSetDomain(setStr, identity)
 	if err != nil {
 		return 0, err
 	}
-	return bits & descriptor.validBitmap, nil
+	return descriptor.MaskValue(bits), nil
 }
 
-func ParseSetIndex(setStr string, bits uint64) (string, error) {
-	descriptor, err := getSetDescriptor(setStr)
+func ParseSetIndex(setStr string, bits uint64, identity uint32) (string, error) {
+	descriptor, err := GetSetDomain(setStr, identity)
 	if err != nil {
 		return "", err
 	}
 	return descriptor.FormatValue(bits)
 }
 
-// SetDomain owns the member lookup and bitmap rules for one SET definition.
-type SetDomain struct {
-	values             []string
-	valueToBit         map[string]uint64
-	normalizedToOrigin map[string]string
-	validBitmap        uint64
+// SetMapping maps the selected members of one SET domain to another.
+// It is built per expression batch and does not retain domain pairs globally.
+type SetMapping struct {
+	source  *SetDomain
+	target  *SetDomain
+	bits    [MaxSetMembers]uint64
+	missing uint64
 }
 
-func getSetDescriptor(setStr string) (*SetDomain, error) {
-	if descriptor, ok := setDescriptorCache.Load(setStr); ok {
+// NewSetMapping builds a member mapping using the existing SET domain rules.
+func NewSetMapping(source, target string, sourceIdentity, targetIdentity uint32) (SetMapping, error) {
+	from, err := GetSetDomain(source, sourceIdentity)
+	if err != nil {
+		return SetMapping{}, err
+	}
+	to, err := GetSetDomain(target, targetIdentity)
+	if err != nil {
+		return SetMapping{}, err
+	}
+	mapping := SetMapping{source: from, target: to}
+	for i, member := range from.values {
+		if bit, ok := to.lookupMember(member); ok {
+			mapping.bits[i] = bit
+		} else {
+			mapping.missing |= uint64(1) << uint(i)
+		}
+	}
+	return mapping, nil
+}
+
+// Convert validates the source bitmap, then maps its members. IGNORE drops
+// members absent from the target; it never masks a corrupt source bitmap.
+func (mapping *SetMapping) Convert(value uint64, ignore bool) (uint64, error) {
+	if _, err := mapping.source.ParseValue(value); err != nil {
+		return 0, err
+	}
+	if missing := value & mapping.missing; missing != 0 && !ignore {
+		member := mapping.source.values[bits.TrailingZeros64(missing)]
+		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: item %q is not in set [%s]", member, strings.Join(mapping.target.values, ","))
+	}
+	var result uint64
+	for value != 0 {
+		result |= mapping.bits[bits.TrailingZeros64(value)]
+		value &= value - 1
+	}
+	return result, nil
+}
+
+// SetDomain owns the member lookup and bitmap rules for one SET definition.
+type SetDomain struct {
+	values      []string
+	memberBits  map[string]uint64
+	identity    uint32
+	validBitmap uint64
+}
+
+// GetSetDomain returns the cached immutable descriptor for a SET definition.
+func GetSetDomain(setStr string, identity uint32) (*SetDomain, error) {
+	if identity != EnumCollationLegacy && identity != EnumCollationUTF8Bin && identity != EnumCollationGeneralCI {
+		return nil, ValidateEnumCollation(identity)
+	}
+	cache := &setDescriptorCache[identity]
+	if descriptor, ok := cache.Load(setStr); ok {
 		return descriptor.(*SetDomain), nil
 	}
 
-	descriptor, err := NewSetDomain(setStr)
+	// The input can reference a reusable vector buffer. Own it before the
+	// descriptor retains member substrings or the cache retains the key.
+	setStr = strings.Clone(setStr)
+	descriptor, err := NewSetDomain(setStr, identity)
 	if err != nil {
 		return nil, err
 	}
 
-	actual, _ := setDescriptorCache.LoadOrStore(setStr, descriptor)
+	actual, _ := cache.LoadOrStore(setStr, descriptor)
 	return actual.(*SetDomain), nil
 }
 
 // NewSetDomain parses a definition without retaining it in the runtime cache.
-func NewSetDomain(setStr string) (*SetDomain, error) {
-	if len(setStr) == 0 {
+func NewSetDomain(setStr string, identity uint32) (*SetDomain, error) {
+	if len(setStr) == 0 && identity == EnumCollationLegacy {
 		return nil, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: set define is empty %v", setStr)
 	}
 
-	values, err := NormalizeSetValues(strings.Split(setStr, ","))
+	values, err := NormalizeSetValues(strings.Split(setStr, ","), identity)
 	if err != nil {
 		return nil, err
 	}
 
-	valueToBit := make(map[string]uint64, len(values))
-	normalizedToOrigin := make(map[string]string, len(values))
+	memberBits := make(map[string]uint64, len(values))
 	var validBitmap uint64
 	for i, value := range values {
 		bit := uint64(1) << uint(i)
-		valueToBit[value] = bit
-		normalizedToOrigin[sqlcompat.ToLower(value)] = value
+		key, err := setMemberKey(identity, value)
+		if err != nil {
+			return nil, err
+		}
+		memberBits[key] = bit
 		validBitmap |= bit
 	}
 
 	return &SetDomain{
-		values:             values,
-		valueToBit:         valueToBit,
-		normalizedToOrigin: normalizedToOrigin,
-		validBitmap:        validBitmap,
+		values:      values,
+		memberBits:  memberBits,
+		identity:    identity,
+		validBitmap: validBitmap,
 	}, nil
+}
+
+func (d *SetDomain) lookupMember(item string) (uint64, bool) {
+	item = strings.TrimRight(item, " ")
+	switch d.identity {
+	case EnumCollationUTF8Bin:
+		bit, ok := d.memberBits[item]
+		return bit, ok
+	case EnumCollationGeneralCI:
+		var buf [128]byte
+		bit, ok := d.memberBits[string(collation.AppendGeneralCIKey(buf[:0], item))]
+		return bit, ok
+	default:
+		bit, ok := d.memberBits[sqlcompat.ToLower(item)]
+		return bit, ok
+	}
 }
 
 // ParseMembers matches names without interpreting an unmatched numeric string as a bitmap.
@@ -156,13 +255,17 @@ func (d *SetDomain) ParseMembers(name string) (uint64, bool) {
 	}
 
 	setBits := uint64(0)
-	for _, item := range strings.Split(name, ",") {
-		normalized := sqlcompat.ToLower(strings.TrimRight(item, " "))
-		origin, ok := d.normalizedToOrigin[normalized]
+	for {
+		item, rest, more := strings.Cut(name, ",")
+		bit, ok := d.lookupMember(item)
 		if !ok {
 			return 0, false
 		}
-		setBits |= d.valueToBit[origin]
+		setBits |= bit
+		if !more {
+			break
+		}
+		name = rest
 	}
 	return setBits, true
 }
@@ -173,6 +276,11 @@ func (d *SetDomain) ParseValue(bits uint64) (uint64, error) {
 		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: value %d overflow set boundary %d", bits, d.validBitmap)
 	}
 	return bits, nil
+}
+
+// MaskValue removes bits outside the declared domain.
+func (d *SetDomain) MaskValue(bits uint64) uint64 {
+	return bits & d.validBitmap
 }
 
 // FormatValue renders a validated bitmap as its member labels.

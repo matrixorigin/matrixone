@@ -68,3 +68,32 @@ func TestEnumInUsesBinaryCollationForTheWholeList(t *testing.T) {
 		})
 	}
 }
+
+func TestEnumLiteralSubqueryComparisonUsesStoredOrdinal(t *testing.T) {
+	for _, query := range []string{
+		"select 'missing' in (select e from enum_order_t)",
+		"select 'LOW' in (select e from enum_order_t)",
+		"select 'missing' not in (select e from enum_order_t)",
+		"select 'missing' = any (select e from enum_order_t)",
+		"select 'missing' in (select distinct e from enum_order_t)",
+	} {
+		t.Run(query, func(t *testing.T) {
+			mock := newMySQLSpecialOrderMock()
+			mock.ctxt.tables["enum_order_t"].Cols[1].Typ.EnumCollation = types.EnumCollationGeneralCI
+			p, err := runOneStmt(mock, t, query)
+			require.NoError(t, err)
+			require.Empty(t, groupedNumericFunctions(p, "_enum_general_ci_key"))
+		})
+	}
+
+	// Empty display values can denote both ordinal zero and an empty member.
+	mock := newMySQLSpecialOrderMock()
+	typ := &mock.ctxt.tables["enum_order_t"].Cols[1].Typ
+	var err error
+	typ.Enumvalues, typ.EnumEncoding, err = types.EncodeEnumMembers([]string{"", "low"})
+	require.NoError(t, err)
+	typ.EnumCollation = types.EnumCollationGeneralCI
+	p, err := runOneStmt(mock, t, "select '' in (select e from enum_order_t)")
+	require.NoError(t, err)
+	require.Empty(t, groupedNumericFunctions(p, "_enum_general_ci_key"))
+}

@@ -902,7 +902,7 @@ func matchPartitionValue(dirValue string, predicateValues []string, colType tree
 // SET/ENUM stored as T_uint64/T_uint16 with Enumvalues must NOT be pruned
 // numerically — their directory values are member names, not raw integers.
 func canPruneType(colType tree.HivePartColType) bool {
-	if colType.Enumvalues != "" {
+	if colType.Enumvalues != "" || types.IsSetType(types.T(colType.Id), colType.Enumvalues, colType.EnumCollation) {
 		return false
 	}
 	switch types.T(colType.Id) {

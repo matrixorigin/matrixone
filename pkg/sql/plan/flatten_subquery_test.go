@@ -26,6 +26,114 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDecreaseDepthInExpressionLists(t *testing.T) {
+	corr := func(depth int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 9, Depth: depth}}}
+	}
+	shallow, shared := corr(1), corr(2)
+	extra := make([]*plan.Expr, 5)
+	for i := range extra {
+		extra[i] = corr(2)
+	}
+	list := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+		shallow, shared, shared,
+	}}}}
+	list.GetList().List = append(list.GetList().List, extra...)
+	list.GetList().List = append(list.GetList().List, extra[len(extra)-1])
+	pred := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{list}}}}
+	filters, joins := decreaseDepthAndDispatch([]*plan.Expr{pred, shared, corr(1)})
+
+	require.Len(t, filters, 2)
+	require.Len(t, joins, 1)
+	require.NotNil(t, shallow.GetCol())
+	require.Equal(t, int32(1), shared.GetCorr().Depth)
+	for _, expr := range extra {
+		require.Equal(t, int32(1), expr.GetCorr().Depth)
+	}
+	require.NotNil(t, joins[0].GetCol())
+}
+
+func TestRowComparisonLowersSharedCorrelatedResultsOnce(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+	shared := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 9, Depth: 2}}}
+	ctx := &BindContext{results: []*plan.Expr{shared, shared}}
+	child := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+		makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2),
+	}}}}
+	comparison, err := builder.generateRowComparison("=", child, ctx, true)
+	require.NoError(t, err)
+	for _, term := range comparison.GetF().Args {
+		correlated := term.GetF().Args[1].GetCorr()
+		require.NotNil(t, correlated)
+		require.Equal(t, int32(1), correlated.Depth)
+	}
+}
+
+func TestPullupCorrelatedPredicateLists(t *testing.T) {
+	for _, aggregate := range []bool{false, true} {
+		name := "project"
+		if aggregate {
+			name = "aggregate"
+		}
+		t.Run(name, func(t *testing.T) {
+			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+			const inputTag, outputTag = 1, 2
+			local := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag}}}
+			outer := &plan.Expr{Typ: local.Typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 3, Depth: 1}}}
+			constant := &plan.Expr{Typ: local.Typ, Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{makePlan2Int64ConstExprWithType(1)}}}}
+			nestedLocal := &plan.Expr{Typ: local.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: inputTag, ColPos: 1}}}
+			nested := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{nestedLocal}}}}
+			list := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{local, outer, constant, nested}}}}
+			predicate := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{list}}}}
+			node := &plan.Node{}
+			if aggregate {
+				predicate = builder.pullupThroughAgg(nil, node, outputTag, predicate)
+				require.Len(t, node.GroupBy, 2)
+				require.EqualValues(t, inputTag, node.GroupBy[0].GetCol().RelPos)
+				require.EqualValues(t, 1, node.GroupBy[1].GetCol().ColPos)
+			} else {
+				predicate = builder.pullupThroughProj(nil, node, outputTag, predicate)
+				require.Len(t, node.ProjectList, 2)
+				require.EqualValues(t, inputTag, node.ProjectList[0].GetCol().RelPos)
+				require.EqualValues(t, 1, node.ProjectList[1].GetCol().ColPos)
+			}
+			items := predicate.GetF().Args[0].GetList().List
+			require.EqualValues(t, outputTag, items[0].GetCol().RelPos)
+			require.NotNil(t, items[1].GetCorr())
+			require.Same(t, constant, items[2], "a constant list item must retain its evaluation boundary")
+			require.EqualValues(t, outputTag, items[3].GetList().List[0].GetCol().RelPos)
+		})
+	}
+}
+
+func TestPullupSharedCorrelatedExpressionOnce(t *testing.T) {
+	for _, aggregate := range []bool{false, true} {
+		name := "project"
+		if aggregate {
+			name = "aggregate"
+		}
+		t.Run(name, func(t *testing.T) {
+			builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+			local := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}}
+			outer := &plan.Expr{Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 3, Depth: 1}}}
+			shared := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{local, outer}}}}
+			list := &plan.Expr{Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{shared}}}}
+			predicate := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{shared, list}}}}
+			node := &plan.Node{}
+			if aggregate {
+				builder.pullupThroughAgg(nil, node, 2, predicate)
+				require.Len(t, node.GroupBy, 1)
+				require.EqualValues(t, 1, node.GroupBy[0].GetCol().RelPos)
+			} else {
+				builder.pullupThroughProj(nil, node, 2, predicate)
+				require.Len(t, node.ProjectList, 1)
+				require.EqualValues(t, 1, node.ProjectList[0].GetCol().RelPos)
+			}
+			require.EqualValues(t, 2, shared.GetF().Args[0].GetCol().RelPos)
+		})
+	}
+}
+
 func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 	display := &plan.Expr{
 		Typ:  plan.Type{Id: int32(types.T_varchar)},
@@ -38,10 +146,29 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 		{Id: int32(types.T_enum), Enumvalues: framed, EnumEncoding: encoding},
 		{Id: int32(types.T_enum), Enumvalues: "A,a", EnumCollation: types.EnumCollationUTF8Bin},
 		{Id: int32(types.T_uint64), Enumvalues: "x,y"},
+		{Id: int32(types.T_uint64), Enumvalues: "x,y", EnumCollation: types.EnumCollationUTF8Bin},
+		{Id: int32(types.T_uint64), Enumvalues: "x,y", EnumCollation: types.EnumCollationGeneralCI},
 	} {
 		expr, err := makeMySQLSpecialNumericValue(context.Background(), display, &typ)
 		require.NoError(t, err)
 		require.True(t, scalarProjectionLiftable(expr), "%v", typ)
+	}
+
+	for _, tc := range []struct {
+		identity int64
+		want     bool
+	}{
+		{int64(types.EnumCollationLegacy), true},
+		{int64(types.EnumCollationUTF8Bin), true},
+		{int64(types.EnumCollationGeneralCI), true},
+		{-1, false},
+		{255, false},
+	} {
+		expr, err := BindFuncExprImplByPlanExpr(context.Background(), moSetCastValueToIndexFun, []*plan.Expr{
+			mysqlSpecialDomainConst("x,y"), DeepCopyExpr(display), makePlan2Int64ConstExprWithType(tc.identity),
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, scalarProjectionLiftable(expr), "SET collation %d", tc.identity)
 	}
 
 	base, err := makeMySQLSpecialNumericValue(context.Background(), display, &plan.Type{
@@ -460,6 +587,30 @@ func TestTransparentCorrelatedDerivedTableChain(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
+			name:     "distinct",
+			wantKeys: 1,
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT DISTINCT n2.N_NATIONKEY
+			                         FROM NATION n2
+			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
+			name:     "set operation",
+			wantKeys: 1,
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT n2.N_NATIONKEY
+			                         FROM NATION n2
+			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY
+			                       UNION ALL
+			                       SELECT r.R_REGIONKEY
+			                         FROM REGION r
+			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
 			name:     "prisma json aggregate shape",
 			wantKeys: 1,
 			sql: `SELECT n1.N_NATIONKEY,
@@ -549,15 +700,6 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
-			name: "distinct",
-			sql: `SELECT n1.N_NATIONKEY,
-			              (SELECT COUNT(*)
-			                 FROM (SELECT DISTINCT n2.N_NATIONKEY
-			                         FROM NATION n2
-			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY) d)
-			         FROM NATION n1`,
-		},
-		{
 			name: "window",
 			sql: `SELECT n1.N_NATIONKEY,
 			              (SELECT COUNT(*)
@@ -567,15 +709,24 @@ func TestTransparentCorrelatedDerivedTableRejectsUnsafeShapes(t *testing.T) {
 			         FROM NATION n1`,
 		},
 		{
-			name: "set operation",
+			name: "set operand with non-equality correlation",
 			sql: `SELECT n1.N_NATIONKEY,
 			              (SELECT COUNT(*)
-			                 FROM (SELECT n2.N_NATIONKEY
-			                         FROM NATION n2
+			                 FROM (SELECT n2.N_NATIONKEY FROM NATION n2
+			                        WHERE n1.N_REGIONKEY < n2.N_REGIONKEY
+			                       UNION ALL
+			                       SELECT r.R_REGIONKEY FROM REGION r
+			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
+			         FROM NATION n1`,
+		},
+		{
+			name: "set operand with correlated projection",
+			sql: `SELECT n1.N_NATIONKEY,
+			              (SELECT COUNT(*)
+			                 FROM (SELECT n1.N_REGIONKEY FROM NATION n2
 			                        WHERE n1.N_REGIONKEY = n2.N_REGIONKEY
 			                       UNION ALL
-			                       SELECT r.R_REGIONKEY
-			                         FROM REGION r
+			                       SELECT r.R_REGIONKEY FROM REGION r
 			                        WHERE n1.N_REGIONKEY = r.R_REGIONKEY) d)
 			         FROM NATION n1`,
 		},
@@ -1008,6 +1159,34 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 			forbidMark: true,
 		},
 		{
+			name:       "non-empty group aggregate permits anti join",
+			sql:        "select n_name from tpch.nation where n_regionkey not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name:       "non-empty group any value permits anti join",
+			sql:        "select n_name from tpch.nation where n_regionkey not in (select any_value(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name:       "lossless round-trip cast permits anti join",
+			sql:        "select n_name from tpch.nation where cast(n_regionkey as signed) not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want:       plan.Node_ANTI,
+			forbidMark: true,
+		},
+		{
+			name: "narrowing cast retains null-aware mark join",
+			sql:  "select n_name from tpch.nation where cast(n_regionkey as tinyint) not in (select min(r_regionkey) from tpch.region group by r_name)",
+			want: plan.Node_MARK,
+		},
+		{
+			name: "scalar aggregate can be null on empty input",
+			sql:  "select n_name from tpch.nation where n_regionkey not in (select min(r_regionkey) from tpch.region)",
+			want: plan.Node_MARK,
+		},
+		{
 			name: "projected in keeps mark result",
 			sql:  "select n_regionkey in (select r_regionkey from tpch.region) from tpch.nation",
 			want: plan.Node_MARK,
@@ -1030,6 +1209,29 @@ func TestInSubqueryJoinShapePreservesThreeValuedSemantics(t *testing.T) {
 			if tt.forbidMark {
 				require.False(t, hasJoinType(query, plan.Node_MARK))
 			}
+		})
+	}
+}
+
+func TestIndependentUnionMembershipDoesNotReplicateOuterScan(t *testing.T) {
+	for _, op := range []string{"union all", "union"} {
+		t.Run(op, func(t *testing.T) {
+			sql := `select n.n_regionkey in (
+				select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey ` + op + `
+				select r.r_regionkey from tpch.region r where r.r_regionkey>1
+			) from tpch.nation n`
+			logical, err := runOneStmt(NewMockOptimizer(true), t, sql)
+			require.NoError(t, err)
+			query := logical.GetQuery()
+			require.NotNil(t, query)
+			outerScans := 0
+			for id := range reachablePlanNodes(query) {
+				node := query.Nodes[id]
+				if node.NodeType == plan.Node_TABLE_SCAN && node.TableDef != nil && node.TableDef.Name == "nation" {
+					outerScans++
+				}
+			}
+			require.Equal(t, 1, outerScans, "the independent arm must not be joined with an outer-row copy")
 		})
 	}
 }

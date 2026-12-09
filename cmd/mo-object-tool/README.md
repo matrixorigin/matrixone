@@ -80,6 +80,20 @@ The CSV dump:
 - streams row output instead of materializing the full CSV in memory first when
   `--row-order=storage` (the default)
 
+ENUM and SET columns in checkpoint CSV contain stored ordinals and bitmaps,
+respectively. To load these files without interpreting numeric member names as
+labels, use the generated restore script or specify `enum_as_ordinal='true'`
+and/or `set_as_bitmap='true'` in the CSV `LOAD DATA` source options. Invalid
+ordinals or bitmaps fail the load. Ordinary `LOAD DATA` keeps its label rules.
+
+A released untagged ENUM or SET may have lookup semantics that a newly created
+column cannot express. The generated script refuses automatic data restore for
+these columns; use a physical restore or an explicitly validated offline
+conversion. `--no-load` emits DDL for manual conversion, not a guarantee that
+the new column has the old lookup semantics. A 4.2.9 singleton `SET('')` is
+indistinguishable from an unsigned BIGINT in the saved metadata and requires
+independent identification before conversion.
+
 If catalog metadata cannot be resolved exactly, the command fails instead of
 guessing from raw physical object columns.
 

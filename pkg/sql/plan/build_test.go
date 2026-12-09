@@ -783,7 +783,7 @@ func TestSetDisplayValueToJSONQuotesAcrossPlannerPaths(t *testing.T) {
 	}
 }
 
-func TestProjectedSetNumericCastUsesStoredBitmap(t *testing.T) {
+func TestProjectedSetNumericCastRespectsResultType(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	mock.ctxt.tables["nation"].Cols[1].Typ = plan.Type{Id: int32(types.T_uint64), Enumvalues: ",a"}
 
@@ -798,25 +798,36 @@ func TestProjectedSetNumericCastUsesStoredBitmap(t *testing.T) {
 			sql:             "select cast(name as unsigned) from (select n_name as name from nation) src",
 			wantBitmapCarry: true,
 		},
+		// Multiple SET inputs resolve to a string; SET and untyped NULL retain the domain.
 		{
-			name:            "pure set union all",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation) src",
+			name:           "pure set union all",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation) src",
+			wantStringCast: true,
+		},
+		{
+			name:           "pure set union distinct",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation union select n_name from nation) src",
+			wantStringCast: true,
+		},
+		{
+			name:            "set and untyped null",
+			sql:             "select cast(name as unsigned) from (select n_name as name from nation union all select null) src",
 			wantBitmapCarry: true,
 		},
 		{
-			name:            "three-way pure set union all",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation union all select n_name from nation) src",
-			wantBitmapCarry: true,
+			name:           "three-way pure set union all",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation union all select n_name from nation) src",
+			wantStringCast: true,
 		},
 		{
-			name:            "pure set intersect",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation intersect select n_name from nation) src",
-			wantBitmapCarry: true,
+			name:           "pure set intersect",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation intersect select n_name from nation) src",
+			wantStringCast: true,
 		},
 		{
-			name:            "pure set minus",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation minus select n_name from nation) src",
-			wantBitmapCarry: true,
+			name:           "pure set minus",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation minus select n_name from nation) src",
+			wantStringCast: true,
 		},
 		{
 			name:           "mixed set and varchar union all",
@@ -829,9 +840,9 @@ func TestProjectedSetNumericCastUsesStoredBitmap(t *testing.T) {
 			wantStringCast: true,
 		},
 		{
-			name:            "nested intersect precedence",
-			sql:             "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation intersect select n_name from nation) src",
-			wantBitmapCarry: true,
+			name:           "nested intersect precedence",
+			sql:            "select cast(name as unsigned) from (select n_name as name from nation union all select n_name from nation intersect select n_name from nation) src",
+			wantStringCast: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

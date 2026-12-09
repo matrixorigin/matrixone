@@ -2332,6 +2332,27 @@ func TestCheckpointDDLPreservesEnumCollation(t *testing.T) {
 	require.Empty(t, RenderCreateTableDDLFromSchema(schema))
 }
 
+func TestCheckpointDDLPreservesSetCollation(t *testing.T) {
+	setType := types.T_uint64.ToType()
+	setType.SetEnumCollation(types.EnumCollationUTF8Bin)
+	legacy := types.T_uint64.ToType()
+	view := &LogicalTableView{
+		Headers: append([]string{"object", "block", "row"}, catalog.MoColumnsSchema...),
+		Rows: [][]string{
+			moColumnsTestRow(t, "123", "t", "binary_set", encodedSQLType(t, setType), "1", "0", "0", catalog.SystemColAttr_EnumValues, "a,A"),
+			moColumnsTestRow(t, "123", "t", "empty_set", encodedSQLType(t, setType), "2", "0", "0", catalog.SystemColAttr_EnumValues, ""),
+			moColumnsTestRow(t, "123", "t", "legacy_set", encodedSQLType(t, legacy), "3", "0", "0", catalog.SystemColAttr_EnumValues, "a,b"),
+			moColumnsTestRow(t, "123", "t", "ordinary_uint", encodedSQLType(t, legacy), "4", "0", "0", catalog.SystemColAttr_EnumValues, ""),
+		},
+	}
+	schema := cloneTableSchema(&TableSchema{TableName: "t", Columns: buildColumnsFromMoColumnsRows(view, 123)})
+	ddl := RenderCreateTableDDLFromSchema(schema)
+	require.Contains(t, ddl, "`binary_set` SET('a','A') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+	require.Contains(t, ddl, "`empty_set` SET('') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+	require.Contains(t, ddl, "`legacy_set` SET('a','b')")
+	require.Contains(t, ddl, "`ordinary_uint` BIGINT UNSIGNED")
+}
+
 func TestRenderCreateTableDDLFromSchema_AutoIncrementSkipsDefaultNull(t *testing.T) {
 	ddl := RenderCreateTableDDLFromSchema(&TableSchema{
 		TableName: "t_auto",

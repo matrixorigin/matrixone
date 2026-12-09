@@ -106,7 +106,8 @@ func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
 	}
 	fn := expr.GetF()
 	id, overload := function.DecodeOverloadID(fn.Func.Obj)
-	if id != function.CAST_INDEX_TO_SET_VALUE || overload != 0 || fn.Args[0].GetLit().Src != nil {
+	if id != function.CAST_INDEX_TO_SET_VALUE || overload != int32(len(fn.Args)-2) ||
+		fn.Args[0].GetLit().Src != nil || (len(fn.Args) == 3 && fn.Args[2].GetLit().Src != nil) {
 		return nil
 	}
 	raw := fn.Args[1]
@@ -169,7 +170,8 @@ func sameTypeMemberDomain(left, right *plan.Type) bool {
 	if left.Id == int32(types.T_enum) && right.Id == int32(types.T_enum) {
 		return left.EnumCollation == right.EnumCollation && types.EnumMembersEqual(left.Enumvalues, left.EnumEncoding, right.Enumvalues, right.EnumEncoding)
 	}
-	return left.Enumvalues == right.Enumvalues && left.EnumEncoding == right.EnumEncoding
+	return left.Enumvalues == right.Enumvalues && left.EnumEncoding == right.EnumEncoding &&
+		left.EnumCollation == right.EnumCollation
 }
 
 // enumConversionResultType recovers the domain carried by a conversion's
@@ -186,7 +188,7 @@ func enumConversionResultType(expr *plan.Expr) (plan.Type, bool) {
 	id, _ := function.DecodeOverloadID(f.Func.Obj)
 	valueConversion := id == function.CAST_VALUE_TO_INDEX
 	if valueConversion {
-		if len(f.Args) != 2 && len(f.Args) != 3 && len(f.Args) != 4 && len(f.Args) != 6 {
+		if len(f.Args) != 2 && len(f.Args) != 3 && len(f.Args) != 4 && len(f.Args) != 5 && len(f.Args) != 6 {
 			return plan.Type{}, false
 		}
 	} else if id != function.CAST_INDEX_VALUE_TO_INDEX || (len(f.Args) != 2 && len(f.Args) != 3) {
@@ -263,30 +265,50 @@ func (builder *QueryBuilder) projectedEnumConversionType(expr *Expr) (plan.Type,
 	return domain, found
 }
 
+// Domain arguments are VARCHAR even when the definition is empty. This keeps
+// the literal visible to consumers that safely unwrap the display conversion.
+func mysqlSpecialDomainConst(definition string) *plan.Expr {
+	expr := makePlan2StringConstExprWithType(definition)
+	expr.Typ.Id = int32(types.T_varchar)
+	return expr
+}
+
 // Slot 1 remains the value for both persisted overload shapes.
 func mysqlSpecialTypeArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
-	args := []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value}
+	args := []*plan.Expr{mysqlSpecialDomainConst(typ.Enumvalues), value}
 	if typ.Id == int32(types.T_enum) && typ.EnumEncoding != 0 {
 		args = append(args, makePlan2Int64ConstExprWithType(int64(typ.EnumEncoding)))
+	} else if isSetPlanType(typ) && typ.EnumCollation != types.EnumCollationLegacy {
+		args = append(args, makePlan2Int64ConstExprWithType(int64(typ.EnumCollation)))
 	}
 	return args
 }
 
 func enumValueToIndexArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 	if isEnumPlanType(typ) {
-		return []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value,
+		return []*plan.Expr{mysqlSpecialDomainConst(typ.Enumvalues), value,
 			makePlan2Int64ConstExprWithType(int64(typ.EnumEncoding)), makePlan2Int64ConstExprWithType(int64(typ.EnumCollation))}
 	}
 	return mysqlSpecialTypeArgs(typ, value)
 }
 
-// SET uses T_uint64 plus a nonempty member definition as its type marker.
+// SET uses T_uint64 with its member definition or explicit collation as marker.
 func isSetPlanType(typ *plan.Type) bool {
-	return typ != nil && typ.Id == int32(types.T_uint64) && len(typ.GetEnumvalues()) > 0
+	return typ != nil && types.IsSetType(types.T(typ.Id), typ.Enumvalues, typ.EnumCollation)
 }
 
 func isEnumOrSetPlanType(typ *plan.Type) bool {
 	return isEnumPlanType(typ) || isSetPlanType(typ)
+}
+
+// A direct prepared marker must retain its runtime type until the ENUM/SET
+// assignment converter interprets its value.
+func (builder *QueryBuilder) isPreparedSpecialAssignmentParam(typ Type, expr tree.Expr) bool {
+	if !builder.isPrepareStatement || !isEnumOrSetPlanType(&typ) {
+		return false
+	}
+	_, isParam := unwrapParenExpr(expr).(*tree.ParamExpr)
+	return isParam
 }
 
 // makeInsertIgnoreMySQLSpecialTypeConstExpr implements MySQL's INSERT IGNORE
@@ -323,7 +345,11 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 	}
 
 	if isSetPlanType(&targetType) {
-		bits := mysqlSetIgnoreLiteralBits(targetType.Enumvalues, value)
+		domain, err := types.GetSetDomain(targetType.Enumvalues, targetType.EnumCollation)
+		if err != nil {
+			return nil, true, err
+		}
+		bits := mysqlSetIgnoreLiteralBits(domain, value)
 		return &plan.Expr{
 			Typ: targetType,
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
@@ -354,34 +380,26 @@ func mysqlEnumMembersLiteralIndex(members types.EnumMembers, value *tree.NumVal,
 	}
 }
 
-func mysqlSetIgnoreLiteralBits(setValues string, value *tree.NumVal) uint64 {
+func mysqlSetIgnoreLiteralBits(domain *types.SetDomain, value *tree.NumVal) uint64 {
 	if value.ValType == tree.P_int64 {
 		if v, ok := value.Int64(); ok && v >= 0 {
-			return uint64(v) & mysqlSetValidBitmap(setValues)
+			return domain.MaskValue(uint64(v))
 		}
 	}
 	if value.ValType == tree.P_uint64 {
 		if v, ok := value.Uint64(); ok {
-			return v & mysqlSetValidBitmap(setValues)
+			return domain.MaskValue(v)
 		}
 	}
 
 	bits := uint64(0)
 	for _, member := range strings.Split(value.String(), ",") {
-		memberBits, err := types.ParseSet(setValues, member)
+		memberBits, err := domain.Parse(member)
 		if err == nil {
 			bits |= memberBits
 		}
 	}
 	return bits
-}
-
-func mysqlSetValidBitmap(setValues string) uint64 {
-	memberCount := len(strings.Split(setValues, ","))
-	if memberCount >= types.MaxSetMembers {
-		return ^uint64(0)
-	}
-	return (uint64(1) << uint(memberCount)) - 1
 }
 
 func isGeometryPlanType(typ *plan.Type) bool {
@@ -592,7 +610,7 @@ func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type)
 	if !ok {
 		return false
 	}
-	distinctInputs := builder.distinctInputNodes(nodeID)
+	distinctInputs := builder.specialStorageEqualityBoundaries(nodeID, false)
 	transparent := func(node *plan.Node, _ int32) bool {
 		_, distinct := distinctInputs[node.NodeId]
 		if distinct {
@@ -703,7 +721,7 @@ func mysqlSpecialOrderTypesCompatible(left, right *plan.Type) bool {
 func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 	switch {
 	case isSetPlanType(typ):
-		values, err := types.NormalizeSetValues(strings.Split(typ.Enumvalues, ","))
+		values, err := types.NormalizeSetValues(strings.Split(typ.Enumvalues, ","), typ.EnumCollation)
 		if err != nil {
 			return false
 		}
@@ -1065,7 +1083,8 @@ func (b *baseBinder) noFromSpecialScalarProjection(ast tree.Expr, expr *plan.Exp
 		}
 		if !((id == function.CAST_INDEX_TO_VALUE && ((overload == 0 && len(fn.Args) == 2) ||
 			(overload == 1 && len(fn.Args) == 3 && fn.Args[2].GetLit().Src == nil))) ||
-			(id == function.CAST_INDEX_TO_SET_VALUE && overload == 0 && len(fn.Args) == 2)) {
+			(id == function.CAST_INDEX_TO_SET_VALUE && ((overload == 0 && len(fn.Args) == 2) ||
+				(overload == 1 && len(fn.Args) == 3 && fn.Args[2].GetLit().Src == nil)))) {
 			return nil
 		}
 		corr = raw.GetCorr()
@@ -1347,7 +1366,22 @@ func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
 		return false
 	}
 	if fn.Func.ObjName == moSetCastIndexToValueFun {
-		return len(fn.Args) == 2 && isSetPlanType(typ) && typ.EnumEncoding == 0
+		if !isSetPlanType(typ) || typ.EnumEncoding != 0 {
+			return false
+		}
+		if len(fn.Args) == 2 {
+			return typ.EnumCollation == types.EnumCollationLegacy
+		}
+		if fn.Args[2] == nil {
+			return false
+		}
+		tag := fn.Args[2].GetLit()
+		if tag == nil || tag.Isnull {
+			return false
+		}
+		value, ok := tag.Value.(*plan.Literal_I64Val)
+		return ok && value.I64Val > 0 && uint64(value.I64Val) == uint64(typ.EnumCollation) &&
+			types.ValidateEnumCollation(typ.EnumCollation) == nil
 	}
 	if fn.Func.ObjName != moEnumCastIndexToValueFun || !isEnumPlanType(typ) {
 		return false
