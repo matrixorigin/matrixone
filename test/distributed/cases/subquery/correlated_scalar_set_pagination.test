@@ -1,0 +1,50 @@
+drop database if exists correlated_scalar_set_pagination;
+create database correlated_scalar_set_pagination;
+use correlated_scalar_set_pagination;
+create table outer_t(k int);
+create table inner_t(k int, v int);
+insert into outer_t values (0),(2),(3),(4),(NULL);
+insert into inner_t values (1,7),(2,7),(3,8);
+-- Evaluate a correlated scalar set only for rows retained by outer pagination.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- Repeated correlated scalar expressions keep the same selected-row result.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as second_value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- An empty scalar result for a NULL outer key remains NULL.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k is null order by o.k limit 1;
+-- A retained multi-value scalar still raises the cardinality error.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 2;
+-- OFFSET can retain the row that violates scalar cardinality.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1 offset 1;
+-- Conditional scalar branches are evaluated only when selected.
+-- @metacmp(true)
+select o.k,case when o.k=4 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+-- A selected branch keeps the genuine multi-value error.
+-- @metacmp(true)
+select o.k,case when o.k=4 then (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) else 0 end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+-- COALESCE's skipped scalar branch has the same demand boundary.
+-- @metacmp(true)
+select o.k,coalesce(99,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k)) as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+-- DISTINCT values collapse duplicates, but the outer limit can still avoid later rows.
+-- @metacmp(true)
+select o.k,(select distinct i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- The sort key can be hidden from the final projection and still be evaluated before the scalar.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- UNION ALL keeps duplicate rows, but outer pagination still skips later input rows.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+-- A repeatable hidden sort expression is computed before limiting, then discarded.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k+1 limit 1;
+-- Ordering by the scalar itself still requires evaluating all candidate rows.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by value limit 1;
+-- LIMIT 0 must not evaluate the scalar expression.
+-- @metacmp(true)
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o order by o.k limit 0;
+drop database correlated_scalar_set_pagination;
