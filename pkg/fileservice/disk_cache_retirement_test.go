@@ -254,7 +254,7 @@ func TestDiskCacheRetirementProofCannotClearLaterMutation(t *testing.T) {
 	defer unblock()
 	done := make(chan error, 1)
 	go func() {
-		done <- r.cleaned(key, func(bool) (bool, error) {
+		done <- r.cleaned(key, func(bool, bool) (bool, error) {
 			close(entered)
 			<-resume
 			return true, nil
@@ -267,7 +267,7 @@ func TestDiskCacheRetirementProofCannotClearLaterMutation(t *testing.T) {
 	unblock()
 	require.NoError(t, <-done)
 	require.True(t, r.has(key), "a proof from an older mutation cannot clear the new intent")
-	require.NoError(t, r.cleaned(key, func(bool) (bool, error) { return true, nil }))
+	require.NoError(t, r.cleaned(key, func(bool, bool) (bool, error) { return true, nil }))
 	require.False(t, r.has(key))
 }
 
@@ -306,4 +306,124 @@ func TestIndexRetirementRecoveryRequiresDirectorySync(t *testing.T) {
 	require.True(t, d.retirements.has(key))
 	failSync.Store(false)
 	require.Eventually(t, func() bool { return !d.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestSharedDiskCacheRetirementRecoversAfterPeerDrains(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	memory := NewMemCache(fscache.ConstCapacity(1<<20), nil, nil, "")
+	t.Cleanup(func() { memory.Close(context.Background()) })
+	open := func(allocator CacheDataAllocator) *DiskCache {
+		d, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, allocator, "", "",
+			diskCacheOptions{retirementRetryInterval: 10 * time.Millisecond})
+		require.NoError(t, err)
+		t.Cleanup(func() { d.Close(context.Background()) })
+		return d
+	}
+	a, b := open(memory), open(nil)
+	const object = "nested/old"
+	put := func(d *DiskCache, name string, offset int64, value string) string {
+		entry := IOEntry{Offset: offset, Size: int64(len(value)), Data: []byte(value)}
+		require.NoError(t, d.Update(ctx, &IOVector{FilePath: name, Entries: []IOEntry{entry}}, false))
+		d.Flush(ctx)
+		path := d.pathForIOEntry(name, entry)
+		require.FileExists(t, path)
+		return path
+	}
+	// Independent indexes: neither cache saw a range published by the other.
+	old1 := put(a, object, 0, "old")
+	old2 := put(a, object, 3, "old")
+	peerOnly := put(b, "peer-only", 0, "old")
+	key := a.objectKey(object)
+	require.Empty(t, b.ranges.of(key))
+
+	v := &IOVector{FilePath: object, Entries: []IOEntry{{Size: 3, CachedData: memory.CopyToCacheData(ctx, []byte("old")), ToCacheData: CacheOriginalData}}}
+	t.Cleanup(v.Release)
+	require.NoError(t, memory.Update(ctx, v, false))
+	source := memory.reads.begin(object)
+	defer source.release()
+	s := &S3FS{name: "shared", memCache: memory, diskCache: a}
+	lookup := func() bool {
+		v := &IOVector{FilePath: object, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+		defer v.Release()
+		return TryReadMemoryCache(ctx, s, v)
+	}
+	require.True(t, lookup())
+
+	require.NoError(t, b.DeletePaths(ctx, []string{object}))
+	b.Flush(ctx)
+	require.True(t, a.retirements.has(key))
+	require.False(t, lookup(), "the direct memory fast path must honor shared retirement")
+	require.FileExists(t, old1)
+	require.FileExists(t, old2)
+
+	// A canceled Close must not masquerade as a drained peer.
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(unblock)
+	require.True(t, b.pub.queue(key, queuedJob{"test-close", key}, func() error {
+		close(entered)
+		<-resume
+		return nil
+	}))
+	waitClosed(t, entered, "peer removal")
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	b.Close(cancelled)
+	a.retirements.mu.Lock()
+	users := a.retirements.users
+	a.retirements.mu.Unlock()
+	require.Equal(t, 2, users)
+	require.True(t, a.retirements.has(key))
+
+	unblock()
+	// The canceled caller does not have to invoke Close again.
+	require.Eventually(t, func() bool { return !a.retirements.has(key) }, 5*time.Second, 10*time.Millisecond)
+	a.Flush(ctx)
+	require.NoFileExists(t, old1)
+	require.NoFileExists(t, old2)
+	require.Empty(t, a.ranges.of(key))
+	require.False(t, source.current(), "the surviving owner's pre-delete decode is fenced")
+	require.False(t, lookup(), "the old memory entry cannot reappear when the marker is removed")
+
+	// A new mutation after exclusivity returns must also prove absence of
+	// any extent left behind by a former peer, even if not locally indexed.
+	require.Empty(t, a.ranges.of(a.objectKey("peer-only")))
+	require.NoError(t, a.DeletePaths(ctx, []string{"peer-only", "never-cached-1", "never-cached-2"}))
+	a.Flush(ctx)
+	require.NoFileExists(t, peerOnly)
+	require.Zero(t, a.retirements.count.Load())
+	markers, err := os.ReadDir(a.retirements.dir)
+	require.NoError(t, err)
+	require.Empty(t, markers)
+}
+
+func TestDiskCacheRetirementProofRejectsMembershipABA(t *testing.T) {
+	r, err := openDiskRetirements(t.TempDir())
+	require.NoError(t, err)
+	key := filepath.Join(r.root, "123", "object"+cacheFileSuffix)
+	release, err := r.begin([]string{key}, false)
+	require.NoError(t, err)
+	release()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.cleaned(key, func(bool, bool) (bool, error) {
+			close(entered)
+			<-resume
+			return true, nil
+		})
+	}()
+	waitClosed(t, entered, "exclusive proof")
+	// A different peer can join and leave while the disk proof is running.
+	// Owner count alone is not a sufficient validation token.
+	r.mu.Lock()
+	r.shared = true
+	r.membershipEpoch += 2
+	r.mu.Unlock()
+	unblock()
+	require.NoError(t, <-done)
+	require.True(t, r.has(key))
 }

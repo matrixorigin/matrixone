@@ -43,7 +43,10 @@ type diskRetirements struct {
 	visible sync.Map
 	count   atomic.Int64
 	users   int
-	shared  bool
+	// A historical peer can have left unindexed files. Keep the need for
+	// physical namespace proof separate from current ownership.
+	shared          bool
+	membershipEpoch uint64
 }
 
 type diskRetirement struct {
@@ -52,6 +55,11 @@ type diskRetirement struct {
 	// mutation cannot authorize forgetting that mutation's intent.
 	generation uint64
 	needsProof bool
+	ownerEpoch uint64
+	// Memory invalidation for a historical shared intent must happen
+	// outside the publisher (cache callbacks may re-enter FileService).
+	recoveryEpoch      uint64
+	recoveryGeneration uint64
 }
 
 func retirementName(key string) string {
@@ -209,7 +217,7 @@ func (r *diskRetirements) begin(paths []string, needsProof bool) (func(), error)
 			if err := r.publish(key); err != nil {
 				return nil, err
 			}
-			r.entries[key] = &diskRetirement{}
+			r.entries[key] = &diskRetirement{ownerEpoch: r.membershipEpoch}
 			r.visible.Store(key, r.entries[key])
 			r.count.Add(1)
 		}
@@ -237,7 +245,7 @@ func (r *diskRetirements) begin(paths []string, needsProof bool) (func(), error)
 // cleaned records a completed physical removal. Do not drop an intent while
 // another storage mutation still owns it, or while another cache instance
 // shares the directory and may know more ranges for the object.
-func (r *diskRetirements) cleaned(path string, verified func(needsProof bool) (bool, error)) error {
+func (r *diskRetirements) cleaned(path string, verified func(needsProof, discardLive bool) (bool, error)) error {
 	if r == nil || r.count.Load() == 0 {
 		return nil
 	}
@@ -247,26 +255,76 @@ func (r *diskRetirements) cleaned(path string, verified func(needsProof bool) (b
 	}
 	r.mu.Lock()
 	entry := r.entries[key]
-	if entry == nil || r.users != 1 || r.shared || entry.active.Load() != 0 {
+	if entry == nil || r.users != 1 || entry.active.Load() != 0 {
 		r.mu.Unlock()
 		return nil
 	}
-	generation, needsProof := entry.generation, entry.needsProof
+	generation, epoch := entry.generation, r.membershipEpoch
+	discardLive := entry.ownerEpoch != epoch
+	if discardLive && (entry.recoveryEpoch != epoch || entry.recoveryGeneration != generation) {
+		r.mu.Unlock()
+		return nil
+	}
+	needsProof := entry.needsProof || r.shared
 	r.mu.Unlock()
 
 	// Filesystem verification belongs to the object's publisher, not the
 	// global intent lock. Revalidate the mutation generation afterward.
-	ok, err := verified(needsProof)
+	ok, err := verified(needsProof, discardLive)
 	if err != nil || !ok {
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.entries[key] != entry || r.users != 1 || r.shared ||
+	if r.entries[key] != entry || r.users != 1 || r.membershipEpoch != epoch ||
 		entry.active.Load() != 0 || entry.generation != generation {
 		return nil
 	}
 	return r.forgetLocked(key)
+}
+
+// prepareSharedRecovery invalidates the surviving owner's memory generation
+// before allowing its publisher to discard the possibly stale shared index.
+// No callback runs under the marker mutex or on the object publisher.
+func (d *DiskCache) prepareSharedRecovery(ctx context.Context, path string) error {
+	r := d.retirements
+	key, err := r.relative(path)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	entry := r.entries[key]
+	if entry == nil || r.users != 1 || entry.active.Load() != 0 || entry.ownerEpoch == r.membershipEpoch {
+		r.mu.Unlock()
+		return nil
+	}
+	generation, epoch := entry.generation, r.membershipEpoch
+	if entry.recoveryEpoch == epoch && entry.recoveryGeneration == generation {
+		r.mu.Unlock()
+		return nil
+	}
+	r.mu.Unlock()
+
+	// The range cache shares its allocator with its FileService memory
+	// cache. Peers may have cached the old decoded data independently.
+	if memory, ok := d.cacheDataAllocator.(*MemCache); ok && strings.HasSuffix(key, cacheFileSuffix) {
+		_, object, ok := strings.Cut(key, string(filepath.Separator))
+		if !ok {
+			return moerr.NewInternalErrorNoCtx("invalid shared retirement key")
+		}
+		file := fromOSPath(strings.TrimSuffix(object, cacheFileSuffix))
+		if err := memory.DeletePaths(ctx, []string{file}); err != nil {
+			return err
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.entries[key] == entry && r.users == 1 && r.membershipEpoch == epoch &&
+		entry.generation == generation && entry.active.Load() == 0 {
+		entry.recoveryEpoch, entry.recoveryGeneration = epoch, generation
+	}
+	return nil
 }
 
 func (r *diskRetirements) forgetLocked(key string) error {
@@ -405,7 +463,20 @@ func (d *DiskCache) finishRetirement(key string) error {
 	if !d.retirements.hasAny() || d.loadDeletes.isLoading() || d.dirEntries && strings.HasSuffix(key, cacheDirSuffix) {
 		return nil
 	}
-	return d.retirements.cleaned(key, func(needsProof bool) (bool, error) {
+	return d.retirements.cleaned(key, func(needsProof, discardLive bool) (bool, error) {
+		if discardLive {
+			// A survivor's live index can still describe a peer's deleted
+			// object. Do not use it as positive evidence of a fresh range.
+			d.pub.trip(key)
+			d.stopFills(key)
+			d.prefetched.forget(key)
+			d.ranges.retireAll(key)
+			for _, path := range d.ranges.staleOf(key) {
+				if err := d.removeRange(path, key); err != nil {
+					return false, err
+				}
+			}
+		}
 		if len(d.ranges.staleOf(key)) != 0 || d.hasPendingEviction(key) {
 			return false, nil
 		}
@@ -466,7 +537,7 @@ func (d *DiskCache) retryRetirements(ctx context.Context, interval time.Duration
 		case <-ticker.C:
 		}
 		d.retirements.mu.Lock()
-		shared := d.retirements.shared
+		shared := d.retirements.users != 1
 		d.retirements.mu.Unlock()
 		if shared || !d.retirements.hasAny() {
 			keys = nil
@@ -480,6 +551,9 @@ func (d *DiskCache) retryRetirements(ctx context.Context, interval time.Duration
 			keys[0] = ""
 			keys = keys[1:]
 			if !d.retirements.has(key) || d.retirements.active(key) {
+				continue
+			}
+			if err := d.prepareSharedRecovery(ctx, key); err != nil {
 				continue
 			}
 			done := make(chan struct{})
