@@ -43,7 +43,7 @@ func NewVisibleStateStore(allocator malloc.Allocator) (engine.VisibleStateStore,
 		WithBranchHashmapAllocator(allocator),
 		WithBranchHashmapShardCount(minShardCount),
 		WithBranchHashmapSpillBucketCount(visibleStateSpillBuckets),
-		withBranchHashmapStrictCapacity(),
+		WithBranchHashmapStrictCapacity(),
 		withBranchHashmapRawEncodedKeys(),
 	)
 	if err != nil {

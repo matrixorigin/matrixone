@@ -47,6 +47,8 @@ type BranchHashmap interface {
 	// GetResult per probed row, preserving the order of the original vectors. The
 	// returned rows reference the internal storage and must be treated as read-only.
 	GetByVectors(keyVecs []*vector.Vector) ([]GetResult, error)
+	// GetByVectorsWithContext also stops probing spilled rows on cancellation.
+	GetByVectorsWithContext(ctx context.Context, keyVecs []*vector.Vector) ([]GetResult, error)
 	// GetByEncodedKey retrieves rows using a pre-encoded key such as one obtained
 	// from ForEachShardParallel. Returned rows reference internal storage and must
 	// be treated as read-only.
@@ -221,7 +223,9 @@ func WithBranchHashmapAllocator(allocator malloc.Allocator) BranchHashmapOption 
 	}
 }
 
-func withBranchHashmapStrictCapacity() BranchHashmapOption {
+// WithBranchHashmapStrictCapacity rejects a row that does not fit within the
+// allocator even after spilling.
+func WithBranchHashmapStrictCapacity() BranchHashmapOption {
 	return func(bh *branchHashmap) {
 		bh.strictCapacity = true
 	}
@@ -494,7 +498,11 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 	return nil
 }
 func (bh *branchHashmap) GetByVectors(keyVecs []*vector.Vector) ([]GetResult, error) {
-	return bh.lookupByVectors(keyVecs, nil)
+	return bh.GetByVectorsWithContext(context.Background(), keyVecs)
+}
+
+func (bh *branchHashmap) GetByVectorsWithContext(ctx context.Context, keyVecs []*vector.Vector) ([]GetResult, error) {
+	return bh.lookupByVectors(ctx, keyVecs, nil)
 }
 
 func (bh *branchHashmap) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
@@ -582,7 +590,7 @@ func removeMatchingEncodedRows(
 }
 
 func (bh *branchHashmap) PopByVectors(keyVecs []*vector.Vector, removeAll bool) ([]GetResult, error) {
-	return bh.lookupByVectors(keyVecs, &removeAll)
+	return bh.lookupByVectors(context.Background(), keyVecs, &removeAll)
 }
 
 func (bh *branchHashmap) PopByVectorsStream(keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error) {
@@ -757,7 +765,10 @@ func (hs *hashShard) popProbesStreamLocked(
 	return int(removedTotal), nil
 }
 
-func (bh *branchHashmap) lookupByVectors(keyVecs []*vector.Vector, removeAll *bool) ([]GetResult, error) {
+func (bh *branchHashmap) lookupByVectors(ctx context.Context, keyVecs []*vector.Vector, removeAll *bool) ([]GetResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(keyVecs) == 0 {
 		return nil, nil
 	}
@@ -822,6 +833,9 @@ func (bh *branchHashmap) lookupByVectors(keyVecs []*vector.Vector, removeAll *bo
 	}
 
 	for shard, probes := range probesByShard {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if shard == nil {
 			continue
 		}
@@ -846,7 +860,7 @@ func (bh *branchHashmap) lookupByVectors(keyVecs []*vector.Vector, removeAll *bo
 
 		if shard.spill != nil {
 			if removeAll == nil {
-				if err := collectSpillGet(shard, probes, results); err != nil {
+				if err := collectSpillGet(ctx, shard, probes, results); err != nil {
 					shard.unlock()
 					return nil, err
 				}
@@ -3129,8 +3143,8 @@ func (tb *tombstoneBitmap) set(rid uint64) {
 	tb.bits[idx] |= 1 << (rid & 63)
 }
 
-func collectSpillGet(shard *hashShard, probes []*keyProbe, results []GetResult) error {
-	return visitSpilledRows(context.Background(), shard, probes, func(indices []int, row []byte) error {
+func collectSpillGet(ctx context.Context, shard *hashShard, probes []*keyProbe, results []GetResult) error {
+	return visitSpilledRows(ctx, shard, probes, func(indices []int, row []byte) error {
 		payload := bytes.Clone(row)
 		for _, idx := range indices {
 			results[idx].Rows = append(results[idx].Rows, payload)
@@ -3164,6 +3178,9 @@ func visitSpilledRows(
 		}
 
 		err := shard.spill.scanBucket(bucketID, scanReasonGet, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, _ uint64) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			groups := groupsByHash[entryHash]
 			if groups == nil {
 				return false, nil
@@ -3171,9 +3188,6 @@ func visitSpilledRows(
 			indices := groups[string(entryKey)]
 			if len(indices) == 0 {
 				return false, nil
-			}
-			if err := ctx.Err(); err != nil {
-				return false, err
 			}
 			shard.spill.stats.recordMatch(len(entryValue), false)
 			return false, visit(indices, entryValue)

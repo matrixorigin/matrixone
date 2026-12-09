@@ -267,6 +267,7 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 	bhIface, err := NewBranchHashmap(
 		WithBranchHashmapAllocator(allocator),
 		WithBranchHashmapSpillRoot(t.TempDir()),
+		WithBranchHashmapStrictCapacity(),
 	)
 	require.NoError(t, err)
 	defer func() {
@@ -283,10 +284,15 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 	require.NoError(t, bhIface.PutByVectors([]*vector.Vector{key, value}, []int{0}))
 	require.False(t, bhIface.CanProbeInMemory())
 
-	probe := buildInt64Vector(t, mp, []int64{9, 10})
+	probe := buildInt64Vector(t, mp, []int64{1, 10})
 	defer probe.Free(mp)
 
-	results, err := bhIface.GetByVectors([]*vector.Vector{probe})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = bhIface.GetByVectorsWithContext(ctx, []*vector.Vector{probe})
+	require.ErrorIs(t, err, context.Canceled)
+
+	results, err := bhIface.GetByVectorsWithContext(t.Context(), []*vector.Vector{probe})
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 
@@ -294,7 +300,7 @@ func TestBranchHashmapSpillAndRetrieve(t *testing.T) {
 		key   int64
 		value string
 	}{
-		{9, "nine"},
+		{1, "one"},
 		{10, "ten"},
 	} {
 		require.Truef(t, results[i].Exists, "expected key %d to exist", expected.key)
