@@ -454,10 +454,8 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // This is only an admission hint. Used cache data may be evicted, but pending
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
-	m.capacityMu.Lock()
 	capacity := m.cache.Capacity()
 	available := capacity - m.reservedBytes.Load()
-	m.capacityMu.Unlock()
 	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
 		return false
 	}
@@ -550,9 +548,6 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	if coordinateFill && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
 		s.sharedDecodeIndexFillAvailable(vector)) {
 		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		if vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(entry.CachedDataSize) {
-			mayStart = false
-		}
 		fill, err = s.decodedReads.acquireFill(key, mayStart)
 		fillAttempted = mayStart || fill != nil
 		if err != nil {

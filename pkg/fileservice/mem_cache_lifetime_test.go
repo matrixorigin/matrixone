@@ -21,7 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
@@ -120,30 +119,29 @@ func TestMemCacheConcurrentBufferLifetime(t *testing.T) {
 	}
 }
 
-// Only data that still holds a reservation is charged under the reservation lock: a Set of
-// other data does not wait for it.
-func TestMemCacheSetTakesReservationLockOnlyForReservedData(t *testing.T) {
+// Allocated data is charged to the cache's Used from allocation on. Setting it claims that
+// charge instead of adding to it, and releasing unset data gives it back.
+func TestMemCacheReservationChargedOnce(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemCache(fscache.ConstCapacity(1<<20), nil, nil, "")
 	defer cache.Close(ctx)
-	cache.capacityMu.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "plain", Sz: 3}, NewBytes([]byte("abc")))
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("a Set of data without a reservation waited for the reservation lock")
-	}
-	cache.capacityMu.Unlock()
 
 	reserved := cache.AllocateCacheData(ctx, 3)
-	require.True(t, reserved.(*Bytes).CacheReservationPending())
+	backing := reserved.(*Bytes).CacheReservationBytes()
+	require.Positive(t, backing)
+	require.Equal(t, backing, cache.cache.Used(), "charged from allocation on")
+	require.Equal(t, backing, cache.reservedBytes.Load())
 	_, err := cache.cache.Set(ctx, fscache.CacheKey{Path: "reserved", Sz: 3}, reserved)
 	require.NoError(t, err)
-	require.False(t, reserved.(*Bytes).CacheReservationPending(), "caching commits the reservation")
+	require.Zero(t, reserved.(*Bytes).CacheReservationBytes(), "caching claims the reservation")
+	require.Zero(t, cache.reservedBytes.Load())
+	require.Equal(t, reserved.Capacity(), cache.cache.Used(), "counted once")
 	reserved.Release()
+
+	unset := cache.AllocateCacheData(ctx, 3)
+	before := cache.cache.Used()
+	unset.(*Bytes).doNotReuse = true
+	unset.Release()
+	require.Equal(t, before-backing, cache.cache.Used(), "an unset reservation is given back")
+	require.Zero(t, cache.reservedBytes.Load())
 }
