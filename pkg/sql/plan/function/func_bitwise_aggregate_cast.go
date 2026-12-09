@@ -58,12 +58,12 @@ func newBitwiseAggregateCast(
 			return bitwiseAggregateDecimal64ToInt64(value, types.Pow10[scale]), nil
 		})
 	case types.T_decimal128:
-		divisor, roundsToZero, err := decimal128RoundingDivisor(typ.Scale)
-		if err != nil {
-			return err
+		scale := typ.Scale
+		if scale < 0 {
+			return moerr.NewInvalidInputNoCtxf("invalid DECIMAL scale %d", scale)
 		}
 		return castBitwiseAggregateRows(from, to, length, selection, func(value types.Decimal128) (int64, error) {
-			return bitwiseAggregateDecimal128ToInt64Value(value, divisor, roundsToZero)
+			return bitwiseAggregateDecimal128ToInt64(value, scale)
 		})
 	case types.T_decimal256:
 		divisor, roundsToZero, err := decimal256RoundingDivisor(typ.Scale)
@@ -139,55 +139,36 @@ func bitwiseAggregateDecimal64ToInt64(value types.Decimal64, divisor uint64) int
 	return bitwiseAggregateInt64FromSignedMagnitude(quotient, negative)
 }
 
-func decimal128RoundingDivisor(scale int32) (types.Decimal128, bool, error) {
-	if scale < 0 {
-		return types.Decimal128{}, false, moerr.NewInvalidInputNoCtxf("invalid DECIMAL scale %d", scale)
-	}
+func bitwiseAggregateDecimal128ToInt64(value types.Decimal128, scale int32) (int64, error) {
 	if scale > 38 {
-		return types.Decimal128{}, true, nil
+		return 0, nil
 	}
-	divisor := types.Decimal128{B0_63: 1}
-	ten := types.Decimal128{B0_63: 10}
-	for i := int32(0); i < scale; i++ {
-		var err error
-		divisor, err = divisor.Mul128(ten)
-		if err != nil {
-			return types.Decimal128{}, false, err
-		}
-	}
-	return divisor, false, nil
-}
-
-func bitwiseAggregateDecimal128ToInt64Value(value, divisor types.Decimal128, roundsToZero bool) (int64, error) {
 	negative := value.Sign()
 	if negative {
 		value = value.Minus()
 	}
-	if roundsToZero {
-		return 0, nil
-	}
-	quotient, err := value.Div128Trunc(divisor)
-	if err != nil {
-		return 0, err
-	}
-	remainder, err := value.Mod128(divisor)
-	if err != nil {
-		return 0, err
-	}
-	otherHalf, err := divisor.Sub128(remainder)
-	if err != nil {
-		return 0, err
-	}
-	if remainder.Compare(otherHalf) >= 0 {
-		quotient, err = quotient.Add128(types.Decimal128{B0_63: 1})
+
+	// The Decimal128 division routines are exact with a single-limb divisor.
+	// Split larger powers of ten, truncating the first division. The remaining
+	// divisor is even, so the discarded fraction cannot reach the integer
+	// half-way threshold of the final division.
+	const maxSingleLimbScale = int32(len(types.Pow10) - 1)
+	if scale > maxSingleLimbScale {
+		var err error
+		value, err = value.Div128Trunc(types.Decimal128{B0_63: types.Pow10[maxSingleLimbScale]})
 		if err != nil {
 			return 0, err
 		}
+		scale -= maxSingleLimbScale
 	}
-	if quotient.B64_127 != 0 {
+	rounded, err := value.Div128(types.Decimal128{B0_63: types.Pow10[scale]})
+	if err != nil {
+		return 0, err
+	}
+	if rounded.B64_127 != 0 {
 		return 0, moerr.NewOutOfRangeNoCtx("int64", "rounded DECIMAL exceeds the unsigned 64-bit range")
 	}
-	return bitwiseAggregateInt64FromSignedMagnitude(quotient.B0_63, negative), nil
+	return bitwiseAggregateInt64FromSignedMagnitude(rounded.B0_63, negative), nil
 }
 
 func decimal256RoundingDivisor(scale int32) (types.Decimal256, bool, error) {
