@@ -299,6 +299,15 @@ ifeq ($(TYPECHECK),1)
 	BUILD_TAGS += typecheck
 endif
 
+# Native allocator behind the MPool and CAllocator: libc malloc (default) or
+# jemalloc (MO_MALLOC=jemalloc). Fixed at build time.
+MO_MALLOC ?= libc
+ifeq ($(MO_MALLOC),jemalloc)
+	BUILD_TAGS += mo_jemalloc
+else ifneq ($(MO_MALLOC),libc)
+$(error MO_MALLOC must be libc or jemalloc)
+endif
+
 SIRIUS_SDK ?=
 SIRIUS_BUILD_MODE ?= release
 SIRIUS_MERGED_REF ?=

@@ -77,7 +77,14 @@ func SimpleInt64HashToRange(i uint64, upperLimit uint64) uint64 {
 }
 
 func initObjectBoundaries(rsp *engine.RangesShuffleParam, typ types.T, buckets int) {
-	rsp.ShuffleRangeInt64, rsp.ShuffleRangeUint64 = RangeBoundaries(typ, rsp.Node.Stats, buckets)
+	stats := rsp.Node.Stats
+	histogram := stats.GetHashmapStats()
+	if (typ == types.T_char || typ == types.T_varchar || typ == types.T_text) && len(histogram.GetStringRanges()) > 0 {
+		rsp.ShuffleRangeInt64 = nil
+		rsp.ShuffleRangeUint64 = sampleBoundaries[uint64](histogram.StringRanges, buckets, histogram.Nullcnt, plan.EstimatedRowsInt64(stats.GetTableCnt()))
+	} else {
+		rsp.ShuffleRangeInt64, rsp.ShuffleRangeUint64 = RangeBoundaries(typ, stats, buckets)
+	}
 	rsp.Init = true
 }
 
@@ -381,24 +388,24 @@ func BucketForBoundaries[T ~int64 | ~uint64](bounds []T, value T) uint64 {
 // RangeBoundaries samples the plan's range histogram for the execution bucket count.
 // A key uses either signed or unsigned boundaries. Empty boundaries select min/max routing.
 func RangeBoundaries(typ types.T, stats *plan.Stats, buckets int) (signed []int64, unsigned []uint64) {
+	histogram := stats.GetHashmapStats()
+	rows := plan.EstimatedRowsInt64(stats.GetTableCnt())
 	switch typ {
 	case types.T_int64, types.T_int32, types.T_int16:
-		return sampleBoundaries[int64](stats, buckets), nil
+		return sampleBoundaries[int64](histogram.GetRanges(), buckets, histogram.GetNullcnt(), rows), nil
 	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		return nil, sampleBoundaries[uint64](stats, buckets)
+		return nil, sampleBoundaries[uint64](histogram.GetRanges(), buckets, histogram.GetNullcnt(), rows)
 	default:
 		return nil, nil
 	}
 }
 
-func sampleBoundaries[T int64 | uint64](stats *plan.Stats, buckets int) []T {
-	histogram := stats.GetHashmapStats()
-	ranges := histogram.GetRanges()
+func sampleBoundaries[T int64 | uint64, S float64 | uint64](ranges []S, buckets int, nullCount, tableRows int64) []T {
 	if buckets <= 1 || buckets > len(ranges)/2 {
 		return nil
 	}
 	boundaries := make([]T, buckets-1)
-	if plan.EstimatedRowsInt64(stats.TableCnt)/int64(buckets) <= histogram.Nullcnt {
+	if tableRows/int64(buckets) <= nullCount {
 		// Start at the minimum sample when NULLs can fill a bucket.
 		for i := range boundaries {
 			boundaries[i] = T(ranges[i*(len(ranges)-1)/(buckets-1)])
