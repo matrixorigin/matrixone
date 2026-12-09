@@ -151,6 +151,14 @@ def select():
                 state['plans'].append(plan)
     save()
     if any(r['action'] != 'dispatch' for r in booked):
+        # An all-or-nothing bundle is not persisted when it returns wait. A
+        # controller that never dispatched a worker has nothing to reap.
+        print('ADMISSION_WAIT controller=' + (CONTROLLER or 'single') + ' results=' +
+              json.dumps([{'action': r['action'], 'reason': r.get('reason', '')} for r in booked]), flush=True)
+        print('CAPACITY_N0 ' + json.dumps([{k: node[k] for k in
+              ('site', 'cpu_m', 'memory_gib', 'pods', 'race_pool_free', 'coverage_pool_free',
+               'coverage_disk_slots', 'race_disk_free_gib')}
+               for node in snap['nodes'] if node['node'] == 'mo-standard-0']), flush=True)
         raise RuntimeError('not enough verified capacity for complete batch; no dispatch')
     for plan in state['plans']:
         assert fence.create('create-' + plan['ticket'], plan['ticket'], plan['claim'], plan['kind'])['action'] == 'created'
@@ -199,6 +207,9 @@ def reap():
     if not STATE.exists():
         return
     state = json.loads(STATE.read_text())
+    if not state['plans'] and not state['children'] and not state['unknown']:
+        print('REAP no_dispatch=true own_outstanding_claims=0', flush=True)
+        return
     until = time.monotonic() + 540
     while time.monotonic() < until:
         pending = []
