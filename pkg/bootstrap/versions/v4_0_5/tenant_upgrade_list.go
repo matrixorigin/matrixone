@@ -61,13 +61,9 @@ func upgradeIcebergCatalogIDAllocator() versions.UpgradeEntry {
 		UpgType:   versions.MODIFY_COLUMN,
 		// Existing deployments used an account-local MAX(id)+1 allocator. Preserve
 		// the account-first composite key (and its existing duplicate IDs across
-		// accounts); only move allocation into the storage engine. MatrixOne permits
-		// an auto-increment column inside this composite primary key.
-		UpgSql: fmt.Sprintf(
-			"alter table %s.%s modify catalog_id bigint unsigned not null auto_increment",
-			catalog.MO_CATALOG,
-			icebergsql.TableCatalogs,
-		),
+		// accounts); only move allocation into the storage engine. v4.0.7 later
+		// supplies the allocator's leading index.
+		UpgSql: icebergsql.CatalogIDAllocatorUpgradeDDL,
 		CheckFunc: func(txn executor.TxnExecutor, accountId uint32) (bool, error) {
 			column, err := versions.CheckTableColumn(txn, accountId, catalog.MO_CATALOG, icebergsql.TableCatalogs, "catalog_id")
 			if err != nil || !column.IsExits || column.Extra != "auto_increment" {
