@@ -1050,8 +1050,10 @@ func hashDiff(
 			scope.LoadKeys = func(ctx context.Context, mp *mpool.MPool) (*vector.Vector, error) {
 				return recoveryKeys.visibleStateKeys(ctx, mp, pkType)
 			}
-			scope.LoadSelector = func(context.Context) (engine.VisibleStateRowSelector, error) {
-				return recoveryKeys.selectRows, nil
+			scope.LoadSelector = func(ctx context.Context) (engine.VisibleStateRowSelector, error) {
+				return func(pk *vector.Vector) ([]int64, error) {
+					return recoveryKeys.selectRows(ctx, pk)
+				}, nil
 			}
 		} else {
 			resources := &dataBranchVisibleStateRecoveryResources{allocator: tblStuff.hashmapAllocator}
@@ -1121,7 +1123,7 @@ func (keys dataBranchKeySet) discardSkippedUpdates(
 	ctx context.Context, tombstones *batch.Batch, data databranchutils.BranchHashmap, mp *mpool.MPool,
 ) error {
 	pk := tombstones.Vecs[0]
-	skipped, err := keys.selectRowsWithContext(ctx, pk)
+	skipped, err := keys.selectRows(ctx, pk)
 	if err != nil || len(skipped) == 0 {
 		return err
 	}
@@ -1133,7 +1135,7 @@ func (keys dataBranchKeySet) discardSkippedUpdates(
 			return err
 		}
 	}
-	if _, err := data.PopByVectorsStream([]*vector.Vector{probe}, false, nil); err != nil {
+	if _, err := data.PopByVectorsStream(ctx, []*vector.Vector{probe}, false, nil); err != nil {
 		return err
 	}
 	tombstones.Shrink(skipped, true)
@@ -1214,6 +1216,7 @@ func hashDiffIfHasLCA(
 			if *keys == nil {
 				store, err := databranchutils.NewBranchHashmap(
 					databranchutils.WithBranchHashmapAllocator(tblStuff.hashmapAllocator),
+					databranchutils.WithBranchHashmapMetadataBudget(tblStuff.hashmapAllocator.throttler),
 					databranchutils.WithBranchHashmapSpillBucketCount(dataBranchMergeSpillBuckets),
 					databranchutils.WithBranchHashmapStrictCapacity(),
 				)
@@ -1264,7 +1267,7 @@ func hashDiffIfHasLCA(
 		pk := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
 		if wrapped.kind == diffInsert && wrapped.fromUpdate {
 			if indexMergeConflicts && mergeDeletes != nil && copt.conflictOpt.Opt == tree.CONFLICT_ACCEPT {
-				restoreRows, err2 = dataBranchKeySet{mergeDeletes}.selectRowsWithContext(ctx, pk)
+				restoreRows, err2 = dataBranchKeySet{mergeDeletes}.selectRows(ctx, pk)
 				if err2 != nil {
 					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
 					return err2
@@ -1307,7 +1310,7 @@ func hashDiffIfHasLCA(
 				keys = nil
 			}
 			if len(keys) > 0 {
-				matched, err := keys.selectRowsWithContext(ctx, pk)
+				matched, err := keys.selectRows(ctx, pk)
 				if err != nil {
 					tblStuff.retPool.releaseRetBatch(wrapped.batch, false)
 					return err
@@ -1882,7 +1885,7 @@ func findDeleteAndUpdateBat(
 				var updateBat *batch.Batch
 				var updateDeleteBat *batch.Batch
 				if _, err2 = dataHashmap.PopByVectorsStream(
-					[]*vector.Vector{dBat.Vecs[tblStuff.def.pkColIdx]}, false,
+					ctx, []*vector.Vector{dBat.Vecs[tblStuff.def.pkColIdx]}, false,
 					func(idx int, _ []byte, row []byte) error {
 						seen[idx] = true
 
@@ -2751,11 +2754,7 @@ func (keys dataBranchKeySet) visibleStateKeys(
 	return vec, nil
 }
 
-func (keys dataBranchKeySet) selectRows(pk *vector.Vector) ([]int64, error) {
-	return keys.selectRowsWithContext(context.Background(), pk)
-}
-
-func (keys dataBranchKeySet) selectRowsWithContext(ctx context.Context, pk *vector.Vector) ([]int64, error) {
+func (keys dataBranchKeySet) selectRows(ctx context.Context, pk *vector.Vector) ([]int64, error) {
 	keyVecs := []*vector.Vector{pk}
 	matches, err := keys[0].GetByVectorsWithContext(ctx, keyVecs)
 	if err != nil {
@@ -2889,7 +2888,7 @@ func buildHashmapForTable(
 						pkIdx = 1
 					}
 					var selected []int64
-					selected, taskErr = keySet.selectRows(bat.Vecs[pkIdx])
+					selected, taskErr = keySet.selectRows(ctx, bat.Vecs[pkIdx])
 					if taskErr != nil {
 						atomicErr.Store(taskErr)
 						return
