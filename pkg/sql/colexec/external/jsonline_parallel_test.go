@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -550,6 +551,8 @@ func TestParallelJSONLineFallbackAndOversized(t *testing.T) {
 			require.NoError(t, err)
 			var queued atomic.Int32
 			var tooLarge atomic.Bool
+			var result moruntime.LoadJSONLineResult
+			r.jsonLineTestConfig.OnJSONLineFinish = func(got moruntime.LoadJSONLineResult) { result = got }
 			r.observeJSONLineConvert = func(_ context.Context, e jsonLineConvertEvent) {
 				if e.begin && e.worker >= 0 {
 					if e.bytes >= jsonLineParcelBytes {
@@ -576,11 +579,77 @@ func TestParallelJSONLineFallbackAndOversized(t *testing.T) {
 			require.EqualValues(t, p.workers-1, min(1, queued.Load()))
 			require.False(t, tooLarge.Load())
 			require.NoError(t, r.Close())
+			require.NoError(t, result.Err)
+			require.Equal(t, 3, result.Planned)
+			require.Equal(t, p.workers, result.Admitted)
+			require.Equal(t, 1, result.RawReaders)
+			require.Contains(t, result.Reasons, "transient_memory_budget")
+			if p.workers == 2 {
+				require.Contains(t, result.Reasons, "source_single_stream")
+			}
 			require.EqualValues(t, 1, fs.streamReads.Load())
 			require.Zero(t, gen.Used())
 			require.Zero(t, fs.serviceCloses.Load())
 		})
 	}
+}
+
+func TestParallelJSONLineSynchronousPublishedPosition(t *testing.T) {
+	const first = "{\"id\":1}\n"
+	for _, tc := range []struct {
+		name, tail   string
+		wantPosition int64
+	}{
+		{"success", "", int64(len(first))},
+		{"mapping failure in the same batch", "{\"other\":7}\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newTestJSONLineFS(t, first+tc.tail)
+			r, param, proc, buf := newTestParallelJSONLine(t, 1, tree.OBJECT, fs.testJSONLineStreamFS)
+			var result moruntime.LoadJSONLineResult
+			var ranges []int64
+			r.jsonLineTestConfig.OnJSONLineFinish = func(got moruntime.LoadJSONLineResult) { result = got }
+			r.jsonLineTestConfig.OnRanges = func(_ int, got []int64) { ranges = got }
+			empty, err := r.Open(param, proc)
+			require.NoError(t, err)
+			require.False(t, empty)
+			rows, err := collectTestJSONLine(r, proc, buf)
+			require.NoError(t, r.Close())
+			if tc.tail == "" {
+				require.NoError(t, err)
+				require.Equal(t, []int64{1}, rows)
+				require.Equal(t, []int64{0, -1}, ranges)
+			} else {
+				require.ErrorContains(t, err, "id")
+				require.Empty(t, rows)
+				require.Empty(t, ranges)
+			}
+			require.Equal(t, err, result.Err)
+			require.Equal(t, tc.wantPosition, result.LastPublished)
+		})
+	}
+}
+
+func TestParallelJSONLineReportsMergedBoundary(t *testing.T) {
+	input := "{\"id\":" + strings.Repeat(" ", 64) + "1}\n"
+	fs := newTestJSONLineFS(t, input)
+	r, param, proc, buf := newTestParallelJSONLine(t, 2, tree.OBJECT, fs)
+	r.jsonLineTestRangeSize = int64(len(input) / 2)
+	var result moruntime.LoadJSONLineResult
+	var ranges []int64
+	r.jsonLineTestConfig.OnJSONLineFinish = func(got moruntime.LoadJSONLineResult) { result = got }
+	r.jsonLineTestConfig.OnRanges = func(_ int, got []int64) { ranges = got }
+	_, err := r.Open(param, proc)
+	require.NoError(t, err)
+	rows, err := collectTestJSONLine(r, proc, buf)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, rows)
+	require.NoError(t, r.Close())
+	require.NoError(t, result.Err)
+	require.Equal(t, 2, result.RawReaders)
+	require.Equal(t, []string{"insufficient_record_boundaries"}, result.Reasons)
+	require.Empty(t, result.Cuts)
+	require.Equal(t, []int64{0, -1}, ranges)
 }
 
 func TestParallelJSONLineKeepsFramingState(t *testing.T) {

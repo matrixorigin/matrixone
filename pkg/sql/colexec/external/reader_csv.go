@@ -27,6 +27,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 
@@ -50,6 +51,7 @@ type CsvReader struct {
 	pending                jsonLinePending
 	parallel               *localCSVParallel
 	jsonLine               *jsonLineParallel
+	jsonLineTestConfig     moruntime.LoadDataTestConfig
 	jsonLineTestRangeSize  int64
 	observeJSONLineRead    func(context.Context, jsonLineReadEvent)
 	observeJSONLineConvert func(context.Context, jsonLineConvertEvent)
@@ -69,6 +71,27 @@ func NewCsvReader(param *ExternalParam, proc *process.Process) (*CsvReader, erro
 	r := &CsvReader{
 		ignoreTag:  int(param.Extern.Tail.IgnoredLines),
 		ignoreLine: int(param.Extern.Tail.IgnoredLines),
+	}
+	if param.JSONLineReaders > 0 {
+		if cfg, ok := moruntime.GetLoadDataTestConfig(proc.GetService(), param.Extern.Filepath); ok {
+			r.jsonLineTestConfig = cfg
+			r.jsonLineTestRangeSize = cfg.JSONLineRangeSize
+			if cfg.OnJSONLineRead != nil {
+				r.observeJSONLineRead = func(ctx context.Context, e jsonLineReadEvent) {
+					cfg.OnJSONLineRead(ctx, moruntime.LoadJSONLineRead{
+						Sequence: e.seq, Worker: e.worker, Offset: e.offset, Size: e.size, Begin: e.begin,
+					})
+				}
+			}
+			if cfg.OnJSONLineConvert != nil {
+				r.observeJSONLineConvert = func(ctx context.Context, e jsonLineConvertEvent) {
+					cfg.OnJSONLineConvert(ctx, moruntime.LoadJSONLineConvert{
+						Sequence: e.seq, Segment: e.segment, Worker: e.worker,
+						Rows: e.rows, Bytes: e.bytes, Begin: e.begin,
+					})
+				}
+			}
+		}
 	}
 	return r, nil
 }
@@ -127,6 +150,7 @@ func (r *CsvReader) ReadBatch(
 			p.success = fileFinished && err == nil
 		}
 		if err != nil {
+			p.failure = err
 			_ = r.Close()
 		}
 		return fileFinished, err
@@ -183,6 +207,10 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 	var curBatchSize uint64
 	var finish bool
 	var row []csvparser.Field
+	var published jsonLinePublication
+	if r.jsonLine != nil {
+		published = r.jsonLine.jsonLinePublication
+	}
 
 	for i := 0; i < OneBatchMaxRow; i++ {
 		select {
@@ -274,7 +302,7 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 			if p.fences.cut(pos) {
 				cut = pos
 			}
-			p.publish(pos, cut)
+			published.publish(pos, cut)
 		}
 
 		if curBatchSize >= param.maxBatchSize {
@@ -283,6 +311,9 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 	}
 
 	bat.SetRowCount(bat.Vecs[0].Length())
+	if r.jsonLine != nil {
+		r.jsonLine.jsonLinePublication = published
+	}
 	return fileFinished, nil
 }
 

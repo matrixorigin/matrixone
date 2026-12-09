@@ -18,11 +18,13 @@ import (
 	"context"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -53,6 +55,7 @@ type jsonLineConvertEvent struct {
 type jsonLineParallel struct {
 	input               *jsonLineInput
 	reservation         *process.ExecutionTransientMemoryReservation
+	candidates          int
 	requested, workers  int
 	fileIndex           int
 	budgetLimited       bool
@@ -65,13 +68,19 @@ type jsonLineParallel struct {
 	slots               []jsonLineConvertSlot
 	terminal            error // Published by closing ordered.
 	observe             func(context.Context, jsonLineConvertEvent)
+	testConfig          moruntime.LoadDataTestConfig
 
 	// Only the ordered consumer (also the caller of the synchronous path)
 	// confirms ranges or reports the file outcome.
-	fences              jsonLineFences
+	fences jsonLineFences
+	jsonLinePublication
+	success bool
+	failure error
+}
+
+type jsonLinePublication struct {
 	cuts                []int64
 	lastPos, pendingCut int64
-	success             bool
 }
 
 type jsonLineConvertSlot struct {
@@ -111,7 +120,7 @@ func (p *jsonLineParallel) reserve() {
 	}
 }
 
-func (r *CsvReader) openParallelJSONLine(param *ExternalParam, proc *process.Process) (bool, error) {
+func (r *CsvReader) openParallelJSONLine(param *ExternalParam, proc *process.Process) (_ bool, err error) {
 	// This is a coordinator-local LOAD entry. Keep the full-file contract
 	// explicit even if a caller hand constructs its execution parameters.
 	if param.Extern.ExternType != int32(pbplan.ExternType_LOAD) ||
@@ -123,19 +132,24 @@ func (r *CsvReader) openParallelJSONLine(param *ExternalParam, proc *process.Pro
 	}
 	p := &jsonLineParallel{
 		input: newJSONLineInput(proc), proc: proc, pool: param.outputPool(proc),
-		requested: param.JSONLineReaders, workers: param.JSONLineReaders, fileIndex: param.Fileparam.FileIndex,
+		candidates: max(param.JSONLineCandidates, param.JSONLineReaders),
+		requested:  param.JSONLineReaders, workers: param.JSONLineReaders, fileIndex: param.Fileparam.FileIndex,
+		testConfig: r.jsonLineTestConfig,
 	}
 	r.jsonLine = p
 	opened := false
 	defer func() {
 		if !opened {
+			p.failure = err
 			_ = r.Close()
 		}
 	}()
 	p.reserve()
 	p.input.observe = r.observeJSONLineRead
 	p.observe = r.observeJSONLineConvert
-	if err := p.input.open(param, p.workers); err != nil {
+	err = p.input.open(param, p.workers)
+	p.lastPos = p.input.start
+	if err != nil {
 		return false, err
 	}
 	if p.input.start >= p.input.size {
@@ -144,7 +158,6 @@ func (r *CsvReader) openParallelJSONLine(param *ExternalParam, proc *process.Pro
 	}
 
 	param.FileOffset = []int64{p.input.start, -1}
-	p.lastPos = p.input.start
 	p.fences = newJSONLineFences(p.input.start, p.input.size, int64(p.workers))
 	r.reader = p.input
 	var reader io.Reader = p.input
@@ -242,7 +255,7 @@ func (f *jsonLineFences) cut(end int64) bool {
 	return true
 }
 
-func (p *jsonLineParallel) publish(pos, cut int64) {
+func (p *jsonLinePublication) publish(pos, cut int64) {
 	if p.pendingCut != 0 {
 		p.cuts = append(p.cuts, p.pendingCut)
 	}
@@ -551,6 +564,12 @@ func (p *jsonLineParallel) readBatch(ctx context.Context, r *CsvReader, buf *bat
 }
 
 func (p *jsonLineParallel) close() {
+	if !p.success && p.failure == nil {
+		p.failure = context.Cause(p.input.ctx)
+		if p.failure == nil {
+			p.failure = context.Canceled
+		}
+	}
 	p.input.cancel()
 	p.wg.Wait()
 	p.input.close()
@@ -568,6 +587,9 @@ func (p *jsonLineParallel) close() {
 		p.reservation.Release()
 	}
 	var reasons []string
+	if p.requested < p.candidates {
+		reasons = append(reasons, "coordinator_reader_limit")
+	}
 	if p.budgetLimited {
 		reasons = append(reasons, "transient_memory_budget")
 	}
@@ -580,17 +602,43 @@ func (p *jsonLineParallel) close() {
 	if p.success && p.workers > 1 && len(p.cuts)+1 < p.workers {
 		reasons = append(reasons, "insufficient_record_boundaries")
 	}
+	readers := len(p.input.ranges)
+	if p.input.stream != nil {
+		readers = 1
+	}
+	converters := cap(p.cpu)
+	if converters == 0 && p.input.start < p.input.size {
+		converters = 1
+		if p.workers > 1 {
+			reasons = append(reasons, "synchronous_conversion")
+		}
+	}
+	segments := len(p.cuts)
+	if p.lastPos > p.input.start {
+		segments++
+	}
+	logf := logutil.Infof
 	if len(reasons) > 0 {
-		readers := len(p.input.ranges)
-		if p.input.stream != nil {
-			readers = 1
+		logf = logutil.Warnf
+	}
+	logf("strict JSONLINE parallel LOAD statement=%s file_index=%d requested=%d planned=%d admitted=%d raw_readers=%d convert_workers=%d logical_segments=%d last_published=%d success=%t reasons=%s",
+		p.proc.GetStmtProfile().GetStmtId(), p.fileIndex, p.candidates, p.requested, p.workers,
+		readers, converters, segments, p.lastPos, p.success, strings.Join(reasons, ","))
+
+	if observe := p.testConfig.OnJSONLineFinish; observe != nil {
+		observe(moruntime.LoadJSONLineResult{
+			Candidates: p.candidates, Planned: p.requested, Admitted: p.workers,
+			RawReaders: readers, ConvertWorkers: converters, Start: p.input.start, Size: p.input.size,
+			LastPublished: p.lastPos, Cuts: slices.Clone(p.cuts), Reasons: reasons, Err: p.failure,
+		})
+	}
+	if observe := p.testConfig.OnRanges; p.success && observe != nil {
+		offsets := make([]int64, 0, 2*(len(p.cuts)+1))
+		offsets = append(offsets, p.input.start)
+		for _, cut := range p.cuts {
+			offsets = append(offsets, cut, cut)
 		}
-		segments := len(p.cuts)
-		if p.lastPos > p.input.start {
-			segments++
-		}
-		logutil.Warnf("strict JSONLINE parallel LOAD file_index=%d requested=%d admitted=%d raw_readers=%d logical_segments=%d reasons=%s",
-			p.fileIndex, p.requested, p.workers, readers, segments, strings.Join(reasons, ","))
+		observe(p.requested, append(offsets, -1))
 	}
 }
 
