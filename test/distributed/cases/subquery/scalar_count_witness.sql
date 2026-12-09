@@ -44,4 +44,20 @@ EXECUTE static_witness_count;
 INSERT INTO nullable_rows VALUES (NULL);
 EXECUTE static_witness_count;
 DEALLOCATE PREPARE static_witness_count;
+-- An empty witness must not skip evaluation of a real outer FROM input.
+CREATE TABLE outer_rows (k BIGINT);
+INSERT INTO outer_rows VALUES (1);
+CREATE TABLE witness_rows (k BIGINT);
+INSERT INTO witness_rows VALUES (1);
+SET @saved_witness_hints = @@session.optimizer_hints;
+SET SESSION optimizer_hints = 'joinOrdering=1';
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+-- @regex("group ", true)
+EXPLAIN PHYPLAN ANALYZE SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+SET SESSION optimizer_hints = @saved_witness_hints;
 DROP DATABASE scalar_count_witness_bvt;

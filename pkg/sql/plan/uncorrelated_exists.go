@@ -24,7 +24,7 @@ import (
 // boundedScalarCountTruth replaces the scalar aggregate with the same input
 // under a one-row witness projection. The caller owns a direct WHERE consumer
 // and uses the ordinary EXISTS MARK-to-SEMI lowering.
-func (builder *QueryBuilder) boundedScalarCountTruth(expr *plan.Expr) (int32, bool) {
+func (builder *QueryBuilder) boundedScalarCountTruth(outerID int32, expr *plan.Expr) (int32, bool) {
 	f := expr.GetF()
 	if f == nil || f.Func == nil || len(f.Args) != 2 || expr.PreparedNumeric != nil || expr.AuxId < 0 {
 		return 0, false
@@ -39,6 +39,17 @@ func (builder *QueryBuilder) boundedScalarCountTruth(expr *plan.Expr) (int32, bo
 	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.Child != nil || sub.RowSize != 1 ||
 		zero == nil || zero.Isnull || zero.Src != nil || zero.GetI64Val() != 0 ||
 		!builder.canOptimizeUncorrelatedExistence() {
+		return 0, false
+	}
+
+	// An empty SEMI build can skip the outer child entirely. A scalar COUNT
+	// supplies a row even when it counts zero, so its outer child can still
+	// report errors or effects. Only skip the one-row dummy input used by
+	// SELECT without a real FROM source.
+	outer := builder.qry.Nodes[outerID]
+	if outer.NodeType != plan.Node_VALUE_SCAN || !plainUnboundedInputNode(outer) ||
+		!plainCountReportNode(outer) || len(outer.Children) != 0 ||
+		outer.TableDef != nil || outer.RowsetData != nil {
 		return 0, false
 	}
 

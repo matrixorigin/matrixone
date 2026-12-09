@@ -9914,7 +9914,7 @@ func (builder *QueryBuilder) bindWhere(
 	var expr *plan.Expr
 	for _, cond := range whereList {
 		if len(whereList) == 1 {
-			if witness, ok := builder.boundedScalarCountTruth(cond); ok {
+			if witness, ok := builder.boundedScalarCountTruth(nodeID, cond); ok {
 				nodeID, expr, err = builder.insertMarkJoin(nodeID, witness, []*plan.Expr{newSubqueryBoolConst(true)}, nil, false, ctx)
 				if err != nil {
 					return

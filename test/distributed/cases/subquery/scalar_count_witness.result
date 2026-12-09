@@ -74,4 +74,27 @@ EXECUTE static_witness_count;
 ➤ answer[-5,64,0]  𝄀
 42
 DEALLOCATE PREPARE static_witness_count;
+CREATE TABLE outer_rows (k BIGINT);
+INSERT INTO outer_rows VALUES (1);
+CREATE TABLE witness_rows (k BIGINT);
+INSERT INTO witness_rows VALUES (1);
+SET @saved_witness_hints = @@session.optimizer_hints;
+SET SESSION optimizer_hints = 'joinOrdering=1';
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+➤ k[-5,64,0]
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+➤ k[-5,64,0]  𝄀
+1
+EXPLAIN PHYPLAN ANALYZE SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+-- @regex("group ", true)
+➤ tp query phyplan[12,-1,0]
+SET SESSION optimizer_hints = @saved_witness_hints;
 DROP DATABASE scalar_count_witness_bvt;
