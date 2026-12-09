@@ -3502,8 +3502,12 @@ func (d *heldReleaseData) Capacity() int64 {
 	return d.DataOwnership.Capacity()
 }
 
-func (d *heldReleaseData) CommitCacheReservation() {
-	d.reservation.CommitCacheReservation()
+func (d *heldReleaseData) CacheReservationBytes() int64 {
+	return d.reservation.CacheReservationBytes()
+}
+
+func (d *heldReleaseData) ClaimCacheReservation() int64 {
+	return d.reservation.ClaimCacheReservation()
 }
 
 func (d *heldReleaseData) Release() {

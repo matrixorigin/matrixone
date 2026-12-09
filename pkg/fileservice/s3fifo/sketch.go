@@ -26,7 +26,11 @@ import (
 // 15. A key's four counters lie in one 64-byte block of the table, one in
 // each of four words, so a lookup touches one cache line. Once the lookups
 // counted reach the sample size, every counter is halved: frequencies age, and
-// a key that was hot long ago does not keep its place.
+// a key that was hot long ago does not keep its place. The halving is spread
+// over the lookups that follow: each halves the next block of the table, so a
+// lookup does bounded work however large the table is. Until the sweep has
+// passed a key's block, its counters are not yet halved, which skews estimates
+// across blocks for a few lookups per block.
 //
 // It is safe for concurrent use without locks: a counter is incremented by a
 // compare-and-swap of its word, and halving races with increments only by
@@ -36,7 +40,9 @@ type sketch struct {
 	// blockMask selects a block of 8 words.
 	blockMask uint64
 	additions atomic.Int64
-	resetting atomic.Bool
+	// aging is the next word a halving sweep halves, or sketchIdle when no
+	// sweep is under way.
+	aging atomic.Int64
 }
 
 const (
@@ -52,6 +58,8 @@ const (
 	// keys cached.
 	sketchSampleFactor = 10
 	sketchMinSample    = 4096
+	// sketchIdle marks no halving sweep under way.
+	sketchIdle = -1
 )
 
 // newSketch returns a sketch for a cache of capacity bytes.
@@ -60,10 +68,12 @@ func newSketch(capacity int64) *sketch {
 	// 16 counters to a word, four counters a key.
 	words := uint64(1) << bits.Len64(uint64(counters*4/16-1))
 	words = max(words, sketchBlockWords)
-	return &sketch{
+	s := &sketch{
 		table:     make([]atomic.Uint64, words),
 		blockMask: words/sketchBlockWords - 1,
 	}
+	s.aging.Store(sketchIdle)
+	return s
 }
 
 // spread rehashes hash: the cache's shards use its low bits.
@@ -87,8 +97,9 @@ func (s *sketch) slot(h uint64, i int) (word int, shift uint) {
 	return word, shift
 }
 
-// increment counts a lookup of hash; when the sample is complete, it halves
-// every counter. sample is the lookups between halvings.
+// increment counts a lookup of hash; when the sample is complete, it starts
+// halving every counter. sample is the lookups between halvings. It halves at
+// most one block of a sweep under way.
 func (s *sketch) increment(hash uint64, sample int64) {
 	h := spread(hash)
 	added := false
@@ -107,8 +118,9 @@ func (s *sketch) increment(hash uint64, sample int64) {
 		}
 	}
 	if added && s.additions.Add(1) >= max(sample, sketchMinSample) {
-		s.reset()
+		s.startAging()
 	}
+	s.ageBlock()
 }
 
 // estimate returns the least of hash's counters.
@@ -122,21 +134,39 @@ func (s *sketch) estimate(hash uint64) int {
 	return est
 }
 
-// reset halves every counter, once even when several lookups complete the
-// sample together.
-func (s *sketch) reset() {
-	if !s.resetting.CompareAndSwap(false, true) {
-		return
+// startAging starts a sweep halving every counter, once even when several
+// lookups complete the sample together. A sample completed while a sweep is
+// still under way starts the next sweep once it is done.
+func (s *sketch) startAging() {
+	if s.aging.CompareAndSwap(sketchIdle, 0) {
+		s.additions.Store(s.additions.Load() / 2)
 	}
-	defer s.resetting.Store(false)
-	for i := range s.table {
-		w := &s.table[i]
-		for {
-			old := w.Load()
-			if w.CompareAndSwap(old, (old>>1)&0x7777777777777777) {
-				break
+}
+
+// ageBlock halves the next block of a sweep under way, if any.
+func (s *sketch) ageBlock() {
+	for {
+		start := s.aging.Load()
+		if start == sketchIdle {
+			return
+		}
+		end := min(start+sketchBlockWords, int64(len(s.table)))
+		next := end
+		if end == int64(len(s.table)) {
+			next = sketchIdle
+		}
+		if !s.aging.CompareAndSwap(start, next) {
+			continue
+		}
+		for i := start; i < end; i++ {
+			w := &s.table[i]
+			for {
+				old := w.Load()
+				if w.CompareAndSwap(old, (old>>1)&0x7777777777777777) {
+					break
+				}
 			}
 		}
+		return
 	}
-	s.additions.Store(s.additions.Load() / 2)
 }

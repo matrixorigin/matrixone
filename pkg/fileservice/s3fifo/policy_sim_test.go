@@ -120,7 +120,7 @@ func (s *simCache) access(a simAccess, _ int) bool {
 		v.Release()
 		return true
 	}
-	if a.size > s.capacity || s.door && !s.c.Admits(k, a.size, 0) {
+	if a.size > s.capacity || s.door && !s.c.Admits(k, a.size) {
 		return false
 	}
 	// A decode reserves its bytes before the value exists: room is made first.

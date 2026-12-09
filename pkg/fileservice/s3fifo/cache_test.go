@@ -381,22 +381,115 @@ func TestAdmission(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
-// ChargeGuard is held while OnCharge runs, once per value admitted.
-func TestChargeGuard(t *testing.T) {
+// reservations gives a test cache Reserved and Claim hooks over the bytes reserved per value.
+func reservations(held map[*value]int64) func(o *Options[int, *value]) {
+	return func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 { return held[v] }
+		o.Claim = func(v *value) int64 {
+			n := held[v]
+			delete(held, v)
+			return n
+		}
+	}
+}
+
+// A value set after its bytes were reserved claims them: Used counts them once, from the
+// reservation on, and the entry gives them back when it leaves. Reserved bytes never set are
+// given back by Unreserve.
+func TestReservationClaimedOnSet(t *testing.T) {
+	var misuse atomic.Int32
+	held := map[*value]int64{}
+	c := newCache(100, reservations(held))
+
+	v1 := newValue(1, &misuse)
+	require.True(t, c.Reserve(30, c.Capacity()))
+	held[v1] = 30
+	require.Equal(t, int64(30), c.Used())
+	require.False(t, c.Reserve(80, c.Capacity()), "over the limit with the reservation")
+	inserted, _ := c.Set(1, v1, 30)
+	require.True(t, inserted)
+	require.Equal(t, int64(30), c.Used(), "claimed, not charged again")
+	require.Empty(t, held)
+
+	// A value larger than its reservation is charged the rest; a smaller one gives back the
+	// difference.
+	v2, v3 := newValue(2, &misuse), newValue(3, &misuse)
+	require.True(t, c.Reserve(10, c.Capacity()))
+	held[v2] = 10
+	c.Set(2, v2, 20)
+	require.Equal(t, int64(50), c.Used())
+	require.True(t, c.Reserve(20, c.Capacity()))
+	held[v3] = 20
+	c.Set(3, v3, 5)
+	require.Equal(t, int64(55), c.Used())
+
+	// A key already cached claims nothing: the reservation stays for its owner to give back.
+	v4 := newValue(1, &misuse)
+	require.True(t, c.Reserve(30, c.Capacity()))
+	held[v4] = 30
+	inserted, _ = c.Set(1, v4, 30)
+	require.False(t, inserted)
+	require.Equal(t, int64(30), held[v4])
+	c.Unreserve(held[v4])
+	require.Equal(t, int64(55), c.Used())
+
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+// Reservations and the Sets that claim them never count a reservation twice, so Used stays
+// exact under concurrency without a lock around the handoff.
+func TestReservationHandoffConcurrent(t *testing.T) {
 	var misuse atomic.Int32
 	var mu sync.Mutex
-	charged := 0
-	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) {
-			require.False(t, mu.TryLock(), "the guard is held")
-			charged++
+	held := map[*value]int64{}
+	c := newCache(1<<30, func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 { mu.Lock(); defer mu.Unlock(); return held[v] }
+		o.Claim = func(v *value) int64 {
+			mu.Lock()
+			defer mu.Unlock()
+			n := held[v]
+			delete(held, v)
+			return n
 		}
 	})
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(2, newValue(2, &misuse), 10)
-	require.Equal(t, 2, charged)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				k := g*1000 + i
+				v := newValue(k, &misuse)
+				require.True(t, c.Reserve(16, c.Capacity()))
+				mu.Lock()
+				held[v] = 16
+				mu.Unlock()
+				if i%3 == 0 {
+					mu.Lock()
+					delete(held, v)
+					mu.Unlock()
+					c.Unreserve(16)
+					continue
+				}
+				c.Set(k, v, 16)
+			}
+		}(g)
+	}
+	wg.Wait()
+	cached := int64(0)
+	for g := 0; g < 8; g++ {
+		for i := 0; i < 500; i++ {
+			if c.Contains(g*1000 + i) {
+				cached += 16
+			}
+		}
+	}
+	require.Equal(t, cached, c.Used())
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
 }
 
 // DeleteGroup removes exactly the keys of a group.

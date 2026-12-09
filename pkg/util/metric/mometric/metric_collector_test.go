@@ -15,16 +15,35 @@
 package mometric
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"path"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/metric"
+	"github.com/matrixorigin/matrixone/pkg/util/export"
 	"github.com/matrixorigin/matrixone/pkg/util/export/etl"
+	dbholder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
+	"github.com/stretchr/testify/require"
 )
 
 func init() {
@@ -285,5 +304,682 @@ func TestFSCollector(t *testing.T) {
 	name, cnt = nameAndValueCnt(n, s, M2ValuesRe)
 	if name != SingleMetricTable.GetName() || cnt != 2 {
 		t.Errorf("m2 metric should be flushed first with 2 rows, got %s with %d rows", name, cnt)
+	}
+}
+
+type metricCollectorOutageFS struct {
+	fileservice.FileService
+	recovered  atomic.Bool
+	failedKeys sync.Map
+	failures   chan string
+	healthy    chan string
+}
+
+var errMetricCollectorOutage = errors.New("metric table upload unavailable")
+
+func (fs *metricCollectorOutageFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if path.Base(path.Dir(vec.FilePath)) == SingleMetricTable.GetName() && !fs.recovered.Load() {
+		if _, seen := fs.failedKeys.LoadOrStore(vec.FilePath, struct{}{}); !seen {
+			fs.failures <- vec.FilePath
+		}
+		return errMetricCollectorOutage
+	}
+	err := fs.FileService.Write(ctx, vec)
+	if err == nil && path.Base(path.Dir(vec.FilePath)) == SqlStatementCUTable.GetName() {
+		fs.healthy <- vec.FilePath
+	}
+	return err
+}
+
+func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// This test exercises collector backpressure, not local disk durability.
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { base.Close(context.Background()) })
+	const pendingLimit = 16
+	const waitTimeout = 30 * time.Second
+	fs := &metricCollectorOutageFS{
+		FileService: base,
+		failures:    make(chan string, pendingLimit+1),
+		healthy:     make(chan string, 1),
+	}
+	factory := export.GetWriterFactory(fs, "node", "CN", false)
+	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+	ts := time.Now()
+	row := SingleMetricTable.GetRow(ctx)
+	defer row.Free()
+	row.Reset()
+	for range pendingLimit {
+		writer := factory.GetRowWriter(ctx, row.GetAccount(), SingleMetricTable, ts)
+		require.NoError(t, writer.WriteRow(row))
+		_, err := table.NewRowRequest(writer, nil).Handle()
+		require.ErrorIs(t, err, errMetricCollectorOutage)
+		<-fs.failures
+	}
+
+	require.True(t, collector.Start(ctx))
+	var stop <-chan struct{}
+	t.Cleanup(func() {
+		if stop == nil {
+			stop, _ = collector.Stop(false)
+		}
+		select {
+		case <-stop:
+		case <-time.After(waitTimeout):
+			t.Error("collector did not stop")
+		}
+	})
+	require.False(t, collector.Start(ctx))
+
+	samples := func(name string, values ...float64) *pb.MetricFamily {
+		mf := &pb.MetricFamily{Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER}
+		for _, value := range values {
+			mf.Metric = append(mf.Metric, &pb.Metric{Counter: &pb.Counter{Value: value}, Collecttime: ts.UnixMicro()})
+		}
+		return mf
+	}
+	require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{samples("ordinary", 21, 22)}))
+	var blockedPath string
+	select {
+	case blockedPath = <-fs.failures:
+	case <-time.After(waitTimeout):
+		t.Fatal("ordinary metric did not reach the saturated publisher")
+	}
+
+	// Keep the publisher blocked while overflowing the upstream queues. A healthy
+	// table in the same call must still be admitted and written.
+	burst := make([]*pb.MetricFamily, 0, 513)
+	for range 512 {
+		burst = append(burst, samples("ordinary", 23, 24))
+	}
+	burst = append(burst, samples(SqlStatementCUTable.GetName(), 42, 43))
+	sendErr := collector.SendMetrics(ctx, burst)
+	require.ErrorContains(t, sendErr, "collector item queue is full")
+	requireCUFile := func(value string) {
+		t.Helper()
+		select {
+		case file := <-fs.healthy:
+			vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+			require.NoError(t, base.Read(ctx, &vec))
+			defer vec.Release()
+			require.Contains(t, string(vec.Entries[0].Data), ","+value+",node,CN,")
+		case <-time.After(waitTimeout):
+			t.Fatal("healthy CU upload blocked behind the saturated metric publisher")
+		}
+	}
+	requireCUFile("42")
+
+	// The second healthy batch is below the flush threshold and must drain on Stop.
+	require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{samples(SqlStatementCUTable.GetName(), 44)}))
+	var stopped bool
+	stop, stopped = collector.Stop(true)
+	require.True(t, stopped)
+	requireCUFile("44")
+	_, err = base.StatFile(ctx, blockedPath)
+	require.Error(t, err, "ordinary upload must still be blocked when the CU file is persisted")
+
+	fs.recovered.Store(true)
+	select {
+	case <-stop:
+	case <-time.After(waitTimeout):
+		t.Fatal("collector did not drain after storage recovered")
+	}
+	_, err = base.StatFile(ctx, blockedPath)
+	require.NoError(t, err, "active upload must retain its original key until recovery")
+}
+
+func TestFSCollectorDrainsPendingUploadWithoutAnotherWrite(t *testing.T) {
+	testFSCollectorRetriesPendingUpload(t, true)
+}
+
+func TestFSCollectorRetriesPendingUploadWhileRunning(t *testing.T) {
+	testFSCollectorRetriesPendingUpload(t, false)
+}
+
+func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
+	t.Helper()
+	ctx := t.Context()
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { base.Close(context.Background()) })
+	fs := &metricCollectorOutageFS{FileService: base, failures: make(chan string, 1)}
+	factory := export.GetWriterFactory(fs, "node", "CN", false)
+	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+	require.True(t, collector.Start(ctx))
+	t.Cleanup(func() {
+		if done, stopped := collector.Stop(false); stopped {
+			<-done
+		}
+	})
+	now := time.Now().UnixMicro()
+	require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+		Name: "test_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+		Metric: []*pb.Metric{
+			{Counter: &pb.Counter{Value: 31}, Collecttime: now},
+			{Counter: &pb.Counter{Value: 32}, Collecttime: now},
+		},
+	}}))
+
+	var failedPath string
+	select {
+	case failedPath = <-fs.failures:
+	case <-time.After(3 * time.Second):
+		t.Fatal("collector did not attempt the metric upload")
+	}
+	_, err = base.StatFile(ctx, failedPath)
+	require.Error(t, err)
+
+	// No more batches arrive after storage recovers. Check the original key
+	// while the collector is still live, or wait for its graceful drain.
+	fs.recovered.Store(true)
+	if shutdown {
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("collector did not drain pending uploads")
+		}
+	} else {
+		require.Eventually(t, func() bool {
+			_, err := base.StatFile(ctx, failedPath)
+			return err == nil
+		}, 3*time.Second, 10*time.Millisecond, "collector must retry without new batches or shutdown")
+	}
+	vec := fileservice.IOVector{FilePath: failedPath, Entries: []fileservice.IOEntry{{Size: -1}}}
+	require.NoError(t, base.Read(ctx, &vec))
+	defer vec.Release()
+	data := string(vec.Entries[0].Data)
+	require.Contains(t, data, ",31,node,CN,")
+	require.Contains(t, data, ",32,node,CN,")
+}
+
+type metricCollectorBlockedWrites struct {
+	fileservice.FileService
+	attempts atomic.Int32
+	blocked  chan string
+	written  chan string
+	release  chan struct{}
+}
+
+func (fs *metricCollectorBlockedWrites) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if fs.attempts.Add(1) <= 2 {
+		fs.blocked <- vec.FilePath
+		<-fs.release // Simulate a backend holding an upload despite cancellation.
+	}
+	err := fs.FileService.Write(context.WithoutCancel(ctx), vec)
+	if err == nil {
+		fs.written <- vec.FilePath
+	}
+	return err
+}
+
+func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
+	ctx := t.Context()
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	defer base.Close(context.Background())
+	fs := &metricCollectorBlockedWrites{
+		FileService: base,
+		blocked:     make(chan string, 2),
+		written:     make(chan string, 3),
+		release:     make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(fs.release) })
+	factory := export.GetWriterFactory(fs, "node", "CN", false)
+	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+	require.True(t, collector.Start(ctx))
+	var done <-chan struct{}
+	defer func() {
+		release()
+		if done == nil {
+			done, _ = collector.Stop(true)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("collector did not finish after releasing the blocked uploads")
+		}
+	}()
+
+	ts := time.Now().UnixMicro()
+	send := func(name string) {
+		t.Helper()
+		require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+			Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+			Metric: []*pb.Metric{
+				{Counter: &pb.Counter{Value: 21}, Collecttime: ts},
+				{Counter: &pb.Counter{Value: 22}, Collecttime: ts},
+			},
+		}}))
+	}
+	waitForPath := func(files <-chan string) string {
+		t.Helper()
+		select {
+		case file := <-files:
+			return file
+		case <-time.After(3 * time.Second):
+			t.Fatal("upload did not reach the expected state")
+			return ""
+		}
+	}
+	checkFile := func(file, name string) {
+		t.Helper()
+		vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+		require.NoError(t, base.Read(ctx, &vec))
+		defer vec.Release()
+		data := string(vec.Entries[0].Data)
+		require.Equal(t, 2, strings.Count(data, name+","))
+		require.Contains(t, data, ",21,node,CN,")
+		require.Contains(t, data, ",22,node,CN,")
+	}
+
+	send("blocked_one")
+	first := waitForPath(fs.blocked)
+	send("blocked_two")
+	second := waitForPath(fs.blocked)
+	send("healthy")
+	third := waitForPath(fs.written)
+	checkFile(third, "healthy")
+	for _, file := range []string{first, second} {
+		_, err := base.StatFile(ctx, file)
+		require.Error(t, err)
+	}
+	release()
+	var stopped bool
+	done, stopped = collector.Stop(true)
+	require.True(t, stopped)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("graceful shutdown did not wait for accepted uploads")
+	}
+	checkFile(first, "blocked_one")
+	checkFile(second, "blocked_two")
+}
+
+type metricCollectorSlowWrites struct {
+	fileservice.FileService
+	started chan string
+	written chan string
+	stalled bool
+}
+
+func (fs *metricCollectorSlowWrites) Write(ctx context.Context, vec fileservice.IOVector) error {
+	fs.started <- vec.FilePath
+	if fs.stalled {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	fs.written <- vec.FilePath
+	return nil
+}
+
+func TestFSCollectorGracefullyDrainsSlowUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const batches = 12
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		fs := &metricCollectorSlowWrites{
+			FileService: base,
+			started:     make(chan string, batches),
+			written:     make(chan string, batches),
+		}
+		factory := export.GetWriterFactory(fs, "node", "CN", false)
+		collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		want := make(map[string][]float64, batches)
+		ts := time.Now().UnixMicro()
+		for i := range batches {
+			name := fmt.Sprintf("slow_metric_%02d", i)
+			want[name] = []float64{float64(2*i + 1), float64(2*i + 2)}
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+				Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+				Metric: []*pb.Metric{
+					{Counter: &pb.Counter{Value: float64(2*i + 1)}, Collecttime: ts},
+					{Counter: &pb.Counter{Value: float64(2*i + 2)}, Collecttime: ts},
+				},
+			}}))
+		}
+		synctest.Wait()
+		require.Len(t, fs.started, 3, "all first-upload slots should be active at shutdown")
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(25 * time.Second):
+			t.Fatal("collector did not stop after the slow writes")
+		}
+		require.Len(t, fs.written, batches)
+		synctest.Wait()
+		for range batches {
+			vec := fileservice.IOVector{FilePath: <-fs.written, Entries: []fileservice.IOEntry{{Size: -1}}}
+			require.NoError(t, base.Read(ctx, &vec))
+			wire := string(vec.Entries[0].Data)
+			vec.Release()
+			const headerSize = 16 + 8 // publisher UUID and sequence
+			require.Greater(t, len(wire), headerSize)
+			rows, err := csv.NewReader(strings.NewReader(wire[headerSize:])).ReadAll()
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			name := rows[0][0]
+			values, ok := want[name]
+			require.True(t, ok, "unexpected or duplicated batch: %s", name)
+			for i, row := range rows {
+				require.Len(t, row, 8)
+				require.Equal(t, name, row[0])
+				require.Equal(t, localTimeStr(ts), row[1])
+				value, err := strconv.ParseFloat(row[2], 64)
+				require.NoError(t, err)
+				require.Equal(t, values[i], value, "sample value in batch %s", name)
+				require.Equal(t, []string{"node", "CN"}, row[3:5])
+			}
+			delete(want, name)
+		}
+		require.Empty(t, want)
+	})
+}
+
+func TestFSCollectorStopsWhenUploadsMakeNoProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		const batches = 12
+		fs := &metricCollectorSlowWrites{
+			FileService: base,
+			started:     make(chan string, batches),
+			written:     make(chan string, batches),
+			stalled:     true,
+		}
+		factory := export.GetWriterFactory(fs, "node", "CN", false)
+		collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		mf := &pb.MetricFamily{
+			Name: "stalled_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+			Metric: []*pb.Metric{
+				{Counter: &pb.Counter{Value: 21}, Collecttime: time.Now().UnixMicro()},
+				{Counter: &pb.Counter{Value: 22}, Collecttime: time.Now().UnixMicro()},
+			},
+		}
+		for range batches {
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{mf}))
+		}
+		synctest.Wait()
+		require.Len(t, fs.started, 3)
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("stalled uploads kept the collector from stopping")
+		}
+		synctest.Wait()
+		require.Empty(t, fs.written)
+	})
+}
+
+func TestFSCollectorShutdownWithSQLWriter(t *testing.T) {
+	for _, inFlight := range []bool{true, false} {
+		name := "queued"
+		if inFlight {
+			name = "in_flight"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				dbholder.SetDBConn(nil)
+				dbholder.SetSQLWriterDBUser("metric-shutdown-test", "")
+				defer dbholder.SetSQLWriterDBAddressFunc(dbholder.GetSQLWriterDBAddressFunc())
+				sqlStarted := make(chan struct{}, 2)
+				dbholder.SetSQLWriterDBAddressFunc(func(sqlCtx context.Context, _ bool) (string, error) {
+					sqlStarted <- struct{}{}
+					<-sqlCtx.Done()
+					// Connection setup returns its timeout after shutdown
+					// has canceled the original collector context.
+					time.Sleep(time.Second)
+					return "", sqlCtx.Err()
+				})
+
+				base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+				require.NoError(t, err)
+				fs := &metricCollectorSlowWrites{
+					FileService: base,
+					started:     make(chan string, 1),
+					written:     make(chan string, 1),
+				}
+				threshold := 100
+				if inFlight {
+					threshold = 1
+				}
+				factory := export.GetWriterFactory(fs, "node", "CN", true)
+				collector := newMetricFSCollector(factory, WithSqlWorkerNum(1),
+					WithMetricThreshold(threshold), WithFlushInterval(time.Hour))
+				require.True(t, collector.Start(ctx))
+				ts := time.Now().UnixMicro()
+				require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+					Name: "shutdown_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+					Metric: []*pb.Metric{
+						{Counter: &pb.Counter{Value: 3}, Collecttime: ts},
+						{Counter: &pb.Counter{Value: 7}, Collecttime: ts},
+					},
+				}}))
+				synctest.Wait()
+				if inFlight {
+					require.Len(t, sqlStarted, 1)
+				}
+				done, stopped := collector.Stop(true)
+				require.True(t, stopped)
+				select {
+				case <-done:
+				case <-time.After(25 * time.Second):
+					t.Fatal("collector did not finish its shutdown handoff")
+				}
+				synctest.Wait()
+				require.Len(t, fs.written, 1, "shutdown must keep the original accepted batch")
+				if !inFlight {
+					require.Empty(t, sqlStarted, "shutdown must skip SQL for a queued batch")
+				}
+
+				file := <-fs.written
+				vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+				require.NoError(t, base.Read(ctx, &vec))
+				defer vec.Release()
+				wire := vec.Entries[0].Data
+				const headerSize = 16 + 8
+				require.Greater(t, len(wire), headerSize)
+				wantCSV := fmt.Sprintf("shutdown_metric,%s,3,node,CN,sys,0,\nshutdown_metric,%s,7,node,CN,sys,0,\n",
+					localTimeStr(ts), localTimeStr(ts))
+				require.Equal(t, wantCSV, string(wire[headerSize:]))
+				assertShutdownMetricReplay(t, ctx, base, file, wire)
+			})
+		})
+	}
+}
+
+type saturatedMetricUploads struct {
+	fileservice.FileService
+	started atomic.Int32
+	written chan string
+}
+
+func (fs *saturatedMetricUploads) Write(ctx context.Context, vec fileservice.IOVector) error {
+	delay := 6 * time.Second
+	if fs.started.Add(1) <= 3 {
+		delay = 5 * time.Second
+	}
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	fs.written <- vec.FilePath
+	return nil
+}
+
+func TestFSCollectorShutdownWithSaturatedSQLFallbackUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dbholder.SetDBConn(nil)
+		dbholder.SetSQLWriterDBUser("metric-shutdown-test", "")
+		defer dbholder.SetSQLWriterDBAddressFunc(dbholder.GetSQLWriterDBAddressFunc())
+		var attempts atomic.Int32
+		releaseSQL := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseSQL) })
+		defer release()
+		dbholder.SetSQLWriterDBAddressFunc(func(ctx context.Context, _ bool) (string, error) {
+			if attempts.Add(1) > 3 {
+				select {
+				case <-releaseSQL:
+				case <-ctx.Done():
+				}
+			}
+			return "", errors.New("SQL outcome unavailable")
+		})
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		const batches = 5
+		fs := &saturatedMetricUploads{FileService: base, written: make(chan string, batches)}
+		collector := newMetricFSCollector(export.GetWriterFactory(fs, "node", "CN", true),
+			WithSqlWorkerNum(2), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		ts := time.Now().UnixMicro()
+		wantCSV := make(map[string]string, batches)
+		for i := range batches {
+			name := fmt.Sprintf("shutdown_saturated_%d", i)
+			a, b := 2*i+1, 2*i+2
+			wantCSV[name] = fmt.Sprintf("%s,%s,%d,node,CN,sys,0,\n%s,%s,%d,node,CN,sys,0,\n",
+				name, localTimeStr(ts), a, name, localTimeStr(ts), b)
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+				Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+				Metric: []*pb.Metric{
+					{Counter: &pb.Counter{Value: float64(a)}, Collecttime: ts},
+					{Counter: &pb.Counter{Value: float64(b)}, Collecttime: ts},
+				},
+			}}))
+			synctest.Wait()
+		}
+		require.EqualValues(t, 4, attempts.Load(), "one SQL batch should still own the origin slot")
+		require.EqualValues(t, 3, fs.started.Load(), "all normal upload slots should be occupied")
+		start := time.Now()
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		release()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("collector did not finish draining its uploads")
+		}
+		synctest.Wait()
+		require.Len(t, fs.written, batches, "shutdown must persist every accepted SQL fallback")
+		require.Equal(t, 11*time.Second, time.Since(start), "the last upload starts at five seconds and writes for six")
+
+		type storedBatch struct {
+			path string
+			wire []byte
+			seq  uint64
+		}
+		stored := make([]storedBatch, 0, batches)
+		for range batches {
+			file := <-fs.written
+			vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+			require.NoError(t, base.Read(ctx, &vec))
+			wire := slices.Clone(vec.Entries[0].Data)
+			vec.Release()
+			require.Greater(t, len(wire), 24)
+			csv := string(wire[24:])
+			name, _, _ := strings.Cut(csv, ",")
+			require.Contains(t, wantCSV, name)
+			require.Equal(t, wantCSV[name], csv)
+			delete(wantCSV, name)
+			stored = append(stored, storedBatch{file, wire, binary.BigEndian.Uint64(wire[16:24])})
+		}
+		require.Empty(t, wantCSV)
+		slices.SortFunc(stored, func(a, b storedBatch) int { return cmp.Compare(a.seq, b.seq) })
+		for i, batch := range stored {
+			require.EqualValues(t, i+1, batch.seq)
+			// Keep only the selected file visible to the merger for each replay.
+			replayFS, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			require.NoError(t, replayFS.Write(ctx, fileservice.IOVector{
+				FilePath: batch.path, Entries: []fileservice.IOEntry{{Size: int64(len(batch.wire)), Data: batch.wire}},
+			}))
+			assertShutdownMetricReplay(t, ctx, replayFS, batch.path, batch.wire)
+		}
+	})
+}
+
+func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservice.FileService, file string, wire []byte) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	dbholder.SetDBConn(db)
+	defer func() {
+		dbholder.SetDBConn(nil)
+		_ = db.Close()
+	}()
+	id, ok := table.MetricBatchID(file)
+	require.True(t, ok)
+	publisher, err := uuid.FromBytes(wire[:16])
+	require.NoError(t, err)
+	seq := int(binary.BigEndian.Uint64(wire[16:24]))
+	require.Positive(t, seq)
+	merge, err := export.NewMerge(ctx, "", export.WithFileService(fs), export.WithTable(SingleMetricTable))
+	require.NoError(t, err)
+	defer merge.Stop()
+	for attempt := range 2 {
+		if attempt > 0 {
+			require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+				FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(wire)), Data: wire}},
+			}))
+		}
+		mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^insert into system_metrics.metric_file_progress").WithArgs(publisher.String(), 0).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("^select first_seq, last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), seq).
+			WillReturnRows(sqlmock.NewRows([]string{"first_seq", "last_seq"}).AddRow(0, seq-1+attempt))
+		if attempt == 0 {
+			mock.ExpectExec("^insert into system_metrics.metric_batch_receipt").WithArgs(id.String(), id.String()).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery("^SELECT @@session.max_allowed_packet, @@session.sql_mode").
+				WillReturnRows(sqlmock.NewRows([]string{"limit", "mode"}).AddRow(1<<20, ""))
+			query := "LOAD DATA INLINE FORMAT='csv', DATA='" + string(wire[24:]) + "' INTO TABLE " + SingleMetricTable.GetIdentify() + " FIELDS TERMINATED BY ','"
+			mock.ExpectExec(regexp.QuoteMeta(query)).WillReturnResult(sqlmock.NewResult(0, 2))
+			mock.ExpectQuery("^select last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), seq+1).
+				WillReturnRows(sqlmock.NewRows([]string{"last_seq"}))
+			mock.ExpectExec("^update system_metrics.metric_file_progress").WithArgs(seq, publisher.String(), 0).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		mock.ExpectExec("^COMMIT$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^insert into system_metrics.metric_file_progress").WithArgs(publisher.String(), -1).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("^delete from system_metrics.metric_batch_receipt").WithArgs(id.String()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("^COMMIT$").WillReturnResult(sqlmock.NewResult(0, 0))
+		require.NoError(t, merge.Main(ctx))
+		_, err = fs.StatFile(ctx, file)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+		require.NoError(t, mock.ExpectationsWereMet())
 	}
 }

@@ -279,7 +279,8 @@ func TestFileServiceCacheDataAllocatorsReserveBackingCapacity(t *testing.T) {
 
 				data := operation.allocate(allocator)
 				defer data.Release()
-				require.Equal(t, int64(0), cache.cache.Used())
+				require.Equal(t, int64(want), cache.cache.Used(), "the reservation is charged")
+				require.Zero(t, cachedBytes(cache))
 				require.Equal(t, int64(want), data.Capacity())
 			})
 		}

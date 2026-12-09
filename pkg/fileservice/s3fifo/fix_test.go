@@ -260,21 +260,22 @@ func TestQueuePushAgainAfterForget(t *testing.T) {
 	require.Equal(t, uint64(noOrder), q.head.Load())
 }
 
-// A panic committing a charge leaves neither the bytes in Used nor the cache's reference.
-func TestChargePanicRollsBack(t *testing.T) {
+// A panic claiming a reservation leaves Used as it was, the reservation still its owner's, and
+// no reference of the cache's.
+func TestClaimPanicRollsBack(t *testing.T) {
 	var misuse atomic.Int32
-	var mu sync.Mutex
 	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) { panic("commit") }
+		o.Reserved = func(*value) int64 { return 4 }
+		o.Claim = func(*value) int64 { panic("claim") }
 	})
+	require.True(t, c.Reserve(4, c.Capacity()))
 	v := newValue(1, &misuse)
-	require.PanicsWithValue(t, "commit", func() { c.Set(1, v, 10) })
-	require.Zero(t, c.Used())
+	require.PanicsWithValue(t, "claim", func() { c.Set(1, v, 10) })
+	require.Equal(t, int64(4), c.Used(), "only the reservation is left")
 	require.False(t, c.Contains(1))
 	require.Equal(t, int32(1), v.refs.Load(), "only the caller's reference is left")
-	require.True(t, mu.TryLock(), "the guard is let go")
-	mu.Unlock()
+	c.Unreserve(4)
+	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
 }
 
@@ -424,17 +425,19 @@ func TestAdmitsOnFrequencyOnceFull(t *testing.T) {
 			v.Release()
 		}
 	}
-	require.True(t, c.Admits(1, 10, 0), "an empty cache admits")
+	require.True(t, c.Admits(1, 10), "an empty cache admits")
 	for k := 1; k <= 8; k++ {
 		c.Set(k, newValue(k, &misuse), 10)
 		get(k)
 	}
-	require.True(t, c.Admits(100, 10, 0), "room for it within main's share, 99")
-	require.False(t, c.Admits(100, 10, 10), "no room beside the pending bytes, and seen less often")
+	require.True(t, c.Admits(100, 10), "room for it within main's share, 99")
+	require.True(t, c.Reserve(10, c.Capacity()))
+	require.False(t, c.Admits(100, 10), "no room beside the reserved bytes, and seen less often")
+	c.Unreserve(10)
 	get(100)
-	require.False(t, c.Admits(100, 20, 0), "a tie with main's victim")
+	require.False(t, c.Admits(100, 20), "a tie with main's victim")
 	get(100)
-	require.True(t, c.Admits(100, 20, 0), "seen more often than main's victim")
+	require.True(t, c.Admits(100, 20), "seen more often than main's victim")
 	c.EvictTo(context.Background(), 0)
 	require.Zero(t, misuse.Load())
 }
