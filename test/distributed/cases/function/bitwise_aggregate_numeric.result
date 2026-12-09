@@ -1,4 +1,5 @@
 DROP TABLE IF EXISTS bitwise_aggregate_numeric;
+DROP TABLE IF EXISTS bitwise_decimal128_boundaries;
 CREATE TABLE bitwise_aggregate_numeric (g INT, i INT, f FLOAT, d DOUBLE, d64 DECIMAL(16,6), d128 DECIMAL(38,8), d256 DECIMAL(50,8));
 INSERT INTO bitwise_aggregate_numeric VALUES (1,3,3,3,3,3,3),(1,5,5,5,5,5,5),(2,-2,-2.5,-2.5,-2.5,-2.5,-2.5),(2,4,3.5,3.5,3.5,3.5,3.5),(2,NULL,NULL,NULL,NULL,NULL,NULL),(3,NULL,NULL,NULL,NULL,NULL,NULL);
 SELECT g, BIT_AND(i) AS a, BIT_OR(i) AS o, BIT_XOR(i) AS x FROM bitwise_aggregate_numeric GROUP BY g ORDER BY g;
