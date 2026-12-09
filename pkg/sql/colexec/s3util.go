@@ -261,6 +261,7 @@ func newCNS3DataWriter(
 	if policy := chunkedColumnPolicyForService(serviceID); policy != nil {
 		sinkerOpts = append(sinkerOpts, ioutil.WithChunkedColumnPolicy(policy))
 	}
+	sinkerOpts = append(sinkerOpts, ioutil.WithDictColumns())
 	writer.sinker = ioutil.NewSinker(
 		sortKeyIdx,
 		attrs,
