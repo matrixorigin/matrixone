@@ -24,7 +24,9 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1326,5 +1328,96 @@ func TestReview6105226098StarCarryOrdinalNestedDeclarations(t *testing.T) {
 		// qualified spelling binds the authored input.
 		expectTyped("bare_same_heading_ambiguous", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by a + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), 20301, "ambiguous column reference to 'a'")
 		expectRows("qualified_same_heading_binds_input", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by x.a + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), "(1,2)", "[a b]")
+	})
+}
+
+// Review 6254199080: the carried page's execution slots must never become
+// authored output slots, either in a direct result or in stored-view replay.
+func TestReview6254199080PaginationOwnership(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6254_db")
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec("create database r6254_db")
+		exec("use r6254_db")
+		exec("create table nation (n_nationkey int)")
+		exec("insert into nation values (-1)")
+		query := func(t *testing.T, q string, wantCols []string, want [][]int) {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, q)
+			require.NoError(t, err, q)
+			defer rows.Close()
+			cols, err := rows.Columns()
+			require.NoError(t, err)
+			require.Equal(t, wantCols, cols)
+			var got [][]int
+			for rows.Next() {
+				vals := make([]int, len(cols))
+				dest := make([]any, len(cols))
+				for i := range vals {
+					dest[i] = &vals[i]
+				}
+				require.NoError(t, rows.Scan(dest...))
+				got = append(got, vals)
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, want, got, q)
+		}
+		t.Run("view_qualified_star", func(t *testing.T) {
+			exec("create view loom_page as with x as (select * from (select 1 as a union all select 2) t), y as (select 1 as j, 9 as c union all select 2,8), nation as (select -1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.* from x join y on x.a=y.j) order by c+(select max(n_nationkey) from nation) limit 2) limit 1) select * from q")
+			query(t, "select * from loom_page", []string{"a"}, [][]int{{2}})
+			var stored string
+			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r6254_db' and relname='loom_page'").Scan(&stored))
+			var def struct {
+				Stmt       string
+				Definition string
+			}
+			require.NoError(t, json.Unmarshal([]byte(stored), &def))
+			for _, sql := range []string{def.Stmt, def.Definition} {
+				sql = strings.ReplaceAll(strings.ToLower(sql), "`", "")
+				require.Contains(t, sql, "x.a as a")
+				require.NotContains(t, sql, "ordinary_trim_")
+				require.NotContains(t, sql, "ordinary_carry_")
+				require.NotContains(t, sql, "y.c as c")
+			}
+
+		})
+		t.Run("duplicate_implicit_headings", func(t *testing.T) {
+			query(t, "(with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey) select a,a from x limit 2) order by b+(select max(n_nationkey) from nation)", []string{"a", "a"}, [][]int{{2, 2}, {1, 1}})
+		})
+		t.Run("duplicate_explicit_headings", func(t *testing.T) {
+			query(t, "(with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey) select a+0 as c,a+1 as c from x limit 2) order by b+(select max(n_nationkey) from nation)", []string{"c", "c"}, [][]int{{2, 3}, {1, 2}})
+		})
+		t.Run("correlated_sort_scalar", func(t *testing.T) {
+			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
+		})
+		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
+			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
+		})
+		t.Run("qualified_correlation_avoids_local_generated_name", func(t *testing.T) {
+			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey,1 as ordinary_carry_q0), q as (((with nation as (select 1 as n_nationkey) select x.a from x) order by (select max(n_nationkey) from nation where n_nationkey=x.b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
+		})
+		t.Run("correlation_uses_input_not_output_alias", func(t *testing.T) {
+			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a as b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select b from q", []string{"b"}, [][]int{{1}})
+		})
+		t.Run("scalar_local_name_not_carried", func(t *testing.T) {
+			// Both subject inputs expose b; the scalar's local b is not
+			// ambiguous and must never be projected through the subject.
+			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), y as (select 1 as j,9 as c,7 as b union all select 2,8,6), nation as (select 1 as b), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.j) order by c+(select max(b) from nation) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{2}})
+		})
+
 	})
 }

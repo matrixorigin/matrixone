@@ -446,6 +446,9 @@ type SelectClause struct {
 	// their real FROM scope is bound, it tells the outer ORDER BY whether a
 	// potentially shadowed name denotes a source column or an output alias.
 	OrderBySourceProbes map[string]*GroupingSetOrderSourceProbe
+	// PaginationVisibleHeadings maps a generated carry projection's visible
+	// prefix to the authored headings for view capture. It is never SQL syntax.
+	PaginationVisibleHeadings []string
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {

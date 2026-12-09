@@ -6992,6 +6992,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	type pageStage struct {
 		limit   *tree.Limit
 		orderBy tree.OrderBy
+		with    *tree.With
 	}
 	var pages []*tree.Select
 	var stages []pageStage
@@ -7005,7 +7006,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	// stages still apply inside out instead of leaking into bindSelect's
 	// flattening (which rejects the combined clause sets).
 	collectInnerWithStage := func(cur *tree.Select) {
-		stages = append(stages, pageStage{limit: cur.Limit, orderBy: cur.OrderBy})
+		stages = append(stages, pageStage{limit: cur.Limit, orderBy: cur.OrderBy, with: cur.With})
 		withLevel = cur
 		withStopped = true
 	}
@@ -7035,7 +7036,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		if !rootAuthored && node.IntoVars != nil {
 			return nil, nil, nil, false
 		}
-		stages = append(stages, pageStage{limit: node.Limit, orderBy: node.OrderBy})
+		stages = append(stages, pageStage{limit: node.Limit, orderBy: node.OrderBy, with: node.With})
 	}
 	cur := s
 	for {
@@ -7076,7 +7077,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			collectInnerWithStage(cur)
 			break
 		}
-		stages = append(stages, pageStage{limit: cur.Limit, orderBy: cur.OrderBy})
+		stages = append(stages, pageStage{limit: cur.Limit, orderBy: cur.OrderBy, with: cur.With})
 		cur = paren.Select
 	}
 	nonEmpty := 0
@@ -7597,22 +7598,22 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	// never rewritten, so stored-view capture keeps the authored tree.
 	var stageQualRenames map[string]string
 	var stageVisibleArity int
+	var stageCorrelatedRefs map[*tree.UnresolvedName]struct{}
 	// carryUnprojectedSortNames clones a PROVEN-SCALAR-CAPTURE declined
 	// stage's subject with the authored terminal projection extended by
-	// exactly the bare one-part sort names this stage's ORDER references
+	// the sort inputs (including proved free scalar references) this stage needs
 	// that the subject's own lexical scope PROVABLY provides - the text of
 	// every WITH declaration body on the region, the pre-pass stage WITH
 	// and the subject chain itself, plus the terminal FROM's derived
 	// bodies - yet never projects. A name an enclosing query alone owns is
-	// never moved: it keeps its authored outer resolution exactly. Subquery
-	// bodies, qualified names, stars and any set operand keep their own
-	// scope untouched; distinct or grouped terminals keep their cardinality
-	// and decline the carry; an unnameable projection keeps the prior
-	// behavior. The clone preserves capture correspondence (the
+	// never moved: it keeps its authored outer resolution exactly. Scalar
+	// local names retain their own scope; a distinct terminal cannot widen,
+	// and grouped terminals can carry only group keys. Unprovable output
+	// contracts decline rather than changing query semantics. The clone preserves capture correspondence (the
 	// stored-view star-freeze identities) and the returned trim exprs
 	// restore the authored headings - original aliases and original
 	// column spellings.
-	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, map[string]string, bool) {
+	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With, orderScopes []*tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, map[string]string, bool) {
 		needed := map[string]struct{}{}
 		var needOrder []string
 		// Review 6102072944: a qualified sort name (x.b) is carried only
@@ -7652,7 +7653,6 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// Review 6103121699 P2-1: the ORDER items whose root (after paren
 		// unwrapping) IS the bare 1-part name follow the ALIAS rule; all
 		// other (in-expression) names take input-column precedence.
-		bareItemNames := map[string]struct{}{}
 		exprShadowNames := map[string]struct{}{}
 		for _, item := range orders {
 			if item == nil || item.Expr == nil {
@@ -7662,7 +7662,6 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			rootName := ""
 			if bun, bok := root.(*tree.UnresolvedName); bok && !bun.Star && bun.NumParts == 1 && bun.CStrParts[0] != nil {
 				rootName = strings.ToLower(bun.ColName())
-				bareItemNames[rootName] = struct{}{}
 			}
 			// Per-item distinction (review 6103121699 P1 mixed): a name that
 			// appears as a NON-ROOT reference in any expression context
@@ -7670,6 +7669,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			// the bare alias key — the per-item rewrite handles the bare
 			// items' alias binding at rewrite time.
 			walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+				if _, ok := e.(*tree.Subquery); ok {
+					return false
+				}
 				if un, isUn := e.(*tree.UnresolvedName); isUn && !un.Star && un.NumParts == 1 && un.CStrParts[0] != nil {
 					nmE := strings.ToLower(un.CStrParts[0].Compare())
 					if nmE != rootName {
@@ -7680,6 +7682,24 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			})
 		}
 		qualifiedKeys := map[string]struct{}{}
+		recordName := func(un *tree.UnresolvedName) {
+			if un.Star || un.NumParts < 1 || un.CStrParts[0] == nil {
+				return
+			}
+			if un.NumParts == 2 && un.CStrParts[1] != nil {
+				qual, col := un.CStrParts[1].Compare(), un.ColName()
+				qkey := qual + "\x00" + col
+				if _, seen := qualifiedKeys[qkey]; !seen {
+					qualifiedKeys[qkey] = struct{}{}
+					needQualified = append(needQualified, [2]string{qual, col})
+				}
+			} else if un.NumParts == 1 {
+				if _, seen := needed[un.ColName()]; !seen {
+					needed[un.ColName()] = struct{}{}
+					needOrder = append(needOrder, un.ColName())
+				}
+			}
+		}
 		for _, item := range orders {
 			if item == nil || item.Expr == nil {
 				continue
@@ -7688,38 +7708,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				if _, isSub := e.(*tree.Subquery); isSub {
 					return false
 				}
-				un, okU := e.(*tree.UnresolvedName)
-				if !okU || un.Star {
-					return true
-				}
-				if un.NumParts == 2 && un.CStrParts[1] != nil {
-					qual, col := un.CStrParts[1].Compare(), un.ColName()
-					qkey := qual + "\x00" + col
-					if _, seenQ := qualifiedKeys[qkey]; !seenQ {
-						qualifiedKeys[qkey] = struct{}{}
-						needQualified = append(needQualified, [2]string{qual, col})
-					}
-					return true
-				}
-				if un.NumParts != 1 {
-					return true
-				}
-				if _, seen := needed[un.ColName()]; !seen {
-					needed[un.ColName()] = struct{}{}
-					needOrder = append(needOrder, un.ColName())
+				if un, ok := e.(*tree.UnresolvedName); ok {
+					recordName(un)
 				}
 				return true
 			})
-		}
-		// An authored bare numeric constant in the ORDER list is an
-		// ORDINAL position: its meaning depends on the page's arity, and
-		// the carried slots extend that arity - a previously invalid
-		// position must never become valid through the carry (review
-		// 6102072944). Declining keeps the plain composition so the
-		// authored arity error surfaces exactly as before.
-		if len(needed) == 0 && len(needQualified) == 0 {
-
-			return nil, nil, nil, nil, false
 		}
 		// Proven local ownership resolves the terminal's ACTUAL bound FROM
 		// relations through the binder's own scoping - never against every
@@ -8189,6 +8182,45 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				resolveTableExpr(te)
 			}
 		}
+		// A nested scalar has its own FROM and WITH scope. Only references
+		// proved absent from every intervening local scope may become
+		// subject-owned carries. Resolve local schemas in the ORDER's
+		// authored scope, NOT the deeper subject's same-name CTEs.
+		correlatedRefs := make(map[*tree.UnresolvedName]struct{})
+		localColumns := func(te tree.TableExpr, localScopes []*tree.With) []string {
+			savedProvided, savedOrdered, savedCapturing := provided, starOrdered, starCapturing
+			savedScopes, savedNested := scopes, nestedScopeStack
+			provided, starOrdered, starCapturing = map[string]struct{}{}, nil, true
+			scopes, nestedScopeStack = localScopes, nil
+			resolveTableExpr(te)
+			cols := starOrdered
+			provided, starOrdered, starCapturing = savedProvided, savedOrdered, savedCapturing
+			scopes, nestedScopeStack = savedScopes, savedNested
+			return cols
+		}
+		for _, item := range orders {
+			if item == nil || item.Expr == nil {
+				continue
+			}
+			walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+				sub, ok := e.(*tree.Subquery)
+				if !ok {
+					return true
+				}
+				visitPageScalarFreeNames(sub.Select, orderScopes, localColumns, orderReserved, func(un *tree.UnresolvedName) {
+					recordName(un)
+					correlatedRefs[un] = struct{}{}
+					if un.NumParts == 1 {
+						exprShadowNames[strings.ToLower(un.ColName())] = struct{}{}
+					}
+				})
+				return false
+			})
+		}
+		if len(needed) == 0 && len(needQualified) == 0 {
+			return nil, nil, nil, nil, false
+		}
+
 		terminal := subject
 		for {
 			parenTerm, okTerm := terminal.Select.(*tree.ParenSelect)
@@ -8312,8 +8344,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// (the carried project names derive from that reserved set). CLONE and
 		// TRIM read the SAME per-index identity, so an authored alias of a
 		// generated spelling can never collide ambiguously; the original
-		// eligibility conditions deciding WHETHER a slot uses its identity
-		// stay untouched.
+		// heading duplication and anonymous-output decisions use those identities
+		// consistently in both projections.
 		trimReserve := map[string]struct{}{}
 		for i := range sc.Exprs {
 			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
@@ -8349,7 +8381,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		}
 		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
 		projected := map[string]struct{}{}
-		projectedAliasCount := map[string]int{}
+		seenHeadings := map[string]struct{}{}
+		cloneSlotNames := make([]string, len(sc.Exprs))
 		for i := range sc.Exprs {
 			if sc.Exprs[i].Expr == nil {
 				return nil, nil, nil, nil, false
@@ -8410,47 +8443,34 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					continue
 				}
 				nm = expr.ColName()
-				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
-					asName := sc.Exprs[i].As.Compare()
-					if _, asSeen := projectedAliasCount[asName]; asSeen {
-						trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(trimSlotAlias[i]), As: sc.Exprs[i].As})
-					} else {
-						projectedAliasCount[asName] = 1
-						trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(asName), As: sc.Exprs[i].As})
-					}
-				} else if expr.NumParts == 1 {
-					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedName(expr.CStrParts[0])})
-				} else {
-					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
-				}
-			default:
-				// Review 6103121699 P2-3: anonymous outputs (a+0 without AS)
-				// and duplicate explicit aliases are preserved POSITIONALLY -
-				// each authored slot gets a unique positional alias in the
-				// clone so the name-based downstream trim never collides and
-				// a CTE column list can still rename them by position.
-				posAlias := trimSlotAlias[i]
-				nm = posAlias
-				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
-					nm = sc.Exprs[i].As.Compare()
-				}
-				if _, dupSeen := projectedAliasCount[nm]; dupSeen || sc.Exprs[i].As == nil || sc.Exprs[i].As.Compare() == "" {
-					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(posAlias), As: tree.NewCStr(tree.String(sc.Exprs[i].Expr, dialect.MYSQL), 1)})
-				} else {
-					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm), As: sc.Exprs[i].As})
-				}
 			}
-			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
-				nm = sc.Exprs[i].As.Compare()
+			// Every authored slot has one stable internal identity. Keep the
+			// first named output for ordinary ORDER alias resolution; use a
+			// private name for subsequent occurrences and anonymous outputs.
+			heading := sc.Exprs[i].As
+			if heading != nil && !heading.Empty() {
+				nm = heading.Compare()
+			} else if un, ok := sc.Exprs[i].Expr.(*tree.UnresolvedName); ok {
+				heading = un.CStrParts[0]
+			} else {
+				heading = tree.NewCStr(tree.String(sc.Exprs[i].Expr, dialect.MYSQL), 1)
 			}
-			if nm == "" {
+			if heading == nil || heading.Empty() {
 				return nil, nil, nil, nil, false
 			}
-			projected[nm] = struct{}{}
-			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
-				projectedAliasCount[nm]++
+			cloneName := nm
+			_, duplicate := seenHeadings[strings.ToLower(nm)]
+			if nm == "" || duplicate {
+				cloneName = trimSlotAlias[i]
+				cloneSlotNames[i] = cloneName
 			}
+			if nm != "" {
+				seenHeadings[strings.ToLower(nm)] = struct{}{}
+			}
+			projected[cloneName] = struct{}{}
+			trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(cloneName), As: heading})
 		}
+
 		var missing []string
 		var shadowNames []string
 		for _, nm := range needOrder {
@@ -8556,28 +8576,12 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		if !okClone {
 			return nil, nil, nil, nil, false
 		}
-		// Review 6103121699 P2-3: anonymous authored output slots get a
-		// POSITIONAL alias in the clone so the name-based downstream trim
-		// and any positional CTE column list can reference them without
-		// ambiguity; a CTE with a duplicate declared name list stays
-		// positional too.
-		for i := range scClone.Exprs {
-			if i >= len(sc.Exprs) {
-				break
-			}
-			if scClone.Exprs[i].As == nil || scClone.Exprs[i].As.Compare() == "" {
-				if _, isBareCol := sc.Exprs[i].Expr.(*tree.UnresolvedName); !isBareCol {
-					scClone.Exprs[i].As = tree.NewCStr(trimSlotAlias[i], 1)
-				}
-			} else if dupAs := scClone.Exprs[i].As.Compare(); dupAs != "" {
-				for j := 0; j < i; j++ {
-					if sc.Exprs[j].As != nil && sc.Exprs[j].As.Compare() == dupAs {
-						scClone.Exprs[i].As = tree.NewCStr(trimSlotAlias[i], 1)
-						break
-					}
-				}
+		for i, name := range cloneSlotNames {
+			if name != "" {
+				scClone.Exprs[i].As = tree.NewCStr(name, 1)
 			}
 		}
+
 		// Review 6105226098: expand the clone's authored star slot into qualified
 		// origin refs (the qualifier is in scope HERE) carrying the stable
 		// aliases the final trim restores positionally; reverse splicing keeps
@@ -8600,14 +8604,23 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
 		}
 		for _, cq := range carryQualified {
-			ref := &tree.UnresolvedName{NumParts: 2}
-			ref.CStrParts[1] = tree.NewCStr(cq.qual, 1)
-			ref.CStrParts[0] = tree.NewCStr(cq.col, 1)
+			ref := tree.NewUnresolvedColName(cq.col)
+			if cq.qual != "" {
+				ref.NumParts = 2
+				ref.CStrParts[1] = tree.NewCStr(cq.qual, 1)
+			}
 			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: ref, As: tree.NewCStr(cq.alias, 1)})
 		}
 		// Review 6105226098: the visible arity follows the REAL projected
 		// width (authored slots + any star expansion), not the slot count.
 		stageVisibleArity = len(trimExprs)
+		stageCorrelatedRefs = correlatedRefs
+		if capture {
+			scClone.PaginationVisibleHeadings = make([]string, len(trimExprs))
+			for i, expr := range trimExprs {
+				scClone.PaginationVisibleHeadings[i] = expr.As.Origin()
+			}
+		}
 		return clone, memo, trimExprs, qualRenames, true
 	}
 	for i := len(stages) - 1; i >= 0; i-- {
@@ -8735,11 +8748,18 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// with a stage-local trim so no later authored stage ever sees the
 		// carried columns.
 		stageQualRenames = nil
+		stageCorrelatedRefs = nil
 		stageVisibleArity = 0
 		carried := false
 		var stageTrimExprs []tree.SelectExpr
 		if capDeclined {
-			if clone, memo, trimForStage, qualRenames, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith); ok {
+			orderScopes := make([]*tree.With, 0, i+1)
+			for j := i; j >= 0; j-- {
+				if stages[j].with != nil {
+					orderScopes = append(orderScopes, stages[j].with)
+				}
+			}
+			if clone, memo, trimForStage, qualRenames, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith, orderScopes); ok {
 				inner = clone
 				if captureOrigins && len(memo) > 0 {
 					if clauseMemo == nil {
@@ -8781,9 +8801,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		wrappedOrderBy := make(tree.OrderBy, len(orderBy))
 		for i, order := range orderBy {
 			orderClone := *order
+			visited := make(map[treeClonePointer]reflect.Value)
 			if captureOrigins {
 				orderOrigins := make(map[*tree.SelectClause]*tree.SelectClause)
-				visited := make(map[treeClonePointer]reflect.Value)
 				clonedValue := cloneTreeValueCapture(reflect.ValueOf(order.Expr), visited, &orderOrigins)
 				if captured, okE := clonedValue.Interface().(tree.Expr); okE {
 					orderClone.Expr = captured
@@ -8797,7 +8817,26 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					orderClone.Expr = cloneTreeExprs(tree.Exprs{order.Expr})[0]
 				}
 			} else {
-				orderClone.Expr = cloneTreeExprs(tree.Exprs{order.Expr})[0]
+				orderClone.Expr = cloneTreeValue(reflect.ValueOf(order.Expr), visited).Interface().(tree.Expr)
+			}
+			// Rewrite only the cloned references with proven free ownership.
+			// A same-spelling reference local to the scalar remains untouched.
+			for ref := range stageCorrelatedRefs {
+				key := treeClonePointer{typ: reflect.TypeOf(ref), ptr: reflect.ValueOf(ref).Pointer()}
+				value, ok := visited[key]
+				if !ok {
+					continue
+				}
+				un := value.Interface().(*tree.UnresolvedName)
+				name := "\x00" + strings.ToLower(ref.ColName())
+				if ref.NumParts == 2 {
+					name = ref.CStrParts[1].Compare() + "\x00" + ref.ColName()
+				}
+				if alias, ok := stageQualRenames[name]; ok {
+					un.NumParts = 1
+					un.CStrParts[1] = nil
+					un.CStrParts[0] = tree.NewCStr(alias, 1)
+				}
 			}
 			if len(stageQualRenames) > 0 {
 				walkGroupingSetOrderByExpr(orderClone.Expr, func(e tree.Expr) bool {
@@ -9393,6 +9432,14 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 		if withStmt != nil {
 			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
+				// The syntactic walk covers this expression's own WITH
+				// clauses. An inherited CTE is still visible in ctx and must
+				// not be confused with a same-name physical relation.
+				if tn.SchemaName == "" {
+					if ref := ctx.findCTE(string(tn.ObjectName)); ref != nil {
+						return builder.cteDeclarationOutputNames(ref)
+					}
+				}
 				return builder.catalogRelationColumns(ctx, tn)
 			}, enclosing...); rewritten {
 				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
@@ -9893,7 +9940,21 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			// authored slots - the carry appends at the tail, so first-slot
 			// slicing preserves every carried slot's provenance - while
 			// genuine star and SAMPLE wildcards keep their full expansion.
-			if !selectClauseOutputHasStar(authoredClause) &&
+			if visibleHeadings := expandedSelectClause.PaginationVisibleHeadings; len(visibleHeadings) > 0 && !selectClauseHasSampleExpr(authoredClause) {
+				// The clone has already expanded its authored stars into
+				// positional aliases. Freeze exactly those visible slots with
+				// the original headings, never the generated carry plumbing.
+				visible := len(visibleHeadings)
+				if visible > len(selectList) {
+					err = moerr.NewInternalError(builder.GetContext(), "pagination capture lost visible projection slots")
+					return
+				}
+				capturedExprs = cloneTreeSelectExprs(selectList[:visible])
+				capturedHeadings = visibleHeadings
+				for i := range capturedExprs {
+					capturedExprs[i].As = tree.NewCStr(visibleHeadings[i], 1)
+				}
+			} else if !selectClauseOutputHasStar(authoredClause) &&
 				!selectClauseHasSampleExpr(authoredClause) &&
 				len(selectList) > len(authoredClause.Exprs) {
 				visible := len(authoredClause.Exprs)
