@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -45,6 +46,7 @@ const (
 	aliyunEOFCRCHeader     = "X-Oss-Hash-Crc64ecma"
 	aliyunEOFBasicHEAD     = "HEAD ?objectMeta"
 	aliyunEOFOptionalHEAD  = "optional detailed HEAD"
+	aliyunEOFDiagnosticURL = "https://oss-diagnostic.invalid/object?x-oss-signature=diagnostic-signed-url-canary"
 )
 
 func TestAliyunEOFWriteConfirmation(t *testing.T) {
@@ -76,10 +78,11 @@ func TestAliyunEOFWriteConfirmation(t *testing.T) {
 				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
 					resp, err := next.RoundTrip(r)
 					if r.Method == http.MethodPut && errors.Is(err, io.EOF) {
-						putReplyErr = fmt.Errorf("lost PUT reply: %w", err)
+						putReplyErr = &url.Error{Op: r.Method, URL: aliyunEOFDiagnosticURL, Err: err}
 						err = putReplyErr
 					} else if r.Method == http.MethodHead && errors.Is(err, io.EOF) {
-						err = fmt.Errorf("connection reset by peer: %w", err)
+						err = fmt.Errorf("connection reset by peer: %w",
+							&url.Error{Op: r.Method, URL: aliyunEOFDiagnosticURL, Err: err})
 					}
 					return resp, err
 				})
@@ -118,6 +121,91 @@ func TestAliyunEOFWriteConfirmation(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, putReplyErr)
 			}
+		})
+	}
+}
+
+func TestAliyunEOFConfirmationReasons(t *testing.T) {
+	payload := []byte("oss upload fixture")
+	const writeID = "fixture-write-id"
+	signingErr := errors.New("credential provider: diagnostic-credential-unavailable-canary")
+
+	for _, tc := range []struct {
+		name      string
+		reason    string
+		status    int
+		crc       string
+		cancel    bool
+		signError bool
+	}{
+		{name: "canceled before signing", reason: "context-done", cancel: true},
+		{name: "not found", reason: "head-not-found", status: http.StatusNotFound},
+		{name: "HEAD failed", reason: "head-failed", status: http.StatusServiceUnavailable},
+		{name: "signing failed", reason: "head-signing-failed", signError: true},
+		{name: "missing CRC", reason: "crc-missing-or-invalid", status: http.StatusOK},
+		{name: "different CRC", reason: "crc-mismatch", status: http.StatusOK, crc: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var steps []aliyunEOFStep
+			if tc.status != 0 {
+				steps = append(steps, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+					if tc.status == http.StatusNotFound {
+						aliyunEOFNotFound(w)
+						return
+					}
+					w.Header().Set(aliyunEOFWriteIDHeader, writeID)
+					w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+					w.Header().Set(aliyunEOFCRCHeader, tc.crc)
+					w.WriteHeader(tc.status)
+				}})
+			}
+			sdk := newAliyunEOFFixture(t, nil, steps...)
+			if tc.signError {
+				setAliyunEOFCredential(sdk, func() (*credentials.CredentialModel, error) { return nil, signingErr })
+			}
+			ctx, cancel := context.WithCancel(aliyunEOFContext(t))
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			body := &aliyunPutBody{src: bytes.NewReader(payload), buffered: bytes.NewReader(payload)}
+			n, err := io.Copy(io.Discard, body)
+			require.NoError(t, err)
+			require.Equal(t, int64(len(payload)), n)
+
+			reason, _ := sdk.confirmPut(ctx, aliyunEOFKey, writeID, n, body)
+			require.Equal(t, tc.reason, reason)
+		})
+	}
+}
+
+func TestAliyunEOFStorageErrorFieldRedactsProviderText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "signed URL with EOF",
+			err:  &url.Error{Op: "Put", URL: aliyunEOFDiagnosticURL, Err: io.EOF},
+			want: "Put (*errors.errorString): EOF",
+		},
+		{
+			name: "provider response",
+			err: oss.ServiceError{StatusCode: http.StatusServiceUnavailable, RequestID: "fixture-request",
+				Code: "diagnostic-provider-code-canary", Message: aliyunEOFDiagnosticURL},
+			want: "OSS HTTP 503, request ID fixture-request",
+		},
+		{
+			name: "credential failure",
+			err:  errors.New("credential provider: diagnostic-credential-unavailable-canary"),
+			want: "*errors.errorString",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := storageErrorField("probe-error", tc.err)
+			require.Equal(t, "probe-error", field.Key)
+			require.Equal(t, tc.want, field.String)
 		})
 	}
 }
@@ -413,8 +501,8 @@ func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
 func TestAliyunEOFSupplementalHEADCredentialFailure(t *testing.T) {
 	payload := []byte("upload before credential refresh")
 	size := int64(len(payload))
-	unavailable := errors.New("credential refresh unavailable")
-	timeout := errors.New("credential refresh: i/o timeout")
+	unavailable := errors.New("credential refresh unavailable: diagnostic-credential-unavailable-canary")
+	timeout := errors.New("credential refresh: i/o timeout: diagnostic-credential-timeout-canary")
 	for _, tc := range []struct {
 		name       string
 		request    string
@@ -503,47 +591,70 @@ func (c aliyunEOFCredential) GetCredential() (*credentials.CredentialModel, erro
 
 func TestAliyunEOFS3FSWrite(t *testing.T) {
 	payload := []byte("file service write")
+	const inlinePath = "s3-opts,endpoint=https://oss-diagnostic.invalid," +
+		"key=diagnostic-inline-key-canary,secret=diagnostic-inline-secret-canary,token=diagnostic-inline-token-canary:/object"
 	for _, tc := range []struct {
-		name      string
-		confirmed bool
+		name             string
+		confirmed        bool
+		preflightFailure bool
 	}{
 		{name: "confirmed", confirmed: true},
 		{name: "missing proof triggers EOF guard"},
+		{name: "unconfirmed preflight triggers EOF guard", preflightFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var object aliyunEOFObject
-			sdk := newAliyunEOFFixture(t, nil,
-				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+			steps := []aliyunEOFStep{
+				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
 					dropAliyunEOFReply(t, w)
 				}},
-				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					if tc.preflightFailure {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					aliyunEOFNotFound(w)
 				}},
-				aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
-					object = readAliyunEOFObject(t, r, payload)
-					dropAliyunEOFReply(t, w)
-				}},
-				aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
-					object.setHeaders(w.Header())
-					if !tc.confirmed {
-						w.Header().Del(aliyunEOFCRCHeader)
+			}
+			if !tc.preflightFailure {
+				steps = append(steps,
+					aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+						object = readAliyunEOFObject(t, r, payload)
+						dropAliyunEOFReply(t, w)
+					}},
+					aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+						object.setHeaders(w.Header())
+						if !tc.confirmed {
+							w.Header().Del(aliyunEOFCRCHeader)
+						}
+						w.WriteHeader(http.StatusOK)
+					}},
+				)
+			}
+			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+					resp, err := next.RoundTrip(r)
+					if errors.Is(err, io.EOF) {
+						err = &url.Error{Op: r.Method, URL: aliyunEOFDiagnosticURL, Err: err}
 					}
-					w.WriteHeader(http.StatusOK)
-				}},
-			)
+					return resp, err
+				})
+			}, steps...)
 
-			fs := &S3FS{name: "oss-fixture", keyPrefix: "prefix", storage: sdk}
+			// Dynamic S3 services may have no configured name. Pass the full
+			// inline path so both EOF panic stages exercise its parsed file name.
+			fs := &S3FS{keyPrefix: "prefix", storage: sdk}
 			ctx := aliyunEOFContext(t)
 			write := func() error {
 				return fs.Write(ctx, IOVector{
-					FilePath: "object",
+					FilePath: inlinePath,
 					Entries:  []IOEntry{{Size: int64(len(payload)), Data: payload}},
 				})
 			}
 			if tc.confirmed {
 				require.NoError(t, write())
 			} else {
-				require.Panics(t, func() { _ = write() })
+				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
 			}
 		})
 	}
