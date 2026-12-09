@@ -4602,6 +4602,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		builder.skipStats = builder.canSkipStats()
+		if standaloneSelect {
+			builder.eliminateLiteralZeroValueWindow(rootID)
+		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
