@@ -6781,11 +6781,62 @@ func walkUnmergedStarSources(te tree.TableExpr, visit func(tree.TableExpr) bool)
 	return false
 }
 
+// findQualifiedPageStarSource follows FROM wrappers and joins, but never
+// looks through an effective alias into its hidden sources. A qualified
+// star unfolds only this binding, not the join's merged bare-star output.
+func findQualifiedPageStarSource(tables tree.TableExprs, qualifier string) tree.TableExpr {
+	if qualifier == "" {
+		return nil
+	}
+	var found tree.TableExpr
+	ambiguous := false
+	add := func(te tree.TableExpr, name string) {
+		if name != qualifier {
+			return
+		}
+		if found != nil {
+			ambiguous = true
+			return
+		}
+		found = te
+	}
+	var visit func(tree.TableExpr)
+	visit = func(te tree.TableExpr) {
+		switch tbl := te.(type) {
+		case *tree.AliasedTableExpr:
+			if tbl.As.Alias != "" {
+				add(tbl, string(tbl.As.Alias))
+				return
+			}
+			switch inner := tbl.Expr.(type) {
+			case *tree.TableName:
+				add(tbl, string(inner.ObjectName))
+			case *tree.JoinTableExpr, *tree.ParenTableExpr:
+				visit(tbl.Expr)
+			}
+		case *tree.TableName:
+			add(tbl, string(tbl.ObjectName))
+		case *tree.JoinTableExpr:
+			visit(tbl.Left)
+			visit(tbl.Right)
+		case *tree.ParenTableExpr:
+			visit(tbl.Expr)
+		}
+	}
+	for _, te := range tables {
+		visit(te)
+	}
+	if ambiguous {
+		return nil
+	}
+	return found
+}
+
 // cteDeclarationOutputNames derives a CTE declaration's authored output
 // names from its AST WITHOUT binding: the explicit ref.ast.Name.Cols wins;
-// otherwise the first-set-arm expression headings follow a bare star
-// through the ordered unmerged derived FROM sources (the same
-// first-arm/star/alias derivation used inside the carry). Anything
+// otherwise the first-set-arm expression headings follow bare stars
+// through ordered unmerged derived FROM sources and qualified stars
+// through their own effective binding. Anything
 // that cannot be proven from the declaration AST alone returns nil - the
 // caller must not then fall through to a same-name physical relation
 // (the binder binds the CTE for an unqualified reference). No CTE body
@@ -6802,6 +6853,36 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 		return cols
 	}
 	var headings func(stmt tree.SelectStatement) []string
+	leafHeadings := func(leaf tree.TableExpr) []string {
+		for leaf != nil {
+			switch t := leaf.(type) {
+			case *tree.AliasedTableExpr:
+				if len(t.As.Cols) > 0 {
+					cols := make([]string, 0, len(t.As.Cols))
+					for _, c := range t.As.Cols {
+						if c == "" {
+							return nil
+						}
+						cols = append(cols, string(c))
+					}
+					return cols
+				}
+				leaf = t.Expr
+			case *tree.ParenTableExpr:
+				leaf = t.Expr
+			case *tree.Select:
+				return headings(t)
+			case *tree.Subquery:
+				if t.Select != nil {
+					return headings(t.Select)
+				}
+				return nil
+			default:
+				return nil
+			}
+		}
+		return nil
+	}
 	headings = func(stmt tree.SelectStatement) []string {
 		switch n := stmt.(type) {
 		case *tree.ParenSelect:
@@ -6833,34 +6914,7 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 					var starHead []string
 					for _, table := range n.From.Tables {
 						if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
-							var names []string
-							switch t := leaf.(type) {
-							case *tree.AliasedTableExpr:
-								if len(t.As.Cols) > 0 {
-									for _, c := range t.As.Cols {
-										names = append(names, string(c))
-									}
-								} else {
-									source := t.Expr
-									if paren, ok := source.(*tree.ParenTableExpr); ok {
-										source = paren.Expr
-									}
-									switch sel := source.(type) {
-									case *tree.Select:
-										names = headings(sel)
-									case *tree.Subquery:
-										if sel.Select != nil {
-											names = headings(sel.Select)
-										}
-									}
-								}
-							case *tree.Select:
-								names = headings(t)
-							case *tree.Subquery:
-								if t.Select != nil {
-									names = headings(t.Select)
-								}
-							}
+							names := leafHeadings(leaf)
 							if len(names) == 0 {
 								return false
 							}
@@ -6884,71 +6938,14 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 					out = append(out, un.ColName())
 					continue
 				}
-				// Review 6105226098 (ordered mixed declaration): a QUALIFIED star
-				// slot (t.*) contributes its own source headings at its AUTHORED
-				// slot position, provable from the declaration AST alone only
-				// through the derived subquery FROM shape (the observed fixture:
-				// select 7 AS first, t.*, 5 AS last FROM a parenthesized select t).
-				// A CTE-named, physical or multi-source star stays unproven and
-				// declines the WHOLE clause - partial names are never accepted.
-				if un2, isUn2 := n.Exprs[i].Expr.(*tree.UnresolvedName); isUn2 && un2.Star && un2.NumParts >= 1 && un2.CStrParts[0] != nil && n.From != nil {
-					starQual := un2.CStrParts[0].Compare()
-					starHead := []string(nil)
-					for _, ft := range n.From.Tables {
-						if ft == nil {
-							continue
-						}
-						if al, isAl := ft.(*tree.AliasedTableExpr); isAl {
-							if al.As.Alias != "" && string(al.As.Alias) != starQual {
-								continue
-							}
-							if al.As.Alias == "" {
-								tn, isTn := al.Expr.(*tree.TableName)
-								if !isTn || string(tn.ObjectName) != starQual {
-									continue
-								}
-							}
-						}
-						tbl := ft
-						for tbl != nil {
-							switch tv := tbl.(type) {
-							case *tree.AliasedTableExpr:
-								if len(tv.As.Cols) > 0 {
-									cols := make([]string, 0, len(tv.As.Cols))
-									for _, c := range tv.As.Cols {
-										cols = append(cols, string(c))
-									}
-									starHead = cols
-									tbl = nil
-								} else {
-									tbl = tv.Expr
-								}
-							case *tree.ParenTableExpr:
-								tbl = tv.Expr
-							case *tree.JoinTableExpr:
-								if tv.Right != nil {
-									tbl = nil
-								} else {
-									tbl = tv.Left
-								}
-							case *tree.Select:
-								starHead = headings(tv)
-								tbl = nil
-							case *tree.Subquery:
-								if tv.Select != nil {
-									starHead = headings(tv.Select)
-								}
-								tbl = nil
-							default:
-								tbl = nil
-							}
-						}
-						break
-					}
-					if len(starHead) == 0 {
+				// A qualified star is not the join's bare star. Prove only
+				// the matched input, preserving its authored slot position.
+				if un, ok := n.Exprs[i].Expr.(*tree.UnresolvedName); ok && un.Star && un.NumParts >= 1 && un.CStrParts[0] != nil && n.From != nil {
+					names := leafHeadings(findQualifiedPageStarSource(n.From.Tables, un.ColName()))
+					if len(names) == 0 {
 						return nil
 					}
-					out = append(out, starHead...)
+					out = append(out, names...)
 					continue
 				}
 				return nil
@@ -7961,44 +7958,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// star unfolds from: the binder matches the star's qualifier against
 		// each entry's effective name (the alias once aliased, else the origin
 		// table name), never against the other join members.
-		var resolveQualifiedStarSource func(tables tree.TableExprs, qualifier string) bool
-		resolveQualifiedStarSource = func(tables tree.TableExprs, qualifier string) bool {
-			for _, te := range tables {
-				if te == nil {
-					continue
-				}
-				switch tbl := te.(type) {
-				case *tree.AliasedTableExpr:
-					if tbl.As.Alias != "" {
-						if string(tbl.As.Alias) == qualifier {
-							resolveTableExpr(tbl)
-							return true
-						}
-						continue
-					}
-					if tn, okT := tbl.Expr.(*tree.TableName); okT && string(tn.ObjectName) == qualifier {
-						resolveTableExpr(tbl)
-						return true
-					}
-				case *tree.TableName:
-					if string(tbl.ObjectName) == qualifier {
-						resolveTableExpr(tbl)
-						return true
-					}
-				case *tree.JoinTableExpr:
-					if resolveQualifiedStarSource(tree.TableExprs{tbl.Left}, qualifier) {
-						return true
-					}
-					if resolveQualifiedStarSource(tree.TableExprs{tbl.Right}, qualifier) {
-						return true
-					}
-				case *tree.ParenTableExpr:
-					if resolveQualifiedStarSource(tree.TableExprs{tbl.Expr}, qualifier) {
-						return true
-					}
-				}
+		resolveQualifiedStarSource := func(tables tree.TableExprs, qualifier string) bool {
+			source := findQualifiedPageStarSource(tables, qualifier)
+			if source == nil {
+				return false
 			}
-			return false
+			resolveTableExpr(source)
+			return true
 		}
 		resolveDerived = func(sel *tree.Select) {
 			stmtD := tree.SelectStatement(sel)
@@ -8023,136 +7989,67 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				case *tree.UnionClause:
 					stmtD = sNow.Left
 				case *tree.SelectClause:
-					anyBareStar, qualStars := false, []string{}
-					for i := range sNow.Exprs {
-						switch ex := sNow.Exprs[i].Expr.(type) {
-						case tree.UnqualifiedStar:
-							anyBareStar = true
-						case *tree.UnresolvedName:
-							if ex.Star {
-								// A bare star (SELECT *) unfolds every FROM member, a
-								// QUALIFIED star (x.*) unfolds only its qualifier's
-								// source - never the other join members'.
-								starQ := ""
-								if ex.CStrParts[1] != nil {
-									starQ = ex.CStrParts[1].Compare()
-								}
-
-								if starQ == "" && ex.NumParts == 1 && ex.CStrParts[0] != nil {
-									starQ = ex.CStrParts[0].Compare()
-								}
-								if starQ != "" {
-									qualStars = append(qualStars, starQ)
-								} else {
-									anyBareStar = true
-								}
-							}
-						}
-					}
-					// A starred derived projection still declares its EXPLICIT
-					// sibling outputs (SELECT *, 2 AS b): the explicit names and
-					// the star's fall-through sources BOTH ride out of the derived
-					// relation, so the ownership proof contributes both.
-					starCaptureBase := len(starOrdered)
-					addOutputNames(sNow)
-					starPoolBase := len(starOrdered)
-					if (anyBareStar || len(qualStars) > 0) && sNow.From != nil {
-						if anyBareStar {
-							if !starCapturing {
-								resolveFromTables(sNow.From.Tables)
-							} else {
-								// Capture each leaf's complete headings in binder order.
-								// A failing or merged input invalidates the entire star,
-								// even if earlier leaves already contributed names.
-								complete := true
-								for _, table := range sNow.From.Tables {
-									if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
-										before := len(starOrdered)
-										resolveTableExpr(leaf)
-										return len(starOrdered) > before
-									}) {
-										complete = false
-										break
+					// Names-only ownership is a set; ordered proof needs one
+					// complete, independent result for every authored slot.
+					// In particular two different qualified stars must never
+					// share a pooled count or pick the wrong input.
+					if !starCapturing {
+						addOutputNames(sNow)
+						if sNow.From != nil {
+							for _, slot := range sNow.Exprs {
+								switch ex := slot.Expr.(type) {
+								case tree.UnqualifiedStar:
+									resolveFromTables(sNow.From.Tables)
+								case *tree.UnresolvedName:
+									if ex.Star && ex.NumParts >= 1 && ex.CStrParts[0] != nil {
+										resolveQualifiedStarSource(sNow.From.Tables, ex.ColName())
 									}
 								}
-								if !complete {
-									starOrdered = starOrdered[:starPoolBase]
-								}
-							}
-						} else {
-							for _, q := range qualStars {
-								resolveQualifiedStarSource(sNow.From.Tables, q)
 							}
 						}
+						return
 					}
-					// Review 6105226098 (ordered completeness): while capturing, the
-					// outputs ride in the AUTHORED slot order - the explicit pass
-					// above notes slots unorderedly, so those notes are discarded and
-					// the projection is rebuilt slot-by-slot: each explicit slot
-					// re-derives its authored name (As alias, else a bare column),
-					// the ONE starred slot contributes exactly the columns its
-					// source just resolved, and any unprovable slot - an unaliased
-					// expression or a second starred slot - fails the capture whole
-					// so nothing partially reorders or undercounts.
-					if starCapturing {
-						pool := append([]string(nil), starOrdered[starPoolBase:]...)
-						starOrdered = starOrdered[:starCaptureBase]
-						starIdx, provable := -1, true
-						for i := range sNow.Exprs {
-							ex := sNow.Exprs[i].Expr
-							if ex == nil {
-								continue
-							}
-							if _, isBare := ex.(tree.UnqualifiedStar); isBare {
-								if starIdx >= 0 {
-									provable = false
-									break
-								}
-								starIdx = i
-								continue
-							}
-							if un, isUn := ex.(*tree.UnresolvedName); isUn && un.Star {
-								if starIdx >= 0 {
-									provable = false
-									break
-								}
-								starIdx = i
-								continue
-							}
-						}
-						// Review 6105226098 (capture boundary): a starred slot whose own
-						// source resolution contributed nothing fails the whole-clause
-						// proof - named siblings must never mask a lost star order or
-						// width as a nonzero partial proof. A clause without a starred
-						// slot keeps its ordinary resolution; its completed pass is the
-						// collection itself, not a star left to prove.
-						if starIdx >= 0 && len(pool) == 0 {
-							provable = false
-						}
-						if provable {
-							for i := range sNow.Exprs {
-								ex := sNow.Exprs[i].Expr
-								if ex == nil {
-									continue
-								}
-								if i == starIdx {
-									starOrdered = append(starOrdered, pool...)
-									continue
-								}
-								if sNow.Exprs[i].As != nil && sNow.Exprs[i].As.Compare() != "" {
-									starOrdered = append(starOrdered, sNow.Exprs[i].As.Compare())
-									continue
-								}
-								if un, isUn := ex.(*tree.UnresolvedName); isUn && !un.Star && un.NumParts >= 1 && un.CStrParts[0] != nil {
-									starOrdered = append(starOrdered, un.ColName())
-									continue
-								}
+					base := len(starOrdered)
+					addOutputNames(sNow)
+					starOrdered = starOrdered[:base]
+					provable := true
+					for _, slot := range sNow.Exprs {
+						before := len(starOrdered)
+						switch ex := slot.Expr.(type) {
+						case tree.UnqualifiedStar:
+							if sNow.From == nil {
 								provable = false
 								break
 							}
+							for _, table := range sNow.From.Tables {
+								if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
+									leafBase := len(starOrdered)
+									resolveTableExpr(leaf)
+									return len(starOrdered) > leafBase
+								}) {
+									provable = false
+									break
+								}
+							}
+						case *tree.UnresolvedName:
+							if ex.Star {
+								if sNow.From == nil || ex.NumParts < 1 || ex.CStrParts[0] == nil ||
+									!resolveQualifiedStarSource(sNow.From.Tables, ex.ColName()) {
+									provable = false
+								}
+							} else if slot.As != nil && !slot.As.Empty() {
+								starNote(slot.As.Compare())
+							} else if ex.NumParts >= 1 && ex.CStrParts[0] != nil {
+								starNote(ex.ColName())
+							}
+						default:
+							if slot.As != nil && !slot.As.Empty() {
+								starNote(slot.As.Compare())
+							}
 						}
-						if !provable {
-							starOrdered = starOrdered[:starCaptureBase]
+						if !provable || len(starOrdered) == before {
+							starOrdered = starOrdered[:base]
+							return
 						}
 					}
 					return

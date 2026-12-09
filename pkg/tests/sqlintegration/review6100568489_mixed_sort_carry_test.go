@@ -1484,6 +1484,40 @@ func TestReview6255500336BareStarSortCarry(t *testing.T) {
 			query(t, fmt.Sprintf(page, "select l.a,l.b,r.j,r.c"+from, "*"), headings, want)
 			query(t, fmt.Sprintf(page, "select *"+from, "*"), headings, want)
 		})
+		t.Run("nested_join_qualified_star", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			headings, want := []string{"a", "b"}, [][]int{{2, 1}}
+			query(t, fmt.Sprintf(page, "select l.a,l.b"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(page, "select l.*"+from, "*"), headings, want)
+		})
+		t.Run("nested_join_right_qualified_star", func(t *testing.T) {
+			const from = " from (select 1 as j,9 as c union all select 2,8) l join (select 1 as a,2 as b union all select 2,1) r on l.j=r.a"
+			headings, want := []string{"first", "a", "b", "last"}, [][]int{{7, 2, 1, 5}}
+			query(t, fmt.Sprintf(page, "select 7 as first,r.a,r.b,5 as last"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(page, "select 7 as first,r.*,5 as last"+from, "*"), headings, want)
+		})
+		t.Run("nested_join_multiple_qualified_stars", func(t *testing.T) {
+			const from = " from (select 1 as a,2 as b union all select 2,1) l join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			const local = "with nation as (select 1 as n_nationkey), q as (((with x as (%s), nation as (select -1 as n_nationkey) select * from x) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q"
+			headings, want := []string{"j", "c", "middle", "a", "b"}, [][]int{{2, 8, 7, 2, 1}}
+			explicit := "select r.j,r.c,7 as middle,l.a,l.b" + from
+			starred := "select r.*,7 as middle,l.*" + from
+			query(t, fmt.Sprintf(page, explicit, "*"), headings, want)
+			query(t, fmt.Sprintf(page, starred, "*"), headings, want)
+			query(t, fmt.Sprintf(local, explicit), headings, want)
+			query(t, fmt.Sprintf(local, starred), headings, want)
+			exec(t, "create view p_qualified as "+fmt.Sprintf(page, starred, "*"))
+			query(t, "select * from p_qualified", headings, want)
+			var raw string
+			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r625550_db' and relname='p_qualified'").Scan(&raw))
+			var def struct{ Stmt, Definition string }
+			require.NoError(t, json.Unmarshal([]byte(raw), &def))
+			for _, text := range []string{def.Stmt, def.Definition} {
+				require.NotEmpty(t, text)
+				require.NotContains(t, text, "ordinary_trim_")
+				require.NotContains(t, text, "ordinary_carry_")
+			}
+		})
 		t.Run("nested_right_join_mixed_star", func(t *testing.T) {
 			const from = " from (select 1 as a,2 as b union all select 2,1) l right join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
 			headings, want := []string{"first", "a", "b", "j", "c", "last"}, [][]int{{7, 2, 1, 2, 8, 5}}

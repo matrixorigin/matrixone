@@ -9967,6 +9967,13 @@ func TestCTEDeclarationBareStarJoinHeadings(t *testing.T) {
 		{"using_declines", "select * from " + left + " join (select 1 as a,3 as c) r using(a)", nil},
 		{"natural_declines", "select * from " + left + " natural join (select 1 as a,3 as c) r", nil},
 		{"unproved_late_leaf", "select 7 as first,* from " + left + " join physical r on l.a=r.j", nil},
+		{"qualified_left", "select l.* from " + left + " join " + right + " on l.a=r.j", []string{"a", "b"}},
+		{"qualified_right_mixed", "select 7 as first,r.*,5 as last from " + left + " join " + right + " on l.a=r.j", []string{"first", "j", "c", "last"}},
+		{"qualified_reverse", "select r.*,7 as middle,l.* from " + left + " join " + right + " on l.a=r.j", []string{"j", "c", "middle", "a", "b"}},
+		{"qualified_other_leaf_unknown", "select l.* from " + left + " join physical r on l.a=r.j", []string{"a", "b"}},
+		{"qualified_using_own_columns", "select l.* from " + left + " join (select 1 as a,3 as c) r using(a)", []string{"a", "b"}},
+		{"unknown_qualifier", "select missing.* from " + left + " join " + right + " on l.a=r.j", nil},
+		{"qualified_duplicate_owner", "select l.* from " + left + " join (select 1 as j,3 as c) l on l.a=l.j", nil},
 	}
 	builder := &QueryBuilder{}
 	for _, tc := range cases {
