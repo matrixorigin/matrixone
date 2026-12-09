@@ -9,8 +9,8 @@ char_shuffle_group_bvt.t  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  5000
 select count(*) as distinct_values from (select rtrim(ch) as r from t group by rtrim(ch)) g;
 ➤ distinct_values[-5,64,0]  𝄀
 2500000
-select count(*) as group_count, sum(c = 2) as pairs, sum(c) as total_rows from (select ch, count(*) as c from t group by ch) g;
-➤ group_count[-5,64,0]  ¦  pairs[-5,64,0]  ¦  total_rows[3,38,0]  𝄀
+select count(*) as group_count, sum(if(c = 2, 1, 0)) as pairs, sum(c) as total_rows from (select ch, count(*) as c from t group by ch) g;
+➤ group_count[-5,64,0]  ¦  pairs[3,38,0]  ¦  total_rows[3,38,0]  𝄀
 2500000  ¦  2500000  ¦  5000000
 select count(*) as distinct_rows from (select distinct ch from t) d;
 ➤ distinct_rows[-5,64,0]  𝄀

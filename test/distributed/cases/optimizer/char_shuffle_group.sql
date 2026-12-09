@@ -13,7 +13,7 @@ insert into t select result, if(result % 2 = 0, concat('k', result div 2), conca
 analyze table t(id, ch, v) fullscan;
 -- Control: the same count through an expression key, which is never the shuffle key.
 select count(*) as distinct_values from (select rtrim(ch) as r from t group by rtrim(ch)) g;
-select count(*) as group_count, sum(c = 2) as pairs, sum(c) as total_rows from (select ch, count(*) as c from t group by ch) g;
+select count(*) as group_count, sum(if(c = 2, 1, 0)) as pairs, sum(c) as total_rows from (select ch, count(*) as c from t group by ch) g;
 select count(*) as distinct_rows from (select distinct ch from t) d;
 select count(distinct ch) as distinct_count from t;
 -- Both spellings of one value fall in one group.
