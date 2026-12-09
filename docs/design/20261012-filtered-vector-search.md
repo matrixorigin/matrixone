@@ -81,7 +81,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 | `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
-| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `iterative` with or without a filter, with no exact search over a small filter; with a query vector from a provider row or a filter the PRE scans cannot both evaluate, one index search with the post-filter candidate budget (2026-12-09) |
+| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `iterative` with or without a filter, with no exact search over a small filter; with a filter the PRE scans cannot both evaluate, one index search with the post-filter candidate budget (2026-12-09) |
 | `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:
@@ -245,9 +245,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 - `auto` (and a query without `BY RANK` while `enable_vector_auto_mode_by_default` is on):
   `iterative`, with or without a filter (`resolveCuvsAutoMode`, `pkg/sql/plan/apply_indices_cuvs.go`).
   INCLUDE-column and primary-key filters run in the search; any other filter builds the PRE
-  shape and reaches the search as membership. A query vector from a provider row (which receives
-  no membership) or a filter the PRE scans cannot both evaluate runs one index search with the
-  post-filter candidate budget, keeping the INCLUDE filters in the search. It never runs `force`:
+  shape and reaches the search as membership. A filter the PRE scans cannot both evaluate (a
+  volatile or sequence expression) runs one index search with the post-filter candidate budget,
+  keeping the INCLUDE filters in the search. It never runs `force`:
   the index is maintained asynchronously, and only `mode=force` reads the table (#29889). There
   is no exact search over a small membership: a filter that leaves fewer qualifying rows than
   the graph search finds within `max_itopk` returns a short page.

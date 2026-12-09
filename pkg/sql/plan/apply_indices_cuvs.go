@@ -47,15 +47,16 @@ type cuvsSearchScan struct {
 
 // resolveCuvsAutoMode resolves mode=auto, and a query without a mode while
 // enable_vector_auto_mode_by_default is on, for a cagra or ivfpq search: iterative, with or
-// without a filter. A query vector from a provider row (which receives no membership) or a
-// filter the PRE scans cannot both evaluate runs one search instead, and autoPost is set.
+// without a filter. A filter the PRE scans cannot both evaluate runs one search instead, and
+// autoPost is set. (A query vector from a provider row never reaches a cagra or ivfpq search:
+// both need a literal query vector.)
 // auto never runs force: the index is maintained asynchronously, and only mode=force reads
 // the table (#29889).
 func (builder *QueryBuilder) resolveCuvsAutoMode(vecCtx *vectorSortContext) (autoPost bool) {
 	if !builder.ivfAutoRequested(vecCtx) {
 		return false
 	}
-	if vecCtx.providerNodeID >= 0 || !builder.vectorPreFilterReplaySafe(vecCtx) {
+	if !builder.vectorPreFilterReplaySafe(vecCtx) {
 		builder.setVectorRankMode(vecCtx, "post")
 		return true
 	}
