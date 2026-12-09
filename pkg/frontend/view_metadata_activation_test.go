@@ -73,6 +73,16 @@ func newActivationViewsPageResultSet(rows [][]interface{}) *MysqlResultSet {
 	return mrs
 }
 
+func newActivationViewDefResultSet(viewdef string) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	col := &MysqlColumn{}
+	col.SetName("viewdef")
+	col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	mrs.AddColumn(col)
+	mrs.AddRow([]interface{}{viewdef})
+	return mrs
+}
+
 func mustEncodeViewDataJSON(t *testing.T, stmt string, db *string, lower *int64) string {
 	t.Helper()
 	vd := map[string]any{
@@ -150,6 +160,9 @@ func TestAlterAccountViewMetadataPreflightAndPagination(t *testing.T) {
 			if strings.Contains(sql, "from mo_catalog.mo_account where account_name") {
 				return newActivationAccountRowResultSet([][]interface{}{{uint64(10), "t1", uint64(0)}}), nil
 			}
+			if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+				return newActivationViewDefResultSet(legacyNoDB), nil
+			}
 			if strings.Contains(sql, "from mo_catalog.mo_tables") {
 				return newActivationViewsPageResultSet([][]interface{}{
 					{uint64(101), "app", "v_bad", legacyNoDB},
@@ -173,6 +186,9 @@ func TestAlterAccountViewMetadataPreflightAndPagination(t *testing.T) {
 	wrapper.onQuery = func(sql string) (*MysqlResultSet, error) {
 		if strings.Contains(sql, "from mo_catalog.mo_account where account_name") {
 			return newActivationAccountRowResultSet([][]interface{}{{uint64(10), "t1", uint64(0)}}), nil
+		}
+		if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+			return newActivationViewDefResultSet(legacyStar), nil
 		}
 		if strings.Contains(sql, "from mo_catalog.mo_tables") {
 			return newActivationViewsPageResultSet([][]interface{}{
@@ -200,6 +216,12 @@ func TestAlterAccountViewMetadataPreflightAndPagination(t *testing.T) {
 	wrapper.onQuery = func(sql string) (*MysqlResultSet, error) {
 		if strings.Contains(sql, "from mo_catalog.mo_account where account_name") {
 			return newActivationAccountRowResultSet([][]interface{}{{uint64(10), "t1", uint64(0)}}), nil
+		}
+		if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+			if strings.Contains(sql, "rel_id = 100") {
+				return newActivationViewDefResultSet(sysColsDef), nil
+			}
+			return newActivationViewDefResultSet(validDef), nil
 		}
 		if strings.Contains(sql, "from mo_catalog.mo_tables") {
 			seenOffsets = append(seenOffsets, sql)
