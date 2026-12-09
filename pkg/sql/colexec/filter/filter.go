@@ -21,7 +21,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -38,7 +40,30 @@ func (filter *Filter) OpType() vm.OpType {
 	return vm.Filter
 }
 
+// rejectsAllWithoutInput reports whether the first static predicate rejects
+// every row without evaluating the input. Runtime filters and ASSERT must run.
+func (filter *Filter) rejectsAllWithoutInput() bool {
+	if filter.IsAssert || len(filter.RuntimeFilterExprs) > 0 || len(filter.FilterExprs) == 0 || len(filter.Children) != 1 {
+		return false
+	}
+	expr := filter.FilterExprs[0]
+	if expr == nil || expr.Typ.Id != int32(types.T_bool) {
+		return false
+	}
+	lit := expr.GetLit()
+	if lit == nil {
+		return false
+	}
+	if lit.Isnull {
+		return vm.CanPruneInputForRejectAll(filter.GetChildren(0))
+	}
+	value, ok := lit.Value.(*plan.Literal_Bval)
+	return ok && !value.Bval && vm.CanPruneInputForRejectAll(filter.GetChildren(0))
+}
+
 func (filter *Filter) Prepare(proc *process.Process) (err error) {
+	filter.ctr.rejectWithoutInput = filter.rejectsAllWithoutInput()
+	filter.ctr.emptyResultSent = false
 	if filter.OpAnalyzer == nil {
 		filter.OpAnalyzer = process.NewAnalyzer(filter.GetIdx(), filter.IsFirst, filter.IsLast, "filter")
 	} else {
@@ -82,6 +107,17 @@ func (filter *Filter) Prepare(proc *process.Process) (err error) {
 
 func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := filter.OpAnalyzer
+	if filter.ctr.rejectWithoutInput {
+		filter.ctr.subjectReuseAdmissionDone = true
+		if filter.ctr.emptyResultSent || filter.IsEnd {
+			filter.ctr.emptyResultSent = true
+			return vm.CancelResult, nil
+		}
+		filter.ctr.emptyResultSent = true
+		result := vm.NewCallResult()
+		result.Batch = batch.EmptyBatch
+		return result, nil
+	}
 
 	inputResult, err := vm.ChildrenCall(filter.GetChildren(0), proc, analyzer)
 	if err != nil {

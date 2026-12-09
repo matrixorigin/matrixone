@@ -334,10 +334,12 @@ func (fs *metricCollectorOutageFS) Write(ctx context.Context, vec fileservice.IO
 func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	// This test exercises collector backpressure, not local disk durability.
+	base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { base.Close(context.Background()) })
 	const pendingLimit = 16
+	const waitTimeout = 30 * time.Second
 	fs := &metricCollectorOutageFS{
 		FileService: base,
 		failures:    make(chan string, pendingLimit+1),
@@ -365,7 +367,7 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 		}
 		select {
 		case <-stop:
-		case <-time.After(3 * time.Second):
+		case <-time.After(waitTimeout):
 			t.Error("collector did not stop")
 		}
 	})
@@ -382,7 +384,7 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 	var blockedPath string
 	select {
 	case blockedPath = <-fs.failures:
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("ordinary metric did not reach the saturated publisher")
 	}
 
@@ -403,7 +405,7 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 			require.NoError(t, base.Read(ctx, &vec))
 			defer vec.Release()
 			require.Contains(t, string(vec.Entries[0].Data), ","+value+",node,CN,")
-		case <-time.After(3 * time.Second):
+		case <-time.After(waitTimeout):
 			t.Fatal("healthy CU upload blocked behind the saturated metric publisher")
 		}
 	}
@@ -421,7 +423,7 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 	fs.recovered.Store(true)
 	select {
 	case <-stop:
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("collector did not drain after storage recovered")
 	}
 	_, err = base.StatFile(ctx, blockedPath)

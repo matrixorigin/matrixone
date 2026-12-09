@@ -382,6 +382,7 @@ func TestBinaryFixedExecutionContracts(t *testing.T) {
 		{"constants", constant, constant, []int64{14, 14}, nil, 1},
 		{"left constant", constant, right, []int64{17, 27, 37}, nil, 3},
 		{"right constant", flat, constant, []int64{8, 9, 10}, nil, 3},
+		{"two vectors", flat, right, []int64{11, 22, 33}, nil, 3},
 		{"source null", NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 2, 3}, []bool{false, true, false}), right, []int64{11, 0, 33}, []bool{false, true, false}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -394,6 +395,22 @@ func TestBinaryFixedExecutionContracts(t *testing.T) {
 			require.Equal(t, tc.calls, calls)
 		})
 	}
+
+	t.Run("null on error keeps other rows", func(t *testing.T) {
+		eval := func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+			return opBinaryFixedFixedToFixedWithNullOnError(parameters, result, proc, length, func(left, right int64) (int64, error) {
+				if right == 20 {
+					return 0, moerr.NewInvalidInputNoCtx("invalid value")
+				}
+				return left + right, nil
+			})
+		}
+		c := NewFunctionTestCase(proc, []FunctionTestInput{flat, right},
+			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{11, 0, 33}, []bool{false, true, false}), eval)
+		t.Cleanup(c.Free)
+		ok, info := c.Run()
+		require.True(t, ok, info)
+	})
 
 	t.Run("reuse with changed constant", func(t *testing.T) {
 		calls = 0
