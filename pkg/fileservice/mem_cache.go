@@ -34,6 +34,10 @@ import (
 type memoryCacheBacking interface {
 	fscache.DataCache
 	EvictForPressure(context.Context, int64) (used int64, removed bool)
+	// Reserve charges bytes to Used for data allocated before it is set, and
+	// Unreserve gives back what no entry claimed.
+	Reserve(n, limit int64) bool
+	Unreserve(n int64)
 }
 
 type MemCache struct {
@@ -54,12 +58,10 @@ type MemCache struct {
 	statsRefreshPending atomic.Bool
 	closed              atomic.Bool
 	transientDecoder    transientDecodeAllocator
-	nonEvictingDecoder  nonEvictingDecodeAllocator
 
-	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
-	// Releases only decrease reservedBytes/backingBytes and must not reacquire
-	// the lock from the handoff callback.
-	capacityMu    sync.Mutex
+	// reservedBytes is the part of the cache's Used that is reserved for
+	// allocated data not yet set. Used already counts it: this counter only
+	// tells pending reservations apart, for admission hints and metrics.
 	reservedBytes atomic.Int64
 	// backingBytes includes pending reservations and every live backing allocation,
 	// even after eviction while a reader still retains its buffer.
@@ -85,9 +87,10 @@ type memoryCacheIdlePool struct {
 	data chan *Bytes
 }
 
-// memoryCacheReservation accounts for an allocated buffer until FIFO insertion
-// transfers its capacity into cache.Used(), or buffer Release deallocates it.
-// This closes the allocation-before-Set window for foreign cache data.
+// memoryCacheReservation charges an allocated buffer to the cache's Used from
+// allocation on. Setting the buffer claims the charge for its cache entry;
+// releasing an unclaimed buffer gives it back. The charge never moves between
+// counters, so capacity checks need no lock to avoid counting it twice.
 type memoryCacheReservation struct {
 	cache *MemCache
 	bytes int64
@@ -96,7 +99,7 @@ type memoryCacheReservation struct {
 
 const (
 	memoryCacheReservationPending uint32 = iota
-	memoryCacheReservationCommitted
+	memoryCacheReservationClaimed
 	memoryCacheReservationReleased
 )
 
@@ -107,14 +110,19 @@ type recyclableCacheDataReservation interface {
 	recycle(*Bytes) bool
 }
 
-func (r *memoryCacheReservation) commit() {
-	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationCommitted) {
+func (r *memoryCacheReservation) claim() int64 {
+	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationClaimed) {
 		r.cache.releaseReservedBytes(r.bytes)
+		return r.bytes
 	}
+	return 0
 }
 
-func (r *memoryCacheReservation) pending() bool {
-	return r.state.Load() == memoryCacheReservationPending
+func (r *memoryCacheReservation) pendingBytes() int64 {
+	if r.state.Load() == memoryCacheReservationPending {
+		return r.bytes
+	}
+	return 0
 }
 
 func (r *memoryCacheReservation) release() {
@@ -126,6 +134,7 @@ func (r *memoryCacheReservation) release() {
 		if r.state.CompareAndSwap(state, memoryCacheReservationReleased) {
 			if state == memoryCacheReservationPending {
 				r.cache.releaseReservedBytes(r.bytes)
+				r.cache.cache.Unreserve(r.bytes)
 			}
 			if r.cache.backingBytes.Add(-r.bytes) < 0 {
 				panic("memory cache backing charge underflow")
@@ -311,7 +320,6 @@ func newMemCacheWithMetricScope(
 		metricKey:         memoryCacheMetricKey{scope: metricScope, name: name},
 	}
 	ret.transientDecoder.cache = ret
-	ret.nonEvictingDecoder.cache = ret
 
 	onInsert := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64) {
 		inuseBytes.Add(float64(size))
@@ -356,11 +364,10 @@ func newMemCacheWithMetricScope(
 	}
 
 	dataCache = s3fifo.NewDataCache(s3fifo.DataOptions{
-		Capacity:    capacityFunc,
-		Admission:   memoryCachePressureTarget,
-		ChargeGuard: &ret.capacityMu,
-		OnInsert:    onInsert,
-		OnRemove:    onRemove,
+		Capacity:  capacityFunc,
+		Admission: memoryCachePressureTarget,
+		OnInsert:  onInsert,
+		OnRemove:  onRemove,
 	})
 	if callbacks != nil {
 		ret.postGet = callbacks.PostGet
@@ -432,32 +439,20 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 
 	want := int64(bytes)
 	for {
-		// A publisher adds to FIFO Used before committing its reservation.
-		// Wait for the handoff before deciding whether to reclaim anything.
-		m.capacityMu.Lock()
-		target := m.cache.Capacity() - m.reservedBytes.Load() - want
-		if m.cache.Used() <= target {
+		capacity := m.cache.Capacity()
+		if m.cache.Reserve(want, capacity) {
 			m.reservedBytes.Add(want)
 			m.backingBytes.Add(want)
-			m.capacityMu.Unlock()
 			return &memoryCacheReservation{cache: m, bytes: want}
 		}
-		m.capacityMu.Unlock()
 
-		// Idle entries are already charged to reservedBytes but do not appear in
-		// FIFO Used(). Release them before evicting live cache entries.
+		// Idle buffers keep their reservations in Used without being cached.
+		// Release them before evicting live cache entries.
 		if m.releaseIdleCacheData() > 0 {
 			continue
 		}
 
-		m.capacityMu.Lock()
-		target = m.cache.Capacity() - m.reservedBytes.Load() - want
-		used := m.cache.Used()
-		m.capacityMu.Unlock()
-
-		if used <= target {
-			continue
-		}
+		target := capacity - want
 		if target < 0 {
 			return nil
 		}
@@ -504,6 +499,7 @@ func (m *MemCache) popIdleCacheData(backingSize int, hints malloc.Hints) *Bytes 
 
 func prepareReusedCacheData(data *Bytes, size int, hints malloc.Hints) *Bytes {
 	data.bytes = data.bytes[:size]
+	data.clearFrame()
 	if hints&malloc.NoClear == 0 {
 		clear(data.bytes)
 	}
@@ -539,7 +535,7 @@ func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {
 }
 
 // releaseIdleCacheData frees pending buffers that were retained for reuse.
-// They already count against reservedBytes, so this must run before FIFO
+// Their reservations count in the cache's Used, so this must run before FIFO
 // eviction under allocation pressure and at explicit reclamation boundaries.
 func (m *MemCache) releaseIdleCacheData() int {
 	return m.releaseIdleCacheDataBeforeCancel(context.Background())
@@ -833,25 +829,6 @@ func (m *MemCache) Update(
 		}
 		if !m.cacheAdmissionAllowed(entry.CachedData) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
-			continue
-		}
-
-		if vector.Policy.Any(MemoryCacheNoEvict) {
-			owned, owns := entry.CachedData.(fscache.DataOwnership)
-			_, reserved := entry.CachedData.(fscache.DataCacheReservation)
-			cache, supports := m.cache.(*s3fifo.DataCache)
-			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
-				continue
-			}
-			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, m.nonEvictingPublicationAllowed)
-			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
-				metric.FSCachePressureMemorySkipCounter.Inc()
-				continue
-			}
-			if err != nil {
-				return err
-			}
 			continue
 		}
 

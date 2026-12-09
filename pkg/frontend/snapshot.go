@@ -1886,14 +1886,24 @@ func restoreSubscriptionDatabase(
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, subDb.dbName))
 		return false, nil
 	}
-	// A revoked QUERY alias can remain in the historical database catalog.
-	// Replaying CREATE would require an authorized mo_subs row.
-	if publication.IsQuery() && !publication.InvalidScope && sub.Status != pubsub.SubStatusNormal {
-		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, subscription was inactive", snapshotName, subDb.dbName))
-		return false, nil
+	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
+	if publication.IsQuery() && !publication.InvalidScope {
+		// The historical alias must have been active, and the target account
+		// must still be authorized by the current publication.
+		if sub.Status != pubsub.SubStatusNormal {
+			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, subscription was inactive", snapshotName, subDb.dbName))
+			return false, nil
+		}
+		targetName, err := resolveAccountNameByID(targetCtx, bh, subDb.targetAccount)
+		if err != nil {
+			return false, err
+		}
+		if !publication.InSubAccounts(targetName) {
+			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, target account is no longer authorized", snapshotName, subDb.dbName))
+			return false, nil
+		}
 	}
 
-	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
 	if prepareClusterOwnership {
 		targetCtx, err = prepareRestoreOwnership(targetCtx, bh, subDb.snapshotTs, subDb.sourceAccount, subDb.targetAccount, "", "", nil)
 		if err != nil {

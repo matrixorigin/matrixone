@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
 
@@ -266,7 +267,7 @@ func TestDAATWideUnionWork(t *testing.T) {
 					require.EqualValues(t, 2*i, d)
 				case "must_should":
 					d = int64(2 * i)
-					require.Equal(t, d, union.seek(d))
+					require.True(t, union.probe(d, false))
 				case "must_not_disjoint":
 					require.False(t, union.contains(int64(2*i)))
 					continue
@@ -310,6 +311,131 @@ func TestDAATUnionSharedCursor(t *testing.T) {
 	require.EqualValues(t, daatEOF, union.seek(3))
 }
 
+func TestDAATPhraseCandidateDecoding(t *testing.T) {
+	seg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+		{0, "hot token other", nil},
+		{1, "rare match gate hot gap token other", nil},
+		{2, "hot token other", nil},
+		{3, "rare match gate hot token other", nil},
+		{4, "gate hot", nil},
+		{5, "hot token other", nil},
+		{6, "gate hot token", nil},
+		{7, "gate hot token other", nil},
+	}))
+	phrase := func(t *testing.T, text string, allow Membership) *daatPhraseIter {
+		t.Helper()
+		q := parseDAATTestQuery(t, `+"`+text+`"`, ParserDefault, true)
+		var scratch daatPositionScratch
+		it := seg.newDAATPhraseIter(q.must[0].phrase, &scratch, allow)
+		require.NotNil(t, it)
+		t.Cleanup(scratch.close)
+		t.Cleanup(it.close)
+		return it
+	}
+	posting := func(t *testing.T, text string) *daatPostingIter {
+		t.Helper()
+		it := seg.newDAATPostingIter(text, nil)
+		require.NotNil(t, it)
+		t.Cleanup(it.close)
+		return it
+	}
+	assertNoPositions := func(t *testing.T, it *daatPhraseIter) {
+		t.Helper()
+		require.Empty(t, it.scratch.slots)
+		for _, c := range it.cursors {
+			require.Equal(t, -1, c.curPosBlk)
+		}
+	}
+	t.Run("required_miss_and_resume", func(t *testing.T) {
+		it := phrase(t, "hot token", nil)
+		gate := posting(t, "gate")
+		must := []daatIter{it, gate}
+		require.True(t, primeDAATMust(must))
+		require.Same(t, gate, must[0])
+		assertNoPositions(t, it)
+		var hits []int64
+		intersectDAAT(must, ordSet{1: {}}, func(d int64) { hits = append(hits, d) })
+		require.Empty(t, hits)
+		// Ordinal 1 misses by position. Ordinal 2 is a hit, but is never a candidate.
+		require.EqualValues(t, 1, it.missDoc)
+		for _, c := range it.cursors {
+			require.Equal(t, 2, c.nextPosSlot)
+		}
+		var fresh daatPositionScratch
+		it.scratch = &fresh
+		defer fresh.close()
+		hit, next := it.probeDoc(1)
+		require.False(t, hit)
+		require.EqualValues(t, 2, next)
+		require.Empty(t, fresh.slots, "a second role must reuse the position miss")
+		it.skipTo(3)
+		require.EqualValues(t, 3, it.doc())
+		it.advance()
+		require.EqualValues(t, 5, it.doc())
+	})
+	t.Run("posting_wins_df_tie", func(t *testing.T) {
+		it := phrase(t, "other gate", nil)
+		gate := posting(t, "gate")
+		require.Equal(t, gate.df(), it.df())
+		must := []daatIter{it, gate}
+		require.True(t, primeDAATMust(must))
+		require.Same(t, gate, must[0])
+		assertNoPositions(t, it)
+	})
+	t.Run("posting_and_where_before_phrase", func(t *testing.T) {
+		it := phrase(t, "hot token", nil)
+		gate, other := posting(t, "gate"), posting(t, "other")
+		gate.skipTo(6)
+		// The posting rejects 6, and WHERE rejects 7. Both have aligned phrase slots.
+		intersectDAAT([]daatIter{gate, it, other}, ordSet{6: {}}, func(d int64) { t.Errorf("unexpected hit: %d", d) })
+		assertNoPositions(t, it)
+	})
+	t.Run("driving_phrase_where", func(t *testing.T) {
+		it := phrase(t, "hot token", ordSet{4: {}})
+		it.skipTo(0)
+		require.EqualValues(t, daatEOF, it.doc())
+		assertNoPositions(t, it)
+	})
+	t.Run("slot_lower_bounds", func(t *testing.T) {
+		it := phrase(t, "other hot", nil)
+		hit, next := it.probeDoc(4) // the anchor "other" jumps to 5
+		require.False(t, hit)
+		require.EqualValues(t, 5, next)
+		assertNoPositions(t, it)
+		it = phrase(t, "other gate", nil)
+		hit, next = it.probeDoc(4) // the anchor "gate" aligns, "other" jumps
+		require.False(t, hit)
+		require.EqualValues(t, 5, next)
+		assertNoPositions(t, it)
+		hit, next = it.probeDoc(8)
+		require.False(t, hit)
+		require.EqualValues(t, daatEOF, next)
+	})
+	t.Run("excluded_and_optional", func(t *testing.T) {
+		driver, it := phrase(t, "rare match", nil), phrase(t, "hot token", nil)
+		var mustNot, should daatUnion
+		state := &daatClauseState{it: it}
+		mustNot.add(state)
+		should.add(state)
+		driver.skipTo(0)
+		require.EqualValues(t, 1, driver.doc())
+		require.False(t, mustNot.contains(driver.doc()))
+		require.False(t, should.probe(driver.doc(), false))
+		for _, c := range it.cursors {
+			require.Equal(t, 2, c.nextPosSlot)
+		}
+		driver.advance()
+		require.EqualValues(t, 3, driver.doc())
+		require.True(t, should.probe(driver.doc(), false))
+		require.Equal(t, []*daatClauseState{state}, should.collectMatches(3, nil))
+		var fresh daatPositionScratch
+		it.scratch = &fresh
+		defer fresh.close()
+		require.True(t, mustNot.contains(driver.doc()))
+		require.Empty(t, fresh.slots, "a second role must reuse the latched hit")
+	})
+}
+
 func denseDAATIndexResults(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) []Result {
 	t.Helper()
 	gs := idx.newGlobalStats()
@@ -321,6 +447,207 @@ func denseDAATIndexResults(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo
 		all = append(all, hits...)
 	}
 	return topKResults(all, k)
+}
+
+func TestDAATWidePhraseUnionParity(t *testing.T) {
+	const width = 12
+	var common, bonus, optional, excluded strings.Builder
+	common.WriteString("required gate ")
+	optional.WriteString(` "required gate" "block neg0" "block neg1"`)
+	for i := range width {
+		fmt.Fprintf(&common, "bonus gap opt%d block gap neg%d ", i, i)
+		fmt.Fprintf(&bonus, "bonus opt%d ", i)
+		fmt.Fprintf(&optional, ` "bonus opt%d"`, i)
+		fmt.Fprintf(&excluded, ` -"block neg%d"`, i)
+	}
+	base := buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+		{10, common.String() + bonus.String(), int64(100)}, // superseded
+		{11, common.String() + bonus.String(), int64(101)},
+		{12, common.String() + bonus.String(), int64(102)}, // deleted
+		{13, common.String() + "block neg11", int64(103)},  // late heap veto
+		{14, common.String() + bonus.String(), int64(59)},  // INCLUDE rejects
+		{15, common.String() + bonus.String(), int64(105)}, // PK filter rejects
+	})
+	tail := buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+		{10, common.String() + "bonus opt2", int64(210)},
+		{19, common.String() + bonus.String(), int64(219)}, // follows misses at the previous ordinal
+		{20, common.String() + "block neg0", int64(220)},   // shared SHOULD/MUST NOT
+		{21, common.String() + bonus.String(), int64(221)},
+		{22, common.String(), int64(222)},
+	})
+	mp := mpool.MustNewZero()
+	keys := vector.NewVec(types.T_int64.ToType(), mp)
+	defer keys.Free(mp)
+	for _, pk := range []int64{10, 11, 12, 13, 14, 19, 20, 21, 22} {
+		require.NoError(t, vector.AppendFixed(keys, pk, false, mp))
+	}
+	encoded, err := docfilter.Build(keys)
+	require.NoError(t, err)
+	pkFilter, err := docfilter.New(encoded)
+	require.NoError(t, err)
+	defer pkFilter.Free()
+	filter := &prefilter{docFilter: pkFilter, include: []compiledIncludePred{{col: 0, kind: incGe, ints: []int64{60}}}}
+	for _, source := range []struct {
+		name     string
+		segments []*Segment
+	}{
+		{"built", []*Segment{base, tail}},
+		{"loaded", []*Segment{loadDAATTestSegment(t, base), loadDAATTestSegment(t, tail)}},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			source.segments[1].Recency = 2
+			idx := NewIndex(source.segments, map[any]int64{int64(12): 1})
+			idx.threadsSearch = 8
+			for _, tc := range []struct {
+				name, pattern string
+				pks           []any
+			}{
+				{"required", `+"required gate"` + optional.String() + excluded.String(), []any{int64(10), int64(11), int64(19), int64(21), int64(22)}},
+				{"optional", strings.TrimSpace(optional.String()) + excluded.String(), []any{int64(10), int64(11), int64(19), int64(21), int64(22)}},
+				{"contradictory", `+"required gate"` + optional.String() + excluded.String() + ` -"required gate"`, nil},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					q := parseDAATTestQuery(t, tc.pattern, ParserDefault, true)
+					require.GreaterOrEqual(t, len(q.should), width)
+					require.GreaterOrEqual(t, len(q.mustNot), width)
+					for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+						want := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, filter)
+						got, err := idx.SearchQuery([]byte(tc.pattern), true, ParserDefault, algo, math.MaxInt32, filter)
+						require.NoError(t, err)
+						require.ElementsMatch(t, tc.pks, pkslice(got))
+						assertDAATResults(t, want, got)
+						for _, r := range got {
+							if r.Pk == int64(10) {
+								require.Equal(t, []any{int64(210)}, r.Include)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDAATParallelPhraseDF(t *testing.T) {
+	loaded := make([]*Segment, 8)
+	for si := range loaded {
+		pk := int64(si * 10)
+		update := "red blue"
+		if si == len(loaded)-1 {
+			update = "red gap blue"
+		}
+		loaded[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+			{pk, "red blue red blue", int64(1)},
+			{pk + 1, "red gap blue", int64(2)},
+			{pk + 2, "red blue", int64(3)},
+			{1000, update, int64(4)},
+		}))
+		loaded[si].Recency = int64(si)
+	}
+	idx := NewIndex(loaded, map[any]int64{int64(2): 8, int64(22): 8, int64(42): 8, int64(62): 8})
+	require.NotNil(t, idx.liveOrd[0])
+	require.Nil(t, idx.liveOrd[7])
+	const pattern = `+red +"red blue"`
+	q := parseDAATTestQuery(t, pattern, ParserDefault, true)
+	prefix := slices.Clone(q.must[1].phrase)
+	prefix[0].term, prefix[0].star = "re", true
+	filter := &prefilter{include: []compiledIncludePred{{col: 0, kind: incGe, ints: []int64{3}}}}
+	idx.threadsSearch = 1
+	algos := []ScoreAlgo{BM25, TfIdf}
+	want := make([][]Result, len(algos))
+	for i, algo := range algos {
+		want[i] = denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, filter)
+		require.Len(t, want[i], 4)
+	}
+	for _, procs := range []int{1, 2, 4} {
+		for _, workers := range []int{1, 2, 4, 8} {
+			t.Run(fmt.Sprintf("procs=%d/threads=%d", procs, workers), func(t *testing.T) {
+				previous := runtime.GOMAXPROCS(procs)
+				t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+				idx.threadsSearch = workers
+				gs := idx.newGlobalStats()
+				gs.parallelPhraseDF = true
+				require.Equal(t, workers, idx.phraseDFWorkers(q.must[1].phrase))
+				require.Equal(t, 12, gs.phraseDf(q.must[1].phrase))
+				require.Equal(t, 21, gs.phraseDf([]phraseSlot{{term: "red"}}))
+				require.Equal(t, 12, gs.phraseDf(prefix))
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				results := make([][]Result, len(algos))
+				errs := make([]error, len(algos))
+				for i, algo := range algos {
+					wg.Go(func() {
+						<-start
+						results[i], errs[i] = idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, math.MaxInt32, filter)
+					})
+				}
+				close(start)
+				wg.Wait()
+				for i := range algos {
+					require.NoError(t, errs[i])
+					assertDAATResults(t, want[i], results[i])
+				}
+			})
+		}
+	}
+}
+
+func TestDAATPhraseDFPositionBudget(t *testing.T) {
+	const segments = 4
+	loaded := make([]*Segment, segments)
+	content := "gate " + strings.Repeat("hot warm hot 热气 ", 1<<16)
+	for si := range loaded {
+		pk := int64(2 * si)
+		var include any = pk
+		if si == segments-1 {
+			include = nil
+		}
+		loaded[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+			{pk, content, include},
+			{pk + 1, "gate unrelated", pk + 1},
+		}))
+	}
+	idx := NewIndex(loaded, map[any]int64{int64(0): 1})
+	idx.threadsSearch = segments
+	filter := &prefilter{include: []compiledIncludePred{{col: 0, kind: incGe, ints: []int64{0}}}}
+
+	for _, tc := range []struct {
+		pattern string
+		exact   bool
+	}{
+		{`+gate +"hot warm"`, true},
+		{`+gate +"hot 热"`, false},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, tc.exact)
+			slots := q.must[1].phrase
+			require.Len(t, slots, 2)
+			require.Equal(t, tc.exact, exactPhraseSlots(slots))
+			require.Equal(t, segments, idx.phraseWorkers(slots))
+			require.Equal(t, 1, idx.phraseDFWorkers(slots))
+
+			for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+				all := denseDAATIndexResults(t, idx, q, algo, 10, filter)
+				require.ElementsMatch(t, []any{int64(2), int64(4)}, pkslice(all))
+				streamed := make(map[any]uint32)
+				err := idx.StreamQuery([]byte(tc.pattern), true, ParserDefault, algo, filter, false,
+					func(out *vectorindex.SearchOutput) error {
+						defer PutColumnBuffer(out.Keys)
+						for i, score := range out.Dists {
+							pk := types.DecodeInt64(out.Keys.Data[8*i:])
+							require.NotContains(t, streamed, pk)
+							streamed[pk] = math.Float32bits(score)
+						}
+						return nil
+					})
+				require.NoError(t, err)
+				require.Equal(t, resultScoreBits(all), streamed)
+				got, err := idx.SearchBoolean(q, algo, 1, filter)
+				require.NoError(t, err)
+				requireExactPhraseTopK(t, got, all, 1)
+			}
+		})
+	}
 }
 
 func TestDAATConcurrentSearchQuery(t *testing.T) {
@@ -449,6 +776,68 @@ func TestDAATCorruptDirectory(t *testing.T) {
 			require.ElementsMatch(t, tc.want, pkslice(got))
 			assertDAATResults(t, want, got)
 		}
+	}
+}
+
+func TestDAATCorruptPhrasePostingResumesAfterBlock(t *testing.T) {
+	const otherTerms = "extra0 extra1 extra2 extra3 extra4 extra5 extra6 extra7 extra8"
+	docs := make([]daatTestDoc, BlockSize+4)
+	for i := range docs {
+		content := "alpha beta"
+		switch i {
+		case 0, BlockSize - 1, BlockSize + 1:
+			content += " gate"
+		case BlockSize + 3:
+			content = otherTerms
+		}
+		docs[i] = daatTestDoc{int64(i), content, int64(i)}
+	}
+	seg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, docs))
+	directory, ok := seg.validatedPhraseDirectory("beta")
+	require.True(t, ok)
+	first, ok := directory.next()
+	require.True(t, ok)
+	require.EqualValues(t, BlockSize-1, first.lastDoc)
+	require.Equal(t, 2*BlockSize, len(first.docs))
+	// Corrupt the last ordinal in the first block, leaving its directory and
+	// the following block intact. The posting is still a one-byte gap.
+	first.docs[BlockSize-1] = byte(seg.N - (BlockSize - 2))
+	next, ok := directory.next()
+	require.True(t, ok)
+	require.EqualValues(t, BlockSize+2, next.lastDoc)
+	idx := NewIndex([]*Segment{seg}, nil)
+
+	for _, tc := range []struct {
+		name, pattern string
+		want          []any
+	}{
+		{"phrase_driver", `+"alpha beta" gate`, nil},
+		{"phrase_follower", `+gate +"alpha beta"`, []any{int64(0), int64(BlockSize + 1)}},
+		{"phrase_exclusion", `+gate -"alpha beta"`, []any{int64(BlockSize - 1)}},
+		{"phrase_score", `+gate "alpha beta"`, []any{int64(0), int64(BlockSize - 1), int64(BlockSize + 1)}},
+		{"phrase_exclusion_heap", `+gate -"alpha beta" -` + strings.ReplaceAll(otherTerms, " ", " -"), []any{int64(BlockSize - 1)}},
+		{"phrase_score_heap", `+gate "alpha beta" ` + otherTerms, []any{int64(0), int64(BlockSize - 1), int64(BlockSize + 1)}},
+		{"phrase_union", `gate "alpha beta"`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := parseDAATTestQuery(t, tc.pattern, ParserDefault, true)
+			wantPKs := tc.want
+			if wantPKs == nil {
+				for ord := range BlockSize + 3 {
+					if ord != BlockSize-1 || tc.name == "phrase_union" {
+						wantPKs = append(wantPKs, int64(ord))
+					}
+				}
+			}
+			for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+				k := len(docs)
+				want := denseDAATIndexResults(t, idx, q, algo, k, nil)
+				require.ElementsMatch(t, wantPKs, pkslice(want))
+				got, err := idx.SearchBoolean(q, algo, k, nil)
+				require.NoError(t, err)
+				assertDAATResults(t, want, got)
+			}
+		})
 	}
 }
 
@@ -594,6 +983,63 @@ func BenchmarkDAATBoolean(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func BenchmarkDAATLoadedSegments(b *testing.B) {
+	const segments, docsPerSegment, k = 64, 1240, 10
+	loaded := make([]*Segment, segments)
+	for si := range loaded {
+		docs := make([]daatTestDoc, docsPerSegment)
+		for i := range docs {
+			text := strings.Repeat("hot gap token gap ", 8) + "other gap pair"
+			if i%31 == 0 {
+				text += " hot token"
+			}
+			if i%5 != 4 {
+				text += " other pair"
+			}
+			if i%31 <= 1 {
+				text += " gate"
+			}
+			if i%31 == 1 || i%62 == 0 {
+				text += " rare match"
+			}
+			pk := int64(si*docsPerSegment + i)
+			docs[i] = daatTestDoc{pk, text, int64(i % 17)}
+		}
+		loaded[si] = loadDAATTestSegment(b, buildDAATTestSegment(b, ParserDefault, docs))
+	}
+	idx := NewIndex(loaded, nil)
+	where := &prefilter{include: []compiledIncludePred{{col: 0, kind: incGe, ints: []int64{16}}}}
+	for _, tc := range []struct {
+		name, pattern string
+		filter        *prefilter
+	}{
+		{"must_not", `+"rare match" -"hot token"`, nil},
+		{"term_phrase", `+gate +"hot token"`, nil},
+		{"where_must_must", `+"hot token" +"other pair"`, where},
+		{"must_should", `+"rare match" "hot token"`, nil},
+	} {
+		q := parseDAATTestQuery(b, tc.pattern, ParserDefault, true)
+		for _, workers := range []int{1, 8} {
+			idx.threadsSearch = workers
+			b.Run(fmt.Sprintf("%s/%dT/DAAT", tc.name, workers), func(b *testing.B) {
+				for b.Loop() {
+					got, err := idx.SearchBoolean(q, BM25, k, tc.filter)
+					if err != nil || len(got) != k {
+						b.Fatalf("want %d results, got %d (%v)", k, len(got), err)
+					}
+				}
+			})
+			b.Run(fmt.Sprintf("%s/%dT/dense", tc.name, workers), func(b *testing.B) {
+				for b.Loop() {
+					if got := denseDAATIndexResults(b, idx, q, BM25, k, tc.filter); len(got) != k {
+						b.Fatalf("want %d results, got %d", k, len(got))
+					}
+				}
+			})
 		}
 	}
 }

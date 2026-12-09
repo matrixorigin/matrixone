@@ -279,7 +279,8 @@ func TestFileServiceCacheDataAllocatorsReserveBackingCapacity(t *testing.T) {
 
 				data := operation.allocate(allocator)
 				defer data.Release()
-				require.Equal(t, int64(0), cache.cache.Used())
+				require.Equal(t, int64(want), cache.cache.Used(), "the reservation is charged")
+				require.Zero(t, cachedBytes(cache))
 				require.Equal(t, int64(want), data.Capacity())
 			})
 		}
@@ -301,4 +302,52 @@ func TestMemCachesUseIndependentJemallocArenas(t *testing.T) {
 	stats, err := first.arenaAllocator.Stats()
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, stats.Allocated, uint64(data.Capacity()))
+}
+
+func TestBytesFrame(t *testing.T) {
+	allocator := newBytesAllocator(ioAllocator())
+	data := allocator.allocateCacheBytes(64, malloc.NoHints)
+	for i := range data.bytes {
+		data.bytes[i] = byte(i)
+	}
+	head, tail := []byte("head"), []byte("tl")
+	require.False(t, SetBytesFrame(data, make([]byte, BytesFrameSize), tail, 1), "a frame that does not fit")
+	require.False(t, SetBytesFrameTag(data, 1), "not framed")
+	require.True(t, SetBytesFrame(data, head, tail, 1))
+	require.False(t, SetBytesFrame(data, head, tail, 1), "already framed")
+
+	gotHead, body, gotTail, tag, ok := BytesFrame(data)
+	require.True(t, ok)
+	require.Equal(t, head, gotHead)
+	require.Equal(t, tail, gotTail)
+	require.Equal(t, uint8(1), tag)
+	require.Same(t, &data.bytes[0], &body[0])
+	require.Equal(t, int64(64+6), data.Size())
+	require.Equal(t, int64(cap(data.bytes)+6), data.Capacity())
+	whole := append(append(append([]byte(nil), head...), data.bytes...), tail...)
+	require.Equal(t, whole, data.Bytes())
+	require.True(t, SetBytesFrameTag(data, 2))
+
+	var copied []byte
+	rehomed := data.RehomeCacheData(func(b []byte) fscache.Data {
+		copied = b
+		ret := allocator.allocateCacheBytes(len(b), malloc.NoClear)
+		copy(ret.bytes, b)
+		return ret
+	})
+	require.Len(t, copied, 64)
+	require.Equal(t, whole, rehomed.Bytes())
+	_, _, _, tag, ok = BytesFrame(rehomed)
+	require.True(t, ok)
+	require.Equal(t, uint8(2), tag)
+	rehomed.Release()
+
+	short := data.Slice(10)
+	require.Equal(t, whole[:10], short.Bytes())
+	_, _, _, _, ok = BytesFrame(short)
+	require.False(t, ok)
+	short.Release()
+
+	data.Release()
+	require.False(t, data.framed(), "a released Bytes keeps no frame")
 }

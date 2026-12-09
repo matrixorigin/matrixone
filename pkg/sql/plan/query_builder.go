@@ -4550,6 +4550,10 @@ func (builder *QueryBuilder) appendValidationPrivilegeCarriers() {
 }
 
 func (builder *QueryBuilder) createQuery() (*Query, error) {
+	return builder.optimizeQuery(false)
+}
+
+func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error) {
 	defer func() { builder.queryCreated = true }()
 	if err := builder.qry.ValidateIntegerPrecision(); err != nil {
 		return nil, err
@@ -4598,6 +4602,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		builder.skipStats = builder.canSkipStats()
+		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
 		}
@@ -4675,6 +4680,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		determineHashOnPK(rootID, builder)
 		tagCnt := make(map[int32]int)
 		rootID = builder.removeEffectlessLeftJoins(rootID, tagCnt)
+		builder.pushdownTopThroughUnionAll(rootID, i)
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 
@@ -4776,6 +4782,11 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		// Write sources can also be planned with Query_SELECT before write
+		// steps are attached. Only the standalone SELECT entry enables this rule.
+		if standaloneSelect {
+			builder.pushDownProductDemand(rootID)
+		}
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)

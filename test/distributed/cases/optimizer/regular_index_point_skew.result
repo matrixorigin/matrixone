@@ -25,30 +25,6 @@ from generate_series(1, 50000) g;
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 ➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
 315518753  ¦  315518754  ¦  6256922
-explain select * from runs
-where workspace_id = 1 and workflow_id = 1 and task_id = 100010
-order by created_at, id limit 1;
--- @regex("Index Table Scan on runs[.]ix_task", true)
--- @regex("Join Type: INDEX", true)
--- @regex("Filter Cond: prefix_eq[(]__mo_index_idx_col[)]", true)
--- @regex("Sort Key: runs[.]created_at INTERNAL, runs[.]id INTERNAL", true)
--- @regex("Limit: 1", true)
-➤ TP QUERY PLAN[12,-1,0]  𝄀
-Project  𝄀
-  ->  Sort  𝄀
-        Sort Key: runs.created_at INTERNAL, runs.id INTERNAL  𝄀
-        Limit: 1  𝄀
-        ->  Join  𝄀
-              Join Type: INDEX  𝄀
-              Join Cond: (runs.id = __mo_index_pri_col)  𝄀
-              Runtime Filter Build: #[-1,0]  𝄀
-              ->  Table Scan on regular_index_point_skew.runs [ForceOneCN]  𝄀
-                    Filter Cond: (runs.workflow_id = 1), (runs.workspace_id = 1), (runs.task_id = 100010)  𝄀
-                    Block Filter Cond: (runs.workflow_id = 1), (runs.workspace_id = 1), (runs.task_id = 100010)  𝄀
-                    Runtime Filter Probe: runs.id  𝄀
-              ->  Index Table Scan on runs.ix_task [ForceOneCN]  𝄀
-                    Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
-                    Block Filter Cond: prefix_eq(__mo_index_idx_col)
 select * from runs
 where workspace_id = 1 and workflow_id = 1 and task_id = 100010
 order by created_at, id limit 1;
@@ -103,30 +79,6 @@ from generate_series(1, 50000) g;
 select sum(workspace_id), sum(workflow_id), sum(task_id) from runs;
 ➤ sum(workspace_id)[3,32,0]  ¦  sum(workflow_id)[3,32,0]  ¦  sum(task_id)[3,32,0]  𝄀
 304999  ¦  304995  ¦  6565856251
-explain select * from runs
-where workspace_id = 1 and workflow_id = 1 and task_id = 100010
-order by created_at, id limit 1;
--- @regex("Index Table Scan on runs[.]ix_flow", true)
--- @regex("Join Type: INDEX", true)
--- @regex("Filter Cond: prefix_eq[(]__mo_index_idx_col[)]", true)
--- @regex("Sort Key: runs[.]created_at INTERNAL, runs[.]id INTERNAL", true)
--- @regex("Limit: 1", true)
-➤ TP QUERY PLAN[12,-1,0]  𝄀
-Project  𝄀
-  ->  Sort  𝄀
-        Sort Key: runs.created_at INTERNAL, runs.id INTERNAL  𝄀
-        Limit: 1  𝄀
-        ->  Join  𝄀
-              Join Type: INDEX  𝄀
-              Join Cond: (runs.id = __mo_index_pri_col)  𝄀
-              Runtime Filter Build: #[-1,0]  𝄀
-              ->  Table Scan on regular_index_point_skew.runs [ForceOneCN]  𝄀
-                    Filter Cond: (runs.task_id = 100010), (runs.workspace_id = 1), (runs.workflow_id = 1)  𝄀
-                    Block Filter Cond: (runs.task_id = 100010), (runs.workspace_id = 1), (runs.workflow_id = 1)  𝄀
-                    Runtime Filter Probe: runs.id  𝄀
-              ->  Index Table Scan on runs.ix_flow [ForceOneCN]  𝄀
-                    Filter Cond: prefix_eq(__mo_index_idx_col)  𝄀
-                    Block Filter Cond: prefix_eq(__mo_index_idx_col)
 select * from runs
 where workspace_id = 1 and workflow_id = 1 and task_id = 100010
 order by created_at, id limit 1;

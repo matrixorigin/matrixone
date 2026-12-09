@@ -1252,6 +1252,48 @@ func checkExprInTags(expr *plan.Expr, tags []int32) bool {
 	return false
 }
 
+// A direct SELECT DISTINCT of a fixed tuple only needs one witness from the
+// scan. Retain both projections so empty input and result bindings are preserved.
+func (builder *QueryBuilder) rewriteLiteralDistinctToLimit(rootID int32) {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate ||
+		builder.sqlCalcFoundRows || builder.persistedViewTarget != "" {
+		return
+	}
+	root := builder.qry.Nodes[rootID]
+	if root.NodeType != plan.Node_PROJECT || len(root.Children) != 1 || !plainUnboundedInputNode(root) {
+		return
+	}
+	distinct := builder.qry.Nodes[root.Children[0]]
+	if distinct.NodeType != plan.Node_DISTINCT || len(distinct.Children) != 1 ||
+		distinct.Offset != nil || distinct.RankOption != nil || len(distinct.PhysicalEqualityKeyList) != 0 {
+		return
+	}
+	projectID := distinct.Children[0]
+	project := builder.qry.Nodes[projectID]
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.ProjectList) == 0 || !plainUnboundedInputNode(project) ||
+		!builder.isPlainOrdinaryScan(project.Children[0], builder.ctxByNode[projectID]) {
+		return
+	}
+	for _, expr := range project.ProjectList {
+		literal := expr.GetLit()
+		if literal == nil || literal.Src != nil || expr.PreparedNumeric != nil {
+			return
+		}
+	}
+	if distinct.Limit != nil {
+		count, ok := getLiteralUint64(distinct.Limit)
+		if !ok || count == 0 || distinct.Limit.GetLit().Src != nil || distinct.Limit.PreparedNumeric != nil {
+			return
+		}
+	}
+	limit, _, ok := composePagination(makePlan2Uint64ConstExprWithType(1), nil, distinct.Limit, nil)
+	if ok {
+		project.Limit = limit
+		root.Children[0] = projectID
+	}
+}
+
 func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
