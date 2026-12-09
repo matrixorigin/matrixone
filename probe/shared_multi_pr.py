@@ -64,16 +64,40 @@ def output(**values):
 
 def main():
     mode = os.environ['PROBE_MODE']
-    if mode == 'preflight':
+    if mode in ('preflight', 'preflight_reserve'):
         data = snapshot()
         scratch = SharedAdmission(ScratchCAS())
         for index in range(3):
             result = scratch.acquire_bundle('preflight-' + str(index), data, now=time.time(), coverage_reserve=2)
             if result['action'] != 'dispatch':
                 print('MULTI_PR_PREFLIGHT result=skip reason=' + result['reason'], flush=True)
-                output(admitted='false', snapshot='{}', captured_at=str(int(data['captured_at'])))
+                output(admitted='false', snapshot='{}', plan='[]', captured_at=str(int(data['captured_at'])))
                 return
         print('MULTI_PR_PREFLIGHT result=pass reserve_coverage=2', flush=True)
+        if mode == 'preflight_reserve':
+            def reserve(index):
+                result = SharedAdmission(state_store()).acquire_bundle(
+                    'run-' + os.environ['GITHUB_RUN_ID'] + '-pr-' + str(index), data,
+                    now=time.time(), coverage_reserve=2)
+                if result['action'] == 'dispatch':
+                    for item in result['plan']:
+                        item['label'] = item.pop('pool')
+                        item['kind'] = 'pr-' + str(index) + '-' + item['kind']
+                print('MULTI_PR_RESERVE pr=' + str(index) + ' action=' + result['action'], flush=True)
+                return result
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                results = list(executor.map(reserve, range(3)))
+            if any(result['action'] != 'dispatch' for result in results):
+                print('MULTI_PR_ASSEMBLE result=skip', flush=True)
+                output(admitted='false', snapshot='{}', plan='[]', captured_at=str(int(data['captured_at'])))
+                return
+            plan = [item for result in results for item in result['plan']]
+            if len(plan) != 9 or len({item['claim'] for item in plan}) != 9:
+                raise RuntimeError('duplicate_or_missing_claim')
+            print('MULTI_PR_ASSEMBLE result=pass claims=9', flush=True)
+            output(admitted='true', snapshot='{}', plan=json.dumps(plan, separators=(',', ':')),
+                   captured_at=str(int(data['captured_at'])))
+            return
         output(admitted='true', snapshot=json.dumps(data, separators=(',', ':')),
                captured_at=str(int(data['captured_at'])))
     elif mode == 'reserve':
