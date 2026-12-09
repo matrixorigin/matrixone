@@ -155,7 +155,7 @@ import (
 // until the last outstanding allocation is returned.
 type JemallocAllocator struct {
 	arena           *jemallocArena
-	deallocatorPool *ClosureDeallocatorPool[jemallocDeallocatorArgs, *jemallocDeallocatorArgs]
+	deallocatorPool *ClosureDeallocatorPool[jemallocDeallocatorArgs]
 }
 
 type jemallocArena struct {
@@ -172,10 +172,6 @@ var liveJemallocArenas atomic.Int64
 type jemallocDeallocatorArgs struct {
 	ptr   unsafe.Pointer
 	arena *jemallocArena
-}
-
-func (jemallocDeallocatorArgs) As(Trait) bool {
-	return false
 }
 
 func (a *jemallocArena) retain(allowClosed bool) (uint, error) {
@@ -240,7 +236,7 @@ func NewJemallocAllocator() (*JemallocAllocator, error) {
 	}
 	liveJemallocArenas.Add(1)
 	ret.deallocatorPool = NewClosureDeallocatorPool(
-		func(_ Hints, args *jemallocDeallocatorArgs) {
+		func(args *jemallocDeallocatorArgs) {
 			C.mo_jemalloc_dallocx(args.ptr)
 			if err := args.arena.release(); err != nil {
 				panic(err)
