@@ -114,7 +114,7 @@ func (builder *QueryBuilder) deduplicateRangeScalarAggregate(agg *plan.Node) {
 
 	domain := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_AGG, Children: []int32{builder.appendNode(scan, ctx)},
-		GroupBy: []*plan.Expr{scanKey, scanOccurrence}, BindingTags: []int32{domainTag}, SpillMem: builder.aggSpillMem,
+		GroupBy: []*plan.Expr{scanKey, scanOccurrence}, BindingTags: []int32{domainTag, builder.genNewBindTag()}, SpillMem: builder.aggSpillMem,
 	}, ctx)
 	rangeJoin := DeepCopyNode(join)
 	rangeJoin.Children[0] = domain
