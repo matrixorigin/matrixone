@@ -287,6 +287,17 @@ func writeDictTestObject(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 	require.NoError(t, err)
 	_, err = w.Write(bat)
 	require.NoError(t, err)
+	if !special {
+		// A second block and object-level column metas, as BlockWriter
+		// writes them, so the object-level sizes sum over blocks.
+		_, err = w.Write(bat)
+		require.NoError(t, err)
+		metas := make([]ColumnMeta, len(cols))
+		for i := range metas {
+			metas[i] = BuildObjectColumnMeta()
+		}
+		w.WriteObjectMeta(ctx, uint32(2*cols[0].Length()), metas)
+	}
 	_, err = w.WriteEnd(ctx)
 	require.NoError(t, err)
 	stats := w.GetObjectStats()
@@ -310,7 +321,8 @@ func plainColumnSize(t *testing.T, vec *vector.Vector) uint32 {
 // Data objects store a column whose values allow it dictionary-coded, and
 // every reader gets its values back: cache binders as DICT charged to their
 // pool, pool-less decoders in plain form. Checkpoint objects and columns with
-// many values stay plain, and the object's original size stays the plain one.
+// many values stay plain, and the object's original sizes, of the object and
+// of each column, stay the plain ones.
 func TestDictColumnWrittenToDisk(t *testing.T) {
 	ctx := context.Background()
 	mp := newDictTestPool(t)
@@ -335,9 +347,12 @@ func TestDictColumnWrittenToDisk(t *testing.T) {
 		writtenTotal += written
 		require.Equal(t, wantDict[i], written < plain, "column %d", i)
 		require.Equal(t, wantDict[i], writtenAsDict(block.ColumnMeta(uint16(i)), typs[i], col.Length()), "column %d", i)
+		// The object-level size, which statistics and the planner read, is
+		// the plain size whatever the stored form.
+		require.Equal(t, 2*plain, meta.MustGetColumn(uint16(i)).Location().OriginSize(), "column %d", i)
 	}
 	require.Less(t, writtenTotal, plainTotal)
-	require.GreaterOrEqual(t, stats.OriginSize(), plainTotal)
+	require.GreaterOrEqual(t, stats.OriginSize(), 2*plainTotal)
 
 	// Cache binders.
 	ioVec, err := ReadOneBlock(ctx, &meta, name, 0, seqnums, typs, mp, fs, fileservice.Policy(0))

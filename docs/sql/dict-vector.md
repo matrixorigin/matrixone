@@ -309,13 +309,14 @@ upgrade only, no downgrade).
 
 | Where | Change |
 | --- | --- |
-| Object writer (`SetDictColumns`) | Encodes each eligible column of a data block and writes it instead of the plain one. The object's original size stays the plain size, because merge and statistics read it as the decoded size. A DICT column never takes the chunked form. |
+| Object writer (`SetDictColumns`) | Encodes each eligible column of a data block and writes it instead of the plain one. The original sizes in the object's summary, of the whole object and of each column, stay the plain sizes, because merge, `metadata_scan` and the planner's column sizes (`disttae/stats.go`) read them as decoded sizes. Only the block's column extents record the size actually written. A DICT column never takes the chunked form. |
 | Writers that opt in | CN `CNS3Writer` data sinker (insert, `LOAD DATA`), TN flush and flush-tail, TN merge. Tombstones, checkpoint, GC, ETL and query-result files stay plain: several of their readers take raw slices without a pool. |
 | Readers | A column stored DICT goes into the cache as it is, with no encoding. `objectio.Decode`, the pool-less decoder (`LoadOneBlock`, publication, the object tool), expands it to plain form. `LoadColumns2` without a vector pool charges flattens to `objectio.DictPool()`. The windowed reader does not stream a DICT column. |
 | Telling the forms apart | A column is DICT exactly when its written size is below rows × type size (`writtenAsDict`); the writer guarantees it. |
 
-The planner's column sizes (`disttae/stats.go`) are the written sizes, so a
-DICT column looks smaller to it, and plans can change with the storage form.
+Plans therefore do not depend on the storage form. (A first version let the
+object's column summary carry the DICT size, and 7 of the 22 TPC-H plans
+changed with it.)
 
 Spill is local to one process and needs no gate. `MarshalBinary` writes a DICT vector as
 DICT; it does not encode FLAT vectors for shuffle or spill.
@@ -350,13 +351,19 @@ went from 10.3 GB to 3.5 GB and their decoded size from 50.4 GB to 4.9 GB.
 Loading lineitem took 141 s against 150 s.
 
 Seven queries (Q2, Q5, Q7, Q8, Q10, Q15, Q20) got different plans on the two
-loads, through the planner's column sizes; the totals below are over the other
-15, whose plans are identical:
+loads. Storage form is not the cause: two DICT loads, one whose column
+summaries carried DICT sizes and one with plain sizes, give the same 22 plans.
+The plain load's plans are the outliers (Q10, for one, loses the shuffle REUSE
+of its GROUP BY, the symptom of stale statistics on the small tables after a
+load). The totals below are over the other 15, whose plans are identical:
 
 | 15 queries | Base | DICT in cache only | DICT on disk |
 | --- | --- | --- | --- |
 | Cold turn | 28.13 s | 29.55 s | 23.66 s |
 | Warm turn | 17.76 s | 15.96 s | 15.62 s |
+
+With plain sizes in the column summaries (lineitem reloaded in 131 s), two runs
+gave 24.61 s and 23.11 s cold, and 16.12 s and 15.66 s warm, on the same 15.
 
 Cold Q1 went from 6.2 s to 4.4 s, Q12 from 2.2 s to 1.2 s, Q19 from 1.7 s to
 0.9 s.

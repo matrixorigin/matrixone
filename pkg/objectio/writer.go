@@ -228,6 +228,10 @@ type blockData struct {
 	seqnums     *Seqnums
 	data        [][]byte
 	bloomFilter []byte
+	// plainSizes holds, by column index, the plain marshaled size of a
+	// column written DICT; 0 means the extent's own OriginSize. It is nil
+	// when the block has no DICT column.
+	plainSizes []uint32
 }
 
 type WriterType int8
@@ -535,7 +539,14 @@ func (w *objectWriterV1) prepareBlockMeta(offset uint32, blocks []blockData, col
 			blk.meta.ColumnMeta(blk.seqnums.Seqs[idx]).setLocation(location)
 			offset += location.Length()
 			size += location.Length()
-			oSize += location.OriginSize()
+			// The object-level OriginSize is the plain size even for a
+			// column written DICT: statistics and the planner read it as the
+			// decoded size. Block extents keep the size actually written.
+			if int(idx) < len(blk.plainSizes) && blk.plainSizes[idx] != 0 {
+				oSize += blk.plainSizes[idx]
+			} else {
+				oSize += location.OriginSize()
+			}
 			alg = location.Alg()
 		}
 		if uint16(len(colmeta)) <= idx {
@@ -927,6 +938,12 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 			}
 		}
 		isDict := dictVec != nil
+		if isDict {
+			if block.plainSizes == nil {
+				block.plainSizes = make([]uint32, len(bat.Vecs))
+			}
+			block.plainSizes[i] = originSize
+		}
 		if plan.Size() > math.MaxInt-IOEntryHeaderSize {
 			return 0, moerr.NewInternalErrorNoCtx("serialized column exceeds supported size")
 		}
