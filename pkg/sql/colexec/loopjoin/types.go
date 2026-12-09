@@ -203,7 +203,7 @@ func (loopJoin *LoopJoin) ClearAllocationAccount(
 	ctr := &loopJoin.ctr
 	if ctr.mp != nil || ctr.expr != nil || ctr.rightRowsMatched != nil ||
 		len(ctr.rightBatchOffset) != 0 || ctr.resBat != nil ||
-		ctr.condWindow != nil {
+		ctr.condWindow != nil || ctr.singleProbeMemo != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	loopJoin.allocationAccount = nil

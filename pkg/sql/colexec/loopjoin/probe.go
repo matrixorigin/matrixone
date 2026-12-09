@@ -290,7 +290,7 @@ func (ctr *container) scanProbeMatches(
 	}
 	defer func() {
 		if err == nil {
-			if memo != nil && matchCount <= 1 {
+			if memo != nil && !memo.valid && matchCount <= 1 {
 				*memo = singleProbeWitness{valid: true, matches: matchCount, batch: firstBatch, row: firstRow}
 			}
 			ctr.probeScanValid = true
@@ -306,16 +306,16 @@ func (ctr *container) scanProbeMatches(
 	}
 	firstBatch, firstRow = -1, -1
 	key := int(ap.SingleDistinctKey) - 1
-	var firstKey *vector.Vector
+	var firstKey keycodec.GroupValue
 	recordMatch := func(bat *batch.Batch, batchIndex, row int) bool {
-		if firstKey != nil && keycodec.EqualGroupValue(firstKey, firstRow, bat.Vecs[key], row) {
+		if key >= 0 && firstBatch >= 0 && firstKey.Equal(bat.Vecs[key], row) {
 			return false
 		}
 		matchCount++
 		if firstBatch < 0 {
 			firstBatch, firstRow = batchIndex, row
 			if key >= 0 {
-				firstKey = bat.Vecs[key]
+				firstKey = keycodec.ReadGroupValue(bat.Vecs[key], row)
 			}
 		}
 		return stopAfter > 0 && matchCount >= stopAfter

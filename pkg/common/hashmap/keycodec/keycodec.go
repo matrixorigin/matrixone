@@ -195,29 +195,67 @@ func CanonicalFloat64Bytes(value float64) [8]byte {
 	return *(*[8]byte)(unsafe.Pointer(&bits))
 }
 
-// EqualGroupValue compares two values of the same physical grouping type.
-// NULLs and GROUPING placeholders each represent one distinct key.
-func EqualGroupValue(left *vector.Vector, leftRow int, right *vector.Vector, rightRow int) bool {
-	leftGrouping := left.GetGrouping().Contains(uint64(leftRow))
-	rightGrouping := right.GetGrouping().Contains(uint64(rightRow))
-	if leftGrouping || rightGrouping {
-		return leftGrouping == rightGrouping
+type groupValueKind uint8
+
+const (
+	groupValueRaw groupValueKind = iota
+	groupValueNull
+	groupValueGrouping
+	groupValueFloat32
+	groupValueFloat64
+)
+
+// GroupValue holds the comparison key of a retained grouping value. For raw
+// types it borrows bytes from the source vector.
+type GroupValue struct {
+	raw     []byte
+	bits    uint64
+	float32 Float32Codec
+	kind    groupValueKind
+}
+
+// ReadGroupValue prepares one witness for comparisons against values from the
+// same physical grouping type. The source vector must stay live and unchanged.
+func ReadGroupValue(vec *vector.Vector, row int) GroupValue {
+	if vec.GetGrouping().Contains(uint64(row)) {
+		return GroupValue{kind: groupValueGrouping}
 	}
-	leftNull := left.IsNull(uint64(leftRow))
-	rightNull := right.IsNull(uint64(rightRow))
-	if leftNull || rightNull {
-		return leftNull == rightNull
+	if vec.IsNull(uint64(row)) {
+		return GroupValue{kind: groupValueNull}
 	}
-	switch left.GetType().Oid {
+	switch vec.GetType().Oid {
 	case types.T_float32:
-		codec := NewFloat32Codec(left.GetType().Scale)
-		return codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](left, leftRow)) ==
-			codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](right, rightRow))
+		codec := NewFloat32Codec(vec.GetType().Scale)
+		return GroupValue{
+			kind:    groupValueFloat32,
+			bits:    uint64(codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](vec, row))),
+			float32: codec,
+		}
 	case types.T_float64:
-		return CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](left, leftRow)) ==
-			CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](right, rightRow))
+		return GroupValue{kind: groupValueFloat64, bits: CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](vec, row))}
 	default:
-		return bytes.Equal(left.GetRawBytesAt(leftRow), right.GetRawBytesAt(rightRow))
+		return GroupValue{raw: vec.GetRawBytesAt(row), kind: groupValueRaw}
+	}
+}
+
+// Equal compares a row with the prepared key. NULLs and GROUPING placeholders
+// each represent one distinct value.
+func (key *GroupValue) Equal(vec *vector.Vector, row int) bool {
+	grouping := vec.GetGrouping().Contains(uint64(row))
+	if grouping || key.kind == groupValueGrouping {
+		return grouping == (key.kind == groupValueGrouping)
+	}
+	null := vec.IsNull(uint64(row))
+	if null || key.kind == groupValueNull {
+		return null == (key.kind == groupValueNull)
+	}
+	switch key.kind {
+	case groupValueFloat32:
+		return key.bits == uint64(key.float32.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](vec, row)))
+	case groupValueFloat64:
+		return key.bits == CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](vec, row))
+	default:
+		return bytes.Equal(key.raw, vec.GetRawBytesAt(row))
 	}
 }
 

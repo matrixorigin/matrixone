@@ -856,6 +856,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 // may stop the pipeline as soon as it receives that row.
 func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process, row int64, key int) (outputRow, error) {
 	match := outputRow{left: ctr.leftBat, leftRow: row}
+	var firstKey keycodec.GroupValue
 	for i, sel := range ctr.sels {
 		if i%hashmap.UnitLimit == 0 {
 			if err, canceled := vm.CancelCheck(proc); canceled {
@@ -875,7 +876,8 @@ func (ctr *container) singleDistinctMatch(join *HashJoin, proc *process.Process,
 		build := ctr.rightBats[batchIndex]
 		if match.right == nil {
 			match.right, match.rightRow = build, buildRow
-		} else if !keycodec.EqualGroupValue(match.right.Vecs[key], int(match.rightRow), build.Vecs[key], int(buildRow)) {
+			firstKey = keycodec.ReadGroupValue(build.Vecs[key], int(buildRow))
+		} else if !firstKey.Equal(build.Vecs[key], int(buildRow)) {
 			return outputRow{}, moerr.NewErrSubqueryNo1Row(proc.Ctx)
 		}
 	}

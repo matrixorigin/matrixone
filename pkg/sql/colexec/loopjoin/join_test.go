@@ -1439,7 +1439,7 @@ func TestSingleProbeMemoOwnsExactKeysThroughReset(t *testing.T) {
 		LeftTypes: []types.Type{types.T_int32.ToType()},
 		NonEqCond: &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}},
 	}
-	installLoopJoinTestAllocation(t, join)
+	account := installLoopJoinTestAllocation(t, join)
 	defer func() {
 		join.Free(proc, false, nil)
 		input.Clean(proc.Mp())
@@ -1450,6 +1450,8 @@ func TestSingleProbeMemoOwnsExactKeysThroughReset(t *testing.T) {
 	memo := newSingleProbeMemo(join, proc, 2)
 	require.NotNil(t, memo)
 	join.ctr.singleProbeMemo = memo
+	require.Positive(t, account.Snapshot().Used)
+	require.ErrorIs(t, join.ClearAllocationAccount(account), mpool.ErrAllocationAccountInvariant)
 	slot := func(row int) *singleProbeWitness {
 		return memo.slot(input, row, proc.Mp(), join.allocationAccount)
 	}
@@ -1465,6 +1467,15 @@ func TestSingleProbeMemoOwnsExactKeysThroughReset(t *testing.T) {
 	join.Reset(proc, false, nil)
 	require.Nil(t, join.ctr.singleProbeMemo)
 	require.False(t, join.ctr.singleProbeMemoChecked)
+	require.Zero(t, account.Snapshot().Used)
+	require.NoError(t, join.ClearAllocationAccount(account))
+
+	require.NoError(t, join.SetAllocationAccount(account))
+	join.ctr.singleProbeMemo = newSingleProbeMemo(join, proc, 2)
+	require.NotNil(t, join.ctr.singleProbeMemo)
+	join.Free(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+	require.NoError(t, join.ClearAllocationAccount(account))
 }
 
 func TestLoopJoinResultBatchAdmissionMatrix(t *testing.T) {
