@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -262,6 +263,64 @@ func TestSelectAnalyzeRangesFullscanIncludesEveryRange(t *testing.T) {
 		require.True(t, descriptor.rowThresholdAll)
 		require.True(t, descriptor.incidenceAll)
 	}
+}
+
+func TestAnalyzeScanReadContextUsesExactRangesForSparseSelection(t *testing.T) {
+	table := &plan.TableDef{Cols: []*plan.ColDef{{Name: "a"}, {Name: "b"}, {Name: "rowid", Hidden: true}}}
+	const inherited fileservice.Policy = fileservice.SkipMemoryCacheWrites | fileservice.ColumnPrefetch
+	ctx := fileservice.WithFileServicePolicy(t.Context(), inherited)
+	for _, tc := range []struct {
+		name    string
+		columns int
+		blocks  uint64
+		want    fileservice.Policy
+	}{
+		{"dense", 2, 10, inherited},
+		{"sampled blocks", 2, 2, fileservice.SkipMemoryCacheWrites | fileservice.ExactColumnsRead},
+		{"selected column", 1, 10, fileservice.SkipMemoryCacheWrites | fileservice.ExactColumnsRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readCtx := analyzeScanReadContext(ctx, table, tc.columns, tc.blocks, 10)
+			require.Equal(t, tc.want, fileservice.GetFileServicePolicy(readCtx))
+			require.Equal(t, inherited, fileservice.GetFileServicePolicy(ctx))
+		})
+	}
+}
+
+func TestAnalyzePrefetchOnlySelectedBlockColumns(t *testing.T) {
+	// Reuse a real legacy-format object with three blocks and two columns.
+	// Its object-level column extents are absent, but block extents are valid.
+	ls, fs, stats := newColumnPrefetchSource(t, false)
+	ctx := t.Context()
+	defer fs.Close(ctx)
+	selected := []analyzeSelectedRange{{}, {block: *ls.rangeSlice.Get(0)}, {block: *ls.rangeSlice.Get(2)}}
+	states := []analyzeColumnState{{seqnum: 0}, {seqnum: 7}} // absent evolved column
+	var scan fileservice.PrefetchScan
+	defer scan.End()
+	prefetchAnalyzeBlocks(ctx, fs, fs, &scan, selected, states)
+	reqs := fs.requests()
+	require.Len(t, reqs, 1, "one prefetch descriptor for the object")
+	require.Equal(t, stats.ObjectName().String(), reqs[0].FilePath)
+	require.Same(t, &scan, reqs[0].Scan)
+	require.Equal(t, 2, reqs[0].Reads)
+	require.Equal(t, 3, reqs[0].Blocks)
+	loc := selected[1].block.MetaLocation()
+	meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+	require.NoError(t, err)
+	data := meta.MustDataMeta()
+	want := make([]fileservice.PrefetchRange, 0, 2)
+	var size int64
+	for _, block := range []uint32{0, 2} {
+		ext := data.GetBlockMeta(block).ColumnMeta(0).Location()
+		want = append(want, fileservice.PrefetchRange{Offset: int64(ext.Offset()), Size: int64(ext.Length())})
+		size += int64(ext.Length())
+	}
+	require.Equal(t, want, reqs[0].Ranges)
+	require.Equal(t, size, reqs[0].Size)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	prefetchAnalyzeBlocks(cancelled, fs, fs, &scan, selected, states)
+	require.Len(t, fs.requests(), 1, "no work after cancellation")
 }
 
 func TestFinalizeAnalyzeColumnsUsesVisiblePopulationBounds(t *testing.T) {
