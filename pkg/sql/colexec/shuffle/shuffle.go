@@ -2117,9 +2117,18 @@ func appendStringHashBuckets(
 	}
 }
 
+// stringHashToRangeForType hashes the value's equality identity, not its
+// stored bytes: rows that a group or join hash table treats as one key must
+// reach one owner. The identity is the one pkg/common/hashmap hashes: the
+// collation key under a Unicode collation, and a CHAR value without its
+// trailing spaces.
 func stringHashToRangeForType(ap *Shuffle, typ types.Type, value []byte, bucketNum uint64) uint64 {
 	if types.IsUnicodeCollation(typ.Charset) {
 		value = types.CollationKeyOrOriginal(typ.Charset, value)
+	} else if typ.Oid == types.T_char {
+		for len(value) > 0 && value[len(value)-1] == ' ' {
+			value = value[:len(value)-1]
+		}
 	}
 	return stringHashToRange(ap, value, bucketNum)
 }
