@@ -123,7 +123,16 @@ func (builder *QueryBuilder) eliminateLiteralZeroValueWindow(rootID int32) {
 		return
 	}
 	ref := source.GetCol()
-	projection.ProjectList[0] = GetColExpr(resultType, ref.RelPos, ref.ColPos)
+	// Keep an expression boundary for MySQL result metadata. A bare column
+	// reference would expose the stored column's origin and key flags.
+	value, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "unary_plus", []*Expr{
+		GetColExpr(source.Typ, ref.RelPos, ref.ColPos),
+	})
+	if err != nil {
+		return
+	}
+	value.Typ = resultType
+	projection.ProjectList[0] = value
 	projection.Children[0] = scan.NodeId
 }
 

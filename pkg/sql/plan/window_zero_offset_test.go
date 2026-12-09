@@ -15,12 +15,41 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
+
+func TestLiteralZeroValueWindowComputedColumn(t *testing.T) {
+	for _, unique := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unique=%t", unique), func(t *testing.T) {
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("bvt_test1", "t1")]
+			require.NotNil(t, table)
+			table.Cols[1].Typ.NotNullable = false
+			table.Cols[1].Default.NullAbility = true
+			table.Cols[1].Unique = unique
+
+			direct, err := runOneStmt(optimizer, t, "select b as x from bvt_test1.t1 order by x")
+			require.NoError(t, err)
+			directColumn := GetResultColumnsFromPlan(direct)[0]
+			require.Equal(t, "t1", directColumn.OriginTblName)
+			require.Equal(t, unique, directColumn.Unique)
+
+			logical, err := runOneStmt(optimizer, t, "select x from (select lag(b,0) over (partition by c order by a) x from bvt_test1.t1) w order by x")
+			require.NoError(t, err)
+			require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_WINDOW))
+			columns := GetResultColumnsFromPlan(logical)
+			require.Len(t, columns, 1)
+			require.Empty(t, columns[0].OriginTblName)
+			require.Empty(t, columns[0].OriginName)
+			require.False(t, columns[0].Unique)
+		})
+	}
+}
 
 func TestLiteralZeroValueWindow(t *testing.T) {
 	for _, tt := range []struct {

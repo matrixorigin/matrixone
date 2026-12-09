@@ -21,4 +21,8 @@ execute nav_window using @nav_offset;
 set @nav_offset = 0;
 execute nav_window using @nav_offset;
 deallocate prepare nav_window;
+create table nav_unique(k bigint null unique, d bigint null);
+insert into nav_unique values (3,2), (null,3), (-2,2);
+select x from (select lag(k,0) over (partition by d order by k) x from nav_unique) w order by x;
+select x from (select lead(k,0) over nav_order x from nav_unique window nav_order as (order by k desc)) w order by x;
 drop database window_zero_offset;
