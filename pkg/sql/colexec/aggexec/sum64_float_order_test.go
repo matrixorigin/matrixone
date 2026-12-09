@@ -98,11 +98,14 @@ func TestGroupSumAddsFloatsPerFill(t *testing.T) {
 		for _, groups := range groupCounts {
 			for _, order := range []string{"random", "runs", "sorted"} {
 				for _, mode := range []string{"plain", "nulls", "sparse", "constant"} {
+					mp := mpool.MustNewZero()
+					// Two batches cover cross-batch fills; large group counts still
+					// exercise multiple state chunks and every chunk size.
+					batches := sumInput(t, mp, arg.typ, arg.value, groups, max(2*AggBatchSize, 2*groups), order, mode)
+					require.GreaterOrEqual(t, len(batches), 2)
 					for _, chunk := range chunkSizes {
 						name := fmt.Sprintf("%s/groups=%d/%s/%s/chunk=%d", arg.typ.String(), groups, order, mode, chunk)
 						t.Run(name, func(t *testing.T) {
-							mp := mpool.MustNewZero()
-							batches := sumInput(t, mp, arg.typ, arg.value, groups, max(3*AggBatchSize, 3*groups), order, mode)
 							got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 							require.NoError(t, err)
 							require.NoError(t, got.GroupGrow(groups))
@@ -137,7 +140,6 @@ func TestGroupSumAddsFloatsPerFill(t *testing.T) {
 										}
 									}
 								}
-								b.vec.Free(mp)
 							}
 							requireSums(t, mp, got, groups, want)
 							got.Free()
@@ -145,9 +147,12 @@ func TestGroupSumAddsFloatsPerFill(t *testing.T) {
 								requireSums(t, mp, main, groups, want)
 								main.Free()
 							}
-							require.Zero(t, mp.CurrNB())
 						})
 					}
+					for _, b := range batches {
+						b.vec.Free(mp)
+					}
+					require.Zero(t, mp.CurrNB())
 				}
 			}
 		}

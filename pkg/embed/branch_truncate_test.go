@@ -33,16 +33,12 @@ import (
 )
 
 func TestDataBranchAfterTableClear(t *testing.T) {
-	require.NoError(t, CloseBaseClusterTests())
-	require.NoError(t, CloseSingleCNBaseClusterTests())
-	c, err := NewCluster(WithTesting(), WithPreStart(adjustBasicClusterService))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if assert.NoError(t, c.Close()) {
-			assert.NoError(t, os.RemoveAll(c.(*cluster).options.dataPath))
-		}
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		testDataBranchAfterTableClear(t, c)
 	})
-	require.NoError(t, c.Start())
+}
+
+func testDataBranchAfterTableClear(t *testing.T, c Cluster) {
 	cn, err := c.GetCNService(0)
 	require.NoError(t, err)
 	port := cn.GetServiceConfig().CN.Frontend.Port
