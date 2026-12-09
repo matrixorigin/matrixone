@@ -10,12 +10,12 @@ jobs:
   fault:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == '8e94e56782df218f5ea1b0ca1eb7d462a05dba03'
+      github.run_attempt == 1 && github.event.before == 'e7c9aa36cb70d9e1f41e7c9a51a1878a46b26064'
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        case: [timeout-coverage, timeout-race, queued-coverage, queued-race]
+        case: [queued-race]
     name: ${{ matrix.case }}
     env:
       PR_COUNT: '1'

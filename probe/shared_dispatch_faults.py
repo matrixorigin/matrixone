@@ -34,10 +34,22 @@ def make_plan(kind, result, generation=1):
 
 def select():
     scenario, kind = m.CASE.split('-')
-    snap = m.snapshot()
-    result = m.admission.acquire('reserve-original', kind, snap, now=time.time(), coverage_reserve=2)
-    if result['action'] != 'dispatch':
-        raise RuntimeError('insufficient verified capacity: no dispatch')
+    # Bounded retries use fresh read-only snapshots, never lower the Coverage
+    # reserve or manufacture capacity while another task is finishing.
+    for attempt in range(5):
+        snap = m.snapshot()
+        result = m.admission.acquire('reserve-original-' + str(attempt), kind, snap,
+                                     now=time.time(), coverage_reserve=2)
+        if result['action'] == 'dispatch':
+            break
+        diagnostic = [{k: n[k] for k in ('site', 'node', 'cpu_m', 'memory_gib', 'pods',
+                         'race_pool_free', 'coverage_pool_free', 'coverage_disk_slots', 'race_disk_free_gib')}
+                      for n in snap['nodes'] if n['node'] == 'mo-standard-0']
+        print('CAPACITY_WAIT ' + json.dumps(dict(attempt=attempt + 1, reason=result['reason'],
+                                               nodes=diagnostic)), flush=True)
+        if attempt == 4:
+            raise RuntimeError('insufficient verified capacity after bounded retries: no dispatch')
+        time.sleep(30)
     plan = make_plan(kind, result)
     if scenario == 'timeout':
         plan['fixture_label'] = 'isolated-never-' + uuid.uuid4().hex
