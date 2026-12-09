@@ -232,9 +232,9 @@ func New[K comparable, V Value](opts Options[K, V]) *Cache[K, V] {
 		}
 	}
 	for i := range c.policy {
-		c.policy[i].window.init(inWindow, &c.windowBytes)
-		c.policy[i].probation.init(inProbation, &c.probationBytes)
-		c.policy[i].protected.init(inProtected, &c.protectedBytes)
+		c.policy[i].window.init(inWindow, &c.windowBytes, nil)
+		c.policy[i].probation.init(inProbation, &c.probationBytes, &c.mainEpoch)
+		c.policy[i].protected.init(inProtected, &c.protectedBytes, &c.mainEpoch)
 	}
 	return c
 }
@@ -337,6 +337,11 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	}
 	c.evictor.Lock()
 	v, found := c.mainVictim(capacity)
+	// Delete and Replace do not hold evictor, so a concurrent removal of v.e
+	// may land between the mainEpoch check and Store, leaving cachedVictim
+	// pointing at a removed entry struct until the next slow-path Admits.
+	// That is harmless: the bumped mainEpoch keeps the fast path from using
+	// it, and removeLocked has already zeroed the entry's value.
 	if found && c.mainEpoch.Load() == v.epoch {
 		c.cachedVictim.Store(&cachedVictim[K, V]{
 			e:     v.e,
@@ -477,9 +482,6 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 			return
 		}
 		ps.queueByID(q).push(e, c.order.Add(1))
-		if q != inWindow {
-			c.mainEpoch.Add(1)
-		}
 	}()
 	if c.opts.OnInsert != nil {
 		c.opts.OnInsert(e.key, value, size, seq)
@@ -596,7 +598,6 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 		q = e.queue
 		from.forget(e)
 		if q != inWindow {
-			c.mainEpoch.Add(1)
 			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
 				c.cachedVictim.Store(nil)
 			}
@@ -772,7 +773,6 @@ func (c *Cache[K, V]) moveFront(ps *policyShard[K, V], head uint64, mainLimit in
 	ps.window.pop()
 	e.freq.Store(0)
 	ps.probation.push(e, c.order.Add(1))
-	c.mainEpoch.Add(1)
 	return true, true
 }
 
@@ -842,7 +842,6 @@ func (c *Cache[K, V]) compete(wps *policyShard[K, V], whead uint64, v victim[K, 
 		wps.window.pop()
 		cand.freq.Store(0)
 		wps.probation.push(cand, c.order.Add(1))
-		c.mainEpoch.Add(1)
 		wps.mu.Unlock()
 		if !found {
 			return removal[K, V]{}, false
@@ -910,16 +909,13 @@ func (c *Cache[K, V]) examine(ps *policyShard[K, V], q queueID, head uint64, dem
 		queue.pop()
 		e.freq.Store(0)
 		ps.protected.push(e, c.order.Add(1))
-		c.mainEpoch.Add(1)
 	case q == inProtected && e.freq.Load() > 0:
 		queue.pop()
 		e.freq.Add(-1)
 		ps.protected.push(e, c.order.Add(1))
-		c.mainEpoch.Add(1)
 	case demote:
 		queue.pop()
 		ps.probation.push(e, c.order.Add(1))
-		c.mainEpoch.Add(1)
 	default:
 		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order, epoch: c.mainEpoch.Load()}, true
 	}
@@ -959,7 +955,6 @@ func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], 
 		fromQ := e.queue
 		q.forget(e)
 		if fromQ != inWindow {
-			c.mainEpoch.Add(1)
 			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
 				c.cachedVictim.Store(nil)
 			}
