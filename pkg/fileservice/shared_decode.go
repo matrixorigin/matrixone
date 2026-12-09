@@ -455,23 +455,9 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
 	capacity := m.cache.Capacity()
-	if decodedSize > capacity {
+	available := capacity - m.reservedBytes.Load()
+	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
 		return false
-	}
-	want := int64(m.BackingSize(int(decodedSize)))
-	if want > capacity {
-		return false
-	}
-	if want > capacity-m.reservedBytes.Load() {
-		// Before declining a new fill, let any publisher finish moving its
-		// reservation to the evictable FIFO budget.
-		m.capacityMu.Lock()
-		capacity = m.cache.Capacity()
-		available := capacity - m.reservedBytes.Load()
-		m.capacityMu.Unlock()
-		if want > available {
-			return false
-		}
 	}
 	_, pressureActive := memoryCachePressureTarget(capacity)
 	return !pressureActive
@@ -562,9 +548,6 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	if coordinateFill && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
 		s.sharedDecodeIndexFillAvailable(vector)) {
 		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		if vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(entry.CachedDataSize) {
-			mayStart = false
-		}
 		fill, err = s.decodedReads.acquireFill(key, mayStart)
 		fillAttempted = mayStart || fill != nil
 		if err != nil {

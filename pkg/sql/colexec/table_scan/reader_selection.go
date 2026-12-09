@@ -60,7 +60,14 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 		}
 	}
 	keep := &s.keep
-	defer s.releaseSurvivorData()
+	// The survivors are scan memory: they come from the scan's output
+	// allocation, charged to the statement's account when one is bound, and
+	// keep their data for the next block's gathers so that a block does not
+	// allocate them again. The reader fills the same account with the
+	// block's output after the chain, so retainSurvivors gives them back
+	// when keeping them would leave the output less room than they hold.
+	gatherMP := tableScan.gatherMP(proc)
+	defer s.retainSurvivors()
 
 	none := func() (engine.ReaderFilterResult, error) {
 		if err := keep.InitWithSize(int64(input.RowCount()), mp); err != nil {
@@ -136,7 +143,7 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 			// The survivors are gathered from input by keep, so they may be
 			// refilled while current still names them: value, the only
 			// thing read from current, has been consumed into keep.
-			if current, err = s.gatherSelectedColumns(input, loaded, keep, tableScan.gatherMP(proc)); err != nil {
+			if current, err = s.gatherSelectedColumns(input, loaded, keep, gatherMP); err != nil {
 				return engine.ReaderFilterResult{}, err
 			}
 		}
@@ -155,7 +162,8 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 //
 // The survivor vectors come from mp and are refilled by every gather, not
 // created for it: allocating from an accounted pool takes the statement's
-// memory budget, and a selective chain would pay that per column and gather.
+// memory budget, and a selective chain would pay that per column and gather
+// if it allocated them again.
 // With several columns to copy, the selection is decoded once into the
 // scan's row list (s.gather) and every column is gathered through it.
 func (s *selectionState) gatherSelectedColumns(input *batch.Batch, loaded []int, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
@@ -273,7 +281,9 @@ func (tableScan *TableScan) prepareColumnUses() {
 	tableScan.ctr.columnUses = uses
 }
 
-// gatherMP is the pool gatherSelectedColumns creates the survivor vectors with.
+// gatherMP is the pool gatherSelectedColumns creates the survivor vectors
+// with: the scan's output allocation, so that they are charged to the
+// statement's account when one is bound.
 func (tableScan *TableScan) gatherMP(proc *process.Process) *mpool.MPool {
 	if tableScan.OutputAllocation != nil {
 		return tableScan.OutputAllocation

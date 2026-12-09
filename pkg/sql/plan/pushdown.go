@@ -1735,6 +1735,10 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 				child.Limit, child.Offset = limit, offset
 				node.Limit, node.Offset = nil, nil
 			}
+		} else if canPushLimitToGenerateSeries(node, child) {
+			// Compilation retains the global LIMIT at the function scan.
+			// Only a serial numeric producer also uses it to cap generation.
+			child.Limit, node.Limit = node.Limit, nil
 		} else if node.Offset == nil &&
 			child.NodeType == plan.Node_FUNCTION_SCAN &&
 			child.TableDef != nil && child.TableDef.TblFunc != nil &&
@@ -1751,6 +1755,38 @@ func (builder *QueryBuilder) pushdownLimitToTableScan(nodeID int32) {
 			}
 		}
 	}
+}
+
+func canPushLimitToGenerateSeries(project, scan *plan.Node) bool {
+	if scan.NodeType != plan.Node_FUNCTION_SCAN ||
+		scan.GetTableDef().GetTblFunc().GetName() != "generate_series" ||
+		len(scan.Children) != 0 || !plainUnboundedInputNode(scan) ||
+		len(scan.TblFuncExprList) != 2 || len(project.Children) != 1 ||
+		project.Offset != nil || project.RankOption != nil || len(project.OrderBy) != 0 ||
+		len(project.FilterList) != 0 || project.ExtraOptions != "" {
+		return false
+	}
+	count, ok := getLiteralUint64(project.Limit)
+	if !ok || count == 0 || project.Limit.GetLit().Src != nil || project.Limit.PreparedNumeric != nil {
+		return false
+	}
+	for _, arg := range scan.TblFuncExprList {
+		literal := arg.GetLit()
+		if literal == nil || literal.Isnull || literal.Src != nil || arg.PreparedNumeric != nil {
+			return false
+		}
+		switch literal.Value.(type) {
+		case *plan.Literal_I32Val, *plan.Literal_I64Val:
+		default:
+			return false
+		}
+	}
+	for _, expr := range project.ProjectList {
+		if expr.GetCol() == nil || expr.PreparedNumeric != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // canPushLimitToSort recognizes the row-preserving boundary above a derived

@@ -32,7 +32,7 @@ func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bo
 	}
 
 	project := builder.qry.Nodes[rootID]
-	if project.NodeType != plan.Node_PROJECT || !plainExistsInputNode(project) ||
+	if project.NodeType != plan.Node_PROJECT || !plainUnboundedInputNode(project) ||
 		len(project.ProjectList) != 1 || len(project.BindingTags) != 1 || len(project.Children) != 1 {
 		return rootID, false
 	}
@@ -44,7 +44,7 @@ func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bo
 	input := builder.qry.Nodes[inputID]
 	isCount := input.NodeType == plan.Node_AGG
 	if isCount {
-		if !plainExistsInputNode(input) || !scalarAggPlainNode(input) ||
+		if !plainUnboundedInputNode(input) || !scalarAggPlainNode(input) ||
 			len(input.Children) != 1 || len(input.BindingTags) != 2 ||
 			len(input.GroupBy) != 0 || len(input.GroupingFlag) != 0 || len(input.AggList) != 1 ||
 			!existsLocalColumn(project.ProjectList[0], input.BindingTags[1]) ||
@@ -54,16 +54,7 @@ func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bo
 		inputID = input.Children[0]
 		input = builder.qry.Nodes[inputID]
 	}
-	scanOwner := builder.ctxByNode[inputID]
-	if scanOwner == nil || scanOwner.queryBlockOwner != owner.queryBlockOwner ||
-		input.NodeType != plan.Node_TABLE_SCAN || !plainExistsInputNode(input) || !scalarAggPlainNode(input) ||
-		len(input.Children) != 0 || len(input.BindingTags) != 1 || len(input.BlockFilterList) != 0 ||
-		input.ObjRef == nil || input.TableDef == nil || input.ParentObjRef != nil ||
-		input.ObjRef.SchemaName == catalog.MO_CATALOG || input.ObjRef.PubInfo != nil || input.ObjRef.SubscriptionName != "" ||
-		(input.TableDef.TableType != "" && input.TableDef.TableType != catalog.SystemOrdinaryRel) ||
-		input.TableDef.ViewSql != nil || input.ClusterTable != nil || input.ExternScan != nil ||
-		IsSnapshotValid(input.ScanSnapshot) || input.GetScanSnapshot().GetTenant() != nil ||
-		input.IndexScanInfo.IsIndexScan || input.IndexReaderParam != nil || builder.indexHintsByScan[inputID] != nil {
+	if !builder.isPlainOrdinaryScan(inputID, owner) {
 		return rootID, false
 	}
 	if isCount {
@@ -91,7 +82,25 @@ func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bo
 	return bounded, false
 }
 
-func plainExistsInputNode(node *plan.Node) bool {
+// isPlainOrdinaryScan identifies an unfiltered scan in the same query block.
+// Stopping after a witness row must not skip predicate evaluation or scan a
+// different relation with special visibility or access semantics.
+func (builder *QueryBuilder) isPlainOrdinaryScan(scanID int32, owner *BindContext) bool {
+	scan := builder.qry.Nodes[scanID]
+	scanOwner := builder.ctxByNode[scanID]
+	return owner != nil && owner.queryBlockOwner != nil &&
+		scanOwner != nil && scanOwner.queryBlockOwner == owner.queryBlockOwner &&
+		scan.NodeType == plan.Node_TABLE_SCAN && plainUnboundedInputNode(scan) && scalarAggPlainNode(scan) &&
+		len(scan.Children) == 0 && len(scan.BindingTags) == 1 && len(scan.BlockFilterList) == 0 &&
+		scan.ObjRef != nil && scan.TableDef != nil && scan.ParentObjRef == nil &&
+		scan.ObjRef.SchemaName != catalog.MO_CATALOG && scan.ObjRef.PubInfo == nil && scan.ObjRef.SubscriptionName == "" &&
+		(scan.TableDef.TableType == "" || scan.TableDef.TableType == catalog.SystemOrdinaryRel) &&
+		scan.TableDef.ViewSql == nil && scan.ClusterTable == nil && scan.ExternScan == nil &&
+		!IsSnapshotValid(scan.ScanSnapshot) && scan.GetScanSnapshot().GetTenant() == nil &&
+		!scan.IndexScanInfo.IsIndexScan && scan.IndexReaderParam == nil && builder.indexHintsByScan[scanID] == nil
+}
+
+func plainUnboundedInputNode(node *plan.Node) bool {
 	return node.Limit == nil && node.Offset == nil && node.RankOption == nil &&
 		len(node.OrderBy) == 0 && len(node.FilterList) == 0 && len(node.OnList) == 0 &&
 		len(node.ViewPath) == 0 && len(node.LockTargets) == 0 && len(node.WinSpecList) == 0 &&
