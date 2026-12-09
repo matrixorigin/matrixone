@@ -17,6 +17,8 @@
 -- =====================================================================
 
 SET experimental_ivfpq_index = 1;
+-- the cached index model is refreshed within 1s, so probes after a CDC write see it
+select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s') not like '%failed=[%' as all_cn_updated;
 
 drop database if exists ivfpq_async_rename;
 create database ivfpq_async_rename;
@@ -144,4 +146,5 @@ select abs(pk2 - 77) <= 5 as near from t4_new order by l2_distance(v2, '[77,77,7
 select pk2 % 2 = 0 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 0 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
 select pk2 % 2 = 1 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 1 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
 
+set @freshness_restore = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 drop database ivfpq_async_rename;

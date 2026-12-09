@@ -1,6 +1,9 @@
 SET experimental_cagra_index = 1;
 set @saved_pre = @@enable_vector_prefilter_by_default;
 set @saved_auto = @@enable_vector_auto_mode_by_default;
+select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s') not like '%failed=[%' as all_cn_updated;
+➤ all_cn_updated[-6,8,0]  𝄀
+1
 set session enable_vector_prefilter_by_default = 0;
 set session enable_vector_auto_mode_by_default = 0;
 drop database if exists cagra_null_vector_rank;
@@ -309,4 +312,5 @@ select count(*) from (select id from docs where category = 1 order by l2_distanc
 152
 set session enable_vector_prefilter_by_default = @saved_pre;
 set session enable_vector_auto_mode_by_default = @saved_auto;
+set @freshness_restore = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 drop database cagra_null_vector_rank;

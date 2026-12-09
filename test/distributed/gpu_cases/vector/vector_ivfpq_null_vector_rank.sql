@@ -22,6 +22,8 @@
 SET experimental_ivfpq_index = 1;
 set @saved_pre = @@enable_vector_prefilter_by_default;
 set @saved_auto = @@enable_vector_auto_mode_by_default;
+-- the cached index model is refreshed within 1s, so probes after a CDC write see it
+select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s') not like '%failed=[%' as all_cn_updated;
 set session enable_vector_prefilter_by_default = 0;
 set session enable_vector_auto_mode_by_default = 0;
 
@@ -120,4 +122,5 @@ select count(*) from (select id from docs where category = 1 order by l2_distanc
 
 set session enable_vector_prefilter_by_default = @saved_pre;
 set session enable_vector_auto_mode_by_default = @saved_auto;
+set @freshness_restore = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 drop database ivfpq_null_vector_rank;
