@@ -22,56 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
-
-// optimizeTPCHWithStats plans sql against the mock TPC-H catalog at SF100 row
-// counts. A column's NDV is its TPC-H cardinality for the low-cardinality
-// columns and dates, its table's row count otherwise, unless ndv overrides it.
-// Only key columns get min/max values.
-func optimizeTPCHWithStats(t *testing.T, sql string, ndv map[string]float64) *planpb.Query {
-	t.Helper()
-	lowCard := map[string]float64{"l_returnflag": 3, "l_linestatus": 2, "l_shipmode": 7,
-		"l_shipinstruct": 4, "o_orderstatus": 3, "o_orderpriority": 5, "c_mktsegment": 5,
-		"n_name": 25, "r_name": 5, "l_shipdate": 2526, "l_commitdate": 2466,
-		"l_receiptdate": 2554, "o_orderdate": 2406}
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
-	cache := NewStatsCache()
-	rows := map[string]float64{"nation": 25, "region": 5, "part": 20e6, "supplier": 1e6,
-		"partsupp": 80e6, "customer": 15e6, "orders": 150e6, "lineitem": 600037902}
-	for name, count := range rows {
-		table := mock.tables[name]
-		require.NotNil(t, table)
-		stats := NewStatsInfo()
-		stats.TableName, stats.TableCnt = name, count
-		stats.AccurateObjectNumber = 1
-		stats.BlockNumber = int64(count/8192) + 1
-		for _, col := range table.Cols {
-			n, ok := ndv[col.Name]
-			if !ok {
-				n, ok = lowCard[col.Name]
-			}
-			if !ok {
-				n = count
-			}
-			stats.NdvMap[col.Name] = n
-			if strings.HasSuffix(col.Name, "key") {
-				stats.MinValMap[col.Name], stats.MaxValMap[col.Name] = 1, count
-			}
-			stats.DataTypeMap[col.Name] = uint64(col.Typ.Id)
-			stats.SizeMap[col.Name] = uint64(count) * 8
-		}
-		cache.Set(table.TblId, stats)
-	}
-	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
-	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
-	defer stmts[0].Free()
-	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
-	require.NoError(t, err)
-	return query
-}
 
 // groupShuffle returns the only aggregate with groupKeys group keys, and the
 // name of the column it distributes its input on, or "" if it does not shuffle.
