@@ -582,7 +582,11 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		source = s.diskCache.reads.begin(canonicalCachePath(path.File))
 		defer source.release()
 	}
-	replayDiskCache := writeDiskCache && vector.Policy.Any(ReplayDataForDiskCache) && size != nil && canReplayWriteEntries(vector.Entries)
+	_, isAliyun := s.rawStorage.(*AliyunSDK)
+	largeAliyunPut := isAliyun && size != nil && *size >= smallObjectThreshold
+	replayable := (writeDiskCache || largeAliyunPut) && vector.Policy.Any(ReplayDataForDiskCache) &&
+		size != nil && canReplayWriteEntries(vector.Entries)
+	replayDiskCache := writeDiskCache && replayable
 	var reader io.Reader
 	if replayDiskCache {
 		reader = &replayDataReader{ctx: ctx, entries: vector.Entries, remaining: *size}
@@ -642,6 +646,9 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		}
 		metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
 	} else {
+		if largeAliyunPut && replayable {
+			reader = &aliyunReplayablePut{Reader: reader, entries: vector.Entries}
+		}
 		storageStart := time.Now()
 		if err := s.storage.Write(ctx, key, reader, size, expire); err != nil {
 			return 0, err

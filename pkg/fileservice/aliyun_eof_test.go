@@ -1,0 +1,672 @@
+// Copyright 2021 - 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileservice
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"hash/crc64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"github.com/aliyun/aliyun-oss-go-sdk/oss"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	aliyunEOFBucket        = "fixture-bucket"
+	aliyunEOFKey           = "prefix/object"
+	aliyunEOFWriteIDHeader = "X-Oss-Meta-Mo-Write-Id"
+	aliyunEOFCRCHeader     = "X-Oss-Hash-Crc64ecma"
+	aliyunEOFBasicHEAD     = "HEAD ?objectMeta"
+	aliyunEOFOptionalHEAD  = "optional detailed HEAD"
+)
+
+func TestAliyunEOFWriteConfirmation(t *testing.T) {
+	payload := []byte("oss upload fixture")
+	size := int64(len(payload))
+
+	for _, tc := range []struct {
+		name       string
+		header     string
+		value      string
+		headStatus int
+		confirmed  bool
+	}{
+		{name: "published", headStatus: http.StatusOK, confirmed: true},
+		{name: "identical old object", headStatus: http.StatusOK, header: aliyunEOFWriteIDHeader, value: "old-write-id"},
+		{name: "missing write ID", headStatus: http.StatusOK, header: aliyunEOFWriteIDHeader},
+		{name: "wrong CRC", headStatus: http.StatusOK, header: aliyunEOFCRCHeader, value: "0"},
+		{name: "missing CRC", headStatus: http.StatusOK, header: aliyunEOFCRCHeader},
+		{name: "wrong length", headStatus: http.StatusOK, header: "Content-Length", value: "1"},
+		{name: "missing length", headStatus: http.StatusOK, header: "Content-Length"},
+		{name: "not found", headStatus: http.StatusNotFound},
+		{name: "HEAD failed", headStatus: http.StatusServiceUnavailable},
+		{name: "retryable HEAD transport error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var object aliyunEOFObject
+			var putReplyErr error
+			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+					resp, err := next.RoundTrip(r)
+					if r.Method == http.MethodPut && errors.Is(err, io.EOF) {
+						putReplyErr = fmt.Errorf("lost PUT reply: %w", err)
+						err = putReplyErr
+					} else if r.Method == http.MethodHead && errors.Is(err, io.EOF) {
+						err = fmt.Errorf("connection reset by peer: %w", err)
+					}
+					return resp, err
+				})
+			},
+				aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					object = readAliyunEOFObject(t, r, payload)
+					dropAliyunEOFReply(t, w)
+				}},
+				aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+					switch tc.headStatus {
+					case 0:
+						dropAliyunEOFReply(t, w)
+					case http.StatusNotFound:
+						aliyunEOFNotFound(w)
+					case http.StatusOK:
+						object.setHeaders(w.Header())
+						if tc.header != "" {
+							if tc.value == "" {
+								// A nil value also suppresses net/http's automatic Content-Length.
+								w.Header()[tc.header] = nil
+							} else {
+								w.Header().Set(tc.header, tc.value)
+							}
+						}
+						w.WriteHeader(http.StatusOK)
+					default:
+						w.WriteHeader(tc.headStatus)
+					}
+				}},
+			)
+
+			err := sdk.Write(aliyunEOFContext(t), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+			require.ErrorIs(t, putReplyErr, io.EOF)
+			if tc.confirmed {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, putReplyErr)
+			}
+		})
+	}
+}
+
+func TestAliyunEOFWritePreservesReplyErrorOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(aliyunEOFContext(t))
+	defer cancel()
+	payload := []byte("completed before cancellation")
+	size := int64(len(payload))
+
+	sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+		return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+			resp, err := next.RoundTrip(r)
+			if r.Method == http.MethodHead && err == nil {
+				_ = resp.Body.Close()
+				cancel()
+				return nil, r.Context().Err()
+			}
+			return resp, err
+		})
+	},
+		aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+			readAliyunEOFObject(t, r, payload)
+			dropAliyunEOFReply(t, w)
+		}},
+		aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+			aliyunEOFNotFound(w)
+		}},
+	)
+
+	err := sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.ErrorIs(t, err, io.EOF)
+	require.NotErrorIs(t, err, context.Canceled)
+}
+
+func TestAliyunEOFWriteRetry(t *testing.T) {
+	payload := []byte("buffered and replayable")
+	size := int64(len(payload))
+
+	for _, tc := range []struct {
+		name       string
+		retry      bool
+		eofMessage string
+	}{
+		{name: "ordinary success"},
+		{name: "ordinary retry succeeds", retry: true},
+		{name: "wrapped EOF stops retries", retry: true, eofMessage: "connection reset by peer"},
+		{name: "EOF survives size mismatch text", eofMessage: "size does not match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstID string
+			var putReplyErr error
+			var steps []aliyunEOFStep
+			if tc.retry {
+				steps = append(steps, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					firstID = readAliyunEOFObject(t, r, payload).id
+					// An incomplete OSS error response surfaces as io.ErrUnexpectedEOF.
+					w.Header().Set("Content-Length", "20")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "<Error>")
+				}})
+			}
+			steps = append(steps, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+				object := readAliyunEOFObject(t, r, payload)
+				if tc.retry && object.id == firstID {
+					t.Error("the retry reused the first PUT's write ID")
+				}
+				if tc.eofMessage != "" {
+					dropAliyunEOFReply(t, w)
+					return
+				}
+				w.Header().Set(aliyunEOFCRCHeader, object.crc)
+				w.WriteHeader(http.StatusOK)
+			}})
+			if tc.eofMessage != "" {
+				steps = append(steps, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+					aliyunEOFNotFound(w)
+				}})
+			}
+			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+					resp, err := next.RoundTrip(r)
+					if r.Method == http.MethodPut && errors.Is(err, io.EOF) {
+						putReplyErr = fmt.Errorf("%s: %w", tc.eofMessage, err)
+						err = putReplyErr
+					}
+					return resp, err
+				})
+			}, steps...)
+
+			err := sdk.Write(aliyunEOFContext(t), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+			if tc.eofMessage != "" {
+				require.ErrorIs(t, putReplyErr, io.EOF)
+				require.ErrorIs(t, err, putReplyErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestAliyunEOFSmallLocalSizeError(t *testing.T) {
+	sdk := newAliyunEOFFixture(t, nil)
+	size := int64(5)
+	source := io.MultiReader(bytes.NewReader([]byte("abc")),
+		iotest.ErrReader(fmt.Errorf("size does not match: %w", io.EOF)))
+
+	err := sdk.Write(aliyunEOFContext(t), aliyunEOFKey, source, &size, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSizeNotMatch), "got %v", err)
+}
+
+func TestAliyunEOFStreamingWrite(t *testing.T) {
+	payload := []byte("single streaming PUT")
+	size := int64(len(payload))
+
+	for _, tc := range []struct {
+		name string
+		size *int64
+	}{
+		{name: "opaque known length", size: &size},
+		{name: "opaque unknown length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sdk := newAliyunEOFFixture(t, nil,
+				aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil || !bytes.Equal(body, payload) {
+						t.Errorf("unexpected PUT body (%d bytes), read error %v", len(body), err)
+					}
+					if r.Header.Values(aliyunEOFWriteIDHeader) != nil {
+						t.Error("an opaque stream sent a write ID")
+					}
+					dropAliyunEOFReply(t, w)
+				}},
+			)
+
+			ctx := aliyunEOFContext(t)
+			source := io.LimitReader(bytes.NewReader(payload), size)
+			if tc.size != nil {
+				// Use the single-PUT path that Write takes for large opaque streams.
+				require.ErrorIs(t, sdk.putObject(ctx, aliyunEOFKey, source, tc.size, nil), io.EOF)
+			} else {
+				require.ErrorIs(t, sdk.Write(ctx, aliyunEOFKey, source, nil, nil), io.EOF)
+			}
+		})
+	}
+
+	t.Run("replayable wrong CRC", func(t *testing.T) {
+		var object aliyunEOFObject
+		sdk := newAliyunEOFFixture(t, nil,
+			aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+				object = readAliyunEOFObject(t, r, payload)
+				dropAliyunEOFReply(t, w)
+			}},
+			aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+				object.setHeaders(w.Header())
+				w.Header().Set(aliyunEOFCRCHeader, "0")
+				w.WriteHeader(http.StatusOK)
+			}},
+		)
+		source := &aliyunReplayablePut{
+			Reader:  io.LimitReader(bytes.NewReader(payload), size),
+			entries: []IOEntry{{Data: payload, Size: size}},
+		}
+		require.ErrorIs(t, sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, source, &size, nil), io.EOF)
+	})
+
+	t.Run("incomplete source", func(t *testing.T) {
+		var reads atomic.Int64
+		source := &countingReader{R: bytes.NewReader(payload), C: &reads}
+		var object aliyunEOFObject
+		sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+			next.ExpectContinueTimeout = time.Minute
+			return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPut {
+					r = r.Clone(r.Context())
+					r.Header.Set("Expect", "100-continue")
+				}
+				return next.RoundTrip(r)
+			})
+		}, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+			// Drop the response at the headers before granting permission to send the body.
+			object = aliyunEOFObject{
+				id: r.Header.Get(aliyunEOFWriteIDHeader), size: len(payload),
+				crc: strconv.FormatUint(crc64.Checksum(payload, crc64.MakeTable(crc64.ECMA)), 10),
+			}
+			if object.id == "" {
+				t.Error("the PUT has no write ID")
+			}
+			dropAliyunEOFReply(t, w)
+		}}, aliyunEOFStep{aliyunEOFOptionalHEAD, func(w http.ResponseWriter, _ *http.Request) {
+			// All remote metadata matches the stable entries. The body was never read.
+			object.setHeaders(w.Header())
+			w.WriteHeader(http.StatusOK)
+		}})
+
+		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
+		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil)
+		require.ErrorIs(t, err, io.EOF)
+		require.Zero(t, reads.Load())
+	})
+
+	t.Run("source fails after declared bytes", func(t *testing.T) {
+		sourceErr := errors.New("local source failed")
+		source := io.MultiReader(bytes.NewReader(payload), iotest.ErrReader(sourceErr))
+		var object aliyunEOFObject
+		sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+			return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPut {
+					return next.RoundTrip(r)
+				}
+				body, err := io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				if !errors.Is(err, sourceErr) {
+					t.Errorf("reading the SDK request body returned %v, want %v", err, sourceErr)
+				}
+				// Deliver the bytes already read and surface the server's lost reply
+				// to the SDK, even though the transport also saw a source error.
+				r = r.Clone(r.Context())
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				r.ContentLength = int64(len(body))
+				return next.RoundTrip(r)
+			})
+		},
+			aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+				object = readAliyunEOFObject(t, r, payload)
+				dropAliyunEOFReply(t, w)
+			}},
+			aliyunEOFStep{aliyunEOFOptionalHEAD, func(w http.ResponseWriter, _ *http.Request) {
+				object.setHeaders(w.Header())
+				w.WriteHeader(http.StatusOK)
+			}},
+		)
+
+		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
+		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil)
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		exists bool
+	}{
+		{name: "present", status: http.StatusOK, exists: true},
+		{name: "absent", status: http.StatusNotFound},
+		{name: "wrapped EOF stays bounded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headCount := 0
+			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+					headCount++
+					if _, bounded := r.Context().Deadline(); headCount == 2 && !bounded {
+						t.Error("the extra HEAD lacks a deadline")
+					}
+					resp, err := next.RoundTrip(r)
+					if tc.status == 0 && errors.Is(err, io.EOF) {
+						err = fmt.Errorf("connection reset by peer: %w", err)
+					}
+					return resp, err
+				})
+			},
+				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					dropAliyunEOFReply(t, w)
+				}},
+				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					switch tc.status {
+					case 0:
+						dropAliyunEOFReply(t, w)
+					case http.StatusNotFound:
+						aliyunEOFNotFound(w)
+					default:
+						w.WriteHeader(tc.status)
+					}
+				}},
+			)
+
+			exists, err := sdk.Exists(t.Context(), aliyunEOFKey)
+			require.Equal(t, tc.exists, exists)
+			if tc.status == 0 {
+				require.ErrorIs(t, err, io.EOF)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestAliyunEOFS3FSWrite(t *testing.T) {
+	payload := []byte("file service write")
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{name: "confirmed", confirmed: true},
+		{name: "missing proof triggers EOF guard"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var object aliyunEOFObject
+			sdk := newAliyunEOFFixture(t, nil,
+				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					dropAliyunEOFReply(t, w)
+				}},
+				aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					aliyunEOFNotFound(w)
+				}},
+				aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					object = readAliyunEOFObject(t, r, payload)
+					dropAliyunEOFReply(t, w)
+				}},
+				aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+					object.setHeaders(w.Header())
+					if !tc.confirmed {
+						w.Header().Del(aliyunEOFCRCHeader)
+					}
+					w.WriteHeader(http.StatusOK)
+				}},
+			)
+
+			fs := &S3FS{name: "oss-fixture", keyPrefix: "prefix", storage: sdk}
+			ctx := aliyunEOFContext(t)
+			write := func() error {
+				return fs.Write(ctx, IOVector{
+					FilePath: "object",
+					Entries:  []IOEntry{{Size: int64(len(payload)), Data: payload}},
+				})
+			}
+			if tc.confirmed {
+				require.NoError(t, write())
+			} else {
+				require.Panics(t, func() { _ = write() })
+			}
+		})
+	}
+}
+
+func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
+	const (
+		chunkSize  = 1 << 20
+		chunkCount = 64
+		totalSize  = chunkSize * chunkCount
+	)
+	// Each entry has a distinct view of the same immutable backing array.
+	backing := make([]byte, chunkSize+chunkCount-1)
+	for i := range backing {
+		backing[i] = byte(i ^ (i >> 7) ^ (i >> 13))
+	}
+	table := crc64.MakeTable(crc64.ECMA)
+	wantCRC := crc64.New(table)
+	entries := make([]IOEntry, chunkCount)
+	for i := range entries {
+		chunk := backing[i : i+chunkSize]
+		entries[i] = IOEntry{Offset: int64(i * chunkSize), Size: chunkSize, Data: chunk}
+		_, _ = wantCRC.Write(chunk)
+	}
+	wantSum := wantCRC.Sum64()
+
+	for _, tc := range []struct {
+		name       string
+		replayable bool
+	}{
+		{name: "stable opt-in entries confirm", replayable: true},
+		{name: "one-shot opt-in entry remains opaque"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeEntries := slices.Clone(entries)
+			if !tc.replayable {
+				writeEntries[0].ReaderForWrite = bytes.NewReader(writeEntries[0].Data)
+				writeEntries[0].Data = nil
+			}
+
+			var object aliyunEOFObject
+			steps := []aliyunEOFStep{
+				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					aliyunEOFNotFound(w)
+				}},
+				{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					gotCRC := crc64.New(table)
+					n, err := io.Copy(gotCRC, r.Body)
+					gotSum := gotCRC.Sum64()
+					if err != nil || n != totalSize || gotSum != wantSum {
+						t.Errorf("PUT length/CRC = %d/%016x, want %d/%016x, read error %v",
+							n, gotSum, totalSize, wantSum, err)
+					}
+					object = aliyunEOFObject{
+						id: r.Header.Get(aliyunEOFWriteIDHeader), size: int(n), crc: strconv.FormatUint(gotSum, 10),
+					}
+					if tc.replayable && object.id == "" {
+						t.Error("the replayable PUT has no write ID")
+					}
+					if !tc.replayable && r.Header.Values(aliyunEOFWriteIDHeader) != nil {
+						t.Error("the one-shot PUT sent a write ID")
+					}
+					dropAliyunEOFReply(t, w)
+				}},
+			}
+			if tc.replayable {
+				steps = append(steps, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
+					object.setHeaders(w.Header())
+					w.WriteHeader(http.StatusOK)
+				}})
+			}
+			sdk := newAliyunEOFFixture(t, nil, steps...)
+
+			fs := &S3FS{
+				name:       "oss-fixture",
+				keyPrefix:  "prefix",
+				rawStorage: sdk,
+				storage:    newObjectStorageHTTPTrace(newObjectStorageMetrics(newObjectStorageSemaphore(sdk, 1), "s3")),
+			}
+			ctx := aliyunEOFContext(t)
+			write := func() error {
+				return fs.Write(ctx, IOVector{
+					FilePath: "object",
+					Entries:  writeEntries,
+					Policy:   ReplayDataForDiskCache,
+				})
+			}
+			if tc.replayable {
+				require.NoError(t, write())
+			} else {
+				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
+			}
+		})
+	}
+}
+
+type aliyunEOFObject struct {
+	id   string
+	size int
+	crc  string
+}
+
+func readAliyunEOFObject(t *testing.T, r *http.Request, want []byte) aliyunEOFObject {
+	t.Helper()
+	body, err := io.ReadAll(r.Body)
+	if err != nil || !bytes.Equal(body, want) {
+		t.Errorf("unexpected PUT body (%d bytes, want %d), read error %v", len(body), len(want), err)
+	}
+	id := r.Header.Get(aliyunEOFWriteIDHeader)
+	if id == "" {
+		t.Error("the PUT has no write ID")
+	}
+	return aliyunEOFObject{
+		id:   id,
+		size: len(body),
+		crc:  strconv.FormatUint(crc64.Checksum(body, crc64.MakeTable(crc64.ECMA)), 10),
+	}
+}
+
+func (o aliyunEOFObject) setHeaders(h http.Header) {
+	h.Set(aliyunEOFWriteIDHeader, o.id)
+	h.Set("Content-Length", strconv.Itoa(o.size))
+	h.Set(aliyunEOFCRCHeader, o.crc)
+}
+
+func aliyunEOFNotFound(w http.ResponseWriter) {
+	// OSS HEAD puts the service error in a header because the response has no body.
+	w.Header().Set("X-Oss-Err", base64.StdEncoding.EncodeToString([]byte("<Error><Code>NoSuchKey</Code></Error>")))
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func dropAliyunEOFReply(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		t.Errorf("dropping OSS reply: %v", err)
+		return
+	}
+	_ = conn.Close()
+}
+
+type aliyunEOFStep struct {
+	request string
+	reply   http.HandlerFunc
+}
+
+func newAliyunEOFFixture(
+	t *testing.T,
+	wrapTransport func(*http.Transport) http.RoundTripper,
+	steps ...aliyunEOFStep,
+) *AliyunSDK {
+	t.Helper()
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		request := r.Method
+		if r.Method == http.MethodHead && r.URL.Query().Has("objectMeta") {
+			request = aliyunEOFBasicHEAD
+		}
+		i := len(requests)
+		requests = append(requests, request)
+		if r.URL.Path != "/"+aliyunEOFBucket+"/"+aliyunEOFKey ||
+			i >= len(steps) ||
+			(request != steps[i].request && !(request == http.MethodHead && steps[i].request == aliyunEOFOptionalHEAD)) {
+			t.Errorf("unexpected OSS request %d: %s %s", i+1, r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		steps[i].reply(w, r)
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		var want []string
+		for _, step := range steps {
+			if step.request == aliyunEOFOptionalHEAD {
+				if len(requests) > len(want) {
+					want = append(want, http.MethodHead)
+				}
+				continue
+			}
+			want = append(want, step.request)
+		}
+		require.Equal(t, want, requests, "physical OSS request sequence")
+	})
+
+	httpClient := server.Client()
+	transport := httpClient.Transport.(*http.Transport)
+	// A reused connection lets net/http transparently retry some HEAD failures.
+	transport.DisableKeepAlives = true
+	transport.Proxy = nil
+	if wrapTransport != nil {
+		httpClient.Transport = wrapTransport(transport)
+	}
+	client, err := oss.New(server.URL, "fixture-id", "fixture-secret",
+		oss.ForcePathStyle(true), oss.HTTPClient(httpClient))
+	require.NoError(t, err)
+	bucket, err := client.Bucket(aliyunEOFBucket)
+	require.NoError(t, err)
+	return &AliyunSDK{bucket: bucket}
+}
+
+type aliyunEOFRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f aliyunEOFRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func aliyunEOFContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
