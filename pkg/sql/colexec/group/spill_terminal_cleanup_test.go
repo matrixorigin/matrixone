@@ -24,9 +24,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/arenaskl"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -163,6 +165,30 @@ func TestGroupTerminalEmptyCurrentBucketRemovalFailure(t *testing.T) {
 	attempts := fault.attempts
 	ctr.freeSpillBkts()
 	require.Equal(t, attempts, fault.attempts, "terminal failure must not schedule a later retry")
+}
+
+func TestDistinctSortRunDiskAdmissionAndUnlinkFailure(t *testing.T) {
+	proc, fault, view, _ := groupTerminalFixture(t)
+	budget := process.MustNewExecutionResourceBudget(1<<20, 1<<20)
+	t.Cleanup(budget.Close)
+	generation, err := budget.OpenGenerationWithSpillCaps(1, 1<<20, 1, 1)
+	require.NoError(t, err)
+	t.Cleanup(generation.Close)
+	ctr := container{mp: proc.Mp(), budget: generation}
+	t.Cleanup(func() { ctr.free(proc.Mp()) })
+	controller := &distinctSpillController{ctr: &ctr, rootName: "disk-admission"}
+	set := arenaskl.NewSkiplist(arenaskl.NewArena(make([]byte, 4096)), bytes.Compare)
+	require.NoError(t, set.Add([]byte("key"), nil))
+	fault.blocked = true
+	_, err = controller.flushSortSet(proc, view, set)
+	require.ErrorIs(t, err, process.ErrExecutionResourceAdmission)
+	terminal := hashbuild.TerminalBudgetErrorForOperator(proc.Ctx, "group", err)
+	require.True(t, moerr.IsMoErrCode(terminal, moerr.ErrOOM))
+	require.ErrorContains(t, terminal, "group spill disk budget exceeded")
+	require.ErrorIs(t, terminal, groupUnlinkFailure)
+	require.NotErrorIs(t, terminal, process.ErrExecutionResourceAdmission)
+	require.Equal(t, 1, fault.attempts)
+	require.Zero(t, generation.SpillFDUsed())
 }
 
 func TestGroupTerminalDistinctMergeIntermediate(t *testing.T) {

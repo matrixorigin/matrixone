@@ -328,6 +328,12 @@ func TestJoinWithCleanup(t *testing.T) {
 	require.ErrorIs(t, both, primary)
 	require.ErrorIs(t, both, cleanup)
 	require.True(t, MustRollbackTxn(both))
+	require.True(t, IsMoErrCode(both, ErrTxnNeedRetry))
+	require.False(t, IsMoErrCode(both, ErrDeadLockDetected))
+	code, ok := GetMoErrCode(JoinWithCleanup(both, cleanup))
+	require.True(t, ok)
+	require.Equal(t, primary.ErrorCode(), code)
+	require.False(t, IsMoErrCode(JoinWithCleanup(io.EOF, primary), ErrTxnNeedRetry))
 }
 
 func TestIsMoErrCode(t *testing.T) {

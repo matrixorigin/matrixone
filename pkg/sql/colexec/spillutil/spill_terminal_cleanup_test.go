@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -284,7 +285,7 @@ func TestJoinTerminalScatterPreservesUpstreamAndCleanupErrors(t *testing.T) {
 	input := makeInt32Batch(proc, []int32{1, 2, 3, 4})
 	defer input.Clean(proc.Mp())
 	fault.blocked = true
-	upstream := errors.New("injected upstream error")
+	upstream := moerr.NewTxnNeedRetry(proc.Ctx)
 	calls := 0
 	err := e.ScatterProbeTable(proc, func() (*batch.Batch, error) {
 		calls++
@@ -295,6 +296,13 @@ func TestJoinTerminalScatterPreservesUpstreamAndCleanupErrors(t *testing.T) {
 	}, process.NewAnalyzer(0, false, false, "test"), makeTestEvalKeysFn())
 	require.ErrorIs(t, err, upstream)
 	require.ErrorIs(t, err, joinUnlinkFailure)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+	var msg pipeline.Message
+	msg.SetMoError(proc.Ctx, err)
+	remote, ok := msg.TryToGetMoErr()
+	require.True(t, ok)
+	require.True(t, moerr.IsMoErrCode(remote, moerr.ErrTxnNeedRetry))
+	require.EqualError(t, remote, err.Error())
 	require.Positive(t, g.SpillDiskUsed())
 	require.Zero(t, g.SpillFDUsed())
 	require.Equal(t, 1, fault.attempts)

@@ -22,11 +22,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -145,13 +148,33 @@ func TestHashBuildTerminalRemovalReleasesWriterCache(t *testing.T) {
 	require.NotNil(t, entry.cacheToken)
 	require.EqualValues(t, 4<<20, h.generation.Used())
 	fault.blocked = true
-	bundle.release()
+	// Fail the child after a durable write; both producer and probe must see
+	// the primary failure and diagnostics before Reset/Free.
+	fd, err := bundle.openFile(h.proc.Ctx, h.generation, 0, view, entry.name)
+	require.NoError(t, err)
+	require.NoError(t, fd.Close())
+	primary := moerr.NewTxnNeedRetry(h.proc.Ctx)
+	h.op.OpAnalyzer = process.NewAnalyzer(0, false, false, "test")
+	h.op.JoinMapTag = 1
+	h.proc.SetMessageBoard(message.NewMessageBoard())
+	h.op.SetChildren([]vm.Operator{&retiringBuildInput{MockOperator: colexec.NewMockOperator(), retire: func() {}, failure: primary}})
+	_, err = h.op.Call(h.proc)
+	require.ErrorIs(t, err, primary)
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.ErrorIs(t, err, hashBuildUnlinkFailure)
+	terminal, receiveErr := message.ReceiveJoinMapResult(h.op.JoinMapTag, false, 0, h.proc.GetMessageBoard(), h.proc.Ctx)
+	require.NoError(t, receiveErr)
+	require.True(t, terminal.IsBuildError())
+	probeErr := terminal.BuildError().AsError()
+	require.True(t, moerr.IsMoErrCode(probeErr, moerr.ErrTxnNeedRetry))
+	require.EqualError(t, probeErr, err.Error())
+	require.Nil(t, h.op.ctr.spillBundle)
 	require.Zero(t, h.generation.Used(), "terminal cleanup drops memory/FD ownership even when disk cannot be deleted")
 	require.Zero(t, h.generation.SpillFDUsed())
 	require.EqualValues(t, 1, h.generation.SpillDiskUsed())
 	require.FileExists(t, filepath.Join(base, "spill", entry.name))
 	fault.blocked = false
-	bundle.release()
+	require.NoError(t, bundle.release())
 	require.Equal(t, 1, fault.attempts)
 	require.Zero(t, h.generation.Used())
 }

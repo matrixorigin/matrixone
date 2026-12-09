@@ -60,6 +60,13 @@ func terminalBudgetError(
 		return err
 	}
 
+	if primary, cleanup := moerr.SplitCleanup(err); cleanup != nil {
+		// Normalize only the admission owner. A failed unlink is still a
+		// separate cause, and an admission in cleanup cannot reclassify a
+		// non-budget primary error.
+		return moerr.JoinWithCleanup(terminalBudgetError(ctx, operator, normalizePhysical, primary), cleanup)
+	}
+
 	var budgetErr *process.ExecutionResourceError
 	if !errors.As(err, &budgetErr) || budgetErr.Kind != process.ExecutionResourceErrorAdmission {
 		switch {

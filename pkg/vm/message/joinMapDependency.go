@@ -74,6 +74,11 @@ func NewJoinMapBuildError(err error) *JoinMapBuildError {
 		return buildErr
 	}
 	if me := firstSubstantiveMoErr(err); me != nil {
+		if primary, cleanup := moerr.SplitCleanup(err); cleanup != nil && moerr.IsMoErrCode(primary, me.ErrorCode()) {
+			// The immutable terminal cannot retain file owners or their errors.
+			// Snapshot both diagnostics with the substantive primary's wire code.
+			return &JoinMapBuildError{err: moerr.ConvertGoError(context.Background(), err).(*moerr.Error)}
+		}
 		return &JoinMapBuildError{err: cloneMoErr(me)}
 	}
 	if _, pure := contextCancellationTreeKind(err); pure {

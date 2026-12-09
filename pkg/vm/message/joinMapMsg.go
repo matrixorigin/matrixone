@@ -681,7 +681,7 @@ func (jm *JoinMap) IsDeleted(row uint64) bool {
 	return jm.delRows != nil && jm.delRows.Contains(uint64(row))
 }
 
-func (jm *JoinMap) FreeMemory() {
+func (jm *JoinMap) FreeMemory() error {
 	defer jm.memoryReleaseOnce.Do(func() {
 		if jm.memoryRelease != nil {
 			jm.memoryRelease()
@@ -693,7 +693,7 @@ func (jm *JoinMap) FreeMemory() {
 	jm.spillPayload = SpillBuildPayload{}
 	jm.spillPayloadTaken = true
 	jm.spillMu.Unlock()
-	_ = payload.Close()
+	closeErr := payload.Close()
 	jm.sels.Free(jm.mpool)
 	// The join map owns delRows, which the hash builder handed over.
 	jm.delRows.Free()
@@ -721,6 +721,7 @@ func (jm *JoinMap) FreeMemory() {
 	mpool.FreeSlice(jm.mpool, jm.batchRowEnds)
 	jm.batchRowEnds = nil
 	jm.valid = false
+	return closeErr
 }
 
 func (jm *JoinMap) Free() {
