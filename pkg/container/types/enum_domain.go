@@ -78,6 +78,17 @@ func EncodeEnumMembers(members []string) (string, uint32, error) {
 // DecodeEnumMembers decodes a complete domain, including a legacy singleton
 // empty member. Generic physical ENUM types do not by themselves define a domain.
 func DecodeEnumMembers(payload string, encoding uint32) (EnumMembers, error) {
+	return parseEnumMembers(payload, encoding, true)
+}
+
+// ValidateEnumMembers checks the complete-domain contract. Framed domains do
+// not need member headers when a caller only needs validation.
+func ValidateEnumMembers(payload string, encoding uint32) error {
+	_, err := parseEnumMembers(payload, encoding, false)
+	return err
+}
+
+func parseEnumMembers(payload string, encoding uint32, collect bool) (EnumMembers, error) {
 	if err := ValidateEnumEncoding(encoding); err != nil {
 		return nil, err
 	}
@@ -105,7 +116,10 @@ func DecodeEnumMembers(payload string, encoding uint32) (EnumMembers, error) {
 	if count > uint64(len(rest)/2) {
 		return nil, moerr.NewInvalidInputNoCtx("truncated ENUM member definition")
 	}
-	members := make(EnumMembers, 0, int(count))
+	var members EnumMembers
+	if collect {
+		members = make(EnumMembers, 0, int(count))
+	}
 	for range int(count) {
 		length, tail, err := readEnumDomainSize(rest, ':', math.MaxUint32)
 		if err != nil {
@@ -114,7 +128,9 @@ func DecodeEnumMembers(payload string, encoding uint32) (EnumMembers, error) {
 		if length > uint64(len(tail)) {
 			return nil, moerr.NewInvalidInputNoCtx("truncated ENUM member value")
 		}
-		members = append(members, tail[:int(length)])
+		if collect {
+			members = append(members, tail[:int(length)])
+		}
 		rest = tail[int(length):]
 	}
 	if rest != "" {

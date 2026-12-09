@@ -853,6 +853,49 @@ func TestHashJoinSingleRejectsMultipleRows(t *testing.T) {
 	}
 }
 
+func TestHashJoinSingleDistinctChecksGroupBeforeOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last int32
+	}{
+		{"same value", 7},
+		{"second distinct value", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := types.T_int32.ToType()
+			join := newTestCase(t, []bool{false}, []types.Type{typ},
+				[]colexec.ResultPos{colexec.NewResultPos(0, 0)},
+				[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+			join.arg.JoinType = plan.Node_SINGLE
+			join.arg.RightTypes = []types.Type{typ, typ}
+			join.arg.SingleDistinctKey = 2
+			join.arg.NonEqCond = nil
+			join.barg.NeedBatches = join.arg.NeedBuildBatches()
+			built := makeInt32Batch(join.proc, []int32{1, 1, 1})
+			built.Vecs = append(built.Vecs, testutil.MakeInt32Vector([]int32{7, 7, tc.last}, nil, join.proc.Mp()))
+			resetHashBuildChildrenWithBatch(join.barg, built)
+			resetChildrenWithBatch(join.arg, makeInt32Batch(join.proc, []int32{1}))
+			defer join.proc.Free()
+			defer join.barg.Free(join.proc, false, nil)
+			defer join.arg.Free(join.proc, false, nil)
+
+			require.NoError(t, join.arg.Prepare(join.proc))
+			join.arg.ctr.outputRowLimit = 1
+			require.NoError(t, join.barg.Prepare(join.proc))
+			_, err := vm.Exec(join.barg, join.proc)
+			require.NoError(t, err)
+			got, err := vm.Exec(join.arg, join.proc)
+			if tc.last == 8 {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrSubqueryNo1Row))
+				require.Nil(t, got.Batch)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, got.Batch.RowCount())
+			}
+		})
+	}
+}
+
 func TestHashJoinSingleRejectsDuplicateMatchesAcrossWorkers(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	localMatches := new(bitmap.Bitmap)

@@ -209,10 +209,13 @@ func stringComparisonCollationWithConnection(args []*Expr, bindCtx *BindContext,
 		} else if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
 			source = &raw.Typ
 		}
-		candidate, ok := expressionStringCollationForComparison(expr, bindCtx, connection)
+		var candidate stringCollation
+		var ok bool
 		if isEnumPlanType(source) {
 			found = true
 			candidate, ok = stringCollation{identity: source.EnumCollation, rank: 2}, true
+		} else {
+			candidate, ok = expressionStringCollationForComparison(expr, bindCtx, connection)
 		}
 		if !ok {
 			return
