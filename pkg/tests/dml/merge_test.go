@@ -21,9 +21,10 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 )
@@ -82,8 +83,11 @@ func TestDataBranchMergeScopesDestinationBySourceKeys(t *testing.T) {
 		rows := func(dst string) [][]string {
 			return queryStringRows(t, ctx, db, "select region, id, v from "+dst+" order by region, id")
 		}
-		errMsg := execExpectError(t, ctx, db, "data branch merge src into origin")
-		require.Contains(t, errMsg, "conflict:")
+		_, err := db.ExecContext(ctx, "data branch merge src into origin")
+		var conflict *mysql.MySQLError
+		require.ErrorAs(t, err, &conflict)
+		require.Equal(t, moerr.ErrInternal, conflict.Number)
+		require.Contains(t, conflict.Message, "conflict:")
 		require.Equal(t, [][]string{
 			{"a", "1", "10"}, {"a", "2", "23"}, {"a", "3", "33"}, {"a", "4", "44"}, {"a", "7", "70"}, {"b", "2", "201"},
 		}, rows("origin"))
