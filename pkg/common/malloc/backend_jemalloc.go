@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !linux || !cgo
+//go:build mo_jemalloc
 
 package malloc
 
-func canTrimCAllocator() bool {
-	return false
-}
+// #cgo CFLAGS: -DMO_NATIVE_JEMALLOC
+import "C"
 
-func trimCAllocator() bool {
-	return false
-}
+// NativeBackend names the allocator behind CAllocator and SimpleCAllocator:
+// jemalloc's default arenas.
+const NativeBackend = "jemalloc"
