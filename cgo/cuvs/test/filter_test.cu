@@ -896,6 +896,38 @@ TEST(EvalFilterMembershipTest, Sorted64WideSpan) {
     ASSERT_EQ(pc, 3u);
 }
 
+// A paged bitmap membership over a narrow and a wide key span gives the same rows, with
+// predicates and deletes.
+TEST(EvalFilterMembershipTest, PagedBitmapNarrowAndWideSpan) {
+    for (int64_t step : {int64_t(7), int64_t(1) << 40}) {
+        const uint64_t nrows = 200;
+        FilterStore fs = make_store_i32_f32(nrows);
+        std::vector<int64_t> ids(nrows);
+        for (uint64_t i = 0; i < nrows; ++i) ids[i] = 1000 + step * static_cast<int64_t>(i);
+        std::vector<int64_t> keys = {ids[3], ids[31], ids[32], ids[64], ids[150], ids[199], 5};
+        void* pb = nullptr;
+        ASSERT_EQ(mo_pbitmap_create(&pb), MO_CBITMAP_OK);
+        ASSERT_EQ(mo_pbitmap_add_fixed(pb, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0),
+                  MO_CBITMAP_OK);
+        const mo_membership_t mem{pb, MO_MEMBERSHIP_PBITMAP};
+        std::vector<uint32_t> del((nrows + 31) / 32, 0xFFFFFFFFu);
+        del[150 / 32] &= ~(1u << (150 % 32));
+        uint64_t pc = 0;
+        auto mask = eval_filter_bitmap_cpu_fused(fs, parse_preds("[{\"col\":1,\"op\":\"!=\",\"val\":1}]"),
+                                                 0, nrows, &del, view_of(ids), mem, pc);
+        mo_pbitmap_free(pb);
+        uint64_t want_pc = 0;
+        for (uint64_t row = 0; row < nrows; ++row) {
+            const bool member = row == 3 || row == 31 || row == 32 || row == 64 || row == 150 || row == 199;
+            const bool want = member && (row % 5) != 1 && row != 150;
+            want_pc += want;
+            ASSERT_EQ(get_bit(mask, row), want ? 1u : 0u);
+        }
+        ASSERT_EQ(pc, want_pc);
+        ASSERT_EQ(want_pc, 4u);  // rows 3, 32, 64, 199 (31 has cat 1, 150 is deleted)
+    }
+}
+
 // A CRoaring membership over a narrow and a wide key span gives the same rows, with
 // predicates and deletes.
 TEST(EvalFilterMembershipTest, CroaringNarrowAndWideSpan) {
