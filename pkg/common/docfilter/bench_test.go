@@ -621,3 +621,90 @@ func BenchmarkNewForCVectorsDense(b *testing.B) {
 		f.Free()
 	}
 }
+
+// BenchmarkPagedBitmap compares the paged bitmap with cbitmap and CRoaring built from the
+// same keys: the build, and TestVector of a sorted block from a random offset and of
+// random keys across the span.
+func BenchmarkPagedBitmap(b *testing.B) {
+	mp := mpool.MustNewZero()
+	const probeRows = 8192
+	for _, n := range []int{1000000, 10000000, 20000000, 88000000} {
+		keyvec := makeInt64Vec(b, mp, n)
+		block := vector.NewVec(types.T_int64.ToType(), mp)
+		random := vector.NewVec(types.T_int64.ToType(), mp)
+		start := int64(n / 3)
+		for i := 0; i < probeRows; i++ {
+			_ = vector.AppendFixed(block, start+int64(i), false, mp)
+			_ = vector.AppendFixed(random, int64(uint64(i)*2654435761%uint64(2*n)), false, mp)
+		}
+		b.Run(fmt.Sprintf("build/paged/N=%d", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				p, err := NewPagedBitmap(nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := p.Add(keyvec); err != nil {
+					b.Fatal(err)
+				}
+				b.ReportMetric(float64(p.charged), "bytes")
+				p.Free()
+			}
+		})
+		b.Run(fmt.Sprintf("build/cbitmap/N=%d", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				f, err := NewForCVectors(context.Background(), []*vector.Vector{keyvec}, 0, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				f.Free()
+			}
+		})
+		b.Run(fmt.Sprintf("build/croaring/N=%d", n), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				out, err := BuildCRoaringBytes(keyvec)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.ReportMetric(float64(len(out)), "bytes")
+			}
+		})
+		p, err := NewPagedBitmap(nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := p.Add(keyvec); err != nil {
+			b.Fatal(err)
+		}
+		paged := p.membership()
+		p.Free()
+		cbm, err := NewCbitmapFilter(mustCbitmap(b, keyvec))
+		if err != nil {
+			b.Fatal(err)
+		}
+		crf, err := NewCRoaringFilter(must(BuildCRoaringBytes(keyvec)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, probe := range []struct {
+			name string
+			v    *vector.Vector
+		}{{"block", block}, {"random", random}} {
+			for _, f := range []struct {
+				name string
+				f    MembershipFilter
+			}{{"paged", paged}, {"cbitmap", cbm}, {"croaring", crf}} {
+				b.Run(fmt.Sprintf("test/%s/%s/N=%d", probe.name, f.name, n), func(b *testing.B) {
+					for i := 0; i < b.N; i++ {
+						f.f.TestVector(probe.v, nil)
+					}
+				})
+			}
+		}
+		paged.Free()
+		cbm.Free()
+		crf.Free()
+		keyvec.Free(mp)
+		block.Free(mp)
+		random.Free(mp)
+	}
+}
