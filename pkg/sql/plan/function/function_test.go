@@ -15,11 +15,13 @@
 package function
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/assert"
@@ -36,6 +38,86 @@ func TestGetFunctionByIdWithoutErrorRejectsInvalidOverload(t *testing.T) {
 	require.False(t, ok)
 	_, ok = GetFunctionByIdWithoutError((int64(PLUS) << 32) | int64(^uint32(0)))
 	require.False(t, ok)
+}
+
+func TestBitwiseAggregateCastOverloadRegistration(t *testing.T) {
+	ctx := context.Background()
+	args := []types.Type{types.T_float64.ToType(), types.T_int64.ToType()}
+
+	for _, reserved := range []int32{2, 3} {
+		id := EncodeOverloadID(CAST, reserved)
+		_, ok := GetFunctionByIdWithoutError(id)
+		require.False(t, ok)
+		_, err := GetFunctionById(ctx, id)
+		require.Error(t, err)
+		_, err = GetFunctionIsZonemappableById(ctx, id)
+		require.Error(t, err)
+		_, err = GetFunctionByNameWithOverload(ctx, "cast", args, reserved)
+		require.Error(t, err)
+	}
+
+	got, err := GetFunctionByNameWithOverload(ctx, "cast", args, BitwiseAggregateCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 4), got.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, got.GetEncodedOverloadID())
+	require.NoError(t, err)
+
+	ordinary, err := GetFunctionByName(ctx, "cast", args)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
+}
+
+func TestBitwiseAggregateCastNumericBoundaries(t *testing.T) {
+	decimal128 := types.T_decimal128.ToType()
+	decimal128.Scale = 20
+	belowHalf, err := types.ParseDecimal128("-0.49999999999999999999", decimal128.Width, decimal128.Scale)
+	require.NoError(t, err)
+	atHalf, err := types.ParseDecimal128("-0.50000000000000000000", decimal128.Width, decimal128.Scale)
+	require.NoError(t, err)
+
+	decimal256 := types.T_decimal256.ToType()
+	decimal256.Scale = 1
+	maxBits, err := types.ParseDecimal256("18446744073709551615.4", decimal256.Width, decimal256.Scale)
+	require.NoError(t, err)
+	overflow, err := types.ParseDecimal256("18446744073709551615.5", decimal256.Width, decimal256.Scale)
+	require.NoError(t, err)
+	negativeHalf, err := types.ParseDecimal256("-1.5", decimal256.Width, decimal256.Scale)
+	require.NoError(t, err)
+
+	int64Type := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name     string
+		input    FunctionTestInput
+		want     []int64
+		wantCode uint16
+	}{
+		{"float32 ties to even", NewFunctionTestInput(types.T_float32.ToType(), []float32{2.5, 3.5}, nil), []int64{2, 4}, 0},
+		{"float64 saturates", NewFunctionTestInput(types.T_float64.ToType(), []float64{math.Inf(-1), math.Inf(1)}, nil), []int64{math.MinInt64, math.MaxInt64}, 0},
+		{"float64 NaN rejected", NewFunctionTestInput(types.T_float64.ToType(), []float64{math.NaN()}, nil), nil, moerr.ErrInvalidInput},
+		{"decimal128 high scale", NewFunctionTestInput(decimal128, []types.Decimal128{belowHalf, atHalf}, nil), []int64{0, -1}, 0},
+		{"decimal256 preserves bits", NewFunctionTestInput(decimal256, []types.Decimal256{maxBits, negativeHalf}, nil), []int64{-1, -2}, 0},
+		{"decimal256 rounds past uint64", NewFunctionTestInput(decimal256, []types.Decimal256{overflow}, nil), nil, moerr.ErrOutOfRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			test := NewFunctionTestCase(proc, []FunctionTestInput{
+				tc.input, NewFunctionTestInput(int64Type, []int64{}, nil),
+			}, NewFunctionTestResult(int64Type, tc.wantCode != 0, tc.want, nil), newBitwiseAggregateCast)
+			defer test.Free()
+			require.NoError(t, test.result.PreExtendAndReset(test.fnLength))
+			result, err := test.DebugRun()
+			if tc.wantCode != 0 {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, tc.wantCode), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[int64](result))
+			require.Equal(t, len(tc.want), result.Length())
+			require.False(t, result.GetNulls().Any())
+		})
+	}
 }
 
 func Test_fixedTypeCastRule1(t *testing.T) {
