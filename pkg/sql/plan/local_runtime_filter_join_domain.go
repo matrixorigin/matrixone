@@ -110,11 +110,14 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	name := probe.TableDef.Cols[scanCol.ColPos].Name
 
 	// The planner's build-key estimate sizes the filter before the build runs.
+	// A build of more than JoinBuildDomainMaxPass as many rows as the probe
+	// has could not pass the runtime bound against the probe's NDV, which is
+	// at most its row count.
 	rows := n.Stats.HashmapStats.HashmapSize
 	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
 		rows = build.Stats.Outcnt
 	}
-	if !(rows > 0 && rows < 1_000_000_001) || rows > probe.Stats.Outcnt*.3 {
+	if !(rows > 0 && rows < 1_000_000_001) || rows > probe.Stats.Outcnt*JoinBuildDomainMaxPass {
 		return nil
 	}
 	probeNDV := float64(0)

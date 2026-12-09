@@ -128,8 +128,8 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 		{name: "build keys reach half of the probe NDV", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			q.Nodes[2].Stats.HashmapStats.HashmapSize = 50000
 		}},
-		{name: "build larger than the probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
-			q.Nodes[0].Stats.Outcnt = 3000
+		{name: "build more than half the probe's rows", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			q.Nodes[0].Stats.Outcnt = 1999
 		}},
 		{name: "shared probe", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			q.Nodes[2].Children[1] = 0
