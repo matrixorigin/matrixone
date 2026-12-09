@@ -10,7 +10,7 @@ jobs:
   fault:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == 'c5ed798db5d93e93d03aa0fc4324ef28e4608eb7'
+      github.run_attempt == 1 && github.event.before == '8e94e56782df218f5ea1b0ca1eb7d462a05dba03'
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -30,7 +30,7 @@ jobs:
       PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
       PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
       PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
-    runs-on: amd64-mo-shanghai-8c16g
+    runs-on: ubuntu-latest
     environment: ci
     timeout-minutes: 22
     steps:
