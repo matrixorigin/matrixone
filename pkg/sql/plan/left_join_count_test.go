@@ -108,7 +108,7 @@ func TestLeftJoinColumnCountRejections(t *testing.T) {
 		"source-nullable", "distinct", "starcount", "inner", "mixed", "grouped", "having",
 		"having-parent", "residual", "non-equality", "expression-key", "null-safe", "wrapped",
 		"left-argument", "empty-on", "shared-step", "limit", "lock", "non-plain", "unsafe-filter",
-		"malformed-edge", "for-update", "disabled",
+		"malformed-edge", "malformed-agg-edge", "malformed-project-edge", "for-update", "disabled",
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, root := leftJoinCountTestBuilder(t)
@@ -191,6 +191,10 @@ func TestLeftJoinColumnCountRejections(t *testing.T) {
 				right.FilterList = []*plan.Expr{pred}
 			case "malformed-edge":
 				join.Children[1] = int32(len(b.qry.Nodes) + 1)
+			case "malformed-agg-edge":
+				agg.Children[0] = int32(len(b.qry.Nodes) + 1)
+			case "malformed-project-edge":
+				b.qry.Nodes[root].Children[0] = int32(len(b.qry.Nodes) + 1)
 			case "for-update":
 				b.isForUpdate = true
 			case "disabled":

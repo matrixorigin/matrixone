@@ -24,51 +24,32 @@ import (
 // right column over a pure LEFT equijoin into COUNT(*) over the corresponding
 // INNER join. Null-extended rows contribute zero to the original COUNT, while
 // every matched row contributes one, so both forms have identical multiplicity.
-// The two mutations are published together only after the complete shape and
-// the canonical starcount overload have been validated.
+// The two mutations are published together only after the complete shape, the
+// canonical starcount overload, and single ownership have been validated. The
+// ownership walk runs after every shape check, so statements outside the narrow
+// COUNT shape never pay for the graph walk or its map allocation.
 func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.qry.Correlation != nil ||
 		(builder.optimizerHints != nil && builder.optimizerHints.aggPushDown != 0) ||
 		rootID < 0 || int(rootID) >= len(builder.qry.Nodes) {
 		return false
 	}
-	owners := make(map[int32]int)
-	var countOwners func(int32) bool
-	countOwners = func(id int32) bool {
-		if id < 0 || int(id) >= len(builder.qry.Nodes) || builder.qry.Nodes[id] == nil {
-			return false
+	nodeAt := func(id int32) *plan.Node {
+		if id < 0 || int(id) >= len(builder.qry.Nodes) {
+			return nil
 		}
-		owners[id]++
-		if owners[id] == 1 {
-			for _, child := range builder.qry.Nodes[id].Children {
-				if !countOwners(child) {
-					return false
-				}
-			}
-		}
-		return true
+		return builder.qry.Nodes[id]
 	}
-	if !countOwners(rootID) {
+	root := nodeAt(rootID)
+	if root == nil {
 		return false
 	}
-	skipped := false
-	for _, root := range builder.qry.Steps {
-		if root == rootID && !skipped {
-			skipped = true
-			continue
-		}
-		if !countOwners(root) {
-			return false
-		}
-	}
-
-	root := builder.qry.Nodes[rootID]
 	agg := root
 	if root.NodeType == plan.Node_PROJECT {
 		if !leftJoinCountPlainProject(root) {
 			return false
 		}
-		agg = builder.qry.Nodes[root.Children[0]]
+		agg = nodeAt(root.Children[0])
 	}
 	if agg == nil || agg.NodeType != plan.Node_AGG || len(agg.Children) != 1 ||
 		len(agg.BindingTags) != 2 || len(agg.GroupBy) != 0 || len(agg.GroupingFlag) != 0 ||
@@ -92,7 +73,7 @@ func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 		return false
 	}
 
-	join := builder.qry.Nodes[agg.Children[0]]
+	join := nodeAt(agg.Children[0])
 	if join == nil || join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_LEFT ||
 		join.IsRightJoin || len(join.Children) != 2 || len(join.BindingTags) != 0 ||
 		joinNodeHasLocalSemantics(join) || join.FilterIsBarrier || len(join.BlockFilterList) != 0 ||
@@ -100,13 +81,8 @@ func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 		builder.joinOwnsConstantDiagnostic(join) {
 		return false
 	}
-	left, right := builder.qry.Nodes[join.Children[0]], builder.qry.Nodes[join.Children[1]]
-	for _, node := range []*plan.Node{root, agg, join, left, right} {
-		if node == nil || owners[node.NodeId] != 1 {
-			return false
-		}
-	}
-	if !outerCountPlainScan(left) || !outerCountPlainScan(right) {
+	left, right := nodeAt(join.Children[0]), nodeAt(join.Children[1])
+	if left == nil || right == nil || !outerCountPlainScan(left) || !outerCountPlainScan(right) {
 		return false
 	}
 
@@ -136,6 +112,44 @@ func (builder *QueryBuilder) rewriteLeftJoinColumnCount(rootID int32) bool {
 		right.TableDef.Cols[arg.ColPos] == nil || !right.TableDef.Cols[arg.ColPos].Typ.NotNullable ||
 		types.T(countExpr.Typ.Id) != types.T_int64 || !countExpr.Typ.NotNullable {
 		return false
+	}
+
+	// Single ownership is the last shape-independent proof. The walk and its
+	// map are paid only by statements that already matched the narrow COUNT
+	// shape above; every unrelated SELECT exits before this point.
+	owners := make(map[int32]int)
+	var countOwners func(int32) bool
+	countOwners = func(id int32) bool {
+		if id < 0 || int(id) >= len(builder.qry.Nodes) || builder.qry.Nodes[id] == nil {
+			return false
+		}
+		owners[id]++
+		if owners[id] == 1 {
+			for _, child := range builder.qry.Nodes[id].Children {
+				if !countOwners(child) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if !countOwners(rootID) {
+		return false
+	}
+	skipped := false
+	for _, step := range builder.qry.Steps {
+		if step == rootID && !skipped {
+			skipped = true
+			continue
+		}
+		if !countOwners(step) {
+			return false
+		}
+	}
+	for _, node := range []*plan.Node{root, agg, join, left, right} {
+		if node == nil || owners[node.NodeId] != 1 {
+			return false
+		}
 	}
 
 	rewritten, err := BindFuncExprImplByPlanExpr(
