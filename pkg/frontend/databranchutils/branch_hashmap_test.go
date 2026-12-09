@@ -1398,7 +1398,7 @@ func TestBranchHashmapPopByVectorsStreamInMemory(t *testing.T) {
 		callbackCount int
 		removedByIdx  = map[int]int{}
 	)
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(idx int, key []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(idx int, key []byte, row []byte) error {
 		callbackCount++
 		removedByIdx[idx]++
 		require.NotEmpty(t, key)
@@ -1451,7 +1451,7 @@ func TestBranchHashmapTextKeyWithExplicitCharset(t *testing.T) {
 	require.Len(t, rows[0].Rows, 2)
 
 	var values []string
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{declaredKey}, true, func(idx int, key, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{declaredKey}, true, func(idx int, key, row []byte) error {
 		require.Zero(t, idx)
 		require.NotEmpty(t, key)
 		tuple, err := types.Unpack(row)
@@ -1493,7 +1493,7 @@ func TestBranchHashmapPopByVectorsStreamInMemoryCallbackError(t *testing.T) {
 	callbackErr := errors.New("callback failed")
 	callbackCount := 0
 	var deliveredValue string
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
 		callbackCount++
 		tuple, _, err := bh.DecodeRow(row)
 		require.NoError(t, err)
@@ -1543,7 +1543,7 @@ func TestBranchHashmapPopByVectorsStreamSpilled(t *testing.T) {
 	defer probe.Free(mp)
 
 	var callbackCount int
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, key []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, key []byte, row []byte) error {
 		callbackCount++
 		require.NotEmpty(t, key)
 		require.NotEmpty(t, row)
@@ -1557,6 +1557,79 @@ func TestBranchHashmapPopByVectorsStreamSpilled(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, after[0].Exists)
 	require.False(t, after[1].Exists)
+}
+
+func TestBranchHashmapSpillProbeCancelsBeforeUnmatchedRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// Put each row in the same spill bucket. The first match is followed
+	// by a spilled row that matches neither probe.
+	const shardCount = 4
+	var keys []int64
+	var shardID uint64
+	packer := types.NewPacker()
+	defer packer.Close()
+	for key := int64(1); key <= 256 && len(keys) < 4; key++ {
+		packer.Reset()
+		packer.EncodeInt64(key)
+		shard := hashKey(packer.GetBuf()) % shardCount
+		if len(keys) == 0 {
+			shardID = shard
+		}
+		if shard == shardID {
+			keys = append(keys, key)
+		}
+	}
+	require.Len(t, keys, 4)
+
+	spillRoot := t.TempDir()
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(newLimitedAllocator(80)),
+		WithBranchHashmapSpillRoot(spillRoot),
+		WithBranchHashmapShardCount(shardCount),
+		WithBranchHashmapSpillBucketCount(1),
+		WithBranchHashmapSpillSegmentMaxBytes(1),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	value := buildStringVector(t, mp, []string{"force one resident row so the first two rows spill to disk"})
+	defer value.Free(mp)
+	for _, key := range keys[:3] {
+		vec := buildInt64Vector(t, mp, []int64{key})
+		err := bh.PutByVectors([]*vector.Vector{vec, value}, []int{0})
+		vec.Free(mp)
+		require.NoError(t, err)
+	}
+	require.False(t, bh.CanProbeInMemory())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	probe := buildInt64Vector(t, mp, []int64{keys[0], keys[3]})
+	defer probe.Free(mp)
+	removed, err := bh.PopByVectorsStream(ctx, []*vector.Vector{probe}, false, func(index int, _ []byte, row []byte) error {
+		require.Equal(t, 0, index)
+		tuple, _, err := bh.DecodeRow(row)
+		require.NoError(t, err)
+		require.Equal(t, keys[0], tuple[0])
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, removed)
+
+	left := buildInt64Vector(t, mp, keys[:3])
+	defer left.Free(mp)
+	got, err := bh.GetByVectors([]*vector.Vector{left})
+	require.NoError(t, err)
+	require.False(t, got[0].Exists)
+	require.True(t, got[1].Exists)
+	require.True(t, got[2].Exists)
+	require.NoError(t, bh.Close())
+	entries, err := os.ReadDir(spillRoot)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestBranchHashmapPopByVectorsStreamSpilledCallbackError(t *testing.T) {
@@ -1591,7 +1664,7 @@ func TestBranchHashmapPopByVectorsStreamSpilledCallbackError(t *testing.T) {
 	callbackErr := errors.New("callback failed")
 	callbackCount := 0
 	var deliveredValue string
-	removed, err := bh.PopByVectorsStream([]*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
+	removed, err := bh.PopByVectorsStream(t.Context(), []*vector.Vector{probe}, true, func(_ int, _ []byte, row []byte) error {
 		callbackCount++
 		tuple, _, err := bh.DecodeRow(row)
 		require.NoError(t, err)
@@ -1919,7 +1992,6 @@ func TestBranchHashmapRehashSingleShard(t *testing.T) {
 
 func TestMemStoreRehash(t *testing.T) {
 	ms := newMemStore()
-	ms.init(8)
 
 	for i := 0; i < 8; i++ {
 		ms.insert(memEntry{
@@ -1934,6 +2006,75 @@ func TestMemStoreRehash(t *testing.T) {
 	require.Greater(t, len(ms.index), oldCap)
 	require.Equal(t, 8, ms.count)
 	require.Equal(t, 0, ms.tombstones)
+}
+
+func TestMemStoreReusesIndexAfterEviction(t *testing.T) {
+	ms := newMemStore()
+	limit := defaultMemIndexSize * 7 / 10
+	for i := range limit {
+		ms.insert(memEntry{hash: uint64(i + 1), keyLen: 1})
+	}
+	const evicted = defaultMemIndexSize / 8
+	for i := range evicted {
+		ms.removeEntry(int32(i))
+	}
+	var inserted int32
+	for i := range evicted {
+		inserted = ms.insert(memEntry{hash: uint64(limit + 1 + i), keyLen: 1})
+	}
+
+	require.Equal(t, defaultMemIndexSize, len(ms.index))
+	require.Zero(t, ms.tombstones)
+	require.Equal(t, inserted, ms.index[limit+evicted])
+	require.True(t, ms.entries[evicted].inUse)
+}
+
+func TestBranchHashmapSpillsWhenResidentMetadataExceedsBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	const budgetBytes = 8 * mpool.KB
+	allocator := newLimitedAllocator(budgetBytes)
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(allocator),
+		WithBranchHashmapShardCount(4),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	first := buildInt64Vector(t, mp, []int64{1})
+	defer first.Free(mp)
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{first}, []int{0}))
+	require.True(t, bh.CanProbeInMemory())
+	available, _ := allocator.Acquire(0)
+	require.Less(t, available, int64(budgetBytes)-memMetadataBytes(defaultMemIndexSize, 0))
+
+	keys := make([]int64, 160)
+	for i := range keys {
+		keys[i] = int64(i) + 2
+	}
+	changes := buildInt64Vector(t, mp, keys)
+	defer changes.Free(mp)
+	// The keys fit in the remaining payload space. The extra shard indexes
+	// exceed the shared budget, so some of the new keys must spill.
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{changes}, []int{0}))
+	require.False(t, bh.CanProbeInMemory())
+
+	keys = append([]int64{1}, keys...)
+	probe := buildInt64Vector(t, mp, keys)
+	defer probe.Free(mp)
+	results, err := bh.GetByVectors([]*vector.Vector{probe})
+	require.NoError(t, err)
+	for i, key := range keys {
+		require.True(t, results[i].Exists, "missing key %d", key)
+		tuple, _, err := bh.DecodeRow(results[i].Rows[0])
+		require.NoError(t, err)
+		require.Equal(t, key, tuple[0])
+	}
+	require.NoError(t, bh.Close())
+	available, _ = allocator.Acquire(0)
+	require.Equal(t, int64(budgetBytes), available)
 }
 
 func TestEncodeRowCoversManyTypes(t *testing.T) {
@@ -2634,6 +2775,24 @@ func (l *limitedAllocator) Allocate(size uint64, _ malloc.Hints) ([]byte, malloc
 	buf := make([]byte, int(size))
 	l.used += size
 	return buf, &limitedDeallocator{allocator: l, size: size}, nil
+}
+
+func (l *limitedAllocator) Acquire(size int64) (int64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	available := int64(l.limit - l.used)
+	if size > available {
+		return available, false
+	}
+	l.used += uint64(size)
+	return available - size, true
+}
+
+func (l *limitedAllocator) Release(size int64) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.used -= uint64(size)
+	return int64(l.limit - l.used)
 }
 
 type limitedDeallocator struct {

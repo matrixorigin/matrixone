@@ -1094,7 +1094,7 @@ func (h *closeTrackingBranchHashmap) PopByVectors(_ []*vector.Vector, _ bool) ([
 	return nil, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByVectorsStream(_ []*vector.Vector, _ bool, _ func(idx int, key []byte, row []byte) error) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByVectorsStream(_ context.Context, _ []*vector.Vector, _ bool, _ func(idx int, key []byte, row []byte) error) (int, error) {
 	return 0, nil
 }
 
