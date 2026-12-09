@@ -38,7 +38,7 @@ import (
 type windowFuncExprBinder interface {
 	BindExpr(tree.Expr, int32, bool) (*plan.Expr, error)
 	bindFuncExprImplByAstExpr(string, []tree.Expr, int32) (*plan.Expr, error)
-	bindPreparedNumericFuncExpr(string, []tree.Expr, int32) (*plan.Expr, error)
+	bindPreparedNumericFuncExpr(string, []tree.Expr, int32, bool) (*plan.Expr, error)
 	bindPreparedWindowFrameBound(tree.Expr, *plan.Type) (*plan.Expr, error)
 	bindYearPreparedWindowFrameBound(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
 	makeFrameConstValue(tree.Expr, *plan.Type) (*plan.Expr, error)
@@ -1474,7 +1474,7 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 	if isUda {
 		windowFunc, err = b.bindUdaCall(funcName, astExpr, depth)
 	} else {
-		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth)
+		windowFunc, err = b.bindPreparedNumericFuncExpr(funcName, windowArgs, depth, distinct)
 	}
 	if err != nil {
 		return nil, err

@@ -53,7 +53,7 @@ func (b *stubWindowBinder) bindFuncExprImplByAstExpr(name string, args []tree.Ex
 	return b.bindFuncExprFunc(name, args, depth)
 }
 
-func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.Expr, depth int32) (*planpb.Expr, error) {
+func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.Expr, depth int32, _ bool) (*planpb.Expr, error) {
 	return b.bindFuncExprImplByAstExpr(name, args, depth)
 }
 
