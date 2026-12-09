@@ -463,6 +463,7 @@ type QueryBuilder struct {
 	// grouping keys. Each alias keeps its original column identity through
 	// final column pruning without changing the executable plan format.
 	scalarReaggAliases             map[int32][]scalarReaggAlias
+	rangeScalarDedupCandidates     []int32
 	headingProvenanceByNode        map[int32]headingProvenanceMap
 	validationPrivilegeCarriers    []*plan.Node
 	validationPrivilegeCarrierKeys map[string]struct{}

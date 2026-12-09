@@ -847,7 +847,12 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				return 0, nil, moerr.NewNYI(builder.GetContext(),
 					"correlated scalar HAVING with non-equality input predicates cannot be safely decorrelated")
 			}
-			return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, subquery, nil)
+			id, result, err := builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, subquery, nil)
+			if err == nil && !guarded && subquery.Child == nil && len(ctx.whereFilters) == 0 &&
+				result.GetCol() != nil && len(builder.qry.Nodes[id].AggList) == 1 {
+				builder.rangeScalarDedupCandidates = append(builder.rangeScalarDedupCandidates, id)
+			}
+			return id, result, err
 		}
 		if rangePredicate && wrappedAggregate {
 			if len(correlatedHaving) > 0 {
