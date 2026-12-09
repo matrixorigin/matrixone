@@ -13,7 +13,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/weilu-runner-test' &&
-      github.event.before == '1fdd341b284a4a99cc545792327de16bc293d7f8'
+      github.event.before == '09a485fbb31ce36600d6ae9fecfc96e2fb35e47d'
     strategy:
       fail-fast: false
       matrix:
