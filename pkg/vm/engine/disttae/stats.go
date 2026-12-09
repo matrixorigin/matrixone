@@ -1370,25 +1370,21 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 	return nil
 }
 
-// patchStatsCache updates one published value while the caller owns gs.mu.
+// patchStatsCache applies a patch while the caller owns gs.mu.
 func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 	gs.observationMu.Lock()
 	defer gs.observationMu.Unlock()
 
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
-		// Create new stats if not exists
 		stats = plan2.NewStatsInfo()
-		gs.mu.statsInfoMap[key] = stats
-	}
-
-	// Optional row distributions belong to one analyzed generation. Do not
-	// mutate a published object held by lock-free planning readers.
-	if len(stats.ByteRangeMap) > 0 {
+	} else if len(stats.ByteRangeMap) > 0 || len(patch.ShuffleRangeMap) > 0 {
+		// A reader may still hold the old histogram after dropping the lock.
+		// Keep its generation intact and invalidate analyzed row distributions
+		// in the replacement, as for any patch on analyzed statistics.
 		source := *stats
 		source.ByteRangeMap = nil
 		stats = proto.Clone(&source).(*pb.StatsInfo)
-		gs.mu.statsInfoMap[key] = stats
 	}
 
 	// Apply table-level stats
@@ -1458,8 +1454,10 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 			result := make([]float64, len(update.Result))
 			copy(result, update.Result)
 			sr.Result = result
+			sr.StringResult = nil
 		}
 	}
+	gs.mu.statsInfoMap[key] = stats
 }
 
 // broadcastStats send the table stats key to gossip manager.
@@ -2320,7 +2318,7 @@ func collectTableStats(
 	var exactObjectNumber int64
 
 	// Phase 2: Sampled stats from ObjectMeta (requires IO)
-	var sampledRowCount float64
+	var sampledRowCount int64
 	var sampledObjectCount int64
 
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
@@ -2365,7 +2363,7 @@ func collectTableStats(
 		meta := objMeta.MustDataMeta()
 		sampledObjectCount++
 		objectRowCount := meta.BlockHeader().Rows()
-		sampledRowCount += float64(objectRowCount)
+		sampledRowCount += int64(objectRowCount)
 
 		if !init {
 			init = true
@@ -2522,6 +2520,7 @@ func collectTableStats(
 	//   would be semantically incorrect (different objects)
 	// - Keeping sampled Max/MinObjectRowCount maintains consistency with NDV extremes
 	info.TableRowCount = exactRowCount
+	info.SampledRowCount = sampledRowCount
 	info.BlockNumber = exactBlockNumber
 	info.AccurateObjectNumber = exactObjectNumber
 
@@ -2534,13 +2533,13 @@ func collectTableStats(
 		if r != nil {
 			r.SampleRatio = actualSamplingRatio
 			if sampledRowCount > 0 {
-				r.BlockSpanRatio /= sampledRowCount
+				r.BlockSpanRatio /= float64(sampledRowCount)
 			}
 		}
 	}
 	// ===== Scale column-level stats if sampling =====
 	if isSampling && sampledRowCount > 0 {
-		rowScaleFactor := exactRowCount / sampledRowCount
+		rowScaleFactor := exactRowCount / float64(sampledRowCount)
 
 		for i := range info.ColumnSize {
 			info.ColumnSize[i] = int64(float64(info.ColumnSize[i]) * rowScaleFactor)
