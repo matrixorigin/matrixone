@@ -14969,7 +14969,18 @@ func TestTNCatalogEventSource(t *testing.T) {
 		TxnManager: tae.TxnMgr,
 	}
 
-	require.Nil(t, source.GetMergeSettingsBatchFn()) // no mo_merge_settings table
+	read := source.GetMergeSettingsBatchFn()
+	bat, free, _, err := read(ctx)
+	require.NoError(t, err)
+	require.Nil(t, bat) // no mo_merge_settings table
+	require.Nil(t, free)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	bat, free, _, err = read(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, bat)
+	require.Nil(t, free)
 
 	txn, err := tae.StartTxn(nil)
 	assert.NoError(t, err)
@@ -14983,9 +14994,12 @@ func TestTNCatalogEventSource(t *testing.T) {
 	rel.Append(ctx, initData)
 	assert.NoError(t, txn.Commit(ctx))
 
-	bat, free := source.GetMergeSettingsBatchFn()()
+	bat, free, _, err = read(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, free)
 	defer free()
 	require.NotNil(t, bat)
+	require.Equal(t, 1, bat.RowCount())
 
 }
 

@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -751,10 +750,8 @@ func (c *SCatalog) SetMergeNotifier(scheduler catalog.MergeNotifierOnCatalog) {
 	c.mergeSched = scheduler
 }
 
-func (c *SCatalog) GetMergeSettingsBatchFn() func() (*batch.Batch, func()) {
-	return func() (*batch.Batch, func()) {
-		return nil, func() {}
-	}
+func (c *SCatalog) GetMergeSettingsBatchFn() catalog.MergeSettingsReader {
+	return nil
 }
 
 type STable struct {

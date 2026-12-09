@@ -20,13 +20,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
-	"go.uber.org/zap"
 )
 
 func HybridScanByBlock(
@@ -62,6 +60,7 @@ func HybridScanByBlock(
 		err := tombstone.GetObjectData().FillBlockTombstones(ctx, txn, blkID, &(*bat).Deletes, uint64(deleteStartOffset), mp)
 		if err != nil {
 			(*bat).Close()
+			*bat = nil
 			return err
 		}
 	}
@@ -70,6 +69,7 @@ func HybridScanByBlock(
 	err = txn.GetStore().FillInWorkspaceDeletes(id, &(*bat).Deletes, uint64(deleteStartOffset))
 	if err != nil {
 		(*bat).Close()
+		*bat = nil
 	}
 	return err
 }
@@ -244,36 +244,40 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 	return context.Cause(ctx)
 }
 
-func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *containers.Batch {
+// ReadMergeSettingsBatch transfers ownership only after the complete scan succeeds.
+func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) (bat *containers.Batch, err error) {
+	defer func() {
+		if err != nil && bat != nil {
+			bat.Close()
+			bat = nil
+		}
+	}()
 	schema := entry.GetLastestSchema(false)
 	it := entry.MakeDataVisibleObjectIt(readTxn)
 	defer it.Release()
 	colIdxes := make([]int, 0, len(schema.ColDefs))
 	for _, col := range schema.ColDefs {
-		if col.IsPhyAddr() {
-			continue
+		if !col.IsPhyAddr() {
+			colIdxes = append(colIdxes, col.Idx)
 		}
-		colIdxes = append(colIdxes, col.Idx)
 	}
-	var bat *containers.Batch
-	prevLen := 0
-	for it.Next() {
+	for ctx.Err() == nil && it.Next() {
 		obj := it.Item()
 		for blkOffset := range obj.BlockCnt() {
-			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.MergeAllocator)
-			if err != nil || bat == nil || bat.Length() == prevLen {
-				logutil.Error("ReadMergeSettingsBatch",
-					zap.String("event", "read settings empty"),
-					zap.String("obj", obj.ID().String()),
-					zap.Int("blkOffset", blkOffset),
-					zap.Error(err),
-				)
+			if err = context.Cause(ctx); err != nil {
+				return
+			}
+			blkID := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
+			if err = HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkID, common.MergeAllocator); err != nil {
+				return
 			}
 		}
+	}
+	if err = context.Cause(ctx); err != nil {
+		return
 	}
 	if bat != nil {
 		bat.Compact()
 	}
-	return bat
+	return
 }

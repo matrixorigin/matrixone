@@ -25,9 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -54,7 +52,7 @@ func (e *delayedCompletionExecutor) ExecuteFor(_ catalog.MergeTable, task mergeT
 }
 
 type dummyCatalogSource struct {
-	settingsFn func() (*batch.Batch, func())
+	settingsFn catalog.MergeSettingsReader
 	initTables []catalog.MergeTable
 }
 
@@ -70,32 +68,7 @@ func (c *dummyCatalogSource) InitSource() iter.Seq[catalog.MergeTable] {
 
 func (c *dummyCatalogSource) SetMergeNotifier(catalog.MergeNotifierOnCatalog) {}
 
-var oneGoodOneBad = func() (*batch.Batch, func()) {
-	bat := batch.New([]string{"account_id", "tid", "version", "settings"})
-	// first row with bad settings leading to parse error
-	bat.Vecs[0] = vector.NewVec(types.T_uint32.ToType())
-	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, common.MergeAllocator)
-	bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
-	vector.AppendFixed[uint64](bat.Vecs[1], 1000, false, common.MergeAllocator)
-	bat.Vecs[2] = vector.NewVec(types.T_uint32.ToType())
-	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, common.MergeAllocator)
-	bat.Vecs[3] = vector.NewVec(types.T_json.ToType())
-	json, _ := types.ParseStringToByteJson(`{"bad_settings": 100}`)
-	vector.AppendByteJson(bat.Vecs[3], json, false, common.MergeAllocator)
-
-	// second row with good default settings
-	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, common.MergeAllocator)
-	vector.AppendFixed[uint64](bat.Vecs[1], 1001, false, common.MergeAllocator)
-	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, common.MergeAllocator)
-	json, _ = types.ParseStringToByteJson(DefaultMergeSettings.String())
-	vector.AppendByteJson(bat.Vecs[3], json, false, common.MergeAllocator)
-
-	bat.SetRowCount(2)
-
-	return bat, func() { bat.Clean(common.MergeAllocator) }
-}
-
-func (c *dummyCatalogSource) GetMergeSettingsBatchFn() func() (*batch.Batch, func()) {
+func (c *dummyCatalogSource) GetMergeSettingsBatchFn() catalog.MergeSettingsReader {
 	return c.settingsFn
 }
 
@@ -182,7 +155,6 @@ func TestScheduler(t *testing.T) {
 	}
 
 	dummySource := &dummyCatalogSource{
-		settingsFn: oneGoodOneBad,
 		initTables: tables,
 	}
 
@@ -503,6 +475,16 @@ func TestQueryAndStopBoundedWhenIOQueueFull(t *testing.T) {
 	releaseIO()
 }
 
+type observedVacuumTable struct {
+	catalog.MergeTable
+	scanned atomic.Bool
+}
+
+func (t *observedVacuumTable) IterTombstoneItem() iter.Seq[catalog.MergeTombstoneItem] {
+	t.scanned.Store(true)
+	return t.MergeTable.IterTombstoneItem()
+}
+
 func TestStoppedGenerationIOCannotCrossRestart(t *testing.T) {
 	source := &dummyCatalogSource{}
 	sched := NewMergeScheduler(
@@ -531,15 +513,11 @@ func TestStoppedGenerationIOCannotCrossRestart(t *testing.T) {
 	// Simulate the exact race where an old callback passed its stop check and
 	// completes the send only after Stop returned and a new generation started.
 	// Its message stays on the stopped generation's private queue.
-	var staleIOProcessed atomic.Bool
+	db := catalog.MockDBEntryWithAccInfo(1, 1001)
+	table := &observedVacuumTable{MergeTable: catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))}
 	stoppedGeneration.ioChan <- &MMsg{
-		Kind: MMsgKindConfigBootstrap,
-		Value: MMsgConfigBootstrap{
-			ReadSettingsBatch: func() (*batch.Batch, func()) {
-				staleIOProcessed.Store(true)
-				return nil, func() {}
-			},
-		},
+		Kind:       MMsgKindVacuumCheck,
+		Value:      MMsgVacuumCheck{Table: table, opts: DefaultVacuumOpts},
 		generation: stoppedGeneration,
 	}
 
@@ -552,7 +530,7 @@ func TestStoppedGenerationIOCannotCrossRestart(t *testing.T) {
 	_, err := sched.Query(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, staleAnswer)
-	require.Never(t, staleIOProcessed.Load, 50*time.Millisecond, time.Millisecond)
+	require.Never(t, table.scanned.Load, 50*time.Millisecond, time.Millisecond)
 	require.Empty(t, currentGeneration.ioChan)
 }
 

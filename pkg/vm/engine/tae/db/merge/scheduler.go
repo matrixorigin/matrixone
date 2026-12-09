@@ -27,7 +27,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -44,7 +43,9 @@ const (
 	manualMergeRetryWindow    = time.Minute
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
-	manualMergeRetryGrace = 5 * time.Second
+	manualMergeRetryGrace    = 5 * time.Second
+	mergeSettingsReadTimeout = 30 * time.Second
+	mergeSettingsRetryDelay  = 5 * time.Second
 )
 
 var ErrMergeSchedulerStopped = moerr.NewInternalErrorNoCtx("merge scheduler stopped")
@@ -62,8 +63,9 @@ type mergeTask struct {
 }
 
 type mergeSchedulerGeneration struct {
-	stopCh chan struct{}
-	ioChan chan *MMsg
+	stopCh         chan struct{}
+	ioChan         chan *MMsg
+	cancelSettings context.CancelFunc
 }
 
 func newMergeSchedulerGeneration() *mergeSchedulerGeneration {
@@ -100,8 +102,13 @@ type MergeScheduler struct {
 	// Owned by the main loop. Cleared only after scanning every table's queue.
 	mayHaveQueuedOneShots bool
 
-	msgChan      chan *MMsg
-	bootstrapMsg *MMsg
+	msgChan chan *MMsg
+
+	readSettings    catalog.MergeSettingsReader
+	settingsPending atomic.Bool
+	// Catalog MVCC waits can outlive cancellation. Across Stop/Start only
+	// one worker may hold this slot and still be inside a read.
+	settingsReaderSlot chan struct{}
 
 	// Object-change notifications are coalesced by table. Producers never wait
 	// for the scheduler while holding catalog locks. Pending state intentionally
@@ -156,13 +163,10 @@ func NewMergeScheduler(
 	for table := range cata.InitSource() {
 		sched.handleAddTable(table)
 	}
-	if fn := cata.GetMergeSettingsBatchFn(); fn != nil {
-		sched.bootstrapMsg = &MMsg{
-			Kind: MMsgKindConfigBootstrap,
-			Value: MMsgConfigBootstrap{
-				ReadSettingsBatch: fn,
-			},
-		}
+	sched.readSettings = cata.GetMergeSettingsBatchFn()
+	if sched.readSettings != nil {
+		sched.settingsPending.Store(true)
+		sched.settingsReaderSlot = make(chan struct{}, 1)
 	}
 
 	return sched
@@ -180,6 +184,9 @@ func (a *MergeScheduler) Stop() {
 		generation := a.generation.Load()
 		if generation != nil {
 			close(generation.stopCh)
+			if generation.cancelSettings != nil {
+				generation.cancelSettings()
+			}
 		}
 		<-a.stopRecv
 	}
@@ -207,12 +214,10 @@ func (a *MergeScheduler) Start() {
 				a.pq.Update(supp.todo, now)
 			}
 		}
-		if a.bootstrapMsg != nil {
-			generation.ioChan <- &MMsg{
-				Kind:       a.bootstrapMsg.Kind,
-				Value:      a.bootstrapMsg.Value,
-				generation: generation,
-			}
+		if a.settingsPending.Load() {
+			ctx, cancel := context.WithCancel(context.Background())
+			generation.cancelSettings = cancel
+			go a.loadInitialSettings(ctx, generation)
 		}
 		go a.handleMainLoop(generation)
 		go a.handleIOLoop(generation)
@@ -411,7 +416,8 @@ type MMsgVacuumCheck struct {
 }
 
 type MMsgConfigBootstrap struct {
-	ReadSettingsBatch func() (*batch.Batch, func())
+	Settings   map[uint64]*MMsgTaskTrigger
+	SnapshotTS types.TS
 }
 
 type MMsgConfig struct {
@@ -737,6 +743,10 @@ func (a *MergeScheduler) ResumeTable(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) SendTrigger(trigger *MMsgTaskTrigger) error {
+	// Expiring policy patches copy the table's base strategy when handled.
+	if !trigger.expire.IsZero() && a.settingsPending.Load() {
+		return moerr.NewInternalErrorNoCtx("merge settings are still loading")
+	}
 	a.msgChan <- &MMsg{
 		Kind:  MMsgKindTrigger,
 		Value: trigger,
@@ -902,42 +912,63 @@ func (a *MergeScheduler) ioVacuumCheck(
 	)
 }
 
-func (a *MergeScheduler) ioConfigBootstrap(
-	generation *mergeSchedulerGeneration,
-	msg MMsgConfigBootstrap,
-) {
-	bat, release := msg.ReadSettingsBatch()
-	if bat == nil {
-		logutil.Error(
-			"MergeExecutorEvent-NilBootstrapConfig",
-		)
+func (a *MergeScheduler) loadInitialSettings(ctx context.Context, generation *mergeSchedulerGeneration) {
+	defer generation.cancelSettings()
+	select {
+	case a.settingsReaderSlot <- struct{}{}:
+		defer func() { <-a.settingsReaderSlot }()
+	case <-ctx.Done():
 		return
 	}
-	defer release()
-	count := 0
-	DecodeMergeSettingsBatchAnd(bat, func(tid uint64, setting *MergeSettings) {
-		var trigger *MMsgTaskTrigger
-		var err error
-		if setting != nil {
-			trigger, err = setting.ToMMsgTaskTrigger()
-			if err != nil {
-				return
-			}
-		}
-		if !a.sendMsgForGeneration(generation, &MMsg{
-			Kind:  MMsgKindConfig,
-			Value: MMsgConfig{ID: tid, Trigger: trigger},
-		}) {
+
+	for ctx.Err() == nil {
+		snapshot, err := a.readSettingsSnapshot(ctx)
+		if ctx.Err() != nil {
 			return
 		}
-		count++
-	})
+		if err == nil {
+			a.sendMsgForGeneration(generation, &MMsg{Kind: MMsgKindConfigBootstrap, Value: snapshot})
+			return
+		}
+		logutil.Warn("MergeExecutorEvent-BootstrapConfig", zap.Error(err))
+		timer := a.clock.NewTimer(mergeSettingsRetryDelay)
+		select {
+		case <-timer.Chan():
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
+}
 
-	logutil.Info(
-		"MergeExecutorEvent-BootstrapConfig",
-		zap.Int("bat-rows", bat.RowCount()),
-		zap.Int("count", count),
-	)
+func (a *MergeScheduler) readSettingsSnapshot(ctx context.Context) (MMsgConfigBootstrap, error) {
+	ctx, cancel := context.WithTimeout(ctx, mergeSettingsReadTimeout)
+	defer cancel()
+	bat, release, ts, err := a.readSettings(ctx)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return MMsgConfigBootstrap{}, err
+	}
+	settings, err := decodeMergeSettingsSnapshot(ctx, bat)
+	if err != nil {
+		return MMsgConfigBootstrap{}, err
+	}
+	return MMsgConfigBootstrap{Settings: settings, SnapshotTS: ts}, context.Cause(ctx)
+}
+
+func (a *MergeScheduler) applySettingsSnapshot(snapshot MMsgConfigBootstrap) {
+	for id, supp := range a.supps {
+		// A concurrent runtime set or unset at or after the snapshot wins.
+		if !supp.lastConfigTS.IsEmpty() && !supp.lastConfigTS.LT(&snapshot.SnapshotTS) {
+			continue
+		}
+		supp.baseTrigger = snapshot.Settings[id]
+		supp.lastConfigTS = snapshot.SnapshotTS
+	}
+	a.settingsPending.Store(false)
+	logutil.Info("MergeExecutorEvent-BootstrapConfig", zap.Int("count", len(snapshot.Settings)))
 }
 
 func (a *MergeScheduler) handleIOLoop(generation *mergeSchedulerGeneration) {
@@ -962,8 +993,7 @@ func (a *MergeScheduler) handleIOLoop(generation *mergeSchedulerGeneration) {
 			switch msg.Kind {
 			case MMsgKindVacuumCheck:
 				a.ioVacuumCheck(generation, msg.Value.(MMsgVacuumCheck))
-			case MMsgKindConfigBootstrap:
-				a.ioConfigBootstrap(generation, msg.Value.(MMsgConfigBootstrap))
+
 			}
 		}
 	}
@@ -1003,16 +1033,25 @@ func (a *MergeScheduler) handleMainLoop(
 
 	vacuumCheckTicker := a.clock.NewTicker(time.Hour * 1)
 
-	a.fallbackSchedVacuumCheck(generation)
+	defer nextReadyAtTimer.Stop()
+	defer heartbeat.Stop()
+	defer vacuumCheckTicker.Stop()
+	fallbackStarted := false
 
 	for {
+		settingsPending := a.settingsPending.Load()
+		if !settingsPending && !fallbackStarted {
+			a.fallbackSchedVacuumCheck(generation)
+			fallbackStarted = true
+		}
+		canSchedule := !a.allPaused && !settingsPending
 		a.drainPendingObjectOps()
 
 		now := a.clock.Now()
 		nextReadyAt := never
 		memoryBlocked := false
 
-		if !a.allPaused {
+		if canSchedule {
 			// handle tasks in the priority queue
 			for a.pq.Len() > 0 {
 				if len(a.msgChan) > 50 {
@@ -1048,7 +1087,7 @@ func (a *MergeScheduler) handleMainLoop(
 		// even when the global memory guard (or PauseAll) prevents scheduling.
 		now = a.clock.Now()
 		nextRetryExpiry := a.pruneExpiredManualRetries(now)
-		if !a.allPaused {
+		if canSchedule {
 			// set the timer for the next task
 			if a.pq.Len() > 0 {
 				nextReadyAtTimer.Stop()
@@ -1078,7 +1117,6 @@ func (a *MergeScheduler) handleMainLoop(
 		select {
 		case <-generation.stopCh:
 			// stop the loop
-			heartbeat.Stop()
 			a.stopRecv <- struct{}{}
 			return
 		case <-nextReadyAt:
@@ -1087,7 +1125,9 @@ func (a *MergeScheduler) handleMainLoop(
 			a.rc.Refresh()
 		// continue the loop
 		case <-vacuumCheckTicker.Chan():
-			a.fallbackSchedVacuumCheck(generation)
+			if !settingsPending {
+				a.fallbackSchedVacuumCheck(generation)
+			}
 		case <-a.objectWake:
 			// Drain at the top of the next iteration, before scheduling table work.
 			continue
@@ -1128,6 +1168,8 @@ func (a *MergeScheduler) dispatchMsg(
 		a.handleTaskTrigger(generation, msg.Value.(*MMsgTaskTrigger))
 	case MMsgKindConfig:
 		a.handleConfig(msg.Value.(MMsgConfig))
+	case MMsgKindConfigBootstrap:
+		a.applySettingsSnapshot(msg.Value.(MMsgConfigBootstrap))
 	case MMsgKindTableChange:
 		tableChange := msg.Value.(MMsgTableChange)
 		if tableChange.Create {

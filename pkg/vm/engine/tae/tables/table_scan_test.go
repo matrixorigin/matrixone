@@ -20,12 +20,15 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
 
@@ -364,4 +367,94 @@ func TestTombstoneRangeScanSkipsCNSourceRemovedWithoutReplacement(t *testing.T) 
 	require.NoError(t, err)
 	require.Nil(t, bat)
 	require.Zero(t, sourceData.scans)
+}
+
+type settingsScanObject struct {
+	data.Object
+	batch   *containers.Batch
+	scanErr error
+	fillErr error
+	scans   int
+	fills   int
+}
+
+func (o *settingsScanObject) Scan(
+	_ context.Context, bat **containers.Batch, _ txnif.TxnReader,
+	_ any, _ uint16, _ []int, _ *mpool.MPool,
+) error {
+	o.scans++
+	if o.scans == 1 {
+		*bat = o.batch
+		return nil
+	}
+	return o.scanErr
+}
+
+func (o *settingsScanObject) FillBlockTombstones(
+	_ context.Context, _ txnif.TxnReader, _ *objectio.Blockid,
+	_ **nulls.Nulls, _ uint64, _ *mpool.MPool,
+) error {
+	o.fills++
+	if o.fills == 2 {
+		return o.fillErr
+	}
+	return nil
+}
+
+func TestReadMergeSettingsBatchOwnsPartialScan(t *testing.T) {
+	injected := errors.New("injected second-block read failure")
+	for _, tc := range []struct {
+		name    string
+		scanErr error
+		fillErr error
+	}{
+		{name: "complete"},
+		{name: "data scan failure", scanErr: injected},
+		{name: "tombstone scan failure", fillErr: injected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := catalog.MockCatalog(nil)
+			defer c.Close()
+			db, err := c.CreateDBEntry("db", "", "", nil)
+			require.NoError(t, err)
+			schema := catalog.MockSchema(1, 0)
+			table, err := db.CreateTableEntry(schema, nil, nil)
+			require.NoError(t, err)
+
+			partial := catalog.MockBatch(schema, 1)
+			defer partial.Close()
+			releases := 0
+			partial.DataRelease = func() { releases++ }
+			dataObject := &settingsScanObject{batch: partial, scanErr: tc.scanErr}
+			tombstone := &settingsScanObject{fillErr: tc.fillErr}
+			for _, obj := range []*settingsScanObject{dataObject, tombstone} {
+				id := objectio.NewObjectid()
+				stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+				require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 2))
+				require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
+				_, err = table.CreateCommittedObject(
+					types.BuildTS(1, 0), &objectio.CreateObjOpt{Stats: stats, IsTombstone: obj == tombstone},
+					func(*catalog.ObjectEntry) data.Object { return obj },
+				)
+				require.NoError(t, err)
+			}
+
+			txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(2, 0))
+			txn.Store = &txnbase.NoopTxnStore{}
+			bat, err := ReadMergeSettingsBatch(context.Background(), table, txn)
+			require.Equal(t, 2, dataObject.scans)
+			if tc.scanErr != nil || tc.fillErr != nil {
+				require.ErrorIs(t, err, injected)
+				require.Nil(t, bat)
+				require.Nil(t, partial.Vecs[0])
+			} else {
+				require.NoError(t, err)
+				require.Same(t, partial, bat)
+				require.Equal(t, 1, bat.Length())
+				require.Zero(t, releases)
+				bat.Close()
+			}
+			require.Equal(t, 1, releases)
+		})
+	}
 }

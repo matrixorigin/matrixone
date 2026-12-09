@@ -17,6 +17,7 @@ package merge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -42,6 +43,9 @@ const (
 var mergeSettingsDecoders = map[uint32]func(bs []byte) (*MergeSettings, error){
 	MergeSettingsVersion_Curr: func(bs []byte) (*MergeSettings, error) {
 		var settings MergeSettings
+		if len(bs) == 0 {
+			return nil, moerr.NewInternalErrorNoCtx("empty merge settings value")
+		}
 		byteJson := types.DecodeJson(bs)
 		normal, err := byteJson.MarshalJSON()
 		if err != nil {
@@ -190,24 +194,88 @@ type TNCatalogEventSource struct {
 	*txnbase.TxnManager
 }
 
-func (c *TNCatalogEventSource) GetMergeSettingsBatchFn() func() (*batch.Batch, func()) {
+func (c *TNCatalogEventSource) GetMergeSettingsBatchFn() catalog.MergeSettingsReader {
+	return c.readMergeSettingsBatch
+}
+
+func (c *TNCatalogEventSource) readMergeSettingsBatch(ctx context.Context) (
+	bat *batch.Batch, release func(), ts types.TS, err error,
+) {
+	if err = context.Cause(ctx); err != nil {
+		return
+	}
 	db, err := c.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	if err != nil {
-		return nil
+		return
 	}
-	txn := c.OpenOfflineTxn(types.BuildTS(time.Now().UTC().UnixNano(), 0))
+	ts = c.Now()
+	if maxCommitted := c.MaxCommittedTS.Load(); ts.LE(maxCommitted) {
+		ts = maxCommitted.Next()
+	}
+	txn := c.OpenOfflineTxn(ts)
+	defer func() {
+		if closeErr := txn.GetStore().Close(); closeErr != nil {
+			if release != nil {
+				release()
+				bat, release = nil, nil
+			}
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	entry, err := db.GetTableEntryByName(0, pkgcatalog.MO_MERGE_SETTINGS, txn)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		err = context.Cause(ctx)
+		return
+	}
 	if err != nil {
-		return nil
+		return
 	}
-	return func() (*batch.Batch, func()) {
-		bat := tables.ReadMergeSettingsBatch(context.Background(), entry, txn)
-		if bat == nil {
-			return nil, nil
-		}
-		cnBat := containers.ToCNBatch(bat)
-		return cnBat, func() {
-			bat.Close()
+	settings, err := tables.ReadMergeSettingsBatch(ctx, entry, txn)
+	if err != nil || settings == nil {
+		return
+	}
+	return containers.ToCNBatch(settings), settings.Close, ts, nil
+}
+
+func decodeMergeSettingsSnapshot(
+	ctx context.Context, bat *batch.Batch,
+) (map[uint64]*MMsgTaskTrigger, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	if bat == nil || bat.RowCount() == 0 {
+		return nil, nil
+	}
+	expected := [...]types.T{types.T_uint64, types.T_uint32, types.T_json}
+	for i, typ := range expected {
+		col := i + 1 // skip account ID
+		if col >= len(bat.Vecs) || bat.Vecs[col] == nil ||
+			bat.Vecs[col].GetType().Oid != typ || bat.Vecs[col].Length() != bat.RowCount() {
+			return nil, moerr.NewInternalErrorNoCtxf("invalid merge settings column %d", col)
 		}
 	}
+	tids, versions, values := bat.Vecs[1], bat.Vecs[2], bat.Vecs[3]
+	settings := make(map[uint64]*MMsgTaskTrigger, bat.RowCount())
+	for i := range bat.RowCount() {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		if tids.IsNull(uint64(i)) || versions.IsNull(uint64(i)) || values.IsNull(uint64(i)) {
+			return nil, moerr.NewInternalErrorNoCtxf("NULL merge settings at row %d", i)
+		}
+		tid := vector.GetFixedAtNoTypeCheck[uint64](tids, i)
+		if _, exists := settings[tid]; exists {
+			return nil, moerr.NewInternalErrorNoCtxf("duplicate merge settings for table %d", tid)
+		}
+		setting, err := DecodeMergeSettings(vector.GetFixedAtNoTypeCheck[uint32](versions, i), values.GetBytesAt(i))
+		if err != nil {
+			return nil, fmt.Errorf("merge settings for table %d: %w", tid, err)
+		}
+		trigger, err := setting.ToMMsgTaskTrigger()
+		if err != nil {
+			return nil, fmt.Errorf("merge settings for table %d: %w", tid, err)
+		}
+		settings[tid] = trigger
+	}
+	return settings, nil
 }

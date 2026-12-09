@@ -52,10 +52,14 @@ type MergeNotifierOnCatalog interface {
 	OnCreateTableRollback(table MergeTable)
 }
 
+// MergeSettingsReader opens a fresh snapshot on each call. A nil batch with no
+// error is a successful empty snapshot. The caller releases any returned batch.
+type MergeSettingsReader func(context.Context) (*batch.Batch, func(), types.TS, error)
+
 type CatalogEventSource interface {
 	InitSource() iter.Seq[MergeTable]
 	SetMergeNotifier(MergeNotifierOnCatalog)
-	GetMergeSettingsBatchFn() func() (*batch.Batch, func())
+	GetMergeSettingsBatchFn() MergeSettingsReader
 }
 
 type MergeDataItem interface {
