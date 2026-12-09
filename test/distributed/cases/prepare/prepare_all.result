@@ -769,4 +769,63 @@ select @prepared_param;
 10
 deallocate prepare prepared_set_literal;
 deallocate prepare prepared_set_param;
+drop table if exists prepared_signature_input;
+drop function if exists signature_first(int,int);
+drop function if exists signature_bad_select();
+drop function if exists signature_bad_expr();
+drop function if exists signature_literal();
+create table prepared_signature_input(k int);
+insert into prepared_signature_input values (3);
+prepare signature_exists from 'select cast(? as signed) as a, exists(select ? from prepared_signature_input where k=?), cast(? as signed) as b';
+set @a=17, @unused=20, @k=3, @b=29;
+execute signature_exists using @a,@unused,@k,@b;
+➤ a[-5,64,0]  ¦  exists (select ? from prepared_signature_input where k = ?)[-7,1,0]  ¦  b[-5,64,0]  𝄀
+17  ¦  1  ¦  29
+set @k=99;
+execute signature_exists using @a,@unused,@k,@b;
+➤ a[-5,64,0]  ¦  exists (select ? from prepared_signature_input where k = ?)[-7,1,0]  ¦  b[-5,64,0]  𝄀
+17  ¦  0  ¦  29
+alter table prepared_signature_input add column extra int;
+set @k=3;
+execute signature_exists using @a,@unused,@k,@b;
+➤ a[-5,64,0]  ¦  exists (select ? from prepared_signature_input where prepared_signature_input.k = ?)[-7,1,0]  ¦  b[-5,64,0]  𝄀
+17  ¦  1  ¦  29
+execute signature_exists using @a;
+invalid input: Incorrect arguments to EXECUTE
+deallocate prepare signature_exists;
+prepare signature_inline from select cast(? as signed) as a, exists(select ? from prepared_signature_input where k=?);
+execute signature_inline using @a,@unused,@k;
+➤ a[-5,64,0]  ¦  exists (select ? from prepared_signature_input where k = ?)[-7,1,0]  𝄀
+17  ¦  1
+deallocate prepare signature_inline;
+prepare signature_cte from 'with c as (select ? as v) select cast(? as signed) as v';
+execute signature_cte using @unused,@b;
+➤ v[-5,64,0]  𝄀
+29
+deallocate prepare signature_cte;
+create function signature_first(x int,y int) returns int language sql as '$1';
+prepare signature_udf from 'select signature_first(?,?)';
+execute signature_udf using @a,@unused;
+➤ signature_first(?, ?)[12,0,0]  𝄀
+17
+deallocate prepare signature_udf;
+drop function signature_first(int,int);
+create function signature_bad_select() returns int language sql as 'select ?';
+prepare signature_bad from 'select cast(? as signed), signature_bad_select()';
+invalid input: parameter markers are not allowed in SQL function bodies
+prepare signature_bad from 'select signature_bad_select()';
+invalid input: parameter markers are not allowed in SQL function bodies
+create function signature_bad_expr() returns int language sql as '? + 1';
+prepare signature_bad from 'select cast(? as signed), signature_bad_expr()';
+invalid input: parameter markers are not allowed in SQL function bodies
+create function signature_literal() returns varchar(1) language sql as '''?''';
+prepare signature_literal_stmt from 'select signature_literal(), cast(? as signed)';
+execute signature_literal_stmt using @a;
+➤ signature_literal()[12,-1,0]  ¦  cast(? as signed)[-5,64,0]  𝄀
+?  ¦  17
+deallocate prepare signature_literal_stmt;
+drop function signature_bad_select();
+drop function signature_bad_expr();
+drop function signature_literal();
+drop table prepared_signature_input;
 SET TIME_ZONE = "SYSTEM";

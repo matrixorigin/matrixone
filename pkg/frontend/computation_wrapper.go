@@ -702,8 +702,9 @@ func rebuildPreparePlan(
 		show.Admission = tree.ShowTablesUnadmitted
 	}
 	originPrepareStmt := &tree.PrepareStmt{
-		Name: tree.Identifier(prepareStmt.Name),
-		Stmt: innerStmt,
+		Name:       tree.Identifier(prepareStmt.Name),
+		Stmt:       innerStmt,
+		Parameters: prepareStmt.parameters,
 	}
 	var newPlan *plan2.Plan
 	compilerCtx := executionSes.GetTxnCompileCtx()

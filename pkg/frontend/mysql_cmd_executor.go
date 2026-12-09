@@ -1934,7 +1934,7 @@ func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *E
 	sqlMode := effectivePreparedSQLMode(owner, executionSes)
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql ||
 		statementSQLSource(st.Sql, sqlMode) == constant.CloudNoUserSql
-	rewritten, innerStmt, remapDb, err := prepareStringStatement(execCtx, owner, st.Sql, sqlMode)
+	rewritten, innerStmt, remapDb, paramCount, err := prepareStringStatement(execCtx, owner, st.Sql, sqlMode)
 	if err != nil {
 		return nil, err
 	}
@@ -1943,6 +1943,7 @@ func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *E
 	// authorization and planning see the same policy snapshot that is saved for
 	// later EXECUTE and schema-change rebuilds.
 	prepareNode := tree.NewPrepareStmt(st.Name, innerStmt)
+	prepareNode.Parameters = &tree.ParameterRange{First: 1, Count: paramCount}
 	defer prepareNode.Free()
 
 	previousRemapDb := execCtx.remapDb
@@ -1969,35 +1970,35 @@ func optionalRewritesEnabled(execCtx *ExecCtx, ses *Session) bool {
 	return ses.rewriteEnabled.Load()
 }
 
-func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode string) (string, tree.Statement, map[string]string, error) {
+func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode string) (string, tree.Statement, map[string]string, int, error) {
 	rewritten := sql
 	var err error
 	if execCtx.rewriteEnabled {
 		rewritten, err = rewriteSQLFromMaterializedPolicy(execCtx.reqCtx, execCtx.sqlOfStmt, sql, optionalRewritesEnabled(execCtx, ses))
 		if err != nil {
-			return sql, nil, nil, err
+			return sql, nil, nil, 0, err
 		}
 	}
 
 	v, err := ses.GetSessionSysVar("lower_case_table_names")
 	if err != nil {
-		return rewritten, nil, nil, err
+		return rewritten, nil, nil, 0, err
 	}
 
-	stmts, err := mysql.ParseWithSQLMode(
+	stmts, paramCount, err := mysql.ParseWithSQLModeAndParamCount(
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
 		sqlMode,
 	)
 	if err != nil {
-		return rewritten, nil, nil, err
+		return rewritten, nil, nil, 0, err
 	}
 	if len(stmts) != 1 {
 		for _, stmt := range stmts {
 			stmt.Free()
 		}
-		return rewritten, nil, nil, moerr.NewInvalidInput(execCtx.reqCtx,
+		return rewritten, nil, nil, 0, moerr.NewInvalidInput(execCtx.reqCtx,
 			"prepared statement must contain exactly one statement")
 	}
 
@@ -2005,20 +2006,20 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 	if execCtx.rewriteEnabled {
 		if err = addStatementRewriteHints(execCtx.reqCtx, stmts, rewritten, sqlMode, execCtx.input); err != nil {
 			stmts[0].Free()
-			return rewritten, nil, nil, err
+			return rewritten, nil, nil, 0, err
 		}
 		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, sqlMode)
 		if err != nil {
 			stmts[0].Free()
-			return rewritten, nil, nil, err
+			return rewritten, nil, nil, 0, err
 		}
 		if err = applyRemapDbByStatement(execCtx.reqCtx, stmts, remaps); err != nil {
 			stmts[0].Free()
-			return rewritten, nil, nil, err
+			return rewritten, nil, nil, 0, err
 		}
 		remapDb = remaps[0]
 	}
-	return rewritten, stmts[0], remapDb, nil
+	return rewritten, stmts[0], remapDb, paramCount, nil
 }
 
 // handlePrepareString
@@ -2133,6 +2134,9 @@ func createPrepareStmtInSession(
 		schedulingSQLMode:    sqlMode,
 		roleRules:            roleRules,
 		optionalRewrites:     optionalRewrites,
+	}
+	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
+		prepareStmt.parameters = parsed.Parameters
 	}
 	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
 		prepareStmt.userVariableTypes = append([]userVariableTypeDependency(nil), cw.userVarTypes...)

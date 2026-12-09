@@ -1116,6 +1116,26 @@ func TestRebuildPreparePlanUsesPreparedRootSQL(t *testing.T) {
 	require.Equal(t, "execute_db", ses.GetTxnCompileCtx().GetDatabase())
 }
 
+func TestRebuildPreparePlanRetainsUnusedParameters(t *testing.T) {
+	ses, prepared, _, execCtx := newPreparedExecuteEnvForSQL(t, 109,
+		"with c as (select ? as v) select ?")
+	defer prepared.Close()
+	prepared.parameters = &tree.ParameterRange{First: 1, Count: 2}
+
+	rebuilt, err := rebuildPreparePlan(execCtx, ses, prepared,
+		func(_ context.Context, _ FeSession, _ plan2.CompilerContext, stmt tree.Statement) (*plan2.Plan, error) {
+			return plan2.BuildPlan(plan2.NewEmptyCompilerContext(), stmt, false)
+		})
+	require.NoError(t, err)
+	prepare := rebuilt.GetDcl().GetPrepare()
+	require.Len(t, prepare.ParamTypes, 2)
+	filled, err := plan2.FillValuesOfParamsInPlan(context.Background(), prepare.Plan, []any{"unused", "selected"})
+	require.NoError(t, err)
+	query := filled.GetQuery()
+	root := query.Nodes[query.Steps[len(query.Steps)-1]]
+	require.Equal(t, "selected", root.ProjectList[0].GetLit().GetSval())
+}
+
 func TestRebuildPreparePlanUsesFreshCloneStatement(t *testing.T) {
 	ses, prepareStmt, _, execCtx := newPreparedExecuteEnv(t, 108)
 	defer prepareStmt.Close()

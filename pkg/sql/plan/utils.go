@@ -2754,7 +2754,33 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 }
 
 func ResetPreparePlan(ctx CompilerContext, preparePlan *Plan) ([]*plan.ObjectRef, []int32, error) {
-	return resetPreparePlan(ctx, preparePlan, nil)
+	return resetPreparePlan(ctx, preparePlan, nil, nil)
+}
+
+// setPrepareParameterOrder uses the signature of the parsed SQL rather than
+// the subset of parameter expressions left in the executable plan.
+func setPrepareParameterOrder(ctx context.Context, rule *GetParamRule, parameters *tree.ParameterRange) error {
+	if parameters == nil {
+		rule.SetParamOrder()
+		return nil
+	}
+	if parameters.Count < 0 || parameters.First < 1 || parameters.First > math.MaxInt32-parameters.Count {
+		return moerr.NewInternalError(ctx, "invalid prepared parameter range")
+	}
+	if parameters.Count > math.MaxUint16 {
+		return moerr.NewErrTooManyParameter(ctx)
+	}
+	end := parameters.First + parameters.Count
+	for pos := range rule.params {
+		if pos < parameters.First || pos >= end {
+			return moerr.NewInvalidInput(ctx, "parameter marker does not belong to the prepared statement")
+		}
+	}
+	for pos := parameters.First; pos < end; pos++ {
+		rule.params[pos] = 0
+	}
+	rule.SetParamOrder()
+	return nil
 }
 
 // NormalizePrepareParamRefs converts the parser's one-based parameter ordinals
@@ -2776,6 +2802,7 @@ func resetPreparePlan(
 	ctx CompilerContext,
 	preparePlan *Plan,
 	transientQuery *Query,
+	parameters *tree.ParameterRange,
 ) ([]*plan.ObjectRef, []int32, error) {
 	// dcl tcl is not support
 	var schemas []*plan.ObjectRef
@@ -2803,7 +2830,9 @@ func resetPreparePlan(
 			return nil, nil, err
 		}
 
-		getParamRule.SetParamOrder()
+		if err := setPrepareParameterOrder(ctx.GetContext(), getParamRule, parameters); err != nil {
+			return nil, nil, err
+		}
 		args := getParamRule.params
 		querySchemas, err := resolveIndexDependencies(getParamRule)
 		if err != nil {
@@ -2867,7 +2896,9 @@ func resetPreparePlan(
 				return nil, nil, err
 			}
 		}
-		getParamRule.SetParamOrder()
+		if err := setPrepareParameterOrder(ctx.GetContext(), getParamRule, parameters); err != nil {
+			return nil, nil, err
+		}
 		resetRule := NewResetParamOrderRule(getParamRule.params)
 		for _, item := range setVars.Items {
 			var err error
