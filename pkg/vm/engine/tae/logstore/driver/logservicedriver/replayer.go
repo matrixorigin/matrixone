@@ -410,7 +410,7 @@ func (r *replayer) Replay(
 		}
 
 		if readDone && r.waitMoreRecords() {
-			for err == nil || err != ErrAllRecordsRead {
+			for err == nil {
 				lastScheduled, err = r.tryScheduleApply(
 					ctx, applyC, lastScheduled, ReadState_InLoopDone,
 				)
@@ -453,7 +453,7 @@ func (r *replayer) Replay(
 		return
 	}
 
-	for err == nil || err != ErrAllRecordsRead {
+	for err == nil {
 		lastScheduled, err = r.tryScheduleApply(
 			ctx, applyC, lastScheduled, ReadState_AllDone,
 		)

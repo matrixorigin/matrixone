@@ -16,6 +16,7 @@ package logservicedriver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -461,6 +462,111 @@ func TestAppendSkipCmd5(t *testing.T) {
 	}
 
 	driver.Close()
+}
+
+func Test_ReplayerStopsAfterAppendSkipCmdError(t *testing.T) {
+	backend := newMockDriver(0, [][5]uint64{
+		{uint64(Cmd_Normal), 1, 1, 1, 0},
+		{uint64(Cmd_Normal), 2, 3, 3, 1},
+	}, 2)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	appendErr := errors.New("append skip command failed")
+	cancelErr := errors.New("replay cancelled during skip append")
+	var applied []uint64
+	var appendCalls int
+	var doneErr error
+	r := newReplayer(
+		mockHandleFactory(1, func(e *entry.Entry) { applied = append(applied, e.DSN) }),
+		backend,
+		2,
+		WithReplayerUnmarshalLogRecord(mockUnmarshalLogRecordFactor(backend)),
+		WithReplayerAppendSkipCmd(func(_ context.Context, pending map[uint64]uint64) error {
+			appendCalls++
+			assert.Equal(t, map[uint64]uint64{3: 2}, pending)
+			if appendCalls == 1 {
+				cancel(cancelErr)
+				return appendErr
+			}
+			// Bound the test even if the completion loop retries the error.
+			return ErrAllRecordsRead
+		}),
+		WithReplayerOnReplayDone(func(err error, _ DSNStats) { doneErr = err }),
+	)
+
+	require.ErrorIs(t, r.Replay(ctx), appendErr)
+	require.ErrorIs(t, doneErr, appendErr)
+	require.Equal(t, 1, appendCalls)
+	require.Equal(t, []uint64{1}, applied)
+}
+
+func Test_ReplayerWaitsForTailGap(t *testing.T) {
+	backend := newMockDriver(0, [][5]uint64{
+		{uint64(Cmd_Normal), 1, 1, 1, 0},
+		{uint64(Cmd_Normal), 2, 3, 3, 1},
+	}, 2)
+	wait := true
+	var applied []uint64
+	var scheduled []uint64
+	var skipCalls int
+	r := newReplayer(
+		mockHandleFactory(1, func(e *entry.Entry) { applied = append(applied, e.DSN) }),
+		backend,
+		2,
+		WithReplayerUnmarshalLogRecord(mockUnmarshalLogRecordFactor(backend)),
+		WithReplayerOnScheduled(func(_ uint64, record LogEntry) {
+			scheduled = append(scheduled, record.GetStartDSN())
+		}),
+		WithReplayerWaitMore(func() bool {
+			if len(backend.recordSpecs) == 2 {
+				assert.Equal(t, []uint64{1}, scheduled)
+				// The first no-progress read left DSN 3 pending. Supply the
+				// missing DSN when the reader polls the backend again.
+				backend.recordSpecs = append(backend.recordSpecs, [5]uint64{uint64(Cmd_Normal), 3, 2, 2, 1})
+			}
+			return wait
+		}),
+		WithReplayerOnUserLogEntry(func(_ uint64, record LogEntry) {
+			if record.GetStartDSN() == 2 {
+				wait = false
+			}
+		}),
+		WithReplayerAppendSkipCmd(func(context.Context, map[uint64]uint64) error {
+			skipCalls++
+			return nil
+		}),
+	)
+
+	require.NoError(t, r.Replay(t.Context()))
+	require.Equal(t, []uint64{1, 2, 3}, applied)
+	require.Equal(t, 0, skipCalls)
+}
+
+func Test_ReplayerPropagatesWaitingScheduleError(t *testing.T) {
+	backend := newMockDriver(0, [][5]uint64{
+		{uint64(Cmd_Normal), 1, 1, 1, 0},
+		{uint64(Cmd_Normal), 2, 2, 2, 1},
+		{uint64(Cmd_Normal), 3, 3, 3, 1},
+	}, 3)
+	var applied []uint64
+	var doneErr error
+	r := newReplayer(
+		mockHandleFactory(1, func(e *entry.Entry) { applied = append(applied, e.DSN) }),
+		backend,
+		3,
+		WithReplayerUnmarshalLogRecord(mockUnmarshalLogRecordFactor(backend)),
+		WithReplayerOnReplayDone(func(err error, _ DSNStats) { doneErr = err }),
+	)
+	r.waitMoreRecords = func() bool {
+		// Inject a cache lookup failure when continuous replay drains its
+		// pending records. DSN 2 still points to PSN 2 and DSN 3 stays pending.
+		r.replayedState.readCache.removeRecord(2)
+		return true
+	}
+
+	require.ErrorIs(t, r.Replay(t.Context()), ErrRecordNotFound)
+	require.ErrorIs(t, doneErr, ErrRecordNotFound)
+	require.Equal(t, []uint64{1}, applied)
 }
 
 // case 1: normal
