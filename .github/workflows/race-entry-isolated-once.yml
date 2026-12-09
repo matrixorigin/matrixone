@@ -9,7 +9,7 @@ jobs:
   preflight:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == '25f847a71a181e60c6ccc3cd9632c1c6f328162b'
+      github.run_attempt == 1 && github.event.before == 'f4d63454848aaef0990d0e17bd91684794b3743d'
     runs-on: amd64-mo-shanghai-8c16g
     environment: ci
     timeout-minutes: 5
@@ -61,7 +61,19 @@ jobs:
     with:
       ut_startup_probe: true
       cs_race_runner: ${{ needs.preflight.outputs.label }}
-    secrets: inherit
+    # The called startup-only job does not use these required legacy inputs.
+    # Never pass actual CI credentials into this isolated runner probe.
+    secrets:
+      S3ENDPOINT: unused-isolated-probe
+      S3REGION: unused-isolated-probe
+      S3BUCKET: unused-isolated-probe
+      S3APIKEY: unused-isolated-probe
+      S3APISECRET: unused-isolated-probe
+      EE_DB_ADDR: unused-isolated-probe
+      EE_DB_PORT: unused-isolated-probe
+      EE_DB_USER: unused-isolated-probe
+      EE_DB_PASSWORD: unused-isolated-probe
+      EE_DB_DB: unused-isolated-probe
   cleanup:
     needs: [preflight, race]
     if: ${{ always() && needs.preflight.result != 'skipped' }}
