@@ -371,7 +371,6 @@ func TestCorrelatedPaginationRejectsUnsafeShapes(t *testing.T) {
 		{"outer projection across aggregate", `select (select n.n_nationkey from tpch.region r where r.r_regionkey=n.n_regionkey having count(*)>=0 limit 1) from tpch.nation n`},
 		{"aggregate with disjunction", `select (select count(*) from tpch.region r where r.r_regionkey=n.n_regionkey or r.r_regionkey=n.n_nationkey limit 1) from tpch.nation n`},
 		{"narrowing cast", `select (select cast(r.r_regionkey as tinyint) from tpch.region r where r.r_regionkey=n.n_regionkey order by r.r_regionkey limit 1) from tpch.nation n`},
-		{"implicit narrowing after widening", `select (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_regionkey<=cast(n.n_nationkey as bigint) order by r.r_regionkey desc limit 1) from tpch.nation n`},
 		{"empty with dynamic offset", `select (select n.n_nationkey limit 0 offset @pagination_offset) from tpch.nation n`},
 		{"aggregate can overflow before join", `select n.n_nationkey, (select coalesce(sum(r.r_regionkey), 0) from tpch.region r where r.r_regionkey=n.n_regionkey limit 1) from tpch.nation n`},
 		{"prepared empty subquery keeps parameter metadata", `prepare p from 'select (select ? limit 0)'`},
@@ -386,6 +385,11 @@ func TestCorrelatedPaginationRejectsUnsafeShapes(t *testing.T) {
 			require.ErrorContains(t, err, "not yet implemented")
 		})
 	}
+}
+
+func TestCorrelatedPaginationAllowsWidenedOuterComparison(t *testing.T) {
+	_, err := runOneStmt(NewMockOptimizer(true), t, `select (select r.r_regionkey from tpch.region r where r.r_regionkey=n.n_regionkey and r.r_regionkey<=cast(n.n_nationkey as bigint) order by r.r_regionkey desc limit 1) from tpch.nation n`)
+	require.NoError(t, err)
 }
 
 // OFFSET must use the first window's unique row number for the second sort;

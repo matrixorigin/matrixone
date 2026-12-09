@@ -254,13 +254,9 @@ func (ctr *container) conditionResult(
 	return vec, end, nil
 }
 
-func conditionMatchAt(vec *vector.Vector, row int) (match, isNull bool) {
-	rs := vector.GenerateFunctionFixedTypeParameter[bool](vec)
-	idx := uint64(row)
-	if vec.IsConst() {
-		idx = 0
-	}
-	value, null := rs.GetValue(idx)
+// Callers construct the reader once per condition window; it allocates.
+func conditionMatchAt(values vector.FunctionParameterWrapper[bool], row int) (match, isNull bool) {
+	value, null := values.GetValue(uint64(row))
 	return !null && value, null
 }
 
@@ -328,8 +324,9 @@ func (ctr *container) scanProbeMatches(
 				return
 			}
 			stop := false
+			values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
 			for row := start; row < end; row++ {
-				match, null := conditionMatchAt(vec, row-start)
+				match, null := conditionMatchAt(values, row-start)
 				hasNull = hasNull || null
 				if !match {
 					continue
@@ -496,8 +493,9 @@ func (ctr *container) probe(
 							return evalErr
 						}
 						windowStart := ctr.condStart
+						values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
 						for ; row < windowEnd; row++ {
-							match, _ := conditionMatchAt(vec, row-windowStart)
+							match, _ := conditionMatchAt(values, row-windowStart)
 							if !match {
 								continue
 							}

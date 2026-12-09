@@ -50,6 +50,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExtraJoinConditionsRequireSingleInputKeys(t *testing.T) {
+	col := func(side int32) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side}}}
+	}
+	left, right := col(0), col(1)
+	mixed, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "+", []*plan.Expr{left, right})
+	require.NoError(t, err)
+	mixedPredicate, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{mixed, right})
+	require.NoError(t, err)
+	residual, keys := extraJoinConditions([]*plan.Expr{mixedPredicate})
+	require.Same(t, mixedPredicate, residual)
+	require.Empty(t, keys)
+
+	predicate, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{left, right})
+	require.NoError(t, err)
+	residual, keys = extraJoinConditions([]*plan.Expr{predicate})
+	require.Nil(t, residual)
+	require.Equal(t, []*plan.Expr{predicate}, keys)
+
+	residual, keys = extraJoinConditions([]*plan.Expr{predicate, mixedPredicate})
+	require.Same(t, mixedPredicate, residual)
+	require.Equal(t, []*plan.Expr{predicate}, keys)
+
+	reversed, err := plan2.BindFuncExprImplByPlanExpr(t.Context(), "=", []*plan.Expr{right, left})
+	require.NoError(t, err)
+	probe, build := constructJoinCondition(reversed, nil)
+	require.Same(t, left, probe)
+	require.Same(t, right, build)
+}
+
 func TestDupOperator(t *testing.T) {
 	dupOperator(
 		insert.NewPartitionInsert(

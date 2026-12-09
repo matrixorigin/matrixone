@@ -481,6 +481,108 @@ func TestLeftJoinOrFilterWithAndKeepsLeftJoin(t *testing.T) {
 	require.Len(t, cantPushdown, 1)
 }
 
+func TestQueryPublicationLeftJoinNullRejection(t *testing.T) {
+	for _, entry := range []string{"pushdown", "decorrelation"} {
+		t.Run(entry, func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				publication bool
+				partial     bool
+				wantJoin    plan.Node_JoinType
+			}{
+				{"publication with partial predicate", true, true, plan.Node_LEFT},
+				{"publication with total predicate", true, false, plan.Node_INNER},
+				{"ordinary join with partial predicate", false, true, plan.Node_INNER},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx, builder, leftCol, rightCol, _ := setupLeftJoinBase(t)
+					join := builder.qry.Nodes[2]
+
+					leftScan := builder.qry.Nodes[0]
+					scanTag := builder.genNewBindTag()
+					leftScan.BindingTags[0] = scanTag
+					for _, col := range leftScan.ProjectList {
+						col.GetCol().RelPos = scanTag
+					}
+					outputTag := leftCol.GetCol().RelPos
+					join.Children[0] = int32(len(builder.qry.Nodes))
+					builder.qry.Nodes = append(builder.qry.Nodes, &plan.Node{
+						NodeType: plan.Node_PROJECT, Children: []int32{0},
+						BindingTags: []int32{outputTag}, ProjectList: DeepCopyExprList(leftScan.ProjectList),
+					})
+					if tc.publication {
+						builder.queryPublicationBoundaries = map[int32]queryPublicationBoundary{outputTag: {total: true}}
+					}
+
+					value := rightCol
+					if tc.partial {
+						var err error
+						value, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "+", []*plan.Expr{rightCol, makePlan2Int64ConstExprWithType(1)})
+						require.NoError(t, err)
+					}
+					filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{value})
+					require.NoError(t, err)
+					require.Equal(t, !tc.partial, queryPublicationExprIsTotal(filter))
+
+					if entry == "pushdown" {
+						_, remaining := builder.pushdownFilters(2, []*plan.Expr{filter}, false)
+						if tc.wantJoin == plan.Node_LEFT {
+							require.Equal(t, []*plan.Expr{filter}, remaining)
+						}
+					} else {
+						outer := &plan.Expr{
+							Typ:  rightCol.Typ,
+							Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: builder.genNewBindTag(), Depth: 1}},
+						}
+						correlated, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*plan.Expr{rightCol, outer})
+						require.NoError(t, err)
+						join.Children[1] = int32(len(builder.qry.Nodes))
+						root := join.Children[1] + 1
+						builder.qry.Nodes = append(builder.qry.Nodes,
+							&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{1}, FilterList: []*plan.Expr{correlated}},
+							&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{2}, FilterList: []*plan.Expr{filter}},
+						)
+						_, pulled, err := builder.pullupCorrelatedPredicates(root, nil, plan.SubqueryRef_EXISTS, true, false, false, nil, -1, -1)
+						if tc.wantJoin == plan.Node_LEFT {
+							require.ErrorContains(t, err, "correlated predicate below a null-extending join")
+						} else {
+							require.NoError(t, err)
+							require.Equal(t, []*plan.Expr{correlated}, pulled)
+						}
+					}
+					require.Equal(t, tc.wantJoin, join.JoinType)
+				})
+			}
+		})
+	}
+}
+
+func TestJoinPushdownRetainsListJoinCondition(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	leftTag, rightTag := builder.genNewBindTag(), builder.genNewBindTag()
+	col := func(tag int32) *plan.Expr {
+		return &plan.Expr{Typ: Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
+	}
+	filter := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "in"},
+		Args: []*plan.Expr{col(leftTag), {Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+			col(rightTag), makePlan2Int64ConstExprWithType(1),
+		}}}}},
+	}}}
+	builder.qry.Nodes = []*plan.Node{
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{leftTag}, Stats: &plan.Stats{Outcnt: 10}},
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{rightTag}, Stats: &plan.Stats{Outcnt: 10}},
+		{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{0, 1}},
+	}
+
+	_, remaining := builder.pushdownFilters(2, []*plan.Expr{filter}, false)
+	require.Empty(t, remaining)
+	require.Equal(t, []*plan.Expr{filter}, builder.qry.Nodes[2].OnList)
+	require.Empty(t, builder.qry.Nodes[0].FilterList)
+	require.Empty(t, builder.qry.Nodes[1].FilterList)
+}
+
 func TestJoinOrderPushdownKeepsOuterScopeFilterAtJoin(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
