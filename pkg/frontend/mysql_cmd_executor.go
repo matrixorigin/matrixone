@@ -3238,9 +3238,9 @@ func createPrepareStmtInSession(
 		executionSes.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}
 
-	// The actual compiler context owns the policy of the SQL being prepared.
-	// Save it before binding (nested view/routine scopes restore themselves).
-	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(executionSes.GetTxnCompileCtx().GetContext())
+	// Capture the PREPARE request's policy before binding. The compiler uses
+	// this same request when installed above, but need not be initialized yet.
+	legacyRadixBinding := planfunction.LegacyPersistedRadixBinding(execCtx.reqCtx)
 	cloneSQL := preparedCloneSQL(saveStmt, executionSes.GetTxnCompileCtx().DefaultDatabase())
 	executionProc := owner.proc
 	if executionSes.IsBackgroundSession() {
