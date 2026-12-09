@@ -44,13 +44,17 @@ import (
 
 // CsvReader handles CSV and JSONLINE formats.
 type CsvReader struct {
-	param      *ExternalParam
-	plh        *ParseLineHandler
-	reader     io.ReadCloser
-	pending    jsonLinePending
-	parallel   *localCSVParallel
-	ignoreLine int
-	ignoreTag  int
+	param                  *ExternalParam
+	plh                    *ParseLineHandler
+	reader                 io.ReadCloser
+	pending                jsonLinePending
+	parallel               *localCSVParallel
+	jsonLine               *jsonLineParallel
+	jsonLineTestRangeSize  int64
+	observeJSONLineRead    func(context.Context, jsonLineReadEvent)
+	observeJSONLineConvert func(context.Context, jsonLineConvertEvent)
+	ignoreLine             int
+	ignoreTag              int
 }
 
 // NewCsvReader creates a CsvReader.
@@ -73,6 +77,9 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 	r.pending = jsonLinePending{}
 	r.param = param
 	r.ignoreLine = r.ignoreTag
+	if param.JSONLineReaders > 0 {
+		return r.openParallelJSONLine(param, proc)
+	}
 
 	// Open file and get io.ReadCloser (preserves offset read + decompression)
 	baseReader, err := readFile(param, proc)
@@ -112,6 +119,19 @@ func (r *CsvReader) ReadBatch(
 	_, span := trace.Start(ctx, "CsvReader.ReadBatch")
 	defer span.End()
 
+	if p := r.jsonLine; p != nil {
+		if p.cpu != nil {
+			fileFinished, err = p.readBatch(ctx, r, buf)
+		} else {
+			fileFinished, err = r.makeBatchRows(proc, buf)
+			p.success = fileFinished && err == nil
+		}
+		if err != nil {
+			_ = r.Close()
+		}
+		return fileFinished, err
+	}
+
 	if r.parallel != nil {
 		finished, admitted, err := r.parallel.readBatch(ctx, buf, proc)
 		if admitted || err != nil {
@@ -124,6 +144,11 @@ func (r *CsvReader) ReadBatch(
 }
 
 func (r *CsvReader) Close() error {
+	if r.jsonLine != nil {
+		r.jsonLine.close()
+		r.jsonLine = nil
+		r.reader = nil
+	}
 	if r.parallel != nil {
 		err := r.parallel.close()
 		r.parallel = nil
@@ -178,30 +203,26 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 		}
 
 		if finish {
-			closeErr := r.reader.Close()
-			if closeErr != nil {
-				logutil.Errorf("close file failed. err:%v", closeErr)
-				return false, closeErr
+			if param.Extern.Format == tree.JSONLINE {
+				err = r.jsonLineEOF(ctx)
+			} else {
+				err = r.reader.Close()
+				if err != nil {
+					logutil.Errorf("close file failed. err:%v", err)
+				}
+			}
+			if err != nil {
+				return false, err
 			}
 			r.reader = nil
 			r.plh = nil
 			fileFinished = true
-			if len(r.pending.data) != 0 && param.Extern.Format == tree.JSONLINE && !param.ErrorMode.Tolerate {
-				// A record still held over at end of file never completed:
-				// the file is truncated or the record is malformed. Fail
-				// instead of silently dropping it.
-				r.pending = jsonLinePending{}
-				return false, moerr.NewInvalidInput(proc.Ctx, "incomplete json record")
-			}
 			break
 		}
 
-		if r.ignoreLine > 0 {
-			if !param.Extern.Parallel || param.FileOffset[0] == 0 {
-				r.ignoreLine--
-				i--
-				continue
-			}
+		if r.skipInitialLine() {
+			i--
+			continue
 		}
 
 		for j := 0; j < len(row); j++ {
@@ -247,6 +268,15 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 			return false, err
 		}
 
+		if p := r.jsonLine; p != nil {
+			pos := p.input.start + csvReader.Pos()
+			var cut int64
+			if p.fences.cut(pos) {
+				cut = pos
+			}
+			p.publish(pos, cut)
+		}
+
 		if curBatchSize >= param.maxBatchSize {
 			break
 		}
@@ -254,6 +284,14 @@ func (r *CsvReader) makeBatchRows(proc *process.Process, bat *batch.Batch) (file
 
 	bat.SetRowCount(bat.Vecs[0].Length())
 	return fileFinished, nil
+}
+
+func (r *CsvReader) skipInitialLine() bool {
+	if r.ignoreLine <= 0 || (r.param.Extern.Parallel && r.param.FileOffset[0] != 0) {
+		return false
+	}
+	r.ignoreLine--
+	return true
 }
 
 // parseJSONLineFragment resolves a CSV field against the file's pending JSON.
