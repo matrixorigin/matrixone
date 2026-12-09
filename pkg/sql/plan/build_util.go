@@ -51,7 +51,7 @@ import (
 // Bounded catalog lock statements require point locks on the base table.
 // Unique index and catalog metadata locks use their usual scope.
 func (builder *QueryBuilder) requiresExactCatalogRows(database, table string) bool {
-	return (database == catalog.MO_CATALOG && (table == catalog.MOAccountTable || table == catalog.MO_PUBS) ||
+	return (database == catalog.MO_CATALOG && (table == catalog.MOAccountTable || table == catalog.MO_PUBS || table == catalog.MO_SUBS) ||
 		database == catalog.MOTaskDB && table == catalog.MO_QUERY_PUBLICATION_SOURCES) &&
 		defines.ExactCatalogRows(builder.compCtx.GetProcess().Ctx)
 }

@@ -5321,6 +5321,12 @@ var lockMoDatabase = func(c *Compile, dbName string, lockMode lock.LockMode) err
 	return lockCatalogRow(c, catalog.MO_DATABASE, []string{dbName}, lockMode)
 }
 
+// LockSubscriptionDatabaseName protects the target name of a subscription
+// during restore, including when the database does not exist yet.
+func LockSubscriptionDatabaseName(storage engine.Engine, proc *process.Process, database string) error {
+	return lockMoDatabase(&Compile{e: storage, proc: proc}, database, lock.LockMode_Exclusive)
+}
+
 var lockMoTable = func(c *Compile, dbName, tblName string, lockMode lock.LockMode) error {
 	return lockCatalogRow(c, catalog.MO_TABLES, []string{dbName, tblName}, lockMode)
 }

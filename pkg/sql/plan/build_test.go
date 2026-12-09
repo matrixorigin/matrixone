@@ -5575,6 +5575,7 @@ func TestExactAccountLockScope(t *testing.T) {
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
 	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_PUBS))
+	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_SUBS))
 	for _, mode := range []lockpb.LockMode{lockpb.LockMode_Shared, lockpb.LockMode_Exclusive} {
 		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MOAccountTable, mode))
 		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MO_PUBS, mode))

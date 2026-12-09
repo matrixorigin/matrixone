@@ -1,3 +1,4 @@
+drop snapshot if exists qp_table_restore_staging;
 drop snapshot if exists qp_table_restore_snap;
 drop snapshot if exists qp_table_restore_replaced;
 drop snapshot if exists qp_table_restore_before;
@@ -34,6 +35,20 @@ create database qp_table_sub from sys publication qp_table_restore_join;
 select * from qp_table_sub.qp_table_restore_join;
 ➤ order_id[4,32,0]  ¦  label[12,10,0]  𝄀
 1  ¦  old peer
+create table qp_table_restore.staging(id int primary key);
+insert into qp_table_restore.staging values (9);
+create snapshot qp_table_restore_staging for table qp_table_restore staging;
+drop table qp_table_restore.staging;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+➤ id[4,32,0]  𝄀
+9
+update qp_table_restore.staging set id = 8;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+➤ id[4,32,0]  𝄀
+9
+drop snapshot qp_table_restore_staging;
 create snapshot qp_table_restore_snap for table qp_table_restore orders;
 truncate table qp_table_restore.orders;
 insert into qp_table_restore.orders values (2,10);

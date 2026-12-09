@@ -83,13 +83,31 @@ type queryPublicationRestoreTarget struct {
 	db, table      string
 }
 
+type queryPublicationRestoreAlias struct {
+	meta      *plan.SubscriptionMeta
+	recipient string
+}
+
+type queryPublicationRestoreViewKey struct{}
+
+type queryPublicationRestoreViewSession struct {
+	FeSession
+	recipient *TenantInfo
+}
+
+func (s queryPublicationRestoreViewSession) GetTenantInfo() *TenantInfo {
+	return s.recipient
+}
+
 type queryPublicationRestore struct {
-	needed       map[queryPublicationRestoreSource]struct{}
-	recreated    map[queryPublicationRestoreTarget]uint64
-	publications []*pubsub.PubInfo
-	physicalPITR map[string][]*pubsub.PubInfo
-	table        *tableQueryPublicationRestore
-	ts           int64
+	needed              map[queryPublicationRestoreSource]struct{}
+	recreated           map[queryPublicationRestoreTarget]uint64
+	publications        []*pubsub.PubInfo
+	physicalPITR        map[string][]*pubsub.PubInfo
+	table               *tableQueryPublicationRestore
+	subscriptionAliases map[queryPublicationRestoreSource]queryPublicationRestoreAlias
+	replayedPublishers  map[queryPublicationRestoreSource]uint32
+	ts                  int64
 }
 
 func trackQueryPublicationRestore(ctx context.Context) context.Context {
@@ -101,6 +119,13 @@ func trackQueryPublicationRestore(ctx context.Context) context.Context {
 func queryPublicationRestoreState(ctx context.Context) *queryPublicationRestore {
 	state, _ := ctx.Value(queryPublicationRestoreKey{}).(*queryPublicationRestore)
 	return state
+}
+
+func (state *queryPublicationRestore) rememberSubscriptionAlias(account uint32, database string, alias queryPublicationRestoreAlias) {
+	if state.subscriptionAliases == nil {
+		state.subscriptionAliases = make(map[queryPublicationRestoreSource]queryPublicationRestoreAlias)
+	}
+	state.subscriptionAliases[queryPublicationRestoreSource{account: account, db: database}] = alias
 }
 
 // A single-account restore can replay QUERY grants after taking its publisher
@@ -349,7 +374,16 @@ func prepareTableQueryPublicationRestore(
 		return ctx, err
 	}
 	owner := defines.AttachAccountId(ctx, account)
-	publications, err := readCurrentTableQueryPublications(owner, bh, account, dbName)
+	txn := back.GetTxnOperator()
+	// Refresh after taking the lock so the directory includes registrations that
+	// committed while we waited. Derived SELECTs reuse this statement snapshot.
+	if meta := txn.Txn(); meta.IsPessimistic() && meta.IsRCIsolation() {
+		if err := txn.GetWorkspace().AdvanceSnapshot(owner, timestamp.Timestamp{}); err != nil {
+			return ctx, err
+		}
+	}
+	currentTS := txn.SnapshotTS()
+	publications, err := readCurrentTableQueryPublications(owner, bh, account, dbName, tableName)
 	if err != nil {
 		return ctx, err
 	}
@@ -358,7 +392,6 @@ func prepareTableQueryPublicationRestore(
 	}
 	tcc := InitTxnCompilerContext(dbName)
 	tcc.SetExecCtx(&ExecCtx{reqCtx: owner, ses: back.backSes})
-	currentTS := tcc.GetTxnHandler().GetTxn().SnapshotTS()
 	currentSnapshot := &plan.Snapshot{TS: &currentTS}
 	historicalSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
 	// Historical catalog reads can advance the RC transaction. Keep the
@@ -524,25 +557,75 @@ func hasTableQueryPublicationCatalog(ctx context.Context, bh BackgroundExec, ts 
 	return scope, nil
 }
 
-func readCurrentTableQueryPublications(ctx context.Context, bh BackgroundExec, account uint32, dbName string) ([]*pubsub.PubInfo, error) {
+func readCurrentTableQueryPublications(ctx context.Context, bh BackgroundExec, account uint32, dbName, tableName string) ([]*pubsub.PubInfo, error) {
 	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, 0)
 	if err != nil || !hasCatalog {
 		return nil, err
 	}
-	sql := strings.Replace(getAllPubInfoSql, "comment from mo_catalog.mo_pubs",
-		"comment, all_table, scope_kind, query_definition from mo_catalog.mo_pubs", 1)
-	sql += fmt.Sprintf(" where account_id = %d and database_name = %s and scope_kind = %d order by pub_name",
-		account, sqlquote.String(dbName), pubsub.PublicationScopeQuery)
-	system := defines.AttachAccountId(ctx, catalog.System_Account)
-	bh.ClearExecResultSet()
-	if err := bh.Exec(system, sql); err != nil {
-		return nil, err
+
+	back := unwrapBackgroundExec(bh).(*backExec)
+	handler := back.backSes.GetTxnHandler()
+	db, err := handler.GetStorage().Database(ctx, dbName, handler.GetTxn())
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return nil, nil
 	}
-	rows, err := getResultSet(system, bh)
 	if err != nil {
 		return nil, err
 	}
-	return extractPubInfosFromExecResult(system, rows)
+	if db.IsSubscription(ctx) || catalog.IsHiddenTable(tableName) || defines.IsTempTableName(tableName) {
+		return nil, nil
+	}
+	table, err := db.Relation(ctx, tableName, nil)
+	if tableQueryPublicationSourceUnavailable(err, dbName, tableName) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	def := table.GetTableDef(ctx)
+	if def == nil {
+		return nil, moerr.NewInternalError(ctx, "query publication source definition is unavailable")
+	}
+	if def.TableType != catalog.SystemOrdinaryRel || def.IsTemporary || catalog.IsSystemTable(def.TblId) {
+		return nil, nil
+	}
+	databaseID, err := strconv.ParseUint(db.GetDatabaseId(ctx), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+
+	// A regular background Exec advances the RC snapshot at each statement.
+	// The shared executor uses the same snapshot as the table lookup for both
+	// the reverse index and the corresponding publication rows.
+	reader := back.backSes.GetShareTxnBackgroundExec(ctx, false)
+	defer reader.Close()
+	return readTableQueryPublicationCandidates(ctx, reader, account, databaseID, plan2.QueryPublicationLogicalID(def))
+}
+
+func readTableQueryPublicationCandidates(ctx context.Context, reader BackgroundExec, account uint32, databaseID, logicalID uint64) ([]*pubsub.PubInfo, error) {
+	system := defines.WithExactCatalogRows(defines.AttachAccountId(ctx, catalog.System_Account))
+	candidates, err := getStringColsList(system, reader, pubsub.QueryPublicationSourceCandidatesSQL(account, databaseID, logicalID), 0)
+	if err != nil {
+		return nil, err
+	}
+	baseSQL := strings.Replace(getPubInfoSql, "comment from mo_catalog.mo_pubs",
+		"comment, all_table, scope_kind, query_definition from mo_catalog.mo_pubs", 1)
+	baseSQL = fmt.Sprintf(baseSQL, account)
+	var publications []*pubsub.PubInfo
+	for _, candidate := range candidates {
+		sql := baseSQL + fmt.Sprintf(" and pub_name = %s and database_id = %d and scope_kind = %d",
+			sqlquote.String(candidate[0]), databaseID, pubsub.PublicationScopeQuery)
+		rows, err := executeSQLInBackgroundSession(system, reader, sql)
+		if err != nil {
+			return nil, err
+		}
+		pubs, err := extractPubInfosFromExecResult(system, rows)
+		if err != nil {
+			return nil, err
+		}
+		publications = append(publications, pubs...)
+	}
+	return publications, nil
 }
 
 func readTableQueryPublicationAtRestoreTime(

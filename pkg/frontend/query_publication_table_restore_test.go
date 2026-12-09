@@ -348,7 +348,7 @@ func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing
 		txnHandler: &TxnHandler{storage: storage, txnOp: txn},
 	}}}
 	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, txn).Return(nil, io.ErrUnexpectedEOF)
-	current, err := readCurrentTableQueryPublications(t.Context(), back, 4, "src")
+	current, err := readCurrentTableQueryPublications(t.Context(), back, 4, "src", "orders")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Nil(t, current)
 
@@ -373,6 +373,110 @@ func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing
 	proven, err = proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, tableQueryPublicationDifferentColumns, ts.PhysicalTime)
 	require.NoError(t, err)
 	require.False(t, proven)
+}
+
+func TestTableQueryPublicationRestoreWithoutCurrentSource(t *testing.T) {
+	for _, tt := range []struct {
+		name, catalog string
+		dbErr, relErr error
+		wantErr       error
+	}{
+		{name: "legacy catalog", catalog: "legacy"},
+		{name: "incomplete catalog", catalog: "incomplete", wantErr: moerr.NewInvalidInput(context.Background(), "query publication catalog is incomplete")},
+		{name: "missing database", dbErr: moerr.GetOkExpectedEOB()},
+		{name: "missing table", relErr: moerr.NewNoSuchTableNoCtx("src", "orders")},
+		{name: "unrelated relation error", relErr: moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_tables"), wantErr: moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_tables")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			back := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+				txnHandler: &TxnHandler{storage: storage, txnOp: txn},
+			}}}
+			systemDB := mock_frontend.NewMockDatabase(ctrl)
+			pubs := mock_frontend.NewMockRelation(ctrl)
+			storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, txn).Return(systemDB, nil)
+			systemDB.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(pubs, nil)
+			var columns []*plan.ColDef
+			if tt.catalog != "legacy" {
+				columns = append(columns, &plan.ColDef{Name: "scope_kind"})
+			}
+			if tt.catalog == "" {
+				columns = append(columns, &plan.ColDef{Name: "query_definition"})
+				if tt.dbErr != nil {
+					storage.EXPECT().Database(gomock.Any(), "src", txn).Return(nil, tt.dbErr)
+				} else {
+					userDB := mock_frontend.NewMockDatabase(ctrl)
+					storage.EXPECT().Database(gomock.Any(), "src", txn).Return(userDB, nil)
+					userDB.EXPECT().IsSubscription(gomock.Any()).Return(false)
+					userDB.EXPECT().Relation(gomock.Any(), "orders", nil).Return(nil, tt.relErr)
+				}
+			}
+			pubs.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: columns})
+
+			got, err := readCurrentTableQueryPublications(t.Context(), back, 4, "src", "orders")
+			require.Empty(t, got)
+			if tt.wantErr != nil {
+				require.EqualError(t, err, tt.wantErr.Error())
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestTableQueryPublicationRestoreReadsOnlyIndexedDefinitions(t *testing.T) {
+	const (
+		sourceSQL = "select pub_name from mo_task.mo_query_publication_sources where account_id=4 and database_id=51 and logical_id=2 order by pub_name"
+		pubSQL    = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment, all_table, scope_kind, query_definition from mo_catalog.mo_pubs where account_id = 4"
+		joinSQL   = pubSQL + " and pub_name = 'joined' and database_id = 51 and scope_kind = 1"
+		staleSQL  = pubSQL + " and pub_name = 'stale' and database_id = 51 and scope_kind = 1"
+	)
+	definition, err := pubsub.EncodeQueryPublication(tableQueryPublicationRestoreFixture())
+	require.NoError(t, err)
+	makeExec := func(names ...string) *backgroundExecTest {
+		bh := &backgroundExecTest{}
+		bh.init()
+		var candidates [][]interface{}
+		for _, name := range names {
+			candidates = append(candidates, []interface{}{name})
+		}
+		bh.sql2result[sourceSQL] = newMrsForRestoreStringRows([]string{"pub_name"}, candidates)
+		return bh
+	}
+	t.Run("unpublished table does not load any definitions", func(t *testing.T) {
+		bh := makeExec()
+		pubs, err := readTableQueryPublicationCandidates(t.Context(), bh, 4, 51, 2)
+		require.NoError(t, err)
+		require.Empty(t, pubs)
+		require.Equal(t, []string{sourceSQL}, bh.executedSQLs)
+	})
+	t.Run("one JOIN plus a stale directory row", func(t *testing.T) {
+		bh := makeExec("joined", "stale")
+		row := []interface{}{
+			int64(4), "publisher", "joined", "src", uint64(51), "", "reader", "", nil,
+			uint64(2), uint64(0), "", int64(0), uint64(pubsub.PublicationScopeQuery), string(definition),
+		}
+		bh.sql2result[joinSQL] = newMrsForRestoreStringRows(make([]string, len(row)), [][]interface{}{row})
+		bh.sql2result[staleSQL] = newMrsForRestoreStringRows(nil, nil)
+		pubs, err := readTableQueryPublicationCandidates(t.Context(), bh, 4, 51, 2)
+		require.NoError(t, err)
+		require.Len(t, pubs, 1)
+		require.False(t, pubs[0].InvalidScope)
+		require.Equal(t, "joined", pubs[0].PubName)
+		require.Equal(t, string(definition), pubs[0].QueryDefinition)
+		require.Equal(t, []string{sourceSQL, joinSQL, staleSQL}, bh.executedSQLs)
+	})
+	for _, sql := range []string{sourceSQL, joinSQL} {
+		t.Run(sql, func(t *testing.T) {
+			bh := makeExec("joined")
+			bh.sql2err[sql] = io.ErrUnexpectedEOF
+			pubs, err := readTableQueryPublicationCandidates(t.Context(), bh, 4, 51, 2)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Empty(t, pubs)
+		})
+	}
 }
 
 type tableQueryPublicationHistoryTestExec struct {

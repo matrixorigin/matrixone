@@ -186,20 +186,70 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/version"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
 type engineNodesClusterClient struct {
 	details logpb.ClusterDetails
+}
+
+type databaseClassificationTestAllocator struct{ IDGenerator }
+
+func (databaseClassificationTestAllocator) AllocateID(context.Context) (uint64, error) {
+	return 42, nil
+}
+
+func TestDatabaseClassificationMatchesCatalogAfterCreate(t *testing.T) {
+	for _, tt := range []struct {
+		name, typ    string
+		subscription bool
+	}{
+		{name: "ordinary"},
+		{name: "subscription", typ: catalog.SystemDBTypeSubscription, subscription: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.WithValue(defines.AttachAccountId(t.Context(), 7), defines.DatTypKey{}, tt.typ)
+			e := &Engine{packerPool: fileservice.NewPool(1, types.NewPacker, (*types.Packer).Reset, (*types.Packer).Close)}
+			txn := newCatalogCreateTxnForTest(t)
+			defer cleanTxnWritesForTest(txn)
+			txn.idGen = databaseClassificationTestAllocator{}
+			txn.tnStores = []DNStore{catalogCreateTNStoreForTest()}
+			txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+
+			require.NoError(t, e.Create(ctx, "created_db", txn.op))
+			local, err := e.Database(ctx, "created_db", txn.op)
+			require.NoError(t, err)
+			require.Equal(t, tt.subscription, local.IsSubscription(ctx))
+
+			// Apply the actual catalog row produced above to the cache, as the
+			// committed row would be applied by the logtail consumer.
+			cachedCatalog := cache.NewCatalog()
+			cachedCatalog.UpdateDuration(types.TS{}, types.MaxTs())
+			e.catalog.Store(cachedCatalog)
+			require.Len(t, txn.writes, 1)
+			require.NoError(t, fillTsVecForSysTableQueryBatch(txn.writes[0].bat, types.TS{}, txn.proc.Mp()))
+			cachedCatalog.InsertDatabase(txn.writes[0].bat)
+			readerTxn := &Transaction{databaseOps: newDbOps()}
+			reader := newTxnOperatorForTestWithWorkspace(t, readerTxn)
+			readerTxn.op = reader
+			reader.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1}).AnyTimes()
+			persisted, err := e.Database(ctx, "created_db", reader)
+			require.NoError(t, err)
+			require.Equal(t, tt.subscription, persisted.IsSubscription(ctx))
+		})
+	}
 }
 
 func TestDatabaseTreatsTransactionLocalDropAsNotFound(t *testing.T) {

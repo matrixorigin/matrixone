@@ -610,11 +610,11 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			require.NoError(t, err)
 
 			tblInfo := &tableInfo{viewDef: string(viewDef), createSql: test.create}
-			parserSQLMode, err := viewParserSQLModeForRestore(tblInfo.viewDef)
+			_, parserSQLMode, err := viewCreationSettingsForRestore(tblInfo)
 			require.NoError(t, err)
 			require.Equal(t, test.wantMode, parserSQLMode)
 
-			stmts, err := parseViewCreateSQLForRestore(context.Background(), tblInfo, 1)
+			stmts, _, err := parseViewCreateSQLForRestore(context.Background(), tblInfo, 1)
 			require.NoError(t, err)
 			canonical := tree.StringWithOpts(stmts[0], dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifier())
 			require.Contains(t, strings.ToLower(canonical), test.want)
@@ -634,6 +634,58 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			require.NoError(t, executeViewCreateSQLForRestore(context.Background(), bh, tblInfo))
 			require.Equal(t, test.create, bh.currentSql)
 			require.Equal(t, test.wantMode, bh.parserSQLMode)
+		})
+	}
+}
+
+type restoreViewDatabaseTestExec struct {
+	*backgroundExecTest
+	compiler *TxnCompilerContext
+	actual   string
+}
+
+func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
+	b.compiler.SetExecCtx(&ExecCtx{reqCtx: ctx})
+	b.actual = b.compiler.DefaultDatabase()
+	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
+}
+
+func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
+	for _, tt := range []struct {
+		name, createSQL, viewDef, wantDatabase string
+	}{
+		{
+			name:         "qualified target with another historical default",
+			createSQL:    "create view target.v as select id from source",
+			viewDef:      `{"DefaultDatabase":"alias_r"}`,
+			wantDatabase: "alias_r",
+		},
+		{
+			name:         "unqualified target",
+			createSQL:    "create view v as select id from source",
+			viewDef:      `{"DefaultDatabase":"target"}`,
+			wantDatabase: "target",
+		},
+		{
+			name:         "legacy encoding omits default",
+			createSQL:    "create view v as select id from source",
+			viewDef:      `{"Stmt":"create view v as select id from source"}`,
+			wantDatabase: "target",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			view := &tableInfo{dbName: "target", tblName: "v", createSql: tt.createSQL, viewDef: tt.viewDef}
+			stmts, parserDatabase, err := parseViewCreateSQLForRestore(t.Context(), view, 0)
+			require.NoError(t, err)
+			defer freeStatements(stmts)
+			require.Equal(t, tt.wantDatabase, parserDatabase)
+
+			bh := &restoreViewDatabaseTestExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext(view.dbName)}
+			bh.init()
+			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, view))
+			require.Equal(t, tt.wantDatabase, bh.actual)
+			require.Equal(t, []string{tt.createSQL}, bh.executedSQLs)
+			require.Equal(t, "target", bh.compiler.GetDatabase())
 		})
 	}
 }

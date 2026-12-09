@@ -14,6 +14,7 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -710,7 +711,7 @@ func TestCollectRestoreViewDependenciesTreatsQueryPublicationAsLeaf(t *testing.T
 		return stmt
 	}
 	collect := func(sql string) ([]string, error) {
-		return CollectRestoreViewDependencies(ctx, parse(sql).(*tree.CreateView), ctx.snapshot)
+		return CollectRestoreViewDependencies(ctx, parse(sql).(*tree.CreateView), ctx.snapshot, nil)
 	}
 	dependencies, err := collect("create view local_db.restored as (select exposed_id + 1 from local_db.proxy_mid)")
 	require.NoError(t, err)
@@ -723,6 +724,37 @@ func TestCollectRestoreViewDependenciesTreatsQueryPublicationAsLeaf(t *testing.T
 		views = append(views, view)
 	}
 	require.ElementsMatch(t, []string{"proxy_mid", "proxy"}, views)
+
+	omitted := errors.New("restore omitted subscription")
+	checkOmitted := func(schema string) (*SubscriptionMeta, error) {
+		if schema == "sub" {
+			return nil, omitted
+		}
+		return nil, nil
+	}
+	for _, relation := range []string{"sub.export", "local_db.proxy_mid"} {
+		_, err := CollectRestoreViewDependencies(ctx, parse("create view local_db.restored as select * from "+relation).(*tree.CreateView), ctx.snapshot, checkOmitted)
+		require.ErrorIs(t, err, omitted)
+	}
+	_, err = CollectRestoreViewDependencies(ctx,
+		parse("create view local_db.restored as select * from local_db.missing").(*tree.CreateView), ctx.snapshot, checkOmitted)
+	require.ErrorContains(t, err, "missing")
+	require.NotErrorIs(t, err, omitted)
+
+	// The outer statement cannot see the alias rebuilt by the restore txn.
+	// Only its authorized public result definition is needed to sort this view.
+	retained := ctx.meta
+	ctx.meta = nil
+	restoreSubscription := func(schema string) (*SubscriptionMeta, error) {
+		if schema == "sub" {
+			return retained, nil
+		}
+		return nil, nil
+	}
+	_, err = CollectRestoreViewDependencies(ctx,
+		parse("create view local_db.restored as select exposed_id from sub.export").(*tree.CreateView), ctx.snapshot, restoreSubscription)
+	require.NoError(t, err)
+	ctx.meta = retained
 
 	_, err = collect("create view local_db.restored as select amount from sub.export")
 	require.ErrorContains(t, err, "amount")

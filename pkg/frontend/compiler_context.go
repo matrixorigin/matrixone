@@ -210,6 +210,11 @@ func (tcc *TxnCompilerContext) DefaultDatabase() string {
 	db := tcc.dbName
 	execCtx := tcc.execCtx
 	tcc.mu.Unlock()
+	if execCtx != nil && execCtx.reqCtx != nil {
+		if restoreDatabase, ok := execCtx.reqCtx.Value(restoreViewDefaultDatabaseKey{}).(string); ok {
+			return restoreDatabase
+		}
+	}
 	// remapdb: when the current database is a remap source, unqualified names
 	// (tables, views, ...) resolve against the destination. USE is deliberately
 	// NOT remapped, so the session's actual current database (database()) stays

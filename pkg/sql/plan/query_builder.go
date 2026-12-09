@@ -9809,7 +9809,17 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		}
 
 		var subMeta *SubscriptionMeta
-		subMeta, err = builder.subscriptionMetaForBinding(schema, snapshot)
+		inheritedRestoreSnapshot := snapshot != nil && snapshot == builder.viewDependencySnapshot &&
+			tbl.AtTsExpr == nil && tbl.IcebergRef == nil && !builder.isForUpdate
+		if inheritedRestoreSnapshot && builder.resolveRestoreViewSubscription != nil {
+			subMeta, err = builder.resolveRestoreViewSubscription(schema)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if subMeta == nil {
+			subMeta, err = builder.subscriptionMetaForBinding(schema, snapshot)
+		}
 		checkPublicDependency := builder.publishedViews != nil && builder.publishedViews.checkPublicDependency != nil
 		if checkPublicDependency && err != nil {
 			return 0, err
@@ -9826,8 +9836,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 			// Only the inherited restore snapshot can use the schema-only
 			// binding. A qualifier on a containing view supplies its own snapshot.
-			if snapshot != nil && snapshot == builder.viewDependencySnapshot &&
-				tbl.AtTsExpr == nil && tbl.IcebergRef == nil && !builder.isForUpdate {
+			if inheritedRestoreSnapshot {
 				return builder.bindQueryPublicationDependency(subMeta, ctx, table)
 			}
 			return builder.bindQueryPublication(subMeta, ctx, snapshot, table)

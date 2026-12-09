@@ -1449,17 +1449,13 @@ func restoreToDatabaseOrTableWithPitr(
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to create database: '%v'", pitrName, dbName))
 	if isSubDb {
 
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(ctx, sid, bh, pitrName, dbName, ts)
+		var replayable bool
+		replayable, err = canReplaySubscription(ctx, sid, bh, pitrName, dbName, ts, curAccount)
 		if err != nil {
 			return err
 		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, no publication", pitrName, dbName))
+		if !replayable {
+			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, publication unavailable to recipient", pitrName, dbName))
 			return
 		}
 

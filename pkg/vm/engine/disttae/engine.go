@@ -362,6 +362,7 @@ func (e *Engine) Create(ctx context.Context, name string, op client.TxnOperator)
 		op:           op,
 		databaseId:   databaseId,
 		databaseName: name,
+		databaseType: typ,
 	})
 	return nil
 }

@@ -2882,6 +2882,27 @@ func checkSubscriptionValidWithSource(ctx context.Context, ses FeSession, dbName
 	}
 
 	subInfo := subInfos[0]
+	if back, ok := ses.(*backSession); ok && back.GetRestore() && ctx.Value(queryPublicationRestoreViewKey{}) == true {
+		account, err := defines.GetAccountId(ctx)
+		if err != nil {
+			return nil, err
+		}
+		state := queryPublicationRestoreState(ctx)
+		alias := state.subscriptionAliases[queryPublicationRestoreSource{account: account, db: dbName}]
+		if expected := alias.meta; expected != nil &&
+			subInfo.SubAccountId == int32(account) && subInfo.SubName == expected.SubName &&
+			subInfo.PubAccountId == expected.AccountId && subInfo.PubAccountName == expected.AccountName &&
+			subInfo.PubName == expected.Name && subInfo.PubDbName == expected.DbName {
+			// This transaction holds the confirmed grant and can see the alias
+			// it just created. Still check the publication ACL and alias status,
+			// with the target principal, using the current restore transaction.
+			recipient := queryPublicationRestoreViewSession{
+				FeSession: ses,
+				recipient: &TenantInfo{Tenant: alias.recipient, TenantID: account},
+			}
+			return queryPublicationSubscriptionAtStatement(ctx, recipient, subInfo, bh, bh, source, viewBinding)
+		}
+	}
 	owner := upstreamUserSession(ses)
 	if owner == nil || !owner.GetFromRealUser() || defines.IsInternalExecutor(ctx) {
 		return queryPublicationSubscriptionAtStatement(ctx, ses, subInfo, bh, bh, source, viewBinding)

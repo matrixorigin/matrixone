@@ -1,0 +1,85 @@
+drop account if exists qp_restore_recipient;
+drop publication if exists qp_restore_revoked;
+drop publication if exists qp_restore_retained;
+drop database if exists qp_restore_publisher;
+create account qp_restore_recipient admin_name 'admin' identified by '111';
+create database qp_restore_publisher;
+create table qp_restore_publisher.orders(id int primary key);
+insert into qp_restore_publisher.orders values (7);
+create publication qp_restore_revoked database qp_restore_publisher query
+(select id from orders) account qp_restore_recipient;
+create publication qp_restore_retained database qp_restore_publisher query
+(select id from orders) account qp_restore_recipient;
+set global lower_case_table_names = 0;
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+0
+drop snapshot if exists qp_restore_recipient_point;
+create database qp_recovery_local;
+create table qp_recovery_local.t(id int primary key);
+insert into qp_recovery_local.t values (1);
+create database qp_recovery_revoked from sys publication qp_restore_revoked;
+create database qp_recovery_retained from sys publication qp_restore_retained;
+select id from qp_recovery_revoked.qp_restore_revoked;
+➤ id[4,32,0]  𝄀
+7
+select id from qp_recovery_retained.qp_restore_retained;
+➤ id[4,32,0]  𝄀
+7
+create table qp_recovery_local.qp_restore_revoked(id int primary key);
+insert into qp_recovery_local.qp_restore_revoked values (99);
+create table qp_recovery_local.qp_restore_retained(id int primary key);
+insert into qp_recovery_local.qp_restore_retained values (88);
+use qp_recovery_revoked;
+create view qp_recovery_local.Proxy as select id from qp_recovery_local.t;
+create view qp_recovery_local.proxy as select id from qp_restore_revoked;
+use qp_recovery_retained;
+create view qp_recovery_local.from_retained as select id from qp_restore_retained;
+use qp_recovery_local;
+create view from_revoked_chain as select id from proxy;
+create view use_good as select id from Proxy;
+select id from qp_recovery_local.proxy;
+➤ id[4,32,0]  𝄀
+7
+select id from qp_recovery_local.from_retained;
+➤ id[4,32,0]  𝄀
+7
+create snapshot qp_restore_recipient_point for account;
+drop database qp_recovery_retained;
+update qp_recovery_local.t set id = 2;
+alter publication qp_restore_revoked account drop qp_restore_recipient;
+restore account qp_restore_recipient{snapshot='qp_restore_recipient_point'};
+select id from qp_recovery_local.t;
+➤ id[4,32,0]  𝄀
+1
+select id from qp_recovery_retained.qp_restore_retained;
+➤ id[4,32,0]  𝄀
+7
+select id from qp_recovery_local.from_retained;
+➤ id[4,32,0]  𝄀
+7
+select id from qp_recovery_local.use_good;
+➤ id[4,32,0]  𝄀
+1
+select id from qp_recovery_local.qp_restore_retained;
+➤ id[4,32,0]  𝄀
+88
+show databases like 'qp_recovery_revoked';
+➤ Database[12,-1,0]
+show full tables from qp_recovery_local;
+➤ Tables_in_qp_recovery_local[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+Proxy  ¦  VIEW  𝄀
+from_retained  ¦  VIEW  𝄀
+qp_restore_retained  ¦  BASE TABLE  𝄀
+qp_restore_revoked  ¦  BASE TABLE  𝄀
+t  ¦  BASE TABLE  𝄀
+use_good  ¦  VIEW
+create database qp_recovery_revoked from sys publication qp_restore_revoked;
+internal error: the account qp_restore_recipient is not allowed to subscribe the publication qp_restore_revoked
+drop snapshot qp_restore_recipient_point;
+drop database qp_recovery_retained;
+drop database qp_recovery_local;
+drop account qp_restore_recipient;
+drop publication qp_restore_revoked;
+drop publication qp_restore_retained;
+drop database qp_restore_publisher;

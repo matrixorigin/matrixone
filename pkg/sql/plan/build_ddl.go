@@ -373,10 +373,11 @@ func viewSelectSource(stmt *tree.Select) *tree.Select {
 
 // CollectRestoreViewDependencies binds a stored view against the restore
 // snapshot to discover dependency edges. Only the edges leave this builder.
-func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot) ([]string, error) {
+func CollectRestoreViewDependencies(ctx CompilerContext, stmt *tree.CreateView, restoreSnapshot *Snapshot, resolveSubscription func(string) (*SubscriptionMeta, error)) ([]string, error) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 	if IsSnapshotValid(restoreSnapshot) {
 		builder.viewDependencySnapshot = restoreSnapshot
+		builder.resolveRestoreViewSubscription = resolveSubscription
 	}
 	bindCtx := NewBindContext(builder, nil)
 	if snapshot := ctx.GetSnapshot(); IsSnapshotValid(snapshot) {

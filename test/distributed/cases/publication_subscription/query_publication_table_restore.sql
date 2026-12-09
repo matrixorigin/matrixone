@@ -1,3 +1,4 @@
+drop snapshot if exists qp_table_restore_staging;
 drop snapshot if exists qp_table_restore_snap;
 drop snapshot if exists qp_table_restore_replaced;
 drop snapshot if exists qp_table_restore_before;
@@ -35,6 +36,18 @@ select * from qp_table_sub.qp_table_restore_join;
 create database qp_table_sub from sys publication qp_table_restore_join;
 select * from qp_table_sub.qp_table_restore_join;
 -- @session
+
+-- 同库未发布的 staging 表可恢复，已发布的 JOIN 保持当前绑定。
+create table qp_table_restore.staging(id int primary key);
+insert into qp_table_restore.staging values (9);
+create snapshot qp_table_restore_staging for table qp_table_restore staging;
+drop table qp_table_restore.staging;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+update qp_table_restore.staging set id = 8;
+restore table qp_table_restore.staging{snapshot='qp_table_restore_staging'};
+select id from qp_table_restore.staging;
+drop snapshot qp_table_restore_staging;
 
 -- 恢复换过物理 ID 的源，JOIN 的另一边保留当前数据和绑定。
 create snapshot qp_table_restore_snap for table qp_table_restore orders;

@@ -420,13 +420,13 @@ func restoreDatabaseFromTS(
 	}
 
 	if isSubDb {
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(toCtx, sid, bh, "", dbName, snapshotTs)
+		var replayable bool
+		replayable, err = canReplaySubscription(toCtx, sid, bh, "", dbName, snapshotTs, restoreAccount)
 		if err != nil {
 			return err
 		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%d:%d] skip restore db: %v, no publication", restoreAccount, snapshotTs, dbName))
+		if !replayable {
+			getLogger(sid).Info(fmt.Sprintf("[%d:%d] skip restore db: %v, publication unavailable to recipient", restoreAccount, snapshotTs, dbName))
 			return
 		}
 
@@ -652,7 +652,7 @@ func restoreViewsFromTS(
 			TenantID:   restoreAccount,
 		},
 	}
-	sortedViews, err := sortRestoreViewDependencies(ctx, ses, snapshot, viewMap)
+	sortedViews, err := sortRestoreViewDependencies(defines.AttachAccountId(ctx, toAccountId), ses, snapshot, viewMap)
 	if err != nil {
 		return err
 	}
