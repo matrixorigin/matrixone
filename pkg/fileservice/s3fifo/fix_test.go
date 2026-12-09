@@ -218,21 +218,21 @@ func TestQueuePushAgainAfterForget(t *testing.T) {
 	require.Equal(t, uint64(noOrder), q.head.Load())
 }
 
-// A panic committing a charge leaves neither the bytes in Used nor the cache's reference.
+// A panic claiming a reservation leaves neither extra bytes in Used nor the cache's reference.
 func TestChargePanicRollsBack(t *testing.T) {
 	var misuse atomic.Int32
-	var mu sync.Mutex
 	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) { panic("commit") }
+		o.Reserved = func(*value) int64 { return 6 }
+		o.Claim = func(*value) int64 { panic("claim") }
 	})
+	require.True(t, c.Reserve(6, 1000))
 	v := newValue(1, &misuse)
-	require.PanicsWithValue(t, "commit", func() { c.Set(1, v, 10) })
-	require.Zero(t, c.Used())
+	require.PanicsWithValue(t, "claim", func() { c.Set(1, v, 10) })
+	require.Equal(t, int64(6), c.Used(), "only the original reservation remains in Used")
 	require.False(t, c.Contains(1))
 	require.Equal(t, int32(1), v.refs.Load(), "only the caller's reference is left")
-	require.True(t, mu.TryLock(), "the guard is let go")
-	mu.Unlock()
+	c.Unreserve(6)
+	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
 }
 

@@ -22,7 +22,7 @@ import (
 
 // SetWithoutEviction retains and publishes a reserved fill only when it fits,
 // using ordinary S3-FIFO queue placement and notifications, without eviction.
-// admit runs under ChargeGuard, when set, and must not re-enter the cache.
+// admit runs under the key's index shard lock and must not re-enter the cache.
 func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey, data fscache.Data, version fscache.ReadVersion, admit func() bool) (inserted bool, err error) {
 	logical, size := dataSizes(data)
 	if logical < 0 || size < logical {
@@ -49,10 +49,6 @@ func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey
 		if _, cached := ix.index[key]; cached || !version.Current() {
 			return false, false
 		}
-		if c.opts.ChargeGuard != nil {
-			c.opts.ChargeGuard.Lock()
-			defer c.opts.ChargeGuard.Unlock()
-		}
 		capacity := c.capacity()
 		if c.opts.Admission != nil {
 			if _, pressure := c.opts.Admission(capacity); pressure {
@@ -62,25 +58,8 @@ func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey
 		if admit != nil && !admit() {
 			return false, true
 		}
-		for {
-			used := c.used.Load()
-			if size > capacity-used {
-				return false, true
-			}
-			if c.used.CompareAndSwap(used, used+size) {
-				break
-			}
-		}
-		guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
-		if guarded && c.opts.OnCharge != nil {
-			committed := false
-			defer func() {
-				if !committed {
-					c.used.Add(-size)
-				}
-			}()
-			c.opts.OnCharge(value)
-			committed = true
+		if !c.charge(value, size, 0, capacity) {
+			return false, true
 		}
 		e.seq = c.seq.Add(1)
 		ix.index[key] = e

@@ -31,6 +31,7 @@ import (
 
 type MemCache struct {
 	cache       fscache.DataCache
+	dataCache   *s3fifo.DataCache
 	counterSets []*perfcounter.CounterSet
 	callbacksMu [256]sync.Mutex
 	postGet     []CacheCallbackFunc
@@ -43,10 +44,9 @@ type MemCache struct {
 	transientDecoder   transientDecodeAllocator
 	nonEvictingDecoder nonEvictingDecodeAllocator
 
-	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
-	// Releases only decrease reservedBytes/backingBytes and must not reacquire
-	// the lock from the handoff callback.
-	capacityMu    sync.Mutex
+	// reservedBytes is the part of the cache's Used that is reserved for
+	// allocated data not yet set. Used already counts it: this counter only
+	// tells pending reservations apart, for admission hints and metrics.
 	reservedBytes atomic.Int64
 	// backingBytes includes pending reservations and every live backing allocation,
 	// even after eviction while a reader still retains its buffer.
@@ -82,7 +82,7 @@ type memoryCacheReservation struct {
 
 const (
 	memoryCacheReservationPending uint32 = iota
-	memoryCacheReservationCommitted
+	memoryCacheReservationClaimed
 	memoryCacheReservationReleased
 )
 
@@ -93,14 +93,19 @@ type recyclableCacheDataReservation interface {
 	recycle(*Bytes) bool
 }
 
-func (r *memoryCacheReservation) commit() {
-	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationCommitted) {
+func (r *memoryCacheReservation) claim() int64 {
+	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationClaimed) {
 		r.cache.releaseReservedBytes(r.bytes)
+		return r.bytes
 	}
+	return 0
 }
 
-func (r *memoryCacheReservation) pending() bool {
-	return r.state.Load() == memoryCacheReservationPending
+func (r *memoryCacheReservation) pendingBytes() int64 {
+	if r.state.Load() == memoryCacheReservationPending {
+		return r.bytes
+	}
+	return 0
 }
 
 func (r *memoryCacheReservation) release() {
@@ -112,10 +117,9 @@ func (r *memoryCacheReservation) release() {
 		if r.state.CompareAndSwap(state, memoryCacheReservationReleased) {
 			if state == memoryCacheReservationPending {
 				r.cache.releaseReservedBytes(r.bytes)
+				r.cache.dataCache.Unreserve(r.bytes)
 			}
-			if r.cache.backingBytes.Add(-r.bytes) < 0 {
-				panic("memory cache backing charge underflow")
-			}
+			r.cache.releaseBackingBytes(r.bytes)
 			return
 		}
 	}
@@ -131,10 +135,9 @@ func (r *memoryCacheReservation) recycle(data *Bytes) bool {
 var memCacheHashSeed = maphash.MakeSeed()
 
 var (
-	memCachePressureMu                sync.Mutex
-	memCachePressureTargets           = make(map[string]memCachePressureTargetState)
-	memCachePressureEffectivePercent  atomic.Int64
-	memCachePressureEffectiveDeadline atomic.Int64
+	memCachePressureMu        sync.Mutex
+	memCachePressureTargets   = make(map[string]memCachePressureTargetState)
+	memCachePressureEffective atomic.Pointer[memCachePressureTargetState]
 )
 
 type memCachePressureTargetState struct {
@@ -191,11 +194,13 @@ func clearMemoryCachePressureTargetForTest() {
 }
 
 func memoryCachePressureTarget(capacity int64) (int64, bool) {
+	effective := memCachePressureEffective.Load()
+	if effective == nil {
+		return 0, false
+	}
 	now := time.Now().UnixNano()
-
-	deadline := memCachePressureEffectiveDeadline.Load()
-	percent := memCachePressureEffectivePercent.Load()
-	if deadline > now && percent > 0 {
+	if effective.deadline > now && effective.percent > 0 {
+		percent := effective.percent
 		if percent > 100 {
 			percent = 100
 		}
@@ -205,7 +210,7 @@ func memoryCachePressureTarget(capacity int64) (int64, bool) {
 	memCachePressureMu.Lock()
 	defer memCachePressureMu.Unlock()
 
-	percent, _ = recomputeMemoryCachePressureTargetLocked(now)
+	percent, _ := recomputeMemoryCachePressureTargetLocked(now)
 	if percent == 0 {
 		return 0, false
 	}
@@ -233,8 +238,14 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 			deadline = target.deadline
 		}
 	}
-	memCachePressureEffectivePercent.Store(percent)
-	memCachePressureEffectiveDeadline.Store(deadline)
+	if percent > 0 && deadline > 0 {
+		memCachePressureEffective.Store(&memCachePressureTargetState{
+			percent:  percent,
+			deadline: deadline,
+		})
+	} else {
+		memCachePressureEffective.Store(nil)
+	}
 	return percent, deadline
 }
 
@@ -307,17 +318,17 @@ func NewMemCache(
 	}
 
 	dataCache = s3fifo.NewDataCache(s3fifo.DataOptions{
-		Capacity:    capacityFunc,
-		Admission:   memoryCachePressureTarget,
-		ChargeGuard: &ret.capacityMu,
-		OnInsert:    onInsert,
-		OnRemove:    onRemove,
+		Capacity:  capacityFunc,
+		Admission: memoryCachePressureTarget,
+		OnInsert:  onInsert,
+		OnRemove:  onRemove,
 	})
 	if callbacks != nil {
 		ret.postGet = callbacks.PostGet
 	}
 
 	ret.cache = dataCache
+	ret.dataCache = dataCache
 
 	if name != "" {
 		allMemoryCaches.Store(ret, name)
@@ -378,29 +389,20 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 
 	want := int64(bytes)
 	for {
-		m.capacityMu.Lock()
 		capacity := m.cache.Capacity()
-		used := m.cache.Used()
-		reserved := m.reservedBytes.Load()
-		if want <= capacity-used-reserved {
+		if m.dataCache.Reserve(want, capacity) {
 			m.reservedBytes.Add(want)
 			m.backingBytes.Add(want)
-			m.capacityMu.Unlock()
 			return &memoryCacheReservation{cache: m, bytes: want}
 		}
-		m.capacityMu.Unlock()
 
-		// Idle entries are already charged to reservedBytes but do not appear in
-		// FIFO Used(). Release them before evicting live cache entries.
+		// Idle buffers keep their reservations in Used without being cached.
+		// Release them before evicting live cache entries.
 		if m.releaseIdleCacheData() > 0 {
 			continue
 		}
 
-		m.capacityMu.Lock()
-		capacity = m.cache.Capacity()
-		target := capacity - m.reservedBytes.Load() - want
-		m.capacityMu.Unlock()
-
+		target := capacity - want
 		if target < 0 {
 			return nil
 		}
@@ -425,7 +427,7 @@ func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {
 	return pool.(*memoryCacheIdlePool)
 }
 
-func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
+func (m *MemCache) popIdleCacheData(backingSize int, hints malloc.Hints) *Bytes {
 	if backingSize > maxIdleCacheDataBackingSize || hints&malloc.DoNotReuse != 0 || m.closed.Load() {
 		return nil
 	}
@@ -439,15 +441,27 @@ func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hi
 		if cap(data.bytes) != backingSize {
 			panic("memory cache idle buffer backing size mismatch")
 		}
-		data.bytes = data.bytes[:size]
-		if hints&malloc.NoClear == 0 {
-			clear(data.bytes)
-		}
-		data.refs.Store(1)
 		return data
 	default:
 		return nil
 	}
+}
+
+func prepareReusedCacheData(data *Bytes, size int, hints malloc.Hints) *Bytes {
+	data.bytes = data.bytes[:size]
+	if hints&malloc.NoClear == 0 {
+		clear(data.bytes)
+	}
+	data.refs.Store(1)
+	return data
+}
+
+func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
+	data := m.popIdleCacheData(backingSize, hints)
+	if data == nil {
+		return nil
+	}
+	return prepareReusedCacheData(data, size, hints)
 }
 
 func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {
@@ -470,7 +484,7 @@ func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {
 }
 
 // releaseIdleCacheData frees pending buffers that were retained for reuse.
-// They already count against reservedBytes, so this must run before FIFO
+// Their reservations count in the cache's Used, so this must run before FIFO
 // eviction under allocation pressure and at explicit reclamation boundaries.
 func (m *MemCache) releaseIdleCacheData() int {
 	released := 0
@@ -494,6 +508,24 @@ func (m *MemCache) releaseIdleCacheData() int {
 func (m *MemCache) releaseReservedBytes(bytes int64) {
 	if m.reservedBytes.Add(-bytes) < 0 {
 		panic("memory cache reservation underflow")
+	}
+}
+
+func (m *MemCache) tryReserveBackingBytes(want, capacity int64) bool {
+	for {
+		backing := m.backingBytes.Load()
+		if want > capacity-backing {
+			return false
+		}
+		if m.backingBytes.CompareAndSwap(backing, backing+want) {
+			return true
+		}
+	}
+}
+
+func (m *MemCache) releaseBackingBytes(bytes int64) {
+	if m.backingBytes.Add(-bytes) < 0 {
+		panic("memory cache backing charge underflow")
 	}
 }
 

@@ -17,7 +17,6 @@ package s3fifo
 import (
 	"context"
 	"hash/maphash"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
@@ -35,11 +34,8 @@ func (v DataValue) Release() { v.Data.Release() }
 type DataOptions struct {
 	Capacity  fscache.CapacityFunc
 	Admission func(capacity int64) (target int64, ok bool)
-	// ChargeGuard is held while the bytes of data reserved through fscache.DataCacheReservation
-	// are charged and the reservation is committed.
-	ChargeGuard sync.Locker
-	OnInsert    func(key fscache.CacheKey, value DataValue, size int64, seq uint64)
-	OnRemove    func(key fscache.CacheKey, value DataValue, size int64, seq uint64, reason Reason)
+	OnInsert  func(key fscache.CacheKey, value DataValue, size int64, seq uint64)
+	OnRemove  func(key fscache.CacheKey, value DataValue, size int64, seq uint64, reason Reason)
 }
 
 // DataCache is an fscache.DataCache over a Cache. Its size of an entry is the data's backing
@@ -71,27 +67,28 @@ func NewDataCache(opts DataOptions) *DataCache {
 		OnInsert:  opts.OnInsert,
 		OnRemove:  opts.OnRemove,
 	}
-	if opts.ChargeGuard != nil {
-		o.ChargeGuard = opts.ChargeGuard
-		o.Guarded = func(v DataValue) bool {
-			switch r := v.Data.(type) {
-			case fscache.DataCachePendingReservation:
-				return r.CacheReservationPending()
-			case fscache.DataCacheReservation:
-				return true
-			}
-			return false
+	o.Reserved = func(v DataValue) int64 {
+		if r, ok := v.Data.(fscache.DataCacheReservation); ok {
+			return r.CacheReservationBytes()
 		}
-		o.OnCharge = func(v DataValue) {
-			if r, ok := v.Data.(fscache.DataCacheReservation); ok {
-				r.CommitCacheReservation()
-			}
+		return 0
+	}
+	o.Claim = func(v DataValue) int64 {
+		if r, ok := v.Data.(fscache.DataCacheReservation); ok {
+			return r.ClaimCacheReservation()
 		}
+		return 0
 	}
 	return &DataCache{c: New(o)}
 }
 
 func (d *DataCache) Capacity() int64 { return d.c.Capacity() }
+
+// Reserve charges n bytes to Used, within limit, for data to be set later: see Cache.Reserve.
+func (d *DataCache) Reserve(n, limit int64) bool { return d.c.Reserve(n, limit) }
+
+// Unreserve gives back n reserved bytes that no data claimed.
+func (d *DataCache) Unreserve(n int64) { d.c.Unreserve(n) }
 
 func (d *DataCache) Used() int64 { return d.c.Used() }
 

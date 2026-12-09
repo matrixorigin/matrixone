@@ -248,22 +248,59 @@ func TestAdmission(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
-// ChargeGuard is held while OnCharge runs, once per value admitted.
-func TestChargeGuard(t *testing.T) {
+// Reserve charges bytes into Used ahead of Set; Set claims the reservation without
+// double-counting, and Unreserve returns unclaimed bytes.
+func TestReserveAndClaim(t *testing.T) {
 	var misuse atomic.Int32
-	var mu sync.Mutex
-	charged := 0
-	c := newCache(1000, func(o *Options[int, *value]) {
-		o.ChargeGuard = &mu
-		o.OnCharge = func(*value) {
-			require.False(t, mu.TryLock(), "the guard is held")
-			charged++
+	claimed := 0
+	var c *Cache[int, *value]
+	c = newCache(100, func(o *Options[int, *value]) {
+		o.Reserved = func(v *value) int64 {
+			if v.id > 0 {
+				return 30
+			}
+			return 0
+		}
+		o.Claim = func(v *value) int64 {
+			claimed++
+			if v.id > 0 {
+				v.id = -v.id
+				return 30
+			}
+			return 0
 		}
 	})
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(1, newValue(1, &misuse), 10)
-	c.Set(2, newValue(2, &misuse), 10)
-	require.Equal(t, 2, charged)
+	require.True(t, c.Reserve(30, 100))
+	require.Equal(t, int64(30), c.Used())
+	require.False(t, c.Reserve(80, 100), "cannot reserve over limit")
+	require.Equal(t, int64(30), c.Used())
+
+	v1 := newValue(1, &misuse)
+	inserted, rejected := c.Set(1, v1, 30)
+	require.True(t, inserted)
+	require.False(t, rejected)
+	require.Equal(t, 1, claimed)
+	require.Equal(t, int64(30), c.Used(), "claimed reservation is not double-counted")
+
+	// Unclaimed reservation is given back via Unreserve.
+	require.True(t, c.Reserve(40, 100))
+	require.Equal(t, int64(70), c.Used())
+	c.Unreserve(40)
+	require.Equal(t, int64(30), c.Used())
+
+	// Setting an already-cached key does not claim the new value's reservation.
+	require.True(t, c.Reserve(30, 100))
+	vDup := newValue(2, &misuse)
+	inserted, rejected = c.Set(1, vDup, 30)
+	require.False(t, inserted)
+	require.False(t, rejected)
+	require.Equal(t, 1, claimed)
+	c.Unreserve(30)
+	require.Equal(t, int64(30), c.Used())
+
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
 }
 
 // DeleteGroup removes exactly the keys of a group.
