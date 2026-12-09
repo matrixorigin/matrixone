@@ -317,23 +317,44 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 			domains = append(domains, domain)
 		}
 	}
-	// A scan column a scan-sourced domain already filters needs no second probe
-	// of the same keys from its join's build (a selective dimension joined
-	// directly, as in TPC-H Q7's nation keys).
+	// A scan column needs one domain, not a scan-sourced domain and its join's
+	// build domain both. Keep the one expected to pass fewer keys: the scan
+	// source's when the join builds on the same keys (a selective dimension
+	// joined directly, as in TPC-H Q7's nation keys), the join build's when
+	// the build reduces the source's keys further (Q3 and Q5 build on orders
+	// joined with customer). A scan-sourced domain that passes too many keys
+	// also switches itself off at runtime, so it must not displace a tighter
+	// join-build domain.
 	type scanColumn struct {
 		scan   int32
 		column string
 	}
-	scanFiltered := make(map[scanColumn]bool)
-	for _, d := range domains {
+	type scanFilter struct {
+		domain int
+		keys   float64
+	}
+	scanFiltered := make(map[scanColumn]scanFilter)
+	for i, d := range domains {
+		keys := q.Nodes[d.SourceScanNodeId].Stats.Outcnt
 		for _, target := range d.Targets {
-			scanFiltered[scanColumn{target.ScanNodeId, target.ColumnName}] = true
+			scanFiltered[scanColumn{target.ScanNodeId, target.ColumnName}] = scanFilter{i, keys}
 		}
 	}
 	for _, d := range joinBuildLocalDomains(q, ndv) {
-		if !scanFiltered[scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}] {
-			domains = append(domains, d)
+		column := scanColumn{d.Targets[0].ScanNodeId, d.Targets[0].ColumnName}
+		if filter, ok := scanFiltered[column]; ok {
+			// Both estimates are the row counts entering the candidates: the
+			// source scan's output and the join's build input.
+			build := q.Nodes[q.Nodes[d.SourceScanNodeId].Children[1]]
+			if build.Stats == nil || build.Stats.Outcnt >= filter.keys {
+				continue
+			}
+			scan := domains[filter.domain]
+			scan.Targets = slices.DeleteFunc(scan.Targets, func(t *planpb.LocalRuntimeFilterTarget) bool {
+				return t.ScanNodeId == column.scan && t.ColumnName == column.column
+			})
 		}
+		domains = append(domains, d)
 	}
 	// Sources remain independent: none may acquire another optional domain wait.
 	sources := make(map[int32]bool)
