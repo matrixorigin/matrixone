@@ -1,0 +1,140 @@
+drop database if exists grouped_count_rewrite;
+create database grouped_count_rewrite;
+use grouped_count_rewrite;
+create table t(k bigint not null primary key, d bigint);
+insert into t select result, case when result%11=0 then null else result%257 end from generate_series(1,16384) g;
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  8192
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(*)>0) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(*)>0) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  8192
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(*)>=1) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(*)>=1) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  8192
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(1)>0) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(1)>0) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  8192
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(1)>=1) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 8192 group by d having count(1)>=1) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  8192
+explain select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d, count(*) as c from t where k between 1 and 8192 group by d) q;
+-- @regex("Aggregate Functions: starcount", true)
+-- @regex("Group Key:", false)
+➤ TP QUERY PLAN[12,-1,0]
+select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d, count(*) as c from t where k between 1 and 8192 group by d) q;
+➤ total[-5,64,0]  𝄀
+8192
+select count(*) as total from t where k between 1 and 8192;
+➤ total[-5,64,0]  𝄀
+8192
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  16384
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(*)>0) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(*)>0) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  16384
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(*)>=1) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(*)>=1) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  16384
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(1)>0) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(1)>0) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  16384
+explain select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(1)>=1) q;
+-- @regex("Group Key:", true)
+-- @regex("Filter Cond: [(]count", false)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) as groups_n, sum(c) as rows_n from (select d, count(*) as c from t where k between 1 and 16384 group by d having count(1)>=1) q;
+➤ groups_n[-5,64,0]  ¦  rows_n[3,38,0]  𝄀
+258  ¦  16384
+explain select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d, count(*) as c from t where k between 1 and 16384 group by d) q;
+-- @regex("Aggregate Functions: starcount", true)
+-- @regex("Group Key:", false)
+➤ TP QUERY PLAN[12,-1,0]
+select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d, count(*) as c from t where k between 1 and 16384 group by d) q;
+➤ total[-5,64,0]  𝄀
+16384
+select count(*) as total from t where k between 1 and 16384;
+➤ total[-5,64,0]  𝄀
+16384
+create table t_edge(k bigint not null primary key, d bigint);
+select d, count(*) as c from t_edge group by d having count(*)>0;
+➤ d[-5,64,0]  ¦  c[-5,64,0]
+select count(*) as c from t_edge having count(*)>0;
+➤ c[-5,64,0]
+select d, count(*) as c from t_edge group by grouping sets ((d), ()) having count(*)>0;
+➤ d[-5,64,0]  ¦  c[-5,64,0]
+select d, count(*) as c from t_edge group by d with rollup having count(*)>0;
+➤ d[-5,64,0]  ¦  c[-5,64,0]
+select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d,count(*) as c from t_edge where k between 1 and 3 group by d) q;
+➤ total[-5,64,0]  𝄀
+0
+select sum(c) as total from (select d,count(*) as c from t_edge where k between 1 and 3 group by d) q;
+➤ total[3,38,0]  𝄀
+null
+insert into t_edge values (1,null),(2,null),(3,1);
+select d, count(*) as c from t_edge group by d having count(1)>=1 order by d;
+➤ d[-5,64,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  2  𝄀
+1  ¦  1
+select d, count(*) as c from t_edge group by d having count(d)>0 order by d;
+➤ d[-5,64,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  1
+select d, count(*) as c from t_edge group by d having count(distinct 1)>0 order by d;
+➤ d[-5,64,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  2  𝄀
+1  ¦  1
+select d, count(*) as c from t_edge group by d having count(*)>0 and count(*)<2 order by d;
+➤ d[-5,64,0]  ¦  c[-5,64,0]  𝄀
+1  ¦  1
+select d, count(*) as c from t_edge group by d having count(*)>100;
+➤ d[-5,64,0]  ¦  c[-5,64,0]
+prepare grouped_count_having from 'select d, count(*) as c from t_edge group by d having count(*)>? order by d';
+set @count_threshold=0;
+execute grouped_count_having using @count_threshold;
+➤ d[-5,64,0]  ¦  c[-5,64,0]  𝄀
+null  ¦  2  𝄀
+1  ¦  1
+set @count_threshold=100;
+execute grouped_count_having using @count_threshold;
+➤ d[-5,64,0]  ¦  c[-5,64,0]
+deallocate prepare grouped_count_having;
+prepare derived_count from 'select coalesce(cast(sum(c) as bigint),cast(0 as bigint)) as total from (select d,count(*) as c from t_edge where k between 1 and ? group by d) q';
+set @count_bound=2;
+execute derived_count using @count_bound;
+➤ total[-5,64,0]  𝄀
+2
+set @count_bound=0;
+execute derived_count using @count_bound;
+➤ total[-5,64,0]  𝄀
+0
+deallocate prepare derived_count;
+drop database grouped_count_rewrite;
