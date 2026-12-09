@@ -153,6 +153,14 @@ func (valueScan *ValueScan) GetOperatorBase() *vm.OperatorBase {
 	return &valueScan.OperatorBase
 }
 
+// VALUE_SCAN evaluates its row expressions during Prepare. Call only advances
+// through the materialized batches, so a reject-all parent may skip it while
+// retaining the normal Prepare/Reset/Free lifecycle.
+func (valueScan *ValueScan) CanPruneInputForRejectAll() bool {
+	return valueScan.NodeType == plan2.Node_VALUE_SCAN && len(valueScan.Children) == 0 &&
+		colexec.CanPruneProjectionForRejectAll(valueScan.ProjectList)
+}
+
 func (valueScan *ValueScan) OpType() vm.OpType {
 	return vm.ValueScan
 }
