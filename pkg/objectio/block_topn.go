@@ -346,7 +346,8 @@ func (r *BlockTopNRead) readSources(ctx context.Context, meta *ObjectDataMeta, b
 		return err
 	}
 	data := r.encodedBytes()
-	if data == nil && !isValidatedVectorCacheData(r.block.Entries[r.position].CachedData) {
+	if data == nil && !isSplitColumn(r.block.Entries[r.position].CachedData) &&
+		!isValidatedVectorCacheData(r.block.Entries[r.position].CachedData) {
 		// FileService decorators may hide the concrete scoped result. Preserve
 		// correctness through an owned snapshot instead of requiring them to
 		// implement an ObjectIO-private marker. Ordinary decoded data stays on
