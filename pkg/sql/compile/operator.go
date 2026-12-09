@@ -180,6 +180,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashOnPK = t.HashOnPK
 		op.NeedBatches = t.NeedBatches
 		op.NeedAllocateSels = t.NeedAllocateSels
+		op.MembershipProbe = t.MembershipProbe
 		op.IsShuffle = t.IsShuffle
 		op.Conditions = t.Conditions
 		op.OwnsConstantFilterDiagnostics = t.OwnsConstantFilterDiagnostics
@@ -3287,6 +3288,9 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 
 		ret.HashOnPK = arg.HashOnPK
 		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
+		ret.MembershipProbe = arg.IsLeftSemi() && arg.ProbesBuildKeyOnly() && !arg.AsofBuildLeft &&
+			len(arg.EqConds[0]) == 1 && len(arg.EqConds[1]) == 1 &&
+			arg.EqConds[0][0].Typ.Id == arg.EqConds[1][0].Typ.Id
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]

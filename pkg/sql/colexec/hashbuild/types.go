@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"io"
 	"os"
 	"sync"
@@ -112,6 +113,8 @@ type container struct {
 	diagnosticsLogged bool
 	hashmapBuilder    HashmapBuilder
 	membership        membershipBuild
+	// joinMembership is the membership share the join map takes instead of a hash map.
+	joinMembership docfilter.MembershipFilter
 	// Build owns the dormant named-file bundle until JoinMap publication wins;
 	// after that JoinMap/SpillEngine owns it and invokes release exactly once.
 	spillBundle    *spillFileBundle
@@ -488,9 +491,12 @@ func validateSpillFileSize(file *os.File, expected uint64) error {
 type HashBuild struct {
 	// DirectInput consumes a same-lane batch-only build through ExecYield
 	// checkpoints. Hash and spill builds keep their existing pipeline contract.
-	DirectInput                   bool
-	ctr                           container
-	NeedHashMap                   bool
+	DirectInput bool
+	ctr         container
+	NeedHashMap bool
+	// MembershipProbe marks a build whose join probes only for key presence: an exact
+	// integer membership replaces its hash map.
+	MembershipProbe               bool
 	HashOnPK                      bool
 	NeedBatches                   bool
 	NeedAllocateSels              bool
@@ -819,6 +825,7 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 	}
 
 	hashBuild.ctr.membership.release()
+	hashBuild.ctr.releaseJoinMembership()
 	hashBuild.ctr.hashmapBuilder.Reset(proc, !mapSucceed)
 	hashBuild.ctr.dropSpillScratchBuffers()
 	// Only clean up build files when the join map was NOT successfully sent.
@@ -866,6 +873,7 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 	hashBuild.cleanupSpillFiles(proc)
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.membership.release()
+	hashBuild.ctr.releaseJoinMembership()
 	hashBuild.ctr.hashmapBuilder.Free(proc)
 	hashBuild.ctr.freeSpillExprExecs()
 	hashBuild.ctr.dropSpillScratchBuffers()

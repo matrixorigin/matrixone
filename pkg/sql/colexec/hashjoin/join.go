@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -761,7 +762,11 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		}
 	}
 
-	if ctr.itr == nil {
+	membership := ctr.mp.Membership()
+	if membership != nil && !hashJoin.ProbesBuildKeyOnly() {
+		return moerr.NewInternalErrorNoCtx("hash join: a membership build map needs a key-only probe")
+	}
+	if ctr.itr == nil && membership == nil {
 		ctr.itr = ctr.mp.NewIterator()
 	}
 	if hashJoin.gathersInnerPayload() && !ctr.checkBuildArea {
@@ -808,7 +813,10 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
 				var err error
 				var filtered bool
-				if hashJoin.siblingLookup.parent != nil {
+				if membership != nil {
+					ctr.vs, ctr.zvs = ctr.findMembers(membership, hashBatch)
+					filtered = true
+				} else if hashJoin.siblingLookup.parent != nil {
 					ctr.vs, ctr.zvs, filtered = hashJoin.probeLookupChunk(ctr.lastIdx, hashBatch)
 				}
 				if !filtered {
@@ -1890,6 +1898,26 @@ func (ctr *container) finalize(hashJoin *HashJoin, proc *process.Process, result
 // appendMembershipMatches projects a bounded Find chunk for a residual-free
 // left SEMI/ANTI join. Existence alone decides membership, including duplicate
 // build keys; neither build payloads nor match-tracking bits are needed.
+// findMembers returns, in the form of hashmap.Iterator.Find, whether each of the n
+// probe rows from lastIdx has its key in membership: the batch is tested once, at
+// its first chunk.
+func (ctr *container) findMembers(membership docfilter.MembershipFilter, n int) ([]uint64, []int64) {
+	if ctr.lastIdx == 0 {
+		ctr.memberHits = membership.TestVector(ctr.eqCondVecs[0], nil)
+	}
+	if cap(ctr.memberVs) < n {
+		ctr.memberVs, ctr.memberZvs = make([]uint64, n), make([]int64, n)
+	}
+	vs, zvs := ctr.memberVs[:n], ctr.memberZvs[:n]
+	for i := range n {
+		vs[i], zvs[i] = 0, 1
+		if row := ctr.lastIdx + i; row < len(ctr.memberHits) {
+			vs[i] = uint64(ctr.memberHits[row])
+		}
+	}
+	return vs, zvs
+}
+
 func (ctr *container) appendMembershipMatches(hashJoin *HashJoin, proc *process.Process, count int) (int, error) {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {

@@ -371,3 +371,61 @@ func BenchmarkHashJoinMembershipProjection(b *testing.B) {
 		})
 	}
 }
+
+func TestHashJoinMembershipReplacesHashMap(t *testing.T) {
+	typ := types.T_int32.ToType()
+	run := func(t *testing.T, membershipProbe bool) []int32 {
+		tc := newTestCase(t, []types.Type{typ}, []colexec.ResultPos{{Rel: 0, Pos: 0}},
+			[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+		tc.arg.JoinType = plan.Node_SEMI
+		tc.arg.NonEqCond = nil
+		tc.barg.NeedBatches, tc.barg.NeedAllocateSels = false, false
+		tc.barg.MembershipProbe = membershipProbe
+		tc.barg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 901, Expr: newExpr(0, typ), UseMembershipFilter: true, MustApply: true}
+		values := make([]int32, 2000)
+		for row := range values {
+			values[row] = int32(row % 7)
+		}
+		probe := makeInt32Batch(tc.proc, values)
+		probe.Vecs[0].GetNulls().Add(3)
+		build := makeInt32Batch(tc.proc, []int32{1, 2, 5})
+		t.Cleanup(func() {
+			tc.arg.Reset(tc.proc, false, nil)
+			tc.barg.Reset(tc.proc, false, nil)
+			tc.arg.Free(tc.proc, false, nil)
+			freeTestChildren(tc.arg)
+			tc.barg.Free(tc.proc, false, nil)
+			freeTestChildren(tc.barg)
+			probe.Clean(tc.proc.Mp())
+			build.Clean(tc.proc.Mp())
+			tc.proc.GetMessageBoard().Reset()
+			tc.proc.Free()
+			tc.cancel()
+			require.Zero(t, tc.proc.Mp().CurrNB())
+		})
+		resetChildrenWithBatch(tc.arg, probe)
+		resetHashBuildChildrenWithBatch(tc.barg, build)
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		require.NoError(t, tc.barg.Prepare(tc.proc))
+		_, err := vm.Exec(tc.barg, tc.proc)
+		require.NoError(t, err)
+		var got []int32
+		for {
+			res, err := vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			if res.Batch == nil {
+				break
+			}
+			require.Equal(t, membershipProbe, tc.arg.ctr.mp.Membership() != nil)
+			require.Equal(t, membershipProbe, tc.arg.ctr.mp.Size() == 0)
+			got = append(got, vector.MustFixedColNoTypeCheck[int32](res.Batch.Vecs[0])...)
+		}
+		return got
+	}
+	want := run(t, false)
+	require.NotEmpty(t, want)
+	for _, v := range want {
+		require.Contains(t, []int32{1, 2, 5}, v)
+	}
+	require.Equal(t, want, run(t, true))
+}

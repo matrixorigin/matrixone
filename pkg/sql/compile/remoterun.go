@@ -1046,6 +1046,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupColTypes:             t.DedupColTypes,
 			DedupKeyExprs:             t.DedupKeyExprs,
 			AuxiliaryRowIdColIdx:      t.AuxiliaryRowIdColIdx,
+			MembershipProbe:           t.MembershipProbe,
 			DelColIdx:                 t.DelColIdx,
 			DedupDeleteMarkerColIdx:   t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList: t.DedupDeleteKeepColIdxList,
@@ -1703,6 +1704,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := hashbuild.NewArgument()
 		t := opr.GetHashBuild()
 		arg.NeedHashMap = t.NeedHashMap
+		arg.MembershipProbe = t.MembershipProbe
 		arg.HashOnPK = t.HashOnPk
 		arg.NeedBatches = t.NeedBatches
 		arg.NeedAllocateSels = t.NeedAllocateSels

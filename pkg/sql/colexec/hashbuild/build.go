@@ -267,6 +267,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				return process.ErrExecutionResourceInvalid
 			}
 			joinMapOwned = true
+			jm.SetMembership(ctr.joinMembership)
+			ctr.joinMembership = nil
 			jm.SetPushedRuntimeFilterIn(ctr.runtimeFilterIn)
 		}
 		if spillMode {
@@ -481,6 +483,9 @@ func (hashBuild *HashBuild) build(
 			proc, bat, spillFiles, ctr.spillExprExecs, analyzer, false)
 	}
 
+	if err := hashBuild.startMembershipKeys(proc); err != nil {
+		return err
+	}
 	for {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -510,6 +515,9 @@ func (hashBuild *HashBuild) build(
 		// particular, a rejected retained-copy admission below must not add the
 		// same upstream batch a second time when it is spilled directly.
 		ctr.hashmapBuilder.InputBatchRowCount += result.Batch.RowCount()
+		if err := hashBuild.collectMembershipKeys(result.Batch); err != nil {
+			return err
+		}
 		// If in spill mode, append this batch to dormant named bucket files.
 		if spillMode {
 			if err := spillDirect(result.Batch); err != nil {
@@ -578,9 +586,10 @@ func (hashBuild *HashBuild) build(
 	// Every input key is in the domain: release its probe scans before the map
 	// is built.
 	hashBuild.completeLocalDomain(false)
+	hashBuild.buildMembershipFromKeys(proc)
 
 	// If we never entered spill mode, build the hashmap
-	if !spillMode && hashBuild.NeedHashMap {
+	if !spillMode && hashBuild.NeedHashMap && !hashBuild.membershipReplacesHashMap() {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
 		}
@@ -702,9 +711,6 @@ func (hashBuild *HashBuild) build(
 		bundleTransferred = true
 	}
 
-	if !spillMode && hashBuild.NeedHashMap {
-		hashBuild.buildMembershipFromBatches(proc)
-	}
 	if !hashBuild.NeedBatches {
 		ctr.hashmapBuilder.cleanBatches(proc)
 	}
@@ -990,6 +996,9 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		}
 		ctr.hashmapBuilder.uniqueKeySlots = nil
 	}()
+	if spec.UseMembershipFilter {
+		return hashBuild.handleMembershipRuntimeFilter(proc, &runtimeFilter, spec)
+	}
 	// A spilled build has no resident unique-key vector. Treating that absence
 	// as an empty build would publish DROP and incorrectly discard every probe
 	// row, so spill always disables this optional optimization.
@@ -997,10 +1006,6 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 		runtimeFilter.Typ = message.RuntimeFilter_PASS
 		hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
 		return nil
-	}
-
-	if spec.UseMembershipFilter {
-		return hashBuild.handleMembershipRuntimeFilter(proc, &runtimeFilter, spec)
 	}
 
 	buildExpr := runtimefilter.BuildKeyExpr(spec)

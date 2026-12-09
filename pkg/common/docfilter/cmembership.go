@@ -308,6 +308,24 @@ func NewForC(v *vector.Vector, admission MemoryAdmission) (MembershipFilter, err
 	return newCSorted64Filter(p, release), nil
 }
 
+// ExactKeyCount returns the number of keys of a *CbitmapFilter, *CRoaringFilter or
+// *CSorted64Filter.
+func ExactKeyCount(f MembershipFilter) (uint64, error) {
+	m, err := CExactMembershipOf(f)
+	if err != nil {
+		return 0, err
+	}
+	if m.Handle == nil {
+		return 0, moerr.NewInternalErrorNoCtx("docfilter: no membership")
+	}
+	cm := C.mo_membership_t{filter: m.Handle, kind: C.int(m.Kind)}
+	n := uint64(C.mo_membership_count(&cm))
+	if n == math.MaxUint64 {
+		return 0, moerr.NewInternalErrorNoCtxf("docfilter: membership kind %d has no key count", m.Kind)
+	}
+	return n, nil
+}
+
 // CExactMembershipKeys returns the keys of a *CbitmapFilter, *CRoaringFilter or
 // *CSorted64Filter in ascending order, read from C by the iteration that C consumers
 // use (mo_membership_foreach_key). A nil, bloom or Go-owned filter is an error.

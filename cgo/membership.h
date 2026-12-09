@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "cbitmap.h"
 #include "croaring.h"
@@ -84,6 +85,33 @@ static inline bool mo_membership_foreach_key(const mo_membership_t *m,
         return true;
     default:
         return false;
+    }
+}
+
+// mo_membership_count returns the number of keys of a cbitmap, CRoaring or sorted64
+// membership, or UINT64_MAX for a NULL filter or another kind.
+static inline uint64_t mo_membership_count(const mo_membership_t *m) {
+    if (!m || !m->filter) {
+        return UINT64_MAX;
+    }
+    switch (m->kind) {
+    case MO_MEMBERSHIP_CBITMAP: {
+        const mo_cbitmap_t *b = (const mo_cbitmap_t *)m->filter;
+        uint64_t n = 0;
+        for (uint64_t i = 0, words = (b->nbits + 63) / 64; b->words && i < words; i++) {
+            n += (uint64_t)__builtin_popcountll(b->words[i]);
+        }
+        return n;
+    }
+    case MO_MEMBERSHIP_CROARING:
+        return mo_croaring_cardinality((void *)m->filter);
+    case MO_MEMBERSHIP_SORTED64: {
+        uint64_t n;
+        memcpy(&n, m->filter, sizeof(n));
+        return n;
+    }
+    default:
+        return UINT64_MAX;
     }
 }
 

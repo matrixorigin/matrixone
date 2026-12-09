@@ -601,6 +601,9 @@ message HashBuild {
   // One-based auxiliary-row ID column for repeated-target IGNORE arbitration.
   // NULL identifies reservation/release evidence; zero disables this contract.
   int32 auxiliary_row_id_col_idx = 21;
+  // The join probes only for key presence: an exact integer membership replaces the
+  // hash map.
+  bool membership_probe = 22;
 }
 
 message Indexbuild {

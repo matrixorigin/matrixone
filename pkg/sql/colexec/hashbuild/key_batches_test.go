@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,10 +53,10 @@ func TestHashBuildPublishesCompleteChunkedMembership(t *testing.T) {
 		}
 		input.SetRowCount(8193)
 		require.NoError(t, builder.CopyBuildBatch(input, tc.proc))
+		builder.InputBatchRowCount = 8193
+		require.NoError(t, collectMembership(tc.arg, tc.proc, input))
 	}()
-	builder.InputBatchRowCount = 8193
 	require.NoError(t, builder.BuildHashmap(true, false, true, tc.proc))
-	tc.arg.buildMembershipFromBatches(tc.proc)
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	receiver := message.NewMessageReceiver([]int32{177}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
 	messages, done, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
@@ -129,10 +130,14 @@ func buildMembershipFilter(t *testing.T, typ types.Type, vec func(*mpool.MPool) 
 	input.SetRowCount(input.Vecs[0].Length())
 	require.NoError(t, builder.CopyBuildBatch(input, tc.proc))
 	builder.InputBatchRowCount = input.RowCount()
+	collectErr := collectMembership(tc.arg, tc.proc, input)
 	input.Clean(tc.proc.Mp())
+	if collectErr != nil {
+		require.True(t, buildErr, "collect: %v", collectErr)
+		return tc, message.RuntimeFilterMessage{}
+	}
 	require.NoError(t, builder.BuildHashmap(false, false, tc.arg.membershipKeyColumn() < 0, tc.proc))
 	// A build without NeedBatches releases its batches before publication.
-	tc.arg.buildMembershipFromBatches(tc.proc)
 	builder.cleanBatches(tc.proc)
 	err := tc.arg.handleRuntimeFilter(tc.proc)
 	if buildErr {
@@ -149,6 +154,20 @@ func buildMembershipFilter(t *testing.T, typ types.Type, vec func(*mpool.MPool) 
 	}
 	require.Len(t, messages, 1)
 	return tc, messages[0].(message.RuntimeFilterMessage)
+}
+
+// collectMembership runs the membership collection of build over input batches.
+func collectMembership(arg *HashBuild, proc *process.Process, inputs ...*batch.Batch) error {
+	if err := arg.startMembershipKeys(proc); err != nil {
+		return err
+	}
+	for _, bat := range inputs {
+		if err := arg.collectMembershipKeys(bat); err != nil {
+			return err
+		}
+	}
+	arg.buildMembershipFromKeys(proc)
+	return nil
 }
 
 func int64Keys(values ...int64) func(*mpool.MPool) *vector.Vector {
@@ -168,6 +187,10 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 	for i := range spread {
 		spread[i] = int64(i) * 131
 	}
+	sparse := make([]int64, 200)
+	for i := range sparse {
+		sparse[i] = int64(i) << 20
+	}
 	dense := make([]int64, 100)
 	for i := range dense {
 		dense[i] = int64(i%50) + 1000
@@ -181,6 +204,7 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 		{name: "dense with duplicates", keys: dense, card: 50, want: &docfilter.CbitmapFilter{}},
 		{name: "few wide-range keys", keys: []int64{1, 1 << 40, 1 << 50}, card: 3, want: &docfilter.CSorted64Filter{}},
 		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CRoaringFilter{}},
+		{name: "sparse keys switch from pages", keys: sparse, card: 200, want: &docfilter.CSorted64Filter{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			admission := &countingMembershipAdmission{}
@@ -196,17 +220,18 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 			}
 			require.False(t, msg.Filter.Test(types.EncodeFixed(int64(7))))
 			require.Positive(t, admission.acquired)
+			published := admission.releases
 
 			consumer := docfilter.TryShare(msg.Filter)
 			require.NotNil(t, consumer)
 			msg.Destroy()
-			require.Zero(t, admission.releases, "a consumer share keeps the admission")
+			require.Equal(t, published, admission.releases, "a consumer share keeps the admission")
 			consumer.Free()
-			require.Equal(t, 1, admission.releases)
+			require.Equal(t, published+1, admission.releases)
 			require.Equal(t, admission.acquired, admission.released)
 			require.Nil(t, docfilter.TryShare(msg.Filter))
 			msg.Destroy()
-			require.Equal(t, 1, admission.releases)
+			require.Equal(t, published+1, admission.releases)
 		})
 	}
 }
@@ -607,14 +632,15 @@ func TestHashBuildMembershipUnpublishedFilterReleasedByReset(t *testing.T) {
 	input.Vecs[0] = testutil.MakeInt64Vector([]int64{1, 5, 9}, nil, tc.proc.Mp())
 	input.SetRowCount(3)
 	require.NoError(t, builder.CopyBuildBatch(input, tc.proc))
-	input.Clean(tc.proc.Mp())
 	builder.InputBatchRowCount = 3
+	require.NoError(t, collectMembership(tc.arg, tc.proc, input))
+	input.Clean(tc.proc.Mp())
 	require.NoError(t, builder.BuildHashmap(false, false, false, tc.proc))
-	tc.arg.buildMembershipFromBatches(tc.proc)
 	require.NotNil(t, tc.arg.ctr.membership.filter)
 	require.Positive(t, admission.acquired)
+	built := admission.releases
 	tc.arg.Reset(tc.proc, true, nil)
 	require.Nil(t, tc.arg.ctr.membership.filter)
-	require.Equal(t, 1, admission.releases)
+	require.Equal(t, built+1, admission.releases)
 	require.Equal(t, admission.acquired, admission.released)
 }

@@ -96,7 +96,12 @@ type container struct {
 	vsIdx int
 	zvs   []int64
 	vs    []uint64
-	sels  []int32
+	// memberHits tests the probe batch against a membership build map; memberVs and
+	// memberZvs are its chunk in the vs and zvs form.
+	memberHits []uint8
+	memberVs   []uint64
+	memberZvs  []int64
+	sels       []int32
 
 	leftRowMatched bool
 

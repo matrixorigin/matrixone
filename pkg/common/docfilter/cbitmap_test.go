@@ -15,7 +15,9 @@
 package docfilter
 
 import (
+	"context"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -222,4 +224,81 @@ func TestIntegerValueRangeMatchesRowwise(t *testing.T) {
 	require.False(t, ok)
 	_, ok = integerValueRange(nil)
 	require.False(t, ok)
+}
+
+func TestPagedBitmap(t *testing.T) {
+	mp := mpool.MustNewZero()
+	int64Vec := func(values []int64, nulls ...uint64) *vector.Vector {
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
+		for _, row := range nulls {
+			v.GetNulls().Add(row)
+		}
+		return v
+	}
+	for _, tc := range []struct {
+		name   string
+		chunks [][]int64
+		sparse bool
+		want   MembershipFilter
+	}{
+		{name: "dense across a page", chunks: [][]int64{{65530, 65535, 65531}, {65536, 65540, 65531}}, want: &CbitmapFilter{}},
+		{name: "negative keys", chunks: [][]int64{{-1, -2, 0, 4}}, want: &CSorted64Filter{}},
+		{name: "wide range", chunks: [][]int64{{1, 1 << 40, 1 << 50}}, want: &CSorted64Filter{}},
+		{name: "sparse pages", chunks: [][]int64{func() []int64 {
+			keys := make([]int64, 200)
+			for i := range keys {
+				keys[i] = int64(i) << 20
+			}
+			return keys
+		}()}, sparse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			admission := &recordingMemoryAdmission{grant: true}
+			p, err := NewPagedBitmap(admission)
+			require.NoError(t, err)
+			defer p.Free()
+			var all []int64
+			sparse := false
+			for _, chunk := range tc.chunks {
+				v := int64Vec(append(chunk, 99), uint64(len(chunk)))
+				got, err := p.Add(v)
+				v.Free(mp)
+				require.NoError(t, err)
+				sparse = sparse || got
+				all = append(all, chunk...)
+			}
+			require.Equal(t, tc.sparse, sparse)
+			if tc.sparse {
+				return
+			}
+			keys, free, err := p.Keys()
+			require.NoError(t, err)
+			got := vector.MustFixedColNoTypeCheck[uint64](keys)
+			require.True(t, slices.IsSorted(got))
+			free()
+			f, count, err := p.Build(context.Background(), admission)
+			require.NoError(t, err)
+			defer f.Free()
+			require.IsType(t, tc.want, f)
+			distinct := map[int64]bool{}
+			for _, k := range all {
+				distinct[k] = true
+				require.True(t, f.Test(types.EncodeFixed(k)), k)
+			}
+			require.EqualValues(t, len(distinct), count)
+			require.Len(t, got, len(distinct))
+			n, err := ExactKeyCount(f)
+			require.NoError(t, err)
+			require.Equal(t, count, n)
+			require.False(t, f.Test(types.EncodeFixed(int64(99))), "NULL rows are not added")
+		})
+	}
+	empty, err := NewPagedBitmap(nil)
+	require.NoError(t, err)
+	f, count, err := empty.Build(context.Background(), nil)
+	require.NoError(t, err)
+	require.Nil(t, f)
+	require.Zero(t, count)
+	empty.Free()
 }

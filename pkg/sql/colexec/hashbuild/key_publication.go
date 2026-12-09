@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -294,73 +295,185 @@ func (hashBuild *HashBuild) membershipKeyColumn() int {
 	return int(col.ColPos)
 }
 
-// membershipKeyVectors returns column col of every retained build batch.
-func (hb *HashmapBuilder) membershipKeyVectors(col int, oid types.T) ([]*vector.Vector, bool) {
-	if hb.DelRows != nil || (hb.IntHashMap == nil && hb.StrHashMap == nil) || len(hb.Batches.Buf) == 0 {
-		return nil, false
-	}
-	vecs := make([]*vector.Vector, 0, len(hb.Batches.Buf))
-	for _, bat := range hb.Batches.Buf {
-		if bat == nil || col >= len(bat.Vecs) || bat.Vecs[col] == nil || bat.Vecs[col].GetType().Oid != oid {
-			return nil, false
-		}
-		vecs = append(vecs, bat.Vecs[col])
-	}
-	return vecs, true
+// membershipKeyChunkRows bounds the rows of one collected key vector.
+const membershipKeyChunkRows = 1 << 20
+
+// membershipBuild is the membership runtime filter of an integer key column: the keys
+// of every input batch, in a paged bitmap until it would exceed 8 bytes per key and
+// then as key vectors; then the message type, and for MEMBERSHIP the filter and its
+// key count, or the build error.
+type membershipBuild struct {
+	collecting bool
+	mp         *mpool.MPool
+	pages      *docfilter.PagedBitmap
+	keys       []*vector.Vector
+	built      bool
+	typ        int32
+	filter     docfilter.MembershipFilter
+	card       uint64
+	err        error
 }
 
-// membershipBuild is the membership runtime filter built from the build batches
-// before build releases them: the message type, and for MEMBERSHIP the filter
-// and its key count, or the build error.
-type membershipBuild struct {
-	built  bool
-	typ    int32
-	filter docfilter.MembershipFilter
-	card   uint64
-	err    error
+func (m *membershipBuild) freeKeys() {
+	m.pages.Free()
+	m.pages = nil
+	for _, v := range m.keys {
+		v.Free(m.mp)
+	}
+	m.keys = nil
 }
 
 func (m *membershipBuild) release() {
+	m.freeKeys()
 	if m.filter != nil {
 		m.filter.Free()
 	}
 	*m = membershipBuild{}
 }
 
-// buildMembershipFromBatches builds the integer membership filter of the build key
-// column from the retained build batches, for handleRuntimeFilter to publish.
-func (hashBuild *HashBuild) buildMembershipFromBatches(proc *process.Process) {
+// membershipFromKeys reports whether the build publishes an integer membership of its
+// key column.
+func (hashBuild *HashBuild) membershipFromKeys() bool {
+	return hashBuild.membershipKeyColumn() >= 0 && !hashBuild.IsShuffle &&
+		(hashBuild.JoinDiagnostic == nil || hashBuild.RuntimeFilterSpec.MustApply)
+}
+
+// startMembershipKeys starts collecting the keys of an integer membership.
+func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 	m := &hashBuild.ctr.membership
 	m.release()
-	spec := hashBuild.RuntimeFilterSpec
-	col := hashBuild.membershipKeyColumn()
-	if col < 0 || hashBuild.IsShuffle || (hashBuild.JoinDiagnostic != nil && !spec.MustApply) {
+	if !hashBuild.membershipFromKeys() {
+		return nil
+	}
+	pages, err := docfilter.NewPagedBitmap(docfilter.AdmissionForService(proc.GetService()))
+	if err != nil {
+		return hashBuild.stopMembershipKeys(err)
+	}
+	m.collecting, m.mp, m.pages = true, proc.Mp(), pages
+	return nil
+}
+
+// collectMembershipKeys adds the key column of an input batch. An optional membership
+// whose keys cannot be kept publishes PASS; a required one fails the build.
+func (hashBuild *HashBuild) collectMembershipKeys(bat *batch.Batch) error {
+	m := &hashBuild.ctr.membership
+	if !m.collecting {
+		return nil
+	}
+	src := bat.Vecs[hashBuild.membershipKeyColumn()]
+	if src.GetType().Oid != types.T(hashBuild.Conditions[0].Typ.Id) {
+		return hashBuild.stopMembershipKeys(moerr.NewInternalErrorNoCtx("membership key column type mismatch"))
+	}
+	if m.pages != nil {
+		sparse, err := m.pages.Add(src)
+		if err != nil {
+			return hashBuild.stopMembershipKeys(err)
+		}
+		if !sparse {
+			return nil
+		}
+		keys, free, err := m.pages.Keys()
+		m.pages.Free()
+		m.pages = nil
+		if err == nil {
+			err = m.appendKeys(keys)
+			free()
+		}
+		if err != nil {
+			return hashBuild.stopMembershipKeys(err)
+		}
+	}
+	if err := m.appendKeys(src); err != nil {
+		return hashBuild.stopMembershipKeys(err)
+	}
+	return nil
+}
+
+func (m *membershipBuild) appendKeys(src *vector.Vector) error {
+	n := len(m.keys)
+	if n == 0 || m.keys[n-1].Length()+src.Length() > membershipKeyChunkRows ||
+		m.keys[n-1].GetType().Oid != src.GetType().Oid {
+		m.keys = append(m.keys, vector.NewVec(*src.GetType(), m.mp))
+	}
+	return vector.GetUnionAllFunction(*src.GetType(), m.mp)(m.keys[len(m.keys)-1], src)
+}
+
+func (hashBuild *HashBuild) stopMembershipKeys(err error) error {
+	if hashBuild.RuntimeFilterSpec.MustApply {
+		return err
+	}
+	m := &hashBuild.ctr.membership
+	m.freeKeys()
+	m.collecting = false
+	return nil
+}
+
+// buildMembershipFromKeys builds the integer membership filter of the collected keys,
+// for handleRuntimeFilter to publish, and frees them.
+func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
+	m := &hashBuild.ctr.membership
+	if !hashBuild.membershipFromKeys() {
 		return
 	}
-	hb := &hashBuild.ctr.hashmapBuilder
+	defer m.freeKeys()
 	m.built, m.typ = true, message.RuntimeFilter_PASS
-	if hb.InputBatchRowCount == 0 {
-		m.typ = message.RuntimeFilter_DROP
+	if !m.collecting {
 		return
 	}
-	vecs, ok := hb.membershipKeyVectors(col, types.T(hashBuild.Conditions[0].Typ.Id))
-	if !ok {
-		return
-	}
-	card := hb.GetGroupCount()
-	switch {
-	case card == 0:
+	if hashBuild.ctr.hashmapBuilder.InputBatchRowCount == 0 {
 		m.typ = message.RuntimeFilter_DROP
-		return
-	case card > math.MaxInt32 && spec.MustApply:
-		m.err = moerr.NewInvalidInputNoCtx("membership runtime filter has too many keys")
-		return
-	case card > math.MaxInt32:
 		return
 	}
 	admission := docfilter.AdmissionForService(proc.GetService())
-	filter, err := docfilter.NewForCVectors(proc.Ctx, vecs, card, admission)
-	m.typ, m.filter, m.card, m.err = message.RuntimeFilter_MEMBERSHIP, filter, card, err
+	var (
+		filter docfilter.MembershipFilter
+		card   uint64
+		err    error
+	)
+	if m.pages != nil {
+		filter, card, err = m.pages.Build(proc.Ctx, admission)
+	} else if filter, err = docfilter.NewForCVectors(proc.Ctx, m.keys, 0, admission); err == nil {
+		if card, err = docfilter.ExactKeyCount(filter); err != nil {
+			filter.Free()
+			filter = nil
+		}
+	}
+	switch {
+	case err != nil:
+		m.typ, m.err = message.RuntimeFilter_MEMBERSHIP, err
+	case card == 0:
+		if filter != nil {
+			filter.Free()
+		}
+		m.typ = message.RuntimeFilter_DROP
+	case card > math.MaxInt32:
+		filter.Free()
+		if hashBuild.RuntimeFilterSpec.MustApply {
+			m.err = moerr.NewInvalidInputNoCtx("membership runtime filter has too many keys")
+		}
+	default:
+		m.typ, m.filter, m.card = message.RuntimeFilter_MEMBERSHIP, filter, card
+	}
+}
+
+func (ctr *container) releaseJoinMembership() {
+	if ctr.joinMembership != nil {
+		ctr.joinMembership.Free()
+		ctr.joinMembership = nil
+	}
+}
+
+// membershipReplacesHashMap shares the built exact membership with the join map, so
+// the hash map is not built, when the join probes only for key presence.
+func (hashBuild *HashBuild) membershipReplacesHashMap() bool {
+	m := &hashBuild.ctr.membership
+	if !hashBuild.MembershipProbe || !m.built || m.typ != message.RuntimeFilter_MEMBERSHIP ||
+		m.err != nil || m.filter == nil || !m.filter.Exact() {
+		return false
+	}
+	hashBuild.ctr.releaseJoinMembership()
+	hashBuild.ctr.joinMembership = docfilter.TryShare(m.filter)
+	return hashBuild.ctr.joinMembership != nil
 }
 
 // handleMembershipRuntimeFilter publishes one membership filter of the build keys:
