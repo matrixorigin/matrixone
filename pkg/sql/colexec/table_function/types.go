@@ -55,6 +55,40 @@ func (tableFunction *TableFunction) GetOperatorBase() *vm.OperatorBase {
 	return &tableFunction.OperatorBase
 }
 
+// CanPruneInputForRejectAll is limited to numeric generate_series calls whose
+// arguments cannot produce effects or diagnostics when evaluation is skipped.
+func (tableFunction *TableFunction) CanPruneInputForRejectAll() bool {
+	if tableFunction.FuncName != "generate_series" || len(tableFunction.Children) != 0 ||
+		tableFunction.Limit != nil || len(tableFunction.Args) == 0 || len(tableFunction.Args) > 3 {
+		return false
+	}
+	for i, arg := range tableFunction.Args {
+		value, ok := generateSeriesInt64Literal(arg)
+		if !ok || (i == 2 && value == 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func generateSeriesInt64Literal(expr *plan.Expr) (int64, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull {
+		return 0, false
+	}
+	switch value := lit.Value.(type) {
+	case *plan.Literal_I32Val:
+		return int64(value.I32Val), true
+	case *plan.Literal_I64Val:
+		return value.I64Val, true
+	default:
+		return 0, false
+	}
+}
+
 func init() {
 	reuse.CreatePool[TableFunction](
 		func() *TableFunction {

@@ -15,6 +15,7 @@
 package s3fifo
 
 import (
+	"context"
 	"math/rand"
 	"sync/atomic"
 	"testing"
@@ -22,27 +23,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// model is S3-FIFO as libCacheSim implements it, in one shard, but for the order of insertion
-// and eviction: a miss inserts the object into main when the ghost queue remembers it, taking it
-// from the ghost queue, and into small otherwise, then evicts while the cache is over capacity.
-// Eviction takes from small while small holds more than a tenth of the capacity or main is
-// empty: a small object read more than once moves to main.
-// From main, an object read since it was last passed over goes back with one read fewer. Any
-// other is evicted, and remembered in the ghost queue when it has bytes, as the cache it
-// replaces did for main too. A hit forgets its ghost entry, whose bytes count until it leaves
-// the ghost queue, as in that cache. The ghost queue holds at most nine tenths of the capacity,
-// and keeps at least one entry.
+// model is the cache's W-TinyLFU, in one shard, written as plainly as possible: see the package
+// documentation. It shares only the frequency sketch with the cache, which is tested on its own.
 type model struct {
-	capacity    int64
-	small, main []*modelObject
-	ghost       []modelGhost
-	objects     map[int]*modelObject
-}
-
-type modelGhost struct {
-	key        int
-	size       int64
-	remembered bool
+	capacity                     int64
+	window, probation, protected []*modelObject
+	objects                      map[int]*modelObject
+	sketch                       *sketch
 }
 
 type modelObject struct {
@@ -52,33 +39,27 @@ type modelObject struct {
 }
 
 func newModel(capacity int64) *model {
-	return &model{capacity: capacity, objects: make(map[int]*modelObject)}
+	return &model{capacity: capacity, objects: make(map[int]*modelObject), sketch: newSketch(capacity)}
 }
 
-func bytesOf[T any](objects []T, size func(T) int64) (n int64) {
+func bytesOf(objects []*modelObject) (n int64) {
 	for _, o := range objects {
-		n += size(o)
+		n += o.size
 	}
 	return n
 }
 
-func (m *model) smallBytes() int64 {
-	return bytesOf(m.small, func(o *modelObject) int64 { return o.size })
-}
-
-func (m *model) mainBytes() int64 {
-	return bytesOf(m.main, func(o *modelObject) int64 { return o.size })
-}
-
-func (m *model) ghostBytes() int64 {
-	return bytesOf(m.ghost, func(g modelGhost) int64 { return g.size })
-}
-
 func (m *model) used() int64 {
-	return m.smallBytes() + m.mainBytes()
+	return bytesOf(m.window) + bytesOf(m.probation) + bytesOf(m.protected)
 }
+
+func (m *model) windowLimit() int64    { return m.capacity / windowShare }
+func (m *model) protectedLimit() int64 { return (m.capacity - m.windowLimit()) / 10 * 8 }
+
+func (m *model) estimate(o *modelObject) int { return m.sketch.estimate(hashInt(o.key)) }
 
 func (m *model) get(key int) {
+	m.sketch.increment(hashInt(key), sketchSampleFactor*int64(len(m.objects)))
 	if o := m.objects[key]; o != nil {
 		o.freq = min(o.freq+1, maxFreq)
 	}
@@ -88,27 +69,129 @@ func (m *model) set(key int, size int64) {
 	if size > m.capacity || m.objects[key] != nil {
 		return
 	}
-	defer m.evictOver()
 	o := &modelObject{key: key, size: size}
 	m.objects[key] = o
-	for i := range m.ghost {
-		if g := &m.ghost[i]; g.key == key && g.remembered {
-			g.remembered = false
-			m.main = append(m.main, o)
-			return
+	m.window = append(m.window, o)
+	m.maintain()
+}
+
+func popFront(q *[]*modelObject) *modelObject {
+	o := (*q)[0]
+	*q = (*q)[1:]
+	return o
+}
+
+func without(q []*modelObject, o *modelObject) []*modelObject {
+	for i, x := range q {
+		if x == o {
+			return append(q[:i:i], q[i+1:]...)
 		}
 	}
-	m.small = append(m.small, o)
+	return q
 }
 
-func (m *model) evictOver() {
-	for m.used() > m.capacity {
-		m.evict()
+func (m *model) mainLimit() int64 { return m.capacity - m.windowLimit() }
+
+// maintain brings the window within its share, moving its oldest object to probation while main
+// has room for it and otherwise making it compete, then evicts while the cache is over capacity.
+func (m *model) maintain() {
+	for bytesOf(m.window) > m.windowLimit() {
+		h := m.window[0]
+		if bytesOf(m.probation)+bytesOf(m.protected)+h.size <= m.mainLimit() {
+			popFront(&m.window)
+			h.freq = 0
+			m.probation = append(m.probation, h)
+			continue
+		}
+		m.compete()
+	}
+	m.evictTo(m.capacity)
+}
+
+// evictTo evicts while the cache holds more than target bytes.
+func (m *model) evictTo(target int64) {
+	for m.used() > target && m.evict(m.used()-target) {
 	}
 }
 
-// replace changes the size of a cached object, moving it to the back of its queue, then evicts
-// while the cache is over capacity; a size over the capacity deletes the object.
+// compete makes the window's oldest object compete with main's victim: the one seen less often
+// leaves, a tie keeping main's. It reports whether an object was evicted.
+func (m *model) compete() bool {
+	v, q := m.mainVictim()
+	cand := popFront(&m.window)
+	if v == nil || m.estimate(cand) > m.estimate(v) {
+		cand.freq = 0
+		m.probation = append(m.probation, cand)
+		if v == nil {
+			return false
+		}
+		*q = without(*q, v)
+		delete(m.objects, v.key)
+		return true
+	}
+	delete(m.objects, cand.key)
+	return true
+}
+
+// mainVictim returns main's victim, keeping protected within its share on the way.
+func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
+	for {
+		if bytesOf(m.protected) > m.protectedLimit() && len(m.protected) > 0 {
+			o := popFront(&m.protected)
+			if o.freq > 0 {
+				o.freq--
+				m.protected = append(m.protected, o)
+			} else {
+				m.probation = append(m.probation, o)
+			}
+			continue
+		}
+		if len(m.probation) > 0 {
+			o := m.probation[0]
+			if o.freq > 0 {
+				popFront(&m.probation)
+				o.freq = 0
+				m.protected = append(m.protected, o)
+				continue
+			}
+			return o, &m.probation
+		}
+		if len(m.protected) > 0 {
+			o := m.protected[0]
+			if o.freq > 0 {
+				popFront(&m.protected)
+				o.freq--
+				m.protected = append(m.protected, o)
+				continue
+			}
+			return o, &m.protected
+		}
+		return nil, nil
+	}
+}
+
+// evict evicts one object to free need bytes, and reports false when the cache is empty.
+func (m *model) evict(need int64) bool {
+	for {
+		mainEmpty := len(m.probation) == 0 && len(m.protected) == 0
+		if len(m.window) == 0 && mainEmpty {
+			return false
+		}
+		if len(m.window) > 0 && (mainEmpty || bytesOf(m.window)+need > m.windowLimit()) {
+			if m.compete() {
+				return true
+			}
+			continue
+		}
+		v, q := m.mainVictim()
+		*q = without(*q, v)
+		delete(m.objects, v.key)
+		return true
+	}
+}
+
+// replace changes the size of a cached object, moving it to the back of its queue; a size over
+// the capacity deletes the object.
 func (m *model) replace(key int, size int64) bool {
 	if size > m.capacity {
 		m.delete(key)
@@ -118,16 +201,14 @@ func (m *model) replace(key int, size int64) bool {
 	if o == nil {
 		return false
 	}
-	for _, q := range []*[]*modelObject{&m.small, &m.main} {
-		for i, x := range *q {
-			if x == o {
-				*q = append(append((*q)[:i:i], (*q)[i+1:]...), o)
-				break
-			}
+	for _, q := range []*[]*modelObject{&m.window, &m.probation, &m.protected} {
+		if n := without(*q, o); len(n) != len(*q) {
+			*q = append(n, o)
+			break
 		}
 	}
 	o.size = size
-	m.evictOver()
+	m.maintain()
 	return true
 }
 
@@ -137,59 +218,13 @@ func (m *model) delete(key int) {
 		return
 	}
 	delete(m.objects, key)
-	for _, q := range []*[]*modelObject{&m.small, &m.main} {
-		for i, x := range *q {
-			if x == o {
-				*q = append((*q)[:i:i], (*q)[i+1:]...)
-			}
-		}
+	for _, q := range []*[]*modelObject{&m.window, &m.probation, &m.protected} {
+		*q = without(*q, o)
 	}
 }
 
-func (m *model) evict() {
-	if m.smallBytes() > m.capacity/10 || m.mainBytes() == 0 {
-		for len(m.small) > 0 {
-			o := m.small[0]
-			m.small = m.small[1:]
-			if o.freq > 1 {
-				m.main = append(m.main, o)
-				continue
-			}
-			m.forget(o)
-			return
-		}
-		return
-	}
-	for {
-		o := m.main[0]
-		m.main = m.main[1:]
-		if o.freq > 0 {
-			o.freq--
-			m.main = append(m.main, o)
-			continue
-		}
-		m.forget(o)
-		return
-	}
-}
-
-// forget evicts o, remembering it in the ghost queue when it has bytes.
-func (m *model) forget(o *modelObject) {
-	delete(m.objects, o.key)
-	if o.size > 0 {
-		for i := range m.ghost {
-			if m.ghost[i].key == o.key {
-				m.ghost[i].remembered = false
-			}
-		}
-		m.ghost = append(m.ghost, modelGhost{key: o.key, size: o.size, remembered: true})
-	}
-	for m.ghostBytes() > m.capacity-m.capacity/10 && len(m.ghost) > 1 {
-		m.ghost = m.ghost[1:]
-	}
-}
-
-// Used sequentially, the cache keeps the keys, and fills its queues, as the model does.
+// Used sequentially, the cache keeps the keys, and fills its queues, as the model does: the
+// sharded, concurrent queues and the competition across shards are the plain policy.
 func TestMatchesModel(t *testing.T) {
 	var misuse atomic.Int32
 	for _, capacity := range []int64{1, 1000, 20 << 10, 64 << 10} {
@@ -210,16 +245,24 @@ func TestMatchesModel(t *testing.T) {
 			case op == 8:
 				size := int64(1 + r.Intn(int(min(capacity, 300))))
 				require.Equal(t, m.replace(k, size), c.Replace(k, newValue(k, &misuse), size), "capacity %d, op %d", capacity, i)
+			case op < 12:
+				// As MemCache does: make room for the value before setting it.
+				size := int64(1 + r.Intn(int(min(capacity, 300))))
+				if !c.Contains(k) {
+					c.EvictTo(context.Background(), capacity-size)
+					m.evictTo(capacity - size)
+				}
+				c.Set(k, newValue(k, &misuse), size)
+				m.set(k, size)
 			default:
 				size := int64(1 + r.Intn(int(min(capacity, 300))))
 				c.Set(k, newValue(k, &misuse), size)
 				m.set(k, size)
 			}
-			small, main := m.smallBytes(), m.mainBytes()
-			require.Equal(t, small+main, c.Used(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, small, c.smallBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, main, c.mainBytes.Load(), "capacity %d, op %d", capacity, i)
-			require.Equal(t, m.ghostBytes(), c.ghostBytes.Load(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, m.used(), c.Used(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, bytesOf(m.window), c.windowBytes.Load(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, bytesOf(m.probation), c.probationBytes.Load(), "capacity %d, op %d", capacity, i)
+			require.Equal(t, bytesOf(m.protected), c.protectedBytes.Load(), "capacity %d, op %d", capacity, i)
 			require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
 
 			// This test is sequential. Check the complete resident set after

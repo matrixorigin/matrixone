@@ -405,13 +405,15 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 		published bool
 	}{
 		{name: "ordinary-full", full: true, published: true},
-		{name: "late-full", policy: MemoryCacheNoEvict, full: true},
-		{name: "late-room", policy: MemoryCacheNoEvict, published: true},
-		{name: "late-skip-reads", policy: MemoryCacheNoEvict | SkipMemoryCacheReads, full: true},
+		{name: "ordinary-room", published: true},
+		// A read that skips the memory cache counts no lookup: once the cache is full,
+		// the value is not seen more often than the resident and is not admitted.
+		{name: "skip-reads-full", policy: SkipMemoryCacheReads, full: true},
+		{name: "skip-reads-room", policy: SkipMemoryCacheReads, published: true},
 		{name: "skip-writes-full", policy: SkipMemoryCacheWrites, full: true},
-		{name: "skip-writes-overrides-late", policy: MemoryCacheNoEvict | SkipMemoryCacheWrites},
-		{name: "invalid-late-room", policy: MemoryCacheNoEvict, invalid: true, published: true},
-		{name: "invalid-late-full", policy: MemoryCacheNoEvict, full: true, invalid: true},
+		{name: "skip-writes-room", policy: SkipMemoryCacheWrites},
+		{name: "invalid-room", invalid: true, published: true},
+		{name: "invalid-full", full: true, invalid: true, published: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -488,7 +490,7 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 			if resident {
 				seed.Release()
 			}
-			require.Equal(t, tc.full && !tc.published, resident, "late and explicitly suppressed reads must preserve the resident")
+			require.Equal(t, tc.full && !tc.published, resident, "unadmitted and explicitly suppressed reads must preserve the resident")
 			cached, published := cache.cache.Get(ctx, fscache.CacheKey{Path: "foo", Sz: request})
 			if published {
 				cached.Release()

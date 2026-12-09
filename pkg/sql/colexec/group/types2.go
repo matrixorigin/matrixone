@@ -1137,7 +1137,7 @@ func (group *Group) rowCounts(groups []uint64, ngroups int) *[aggexec.RowCountSl
 	}
 	takers := 0
 	for j, agg := range group.ctr.aggList {
-		if _, ok := agg.(aggexec.RowCountFiller); ok || group.takesInt64Arg(j) {
+		if aggexec.TakesRowCounts(agg) || group.takesInt64Arg(j) {
 			takers++
 		}
 	}

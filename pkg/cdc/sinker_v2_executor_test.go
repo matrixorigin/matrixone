@@ -1146,19 +1146,30 @@ func TestExecutor_ExecSQLAfterTryConnUsesReuseQueryBuf(t *testing.T) {
 	require.NoError(t, err)
 
 	// The physical session first establishes the literal dialect assumed by
-	// convertColIntoSql, before any CDC statement is sent on it.
-	for _, want := range []string{
-		"SET sql_mode = " + sinkSessionSQLModeExpr,
-		"CREATE DATABASE cdc_regression",
-	} {
-		select {
-		case query := <-server.queries:
-			require.Equal(t, want, query)
-		case err := <-server.errs:
-			require.NoError(t, err)
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for COM_QUERY")
-		}
+	// convertColIntoSql AND the UTC zone the sink renders timestamps in -
+	// the driver applies both Params as one SET after the handshake, on
+	// every physical connection including this reconnected one - before
+	// any CDC statement is sent on it. The assignments come from a Params
+	// map, so their order inside the SET varies per connection; exactly
+	// these two assignments must be set, no more.
+	select {
+	case query := <-server.queries:
+		require.Containsf(t, []string{
+			"SET sql_mode = " + sinkSessionSQLModeExpr + ", time_zone = '+00:00'",
+			"SET time_zone = '+00:00', sql_mode = " + sinkSessionSQLModeExpr,
+		}, query, "the connected session must establish exactly the literal dialect and the UTC zone, in either map order")
+	case err := <-server.errs:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for COM_QUERY")
+	}
+	select {
+	case query := <-server.queries:
+		require.Equal(t, "CREATE DATABASE cdc_regression", query)
+	case err := <-server.errs:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for COM_QUERY")
 	}
 }
 

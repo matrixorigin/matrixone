@@ -77,11 +77,14 @@ type container struct {
 	runtimeExecutors          []colexec.ExpressionExecutor
 	allExecutors              []colexec.ExpressionExecutor // = executors + runtimeExecutor, do not free this executors
 	subjectReuseAdmissionDone bool
+	rejectWithoutInput        bool
+	emptyResultSent           bool
 	selection                 selectionState
 }
 
 func (filter *Filter) SetRuntimeFilterExprs(proc *process.Process, exes []*plan.Expr) (err error) {
 	filter.RuntimeFilterExprs = exes
+	filter.ctr.rejectWithoutInput = filter.rejectsAllWithoutInput()
 	return
 }
 
@@ -89,6 +92,7 @@ func (filter *Filter) Reset(proc *process.Process, pipelineFailed bool, err erro
 	filter.ctr.resetExecutor()
 	filter.ctr.cleanRuntimeExecutor()
 	filter.RuntimeFilterExprs = nil
+	filter.ctr.emptyResultSent = false
 	// Nothing reads the output after Reset: return the view's selection and
 	// the predicate scratch to the pool of the execution that allocated them.
 	filter.ctr.selection.view.FreeSelection()

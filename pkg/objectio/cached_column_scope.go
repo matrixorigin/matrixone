@@ -64,7 +64,7 @@ func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*
 		if destination == nil {
 			return moerr.NewInvalidInputNoCtx("nil scoped cache column destination")
 		}
-		if _, ok := entry.CachedData.(validatedVectorCacheDataMarker); !ok && !(fixed && destination.GetType().IsFixedLen()) {
+		if !isValidatedVectorCacheData(entry.CachedData) && !(fixed && destination.GetType().IsFixedLen()) {
 			s.inputs[i] = destination
 			continue
 		}
