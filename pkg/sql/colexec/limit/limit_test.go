@@ -142,6 +142,135 @@ func TestLimitDoesNotMutateInputBatch(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestLimitTerminalBatchCopyBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		limit           uint64
+		wantRows        int
+		wantStatus      vm.ExecStatus
+		wantPassthrough bool
+	}{
+		{name: "below limit", limit: 3, wantRows: 2, wantStatus: vm.ExecNext, wantPassthrough: true},
+		{name: "exact limit", limit: 2, wantRows: 2, wantStatus: vm.ExecStop, wantPassthrough: true},
+		{name: "crossing limit", limit: 1, wantRows: 1, wantStatus: vm.ExecStop, wantPassthrough: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(tc.limit))
+			t.Cleanup(func() {
+				arg.Free(proc, false, nil)
+				arg.Release()
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+
+			// Reuse the operator to cover the reset path as well as fresh execution.
+			for range 2 {
+				func() {
+					input := colexec.MakeMockBatchs(proc.Mp())
+					input.ShuffleIDX = 7
+					child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+					defer child.Free(proc, false, nil)
+					defer arg.Reset(proc, false, nil)
+					arg.Children = nil
+					arg.AppendChild(child)
+					require.NoError(t, arg.Prepare(proc))
+
+					result, err := arg.Call(proc)
+					require.NoError(t, err)
+					require.Equal(t, tc.wantStatus, result.Status)
+					require.Equal(t, tc.wantRows, result.Batch.RowCount())
+					require.Equal(t, int32(7), result.Batch.ShuffleIDX)
+					require.Equal(t, 2, input.RowCount())
+					if tc.wantPassthrough {
+						require.Same(t, input, result.Batch)
+						require.Nil(t, arg.ctr.buf)
+					} else {
+						require.NotSame(t, input, result.Batch)
+						require.NotNil(t, arg.ctr.buf)
+					}
+				}()
+			}
+		})
+	}
+}
+
+func TestLimitExactAfterCrossingReset(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(2))
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		arg.Release()
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+
+	func() {
+		input := colexec.MakeMockPartitionBatchs(1, proc.Mp())
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+		defer child.Free(proc, false, nil)
+		defer arg.Reset(proc, false, nil)
+		arg.AppendChild(child)
+		require.NoError(t, arg.Prepare(proc))
+
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.NotSame(t, input, result.Batch)
+		require.Equal(t, 2, result.Batch.RowCount())
+		require.Equal(t, 3, input.RowCount())
+		require.NotNil(t, arg.ctr.buf)
+	}()
+
+	func() {
+		input := colexec.MakeMockBatchs(proc.Mp())
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+		defer child.Free(proc, false, nil)
+		defer arg.Reset(proc, false, nil)
+		arg.Children = nil
+		arg.AppendChild(child)
+		require.NoError(t, arg.Prepare(proc))
+
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		require.Same(t, input, result.Batch)
+		require.Equal(t, 2, result.Batch.RowCount())
+		require.NotNil(t, arg.ctr.buf)
+		require.NotSame(t, arg.ctr.buf, result.Batch)
+	}()
+}
+
+func TestSQLCalcFoundRowsExactLimitPassesThroughTerminalBatch(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	proc.BeginFoundRowsStatement(true)
+	first := colexec.MakeMockBatchs(proc.Mp())
+	second := colexec.MakeMockBatchs(proc.Mp())
+	arg := NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(2)).WithFoundRows(true)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, second})
+	arg.AppendChild(child)
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		child.Free(proc, false, nil)
+		arg.Release()
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, arg.Prepare(proc))
+
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Same(t, first, result.Batch)
+	require.Nil(t, arg.ctr.buf)
+	require.Equal(t, vm.ExecNext, result.Status)
+
+	for result.Batch != nil {
+		result, err = arg.Call(proc)
+		require.NoError(t, err)
+	}
+	require.Equal(t, vm.ExecStop, result.Status)
+	require.Equal(t, uint64(first.RowCount()+second.RowCount()), proc.GetFoundRows())
+	require.True(t, proc.FoundRowsRecorded())
+}
+
 func TestSQLCalcFoundRowsDrainsInput(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
@@ -344,6 +473,45 @@ func BenchmarkLimit(b *testing.B) {
 			require.NotNil(b, result.Batch)
 			require.Equal(b, 2, result.Batch.RowCount())
 		}()
+	}
+}
+
+func BenchmarkLimitTerminalBatch(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		limit      uint64
+		wantRows   int
+		wantStatus vm.ExecStatus
+	}{
+		{name: "below limit", limit: 3, wantRows: 2, wantStatus: vm.ExecNext},
+		{name: "exact limit", limit: 2, wantRows: 2, wantStatus: vm.ExecStop},
+		{name: "crossing limit", limit: 1, wantRows: 1, wantStatus: vm.ExecStop},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithMPool(b, "", mp)
+			input := colexec.MakeMockBatchs(proc.Mp())
+			arg := &Limit{LimitExpr: plan2.MakePlan2Uint64ConstExprWithType(tc.limit)}
+			b.Cleanup(func() {
+				arg.Free(proc, false, nil)
+				input.Clean(proc.Mp())
+				require.Zero(b, proc.Mp().CurrNB())
+				mpool.DeleteMPool(mp)
+			})
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+				arg.Children = nil
+				arg.AppendChild(child)
+				require.NoError(b, arg.Prepare(proc))
+				result, err := arg.Call(proc)
+				require.NoError(b, err)
+				require.Equal(b, tc.wantStatus, result.Status)
+				require.Equal(b, tc.wantRows, result.Batch.RowCount())
+				arg.Reset(proc, false, nil)
+			}
+		})
 	}
 }
 

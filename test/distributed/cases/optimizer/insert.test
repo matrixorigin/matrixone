@@ -12,7 +12,7 @@ insert into insert_t3(b) values (1);
 -- @pattern
 insert into insert_t3(a) values (1);
 drop table if exists insert_t4;
-create table insert_t4(a int auto_increment, b int auto_increment, unique key(a, b));
+create table insert_t4(a int auto_increment, b int auto_increment, unique key(a, b), key(b));
 insert into insert_t4(b) values (1);
 insert into insert_t4(a) values (2);
 drop table insert_t1;

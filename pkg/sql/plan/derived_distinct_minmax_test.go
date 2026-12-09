@@ -93,7 +93,7 @@ func TestRemoveDerivedDistinctBelowScalarMinMax(t *testing.T) {
 func TestRemoveDerivedDistinctBelowScalarMinMaxRejectsSharedInput(t *testing.T) {
 	builder, nodes := newDerivedDistinctMinMaxSharedPlan()
 
-	require.False(t, builder.removeDerivedDistinctBelowScalarMinMax(4, 0))
+	require.False(t, builder.rewriteDerivedScalarExtrema(4, 0))
 	require.Equal(t, plan.Node_AGG, nodes[1].NodeType,
 		"a shared derived relation must remain distinct for its other consumers")
 }
@@ -102,7 +102,7 @@ func TestRemoveDerivedDistinctBelowScalarMinMaxRejectsCrossStepSharedInput(t *te
 	builder, nodes := newDerivedDistinctMinMaxSharedPlan()
 	builder.qry.Steps = []int32{2, 3}
 
-	require.False(t, builder.removeDerivedDistinctBelowScalarMinMax(2, 0))
+	require.False(t, builder.rewriteDerivedScalarExtrema(2, 0))
 	require.Equal(t, plan.Node_AGG, nodes[1].NodeType,
 		"a derived relation shared by another Step must remain distinct")
 }
@@ -113,10 +113,55 @@ func TestRemoveDerivedDistinctBelowScalarMinMaxUsesCurrentRootForOwnership(t *te
 	// current root and step one both consume it.
 	builder.qry.Steps = []int32{0, 3}
 
-	require.False(t, builder.removeDerivedDistinctBelowScalarMinMax(2, 0))
+	require.False(t, builder.rewriteDerivedScalarExtrema(2, 0))
 	require.Equal(t, []int32{0, 3}, builder.qry.Steps,
 		"ownership analysis must not publish the current root before the caller does")
 	require.Equal(t, plan.Node_AGG, nodes[1].NodeType)
+}
+
+func TestCollapseDerivedBigintMax(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		grouped bool
+	}{
+		{"direct bigint", "select max(m) as result from (select max(l_orderkey) as m from lineitem where l_orderkey%2=0 group by l_partkey) q", false},
+		{"inner min", "select max(m) from (select min(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"outer min", "select min(m) from (select max(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"different outer argument", "select max(m+1) from (select max(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"additional derived output", "select max(m) from (select l_partkey, max(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"additional consumer output", "select max(m), count(m) from (select max(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"inner distinct", "select max(m) from (select max(distinct l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"outer distinct", "select max(distinct m) from (select max(l_orderkey) as m from lineitem group by l_partkey) q", true},
+		{"having", "select max(m) from (select max(l_orderkey) as m from lineitem group by l_partkey having max(l_orderkey)<50) q", true},
+		{"having folded away", "select max(m) from (select max(l_orderkey) as m from lineitem group by l_partkey having true) q", true},
+		{"floating point", "select max(m) from (select max(cast(l_orderkey as double)) as m from lineitem group by l_partkey) q", true},
+		{"computed argument", "select max(m) from (select max(l_orderkey+1) as m from lineitem group by l_partkey) q", true},
+		{"computed grouping key", "select max(m) from (select max(l_orderkey) as m from lineitem group by cast(l_comment as bigint)) q", true},
+		{"pagination", "select max(m) from (select max(l_orderkey) as m from lineitem group by l_partkey limit 1 offset 1) q", true},
+		{"grouping sets", "select max(m) from (select max(l_orderkey) as m from lineitem group by grouping sets ((l_partkey), ())) q", true},
+		{"join input", "select max(m) from (select max(l_orderkey) as m from lineitem join nation on l_partkey=n_nationkey group by l_partkey) q", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			p, err := runOneStmt(opt, t, tc.sql)
+			require.NoError(t, err)
+			grouped := false
+			visitGroupedCountPlan(p.GetQuery(), func(node *plan.Node) {
+				grouped = grouped || node.NodeType == plan.Node_AGG && len(node.GroupBy) != 0
+			})
+			require.Equal(t, tc.grouped, grouped)
+			if !tc.grouped {
+				control, err := runOneStmt(opt, t, "select max(l_orderkey) as result from lineitem where l_orderkey%2=0")
+				require.NoError(t, err)
+				got, want := GetResultColumnsFromPlan(p), GetResultColumnsFromPlan(control)
+				require.Len(t, got, 1)
+				require.Equal(t, want[0].Name, got[0].Name)
+				require.Equal(t, want[0].Typ, got[0].Typ)
+				require.False(t, got[0].Typ.NotNullable)
+			}
+		})
+	}
 }
 
 func newDerivedDistinctMinMaxSharedPlan() (*QueryBuilder, []*plan.Node) {

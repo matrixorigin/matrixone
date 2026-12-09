@@ -15,6 +15,7 @@
 package batch
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -558,5 +559,49 @@ func TestBatchSetTailCopyFailure(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, mp.CurrNB())
 		})
+	}
+}
+
+// TakesNewBatch must say exactly when Append and AppendSels take a reuse
+// batch that fits: random appends of offsets and selections into small and
+// full-sized batch sets, each offered a fitting reuse batch.
+func TestBatchSetTakesNewBatchPredictsReuse(t *testing.T) {
+	mp := mpool.MustNewZero()
+	src := makeTestBatch(TestBatchMaxRow, mp)
+	t.Cleanup(func() {
+		src.Clean(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	r := rand.New(rand.NewSource(7))
+	for _, maxRows := range []int{1, 7, 64, TestBatchMaxRow} {
+		bs := NewBatchSet(maxRows)
+		for step := 0; step < 400; step++ {
+			count := 1 + r.Intn(min(3*maxRows, TestBatchMaxRow))
+			if r.Intn(8) == 0 {
+				count = maxRows - bs.RowCount()%maxRows // exactly fill the tail
+			}
+			count = max(1, min(count, TestBatchMaxRow))
+			predicted := bs.TakesNewBatch(src, mp, count)
+			reuse := makeTestBatch(3, mp)
+			var consumed bool
+			var err error
+			if r.Intn(2) == 0 {
+				consumed, err = bs.Append(mp, src, r.Intn(TestBatchMaxRow-count+1), count, reuse)
+			} else {
+				sels := r.Perm(TestBatchMaxRow)[:count]
+				sels64 := make([]int64, count)
+				for i, s := range sels {
+					sels64[i] = int64(s)
+				}
+				consumed, err = bs.AppendSels(mp, src, sels64, reuse)
+			}
+			require.NoError(t, err)
+			require.Equal(t, predicted, consumed, "maxRows %d step %d count %d rows %d", maxRows, step, count, bs.RowCount())
+			if !consumed {
+				reuse.Clean(mp)
+			}
+		}
+		require.False(t, bs.TakesNewBatch(src, mp, 0))
+		bs.Clean(mp)
 	}
 }

@@ -1562,6 +1562,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, err
 	}
 	c.validateDeepRuntimeFilterTopology(deepTags, deepLogicalSafe, steps)
+	if c.execType == plan2.ExecTypeAP_MULTICN {
+		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
+	}
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
