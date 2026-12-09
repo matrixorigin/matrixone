@@ -16,18 +16,93 @@ package plan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
+
+// boundedScalarCountTruth replaces the scalar aggregate with the same input
+// under a one-row witness projection. The caller owns a direct WHERE consumer
+// and uses the ordinary EXISTS MARK-to-SEMI lowering.
+func (builder *QueryBuilder) boundedScalarCountTruth(expr *plan.Expr) (int32, bool) {
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 || expr.PreparedNumeric != nil || expr.AuxId < 0 {
+		return 0, false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	if id != function.GREAT_THAN || f.Args[0].Typ.Id != int32(types.T_int64) ||
+		f.Args[1].Typ.Id != int32(types.T_int64) || f.Args[0].PreparedNumeric != nil ||
+		f.Args[1].PreparedNumeric != nil {
+		return 0, false
+	}
+	sub, zero := f.Args[0].GetSub(), f.Args[1].GetLit()
+	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.Child != nil || sub.RowSize != 1 ||
+		zero == nil || zero.Isnull || zero.Src != nil || zero.GetI64Val() != 0 ||
+		!builder.canOptimizeUncorrelatedExistence() {
+		return 0, false
+	}
+
+	project := builder.qry.Nodes[sub.NodeId]
+	owner := builder.ctxByNode[sub.NodeId]
+	if owner == nil || owner.queryBlockOwner == nil || owner.hasHaving ||
+		project.NodeType != plan.Node_PROJECT || !plainUnboundedInputNode(project) ||
+		len(project.Children) != 1 || len(project.ProjectList) != 1 || len(project.BindingTags) != 1 {
+		return 0, false
+	}
+	agg := builder.qry.Nodes[project.Children[0]]
+	if agg.NodeType != plan.Node_AGG || !plainUnboundedInputNode(agg) || !plainCountReportNode(agg) ||
+		len(agg.Children) != 1 || len(agg.BindingTags) != 2 || len(agg.GroupBy) != 0 ||
+		len(agg.GroupingFlag) != 0 || len(agg.AggList) != 1 ||
+		!isPlainExistsStarCount(agg.AggList[0]) ||
+		!existsLocalColumn(project.ProjectList[0], agg.BindingTags[1]) || project.ProjectList[0].GetCol().ColPos != 0 {
+		return 0, false
+	}
+
+	// Leave unfiltered COUNT on its existing path, which can use table
+	// metadata. At this point the WHERE predicates still own a filter node.
+	filterID := agg.Children[0]
+	filter := builder.qry.Nodes[filterID]
+	if filter.NodeType != plan.Node_FILTER || !plainCountReportNode(filter) ||
+		builder.ctxByNode[filterID] != owner || len(filter.Children) != 1 ||
+		len(filter.BindingTags) != 0 || len(filter.FilterList) == 0 {
+		return 0, false
+	}
+	scanID := filter.Children[0]
+	if !builder.isPlainOrdinaryScan(scanID, owner) {
+		return 0, false
+	}
+	scan := builder.qry.Nodes[scanID]
+	tags := map[int32]bool{scan.BindingTags[0]: true}
+	for _, predicate := range filter.FilterList {
+		if !existentialDisjunctionExprIsLocal(predicate, tags) ||
+			!builder.existentialPredicateIsTotal(predicate, nil) {
+			return 0, false
+		}
+	}
+
+	// Use fresh bindings so a different consumer cannot acquire the limit.
+	input, _ := builder.copyExistentialDisjunctionInput([]int32{filterID, scanID})
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{input},
+		BindingTags: []int32{builder.genNewBindTag()},
+		ProjectList: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
+		Limit:       makePlan2Uint64ConstExprWithType(1),
+	}, owner), true
+}
+
+func (builder *QueryBuilder) canOptimizeUncorrelatedExistence() bool {
+	return builder.qry.StmtType == plan.Query_SELECT && builder.qry.Correlation == nil &&
+		!builder.isForUpdate && !builder.sqlCalcFoundRows && builder.persistedViewTarget == "" &&
+		builder.zeroScalarPolicy == zeroScalarExecutable && !builder.subqueryPredicatePlanningDisabled()
+}
 
 // optimizeUncorrelatedExists runs after correlation has been ruled out and
 // before the positive filter acquires a MARK join. A scalar COUNT(*) over a
 // plain scan always produces one row. A raw scan needs a witness, but its
 // consumer cannot distinguish one witness from many.
 func (builder *QueryBuilder) optimizeUncorrelatedExists(rootID int32) (int32, bool) {
-	if builder.qry.StmtType != plan.Query_SELECT || builder.qry.Correlation != nil ||
-		builder.isForUpdate || builder.sqlCalcFoundRows || builder.persistedViewTarget != "" ||
-		builder.zeroScalarPolicy != zeroScalarExecutable || builder.subqueryPredicatePlanningDisabled() {
+	if !builder.canOptimizeUncorrelatedExistence() {
 		return rootID, false
 	}
 
