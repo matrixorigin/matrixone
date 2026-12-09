@@ -145,7 +145,7 @@ func (builder *QueryBuilder) deduplicateRangeScalarAggregate(agg *plan.Node) {
 }
 
 func rangeScalarDedupScan(n *plan.Node) bool {
-	return n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil &&
+	return n.NodeType == plan.Node_TABLE_SCAN && n.ObjRef != nil && n.TableDef != nil &&
 		(n.TableDef.TableType == "" || n.TableDef.TableType == catalog.SystemOrdinaryRel) &&
 		n.TableDef.Partition == nil && !IsSnapshotValid(n.ScanSnapshot) &&
 		len(n.BindingTags) == 1 && len(n.Children) == 0 && len(n.SourceStep) == 0 &&
@@ -240,15 +240,14 @@ func (builder *QueryBuilder) rangeScalarOccurrence(key, id *plan.Expr, maxSafe i
 }
 
 func (builder *QueryBuilder) rangeScalarDedupPays(outer, inner *plan.Node, key int32, maxSafe int64) bool {
-	if outer.Stats == nil || inner.Stats == nil || !finitePositive(outer.Stats.Outcnt) || !finitePositive(inner.Stats.Outcnt) {
-		return false
-	}
-	w := builder.getStatsInfoByTableID(outer.TableDef.TblId)
-	if w == nil || !StatsInfoUsableForCache(w.GetStats()) {
+	// This rule runs before the optimizer refreshes scan estimates. Read
+	// the same table-version statistics used by ordinary scan costing
+	// rather than taking the placeholder cardinalities from the binder.
+	stats, err := statsForTableDef(builder.compCtx, outer.ObjRef, outer.TableDef, outer.ScanSnapshot)
+	if err != nil || !StatsInfoUsableForCache(stats) || !finitePositive(stats.TableCnt) {
 		return false
 	}
 	name := outer.TableDef.Cols[key].Name
-	stats := w.GetStats()
 	ndv, high := stats.NdvMap[name], stats.MaxValMap[name]
 	// Stats choose the plan only; they never prove arithmetic safety. If the
 	// high tail may be populated, the extra per-row groups are uncosted.
@@ -256,6 +255,11 @@ func (builder *QueryBuilder) rangeScalarDedupPays(outer, inner *plan.Node, key i
 		high >= math.Nextafter(float64(maxSafe), math.Inf(-1)) || math.IsInf(high, 0) || !finitePositive(ndv) {
 		return false
 	}
-	outerRows, innerRows := outer.Stats.Outcnt, inner.Stats.Outcnt
-	return ndv <= outerRows/4 && (outerRows-ndv)*innerRows > 8*outerRows+4*ndv
+	outerRows := stats.TableCnt
+	if ndv > outerRows/4 {
+		return false
+	}
+	innerStats, err := statsForTableDef(builder.compCtx, inner.ObjRef, inner.TableDef, inner.ScanSnapshot)
+	return err == nil && StatsInfoUsableForCache(innerStats) && finitePositive(innerStats.TableCnt) &&
+		(outerRows-ndv)*innerStats.TableCnt > 8*outerRows+4*ndv
 }

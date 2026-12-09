@@ -26,5 +26,5 @@ select (select sum(r_empty.v) from r_empty where r_empty.k >= l_bad.k and r_empt
 ➤ s[3,38,0]  𝄀
 null
 select (select sum(r.v) from r where r.k >= l_bad.k and r.k < l_bad.k + 4) as s from l_bad;
-Data truncation: data out of range: data type BIGINT, (9223372036854775807 + 4)
+Data truncation: data out of range: data type int64, (9223372036854775807 + 4)
 drop database range_scalar_key_dedup;
