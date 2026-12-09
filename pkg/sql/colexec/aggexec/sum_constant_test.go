@@ -33,9 +33,15 @@ import (
 // no group, or spread over a state of two chunks; the row counts cross the
 // four-row loop and the 64 rows of a bitmap word.
 func TestGroupSumConstantVectorWithStaleNulls(t *testing.T) {
+	shapes := []string{"one", "two", "chunks"}
+	rowCounts := []int{1, 3, 16, 65, 200}
+	if testing.Short() {
+		shapes = []string{"one", "chunks"}
+		rowCounts = []int{1, 65, 200}
+	}
 	for _, arg := range sumArgTypes {
-		for _, groups := range []string{"one", "two", "chunks"} {
-			for _, rows := range []int{1, 3, 16, 65, 200} {
+		for _, groups := range shapes {
+			for _, rows := range rowCounts {
 				t.Run(fmt.Sprintf("%s/%s/%d", arg.typ.String(), groups, rows), func(t *testing.T) {
 					checkSumConstant(t, arg.typ, arg.value(1), groups, rows)
 				})

@@ -695,3 +695,56 @@ func TestIcebergPositionDeleteRowUsesFirstNonNullValue(t *testing.T) {
 	_, ok = parquetRowInt64(parquet.Row{parquet.NullValue().Level(0, 0, 0)}, 0)
 	require.False(t, ok)
 }
+
+// TestIcebergDeleteApplyReadsLocalDeleteFiles applies position and equality delete files
+// read through the ETL file service of their local path, and fails on a delete file that
+// is missing or not parquet.
+func TestIcebergDeleteApplyReadsLocalDeleteFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, data []byte) string {
+		p := dir + "/" + name
+		require.NoError(t, os.WriteFile(p, data, 0o644))
+		return p
+	}
+	posPath := write("delete-pos.parquet", writeIcebergPositionDeleteParquet(t, []icebergPositionDeleteRow{{FilePath: "data.parquet", Pos: 1}}))
+	eqPath := write("delete-eq.parquet", writeIcebergEqualityDeleteParquet(t, []int64{3}))
+	badPath := write("delete-bad.parquet", []byte("not a parquet file"))
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	newExt := func(tasks ...*pipeline.IcebergDeleteFileTask) *External {
+		return &External{Es: &ExternalParam{
+			ExParamConst: ExParamConst{
+				Ctx:                ctx,
+				IcebergDeleteTasks: tasks,
+				IcebergColumns: []*pipeline.IcebergColumnMapping{
+					{MoColIndex: 0, IcebergFieldId: 1, CurrentFieldName: "id", MoType: &plan.Type{Id: int32(types.T_int64)}},
+				},
+				NeedRowOrdinal: true,
+				Extern: &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.PARQUET},
+					ExParam: tree.ExParam{Ctx: ctx}},
+			},
+			ExParam: ExParam{IcebergBatchDataFile: "data.parquet"},
+		}}
+	}
+	proc := testutil.NewProc(t)
+
+	ext := newExt(
+		&pipeline.IcebergDeleteFileTask{DeleteType: "position", DeleteFilePath: posPath, ReferencedDataFile: "data.parquet"},
+		&pipeline.IcebergDeleteFileTask{DeleteType: "equality", DeleteFilePath: eqPath, ReferencedDataFile: "data.parquet", EqualityFieldIds: []int32{1}},
+	)
+	bat := icebergInt64Batch(t, proc, []int64{1, 2, 3, 4})
+	defer bat.Clean(proc.Mp())
+	require.NoError(t, ext.applyIcebergDeletes(ctx, bat, proc))
+	require.Equal(t, []int64{1, 4}, append([]int64(nil), vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...))
+
+	for _, tc := range []struct {
+		name, path string
+	}{
+		{"missing", dir + "/no-such.parquet"},
+		{"not parquet", badPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ext := newExt(&pipeline.IcebergDeleteFileTask{DeleteType: "position", DeleteFilePath: tc.path, ReferencedDataFile: "data.parquet"})
+			require.Error(t, ext.prepareIcebergDeleteApply(proc))
+		})
+	}
+}

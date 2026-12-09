@@ -275,8 +275,29 @@ func (c *viewMetadataFailingPublishedCompiler) BindPublishedView(*ObjectRef, *Ta
 }
 
 func TestViewMetadataCandidateFailureProvenance(t *testing.T) {
-	for _, stage := range []string{"authorize", "open", "root", "definition", "authorize bad view", "root bad view", "published admission", "published definition", "published internal error"} {
-		t.Run(stage, func(t *testing.T) {
+	for _, tc := range []struct {
+		stage           string
+		missingFulltext bool
+	}{
+		{"authorize", false},
+		{"open", false},
+		{"root", false},
+		{"definition", false},
+		{"authorize bad view", false},
+		{"root bad view", false},
+		{"published admission", false},
+		{"published definition", false},
+		{"published internal error", false},
+		{"authorize", true},
+		{"open", true},
+		{"root", true},
+		{"definition", true},
+	} {
+		stage, name := tc.stage, tc.stage
+		if tc.missingFulltext {
+			name += " missing FULLTEXT index"
+		}
+		t.Run(name, func(t *testing.T) {
 			f := newViewSchemaTestFixture(t)
 			f.addView(t, "current_v", "select n_nationkey from nation")
 			failure := error(moerr.NewNoSuchTable(t.Context(), "tpch", "missing"))
@@ -285,6 +306,9 @@ func TestViewMetadataCandidateFailureProvenance(t *testing.T) {
 				failure = moerr.NewBadView(t.Context(), "tpch", "current_v")
 			case "published internal error":
 				failure = moerr.NewInternalError(t.Context(), "catalog unavailable")
+			}
+			if tc.missingFulltext {
+				failure = moerr.NewFtMatchingKeyNotFound(t.Context())
 			}
 			switch stage {
 			case "authorize", "authorize bad view":

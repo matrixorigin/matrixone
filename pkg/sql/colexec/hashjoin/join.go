@@ -535,6 +535,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
+	ctr.probeResidualMarks = hashJoin.usesResidualMarks()
 	ctr.buildHasNullKey = false
 	ctr.globalBuildRowCnt = 0
 
@@ -830,6 +831,13 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			}
 
 		case psBatchRow:
+			if ctr.probeResidualMarks {
+				if err = ctr.markResidualMatches(hashJoin, proc); err != nil {
+					return err
+				}
+				ctr.probeState = psNextBatch
+				continue
+			}
 			if batchUnique || batchMembership {
 				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
 				if len(areas) > 0 {

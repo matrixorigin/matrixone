@@ -314,3 +314,59 @@ func TestRuneGroupConcatOrderKey(t *testing.T) {
 		require.NoError(t, err, sql)
 	}
 }
+
+// TestRuneLiteralPredicateIsTotal: a RuneX column compared natively with a
+// literal it holds cannot fail, so a scan may skip the predicate on rows a
+// runtime filter rejects; comparisons through a CHAR / VARCHAR promotion are
+// not proven.
+func TestRuneLiteralPredicateIsTotal(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, c := range []struct {
+		where string
+		total bool
+	}{
+		{"c1 = 'R'", true},
+		{"'R' = c1", true},
+		{"c1 <> 'R'", true},
+		{"c1 < 'é'", true},
+		{"c1 >= 'R'", true},
+		{"v1 = 'R'", true},
+		{"c3 = '中文字'", true},
+		{"c3 = 'a\\0'", true},
+		{"c1 = 'RR'", true}, // rewritten to c1 < ''
+		{"c3 < 'ab中d'", true},
+		{"c1 = c3", false}, // a column widened to RUNE3 is not proven
+		{"c1 = s", false},
+		{"c1 = v1", false},
+	} {
+		p, err := runOneStmt(mock, t, "select r_id from runes where "+c.where)
+		require.NoError(t, err, c.where)
+		filters := scanFilters(t, p, "runes")
+		require.Len(t, filters, 1, c.where)
+		require.Equal(t, c.total, LocalDomainPredicatesAreTotal(filters), "%s: %s", c.where, filters[0])
+	}
+}
+
+func TestRuneLiteralCastIsTotal(t *testing.T) {
+	rune2 := plan.Type{Id: int32(types.T_rune2), Width: 2}
+	lit := func(oid types.T, s string) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(oid), Width: 8},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: s}}}}
+	}
+	require.True(t, runeLiteralCastIsTotal(lit(types.T_varchar, "ab"), rune2))
+	require.True(t, runeLiteralCastIsTotal(lit(types.T_char, "中"), rune2))
+	require.True(t, runeLiteralCastIsTotal(lit(types.T_varchar, ""), rune2))
+	require.False(t, runeLiteralCastIsTotal(lit(types.T_varchar, "abc"), rune2), "wider than N")
+	require.False(t, runeLiteralCastIsTotal(lit(types.T_varchar, "ab"),
+		plan.Type{Id: int32(types.T_rune1), Width: 2}), "more code points than slots")
+	require.False(t, runeLiteralCastIsTotal(lit(types.T_varchar, "\xff"), rune2), "invalid UTF-8")
+	require.False(t, runeLiteralCastIsTotal(lit(types.T_int64, "1"), rune2), "not a string")
+	bin := lit(types.T_varchar, "a")
+	bin.Typ.Charset = uint32(types.CharsetBinary)
+	require.False(t, runeLiteralCastIsTotal(bin, rune2), "binary charset")
+	null := lit(types.T_varchar, "")
+	null.GetLit().Isnull = true
+	require.False(t, runeLiteralCastIsTotal(null, rune2))
+	require.False(t, runeLiteralCastIsTotal(&plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}, rune2), "a column")
+}

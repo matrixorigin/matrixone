@@ -14,12 +14,41 @@
 
 package fileservice
 
-import "math"
+import (
+	"cmp"
+	"math"
+	"slices"
+)
 
 const (
 	minExpensiveRangeReadSpan        = int64(8 << 20)
 	maxMinimalRangeReadAmplification = int64(8)
 )
+
+// streams reports whether the entry writes its bytes to its caller.
+func (i *IOEntry) streams() bool {
+	return i.WriterForRead != nil || i.ReadCloserForRead != nil
+}
+
+// streamsOnly reports whether the entry takes its bytes only as a ReadCloserForRead.
+func (i *IOEntry) streamsOnly() bool {
+	return i.ReadCloserForRead != nil && i.WriterForRead == nil && i.ToCacheData == nil
+}
+
+// ranged reports whether the entry is not done and reads a known positive size.
+func (i *IOEntry) ranged() bool {
+	return !i.done && i.Size > 0
+}
+
+// streams reports whether an entry not done streams.
+func (i *IOVector) streams() bool {
+	for j := range i.Entries {
+		if e := &i.Entries[j]; !e.done && e.streams() {
+			return true
+		}
+	}
+	return false
+}
 
 func (i *IOVector) allDone() bool {
 	for _, entry := range i.Entries {
@@ -73,6 +102,7 @@ func (i *IOVector) ReleaseReadResultOnError() {
 		entry.decodeLease = nil
 		entry.done = false
 		entry.fromCache = nil
+		entry.inPrefetchRange = false
 	}
 }
 
@@ -82,7 +112,7 @@ func (i *IOVector) ReleaseReadResultOnError() {
 func (i *IOVector) ReleaseReadBuffers() {
 	for idx := range i.Entries {
 		e := &i.Entries[idx]
-		if e.CachedData == nil || e.ToCacheData == nil || e.WriterForRead != nil || e.ReadCloserForRead != nil {
+		if e.CachedData == nil || e.ToCacheData == nil || e.streams() {
 			continue
 		}
 		if e.releaseData != nil {
@@ -94,7 +124,7 @@ func (i *IOVector) ReleaseReadBuffers() {
 }
 
 func (i *IOVector) readRange() (min *int64, max *int64, readFull bool) {
-	readFull = i.Policy.CacheFullFile() &&
+	readFull = i.Policy.wholeRead() &&
 		!i.Policy.Any(SkipDiskCache)
 
 	if readFull {
@@ -131,6 +161,34 @@ func (i *IOVector) readMinimalRange() (*int64, *int64) {
 		return &minOffset, nil
 	}
 	return &minOffset, &maxOffset
+}
+
+// sparse reports whether the range from the least offset to the greatest end of the
+// entries not done holds bytes no such entry covers. An entry read to the end of the
+// object covers every byte from its offset.
+func (i *IOVector) sparse() bool {
+	var spans []PrefetchRange
+	for _, e := range i.Entries {
+		switch {
+		case e.done || e.Offset < 0:
+		case e.Size > 0:
+			spans = append(spans, PrefetchRange{Offset: e.Offset, Size: e.Size})
+		case e.Size < 0:
+			spans = append(spans, PrefetchRange{Offset: e.Offset, Size: math.MaxInt64 - e.Offset})
+		}
+	}
+	if len(spans) < 2 {
+		return false
+	}
+	slices.SortFunc(spans, func(a, b PrefetchRange) int { return cmp.Compare(a.Offset, b.Offset) })
+	end := spans[0].Offset + spans[0].Size
+	for _, r := range spans[1:] {
+		if r.Offset > end {
+			return true
+		}
+		end = max(end, r.Offset+r.Size)
+	}
+	return false
 }
 
 // expensiveMinimalRangeRead reports whether collapsing the unfinished entries
@@ -182,8 +240,7 @@ func (i *IOVector) shouldSplitSparseRead(min, max *int64) bool {
 		if entry.done {
 			continue
 		}
-		if misses == 4 || entry.WriterForRead != nil || entry.ReadCloserForRead != nil ||
-			(misses > 0 && entry.Offset < previousOffset) {
+		if misses == 4 || (misses > 0 && entry.Offset < previousOffset) {
 			return false
 		}
 		previousOffset = entry.Offset

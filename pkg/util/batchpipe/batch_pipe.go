@@ -30,6 +30,8 @@ import (
 
 const chanCapConst = 10000
 
+var ErrItemQueueFull = moerr.NewInvalidStateNoCtx("collector item queue is full")
+
 // HasName decides which table the owner will go to
 type HasName interface {
 	GetName() string
@@ -147,7 +149,9 @@ type baseBatchPipeOpts struct {
 	// the number of goroutines to merge items into a buffer, default is 1
 	BufferWorkerNum int
 	// ItemNameFormatter
-	ItemNameFormatter func(HasName) string
+	ItemNameFormatter  func(HasName) string
+	ItemQueueCapacity  int
+	BatchQueueCapacity int
 }
 
 type BaseBatchPipeOpt interface {
@@ -170,6 +174,16 @@ type PipeWithItemNameFormatter func(HasName) string
 
 func (x PipeWithItemNameFormatter) ApplyTo(o *baseBatchPipeOpts) {
 	o.ItemNameFormatter = x
+}
+
+// PipeWithBoundedQueues caps both stages and reports rejected items to the sender.
+type PipeWithBoundedQueues struct {
+	Items, Batches int
+}
+
+func (x PipeWithBoundedQueues) ApplyTo(o *baseBatchPipeOpts) {
+	o.ItemQueueCapacity = x.Items
+	o.BatchQueueCapacity = x.Batches
 }
 
 func defaultBaseBatchPipeOpts() baseBatchPipeOpts {
@@ -199,26 +213,34 @@ func NewBaseBatchPipe[T HasName, B any](impl PipeImpl[T, B], opts ...BaseBatchPi
 	for _, o := range opts {
 		o.ApplyTo(&initOpts)
 	}
+	itemCapacity, batchCapacity := chanCapConst, chanCapConst
+	if initOpts.ItemQueueCapacity > 0 {
+		itemCapacity, batchCapacity = initOpts.ItemQueueCapacity, initOpts.BatchQueueCapacity
+	}
 	return &BaseBatchPipe[T, B]{
 		impl:    impl,
 		opts:    initOpts,
-		itemCh:  make(chan T, chanCapConst),
-		batchCh: make(chan B, chanCapConst),
+		itemCh:  make(chan T, itemCapacity),
+		batchCh: make(chan B, batchCapacity),
 	}
 }
 
-// SendItem returns error when pipe is closed
+// SendItem reports a closed pipe or overflow on a bounded pipe. On overflow,
+// items before the first rejected item have already been queued.
 func (bc *BaseBatchPipe[T, B]) SendItem(ctx context.Context, items ...T) error {
+	// Recheck while holding the lock shared with channel closure.
+	bc.sendingLock.RLock()
+	defer bc.sendingLock.RUnlock()
 	if atomic.LoadInt32(&bc.isRunning) == 0 {
 		return moerr.NewWarn(ctx, "Collector has been stopped")
 	}
-	// avoid data race on itemCh between concurrent sending and closing
-	bc.sendingLock.RLock()
-	defer bc.sendingLock.RUnlock()
 	for _, item := range items {
 		select {
 		case bc.itemCh <- item:
 		default:
+			if bc.opts.ItemQueueCapacity > 0 {
+				return ErrItemQueueFull
+			}
 		}
 	}
 	return nil
@@ -235,7 +257,8 @@ func (bc *BaseBatchPipe[T, B]) Start(ctx context.Context) bool {
 }
 
 // Stop terminates all workers. If graceful asked, wait until all items are processed,
-// otherwise, quit immediately. Caller can use the returned channel to wait Stop finish
+// unless the context passed to Start is canceled. A non-graceful stop cancels
+// workers immediately. The returned channel closes after the workers exit.
 func (bc *BaseBatchPipe[T, B]) Stop(graceful bool) (<-chan struct{}, bool) {
 	if atomic.SwapInt32(&bc.isRunning, 0) == 0 {
 		return nil, false
@@ -325,8 +348,11 @@ func (bc *BaseBatchPipe[T, B]) mergeWorker(ctx context.Context) {
 
 	doFlush := func(name string, itembuf ItemBuffer[T, B]) {
 		batch := itembuf.GetBatch(ctx, batchbuf)
-		bc.batchCh <- batch
-		v2.TraceCollectorMetricQueueLength.Set(float64(len(bc.batchCh)))
+		select {
+		case bc.batchCh <- batch:
+			v2.TraceCollectorMetricQueueLength.Set(float64(len(bc.batchCh)))
+		case <-ctx.Done():
+		}
 		itembuf.Reset()
 		itembuf.RemindReset()
 		registry.Reset(name, itembuf.RemindNextAfter())
@@ -340,7 +366,7 @@ func (bc *BaseBatchPipe[T, B]) mergeWorker(ctx context.Context) {
 		case item, ok := <-bc.itemCh:
 			if !ok {
 				for name, buf := range bufByNames {
-					if !buf.IsEmpty() {
+					if ctx.Err() == nil && !buf.IsEmpty() {
 						doFlush(name, buf)
 					}
 				}

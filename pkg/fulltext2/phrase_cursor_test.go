@@ -25,7 +25,7 @@ import (
 )
 
 // TestPhraseCursorMatchesFallback proves the block-cursor phrase intersection
-// (matchPhraseCursor) returns EXACTLY what the materialize fallback returns, across many
+// (matchPhrase) returns EXACTLY what the materialize fallback returns, across many
 // blocks (> BlockSize docs, so the cursor crosses block boundaries, skips non-overlapping
 // blocks, and decodes positions on demand) — on both a build-side and a serialized/loaded
 // segment. The fallback is the trusted oracle; any divergence is a cursor bug.
@@ -82,7 +82,7 @@ func TestPhraseCursorMatchesFallback(t *testing.T) {
 				if len(slots) < 2 {
 					continue // cursor path is multi-slot only
 				}
-				cur := sg.matchPhraseCursor(slots)
+				cur := sg.matchPhrase(slots)
 				fb := sg.matchPhraseFallback(slots)
 				require.ElementsMatch(t, key(fb), key(cur), "query %q (ord:tf must match the oracle)", q)
 			}
@@ -237,7 +237,7 @@ func TestPhraseCursorBlockBoundaryParityAndScores(t *testing.T) {
 				{name: "loaded", seg: loaded},
 			} {
 				t.Run(variant.name, func(t *testing.T) {
-					cursor := variant.seg.matchPhraseCursor(slots)
+					cursor := variant.seg.matchPhrase(slots)
 					fallback := variant.seg.matchPhraseFallback(slots)
 					fallbackKeys := hitKey(fallback)
 					cursorKeys := hitKey(cursor)

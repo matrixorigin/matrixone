@@ -47,8 +47,6 @@ type Config struct {
 	Cache CacheConfig `toml:"cache"`
 	// DataDir used to create fileservice using DISK as the backend
 	DataDir string `toml:"data-dir"`
-	// FixMissing inidicates the file service to try its best to fix missing files
-	FixMissing bool `toml:"fix-missing"`
 	// DropPageCacheOnRead makes the DISK / DISK-V2 backends advise the kernel
 	// to drop the page cache of every range they read. Off by default: the
 	// page cache is what keeps repeated scans of a local-disk store off the
@@ -175,6 +173,7 @@ func newMinioFileService(
 	if err != nil {
 		return nil, err
 	}
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	return fs, nil
 }
 
@@ -194,11 +193,6 @@ func newS3FileService(
 	if err != nil {
 		return nil, err
 	}
-
-	if cfg.FixMissing || *fixMissingFlag || fixMissingFromEnv {
-		//TODO use context.WithoutCancel(ctx)
-		go fs.restoreFromDiskCache(context.Background())
-	}
-
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	return fs, nil
 }

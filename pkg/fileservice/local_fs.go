@@ -56,8 +56,9 @@ type LocalFS struct {
 	memCache       *MemCache
 	diskCache      *DiskCache
 	indexFileCache *IndexFileCache
-	remoteCache    *RemoteCache
-	asyncUpdate    bool
+	// closeCaches releases the caches once, however many times Close runs.
+	closeCaches sync.Once
+	remoteCache *RemoteCache
 
 	perfCounterSets []*perfcounter.CounterSet
 
@@ -146,7 +147,6 @@ func newLocalFS(
 		name:            name,
 		rootPath:        rootPath,
 		dirFiles:        make(map[string]*os.File),
-		asyncUpdate:     true,
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
 		noChecksum:      noChecksum,
@@ -501,7 +501,7 @@ read_memory_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.memCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.memCache.Update(ctx, vector, true)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -543,7 +543,7 @@ read_disk_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.diskCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.diskCache.Update(ctx, vector, true)
 			metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -1032,13 +1032,21 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
+	nativePaths := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
+		path, err := parseFilePathAtService(filePath, l.name)
+		if err != nil {
 			return err
 		}
+		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
+	}
+	errs := make([]error, 0, len(nativePaths))
+	for _, nativePath := range nativePaths {
+		errs = append(errs, deleteLocalFile(&l.RWMutex, l.dirFiles, nativePath))
 	}
 
 	return errors.Join(
+		errors.Join(errs...),
 		func() error {
 			if l.memCache == nil {
 				return nil
@@ -1058,14 +1066,6 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 			return l.remoteCache.DeletePaths(ctx, filePaths)
 		}(),
 	)
-}
-
-func (l *LocalFS) deleteSingle(_ context.Context, filePath string) error {
-	path, err := parseFilePathAtService(filePath, l.name)
-	if err != nil {
-		return err
-	}
-	return deleteLocalFile(&l.RWMutex, l.dirFiles, l.toNativeFilePath(path.File))
 }
 
 func deleteLocalFile(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
@@ -1516,8 +1516,10 @@ func (l *LocalFS) IndexFileCache() *IndexFileCache {
 
 func (l *LocalFS) Close(ctx context.Context) {
 	l.spillRoot.close()
-	caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
-	caches.close(ctx)
+	l.closeCaches.Do(func() {
+		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
+		caches.close(ctx)
+	})
 	closeDirFiles(&l.RWMutex, l.dirFiles)
 }
 
@@ -1537,10 +1539,6 @@ func (l *LocalFS) FlushCache(ctx context.Context) {
 	if l.diskCache != nil {
 		l.diskCache.Flush(ctx)
 	}
-}
-
-func (l *LocalFS) SetAsyncUpdate(b bool) {
-	l.asyncUpdate = b
 }
 
 func (l *LocalFS) Cost() *CostAttr {

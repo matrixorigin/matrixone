@@ -269,6 +269,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Rows in the objects sampled for column statistics
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -418,9 +419,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				histogram := info.ShuffleRanges[i]
+				histogram.Eval()
+				// A late start or missing zone map can leave sampled rows
+				// unrepresented. Keep the legacy estimate in that case.
+				if histogram.IsStrType && histogram.Sz != info.SampledRowCount {
+					histogram.StringResult = nil
+				}
+				histogram.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = histogram
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -2995,6 +3002,7 @@ func fixedTypeRetainedBytes(oid types.T) (float64, bool) {
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
 		types.T_uuid, types.T_enum,
 		types.T_TS, types.T_Rowid, types.T_Blockid:
@@ -3761,6 +3769,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

@@ -37,6 +37,20 @@ import (
 // storage (OwnSelection). A consumer that forwards a selection unchanged, and
 // every view, borrows the input's bitmap read-only. Copy only to modify.
 
+// keepSelectionPercent is the density above which a producer keeps a
+// selection rather than compacting: see KeepSelection.
+const keepSelectionPercent = 90
+
+// KeepSelection reports whether a producer whose consumer accepts a selection
+// should publish selectedRows of physicalRows as a selection instead of
+// compacting them. Only a dense selection is worth keeping: then each consumer
+// skipping the few unselected rows costs less than copying every column once.
+// A sparse one would make each consumer walk mostly unselected rows, so it is
+// compacted. A producer decides per batch.
+func KeepSelection(selectedRows, physicalRows int) bool {
+	return selectedRows > 0 && selectedRows*100 > physicalRows*keepSelectionPercent
+}
+
 // OwnSelection returns the batch's own selection storage, cleared and sized to
 // physicalRows, with its words allocated from mp. The caller fills it, or
 // copies an input selection into it and narrows it, and then publishes it with

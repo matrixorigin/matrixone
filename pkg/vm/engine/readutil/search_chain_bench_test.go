@@ -166,7 +166,6 @@ func newSearchChainFixture(b *testing.B) *searchChainFixture {
 		fileservice.CacheConfig{MemoryCapacity: &capacity}, nil)
 	require.NoError(b, err)
 	b.Cleanup(func() { fs.Close(ctx) })
-	fs.SetAsyncUpdate(false)
 	mp := mpool.MustNewZero()
 	b.Cleanup(func() { mpool.DeleteMPool(mp) })
 	colTypes := []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}

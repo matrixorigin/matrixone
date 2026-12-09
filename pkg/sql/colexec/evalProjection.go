@@ -31,6 +31,23 @@ type Projection struct {
 	ProjectAllocSize int64
 }
 
+// CanPruneProjectionForRejectAll accepts only literal and column projections.
+// Even non-volatile functions can report errors or warnings, so they retain the
+// legacy evaluation path rather than being treated as side-effect free.
+func CanPruneProjectionForRejectAll(exprs []*plan.Expr) bool {
+	for _, expr := range exprs {
+		if expr == nil {
+			return false
+		}
+		switch expr.Expr.(type) {
+		case *plan.Expr_Lit, *plan.Expr_Col:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (projection *Projection) PrepareProjection(proc *process.Process) (err error) {
 	return projection.PrepareProjectionWithAllocation(proc, nil)
 }

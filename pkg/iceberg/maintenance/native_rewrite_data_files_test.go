@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/testutil/parquettest"
 )
 
 func TestRewriteDataFilesSelectorGroupsSmallCurrentDataFiles(t *testing.T) {
@@ -630,7 +631,13 @@ func TestParquetConcatRewriteDataFilesCompactorMergesAppendOnlyFiles(t *testing.
 	require.Equal(t, int64(5), replacement.RecordCount)
 	require.Equal(t, int64(len(result.Objects[0].Payload)), replacement.FileSizeInBytes)
 	require.Equal(t, map[string]any{"region": "ksa"}, replacement.Partition)
-	require.Equal(t, int64(5), rewriteDataFilesParquetRowCount(t, result.Objects[0].Payload))
+	data := result.Objects[0].Payload
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	parquettest.RequireNoDataPageStatistics(t, data, file)
+	require.Equal(t, int64(5), file.NumRows())
+	require.Equal(t, 1, file.Root().Column("id").ID())
+	require.Equal(t, []int64{1, 2, 3, 4, 5}, rewriteDataFilesParquetInt64Values(t, data))
 }
 
 func TestParquetConcatRewriteDataFilesCompactorAllowsIrrelevantDeleteManifests(t *testing.T) {

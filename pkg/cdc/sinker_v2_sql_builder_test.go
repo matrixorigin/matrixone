@@ -17,6 +17,7 @@ package cdc
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -114,7 +115,7 @@ func TestCDCStatementBuilderEnumOrdinals(t *testing.T) {
 		},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
 	}
-	builder, err := NewCDCStatementBuilder("dst", "__mo_cdc_enum_zero", def, 4096, false)
+	builder, err := NewCDCStatementBuilder("dst", "__mo_cdc_enum_zero", def, 4096, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
@@ -178,7 +179,7 @@ func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 			Pkey:          &plan.PrimaryKeyDef{Names: []string{"select"}},
 			Name2ColIndex: map[string]int32{"select": 0, "a`b``c": 1},
 		}
-		builder, err := NewCDCStatementBuilder("库`名", "order", def, 1024, false)
+		builder, err := NewCDCStatementBuilder("库`名", "order", def, 1024, false, omitGeneratedContractFor(def))
 		require.NoError(t, err)
 		require.Equal(t, "INSERT INTO `库``名`.`order` (`select`,`a``b````c`) VALUES ", string(builder.insertStem))
 		require.Equal(t, " ON DUPLICATE KEY UPDATE `select`=VALUES(`select`),`a``b````c`=VALUES(`a``b````c`);", string(builder.insertSuffix))
@@ -198,7 +199,7 @@ func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			def := standardBuilderTableDef()
 			def.Indexes = tc.indexes
-			builder, err := NewCDCStatementBuilder("db", "users", def, 1024, true)
+			builder, err := NewCDCStatementBuilder("db", "users", def, 1024, true, omitGeneratedContractFor(def))
 			require.NoError(t, err)
 			if tc.replace {
 				require.Equal(t, "REPLACE INTO `db`.`users` (`id`,`name`) VALUES ", string(builder.insertStem))
@@ -215,7 +216,7 @@ func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 		def.Cols[0].Name, def.Cols[1].Name = "a`b", "名"
 		def.Pkey.Names = []string{"a`b", "名"}
 		def.Name2ColIndex = map[string]int32{"a`b": 0, "名": 1}
-		builder, err := NewCDCStatementBuilder("db", "t", def, 1024, false)
+		builder, err := NewCDCStatementBuilder("db", "t", def, 1024, false, omitGeneratedContractFor(def))
 		require.NoError(t, err)
 		require.Equal(t, "DELETE FROM `db`.`t` WHERE (`a``b`,`名`) IN (", string(builder.deleteStem))
 		require.Equal(t, 100, builder.EstimateDeleteRowSize())
@@ -255,7 +256,7 @@ func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 		{name: "nil index", def: &plan.TableDef{Cols: base.Cols, Pkey: base.Pkey, Name2ColIndex: base.Name2ColIndex, Indexes: []*plan.IndexDef{nil}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			builder, err := NewCDCStatementBuilder("db", "t", tc.def, 1024, false)
+			builder, err := NewCDCStatementBuilder("db", "t", tc.def, 1024, false, omitGeneratedContractFor(tc.def))
 			require.Error(t, err)
 			require.Nil(t, builder)
 		})
@@ -266,7 +267,7 @@ func TestCDCStatementBuilder_InsertExactSQLAndOwnership(t *testing.T) {
 	mp := newBuilderTestMPool(t)
 	def := standardBuilderTableDef()
 	def.Cols = append(def.Cols, &plan.ColDef{Name: catalog.Row_ID, Typ: plan.Type{Id: int32(types.T_Rowid)}})
-	builder, err := NewCDCStatementBuilder("test_db", "users", def, ^uint64(0), false)
+	builder, err := NewCDCStatementBuilder("test_db", "users", def, ^uint64(0), false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	bat := directInsertBatch(t, mp, []int32{1, 2}, []string{"Alice", ""})
 	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
@@ -293,7 +294,7 @@ func TestCDCStatementBuilder_InsertNullTypesAndEscaping(t *testing.T) {
 		},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"u"}}, Name2ColIndex: map[string]int32{"u": 0, "s": 1, "b": 2, "f": 3},
 	}
-	builder, err := NewCDCStatementBuilder("db", "t", def, 4096, false)
+	builder, err := NewCDCStatementBuilder("db", "t", def, 4096, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	bat := batch.NewWithSize(4)
 	bat.Vecs[0], bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), mp), vector.NewVec(types.T_varchar.ToType(), mp)
@@ -331,7 +332,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 	if useReplace {
 		def.Indexes = []*plan.IndexDef{{IndexName: "uk_name", Parts: []string{"name"}, Unique: true}}
 	}
-	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false)
+	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	one := directInsertBatch(t, mp, []int32{1}, []string{"small"})
 	oneSQL, err := probe.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS, nil)
@@ -346,7 +347,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 		{name: "zero", wantErr: true}, {name: "tiny", limit: v2SQLBufReserved, wantErr: true}, {name: "huge uint", limit: ^uint64(0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			builder, buildErr := NewCDCStatementBuilder("db", "t", def, tc.limit, false)
+			builder, buildErr := NewCDCStatementBuilder("db", "t", def, tc.limit, false, omitGeneratedContractFor(def))
 			require.NoError(t, buildErr)
 			sqls, buildErr := builder.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS, nil)
 			if tc.wantErr {
@@ -364,7 +365,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 	largeSQL, err := probe.BuildInsertSQL(context.Background(), largeOnly, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	splitLimit := uint64(len(largeSQL[0]))
-	builder, err := NewCDCStatementBuilder("db", "t", def, splitLimit, false)
+	builder, err := NewCDCStatementBuilder("db", "t", def, splitLimit, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name  string
@@ -418,12 +419,12 @@ func (i *failingBuilderIterator) Close() { i.closed = true }
 
 func TestCDCStatementBuilder_IteratorErrorAfterFlushIsAtomic(t *testing.T) {
 	def := standardBuilderTableDef()
-	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false)
+	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	row, err := probe.formatInsertRow(context.Background(), []any{int32(1), []byte(strings.Repeat("x", 80))}, false)
 	require.NoError(t, err)
 	limit := uint64(v2SQLBufReserved + len(probe.buildInsertPrefix(builderFromTS, builderToTS)) + len(row) + len(probe.insertSuffix))
-	builder, err := NewCDCStatementBuilder("db", "t", def, limit, false)
+	builder, err := NewCDCStatementBuilder("db", "t", def, limit, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	iter := &failingBuilderIterator{offset: -1, rows: [][]any{{int32(1), []byte(strings.Repeat("x", 80))}, {int32(2), []byte(strings.Repeat("y", 80))}}}
 	sqls, err := builder.buildInsertSQL(context.Background(), iter, builderFromTS, builderToTS, nil)
@@ -438,7 +439,7 @@ func TestCDCStatementBuilder_DeleteExactSQLCompositeAndBounds(t *testing.T) {
 		Cols: []*plan.ColDef{{Name: "key`word", Typ: plan.Type{Id: int32(types.T_varchar)}}},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"key`word"}}, Name2ColIndex: map[string]int32{"key`word": 0},
 	}
-	probe, err := NewCDCStatementBuilder("d`b", "表", singleDef, ^uint64(0), false)
+	probe, err := NewCDCStatementBuilder("d`b", "表", singleDef, ^uint64(0), false, omitGeneratedContractFor(singleDef))
 	require.NoError(t, err)
 	one := atomicStringBatch(t, mp, []string{"small"})
 	oneSQL, err := probe.BuildDeleteSQL(context.Background(), one, builderFromTS, builderToTS)
@@ -446,7 +447,7 @@ func TestCDCStatementBuilder_DeleteExactSQLCompositeAndBounds(t *testing.T) {
 	require.Equal(t, "/* [100-0, 200-0) */ DELETE FROM `d``b`.`表` WHERE `key``word` IN (('small'));", unpaddedSQL(oneSQL[0]))
 	exact := uint64(len(oneSQL[0]))
 	for _, delta := range []uint64{0, 1} {
-		builder, buildErr := NewCDCStatementBuilder("d`b", "表", singleDef, exact-delta, false)
+		builder, buildErr := NewCDCStatementBuilder("d`b", "表", singleDef, exact-delta, false, omitGeneratedContractFor(singleDef))
 		require.NoError(t, buildErr)
 		sqls, buildErr := builder.BuildDeleteSQL(context.Background(), one, builderFromTS, builderToTS)
 		if delta == 0 {
@@ -462,7 +463,7 @@ func TestCDCStatementBuilder_DeleteExactSQLCompositeAndBounds(t *testing.T) {
 	largeSQL, err := probe.BuildDeleteSQL(context.Background(), largeOnly, builderFromTS, builderToTS)
 	require.NoError(t, err)
 	limit := uint64(len(largeSQL[0]))
-	builder, err := NewCDCStatementBuilder("d`b", "表", singleDef, limit, false)
+	builder, err := NewCDCStatementBuilder("d`b", "表", singleDef, limit, false, omitGeneratedContractFor(singleDef))
 	require.NoError(t, err)
 	mixed := atomicStringBatch(t, mp, []string{"a", strings.Repeat("L", 100), "z"})
 	sqls, err := builder.BuildDeleteSQL(context.Background(), mixed, builderFromTS, builderToTS)
@@ -482,7 +483,7 @@ func TestCDCStatementBuilder_DeleteExactSQLCompositeAndBounds(t *testing.T) {
 		Cols: []*plan.ColDef{{Name: "order", Typ: plan.Type{Id: int32(types.T_int32)}}, {Name: "客户", Typ: plan.Type{Id: int32(types.T_int32)}}},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"order", "客户"}}, Name2ColIndex: map[string]int32{"order": 0, "客户": 1},
 	}
-	composite, err := NewCDCStatementBuilder("db", "t", compositeDef, 1024, true)
+	composite, err := NewCDCStatementBuilder("db", "t", compositeDef, 1024, true, omitGeneratedContractFor(compositeDef))
 	require.NoError(t, err)
 	packer := types.NewPacker()
 	packer.EncodeInt32(1)
@@ -515,7 +516,7 @@ func TestCDCStatementBuilder_DeleteExactSQLCompositeAndBounds(t *testing.T) {
 
 func TestCDCStatementBuilder_AtomicInsertOrderAndDedup(t *testing.T) {
 	mp := newBuilderTestMPool(t)
-	builder, err := NewCDCStatementBuilder("db", "t", standardBuilderTableDef(), 1024, false)
+	builder, err := NewCDCStatementBuilder("db", "t", standardBuilderTableDef(), 1024, false, omitGeneratedContractFor(standardBuilderTableDef()))
 	require.NoError(t, err)
 	atomic := NewAtomicBatch(mp)
 	t.Cleanup(atomic.Close)
@@ -533,7 +534,7 @@ func TestCDCStatementBuilder_AtomicInsertOrderAndDedup(t *testing.T) {
 
 func TestCDCStatementBuilder_EmptyInputs(t *testing.T) {
 	mp := newBuilderTestMPool(t)
-	builder, err := NewCDCStatementBuilder("db", "t", standardBuilderTableDef(), 0, false)
+	builder, err := NewCDCStatementBuilder("db", "t", standardBuilderTableDef(), 0, false, omitGeneratedContractFor(standardBuilderTableDef()))
 	require.NoError(t, err)
 	sqls, err := builder.BuildInsertSQL(context.Background(), nil, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
@@ -567,7 +568,7 @@ func TestCDCStatementBuilder_BitInsertAndDelete(t *testing.T) {
 		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
 		Name2ColIndex: map[string]int32{"id": 0, "b8": 1},
 	}
-	singleBuilder, err := NewCDCStatementBuilder("db", "bit_t", singleDef, 4096, false)
+	singleBuilder, err := NewCDCStatementBuilder("db", "bit_t", singleDef, 4096, false, omitGeneratedContractFor(singleDef))
 	require.NoError(t, err)
 
 	insertBat := batch.NewWithSize(2)
@@ -626,7 +627,7 @@ func TestCDCStatementBuilder_BitInsertAndDelete(t *testing.T) {
 		Pkey:          &plan.PrimaryKeyDef{Names: []string{"bpk", "spk"}},
 		Name2ColIndex: map[string]int32{"bpk": 0, "spk": 1},
 	}
-	compBuilder, err := NewCDCStatementBuilder("db", "comp_t", compDef, 4096, false)
+	compBuilder, err := NewCDCStatementBuilder("db", "comp_t", compDef, 4096, false, omitGeneratedContractFor(compDef))
 	require.NoError(t, err)
 
 	packer.Reset()
@@ -646,4 +647,215 @@ func TestCDCStatementBuilder_BitInsertAndDelete(t *testing.T) {
 		`/* [100-0, 200-0) */ DELETE FROM `+"`db`.`comp_t`"+` WHERE (`+"`bpk`,`spk`"+`) IN ((x'005c','back\\slash'),(x'5c6e','a\'b'));`,
 		unpaddedSQL(compDelSQLs[0]),
 	)
+}
+
+// Non-finite copied generated values are SQL data only where the destination
+// can preserve the original representation. The existing key SQL must not
+// treat a non-reflexive NaN (or another unproved non-finite key) as a match.
+func TestCDCGeneratedFloatStatementDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oid      types.T
+		values   []any
+		literals []string
+	}{
+		{"float", types.T_float32, []any{float32(math.Inf(1)), float32(math.Inf(-1)), math.Float32frombits(0x7fc00001)}, []string{"bit_cast(unhex('0000807f') AS FLOAT)", "bit_cast(unhex('000080ff') AS FLOAT)", "bit_cast(unhex('0100c07f') AS FLOAT)"}},
+		{"double", types.T_float64, []any{math.Inf(1), math.Inf(-1), math.Float64frombits(0x7ff8000000000001)}, []string{"bit_cast(unhex('000000000000f07f') AS DOUBLE)", "bit_cast(unhex('000000000000f0ff') AS DOUBLE)", "bit_cast(unhex('010000000000f87f') AS DOUBLE)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := &plan.TableDef{
+				Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}, {Name: "g", Typ: plan.Type{Id: int32(tc.oid)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "g": 1},
+			}
+			contract := &CDCTargetGenerationContract{Copy: []bool{true, true}}
+			mo, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			portable, err := NewCDCStatementBuilder("sink", "t", def, 4096, false, contract)
+			require.NoError(t, err)
+			for i, v := range tc.values {
+				statement, err := mo.formatInsertRow(t.Context(), []any{int32(1), v}, false)
+				require.NoError(t, err)
+				require.Equal(t, "(1,"+tc.literals[i]+")", string(statement))
+				statement, err = portable.formatInsertRow(t.Context(), []any{int32(1), v}, false)
+				require.ErrorContains(t, err, "cannot preserve non-finite")
+				require.Nil(t, statement)
+			}
+			// The admission policy includes the current unique and primary
+			// key layout. It refuses a value outside that proven domain.
+			def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"g"}}}
+			unique, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			_, err = unique.formatInsertRow(t.Context(), []any{int32(1), tc.values[0]}, false)
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+			def.Indexes = nil
+			def.Pkey = &plan.PrimaryKeyDef{Names: []string{"g"}}
+			key, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			_, err = key.formatInsertRow(t.Context(), []any{int32(1), tc.values[2]}, false)
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+			_, err = key.formatDeleteRow(t.Context(), tc.values[2])
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+		})
+	}
+	// Narrow floats are finite-only SQL values, even on MatrixOne. A raw
+	// non-finite storage witness must not leak into a numeric token.
+	for _, tc := range []struct {
+		oid types.T
+		v   any
+	}{
+		{types.T_bf16, types.BF16(0x7f80)},
+		{types.T_float16, types.Float16(0x7c00)},
+		{types.T_float8, types.Float8(0x7f)},
+	} {
+		typ := tc.oid.ToType()
+		_, err := convertColIntoSql(t.Context(), tc.v, &typ, nil, true)
+		require.ErrorContains(t, err, "cannot preserve non-finite")
+	}
+}
+
+// SQL-equal representations need an additional guarded physical UPDATE only
+// on the MatrixOne ODKU route. Preserve column projection, ordering, and
+// packet bounds even when the input contains ordinary or NULL float rows.
+func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
+	mp := newBuilderTestMPool(t)
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "tenant", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "skip", Typ: plan.Type{Id: int32(types.T_int32)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}},
+			{Name: "f", Typ: plan.Type{Id: int32(types.T_float32)}},
+			{Name: "d", Typ: plan.Type{Id: int32(types.T_float64)}},
+			{Name: "stamp", Typ: plan.Type{Id: int32(types.T_int64)}},
+		},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"tenant", "id"}},
+		Name2ColIndex: map[string]int32{"id": 0, "tenant": 1, "skip": 2, "f": 3, "d": 4, "stamp": 5},
+	}
+	contract := &CDCTargetGenerationContract{Copy: []bool{true, true, false, true, true, true}}
+	b, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(6)
+	t.Cleanup(func() { bat.Clean(mp) })
+	for i, col := range def.Cols {
+		bat.Vecs[i] = vector.NewVec(types.T(col.Typ.Id).ToType(), mp)
+	}
+	for i := 0; i < 4; i++ {
+		f := float32(1.5)
+		d := float64(2.5)
+		isNull := i == 3
+		if i == 1 {
+			f = math.Float32frombits(0x80000000)
+			d = math.Float64frombits(0x7ff8000000000002)
+		}
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i+1), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32(42), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[2], int32(7), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[3], f, isNull, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[4], d, isNull, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[5], int64(123), false, mp))
+	}
+	bat.SetRowCount(4)
+	sqls, err := b.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 2)
+	require.Contains(t, unpaddedSQL(sqls[0]), "(1,42,1.5,2.5,123),(2,42,-0e0,bit_cast")
+	require.Contains(t, unpaddedSQL(sqls[0]), "(3,42,1.5,2.5,123),(4,42,NULL,NULL,123)")
+	f, d := "bit_cast(unhex('00000080') AS FLOAT)", "bit_cast(unhex('020000000000f87f') AS DOUBLE)"
+	correction := unpaddedSQL(sqls[1])
+	require.Contains(t, correction, "UPDATE `db`.`t` SET `id`=`id`,`tenant`=`tenant`,`f`=CASE")
+	require.Contains(t, correction, "WHEN (`tenant`,`id`) IN ((42,2)) THEN "+f)
+	require.Contains(t, correction, "WHEN (`tenant`,`id`) IN ((42,2)) THEN "+d)
+	require.Contains(t, correction, "`stamp`=`stamp` WHERE (`tenant`,`id`) IN ((42,2)) AND CASE WHEN (`tenant`,`id`) IN ((42,4)) THEN FALSE WHEN (`tenant`,`id`) IN ((42,3)) THEN FALSE")
+	require.Contains(t, correction, "NOT (SERIAL(`f`) <=> SERIAL("+f+")) OR NOT (SERIAL(`d`) <=> SERIAL("+d+"))")
+	require.NotContains(t, correction, "`skip`")
+	for _, statement := range sqls {
+		require.LessOrEqual(t, len(statement), 4096)
+	}
+	// A single correction that cannot fit is a build error, not partial dispatch.
+	repair, err := b.makeExactFloatRepairRow(t.Context(), []any{int32(2), int32(42), math.Float32frombits(0x80000000), math.Float64frombits(0x7ff8000000000002), int64(123)}, false)
+	require.NoError(t, err)
+	require.NotNil(t, repair)
+	limited, err := NewCDCStatementBuilder("db", "t", def, uint64(len(b.renderExactFloatRepair([]cdcFloatRepairRow{*repair}))+v2SQLBufReserved-1), true, contract)
+	require.NoError(t, err)
+	partial, err := limited.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.Error(t, err)
+	require.Nil(t, partial)
+
+	// Destination-specific strategy: portable and REPLACE paths do not
+	// introduce extra UPDATEs. The portable path still refuses NaNs.
+	row := []any{int32(2), int32(42), float32(0), float64(0), int64(123)}
+	portable, err := NewCDCStatementBuilder("db", "t", def, 4096, false, contract)
+	require.NoError(t, err)
+	update, err := portable.makeExactFloatRepairRow(t.Context(), row, false)
+	require.NoError(t, err)
+	require.Nil(t, update)
+	def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"stamp"}}}
+	replace, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.ErrorContains(t, err, "cannot safely replay generated target columns with REPLACE")
+	require.Nil(t, replace)
+	replace, err = NewCDCStatementBuilder("db", "t", def, 4096, true, &CDCTargetGenerationContract{Copy: []bool{true, true, true, true, true, true}})
+	require.NoError(t, err)
+	sqls, err = replace.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	require.Contains(t, unpaddedSQL(sqls[0]), "REPLACE INTO")
+}
+
+// A 256-row generated mapping uses a bounded correction, not a round trip
+// per row. Ordinary mappings need no extra statements at all.
+func TestCDCFloatRepairBatchWorkCountAndLastWrite(t *testing.T) {
+	mp := newBuilderTestMPool(t)
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "f", Typ: plan.Type{Id: int32(types.T_float32)}},
+		},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
+		Name2ColIndex: map[string]int32{"id": 0, "f": 1},
+	}
+	bat := batch.NewWithSize(2)
+	t.Cleanup(func() { bat.Clean(mp) })
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_float32.ToType(), mp)
+	for i := 0; i < 256; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i+1), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], math.Float32frombits(0x80000000), false, mp))
+	}
+	bat.SetRowCount(256)
+	ordinary, err := NewCDCStatementBuilder("db", "t", def, 1<<20, true, &CDCTargetGenerationContract{Copy: []bool{true, true}})
+	require.NoError(t, err)
+	sqls, err := ordinary.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	_, err = ordinary.formatInsertRow(t.Context(), []any{int32(1), float32(math.NaN())}, false)
+	require.Error(t, err)
+
+	def.Cols = append(def.Cols, &plan.ColDef{Name: "g", Typ: plan.Type{Id: int32(types.T_float32)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}})
+	def.Name2ColIndex["g"] = 2
+	contract := &CDCTargetGenerationContract{Copy: []bool{true, true, false}}
+	generated, err := NewCDCStatementBuilder("db", "t", def, 1<<20, true, contract)
+	require.NoError(t, err)
+	sqls, err = generated.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 2)
+	require.Equal(t, 256, strings.Count(unpaddedSQL(sqls[1]), "THEN (NOT (SERIAL("))
+	limited, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.NoError(t, err)
+	sqls, err = limited.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Greater(t, len(sqls), 2)
+	require.Less(t, len(sqls), 512)
+	for _, sql := range sqls {
+		require.LessOrEqual(t, len(sql), 4096)
+	}
+
+	old, err := generated.makeExactFloatRepairRow(t.Context(), []any{int32(1), math.Float32frombits(0x80000000)}, false)
+	require.NoError(t, err)
+	latest, err := generated.makeExactFloatRepairRow(t.Context(), []any{int32(1), float32(1.5)}, true)
+	require.NoError(t, err)
+	require.NotNil(t, old)
+	require.NotNil(t, latest)
+	require.False(t, latest.sensitive)
+	sql := string(generated.renderExactFloatRepair([]cdcFloatRepairRow{*old, *latest}))
+	require.Contains(t, sql, "CASE WHEN `id` IN ((1)) THEN `f` WHEN `id` IN ((1)) THEN bit_cast")
+	require.Contains(t, sql, "AND CASE WHEN `id` IN ((1)) THEN FALSE WHEN `id` IN ((1)) THEN (NOT")
 }

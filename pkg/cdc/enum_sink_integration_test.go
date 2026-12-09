@@ -67,7 +67,7 @@ func TestCDCEnumSinkIntegration(t *testing.T) {
 		},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
 	}
-	builder, err := NewCDCStatementBuilder(database, name, def, 4096, false)
+	builder, err := NewCDCStatementBuilder(database, name, def, 4096, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	info := &DbTableInfo{SinkDbName: database, SinkTblName: name, SourceTblId: 1}
 	sinkType := CDCSinkType_MySQL
@@ -222,7 +222,7 @@ func TestCDCEnumSinkIntegration(t *testing.T) {
 		Cols: []*plan.ColDef{{Name: "e", Typ: enumType([]string{"", "a"})}},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"e"}}, Name2ColIndex: map[string]int32{"e": 0},
 	}
-	pkBuilder, err := NewCDCStatementBuilder(database, "cdc_enum_pk_test", pkDef, 4096, false)
+	pkBuilder, err := NewCDCStatementBuilder(database, "cdc_enum_pk_test", pkDef, 4096, false, omitGeneratedContractFor(pkDef))
 	require.NoError(t, err)
 	key, err := pkBuilder.formatDeleteRow(ctx, types.Enum(0))
 	require.NoError(t, err)
@@ -284,7 +284,7 @@ func TestCDCEnumSinkNonStrictRestrictedUser(t *testing.T) {
 		},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
 	}
-	builder, err := NewCDCStatementBuilder(database, "cdc_enum_restricted_test", def, 4096, false)
+	builder, err := NewCDCStatementBuilder(database, "cdc_enum_restricted_test", def, 4096, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	mp, err := mpool.NewMPool("cdc-enum-restricted", 0, mpool.NoFixed)
 	require.NoError(t, err)

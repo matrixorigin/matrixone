@@ -271,7 +271,7 @@ func TestScanCutoffReaderTopologyAfterRangeCollection(t *testing.T) {
 			s.DataSource.node.NodeType = plan.Node_TABLE_SCAN
 			ranges.rangesData = tc.data
 			ds := readutil.NewRemoteDataSource(c.proc.Ctx, nil, timestamp.Timestamp{}, nil)
-			rd, err := readutil.NewReader(c.proc.Ctx, c.proc.Mp(), nil, nil, scan.TableDef, timestamp.Timestamp{}, nil, ds, 0, engine.FilterHint{})
+			rd, err := readutil.NewReader(c.proc.Ctx, c.proc.Mp(), nil, nil, scan.TableDef, timestamp.Timestamp{}, nil, ds, engine.FilterHint{})
 			require.NoError(t, err)
 			var resultReader engine.Reader = rd
 			if tc.merged {

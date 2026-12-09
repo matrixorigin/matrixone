@@ -847,7 +847,12 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				return 0, nil, moerr.NewNYI(builder.GetContext(),
 					"correlated scalar HAVING with non-equality input predicates cannot be safely decorrelated")
 			}
-			return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, subquery, nil)
+			id, result, err := builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, subquery, nil)
+			if err == nil && !guarded && subquery.Child == nil && len(ctx.whereFilters) == 0 &&
+				result.GetCol() != nil && len(builder.qry.Nodes[id].AggList) == 1 {
+				builder.rangeScalarDedupCandidates = append(builder.rangeScalarDedupCandidates, id)
+			}
+			return id, result, err
 		}
 		if rangePredicate && wrappedAggregate {
 			if len(correlatedHaving) > 0 {
@@ -1187,6 +1192,13 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		return nodeID, retExpr, nil
 
 	case plan.SubqueryRef_EXISTS:
+		if consumer == existentialFilterTrue && len(preds) == 0 && subID == subquery.NodeId {
+			var guaranteedWitness bool
+			subID, guaranteedWitness = builder.optimizeUncorrelatedExists(subID)
+			if guaranteedWitness {
+				return nodeID, newSubqueryBoolConst(true), nil
+			}
+		}
 		// Uncorrelated subquery
 		if len(joinPreds) == 0 {
 			joinPreds = append(joinPreds, newSubqueryBoolConst(true))

@@ -42,14 +42,16 @@ func newReplayWriteTestFS(t *testing.T) *S3FS {
 		CacheConfig{DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20)}, nil, false, false)
 	require.NoError(t, err)
 	require.NotNil(t, fs.diskCache)
-	fs.asyncUpdate = false
 	t.Cleanup(func() { fs.Close(ctx) })
 	return fs
 }
 
 func readReplayCache(t *testing.T, fs *S3FS, path string) []byte {
 	t.Helper()
-	got, err := os.ReadFile(fs.diskCache.pathForFile(path))
+	fs.diskCache.Flush(context.Background())
+	files := fs.diskCache.objectFiles(path)
+	require.Len(t, files, 1)
+	got, err := os.ReadFile(files[0])
 	require.NoError(t, err)
 	return got
 }
@@ -125,11 +127,11 @@ func TestReplayWriteShortSuccessAndError(t *testing.T) {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fail-%t", mode, fail), func(t *testing.T) {
 				fs := newReplayWriteTestFS(t)
-				mock := &replayShortStorage{ObjectStorage: fs.storage, consume: 3}
+				mock := &replayShortStorage{ObjectStorage: fs.server.raw, consume: 3}
 				if fail {
 					mock.fail = io.ErrUnexpectedEOF
 				}
-				fs.storage = mock
+				fs.server.raw = mock
 				vector := IOVector{FilePath: "partial", Entries: []IOEntry{{Offset: 0, Size: 7, Data: []byte("1234567")}}}
 				var err error
 				if mode == "ordinary" {
@@ -139,11 +141,11 @@ func TestReplayWriteShortSuccessAndError(t *testing.T) {
 				}
 				if fail {
 					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-					_, statErr := os.Stat(fs.diskCache.pathForFile("partial"))
-					require.True(t, os.IsNotExist(statErr))
+					require.Empty(t, fs.diskCache.objectFiles("partial"))
 				} else {
 					require.NoError(t, err)
-					require.Equal(t, []byte("123"), readReplayCache(t, fs, "partial"))
+					// The body is read from the entries before the request that sends it.
+					require.Equal(t, []byte("1234567"), readReplayCache(t, fs, "partial"))
 				}
 			})
 		}
@@ -205,7 +207,13 @@ func TestReplayWriteConcurrentIndependentInputs(t *testing.T) {
 				return
 			}
 			clear(source)
-			got, err := os.ReadFile(fs.diskCache.pathForFile(path))
+			fs.diskCache.Flush(ctx)
+			files := fs.diskCache.objectFiles(path)
+			if len(files) != 1 {
+				errs <- fmt.Errorf("cache files of %s: %v", path, files)
+				return
+			}
+			got, err := os.ReadFile(files[0])
 			if err != nil {
 				errs <- err
 				return
@@ -227,9 +235,8 @@ func TestReplayWriteSkipCacheAndCanceledContext(t *testing.T) {
 	fs := newReplayWriteTestFS(t)
 	vector := IOVector{FilePath: "skip", Policy: SkipDiskCacheWrites, Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
 	require.NoError(t, writeReplayableData(ctx, fs, vector))
-	_, err := os.Stat(fs.diskCache.pathForFile("skip"))
-	require.True(t, os.IsNotExist(err))
-	r, err := fs.storage.Read(ctx, fs.pathToKey("skip"), nil, nil)
+	require.Empty(t, fs.diskCache.objectFiles("skip"))
+	r, err := fs.server.raw.Read(ctx, fs.pathToKey("skip"), nil, nil)
 	require.NoError(t, err)
 	got, err := io.ReadAll(r)
 	require.NoError(t, err)
@@ -241,10 +248,13 @@ func TestReplayWriteSkipCacheAndCanceledContext(t *testing.T) {
 	vector.FilePath = "canceled"
 	vector.Policy = 0
 	require.ErrorIs(t, writeReplayableData(canceled, fs, vector), context.Canceled)
-	_, err = os.Stat(fs.diskCache.pathForFile("canceled"))
-	require.True(t, os.IsNotExist(err))
+	require.Empty(t, fs.diskCache.objectFiles("canceled"))
+	reader := IOVector{FilePath: "canceled-reader", Entries: []IOEntry{{Size: -1, ReaderForWrite: bytes.NewReader([]byte("data"))}}}
+	require.ErrorIs(t, fs.Write(canceled, reader), context.Canceled)
 }
 
+// A write of a path the disk cache holds an entry of clears that entry before it
+// uploads, so the cache serves the bytes written, not the old entry.
 func TestReplayWritePreservesExistingCacheBehavior(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"ordinary", "replay"} {
@@ -261,6 +271,7 @@ func TestReplayWritePreservesExistingCacheBehavior(t *testing.T) {
 				err = writeReplayableData(ctx, fs, vector)
 			}
 			require.NoError(t, err)
+			fs.diskCache.Flush(ctx)
 			// Preserve the existing cache admission behavior; this test does not
 			// assert that an independently stale entry is desirable.
 			require.Equal(t, []byte("old"), readReplayCache(t, fs, "existing"))
@@ -309,13 +320,12 @@ func TestReplayDataReaderCanceled(t *testing.T) {
 func TestReplayWriteAsyncFinalizeDoesNotRetainInput(t *testing.T) {
 	ctx := context.Background()
 	fs := newReplayWriteTestFS(t)
-	fs.asyncUpdate = true
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var enteredOnce, releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unblock)
-	fs.diskCache.beforeFilePublication = func() { enteredOnce.Do(func() { close(entered); <-release }) }
+	fs.diskCache.hooks.beforeFilePublication = func() { enteredOnce.Do(func() { close(entered); <-release }) }
 	source := bytes.Repeat([]byte("async-data"), 4096)
 	want := bytes.Clone(source)
 	vector := IOVector{FilePath: "async", Entries: []IOEntry{{Offset: 0, Size: int64(len(source)), Data: source}}}
@@ -327,7 +337,7 @@ func TestReplayWriteAsyncFinalizeDoesNotRetainInput(t *testing.T) {
 	}
 	clear(source)
 	unblock()
-	require.Eventually(t, func() bool { _, err := os.Stat(fs.diskCache.pathForFile("async")); return err == nil }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(fs.diskCache.objectFiles("async")) == 1 }, 10*time.Second, 10*time.Millisecond)
 	require.Equal(t, want, readReplayCache(t, fs, "async"))
 }
 
@@ -352,7 +362,7 @@ func TestReplayWriteCanceledDuringUpload(t *testing.T) {
 			fs := newReplayWriteTestFS(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			fs.storage = &replayCancelStorage{ObjectStorage: fs.storage, cancel: cancel}
+			fs.server.raw = &replayCancelStorage{ObjectStorage: fs.server.raw, cancel: cancel}
 			vector := IOVector{FilePath: "cancel-upload", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
 			var err error
 			if mode == "ordinary" {
@@ -361,41 +371,7 @@ func TestReplayWriteCanceledDuringUpload(t *testing.T) {
 				err = writeReplayableData(ctx, fs, vector)
 			}
 			require.ErrorIs(t, err, context.Canceled)
-			_, statErr := os.Stat(fs.diskCache.pathForFile("cancel-upload"))
-			require.True(t, os.IsNotExist(statErr))
-		})
-	}
-}
-
-type replayMultipartStorage struct {
-	ObjectStorage
-	used bool
-}
-
-func (*replayMultipartStorage) SupportsParallelMultipart() bool { return true }
-func (s *replayMultipartStorage) WriteMultipartParallel(ctx context.Context, key string, r io.Reader, size *int64, opt *ParallelMultipartOption) error {
-	s.used = true
-	return s.ObjectStorage.Write(ctx, key, r, size, opt.Expire)
-}
-
-func TestReplayWriteParallelMultipart(t *testing.T) {
-	ctx := context.Background()
-	for _, mode := range []string{"ordinary", "replay"} {
-		t.Run(mode, func(t *testing.T) {
-			fs := newReplayWriteTestFS(t)
-			storage := &replayMultipartStorage{ObjectStorage: fs.storage}
-			fs.storage = storage
-			fs.parallelMode = ParallelForce
-			vector := IOVector{FilePath: "multipart", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
-			var err error
-			if mode == "ordinary" {
-				err = fs.Write(ctx, vector)
-			} else {
-				err = writeReplayableData(ctx, fs, vector)
-			}
-			require.NoError(t, err)
-			require.True(t, storage.used)
-			require.Equal(t, []byte("data"), readReplayCache(t, fs, "multipart"))
+			require.Empty(t, fs.diskCache.objectFiles("cancel-upload"))
 		})
 	}
 }
@@ -405,7 +381,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 	failures := make([]bool, 0, 2)
 	for _, mode := range []string{"ordinary", "replay"} {
 		fs := newReplayWriteTestFS(t)
-		cacheFile := fs.diskCache.pathForFile("readonly.mofscache/object")
+		cacheFile := fs.diskCache.wholePath("readonly"+cacheFileSuffix+"/object", 4)
 		// The cache loader retains this suffix; a regular file cannot be a parent directory.
 		blocker := filepath.Dir(cacheFile)
 		require.Eventually(t, func() bool {
@@ -414,7 +390,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 			}
 			return os.WriteFile(blocker, []byte("block"), 0600) == nil
 		}, 5*time.Second, 10*time.Millisecond)
-		vector := IOVector{FilePath: "readonly.mofscache/object", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
+		vector := IOVector{FilePath: "readonly" + cacheFileSuffix + "/object", Entries: []IOEntry{{Offset: 0, Size: 4, Data: []byte("data")}}}
 		var writeErr error
 		if mode == "ordinary" {
 			writeErr = fs.Write(ctx, vector)
@@ -424,7 +400,7 @@ func TestReplayWriteDiskCacheFailureParity(t *testing.T) {
 		_, cacheErr := os.Stat(cacheFile)
 		require.Error(t, cacheErr)
 		failures = append(failures, writeErr != nil)
-		r, err := fs.storage.Read(ctx, fs.pathToKey("readonly.mofscache/object"), nil, nil)
+		r, err := fs.server.raw.Read(ctx, fs.pathToKey("readonly"+cacheFileSuffix+"/object"), nil, nil)
 		require.NoError(t, err)
 		got, err := io.ReadAll(r)
 		require.NoError(t, err)

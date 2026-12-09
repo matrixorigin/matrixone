@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/testutil/parquettest"
 )
 
 func TestParquetDataWriterWritesFieldIDsMetricsAndPartition(t *testing.T) {
@@ -79,9 +80,23 @@ func TestParquetDataWriterWritesFieldIDsMetricsAndPartition(t *testing.T) {
 
 	file, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
+	parquettest.RequireNoDataPageStatistics(t, buf.Bytes(), file)
 	require.Equal(t, 1, file.Root().Column("id").ID())
 	require.Equal(t, 2, file.Root().Column("name").ID())
+	require.Equal(t, 3, file.Root().Column("created_at").ID())
 	requireParquetColumnDictionaryEncoded(t, file, "name")
+	type row struct {
+		ID        int32   `parquet:"id"`
+		Name      *string `parquet:"name,optional"`
+		CreatedAt int32   `parquet:"created_at,date"`
+	}
+	rows, err := parquet.Read[row](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(t, err)
+	alice := "alice"
+	require.Equal(t, []row{
+		{1, &alice, int32(time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC).Unix() / 86400)},
+		{2, nil, int32(time.Date(2026, 6, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400)},
+	}, rows)
 	require.Equal(t, int64(2), dataFile.RecordCount)
 	require.Equal(t, int64(buf.Len()), dataFile.FileSizeInBytes)
 	require.Equal(t, int64(2), dataFile.ValueCounts[1])
@@ -561,43 +576,78 @@ func TestFanoutParquetDataWriterSplitsByPartitionAndTargetSize(t *testing.T) {
 }
 
 func TestFanoutParquetDataWriterWritesNullPartitionValue(t *testing.T) {
-	ctx := context.Background()
-	mp := mpool.MustNewZero()
-	bat := batch.NewWithSize(2)
-	idVec := vector.NewVec(types.T_int64.ToType(), mp)
-	regionVec := vector.NewVec(types.T_varchar.ToType(), mp)
-	for _, id := range []int64{1, 2} {
-		require.NoError(t, vector.AppendFixed[int64](idVec, id, false, mp))
-		require.NoError(t, vector.AppendBytes(regionVec, nil, true, mp))
-	}
-	bat.Vecs[0] = idVec
-	bat.Vecs[1] = regionVec
-	bat.SetRowCount(2)
-	defer bat.Clean(mp)
+	for _, tc := range []struct {
+		name      string
+		constNull bool
+	}{
+		{name: "flat"},
+		{name: "constant", constNull: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mp := mpool.MustNewZero()
+			bat := batch.NewWithSize(2)
+			t.Cleanup(func() {
+				bat.Clean(mp)
+				require.Zero(t, mp.CurrNB())
+			})
 
-	factory := &memoryDataFileFactory{objects: make(map[string]*bytes.Buffer)}
-	writer, err := NewFanoutParquetDataWriter(ctx, FanoutWriterConfig{
-		Schema: api.Schema{Fields: []api.SchemaField{
-			{ID: 1, Name: "id", Required: true, Type: api.IcebergType{Kind: api.TypeLong}},
-			{ID: 2, Name: "region", Type: api.IcebergType{Kind: api.TypeString}},
-		}},
-		PartitionSpec: api.PartitionSpec{SpecID: 7, Fields: []api.PartitionField{{
-			SourceID: 2,
-			FieldID:  1000,
-			Name:     "region",
-		}}},
-		TableLocation:       "s3://warehouse/accounts",
-		WriterID:            "stmt-1",
-		TargetFileSizeBytes: 1024 * 1024,
-	}, factory)
-	require.NoError(t, err)
-	require.NoError(t, writer.WriteBatch(ctx, []string{"id", "region"}, bat))
-	files, err := writer.Close(ctx)
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	require.Contains(t, files[0].Partition, "region")
-	require.Nil(t, files[0].Partition["region"])
-	require.Contains(t, files[0].FilePath, "/region=null/")
+			const rowCount = 2
+			idVec := vector.NewVec(types.T_int64.ToType(), mp)
+			bat.Vecs[0] = idVec
+			for _, id := range []int64{1, 2} {
+				require.NoError(t, vector.AppendFixed(idVec, id, false, mp))
+			}
+			if tc.constNull {
+				bat.Vecs[1] = vector.NewConstNull(types.T_varchar.ToType(), rowCount, mp)
+			} else {
+				regionVec := vector.NewVec(types.T_varchar.ToType(), mp)
+				bat.Vecs[1] = regionVec
+				for range rowCount {
+					require.NoError(t, vector.AppendBytes(regionVec, nil, true, mp))
+				}
+			}
+			bat.SetRowCount(rowCount)
+
+			factory := &memoryDataFileFactory{objects: make(map[string]*bytes.Buffer)}
+			writer, err := NewFanoutParquetDataWriter(ctx, FanoutWriterConfig{
+				Schema: api.Schema{Fields: []api.SchemaField{
+					{ID: 1, Name: "id", Required: true, Type: api.IcebergType{Kind: api.TypeLong}},
+					{ID: 2, Name: "region", Type: api.IcebergType{Kind: api.TypeString}},
+				}},
+				PartitionSpec: api.PartitionSpec{SpecID: 7, Fields: []api.PartitionField{{
+					SourceID: 2,
+					FieldID:  1000,
+					Name:     "region",
+				}}},
+				TableLocation:       "s3://warehouse/accounts",
+				WriterID:            "stmt-1",
+				TargetFileSizeBytes: 1024 * 1024,
+			}, factory)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, writer.Abort(ctx)) })
+			require.NoError(t, writer.WriteBatch(ctx, []string{"id", "region"}, bat))
+			files, err := writer.Close(ctx)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			file := files[0]
+			require.Contains(t, file.Partition, "region")
+			require.Nil(t, file.Partition["region"])
+			require.Contains(t, file.FilePath, "/region=null/")
+			require.Equal(t, int64(rowCount), file.RecordCount)
+			require.Equal(t, int64(rowCount), file.NullValueCounts[2])
+
+			buf := factory.objects[file.FilePath]
+			require.NotNil(t, buf)
+			type parquetRow struct {
+				ID     int64   `parquet:"id"`
+				Region *string `parquet:"region,optional"`
+			}
+			rows, err := parquet.Read[parquetRow](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			require.NoError(t, err)
+			require.Equal(t, []parquetRow{{ID: 1}, {ID: 2}}, rows)
+		})
+	}
 }
 
 func TestFanoutParquetDataWriterFillsMissingNullablePartitionValue(t *testing.T) {

@@ -47,9 +47,7 @@ func TestMinioSDK(t *testing.T) {
 			if cmd == nil {
 				t.SkipNow()
 			}
-			t.Cleanup(func() {
-				cmd.Process.Kill()
-			})
+			t.Cleanup(func() { stopMinio(cmd) })
 
 			ret, err := NewMinioSDK(
 				context.Background(),
@@ -76,7 +74,7 @@ func TestMinioSDK(t *testing.T) {
 		if cmd == nil {
 			t.SkipNow()
 		}
-		defer cmd.Process.Kill()
+		defer stopMinio(cmd)
 
 		testFileService(t, 0, func(name string) FileService {
 			ctx := context.Background()
@@ -154,7 +152,7 @@ func TestMinioSDKConditionalObjectIdentityReads(t *testing.T) {
 		Region:    "us-east-1",
 	})
 	require.NoError(t, err)
-	sdk := &MinioSDK{bucket: "bucket", client: client}
+	sdk := &MinioSDK{bucket: "bucket", client: client, retryingClient: client}
 
 	testOrdinaryObjectReadRanges(t, sdk)
 
@@ -227,7 +225,7 @@ func TestMinioPutObjectPhysicalAccounting(t *testing.T) {
 		Transport: server.Client().Transport,
 	})
 	require.NoError(t, err)
-	sdk := &MinioSDK{bucket: "bucket", client: client}
+	sdk := &MinioSDK{bucket: "bucket", client: client, retryingClient: client}
 
 	data := []byte("accepted")
 	size := int64(len(data))
@@ -245,6 +243,13 @@ func TestMinioPutObjectPhysicalAccounting(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, int64(1), failed.FileService.S3.Put.Load())
 	require.Zero(t, failed.FileService.S3WriteSize.Load())
+}
+
+// stopMinio kills the MinIO server cmd runs and waits for it to exit, so its port is free
+// for the next one.
+func stopMinio(cmd *exec.Cmd) {
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
 }
 
 func startMinio(dir string) (*exec.Cmd, error) {
@@ -291,7 +296,7 @@ func startMinio(dir string) (*exec.Cmd, error) {
 		break
 	}
 	if lastErr != nil {
-		cmd.Process.Kill()
+		stopMinio(cmd)
 		return nil, lastErr
 	}
 
@@ -322,3 +327,50 @@ func TestMinioSDKTianYiYun(t *testing.T) {
 	)
 	assert.Nil(t, err)
 }
+
+// A write in parts to MinIO puts a body that ends within its first part, uploads a longer
+// one in parts, and aborts the upload when the caller's reader fails.
+func TestMinioSDKWriteInParts(t *testing.T) {
+	cmd, err := startMinio(t.TempDir())
+	require.NoError(t, err)
+	if cmd == nil {
+		t.SkipNow()
+	}
+	t.Cleanup(func() { stopMinio(cmd) })
+	ctx := context.Background()
+	sdk, err := NewMinioSDK(ctx, ObjectStorageArguments{
+		Endpoint: "http://localhost:9007", Bucket: "test", KeyID: "minioadmin", KeySecret: "minioadmin",
+	}, nil)
+	require.NoError(t, err)
+	g := newObjectStorageServer(sdk, minRequestRoom)
+	opt := &ParallelMultipartOption{PartSize: minMultipartPartSize, Concurrency: 4}
+	read := func(key string) []byte {
+		res, err := g.Do(ctx, rangeRead{key: key, end: -1})
+		require.NoError(t, err)
+		return res.data
+	}
+	small := []byte("one part")
+	require.NoError(t, writeParts(ctx, g, "small", bytes.NewReader(small), nil, opt))
+	require.Equal(t, small, read("small"))
+
+	large := bytes.Repeat([]byte("0123456789abcdef"), int(2*minMultipartPartSize/16)+3)
+	require.NoError(t, writeParts(ctx, g, "large", bytes.NewReader(large), nil, opt))
+	require.Equal(t, large, read("large"))
+	size := int64(len(large))
+	require.NoError(t, writeParts(ctx, g, "sized", bytes.NewReader(large), &size, opt))
+	require.Equal(t, large, read("sized"))
+
+	failing := io.MultiReader(bytes.NewReader(large[:minMultipartPartSize+1]), minioFailingReader{io.ErrClosedPipe})
+	require.ErrorIs(t, writeParts(ctx, g, "failed", failing, nil, opt), io.ErrClosedPipe)
+	exists, err := sdk.Exists(ctx, "failed")
+	require.NoError(t, err)
+	require.False(t, exists)
+	uploads, err := sdk.core.ListMultipartUploads(ctx, "test", "failed", "", "", "", 10)
+	require.NoError(t, err)
+	require.Empty(t, uploads.Uploads, "the upload is aborted")
+	require.Zero(t, heldRoom(g))
+}
+
+type minioFailingReader struct{ err error }
+
+func (r minioFailingReader) Read([]byte) (int, error) { return 0, r.err }

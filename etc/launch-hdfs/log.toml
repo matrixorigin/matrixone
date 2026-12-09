@@ -19,3 +19,6 @@ kerberos-realm = "" # kerberos realm
 kerberos-password = "" # kerberos password
 kerberos-keytab-path = "" # kerberos keytab path
 
+
+[fileservice.cache]
+disk-path = "mo-data/file-service-cache-log"

@@ -141,7 +141,7 @@ func TestPhrasePositionListParity(t *testing.T) {
 				} else {
 					require.Empty(t, hits)
 				}
-				require.Equal(t, hits, sg.matchPhraseCursor(slots))
+				require.Equal(t, hits, sg.matchPhrase(slots))
 				require.Equal(t, hits, sg.matchPhraseFallback(slots))
 				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 					want := make(map[int64]uint32)
@@ -199,21 +199,23 @@ func TestPhrasePositionLazyRarestFirst(t *testing.T) {
 			require.NoError(t, err)
 			for _, seg := range []*Segment{build, roundtrip(t, build)} {
 				cursors := make([]*phraseCursor, len(slots))
+				visitors := make([]phraseCursorSlot, len(slots))
 				for i, slot := range slots {
 					cursors[i] = seg.newPhraseCursor(slot.term)
 					require.NotNil(t, cursors[i])
-					cursors[i].off = slot.off
+					visitors[i] = phraseCursorSlot{cursors[i], slot, cursors[i].df, i}
 				}
 				defer releasePhraseCursors(cursors)
 				var hits []docTf
-				visitPhraseCursors(cursors, func(ord int64, tf int) { hits = append(hits, docTf{ord, tf}) })
-				for i := range cursors {
-					require.Equal(t, i+1, cursors[i].df, "document and position probe order")
-					require.Equal(t, 0, cursors[i].curDocBlk)
+				seg.visitPhraseCursors(visitors, false, func(ord int64, tf int) { hits = append(hits, docTf{ord, tf}) })
+				for i, visitor := range visitors {
+					c := visitor.phraseDocCursor.(*phraseCursor)
+					require.Equal(t, i+1, c.df, "document and position probe order")
+					require.Equal(t, 0, c.curDocBlk)
 					if match || i < 2 {
-						require.Equal(t, 0, cursors[i].curPosIdx)
+						require.Equal(t, 0, c.curPosIdx)
 					} else {
-						require.Equal(t, -1, cursors[i].curPosIdx, "common slot read after the rarer pair failed")
+						require.Equal(t, -1, c.curPosIdx, "common slot read after the rarer pair failed")
 					}
 				}
 				require.Equal(t, referencePhraseHits(t, seg, slots), hits)
@@ -269,9 +271,7 @@ func TestPhrasePositionMultiSegmentScores(t *testing.T) {
 						for si, seg := range idx.segments {
 							hits := referencePhraseHits(t, seg, slots)
 							require.Equal(t, hits, seg.matchPhraseFallback(slots))
-							if exactPhraseSlots(slots) {
-								require.Equal(t, hits, seg.matchPhraseCursor(slots))
-							}
+							require.Equal(t, hits, seg.matchPhrase(slots))
 							var liveHits []docTf
 							for _, h := range hits {
 								if idx.isLive(si, h.ord) {

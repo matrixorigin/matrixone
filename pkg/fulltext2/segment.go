@@ -226,10 +226,14 @@ func decodeDocPositions(data []byte, pos []int32) ([]int32, []byte) {
 		// Grow geometrically without copying the previous document's data.
 		pos = make([]int32, pc, max(pc, cap(pos)+cap(pos)/2))
 	}
-	pos = pos[:pc]
+	return decodeDocPositionGaps(data, pos[:pc])
+}
+
+// decodeDocPositionGaps writes one document's gaps into caller-provided space.
+func decodeDocPositionGaps(data []byte, pos []int32) ([]int32, []byte) {
 	var pp int32
 	i := 0
-	for ; i < pc && len(data) != 0; i++ {
+	for ; i < len(pos) && len(data) != 0; i++ {
 		gap := int32(data[0])
 		width := 1
 		if gap >= 0x80 {

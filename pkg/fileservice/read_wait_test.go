@@ -44,7 +44,7 @@ func TestS3FSReadWaitExcludesCacheAndDecode(t *testing.T) {
 				return payload.Read(p)
 			})), nil
 		}}
-		fs := &S3FS{name: "test", storage: storage, ioMerger: NewIOMerger()}
+		fs := &S3FS{name: "test", server: newObjectStorageServer(storage, 1024), rawStorage: storage, ioMerger: NewIOMerger()}
 		ctx, tracker := WithReadWaitTracking(t.Context())
 		vec := &IOVector{FilePath: "object", Entries: []IOEntry{{
 			Size: -1,
@@ -80,7 +80,7 @@ func TestS3FSReadWaitIncludesCancelledRequest(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
-		fs := &S3FS{name: "test", storage: storage, ioMerger: NewIOMerger()}
+		fs := &S3FS{name: "test", server: newObjectStorageServer(storage, 1024), rawStorage: storage, ioMerger: NewIOMerger()}
 		ctx, cancel := context.WithTimeout(t.Context(), waitTime)
 		defer cancel()
 		ctx, tracker := WithReadWaitTracking(ctx)
