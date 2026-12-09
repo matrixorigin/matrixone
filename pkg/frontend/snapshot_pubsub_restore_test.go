@@ -60,6 +60,7 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 		accountSQL,
 		"select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'",
 		fmt.Sprintf(getPubInfoSql, 30) + " and pub_name = 'p'",
+		getAllPubInfoSql + " {MO_TS = 42} where account_id = 1 and pub_name = 'p'",
 		"select datname, '', cast(creator as char), cast(owner as char) from mo_catalog.mo_database {MO_TS = 42} where account_id = 10",
 		"select reldatabase, relname, cast(creator as char), cast(owner as char), relkind from mo_catalog.mo_tables {MO_TS = 42} where account_id = 10",
 		"create database subdb from publisher publication p",
@@ -72,6 +73,7 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 			{{int64(30), "open", uint64(0)}},
 			{{int64(1)}},
 			{{int64(30), "publisher", "p", "app", uint64(300), "*", "subscriber", "", nil, uint64(2), uint64(0), ""}},
+			{{int64(1), "publisher", "p", "app", uint64(200), "*", "subscriber", "", nil, uint64(2), uint64(0), ""}},
 			{{"subdb", "", "2", "2"}},
 			{{"subdb", "t", "2", "2", "r"}},
 		}
@@ -81,12 +83,12 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 		}
 		return &subscriptionRestoreExec{backgroundExecTest: bh}
 	}
-	record := NewSubDbRestoreRecord("subdb", 10, 20, queries[6], 42)
+	record := NewSubDbRestoreRecord("subdb", 10, 20, queries[7], 42)
 	t.Run("source metadata and target creation", func(t *testing.T) {
 		bh := fixture()
 		require.NoError(t, restoreToSubDb(ctx, "", bh, "s", record))
 		require.Equal(t, queries, bh.executedSQLs)
-		require.Equal(t, []uint32{0, 0, 0, 0, 20}, bh.accounts)
+		require.Equal(t, []uint32{0, 0, 0, 0, 0, 20}, bh.accounts)
 	})
 	for _, failure := range []error{errors.New("catalog read failed"), context.Canceled, context.DeadlineExceeded} {
 		for i, query := range queries {
@@ -107,7 +109,7 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 			require.Nil(t, publication)
 			bh.executedSQLs = nil
 			require.NoError(t, restoreToSubDb(ctx, "", bh, "s", record))
-			require.NotContains(t, bh.executedSQLs, queries[6])
+			require.NotContains(t, bh.executedSQLs, queries[7])
 		})
 	}
 	t.Run("inactive TABLE alias still follows existing creation path", func(t *testing.T) {
@@ -115,7 +117,7 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 		row := bh.sql2result[queries[0]].(*MysqlResultSet).Data[0]
 		row[11] = int64(pubsub.SubStatusNotAuthorized)
 		failure := errors.New("subscription creation rejected")
-		bh.sql2err[queries[6]] = failure
+		bh.sql2err[queries[7]] = failure
 		require.ErrorIs(t, restoreToSubDb(ctx, "", bh, "s", record), failure)
 		require.Equal(t, queries, bh.executedSQLs)
 	})
@@ -136,19 +138,38 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 	accountSQL, err := getSqlForAccountIdAndStatus(ctx, "publisher", true)
 	require.NoError(t, err)
 	for _, tc := range []struct {
-		name        string
-		entry       string
-		unavailable bool
-		status      pubsub.SubStatus
-		alias       string
-		targets     string
-		conflict    bool
-		system      bool
-		revokeOnDDL bool
-		skip        bool
-		wantError   string
+		name              string
+		entry             string
+		unavailable       bool
+		status            pubsub.SubStatus
+		alias             string
+		targets           string
+		conflict          bool
+		system            bool
+		revokeOnDDL       bool
+		historicalTables  bool
+		historicalAbsent  bool
+		historicalInvalid bool
+		currentTables     bool
+		newDefinition     bool
+		replaceOnDDL      bool
+		skip              bool
+		wantError         string
 	}{
 		{name: "healthy", alias: snapshotDB, targets: "subscriber"},
+		{name: "healthy replacement QUERY", alias: snapshotDB, targets: "subscriber", newDefinition: true},
+		{name: "unavailable replacement QUERY", alias: snapshotDB, targets: "subscriber", unavailable: true, newDefinition: true, skip: true},
+		{name: "CREATE must match the unavailable QUERY definition", alias: snapshotDB, targets: "subscriber", unavailable: true, replaceOnDDL: true, wantError: "publication export is unavailable"},
+		{name: "skip physical replaced by unavailable QUERY", alias: snapshotDB, targets: "subscriber", historicalTables: true, unavailable: true, skip: true},
+		{name: "physical replaced by healthy QUERY", alias: snapshotDB, targets: "subscriber", historicalTables: true},
+		{name: "skip unavailable QUERY when historical publication is missing", alias: snapshotDB, targets: "subscriber", historicalAbsent: true, unavailable: true, skip: true},
+		{name: "missing historical publication for deleted alias", alias: snapshotDB, targets: "subscriber", historicalAbsent: true, status: pubsub.SubStatusDeleted, skip: true},
+		{name: "invalid historical catalog projection", alias: snapshotDB, targets: "subscriber", historicalInvalid: true, currentTables: true, wantError: "historical publication export is unavailable"},
+		{name: "QUERY replaced by unauthorized TABLE by named snapshot", entry: "snapshot", alias: snapshotDB, targets: "other", currentTables: true, skip: true},
+		{name: "QUERY replaced by unauthorized TABLE by PITR", entry: "pitr", alias: snapshotDB, targets: "other", currentTables: true, skip: true},
+		{name: "QUERY replaced by authorized TABLE", alias: snapshotDB, targets: "subscriber", currentTables: true, system: true},
+		{name: "QUERY replaced by authorized TABLE with authorization revoked at CREATE", alias: snapshotDB, targets: "subscriber", currentTables: true, system: true, revokeOnDDL: true, wantError: "is not allowed to subscribe"},
+		{name: "inactive historical QUERY replaced by authorized TABLE", alias: snapshotDB, targets: "subscriber", currentTables: true, status: pubsub.SubStatusNotAuthorized, skip: true},
 		{name: "unavailable historical alias", unavailable: true, alias: snapshotDB, targets: "subscriber"},
 		{name: "unavailable historical alias by named snapshot", entry: "snapshot", unavailable: true, alias: snapshotDB, targets: "subscriber"},
 		{name: "unavailable historical alias by timestamp", entry: "timestamp", unavailable: true, alias: snapshotDB, targets: "subscriber"},
@@ -176,9 +197,17 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 				Version:     pubsub.QueryPublicationVersion,
 				ID:          "fddc9123-3f05-4c09-a397-39dfa4413731",
 				SQL:         "select a from t",
-				Sources:     []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+				Sources:     []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1, PhysicalID: 300}},
 				Columns:     []pubsub.QueryPublicationColumn{{Name: "a"}},
 				Unavailable: tc.unavailable,
+			}
+			historicalDef := definition
+			historicalDef.Unavailable = false
+			historicalDef.Sources = []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1, PhysicalID: 100}}
+			historicalEncoded, err := json.Marshal(historicalDef)
+			require.NoError(t, err)
+			if tc.newDefinition {
+				definition.ID = "ddb48e34-2a48-4695-a057-4ca6aba77891"
 			}
 			encoded, err := json.Marshal(definition)
 			require.NoError(t, err)
@@ -191,8 +220,27 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 				int64(sourceID), historicalSubscriber, snapshotDB, "", int64(1), "publisher", "export", "app", "", "", "", int64(tc.status))
 			setRow(accountSQL, int64(30), "open", uint64(0))
 			setRow("select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'", int64(1))
+			historicalSQL := getAllPubInfoSql + " {MO_TS = 42} where account_id = 1 and pub_name = 'export'"
+			switch {
+			case tc.historicalAbsent:
+				bh.sql2result[historicalSQL] = newMrsForRestoreStringRows(nil, nil)
+			case tc.historicalInvalid:
+				setRow(historicalSQL, int64(1), "publisher", "export", "app", uint64(100),
+					"", historicalSubscriber, "", nil, uint64(2), uint64(0), "", false, uint64(255), nil)
+			case tc.historicalTables:
+				setRow(historicalSQL, int64(1), "publisher", "export", "app", uint64(100),
+					"*", historicalSubscriber, "", nil, uint64(2), uint64(0), "")
+			default:
+				setRow(historicalSQL, int64(1), "publisher", "export", "app", uint64(100),
+					"", historicalSubscriber, "", nil, uint64(2), uint64(0), "", false, pubsub.PublicationScopeQuery, string(historicalEncoded))
+			}
 			publicationSQL := fmt.Sprintf(getPubInfoSql, 30) + " and pub_name = 'export'"
 			setPublication := func(targets string) {
+				if tc.currentTables {
+					setRow(publicationSQL, int64(30), "publisher", "export", "app", uint64(0),
+						"*", targets, "", nil, uint64(2), uint64(0), "", true, pubsub.PublicationScopeTables, nil)
+					return
+				}
 				setRow(publicationSQL, int64(30), "publisher", "export", "app", uint64(300),
 					"", targets, "", nil, uint64(2), uint64(0), "", tc.conflict, pubsub.PublicationScopeQuery, string(encoded))
 			}
@@ -237,12 +285,23 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 				if tc.revokeOnDDL {
 					setPublication("other")
 				}
+				if tc.replaceOnDDL {
+					definition.ID = "ddb48e34-2a48-4695-a057-4ca6aba77891"
+					encoded, err = json.Marshal(definition)
+					require.NoError(t, err)
+					setPublication(tc.targets)
+				}
 				meta, err := checkSubscriptionValidForCreate(execCtx, createSession, string(db.Name), string(option.From), string(option.Publication), bh)
 				if err != nil {
 					return err
 				}
-				require.Equal(t, string(encoded), meta.QueryDefinition)
-				require.Equal(t, uint64(300), meta.QueryDatabaseId)
+				if tc.currentTables {
+					require.Empty(t, meta.QueryDefinition)
+					require.Equal(t, "*", meta.Tables)
+				} else {
+					require.Equal(t, string(encoded), meta.QueryDefinition)
+					require.Equal(t, uint64(300), meta.QueryDatabaseId)
+				}
 				created = meta.SubName
 				runtimeMeta, readErr := checkSubscriptionValidCommon(execCtx, ses, created, meta.AccountName, meta.Name, bh)
 				if tc.unavailable {

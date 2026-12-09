@@ -3296,10 +3296,11 @@ type subscriptionRestoreReplayKey struct{}
 // subscriptionRestoreReplay permits admission of one historical subscription
 // alias. CREATE must still consume an authorized mo_subs row for this account.
 type subscriptionRestoreReplay struct {
-	accountID uint32
-	database  string
-	publisher string
-	name      string
+	accountID         uint32
+	database          string
+	publisher         string
+	name              string
+	queryDefinitionID string
 }
 
 func (replay subscriptionRestoreReplay) matches(ctx context.Context, database, publisher, name string) bool {
@@ -3308,15 +3309,23 @@ func (replay subscriptionRestoreReplay) matches(ctx context.Context, database, p
 		replay.database == database && replay.publisher == publisher && replay.name == name
 }
 
+func matchesQueryPublicationDefinition(publication *pubsub.PubInfo, definitionID string) bool {
+	if definitionID == "" || !publication.IsQuery() || publication.InvalidScope {
+		return false
+	}
+	definition, err := pubsub.DecodeQueryPublication(publication.QueryDefinition)
+	return err == nil && definition.ID == definitionID
+}
+
 func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
 	var subscriber string
 	if tenant := ses.GetTenantInfo(); tenant != nil {
 		subscriber = tenant.GetTenant()
 	}
-	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, false)
+	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, "")
 }
 
-func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
+func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec, historicalQueryDefinitionID string) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
@@ -3358,7 +3367,9 @@ func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscribe
 		return
 	}
 
-	if pubInfo.InvalidScope || (pubInfo.QueryUnavailable && !(replayUnavailableQuery && pubInfo.IsQuery())) {
+	// A publisher restore may rebind physical source IDs. Only the same
+	// logical definition can justify recreating an unavailable QUERY alias.
+	if pubInfo.InvalidScope || (pubInfo.QueryUnavailable && !matchesQueryPublicationDefinition(pubInfo, historicalQueryDefinitionID)) {
 		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", pubName)
 	}
 
@@ -3446,7 +3457,7 @@ func checkSubscriptionValidForCreate(
 				return nil, err
 			}
 		}
-		subMeta, err = checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, true)
+		subMeta, err = checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, replay.queryDefinitionID)
 	} else {
 		subMeta, err = checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
 	}
@@ -3656,7 +3667,7 @@ func checkBoundSubscription(ctx context.Context, ses FeSession, sub *pubsub.SubI
 		if err != nil {
 			return nil, err
 		}
-		return checkPublicationForSubscriber(ctx, ses, subscriber, sub.SubName, sub.PubAccountName, sub.PubName, authority, false)
+		return checkPublicationForSubscriber(ctx, ses, subscriber, sub.SubName, sub.PubAccountName, sub.PubName, authority, "")
 	}
 	return checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
 }

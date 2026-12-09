@@ -1886,10 +1886,18 @@ func restoreSubscriptionDatabase(
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, subDb.dbName))
 		return false, nil
 	}
+	historical, err := lookupSnapshotSubscriptionPublication(sourceCtx, bh, sub, subDb.snapshotTs)
+	if err != nil {
+		return false, err
+	}
+	if historical != nil && historical.InvalidScope {
+		return false, moerr.NewInvalidInputf(ctx, "historical publication %s is unavailable", sub.PubName)
+	}
 	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
-	if publication.IsQuery() && !publication.InvalidScope {
-		// The historical alias must have been active, and the target account
-		// must still be authorized by the current publication.
+	historicalQuery := historical != nil && historical.IsQuery()
+	if !publication.InvalidScope && (historicalQuery || publication.IsQuery()) {
+		// An alias can keep its name across a publication replacement.
+		// Check historical status and current recipients for either QUERY scope.
 		if sub.Status != pubsub.SubStatusNormal {
 			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, subscription was inactive", snapshotName, subDb.dbName))
 			return false, nil
@@ -1903,6 +1911,18 @@ func restoreSubscriptionDatabase(
 			return false, nil
 		}
 	}
+	var queryDefinitionID string
+	if historicalQuery {
+		definition, err := pubsub.DecodeQueryPublication(historical.QueryDefinition)
+		if err != nil {
+			return false, err
+		}
+		queryDefinitionID = definition.ID
+	}
+	if !publication.InvalidScope && publication.QueryUnavailable && !matchesQueryPublicationDefinition(publication, queryDefinitionID) {
+		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, unavailable publication has no matching historical QUERY definition", snapshotName, subDb.dbName))
+		return false, nil
+	}
 
 	if prepareClusterOwnership {
 		targetCtx, err = prepareRestoreOwnership(targetCtx, bh, subDb.snapshotTs, subDb.sourceAccount, subDb.targetAccount, "", "", nil)
@@ -1912,10 +1932,11 @@ func restoreSubscriptionDatabase(
 	}
 	if sub.Status == pubsub.SubStatusNormal {
 		targetCtx = context.WithValue(targetCtx, subscriptionRestoreReplayKey{}, subscriptionRestoreReplay{
-			accountID: subDb.targetAccount,
-			database:  sub.SubName,
-			publisher: sub.PubAccountName,
-			name:      sub.PubName,
+			accountID:         subDb.targetAccount,
+			database:          sub.SubName,
+			publisher:         sub.PubAccountName,
+			name:              sub.PubName,
+			queryDefinitionID: queryDefinitionID,
 		})
 	}
 	getLogger(sid).Debug(fmt.Sprintf("[%s] account %d start to create sub db: %v, create db sql: %s", snapshotName, subDb.targetAccount, subDb.dbName, subDb.createSql))
@@ -4534,7 +4555,7 @@ func getSubInfosFromSubWithSnapshot(
 
 	sql := getSubSqlString + fmt.Sprintf(" and sub_account_id = %d", subAccountId)
 	if len(subName) > 0 {
-		sql += fmt.Sprintf(" and sub_name = '%s'", subName)
+		sql += fmt.Sprintf(" and sub_name = '%s'", sanitizeSQLInput(subName))
 	}
 
 	getLogger(sid).Debug(fmt.Sprintf("[%s] get sub info from sub with snapshot sql: %s", snapshotName, sql))
@@ -4549,6 +4570,32 @@ func getSubInfosFromSubWithSnapshot(
 	}
 
 	return extractSubInfosFromExecResult(ctx, erArray)
+}
+
+// lookupSnapshotSubscriptionPublication reads the publisher recorded by the
+// historical alias from the same catalog snapshot as the subscription row.
+func lookupSnapshotSubscriptionPublication(
+	ctx context.Context, bh BackgroundExec, sub *pubsub.SubInfo, ts int64,
+) (*pubsub.PubInfo, error) {
+	if ts <= 0 {
+		return nil, nil
+	}
+	sql := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d} where account_id = %d and pub_name = '%s'",
+		ts, uint32(sub.PubAccountId), sanitizeSQLInput(sub.PubName))
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(systemCtx, publicationCatalogProjection(systemCtx, bh, sql, ts)); err != nil {
+		return nil, err
+	}
+	results, err := getResultSet(systemCtx, bh)
+	if err != nil {
+		return nil, err
+	}
+	publications, err := extractPubInfosFromExecResult(systemCtx, results)
+	if err != nil || len(publications) == 0 {
+		return nil, err
+	}
+	return publications[0], nil
 }
 
 func lookupSubscriptionPublication(

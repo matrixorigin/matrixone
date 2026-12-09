@@ -9,6 +9,8 @@ drop publication if exists query_set_projection;
 drop publication if exists query_stale_export;
 drop publication if exists query_renamed_export;
 drop publication if exists query_copy_export;
+drop publication if exists query_replaced_denied;
+drop publication if exists query_replaced_allowed;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -253,11 +255,19 @@ create publication query_copy_export database query_sales query
     (select label from copy_source) account query_reader;
 create publication query_stale_export database query_sales query
     (select label from stale_source) account query_reader, query_reader_two;
+create publication query_replaced_denied database query_sales query
+    (select label from stale_source) account query_reader_two;
+create publication query_replaced_allowed database query_sales query
+    (select label from stale_source) account query_reader_two;
 
--- 备份时两个 QUERY 订阅均有权限，并保存一行需要回滚的普通表数据。
+-- 备份时保留已授权的 QUERY 别名和一行待恢复的普通表数据。
 -- @session:id=2&user=query_reader_two:admin&password=111
 create database query_sub_stale_two from sys publication query_stale_export;
 select label from query_sub_stale_two.query_stale_export;
+create database query_sub_replaced_denied from sys publication query_replaced_denied;
+create database query_sub_replaced_allowed from sys publication query_replaced_allowed;
+select label from query_sub_replaced_denied.query_replaced_denied;
+select label from query_sub_replaced_allowed.query_replaced_allowed;
 create database query_restore_local;
 create table query_restore_local.marker (id int primary key);
 insert into query_restore_local.marker values (17);
@@ -321,22 +331,31 @@ drop database query_sub_stale;
 drop database query_sub_renamed;
 -- @session
 
--- 当前发布已失效且撤销权限。账号恢复仍须回滚普通表并重放尚有权限的别名。
+-- 改变发布范围与收件人。恢复必须回滚普通表，跳过已撤权的别名，并重放仍授权的别名。
 alter publication query_stale_export account drop query_reader_two;
+drop publication query_replaced_denied;
+create publication query_replaced_denied database query_sales table paid_orders account query_reader;
+drop publication query_replaced_allowed;
+create publication query_replaced_allowed database query_sales table paid_orders account query_reader_two;
 -- @session:id=2&user=query_reader_two:admin&password=111
 select id from query_restore_local.marker;
 drop database query_sub_two;
+drop database query_sub_replaced_allowed;
 restore account query_reader_two{snapshot='query_publication_revoked_snapshot'};
 select id from query_restore_local.marker;
 show databases like 'query_sub_stale_two';
+show databases like 'query_sub_replaced_denied';
+select physical_only from query_sub_replaced_allowed.paid_orders;
 create database query_sub_stale_two from sys publication query_stale_export;
 show databases like 'query_sub_stale_two';
 select order_id from query_sub_two.paid_orders order by order_id;
 drop snapshot query_publication_revoked_snapshot;
 drop database query_sub_two;
+drop database query_sub_replaced_allowed;
 drop database query_restore_local;
 select count(*) as remaining_reader_two_databases from mo_catalog.mo_database
-    where datname in ('query_sub_two', 'query_sub_stale_two', 'query_restore_local');
+    where datname in ('query_sub_two', 'query_sub_stale_two', 'query_sub_replaced_denied',
+        'query_sub_replaced_allowed', 'query_restore_local');
 -- @session
 
 alter publication paid_orders account drop query_reader;
@@ -367,6 +386,8 @@ drop publication query_set_projection;
 drop publication query_copy_export;
 drop publication query_stale_export;
 drop publication query_renamed_export;
+drop publication query_replaced_denied;
+drop publication query_replaced_allowed;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;
@@ -381,10 +402,12 @@ select count(*) as remaining_query_snapshots from mo_catalog.mo_snapshots
 select count(*) as remaining_query_publications from mo_catalog.mo_pubs
     where account_id = 0 and (database_name = 'query_sales'
         or pub_name in ('paid_orders', 'order_projection', 'query_legacy_control', 'query_set_projection',
-            'query_copy_export', 'query_stale_export', 'query_renamed_export', 'unsupported_query'));
+            'query_copy_export', 'query_stale_export', 'query_renamed_export', 'unsupported_query',
+            'query_replaced_denied', 'query_replaced_allowed'));
 select count(*) as remaining_query_subscriptions from mo_catalog.mo_subs
     where sub_account_name in ('query_reader', 'query_reader_two')
         or (pub_account_name = 'sys' and pub_name in ('paid_orders', 'order_projection', 'query_legacy_control',
-            'query_set_projection', 'query_copy_export', 'query_stale_export', 'query_renamed_export'));
+            'query_set_projection', 'query_copy_export', 'query_stale_export', 'query_renamed_export',
+            'query_replaced_denied', 'query_replaced_allowed'));
 select count(*) as remaining_query_sales_databases from mo_catalog.mo_database
     where account_id = 0 and datname = 'query_sales';

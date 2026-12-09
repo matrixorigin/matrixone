@@ -9,6 +9,8 @@ drop publication if exists query_set_projection;
 drop publication if exists query_stale_export;
 drop publication if exists query_renamed_export;
 drop publication if exists query_copy_export;
+drop publication if exists query_replaced_denied;
+drop publication if exists query_replaced_allowed;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -387,8 +389,20 @@ create publication query_copy_export database query_sales query
 (select label from copy_source) account query_reader;
 create publication query_stale_export database query_sales query
 (select label from stale_source) account query_reader, query_reader_two;
+create publication query_replaced_denied database query_sales query
+(select label from stale_source) account query_reader_two;
+create publication query_replaced_allowed database query_sales query
+(select label from stale_source) account query_reader_two;
 create database query_sub_stale_two from sys publication query_stale_export;
 select label from query_sub_stale_two.query_stale_export;
+➤ label[12,12,0]  𝄀
+original
+create database query_sub_replaced_denied from sys publication query_replaced_denied;
+create database query_sub_replaced_allowed from sys publication query_replaced_allowed;
+select label from query_sub_replaced_denied.query_replaced_denied;
+➤ label[12,12,0]  𝄀
+original
+select label from query_sub_replaced_allowed.query_replaced_allowed;
 ➤ label[12,12,0]  𝄀
 original
 create database query_restore_local;
@@ -484,16 +498,26 @@ drop database query_sub_copy;
 drop database query_sub_stale;
 drop database query_sub_renamed;
 alter publication query_stale_export account drop query_reader_two;
+drop publication query_replaced_denied;
+create publication query_replaced_denied database query_sales table paid_orders account query_reader;
+drop publication query_replaced_allowed;
+create publication query_replaced_allowed database query_sales table paid_orders account query_reader_two;
 select id from query_restore_local.marker;
 ➤ id[4,32,0]  𝄀
 99
 drop database query_sub_two;
+drop database query_sub_replaced_allowed;
 restore account query_reader_two{snapshot='query_publication_revoked_snapshot'};
 select id from query_restore_local.marker;
 ➤ id[4,32,0]  𝄀
 17
 show databases like 'query_sub_stale_two';
 ➤ Database[12,5000,0]
+show databases like 'query_sub_replaced_denied';
+➤ Database[12,5000,0]
+select physical_only from query_sub_replaced_allowed.paid_orders;
+➤ physical_only[4,32,0]  𝄀
+900
 create database query_sub_stale_two from sys publication query_stale_export;
 internal error: the account query_reader_two is not allowed to subscribe the publication query_stale_export
 show databases like 'query_sub_stale_two';
@@ -505,9 +529,11 @@ select order_id from query_sub_two.paid_orders order by order_id;
 4
 drop snapshot query_publication_revoked_snapshot;
 drop database query_sub_two;
+drop database query_sub_replaced_allowed;
 drop database query_restore_local;
 select count(*) as remaining_reader_two_databases from mo_catalog.mo_database
-where datname in ('query_sub_two', 'query_sub_stale_two', 'query_restore_local');
+where datname in ('query_sub_two', 'query_sub_stale_two', 'query_sub_replaced_denied',
+'query_sub_replaced_allowed', 'query_restore_local');
 ➤ remaining_reader_two_databases[-5,64,0]  𝄀
 0
 alter publication paid_orders account drop query_reader;
@@ -543,6 +569,8 @@ drop publication query_set_projection;
 drop publication query_copy_export;
 drop publication query_stale_export;
 drop publication query_renamed_export;
+drop publication query_replaced_denied;
+drop publication query_replaced_allowed;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;
@@ -559,13 +587,15 @@ where sname in ('query_publication_snapshot', 'query_publication_alias_snapshot'
 select count(*) as remaining_query_publications from mo_catalog.mo_pubs
 where account_id = 0 and (database_name = 'query_sales'
 or pub_name in ('paid_orders', 'order_projection', 'query_legacy_control', 'query_set_projection',
-'query_copy_export', 'query_stale_export', 'query_renamed_export', 'unsupported_query'));
+'query_copy_export', 'query_stale_export', 'query_renamed_export', 'unsupported_query',
+'query_replaced_denied', 'query_replaced_allowed'));
 ➤ remaining_query_publications[-5,64,0]  𝄀
 0
 select count(*) as remaining_query_subscriptions from mo_catalog.mo_subs
 where sub_account_name in ('query_reader', 'query_reader_two')
 or (pub_account_name = 'sys' and pub_name in ('paid_orders', 'order_projection', 'query_legacy_control',
-'query_set_projection', 'query_copy_export', 'query_stale_export', 'query_renamed_export'));
+'query_set_projection', 'query_copy_export', 'query_stale_export', 'query_renamed_export',
+'query_replaced_denied', 'query_replaced_allowed'));
 ➤ remaining_query_subscriptions[-5,64,0]  𝄀
 0
 select count(*) as remaining_query_sales_databases from mo_catalog.mo_database
