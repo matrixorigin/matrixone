@@ -457,24 +457,45 @@ void mo_pbitmap_free(void *pb) {
   free(b);
 }
 
+// MO_PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T to b. Bits of the
+// same word are or-ed in a register and stored once per run of keys in that word; the
+// page is looked up only when it changes. Keys added before a sparse stop stay added.
 #define MO_PB_DEFINE_ADD(T, NAME)                                               \
   static int NAME(mo_pbitmap_t *b, const unsigned char *data, size_t nitem,     \
                   uint64_t *nulls) {                                            \
+    uint64_t *words = NULL, page = UINT64_MAX, acc = 0;                         \
+    uint64_t lo = b->lo, hi = b->hi, added = 0;                                 \
+    size_t word = 0;                                                            \
+    int status = MO_CBITMAP_OK;                                                 \
     for (size_t i = 0; i < nitem; i++) {                                        \
       if (nulls && bitmap_test(nulls, i)) continue;                             \
       T x;                                                                      \
       memcpy(&x, data + i * sizeof(T), sizeof(T));                              \
-      uint64_t k = (uint64_t)x;                                                 \
-      int status = MO_CBITMAP_OK;                                               \
-      uint64_t *words = mo_pb_page(b, k >> MO_PBITMAP_PAGE_BITS, &status);      \
-      if (!words) return status;                                                \
-      uint64_t off = k & ((1ULL << MO_PBITMAP_PAGE_BITS) - 1);                  \
-      words[off >> 6] |= 1ULL << (off & 63);                                    \
-      b->added++;                                                               \
-      b->lo = k < b->lo ? k : b->lo;                                            \
-      b->hi = k > b->hi ? k : b->hi;                                            \
+      const uint64_t k = (uint64_t)x;                                           \
+      const uint64_t idx = k >> MO_PBITMAP_PAGE_BITS;                           \
+      const size_t w = (size_t)((k & ((1ULL << MO_PBITMAP_PAGE_BITS) - 1)) >> 6); \
+      if (idx != page || w != word) {                                           \
+        if (words) words[word] |= acc;                                          \
+        acc = 0;                                                                \
+        if (idx != page) {                                                      \
+          b->added += added;                                                    \
+          added = 0;                                                            \
+          words = mo_pb_page(b, idx, &status);                                  \
+          if (!words) break;                                                    \
+          page = idx;                                                           \
+        }                                                                       \
+        word = w;                                                               \
+      }                                                                         \
+      acc |= 1ULL << (k & 63);                                                  \
+      added++;                                                                  \
+      lo = k < lo ? k : lo;                                                     \
+      hi = k > hi ? k : hi;                                                     \
     }                                                                           \
-    return MO_CBITMAP_OK;                                                       \
+    if (words) words[word] |= acc;                                              \
+    b->added += added;                                                          \
+    b->lo = lo;                                                                 \
+    b->hi = hi;                                                                 \
+    return status;                                                              \
   }
 
 MO_PB_DEFINE_ADD(uint8_t, mo_pb_add_u8)
