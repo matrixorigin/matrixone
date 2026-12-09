@@ -1985,20 +1985,12 @@ func exprHasColRef(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	switch item := expr.Expr.(type) {
-	case *plan.Expr_Col:
+	if _, ok := expr.Expr.(*plan.Expr_Col); ok {
 		return true
-	case *plan.Expr_F:
-		for _, arg := range item.F.Args {
-			if exprHasColRef(arg) {
-				return true
-			}
-		}
-	case *plan.Expr_List:
-		for _, arg := range item.List.List {
-			if exprHasColRef(arg) {
-				return true
-			}
+	}
+	for _, arg := range scalarExprChildren(expr) {
+		if exprHasColRef(arg) {
+			return true
 		}
 	}
 	return false

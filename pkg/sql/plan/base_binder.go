@@ -3252,15 +3252,9 @@ func visitExecutablePlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) 
 		if sub := expr.GetSub(); sub != nil {
 			pending = append(pending, sub.Child)
 		}
-		if list := expr.GetList(); list != nil {
-			for i := len(list.List) - 1; i >= 0; i-- {
-				pending = append(pending, list.List[i])
-			}
-		}
-		if fn := expr.GetF(); fn != nil {
-			for i := len(fn.Args) - 1; i >= 0; i-- {
-				pending = append(pending, fn.Args[i])
-			}
+		children := scalarExprChildren(expr)
+		for i := len(children) - 1; i >= 0; i-- {
+			pending = append(pending, children[i])
 		}
 	}
 	return nil
@@ -3300,15 +3294,9 @@ func visitPlanExprTree(root *plan.Expr, visit func(*plan.Expr) error) error {
 		if sub := expr.GetSub(); sub != nil {
 			pending = append(pending, sub.Child)
 		}
-		if list := expr.GetList(); list != nil {
-			for i := len(list.List) - 1; i >= 0; i-- {
-				pending = append(pending, list.List[i])
-			}
-		}
-		if fn := expr.GetF(); fn != nil {
-			for i := len(fn.Args) - 1; i >= 0; i-- {
-				pending = append(pending, fn.Args[i])
-			}
+		children := scalarExprChildren(expr)
+		for i := len(children) - 1; i >= 0; i-- {
+			pending = append(pending, children[i])
 		}
 		if literal := expr.GetLit(); literal != nil {
 			pending = append(pending, literal.Src)

@@ -51,7 +51,8 @@ import (
 )
 
 func GetBindings(expr *plan.Expr) []int32 {
-	bindingSet := doGetBindings(expr)
+	bindingSet := make(map[int32]bool)
+	doGetBindings(expr, bindingSet)
 	bindings := make([]int32, 0, len(bindingSet))
 	for id := range bindingSet {
 		bindings = append(bindings, id)
@@ -59,108 +60,78 @@ func GetBindings(expr *plan.Expr) []int32 {
 	return bindings
 }
 
-func doGetBindings(expr *plan.Expr) map[int32]bool {
-	res := make(map[int32]bool)
+func doGetBindings(expr *plan.Expr, res map[int32]bool) {
+	if col := expr.GetCol(); col != nil {
+		res[col.RelPos] = true
+	}
+	for _, child := range scalarExprChildren(expr) {
+		doGetBindings(child, res)
+	}
+}
 
-	switch expr := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		res[expr.Col.RelPos] = true
-
+// scalarExprChildren returns the mutable children of ordinary scalar
+// containers. Subqueries, windows, and literal sources require their own
+// scope or evaluation rules and are intentionally not traversed here.
+func scalarExprChildren(expr *plan.Expr) []*plan.Expr {
+	if expr == nil {
+		return nil
+	}
+	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		for _, child := range expr.F.Args {
-			for id := range doGetBindings(child) {
-				res[id] = true
-			}
+		if e.F != nil {
+			return e.F.Args
+		}
+	case *plan.Expr_List:
+		if e.List != nil {
+			return e.List.List
 		}
 	}
-
-	return res
+	return nil
 }
 
 func hasCorrCol(expr *plan.Expr) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Corr:
+	if _, ok := expr.Expr.(*plan.Expr_Corr); ok {
 		return true
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if hasCorrCol(arg) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if hasCorrCol(arg) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if hasCorrCol(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSubquery(expr *plan.Expr) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Sub:
+	if _, ok := expr.Expr.(*plan.Expr_Sub); ok {
 		return true
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if hasSubquery(arg) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if hasSubquery(arg) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if hasSubquery(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 func HasTag(expr *plan.Expr, tag int32) bool {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return exprImpl.Col.RelPos == tag
-
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			if HasTag(arg, tag) {
-				return true
-			}
-		}
-		return false
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			if HasTag(arg, tag) {
-				return true
-			}
-		}
-		return false
-
-	default:
-		return false
+	if col := expr.GetCol(); col != nil {
+		return col.RelPos == tag
 	}
+	for _, arg := range scalarExprChildren(expr) {
+		if HasTag(arg, tag) {
+			return true
+		}
+	}
+	return false
 }
 
 func decreaseDepthAndDispatch(preds []*plan.Expr) ([]*plan.Expr, []*plan.Expr) {
 	filterPreds := make([]*plan.Expr, 0, len(preds))
 	joinPreds := make([]*plan.Expr, 0, len(preds))
 
+	var adjuster correlationDepthAdjuster
 	for _, pred := range preds {
-		newPred, correlated := decreaseDepth(pred)
+		newPred, correlated := adjuster.decreaseDepth(pred)
 		if !correlated {
 			joinPreds = append(joinPreds, newPred)
 			continue
@@ -172,11 +143,50 @@ func decreaseDepthAndDispatch(preds []*plan.Expr) ([]*plan.Expr, []*plan.Expr) {
 }
 
 func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
+	var adjuster correlationDepthAdjuster
+	return adjuster.decreaseDepth(expr)
+}
+
+type correlationDepthAdjuster struct {
+	inline   [4]*plan.CorrColRef
+	count    int
+	overflow map[*plan.CorrColRef]struct{}
+}
+
+func (a *correlationDepthAdjuster) wasAdjusted(col *plan.CorrColRef) bool {
+	for _, seen := range a.inline[:a.count] {
+		if seen == col {
+			return true
+		}
+	}
+	_, ok := a.overflow[col]
+	return ok
+}
+
+func (a *correlationDepthAdjuster) remember(col *plan.CorrColRef) {
+	if a.count < len(a.inline) {
+		a.inline[a.count] = col
+		a.count++
+		return
+	}
+	if a.overflow == nil {
+		a.overflow = make(map[*plan.CorrColRef]struct{})
+	}
+	a.overflow[col] = struct{}{}
+}
+
+func (a *correlationDepthAdjuster) decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 	var correlated bool
 
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Corr:
+		// Expressions can share a column reference within or across predicates.
+		// Each reference must cross this scope boundary only once.
+		if a.wasAdjusted(exprImpl.Corr) {
+			return expr, true
+		}
 		if exprImpl.Corr.Depth > 1 {
+			a.remember(exprImpl.Corr)
 			exprImpl.Corr.Depth--
 			correlated = true
 		} else {
@@ -188,10 +198,11 @@ func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 			}
 		}
 
-	case *plan.Expr_F:
+	default:
 		var tmp bool
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i], tmp = decreaseDepth(arg)
+		children := scalarExprChildren(expr)
+		for i, arg := range children {
+			children[i], tmp = a.decreaseDepth(arg)
 			correlated = correlated || tmp
 		}
 	}
@@ -199,42 +210,23 @@ func decreaseDepth(expr *plan.Expr) (*plan.Expr, bool) {
 	return expr, correlated
 }
 
-func getJoinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) (side int8) {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			side |= getJoinSide(arg, leftTags, rightTags, markTag)
-		}
-
-	case *plan.Expr_Col:
-		if leftTags[exprImpl.Col.RelPos] {
-			side = JoinSideLeft
-		} else if rightTags[exprImpl.Col.RelPos] {
-			side = JoinSideRight
-		} else if exprImpl.Col.RelPos == markTag {
-			side = JoinSideMark
-		}
-
-	case *plan.Expr_Corr:
-		side = JoinSideCorrelated
-	}
-
-	return
+func getJoinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) int8 {
+	return joinSide(expr, leftTags, rightTags, markTag, false)
 }
 
-func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) (side int8) {
+func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32) int8 {
+	return joinSide(expr, leftTags, rightTags, markTag, true)
+}
+
+func joinSide(expr *plan.Expr, leftTags, rightTags map[int32]bool, markTag int32, includeOuter bool) (side int8) {
+	if expr == nil {
+		return JoinSideBoth | JoinSideOuter
+	}
 	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for _, arg := range exprImpl.F.Args {
-			side |= getJoinSideWithOuterScope(arg, leftTags, rightTags, markTag)
-		}
-
-	case *plan.Expr_List:
-		for _, arg := range exprImpl.List.List {
-			side |= getJoinSideWithOuterScope(arg, leftTags, rightTags, markTag)
-		}
-
 	case *plan.Expr_Col:
+		if exprImpl.Col == nil {
+			return JoinSideBoth | JoinSideOuter
+		}
 		tag := exprImpl.Col.RelPos
 		if leftTags[tag] {
 			side = JoinSideLeft
@@ -242,12 +234,26 @@ func getJoinSideWithOuterScope(expr *plan.Expr, leftTags, rightTags map[int32]bo
 			side = JoinSideRight
 		} else if tag == markTag {
 			side = JoinSideMark
-		} else {
+		} else if includeOuter {
 			side = JoinSideOuter
 		}
 
 	case *plan.Expr_Corr:
 		side = JoinSideCorrelated
+	case *plan.Expr_F, *plan.Expr_List:
+		if expr.GetF() == nil && expr.GetList() == nil {
+			return JoinSideBoth | JoinSideOuter
+		}
+		for _, arg := range scalarExprChildren(expr) {
+			side |= joinSide(arg, leftTags, rightTags, markTag, includeOuter)
+		}
+	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
+		*plan.Expr_Vec, *plan.Expr_Max, *plan.Expr_Fold:
+		// Values without column references do not belong to either input.
+	default:
+		// Subqueries, windows, raw references, and unknown forms require a
+		// separate scope or evaluation contract. Do not move them past a join.
+		side = JoinSideBoth | JoinSideOuter
 	}
 
 	return
