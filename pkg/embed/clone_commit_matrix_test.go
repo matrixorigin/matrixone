@@ -303,6 +303,14 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			require.NoError(t, err)
 		}
 	}
+	if rollback {
+		// Rollback removes destination tables, including any destinations not
+		// sampled above. Validate every transactional result before cleanup.
+		check(writer, srcDB+".control", models[0])
+		for i, table := range tables {
+			check(writer, table, models[i])
+		}
+	}
 	if scenario.failCommit {
 		commit()
 		exec("rollback")
