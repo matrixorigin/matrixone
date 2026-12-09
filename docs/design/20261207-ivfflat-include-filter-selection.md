@@ -129,6 +129,9 @@ counts the passing rows of each list, flushed and unflushed.
   column when it is not cached, so the exact search then costs no more reads, or the reads the
   session allows.
 - Otherwise the index search runs.
+- 2026-12-09 (review): `max_nprobe` caps the lists the index search extends to. The exact search
+  is not a list search: it scores the passing entries, at most `vector_auto_exact_rows` or the
+  blocks above, and runs with any `max_nprobe`.
 
 ### Rounds: steps 2 and 3
 

@@ -464,14 +464,15 @@ func (sel *entrySelection) blocksOf(probed map[int64]struct{}) int {
 }
 
 // searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
-// returns them. With allLists it searches every list. Otherwise it searches the lists
-// of cursor's round, extended as req asks; it searches every list instead when they
-// cover every list, or when req decides exact and every list reads no more blocks than
-// the lists, or than req.ExactBlocks.
+// returns them. With exact it searches every passing entry (probed is nil). Otherwise it
+// searches the lists of cursor's round, extended as req asks; it searches exactly instead
+// when those lists cover every list, or when req decides exact and at most req.ExactRows
+// entries pass or the passing entries read no more blocks than the lists, or than
+// req.ExactBlocks. max_nprobe (req.MaxLists) bounds only the lists extended.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
 	query []T, sel *entrySelection, req *vectorindex.IvfFilterSelection,
-	cursor *vectorindex.IvfSearchCursor, allLists bool, includeCols []string, limit uint,
+	cursor *vectorindex.IvfSearchCursor, exact bool, includeCols []string, limit uint,
 ) (executor.Result, error) {
 	mp := sqlproc.Proc.Mp()
 	res := executor.Result{Mp: mp}
@@ -506,11 +507,12 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	// Step 2: the lists and the rows of each block to read.
 	var stats selectionSearch
 	listStart := time.Now()
+	// probed holds the lists the round searches; nil searches every passing entry.
 	var probed map[int64]struct{}
-	if !allLists && req.DecideExact && cursor.Round == 1 && sel.count <= req.ExactRows {
-		allLists = true
+	if !exact && req.DecideExact && cursor.Round == 1 && sel.count <= req.ExactRows {
+		exact = true
 	}
-	if !allLists {
+	if !exact {
 		need := uint64(0)
 		if req.ExtendLists {
 			factor := max(req.CandidateFactor, 1)
@@ -520,7 +522,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		}
 		ids, all := sel.extendLists(cursor, need, req.MaxLists)
 		if all {
-			allLists = true
+			exact = true
 		} else {
 			probed = make(map[int64]struct{}, len(ids))
 			for _, id := range ids {
@@ -528,15 +530,15 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 				stats.selectedRows += sel.listCounts[id]
 			}
 		}
-		if !allLists && req.DecideExact && cursor.Round == 1 &&
+		if !exact && req.DecideExact && cursor.Round == 1 &&
 			int64(len(sel.blocks)) <= max(int64(sel.blocksOf(probed)), req.ExactBlocks) {
-			allLists, probed = true, nil
+			exact, probed = true, nil
 		}
 	}
 	if req.DecideExact && cursor.Round == 1 {
-		req.Exact = allLists
+		req.Exact = exact
 	}
-	if allLists {
+	if exact {
 		searchAllLists(cursor)
 		stats.selectedRows = sel.count
 	}
