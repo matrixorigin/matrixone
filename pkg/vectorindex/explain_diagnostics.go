@@ -37,6 +37,13 @@ type IvfSearchRoundDiagnostic struct {
 	OutputRows   uint64
 	Exhausted    bool
 	Partitioned  bool // The round covers one CN partition of a scalar scan.
+	// AutoCounted is set on the round of a run-time exact decision: AutoCount entries
+	// passed the filters, and AutoExact and AutoIndex count the searches that chose the
+	// exact and the index search.
+	AutoCounted bool
+	AutoCount   uint64
+	AutoExact   uint64
+	AutoIndex   uint64
 }
 
 // EncodeIvfSearchRoundDiagnostic creates a plan-protobuf-safe diagnostic. It
@@ -52,7 +59,7 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 	if d.Partitioned {
 		heading = ivfPartitionRoundDiagnosticHeading
 	}
-	return &plan.Query{Headings: []string{
+	headings := []string{
 		heading,
 		strconv.FormatUint(d.Round, 10),
 		strconv.FormatUint(d.BucketOffset, 10),
@@ -60,7 +67,14 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 		strconv.FormatUint(d.RowLimit, 10),
 		strconv.FormatUint(d.OutputRows, 10),
 		exhausted,
-	}}
+	}
+	if d.AutoCounted {
+		headings = append(headings,
+			strconv.FormatUint(d.AutoCount, 10),
+			strconv.FormatUint(d.AutoExact, 10),
+			strconv.FormatUint(d.AutoIndex, 10))
+	}
+	return &plan.Query{Headings: headings}
 }
 
 // DecodeIvfSearchRoundDiagnostic recognizes diagnostics emitted by
@@ -68,7 +82,7 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 // to the ordinary background-query path instead of being partially rendered.
 func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bool) {
 	var d IvfSearchRoundDiagnostic
-	if q == nil || len(q.Headings) != 7 {
+	if q == nil || (len(q.Headings) != 7 && len(q.Headings) != 10) {
 		return d, false
 	}
 	switch q.Headings[0] {
@@ -95,6 +109,16 @@ func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bo
 	}
 	if d.Round == 0 || d.BucketCount == 0 {
 		return IvfSearchRoundDiagnostic{}, false
+	}
+	if len(q.Headings) == 10 {
+		for i, dst := range []*uint64{&d.AutoCount, &d.AutoExact, &d.AutoIndex} {
+			value, err := strconv.ParseUint(q.Headings[7+i], 10, 64)
+			if err != nil {
+				return IvfSearchRoundDiagnostic{}, false
+			}
+			*dst = value
+		}
+		d.AutoCounted = true
 	}
 	return d, true
 }
@@ -123,6 +147,13 @@ type IvfExecutionDiagnostic struct {
 	VectorDecodedBytes      uint64
 	TopKOutputRows          uint64
 	OutputRows              uint64
+	// A search over an INCLUDE-filter selection: step 1 evaluates the filter, step 2
+	// chooses the lists and rows of each round, step 3 reads and scores them.
+	SelectionFilterTimeNS uint64
+	SelectionRows         uint64
+	SelectionListTimeNS   uint64
+	SelectionListRows     uint64
+	SelectionSearchTimeNS uint64
 }
 
 // Merge adds one reader-generation summary to the receiver.
@@ -151,6 +182,11 @@ func (d *IvfExecutionDiagnostic) Merge(other IvfExecutionDiagnostic) {
 	d.VectorDecodedBytes += other.VectorDecodedBytes
 	d.TopKOutputRows += other.TopKOutputRows
 	d.OutputRows += other.OutputRows
+	d.SelectionFilterTimeNS += other.SelectionFilterTimeNS
+	d.SelectionRows += other.SelectionRows
+	d.SelectionListTimeNS += other.SelectionListTimeNS
+	d.SelectionListRows += other.SelectionListRows
+	d.SelectionSearchTimeNS += other.SelectionSearchTimeNS
 }
 
 // EncodeIvfExecutionDiagnostic creates a remote-plan-safe summary carrier.
@@ -177,6 +213,11 @@ func EncodeIvfExecutionDiagnostic(d IvfExecutionDiagnostic) *plan.Query {
 		d.VectorDecodedBytes,
 		d.TopKOutputRows,
 		d.OutputRows,
+		d.SelectionFilterTimeNS,
+		d.SelectionRows,
+		d.SelectionListTimeNS,
+		d.SelectionListRows,
+		d.SelectionSearchTimeNS,
 	}
 	headings := make([]string, 1, len(values)+1)
 	headings[0] = ivfExecutionDiagnosticHeading
@@ -189,7 +230,7 @@ func EncodeIvfExecutionDiagnostic(d IvfExecutionDiagnostic) *plan.Query {
 // DecodeIvfExecutionDiagnostic recognizes a complete v1 execution summary.
 func DecodeIvfExecutionDiagnostic(q *plan.Query) (IvfExecutionDiagnostic, bool) {
 	var d IvfExecutionDiagnostic
-	if q == nil || len(q.Headings) != 22 || q.Headings[0] != ivfExecutionDiagnosticHeading {
+	if q == nil || len(q.Headings) != 27 || q.Headings[0] != ivfExecutionDiagnosticHeading {
 		return d, false
 	}
 	destinations := []*uint64{
@@ -214,6 +255,11 @@ func DecodeIvfExecutionDiagnostic(q *plan.Query) (IvfExecutionDiagnostic, bool) 
 		&d.VectorDecodedBytes,
 		&d.TopKOutputRows,
 		&d.OutputRows,
+		&d.SelectionFilterTimeNS,
+		&d.SelectionRows,
+		&d.SelectionListTimeNS,
+		&d.SelectionListRows,
+		&d.SelectionSearchTimeNS,
 	}
 	for i, destination := range destinations {
 		value, err := strconv.ParseUint(q.Headings[i+1], 10, 64)

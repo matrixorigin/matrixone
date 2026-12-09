@@ -65,7 +65,7 @@ explain format=json select id from vectors order by l2_distance(v,'[1,1,1]') lim
 set ivf_threads_search=8;
 -- @regex("(?s)Vector Index Scan.*ThreadsSearch: 8[^0-9]",true)
 explain format=json select id from vectors order by l2_distance(v,'[1,1,1]') limit 2;
--- @regex("(?s)Vector Index: ix.*NProbe: 16.*BucketExpandStep: 0.*ThreadsSearch: 8",true)
+-- @regex("(?s)Vector Index: ix.*NProbe: 16.*BucketExpandStep: 16.*ThreadsSearch: 8",true)
 explain verbose select id from vectors order by l2_distance(v,'[1,1,1]') limit 2;
 set ivf_threads_search=default;
 
