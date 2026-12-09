@@ -122,6 +122,7 @@ func TestNewService(t *testing.T) {
 func TestNewServiceClosesStoreOnMetadataFailure(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	cfg := getServiceTestConfig()
+	useTestRPCSocket(t, &cfg)
 	fs := cfg.FS
 	defer vfs.ReportLeakedFD(fs, t)
 
@@ -149,6 +150,7 @@ func TestNewServiceClosesStoreOnMetadataFailure(t *testing.T) {
 func TestNewServiceClosesStoreOnReplicaStartFailure(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	cfg := getServiceTestConfig()
+	useTestRPCSocket(t, &cfg)
 	// This fixture tests duplicate-replica startup cleanup, not remote
 	// membership discovery. An unrelated service at the default 32001
 	// address could classify the injected replica as a zombie and bypass
