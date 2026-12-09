@@ -1,0 +1,16 @@
+name: Isolated formal Coverage entry queued-assignment replay
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/coverage-entry-replay-once.yml]
+permissions:
+  contents: read
+  actions: write
+jobs:
+  replay:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == 'cf19cd548066d8827751072ba655a96b6826caa9'
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@fd6fe10be840bd56e80f7ab880d73447062e3703
+    with:
+      coverage_entry_probe: true
