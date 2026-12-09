@@ -106,7 +106,9 @@ func (r *BlockReader) LoadColumns(
 	if err != nil {
 		return
 	}
+	var dicts []*vector.Vector
 	release = func() {
+		freeCachedDicts(dicts, m)
 		objectio.ReleaseIOVector(&ioVectors)
 	}
 	defer func() {
@@ -117,14 +119,32 @@ func (r *BlockReader) LoadColumns(
 	bat = batch.NewWithSize(len(cols))
 	var obj any
 	for i := range cols {
-		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData)
+		obj, err = objectio.DecodeCached(ioVectors.Entries[i].CachedData, m)
 		if err != nil {
 			return
 		}
 		bat.Vecs[i] = obj.(*vector.Vector)
+		dicts = appendCachedDict(dicts, bat.Vecs[i])
 		bat.SetRowCount(bat.Vecs[i].Length())
 	}
 	return
+}
+
+// appendCachedDict records vec if it is a DICT column bound from the cache:
+// it is charged to the loader's pool, which frees it on release.
+func appendCachedDict(dicts []*vector.Vector, vec *vector.Vector) []*vector.Vector {
+	if vec.IsDict() {
+		dicts = append(dicts, vec)
+	}
+	return dicts
+}
+
+// freeCachedDicts frees with m the DICT columns a loader bound, and with them
+// any flatten of theirs.
+func freeCachedDicts(dicts []*vector.Vector, m *mpool.MPool) {
+	for _, vec := range dicts {
+		vec.Free(m)
+	}
 }
 
 // LoadColumns needs typs to generate columns, if the target table has no schema change, nil can be passed.
@@ -144,7 +164,9 @@ func (r *BlockReader) LoadSubColumns(
 	if err != nil {
 		return
 	}
+	var dicts []*vector.Vector
 	releases = func() {
+		freeCachedDicts(dicts, m)
 		for _, vec := range ioVectors {
 			objectio.ReleaseIOVector(&vec)
 		}
@@ -154,11 +176,12 @@ func (r *BlockReader) LoadSubColumns(
 		bat := batch.NewWithSize(len(cols))
 		var obj any
 		for i := range cols {
-			obj, err = objectio.DecodeCached(ioVectors[idx].Entries[i].CachedData)
+			obj, err = objectio.DecodeCached(ioVectors[idx].Entries[i].CachedData, m)
 			if err != nil {
 				return
 			}
 			bat.Vecs[i] = obj.(*vector.Vector)
+			dicts = appendCachedDict(dicts, bat.Vecs[i])
 			bat.SetRowCount(bat.Vecs[i].Length())
 		}
 		bats = append(bats, bat)
@@ -193,8 +216,10 @@ func (r *BlockReader) LoadAllColumns(
 	if err != nil {
 		return nil, nil, err
 	}
+	var dicts []*vector.Vector
 	defer func() {
 		if err != nil {
+			freeCachedDicts(dicts, m)
 			objectio.ReleaseIOVector(&ioVectors)
 		}
 	}()
@@ -202,16 +227,20 @@ func (r *BlockReader) LoadAllColumns(
 		bat := batch.NewWithSize(len(idxs))
 		var obj any
 		for i := range idxs {
-			obj, err = objectio.DecodeCached(ioVectors.Entries[y*len(idxs)+i].CachedData)
+			obj, err = objectio.DecodeCached(ioVectors.Entries[y*len(idxs)+i].CachedData, m)
 			if err != nil {
 				return nil, nil, err
 			}
 			bat.Vecs[i] = obj.(*vector.Vector)
+			dicts = appendCachedDict(dicts, bat.Vecs[i])
 			bat.SetRowCount(bat.Vecs[i].Length())
 		}
 		bats = append(bats, bat)
 	}
-	return bats, func() { objectio.ReleaseIOVector(&ioVectors) }, nil
+	return bats, func() {
+		freeCachedDicts(dicts, m)
+		objectio.ReleaseIOVector(&ioVectors)
+	}, nil
 }
 
 func (r *BlockReader) LoadZoneMaps(

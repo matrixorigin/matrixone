@@ -548,12 +548,12 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	require.True(t, isValidatedVectorCacheData(cacheData))
 	defer cacheData.Release()
 
-	obj, err := DecodeCached(cacheData)
+	obj, err := DecodeCached(cacheData, nil)
 	require.NoError(t, err)
 	require.Equal(t, "value longer than inline storage", obj.(*vector.Vector).GetStringAt(0))
 
 	target := new(vector.Vector)
-	require.NoError(t, MustVectorToCached(target, cacheData))
+	require.NoError(t, MustVectorToCached(target, cacheData, nil))
 	require.Equal(t, "value longer than inline storage", target.GetStringAt(0))
 
 	ownedTarget := new(vector.Vector)
@@ -566,7 +566,7 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	ownedTarget.Free(mp)
 	require.Equal(t, int64(0), mp.CurrNB())
 
-	obj, err = DecodeCached(cacheData)
+	obj, err = DecodeCached(cacheData, nil)
 	require.NoError(t, err)
 	require.Equal(t, "value longer than inline storage", obj.(*vector.Vector).GetStringAt(0))
 }
@@ -1129,7 +1129,7 @@ func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 
 	unmarked := fileservice.NewBytes(encoded)
 	defer unmarked.Release()
-	_, err = DecodeCached(unmarked)
+	_, err = DecodeCached(unmarked, nil)
 	require.Error(t, err)
 }
 
@@ -1185,7 +1185,7 @@ func TestValidatedVectorCacheDataDoesNotExposeMutableBackingBytes(t *testing.T) 
 
 	var obj any
 	require.NotPanics(t, func() {
-		obj, err = DecodeCached(cacheData)
+		obj, err = DecodeCached(cacheData, nil)
 		if err == nil {
 			require.Equal(t, "value longer than inline storage", obj.(*vector.Vector).GetStringAt(0))
 		}
@@ -1211,7 +1211,7 @@ func TestValidatedVectorCacheDataDecodedVectorDoesNotMutateCache(t *testing.T) {
 	require.NoError(t, err)
 	defer cacheData.Release()
 
-	firstObject, err := DecodeCached(cacheData)
+	firstObject, err := DecodeCached(cacheData, nil)
 	require.NoError(t, err)
 	first := firstObject.(*vector.Vector)
 	defer first.Free(mp)
@@ -1227,7 +1227,7 @@ func TestValidatedVectorCacheDataDecodedVectorDoesNotMutateCache(t *testing.T) {
 
 	var secondObject any
 	require.NotPanics(t, func() {
-		secondObject, err = DecodeCached(cacheData)
+		secondObject, err = DecodeCached(cacheData, nil)
 	})
 	require.NoError(t, err)
 	second := secondObject.(*vector.Vector)
@@ -1274,7 +1274,7 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	}
 	require.NoError(t, cache.Read(ctx, &read))
 	require.True(t, isValidatedVectorCacheData(read.Entries[0].CachedData))
-	obj, err := DecodeCached(read.Entries[0].CachedData)
+	obj, err := DecodeCached(read.Entries[0].CachedData, nil)
 	require.NoError(t, err)
 	require.Equal(t, "cached value", obj.(*vector.Vector).GetStringAt(0))
 	read.Release()
@@ -1349,7 +1349,7 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	require.NoError(t, fs.Read(ctx, first))
 	require.True(t, first.Entries[0].WasFromCache())
 	require.True(t, isValidatedVectorCacheData(first.Entries[0].CachedData))
-	obj, err := DecodeCached(first.Entries[0].CachedData)
+	obj, err := DecodeCached(first.Entries[0].CachedData, nil)
 	require.NoError(t, err)
 	require.Equal(t, "remote cached value", obj.(*vector.Vector).GetStringAt(0))
 	first.Release()
@@ -1358,7 +1358,7 @@ func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	require.NoError(t, fs.Read(ctx, second))
 	require.True(t, second.Entries[0].WasFromCache())
 	require.True(t, isValidatedVectorCacheData(second.Entries[0].CachedData))
-	obj, err = DecodeCached(second.Entries[0].CachedData)
+	obj, err = DecodeCached(second.Entries[0].CachedData, nil)
 	require.NoError(t, err)
 	require.Equal(t, "remote cached value", obj.(*vector.Vector).GetStringAt(0))
 	second.Release()

@@ -25,11 +25,14 @@ import (
 )
 
 func ToFixedColNoTypeCheck[T any](v *Vector, ret *[]T) {
-	if v.class == CONSTANT {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
-	} else {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
+	if v.class != FLAT {
+		if v.class == CONSTANT {
+			*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
+			return
+		}
+		v.mustFlatten()
 	}
+	*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
 }
 
 func ToFixedCol[T any](v *Vector, ret *[]T) {
@@ -37,6 +40,9 @@ func ToFixedCol[T any](v *Vector, ret *[]T) {
 	// This should be handled more carefully and gracefully.
 	if v.GetType().Oid == types.T_any || len(v.data) == 0 {
 		return
+	}
+	if v.class >= DICT {
+		v.mustFlatten()
 	}
 	if v.class == CONSTANT {
 		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
@@ -297,4 +303,36 @@ func varlenaElem(data []byte, i int64) *types.Varlena {
 // without a bounds check. The caller has checked r against w's length.
 func varlenaAtUnchecked(w *Vector, r int64) *types.Varlena {
 	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(w.data)), uintptr(r)*types.VarlenaSize))
+}
+
+// The byte views below are the only place DICT code reinterprets memory; the
+// files that use them need not import unsafe.
+
+// sizeOf returns the size of a T in bytes.
+func sizeOf[T any]() int {
+	var zero T
+	return int(unsafe.Sizeof(zero))
+}
+
+// valueAt returns the T stored at byte offset off of data. Indexing data
+// checks off; the caller ensures the whole T fits.
+func valueAt[T any](data []byte, off int) T {
+	return *(*T)(unsafe.Pointer(&data[off]))
+}
+
+// varlenaAt returns the varlena header at byte offset off of data. Indexing
+// data checks off; the caller ensures the whole header fits.
+func varlenaAt(data []byte, off int) *types.Varlena {
+	return (*types.Varlena)(unsafe.Pointer(&data[off]))
+}
+
+// viewAs returns the start of data as n values of T, sharing its memory. The
+// caller ensures data holds them.
+func viewAs[T any](data []byte, n int) []T {
+	return unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(data))), n)
+}
+
+// asVarlena returns p, a T that is a types.Varlena, as a *types.Varlena.
+func asVarlena[T any](p *T) *types.Varlena {
+	return (*types.Varlena)(unsafe.Pointer(p))
 }
