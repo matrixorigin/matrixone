@@ -3274,6 +3274,18 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 	readParallel, writeParallel := c.getReadWriteParallelFlag(param, fileList)
 
 	if readParallel && writeParallel {
+		// A reused fixed-path LOAD plan carries the size from its original
+		// binding. The JSONLINE probe needs this execution's size for exact
+		// reads. Fresh binds and directory listings already supplied it.
+		if c.planGenerationReused && param.ExternType == int32(plan.ExternType_LOAD) &&
+			param.Format == tree.JSONLINE && !param.Strict && !plan2.LoadMayListFiles(param) {
+			statParam := *param
+			if err := plan2.StatFile(&statParam); err != nil {
+				return nil, err
+			}
+			param.FileSize = statParam.FileSize
+			fileSize[0] = statParam.FileSize
+		}
 		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode)
 	} else if writeParallel {
 		return c.compileExternScanParallelWrite(node, param, fileList, fileSize, strictSqlMode, arrowRuntime)
