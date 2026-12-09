@@ -886,7 +886,7 @@ SELECT * FROM decimal10;
 -3728832.39820000  ¦  0  ¦  0.3289303  ¦  3.2983201332893E8  𝄀
 0.21783291  ¦  null  ¦  3728.39  ¦  null
 INSERT INTO decimal10 VALUES(NULL, 21,32,32.0);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 INSERT INTO decimal10 VALUES(21732843219738283.21,NULL,NULL,0);
 invalid input: 21732843219738283.21 beyond the range, can't be converted to Decimal128(20,8).
 SELECT a + b + c - d FROM decimal10;
@@ -1018,7 +1018,7 @@ SELECT * FROM decimal10;
 -2.220000000  ¦  0  ¦  32783232  ¦  1  𝄀
 9.000000000  ¦  111  ¦  null  ¦  2
 INSERT INTO decimal10 VALUES(NULL,9,2819323242,2);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 SELECT CAST(b AS DECIMAL(10,9)) FROM decimal10;
 ➤ cast(b as decimal(10, 9))[3,10,9]  𝄀
 9.999999999  𝄀

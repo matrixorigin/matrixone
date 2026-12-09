@@ -64,7 +64,7 @@ id    sum_v
 3    15
 create table t_win_not_null_true_null (sum_v bigint not null);
 insert into t_win_not_null_true_null select sum(v) over (order by id rows between 1 preceding and 1 preceding) from t_win_not_null_src order by id;
-constraint violation: Column 'sum_v' cannot be null
+Column 'sum_v' cannot be null
 select count(*) as row_count from t_win_not_null_true_null;
 row_count
 0

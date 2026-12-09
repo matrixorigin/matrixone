@@ -191,7 +191,7 @@ drop table ab02;
 drop table if exists t1;
 create table t1(a binary(2) primary key);
 insert into t1 values(null);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select * from t1;
 ➤ a[-2,2,0]
 insert into t1 values("时");
