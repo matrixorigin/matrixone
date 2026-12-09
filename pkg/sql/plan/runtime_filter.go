@@ -814,12 +814,20 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		// Components need ordinary-column row filtering, not full-PK lookup.
 		// Keep its configured budget; a wrong low estimate still falls back to
 		// PASS when HashBuild observes more actual keys than this limit.
-		// An ordinary column has the same budget: a build expected to exceed it
-		// would only make the scan wait for PASS, and would keep the scan from
-		// its join's Bloom-filter domain (TPC-H Q17's 20,031 part keys against
-		// 10,000 for lineitem.l_partkey).
-		if (componentFilter || notOnPk && sortOrder != 0 && !pointAdmission) &&
-			node.Stats.HashmapStats.HashmapSize > float64(inLimit) {
+		overInLimit := node.Stats.HashmapStats.HashmapSize > float64(inLimit)
+		if componentFilter && overInLimit {
+			return
+		}
+		// An ordinary column has the same budget, but HashBuild counts distinct
+		// keys while HashmapSize counts build rows. Only a build keyed by its
+		// complete primary key (HashOnPK) has one row per key; then a build
+		// expected to exceed the limit would only make the scan wait for PASS,
+		// and would keep the scan from its join's Bloom-filter domain (TPC-H
+		// Q17's 20,031 part keys against 10,000 for lineitem.l_partkey). A
+		// build with duplicate keys keeps the exact IN and its runtime PASS
+		// fallback.
+		if notOnPk && sortOrder != 0 && !pointAdmission &&
+			node.Stats.HashmapStats.HashOnPK && overInLimit {
 			return
 		}
 		// Placement is decided before hashbuild knows the actual number of

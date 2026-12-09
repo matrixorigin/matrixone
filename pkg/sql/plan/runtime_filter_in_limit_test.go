@@ -60,6 +60,7 @@ func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
 					}
 				}
 				require.NotNil(t, join)
+				require.True(t, join.Stats.HashmapStats.HashOnPK, "part keys are unique in the build")
 				require.Equal(t, test.exactIN, join.Stats.HashmapStats.HashmapSize <= InFilterCardLimitNonPK,
 					"the case must put the expected part keys on its side of the IN limit")
 				require.Equal(t, test.exactIN, len(n.RuntimeFilterProbeList) == 1,
@@ -78,4 +79,31 @@ func TestRuntimeFilterOverInLimitLeavesTheJoinBuildDomain(t *testing.T) {
 			require.Len(t, ValidLocalRuntimeFilterDomains(query), len(query.LocalRuntimeFilterDomains))
 		})
 	}
+}
+
+// HashmapSize counts build rows, but HashBuild's IN limit counts distinct keys.
+// A build with duplicate keys can exceed the limit in rows and still fit it in
+// keys: 20,000 partsupp rows carry 5,000 part keys, so the exact IN stays.
+func TestRuntimeFilterDuplicateBuildKeysKeepTheExactIN(t *testing.T) {
+	query := optimizeTPCHWithStats(t, "select sum(l_extendedprice) from lineitem, partsupp "+
+		"where l_partkey = ps_partkey and ps_partkey <= 5000", nil)
+	var scan, join *planpb.Node
+	for _, n := range query.Nodes {
+		if n.NodeType == planpb.Node_TABLE_SCAN && n.TableDef.Name == "lineitem" {
+			scan = n
+		}
+	}
+	require.NotNil(t, scan)
+	for _, n := range query.Nodes {
+		if n.NodeType == planpb.Node_JOIN && n.Children[0] == scan.NodeId {
+			join = n
+		}
+	}
+	require.NotNil(t, join)
+	require.False(t, join.Stats.HashmapStats.HashOnPK, "ps_partkey repeats in the build")
+	require.Greater(t, join.Stats.HashmapStats.HashmapSize, float64(InFilterCardLimitNonPK),
+		"the build rows must exceed the IN limit")
+	require.Len(t, scan.RuntimeFilterProbeList, 1)
+	require.Equal(t, "lineitem.l_partkey", scan.RuntimeFilterProbeList[0].Expr.GetCol().Name)
+	require.Len(t, join.RuntimeFilterBuildList, 1)
 }
