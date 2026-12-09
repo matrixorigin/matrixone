@@ -7423,7 +7423,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
 		if len(rs) == 1 {
-			group = addMembershipCollectors(node, rs[0], buildScopes)
+			group = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()))
 		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 	}
@@ -7521,8 +7521,9 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 
 // addMembershipCollectors adds a MembershipCollect to each build pipeline of a
 // broadcast hash join on one CN whose hash build publishes an integer membership of a
-// key column, and returns their group; nil when the join does not qualify.
-func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope) *membershipcollect.Group {
+// key column, and returns their group; nil when the join does not qualify or a build
+// pipeline runs on another node than the hash build (the merge scope on buildNode).
+func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope, buildNode engine.Node) *membershipcollect.Group {
 	join, ok := probe.RootOp.(*hashjoin.HashJoin)
 	if !ok || join.AsofBuildLeft || len(node.RuntimeFilterBuildList) == 0 || len(join.EqConds) != 2 || len(join.EqConds[1]) != 1 {
 		return nil
@@ -7535,7 +7536,7 @@ func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope
 		return nil
 	}
 	for _, s := range buildScopes {
-		if s.RootOp == nil || !sameExecutionNode(s.NodeInfo, probe.NodeInfo) {
+		if s.RootOp == nil || !sameExecutionNode(s.NodeInfo, buildNode) {
 			return nil
 		}
 	}

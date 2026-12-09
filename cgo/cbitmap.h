@@ -126,6 +126,8 @@ int mo_pbitmap_add_fixed(void *pb, const void *key, size_t len, size_t elemsz,
                          size_t nitem, const void *nullmap, size_t nullmaplen);
 // Number of pages, and the smallest and largest key added (false when none).
 uint64_t mo_pbitmap_pages(const void *pb);
+// Number of non-NULL keys added, duplicates included.
+uint64_t mo_pbitmap_added(const void *pb);
 bool mo_pbitmap_range(const void *pb, uint64_t *min, uint64_t *max);
 // Number of keys set.
 uint64_t mo_pbitmap_count(const void *pb);

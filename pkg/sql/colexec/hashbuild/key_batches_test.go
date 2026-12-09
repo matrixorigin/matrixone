@@ -16,6 +16,7 @@ package hashbuild
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
@@ -702,5 +703,23 @@ func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
 				require.EqualValues(t, message.RuntimeFilter_PASS, m.typ)
 			}
 		})
+	}
+}
+
+func TestHashBuildMembershipFloatKeysHoldBothZeros(t *testing.T) {
+	negativeZero := math.Copysign(0, -1)
+	for _, keys := range [][]float64{{0}, {negativeZero}, {0, negativeZero, 2.5}} {
+		typ := types.T_float64.ToType()
+		_, msg := buildMembershipFilter(t, typ, func(mp *mpool.MPool) *vector.Vector {
+			v := vector.NewVec(typ, mp)
+			require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+			return v
+		}, &plan.RuntimeFilterSpec{Tag: 192}, nil, false)
+		require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
+		require.False(t, msg.Filter.Exact())
+		for _, k := range append(keys, 0, negativeZero) {
+			require.True(t, msg.Filter.Test(types.EncodeFixed(k)), "+0 and -0 are one hash key but two byte strings")
+		}
+		msg.Destroy()
 	}
 }

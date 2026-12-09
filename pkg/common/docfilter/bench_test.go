@@ -646,7 +646,7 @@ func BenchmarkPagedBitmap(b *testing.B) {
 				if _, err := p.Add(keyvec); err != nil {
 					b.Fatal(err)
 				}
-				b.ReportMetric(float64(p.charged), "bytes")
+				b.ReportMetric(float64(p.pageBytes()), "bytes")
 				p.Free()
 			}
 		})

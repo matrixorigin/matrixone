@@ -378,3 +378,41 @@ func TestPagedBitmapMembership(t *testing.T) {
 	require.Greater(t, len(admission.released), released)
 	require.Nil(t, TryShare(f))
 }
+
+func TestPagedBitmapReservesBeforeAllocating(t *testing.T) {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, []int64{1, 1 << 16, 2 << 16}, nil, mp))
+
+	refused := &recordingMemoryAdmission{grant: false}
+	p, err := NewPagedBitmap(refused)
+	require.NoError(t, err)
+	_, err = p.Add(v)
+	require.Error(t, err)
+	require.NotEmpty(t, refused.acquired)
+	require.Zero(t, p.Count(), "a refused add allocates no page")
+	p.Free()
+
+	granted := &recordingMemoryAdmission{grant: true}
+	p, err = NewPagedBitmap(granted)
+	require.NoError(t, err)
+	_, err = p.Add(v)
+	require.NoError(t, err)
+	require.Equal(t, 3*pagedBitmapPageBytes, p.reserved, "the reservation settles to the pages")
+	other, err := NewPagedBitmap(granted)
+	require.NoError(t, err)
+	_, err = other.Add(v)
+	require.NoError(t, err)
+	require.NoError(t, p.Merge(other))
+	require.Equal(t, 3*pagedBitmapPageBytes, p.reserved)
+	p.Free()
+	var acquired, released int64
+	for _, b := range granted.acquired {
+		acquired += b
+	}
+	for _, b := range granted.released {
+		released += b
+	}
+	require.Equal(t, acquired, released)
+}

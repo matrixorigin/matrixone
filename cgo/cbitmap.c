@@ -782,3 +782,7 @@ int mo_pbitmap_merge(void *dst, const void *src) {
   }
   return MO_CBITMAP_OK;
 }
+
+uint64_t mo_pbitmap_added(const void *pb) {
+  return pb ? ((const mo_pbitmap_t *)pb)->added : 0;
+}

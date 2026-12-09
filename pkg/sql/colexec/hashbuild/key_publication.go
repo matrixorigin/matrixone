@@ -559,8 +559,38 @@ func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec
 	case spec.MustApply:
 		return nil, moerr.NewNotSupportedNoCtxf("exact membership filter on %s keys", typ.String())
 	default:
+		zeros, err := floatZeros(typ, proc.Mp())
+		if err != nil {
+			return nil, err
+		}
+		defer zeros.Free(proc.Mp())
 		return docfilter.NewBloom(func(fn func(*vector.Vector) error) error {
-			return keys.Visit(proc.Ctx, fn)
-		}, keys.Rows(), admission)
+			if err := keys.Visit(proc.Ctx, fn); err != nil {
+				return err
+			}
+			if zeros.Length() > 0 {
+				return fn(zeros)
+			}
+			return nil
+		}, keys.Rows()+uint64(zeros.Length()), admission)
 	}
+}
+
+// floatZeros returns +0 and -0 of a FLOAT or DOUBLE key type, and an empty vector for
+// another type. The hash map keeps one of the two, which equal each other but differ in
+// bytes, so a bloom filter of float keys holds both.
+func floatZeros(typ types.Type, mp *mpool.MPool) (*vector.Vector, error) {
+	v := vector.NewVec(typ, mp)
+	var err error
+	switch typ.Oid {
+	case types.T_float32:
+		err = vector.AppendFixedList(v, []float32{0, float32(math.Copysign(0, -1))}, nil, mp)
+	case types.T_float64:
+		err = vector.AppendFixedList(v, []float64{0, math.Copysign(0, -1)}, nil, mp)
+	}
+	if err != nil {
+		v.Free(mp)
+		return nil, err
+	}
+	return v, nil
 }
