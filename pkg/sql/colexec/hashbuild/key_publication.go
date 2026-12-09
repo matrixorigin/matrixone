@@ -576,8 +576,8 @@ func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec
 	}
 }
 
-// floatZeros returns +0 and -0 of a FLOAT or DOUBLE key type, and an empty vector for
-// another type. The hash map keeps one of the two, which equal each other but differ in
+// floatZeros returns +0 and -0 of a float key type (float32, float64, bf16, float16, float8,
+// float4), and an empty vector for another type. The hash map keeps one of the two, which equal each other but differ in
 // bytes, so a bloom filter of float keys holds both.
 func floatZeros(typ types.Type, mp *mpool.MPool) (*vector.Vector, error) {
 	v := vector.NewVec(typ, mp)
@@ -587,6 +587,14 @@ func floatZeros(typ types.Type, mp *mpool.MPool) (*vector.Vector, error) {
 		err = vector.AppendFixedList(v, []float32{0, float32(math.Copysign(0, -1))}, nil, mp)
 	case types.T_float64:
 		err = vector.AppendFixedList(v, []float64{0, math.Copysign(0, -1)}, nil, mp)
+	case types.T_bf16:
+		err = vector.AppendFixedList(v, []types.BF16{0, 0x8000}, nil, mp)
+	case types.T_float16:
+		err = vector.AppendFixedList(v, []types.Float16{0, 0x8000}, nil, mp)
+	case types.T_float8:
+		err = vector.AppendFixedList(v, []types.Float8{0, 0x80}, nil, mp)
+	case types.T_float4:
+		err = vector.AppendFixedList(v, []types.Float4{0, 0x08}, nil, mp)
 	}
 	if err != nil {
 		v.Free(mp)
