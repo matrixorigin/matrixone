@@ -246,7 +246,7 @@ func runMergeReservationAccountingProbe(t *testing.T, originSize uint32, checkGl
 					// Run the real single-threaded scheduler transition directly.
 					// No service, worker goroutine, wall-clock sleep, or fake
 					// operator state is involved.
-					sched.handleTaskTrigger(nil, trigger)
+					sched.handleTaskTrigger(trigger)
 					supp := sched.supps[table.ID()]
 					require.False(t, sched.allPaused)
 					require.False(t, supp.paused)
@@ -337,7 +337,7 @@ func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	trigger := NewMMsgTaskTrigger(table).WithByUser(true).WithAssignedTasks([]mergeTask{
 		{objs: table.stats[:3]}, {objs: table.stats[3:6]}, {objs: table.stats[6:]},
 	})
-	sched.handleTaskTrigger(nil, trigger)
+	sched.handleTaskTrigger(trigger)
 	supp := sched.supps[table.ID()]
 	sched.doSched(nil, supp.todo)
 	require.Len(t, executor.tasks, 2)
@@ -411,7 +411,7 @@ func TestMergeReservationInlineCompletion(t *testing.T) {
 	trigger := NewMMsgTaskTrigger(table).WithAssignedTasks([]mergeTask{
 		{objs: table.stats[:3]}, {objs: table.stats[3:6]}, {objs: table.stats[6:]},
 	})
-	sched.handleTaskTrigger(nil, trigger)
+	sched.handleTaskTrigger(trigger)
 	supp := sched.supps[table.ID()]
 	sched.doSched(nil, supp.todo)
 	t.Cleanup(func() {
@@ -663,6 +663,7 @@ func TestManualMergeRetrySurvivesTablePause(t *testing.T) {
 	retry.assigns = []mergeTask{{eSize: 40, note: "manual retry"}}
 	background := NewMMsgTaskTrigger(table).WithAssignedTasks([]mergeTask{{eSize: 1}})
 	supp.triggers = append(supp.triggers, retry, background)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now().Add(5*time.Second))
 
 	sched.handleSwitch(MMsgSwitch{Table: table, On: false})
@@ -702,6 +703,7 @@ func TestManualMergeRetriesAreFairAcrossRequests(t *testing.T) {
 	large.retryUntil = small.retryUntil
 	large.assigns = []mergeTask{{eSize: 80, note: "later large request"}}
 	supp.triggers = []*MMsgTaskTrigger{policy, small, large}
+	sched.pendingOneShots[supp] = struct{}{}
 
 	sched.doSched(nil, supp.todo)
 	require.Equal(t, []reservationProbeDecision{
@@ -768,6 +770,7 @@ func TestManualMergeRetrySurvivesMetadataCommit(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 80, note: "retained after ALTER"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 
 	replacement := reservationProbeBaseTable(table.ID())
@@ -802,6 +805,7 @@ func TestExpiredManualMergeRetryReleasesMetadataUnderMemoryPressure(t *testing.T
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 40 * common.Const1MBytes, note: "expire under pressure"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -849,6 +853,7 @@ func TestExpiredManualMergeRetryReleasesMetadataWhilePaused(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 1, note: "expire while paused"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.Start()
 	t.Cleanup(sched.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -895,6 +900,7 @@ func TestManualMergeRetryChecksRecoveredHeadroomBeforeDeadline(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(15 * time.Second)
 	retry.assigns = []mergeTask{{eSize: 80 * common.Const1MBytes, note: "headroom recovered"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -981,7 +987,7 @@ func TestNamedObjectMergeUsesVisibleStatisticsForAdmission(t *testing.T) {
 			sched := NewMergeScheduler(time.Hour,
 				&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, newFakeClock())
 			sched.PatchTestRscController(rc)
-			sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table).WithByUser(true).
+			sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithByUser(true).
 				WithAssignedTasks(NewMergeTaskFromSpecObjects(slices.Clone(named), 1)))
 			sched.doSched(nil, sched.supps[table.ID()].todo)
 			if tc.wantAsk {
@@ -1044,7 +1050,7 @@ func TestManualMergeRetryRetainsExecutorRejection(t *testing.T) {
 	sched := NewMergeScheduler(time.Second,
 		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
 	sched.PatchTestRscController(rc)
-	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table).WithByUser(true).
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithByUser(true).
 		WithAssignedTasks(NewMergeTaskFromSpecObjects([]*objectio.ObjectStats{stat}, 1)))
 	supp := sched.supps[table.ID()]
 	sched.doSched(nil, supp.todo)
@@ -1076,6 +1082,7 @@ func TestLateDeadlineCheckGetsOneFinalAdmissionAttempt(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(15 * time.Second)
 	retry.assigns = []mergeTask{{eSize: 80, note: "late final check"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.doSched(nil, supp.todo)
 	require.Equal(t, []reservationProbeDecision{{ask: 80, granted: false}}, rc.decisions)
@@ -1109,11 +1116,11 @@ func TestDelayedVacuumCheckKeepsScheduledTableReference(t *testing.T) {
 	replacement := reservationProbeBaseTable(table.ID())
 	sched.handleAddTable(replacement)
 	clock.Advance(10 * time.Minute)
-	require.Eventually(t, func() bool { return len(generation.ioChan) == 1 }, time.Second, time.Millisecond)
 	select {
-	case msg := <-generation.ioChan:
-		require.Same(t, table, msg.Value.(MMsgVacuumCheck).Table)
-	default:
+	case msg := <-sched.msgChan:
+		require.Equal(t, MMsgKindTrigger, msg.Kind)
+		require.Same(t, table, msg.Value.(*MMsgTaskTrigger).table)
+	case <-time.After(2 * time.Second):
 		t.Fatal("scheduled vacuum check was not delivered")
 	}
 	require.Equal(t, replacement, sched.supps[table.ID()].todo.table)
@@ -1132,6 +1139,7 @@ func TestManualMergeRetryRechecksAfterMemoryPressure(t *testing.T) {
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 	retry.assigns = []mergeTask{{eSize: 40 * common.Const1MBytes, note: "pressure retry"}}
 	supp.triggers = append(supp.triggers, retry)
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1195,7 +1203,7 @@ func TestDeferredMergeWakesWhenAnotherTableReleasesMemory(t *testing.T) {
 	sched := NewMergeScheduler(5*time.Second,
 		&dummyCatalogSource{initTables: []catalog.MergeTable{tableA, tableB}}, executor, clock)
 	sched.PatchTestRscController(rc)
-	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(tableB).WithByUser(true).
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(tableB).WithByUser(true).
 		WithAssignedTasks(NewMergeTaskFromSpecObjects(objects, 1)))
 	sched.doSched(nil, sched.supps[tableB.ID()].todo)
 	require.Len(t, executor.tasks, 1)
@@ -1210,6 +1218,7 @@ func TestDeferredMergeWakesWhenAnotherTableReleasesMemory(t *testing.T) {
 	retry.assigns = []mergeTask{{eSize: int(estimate), note: "other table retry"}}
 	suppA := sched.supps[tableA.ID()]
 	suppA.triggers = append(suppA.triggers, retry)
+	sched.pendingOneShots[suppA] = struct{}{}
 	sched.pq.Update(suppA.todo, clock.Now())
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1240,7 +1249,7 @@ func TestDeferredMergeWakesWhenAnotherTableReleasesMemory(t *testing.T) {
 	require.Zero(t, rc.reserved.Load())
 }
 
-func TestVacuumAssignedTaskRetriedAfterAdmissionDenial(t *testing.T) {
+func TestVacuumRescansAfterAdmissionDenial(t *testing.T) {
 	table := reservationProbeBaseTable(8911)
 	clock := newFakeClock()
 	objects := []*objectio.ObjectStats{
@@ -1255,35 +1264,43 @@ func TestVacuumAssignedTaskRetriedAfterAdmissionDenial(t *testing.T) {
 		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
 	sched.PatchTestRscController(rc)
 	opts := NewVacuumOpts()
-	opts.HollowTopK = 2 // one candidate must not arm the ordinary vacuum recheck
-	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{
-		objs: objects, level: 1, note: "vacuum compact",
-	}}}
-	sched.ioVacuumCheck(newMergeSchedulerGeneration(), MMsgVacuumCheck{Table: table, opts: opts})
-	require.Len(t, sched.msgChan, 1)
-	msg := <-sched.msgChan
-	require.Equal(t, MMsgKindTrigger, msg.Kind)
-	trigger := msg.Value.(*MMsgTaskTrigger)
-	require.False(t, trigger.byUser)
-	require.Len(t, trigger.assigns, 1)
-	assignedNote := trigger.assigns[0].note
-	sched.handleTaskTrigger(nil, trigger)
+	opts.HollowTopK = 2 // one candidate is not a full batch
+	opts.testInject = &vacuumTestInject{compactTask: []mergeTask{{objs: objects, level: 1}}}
+	gen := newMergeSchedulerGeneration()
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(opts))
 	supp := sched.supps[table.ID()]
-	sched.doSched(nil, supp.todo)
+	sched.doSched(gen, supp.todo)
+	scan := takeVacuumScan(t, sched, gen)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(gen, <-scan.result)
 	require.Len(t, rc.decisions, 1)
 	require.False(t, (<-rc.decisions).granted)
 	require.Empty(t, executor.tasks)
-	require.Len(t, supp.triggers, 1, "denied vacuum work must remain queued")
-	require.False(t, supp.triggers[0].byUser)
-	require.False(t, supp.triggers[0].retryUntil.IsZero())
+	require.Len(t, supp.triggers, 1, "retain the scan request only")
+	require.Empty(t, supp.triggers[0].assigns)
+	require.True(t, supp.triggers[0].retryUntil.IsZero())
 
+	sched.handleSwitch(MMsgSwitch{Table: table, On: false})
 	rc.budget = 6 * common.Const1GBytes
-	clock.Advance(15 * time.Second)
-	sched.doSched(nil, supp.todo)
+	clock.Advance(15 * time.Minute)
+	sched.doSched(gen, supp.todo)
+	require.Empty(t, gen.ioChan, "paused tables must not scan")
+	require.Len(t, supp.triggers, 1)
+
+	// The next attempt must use fresh catalog candidates rather than the old
+	// rejected objects.
+	replacement := newTestObjectStats(t, 1, 2, 100*common.Const1MBytes, 2, 1, nil, 0)
+	opts.testInject.compactTask[0].objs = []*objectio.ObjectStats{replacement}
+	sched.handleSwitch(MMsgSwitch{Table: table, On: true})
+	clock.Advance(time.Second)
+	sched.doSched(gen, supp.todo)
+	scan = takeVacuumScan(t, sched, gen)
+	sched.ioVacuumCheck(scan)
+	sched.handleVacuumResult(gen, <-scan.result)
 	require.Len(t, executor.tasks, 1)
 	admitted := <-executor.tasks
 	t.Cleanup(func() { admitted.doneCB.OnExecDone(nil) })
-	require.Equal(t, assignedNote, admitted.note)
+	require.Same(t, replacement, admitted.objs[0])
 	admitted.doneCB.OnExecDone(nil)
 	require.Empty(t, supp.triggers)
 	require.Zero(t, rc.reserved.Load())
@@ -1308,6 +1325,7 @@ func TestManualMergeRetryDrainsDeepQueue(t *testing.T) {
 		retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
 		retry.assigns = []mergeTask{{eSize: size, note: fmt.Sprintf("request %d", i)}}
 		supp.triggers = append(supp.triggers, retry)
+		sched.pendingOneShots[supp] = struct{}{}
 	}
 	sched.Start()
 	t.Cleanup(sched.Stop)
@@ -1362,6 +1380,7 @@ func TestDeferredMergeOwnsGatheredTasksAcrossTriggers(t *testing.T) {
 		WithAssignedTasks(NewMergeTaskFromSpecObjects(secondObjs, 1))
 	supp := sched.supps[table.ID()]
 	supp.triggers = []*MMsgTaskTrigger{first, second}
+	sched.pendingOneShots[supp] = struct{}{}
 	sched.doSched(nil, supp.todo)
 	require.Len(t, supp.triggers, 2)
 	require.Equal(t, firstObjs, supp.triggers[0].assigns[0].objs)
@@ -1397,6 +1416,7 @@ func TestQueuedOneShotWakesAfterEarlierTaskCompletes(t *testing.T) {
 		NewMMsgTaskTrigger(table).WithByUser(true).
 			WithAssignedTasks(NewMergeTaskFromSpecObjects(secondObjs, 1)),
 	}
+	sched.pendingOneShots[sched.supps[table.ID()]] = struct{}{}
 	sched.Start()
 	t.Cleanup(sched.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
