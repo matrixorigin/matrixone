@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
@@ -255,10 +255,10 @@ func DecodeMergeSettingsBatchAnd(
 		tid := vector.GetFixedAtNoTypeCheck[uint64](tids, i)
 		setting, err := DecodeMergeSettings(vector.GetFixedAtNoTypeCheck[uint32](versions, i), values.GetBytesAt(i))
 		if err != nil {
-			return fmt.Errorf("merge settings for table %d: %w", tid, err)
+			return errutil.Wrapf(err, "merge settings for table %d", tid)
 		}
 		if err = visit(tid, setting); err != nil {
-			return fmt.Errorf("merge settings for table %d: %w", tid, err)
+			return errutil.Wrapf(err, "merge settings for table %d", tid)
 		}
 	}
 	return context.Cause(ctx)
