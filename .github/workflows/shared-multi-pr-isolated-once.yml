@@ -1,0 +1,190 @@
+name: Isolated shared admission three-PR startup
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/shared-multi-pr-isolated-once.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == '4e95213c2193a1cc4257a4f66a8205168725bdef'
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    outputs:
+      admitted: ${{ steps.capacity.outputs.admitted }}
+      snapshot: ${{ steps.capacity.outputs.snapshot }}
+      captured_at: ${{ steps.capacity.outputs.captured_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: |
+            probe/sca_headroom.py
+            probe/race_preflight.py
+            probe/shared_multi_pr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 28b6c07229e5d738f95ab8afa0ec293e5b7df904
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 7fd858f2c3cd75bf896c5836644cb7d1bec57ee1
+          path: capacity-reader
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: capacity
+        name: Verify capacity for three PRs and two extra Coverage slots
+        env:
+          PROBE_MODE: preflight
+          CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+          CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+          CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+        run: python3 -I probe/shared_multi_pr.py
+  selectors:
+    needs: preflight
+    if: needs.preflight.outputs.admitted == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ['0', '1', '2']
+    name: Reserve simulated PR ${{ matrix.pr }}
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/shared_multi_pr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 28b6c07229e5d738f95ab8afa0ec293e5b7df904
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Atomically reserve both Coverage groups and one Race
+        env:
+          PROBE_MODE: reserve
+          PR_INDEX: ${{ matrix.pr }}
+          CAPACITY_SNAPSHOT: ${{ needs.preflight.outputs.snapshot }}
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/shared_multi_pr.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shared-plan-${{ matrix.pr }}
+          path: ${{ runner.temp }}/shared-plan.json
+          if-no-files-found: error
+          retention-days: 1
+  assemble:
+    needs: [preflight, selectors]
+    runs-on: amd64-mo-shanghai-8c16g
+    timeout-minutes: 5
+    outputs:
+      admitted: ${{ steps.assemble.outputs.admitted }}
+      plan: ${{ steps.assemble.outputs.plan }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/shared_multi_pr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 28b6c07229e5d738f95ab8afa0ec293e5b7df904
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: shared-plan-*
+          path: ${{ runner.temp }}/shared-plans
+      - id: assemble
+        name: Require all three complete reservations
+        env:
+          PROBE_MODE: assemble
+        run: python3 -I probe/shared_multi_pr.py
+  startup:
+    needs: [preflight, assemble]
+    if: needs.assemble.outputs.admitted == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        include: ${{ fromJSON(needs.assemble.outputs.plan) }}
+    name: Startup ${{ matrix.kind }}
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 6
+    steps:
+      - name: Hold isolated runner without UT
+        env:
+          EXPECTED: ${{ matrix.label }}
+          CAPTURED_AT: ${{ needs.preflight.outputs.captured_at }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^cs-(jed|mty|mnl2|ruh)-nc-n[012](-pr)?-v1$ ]]
+          [[ "$RUNNER_NAME" == "$EXPECTED"-*-runner-* ]]
+          [[ "$CAPTURED_AT" =~ ^[0-9]+$ ]] && (( $(date +%s) - CAPTURED_AT <= 300 ))
+          printf 'MULTI_PR_WORKER start kind=%s runner=%s\n' "$KIND" "$RUNNER_NAME"
+          sleep 120
+          printf 'MULTI_PR_WORKER finished kind=%s\n' "$KIND"
+  verify:
+    needs: startup
+    runs-on: amd64-mo-shanghai-8c16g
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/verify_multi_pr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify all nine hold steps overlapped
+        env:
+          ACTIONS_TOKEN: ${{ github.token }}
+        run: python3 -I probe/verify_multi_pr.py
+  cleanup:
+    needs: [preflight, selectors, assemble, startup, verify]
+    if: ${{ always() && needs.preflight.result != 'skipped' }}
+    runs-on: amd64-mo-shanghai-8c16g
+    environment: ci
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          sparse-checkout: probe/shared_multi_pr.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 28b6c07229e5d738f95ab8afa0ec293e5b7df904
+          path: ci-scheduler
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Remove only this completed experiment's ledger
+        env:
+          PROBE_MODE: cleanup
+          PROBE_S3_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          PROBE_S3_REGION: ${{ secrets.S3REGION }}
+          PROBE_S3_BUCKET: ${{ secrets.S3BUCKET }}
+          PROBE_S3_ACCESS: ${{ secrets.S3APIKEY }}
+          PROBE_S3_SECRET: ${{ secrets.S3APISECRET }}
+        run: python3 -I probe/shared_multi_pr.py
