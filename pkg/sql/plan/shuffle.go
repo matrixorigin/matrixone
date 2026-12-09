@@ -1084,11 +1084,10 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	// Any logical group-by column is constant for a physical equality key, so
 	// it remains a valid distribution key even when it is omitted from the
 	// local hash table. Preserve the highest-NDV choice to avoid skewing a
-	// composite primary key on one of its lower-cardinality components. On a
-	// tie prefer a physical key: boundDeterminedGroupNDVs caps a dependent at
-	// its single-column key's NDV, and the key is what a join below may
-	// already be partitioned on.
-	idx := -1
+	// composite primary key on one of its lower-cardinality components.
+	// boundDeterminedGroupNDVs caps a dependent at its single-column key's
+	// NDV, so ties are common; groupShuffleKeyRank breaks them.
+	idx, rank := -1, groupShuffleKeyUnranked
 	highestNDV := float64(0)
 	for i := range node.GroupBy {
 		// Grouping-set branches replace inactive keys with the rollup
@@ -1100,10 +1099,19 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 		if i < len(node.GroupingFlag) && !node.GroupingFlag[i] {
 			continue
 		}
-		if idx < 0 || node.GroupBy[i].Ndv > highestNDV ||
-			node.GroupBy[i].Ndv == highestNDV && isPhysicalGroupByKey(node, i) && !isPhysicalGroupByKey(node, idx) {
+		if idx < 0 || node.GroupBy[i].Ndv > highestNDV {
 			highestNDV = node.GroupBy[i].Ndv
-			idx = i
+			idx, rank = i, groupShuffleKeyUnranked
+			continue
+		}
+		if node.GroupBy[i].Ndv < highestNDV {
+			continue
+		}
+		if rank == groupShuffleKeyUnranked {
+			rank = groupShuffleKeyRank(node, builder, idx, afterRemap)
+		}
+		if r := groupShuffleKeyRank(node, builder, i, afterRemap); r > rank {
+			idx, rank = i, r
 		}
 	}
 	if idx < 0 {
@@ -1125,22 +1133,59 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	}
 
 	hashCol, typ := GetHashColumn(node.GroupBy[idx])
-	if hashCol == nil {
+	if hashCol == nil || !groupShuffleSupportsType(typ) {
 		return
 	}
-	//for now ,only support integer and string type
+	node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
+	node.Stats.HashmapStats.Shuffle = true
+	determineShuffleTypeWithColRefMode(hashCol, node, builder, afterRemap)
+	if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash &&
+		node.Stats.HashmapStats.HashmapSize < threshHoldForHashShuffle &&
+		!distinctStateShuffle && !spillPressureShuffle {
+		node.Stats.HashmapStats.Shuffle = false
+	}
+}
+
+// groupShuffleSupportsType reports whether a group shuffle can distribute on a
+// key of this type. For now only integer and string types are supported.
+func groupShuffleSupportsType(typ int32) bool {
 	switch types.T(typ) {
 	case types.T_int64, types.T_int32, types.T_int16, types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
-		node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
-		node.Stats.HashmapStats.Shuffle = true
-		determineShuffleTypeWithColRefMode(hashCol, node, builder, afterRemap)
-		if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash &&
-			node.Stats.HashmapStats.HashmapSize < threshHoldForHashShuffle &&
-			!distinctStateShuffle && !spillPressureShuffle {
-			node.Stats.HashmapStats.Shuffle = false
-		}
+		return true
 	}
+	return false
+}
 
+// Ranks of group keys with the same NDV, lowest first. The first key of the
+// highest rank becomes the distribution key.
+const (
+	groupShuffleKeyUnranked = iota - 1
+	// The group shuffle cannot distribute on the key, so choosing it would
+	// give up the shuffle.
+	groupShuffleKeyUnusable
+	groupShuffleKeyDependent
+	// A physical key is what a join below is most likely partitioned on.
+	groupShuffleKeyPhysical
+	// The child is already distributed on the key, so no exchange is added.
+	groupShuffleKeyReused
+)
+
+func groupShuffleKeyRank(node *plan.Node, builder *QueryBuilder, groupByPos int, afterRemap bool) int {
+	col, typ := GetHashColumn(node.GroupBy[groupByPos])
+	if col == nil || !groupShuffleSupportsType(typ) {
+		return groupShuffleKeyUnusable
+	}
+	// Same condition as determineShuffleTypeWithColRefMode: an aggregate does
+	// not inherit a range distribution on a string key.
+	if child, ok := reusableShuffleChild(col, node, builder, afterRemap); ok &&
+		(!isStringAggregateShuffleKey(node, col) ||
+			child.Stats.HashmapStats.ShuffleType != plan.ShuffleType_Range) {
+		return groupShuffleKeyReused
+	}
+	if isPhysicalGroupByKey(node, groupByPos) {
+		return groupShuffleKeyPhysical
+	}
+	return groupShuffleKeyDependent
 }
 
 // shouldShuffleGroupState recognizes replicated fixed-size group state that is

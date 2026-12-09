@@ -155,3 +155,83 @@ func TestBoundDeterminedGroupNDVs(t *testing.T) {
 		})
 	}
 }
+
+// Group keys with the same NDV are equally good at spreading the groups, so
+// the choice between them must not cost the shuffle or an exchange: a key the
+// group shuffle cannot distribute on loses to one it can, and a key the join
+// below is already partitioned on wins over the physical key.
+func TestGroupShuffleKeyTieBreak(t *testing.T) {
+	const (
+		key       = int32(0) // the primary key, the only physical group key
+		dependent = int32(1)
+		noShuffle = int32(-1)
+	)
+	for _, test := range []struct {
+		name         string
+		keyType      types.T
+		keyNDV       float64
+		joinShuffled bool // the join below is partitioned on the dependent
+		want         int32
+		wantMethod   planpb.ShuffleMethod
+	}{
+		{"the physical key wins a plain tie", types.T_int64, 100_000, false, key, planpb.ShuffleMethod_Normal},
+		{"the key the join is partitioned on wins", types.T_int64, 100_000, true, dependent, planpb.ShuffleMethod_Reuse},
+		{"an unsupported physical key loses", types.T_uuid, 100_000, false, dependent, planpb.ShuffleMethod_Normal},
+		{"an unsupported physical key loses to the join's key", types.T_uuid, 100_000, true, dependent, planpb.ShuffleMethod_Reuse},
+		// Controls: only a tie is broken.
+		{"a higher-NDV key beats the join's key", types.T_int64, 200_000, true, key, planpb.ShuffleMethod_Normal},
+		{"a higher-NDV unsupported key still gives up the shuffle", types.T_uuid, 200_000, false, noShuffle, planpb.ShuffleMethod_Normal},
+	} {
+		for _, dependentFirst := range []bool{false, true} {
+			name := test.name
+			if dependentFirst {
+				name += ", dependent listed first"
+			}
+			t.Run(name, func(t *testing.T) {
+				join := &planpb.Node{
+					NodeType: planpb.Node_JOIN,
+					JoinType: planpb.Node_INNER,
+					Children: []int32{0, 1},
+					OnList:   []*planpb.Expr{makeShuffleJoinEquality(t, types.T_int64, 100_000, 10, 20, dependent)},
+					Stats: &planpb.Stats{Outcnt: 10_000_000, Selectivity: 1, HashmapStats: &planpb.HashMapStats{
+						Shuffle: test.joinShuffled,
+					}},
+				}
+				groupBy := []*planpb.Expr{
+					{Typ: planpb.Type{Id: int32(test.keyType)}, Ndv: test.keyNDV,
+						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: key}}},
+					{Typ: planpb.Type{Id: int32(types.T_int64)}, Ndv: 100_000,
+						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: dependent}}},
+				}
+				hashKey := []int32{0}
+				if dependentFirst {
+					groupBy[0], groupBy[1] = groupBy[1], groupBy[0]
+					hashKey[0] = 1
+				}
+				agg := &planpb.Node{
+					NodeType:       planpb.Node_AGG,
+					Children:       []int32{2},
+					GroupBy:        groupBy,
+					GroupByHashKey: hashKey,
+					Stats: &planpb.Stats{Outcnt: 10_000_000, Selectivity: 1, HashmapStats: &planpb.HashMapStats{
+						HashmapSize: 3_000_000,
+					}},
+				}
+				builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{
+					makeShuffleJoinTestChild(10, 10_000_000), makeShuffleJoinTestChild(20, 3_000_000), join, agg,
+				}}}
+
+				determineShuffleForGroupBy(agg, builder, false)
+
+				if test.want == noShuffle {
+					require.False(t, agg.Stats.HashmapStats.Shuffle)
+					return
+				}
+				require.True(t, agg.Stats.HashmapStats.Shuffle)
+				col := agg.GroupBy[agg.Stats.HashmapStats.ShuffleColIdx].GetCol()
+				require.Equal(t, test.want, col.ColPos)
+				require.Equal(t, test.wantMethod, agg.Stats.HashmapStats.ShuffleMethod)
+			})
+		}
+	}
+}
