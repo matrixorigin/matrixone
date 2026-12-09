@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -36,6 +37,33 @@ func TestGetFunctionByIdWithoutErrorRejectsInvalidOverload(t *testing.T) {
 	require.False(t, ok)
 	_, ok = GetFunctionByIdWithoutError((int64(PLUS) << 32) | int64(^uint32(0)))
 	require.False(t, ok)
+}
+
+func TestBitwiseAggregateCastOverloadRegistration(t *testing.T) {
+	ctx := context.Background()
+	args := []types.Type{types.T_float64.ToType(), types.T_int64.ToType()}
+
+	for _, reserved := range []int32{2, 3} {
+		id := EncodeOverloadID(CAST, reserved)
+		_, ok := GetFunctionByIdWithoutError(id)
+		require.False(t, ok)
+		_, err := GetFunctionById(ctx, id)
+		require.Error(t, err)
+		_, err = GetFunctionIsZonemappableById(ctx, id)
+		require.Error(t, err)
+		_, err = GetFunctionByNameWithOverload(ctx, "cast", args, reserved)
+		require.Error(t, err)
+	}
+
+	got, err := GetFunctionByNameWithOverload(ctx, "cast", args, BitwiseAggregateCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 4), got.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, got.GetEncodedOverloadID())
+	require.NoError(t, err)
+
+	ordinary, err := GetFunctionByName(ctx, "cast", args)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
 }
 
 func Test_fixedTypeCastRule1(t *testing.T) {
