@@ -52,7 +52,7 @@ static inline bool mo_membership_is_exact_kind(int kind) {
            kind == MO_MEMBERSHIP_SORTED64 || kind == MO_MEMBERSHIP_PBITMAP;
 }
 
-// mo_membership_exact_contains tests key against a cbitmap, CRoaring or sorted64
+// mo_membership_exact_contains tests key against a cbitmap, CRoaring, sorted64 or paged bitmap
 // membership.
 static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64_t key) {
     switch (m->kind) {
@@ -67,7 +67,7 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
     }
 }
 
-// mo_membership_foreach_key calls fn on each key of a cbitmap, CRoaring or sorted64
+// mo_membership_foreach_key calls fn on each key of a cbitmap, CRoaring, sorted64 or paged bitmap
 // membership in ascending order until fn returns false. Returns false, calling fn on
 // no key, for a NULL filter or another kind.
 static inline bool mo_membership_foreach_key(const mo_membership_t *m,

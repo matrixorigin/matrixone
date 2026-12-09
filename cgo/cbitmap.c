@@ -696,29 +696,28 @@ void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), v
 }
 
 // Serialized form: [npages u64] then, in ascending page order, [idx u64][page words].
-uint8_t *mo_pbitmap_serialize(const void *pb, size_t *len) {
+size_t mo_pbitmap_serialized_size(const void *pb) {
+  return sizeof(uint64_t) + mo_pbitmap_pages(pb) * (1 + MO_PB_PAGE_WORDS) * sizeof(uint64_t);
+}
+
+bool mo_pbitmap_serialize_into(const void *pb, uint8_t *buf, size_t len) {
+  if (!buf) return false;
   size_t np;
   const mo_pb_page_t **pages = mo_pb_sorted_pages(pb, &np);
-  if (np == SIZE_MAX || !len) {
-    free(pages);
-    return NULL;
-  }
   const size_t page_bytes = (1 + MO_PB_PAGE_WORDS) * sizeof(uint64_t);
-  *len = sizeof(uint64_t) + np * page_bytes;
-  uint8_t *out = malloc(*len);
-  if (!out) {
+  if (np == SIZE_MAX || len != sizeof(uint64_t) + np * page_bytes) {
     free(pages);
-    return NULL;
+    return false;
   }
   uint64_t n = np;
-  memcpy(out, &n, sizeof(n));
+  memcpy(buf, &n, sizeof(n));
   for (size_t p = 0; p < np; p++) {
-    uint8_t *at = out + sizeof(uint64_t) + p * page_bytes;
+    uint8_t *at = buf + sizeof(uint64_t) + p * page_bytes;
     memcpy(at, &pages[p]->idx, sizeof(uint64_t));
     memcpy(at + sizeof(uint64_t), pages[p]->words, MO_PB_PAGE_WORDS * sizeof(uint64_t));
   }
   free(pages);
-  return out;
+  return true;
 }
 
 int mo_pbitmap_deserialize(const void *data, size_t len, void **out) {

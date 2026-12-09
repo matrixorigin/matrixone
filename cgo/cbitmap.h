@@ -90,11 +90,11 @@ static inline bool mo_cbitmap_contain(const void *f, uint64_t val) {
   return ((b->words[at >> 6] >> (at & 63)) & in) != 0;
 }
 
-// Test a fixed-width integer column; result[i] = 1 if present, 0 if absent/null.
 // Calls fn on each key of the bitmap in ascending order until fn returns false.
 void mo_cbitmap_foreach(const void *f, bool (*fn)(uint64_t key, void *state),
                         void *state);
 
+// Test a fixed-width integer column; result[i] = 1 if present, 0 if absent/null.
 void mo_cbitmap_test_fixed(void *f, const void *key, size_t len, size_t elemsz,
                            size_t nitem, const void *nullmap,
                            size_t nullmaplen, void *result);
@@ -149,7 +149,10 @@ void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t e
 // Calls fn on each key in ascending order until fn returns false.
 void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
 // [npages u64] then, in ascending page order, [idx u64][2^MO_PBITMAP_PAGE_BITS bits].
-uint8_t *mo_pbitmap_serialize(const void *pb, size_t *len);
+// Size of the serialized pages, and the serialization written into buf of exactly that
+// size (false when len differs or allocation fails).
+size_t mo_pbitmap_serialized_size(const void *pb);
+bool mo_pbitmap_serialize_into(const void *pb, uint8_t *buf, size_t len);
 int mo_pbitmap_deserialize(const void *data, size_t len, void **out);
 // ORs every page of src into dst, allocating the pages dst lacks.
 int mo_pbitmap_merge(void *dst, const void *src);

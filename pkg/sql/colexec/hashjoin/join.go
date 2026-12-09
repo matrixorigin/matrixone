@@ -1895,9 +1895,6 @@ func (ctr *container) finalize(hashJoin *HashJoin, proc *process.Process, result
 	return nil
 }
 
-// appendMembershipMatches projects a bounded Find chunk for a residual-free
-// left SEMI/ANTI join. Existence alone decides membership, including duplicate
-// build keys; neither build payloads nor match-tracking bits are needed.
 // findMembers returns, in the form of hashmap.Iterator.Find, whether each of the n
 // probe rows from lastIdx has its key in membership: the batch is tested once, at
 // its first chunk.
@@ -1918,6 +1915,9 @@ func (ctr *container) findMembers(membership docfilter.MembershipFilter, n int) 
 	return vs, zvs
 }
 
+// appendMembershipMatches projects a bounded Find chunk for a residual-free
+// left SEMI/ANTI join. Existence alone decides membership, including duplicate
+// build keys; neither build payloads nor match-tracking bits are needed.
 func (ctr *container) appendMembershipMatches(hashJoin *HashJoin, proc *process.Process, count int) (int, error) {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {

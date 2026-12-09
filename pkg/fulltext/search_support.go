@@ -34,7 +34,7 @@ func BuildMembershipFilter(proc *process.Process, filter docfilter.MembershipFil
 	if filter == nil {
 		return nil, nil
 	}
-	return docfilter.MarshalWithMemoryAdmission(filter, docfilter.AdmissionForService(proc.GetService()))
+	return docfilter.Marshal(filter)
 }
 
 // CheckZeroRelevanceGuard evaluates the folded zero-relevance guard of a MATCH

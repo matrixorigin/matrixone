@@ -30,29 +30,6 @@ static void *mo_cbitmap_create_keys(uint64_t base, uint64_t nbits) {
   if (mo_cbitmap_create(base, nbits, &out) != MO_CBITMAP_OK) return NULL;
   return out;
 }
-typedef struct {
-  uint64_t *out;
-  size_t cap;
-  size_t n;
-} mo_membership_keys_t;
-static bool mo_membership_keys_visit(uint64_t key, void *state) {
-  mo_membership_keys_t *s = (mo_membership_keys_t *)state;
-  if (s->out) {
-    if (s->n == s->cap) return false;
-    s->out[s->n] = key;
-  }
-  s->n++;
-  return true;
-}
-// Copies up to cap keys into out, or counts them when out is NULL. Returns
-// SIZE_MAX for a kind other than cbitmap, CRoaring or sorted64.
-static size_t mo_membership_keys(const void *filter, int kind, uint64_t *out,
-                                 size_t cap) {
-  mo_membership_t m = {filter, kind};
-  mo_membership_keys_t s = {out, cap, 0};
-  if (!mo_membership_foreach_key(&m, mo_membership_keys_visit, &s)) return SIZE_MAX;
-  return s.n;
-}
 */
 import "C"
 
@@ -314,8 +291,8 @@ func NewForC(v *vector.Vector, admission MemoryAdmission) (MembershipFilter, err
 	return newCSorted64Filter(p, release), nil
 }
 
-// ExactKeyCount returns the number of keys of a *CbitmapFilter, *CRoaringFilter or
-// *CSorted64Filter.
+// ExactKeyCount returns the number of keys of a *CbitmapFilter, *CRoaringFilter,
+// *CSorted64Filter or *CPagedBitmapFilter.
 func ExactKeyCount(f MembershipFilter) (uint64, error) {
 	m, err := CExactMembershipOf(f)
 	if err != nil {
@@ -330,32 +307,6 @@ func ExactKeyCount(f MembershipFilter) (uint64, error) {
 		return 0, moerr.NewInternalErrorNoCtxf("docfilter: membership kind %d has no key count", m.Kind)
 	}
 	return n, nil
-}
-
-// CExactMembershipKeys returns the keys of a *CbitmapFilter, *CRoaringFilter or
-// *CSorted64Filter in ascending order, read from C by the iteration that C consumers
-// use (mo_membership_foreach_key). A nil, bloom or Go-owned filter is an error.
-func CExactMembershipKeys(f MembershipFilter) ([]uint64, error) {
-	m, err := CExactMembershipOf(f)
-	if err != nil {
-		return nil, err
-	}
-	if m.Handle == nil {
-		return nil, moerr.NewInternalErrorNoCtx("docfilter: no membership")
-	}
-	n := C.mo_membership_keys(m.Handle, C.int(m.Kind), nil, 0)
-	if n == C.size_t(math.MaxUint) {
-		return nil, moerr.NewInternalErrorNoCtxf("docfilter: membership kind %d has no key iteration", m.Kind)
-	}
-	keys := make([]uint64, int(n))
-	if n == 0 {
-		return keys, nil
-	}
-	got := C.mo_membership_keys(m.Handle, C.int(m.Kind), (*C.uint64_t)(unsafe.Pointer(&keys[0])), n)
-	if got != n {
-		return nil, moerr.NewInternalErrorNoCtx("docfilter: membership changed while reading its keys")
-	}
-	return keys, nil
 }
 
 // croaringBuildUpperBound bounds the C memory of a roaring64 over rng: containers
@@ -792,20 +743,18 @@ func (f *CPagedBitmapFilter) CHandle() unsafe.Pointer { return f.ptr }
 // CKind reports the paged bitmap tag.
 func (f *CPagedBitmapFilter) CKind() byte { return TagPagedBitmap }
 
-// taggedBytes returns the tag, then the serialized pages.
+// taggedBytes returns the tag, then the serialized pages, written straight into the Go
+// buffer so serializing allocates no C memory.
 func (f *CPagedBitmapFilter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
 	}
-	var n C.size_t
-	buf := C.mo_pbitmap_serialize(f.ptr, &n)
-	if buf == nil {
-		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: serialize failed")
-	}
-	defer C.free(unsafe.Pointer(buf))
+	n := C.mo_pbitmap_serialized_size(f.ptr)
 	data := make([]byte, 1+int(n))
 	data[0] = TagPagedBitmap
-	copy(data[1:], unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(n)))
+	if !bool(C.mo_pbitmap_serialize_into(f.ptr, (*C.uint8_t)(unsafe.Pointer(&data[1])), n)) {
+		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: serialize failed")
+	}
 	return data, nil
 }
 

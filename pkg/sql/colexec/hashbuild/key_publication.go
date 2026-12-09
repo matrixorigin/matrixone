@@ -325,6 +325,12 @@ func (m *membershipBuild) release() {
 
 // membershipFromKeys reports whether the build publishes an integer membership of its
 // key column.
+// CollectsMembershipKeys reports whether the build collects the keys of its integer
+// membership, so collectors installed before it are taken (membershipFromKeys).
+func (hashBuild *HashBuild) CollectsMembershipKeys() bool {
+	return hashBuild.membershipFromKeys()
+}
+
 func (hashBuild *HashBuild) membershipFromKeys() bool {
 	return hashBuild.membershipKeyColumn() >= 0 && !hashBuild.IsShuffle &&
 		(hashBuild.JoinDiagnostic == nil || hashBuild.RuntimeFilterSpec.MustApply)
@@ -479,7 +485,7 @@ func (hashBuild *HashBuild) membershipReplacesHashMap() bool {
 }
 
 // handleMembershipRuntimeFilter publishes one membership filter of the build keys:
-// an exact set (cbitmap, CRoaring or sorted64) for integer keys, a bloom filter for an
+// an exact set (cbitmap, CRoaring, sorted64 or paged bitmap) for integer keys, a bloom filter for an
 // optional filter on other keys. Empty keys publish DROP; spill, composite keys, missing
 // key state and an optional filter memory admission refuses publish PASS.
 func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process, msg *message.RuntimeFilterMessage, spec *plan.RuntimeFilterSpec) error {
@@ -506,7 +512,7 @@ func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process,
 		oid    types.T
 		err    error
 	)
-	if hashBuild.membershipKeyColumn() >= 0 {
+	if hashBuild.membershipFromKeys() {
 		if !built.built {
 			return send(message.RuntimeFilter_PASS)
 		}

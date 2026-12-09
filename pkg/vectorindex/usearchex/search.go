@@ -34,7 +34,7 @@ import (
 // candidate keys present in the doc_id membership filter f. f must be built in C
 // memory (docfilter.CMembershipOf: cbitmap, CRoaring, C sorted64 or bloom); the C
 // predicate tests each candidate key through its handle and kind. A nil filter
-// passes all keys. With exact and a cbitmap, CRoaring or sorted64 filter, the keys of
+// passes all keys. With exact and a cbitmap, CRoaring, sorted64 or paged bitmap filter, the keys of
 // the filter are measured instead of every indexed key; equal distances are then
 // ordered by ascending key.
 func FilteredSearchUnsafeWithMembership(

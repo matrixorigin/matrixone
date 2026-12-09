@@ -180,7 +180,7 @@ void gpu_cagra_add_filter_chunk(gpu_cagra_c index_c, uint32_t col_idx,
 
 // Filtered variants of gpu_cagra_search / gpu_cagra_search_quantize. preds_json is a JSON
 // predicate array; passing NULL or "" yields unfiltered behavior.
-// membership: primary keys ANDed into the filter mask (cbitmap, CRoaring or sorted64,
+// membership: primary keys ANDed into the filter mask (cbitmap, CRoaring, sorted64 or paged bitmap,
 // see ../membership.h); a NULL filter is none, any other kind is an error.
 gpu_cagra_search_res_t gpu_cagra_search_with_filter(gpu_cagra_c index_c, const void* queries_data,
                                                      uint64_t num_queries, uint32_t query_dimension,

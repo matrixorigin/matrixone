@@ -23,8 +23,8 @@ import (
 
 // ShareMembership takes a reference to the membership filter of a runtime filter
 // producer, with count distinct keys, for an index search of algo. The search tests
-// it in C or C++, so it must be an exact set in C memory (cbitmap, CRoaring or
-// sorted64). empty reports an exact empty key set; then filter is nil. The caller
+// it in C or C++, so it must be an exact set in C memory (cbitmap, CRoaring, sorted64
+// or paged bitmap). empty reports an exact empty key set; then filter is nil. The caller
 // frees filter.
 func ShareMembership(algo string, f docfilter.MembershipFilter, count uint64) (
 	filter docfilter.MembershipFilter, empty bool, err error) {

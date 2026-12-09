@@ -617,10 +617,11 @@ func (hashBuild *HashBuild) build(
 			// declared component slot before retaining the aligned unique-key
 			// vectors needed to evaluate serial/serial_full.
 			if hashBuild.RuntimeFilterSpec.UseMembershipFilter {
-				// An integer column key is read from the retained build batches.
+				// An integer column key whose membership is collected from the build keys
+				// (membershipFromKeys) retains no unique keys; any other key does.
 				needUniqueVec = hashBuild.RuntimeFilterSpec.Expr != nil &&
 					hashBuild.RuntimeFilterSpec.Expr.GetF() == nil &&
-					hashBuild.membershipKeyColumn() < 0
+					!hashBuild.membershipFromKeys()
 			} else {
 				encoding, ok := hashBuild.declaredRuntimeFilterEncoding(proc)
 				needUniqueVec = ok &&

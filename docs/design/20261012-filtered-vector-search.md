@@ -265,7 +265,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   (`apply_host_post_filter_locked`) replaces each of them with a sentinel whenever a filter is
   present, so a filter the probed lists do not hold returns no row instead of an error.
 - Knob mapping: `n_probes = nprobe`; `k` = the candidate budget, at most the rows the probed
-  lists hold: the sum of the `n_probes` smallest lists (`ivf_probed_rows_lower_bound`,
+  lists hold: the sum of the `n_probes` smallest non-empty lists (`ivf_probed_rows_lower_bound`,
   `cgo/cuvs/index_base.hpp`; also the GPU ivf_flat index). Asked for more, cuVS returned slots that
   are not neighbors: none at all after smaller searches, rows with valid-looking ids beyond one
   list's rows with garbage distances, or duplicate ids on ivf_flat; the intermittent "vector
@@ -655,6 +655,13 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   indexed rows), and may return a short page: a filter whose qualifying rows the graph search
   does not reach within that cap. ivfpq widens `nprobe` up to every list unless `max_nprobe`
   caps it.
+- 2026-12-09 (#34106 review): a membership on a non-integer key (varchar primary key) is a bloom
+  filter, not an exact set. Its false positives can take candidate slots inside the index
+  search, so such a page may be short; integer keys, which every hnsw, cagra and ivfpq index
+  and most ivfflat tables have, get an exact set.
+- 2026-12-09 (#34106 review): a hash build that takes collected membership keys
+  (`MembershipGroup`) is the root of a merge scope, which runs single-parallel, so it is never
+  duplicated; the operator duplication does not copy the group.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

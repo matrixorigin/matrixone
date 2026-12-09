@@ -346,6 +346,12 @@ func (l *sharedMemoryRelease) share() {
 	}
 }
 
+// tryShare adds a reference unless the last one is already released; a nil lease has no
+// reference to take.
+func (l *sharedMemoryRelease) tryShare() bool {
+	return l == nil || l.refs.TryRetain()
+}
+
 func (l *sharedMemoryRelease) free() {
 	if l != nil && l.refs.TryRelease() {
 		l.release()

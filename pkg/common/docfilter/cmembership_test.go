@@ -16,7 +16,6 @@ package docfilter
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -158,72 +157,6 @@ func TestCExactMembershipOf(t *testing.T) {
 	require.ErrorContains(t, err, "not a bloom filter")
 }
 
-// CExactMembershipKeys reads the distinct non-NULL keys of every C exact kind in
-// ascending order; nil, bloom and Go-owned filters are errors.
-func TestCExactMembershipKeys(t *testing.T) {
-	mp := mpool.MustNewZero()
-	orig := CbitmapUseOffset
-	defer func() { CbitmapUseOffset = orig }()
-	for _, tc := range []struct {
-		name   string
-		offset bool
-		values []int64
-		nulls  map[int]bool
-		kind   byte
-	}{
-		{"cbitmap offset", true, []int64{1000, 1063, 1064, 1127, 1003, 1000, 1130}, map[int]bool{6: true}, TagCbitmap},
-		{"cbitmap no offset", false, []int64{0, 63, 64, 65, 127, 128, 5}, nil, TagCbitmap},
-		{"croaring", true, sparseRange(0, 300000, 100), nil, TagCRoaring},
-		{"sorted64", true, []int64{-1, 3, 1 << 40, 3, 2 << 40, -7}, map[int]bool{3: true}, TagSorted64},
-		{"empty", true, nil, nil, 0},
-		{"all null", true, []int64{1, 2}, map[int]bool{0: true, 1: true}, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			CbitmapUseOffset = tc.offset
-			v := buildIntVec(t, mp, types.T_int64.ToType(), tc.values, tc.nulls)
-			defer v.Free(mp)
-			f, err := NewForC(v, nil)
-			require.NoError(t, err)
-			defer f.Free()
-			if tc.kind != 0 {
-				require.Equal(t, tc.kind, f.(CFilter).CKind())
-			}
-			want := []uint64{}
-			seen := map[uint64]bool{}
-			for i, x := range tc.values {
-				if !tc.nulls[i] && !seen[uint64(x)] {
-					seen[uint64(x)] = true
-					want = append(want, uint64(x))
-				}
-			}
-			slices.Sort(want)
-			got, err := CExactMembershipKeys(f)
-			require.NoError(t, err)
-			require.Equal(t, want, got)
-		})
-	}
-
-	_, err := CExactMembershipKeys(nil)
-	require.ErrorContains(t, err, "no membership")
-
-	words := vector.NewVec(types.T_varchar.ToType(), mp)
-	defer words.Free(mp)
-	require.NoError(t, vector.AppendBytes(words, []byte("k"), false, mp))
-	bloom, err := New(must(Build(words)))
-	require.NoError(t, err)
-	defer bloom.Free()
-	_, err = CExactMembershipKeys(bloom)
-	require.ErrorContains(t, err, "not a bloom filter")
-
-	keys := buildIntVec(t, mp, types.T_int64.ToType(), []int64{3, 9}, nil)
-	defer keys.Free(mp)
-	gf, err := NewSorted64Filter(must(BuildSorted64Bytes(keys)))
-	require.NoError(t, err)
-	defer gf.Free()
-	_, err = CExactMembershipKeys(gf)
-	require.ErrorContains(t, err, "is not built in C memory")
-}
-
 func sparseRange(from, to, step int64) []int64 {
 	var keys []int64
 	for k := from; k < to; k += step {
@@ -296,7 +229,7 @@ func TestMarshalProducerFilters(t *testing.T) {
 		v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
 		f, err := NewForC(v, nil)
 		require.NoError(t, err)
-		data, err := MarshalWithMemoryAdmission(f, nil)
+		data, err := Marshal(f)
 		require.NoError(t, err)
 		require.Equal(t, f.(CFilter).CKind(), data[0])
 		g, err := New(data)
@@ -310,7 +243,7 @@ func TestMarshalProducerFilters(t *testing.T) {
 		bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), nil)
 		require.NoError(t, err)
 		require.False(t, bloom.Exact())
-		data, err = MarshalWithMemoryAdmission(bloom, nil)
+		data, err = Marshal(bloom)
 		require.NoError(t, err)
 		require.Equal(t, TagBloom, data[0])
 		g, err = New(data)
@@ -321,6 +254,6 @@ func TestMarshalProducerFilters(t *testing.T) {
 		f.Free()
 		v.Free(mp)
 	}
-	_, err := MarshalWithMemoryAdmission(nil, nil)
+	_, err := Marshal(nil)
 	require.Error(t, err)
 }

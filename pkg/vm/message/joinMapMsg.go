@@ -559,9 +559,6 @@ func (jm *JoinMap) GetRowCount() int64 {
 	return jm.rowCnt
 }
 
-// SetHasNullKey records whether at least one build row had NULL in any hash
-// key column. Hash tables intentionally exclude NULL keys, but null-aware MARK
-// joins still need this global fact to distinguish FALSE from UNKNOWN.
 // SetMembership hands the join map the exact key set a key-only probe tests; the
 // join map frees it.
 func (jm *JoinMap) SetMembership(f docfilter.MembershipFilter) {
@@ -576,6 +573,9 @@ func (jm *JoinMap) Membership() docfilter.MembershipFilter {
 	return jm.membership
 }
 
+// SetHasNullKey records whether at least one build row had NULL in any hash
+// key column. Hash tables intentionally exclude NULL keys, but null-aware MARK
+// joins still need this global fact to distinguish FALSE from UNKNOWN.
 func (jm *JoinMap) SetHasNullKey(hasNull bool) {
 	if jm != nil {
 		jm.hasNullKey = hasNull

@@ -34,7 +34,8 @@ type ReadFilterMembership struct {
 // path. A nil pk means that there is no additional primary-key predicate.
 func NewReadFilterMembership(pk *ReadFilterSearch, member docfilter.MembershipFilter) *ReadFilterMembership {
 	switch member.(type) {
-	case *docfilter.CbitmapFilter, *docfilter.Sorted64Filter, *docfilter.CRoaringFilter, *docfilter.CSorted64Filter:
+	case *docfilter.CbitmapFilter, *docfilter.Sorted64Filter, *docfilter.CRoaringFilter, *docfilter.CSorted64Filter,
+		*docfilter.CPagedBitmapFilter:
 	default:
 		return nil
 	}

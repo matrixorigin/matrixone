@@ -426,3 +426,44 @@ func TestBloomMembershipSharesOneReference(t *testing.T) {
 	require.Nil(t, TryShare(owner))
 	require.Len(t, admission.released, 1)
 }
+
+// TryShare of a bloom raced against its last Free either shares a live bloom or returns nil,
+// and the admission is released exactly once.
+func TestTryShareBloomRacesLastFree(t *testing.T) {
+	mp := mpool.MustNewZero()
+	v := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendBytes(v, []byte("a"), false, mp))
+	for i := 0; i < 2000; i++ {
+		admission := &recordingMemoryAdmission{grant: true}
+		owner, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, 1, admission)
+		require.NoError(t, err)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			<-start
+			owner.Free()
+		}()
+		for g := 0; g < 4; g++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				if share := TryShare(owner); share != nil {
+					if !share.Test([]byte("a")) {
+						t.Error("a shared bloom lost its key")
+					}
+					share.Free()
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		admission.mu.Lock()
+		released := len(admission.released)
+		admission.mu.Unlock()
+		require.Equal(t, 1, released, "iteration %d", i)
+		require.Nil(t, TryShare(owner))
+	}
+}

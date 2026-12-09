@@ -7372,20 +7372,21 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
-	var group *membershipcollect.Group
+	// broadcast join on single cn: the build is constructed first, so collectors are
+	// installed only for a build that takes their keys
+	var build vm.Operator
+	if len(rs) == 1 {
+		build = constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
+	}
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
-		if len(rs) == 1 {
-			group = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()))
+		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.CollectsMembershipKeys() {
+			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()))
 		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 	}
 
-	if len(rs) == 1 { // broadcast join on single cn
-		build := constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu), node.RuntimeFilterBuildList)
-		if hb, ok := build.(*hashbuild.HashBuild); ok && group != nil {
-			hb.MembershipGroup = group
-		}
+	if len(rs) == 1 {
 		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs

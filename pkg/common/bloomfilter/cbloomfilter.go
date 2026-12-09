@@ -174,6 +174,12 @@ func (bf *CBloomFilter) Free() {
 	}
 }
 
+// TryShare adds a reference unless the last one is already released, and reports whether
+// it did. Unlike SharePointer it is safe against a concurrent last Free.
+func (bf *CBloomFilter) TryShare() bool {
+	return bf != nil && bf.refcnt.TryRetain()
+}
+
 // Share the CBloomfilter and increment the reference counter
 func (bf *CBloomFilter) SharePointer() *CBloomFilter {
 	bf.refcnt.Add(1)

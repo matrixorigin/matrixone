@@ -371,6 +371,17 @@ func TryShare(f MembershipFilter) MembershipFilter {
 			return t
 		}
 		return nil
+	case *cbloomFilter:
+		// The admission lease is taken first: a concurrent last Free releases the bloom
+		// before its lease, so a lease taken here outlives the bloom check below.
+		if t == nil || !t.memory.tryShare() {
+			return nil
+		}
+		if !t.bf.TryShare() {
+			t.memory.free()
+			return nil
+		}
+		return t
 	}
 	if !f.Valid() {
 		return nil
@@ -378,9 +389,10 @@ func TryShare(f MembershipFilter) MembershipFilter {
 	return f.Share()
 }
 
-// MarshalWithMemoryAdmission serializes f as the tagged bytes New reconstructs. A
-// cbitmap, CRoaring, sorted64 or bloom filter keeps its own structure.
-func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) ([]byte, error) {
+// Marshal serializes f as the tagged bytes New reconstructs. A cbitmap, CRoaring,
+// sorted64, paged bitmap or bloom filter keeps its own structure. The bytes are a Go
+// copy of the filter; serializing allocates no C memory.
+func Marshal(f MembershipFilter) ([]byte, error) {
 	switch t := f.(type) {
 	case *CbitmapFilter:
 		return t.taggedBytes()

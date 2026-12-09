@@ -16,6 +16,7 @@ package objectio
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -113,6 +114,15 @@ func newMembershipTestFilter(t testing.TB, mp *mpool.MPool, kind string, ids []i
 		data, err = docfilter.BuildCRoaringBytes(vec)
 		require.NoError(t, err)
 		member, err = docfilter.NewCRoaringFilter(data)
+	case "paged":
+		// one 2^16-bit page holding the ids: [npages][page index][page bits]
+		page := make([]byte, 1<<13)
+		for _, id := range ids {
+			page[id/8] |= 1 << (id % 8)
+		}
+		payload := binary.LittleEndian.AppendUint64(nil, 1)
+		payload = binary.LittleEndian.AppendUint64(payload, 0)
+		member, err = docfilter.NewCPagedBitmapFilter(append(payload, page...))
 	case "csorted":
 		// A far key that matches no row makes the set sparse.
 		require.NoError(t, vector.AppendFixed(vec, int64(1)<<60, false, mp))
@@ -155,7 +165,7 @@ func TestReadBlockByMembershipAndTopN(t *testing.T) {
 	storage := newBlockTopNTestFS(t)
 	location := persistMembershipTest(t, storage, mp)
 	fs := &membershipProbeFS{FileService: storage}
-	for _, kind := range []string{"bitmap", "sorted", "roaring", "csorted"} {
+	for _, kind := range []string{"bitmap", "sorted", "roaring", "csorted", "paged"} {
 		t.Run(kind, func(t *testing.T) {
 			for _, tc := range []struct {
 				name   string
