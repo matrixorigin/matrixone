@@ -17,10 +17,10 @@ package frontend
 import (
 	"context"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 // IsAdministrativeStatement checks the statement is the administrative statement.
@@ -288,6 +288,9 @@ func statementCanBeExecutedInUncommittedTransaction(
 	case *tree.EmptyStmt, *tree.FlushPrivileges, *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainFor, *tree.ExplainPhyPlan, *InternalCmdFieldList, *InternalCmdGetSnapshotTs, *InternalCmdGetDatabases, *InternalCmdGetMoIndexes, *InternalCmdGetDdl, *InternalCmdGetObject, *InternalCmdObjectList, *InternalCmdCheckSnapshotFlushed:
 		return true, nil
 	case *tree.PrepareStmt:
+		if err := plan2.CheckPrepareStatement(ctx, st.Stmt); err != nil {
+			return false, err
+		}
 		if isDataBranchStatement(st.Stmt) {
 			// PREPARE only records the frontend statement; it does not perform
 			// the data-branch operation or enter its transaction policy. EXECUTE
@@ -383,12 +386,12 @@ func preparedSQLCanBeExecutedInUncommittedTransaction(
 	if err != nil {
 		// Transaction admission parses PREPARE text before the normal prepare
 		// path. Preserve its ER_PARSE_ERROR contract at this earlier boundary.
-		if _, positioned := err.(mysql.PositionedErr); positioned {
-			err = moerr.NewParseError(ctx, err.Error())
-		}
-		return false, err
+		return false, normalizeStatementParseError(ctx, err)
 	}
 	defer preStmt.Free()
+	if err = plan2.CheckPrepareStatement(ctx, preStmt); err != nil {
+		return false, err
+	}
 	if isDataBranchStatement(preStmt) {
 		return true, nil
 	}

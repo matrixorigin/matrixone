@@ -770,6 +770,10 @@ func selectTreeHasExportParam(value reflect.Value) bool {
 	return false
 }
 
+func newUnsupportedExtensionError(ctx context.Context) error {
+	return moerr.NewNotSupported(ctx, "extension statements are not supported in MatrixOne")
+}
+
 // BuildPlan forwards a single-attempt planning input only
 // through the root SELECT and its transparent statement wrappers.
 func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, planningInput *PlanningInput) (result *Plan, err error) {
@@ -958,7 +962,7 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 	case *tree.ExplainFor:
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN FOR CONNECTION")
 	case *tree.CreateExtension, *tree.LoadExtension:
-		return nil, moerr.NewNotSupported(ctx.GetContext(), "extension statements are not supported in MatrixOne")
+		return nil, newUnsupportedExtensionError(ctx.GetContext())
 	case *tree.ValuesStatement:
 		return buildValues(stmt, ctx, isPrepareStmt)
 	case *tree.LockTableStmt:
