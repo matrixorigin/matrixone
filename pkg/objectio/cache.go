@@ -284,11 +284,11 @@ func LoadObjectMetaByExtent(
 	policy fileservice.Policy,
 	fs fileservice.FileService,
 ) (meta ObjectMeta, err error) {
-	metric.FSReadReadMetaCounter.Add(1)
+	perfcounter.AddMetric(ctx, metric.FSReadReadMetaCounter, 1)
 	key := encodeCacheKey(*name.Short(), cacheKeyTypeMeta)
 	v, ok := getMeta(key)
 	if ok {
-		metric.FSReadHitMetaCounter.Add(1)
+		perfcounter.AddMetric(ctx, metric.FSReadHitMetaCounter, 1)
 		return checkedObjectMeta(v)
 	}
 	if extent.Length() == 0 {
@@ -330,11 +330,11 @@ func FastLoadBF(
 	if err := validateLocation(ctx, &location); err != nil {
 		return nil, err
 	}
-	metric.FSReadReadMetaCounter.Add(1)
+	perfcounter.AddMetric(ctx, metric.FSReadReadMetaCounter, 1)
 	key := encodeCacheKey(*location.ShortName(), cacheKeyTypeBloomFilter)
 	v, ok := getMeta(key)
 	if ok {
-		metric.FSReadHitMetaCounter.Add(1)
+		perfcounter.AddMetric(ctx, metric.FSReadHitMetaCounter, 1)
 		return v, nil
 	}
 	meta, err := FastLoadObjectMeta(ctx, &location, isPrefetch, fs)
@@ -353,11 +353,11 @@ func LoadBFWithMeta(
 	if err := validateLocation(ctx, &location); err != nil {
 		return nil, err
 	}
-	metric.FSReadReadMetaCounter.Add(1)
+	perfcounter.AddMetric(ctx, metric.FSReadReadMetaCounter, 1)
 	key := encodeCacheKey(*location.ShortName(), cacheKeyTypeBloomFilter)
 	v, ok := getMeta(key)
 	if ok {
-		metric.FSReadHitMetaCounter.Add(1)
+		perfcounter.AddMetric(ctx, metric.FSReadHitMetaCounter, 1)
 		return v, nil
 	}
 	extent := meta.BlockHeader().BFExtent()
