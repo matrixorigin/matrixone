@@ -1028,7 +1028,9 @@ func buildDefaultExprWithColumns(
 		}
 		return &value, nil
 	}
-	return buildDefaultExprWithColumnsObserved(bindCtx, col, typ, proc, columns, defaultExprForDDL, nil)
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.Default, error) {
+		return buildDefaultExprWithColumnsObserved(binding, col, typ, proc, columns, defaultExprForDDL, nil)
+	})
 }
 
 // Dump verification needs resolved session dependencies before folding removes
@@ -1476,6 +1478,12 @@ func requireExpressionDefaultProtocol(proc *process.Process) error {
 }
 
 func buildOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.OnUpdate, error) {
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.OnUpdate, error) {
+		return bindOnUpdate(binding, col, typ, proc)
+	})
+}
+
+func bindOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.OnUpdate, error) {
 	var expr tree.Expr = nil
 
 	for _, attr := range col.Attributes {
@@ -1575,6 +1583,12 @@ func validateGeneratedColumnAttributes(bindCtx context.Context, col *tree.Column
 }
 
 func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process, sources ...*ColDef) (*plan.GeneratedCol, error) {
+	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.GeneratedCol, error) {
+		return bindGeneratedExpr(binding, col, typ, existingCols, proc, sources...)
+	})
+}
+
+func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process, sources ...*ColDef) (*plan.GeneratedCol, error) {
 	if source := crc32SourceColumn(sources); source != nil && source.GeneratedCol != nil && containsLegacyCRC32(source.GeneratedCol.Expr) {
 		if err := validateGeneratedColumnAttributes(bindCtx, col); err != nil {
 			return nil, err

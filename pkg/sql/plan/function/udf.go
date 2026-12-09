@@ -63,6 +63,7 @@ type Udf struct {
 	NullPolicy                      string       `json:"null_policy,omitempty"`
 	SQLMode                         *string      `json:"-"`
 	LegacyPower                     bool         `json:"-"`
+	RadixMagnitude                  bool         `json:"-"`
 	ArgsType                        []types.Type `json:"-"`
 	// PythonArgTypes and PythonReturnType preserve the exact SQL declaration
 	// for Python's Arrow contract. The legacy catalog's args/rettype columns
@@ -80,20 +81,46 @@ func EncodeSQLUdfBody(body string) string {
 	return sqlUdfPowerNullHeader + body
 }
 
-// DecodeSQLUdfBody returns the SQL text and whether it was authored with
-// row-local NULL results for POW.
-func DecodeSQLUdfBody(body string) (string, bool) {
-	return strings.CutPrefix(body, sqlUdfPowerNullHeader)
+// The radix marker is independent of POW, and also applies to saved SQL
+// procedure text. Neither marker can be confused with executable SQL.
+const sqlRadixMagnitudeHeader = "{mo_sql_radix_magnitude_v1}\n"
+
+func EncodeSQLRadixBody(body string, magnitude bool) string {
+	if magnitude {
+		return sqlRadixMagnitudeHeader + body
+	}
+	return body
 }
 
-// DecodeUdfCatalogBody returns the executable body and its legacy POW binding.
-// Other languages keep their own body format.
-func DecodeUdfCatalogBody(language, body string) (string, bool) {
+func DecodeSQLRadixBody(body string) (string, bool) {
+	return strings.CutPrefix(body, sqlRadixMagnitudeHeader)
+}
+
+// DecodeSQLUdfBodyWithRadix returns the SQL and its two independent policies.
+// The outer radix marker wraps the optional older POW marker.
+func DecodeSQLUdfBodyWithRadix(body string) (sql string, nullOnNonFinite, magnitude bool) {
+	body, magnitude = DecodeSQLRadixBody(body)
+	sql, nullOnNonFinite = strings.CutPrefix(body, sqlUdfPowerNullHeader)
+	return
+}
+
+func DecodeSQLUdfBody(body string) (string, bool) {
+	sql, nullOnNonFinite, _ := DecodeSQLUdfBodyWithRadix(body)
+	return sql, nullOnNonFinite
+}
+
+// DecodeUdfCatalogBodyWithRadix leaves non-SQL bodies opaque.
+func DecodeUdfCatalogBodyWithRadix(language, body string) (string, bool, bool) {
 	if language != string(tree.SQL) {
-		return body, false
+		return body, false, false
 	}
-	sql, nullOnNonFinite := DecodeSQLUdfBody(body)
-	return sql, !nullOnNonFinite
+	sql, nullOnNonFinite, magnitude := DecodeSQLUdfBodyWithRadix(body)
+	return sql, !nullOnNonFinite, magnitude
+}
+
+func DecodeUdfCatalogBody(language, body string) (string, bool) {
+	sql, legacyPower, _ := DecodeUdfCatalogBodyWithRadix(language, body)
+	return sql, legacyPower
 }
 
 // ParseSQLUdfBody parses either a complete query or a scalar expression.

@@ -106,6 +106,7 @@ func restoredViewCreationContext(ctx CompilerContext, database, name string) (Co
 		parserSQLMode:        parserSQLMode,
 		lowerCaseTableNames:  lower,
 		powerNullOnNonFinite: data.PowerNullOnNonFinite,
+		radixMagnitude:       data.RadixMagnitude,
 	}, nil
 }
 

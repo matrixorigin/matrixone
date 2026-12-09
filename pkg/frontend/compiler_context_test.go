@@ -298,10 +298,12 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, baseBody, revisionBody string
-		legacy                       bool
+		legacy, radix                bool
 	}{
-		{"released revision", function.EncodeSQLUdfBody(sql), sql, true},
-		{"current revision", sql, function.EncodeSQLUdfBody(sql), false},
+		{"released revision", function.EncodeSQLUdfBody(sql), sql, true, false},
+		{"current revision", sql, function.EncodeSQLUdfBody(sql), false, false},
+		{"current radix and power revision", sql, function.EncodeSQLRadixBody(function.EncodeSQLUdfBody(sql), true), false, true},
+		{"radix only revision", function.EncodeSQLUdfBody(sql), function.EncodeSQLRadixBody(sql, true), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			background.sql2result[candidateSQL] = resolveUdfCatalogResult(
@@ -321,6 +323,7 @@ func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 			require.Equal(t, uint64(1), resolved.Revision)
 			require.Equal(t, sql, resolved.Body)
 			require.Equal(t, tc.legacy, resolved.LegacyPower)
+			require.Equal(t, tc.radix, resolved.RadixMagnitude)
 			require.Equal(t, fingerprint, resolved.DefinitionFingerprint)
 			require.NotNil(t, resolved.SQLMode)
 			require.Equal(t, "ANSI_QUOTES", *resolved.SQLMode)

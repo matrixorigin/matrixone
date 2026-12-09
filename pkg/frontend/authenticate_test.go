@@ -20001,3 +20001,38 @@ func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestStoredSQLRadixDefinitionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		body, mode   string
+		radix, power bool
+	}{
+		{"cast(X'41' as decimal(6,4))", "", true, false},
+		{"select power(cast(b'1000001' as decimal(6,4)), 1)", "", true, true},
+		{"select cast(0x0041 as decimal(6,4))", "", true, false},
+		{"select CAST(0b1000001 AS DECIMAL(6,4))", "", true, false},
+		{"select \"cast(X'41' as decimal(6,4))\"", "", false, false},
+		{"select `a`.`x` from t as a", "", false, false},
+		{"/* X'41' */ select $1", "", false, false},
+		{"select 1; select cast(X'41' as decimal(6,4))", "", true, false},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBody(tc.body, tc.mode)
+			sql, power, radix := function.DecodeSQLUdfBodyWithRadix(raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, tc.power, power)
+			require.Equal(t, tc.radix, radix)
+			if !tc.power && !tc.radix {
+				require.Equal(t, tc.body, raw)
+			}
+			sql, legacyPower, magnitude := function.DecodeUdfCatalogBodyWithRadix("sql", raw)
+			require.Equal(t, tc.body, sql)
+			require.Equal(t, !tc.power, legacyPower)
+			require.Equal(t, tc.radix, magnitude)
+			sql, legacyPower, magnitude = function.DecodeUdfCatalogBodyWithRadix("sql", tc.body)
+			require.Equal(t, tc.body, sql)
+			require.True(t, legacyPower)
+			require.False(t, magnitude)
+		})
+	}
+}

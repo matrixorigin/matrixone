@@ -235,48 +235,12 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 		if err != nil {
 			return
 		}
-		if types.T(typ.Id).IsDecimal() && !b.persistedFormatCompatibility &&
-			!(b.ctx != nil && b.ctx.restoreViewMySQLSpecialTypes) &&
-			!(b.ctx != nil && b.ctx.persistedBodyCompatibility) &&
-			b.GetContext().Value(defines.SavedSpBodyKey{}) == nil {
-			// #31816: an explicit CAST is the same keyword boundary a direct
-			// assignment is, so a syntax-owned HEX/BIT literal operand has
-			// MySQL's unsigned integer value here too. Bind its bounded
-			// magnitude once through the radix normalization VALUES already
-			// use; the DECIMAL cast then applies its own scale, precision
-			// and range policy to the numeric value instead of routing the
-			// literal bytes into the shared coefficient decode. Range
-			// policy is route-specific, as the issue's witness pins on this
-			// tree: an over-wide magnitude is rejected here by this bound's
-			// own conversion diagnostic, computed at bind time before any
-			// session mode is consulted, while ordinary non-literalized
-			// numeric inputs keep the engine's existing clamp-plus-warning
-			// policy in each checked mode (that policy is upstream-owned
-			// and untouched).
-			//
-			// Persisted-expression and stored-view routes are deliberately
-			// out of scope: bindPersistedExpr (pkg/sql/plan/
-			// persisted_format.go) sets persistedFormatCompatibility while
-			// binding DEFAULT, ON UPDATE, generated, CHECK, functional-index
-			// and table-dump definitions, and a stored view's rebind carries
-			// its BindContext's restoreViewMySQLSpecialTypes. That flag is the
-			// persisted-view routing mark: view expansion sets it directly and
-			// the view-schema memo and select-building callers carry it
-			// (build/bindCtx wiring), with child contexts inheriting it. Both
-			// routes keep the historical coefficient binding so that a
-			// valid schema of any authoring era - including definitions
-			// published by prepatch planner builds, and stored views
-			// created before this change such as the released
-			// SELECT CAST(X'41' AS DECIMAL(4,4)) - rebinds to the same
-			// bound tree and keeps serving its recorded values; the
-			// frontend's export (pkg/frontend/table_dump.go:1306) and
-			// restored-dump verification (:1744) then accept genuine old
-			// schemas, while the dump analysis itself still rejects
-			// mismatched or corrupted manifests. The operand must itself
-			// be the radix literal (transparent parentheses are
-			// unwrapped), so opaque binary sources, columns, parameters,
-			// stored expressions and every non-DECIMAL target keep their
-			// existing binding unchanged.
+		if types.T(typ.Id).IsDecimal() && !function.LegacyPersistedRadixBinding(b.GetContext()) {
+			// A syntax-owned HEX/BIT operand denotes an unsigned magnitude in
+			// a new explicit DECIMAL cast. Historical stored definitions choose
+			// their own coefficient policy independently of FORMAT and ENUM/SET
+			// compatibility. Opaque binary values, columns, parameters and
+			// non-DECIMAL casts keep their ordinary binding.
 			if src := decimalRadixAssignmentSource(exprImpl.Expr); src != nil {
 				// Normalize only the radix operand's magnitude. The explicit
 				// CAST keeps its own declared precision and scale: a magnitude
@@ -6472,30 +6436,13 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		b.sysCtx = function.WithPersistedPowerBinding(caller, udf.LegacyPower)
+		b.sysCtx = function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			cc.SetContext(function.WithPersistedPowerBinding(previous, udf.LegacyPower))
+			cc.SetContext(function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
 			defer cc.SetContext(previous)
-		}
-		// The saved SQL body is persisted catalog text, exactly like a
-		// stored DEFAULT or view: it was authored against the pre-upgrade
-		// binding, so a syntax-owned HEX/BIT literal inside it must keep the
-		// historical persisted-coefficient binding instead of the new
-		// magnitude route. The compatibility is scoped to the radix-literal
-		// gate through the bind-context mark only: setting the binder-level
-		// persisted format compatibility here would also redirect unrelated
-		// saved-body functions such as FORMAT to their legacy overloads. The
-		// call-site argument expressions are already bound normally above,
-		// and the mark is restored on every exit so nested UDF calls and
-		// later callers never see a stale flag.
-		var previousCtxMode bool
-		if b.ctx != nil {
-			previousCtxMode = b.ctx.persistedBodyCompatibility
-			b.ctx.persistedBodyCompatibility = true
-			defer func() { b.ctx.persistedBodyCompatibility = previousCtxMode }()
 		}
 		if !queryBody {
 			expr, err := b.impl.BindExpr(bodyExpr, depth, false)
@@ -6696,6 +6643,25 @@ func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
 		// identifier can be followed by a parenthesized column list.
 		powerName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
 			(strings.EqualFold(name, "pow") || strings.EqualFold(name, "power"))
+	}
+}
+
+// SQLBodyReferencesRadix conservatively detects SQL text that could own a
+// radix DECIMAL cast. Marking an extra literal is harmless; missing one would
+// make a new stored body rebind as a historical definition. Scan the complete
+// body (including multi-statement procedures) with its authoring SQL mode.
+func SQLBodyReferencesRadix(body, sqlMode string) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	for {
+		token, _ := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0:
+			return false
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL, mysqlparser.LEX_ERROR:
+			return true
+		}
 	}
 }
 
