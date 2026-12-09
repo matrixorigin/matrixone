@@ -87,29 +87,29 @@ func countHnswSearches(query *plan.Query, root int32) int {
 	return n
 }
 
-func TestHnswAutoBuildsAdaptiveTop(t *testing.T) {
+func TestHnswAutoRunsIterativePre(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		sql      string
-		branches int
-		searches []int
+		name      string
+		sql       string
+		semi      bool
+		iterative bool
 	}{
 		{"filter", `select id from hnsw_auto where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, 3, []int{1, 1, 0}},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true},
 		{"no_filter", `select id from hnsw_auto
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, 2, []int{1, 0}},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := hnswAutoPlanFixture(t, tc.sql)
-			adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
-			require.NotNil(t, adaptive)
-			require.Len(t, adaptive.Children, tc.branches)
-			for i, child := range adaptive.Children {
-				require.Equal(t, tc.searches[i], countHnswSearches(query, child), "branch %d", i)
-			}
-			if tc.branches == 3 {
-				require.NotNil(t, findReachableSemiJoin(query, adaptive.Children[1]), "pre branch")
-				require.Nil(t, findReachableSemiJoin(query, adaptive.Children[0]), "post branch")
+			require.Nil(t, findNodeOfType(query, plan.Node_ADAPTIVE_TOP))
+			require.Equal(t, 1, countHnswSearches(query, query.Steps[0]))
+			search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
+			opts, err := hnswplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+			require.NoError(t, err)
+			require.Equal(t, tc.iterative, opts.Iterative)
+			require.Equal(t, tc.semi, findReachableSemiJoin(query, query.Steps[0]) != nil)
+			if tc.semi {
+				require.EqualValues(t, 10000, opts.PrefilterExactThreshold)
 			}
 		})
 	}

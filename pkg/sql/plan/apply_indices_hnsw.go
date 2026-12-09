@@ -190,18 +190,6 @@ func (builder *QueryBuilder) hnswUsesPreFilter(vecCtx *vectorSortContext) bool {
 	return (mode == "pre" || mode == "iterative") && hasFilterBesidesNotNull(vecCtx.scanNode, vectorSortColumnPos(vecCtx))
 }
 
-// buildAdaptiveHnswTop builds mode=auto as ADAPTIVE_TOP [post, pre, force]. The pre
-// branch is left out when it would equal post: without a filter, or with a fulltext
-// MATCH filter, under which post already searches the matching keys. A region that is
-// small, not replay-safe or not supported by ADAPTIVE_TOP runs force.
-func (builder *QueryBuilder) buildAdaptiveHnswTop(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, partPos int32) (int32, error) {
-	branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
-		return builder.applyIndicesForSortUsingHnswWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
-	}
-	withPre := hasFilterBesidesNotNull(vecCtx.scanNode, partPos) && !builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
-	return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
-}
-
 func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -218,8 +206,20 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	if err != nil || hnswCtx == nil {
 		return nodeID, err
 	}
-	if vectorRankMode(vecCtx) == "auto" {
-		return builder.buildAdaptiveHnswTop(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, hnswCtx.partPos)
+	if builder.ivfAutoRequested(vecCtx) {
+		// auto: a filtered search runs iterative PRE, which searches the membership keys
+		// exactly up to hnsw_prefilter_exact_threshold and widens the graph search above.
+		// Without a filter, with a query vector from a provider row (which receives no
+		// membership) or with a filter the PRE scans cannot both evaluate, it runs the index
+		// search once. It never scans the table: the index is maintained asynchronously, and
+		// only mode=force reads the table (#29889).
+		filtered := vecCtx.hasMembership || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) ||
+			builder.scanHasMatchedFullTextFilter(scanNode)
+		if filtered && vecCtx.providerNodeID < 0 && builder.vectorPreFilterReplaySafe(vecCtx) {
+			builder.setVectorRankMode(vecCtx, "iterative")
+		} else {
+			builder.setVectorRankMode(vecCtx, "post")
+		}
 	}
 
 	// With a residual filter the hnsw search is JOIN-ed against the scan and the

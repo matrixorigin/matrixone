@@ -21,7 +21,8 @@ Project  𝄀
               Join Cond: (t_l2.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                    Filter Cond: (t_l2.category = 1)  𝄀
+                    Filter Cond: (t_l2.category = 1), (t_l2.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_l2.category = 1)  𝄀
                     Runtime Filter Probe: t_l2.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
@@ -31,10 +32,11 @@ Project  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
                           Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
                     ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                          Filter Cond: (t_l2.category = 1)
+                          Filter Cond: (t_l2.category = 1)  𝄀
+                          Block Filter Cond: (t_l2.category = 1)
 select count(*) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10) x;
 ➤ count(*)[-5,64,0]  𝄀
-0
+10
 select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=pre') x;
 ➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
 501,502,503,504,505,506,507,508,509,510
@@ -105,50 +107,31 @@ select mo_ctl('dn', 'flush', 'vector_filtered_search_hnsw.t_l2');
 }
 
 explain select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 -- @regex("Join Type: SEMI", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
-Adaptive Top  𝄀
-  Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: #[0,1] INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_l2.id = #[1,0])  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                          Filter Cond: (t_l2.category = 1)  𝄀
-                          Runtime Filter Probe: t_l2.id  𝄀
-                    ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
-                          Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: #[0,1] INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_l2.id = #[1,0])  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                          Filter Cond: (t_l2.category = 1)  𝄀
-                          Runtime Filter Probe: t_l2.id  𝄀
-                    ->  Join  𝄀
-                          Join Type: SEMI  𝄀
-                          Join Cond: (#[0,0] = t_l2.id)  𝄀
-                          Runtime Filter Build: #[11,0]  𝄀
-                          ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
-                                Runtime Filter Probe: #[9,0]  𝄀
-                                Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
-                          ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                                Filter Cond: (t_l2.category = 1)  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: l2_distance(t_l2.v, 0x0000000000000000) INTERNAL, t_l2.id INTERNAL  𝄀
-              Limit: 10  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_l2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                    Filter Cond: (t_l2.category = 1)
+                    Filter Cond: (t_l2.category = 1), (t_l2.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_l2.category = 1)  𝄀
+                    Runtime Filter Probe: t_l2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_l2.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                          Filter Cond: (t_l2.category = 1)  𝄀
+                          Block Filter Cond: (t_l2.category = 1)
 select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 ➤ id[-5,64,0]  𝄀
 501  𝄀
@@ -182,28 +165,22 @@ select id from t_l2 where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 
 483  𝄀
 518
 explain select id from t_l2 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 -- @regex("Join Type: SEMI", false)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
-Adaptive Top  𝄀
-  Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: #[0,1] INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Join  𝄀
-                    Join Type: INNER  𝄀
-                    Join Cond: (t_l2.id = #[1,0])  𝄀
-                    Runtime Filter Build: #[-1,0]  𝄀
-                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                          Runtime Filter Probe: t_l2.id  𝄀
-                    ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
-                          Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
-  ->  Project  𝄀
-        ->  Sort  𝄀
-              Sort Key: l2_distance(t_l2.v, 0x0000000000000000) INTERNAL, t_l2.id INTERNAL  𝄀
-              Limit: 10  𝄀
-              ->  Table Scan on vector_filtered_search_hnsw.t_l2
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 10  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_l2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                    Filter Cond: (t_l2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: t_l2.id  𝄀
+              ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
+                    Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10
 select id from t_l2 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 ➤ id[-5,64,0]  𝄀
 1  𝄀
@@ -218,26 +195,58 @@ select id from t_l2 order by l2_distance(v, '[0,0]') limit 10 by rank with optio
 10
 explain select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto') x;
 -- @regex("Adaptive Top", false)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Aggregate  𝄀
         Aggregate Functions: group_concat(t_l2.id ORDER BY t_l2.id ASC SEPARATOR ',')  𝄀
         ->  Sort  𝄀
-              Sort Key: l2_distance(t_l2.v, 0x0000000000000000) INTERNAL, t_l2.id INTERNAL  𝄀
+              Sort Key: #[0,1] INTERNAL  𝄀
               Limit: 10  𝄀
-              ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-                    Filter Cond: (t_l2.category = 1)
+              ->  Join  𝄀
+                    Join Type: INNER  𝄀
+                    Join Cond: (t_l2.id = #[1,0])  𝄀
+                    Runtime Filter Build: #[-1,0]  𝄀
+                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                          Filter Cond: (t_l2.category = 1), (t_l2.v IS NOT NULL)  𝄀
+                          Block Filter Cond: (t_l2.category = 1)  𝄀
+                          Runtime Filter Probe: t_l2.id  𝄀
+                    ->  Join  𝄀
+                          Join Type: SEMI  𝄀
+                          Join Cond: (#[0,0] = t_l2.id)  𝄀
+                          Runtime Filter Build: #[15,0]  𝄀
+                          ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
+                                Runtime Filter Probe: #[13,0]  𝄀
+                                Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
+                          ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                                Filter Cond: (t_l2.category = 1)  𝄀
+                                Block Filter Cond: (t_l2.category = 1)
 explain select id, category from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=auto';
 -- @regex("Adaptive Top", false)
--- @regex("Vector Index Scan on", false)
+-- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
-        Sort Key: l2_distance(t_l2.v, 0x0000000000000000) INTERNAL, t_l2.id INTERNAL  𝄀
+        Sort Key: #[0,2] INTERNAL  𝄀
         Limit: 10  𝄀
-        ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
-              Filter Cond: (t_l2.category = 1)
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t_l2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                    Filter Cond: (t_l2.category = 1), (t_l2.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_l2.category = 1)  𝄀
+                    Runtime Filter Probe: t_l2.id  𝄀
+              ->  Join  𝄀
+                    Join Type: SEMI  𝄀
+                    Join Cond: (#[0,0] = t_l2.id)  𝄀
+                    Runtime Filter Build: #[10,0]  𝄀
+                    ->  Vector Index Scan on i_l2 [l2_distance]  𝄀
+                          Runtime Filter Probe: #[8,0]  𝄀
+                          Vector Index: i_l2, Metric: l2_distance, Candidate Limit: 10  𝄀
+                    ->  Table Scan on vector_filtered_search_hnsw.t_l2  𝄀
+                          Filter Cond: (t_l2.category = 1)  𝄀
+                          Block Filter Cond: (t_l2.category = 1)
 select id, category from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 3 by rank with option 'mode=auto';
 ➤ id[-5,64,0]  ¦  category[4,32,0]  𝄀
 501  ¦  1  𝄀

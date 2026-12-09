@@ -159,16 +159,19 @@ func TestRankedVectorQueryOverJoinRejectsNullVectors(t *testing.T) {
 	require.Equal(t, 1, rejecting)
 }
 
-func TestRankedAutoRejectsNullVectorsInEveryBranch(t *testing.T) {
-	query := nullVectorPlan(t, `select id from vnull where category = 1
-		order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`)
-	adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
-	require.NotNil(t, adaptive)
-	require.Len(t, adaptive.Children, 3)
-	for _, child := range adaptive.Children {
-		// The row-fetch scan rejects NULL vectors; a PRE membership producer does not
+func TestRankedAutoRejectsNullVectorsInPrePlan(t *testing.T) {
+	for _, sql := range []string{
+		`select id from vnull where category = 1
+		order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`,
+		`select id from vnull where category = 1
+		order by l2_distance(v,'[0,0]') limit 2`,
+	} {
+		query := nullVectorPlanWith(t, sql, false, map[string]any{"enable_vector_auto_mode_by_default": int8(1)})
+		require.Nil(t, findNodeOfType(query, plan.Node_ADAPTIVE_TOP))
+		require.NotNil(t, findReachableSemiJoin(query, query.Steps[0]), "iterative PRE")
+		// The row-fetch scan rejects NULL vectors; the PRE membership producer does not
 		// read the vector column.
-		scans := notNullColumns(query, child)
+		scans := notNullColumns(query, query.Steps[0])
 		require.Contains(t, scans[0], "v")
 		for _, cols := range scans[1:] {
 			require.NotContains(t, cols, "v")
