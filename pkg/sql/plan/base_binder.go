@@ -4454,6 +4454,8 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		name = "power"
 	}
 
+	setBitmap := normalizeSetNumericComparison(name, args)
+
 	// get args(exprs) & types
 	argsLength := len(args)
 	argsType := make([]types.Type, argsLength)
@@ -4522,6 +4524,11 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 							return otherOK && colOK &&
 								(otherSigned == colSigned && otherWidth <= colWidth ||
 									!otherSigned && colSigned && otherWidth < colWidth)
+						}
+						// Keep the common numeric domain when a SET bitmap is
+						// compared with an expression that can produce negative values.
+						if colExpr == setBitmap && otherOid.IsSignedInt() {
+							return false
 						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
@@ -4837,6 +4844,34 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 		},
 		Typ: Typ,
 	}, nil
+}
+
+// In a numeric comparison the bound SET column supplies only its uint64 bitmap.
+// Otherwise, the comparison binder can copy the SET collation to a numeric
+// cast target and turn an integer literal into a SET with an empty member.
+func normalizeSetNumericComparison(name string, args []*Expr) *Expr {
+	if len(args) != 2 {
+		return nil
+	}
+	switch name {
+	case "=", "!=", "<>", "<", "<=", ">", ">=", "<=>":
+	default:
+		return nil
+	}
+	for i, arg := range args {
+		other := args[1-i]
+		if arg.GetCol() == nil || !isSetPlanType(&arg.Typ) ||
+			isSetPlanType(&other.Typ) || !makeTypeByPlan2Type(other.Typ).IsNumeric() {
+			continue
+		}
+		bitmap := *arg
+		bitmap.Typ.Enumvalues = ""
+		bitmap.Typ.EnumEncoding = 0
+		bitmap.Typ.EnumCollation = 0
+		args[i] = &bitmap
+		return &bitmap
+	}
+	return nil
 }
 
 // normalizeNonConstantTemporalComparisonArgs keeps both sides of equality and

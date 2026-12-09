@@ -500,13 +500,14 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 		if err != nil {
 			return nil, err
 		}
-		if enumStr == "" && typ.Oid != types.T_enum {
+		isSet := types.IsSetType(typ.Oid, enumStr, typ.GetEnumCollation())
+		if enumStr == "" && typ.Oid != types.T_enum && !isSet {
 			return nil, nil
 		}
 		typeName := "ENUM"
 		if typ.Oid == types.T_json && strings.HasPrefix(strings.ToLower(strings.TrimSpace(enumStr)), "array(") {
 			return functionUtil.QuickStrToBytes(enumStr), nil
-		} else if typ.Oid == types.T_uint64 {
+		} else if isSet {
 			typeName = "SET"
 		} else if typ.Oid == types.T_geometry {
 			subtype := ""

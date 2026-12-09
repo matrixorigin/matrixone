@@ -321,6 +321,7 @@ func TestQueryPublicationResultWireMetadata(t *testing.T) {
 	require.NoError(t, err)
 	enum := &plan.Type{Id: int32(types.T_enum), Enumvalues: members, EnumEncoding: encoding}
 	set := &plan.Type{Id: int32(types.T_uint64), Enumvalues: "yes,no"}
+	emptySet := &plan.Type{Id: int32(types.T_uint64), EnumCollation: types.EnumCollationUTF8Bin}
 	for _, tc := range []struct {
 		name     string
 		typ      plan.Type
@@ -331,6 +332,7 @@ func TestQueryPublicationResultWireMetadata(t *testing.T) {
 	}{
 		{"enum", plan.Type{Id: int32(types.T_varchar), NotNullable: true}, &plan.QueryPublicationColumnMetadata{DeclaredType: enum, Charset: 3}, defines.MYSQL_TYPE_STRING, defines.ENUM_FLAG | defines.NOT_NULL_FLAG, 24},
 		{"set", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: set, Charset: 3}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 24},
+		{"empty set member", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: emptySet, Charset: 2}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 0},
 		{"varchar", plan.Type{Id: int32(types.T_varchar), Width: 12}, &plan.QueryPublicationColumnMetadata{Width: 12}, defines.MYSQL_TYPE_VAR_STRING, 0, 36},
 		{"year", plan.Type{Id: int32(types.T_year), NotNullable: true}, &plan.QueryPublicationColumnMetadata{}, defines.MYSQL_TYPE_YEAR, defines.NOT_NULL_FLAG, uint32(types.MaxVarcharLen)},
 		{"ordinary", plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}, nil, defines.MYSQL_TYPE_VAR_STRING, 0, ^uint32(0)},

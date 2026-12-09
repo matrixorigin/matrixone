@@ -619,7 +619,7 @@ func setQueryPublicationResultMetadata(ctx context.Context, col *plan.ColDef, wi
 				width = max(width, int64(utf8.RuneCountInString(label)))
 			}
 			flag = defines.ENUM_FLAG
-		} else if declared.Id == int32(types.T_uint64) && declared.Enumvalues != "" {
+		} else if types.IsSetType(types.T(declared.Id), declared.Enumvalues, declared.EnumCollation) {
 			members := strings.Split(declared.Enumvalues, ",")
 			width = int64(len(members) - 1)
 			for _, label := range members {

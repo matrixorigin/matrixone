@@ -118,8 +118,7 @@ func queryPublicationMetadataSQL(view string, def *TableDef) string {
 }
 
 func queryPublicationColumnTypeSQL(typ, members string) string {
-	return fmt.Sprintf("case when length(%s)>0 or upper(mo_show_visible_bin(%s,2))='ENUM' then mo_show_visible_bin_enum(%s,%s) else mo_show_visible_bin(%s,3) end",
-		members, typ, typ, members, typ)
+	return fmt.Sprintf("coalesce(mo_show_visible_bin_enum(%s,%s),mo_show_visible_bin(%s,3))", typ, members, typ)
 }
 
 func (builder *QueryBuilder) buildQueryPublicationMetadataFunction(name string, ctx *BindContext, exprs []*Expr) (int32, error) {

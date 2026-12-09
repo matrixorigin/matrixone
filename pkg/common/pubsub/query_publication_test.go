@@ -189,6 +189,7 @@ func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {
 		{Id: int32(types.T_enum), Enumvalues: "x,wide", NotNullable: true},
 		{Id: int32(types.T_enum), NotNullable: true},
 		{Id: int32(types.T_uint64), Enumvalues: "x,wide", NotNullable: true},
+		{Id: int32(types.T_uint64), EnumCollation: types.EnumCollationUTF8Bin, NotNullable: true},
 	} {
 		col.DeclaredType = &declared
 		definition := QueryPublicationDefinition{
@@ -208,6 +209,8 @@ func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {
 	for _, invalid := range []plan.Type{
 		{Id: int32(types.T_int32), NotNullable: true},
 		{Id: int32(types.T_uint64), NotNullable: true},
+		{Id: int32(types.T_uint64), EnumCollation: 255, NotNullable: true},
+		{Id: int32(types.T_uint64), EnumCollation: types.EnumCollationUTF8Bin, EnumEncoding: 1, NotNullable: true},
 		{Id: int32(types.T_enum), Enumvalues: "nullable"},
 		{Id: int32(types.T_enum), NotNullable: true, Table: "private"},
 		{Id: int32(types.T_enum), NotNullable: true, AutoIncr: true},
@@ -230,6 +233,50 @@ func TestQueryPublicationJSONUsesCatalogCharset(t *testing.T) {
 	var decoded QueryPublicationColumn
 	require.NoError(t, json.Unmarshal(derivedJSON, &decoded))
 	require.Equal(t, derived, decoded)
+}
+
+func TestQueryPublicationLegacySetDisplayRank(t *testing.T) {
+	const historical = `{
+		"Version":1,"ID":"03637db8-b419-44a4-a750-63984a02a446",
+		"SQL":"select flags from items where flags = 2",
+		"Sources":[{"Name":"items","LogicalID":272647,"PhysicalID":272647,"Columns":[
+			{"Name":"flags","Sequence":1,"Type":{"id":28,"enumvalues":"2,other"}}]}],
+		"Columns":[{"Name":"flags","Type":{"id":61,"width":65535,"charset":3},
+			"DeclaredType":{"id":28,"enumvalues":"2,other"}}]}`
+	older, err := DecodeQueryPublication(historical)
+	require.NoError(t, err)
+	newerJSON := strings.Replace(historical, `"width":65535`,
+		`"width":65535,"collation_coercibility":2,"collation_coercibility_set":true`, 1)
+	newer, err := DecodeQueryPublication(newerJSON)
+	require.NoError(t, err)
+	old, ranked := older.Columns[0], newer.Columns[0]
+	require.True(t, old.Matches(ranked))
+	require.True(t, ranked.Matches(old))
+	require.False(t, old.Type.CollationCoercibilitySet)
+
+	changed := ranked
+	changed.Type.CollationCoercibility = 4
+	require.False(t, old.Matches(changed))
+	changed = ranked
+	changed.Charset = uint32(types.CharsetUTF8MB4Bin)
+	require.False(t, old.Matches(changed))
+	changed = ranked
+	changed.Type.Width--
+	require.False(t, old.Matches(changed))
+
+	ordinary := old
+	ordinary.DeclaredType = nil
+	ranked.DeclaredType = nil
+	require.False(t, ordinary.Matches(ranked))
+
+	source := older.Sources[0].Columns[0]
+	reboundSource := newer.Sources[0].Columns[0]
+	require.True(t, source.Matches(reboundSource))
+	reboundSource.Sequence++
+	require.False(t, source.Matches(reboundSource))
+	reboundSource = source
+	reboundSource.Type.Enumvalues = "other,2"
+	require.False(t, source.Matches(reboundSource))
 }
 
 func TestQueryPublicationJSONReadsMainAnd42EnumTypes(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -92,6 +93,55 @@ func TestQueryPublicationColumnCollationMetadata(t *testing.T) {
 						}()
 					}
 				}()
+			}
+		})
+	}
+}
+
+func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
+	proc := NewMockCompilerContext(true).GetProcess()
+	def := &TableDef{Cols: []*ColDef{{Name: "data_type"}, {Name: "column_type"}}}
+	projection, _, _ := strings.Cut(queryPublicationMetadataSQL("columns", def), " from ")
+	for _, tc := range []struct {
+		name, members, dataType, columnType string
+		typ                                 types.Type
+		collation                           uint32
+	}{
+		{name: "empty SET member", typ: types.T_uint64.ToType(), collation: types.EnumCollationUTF8Bin,
+			dataType: "SET", columnType: "SET('')"},
+		{name: "legacy SET", typ: types.T_uint64.ToType(), members: "red,green",
+			dataType: "SET", columnType: "SET('red','green')"},
+		{name: "unsigned integer", typ: types.New(types.T_uint64, 64, 0),
+			dataType: "BIGINT UNSIGNED", columnType: "BIGINT UNSIGNED(64)"},
+		{name: "empty ENUM member", typ: types.T_enum.ToType(),
+			dataType: "ENUM", columnType: "ENUM('')"},
+		{name: "geometry", typ: types.T_geometry.ToType(), members: "POINT;SRID=4326",
+			dataType: "POINT", columnType: "POINT SRID 4326"},
+		{name: "JSON array", typ: types.T_json.ToType(), members: "array(varchar(20))",
+			dataType: "ARRAY", columnType: "array(varchar(20))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.typ.SetEnumCollation(tc.collation)
+			encoded, err := types.Encode(&tc.typ)
+			require.NoError(t, err)
+			typeLiteral := "unhex('" + hex.EncodeToString(encoded) + "')"
+			sql := strings.NewReplacer("type_bin", typeLiteral, "members", sqlquote.String(tc.members)).Replace(projection)
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+			require.Len(t, exprs, 2)
+			binder := NewDefaultBinder(t.Context(), nil, nil, Type{}, nil)
+			for i, want := range []string{tc.dataType, tc.columnType} {
+				expr, err := binder.BindExpr(exprs[i].Expr, 0, true)
+				require.NoError(t, err)
+				executor, err := colexec.NewExpressionExecutor(proc, expr)
+				require.NoError(t, err)
+				defer executor.Free()
+				result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+				require.NoError(t, err)
+				require.False(t, result.IsNull(0))
+				require.Equal(t, want, result.GetStringAt(0))
 			}
 		})
 	}

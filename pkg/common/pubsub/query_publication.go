@@ -210,7 +210,7 @@ func (c QueryPublicationColumn) MatchesSourceColumn(col *plan.ColDef) bool {
 
 // Matches compares the frozen public column shape across catalog encodings.
 func (c QueryPublicationColumn) Matches(other QueryPublicationColumn) bool {
-	c, other = c.withEffectiveEnumDisplayCollation(), other.withEffectiveEnumDisplayCollation()
+	c, other = c.withEffectiveSpecialDisplayCollation(), other.withEffectiveSpecialDisplayCollation()
 	if c.Name != other.Name || c.Sequence != other.Sequence || c.Charset != other.Charset ||
 		!queryPublicationTypesMatch(c.Type, other.Type) {
 		return false
@@ -221,18 +221,25 @@ func (c QueryPublicationColumn) Matches(other QueryPublicationColumn) bool {
 	return queryPublicationTypesMatch(*c.DeclaredType, *other.DeclaredType)
 }
 
-func (c QueryPublicationColumn) withEffectiveEnumDisplayCollation() QueryPublicationColumn {
-	// Older 4.2 definitions used the derived-string default and omitted
-	// coercibility on ENUM displays. Their declaration kept the explicit
-	// collation. Compare using it without expanding the frozen catalog JSON.
+func (c QueryPublicationColumn) withEffectiveSpecialDisplayCollation() QueryPublicationColumn {
 	typ, declared := c.Type, c.DeclaredType
-	if declared != nil && declared.Id == int32(types.T_enum) && declared.EnumCollation != types.EnumCollationLegacy &&
-		types.T(typ.Id).IsMySQLString() && c.Charset == uint32(types.CharsetUTF8) &&
-		typ.EnumEncoding == 0 && !typ.CollationCoercibilitySet && typ.CollationCoercibility == 0 {
-		c.Charset = declared.EnumCollation
-		c.Type.CollationCoercibility = 2
-		c.Type.CollationCoercibilitySet = true
+	if declared == nil || c.Charset != uint32(types.CharsetUTF8) || typ.EnumEncoding != 0 ||
+		typ.CollationCoercibilitySet || typ.CollationCoercibility != 0 {
+		return c
 	}
+	declaredID := types.T(declared.Id)
+	switch {
+	case declaredID == types.T_enum && declared.EnumCollation != types.EnumCollationLegacy && types.T(typ.Id).IsMySQLString():
+		// Older 4.2 ENUM displays kept the explicit collation in the declaration.
+		c.Charset = declared.EnumCollation
+	case typ.Id == int32(types.T_varchar) && declared.EnumCollation == types.EnumCollationLegacy &&
+		types.IsSetType(declaredID, declared.Enumvalues, declared.EnumCollation):
+		// Older SET displays used the derived charset and omitted the column rank.
+	default:
+		return c
+	}
+	c.Type.CollationCoercibility = 2
+	c.Type.CollationCoercibilitySet = true
 	return c
 }
 
@@ -268,7 +275,7 @@ func (c QueryPublicationColumn) validOutputType() bool {
 	}
 	declared := *c.DeclaredType
 	return validQueryPublicationColumnType(declared) && types.T(c.Type.Id).IsMySQLString() &&
-		(declared.Id == int32(types.T_enum) || (declared.Id == int32(types.T_uint64) && declared.Enumvalues != "")) &&
+		(declared.Id == int32(types.T_enum) || types.IsSetType(types.T(declared.Id), declared.Enumvalues, declared.EnumCollation)) &&
 		declared.NotNullable == c.Type.NotNullable && declared.Table == "" && !declared.AutoIncr
 }
 
@@ -283,6 +290,8 @@ func validQueryPublicationColumnType(t plan.Type) bool {
 	switch {
 	case oid == types.T_enum:
 		return types.ValidateEnumEncoding(t.EnumEncoding) == nil && types.ValidateEnumCollation(t.EnumCollation) == nil
+	case types.IsSetType(oid, t.Enumvalues, t.EnumCollation):
+		return t.EnumEncoding == 0 && types.ValidateEnumCollation(t.EnumCollation) == nil
 	case oid.IsMySQLString():
 		return t.EnumEncoding <= uint32(types.CharsetUTF8)
 	default:

@@ -241,6 +241,85 @@ func TestQueryPublicationRejectsSessionDependentSetTruth(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationSetNumericComparisonKeepsDeclaration(t *testing.T) {
+	for _, domain := range []struct {
+		name      string
+		collation uint32
+	}{
+		{"legacy", types.EnumCollationLegacy},
+		{"collated", types.EnumCollationGeneralCI},
+	} {
+		for _, mode := range []struct{ name, sqlMode string }{
+			{"mysql", ""},
+			{"native", "MATRIXONE_NATIVE"},
+		} {
+			t.Run(domain.name+"/"+mode.name, func(t *testing.T) {
+				mock := newMySQLSpecialOrderMock()
+				mock.ctxt.sqlModeOverride = &mode.sqlMode
+				ctx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
+				table := mock.ctxt.tables["enum_order_t"]
+				table.DbId = 123
+				table.TableType = catalog.SystemOrdinaryRel
+				table.Cols[2].Typ.EnumCollation = domain.collation
+				declared := table.Cols[2].Typ
+				meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: table.DbId}
+
+				for _, test := range []struct{ name, predicate string }{
+					{"bitmap_and_label", "s = 'green' and s = 2"},
+					{"reversed_range", "1 < s"},
+					{"numeric_column", "s = id"},
+					{"negative", "s <> -1"},
+					{"signed_expression", "s > id - 2"},
+					{"null_safe", "s <=> null"},
+				} {
+					t.Run(test.name, func(t *testing.T) {
+						sql := "select s from enum_order_t where " + test.predicate
+						stmts, err := mysql.ParseWithSQLMode(t.Context(), sql, 1, mysql.SessionSQLModeForParser(mode.sqlMode))
+						require.NoError(t, err)
+						defer stmts[0].Free()
+						def, err := BuildQueryPublicationDefinition(ctx, stmts[0].(*tree.Select), meta, 1, mode.sqlMode, 4)
+						require.NoError(t, err)
+						require.Len(t, def.Columns, 1)
+						require.Equal(t, &declared, def.Columns[0].DeclaredType)
+						if domain.collation == types.EnumCollationLegacy {
+							require.False(t, def.Columns[0].Type.CollationCoercibilitySet)
+							require.Zero(t, def.Columns[0].Type.CollationCoercibility)
+						}
+						require.Len(t, def.Sources, 1)
+						for _, col := range def.Sources[0].Columns {
+							if col.Name == "s" {
+								require.Equal(t, declared, col.Type)
+								return
+							}
+						}
+						t.Fatal("SET source column missing from publication contract")
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestSetBitmapComparisonPreservesSignedExpression(t *testing.T) {
+	declared := Type{Id: int32(types.T_uint64), Enumvalues: "red,green", EnumCollation: types.EnumCollationUTF8Bin}
+	bitmap := GetColExpr(declared, 1, 0)
+	id := GetColExpr(Type{Id: int32(types.T_int64)}, 1, 1)
+	signed, err := BindFuncExprImplByPlanExpr(t.Context(), "-", []*Expr{id, makePlan2Int64ConstExprWithType(2)})
+	require.NoError(t, err)
+	require.Equal(t, int32(types.T_int64), signed.Typ.Id)
+
+	for _, args := range [][]*Expr{{bitmap, signed}, {signed, bitmap}} {
+		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "<", args)
+		require.NoError(t, err)
+		operands := expr.GetF().GetArgs()
+		require.Len(t, operands, 2)
+		for _, operand := range operands {
+			require.Equal(t, int32(types.T_decimal128), operand.Typ.Id)
+		}
+	}
+	require.Equal(t, declared, bitmap.Typ)
+}
+
 func TestQueryPublicationEmptyEnumLabelDisplay(t *testing.T) {
 	members, encoding, err := types.EncodeEnumMembers([]string{""})
 	require.NoError(t, err)

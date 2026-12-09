@@ -307,8 +307,8 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 				declared.Table = ""
 				declared.AutoIncr = false
 				col.DeclaredType = declared
-				if isEnumPlanType(declared) && declared.EnumCollation == types.EnumCollationLegacy {
-					// Preserve the v1 shape of legacy ENUM labels in the catalog.
+				if isEnumOrSetPlanType(declared) && declared.EnumCollation == types.EnumCollationLegacy {
+					// Preserve the v1 shape of legacy ENUM and SET labels in the catalog.
 					// The bound expressions keep the runtime coercibility.
 					col.Type.CollationCoercibility = 0
 					col.Type.CollationCoercibilitySet = false
@@ -1026,7 +1026,7 @@ func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContex
 	if err != nil {
 		return nil, err
 	}
-	sql := "SELECT attname AS Field, CASE WHEN length(attr_enum) > 0 OR upper(mo_show_visible_bin(atttyp, 2)) = 'ENUM' THEN mo_show_visible_bin_enum(atttyp, attr_enum) ELSE mo_show_visible_bin(atttyp, 3) END AS Type"
+	sql := "SELECT attname AS Field, " + queryPublicationColumnTypeSQL("atttyp", "attr_enum") + " AS Type"
 	if stmt.Full {
 		sql += ", " + sysview.ColumnCollationSQL("atttyp", false) + " AS Collation"
 	}
