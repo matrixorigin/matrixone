@@ -25,10 +25,8 @@ package issues
 // truncated, while ordinary non-literal numeric inputs keep the engine's
 // existing clamp-plus-warning-1264 policy in each checked mode - that policy
 // is upstream-owned and asserted here only as the unchanged control. The
-// persisted-expression half of the contract (DEFAULT/ON UPDATE/generated/
-// CHECK/table-dump rebinding keeps the historical coefficient binding, so
-// genuine prepatch schemas still export and verify) lives in pkg/sql/plan's
-// table-dump witness test.
+// persisted-expression authoring and historical archive verification are
+// covered by the planner's table-dump witness and stored-body regressions.
 
 import (
 	"context"

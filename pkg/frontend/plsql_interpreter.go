@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 type SpStatus int
@@ -59,6 +60,7 @@ type Interpreter struct {
 	argsType     map[string]plan.Type         // declared SQL type for every parameter
 	outParamMap  map[string]interface{}       // used for storing and updating OUT type arg
 
+	radixMagnitude      bool
 	lastAffectedRows    int64
 	initialAffectedRows int64
 }
@@ -112,12 +114,8 @@ func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetT
 	// context is still restored by evaluateExprInContext's deferred
 	// cleanup.
 	interpreter.ctx = interpreter.storedProcedureContext()
-	savedBodyCtx := context.WithValue(interpreter.ctx, defines.SavedSpBodyKey{}, true)
-	// Static saved-body expressions - DECLARE defaults and both SET arms,
-	// including the @-variable arm routed through
-	// GetSimpleExprValueWithSpVar - are release-authored text, so a
-	// syntax-owned radix DECIMAL literal keeps the historical
-	// persisted-coefficient binding here.
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	// Only the saved body owns this policy, not the initial CALL arguments.
 	return interpreter.evaluateExprInContext(savedBodyCtx, e, targetType)
 }
 
@@ -165,7 +163,7 @@ func (interpreter *Interpreter) executeSQL(sql string) (spResult, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
 	// executeSQL compiles persisted procedure body text, not CALL-site arguments.
-	savedBodyCtx := context.WithValue(interpreter.ctx, defines.SavedSpBodyKey{}, true)
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
 	if err := interpreter.bh.Exec(savedBodyCtx, sql); err != nil {
 		return spResult{status: SpNotOk}, err
 	}
@@ -318,11 +316,8 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	// IF/ELSEIF/WHILE/REPEAT/CASE conditions are the saved body's own
-	// release-authored text: keep the historical persisted-coefficient
-	// binding for a syntax-owned radix literal in the reparsed condition,
-	// through a statement-local context that ends with this evaluation.
-	savedBodyCtx := context.WithValue(interpreter.ctx, defines.SavedSpBodyKey{}, true)
+	// Conditions bind under the saved body's own authoring policy.
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
 	err := interpreter.bh.Exec(savedBodyCtx, "select "+cond)
 	if err != nil {
 		return 0, err
@@ -353,10 +348,11 @@ func (interpreter *Interpreter) EvalCaseWhenCond(cond string) (int, bool, error)
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if err := interpreter.bh.Exec(interpreter.ctx, "select "+cond); err != nil {
+	savedBodyCtx := function.WithPersistedRadixBinding(interpreter.ctx, !interpreter.radixMagnitude)
+	if err := interpreter.bh.Exec(savedBodyCtx, "select "+cond); err != nil {
 		return 0, false, err
 	}
-	erArray, err := getResultSet(interpreter.ctx, interpreter.bh)
+	erArray, err := getResultSet(savedBodyCtx, interpreter.bh)
 	if err != nil {
 		return 0, false, err
 	}

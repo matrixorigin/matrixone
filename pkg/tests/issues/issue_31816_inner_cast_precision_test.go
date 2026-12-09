@@ -28,7 +28,10 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -247,15 +250,11 @@ func TestIssue31816InnerCastPrecisionThroughDML(t *testing.T) {
 				"the rejected prepared strict write must preserve the prior row")
 		})
 
-		t.Run("stored_view_rebind_keeps_released_coefficient_value", func(t *testing.T) {
+		t.Run("new_view_binds_magnitude", func(t *testing.T) {
 			execOK(t, "drop view if exists issue_31816_inner.vx")
-			execOK(t, "create view issue_31816_inner.vx as select cast(X'41' as decimal(4,4)) as vcol")
-			require.Equal(t, "0.0065", valueOf(t, "view_released_coefficient",
-				"select vcol from issue_31816_inner.vx"),
-				"a stored view definition rebinds with the released coefficient semantics")
-			require.Equal(t, "65.0000", valueOf(t, "direct_magnitude_control",
-				"select cast(X'41' as decimal(6,4))"),
-				"the interactive explicit query keeps the magnitude semantics")
+			execOK(t, "create view issue_31816_inner.vx as select cast(X'41' as decimal(6,4)) as vcol")
+			require.Equal(t, "65.0000", valueOf(t, "view_magnitude", "select vcol from issue_31816_inner.vx"))
+			require.Equal(t, "65.0000", valueOf(t, "direct_magnitude_control", "select cast(X'41' as decimal(6,4))"))
 			var narrow sql.NullString
 			serr := conn.QueryRowContext(rootCtx, "select cast(X'41' as decimal(4,4))").Scan(&narrow)
 			typedMysql(t, "direct_narrow_error_control", serr, "65", "Decimal64(4,4)", "beyond the range")
@@ -283,25 +282,15 @@ func TestIssue31816InnerCastPrecisionThroughDML(t *testing.T) {
 			require.NoError(t, rows.Err(), "fold_metadata_rows")
 		})
 
-		t.Run("stored_view_bytes_preserve_source_pinned_legacy_shape", func(t *testing.T) {
+		t.Run("stored_view_preserves_authored_sql", func(t *testing.T) {
 			execOK(t, "drop view if exists issue_31816_inner.vx")
-			execOK(t, "create view issue_31816_inner.vx as select cast(X'41' as decimal(4,4)) as vcol")
-			// The released v4.2.8/hotfix writer marshalled ViewData{Stmt,
-			// DefaultDatabase, SQLMode, SecurityType} (pkg/sql/plan/
-			// build_ddl.go:215 at tag v4.2.8-hotfix-20261119); the current
-			// writer adds later fields but the stored statement itself is
-			// the preserved legacy payload. Read the catalog bytes back
-			// through the normal current storage and pin the statement text.
+			execOK(t, "create view issue_31816_inner.vx as select cast(X'41' as decimal(6,4)) as vcol")
 			var createSQL sql.NullString
-			serr := conn.QueryRowContext(rootCtx,
-				"select rel_createsql from mo_catalog.mo_tables where relname = 'vx'").Scan(&createSQL)
-			require.NoError(t, serr, "stored_view_bytes")
-			require.True(t, createSQL.Valid, "stored_view_bytes_present")
-			require.Contains(t, strings.ToLower(createSQL.String), "cast(x'41' as decimal(4,4))",
-				"the catalog bytes must preserve the released source statement")
-			t.Logf("issue31816 legacy_viewdata_stmt=%q", createSQL.String)
-			require.Equal(t, "0.0065", valueOf(t, "legacy_rebind_coefficient",
-				"select vcol from issue_31816_inner.vx"))
+			require.NoError(t, conn.QueryRowContext(rootCtx,
+				"select rel_createsql from mo_catalog.mo_tables where relname = 'vx' and reldatabase = 'issue_31816_inner'").Scan(&createSQL))
+			require.True(t, createSQL.Valid)
+			require.Contains(t, strings.ToLower(createSQL.String), "cast(x'41' as decimal(6,4))")
+			require.Equal(t, "65.0000", valueOf(t, "authored_view_rebind", "select vcol from issue_31816_inner.vx"))
 			execOK(t, "drop view issue_31816_inner.vx")
 		})
 
@@ -454,10 +443,8 @@ func TestIssue31816FoldedMetadataWireOracle(t *testing.T) {
 	})
 }
 
-// A stored SQL function's saved body is persisted catalog text: it must rebind
-// through the historical coefficient semantics like any pre-upgrade
-// definition, while the call-site argument expressions and direct interactive
-// casts keep the new magnitude route.
+// New SQL functions bind radix casts exactly as direct statements; their
+// caller's arguments and later statements retain their own binding policies.
 func TestIssue31816StoredUdfBodyCompatibility(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
@@ -491,32 +478,23 @@ func TestIssue31816StoredUdfBodyCompatibility(t *testing.T) {
 		}
 		execOK(t, "create database if not exists issue_31816_udf")
 		execOK(t, "use issue_31816_udf")
-		t.Run("stored_body_keeps_released_coefficient_value", func(t *testing.T) {
+		t.Run("new_query_body_binds_magnitude", func(t *testing.T) {
 			execOK(t, "drop function if exists f41 ()")
 			execOK(t, "create function f41() returns decimal(4,4) language sql as 'select cast(X''41'' as decimal(4,4))'")
-			require.Equal(t, "0.0065", valueOf(t, "udf_narrow_body",
-				"select f41()"),
-				"a stored narrow body keeps the released coefficient result")
+			var narrow sql.NullString
+			require.ErrorContains(t, conn.QueryRowContext(rootCtx, "select f41()").Scan(&narrow), "20301")
 			execOK(t, "drop function if exists f41w ()")
 			execOK(t, "create function f41w() returns decimal(6,4) language sql as 'select cast(X''41'' as decimal(6,4))'")
-			require.Equal(t, "0.0065", valueOf(t, "udf_wider_body",
-				"select f41w()"),
-				"a stored wider body keeps the released coefficient result instead of flipping to the magnitude")
+			require.Equal(t, "65.0000", valueOf(t, "udf_query_wide", "select f41w()"))
 		})
-		t.Run("scalar_stored_body_keeps_released_coefficient_value", func(t *testing.T) {
-			// A body without a SELECT binds through the UDF binder's separate
-			// scalar expression route, so it must keep the same historical
-			// persisted semantics and restore the caller scope afterwards.
+		t.Run("new_scalar_body_binds_magnitude", func(t *testing.T) {
 			execOK(t, "drop function if exists fs41 ()")
 			execOK(t, "create function fs41 () returns decimal(4,4) language sql as 'cast(X''41'' as decimal(4,4))'")
-			require.Equal(t, "0.0065", valueOf(t, "udf_scalar_narrow",
-				"select fs41()"),
-				"a scalar stored body keeps the released coefficient result")
+			var narrow sql.NullString
+			require.ErrorContains(t, conn.QueryRowContext(rootCtx, "select fs41()").Scan(&narrow), "20301")
 			execOK(t, "drop function if exists fs41w ()")
 			execOK(t, "create function fs41w () returns decimal(6,4) language sql as 'cast(X''41'' as decimal(6,4))'")
-			require.Equal(t, "0.0065", valueOf(t, "udf_scalar_wide",
-				"select fs41w()"),
-				"a scalar wider body keeps the released coefficient result")
+			require.Equal(t, "65.0000", valueOf(t, "udf_scalar_wide", "select fs41w()"))
 			// The caller scope is restored after successful body binds and
 			// after a rejected body alike: the same session's direct route
 			// keeps the new magnitude semantics.
@@ -548,11 +526,8 @@ func TestIssue31816StoredUdfBodyCompatibility(t *testing.T) {
 	})
 }
 
-// Review #6018431168 regressions: a release-authored procedure body keeps the
-// historical persisted-coefficient binding for syntax-owned radix literals;
-// the saved-UDF compatibility scope leaves FORMAT's overload alone; and the
-// legacy multi-target DELETE, INSERT ALL and specialized Iceberg DELETE keep
-// their statement-owned write conversion for an explicit radix CAST.
+// Procedure statement/condition/SET owners use the saved definition's policy.
+// The specialized DML paths keep their own statement write policy.
 func TestIssue31816Review6018431168Regressions(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		rootCtx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
@@ -599,15 +574,15 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 		execOK(t, "create database if not exists issue_31816_rv")
 		execOK(t, "use issue_31816_rv")
 
-		t.Run("procedure_saved_body_keeps_released_coefficient", func(t *testing.T) {
+		t.Run("new_procedure_body_binds_magnitude", func(t *testing.T) {
 			execOK(t, "drop procedure if exists p_narrow")
 			execOK(t, "create procedure p_narrow() 'select cast(X''41'' as decimal(4,4)) as v'")
-			require.Equal(t, "0.0065", valueOf(t, "proc_narrow", "call p_narrow()"),
-				"a release-authored narrow body keeps the released coefficient binding")
+			var narrow sql.NullString
+			require.ErrorContains(t, conn.QueryRowContext(rootCtx, "call p_narrow()").Scan(&narrow), "20301")
 			execOK(t, "drop procedure if exists p_wide")
 			execOK(t, "create procedure p_wide() 'select cast(X''41'' as decimal(6,4)) as v'")
-			require.Equal(t, "0.0065", valueOf(t, "proc_wide", "call p_wide()"),
-				"a release-authored wider body keeps the released coefficient binding")
+			require.Equal(t, "65.0000", valueOf(t, "proc_wide", "call p_wide()"))
+
 			execOK(t, "drop procedure if exists p_arg")
 			execOK(t, "create procedure p_arg(in x decimal(6,4)) 'select x as v'")
 			require.Equal(t, "65.0000", valueOf(t, "proc_call_site_arg",
@@ -629,35 +604,35 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 			// The compound saved body routes its DECLARE default, its SET arms
 			// and its reparsed IF condition through the procedure
 			// interpreter's own expression/condition owners, so every arm
-			// keeps the release coefficient binding for the radix literal.
+			// keeps the authored magnitude binding for the radix literal.
 			execOK(t, "drop procedure if exists p_compound")
-			execOK(t, "create procedure p_compound() 'begin declare x decimal(4,4) default cast(X''41'' as decimal(4,4)); if x = 0.0065 then select 1 as hit; else select 0 as hit; end if; end'")
+			execOK(t, "create procedure p_compound() 'begin declare x decimal(6,4) default cast(X''41'' as decimal(6,4)); if x = 65.0000 then select 1 as hit; else select 0 as hit; end if; end'")
 			require.Equal(t, "1", valueOf(t, "compound_if_hit",
 				"call p_compound()"),
-				"the DECLARE default and the reparsed IF condition keep the release coefficient binding")
+				"the DECLARE default and the reparsed IF condition keep the authored magnitude binding")
 			execOK(t, "drop procedure if exists p_setarm")
-			execOK(t, "create procedure p_setarm() 'begin declare x decimal(4,4); set x = cast(X''41'' as decimal(4,4)); select x as v; end'")
-			require.Equal(t, "0.0065", valueOf(t, "compound_set_arm",
+			execOK(t, "create procedure p_setarm() 'begin declare x decimal(6,4); set x = cast(X''41'' as decimal(6,4)); select x as v; end'")
+			require.Equal(t, "65.0000", valueOf(t, "compound_set_arm",
 				"call p_setarm()"),
-				"the custom-variable SET arm keeps the release coefficient binding")
+				"the custom-variable SET arm keeps the authored magnitude binding")
 			execOK(t, "drop procedure if exists p_userarm")
-			execOK(t, "create procedure p_userarm() 'begin set @u = cast(X''41'' as decimal(4,4)); select @u as v; end'")
-			require.Equal(t, "0.0065", valueOf(t, "compound_user_set_arm",
+			execOK(t, "create procedure p_userarm() 'begin set @u = cast(X''41'' as decimal(6,4)); select @u as v; end'")
+			require.Equal(t, "65.0000", valueOf(t, "compound_user_set_arm",
 				"call p_userarm()"),
-				"the user-variable SET arm keeps the release coefficient binding")
+				"the user-variable SET arm keeps the authored magnitude binding")
 			// Nested saved-body CALL: ExecuteSp latches the outer saved
 			// statement's context before the local scope, so the nested
-			// actual argument is itself release-authored saved text and
-			// keeps the observed saved-body coefficient binding. The
+			// actual argument is itself authored saved text and
+			// keeps the observed saved-body magnitude binding. The
 			// top-level CALL site outside procedures stays magnitude
 			// (asserted above via p_arg).
 			execOK(t, "drop procedure if exists p_inner")
 			execOK(t, "create procedure p_inner(in x decimal(6,4)) 'begin select x as v; end'")
 			execOK(t, "drop procedure if exists p_nested")
 			execOK(t, "create procedure p_nested() 'begin call p_inner(cast(X''41'' as decimal(6,4))); end'")
-			require.Equal(t, "0.0065", valueOf(t, "nested_call_saved_text_arg",
+			require.Equal(t, "65.0000", valueOf(t, "nested_call_saved_text_arg",
 				"call p_nested()"),
-				"the nested saved-body actual argument keeps the observed saved-body coefficient binding")
+				"the nested saved-body actual argument keeps the observed saved-body magnitude binding")
 		})
 		t.Run("cond_direct_radix_and_bounded_repeat", func(t *testing.T) {
 			// The radix literal sits directly in the reparsed IF condition,
@@ -665,19 +640,19 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 			// the marker removed the condition would bind the magnitude and
 			// miss the branch.
 			execOK(t, "drop procedure if exists p_cond")
-			execOK(t, "create procedure p_cond() 'begin if cast(X''41'' as decimal(4,4)) = 0.0065 then select 1 as hit; else select 0 as hit; end if; end'")
+			execOK(t, "create procedure p_cond() 'begin if cast(X''41'' as decimal(6,4)) = 65.0000 then select 1 as hit; else select 0 as hit; end if; end'")
 			require.Equal(t, "1", valueOf(t, "cond_direct_radix_hit",
 				"call p_cond()"),
-				"a direct radix literal inside the IF condition keeps the release coefficient binding")
+				"a direct radix literal inside the IF condition keeps the authored magnitude binding")
 			// Bounded context ownership: repeated SET evaluations in one
 			// procedure keep the value stable, so a retained wrapper chain
 			// would surface as corrupted scope reads instead of the reused
 			// result.
 			execOK(t, "drop procedure if exists p_repeat")
-			execOK(t, "create procedure p_repeat() 'begin declare i int default 0; declare x decimal(4,4); while i < 20 do set x = cast(X''41'' as decimal(4,4)); set i = i + 1; end while; select x as v; end'")
-			require.Equal(t, "0.0065", valueOf(t, "bounded_repeat_set_value",
+			execOK(t, "create procedure p_repeat() 'begin declare i int default 0; declare x decimal(6,4); while i < 20 do set x = cast(X''41'' as decimal(6,4)); set i = i + 1; end while; select x as v; end'")
+			require.Equal(t, "65.0000", valueOf(t, "bounded_repeat_set_value",
 				"call p_repeat()"),
-				"repeated saved-body SET evaluations keep the release coefficient without scope corruption")
+				"repeated saved-body SET evaluations keep the magnitude without scope corruption")
 			require.Equal(t, "65.0000", valueOf(t, "cond_subtest_direct_reuse",
 				"select cast(X'41' as decimal(6,4))"),
 				"the direct route stays magnitude after saved-condition execution")
@@ -900,5 +875,93 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 			require.Equal(t, "0", valueOf(t, "strict_insert_all_not_stored",
 				"select count(*) from wdel where id = 10"))
 		})
+	})
+}
+
+// A real catalog read, database clone, snapshot replay and physical archive
+// must all retain newly authored magnitude expressions, not merely accept DDL.
+func TestIssue31816PersistedAuthoringCloneAndDump(t *testing.T) {
+	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Second)
+		defer cancel()
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		const src = "issue31816_authoring"
+		const clone = "issue31816_authoring_clone"
+		const snapshot = "issue31816_authoring_snap"
+		const target = "issue31816_authoring_target"
+		defer func() {
+			clean, stop := context.WithTimeout(context.Background(), 60*time.Second)
+			defer stop()
+			for _, q := range []string{"drop snapshot if exists " + snapshot, "drop database if exists " + clone, "drop database if exists " + target, "drop database if exists " + src} {
+				if _, err := conn.ExecContext(clean, q); err != nil {
+					t.Errorf("cleanup %s: %v", q, err)
+				}
+			}
+		}()
+		exec := func(q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		scalar := func(q, expected string) {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&got), q)
+			require.Equal(t, expected, got, q)
+		}
+		exec("create database " + src)
+		exec("use " + src)
+		exec("create function f() returns decimal(6,4) language sql as 'select cast(0x41 as decimal(6,4))'")
+		exec("create function outer_f() returns decimal(6,4) language sql as 'f()'")
+		exec("create view v as select cast(b'1000001' as decimal(6,4)) as d")
+		exec("create procedure p() 'begin case cast(X''41'' as decimal(6,4)) when 65.0000 then select cast(X''41'' as decimal(6,4)); else select 0; end case; end'")
+		exec("create table t (id int primary key, d decimal(6,4) default (cast(x'41' as decimal(6,4))), g decimal(6,4) as (cast(b'1000001' as decimal(6,4))) stored, constraint pos check(id > 0 and g = cast(x'41' as decimal(6,4))))")
+		exec("insert into t(id) values(1)")
+		verify := func(schema string) {
+			t.Helper()
+			exec("use " + schema)
+			scalar("select outer_f()", "65.0000")
+			scalar("select d from v", "65.0000")
+			scalar("call p()", "65.0000")
+			scalar("select concat(d,':',g) from t where id=1", "65.0000:65.0000")
+		}
+		verify(src)
+		exec("create database " + clone + " clone " + src)
+		verify(clone)
+		exec("insert into t(id) values(2)")
+		scalar("select concat(d,':',g) from t where id=2", "65.0000:65.0000")
+		exec("use " + src)
+		exec("create snapshot " + snapshot + " for database " + src)
+		exec("drop view v")
+		exec("restore database " + src + " {snapshot='" + snapshot + "'}")
+		verify(src)
+
+		// The physical archive must carry a complete verified bound tree,
+		// because the same source spelling was valid before the radix change.
+		path := filepath.Join(t.TempDir(), "archive")
+		exec("select mo_ctl('dn','flush','" + src + ".t')")
+		exec("dump table t to '" + path + "'")
+		bytes, err := os.ReadFile(filepath.Join(path, "manifest.json"))
+		require.NoError(t, err)
+		var manifest map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(bytes, &manifest))
+		require.Equal(t, "3", string(manifest["version"]))
+		require.NotEmpty(t, manifest["bound_expressions"])
+		exec("create database " + target)
+		exec("use " + target)
+		exec("load table restored from '" + path + "'")
+		scalar("select concat(d,':',g) from restored where id=1", "65.0000:65.0000")
+		exec("insert into restored(id) values(2)")
+		scalar("select concat(d,':',g) from restored where id=2", "65.0000:65.0000")
+		_, err = conn.ExecContext(ctx, "insert into restored(id) values(-1)")
+		require.Error(t, err, "the verified CHECK must be active after restore")
+		scalar("select count(*) from restored", "2")
 	})
 }

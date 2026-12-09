@@ -18,6 +18,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+
 	"github.com/gogo/protobuf/proto"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
@@ -34,18 +38,8 @@ import (
 // changed source visible to the official full-input SCA selector.
 const tableDumpRadixCastPrepatchFixture = `{"legacy_radix_cast":"EgxyYWRpeF9sZWdhY3kiIBIBYSABKg8IFiAgKP///////////wEwAToAaAGaAQFhIkwIARIBZCABKgYIICAEKAQ6NwoUCggIIBABIAQoBBIIigECCEHoAQESHShjYXN0KDB4NDEgYXMgZGVjaW1hbCg0LCA0KSkpGAGaAQFkInsIAhIBZyABKgYIICAEKAQ6AhgBmgEBZ6IBYQpACggIIBABIAQoBDo0Cg0ggYCAgNACQgRjYXN0EhUKCAg9EAEgAUABEglaAUHIAQHgAQMSDAoICCAQASAEKARaABIbY2FzdCgweDQxIGFzIGRlY2ltYWwoNCwgNCkpGAFaBiIBYSoBYcoB3AEK2QEKDAoHcmVsa2luZBIBcgrIAQoNcmVsX2NyZWF0ZXNxbBK2AWNyZWF0ZSB0YWJsZSBgcmFkaXhfbGVnYWN5YCAoYGFgIGludCBwcmltYXJ5IGtleSwgYGRgIGRlY2ltYWwoNCwgNCkgZGVmYXVsdCAoY2FzdCgweDQxIGFzIGRlY2ltYWwoNCwgNCkpKSwgYGdgIGRlY2ltYWwoNCwgNCkgZ2VuZXJhdGVkIGFsd2F5cyBhcyAoY2FzdCgweDQxIGFzIGRlY2ltYWwoNCwgNCkpKSBzdG9yZWQpuAID"}`
 
-// TestTableDumpRadixCastPrepatchDefinitionVsRebind pins review27's
-// compatibility contract for issue #31816: a genuine prepatch definition
-// (historical coefficient-form bound tree) is valid schema. The frontend
-// delegates exactly to AnalyzeTableDumpBindings for exporting a table with
-// bound expressions (pkg/frontend/table_dump.go:1306, Analyze(def, def)) and
-// for verifying a restored bound dump (:1744, Analyze(target, restoredDef)),
-// so a valid old schema must pass both shapes with its catalog bytes
-// untouched, a current-era authored definition with the same SQL spelling and
-// schema must bind to the same historical tree under the persisted route
-// (persistedFormatCompatibility keeps DEFAULT/ON UPDATE/generated/CHECK/
-// functional-index/dump bindings historical), and a forged or mismatched
-// manifest must still be rejected exactly as before.
+// A genuine historical tree must export and verify unchanged. New DDL uses
+// the magnitude, and the complete bound payload distinguishes the two eras.
 func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	var fixtures map[string][]byte
 	require.NoError(t, json.Unmarshal([]byte(tableDumpRadixCastPrepatchFixture), &fixtures))
@@ -56,7 +50,8 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	before := proto.Clone(&source).(*pb.TableDef)
 	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 
-	_, err := AnalyzeTableDumpBindings(compiler, &source, &source)
+	sensitive, err := AnalyzeTableDumpBindings(compiler, &source, &source)
+	require.True(t, sensitive, "radix-origin archives must retain the bound payload")
 	require.NoError(t, err, "an original valid prepatch schema must pass the export analysis")
 	require.True(t, proto.Equal(before, &source), "analysis must preserve catalog bytes")
 
@@ -65,13 +60,40 @@ func TestTableDumpRadixCastPrepatchDefinitionVsRebind(t *testing.T) {
 	_, err = AnalyzeTableDumpBindings(compiler, target, restored)
 	require.NoError(t, err, "an original valid prepatch payload must pass restored-dump verification")
 
-	def := tableDumpDDLCreate(t, compiler,
-		"create table radix_legacy(a int primary key, d decimal(4,4) default (cast(x'41' as decimal(4,4))), g decimal(4,4) as (cast(x'41' as decimal(4,4))) stored)")
-	_, err = AnalyzeTableDumpBindings(compiler, def, def)
-	require.NoError(t, err, "the same valid definition authored now must be exportable too")
-	require.True(t, sameTableDumpBoundExpression(before.Cols[1].Default.Expr, def.Cols[1].Default.Expr),
-		"the current-era authored default must bind to the same historical tree as the prepatch payload")
-	t.Logf("issue31816 witness: same-DDL rebind parity confirmed over %d cols", len(def.Cols))
+	// The historical v1 policy can replay the genuinely released narrow
+	// declaration, while a new author must reject that out-of-range cast.
+	const narrowDDL = "create table radix_legacy(a int primary key, d decimal(4,4) default (cast(x'41' as decimal(4,4))), g decimal(4,4) as (cast(x'41' as decimal(4,4))) stored)"
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, narrowDDL, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = BuildPlan(compiler, stmt, false, nil)
+	require.Error(t, err)
+	original := compiler.GetContext()
+	compiler.SetContext(WithTableDumpRadixReplay(original, false))
+	legacy := tableDumpDDLCreate(t, compiler, narrowDDL)
+	compiler.SetContext(original)
+	require.True(t, sameTableDumpBoundExpression(before.Cols[1].Default.Expr, legacy.Cols[1].Default.Expr))
+	_, _, err = RecoverTableDumpV1Bindings(compiler, legacy)
+	require.NoError(t, err)
+
+	const wideDDL = "create table radix_current(a int primary key, d decimal(6,4) default (cast(x'41' as decimal(6,4))), g decimal(6,4) as (cast(b'1000001' as decimal(6,4))) stored)"
+	def := tableDumpDDLCreate(t, compiler, wideDDL)
+	sensitive, err = AnalyzeTableDumpBindings(compiler, def, def)
+	require.NoError(t, err)
+	require.True(t, sensitive)
+	compiler.SetContext(function.WithPersistedRadixBinding(original, true))
+	old := tableDumpDDLCreate(t, compiler, wideDDL)
+	compiler.SetContext(original)
+	require.False(t, sameTableDumpBoundExpression(old.Cols[1].Default.Expr, def.Cols[1].Default.Expr))
+	_, err = AnalyzeTableDumpBindings(compiler, old, def)
+	require.NoError(t, err)
+	_, err = AnalyzeTableDumpBindings(compiler, def, old)
+	require.NoError(t, err)
+	recovered, _, err := RecoverTableDumpV1Bindings(compiler, def)
+	require.NoError(t, err)
+	require.NotNil(t, recovered, "a same-declaration new target must restore v1's historical expressions")
+	require.True(t, sameTableDumpBoundExpression(old.Cols[1].Default.Expr, recovered.Cols[1].Default.Expr))
+	require.True(t, sameTableDumpBoundExpression(old.Cols[2].GeneratedCol.Expr, recovered.Cols[2].GeneratedCol.Expr))
 
 	forged := DeepCopyTableDef(before, true)
 	forged.Cols[1].Default.Expr = makePlan2Int64ConstExprWithType(71)
