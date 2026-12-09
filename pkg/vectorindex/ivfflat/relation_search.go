@@ -114,7 +114,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 	}
 	storageTopK := canUseStorageTopK(sqlproc, centroidIDs, filters, limit, rangeSupported)
 	filteredStorageTopK := canUseFilteredStorageTopK(sqlproc, centroidIDs, filters, limit, rangeSupported)
-	if allCentroids && sqlproc.IvfHasMembershipFilter {
+	if allCentroids {
 		storageTopK = storageTopKPredicates(sqlproc, filters, limit, rangeSupported)
 		filteredStorageTopK = filteredStorageTopKPredicates(sqlproc, filters, limit, rangeSupported)
 	}
@@ -127,7 +127,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		Limit:   ivfTopKLimitExpr(uint64(limit)),
 		OrderBy: []*plan.OrderBySpec{{Flag: orderFlag}},
 	}
-	if len(centroidIDs) > 0 || allCentroids && sqlproc.IvfHasMembershipFilter {
+	if len(centroidIDs) > 0 || allCentroids {
 		// The entries table is ordered by (version, centroid, source PK). Keep
 		// this physical prefix predicate even when an INCLUDE predicate needs an
 		// exact residual filter; otherwise the scan reads every centroid before
@@ -267,47 +267,8 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 	if err != nil {
 		return res, err
 	}
-	for _, bat := range res.Batches {
-		if len(bat.Vecs) != len(columns)+1 {
-			res.Close()
-			return executor.Result{}, moerr.NewInternalErrorNoCtxf(
-				"ivfflat entries reader returned %d vectors, expected %d", len(bat.Vecs), len(columns)+1)
-		}
-		entryVec := bat.Vecs[3]
-		distVec := bat.Vecs[len(columns)]
-		out := make([]*vector.Vector, 2+len(includeCols))
-		out[0], out[1] = bat.Vecs[2], distVec
-		for i, include := range includeCols {
-			for configuredPos, configured := range tblcfg.IncludeColumns {
-				if include == configured {
-					out[2+i] = bat.Vecs[4+configuredPos]
-					break
-				}
-			}
-			if out[2+i] == nil {
-				res.Close()
-				return executor.Result{}, moerr.NewInternalErrorNoCtxf("ivfflat include column %q not found in entries result", include)
-			}
-		}
-		entryVec.Free(res.Mp)
-		// Version, centroid id, and unrequested INCLUDE vectors are no longer
-		// reachable from the returned candidate batch.
-		for i, vec := range bat.Vecs[:len(columns)] {
-			if i == 2 || i == 3 {
-				continue
-			}
-			keep := false
-			for _, kept := range out[2:] {
-				if vec == kept {
-					keep = true
-					break
-				}
-			}
-			if !keep {
-				vec.Free(res.Mp)
-			}
-		}
-		bat.Vecs = out
+	if err = projectEntryCandidates(&res, columns, includeCols, tblcfg); err != nil {
+		return executor.Result{}, err
 	}
 	return res, nil
 }
@@ -512,6 +473,49 @@ func ivfCentroidPrefixFilter(
 	return ivfFuncExpr(ctx, function.PrefixInFunctionName, left, right)
 }
 
+// withoutEntryColumn returns a copy of expr whose columns address entryScanColumns without
+// the vector column; ok is false when expr reads the vector column or a column it cannot
+// remap.
+func withoutEntryColumn(expr *plan.Expr) (*plan.Expr, bool, error) {
+	data, err := expr.Marshal()
+	if err != nil {
+		return nil, false, err
+	}
+	out := &plan.Expr{}
+	if err = out.Unmarshal(data); err != nil {
+		return nil, false, err
+	}
+	ok := true
+	var walk func(*plan.Expr)
+	walk = func(e *plan.Expr) {
+		if e == nil || !ok {
+			return
+		}
+		switch impl := e.Expr.(type) {
+		case *plan.Expr_Col:
+			switch {
+			case impl.Col.ColPos == 3:
+				ok = false
+			case impl.Col.ColPos > 3:
+				impl.Col.ColPos--
+			}
+		case *plan.Expr_F:
+			for _, arg := range impl.F.Args {
+				walk(arg)
+			}
+		case *plan.Expr_List:
+			for _, item := range impl.List.List {
+				walk(item)
+			}
+		case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Fold:
+		default:
+			ok = false
+		}
+	}
+	walk(out)
+	return out, ok, nil
+}
+
 func entryScanColumns(includeColumns []string) []string {
 	columns := make([]string, 0, 4+len(includeColumns))
 	columns = append(columns,
@@ -580,7 +584,7 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	// SQL predicate `float32(distance) <op> bound`. Rounding the bound instead would change the
 	// predicate: for a returned distance of 1, `1 < 1.00000001` is true, but rounding the bound to 1
 	// makes `1 < 1` false and drops the row (#29040). Conservative float32 widening belongs only in the
-	// storage/candidate gate (squareL2BoundOutward), never here.
+	// storage/candidate gate (objectio.SquareL2BoundOutward), never here.
 
 	var keep bitmap.Bitmap
 	keep.Init(mp)

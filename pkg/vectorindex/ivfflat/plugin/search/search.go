@@ -62,9 +62,15 @@ func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req se
 
 // CanParallelize reports whether spec searches in one round; a multi-round
 // search expands buckets from the merged result of the previous round.
+// CanParallelize reports whether the search may split into local readers: neither a
+// multi-round search nor an iterative one, which widens on a single reader.
 func (Hooks) CanParallelize(spec *plan.IndexSearchScan) (bool, error) {
 	multiRound, err := ivfflatplan.MultiRound(spec)
-	return !multiRound, err
+	if err != nil || multiRound {
+		return false, err
+	}
+	opts, err := ivfflatplan.DecodeScanOptions(spec.GetAlgoOptions())
+	return err == nil && !opts.Iterative, err
 }
 
 func (Hooks) NewReaders(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request, parallelism int) ([]engine.Reader, error) {

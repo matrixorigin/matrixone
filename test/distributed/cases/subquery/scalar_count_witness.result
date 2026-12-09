@@ -1,0 +1,100 @@
+DROP DATABASE IF EXISTS scalar_count_witness_bvt;
+CREATE DATABASE scalar_count_witness_bvt;
+USE scalar_count_witness_bvt;
+CREATE TABLE witnesses (k BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, d BIGINT);
+INSERT INTO witnesses SELECT g.result, g.result, CASE WHEN g.result%11=0 THEN NULL ELSE g.result%257 END FROM generate_series(1,8192) g;
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>4096)>0;
+➤ answer[-5,64,0]  𝄀
+42
+SELECT 42 AS answer WHERE EXISTS (SELECT 1 FROM witnesses WHERE k>4096 LIMIT 1);
+➤ answer[-5,64,0]  𝄀
+42
+EXPLAIN PHYPLAN ANALYZE SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>4096)>0;
+-- @regex("loop join", true)
+-- @regex("limit .*OutRows:1[^0-9]", true)
+-- @regex("group ", false)
+➤ tp query phyplan[12,-1,0]
+INSERT INTO witnesses SELECT g.result, g.result, CASE WHEN g.result%11=0 THEN NULL ELSE g.result%257 END FROM generate_series(8193,16384) g;
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>8192)>0;
+➤ answer[-5,64,0]  𝄀
+42
+SELECT 42 AS answer WHERE EXISTS (SELECT 1 FROM witnesses WHERE k>8192 LIMIT 1);
+➤ answer[-5,64,0]  𝄀
+42
+EXPLAIN PHYPLAN ANALYZE SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>8192)>0;
+-- @regex("loop join", true)
+-- @regex("limit .*OutRows:1[^0-9]", true)
+-- @regex("group ", false)
+➤ tp query phyplan[12,-1,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>16384)>0;
+➤ answer[-5,64,0]
+CREATE TABLE nullable_rows (d BIGINT);
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows WHERE d IS NULL)>0;
+➤ answer[-5,64,0]
+INSERT INTO nullable_rows VALUES (NULL), (NULL), (1);
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows WHERE d IS NULL)>0;
+➤ answer[-5,64,0]  𝄀
+42
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows WHERE d>1)>0;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(d) FROM nullable_rows WHERE d IS NULL)>0;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(DISTINCT d) FROM nullable_rows WHERE d IS NULL)>0;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows HAVING COUNT(*)>3)>0;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows LIMIT 0)>0;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows)>3;
+➤ answer[-5,64,0]
+SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k+9223372036854775807>0)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+PREPARE witness_count FROM 'SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM witnesses WHERE k>?)>0';
+SET @witness_threshold = 8192;
+EXECUTE witness_count USING @witness_threshold;
+➤ answer[-5,64,0]  𝄀
+42
+SET @witness_threshold = 16384;
+EXECUTE witness_count USING @witness_threshold;
+➤ answer[-5,64,0]
+SET @witness_threshold = 0;
+EXECUTE witness_count USING @witness_threshold;
+➤ answer[-5,64,0]  𝄀
+42
+DEALLOCATE PREPARE witness_count;
+PREPARE static_witness_count FROM 'SELECT 42 AS answer WHERE (SELECT COUNT(*) FROM nullable_rows WHERE d IS NULL)>0';
+EXECUTE static_witness_count;
+➤ answer[-5,64,0]  𝄀
+42
+DELETE FROM nullable_rows WHERE d IS NULL;
+EXECUTE static_witness_count;
+➤ answer[-5,64,0]
+INSERT INTO nullable_rows VALUES (NULL);
+EXECUTE static_witness_count;
+➤ answer[-5,64,0]  𝄀
+42
+DEALLOCATE PREPARE static_witness_count;
+CREATE TABLE outer_rows (k BIGINT);
+INSERT INTO outer_rows VALUES (1);
+CREATE TABLE witness_rows (k BIGINT);
+INSERT INTO witness_rows VALUES (1);
+SET @saved_witness_hints = @@session.optimizer_hints;
+SET SESSION optimizer_hints = 'joinOrdering=1';
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM (SELECT k FROM outer_rows WHERE k+9223372036854775807>0) o WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT o.k FROM outer_rows o JOIN witness_rows w ON o.k=w.k AND o.k+9223372036854775807>0 WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+Data truncation: data out of range: data type int64, (1 + 9223372036854775807)
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NULL)>0;
+➤ k[-5,64,0]
+SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+➤ k[-5,64,0]  𝄀
+1
+EXPLAIN PHYPLAN ANALYZE SELECT k FROM outer_rows WHERE (SELECT COUNT(*) FROM witness_rows WHERE k IS NOT NULL)>0;
+-- @regex("group ", true)
+➤ tp query phyplan[12,-1,0]
+SET SESSION optimizer_hints = @saved_witness_hints;
+DROP DATABASE scalar_count_witness_bvt;
