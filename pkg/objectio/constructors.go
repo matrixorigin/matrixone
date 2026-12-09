@@ -173,10 +173,12 @@ func vectorCacheDataBytes(data fscache.Data) (buf []byte, trusted bool) {
 
 // use this to replace all other constructors
 func constructorFactory(size int64, algo uint8) CacheConstructor {
-	if algo == compress.None {
-		return fileservice.CacheOriginalData
-	}
 	format := "objectio/lz4"
+	if algo == compress.None {
+		// The logical bytes stay raw, but native split-column backing
+		// must still be constructed when it saves cache capacity.
+		format = fileservice.CacheOriginalData.Format
+	}
 	if algo == compress.Lz4Chunked {
 		format = "objectio/lz4-chunked"
 	}

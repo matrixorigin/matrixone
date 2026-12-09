@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -442,5 +443,60 @@ func TestAdmitsOnFrequencyOnceFull(t *testing.T) {
 	get(100)
 	require.True(t, c.Admits(100, 20), "seen more often than main's victim")
 	c.EvictTo(context.Background(), 0)
+	require.Zero(t, misuse.Load())
+}
+
+// An invalidation after Set's initial version check cannot claim a reserved
+// allocation or publish it under the new object generation.
+func TestInvalidatedReadDoesNotClaimReservation(t *testing.T) {
+	var misuse atomic.Int32
+	var invalidated atomic.Bool
+	entered, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var gated atomic.Bool
+	held := map[*value]int64{}
+	c := newCache(1024, reservations(held), func(o *Options[int, *value]) {
+		o.Hash = func(k int) uint64 {
+			if gated.CompareAndSwap(false, true) {
+				close(entered)
+				<-resume
+			}
+			return hashInt(k)
+		}
+	})
+	v := newValue(1, &misuse)
+	defer v.Release()
+	require.True(t, c.Reserve(64, c.Capacity()))
+	held[v] = 64
+	type result struct{ inserted, rejected bool }
+	done := make(chan result, 1)
+	finished := make(chan struct{})
+	defer func() { unblock(); <-finished }()
+	go func() {
+		defer close(finished)
+		inserted, rejected := c.Set(1, v, 64, fscache.ReadVersion{Invalidated: &invalidated})
+		done <- result{inserted, rejected}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not pass the initial generation check")
+	}
+	invalidated.Store(true)
+	unblock()
+	select {
+	case r := <-done:
+		require.False(t, r.inserted)
+		require.False(t, r.rejected)
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not finish")
+	}
+	_, cached := c.CurrentSeq(1)
+	require.False(t, cached)
+	require.Equal(t, int64(64), held[v])
+	require.Equal(t, int64(64), c.Used())
+	c.Unreserve(64)
+	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
 }
