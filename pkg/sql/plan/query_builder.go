@@ -1597,28 +1597,24 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 	}
 
 	switch node.NodeType {
-	case plan.Node_ADAPTIVE_TOP, plan.Node_VECTOR_QUERY_TOP:
-		resultChildren := node.Children
-		outputChild := int32(0)
-		if node.NodeType == plan.Node_VECTOR_QUERY_TOP {
-			// Child 0 is control input, not the result schema. Keep the logical
-			// producer reference explicit for prepared type refresh and metadata.
-			outputChild = 1
-			if len(node.Children) != 3 {
-				return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query topology")
-			}
-			provider := builder.qry.Nodes[node.Children[0]]
-			if len(provider.BindingTags) != 1 || len(provider.ProjectList) != 1 {
-				return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector provider projection")
-			}
-			colRefCnt[[2]int32{provider.BindingTags[0], 0}]++
-			if _, err := builder.remapAllColRefs(provider.NodeId, step, colRefCnt, colRefBool, sinkColRef); err != nil {
-				return nil, err
-			}
-			resultChildren = node.Children[1:]
+	case plan.Node_VECTOR_QUERY_TOP:
+		// Child 0 is control input, not the result schema. Keep the logical
+		// producer reference explicit for prepared type refresh and metadata.
+		outputChild := int32(1)
+		if len(node.Children) != 3 {
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query topology")
 		}
+		provider := builder.qry.Nodes[node.Children[0]]
+		if len(provider.BindingTags) != 1 || len(provider.ProjectList) != 1 {
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector provider projection")
+		}
+		colRefCnt[[2]int32{provider.BindingTags[0], 0}]++
+		if _, err := builder.remapAllColRefs(provider.NodeId, step, colRefCnt, colRefBool, sinkColRef); err != nil {
+			return nil, err
+		}
+		resultChildren := node.Children[1:]
 		if len(resultChildren) < 2 || len(node.BindingTags) > 1 {
-			return nil, moerr.NewInternalError(builder.GetContext(), "invalid adaptive top remapping topology")
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid scalar vector query remapping topology")
 		}
 		needed := make([]int, 0, len(node.ProjectList))
 		if len(node.BindingTags) == 1 {
@@ -1667,12 +1663,12 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			if first == nil {
 				first = childRemapping
 			} else if len(first.localToGlobal) != len(childRemapping.localToGlobal) {
-				return nil, moerr.NewInternalError(builder.GetContext(), "adaptive top candidate width changed during remapping")
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar vector query candidate width changed during remapping")
 			}
 		}
 		if len(node.BindingTags) == 0 {
 			if first == nil {
-				return nil, moerr.NewInternalError(builder.GetContext(), "adaptive top has no candidate remapping")
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar vector query has no candidate remapping")
 			}
 			node.ProjectList = make([]*plan.Expr, len(first.localToGlobal))
 			for i, globalRef := range first.localToGlobal {
@@ -4662,11 +4658,6 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// passes. Build only those paths here; regular/fulltext index rewrites keep
 		// their established late placement below.
 		builder.prepareSpecialIndexGuards(rootID)
-		// Multiple adaptive regions can be mutually dependent through a JOIN or
-		// set-operation consumer. Until candidate scopes carry independent runtime
-		// filter/message generations, execute those regions exactly once with the
-		// existing FORCE path rather than replaying either side.
-		builder.forceMultipleAdaptiveVectorRegions(rootID)
 		// Keep the current root visible to vector rules that prove ancestor consumers.
 		builder.qry.Steps[i] = rootID
 		earlyIndexColMap := make(map[[2]int32]*plan.Expr)

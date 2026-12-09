@@ -112,7 +112,7 @@ func TestPrepareUsesOperatorChildProcessAndKeepsPostOrder(t *testing.T) {
 
 func TestOperatorTypeAndBaseAccessors(t *testing.T) {
 	// New local operators must not renumber existing remote wire opcodes.
-	require.Equal(t, OpType(65), AdaptiveTop)
+	require.Equal(t, OpType(65), PreInsertAutoIDCache+1, "65 stays reserved")
 	require.Equal(t, OpType(66), MinusAll)
 	require.Equal(t, OpType(67), VectorQuery)
 	require.Equal(t, "VectorQuery", VectorQuery.String())
@@ -163,9 +163,10 @@ func TestOperatorTypeAndBaseAccessors(t *testing.T) {
 func TestOperatorToStrMapCompleteness(t *testing.T) {
 	const reservedSource = External + 1
 	const reservedShuffleV2 = Shuffle + 1
+	const reservedAdaptiveTop = PreInsertAutoIDCache + 1
 
 	for op := Top; op < OpTypeEnd; op++ {
-		if op == reservedSource || op == reservedShuffleV2 {
+		if op == reservedSource || op == reservedShuffleV2 || op == reservedAdaptiveTop {
 			continue
 		}
 		if op.String() == "Unknown" {

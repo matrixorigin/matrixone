@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/internal/topsites"
 )
 
 // Source stores one producer's immutable batches so multiple dependent
@@ -192,8 +191,6 @@ func (s *Source) Begin(mp *mpool.MPool, spillConfig ...SpillConfig) error {
 		switch owner {
 		case 0, mpool.AllocationOwnerCTE:
 			owner = mpool.AllocationOwnerCTE
-		case mpool.AllocationOwnerTop:
-			sites = [2]mpool.AllocationSite{topsites.AdaptiveTopRetainedData, topsites.AdaptiveTopRetainedArea}
 		default:
 			return mpool.ErrAllocationAccountInvalid
 		}

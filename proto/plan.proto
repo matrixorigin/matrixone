@@ -1132,8 +1132,9 @@ message Node {
     MULTI_UPDATE = 54;
     POSTDML = 55;
     TABLE_CLONE = 56;
-    // Coordinator-local selector for bounded POST -> PRE -> FORCE Top-K candidates.
-    ADAPTIVE_TOP = 57;
+    // 57 was ADAPTIVE_TOP, the removed POST -> PRE -> FORCE Top-K selector.
+    reserved 57;
+    reserved "ADAPTIVE_TOP";
     // Coordinator-local scalar query-vector selection and its materialized readers.
     VECTOR_QUERY_TOP = 58;
     VECTOR_QUERY_SOURCE = 59;

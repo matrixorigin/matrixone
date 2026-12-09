@@ -261,10 +261,6 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeWithIncludeFilterIsOneSearch(t 
 	root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
 	require.NoError(t, err)
 
-	for _, node := range builder.qry.Nodes {
-		require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
-	}
-
 	tableFuncNode := findIvfTableFunctionNode(builder, root)
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tableFuncNode.NodeType)
@@ -907,8 +903,7 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 // An auto query runs one search: post without a filter; with a filter on INCLUDE columns,
 // iterative, deciding at run time from the counted entries; with another filter, from its
 // estimated selectivity: the exact sort at 1% or below, post at 80% or above, iterative
-// otherwise. No mode runs auto when enable_vector_auto_mode_by_default is on. No region
-// builds ADAPTIVE_TOP.
+// otherwise. No mode runs auto when enable_vector_auto_mode_by_default is on.
 func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -1013,9 +1008,6 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 
 			root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
 			require.NoError(t, err)
-			for _, node := range builder.qry.Nodes {
-				require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
-			}
 			search := findIvfTableFunctionNode(builder, root)
 			if tc.want == "force" {
 				require.Equal(t, projectID, root)

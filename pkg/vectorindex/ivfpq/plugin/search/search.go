@@ -92,6 +92,9 @@ func (Hooks) ExplainSettings(spec *plan.IndexSearchScan, detailed bool) ([]strin
 		if opts.FilterJSON != "" {
 			settings = append(settings, "Filter Predicates: "+opts.FilterJSON)
 		}
+		if opts.Iterative {
+			settings = append(settings, "Iterative: true")
+		}
 	}
 	filter, err := describeIndexFilter(spec, opts.FilterJSON)
 	if err != nil {

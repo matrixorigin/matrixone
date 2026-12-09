@@ -52,7 +52,7 @@ func (builder *QueryBuilder) vectorPreFilterReplaySafe(vecCtx *vectorSortContext
 	if vecCtx.hasMembership {
 		root = vecCtx.membershipNodeID
 	}
-	return builder.adaptiveVectorReplaySafe(root)
+	return builder.vectorReplaySafe(root)
 }
 
 // membershipJoinBuildable reports whether the membership join of vecCtx is a SEMI join

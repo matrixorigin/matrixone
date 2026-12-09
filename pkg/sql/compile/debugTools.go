@@ -27,7 +27,6 @@ import (
 
 var debugInstructionNames = map[vm.OpType]string{
 	vm.Top:                     "top",
-	vm.AdaptiveTop:             "adaptive top",
 	vm.VectorQuery:             "scalar vector query",
 	vm.MembershipCollect:       "membership collect",
 	vm.Limit:                   "limit",

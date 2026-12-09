@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	cagraplan "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/plan"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
+	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,7 +105,6 @@ func TestHnswAutoRunsIterativePre(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := hnswAutoPlanFixture(t, tc.sql)
-			require.Nil(t, findNodeOfType(query, plan.Node_ADAPTIVE_TOP))
 			require.Equal(t, 1, countHnswSearches(query, query.Steps[0]))
 			search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
 			opts, err := hnswplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
@@ -184,7 +184,12 @@ func cagraPlanFixture(t *testing.T, sql string) *plan.Query {
 // tables have roles.
 func cuvsPlanFixture(t *testing.T, algo string, roles []string, sql string) *plan.Query {
 	t.Helper()
-	ctx := newVectorJoinMockCtx(t)
+	return cuvsPlanFixtureCtx(t, newVectorJoinMockCtx(t), algo, roles, sql)
+}
+
+// cuvsPlanFixtureCtx is cuvsPlanFixture with the compiler context ctx.
+func cuvsPlanFixtureCtx(t *testing.T, ctx *customMockCompilerContext, algo string, roles []string, sql string) *plan.Query {
+	t.Helper()
 	table := newVectorJoinTableDef(false, true)
 	table.Name, table.TblId = "cagra_iter", 971
 	table.Cols[0].Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -273,15 +278,35 @@ func TestCagraFilterPushdownByMode(t *testing.T) {
 	}
 }
 
-func TestCuvsAutoBuildsAdaptiveTop(t *testing.T) {
+// cuvsAutoMockCtx is the vector mock with enable_vector_auto_mode_by_default on.
+func cuvsAutoMockCtx(t *testing.T) *customMockCompilerContext {
+	ctx := newVectorJoinMockCtx(t)
+	base := ctx.resolveVarFunc
+	ctx.resolveVarFunc = func(varName string, isSystem, isGlobal bool) (interface{}, error) {
+		if varName == "enable_vector_auto_mode_by_default" {
+			return int8(1), nil
+		}
+		return base(varName, isSystem, isGlobal)
+	}
+	return ctx
+}
+
+func TestCuvsAutoRunsIterative(t *testing.T) {
 	for _, tc := range []struct {
-		name, filter string
-		branches     int
+		name, filter, option      string
+		iterative, pre, overFetch bool
 	}{
-		{"include filter", " where category = 1", 3},
-		{"no include filter", " where note = 2", 3},
-		{"no filter", "", 2},
-		{"distance filter only", " where l2_distance(v,'[0,0]') < 1", 2},
+		{"auto, include filter", " where category = 1", "mode=auto", true, false, true},
+		{"auto, filter outside the search", " where note = 2", "mode=auto", true, true, false},
+		{"auto, no filter", "", "mode=auto", true, false, false},
+		{"auto, distance filter only", " where l2_distance(v,'[0,0]') < 1", "mode=auto", false, false, true},
+		{"default, include filter", " where category = 1", "", true, false, true},
+		{"default, filter outside the search", " where note = 2", "", true, true, false},
+		{"default, no filter", "", "", true, false, false},
+		{"explicit post", " where category = 1", "mode=post", false, false, true},
+		// a volatile filter cannot run in both PRE scans: auto runs one search that keeps the
+		// INCLUDE filter and over-fetches
+		{"auto, volatile filter", " where category = 1 and rand() < 2", "mode=auto", false, false, true},
 	} {
 		for _, idx := range []struct {
 			algo  string
@@ -291,11 +316,29 @@ func TestCuvsAutoBuildsAdaptiveTop(t *testing.T) {
 			{catalog.MoIndexIvfpqAlgo.ToString(), []string{catalog.Ivfpq_TblType_Metadata, catalog.Ivfpq_TblType_Storage}},
 		} {
 			t.Run(idx.algo+"/"+tc.name, func(t *testing.T) {
-				query := cuvsPlanFixture(t, idx.algo, idx.roles, "select id from cagra_iter"+tc.filter+
-					" order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'")
-				adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
-				require.NotNil(t, adaptive)
-				require.Len(t, adaptive.Children, tc.branches)
+				option := ""
+				if tc.option != "" {
+					option = " by rank with option '" + tc.option + "'"
+				}
+				query := cuvsPlanFixtureCtx(t, cuvsAutoMockCtx(t), idx.algo, idx.roles, "select id from cagra_iter"+tc.filter+
+					" order by l2_distance(v,'[0,0]') limit 2"+option)
+				require.Equal(t, 1, countHnswSearches(query, query.Steps[0]), "one index search, never force")
+				search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
+				require.NotNil(t, search)
+				require.Equal(t, tc.pre, findReachableSemiJoin(query, query.Steps[0]) != nil)
+				require.Equal(t, tc.overFetch, search.IndexSearchScan.PostFilterOverFetch)
+				if idx.algo == catalog.MoIndexCagraAlgo.ToString() {
+					opts, err := cagraplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+					require.NoError(t, err)
+					require.Equal(t, tc.iterative, opts.Iterative)
+					if strings.Contains(tc.filter, "category") && tc.option != "mode=post" {
+						require.NotEmpty(t, opts.FilterJSON, "the INCLUDE filter runs in the search")
+					}
+					return
+				}
+				opts, err := ivfpqplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
+				require.NoError(t, err)
+				require.Equal(t, tc.iterative, opts.Iterative)
 			})
 		}
 	}

@@ -37,9 +37,30 @@ type cuvsSearchScan struct {
 	pkType       plan.Type
 	// colRefCnt counts the column references of the query; nil when the caller has none.
 	colRefCnt map[[2]int32]int
+	// autoPost is set when auto resolved to one search (resolveCuvsAutoMode): the search
+	// keeps the INCLUDE filters and requests the post-filter candidate budget.
+	autoPost bool
 	// algoOptions returns the algo_options bytes carrying filterJSON and the
 	// iterative flag.
 	algoOptions func(filterJSON string, iterative bool) ([]byte, error)
+}
+
+// resolveCuvsAutoMode resolves mode=auto, and a query without a mode while
+// enable_vector_auto_mode_by_default is on, for a cagra or ivfpq search: iterative, with or
+// without a filter. A query vector from a provider row (which receives no membership) or a
+// filter the PRE scans cannot both evaluate runs one search instead, and autoPost is set.
+// auto never runs force: the index is maintained asynchronously, and only mode=force reads
+// the table (#29889).
+func (builder *QueryBuilder) resolveCuvsAutoMode(vecCtx *vectorSortContext) (autoPost bool) {
+	if !builder.ivfAutoRequested(vecCtx) {
+		return false
+	}
+	if vecCtx.providerNodeID >= 0 || !builder.vectorPreFilterReplaySafe(vecCtx) {
+		builder.setVectorRankMode(vecCtx, "post")
+		return true
+	}
+	builder.setVectorRankMode(vecCtx, "iterative")
+	return false
 }
 
 // applyCuvsIndexSearchScan rewrites the vector sort of vecCtx into
@@ -68,8 +89,8 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 		pkColName = scanNode.TableDef.Pkey.PkeyColName
 	}
 	// mode=post does not use INCLUDE columns: only primary-key predicates run in the
-	// search, as for ivfflat.
-	if vectorRankMode(vecCtx) == "post" {
+	// search, as for ivfflat. auto resolved to one search keeps them.
+	if vectorRankMode(vecCtx) == "post" && !s.autoPost {
 		includeCols = nil
 	}
 	predsJSON, peeled, residualFilters, err := buildFilterPredicateJSON(
@@ -91,8 +112,10 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 		// cannot run in both PRE scans: leave the query to the exact sort.
 		return nodeID, nil
 	}
-	// Under PRE every filter is in the search, so nothing over-fetches.
-	postFilterOverFetch := hasScanFilters && !usePreFilter
+	// Under PRE every filter is in the search, so nothing over-fetches. auto resolved to one
+	// search over-fetches without a filter too, so rows the join drops (rows deleted since
+	// the last index sync) are replaced.
+	postFilterOverFetch := (hasScanFilters || s.autoPost) && !usePreFilter
 	if predsJSON != "" {
 		logutil.Debugf("%s pushdown: peeled %d filter(s), %d residual, preds_json = %s",
 			s.algo, len(peeled), len(residualFilters), predsJSON)
@@ -218,7 +241,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			usePreFilter = false
 			searchNode.RuntimeFilterProbeList = nil
 			searchNode.Stats.ForceOneCN = false
-			searchNode.IndexSearchScan.PostFilterOverFetch = hasScanFilters
+			searchNode.IndexSearchScan.PostFilterOverFetch = hasScanFilters || s.autoPost
 			if iterative && hasFilterBesidesNotNull(scanNode, s.partPos) {
 				if searchNode.IndexSearchScan.AlgoOptions, err = s.algoOptions(predsJSON, false); err != nil {
 					return 0, err

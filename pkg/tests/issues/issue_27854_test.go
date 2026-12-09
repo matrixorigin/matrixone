@@ -79,7 +79,6 @@ func TestIssue27854RequiredVectorDomainStaysCoordinatorLocal(t *testing.T) {
 		t.Run("unmatched multi-key auto is terminal", func(t *testing.T) {
 			q := fmt.Sprintf("select id from (select id from filtered_t where id < 0 order by l2_distance(v,'%s'), id limit 10 by rank with option 'mode=auto') q", vec(0))
 			planText := strings.Join(querySingleStringColumn(t, ctx, db, "explain "+q), "\n")
-			require.NotContains(t, planText, "Adaptive Top")
 			require.Empty(t, queryInt64Rows(t, ctx, db, q))
 		})
 		t.Run("auto output boundary", func(t *testing.T) {

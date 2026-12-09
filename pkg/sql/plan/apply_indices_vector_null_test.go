@@ -167,7 +167,6 @@ func TestRankedAutoRejectsNullVectorsInPrePlan(t *testing.T) {
 		order by l2_distance(v,'[0,0]') limit 2`,
 	} {
 		query := nullVectorPlanWith(t, sql, false, map[string]any{"enable_vector_auto_mode_by_default": int8(1)})
-		require.Nil(t, findNodeOfType(query, plan.Node_ADAPTIVE_TOP))
 		require.NotNil(t, findReachableSemiJoin(query, query.Steps[0]), "iterative PRE")
 		// The row-fetch scan rejects NULL vectors; the PRE membership producer does not
 		// read the vector column.
@@ -213,7 +212,6 @@ func TestUnrankedVectorQueryNullVectors(t *testing.T) {
 func TestUnrankedImplicitAutoRejectsNullVectorsInExactBranch(t *testing.T) {
 	query := nullVectorPlanWith(t, `select id from vnull where category = 1
 		order by l2_distance(v,'[0,0]') limit 2`, true, map[string]any{"enable_vector_auto_mode_by_default": int8(1)})
-	require.Nil(t, findNodeOfType(query, plan.Node_ADAPTIVE_TOP))
 	require.NotNil(t, findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN))
 
 	exact := nullVectorPlanWith(t, `select id from vnull where category = 1

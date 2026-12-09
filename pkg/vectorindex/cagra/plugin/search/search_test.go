@@ -222,3 +222,15 @@ func TestNewSearchRejectsUnstorableQuery(t *testing.T) {
 	code, _ = moerr.GetMoErrCode(err)
 	require.Equal(t, moerr.ErrIndexVectorOutOfRange, code, "%v", err)
 }
+
+func TestExplainSettingsIterative(t *testing.T) {
+	opts, err := cagraplan.EncodeScanOptions(cagraplan.ScanOptions{Iterative: true})
+	require.NoError(t, err)
+	spec := &plan.IndexSearchScan{AlgoOptions: opts, Index: &plan.IndexDef{IndexAlgoParams: `{"op_type":"vector_l2_ops"}`}}
+	settings, err := Hooks{}.ExplainSettings(spec, true)
+	require.NoError(t, err)
+	require.Contains(t, settings, "Iterative: true")
+	settings, err = Hooks{}.ExplainSettings(spec, false)
+	require.NoError(t, err)
+	require.Empty(t, settings, "compact output keeps its text")
+}

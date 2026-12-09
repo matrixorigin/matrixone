@@ -81,7 +81,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 | `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
-| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `ADAPTIVE_TOP [post, pre, force]`, the next branch runs when the previous one is short |
+| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `iterative` with or without a filter, with no exact search over a small filter; with a query vector from a provider row or a filter the PRE scans cannot both evaluate, one index search with the post-filter candidate budget (2026-12-09) |
 | `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:
@@ -242,8 +242,15 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 - `iterative` (`ScanOptions.Iterative`): `cagra.IterativeSearch`
   (`pkg/vectorindex/cagra/iterative.go`) restarts with `itopk × 2` up to `max_itopk`, bounded by
   the indexed rows, until `LIMIT` rows qualify, or every member of a smaller membership.
-- `auto`: `ADAPTIVE_TOP [post, pre, force]`; the pre branch only when a filter reads an INCLUDE
-  column, since `pre` equals `post` otherwise.
+- `auto` (and a query without `BY RANK` while `enable_vector_auto_mode_by_default` is on):
+  `iterative`, with or without a filter (`resolveCuvsAutoMode`, `pkg/sql/plan/apply_indices_cuvs.go`).
+  INCLUDE-column and primary-key filters run in the search; any other filter builds the PRE
+  shape and reaches the search as membership. A query vector from a provider row (which receives
+  no membership) or a filter the PRE scans cannot both evaluate runs one index search with the
+  post-filter candidate budget, keeping the INCLUDE filters in the search. It never runs `force`:
+  the index is maintained asynchronously, and only `mode=force` reads the table (#29889). There
+  is no exact search over a small membership: a filter that leaves fewer qualifying rows than
+  the graph search finds within `max_itopk` returns a short page.
 - Ranking under a filter: a full page can miss nearer qualifying rows when the filter removes
   the rows between the query and them. On 1,000 rows on one line, `graph_degree` 8 and
   `id between 501 and 1000` from the origin, `pre` and `iterative` return 583, 617, 631, 647, 673
@@ -257,7 +264,15 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   lists cannot fill with rows the bitset excludes; the host post-filter
   (`apply_host_post_filter_locked`) replaces each of them with a sentinel whenever a filter is
   present, so a filter the probed lists do not hold returns no row instead of an error.
-- Knob mapping: `n_probes = nprobe`; `k` = the candidate budget.
+- Knob mapping: `n_probes = nprobe`; `k` = the candidate budget, at most the rows the probed
+  lists hold: the sum of the `n_probes` smallest lists (`ivf_probed_rows_lower_bound`,
+  `cgo/cuvs/index_base.hpp`; also the GPU ivf_flat index). Asked for more, cuVS returned slots that
+  are not neighbors: none at all after smaller searches, rows with valid-looking ids beyond one
+  list's rows with garbage distances, or duplicate ids on ivf_flat; the intermittent "vector
+  magnitude is too large" error was seen only on such searches (2026-12-09). The cap is computed
+  per search from its `n_probes`: a larger `nprobe`, and each `iterative` round, raises it. Being a
+  lower bound, it can return fewer rows than the probed lists hold; `post` may then be short,
+  `iterative` widens.
 - Filters: as cagra, membership included; the host post-filter also drops slots the
   membership excludes.
 - `iterative` (set as for cagra): `ivfpq.IterativeSearch` (`pkg/vectorindex/ivfpq/iterative.go`)
@@ -272,7 +287,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   declared without it, inline in `CREATE TABLE` or by `CREATE INDEX`, is refused
   (`TestInlineVectorIndexWithoutOptionsUsesParamsFromTree`, `TestIterativeSearchTerminates`,
   `vector_ivfpq_iterative_overflow.sql`).
-- `auto`: as cagra.
+- `auto`: as cagra: `iterative`, with no exact search over a small filter. The rounds double
+  `nprobe` up to `max_nprobe` (every list when unset), so a page is short only when an explicit
+  `max_nprobe < n_lists` is reached; the last round ranks by PQ distance.
 - Ranking: PQ distances (approximate) in every mode, including `n_probes = n_lists`; the index
   holds PQ codes only.
 
@@ -357,13 +374,13 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 | | post | pre | iterative | auto | force |
 |---|---|---|---|---|---|
 | hnsw | the filter rejects more candidates than the one search returned | the one search misses qualifying nearest rows | `max_itopk` reached first | never | never |
-| cagra | as hnsw | the one search misses qualifying rows | `max_itopk` reached | as hnsw | never |
-| ivfpq | as hnsw, over `nprobe` lists | the `nprobe` lists hold too few qualifying rows | `max_nprobe < n_lists` reached | as hnsw | never |
+| cagra | as hnsw | the one search misses qualifying rows | `max_itopk` reached | as `iterative` | never |
+| ivfpq | as hnsw, over `nprobe` lists | the `nprobe` lists hold too few qualifying rows | `max_nprobe < n_lists` reached | as `iterative`; never with `max_nprobe` unset | never |
 | ivfflat | as ivfpq | the `nprobe` lists hold too few qualifying rows, also when only a few rows pass a filter on INCLUDE columns and the primary key (it runs in the search; no exact membership set); never for 100 keys or fewer through membership | `max_nprobe < n_lists` reached, or the search split across readers; never for 100 keys or fewer | an explicit `max_nprobe < n_lists` reached by the index search it selects; never with `max_nprobe` unset | never |
 
-On cagra and ivfpq, `auto` runs `force` after a short `pre` (or a short `post` when it has
-no pre branch), and `force` is never short. ivfflat and hnsw `auto` run the one search they
-select; hnsw's `iterative` is short only when `max_itopk` is reached. Qualifying rows exclude rows whose vector is NULL (NULL vectors, above).
+`auto` runs the one search it selects on every index and never runs `force`; `force` is never
+short. hnsw's and cagra's `iterative` is short only when `max_itopk` is reached, ivfpq's only
+when an explicit `max_nprobe < n_lists` is. Qualifying rows exclude rows whose vector is NULL (NULL vectors, above).
 
 ## Architecture
 
@@ -440,15 +457,12 @@ which evaluates it once per row, as `auto` runs `force` for such a region.
 
 ### Auto
 
-`buildAdaptiveVectorTop` (`pkg/sql/plan/apply_indices_vector_auto.go`) copies the vector top-k
-region, annotates the copies `post`, `pre` and `force`, and asks the algorithm's plan rewrite for
-the post and pre branches. Each copy binds its index search under its own alias
-(`mo_<algo>_alias_N`, the smallest unused `N`). `ADAPTIVE_TOP` (`pkg/sql/colexec/adaptivetop`)
-runs the branches in order and returns the first full page, or the last branch's page. A region
-whose SELECT outputs more than one column, or that reads a volatile expression, a membership
-join or a provider row, or that the planner estimates at `LIMIT × 2` rows or fewer, runs `force`.
-`ADAPTIVE_TOP` needs a projection boundary over the top-k, which a bare top-k query has; an
-`auto` top-k inside an outer query (a derived table under an aggregate) runs `force`.
+`auto` resolves to one search plan per index when the plan is built: ivfflat
+(`apply_indices_ivfflat.go`), hnsw (`apply_indices_hnsw.go`), cagra and ivfpq
+(`resolveCuvsAutoMode`, `apply_indices_cuvs.go`). No plan holds more than one candidate search
+for a vector top-k, and none runs `force` at run time (2026-12-09: the `ADAPTIVE_TOP` node and its
+operator are removed). Each index search binds under its own alias (`mo_<algo>_alias_N`, the
+smallest unused `N`).
 
 ### Hybrid fulltext + vector
 
@@ -536,7 +550,8 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | Membership key sets in the cagra/ivfpq C++ mask | Accepted: the mask pass already visits every row for the predicates and deletes; the membership adds one probe per row whose predicates pass (a cbitmap bit test inline, a CRoaring or sorted64 `contains`), no allocation and no GPU code. |
 | Membership format for C/C++ consumers | cbitmap first, else the smaller estimate of CRoaring and a C sorted64, all in C memory and admitted before the build. A Go-owned sorted64 copied into C++ would double the memory, and CRoaring alone is about 90 B per key when every key has its own container (11x sorted64). Go consumers (ivfflat, fulltext) keep cbitmap or Go sorted64. |
 | ivfpq exact ranking (decode codes, or read raw vectors) | Rejected: decoded PQ codes are approximate; raw vectors need a table read inside the index path. |
-| Widening in `post` | Rejected: `ADAPTIVE_TOP` starts each compiled branch once; re-running means restarting a running scope tree, and unrolled rounds repeat the table join. `iterative` and `auto` fill a short `post` page. |
+| cagra and ivfpq exact search over a small filter (the mask's pass count before the search; cagra gathers the member rows of its device dataset, ivfpq probes every list) | Rejected (2026-12-09): `auto` runs `iterative` only; cagra may return a short page at `max_itopk` (decision log). |
+| Widening in `post` | Rejected: re-running a compiled search means restarting a running scope tree, and unrolled rounds repeat the table join. `iterative` and `auto` fill a short `post` page. |
 | pgvector's `max_scan_tuples` name | Rejected: `max_itopk` / `max_nprobe` match the per-round knobs of usearch and cuVS; `max_itopk` ≈ `max_scan_tuples` for the final round, `max_nprobe` = `ivfflat.max_probes`. |
 
 ## Claims
@@ -557,14 +572,14 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 10 | With the filter on an INCLUDE column, the issue fixture returns a full page in `pre` and `iterative` on cagra, and ids 501..510 in `iterative` on ivfpq where `pre` with `nprobe=1` returns none; with a filter outside the INCLUDE columns `pre` and `iterative` run it through membership and return the `force` rows. | `gpu_cases/vector/vector_filtered_search_gpu.sql` |
 | 11 | `iterative` (hnsw, ivfflat) and `pre` (hnsw) return zero rows for zero qualifying rows, all qualifying rows when fewer than `LIMIT` qualify, and the `force` rows when exactly or more than `LIMIT` qualify, with periodic, `IN`, combined and `NULL` filters, `OFFSET` and a prepared `LIMIT`. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 12 | Each short-page cell a fixture reaches: with `max_nprobe` below what the filter needs the `iterative` page is short on ivfflat and ivfpq, and with the cap raised it fills; ivfflat and ivfpq `pre` search one round and are short on the issue fixture; ivfflat `pre` with a filter on INCLUDE columns and the primary key that 10 rows pass is short where `iterative` fills; hnsw `iterative` fills at `max_itopk` = `LIMIT`. | `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`, `cases/vector/vector_filtered_search_hnsw.sql` |
-| 13 | A bare `auto` top-k on hnsw runs `iterative` PRE with a filter and one index search without one, never `ADAPTIVE_TOP` or `force`: it returns the qualifying nearest rows where every nearest row fails the filter, also with a prepared `LIMIT`, inside an outer query and with more than one output column; on cagra and ivfpq it builds `ADAPTIVE_TOP` and returns a full page where `post` is short. | `cases/vector/vector_filtered_search_hnsw.sql` (hnsw), `gpu_cases/vector/vector_filtered_search_gpu.sql` (cagra, ivfpq) |
+| 13 | A bare `auto` top-k on hnsw runs `iterative` PRE with a filter and one index search without one, never `ADAPTIVE_TOP` or `force`: it returns the qualifying nearest rows where every nearest row fails the filter, also with a prepared `LIMIT`, inside an outer query and with more than one output column; on cagra and ivfpq it runs `iterative` with and without a filter, never `force`, also as the default without `BY RANK`, and returns a full page where `post` is short. | `cases/vector/vector_filtered_search_hnsw.sql` (hnsw), `gpu_cases/vector/vector_filtered_search_gpu.sql`, `gpu_cases/vector/vector_cuvs_auto_iterative.sql` (cagra, ivfpq) |
 | 14 | A hybrid `MATCH` + vector top-k on hnsw uses the fulltext index and the vector index through the PRE shape and returns the rows of the table without a vector index; with a query vector from a provider row it keeps the exact sort. cagra and ivfpq use the PRE shape under `MATCH` and for a primary-key join with another table: cagra returns the rows of the table without a vector index, ivfpq a full page of matching rows ranked by PQ distance. | `cases/vector/vector_hybrid_fulltext.sql` (hnsw), `gpu_cases/vector/vector_hybrid_fulltext_gpu.sql` (cagra, ivfpq) |
 | 15 | ivfflat rounds scan each list once: a query vector that ties every centroid (a zero vector under cosine) returns no duplicate rows in `iterative`. | `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 16 | ivfflat `pre` and `iterative` build the membership key set from every filter: an INCLUDE-column filter narrows the keys as well as the index search. | `cases/vector/vector_filtered_search_ivfflat.sql` |
 | 17 | An ivfpq search whose filter on an INCLUDE column admits no row in the probed lists returns no row instead of an error, in the default mode, `pre` and `iterative`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/ivf_pq_test.cu` `FilterEmptyInProbedListsPadsWithSentinels` |
 | 18 | `EXPLAIN` shows the filter the cagra and ivfpq search applies as SQL (`Index Filter`). | `gpu_cases/vector/vector_filtered_search_gpu.sql` |
 | 19 | On a cagra index over more than 1024 rows where fewer than `LIMIT` rows qualify, `iterative` returns the qualifying rows; `itopk` or `max_itopk` above 1024 is an error as an SQL option and lowered to 1024 as a session variable. | `gpu_cases/vector/vector_cagra_itopk_limit.sql` |
-| 20 | On cagra and ivfpq a filter outside the INCLUDE columns in `pre` and `iterative` builds the PRE shape, whose producer scan also applies the INCLUDE filter, and the default mode does not; `iterative` fills the page with qualifying rows (the `force` rows, up to PQ ranking on ivfpq) and an `id IN (subquery)` membership join returns the `force` rows; the GPU mask ANDs a cbitmap, CRoaring or sorted64 membership with the predicates and deletes, also on a shard slice, and rejects other kinds and an index without `host_ids`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/filter_test.cu` `EvalFilterMembershipTest`, `cagra_test.cu` / `ivf_pq_test.cu` `FilteredSearchAppliesMembership`; `pkg/common/docfilter/cmembership_test.go` `TestNewForCPicksByEstimate`, `TestNewForCAdmissionDenied` |
+| 20 | On cagra and ivfpq a filter outside the INCLUDE columns in `pre` and `iterative` builds the PRE shape, whose producer scan also applies the INCLUDE filter, and the default mode does not; `iterative` fills the page with qualifying rows (the `force` rows, up to PQ ranking on ivfpq) and an `id IN (subquery)` membership join returns the `force` rows; the GPU mask ANDs a cbitmap, CRoaring, sorted64 or paged bitmap membership with the predicates and deletes, also on a shard slice, and rejects other kinds and an index without `host_ids`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/filter_test.cu` `EvalFilterMembershipTest`, `cagra_test.cu` / `ivf_pq_test.cu` `FilteredSearchAppliesMembership`; `pkg/common/docfilter/cmembership_test.go` `TestNewForCPicksByEstimate`, `TestNewForCAdmissionDenied` |
 | 21 | `pre` and `iterative` with a `nextval` filter return the `force` rows and advance the sequence once per row, on all four indexes. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/sql/plan/vector_pre_replay_test.go` `TestVectorPreVolatileFilterRunsOnce` |
 | 22 | `itopk` at the largest unsigned 64-bit value returns `LIMIT` rows on hnsw, ivfflat (INCLUDE columns) and ivfpq, in the default mode and `pre`; on cagra it is an error (above 1024). | `cases/vector/vector_filtered_search_knobs.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/vectorindex/ivfflat` `TestIvfSearchIncludeModeOversizedRoundLimit`, `TestSortAndLimitExactResultsOversizedLimit`, `TestScanEntriesOversizedLimitKeepsStorageTopK` |
 | 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL`, `GROUP BY` and a window function in the select list (whose values match the `v IS NOT NULL` query), and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
@@ -596,8 +611,6 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - One Go iterative search per algorithm on top of the regular search, including the GPU indexes;
   hnsw, cagra and ivfpq restart, ivfflat continues its cursor; cagra leaves `filtering_rate` on
   auto; ivfpq's end state is `n_probes = n_lists` with PQ ranking.
-- An `auto` region with more than one output column runs `force`, as before this design:
-  `ADAPTIVE_TOP` pins the same output positions in every branch.
 - With `gpu_mode` on, cagra and ivfpq never fall back to a CPU search.
 - A session knob is written only into a scan of an algorithm that uses it, so a fulltext search
   does not require `vectorscan.SearchKnobsProtocolVersion`.
@@ -618,14 +631,30 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   are fewer than `LIMIT × 2`. It
   no longer builds `ADAPTIVE_TOP` or scales `nprobe` by the selectivity.
   `enable_vector_auto_mode_by_default` is on by default, so a query without `BY RANK` on an
-  ivfflat index runs `auto`. hnsw follows on 2026-12-09; cagra and ivfpq keep `post` as the
-  default and `ADAPTIVE_TOP` for `auto` until their part of #34036.
+  ivfflat index runs `auto`. hnsw follows on 2026-12-09, cagra and ivfpq on 2026-12-09
+  (below).
 - 2026-12-08 (#34036): with a filter, ivfflat `auto` never runs `post`; `vector_auto_post_selectivity`
   is removed. With the filter selected once, the index search over the selection is faster than
   `post` at every selectivity measured (0.1% to 99% on 1M rows) and returns full pages.
   `pre` and `iterative` with filters only on INCLUDE columns and the primary key search the
   selection too. ivfflat `auto` may return a short page only at an explicit `max_nprobe` below
   the number of lists.
+- 2026-12-09 (#34036): cagra and ivfpq `auto`, and their default while
+  `enable_vector_auto_mode_by_default` is on, run `iterative` with and without a filter, as
+  ivfflat; hnsw keeps one index search without a filter. With no index building it, `ADAPTIVE_TOP` (plan node, `adaptivetop`
+  operator, the multi-region `force` rewrite) is removed; plan node number 57 and operator type
+  65 stay reserved.
+- 2026-12-09 (#34036): cagra and ivfpq `auto` have no exact search over a small filter; they
+  run `iterative` only. hnsw measures the member keys from its stored vectors and ivfflat
+  counts its entries, but on cagra and ivfpq a filter on INCLUDE columns or the primary key is
+  evaluated in C++, inside the cuVS mask build, so the Go policy has no count of the passing rows
+  before it chooses a round; only a membership has one. An exact search would need GPU code:
+  the mask's pass count returned before the search and, for cagra, the member rows gathered
+  from its device dataset (ivfpq keeps no raw vectors, so its exhaustive search, every list,
+  still ranks by PQ distance). Instead cagra widens `itopk` up to `max_itopk` (1024, at most the
+  indexed rows), and may return a short page: a filter whose qualifying rows the graph search
+  does not reach within that cap. ivfpq widens `nprobe` up to every list unless `max_nprobe`
+  caps it.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
