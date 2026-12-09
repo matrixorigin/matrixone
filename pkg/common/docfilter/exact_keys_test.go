@@ -139,6 +139,7 @@ func TestExactSerialFloatKeysPreserveStoredIdentity(t *testing.T) {
 				}
 				require.NoError(t, vector.AppendBytes(keys, packer.GetBuf(), false, mp))
 			}
+			require.NoError(t, vector.AppendBytes(keys, nil, true, mp), "NULL is not a malformed serial key")
 			data, err := keys.MarshalBinary()
 			require.NoError(t, err)
 			payload, err := keycodec.NewKeyPayload(ctx, [][]byte{data}, 0, nil)
@@ -157,6 +158,44 @@ func TestExactSerialFloatKeysPreserveStoredIdentity(t *testing.T) {
 				require.Zero(t, testing.AllocsPerRun(10, func() { f.Test(raw) }))
 			}
 			require.False(t, f.Test([]byte{0}), "wrong physical width")
+		})
+	}
+}
+
+// Measure the required PRE domain build, not just one tuple decode or a Top-K probe.
+func BenchmarkExactSerialFloatDomain(b *testing.B) {
+	for _, typ := range []types.T{types.T_float32, types.T_float64} {
+		b.Run(typ.String(), func(b *testing.B) {
+			ctx := context.Background()
+			mp := mpool.MustNewZero()
+			packed := types.T_varchar.ToType()
+			packed.Charset = types.CharsetBinary
+			v := vector.NewVec(packed, mp)
+			defer v.Free(mp)
+			var scratch [9]byte
+			p := types.NewPackerWithFixedBuffer(scratch[:])
+			for i := range keycodec.KeyChunkRows {
+				p.Reset()
+				if typ == types.T_float32 {
+					p.EncodeFloat32(float32(i))
+				} else {
+					p.EncodeFloat64(float64(i))
+				}
+				require.NoError(b, vector.AppendBytes(v, p.GetBuf(), false, mp))
+			}
+			data, err := v.MarshalBinary()
+			require.NoError(b, err)
+			keys, err := keycodec.NewKeyPayload(ctx, [][]byte{data}, 0, nil)
+			require.NoError(b, err)
+			defer keys.Release()
+			b.ReportAllocs()
+			for b.Loop() {
+				f, err := NewExactSerialFloatKeys(ctx, keys, typ, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				f.Free()
+			}
 		})
 	}
 }

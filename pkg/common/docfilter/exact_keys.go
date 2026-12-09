@@ -125,19 +125,7 @@ func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 	f.views = make([]vector.Vector, keys.ChunkCount())
 	runs := make([][]uint64, len(f.views))
 	compareRows := func(a, b uint64) int { return f.compare(f.value(a), f.value(b)) }
-	var packedWidth int
-	var packedTag byte
 	if serialFloatProbe != 0 {
-		// Determine the exact single-field layout from the existing serializer.
-		// A different tuple shape must not look like a valid membership set.
-		var buf [9]byte
-		p := types.NewPackerWithFixedBuffer(buf[:])
-		if serialFloatProbe == types.T_float32 {
-			p.EncodeFloat32(0)
-		} else {
-			p.EncodeFloat64(0)
-		}
-		packedWidth, packedTag = len(p.GetBuf()), p.GetBuf()[0]
 		compareRows = cmp.Compare[uint64]
 	}
 	part := 0
@@ -147,28 +135,40 @@ func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 			return err
 		}
 		run := make([]uint64, 0, v.Length())
-		for row := 0; row < v.Length(); row++ {
-			if v.IsNull(uint64(row)) {
-				continue
-			}
-			value := v.GetRawBytesAt(row)
-			if serialFloatProbe != 0 {
-				// Decode once on build, instead of allocating or comparing in the
-				// packed domain for every persisted/in-memory candidate probe.
-				if len(value) != packedWidth || value[0] != packedTag {
+		// KeyPayload admits only flat chunks. Select the representation once;
+		// still validate every non-NULL serial key, including trailing fields.
+		nulls := v.GetNulls()
+		// typeswitch:partial only serialized FLOAT/DOUBLE use raw-bit row identities.
+		switch serialFloatProbe {
+		case types.T_float32:
+			values, area := vector.MustVarlenaRawData(v)
+			for row := range values {
+				if nulls.Contains(uint64(row)) {
+					continue
+				}
+				bits, ok := types.UnpackSingleFloat32Bits(values[row].GetByteSlice(area))
+				if !ok {
 					return moerr.NewInvalidInputNoCtx("docfilter: malformed serialized float key")
 				}
-				x, _, err := types.UnpackNthElement(value, 0)
-				if err != nil {
-					return err
+				run = append(run, uint64(bits))
+			}
+		case types.T_float64:
+			values, area := vector.MustVarlenaRawData(v)
+			for row := range values {
+				if nulls.Contains(uint64(row)) {
+					continue
 				}
-				if serialFloatProbe == types.T_float32 {
-					run = append(run, uint64(math.Float32bits(x.(float32))))
-				} else {
-					run = append(run, math.Float64bits(x.(float64)))
+				bits, ok := types.UnpackSingleFloat64Bits(values[row].GetByteSlice(area))
+				if !ok {
+					return moerr.NewInvalidInputNoCtx("docfilter: malformed serialized float key")
 				}
-			} else if !f.notJoinable(value) {
-				run = append(run, uint64(part)<<13|uint64(row))
+				run = append(run, bits)
+			}
+		default:
+			for row := 0; row < v.Length(); row++ {
+				if !nulls.Contains(uint64(row)) && !f.notJoinable(v.GetRawBytesAt(row)) {
+					run = append(run, uint64(part)<<13|uint64(row))
+				}
 			}
 		}
 		slices.SortFunc(run, compareRows)
