@@ -299,7 +299,8 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   primary key, is applied while the probed lists are scanned, without a selection.
 - `auto`: one search; no `ADAPTIVE_TOP` is built:
   - no filter but `v IS NOT NULL` and distance ranges on the sort's distance function, which the
-    index search applies: `post`;
+    index search applies: `iterative`, whose first round is `post`'s and whose further rounds
+    run only while the page is short (2026-12-09);
   - filters only on INCLUDE columns and the primary key: `iterative`, deciding at run time. The
     first round selects the entries of the index version that pass the filters, reading the
     entries' INCLUDE and key columns, not their vectors. A count of 0 returns no rows. The
@@ -609,7 +610,8 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-07 (#34029): `post` is one index search on every index, IVF-Flat included: the
   IVF-Flat empty-page `force` fallback of explicit `post` with a filter on an INCLUDE column
   (#29204) is removed, so an empty `post` page is returned as is.
-- 2026-12-07 (#34036): ivfflat `auto` runs one search. No filter: `post`. Filters only on
+- 2026-12-07 (#34036): ivfflat `auto` runs one search. No filter: `post` (`iterative` since
+  2026-12-09, so a short first round widens). Filters only on
   INCLUDE columns and the primary key: `iterative`, which counts the entries that pass them and
   searches every list exactly when that reads no more blocks than the lists the first round
   chose. Other filters: `iterative`, or `force` when the table, or the rows estimated to pass,

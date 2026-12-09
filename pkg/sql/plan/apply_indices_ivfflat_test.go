@@ -785,7 +785,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 			userMode:                   "auto",
 			enablePrefilterByDefault:   false,
 			enableAutoModeByDefault:    false,
-			expectedMode:               "post",
+			expectedMode:               "pre",
 			expectedIsAutoMode:         true,
 			expectedShouldDisableIndex: false,
 		},
@@ -795,7 +795,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 			userMode:                   "",
 			enablePrefilterByDefault:   false,
 			enableAutoModeByDefault:    true,
-			expectedMode:               "post",
+			expectedMode:               "pre",
 			expectedIsAutoMode:         true,
 			expectedShouldDisableIndex: false,
 		},
@@ -905,7 +905,8 @@ func TestResolveVectorSearchMode_AutoModeTriggersForce(t *testing.T) {
 			assert.Equal(t, "force", mode)
 			assert.True(t, shouldDisableIndex)
 		} else {
-			assert.Equal(t, "post", mode)
+			// iterative: a pre search whose rounds widen while the page is short
+			assert.Equal(t, "pre", mode)
 			assert.False(t, shouldDisableIndex)
 		}
 	}

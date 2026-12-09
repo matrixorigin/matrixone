@@ -135,6 +135,10 @@ select group_concat(id order by id) as auto_ids from (select id from t_auto wher
 -- auto may return a short page only at an explicit max_nprobe below the number of lists; here
 -- step 1 counts the 129 members, so auto runs the exact search and the page is full
 select count(*) as auto_capped_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
+-- without a filter auto widens past a list that holds fewer rows than LIMIT; post does not
+select count(*) as unfiltered_post_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=post', 'nprobe=1') p;
+select count(*) as unfiltered_auto_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1') a;
+select count(*) as unfiltered_capped_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
 
 -- mode=include is an alias of mode=iterative
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
