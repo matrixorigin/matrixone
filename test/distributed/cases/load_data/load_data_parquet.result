@@ -597,7 +597,7 @@ col_all_null double
 );
 insert into pq_not_null_rollback values(-1, 0.0, 'seed', 0, null);
 load data infile {'filepath'='$resources/parquet/nullable_test.parquet', 'format'='parquet'} into table pq_not_null_rollback parallel 'true';
-constraint violation: cannot load NULL value into NOT NULL column
+Column 'col_nullable_with_null' cannot be null
 select count(*), min(id), max(id), sum(col_nullable_with_null) from pq_not_null_rollback;
 ➤ count(*)[-5,64,0]  ¦  min(id)[-5,64,0]  ¦  max(id)[-5,64,0]  ¦  sum(col_nullable_with_null)[8,54,0]  𝄀
 1  ¦  -1  ¦  -1  ¦  0.0
