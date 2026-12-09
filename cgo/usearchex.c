@@ -34,6 +34,7 @@ static int filtered_search_membership_cb(usearch_key_t key, void *data) {
             return mo_croaring_contains((void *)m->filter, (uint64_t)key) ? 1 : 0;
         case MO_MEMBERSHIP_CBITMAP:
         case MO_MEMBERSHIP_SORTED64:
+        case MO_MEMBERSHIP_PBITMAP:
             return mo_membership_exact_contains(m, (uint64_t)key) ? 1 : 0;
         default:
             // Unknown kind: fail CLOSED (exclude). Keeping the candidate here

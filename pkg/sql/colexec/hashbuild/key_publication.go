@@ -463,6 +463,29 @@ func (ctr *container) releaseJoinMembership() {
 	}
 }
 
+// membershipOnly reports whether the build keeps only the keys of a required
+// membership: its join probes only for key presence, and a required membership that
+// cannot be built fails the statement, so no hash map is built from the batches.
+func (hashBuild *HashBuild) membershipOnly() bool {
+	return hashBuild.MembershipProbe && hashBuild.RuntimeFilterSpec != nil &&
+		hashBuild.RuntimeFilterSpec.MustApply && hashBuild.ctr.membership.collecting
+}
+
+// emptyMembershipBuild ends a membership-only build without a membership: a build of
+// NULL keys only matches no probe key, so the join map is that of an empty build; a
+// required membership that failed returns its error.
+func (hashBuild *HashBuild) emptyMembershipBuild() error {
+	m := &hashBuild.ctr.membership
+	if m.typ != message.RuntimeFilter_DROP {
+		if m.err != nil {
+			return m.err
+		}
+		return moerr.NewInternalErrorNoCtx("required membership was not built")
+	}
+	hashBuild.ctr.hashmapBuilder.InputBatchRowCount = 0
+	return nil
+}
+
 // membershipReplacesHashMap shares the built exact membership with the join map, so
 // the hash map is not built, when the join probes only for key presence.
 func (hashBuild *HashBuild) membershipReplacesHashMap() bool {

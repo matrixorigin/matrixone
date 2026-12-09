@@ -125,14 +125,14 @@ func filteredSearch(
 }
 
 // byKeys reports whether an exact search iterates the keys of membership instead of
-// the nodes of the index: membership is a cbitmap, CRoaring or sorted64, the index
+// the nodes of the index: membership is a cbitmap, CRoaring, sorted64 or paged bitmap, the index
 // holds one vector per key and its scalar kind is one usearch_get reads.
 func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 	if membership.Handle == nil || conf.Multi {
 		return false
 	}
 	switch membership.Kind {
-	case docfilter.TagCbitmap, docfilter.TagCRoaring, docfilter.TagSorted64:
+	case docfilter.TagCbitmap, docfilter.TagCRoaring, docfilter.TagSorted64, docfilter.TagPagedBitmap:
 	default:
 		return false
 	}

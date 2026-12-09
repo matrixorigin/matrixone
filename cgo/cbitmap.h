@@ -135,6 +135,20 @@ int mo_pbitmap_or_into(const void *pb, void *f);
 // Writes the keys in ascending order into out (cap values); returns the number
 // written, or SIZE_MAX when cap is too small or allocation fails.
 size_t mo_pbitmap_keys(const void *pb, uint64_t *out, size_t cap);
+// Adds the keys, a page at a time in ascending order, to exactly one of a CRoaring
+// bitmap and a sorted64 payload of capacity keys; false on failure.
+bool mo_pbitmap_emit(const void *pb, void *croaring, uint64_t *sorted64, size_t capacity);
+// Read-only tests, safe from concurrent readers: one key, and the non-NULL keys of a
+// fixed-width column (result[i] = 1 when present, 0 when absent or NULL).
+bool mo_pbitmap_contains(const void *pb, uint64_t key);
+void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t elemsz,
+                           size_t nitem, const void *nullmap, size_t nullmaplen,
+                           void *result);
+// Calls fn on each key in ascending order until fn returns false.
+void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
+// [npages u64] then, in ascending page order, [idx u64][2^MO_PBITMAP_PAGE_BITS bits].
+uint8_t *mo_pbitmap_serialize(const void *pb, size_t *len);
+int mo_pbitmap_deserialize(const void *data, size_t len, void **out);
 
 #ifdef __cplusplus
 }

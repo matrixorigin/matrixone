@@ -20,6 +20,11 @@ package docfilter
 #include "../../../cgo/croaring.h"
 #include "../../../cgo/sorted64.h"
 #include "../../../cgo/membership.h"
+static void *mo_pbitmap_new(void) {
+  void *out = NULL;
+  if (mo_pbitmap_create(&out) != MO_CBITMAP_OK) return NULL;
+  return out;
+}
 static void *mo_cbitmap_create_keys(uint64_t base, uint64_t nbits) {
   void *out = NULL;
   if (mo_cbitmap_create(base, nbits, &out) != MO_CBITMAP_OK) return NULL;
@@ -59,6 +64,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -465,3 +471,327 @@ func (f *CSorted64Filter) taggedBytes() ([]byte, error) {
 	copy(data[1:], unsafe.Slice((*byte)(unsafe.Pointer(f.ptr)), n))
 	return data, nil
 }
+
+const pagedBitmapPageBytes = int64(1) << (C.MO_PBITMAP_PAGE_BITS - 3)
+
+// croaringPageOverheadBytes is a CRoaring container's bytes besides its keys.
+const croaringPageOverheadBytes = 96
+
+// PagedBitmap collects integer keys in 2^16-bit pages, allocated when a key first
+// falls in them, so the key range is not needed up front. Its pages are reserved with
+// admission as they are allocated, until Free.
+type PagedBitmap struct {
+	ptr       unsafe.Pointer
+	admission MemoryAdmission
+	charged   int64
+	releases  []func()
+}
+
+// NewPagedBitmap returns an empty paged bitmap.
+func NewPagedBitmap(admission MemoryAdmission) (*PagedBitmap, error) {
+	ptr := C.mo_pbitmap_new()
+	if ptr == nil {
+		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: allocation failed")
+	}
+	return &PagedBitmap{ptr: ptr, admission: admission}, nil
+}
+
+// Add adds the non-NULL keys of an integer vector. It reports sparse, keeping the
+// keys added before, when the pages would exceed 8 bytes per key added.
+func (p *PagedBitmap) Add(v *vector.Vector) (sparse bool, err error) {
+	if !SupportsBitset(*v.GetType()) {
+		return false, moerr.NewInvalidInputNoCtx("paged bitmap: needs integer keys")
+	}
+	data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
+	status := C.mo_pbitmap_add_fixed(p.ptr, data, length, width, nitem, nulls, nullLen)
+	if err := p.charge(); err != nil {
+		return false, err
+	}
+	switch status {
+	case C.MO_CBITMAP_OK:
+		return false, nil
+	case C.MO_PBITMAP_SPARSE:
+		return true, nil
+	default:
+		return false, moerr.NewInternalErrorNoCtxf("paged bitmap: add failed with status %d", int(status))
+	}
+}
+
+func (p *PagedBitmap) charge() error {
+	bytes := int64(C.mo_pbitmap_pages(p.ptr))*pagedBitmapPageBytes - p.charged
+	if bytes <= 0 {
+		return nil
+	}
+	release, err := acquireMemory(p.admission, bytes)
+	if err != nil {
+		return err
+	}
+	if release != nil {
+		p.releases = append(p.releases, release)
+	}
+	p.charged += bytes
+	return nil
+}
+
+// Count returns the number of keys.
+func (p *PagedBitmap) Count() uint64 {
+	return uint64(C.mo_pbitmap_count(p.ptr))
+}
+
+// Keys returns the keys in ascending order as a uint64 vector over C memory, reserved
+// with admission, and the function that frees it.
+func (p *PagedBitmap) Keys() (*vector.Vector, func(), error) {
+	n := p.Count()
+	if n == 0 {
+		return vector.NewVec(types.T_uint64.ToType(), nil), func() {}, nil
+	}
+	release, err := acquireMemory(p.admission, int64(n)*8)
+	if err != nil {
+		return nil, nil, err
+	}
+	buf := (*C.uint64_t)(C.malloc(C.size_t(n) * 8))
+	free := func() {
+		C.free(unsafe.Pointer(buf))
+		if release != nil {
+			release()
+		}
+	}
+	if buf == nil {
+		free()
+		return nil, nil, moerr.NewInternalErrorNoCtx("paged bitmap: key allocation failed")
+	}
+	if got := C.mo_pbitmap_keys(p.ptr, buf, C.size_t(n)); uint64(got) != n {
+		free()
+		return nil, nil, moerr.NewInternalErrorNoCtx("paged bitmap: key copy failed")
+	}
+	data := unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(n)*8)
+	return vector.NewVecWithData(types.T_uint64.ToType(), int(n), data, nil, nil), free, nil
+}
+
+// Build returns the exact membership of the keys and their number: a cbitmap when its
+// span bitmap is no larger than a sorted64 array; else the pages themselves when they
+// are no larger than a CRoaring bitmap or a sorted64 array; else the smaller of those,
+// filled from the pages in ascending order. A bitmap without keys returns a nil filter.
+func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (MembershipFilter, uint64, error) {
+	var lo, hi C.uint64_t
+	if !C.mo_pbitmap_range(p.ptr, &lo, &hi) {
+		return nil, 0, nil
+	}
+	count := p.Count()
+	base := uint64(0)
+	if CbitmapUseOffset {
+		base = uint64(lo) &^ 63
+	}
+	if bitCap := cbitmapBitCapForCount(count); bitCap != 0 && uint64(hi)-base < bitCap {
+		span := uint64(hi) - base + 1
+		release, err := acquireMemory(admission, int64(3*8+((span+63)/64)*8))
+		if err != nil {
+			return nil, 0, err
+		}
+		ptr := C.mo_cbitmap_create_keys(C.uint64_t(base), C.uint64_t(span))
+		if ptr == nil {
+			if release != nil {
+				release()
+			}
+			return nil, 0, moerr.NewInternalErrorNoCtx("cbitmap: allocation failed")
+		}
+		filter := newCbitmapFilter(ptr, release)
+		if status := C.mo_pbitmap_or_into(p.ptr, ptr); status != C.MO_CBITMAP_OK {
+			filter.Free()
+			return nil, 0, moerr.NewInternalErrorNoCtxf("paged bitmap: or failed with status %d", int(status))
+		}
+		return filter, count, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	rng := integerRange{min: uint64(lo), max: uint64(hi), count: count}
+	roaringBytes, roaringOK := croaringBuildUpperBound(rng)
+	sortedBytes, sortedOK := csorted64BuildUpperBound(count)
+	if !sortedOK {
+		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: membership size overflow")
+	}
+	// A CRoaring bitmap holds about 2 bytes per key (array containers) or a page-sized
+	// bitmap container per dense page; keep the pages when they are no larger.
+	roaringActual := min(int64(count)*2, p.charged) + int64(C.mo_pbitmap_pages(p.ptr))*croaringPageOverheadBytes
+	if pages := p.charged; pages <= sortedBytes && pages <= roaringActual {
+		return p.membership(), count, nil
+	}
+	if roaringOK && roaringBytes < sortedBytes {
+		release, err := acquireMemory(admission, roaringBytes)
+		if err != nil {
+			return nil, 0, err
+		}
+		ptr := C.mo_croaring_create()
+		if ptr == nil {
+			if release != nil {
+				release()
+			}
+			return nil, 0, moerr.NewInternalErrorNoCtx("croaring: allocation failed")
+		}
+		filter := newCRoaringFilter(ptr, release)
+		if !C.mo_pbitmap_emit(p.ptr, ptr, nil, 0) {
+			filter.Free()
+			return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: croaring add failed")
+		}
+		C.mo_croaring_run_optimize(ptr)
+		return filter, count, nil
+	}
+	release, err := acquireMemory(admission, sortedBytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	ptr := C.mo_sorted64_create(C.size_t(count))
+	if ptr == nil {
+		if release != nil {
+			release()
+		}
+		return nil, 0, moerr.NewInternalErrorNoCtx("sorted64: allocation failed")
+	}
+	filter := newCSorted64Filter(ptr, release)
+	if !C.mo_pbitmap_emit(p.ptr, nil, ptr, C.size_t(count)) {
+		filter.Free()
+		return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: sorted64 add failed")
+	}
+	C.mo_sorted64_finalize(ptr)
+	return filter, count, nil
+}
+
+// membership hands the pages, and their reservation, to an exact membership; p is
+// then empty.
+func (p *PagedBitmap) membership() *CPagedBitmapFilter {
+	releases := p.releases
+	f := newCPagedBitmapFilter(p.ptr, func() {
+		for _, release := range releases {
+			release()
+		}
+	})
+	p.ptr, p.releases, p.charged = nil, nil, 0
+	return f
+}
+
+// Free releases the pages and their reservation.
+func (p *PagedBitmap) Free() {
+	if p == nil || p.ptr == nil {
+		return
+	}
+	C.mo_pbitmap_free(p.ptr)
+	p.ptr = nil
+	for _, release := range p.releases {
+		release()
+	}
+	p.releases, p.charged = nil, 0
+}
+
+// TagPagedBitmap marks a paged bitmap payload; it matches MO_MEMBERSHIP_PBITMAP.
+const TagPagedBitmap byte = 5
+
+// CPagedBitmapFilter is a paged bitmap used as an exact membership in C memory, for
+// a key span too wide for a cbitmap. It is refcounted like CbitmapFilter; the pages and
+// their admission are released by the last Free.
+type CPagedBitmapFilter struct {
+	ptr           unsafe.Pointer
+	refcnt        refs.Count
+	memoryRelease func()
+}
+
+func newCPagedBitmapFilter(ptr unsafe.Pointer, release func()) *CPagedBitmapFilter {
+	f := &CPagedBitmapFilter{ptr: ptr, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f
+}
+
+// Test reports whether the raw fixed bytes of a single key are present.
+func (f *CPagedBitmapFilter) Test(data []byte) bool {
+	if f == nil || f.ptr == nil {
+		return false
+	}
+	return bool(C.mo_pbitmap_contains(f.ptr, C.uint64_t(rawIntToUint64(data))))
+}
+
+// TestVector tests every row of an integer key vector in one cgo call.
+func (f *CPagedBitmapFilter) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
+	if f == nil || f.ptr == nil {
+		return nil
+	}
+	length := v.Length()
+	res := make([]uint8, length)
+	if length == 0 {
+		return res
+	}
+	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
+	if data != nil {
+		C.mo_pbitmap_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
+	}
+	finalizeVecResults(v, res, cb)
+	return res
+}
+
+// Valid reports whether the filter is usable.
+func (f *CPagedBitmapFilter) Valid() bool { return f != nil && f.ptr != nil }
+
+// Share returns f with one more reference.
+func (f *CPagedBitmapFilter) Share() MembershipFilter {
+	f.refcnt.Add(1)
+	return f
+}
+
+// Free drops one reference; the pages are released when the last is freed.
+func (f *CPagedBitmapFilter) Free() {
+	if f != nil && f.ptr != nil && f.refcnt.TryRelease() {
+		C.mo_pbitmap_free(f.ptr)
+		f.ptr = nil
+		if f.memoryRelease != nil {
+			f.memoryRelease()
+			f.memoryRelease = nil
+		}
+	}
+}
+
+// Exact is true: a paged bitmap has no false positives.
+func (f *CPagedBitmapFilter) Exact() bool { return true }
+
+// CHandle returns the paged bitmap handle for the cgo search bridge.
+func (f *CPagedBitmapFilter) CHandle() unsafe.Pointer { return f.ptr }
+
+// CKind reports the paged bitmap tag.
+func (f *CPagedBitmapFilter) CKind() byte { return TagPagedBitmap }
+
+// taggedBytes returns the tag, then the serialized pages.
+func (f *CPagedBitmapFilter) taggedBytes() ([]byte, error) {
+	if f == nil || f.ptr == nil {
+		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
+	}
+	var n C.size_t
+	buf := C.mo_pbitmap_serialize(f.ptr, &n)
+	if buf == nil {
+		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: serialize failed")
+	}
+	defer C.free(unsafe.Pointer(buf))
+	data := make([]byte, 1+int(n))
+	data[0] = TagPagedBitmap
+	copy(data[1:], unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(n)))
+	return data, nil
+}
+
+// NewCPagedBitmapFilter rebuilds a paged bitmap from its serialized pages.
+func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
+	if len(payload) == 0 {
+		return nil, moerr.NewInvalidInputNoCtx("paged bitmap: empty payload")
+	}
+	var ptr unsafe.Pointer
+	if status := C.mo_pbitmap_deserialize(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.MO_CBITMAP_OK {
+		return nil, moerr.NewInvalidInputNoCtxf("paged bitmap: invalid payload (status %d)", int(status))
+	}
+	return newCPagedBitmapFilter(ptr, nil), nil
+}
+
+// pagedBitmapLoadBytes is the C memory a payload rebuilds: its pages and the page table.
+func pagedBitmapLoadBytes(payload []byte) (int64, bool) {
+	if uint64(len(payload)) > uint64(math.MaxInt64/2) {
+		return 0, false
+	}
+	return int64(len(payload)) * 2, true
+}
+
+var _ CFilter = (*CPagedBitmapFilter)(nil)

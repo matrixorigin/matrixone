@@ -302,3 +302,79 @@ func TestPagedBitmap(t *testing.T) {
 	require.Zero(t, count)
 	empty.Free()
 }
+
+func TestPagedBitmapMembership(t *testing.T) {
+	mp := mpool.MustNewZero()
+	var keys []int64
+	for i := int64(0); i < 10000; i++ {
+		keys = append(keys, 60000+i, 1<<40+i)
+	}
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+	admission := &recordingMemoryAdmission{grant: true}
+	p, err := NewPagedBitmap(admission)
+	require.NoError(t, err)
+	sparse, err := p.Add(v)
+	require.NoError(t, err)
+	require.False(t, sparse)
+	f, count, err := p.Build(context.Background(), admission)
+	require.NoError(t, err)
+	p.Free()
+	require.IsType(t, &CPagedBitmapFilter{}, f)
+	require.EqualValues(t, len(keys), count)
+
+	present := map[int64]bool{}
+	for _, k := range keys {
+		present[k] = true
+	}
+	probe := append([]int64{0, 59999, 65535, 65536, 69999, 70000, 1<<40 - 1, 1<<40 + 9999, 1<<40 + 10000, -1}, keys[:100]...)
+	for _, k := range probe {
+		require.Equal(t, present[k], f.Test(types.EncodeFixed(k)), k)
+	}
+	pv := vector.NewVec(types.T_int64.ToType(), mp)
+	defer pv.Free(mp)
+	require.NoError(t, vector.AppendFixedList(pv, probe, nil, mp))
+	pv.GetNulls().Add(2)
+	got := f.TestVector(pv, nil)
+	for i, k := range probe {
+		require.Equal(t, present[k] && i != 2, got[i] == 1, k)
+	}
+
+	n, err := ExactKeyCount(f)
+	require.NoError(t, err)
+	require.EqualValues(t, len(keys), n)
+	all, err := CExactMembershipKeys(f)
+	require.NoError(t, err)
+	require.Len(t, all, len(keys))
+	require.True(t, slices.IsSorted(all))
+	m, err := CExactMembershipOf(f)
+	require.NoError(t, err)
+	require.Equal(t, TagPagedBitmap, m.Kind)
+
+	data, err := MarshalWithMemoryAdmission(f, nil)
+	require.NoError(t, err)
+	require.Equal(t, TagPagedBitmap, data[0])
+	g, err := New(data)
+	require.NoError(t, err)
+	for _, k := range probe {
+		require.Equal(t, present[k], g.Test(types.EncodeFixed(k)), k)
+	}
+	g.Free()
+	_, err = New(data[:len(data)-8])
+	require.Error(t, err)
+	dup := append(append([]byte{}, data...), data[9:]...)
+	dup[1] = 3
+	_, err = New(dup)
+	require.Error(t, err)
+
+	share := TryShare(f)
+	require.NotNil(t, share)
+	released := len(admission.released)
+	f.Free()
+	require.True(t, share.Test(types.EncodeFixed(keys[0])))
+	require.Len(t, admission.released, released, "a share keeps the pages reserved")
+	share.Free()
+	require.Greater(t, len(admission.released), released)
+	require.Nil(t, TryShare(f))
+}

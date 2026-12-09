@@ -15,6 +15,7 @@
 package usearchex
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"math/rand"
@@ -68,6 +69,24 @@ func buildMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.Memb
 	}
 	f, err := docfilter.NewForC(v, nil)
 	require.NoError(t, err)
+	return f
+}
+
+// buildPagedMembership builds the paged bitmap membership of keys, as the hash build
+// does for a key span too wide for a cbitmap.
+func buildPagedMembership(t *testing.T, mp *mpool.MPool, keys []int64) docfilter.MembershipFilter {
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+	p, err := docfilter.NewPagedBitmap(nil)
+	require.NoError(t, err)
+	defer p.Free()
+	sparse, err := p.Add(v)
+	require.NoError(t, err)
+	require.False(t, sparse)
+	f, _, err := p.Build(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, docfilter.TagPagedBitmap, f.(docfilter.CFilter).CKind())
 	return f
 }
 
@@ -392,11 +411,16 @@ func TestExactSearchByKeysMatchesScan(t *testing.T) {
 	for j := int64(0); j < 2000; j++ {
 		roaringKeys = append(roaringKeys, 1<<20+j*100)
 	}
+	paged := stride(0, count*3+100, 2)
+	for j := int64(0); j < 10000; j++ {
+		paged = append(paged, 1<<40+j)
+	}
 	memberships := []struct {
 		name string
 		keys []int64
 		kind byte
 	}{
+		{"paged bitmap", paged, docfilter.TagPagedBitmap},
 		{"cbitmap", stride(0, count*3+100, 2), docfilter.TagCbitmap},
 		{"croaring", roaringKeys, docfilter.TagCRoaring},
 		{"sorted64", []int64{-1, 0, 3, 30, 33, 597 * 3, 1 << 40, 2 << 40}, docfilter.TagSorted64},
@@ -425,7 +449,12 @@ func TestExactSearchByKeysMatchesScan(t *testing.T) {
 				require.NoError(t, index.AddUnsafe(usearch.Key(30), unsafe.Pointer(&readded[0])))
 
 				for _, ms := range memberships {
-					f := buildMembership(t, mp, ms.keys)
+					var f docfilter.MembershipFilter
+					if ms.kind == docfilter.TagPagedBitmap {
+						f = buildPagedMembership(t, mp, ms.keys)
+					} else {
+						f = buildMembership(t, mp, ms.keys)
+					}
 					cm, err := docfilter.CExactMembershipOf(f)
 					require.NoError(t, err)
 					if ms.kind != 0 {

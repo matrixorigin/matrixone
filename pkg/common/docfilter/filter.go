@@ -115,6 +115,8 @@ func CMembershipOf(f MembershipFilter) (CMembership, error) {
 		cf = t
 	case *CSorted64Filter:
 		cf = t
+	case *CPagedBitmapFilter:
+		cf = t
 	case *cbloomFilter:
 		cf = t
 	default:
@@ -190,7 +192,7 @@ func NewWithMemoryAdmission(
 	}
 	tag, payload := data[0], data[1:]
 	switch tag {
-	case TagCbitmap, TagCRoaring, TagSorted64, TagBloom:
+	case TagCbitmap, TagCRoaring, TagSorted64, TagBloom, TagPagedBitmap:
 	default:
 		return nil, moerr.NewInternalErrorNoCtx("docfilter: unknown filter tag")
 	}
@@ -227,6 +229,14 @@ func NewWithMemoryAdmission(
 		return f, nil
 	case TagSorted64:
 		f, err := NewSorted64Filter(payload)
+		if err != nil {
+			return nil, err
+		}
+		f.memoryRelease = release
+		owned = true
+		return f, nil
+	case TagPagedBitmap:
+		f, err := NewCPagedBitmapFilter(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -356,6 +366,11 @@ func TryShare(f MembershipFilter) MembershipFilter {
 			return t
 		}
 		return nil
+	case *CPagedBitmapFilter:
+		if t.refcnt.TryRetain() {
+			return t
+		}
+		return nil
 	}
 	if !f.Valid() {
 		return nil
@@ -372,6 +387,8 @@ func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) (
 	case *CRoaringFilter:
 		return t.taggedBytes()
 	case *CSorted64Filter:
+		return t.taggedBytes()
+	case *CPagedBitmapFilter:
 		return t.taggedBytes()
 	case *cbloomFilter:
 		if !t.Valid() {

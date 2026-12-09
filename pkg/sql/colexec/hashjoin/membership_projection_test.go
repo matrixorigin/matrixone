@@ -374,7 +374,7 @@ func BenchmarkHashJoinMembershipProjection(b *testing.B) {
 
 func TestHashJoinMembershipReplacesHashMap(t *testing.T) {
 	typ := types.T_int32.ToType()
-	run := func(t *testing.T, membershipProbe bool) []int32 {
+	run := func(t *testing.T, membershipProbe bool, buildValues []int32, buildNulls ...uint64) []int32 {
 		tc := newTestCase(t, []types.Type{typ}, []colexec.ResultPos{{Rel: 0, Pos: 0}},
 			[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
 		tc.arg.JoinType = plan.Node_SEMI
@@ -388,7 +388,10 @@ func TestHashJoinMembershipReplacesHashMap(t *testing.T) {
 		}
 		probe := makeInt32Batch(tc.proc, values)
 		probe.Vecs[0].GetNulls().Add(3)
-		build := makeInt32Batch(tc.proc, []int32{1, 2, 5})
+		build := makeInt32Batch(tc.proc, buildValues)
+		for _, row := range buildNulls {
+			build.Vecs[0].GetNulls().Add(row)
+		}
 		t.Cleanup(func() {
 			tc.arg.Reset(tc.proc, false, nil)
 			tc.barg.Reset(tc.proc, false, nil)
@@ -416,16 +419,20 @@ func TestHashJoinMembershipReplacesHashMap(t *testing.T) {
 			if res.Batch == nil {
 				break
 			}
-			require.Equal(t, membershipProbe, tc.arg.ctr.mp.Membership() != nil)
-			require.Equal(t, membershipProbe, tc.arg.ctr.mp.Size() == 0)
+			if len(buildNulls) < len(buildValues) {
+				require.Equal(t, membershipProbe, tc.arg.ctr.mp.Membership() != nil)
+				require.Equal(t, membershipProbe, tc.arg.ctr.mp.Size() == 0)
+			}
 			got = append(got, vector.MustFixedColNoTypeCheck[int32](res.Batch.Vecs[0])...)
 		}
 		return got
 	}
-	want := run(t, false)
+	want := run(t, false, []int32{1, 2, 5})
 	require.NotEmpty(t, want)
 	for _, v := range want {
 		require.Contains(t, []int32{1, 2, 5}, v)
 	}
-	require.Equal(t, want, run(t, true))
+	require.Equal(t, want, run(t, true, []int32{1, 2, 5}))
+	// Only NULL build keys: the membership is empty and nothing matches.
+	require.Empty(t, run(t, true, []int32{1, 2}, 0, 1))
 }

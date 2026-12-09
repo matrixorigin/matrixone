@@ -518,6 +518,9 @@ func (hashBuild *HashBuild) build(
 		if err := hashBuild.collectMembershipKeys(result.Batch); err != nil {
 			return err
 		}
+		if hashBuild.membershipOnly() {
+			continue
+		}
 		// If in spill mode, append this batch to dormant named bucket files.
 		if spillMode {
 			if err := spillDirect(result.Batch); err != nil {
@@ -587,9 +590,19 @@ func (hashBuild *HashBuild) build(
 	// is built.
 	hashBuild.completeLocalDomain(false)
 	hashBuild.buildMembershipFromKeys(proc)
+	replaced := hashBuild.membershipReplacesHashMap()
+	if !replaced && hashBuild.membershipOnly() {
+		if err := hashBuild.emptyMembershipBuild(); err != nil {
+			return err
+		}
+		replaced = true
+	}
+	if replaced {
+		analyzer.GetOpStats().AddExtraStat("HashBuildMembershipProbe", 1)
+	}
 
 	// If we never entered spill mode, build the hashmap
-	if !spillMode && hashBuild.NeedHashMap && !hashBuild.membershipReplacesHashMap() {
+	if !spillMode && hashBuild.NeedHashMap && !replaced {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
 		}

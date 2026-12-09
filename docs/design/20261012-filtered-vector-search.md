@@ -410,6 +410,17 @@ non-integer key set; the set is as large as the hash table and slow to test). Th
 readers keep their pushed top-K with a bloom membership too: the rows they return are the
 leading rows of the exact answer, and a page can be short (2026-12-09 decision).
 
+The exact integer set is collected from every input batch of the hash build, before the
+batch is retained, into a paged bitmap: 2^16-bit pages allocated when a key first falls in
+them, reserved with memory admission. When the pages would exceed 8 bytes per key added, the
+keys are kept as key vectors instead. At the end the set is a cbitmap when its span bitmap is
+no larger than a sorted key array, else the pages themselves when they are no larger than a
+CRoaring bitmap or a sorted array, else the smaller of those. A left SEMI join that probes only
+for key presence (one equality, the same key type on both sides; the PRE membership join) tests
+probe keys against that exact set: the hash build then builds no hash map, and with a required
+membership keeps no build batches either (`HashBuildMembershipProbe` in the hash build's
+operator stats). Without an exact set it builds the hash map as before.
+
 The PRE shape evaluates the scan's filters twice, in the membership producer and on the
 row-fetch scan, and the membership join in both. When either reads a sequence function or a
 volatile expression (`nextval`, `rand()`, ...), every index leaves the query to the exact sort,

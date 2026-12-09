@@ -204,6 +204,8 @@ func reconstructAllocationBytes(tag byte, payload []byte) (int64, bool) {
 		return int64(len(payload)) * 2, true
 	case TagCRoaring:
 		return croaringLoadBytes(payload)
+	case TagPagedBitmap:
+		return pagedBitmapLoadBytes(payload)
 	default:
 		return 0, false
 	}

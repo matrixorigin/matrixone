@@ -36,6 +36,7 @@ extern "C" {
 #define MO_MEMBERSHIP_CROARING 2  // roaring64 bitmap handle (exact)
 #define MO_MEMBERSHIP_CBITMAP  3  // dense cbitmap handle (exact)
 #define MO_MEMBERSHIP_SORTED64 4  // [count][sorted uint64] payload (exact)
+#define MO_MEMBERSHIP_PBITMAP  5  // paged bitmap handle (exact)
 
 // A membership: the C handle of a docfilter.MembershipFilter and its kind. A NULL
 // filter is no membership.
@@ -45,10 +46,10 @@ typedef struct mo_membership_t {
 } mo_membership_t;
 
 // mo_membership_is_exact_kind reports whether kind is one mo_membership_exact_contains
-// tests: cbitmap, CRoaring or sorted64.
+// tests: cbitmap, CRoaring, sorted64 or a paged bitmap.
 static inline bool mo_membership_is_exact_kind(int kind) {
     return kind == MO_MEMBERSHIP_CBITMAP || kind == MO_MEMBERSHIP_CROARING ||
-           kind == MO_MEMBERSHIP_SORTED64;
+           kind == MO_MEMBERSHIP_SORTED64 || kind == MO_MEMBERSHIP_PBITMAP;
 }
 
 // mo_membership_exact_contains tests key against a cbitmap, CRoaring or sorted64
@@ -59,6 +60,8 @@ static inline bool mo_membership_exact_contains(const mo_membership_t *m, uint64
         return mo_cbitmap_contain(m->filter, key);
     case MO_MEMBERSHIP_CROARING:
         return mo_croaring_contains((void *)m->filter, key);
+    case MO_MEMBERSHIP_PBITMAP:
+        return mo_pbitmap_contains(m->filter, key);
     default:
         return mo_sorted64_contains(m->filter, key);
     }
@@ -83,12 +86,15 @@ static inline bool mo_membership_foreach_key(const mo_membership_t *m,
     case MO_MEMBERSHIP_SORTED64:
         mo_sorted64_foreach(m->filter, fn, state);
         return true;
+    case MO_MEMBERSHIP_PBITMAP:
+        mo_pbitmap_foreach(m->filter, fn, state);
+        return true;
     default:
         return false;
     }
 }
 
-// mo_membership_count returns the number of keys of a cbitmap, CRoaring or sorted64
+// mo_membership_count returns the number of keys of a cbitmap, CRoaring, sorted64 or paged bitmap
 // membership, or UINT64_MAX for a NULL filter or another kind.
 static inline uint64_t mo_membership_count(const mo_membership_t *m) {
     if (!m || !m->filter) {
@@ -105,6 +111,8 @@ static inline uint64_t mo_membership_count(const mo_membership_t *m) {
     }
     case MO_MEMBERSHIP_CROARING:
         return mo_croaring_cardinality((void *)m->filter);
+    case MO_MEMBERSHIP_PBITMAP:
+        return mo_pbitmap_count(m->filter);
     case MO_MEMBERSHIP_SORTED64: {
         uint64_t n;
         memcpy(&n, m->filter, sizeof(n));
