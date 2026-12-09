@@ -4595,6 +4595,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	builder.deduplicateRangeScalarKeys()
 	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
@@ -4637,6 +4638,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			builder.countColRefs(rootID, colRefCnt)
 			rootID, _ = builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
 		}
+		builder.collapseBoundedDerivedCount(rootID, i)
 		builder.removeUnobservedCountSorts(rootID)
 		if err = builder.distributeTextDomainInQuery(); err != nil {
 			return nil, err
@@ -12126,6 +12128,12 @@ func (builder *QueryBuilder) appendAggNode(
 	if ctx.bindingRecurQueryBlock() {
 		err = moerr.NewInternalError(builder.GetContext(), "not support aggregate function recursive cte")
 		return
+	}
+
+	// Check the original aggregate argument before COUNT(non_null_column)
+	// can be lowered to STARCOUNT. The proof applies to the whole HAVING.
+	if !rollupFilter && isAlwaysTrueGroupedCountHaving(ctx, boundHavingList) {
+		boundHavingList = nil
 	}
 
 	groupBy := ctx.groups
