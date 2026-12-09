@@ -46,7 +46,7 @@ SELECT ts FROM legacy_ts WHERE id = 2;
 2024-01-02 03:04:05.123456000
 SET explicit_defaults_for_timestamp = ON;
 EXECUTE ts_update USING @p;
-constraint violation: Column 'ts' cannot be null
+Column 'ts' cannot be null
 SET explicit_defaults_for_timestamp = OFF;
 EXECUTE ts_update USING @p;
 SELECT ts FROM legacy_ts WHERE id = 2;
