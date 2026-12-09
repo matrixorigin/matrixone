@@ -9913,6 +9913,16 @@ func (builder *QueryBuilder) bindWhere(
 	}
 	var expr *plan.Expr
 	for _, cond := range whereList {
+		if len(whereList) == 1 {
+			if witness, ok := builder.boundedScalarCountTruth(nodeID, cond); ok {
+				nodeID, expr, err = builder.insertMarkJoin(nodeID, witness, []*plan.Expr{newSubqueryBoolConst(true)}, nil, false, ctx)
+				if err != nil {
+					return
+				}
+				boundFilterList = append(boundFilterList, expr)
+				continue
+			}
+		}
 		// Each split conjunct can run before its siblings have filtered the
 		// outer rows. A replayed local CTE must not depend on that filtering.
 		if nodeID, expr, err = builder.flattenFilterSubqueriesGuarded(nodeID, cond, ctx, len(whereList) > 1); err != nil {

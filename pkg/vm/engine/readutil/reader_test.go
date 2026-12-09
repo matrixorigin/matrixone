@@ -571,7 +571,7 @@ func TestReaderSetIndexParamDoesNotPreallocateDistHeap(t *testing.T) {
 	require.Equal(t, plan.BoundType_INCLUSIVE, r.orderByLimit.UpperBoundType)
 	// The L2 upper bound (2) is widened to the next float32 before squaring so the squared-domain
 	// gate stays a superset of the float32 distance a row is gated on (#29040), not just 1 f64 ULP.
-	require.Equal(t, squareL2BoundOutward(2, math.Inf(1)), r.orderByLimit.UpperBound)
+	require.Equal(t, objectio.SquareL2BoundOutward(2, math.Inf(1)), r.orderByLimit.UpperBound)
 	require.Zero(t, len(r.orderByLimit.DistHeap))
 	require.Zero(t, cap(r.orderByLimit.DistHeap))
 }
@@ -583,7 +583,7 @@ func TestReaderSetIndexParamDoesNotPreallocateDistHeap(t *testing.T) {
 // is false) even though `>= 0` must include it.
 func TestReaderSetIndexParamL2LowerBoundZeroBecomesUnbounded(t *testing.T) {
 	// The hazard the fix guards against: 0 widened+squared is strictly positive.
-	require.Positive(t, squareL2BoundOutward(0, math.Inf(-1)),
+	require.Positive(t, objectio.SquareL2BoundOutward(0, math.Inf(-1)),
 		"squaring a 0 bound widened toward -Inf is positive, which would exclude an exact-zero distance")
 
 	r := &reader{}
@@ -1018,7 +1018,7 @@ func TestReaderSetIndexParamL2sqBoundWidenedToFloat32(t *testing.T) {
 	r.SetIndexParam(param)
 	require.NotNil(t, r.orderByLimit)
 
-	require.Equal(t, f32BoundOutward(bound, math.Inf(1)), r.orderByLimit.UpperBound)
+	require.Equal(t, objectio.F32BoundOutward(bound, math.Inf(1)), r.orderByLimit.UpperBound)
 	require.GreaterOrEqual(t, r.orderByLimit.UpperBound, raw,
 		"the gate must keep a row whose exposed float32 score satisfies the predicate")
 	// and it is NOT squared: squaring would have widened a bound of 1 to ~1, but a bound of 0.5
