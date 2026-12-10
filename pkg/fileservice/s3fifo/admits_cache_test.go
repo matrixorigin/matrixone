@@ -85,12 +85,12 @@ func TestAdmitsFastPathSkipsEvictorLockWhenVictimUnchanged(t *testing.T) {
 	}()
 	select {
 	case admitted := <-done:
+		c.evictor.Unlock()
 		require.False(t, admitted)
 	case <-time.After(5 * time.Second):
 		c.evictor.Unlock()
 		t.Fatal("Admits blocked on evictor while cached victim was valid")
 	}
-	c.evictor.Unlock()
 
 	// Hitting the cached victim increments its freq, invalidating the fast path
 	// so the next Admits promotes it and selects a new victim under evictor.
