@@ -330,35 +330,89 @@ func perCNLocalRuntimeFilterTopologyError(
 	return nil
 }
 
-func disableOptionalRuntimeFilter(tag int32, topology runtimeFilterTopology) {
-	// Optional filters may be disabled only as a pair before pipelines start.
-	// Preserve the logical plan for reuse, but prevent physical initialization
-	// from restoring a consumer whose publisher is no longer present.
-	for _, consumer := range topology.consumers[tag] {
-		if consumer == nil || consumer.DataSource == nil {
+// Broadcast placement can gather a join on the coordinator while its table
+// scans remain distributed (for example, when the build reads a materialized
+// CTE). The logical filter then has no publisher on some scan CNs. A scan
+// waits for its tag before opening readers, and messages are current-CN only.
+// Remove just those optional scan waits; colocated filters and join execution
+// remain unchanged. Index, dedup and required filters have separate contracts.
+func pruneUnreachableOptionalScanRuntimeFilters(qry *plan.Query, roots []*Scope) {
+	if qry == nil {
+		return
+	}
+	scanTags := make(map[int32]bool)
+	for _, node := range qry.Nodes {
+		if node == nil || node.NodeType != plan.Node_TABLE_SCAN {
 			continue
 		}
-		specs := consumer.DataSource.RuntimeFilterSpecs
+		for _, spec := range node.RuntimeFilterProbeList {
+			if spec != nil && spec.Tag > 0 {
+				scanTags[spec.Tag] = scanTags[spec.Tag] || spec.MustApply
+			}
+		}
+	}
+	if len(scanTags) == 0 {
+		return
+	}
+	var tags []int32
+	for _, node := range qry.Nodes {
+		if node == nil || node.NodeType != plan.Node_JOIN ||
+			node.JoinType == plan.Node_INDEX || node.JoinType == plan.Node_DEDUP {
+			continue
+		}
+		for _, spec := range node.RuntimeFilterBuildList {
+			if spec != nil && !spec.MustApply {
+				if required, ok := scanTags[spec.Tag]; ok && !required {
+					tags = append(tags, spec.Tag)
+				}
+			}
+		}
+	}
+	topology := collectRuntimeFilterTopology(roots, tags)
+	for _, tag := range tags {
+		for _, consumer := range topology.consumers[tag] {
+			reachable := false
+			for _, producer := range topology.producers[tag] {
+				if sameRuntimeFilterExecutionNode(consumer.NodeInfo, producer.NodeInfo) {
+					reachable = true
+					break
+				}
+			}
+			if !reachable {
+				removeRuntimeFilterScanConsumer(consumer, tag)
+			}
+		}
+	}
+}
+
+func removeRuntimeFilterScanConsumer(consumer *Scope, tag int32) {
+	if consumer == nil || consumer.DataSource == nil {
+		return
+	}
+	withoutTag := func(specs []*plan.RuntimeFilterSpec) []*plan.RuntimeFilterSpec {
 		kept := make([]*plan.RuntimeFilterSpec, 0, len(specs))
 		for _, spec := range specs {
 			if spec == nil || spec.Tag != tag {
 				kept = append(kept, spec)
 			}
 		}
-		consumer.DataSource.RuntimeFilterSpecs = kept
-		if node := consumer.DataSource.node; node != nil {
-			// Datasource initialization, scan clones and remote serialization
-			// read this node again. Keep a per-source copy so they cannot
-			// resurrect the disabled consumer, without mutating a reusable plan.
-			private := *node
-			private.RuntimeFilterProbeList = make([]*plan.RuntimeFilterSpec, 0, len(node.RuntimeFilterProbeList))
-			for _, spec := range node.RuntimeFilterProbeList {
-				if spec == nil || spec.Tag != tag {
-					private.RuntimeFilterProbeList = append(private.RuntimeFilterProbeList, spec)
-				}
-			}
-			consumer.DataSource.node = &private
-		}
+		return kept
+	}
+	consumer.DataSource.RuntimeFilterSpecs = withoutTag(consumer.DataSource.RuntimeFilterSpecs)
+	if node := consumer.DataSource.node; node != nil {
+		// Datasource initialization, scan clones and remote serialization
+		// read this node again. Keep a per-source copy so they cannot
+		// resurrect the disabled consumer, without mutating a reusable plan.
+		private := *node
+		private.RuntimeFilterProbeList = withoutTag(node.RuntimeFilterProbeList)
+		consumer.DataSource.node = &private
+	}
+}
+
+func disableOptionalRuntimeFilter(tag int32, topology runtimeFilterTopology) {
+	// The publisher can be disabled only after removing every scan consumer.
+	for _, consumer := range topology.consumers[tag] {
+		removeRuntimeFilterScanConsumer(consumer, tag)
 	}
 
 	seen := make(map[*Scope]struct{})

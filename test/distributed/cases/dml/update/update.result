@@ -230,7 +230,7 @@ select * from t1;
 100  ¦  200  𝄀
 101  ¦  201
 update t1 set a=null;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select * from t1;
 ➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
 1  ¦  1  𝄀
@@ -238,7 +238,7 @@ select * from t1;
 100  ¦  200  𝄀
 101  ¦  201
 update t1 set b=null;
-constraint violation: Column 'b' cannot be null
+Column 'b' cannot be null
 select * from t1;
 ➤ a[4,32,0]  ¦  b[4,32,0]  𝄀
 1  ¦  1  𝄀
@@ -267,12 +267,12 @@ drop table if exists t1;
 create table t1(a int, b int, primary key(a));
 insert into t1 values(1, 1);
 update t1 set a = null;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table if exists t1;
 create table t1(a int, b int, primary key(a, b));
 insert into t1 values(1, 1);
 update t1 set a = null;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table if exists t1;
 create table t1(a int, b int, primary key(a, b));
 insert into t1 values(1, 2);
