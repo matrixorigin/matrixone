@@ -602,6 +602,18 @@ func TestIssue31816Review6018431168Regressions(t *testing.T) {
 				"the direct route stays magnitude after a failed saved-body call")
 		})
 
+		t.Run("starlark_call_argument_context", func(t *testing.T) {
+			execOK(t, "drop procedure if exists p_starlark_arg")
+			execOK(t, "create procedure p_starlark_arg(in x decimal(6,4), out result varchar(20)) language 'starlark' $$out_result = x$$")
+			for _, expr := range []string{"cast(X'41' as decimal(6,4))", "cast(b'1000001' as decimal(6,4))"} {
+				execOK(t, "call p_starlark_arg("+expr+", @result)")
+				require.Equal(t, valueOf(t, "direct", "select "+expr), valueOf(t, "starlark output", "select @result"))
+			}
+			_, err := conn.ExecContext(rootCtx, "call p_starlark_arg(cast(X'41' as decimal(4,4)), @result)")
+			require.ErrorContains(t, err, "20301")
+			require.Equal(t, "65.0000", valueOf(t, "after failing argument", "select cast(X'41' as decimal(6,4))"))
+		})
+
 		t.Run("compound_saved_body_cond_and_set", func(t *testing.T) {
 			// The compound saved body routes its DECLARE default, its SET arms
 			// and its reparsed IF condition through the procedure

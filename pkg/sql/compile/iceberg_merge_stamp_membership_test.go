@@ -341,3 +341,42 @@ func TestIcebergMergeStatementSharedCTEWireOwnership(t *testing.T) {
 	sink.SourceStep = append(sink.SourceStep, step)
 	require.ErrorContains(t, decoded.ValidateCorrelation(), "shared CTE source closure")
 }
+
+func TestIcebergMergeRecursiveSharedCTEWireOwnership(t *testing.T) {
+	sql := "with recursive r(n) as (select 1 union all select n+1 from r where n<2), flags as (select rand() as v from r) " +
+		"merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(select 1 from flags where v<1) then update set d=s.d"
+	q, err := buildStampProbe(t, sql)
+	require.NoError(t, err)
+	require.NoError(t, q.ValidateCorrelation())
+	wire, err := proto.Marshal(q)
+	require.NoError(t, err)
+	decoded := new(plan.Query)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.NoError(t, decoded.ValidateCorrelation())
+	sharedStep := int32(-1)
+	var scan *plan.Node
+	for step := range decoded.Steps {
+		if decoded.IsStatementSharedCTEStep(int32(step)) {
+			require.Equal(t, int32(-1), sharedStep)
+			sharedStep = int32(step)
+		}
+	}
+	require.GreaterOrEqual(t, sharedStep, int32(0))
+	for _, n := range decoded.Nodes {
+		if n.NodeType == plan.Node_RECURSIVE_SCAN {
+			scan = n
+			break
+		}
+	}
+	require.NotNil(t, scan)
+	require.Len(t, scan.SourceStep, 1)
+	frontier := scan.SourceStep[0]
+	require.Equal(t, uint32(0), decoded.Correlation.StepOwners[frontier])
+	require.True(t, decoded.Nodes[decoded.Steps[frontier]].RecursiveSink)
+	// Reject a cross-publication recursive scan rather than just ignoring
+	// all recursive feedback edges in the statement closure.
+	scan.SourceStep[0] = sharedStep
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
+	scan.SourceStep[0] = frontier
+	require.NoError(t, decoded.ValidateCorrelation())
+}

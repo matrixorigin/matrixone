@@ -336,6 +336,16 @@ func (s *Source) ReaderMP() *mpool.MPool {
 	return s.mp
 }
 
+// HasRecord reports whether Next can read the requested logical record
+// without waiting for the producer. One producer batch can publish multiple
+// spilled records, so callers must not count Append calls as reader positions.
+func (s *Source) HasRecord(position int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return position >= 0 && (position < len(s.batches) ||
+		position >= s.spillStartPosition && position < s.spillStartPosition+s.spillBatchCount)
+}
+
 func (s *Source) Next(ctx context.Context, readerID, position int) (bat *batch.Batch, end bool, err error) {
 	if s == nil {
 		return nil, true, moerr.NewInternalErrorNoCtx("nil materialized sink source")

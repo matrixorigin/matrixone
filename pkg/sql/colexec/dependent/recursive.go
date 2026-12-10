@@ -183,7 +183,7 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 				s.frontier.close()
 				s.frontier = nil
 			}
-			if s.next == nil || s.next.count == 0 {
+			if s.next == nil || !s.next.source.HasRecord(0) {
 				s.done = true
 				break
 			}

@@ -341,6 +341,7 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 	// new reader snapshot without any global hook.
 	cfRound := 1
 	cfEven := false
+	cfNull := false
 	var cfReadErr error
 
 	compileMergeWithHook := func(sql, mode string, hook func(*plan.Query)) (*dependent.Template, *radixAssignmentWarningSink, *cfProbe) {
@@ -384,9 +385,9 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 									key *= 2
 								}
 								if typ.Oid == types.T_int32 {
-									err = vector.AppendFixed(b.Vecs[i], int32(key), false, dependentFixtureMP(child, allocation))
+									err = vector.AppendFixed(b.Vecs[i], int32(key), cfNull && row == 1, dependentFixtureMP(child, allocation))
 								} else {
-									err = vector.AppendFixed(b.Vecs[i], key, false, dependentFixtureMP(child, allocation))
+									err = vector.AppendFixed(b.Vecs[i], key, cfNull && row == 1, dependentFixtureMP(child, allocation))
 								}
 							case "v":
 								// A test-local round-controlled value: a
@@ -1582,6 +1583,99 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 		require.Zero(t, probe.opens)
 		require.Zero(t, probe.closes)
 	})
+	t.Run("guarded_when_null_predicate_first_demand", func(t *testing.T) {
+		const prefix = "merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const suffix = " then insert (id,d) values (s.id,s.d)"
+		for _, null := range []bool{false, true} {
+			cfNull = null
+			defer func() { cfNull = false }()
+			coord, codes, err, probe := runStatement(prefix+"when not matched and exists (select 1 from cf_scalar where k is null)"+suffix, "STRICT_TRANS_TABLES", true)
+			require.NoError(t, err)
+			require.Empty(t, codes)
+			require.Len(t, coord.rows, 4)
+			action := icebergapi.DMLMergeActionNoop
+			if null {
+				action = icebergapi.DMLMergeActionInsert
+			}
+			for _, row := range coord.rows {
+				require.Equal(t, action, row.action)
+			}
+			require.Equal(t, 1, probe.opens)
+			require.Equal(t, 1, probe.closes)
+		}
+		coord, codes, err, probe := runStatement(prefix+"when not matched and exists (select 1 from cf_scalar where k is not null)"+suffix, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists (select 1 from cf_scalar where k is null) then update set d=s.d when not matched"+suffix, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+	})
+	t.Run("guarded_when_recursive_statement_cte", func(t *testing.T) {
+		const exact = "with recursive r(n) as (select 1 union all select n+1 from r where n<2), flags as (select rand() as v from r) merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists (select 1 from flags where v<1) then update set id=s.id"
+		coord, codes, err, _ := runStatement(exact, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.NotEmpty(t, coord.rows)
+		// Force the recursive member to provide the decisive row; both WHEN
+		// occurrences and all outer rows share the statement-owned producer.
+		const recursive = "with recursive r(n) as (select 1 union all select n+1 from r where n<2), flags as (select n,rand() as v from r) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const insert = " then insert (id,d) values(s.id,s.d)"
+		for _, predicate := range []string{"n=2 and v<1", "n=3 and v<1"} {
+			coord, codes, err, _ := runStatement(recursive+"when not matched and exists(select 1 from flags where "+predicate+")"+insert, "STRICT_TRANS_TABLES", true)
+			require.NoError(t, err)
+			require.Empty(t, codes)
+			require.Len(t, coord.rows, 4)
+			action := icebergapi.DMLMergeActionNoop
+			if strings.HasPrefix(predicate, "n=2") {
+				action = icebergapi.DMLMergeActionInsert
+			}
+			for _, row := range coord.rows {
+				require.Equal(t, action, row.action)
+			}
+		}
+		// Anchor opens distinguish the statement-owned producer from a
+		// per-row execution, even when the decisive row is recursive.
+		anchor := strings.Replace(recursive, "select 1 union all", "select k from cf_scalar where k=1 union all", 1)
+		shared := anchor +
+			"when not matched and exists(select 1 from flags where n=2 and v<0.5) then insert (id,d) values(s.id,cast(10 as decimal(10,2))) " +
+			"when not matched and exists(select 1 from flags where n=2 and v>=0.5) then insert (id,d) values(s.id,cast(20 as decimal(10,2)))"
+		coord, codes, err, probe := runStatement(shared, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		first := coord.rows[0].d
+		require.Contains(t, []types.Decimal64{1000, 2000}, first)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+			require.Equal(t, first, row.d)
+		}
+		coord, codes, err, probe = runStatement(anchor+"when matched and exists(select 1 from flags where n=2) then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+		cfReadErr = errors.New("forced recursive shared anchor read failure")
+		defer func() { cfReadErr = nil }()
+		coord, _, err, probe = runStatement(shared, "STRICT_TRANS_TABLES", true)
+		require.ErrorContains(t, err, "forced recursive shared anchor read failure")
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		require.Zero(t, coord.commits)
+		require.Equal(t, 1, coord.aborts)
+	})
+
 	t.Run("guarded_when_shared_statement_cte", func(t *testing.T) {
 		// Exact reviewer shape: a RAND CTE read by a matched guarded EXISTS.
 		exact := "with flags as (select rand() as v) merge into gold_orders t using dim_orders s on t.id=s.id " +

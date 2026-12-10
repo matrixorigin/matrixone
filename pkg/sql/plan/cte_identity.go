@@ -278,6 +278,8 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 				// by the statement itself. Keep its once-run producer in
 				// region zero; dependent calls read independent cursors on
 				// that producer instead of rebinding or re-evaluating it.
+				// Recursive dependencies may keep their private rounds
+				// behind this nonrecursive publication boundary.
 				if statementOwner != nil && round == nil && !bound.output.isCorrelated &&
 					ref.declarationCtx != nil && ref.declarationCtx.queryBlockOwner == statementOwner &&
 					builder.qry.StatementSharedCTEClosure(id) {
