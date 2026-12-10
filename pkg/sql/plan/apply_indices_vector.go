@@ -746,18 +746,24 @@ func filterListHasConstEqualityOnCols(filters []*plan.Expr, tableDef *plan.Table
 
 func filterListHasConstEqualityOnCol(filters []*plan.Expr, tag int32, colPos int32) bool {
 	for _, filter := range filters {
-		fn := filter.GetF()
-		if fn == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
-			continue
-		}
-		if exprIsCol(fn.Args[0], tag, colPos) && isRuntimeConstExpr(fn.Args[1]) {
-			return true
-		}
-		if exprIsCol(fn.Args[1], tag, colPos) && isRuntimeConstExpr(fn.Args[0]) {
+		if pos, ok := constEqualityFilterColumn(filter, tag); ok && pos == colPos {
 			return true
 		}
 	}
 	return false
+}
+
+func constEqualityFilterColumn(filter *plan.Expr, tag int32) (int32, bool) {
+	fn := filter.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "=" || len(fn.Args) != 2 {
+		return 0, false
+	}
+	for side, arg := range fn.Args {
+		if col := arg.GetCol(); col != nil && col.RelPos == tag && isRuntimeConstExpr(fn.Args[1-side]) {
+			return col.ColPos, true
+		}
+	}
+	return 0, false
 }
 
 func filterListHasIsNotNullOnCol(filters []*plan.Expr, tag int32, colPos int32) bool {
