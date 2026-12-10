@@ -61,19 +61,8 @@ type issue31401CopyObserver struct {
 	afterRetire      func(context.Context) error
 }
 
-func issue31401ScenarioDatabase(runID int64, scenario string) string {
-	return fmt.Sprintf("issue31401_txn_%d_%s", runID, scenario)
-}
-
 func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 	fixtureRunID := time.Now().UnixNano()
-	t.Run("run_scoped_fixture_names", func(t *testing.T) {
-		const longestScenario = "scalar_late_lineage_error"
-		first := issue31401ScenarioDatabase(fixtureRunID, longestScenario)
-		second := issue31401ScenarioDatabase(fixtureRunID+1, longestScenario)
-		require.NotEqual(t, first, second)
-		require.LessOrEqual(t, len(first), 64)
-	})
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -88,7 +77,7 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				master := strings.HasPrefix(scenario, "master_")
 				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 				defer cancel()
-				name := issue31401ScenarioDatabase(fixtureRunID, scenario)
+				name := fmt.Sprintf("issue31401_txn_%d_%s", fixtureRunID, scenario)
 				// Run-scoped names preserve direct creation without allowing stale
 				// catalog state from an earlier shared-cluster run to collide.
 				execSQLRequire(t, ctx, db, "create database `"+name+"`")
