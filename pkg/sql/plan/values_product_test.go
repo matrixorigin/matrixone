@@ -168,6 +168,39 @@ func TestSingletonLiteralValuesProductRewriteConsumers(t *testing.T) {
 	require.Equal(t, root, secondRoot)
 }
 
+func TestSingletonLiteralValuesProductPreservesPartitionTopNWithTies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		function string
+		withTies bool
+	}{
+		{name: "rank retains peers", function: "rank", withTies: true},
+		{name: "row number remains bounded", function: "row_number", withTies: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := fmt.Sprintf(`select o_custkey, o_orderkey, v, rn from (
+				select o_custkey, o_orderkey, s.v,
+				       %s() over (partition by o_custkey order by o_orderkey) as rn
+				from orders cross join (values row(7)) as s(v)
+			) ranked where rn <= 1`, tc.function)
+			result, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			nodes := reachableLiteralValuesNodes(result.GetQuery())
+			var partition *plan.Node
+			for _, node := range nodes {
+				require.NotEqual(t, plan.Node_JOIN, node.NodeType, result.GetQuery().String())
+				require.NotEqual(t, plan.Node_VALUE_SCAN, node.NodeType, result.GetQuery().String())
+				if node.NodeType == plan.Node_PARTITION && node.Limit != nil {
+					partition = node
+				}
+			}
+			require.NotNil(t, partition, result.GetQuery().String())
+			require.Equal(t, tc.withTies, partition.PartitionTopNWithTies)
+			require.Equal(t, uint64(1), partition.Limit.GetLit().GetU64Val())
+		})
+	}
+}
+
 func TestSingletonLiteralValuesProductRewriteFailsClosed(t *testing.T) {
 	upperJoin := func(joinType plan.Node_JoinType) func(*plan.Query) {
 		return func(query *plan.Query) {
