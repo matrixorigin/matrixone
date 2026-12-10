@@ -246,7 +246,9 @@ size_t usearchex_exact_search_by_keys(
     mo_membership_t m;
     m.filter = filter;
     m.kind = filter_kind;
-    mo_membership_foreach_key(&m, exact_keys_visit, &s);
+    if (!mo_membership_foreach_key(&m, exact_keys_visit, &s) && !*error) {
+        *error = "exact search by keys: out of memory";
+    }
     free(vector);
     if (*error) {
         return 0;

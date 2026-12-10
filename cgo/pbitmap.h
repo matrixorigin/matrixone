@@ -97,8 +97,9 @@ bool mo_pbitmap_contains(const void *pb, uint64_t key);
 void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t elemsz,
                            size_t nitem, const void *nullmap, size_t nullmaplen,
                            void *result);
-// Calls fn on each key in ascending order until fn returns false.
-void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
+// Calls fn on each key in ascending order until fn returns false; MO_PBITMAP_OOM when
+// allocation fails before any key.
+int mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
 // [npages u64][nflat u64], then per page in ascending order [idx u64][kind u64: 1 for
 // offsets, 2 for a bitmap; offset count << 8] and its sorted 16-bit offsets padded to 8
 // bytes or its bitmap words, then the nflat flat keys in ascending order, none in a page.

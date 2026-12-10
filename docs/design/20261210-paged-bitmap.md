@@ -108,7 +108,7 @@ than a sorted key array (a dense set), else the paged bitmap itself.
 - Every non-NULL key added is in the set exactly once after `finalize`, whatever the order,
   duplicates or thresholds; `count`, `range`, `keys` and `contains` agree.
 - No key is both a flat key and in a page with storage after a merge.
-- A set never holds more than its byte budget (below).
+- A set never holds more than its byte budget (below), a merge's temporary buffers included.
 - A finalized set is read-only.
 
 ## Memory admission
