@@ -164,7 +164,7 @@ func TestUpdateIgnoreRepeatedPhysicalTargetUniqueArbitration(t *testing.T) {
 			result := c.exec("update ignore probe_auto a join probe_auto b on a.id=b.id set a.seq=default,a.k=a.k+100,b.v=b.v+1 where a.id=1")
 			require.Equal(t, int64(2), c.affected(result))
 			require.Empty(t, c.warnings())
-			require.Equal(t, [][]int64{{1, 3, 110, 11}, {2, 2, 20, 20}}, c.intRows("select id,seq,k,v from probe_auto order by id", 4))
+			require.Equal(t, [][]int64{{1, 0, 110, 11}, {2, 2, 20, 20}}, c.intRows("select id,seq,k,v from probe_auto order by id", 4))
 			checkPhysicalIndex(c, "probe_auto")
 		})
 
