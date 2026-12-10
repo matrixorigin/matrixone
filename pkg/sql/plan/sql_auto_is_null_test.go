@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -35,8 +36,17 @@ import (
 // delegates every other variable back to the stock mock behavior.
 func newSqlAutoIsNullTestContext(t *testing.T, value interface{}, resolveErr error) *MockCompilerContext {
 	t.Helper()
-	base := NewMockCompilerContext(false, newPlanTestProcess(t))
-	cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+	base := NewMockCompilerContext(false)
+	cc := NewMockCompilerContext(false)
+	cc.objects["auto_t"] = &ObjectRef{Obj: 88960, ObjName: "auto_t", SchemaName: cc.DefaultDatabase()}
+	cc.tables["auto_t"] = &TableDef{
+		TblId: 88960, Name: "auto_t",
+		Cols: []*ColDef{
+			{Name: "seq", OriginName: "seq", Typ: Type{Id: int32(types.T_int32), AutoIncr: true, NotNullable: true}, Primary: true},
+			{Name: "val", OriginName: "val", Typ: Type{Id: int32(types.T_int32)}},
+		},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"seq"}, PkeyColName: "seq"},
+	}
 	cc.ResolveVariableFunc = func(name string, isSystemVar, isGlobalVar bool) (interface{}, error) {
 		if name == sqlAutoIsNullVariableName {
 			return value, resolveErr
@@ -514,7 +524,7 @@ func TestSqlAutoIsNullWindowDerivedNotRewritten(t *testing.T) {
 func TestSqlAutoIsNullHavingDerivedNotRewritten(t *testing.T) {
 	cc := newSqlAutoIsNullTestContext(t, int64(1), nil)
 	qry := buildSqlAutoIsNullQuery(t, cc,
-		"select d.seq from (select seq from auto_t having seq >= 0) d where d.seq is null")
+		"select d.seq from (select seq from auto_t group by seq having seq >= 0) d where d.seq is null")
 	require.False(t, sqlAutoIsNullQueryHasFunction(qry, "last_insert_id"),
 		"a materialized (HAVING) derived column must keep plain IS NULL semantics; plan:\n%s", qry.String())
 	require.True(t, sqlAutoIsNullQueryHasFunction(qry, "isnull"))

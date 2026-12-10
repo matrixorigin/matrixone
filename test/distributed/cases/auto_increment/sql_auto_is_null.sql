@@ -36,7 +36,7 @@ insert into t30717(v,w) values (12,null);
 select v,w from t30717 where w is null order by v;
 insert into s30717 values (1),(5),(200);
 select s.b from s30717 s left join t30717 t on t.id=s.b where t.id is null order by s.b;
-select id,v from t30717 having id is null;
+select id,v from t30717 group by id,v having id is null;
 -- A statement prepared while the flag is OFF never substitutes, even after ON.
 set sql_auto_is_null=0;
 prepare st30717off from 'select v from t30717 where id is null';
@@ -86,7 +86,7 @@ select d.m from (select max(u.id) as m from t30717 t left join u30717 u on u.id=
 select d.id from (select id from t30717 order by id limit 1) d where d.id is null;
 select d.id from (select distinct id from t30717) d where d.id is null;
 select d.id from (select id, row_number() over (order by v) as rn from t30717) d where d.id is null;
-select d.id from (select id from t30717 having id >= 0) d where d.id is null;
+select d.id from (select id from t30717 group by id having id >= 0) d where d.id is null;
 select d.id from (select id from t30717 union all select id from t30717) d where d.id is null;
 -- Functional whole-clause spelling (review 5722781455): MySQL resolves the
 -- one-argument builtin ISNULL to the same predicate as IS NULL
