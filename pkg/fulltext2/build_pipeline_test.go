@@ -169,10 +169,28 @@ func TestBuildPipelineMatchesSerialBuild(t *testing.T) {
 			pkType = int32(types.T_varchar)
 		}
 		docs := pipelineCorpus(1500, varcharPk)
+		// Tokenize the serial reference once per corpus. Parallel runs below
+		// still tokenize their own documents for every configuration.
+		referenceDocs := make([]BuildDoc, len(docs))
+		for i, d := range docs {
+			referenceDocs[i] = cloneBuildDoc(d)
+			if d.Content != nil {
+				terms, err := pipelineTokenize(d.Content)
+				require.NoError(t, err)
+				referenceDocs[i].Terms = terms
+				referenceDocs[i].Content = nil
+			}
+		}
 		for _, caps := range [][2]int64{{37, 0}, {0, 300}, {0, 0}} {
-			want := serialPipelineReference(t, docs, pkType, caps[0], caps[1])
+			want := serialPipelineReference(t, referenceDocs, pkType, caps[0], caps[1])
+			maxFinishings := []int{1, 2}
+			if caps == [2]int64{0, 0} {
+				// Unlimited capacity produces only the final segment, so
+				// MaxFinishing cannot change scheduling.
+				maxFinishings = maxFinishings[:1]
+			}
 			for _, threads := range []int{1, 2, 4, 8} {
-				for _, maxFinishing := range []int{1, 2} {
+				for _, maxFinishing := range maxFinishings {
 					name := fmt.Sprintf("varchar=%v/caps=%v/threads=%d/finishing=%d", varcharPk, caps, threads, maxFinishing)
 					t.Run(name, func(t *testing.T) {
 						dir := t.TempDir()
