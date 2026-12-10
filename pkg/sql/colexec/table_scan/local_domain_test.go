@@ -491,8 +491,9 @@ func TestLocalDomainProbeFallsBackWhenPreferredHasNoFilter(t *testing.T) {
 
 			require.NoError(t, scan.waitLocalDomains(proc))
 			var active []*runtimefilter.LocalDomain
-			for _, p := range scan.ctr.domainProbes {
-				if !p.pass {
+			for i := range scan.ctr.domainProbes {
+				p := &scan.ctr.domainProbes[i]
+				if !p.pass && !scan.localDomainStandby(p) {
 					require.NotNil(t, p.bloom)
 					active = append(active, p.domain)
 				}
@@ -505,4 +506,68 @@ func TestLocalDomainProbeFallsBackWhenPreferredHasNoFilter(t *testing.T) {
 			require.False(t, scan.ctr.domainEmpty)
 		})
 	}
+}
+
+// The two domains of a target are not known to hold nested key sets: when the
+// preferred filter switches itself off for rejecting too few rows, the
+// fallback takes over and may still reject.
+func TestLocalDomainFallbackTakesOverWhenPreferredStopsFiltering(t *testing.T) {
+	const ndv, rows = 1e6, runtimefilter.LocalDomainBatchRows
+	proc := testutil.NewProcess(t)
+	proc.SetMessageBoard(message.NewMessageBoard())
+	t.Cleanup(proc.Free)
+	keys := func(n int) *vector.Vector {
+		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		for i := range n {
+			require.NoError(t, vector.AppendFixed(vec, int64(i), false, proc.Mp()))
+		}
+		return vec
+	}
+	shared, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 1, 2, ndv)
+	build, _ := runtimefilter.NewLocalDomain(types.T_int64, 500, 1, 1, ndv)
+	t.Cleanup(shared.Close)
+	t.Cleanup(build.Close)
+	runtimefilter.NewLocalDomainAdmission([]*runtimefilter.LocalDomain{shared}, []*runtimefilter.LocalDomain{build})
+
+	scan := &TableScan{Attrs: []string{"key"}, Types: []plan.Type{{Id: int32(types.T_int64)}}}
+	scan.LocalDomainProbes = []runtimefilter.LocalDomainBinding{
+		{Domain: shared, Column: "key", ProbeNDV: ndv, Unless: build},
+		{Domain: build, Column: "key", ProbeNDV: ndv},
+	}
+	require.NoError(t, scan.prepareLocalDomains(proc))
+	// The build passes every key of the target; the shared source passes ten.
+	for domain, n := range map[*runtimefilter.LocalDomain]int{shared: 10, build: rows} {
+		source, err := domain.Begin(proc, 0, 1)
+		require.NoError(t, err)
+		vec := keys(n)
+		require.NoError(t, source.AddVector(proc.Ctx, vec, n))
+		vec.Free(proc.Mp())
+		source.Complete(false)
+	}
+	require.NoError(t, scan.waitLocalDomains(proc))
+	fallback, preferred := &scan.ctr.domainProbes[0], &scan.ctr.domainProbes[1]
+	require.NotNil(t, fallback.bloom, "the fallback's filter is ready before the scan needs it")
+
+	input := batch.NewWithSize(1)
+	input.Vecs[0] = keys(rows)
+	input.SetRowCount(rows)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+
+	_, all, err := scan.selectLocalDomains(proc, input)
+	require.NoError(t, err)
+	require.True(t, all)
+	require.True(t, preferred.pass, "the preferred filter rejected nothing")
+	require.Zero(t, fallback.tested+fallback.bypassed, "the fallback stands by while the preferred filter runs")
+
+	for range 2 {
+		selected, all, err := scan.selectLocalDomains(proc, input)
+		require.NoError(t, err)
+		require.False(t, all)
+		require.Subset(t, selected, []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9})
+		require.Less(t, len(selected), rows/10)
+	}
+	require.False(t, fallback.pass)
+	require.EqualValues(t, 2*rows, fallback.tested)
+	require.EqualValues(t, rows, preferred.tested)
+	require.EqualValues(t, 2*rows, preferred.bypassed)
 }

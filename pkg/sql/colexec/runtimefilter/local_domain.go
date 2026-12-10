@@ -96,8 +96,9 @@ type LocalDomainBinding struct {
 	Column   string
 	ProbeNDV float64
 	// Unless, on a probe binding, is the domain preferred for this target:
-	// the probe uses Domain only when Unless ends without a filter the target
-	// can use, whether it was refused its memory or gave up as PASS.
+	// the probe uses Domain only when Unless has no filter the target can use
+	// (refused its memory, or PASS) or stops applying it for rejecting too few
+	// rows.
 	Unless *LocalDomain
 }
 
