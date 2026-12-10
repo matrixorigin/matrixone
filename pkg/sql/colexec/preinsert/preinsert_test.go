@@ -1034,7 +1034,7 @@ func TestGenAutoIncrColProbesFromOldestConsumedRange(t *testing.T) {
 			bat.SetRowCount(2)
 			oldest := timestamp.Timestamp{PhysicalTime: 10}
 			gomock.InOrder(
-				incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(0), op, "id").Return(oldest, nil),
+				incr.EXPECT().GetLastAllocateTS(gomock.Any(), uint64(42), uint32(0), op, 0).Return(oldest, nil),
 				incr.EXPECT().InsertValues(gomock.Any(), uint64(42), uint32(0), op, gomock.Any(), 2, int64(2)).
 					DoAndReturn(func(_ context.Context, _ uint64, _ uint32, _ client.TxnOperator, cols []*vector.Vector, _ int, _ int64) (uint64, error) {
 						// The batch uses the last ID of the old range and the first
