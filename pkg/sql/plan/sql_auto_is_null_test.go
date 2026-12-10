@@ -109,7 +109,7 @@ func sqlAutoIsNullAnyNodeNotCacheable(qry *plan.Query) bool {
 }
 
 func TestSqlAutoIsNullEnabledInterpretation(t *testing.T) {
-	require.True(t, sqlAutoIsNullEnabled(nil), "nil resolves to the registered default 1")
+	require.False(t, sqlAutoIsNullEnabled(nil), "nil resolves to the registered default 0")
 	require.True(t, sqlAutoIsNullEnabled(int64(1)))
 	require.True(t, sqlAutoIsNullEnabled(int8(1)))
 	require.True(t, sqlAutoIsNullEnabled(true))
@@ -144,7 +144,7 @@ func TestSqlAutoIsNullDisabledByVariableKeepsPlainSemantics(t *testing.T) {
 func TestSqlAutoIsNullNilResolvesToRegisteredDefault(t *testing.T) {
 	cc := newSqlAutoIsNullTestContext(t, nil, nil)
 	qry := buildSqlAutoIsNullQuery(t, cc, "select seq, val from auto_t where seq is null")
-	require.True(t, sqlAutoIsNullQueryHasFunction(qry, "last_insert_id"))
+	require.True(t, sqlAutoIsNullQueryHasFunction(qry, "isnull"))
 }
 
 func TestSqlAutoIsNullResolveErrorKeepsPlainSemanticsUncacheable(t *testing.T) {

@@ -7187,11 +7187,9 @@ func sqlAutoIsNullWholeClauseExpr(whereAst tree.Expr) bool {
 // accepted set stays explicit: any unknown representation disables the
 // rewrite rather than guessing. A nil value comes from contexts that do not
 // carry the variable (for example background sessions); the registered
-// default of sql_auto_is_null is 1, so nil enables the rewrite.
+// default of sql_auto_is_null is 0.
 func sqlAutoIsNullEnabled(value interface{}) bool {
 	switch v := value.(type) {
-	case nil:
-		return true
 	case bool:
 		return v
 	case int:
@@ -7233,7 +7231,7 @@ func sqlAutoIsNullEnabled(value interface{}) bool {
 // colOnOuterJoinNullSide reports whether the bound column's tag belongs to a
 // relation that an outer join in the FROM tree rooted at fromNodeID
 // null-extends. RIGHT joins are already rewritten to LEFT before WHERE
-// binding, so the right children of LEFT (and ASOF LEFT) joins are the
+// binding, so the right children of LEFT joins are the
 // ordinary null-extended sides; a FULL OUTER join null-extends both sides.
 func (builder *QueryBuilder) colOnOuterJoinNullSide(fromNodeID int32, tag int32) bool {
 	tags := make(map[int32]struct{})
@@ -7248,7 +7246,7 @@ func (builder *QueryBuilder) collectOuterJoinNullSideTags(nodeID int32, into map
 	}
 	node := builder.qry.Nodes[nodeID]
 	switch node.JoinType {
-	case plan.Node_LEFT, plan.Node_ASOF_LEFT:
+	case plan.Node_LEFT:
 		if len(node.Children) == 2 {
 			builder.collectSqlAutoIsNullScopeTags(node.Children[1], into)
 		}
