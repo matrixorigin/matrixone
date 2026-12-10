@@ -1,0 +1,376 @@
+# XCall: a formal C call interface loaded with purego
+
+Issue: #34224.
+
+XCall is how MatrixOne runs a native (C, C++, CUDA) kernel over vectors. Before this
+change it was a cgo call through `libmo` with an untyped argument array. This page fixes
+the interface: one calling convention, one vector layout, one ownership rule. The kernels
+are built into a separate shared library, `xcall_sdk.so`. mo-service loads it at startup
+with [purego](https://github.com/ebitengine/purego), not cgo, through one Go package,
+`pkg/common/xcall`.
+
+This is not a performance change. A purego call costs about what a cgo call costs. The goal
+is a simpler build and development loop, and a base for C UDFs and UDAs later.
+
+## Problem
+
+The old XCall (`pkg/sql/plan/function/cxcall.go`, `cgo/xcall.{h,c}`, `cgo/mo.c`):
+
+- `XCall(runtimeId, funcId, errBuf, uint64_t *args, len)` passed each argument as six
+  untyped `uintptr`s (null words, null bit count, data, data length, area, area length).
+  There was no type, no row count per argument and no vector class. A kernel detected a
+  constant argument by `dataSz == VARLENA_SZ`, which is wrong for a one-row flat vector, and
+  a DICT vector had to be flattened first.
+- Functions were found by an integer `funcId` that had to agree between `mo.c` and Go
+  constants by hand.
+- The result was always a Go-owned fixed-width vector that C wrote in place. C could not
+  produce a varlena result, size its own output or keep state between calls, so an
+  aggregate could not be written in C.
+- `cl_host` had one legal value (`CGO`).
+- The kernels were linked into mo-service through cgo, so every C change rebuilt and
+  relinked mo-service.
+
+The tree also carried dead C: `cgo/arith.c`, `cgo/compare.c`, `cgo/logic.c` and the
+`Bitmap_*` exports in `cgo/mo.c` had no Go caller.
+
+## Goals
+
+1. One C signature for every XCall function, one vector struct, one ownership rule, written
+   down in `cgo/xcall/xcall_sdk.h` and checked at load time.
+2. The C side sees every vector class (FLAT, CONST, DICT) and every `types.T`, without Go
+   converting anything first.
+3. Kernels live in `xcall_sdk.so`, built by `make`, staged into `lib/` beside mo-service, and
+   loaded with purego at startup.
+4. A kernel can return varlena results and keep state across calls (an output vector that
+   is also an input), which is what a UDA needs.
+5. Delete the dead C, the cgo path of XCall and `cgo/lib.go`.
+6. Direction, over several PRs: no cgo in MatrixOne except the allocator under mpool
+   (`pkg/common/malloc`). Native code that stays native is reached through
+   `pkg/common/xcall`.
+
+Not goals: faster calls; sandboxing a crashing kernel (a C crash still kills the process);
+`CREATE FUNCTION ... LANGUAGE C` (the interface is designed so it can be added later).
+
+## The C interface
+
+```c
+int32_t XCall_<name>(XCVector *inArgs,  int32_t nInArgs,
+                     XCVector *outArgs, int32_t nOutArgs);
+
+void        XCall_FreeVec(XCVector *vecs, int32_t nVecs);
+const char *XCall_StrError(int32_t rc);
+int32_t     XCall_AbiInfo(XCAbiInfo *info);
+```
+
+Every XCall function has the first signature. It returns 0 on success and an error code
+otherwise (see [Errors](#errors)). It processes one batch: every input and output has the
+same row count. The library is built with `-fvisibility=hidden`; only `XCall_*` symbols are
+exported.
+
+### XCVector
+
+`XCVector` holds the fields of `pkg/container/vector.Vector` in the same order, each Go
+slice turned into a pointer and a length, followed by the buffer owner's capacities.
+
+```c
+#define XC_ABI_VERSION 1
+
+#define XC_FLAT  0                            /* vector.FLAT     */
+#define XC_CONST 1                            /* vector.CONSTANT */
+#define XC_DICT  2                            /* vector.DICT     */
+
+#define XC_FLAG_SORTED     ((uint64_t)1 << 0)
+#define XC_FLAG_CONST_NULL ((uint64_t)1 << 1) /* a CONST vector whose value is NULL */
+
+typedef struct XCType {                       /* types.Type, 16 bytes, same layout */
+    uint8_t  oid;                             /* XC_T_*                            */
+    uint8_t  charset;
+    uint8_t  notnull;
+    uint8_t  collation_version;
+    int32_t  size;                            /* bytes of one value in data        */
+    int32_t  width;
+    int32_t  scale;
+} XCType;
+
+typedef struct XCVector {                     /* 128 bytes */
+    int64_t   cls;        /*   0  XC_FLAT, XC_CONST or XC_DICT                     */
+    XCType    typ;        /*   8                                                  */
+    uint8_t  *data;       /*  24  values, varlena headers, or DICT codes          */
+    uint64_t  data_len;   /*  32  bytes                                           */
+    uint8_t  *area;       /*  40  varlena payloads, or the DICT dictionary        */
+    uint64_t  area_len;   /*  48  bytes                                           */
+    int64_t   length;     /*  56  rows                                            */
+    uint64_t *nulls;      /*  64  null bitmap, LSB first                          */
+    uint64_t  nulls_len;  /*  72  bits; 0 means no row is null by the bitmap      */
+    uint64_t  flags;      /*  80  XC_FLAG_*                                       */
+    uint64_t  data_cap;   /*  88  bytes; the buffer owner's bookkeeping           */
+    uint64_t  area_cap;   /*  96  bytes                                           */
+    uint64_t  nulls_cap;  /* 104  bits, a multiple of 64                          */
+    uint64_t  reserved[2];/* 112  zero                                            */
+} XCVector;
+```
+
+The three classes, as the C side sees them:
+
+| Class | `data` | `area` | NULL row |
+|---|---|---|---|
+| FLAT | `length` values of `typ.size` bytes | varlena payloads | bit set in `nulls` |
+| CONST | one value | the value's payload, if long | the whole vector: `XC_FLAG_CONST_NULL`, `data == NULL` |
+| DICT | `length` one-byte codes | 8-byte header (`uint32 ndv`, `uint32 flags`), then `ndv` entries in the FLAT encoding | code `0xFF`, and the bit in `nulls` |
+
+- Varlena values use the 24-byte header of `types.Varlena`: inline when `hdr[0] <= 23`,
+  otherwise `uint32` offset and length at bytes 4 and 8, into `area`. A DICT vector's long
+  entries have offsets absolute within its `area`, so the same decoder works.
+- `xcall_sdk.h` has the accessors a kernel reads inputs with, which hide the class:
+  `xc_is_null(v, i)`, `xc_fixed(v, i)` / `XC_FIXED(T, v, i)`, `xc_bytes(v, i, &ptr)`, and
+  `xc_check_input(v, length)`, which validates a vector's shape (sizes, DICT codes below
+  `ndv`) before a kernel trusts it.
+- The Go mirror (`pkg/common/xcall.Vector`) has the same layout; a Go test checks
+  `unsafe.Sizeof` and every `unsafe.Offsetof`, and the C header has matching
+  `_Static_assert`s.
+
+### Types
+
+Every `types.T` is in `cgo/xcall/xcall_types.h`: an `XC_T_<name>` macro with the Go
+constant's name and value, `xc_type_len[256]` (`T.TypeLen`, 24 for varlena types) and
+`xc_type_varlena[256]`. The header is generated from `pkg/container/types` by
+`go test ./pkg/common/xcall -run TestTypesHeader -update`; the same test without `-update`
+fails when a `T_` constant is added and the header is not regenerated.
+
+### Ownership
+
+Input vectors (`inArgs`):
+
+- Go owns them: mpool memory, or memory another owner keeps alive for a reference vector.
+  C reads them during the call only; it does not write, free or keep a pointer to them.
+- Go keeps the source vectors and their `vector.NativeView`s reachable until the call
+  returns, so Go-heap backing (for example the clean copy of a shifted read-only null
+  bitmap) is not collected mid-call. The Go heap does not move objects.
+- Nothing is converted: a DICT stays a DICT, a constant stays a constant.
+
+Output vectors (`outArgs`):
+
+- The SDK owns all three buffers of an output, `data`, `area` and `nulls`, and manages them
+  alike: allocated with `malloc`, grown with `realloc`, capacity in `*_cap`, freed by
+  `XCall_FreeVec`. None comes from mpool.
+- Go creates each output once per function instance, zeroed, and before each call sets
+  `cls = XC_FLAT`, `typ` and `length` (the batch row count). Go never writes the pointer,
+  length or capacity fields of an output.
+- A kernel starts an output with `xc_out_begin`, which makes room for `length` values in
+  `data` (keeping its contents), restarts `area` at 0 and clears the null bitmap
+  (`nulls_len = 0`, buffer kept). `xc_out_set_null` creates or reuses the bitmap, clears it
+  for the batch on the first NULL and sets the bit; `xc_out_set_bytes` writes a varlena
+  row, inline or appended to `area`. So every call rewrites the whole result and nothing
+  from the previous batch leaks through.
+- Go may read an output's buffers from the return of one call until the next call on the
+  same vector, or until it frees the vector.
+- When the query is done with the function, Go calls `XCall_FreeVec` on every output vector,
+  once. It frees the three buffers and zeroes the struct; a zeroed struct is a no-op, so a
+  second call is harmless.
+
+Aliasing: the same `XCVector` may appear in both `inArgs` and `outArgs` (`*x = *x + 1`).
+It is then an output of an earlier call (an aggregate's state, say), owned by the SDK,
+never a Go mpool vector. A kernel reads an aliased value before it overwrites it, and
+re-reads pointers after anything that may `realloc`. `xc_out_begin` keeps `data`'s
+contents, so a fixed-width in-place update is safe; it restarts `area`, so a kernel whose
+varlena output is also an input reads every long value it still needs before writing.
+`XCall_test_inc_i64` shows the pattern, including saving the input's null bitmap before
+`xc_out_begin` clears it.
+
+### Errors
+
+A non-zero return is an SDK error code (`XC_ERR_NARGS`, `XC_ERR_TYPE`, `XC_ERR_NOMEM`,
+`XC_ERR_BAD_VEC`, `XC_ERR_DIM`, `XC_ERR_RUNTIME`). `XCall_StrError` maps a code to a static
+string; it keeps no per-thread state, so it is right even though two purego calls from one
+goroutine may run on different OS threads. Go reports
+`xcall XCall_<name> failed (<code>): <message>`. Domain checks the Go function already does
+(for example `checkXCallDistanceDomain`) stay in Go.
+
+### Load-time handshake
+
+`XCall_AbiInfo` reports `XC_ABI_VERSION`, `sizeof(XCVector)`, `sizeof(XCType)`, the offsets of
+`typ`, `data`, `area`, `length`, `nulls`, `flags` and `data_cap`, and the runtimes the
+library was built with (`XC_RUNTIME_C`, `XC_RUNTIME_CUDA`). Go refuses a library whose
+numbers differ from its own, so a stale `xcall_sdk.so` fails to load with a clear message
+instead of corrupting memory in a query.
+
+### Naming and runtimes
+
+A function is found by symbol: `XCall_<name>`, for example `XCall_l2distance_f32`. A kernel
+for another runtime has a suffix: `XCall_l2distance_f32_cuda`. Go builds the symbol from the
+builtin and the session's `cl_runtime` (`C`, the default, or `CUDA`), looks it up with
+`purego.Dlsym` once and caches it per process. A missing symbol is an error at first use:
+"xcall function l2distance_f32 is not available for runtime CUDA". Any other runtime is
+"unsupported xcall runtime".
+
+This replaces the integer `funcId`, the dispatch switch in `mo.c` and the runtime id passed
+into every kernel. A CUDA symbol may still run the C loop for a batch the GPU path cannot
+take (DICT, NULLs, both sides constant, under 256 rows, short vectors, or an area that is
+not one contiguous run of values).
+
+`cl_host` is removed.
+
+## Go side
+
+### `pkg/common/xcall`, the bridge
+
+The one package that loads `xcall_sdk` and exposes its C functions to Go. Pure Go, no cgo;
+it imports `github.com/ebitengine/purego`.
+
+```go
+func LoadAtStartup(cfg Config)              // once per process, from mo-service startup
+func Load(path string) error                // open, check XCall_AbiInfo, bind FreeVec/StrError
+func Loaded() bool
+func Runtimes() uint64                      // RuntimeC | RuntimeCUDA
+func Lookup(name, runtime string) (Func, error)
+func (f Func) Call(in, out []Vector) error
+func FreeVecs(vs []Vector)
+func RetainedBytes(vs []Vector) uint64      // sum of the SDK-held capacities
+
+func (x *Vector) SetInput(src *vector.Vector) vector.NativeView // keep the view alive
+func (x *Vector) SetOutput(typ types.Type, length int)
+func (x *Vector) DataBytes() []byte         // reading an output
+func (x *Vector) AreaBytes() []byte
+func (x *Vector) IsNull(i int) bool
+```
+
+`Func.Call` goes through `purego.SyscallN`, which enters C through `runtime.cgocall`, so a
+running kernel releases its P as a cgo call does.
+
+`vector.NativeView` (`pkg/container/vector`) replaces `FillRawPtrLen`. It returns a vector's
+class, `data`, `area`, null words and flags without flattening; for a shifted read-only
+null bitmap it returns a clean copy. It adds no field to `Vector`.
+
+### Where the SDK comes from
+
+- Config: `[xcall] sdk-path` in a service's config. With no path, mo-service tries
+  `<directory of the binary>/lib/xcall_sdk.so` (`.dylib` on macOS), where `make` stages it,
+  then `xcall_sdk.so` on the dynamic loader's search path, where the images install it
+  (`/usr/local/lib`).
+- Loaded once per process in mo-service startup, before services start.
+- If the SDK is missing or fails to load (including a failed handshake), startup logs a
+  warning and continues; an XCall function then fails when a query runs it with
+  "xcall sdk not loaded: <reason>". This keeps embedded-cluster tests working without the
+  library.
+- No environment variable is read.
+
+### Builtins over XCall
+
+`l2_distance_xc` and `l2_distance_sq_xc` use `newOpWithFree`:
+
+- exec: a constant NULL argument gives an all-NULL result without a call. Otherwise each
+  argument becomes an input as is (FLAT, CONST or DICT), the output is set to float64 and
+  the batch length, and the kernel runs; it computes the NULLs (a NULL in either argument)
+  and rejects vectors of different dimensions. The values are copied into the function's
+  result vector, the output's NULL rows marked, and the distance domain checked as before.
+- reset: forget the bound symbol (the next execution may run under another `cl_runtime`);
+  keep the SDK buffers.
+- free: `xcall.FreeVecs` on the output.
+- retained bytes: `xcall.RetainedBytes`, so the SDK-held memory shows in the operator's
+  accounting though it is not in mpool.
+
+Copying into the Go result keeps the rule that a function's result vector is owned by its
+mpool. A later UDF path can instead wrap the SDK buffers as a read-only reference vector
+(nil mp), valid until the next call, without a copy.
+
+The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the same with
+`_cuda` in a CUDA build. They accumulate in double as before.
+
+## Build
+
+- `cgo/xcall/`: `xcall_sdk.h` (the interface, the only header a kernel author needs),
+  `xcall_types.h` (generated), `xcall_sdk.c` (`XCall_AbiInfo`, `XCall_FreeVec`,
+  `XCall_StrError`, input check, output helpers), `l2distance.c`, `l2distance_cuda.c` and
+  `xcall_cuda.h` (CUDA builds), and `xcall_test_kernels.c` (`XCall_test_copy`,
+  `XCall_test_inc_i64`, `XCall_test_fail`, used by the Go tests). Its Makefile builds
+  `xcall_sdk.so`; with `MO_CL_CUDA=1` it links `cgo/cuda/cuda.o`, which no longer goes into
+  `libmo`.
+- `make -C cgo` builds it after `libmo`. The top `Makefile` stages it into `lib/` beside
+  `libmo`, and `build-with-prebuilt-native` requires it. The images copy it to
+  `/usr/local/lib`; the CI native caches carry `cgo/xcall/xcall_sdk.so`.
+
+## Removed
+
+- `cgo/arith.c`, `cgo/compare.c`, `cgo/logic.c`, `cgo/mo.c`, `cgo/mo.h`, `cgo/mo_impl.h`,
+  `cgo/xcall.c`, `cgo/xcall.h`, `cgo/test/test_add.c`, `cgo/test/test_xcall_cuda.c`.
+- `cgo/lib.go`, the Go package that carried libmo's link flags. Its two remaining importers,
+  `pkg/common/docfilter` and `pkg/common/bloomfilter`, state those flags in their own cgo
+  preambles until phase 2 moves their C behind the bridge.
+- The cgo block of `pkg/sql/plan/function/cxcall.go` (the package has no cgo left) and
+  `vector.FillRawPtrLen`.
+- The `cl_host` system variable.
+- The cgo smoke fixture `optools/testdata/mo_cgo_native` called `Bitmap_Contains`; it now
+  probes libmo's `sorted64` filter instead.
+
+## The rest of cgo
+
+After phase 1 these still use cgo. Each gets its own PR; the target is the right column.
+
+| Package | C it calls | Target |
+|---|---|---|
+| `pkg/common/malloc` | libc / jemalloc | stays cgo (the one exception) |
+| `pkg/common/bloomfilter` | `cgo/bloom.c` | pure Go (the AVX2/NEON Go bloom of #33945), or the SDK |
+| `pkg/common/docfilter` | `cgo/cbitmap.c`, `croaring.c`, `sorted64.c` | the SDK through `pkg/common/xcall`, or pure Go where it is as fast |
+| `pkg/vectorindex/usearchex` + `usearch/golang` dependency | `usearch_c` | purego binding over `libusearch_c.so` |
+| `pkg/cuvs` (`gpu` tag) | `libmocuvs.so` | purego over the same C wrapper |
+| `pkg/sql/compile/siriusbridge` (`sirius` tag) | `sirius_c.h` | purego |
+| `pkg/common/system/memory_darwin.go` | mach host statistics | `golang.org/x/sys/unix` sysctl, or purego into libSystem |
+| `yalue/onnxruntime_go` dependency | onnxruntime | evaluate: purego binding or keep behind a build tag |
+
+When the last one is done, `libmo` and the `-lmo` link flags go away, and only
+`pkg/common/malloc` needs `CGO_CFLAGS`/`CGO_LDFLAGS`.
+
+## Tests
+
+`pkg/common/xcall`, against the SDK `make` built in the source tree (the tests fail, not
+skip, when it is missing):
+
+- `TestLayout`: the Go mirror's size and offsets; `XCType` is `types.Type` byte for byte.
+- `TestTypesHeader`: `xcall_types.h` matches `pkg/container/types`.
+- `TestLoad`, `TestABIMismatch`, `TestNotLoadedError`: a second `Load` is a no-op; missing
+  symbol, missing CUDA symbol and unknown runtime give the documented errors;
+  `XCall_test_fail`'s message comes from `XCall_StrError`.
+- `TestDecodeClasses`: `XCall_test_copy` over int64, int32, decimal128, varchar (inline and
+  long) and vecf32, each as FLAT, a window with a shifted null bitmap, DICT (checked not to
+  be flattened), CONST and CONST NULL.
+- `TestOutputReuse`: first call allocates; more rows and longer strings reallocate; fewer
+  rows reuse; NULLs of one batch do not survive into the next; `FreeVecs` zeroes and is
+  idempotent.
+- `TestAliasing`: `XCall_test_inc_i64` with the output passed back as the input, four
+  batches, NULLs kept.
+- `TestBadInput`: row-count mismatch, wrong type, wrong argument count.
+
+`pkg/container/vector`: `TestNativeViewShiftedWindowNulls`, `TestNativeViewClasses`.
+
+`pkg/sql/plan/function`: `TestXCallDistanceDomain`;
+`TestXCallL2DistanceLifecycle` compares `l2_distance_xc` / `l2_distance_sq_xc` with the Go
+`l2_distance` / `l2_distance_sq` over FLAT and CONST inputs with NULLs across batches of 10,
+3000 and 7 rows, and checks retained bytes, reset and a double free;
+`TestXCallL2DistanceDimMismatch`.
+
+BVT: `test/distributed/cases/vector/vector_finite_extreme.sql` runs `l2_distance_xc` and
+`l2_distance_sq_xc`; its result must not change.
+
+Not yet tested: the CUDA symbols. They compile, but this needs a GPU build (`pixi run`) to
+run.
+
+## Phases
+
+1. This change: `pkg/common/xcall`, the `cgo/xcall/` SDK, load at startup, the l2 kernels,
+   the `_xc` builtins, dead C, `cgo/lib.go` and `cl_host` removed.
+2. Bloom filter and docfilter to pure Go or the SDK.
+3. usearch, cuvs, sirius, darwin memory, onnxruntime to purego, one PR each; then remove
+   `libmo`.
+
+## Decisions
+
+1. `XCVector` carries `data_cap`, `area_cap` and `nulls_cap`, read and written only by the
+   owner of the buffers (the SDK for outputs), so it can choose between reuse and `realloc`.
+   The null bitmap is managed exactly like `data` and `area`.
+2. The SDK is `lib/xcall_sdk.so` (`.dylib` on macOS) beside mo-service.
+3. A missing or unloadable SDK logs a warning at startup; mo-service still starts, and an
+   XCall function returns an error when a query runs it.
+4. `cl_host` is removed.
+5. The C side decodes FLAT, CONST and DICT inputs; Go passes them as they are.
+6. Every `types.T` is available to C, generated from the Go source and checked by a test.
+7. `cgo/lib.go` is removed; `pkg/common/xcall` is the one bridge between Go and the SDK.

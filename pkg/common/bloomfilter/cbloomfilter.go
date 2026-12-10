@@ -15,6 +15,9 @@
 package bloomfilter
 
 /*
+// libmo's own native dependencies; libmo itself comes from CGO_LDFLAGS.
+#cgo LDFLAGS: -lm
+#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../../../thirdparties/install/lib -lusearch_c -lroaring
 #include <stdlib.h>
 #include <string.h>
 #include "../../../cgo/bloom.h"
@@ -26,7 +29,6 @@ import (
 	"runtime"
 	"unsafe"
 
-	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"

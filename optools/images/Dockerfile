@@ -53,6 +53,7 @@ COPY . .
 COPY --from=native /go/src/github.com/matrixorigin/matrixone/thirdparties/install thirdparties/install
 COPY --from=native /go/src/github.com/matrixorigin/matrixone/cgo/libmo.so cgo/libmo.so
 COPY --from=native /go/src/github.com/matrixorigin/matrixone/cgo/libmo.a cgo/libmo.a
+COPY --from=native /go/src/github.com/matrixorigin/matrixone/cgo/xcall/xcall_sdk.so cgo/xcall/xcall_sdk.so
 
 RUN if [ "$TYPECHECK" = "1" ]; then \
 		make build-with-prebuilt-native TYPECHECK=1 GOBUILD_OPT="${GOBUILD_OPT}"; \
@@ -74,6 +75,7 @@ COPY --from=builder /go/src/github.com/matrixorigin/matrixone/mo-service /mo-ser
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/etc /etc
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/thirdparties/install/lib/*.so /usr/local/lib/
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/cgo/*.so /usr/local/lib/
+COPY --from=builder /go/src/github.com/matrixorigin/matrixone/cgo/xcall/*.so /usr/local/lib/
 COPY --from=builder /go/src/github.com/matrixorigin/matrixone/pkg/monlp/tokenizer/dict /usr/local/share/jieba
 ENV MO_JIEBA_DICT_DIR=/usr/local/share/jieba
 

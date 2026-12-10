@@ -225,6 +225,9 @@ CGO_DIR=$(ROOT_DIR)/cgo
 # cgo/ is not on that rpath, so libmo must be published into lib/ beside the
 # thirdparty libraries or the built binary cannot start.
 LIBMO_NAME := $(if $(filter darwin,$(UNAME_S)),libmo.dylib,libmo.so)
+# The XCall SDK is not linked: mo-service loads lib/$(XCALL_SDK_NAME) with
+# purego at startup (pkg/xcall). See docs/sql/xcall-sdk.md.
+XCALL_SDK_NAME := $(if $(filter darwin,$(UNAME_S)),xcall_sdk.dylib,xcall_sdk.so)
 JIEBA_DICT_SRC_DIR=$(ROOT_DIR)/pkg/monlp/tokenizer/dict
 RACE_OPT :=
 DEBUG_OPT :=
@@ -381,6 +384,8 @@ cgo: cgo-native-thirdparties-internal
 	@(cd cgo; ${MAKE} $(if $(NATIVE_BUILD_JOBS),-j$(NATIVE_BUILD_JOBS)) ${CGO_DEBUG_OPT})
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \
@@ -475,10 +480,13 @@ build: config cgo jieba-dict
 .PHONY: build-with-prebuilt-native
 build-with-prebuilt-native: config jieba-dict
 	@test -f "$(CGO_DIR)/libmo.so" || test -f "$(CGO_DIR)/libmo.dylib"
+	@test -f "$(CGO_DIR)/xcall/xcall_sdk.so" || test -f "$(CGO_DIR)/xcall/xcall_sdk.dylib"
 	@test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.so" || test -f "$(THIRDPARTIES_INSTALL_DIR)/lib/libusearch_c.dylib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" "$(THIRDPARTIES_INSTALL_DIR)/lib" "$(ROOT_DIR)/lib"
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(CGO_DIR)/$(LIBMO_NAME)" "$(ROOT_DIR)/lib/$(LIBMO_NAME)"
+	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
+		"$(CGO_DIR)/xcall/$(XCALL_SDK_NAME)" "$(ROOT_DIR)/lib/$(XCALL_SDK_NAME)"
 ifeq ($(MO_CL_CUDA),1)
 	@"$(ROOT_DIR)/cgo/mo-stage-native-libs" --file \
 		"$(ROOT_DIR)/cgo/cuda/mocl_kernel64.fatbin" \

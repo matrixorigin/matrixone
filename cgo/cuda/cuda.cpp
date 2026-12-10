@@ -20,8 +20,7 @@
 
 extern "C" 
 {
-#include "../xcall.h"
-#include "../bitmap.h"
+#include "../xcall/xcall_cuda.h"
 }
 
 #include <string.h>
