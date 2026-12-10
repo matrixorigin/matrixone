@@ -899,6 +899,14 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 		return buildShowDatabases(stmt, ctx)
 	case *tree.ShowTables:
 		return buildShowTables(stmt, ctx)
+	case *tree.CreatePropertyGraph:
+		return buildCreatePropertyGraph(stmt, ctx)
+	case *tree.DropPropertyGraph:
+		return buildDropPropertyGraph(stmt, ctx)
+	case *tree.ShowCreatePropertyGraph:
+		return buildShowCreatePropertyGraph(stmt, nil, ctx)
+	case *tree.ShowPropertyGraphs:
+		return buildShowPropertyGraphs(stmt, ctx)
 	case *tree.ShowSequences:
 		return buildShowSequences(stmt, ctx)
 	case *tree.ShowColumns:

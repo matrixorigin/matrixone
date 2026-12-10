@@ -16,6 +16,7 @@ package incrservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/constraints"
@@ -871,4 +873,214 @@ func TestWrappedAllocationPreservesAllTerminalValues(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64-1), cc.ranges.next())
 	require.True(t, cc.terminal)
 	require.Equal(t, uint64(math.MaxUint64), cc.terminalValue)
+}
+
+func TestColumnCacheSharedStoreExhaustion(t *testing.T) {
+	for _, size := range []uint64{1, 8} {
+		t.Run(fmt.Sprintf("cache_%d", size), func(t *testing.T) {
+			runtime.RunTest("", func(runtime.Runtime) {
+				ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+				const tableID = 42
+				col := AutoColumn{TableID: tableID, ColName: "id", Step: 1, CacheSize: size, Offset: math.MaxUint64 - 1}
+				if size > 1 {
+					col.Offset -= size
+				}
+				store := &autoIDCacheStore{IncrValueStore: NewMemStore()}
+				require.NoError(t, store.Create(ctx, tableID, []AutoColumn{col}, nil))
+				cfg := Config{EnableAutoIDCache: true}
+				allocator1 := newValueAllocator("", store)
+				defer allocator1.close()
+				first, err := newColumnCache(ctx, "", tableID, col, cfg, true, allocator1, nil)
+				require.NoError(t, err)
+				cols, err := store.GetColumns(ctx, tableID, nil)
+				require.NoError(t, err)
+				allocator2 := newValueAllocator("", store)
+				defer allocator2.close()
+				second, err := newColumnCache(ctx, "", tableID, cols[0], cfg, true, allocator2, nil)
+				require.NoError(t, err)
+
+				mp := mpool.MustNewZero()
+				insert := func(cache *columnCache, rows int) ([]uint64, error) {
+					v := vector.NewVec(types.T_uint64.ToType(), mp)
+					defer v.Free(mp)
+					for range rows {
+						require.NoError(t, vector.AppendFixed(v, uint64(0), true, mp))
+					}
+					_, err := cache.insertAutoValues(ctx, tableID, v, rows, nil)
+					return append([]uint64(nil), vector.MustFixedColWithTypeCheck[uint64](v)...), err
+				}
+				values, err := insert(second, 1)
+				require.NoError(t, err)
+				require.Equal(t, []uint64{math.MaxUint64}, values)
+				if size > 1 {
+					// Once the second cache owns MaxUint64, the first cache's
+					// low-capacity prefetch cannot get a new range. It must still
+					// issue all of the values it already owns.
+					values, err = insert(first, 4)
+					require.NoError(t, err)
+					require.Equal(t, []uint64{math.MaxUint64 - 8, math.MaxUint64 - 7, math.MaxUint64 - 6, math.MaxUint64 - 5}, values)
+					current, err := first.current(ctx) // Wait for any background prefetch.
+					require.NoError(t, err)
+					require.Equal(t, uint64(math.MaxUint64-4), current)
+					first.Lock()
+					allocationTS := first.oldestAllocateAtLocked()
+					first.Unlock()
+					require.Equal(t, timestamp.Timestamp{PhysicalTime: 100}, allocationTS)
+					values, err = insert(first, 4)
+					require.NoError(t, err)
+					require.Equal(t, []uint64{math.MaxUint64 - 4, math.MaxUint64 - 3, math.MaxUint64 - 2, math.MaxUint64 - 1}, values)
+				}
+				for _, cache := range []*columnCache{first, second, first, second} {
+					_, err = insert(cache, 1)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				}
+				if size == 1 {
+					require.Equal(t, []int{1, 1}, store.requests())
+				} else {
+					require.Equal(t, []int{8, 8, 8}, store.requests())
+				}
+				require.Zero(t, mp.CurrNB())
+			})
+		})
+	}
+}
+
+type interruptedReservationStore struct {
+	IncrValueStore
+	failures int
+	empty    int
+	err      error
+}
+
+func (s *interruptedReservationStore) Allocate(ctx context.Context, tableID uint64, col string, count int, txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	if s.failures > 0 {
+		s.failures--
+		return 0, 0, timestamp.Timestamp{}, s.err
+	}
+	if s.empty > 0 {
+		s.empty--
+		return 0, 0, timestamp.Timestamp{}, nil
+	}
+	return s.IncrValueStore.Allocate(ctx, tableID, col, count, txnOp)
+}
+
+func TestColumnCacheExhaustionAfterAllocationRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stock bool
+	}{
+		{name: "last_value", stock: true},
+		{name: "already_exhausted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.RunTest("", func(runtime.Runtime) {
+				ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+				const tableID = 42
+				col := AutoColumn{TableID: tableID, ColName: "id", Step: 1, CacheSize: 1, Offset: math.MaxUint64 - 1}
+				transientErr := errors.New("could not reserve auto-increment values")
+				store := &interruptedReservationStore{
+					IncrValueStore: NewMemStore(),
+					failures:       maxRetryTimes,
+					empty:          maxAutoIncrementAllocationsPerRow - 1,
+					err:            transientErr,
+				}
+				require.NoError(t, store.Create(ctx, tableID, []AutoColumn{col}, nil))
+				allocator := newValueAllocator("", store)
+				defer allocator.close()
+				cache, err := newColumnCache(ctx, "", tableID, col, Config{EnableAutoIDCache: true}, true, allocator, nil)
+				require.NoError(t, err)
+				mp := mpool.MustNewZero()
+				insert := func() (uint64, error) {
+					v := vector.NewVec(types.T_uint64.ToType(), mp)
+					defer v.Free(mp)
+					require.NoError(t, vector.AppendFixed(v, uint64(0), true, mp))
+					return cache.insertAutoValues(ctx, tableID, v, 1, nil)
+				}
+				_, err = insert()
+				require.ErrorIs(t, err, transientErr)
+				require.Equal(t, uint64(maxRetryTimes), cache.allocateCount.Load())
+				if !tc.stock {
+					require.NoError(t, store.UpdateMinValue(ctx, tableID, col.ColName, math.MaxUint64, nil))
+				}
+				value, err := insert()
+				if tc.stock {
+					require.NoError(t, err)
+					require.Equal(t, uint64(math.MaxUint64), value)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				}
+				_, err = insert()
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				require.Equal(t, uint64(maxRetryTimes+maxAutoIncrementAllocationsPerRow), cache.allocateCount.Load())
+			})
+		})
+	}
+}
+
+func TestColumnCacheExhaustionPreservesStoredStep(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		step      uint64
+		offset    uint64
+		increment uint64
+		want      []uint64
+		final     uint64
+	}{
+		{"even_series_at_eighth_allocation", 2, math.MaxUint64 - 31, 2, []uint64{math.MaxUint64 - 1}, math.MaxUint64 - 1},
+		{"step_three_final_range", 3, math.MaxUint64 - 8, 1, []uint64{math.MaxUint64 - 5, math.MaxUint64 - 2}, math.MaxUint64 - 2},
+		{"step_three_no_next_value", 3, math.MaxUint64 - 2, 1, nil, math.MaxUint64 - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.RunTest("", func(runtime.Runtime) {
+				ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+				const tableID = 42
+				col := AutoColumn{TableID: tableID, ColName: "id", Step: tc.step, Offset: tc.offset, CacheSize: 1}
+				store := NewMemStore()
+				require.NoError(t, store.Create(ctx, tableID, []AutoColumn{col}, nil))
+				allocator := newValueAllocator("", store)
+				defer allocator.close()
+				cfg := Config{EnableAutoIDCache: true}
+				cache, err := newColumnCache(ctx, "", tableID, col, cfg, true, allocator, nil)
+				require.NoError(t, err)
+				mp := mpool.MustNewZero()
+				insert := func(ctx context.Context, cache *columnCache, rows int) ([]uint64, error) {
+					v := vector.NewVec(types.T_uint64.ToType(), mp)
+					defer v.Free(mp)
+					for range rows {
+						require.NoError(t, vector.AppendFixed(v, uint64(0), true, mp))
+					}
+					_, err := cache.insertAutoValues(ctx, tableID, v, rows, nil)
+					return append([]uint64(nil), vector.MustFixedColWithTypeCheck[uint64](v)...), err
+				}
+				if tc.increment == 2 {
+					_, err = insert(WithAutoIncrementOptions(ctx, 2, 1), cache, 1)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+					require.Equal(t, uint64(maxAutoIncrementAllocationsPerRow), cache.allocateCount.Load())
+					ctx = WithAutoIncrementOptions(ctx, 2, 2)
+				}
+				if len(tc.want) > 0 {
+					values, err := insert(ctx, cache, len(tc.want))
+					require.NoError(t, err)
+					require.Equal(t, tc.want, values)
+				}
+				_, err = insert(ctx, cache, 1)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				offset, step, err := store.GetColumnValue(ctx, tableID, col.ColName, nil)
+				require.NoError(t, err)
+				require.Equal(t, tc.final, offset)
+				require.Equal(t, tc.step, step)
+
+				coldCache, err := newColumnCache(ctx, "", tableID, col, cfg, true, allocator, nil)
+				require.NoError(t, err)
+				_, err = insert(ctx, coldCache, 1)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "got %v", err)
+				require.Zero(t, mp.CurrNB())
+			})
+		})
+	}
+}
+
+func TestGetNextBoundsCountBeforeMultiplying(t *testing.T) {
+	require.Equal(t, uint64(math.MaxUint64-2), getNext(10, math.MaxInt, 3))
+	require.Equal(t, uint64(19), getNext(10, 3, 3))
 }

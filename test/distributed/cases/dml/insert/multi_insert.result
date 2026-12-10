@@ -42,7 +42,9 @@ select 'other' as t, id, name, region from customers_other order by id;
 ➤ t[12,5,0]  ¦  id[4,32,0]  ¦  name[12,50,0]  ¦  region[12,10,0]  𝄀
 other  ¦  3  ¦  carol  ¦  APAC  𝄀
 other  ¦  5  ¦  erin  ¦  null
-delete from customers_eu; delete from customers_us; delete from customers_other;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
 insert all
 when score >= 20 then into customers_us (id, name, region) values (id, name, region)
 when score >= 40 then into customers_eu (id, name, region) values (id, name, region)
@@ -61,7 +63,9 @@ eu  ¦  5
 select 'other' as t, id from customers_other order by id;
 ➤ t[12,5,0]  ¦  id[4,32,0]  𝄀
 other  ¦  1
-delete from customers_eu; delete from customers_us; delete from customers_other;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
 insert first
 when score >= 20 then into customers_us (id, name, region) values (id, name, region)
 when score >= 40 then into customers_eu (id, name, region) values (id, name, region)
@@ -78,7 +82,10 @@ select 'eu' as t, id from customers_eu order by id;
 select 'other' as t, id from customers_other order by id;
 ➤ t[12,5,0]  ¦  id[4,32,0]  𝄀
 other  ¦  1
-delete from customers_eu; delete from customers_us; delete from customers_other; delete from audit_log;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
+delete from audit_log;
 with src as (select id, name, region, score from customers where region is not null)
 insert first
 when score < 25 then into customers_us (id, name, region) values (id, upper(name), region)

@@ -69,6 +69,7 @@ type cloneDatabaseSource struct {
 	srcTblInfos        []*tableInfo
 	userDefinedFuncs   []userDefinedFunctionDefinition
 	storedProcedures   []storedProcedureDefinition
+	graphs             []storedPropertyGraph
 	viewMap            map[string]*tableInfo
 	sortedFkTbls       []string
 	fkTableMap         map[string]*tableInfo
@@ -631,6 +632,12 @@ func collectCloneDatabaseSource(
 	userDefinedFuncs, storedProcedures, err := getCloneDatabaseRoutineInfos(ctx, bh, snapshot, srcDBName, subMeta)
 	if err != nil {
 		return source, err
+	}
+	// Publications scope tables only, as for routines.
+	if subMeta == nil {
+		if source.graphs, err = loadStoredPropertyGraphs(ctx, bh, sourceTS, sourceAccountID, srcDBName); err != nil {
+			return source, err
+		}
 	}
 	fkDeps, err := getFkDeps(ctx, bh, snapshot, srcDBName, "")
 	if err != nil {

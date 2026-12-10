@@ -73,6 +73,16 @@ var (
 		InformationSchemaEventsDDL,
 		InformationSchemaFilesDDL,
 		informationSchemaKeywordsData,
+		InformationSchemaPropertyGraphsDDL,
+		InformationSchemaPGElementTablesDDL,
+		InformationSchemaPGElementTableKeyColumnsDDL,
+		InformationSchemaPGEdgeTableComponentsDDL,
+		InformationSchemaPGElementTableLabelsDDL,
+		InformationSchemaPGLabelsDDL,
+		InformationSchemaPGElementTablePropertiesDDL,
+		InformationSchemaPGLabelPropertiesDDL,
+		InformationSchemaPGPropertyDataTypesDDL,
+		InformationSchemaPGPropertyGraphPrivilegesDDL,
 	}
 )
 
