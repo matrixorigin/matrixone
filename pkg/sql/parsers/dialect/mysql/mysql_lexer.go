@@ -36,6 +36,12 @@ type MySQLParser struct {
 	// parser  yyParserImpl
 }
 
+// JSONTablePolicyWarnings returns counts by statement index from the last
+// successful parse. Statements without deprecated clause order have no entry.
+func (p *MySQLParser) JSONTablePolicyWarnings() map[int]uint64 {
+	return p.lexer.jsonTablePolicyWarnings
+}
+
 // MayHaveMultipleStatements is a conservative lexical preflight, not a syntax
 // validator or statement splitter. Strings, identifiers and comments follow the
 // same scanner and SQL mode as parsing. Compound statements and lexical errors
@@ -252,7 +258,24 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 		*/
 		return []tree.Statement{&tree.EmptyStmt{}}, nil
 	}
+	if lexer.jsonTablePolicyWarnings != nil {
+		if warnings, ok := ctx.Value(jsonTablePolicyWarningsKey{}).(*map[int]uint64); ok {
+			*warnings = lexer.jsonTablePolicyWarnings
+		}
+	}
 	return lexer.stmts, nil
+}
+
+type jsonTablePolicyWarningsKey struct{}
+
+// ParseWithSQLModeAndJSONTablePolicyWarnings returns syntax warning counts by
+// statement index for callers using a parser local to this call.
+func ParseWithSQLModeAndJSONTablePolicyWarnings(ctx context.Context, sql string, lower int64, sqlMode string) (
+	[]tree.Statement, map[int]uint64, error,
+) {
+	var warnings map[int]uint64
+	statements, err := ParseWithSQLMode(context.WithValue(ctx, jsonTablePolicyWarningsKey{}, &warnings), sql, lower, sqlMode)
+	return statements, warnings, err
 }
 
 func ParseOne(ctx context.Context, sql string, lower int64) (tree.Statement, error) {
@@ -366,6 +389,8 @@ type Lexer struct {
 	whereInComment        map[int]bool
 	beforeLookahead       int
 	beforeInComment       bool
+
+	jsonTablePolicyWarnings map[int]uint64
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -397,6 +422,7 @@ func NewLexerWithSQLMode(dialectType dialect.DialectType, sql string, lower int6
 func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.scanner = s
 	l.stmts = nil
+	l.jsonTablePolicyWarnings = nil
 	l.paramIndex = 0
 	l.lower = lower
 	l.lastToken = 0
@@ -785,6 +811,13 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {
 	l.topLevelSemicolonEnds = append(l.topLevelSemicolonEnds, end)
+}
+
+func (l *Lexer) recordJSONTablePolicyWarning() {
+	if l.jsonTablePolicyWarnings == nil {
+		l.jsonTablePolicyWarnings = make(map[int]uint64)
+	}
+	l.jsonTablePolicyWarnings[len(l.stmts)]++
 }
 
 func SplitSqlByStatement(ctx context.Context, sql string, lower int64) ([]string, error) {

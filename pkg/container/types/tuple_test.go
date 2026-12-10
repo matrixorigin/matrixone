@@ -27,6 +27,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUnpackSingleFloatBits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bits   []uint64
+		encode func(*Packer, uint64)
+		decode func([]byte) (uint64, bool)
+	}{
+		{
+			"FLOAT",
+			[]uint64{0, 1 << 31, 1, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00001, 0xff800002},
+			func(p *Packer, u uint64) { p.EncodeFloat32(math.Float32frombits(uint32(u))) },
+			func(b []byte) (uint64, bool) { u, ok := UnpackSingleFloat32Bits(b); return uint64(u), ok },
+		},
+		{
+			"DOUBLE",
+			[]uint64{0, 1 << 63, 1, 0xbff0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000001, 0xfff0000000000002},
+			func(p *Packer, u uint64) { p.EncodeFloat64(math.Float64frombits(u)) },
+			UnpackSingleFloat64Bits,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var storage [9]byte
+			p := NewPackerWithFixedBuffer(storage[:])
+			for _, bits := range tc.bits {
+				p.Reset()
+				tc.encode(p, bits)
+				key := p.GetBuf()
+				before := bytes.Clone(key)
+				require.Zero(t, testing.AllocsPerRun(10, func() {
+					if got, ok := tc.decode(key); !ok || got != bits {
+						t.Fatalf("expected bits %x, got %x, ok=%t", bits, got, ok)
+					}
+				}))
+				require.Equal(t, before, key, "decoding must not mutate borrowed payload bytes")
+			}
+			key := p.GetBuf()
+			wrongTag := bytes.Clone(key)
+			wrongTag[0] = nilCode
+			for _, invalid := range [][]byte{nil, key[:1], key[:len(key)-1], wrongTag, append(bytes.Clone(key), nilCode)} {
+				_, ok := tc.decode(invalid)
+				require.False(t, ok, "not exactly one typed float: %x", invalid)
+			}
+		})
+	}
+}
+
 func TestSimpleTupleAllTypes(t *testing.T) {
 	uuid, _ := BuildUuid()
 	tests := []struct {
