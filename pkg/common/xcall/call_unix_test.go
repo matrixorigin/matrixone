@@ -12,18 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build linux || darwin
+
 package xcall
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/ebitengine/purego"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // libc resolves the libc functions the call tests use.
 func libc(t testing.TB, names ...string) []uintptr {
-	h, err := purego.Dlopen("libc.so.6", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib := "libc.so.6"
+	if runtime.GOOS == "darwin" {
+		lib = "/usr/lib/libSystem.B.dylib"
+	}
+	h, err := purego.Dlopen(lib, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	require.NoError(t, err)
 	fns := make([]uintptr, len(names))
 	for i, n := range names {
@@ -43,7 +51,7 @@ func TestCallC(t *testing.T) {
 	fns := libc(t, "mmap", "munmap", "memset", "memcpy", "malloc", "free")
 	mmap, munmap, memset, memcpy, malloc, free := fns[0], fns[1], fns[2], fns[3], fns[4], fns[5]
 
-	const protRW, mapPrivateAnon = 0x1 | 0x2, 0x02 | 0x20
+	const protRW, mapPrivateAnon = unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANON
 	p := callC(mmap, Int(0), Int(4096), Int(protRW), Int(mapPrivateAnon), Int(-1), Int(0))
 	require.NotEqual(t, ^uintptr(0), p, "mmap failed: arguments out of order")
 	require.Zero(t, callC(munmap, Int(p), Int(4096)))

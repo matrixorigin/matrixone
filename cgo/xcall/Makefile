@@ -52,6 +52,9 @@ $(TARGET_LIB): $(OBJS) $(CUDA_OBJS)
 	$(XC_CC) $(CFLAGS) -c $< -o $@
 
 debug: override OPT_LV := -O0
+# CFLAGS given on the command line (passed down from ../Makefile too) replace
+# the default, so strip their optimization flags as ../Makefile does.
+debug: override CFLAGS := $(filter-out -O% -ffast-math -ftree-vectorize -funroll-loops,$(CFLAGS)) -O0
 debug: all
 
 clean:

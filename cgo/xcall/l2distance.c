@@ -52,7 +52,7 @@ int32_t xc_l2_check(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut, uint
                 }                                                                      \
                 continue;                                                              \
             }                                                                          \
-            const uint8_t *pa, *pb;                                                    \
+            const uint8_t *pa = NULL, *pb = NULL;                                      \
             int64_t la = xc_bytes(a, i, &pa);                                          \
             int64_t lb = xc_bytes(b, i, &pb);                                          \
             if (la < 0 || lb < 0) {                                                    \
