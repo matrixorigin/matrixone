@@ -1626,7 +1626,11 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 
 	ses.Debugf(ctx, "handle handshake end")
 	ses.timestampMap[TSSendOKPacketStart] = time.Now()
-	err := mp.sendOKPacket(0, 0, mp.responseStatus(0), 0, "")
+	handler := ses.GetTxnHandler()
+	if handler == nil {
+		return moerr.NewInternalError(ctx, "transaction handler unavailable on login")
+	}
+	err := mp.WriteOK(0, 0, handler.GetServerStatus(), 0, "")
 	ses.timestampMap[TSSendOKPacketEnd] = time.Now()
 	v2.SendOKPacketDurationHistogram.Observe(ses.timestampMap[TSSendOKPacketEnd].Sub(ses.timestampMap[TSSendOKPacketStart]).Seconds())
 	ses.Debugf(ctx, "handle handshake response ok")

@@ -149,7 +149,12 @@ func (block *MemBlock) BufferLen() int {
 	return len(block.data)
 }
 
-// AvailableDataLen get unconsumed byte from the read buf
+// HasBufferedReadData reports unread protocol bytes after a completed control reply.
+func (c *Conn) HasBufferedReadData() bool {
+	return c != nil && c.fixBuf.AvailableDataLen() != 0
+}
+
+// AvailableDataLen returns the number of unconsumed bytes.
 func (block *MemBlock) AvailableDataLen() int {
 	return block.writeIndex - block.readIndex
 }

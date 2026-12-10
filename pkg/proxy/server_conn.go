@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -662,6 +663,19 @@ func (s *serverConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, erro
 		res, err := s.readPacket()
 		if err != nil {
 			return false, err
+		}
+		if stmt.captureLoginOK {
+			// Both checkout controls return a single protocol-4.1 OK.
+			// An active transaction or unread result cannot cross a checkout.
+			p := res.Payload
+			if res.SequenceID != 1 || len(p) < 7 || p[0] != 0 || p[1] != 0 || p[2] != 0 ||
+				binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_MORE_RESULTS_EXISTS != 0 ||
+				(stmt.cmdType != cmdInitDB && binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_STATUS_IN_TRANS != 0) ||
+				s.mysqlProto.GetTcpConnection().HasBufferedReadData() {
+				return false, nil
+			}
+			s.SetConnResponse(append([]byte(nil), p...))
+			return true, nil
 		}
 		bs := packetToBytes(res)
 		if resp != nil {

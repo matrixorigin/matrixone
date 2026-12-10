@@ -484,38 +484,6 @@ func (c *connCache) PopContext(
 
 		// Check if the connection is expired.
 		if time.Since(sc.CreateTime()) < c.connTimeout {
-			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
-			}, nil)
-			if err != nil || !ok {
-				if operationContextCause(ctx) != nil {
-					c.logger.Debug("set conn id canceled",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				} else {
-					c.logger.Error("failed to set conn id",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				}
-				c.closeCachedConnection(sc)
-				continue
-			}
-			// SET CONNECTION ID is the final protocol read before this cached
-			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
-			// for that read, so do not return a connection with a stale absolute
-			// deadline that can terminate active traffic later.
-			if err := clearServerConnReadDeadline(sc); err != nil {
-				c.logger.Error("failed to clear cached backend read deadline",
-					zap.Uint32("conn ID", sc.ConnID()),
-					zap.Error(err),
-				)
-				c.closeCachedConnection(sc)
-				continue
-			}
-
 			// Before use the connection, we have to check the authentication.
 			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
 				c.logger.Error("authenticate failed",
@@ -544,6 +512,39 @@ func (c *connCache) PopContext(
 				c.mu.Unlock()
 				c.closeCachedConnection(sc)
 				return nil
+			}
+
+			ok, err := execStmtWithContext(ctx, sc, internalStmt{
+				cmdType:        cmdQuery,
+				s:              fmt.Sprintf(setConnectionIDSQL, connID),
+				captureLoginOK: true,
+			}, nil)
+			if err != nil || !ok {
+				if operationContextCause(ctx) != nil {
+					c.logger.Debug("set conn id canceled",
+						zap.Uint32("conn ID", sc.ConnID()),
+						zap.Error(err),
+					)
+				} else {
+					c.logger.Error("failed to set conn id",
+						zap.Uint32("conn ID", sc.ConnID()),
+						zap.Error(err),
+					)
+				}
+				c.closeCachedConnection(sc)
+				continue
+			}
+			// SET CONNECTION ID is the final protocol read before this cached
+			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
+			// for that read, so do not return a connection with a stale absolute
+			// deadline that can terminate active traffic later.
+			if err := clearServerConnReadDeadline(sc); err != nil {
+				c.logger.Error("failed to clear cached backend read deadline",
+					zap.Uint32("conn ID", sc.ConnID()),
+					zap.Error(err),
+				)
+				c.closeCachedConnection(sc)
+				continue
 			}
 
 			// Transfer ownership to the caller. If Close linearized first, it

@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -260,8 +261,9 @@ type clientConn struct {
 // internalStmt is used internally in proxy, which indicates the stmt
 // need to execute.
 type internalStmt struct {
-	cmdType MySQLCmd
-	s       string
+	captureLoginOK bool
+	cmdType        MySQLCmd
+	s              string
 }
 
 var _ ClientConn = (*clientConn)(nil)
@@ -1011,6 +1013,28 @@ func (c *clientConn) connectToBackendContext(
 				c.mysqlProto.GetAuthResponse(),
 				c.clientInfo,
 			)
+		}
+		if sc != nil && c.mysqlProto.GetDatabaseName() != "" {
+			ok, err := execStmtWithContext(ctx, sc, internalStmt{
+				cmdType: cmdInitDB, s: c.mysqlProto.GetDatabaseName(), captureLoginOK: true,
+			}, nil)
+			if err == nil && ok {
+				// COM_INIT_DB can open a catalog read transaction under
+				// autocommit=0. End only the checkout's own transaction.
+				payload := sc.GetConnResponse()
+				if len(payload) < 7 {
+					ok = false
+				} else if binary.LittleEndian.Uint16(payload[3:5])&frontend.SERVER_STATUS_IN_TRANS != 0 {
+					ok, err = execStmtWithContext(ctx, sc, internalStmt{cmdType: cmdQuery, s: "rollback", captureLoginOK: true}, nil)
+				}
+			}
+			if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
+				_ = sc.Close()
+				sc = nil
+				if cause := operationContextCause(ctx); cause != nil {
+					return nil, cause
+				}
+			}
 		}
 		if sc != nil {
 			// Pop transfers the physical backend, but serverConn and connManager

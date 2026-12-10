@@ -138,6 +138,7 @@ const (
 
 type Session struct {
 	feSessionImpl
+	awaitingProxyCheckout bool
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -322,19 +323,47 @@ func (ses *Session) InitSystemVariables(ctx context.Context, bh BackgroundExec) 
 	if sv, err = GSysVarsMgr.Get(ses.GetTenantInfo().TenantID, ses, ctx, bh); err != nil {
 		return
 	}
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	ses.gSysVars = sv
-	ses.sesSysVars = ses.gSysVars.Clone()
-	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
+	return ses.initializeLoginVariables(ctx, sv)
+}
 
-	// Initialize rewriteEnabled cache
-	if v := ses.sesSysVars.Get("enable_remap_hint"); v != nil {
-		if on, convErr := valueIsBoolTrue(v); convErr == nil {
+// Use one account snapshot for both the SQL variables and transaction mode.
+func (ses *Session) initializeLoginVariables(ctx context.Context, sv *SystemVariables) error {
+	if sv == nil {
+		return moerr.NewInternalError(ctx, "account variables unavailable on login")
+	}
+	snapshot := sv.Clone()
+	value := snapshot.Get("autocommit")
+	if value == nil {
+		value = gSysVarsDefs["autocommit"].Default
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	zone := snapshot.Get("time_zone")
+	if zone == nil {
+		zone = gSysVarsDefs["time_zone"].Default
+	}
+	if _, ok := zone.(string); !ok {
+		return moerr.NewInternalErrorf(ctx, "invalid time_zone value %T", zone)
+	}
+	if err := updateTimeZone(ctx, ses, snapshot, "time_zone", zone); err != nil {
+		return err
+	}
+	ses.mu.Lock()
+	ses.gSysVars, ses.sesSysVars = sv, snapshot
+	handler := ses.txnHandler
+	ses.mu.Unlock()
+	if handler != nil {
+		handler.initLoginAutocommit(on)
+	}
+	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
+	if v := snapshot.Get("enable_remap_hint"); v != nil {
+		if on, err := valueIsBoolTrue(v); err == nil {
 			ses.rewriteEnabled.Store(on)
 		}
 	}
-	return
+	return nil
 }
 
 func (ses *Session) GetTxnHandler() *TxnHandler {
@@ -2298,6 +2327,9 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
+	// A cache entry may sit idle across SET GLOBAL. Clone only when borrowed.
+	ses.gSysVars = prev.gSysVars
+	ses.awaitingProxyCheckout = true
 	ses.label = make(map[string]string, len(prev.label))
 	for k, v := range prev.label {
 		ses.label[k] = v
