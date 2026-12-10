@@ -417,7 +417,8 @@ func TestSessionMaxAllowedPacketUpdatesReader(t *testing.T) {
 	conn := &Conn{}
 	conn.allowedPacketSize.Store(4096)
 	ses := &Session{}
-	ses.respr = NewMysqlResp(&MysqlProtocolImpl{tcpConn: conn})
+	protocol := &MysqlProtocolImpl{tcpConn: conn}
+	ses.respr = NewMysqlResp(protocol)
 	assert.NoError(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", int64(8192)))
 	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
 	value, err := ses.GetSessionSysVar("max_allowed_packet")
@@ -426,4 +427,10 @@ func TestSessionMaxAllowedPacketUpdatesReader(t *testing.T) {
 
 	assert.Error(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", "invalid"))
 	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+
+	fresh := &Session{}
+	protocol.Reset(fresh)
+	limit, err := fresh.GetSessionSysVar("max_allowed_packet")
+	assert.NoError(t, err)
+	assert.Equal(t, limit, conn.allowedPacketSize.Load())
 }

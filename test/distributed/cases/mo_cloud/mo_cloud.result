@@ -783,7 +783,7 @@ SELECT count(*) FROM information_schema.tables WHERE table_schema = '' AND table
 0
 SELECT datname AS name, IF (table_cnt IS NULL, 0, table_cnt) AS tables, role_name AS owner FROM (SELECT dat_id, datname, mo_database.created_time, IF(role_name IS NULL, '-', role_name) AS role_name FROM mo_catalog.mo_database LEFT JOIN mo_catalog.mo_role ON mo_database.owner = role_id) AS x LEFT JOIN(SELECT count(*) AS table_cnt, reldatabase_id FROM mo_catalog.mo_tables WHERE relkind IN ('r','v','e','cluster') GROUP BY reldatabase_id) AS y ON x.dat_id = y.reldatabase_id order by name;
 ➤ name[12,-1,0]  ¦  tables[-5,64,0]  ¦  owner[12,-1,0]  𝄀
-information_schema  ¦  25  ¦  accountadmin  𝄀
+information_schema  ¦  26  ¦  accountadmin  𝄀
 mo_catalog  ¦  25  ¦  -  𝄀
 mo_mo  ¦  0  ¦  accountadmin  𝄀
 mysql  ¦  6  ¦  accountadmin  𝄀
@@ -796,6 +796,7 @@ information_schema  ¦  character_sets  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  collation_character_set_applicability  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  collations  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  column_privileges  ¦  r  ¦  accountadmin  𝄀
+information_schema  ¦  column_statistics  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  columns  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  engines  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  events  ¦  r  ¦  accountadmin  𝄀
@@ -882,6 +883,7 @@ views  ¦  accountadmin  𝄀
 statistics  ¦  accountadmin  𝄀
 referential_constraints  ¦  accountadmin  𝄀
 collation_character_set_applicability  ¦  accountadmin  𝄀
+column_statistics  ¦  accountadmin  𝄀
 table_constraints  ¦  accountadmin
 SELECT relname AS `name`, IF (role_name IS NULL, '-', role_name) AS `owner` FROM mo_catalog.mo_tables LEFT JOIN mo_catalog.mo_role ON mo_catalog.mo_tables.owner=role_id WHERE relkind IN ('v') AND reldatabase='mo_sample_data_tpch_sf1';
 ➤ name[12,-1,0]  ¦  owner[12,-1,0]

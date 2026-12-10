@@ -184,6 +184,7 @@ character_sets
 collation_character_set_applicability
 collations
 column_privileges
+column_statistics
 columns
 engines
 events

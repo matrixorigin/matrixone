@@ -610,6 +610,11 @@ func (mp *MysqlProtocolImpl) ResetStatistics() {
 func (mp *MysqlProtocolImpl) Reset(ses *Session) {
 	mp.ResetStatistics()
 	mp.SetSession(ses)
+	// A cached connection must use the packet limit visible to its new session.
+	if ses != nil {
+		limit, _ := ses.GetSessionSysVar("max_allowed_packet")
+		mp.tcpConn.allowedPacketSize.Store(limit.(int64))
+	}
 }
 
 func (mp *MysqlProtocolImpl) GetConnectAttrs() map[string]string {
