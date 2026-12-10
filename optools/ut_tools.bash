@@ -123,15 +123,17 @@ function install_go_ut_analysis() {
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
+    local package=${5:-} profile=${6:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
+    local cost found profile_package profile_root profile_cost extra
     local isolated=0
-    local -a names=() ranked_names=()
+    local -a names=() ranked_names=() costs=() ranked_costs=() group_costs=() group_unknown=()
 
     shard_patterns=()
     shard_counts=()
     test_count=0
     if ! [[ "${groups}" =~ ^[1-9][0-9]*$ ]] || (( groups > 64 )) ||
-        [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin ]] ||
+        [[ "${layout}" != roundrobin && "${layout}" != contiguous && "${layout}" != cost-roundrobin && "${layout}" != cost-lpt ]] ||
         [[ ! -r "${inventory}" ]]; then
         return 2
     fi
@@ -155,7 +157,7 @@ function partition_race_test_inventory() {
     if (( isolated == 1 )); then
         # Reserve one existing process generation for a measured long root.
         # Never split its subtests or enlarge the caller's process/CPU budget.
-        (( groups > 1 )) && [[ "${layout}" == roundrobin ]] || return 2
+        (( groups > 1 )) && [[ "${layout}" == roundrobin || "${layout}" == cost-lpt ]] || return 2
     fi
 
     if [[ "${layout}" == cost-roundrobin ]]; then
@@ -180,18 +182,67 @@ function partition_race_test_inventory() {
         names=("${ranked_names[@]}")
     fi
 
+    if [[ "${layout}" == cost-lpt ]]; then
+        # Profile costs are positive integer milliseconds. A zero marks an
+        # unprofiled root, which remains after measured roots in binary order.
+        [[ -n "${package}" && -r "${profile}" ]] || return 2
+        for name in "${names[@]}"; do
+            cost=0
+            found=0
+            while IFS=$'\t' read -r profile_package profile_root profile_cost extra; do
+                case "${profile_package}" in ''|'#'*) continue ;; esac
+                [[ "${profile_package}" == "${package}" && "${profile_root}" == "${name}" ]] || continue
+                [[ "${profile_cost}" =~ ^[1-9][0-9]*$ && ${#profile_cost} -le 10 && -z "${extra}" ]] || return 2
+                (( found == 0 )) || return 2
+                cost=${profile_cost}
+                found=1
+            done < "${profile}"
+            costs+=("${cost}")
+        done
+        ranked_names=()
+        ranked_costs=()
+        while IFS=$'\t' read -r cost index name; do
+            ranked_names+=("${name}")
+            ranked_costs+=("${cost}")
+        done < <(
+            for (( index=0; index<${#names[@]}; index++ )); do
+                printf '%s\t%s\t%s\n' "${costs[index]}" "${index}" "${names[index]}"
+            done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
+        )
+        (( ${#ranked_names[@]} == ${#names[@]} )) || return 2
+        names=("${ranked_names[@]}")
+        costs=("${ranked_costs[@]}")
+        index=0
+    fi
+
     width=$(( (${#names[@]} + groups - 1) / groups ))
     for (( group=0; group<groups; group++ )); do
         shard_patterns[group]=''
         shard_counts[group]=0
+        group_costs[group]=0
+        group_unknown[group]=0
     done
     for name in "${names[@]}"; do
-        if (( isolated == 1 )); then
-            if [[ "${name}" == "${isolated_root}" ]]; then
-                group=0
-            else
-                group=$(( 1 + index % (groups - 1) ))
-            fi
+        if (( isolated == 1 )) && [[ "${name}" == "${isolated_root}" ]]; then
+            group=0
+        elif [[ "${layout}" == cost-lpt ]]; then
+            group=0
+            if (( isolated == 1 )); then group=1; fi
+            for (( priority=group+1; priority<groups; priority++ )); do
+                if (( costs[index] == 0 )); then
+                    # A partial profile says nothing about the cost of new
+                    # roots. Spread them first by count so an old profile
+                    # cannot funnel all new tests into one slow batch.
+                    if (( group_unknown[priority] < group_unknown[group] ||
+                          (group_unknown[priority] == group_unknown[group] && group_costs[priority] < group_costs[group]) )); then
+                        group=${priority}
+                    fi
+                elif (( group_costs[priority] < group_costs[group] )); then
+                    group=${priority}
+                fi
+            done
+        elif (( isolated == 1 )); then
+            group=$(( 1 + index % (groups - 1) ))
         else
             group=$(( index % groups ))
         fi
@@ -204,7 +255,13 @@ function partition_race_test_inventory() {
         if (( shard_counts[group] > 0 )); then shard_patterns[group]+=$'\n'; fi
         shard_patterns[group]+="${escaped}"
         shard_counts[group]=$(( shard_counts[group] + 1 ))
-        if (( isolated == 0 )) || [[ "${name}" != "${isolated_root}" ]]; then
+        if [[ "${layout}" == cost-lpt ]]; then
+            group_costs[group]=$(( group_costs[group] + costs[index] ))
+            if (( costs[index] == 0 )); then
+                group_unknown[group]=$(( group_unknown[group] + 1 ))
+            fi
+        fi
+        if [[ "${layout}" == cost-lpt ]] || (( isolated == 0 )) || [[ "${name}" != "${isolated_root}" ]]; then
             index=$((index + 1))
         fi
     done
