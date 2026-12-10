@@ -352,7 +352,7 @@ func TestIgnoreFillUnsupportedTypeKeepsViolation(t *testing.T) {
 	defer fill.Free()
 	_, err := fill.Fill(vecs, []string{"v"}, cols, nil, proc)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	require.Zero(t, session.total, "an aborted adjustment publishes no warnings")
 	require.True(t, arrVec.IsNull(0), "the unsupported NULL cell was left untouched")
 }
@@ -378,7 +378,7 @@ func TestIgnoreFillDatalinkKeepsViolation(t *testing.T) {
 	defer fill.Free()
 	_, err := fill.Fill(vecs, []string{"d"}, cols, nil, proc)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	require.Zero(t, session.total, "an aborted adjustment publishes no warnings")
 	require.True(t, dlVec.IsNull(0), "the datalink NULL cell was left untouched")
 }
@@ -403,7 +403,7 @@ func TestIgnoreFillGeometryKeepsViolation(t *testing.T) {
 	defer fill.Free()
 	_, err := fill.Fill(vecs, []string{"g"}, cols, nil, proc)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	require.Zero(t, session.total, "an aborted adjustment publishes no warnings")
 	require.True(t, geoVec.IsNull(0), "the geometry NULL cell was left untouched")
 }
@@ -503,7 +503,7 @@ func TestIgnoreFillConstNullWithoutDefaultKeepsViolation(t *testing.T) {
 	defer fill.Free()
 	_, err := fill.Fill(vecs, []string{"g"}, cols, nil, proc)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 	require.Zero(t, session.total, "an aborted adjustment publishes no warnings")
 }
 
@@ -520,8 +520,12 @@ func TestBatchDataNotNullCheckStrictStillRejects(t *testing.T) {
 
 	tableDef := &plan.TableDef{Cols: []*plan.ColDef{notNullCol("nn", types.T_int64)}}
 	err := BatchDataNotNullCheck([]*vector.Vector{nnVec}, []string{"nn"}, tableDef, proc.Ctx)
-	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+	var mysqlErr *moerr.Error
+	require.ErrorAs(t, err, &mysqlErr)
+	require.Equal(t, moerr.ErrBadNullError, mysqlErr.ErrorCode())
+	require.Equal(t, uint16(1048), mysqlErr.MySQLCode())
+	require.Equal(t, "23000", mysqlErr.SqlState())
+	require.EqualError(t, err, "Column 'nn' cannot be null")
 }
 
 // TestIgnoreFillCopiesVectorsTheCallerDoesNotOwn pins copy-on-adjust: a

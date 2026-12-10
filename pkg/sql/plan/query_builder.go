@@ -4581,6 +4581,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.appendValidationPrivilegeCarriers()
 		return query, nil
 	}
+	builder.rewriteGroupedExtremumHaving()
 	var err error
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
@@ -4602,6 +4603,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		builder.skipStats = builder.canSkipStats()
+		if standaloneSelect {
+			builder.eliminateLiteralZeroValueWindow(rootID)
+		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
@@ -4685,6 +4689,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 
+		if builder.rewriteLeftJoinColumnCount(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		if builder.pushDownOuterCounts(rootID) {
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}
@@ -6626,6 +6633,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	var helpFunc *helpFunc
 	var boundTimeWindowGroupBy *plan.Expr
 	var rollupFilter bool
+	var astHaving *tree.Where
 	var expandedSelectClause *tree.SelectClause
 
 	astOrderBy := stmt.OrderBy
@@ -6946,7 +6954,8 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 		}
 		if selectClause.Having != nil {
-			rollupFilter = selectClause.Having.RollupHaving
+			astHaving = selectClause.Having
+			rollupFilter = astHaving.RollupHaving
 		}
 	case *tree.UnionClause:
 		return builder.buildUnion(selectClause, astOrderBy, astLimit, astRankOption, ctx, isRoot)
@@ -7216,6 +7225,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	} else if len(ctx.groups) > 0 || len(ctx.aggregates) > 0 {
 		if nodeID, postTimeWindowHavingList, err = builder.appendAggNode(ctx, nodeID, boundHavingList, rollupFilter); err != nil {
 			return
+		}
+		if astOrderBy == nil && astLimit == nil && astRankOption == nil {
+			builder.recordGroupedExtremumHaving(ctx, nodeID, astHaving)
 		}
 	} else if len(boundHavingList) > 0 && len(ctx.windows) == 0 && len(ctx.times) == 0 {
 		if nodeID, err = builder.appendNonAggregateHavingNode(ctx, nodeID, boundHavingList); err != nil {

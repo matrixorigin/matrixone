@@ -37,7 +37,7 @@ show create table t;
 Table    Create Table
 t    CREATE TABLE `t` (\n  `a` int NOT NULL,\n  `b` int NOT NULL DEFAULT 10,\n  `c` int DEFAULT 20,\n  `d` varchar(20) NOT NULL DEFAULT 'xxx',\n  `e` timestamp NULL DEFAULT NULL,\n  `f` timestamp DEFAULT CURRENT_TIMESTAMP(),\n  `yy` varchar(50) NOT NULL DEFAULT 'foo',\n  PRIMARY KEY (`a`)\n)
 INSERT INTO t (a, b, d, yy) VALUES (4, 45, 'Lorem Ipsum', null);
-constraint violation: Column 'yy' cannot be null
+Column 'yy' cannot be null
 alter table t add column zz varchar(50) not null;
 desc t;
 Field    Type    Null    Key    Default    Extra    Comment
@@ -78,7 +78,7 @@ INSERT INTO t1 (a, b, d) VALUES (2, 25, 'World');
 INSERT INTO t1 (a, b, d) VALUES (3, 35, 'Dolor Sit');
 alter table t1 modify c bigint not null default 100;
 INSERT INTO t1 (a, b, d, c) VALUES (4, 45, 'Lorem Ipsum', null);
-constraint violation: Column 'c' cannot be null
+Column 'c' cannot be null
 desc t1;
 Field    Type    Null    Key    Default    Extra    Comment
 a    int    NO    PRI    null        
@@ -126,7 +126,7 @@ Table    Create Table
 t2    CREATE TABLE `t2` (\n  `a` int NOT NULL,\n  `b` int NOT NULL DEFAULT 10,\n  `c` bigint DEFAULT 100,\n  `d` varchar(20) NOT NULL DEFAULT 'xxx',\n  `e` timestamp NULL DEFAULT NULL,\n  `f` timestamp DEFAULT CURRENT_TIMESTAMP(),\n  PRIMARY KEY (`a`)\n)
 INSERT INTO t2 (a, b, d, c) VALUES (4, 45, 'Lorem Ipsum', null);
 alter table t2 modify c bigint not null default 200;
-constraint violation: Column 'c' cannot be null
+Column 'c' cannot be null
 desc t2;
 Field    Type    Null    Key    Default    Extra    Comment
 a    int    NO    PRI    null        
@@ -168,7 +168,7 @@ show create table t3;
 Table    Create Table
 t3    CREATE TABLE `t3` (\n  `id` int NOT NULL,\n  `i` int DEFAULT NULL,\n  `j` int DEFAULT NULL,\n  `t` text DEFAULT NULL,\n  `e` enum('Y','N') NOT NULL DEFAULT 'Y',\n  PRIMARY KEY (`id`)\n)
 INSERT INTO t3 (id, i, j, t, e) VALUES (4, NULL, 50, 'Example text 4', null);
-constraint violation: Column 'e' cannot be null
+Column 'e' cannot be null
 select * from t3 order by id;
 id    i    j    t    e
 1    10    20    Example text 1    Y

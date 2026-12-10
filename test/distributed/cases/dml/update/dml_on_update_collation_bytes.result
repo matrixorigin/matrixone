@@ -258,7 +258,7 @@ insert into onupdate_bytes_atomic(id, v, w, ts) values
 update onupdate_bytes_atomic
 set v = case id when 1 then 'A' else 'B' end,
 w = case id when 1 then 0 else null end;
-constraint violation: Column 'w' cannot be null
+Column 'w' cannot be null
 select id, coalesce(w, -1) as w_or_minus1, hex(v) as v_bytes,
 ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed
 from onupdate_bytes_atomic order by id;
@@ -306,7 +306,7 @@ ts timestamp(6) default current_timestamp(6) on update current_timestamp(6)
 );
 insert into onupdate_bytes_ignore(id, v, ts) values (1, 'a', '2000-01-01 00:00:00.000000');
 update ignore onupdate_bytes_ignore set v = null where id = 1;
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 select id, hex(v) as v_bytes,
 ts = '2000-01-01 00:00:00.000000' as ts_kept_fixed
 from onupdate_bytes_ignore where id = 1;
