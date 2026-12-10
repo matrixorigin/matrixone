@@ -5582,3 +5582,26 @@ func TestLimitByRankOptionStructure(t *testing.T) {
 	defer stmt.Free()
 	require.Equal(t, "2", stmt.(*tree.Select).RankOption.Option["nprobe"])
 }
+
+func TestShowGrantsForCurrentUser(t *testing.T) {
+	tests := []struct {
+		sql string
+	}{
+		{sql: "show grants for current_user"},
+		{sql: "show grants for current_user()"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), test.sql, 1)
+			require.NoError(t, err)
+
+			grants, ok := stmt.(*tree.ShowGrants)
+			require.True(t, ok)
+			require.True(t, grants.CurrentUser)
+			require.Empty(t, grants.Username)
+			require.Empty(t, grants.Hostname)
+			require.Equal(t, "show grants for current_user", tree.String(stmt, dialect.MYSQL))
+		})
+	}
+}
