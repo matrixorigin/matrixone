@@ -18,98 +18,27 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
+// testLargeAllocationSize is a size large enough for libc to serve it from its
+// own mapping, so the tests cross between its small and large paths.
+const testLargeAllocationSize = 128 << 10
+
 func newTestSimpleCAllocator() *SimpleCAllocator {
 	return NewSimpleCAllocator(nil, nil, nil, nil, nil)
-}
-
-func TestSimpleCAllocatorMmapBoundary(t *testing.T) {
-	require.False(t, simpleCAllocatorUsesMmap(simpleCAllocatorMmapThreshold-1))
-	require.True(t, simpleCAllocatorUsesMmap(simpleCAllocatorMmapThreshold))
-	require.True(t, simpleCAllocatorUsesMmap(simpleCAllocatorMmapThreshold+1))
-}
-
-func TestSimpleCAllocatorTryLibcTrimThreshold(t *testing.T) {
-	allocator := newTestSimpleCAllocator()
-	allocator.libcTrimThreshold = 100
-	trimCalls := 0
-	allocator.libcTrim = func() bool {
-		trimCalls++
-		return true
-	}
-
-	allocator.libcFreedBytes.Store(99)
-	require.False(t, allocator.tryLibcTrim())
-	require.Equal(t, uint64(99), allocator.libcFreedBytes.Load())
-	require.Zero(t, trimCalls)
-
-	allocator.libcFreedBytes.Add(1)
-	require.True(t, allocator.tryLibcTrim())
-	require.Zero(t, allocator.libcFreedBytes.Load())
-	require.Equal(t, 1, trimCalls)
-
-	// A supported trim returning false is a no-op for this attempt, not an
-	// unavailable backend. Future frees must still be accounted.
-	allocator.libcTrim = func() bool { trimCalls++; return false }
-	allocator.libcFreedBytes.Store(100)
-	require.True(t, allocator.tryLibcTrim(), "the supported backend was invoked")
-	allocator.recordLibcFree(99)
-	require.Equal(t, uint64(99), allocator.libcFreedBytes.Load())
-	require.Equal(t, 2, trimCalls)
-}
-
-func TestSimpleCAllocatorLibcTrimActivation(t *testing.T) {
-	allocator := newTestSimpleCAllocator()
-	allocator.EnableLibcTrim(100, time.Second, nil, nil)
-	if canTrimCAllocator() {
-		require.Equal(t, uint64(100), allocator.libcTrimThreshold)
-		require.NotNil(t, allocator.libcTrim)
-		return
-	}
-	require.Zero(t, allocator.libcTrimThreshold)
-	require.Nil(t, allocator.libcTrim)
-	allocator.recordLibcFree(100)
-	require.Zero(t, allocator.libcFreedBytes.Load())
-	require.False(t, allocator.libcTrimQueued.Load())
-}
-
-func TestSimpleCAllocatorSchedulesLibcTrim(t *testing.T) {
-	allocator := newTestSimpleCAllocator()
-	allocator.libcTrimThreshold = 100
-	allocator.libcTrimCooldown = time.Millisecond
-	trimmed := make(chan struct{}, 1)
-	allocator.libcTrim = func() bool {
-		trimmed <- struct{}{}
-		return true
-	}
-
-	allocator.recordLibcFree(99)
-	require.False(t, allocator.libcTrimQueued.Load())
-	allocator.recordLibcFree(1)
-	require.True(t, allocator.libcTrimQueued.Load())
-
-	select {
-	case <-trimmed:
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for libc trim")
-	}
-	require.Eventually(t, func() bool {
-		return !allocator.libcTrimQueued.Load()
-	}, time.Second, time.Millisecond)
-	require.Zero(t, allocator.libcFreedBytes.Load())
 }
 
 func TestSimpleCAllocatorAllocateAndDeallocate(t *testing.T) {
 	for _, size := range []uint64{
 		1,
-		simpleCAllocatorMmapThreshold - 1,
-		simpleCAllocatorMmapThreshold,
-		simpleCAllocatorMmapThreshold + 1,
+		testLargeAllocationSize - 1,
+		testLargeAllocationSize,
+		testLargeAllocationSize + 1,
 		(2 << 20) - 1,
 		2 << 20,
 		(2 << 20) + 1,
@@ -149,8 +78,8 @@ func TestSimpleCAllocatorZeroSize(t *testing.T) {
 
 func TestSimpleCAllocatorMallocAndDeallocate(t *testing.T) {
 	for _, size := range []uint64{
-		simpleCAllocatorMmapThreshold - 1,
-		simpleCAllocatorMmapThreshold,
+		testLargeAllocationSize - 1,
+		testLargeAllocationSize,
 	} {
 		t.Run(testNameForSize(size), func(t *testing.T) {
 			allocator := newTestSimpleCAllocator()
@@ -177,23 +106,23 @@ func TestSimpleCAllocatorReallocZeroTransitions(t *testing.T) {
 	}{
 		{
 			name:    "small-to-small",
-			oldSize: simpleCAllocatorMmapThreshold / 2,
-			newSize: simpleCAllocatorMmapThreshold - 1,
+			oldSize: testLargeAllocationSize / 2,
+			newSize: testLargeAllocationSize - 1,
 		},
 		{
 			name:    "small-to-large",
-			oldSize: simpleCAllocatorMmapThreshold - 1,
-			newSize: simpleCAllocatorMmapThreshold,
+			oldSize: testLargeAllocationSize - 1,
+			newSize: testLargeAllocationSize,
 		},
 		{
 			name:    "large-to-large",
-			oldSize: simpleCAllocatorMmapThreshold,
-			newSize: simpleCAllocatorMmapThreshold * 2,
+			oldSize: testLargeAllocationSize,
+			newSize: testLargeAllocationSize * 2,
 		},
 		{
 			name:    "large-to-small",
-			oldSize: simpleCAllocatorMmapThreshold,
-			newSize: simpleCAllocatorMmapThreshold / 2,
+			oldSize: testLargeAllocationSize,
+			newSize: testLargeAllocationSize / 2,
 		},
 	}
 
@@ -239,21 +168,21 @@ func TestSimpleCAllocatorReallocZeroReducedCapacityTransitions(t *testing.T) {
 	}{
 		{
 			name:          "small-to-large",
-			oldSize:       simpleCAllocatorMmapThreshold - 1,
-			logicalLength: simpleCAllocatorMmapThreshold / 2,
-			newSize:       simpleCAllocatorMmapThreshold,
+			oldSize:       testLargeAllocationSize - 1,
+			logicalLength: testLargeAllocationSize / 2,
+			newSize:       testLargeAllocationSize,
 		},
 		{
 			name:          "large-to-small",
-			oldSize:       simpleCAllocatorMmapThreshold,
-			logicalLength: simpleCAllocatorMmapThreshold / 4,
-			newSize:       simpleCAllocatorMmapThreshold / 2,
+			oldSize:       testLargeAllocationSize,
+			logicalLength: testLargeAllocationSize / 4,
+			newSize:       testLargeAllocationSize / 2,
 		},
 		{
 			name:          "large-to-large",
-			oldSize:       simpleCAllocatorMmapThreshold * 2,
-			logicalLength: simpleCAllocatorMmapThreshold / 2,
-			newSize:       simpleCAllocatorMmapThreshold * 3,
+			oldSize:       testLargeAllocationSize * 2,
+			logicalLength: testLargeAllocationSize / 2,
+			newSize:       testLargeAllocationSize * 3,
 		},
 	}
 
@@ -296,12 +225,12 @@ func TestSimpleCAllocatorReallocZeroReducedCapacityTransitions(t *testing.T) {
 func TestSimpleCAllocatorReallocZeroFromAndToEmpty(t *testing.T) {
 	allocator := newTestSimpleCAllocator()
 
-	slice, err := allocator.ReallocZero(nil, 0, simpleCAllocatorMmapThreshold)
+	slice, err := allocator.ReallocZero(nil, 0, testLargeAllocationSize)
 	require.NoError(t, err)
-	require.Len(t, slice, simpleCAllocatorMmapThreshold)
-	require.Equal(t, int64(simpleCAllocatorMmapThreshold), allocator.currentInuse.Load())
+	require.Len(t, slice, testLargeAllocationSize)
+	require.Equal(t, int64(testLargeAllocationSize), allocator.currentInuse.Load())
 
-	slice, err = allocator.ReallocZero(slice, simpleCAllocatorMmapThreshold, 0)
+	slice, err = allocator.ReallocZero(slice, testLargeAllocationSize, 0)
 	require.NoError(t, err)
 	require.Nil(t, slice)
 	require.Zero(t, allocator.currentInuse.Load())
@@ -319,12 +248,12 @@ func TestSimpleCAllocatorDeallocateSizeMismatch(t *testing.T) {
 		allocator.Deallocate(nil, 1)
 	})
 
-	slice, err := allocator.Allocate(simpleCAllocatorMmapThreshold)
+	slice, err := allocator.Allocate(testLargeAllocationSize)
 	require.NoError(t, err)
 	require.Panics(t, func() {
-		allocator.Deallocate(slice, simpleCAllocatorMmapThreshold-1)
+		allocator.Deallocate(slice, testLargeAllocationSize-1)
 	})
-	allocator.Deallocate(slice, simpleCAllocatorMmapThreshold)
+	allocator.Deallocate(slice, testLargeAllocationSize)
 }
 
 func TestSimpleCAllocatorConcurrentTransitions(t *testing.T) {
@@ -339,7 +268,7 @@ func TestSimpleCAllocatorConcurrentTransitions(t *testing.T) {
 		go func() {
 			defer waitGroup.Done()
 			for iteration := 0; iteration < iterations; iteration++ {
-				slice, err := allocator.Allocate(simpleCAllocatorMmapThreshold - 1)
+				slice, err := allocator.Allocate(testLargeAllocationSize - 1)
 				if err != nil {
 					errs <- err
 					return
@@ -348,8 +277,8 @@ func TestSimpleCAllocatorConcurrentTransitions(t *testing.T) {
 
 				slice, err = allocator.ReallocZero(
 					slice,
-					simpleCAllocatorMmapThreshold-1,
-					simpleCAllocatorMmapThreshold,
+					testLargeAllocationSize-1,
+					testLargeAllocationSize,
 				)
 				if err != nil {
 					errs <- err
@@ -360,7 +289,7 @@ func TestSimpleCAllocatorConcurrentTransitions(t *testing.T) {
 					return
 				}
 
-				allocator.Deallocate(slice, simpleCAllocatorMmapThreshold)
+				allocator.Deallocate(slice, testLargeAllocationSize)
 			}
 		}()
 	}
@@ -374,11 +303,11 @@ func TestSimpleCAllocatorConcurrentTransitions(t *testing.T) {
 
 func testNameForSize(size uint64) string {
 	switch size {
-	case simpleCAllocatorMmapThreshold - 1:
+	case testLargeAllocationSize - 1:
 		return "below-threshold"
-	case simpleCAllocatorMmapThreshold:
+	case testLargeAllocationSize:
 		return "at-threshold"
-	case simpleCAllocatorMmapThreshold + 1:
+	case testLargeAllocationSize + 1:
 		return "above-threshold"
 	default:
 		return "size-" + strconv.FormatUint(size, 10)
@@ -391,4 +320,42 @@ func makeRepeatedByteSlice(size int, value byte) []byte {
 		slice[i] = value
 	}
 	return slice
+}
+
+func TestSimpleCAllocatorTrimsAfterFreeing(t *testing.T) {
+	allocator := newTestSimpleCAllocator()
+	var trims atomic.Int32
+	allocator.trim = func() { trims.Add(1) }
+	waitIdle := func() {
+		require.Eventually(t, func() bool {
+			return !allocator.updating.Load()
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	const size = 1 << 20
+	slices := make([][]byte, trimFreedBytes/size)
+	for i := range slices {
+		var err error
+		slices[i], err = allocator.Malloc(size)
+		require.NoError(t, err)
+	}
+	waitIdle()
+
+	// Allocating, and freeing less than the threshold, does not trim.
+	for _, slice := range slices[1:] {
+		allocator.Deallocate(slice, size)
+	}
+	waitIdle()
+	require.Zero(t, trims.Load())
+
+	// The free that reaches the threshold trims once, and starts a new count.
+	allocator.Deallocate(slices[0], size)
+	require.Eventually(t, func() bool {
+		return trims.Load() == 1
+	}, 10*time.Second, 10*time.Millisecond)
+	waitIdle()
+	require.Zero(t, allocator.freedSinceTrim)
+	require.Zero(t, allocator.currentInuse.Load())
+
+	nativeTrim()
 }

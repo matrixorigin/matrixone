@@ -58,7 +58,7 @@ func TestChunkedColumnRoundTripAndRangedRead(t *testing.T) {
 		ctx, bytes.NewReader(encoded), encoded, fileservice.DefaultCacheDataAllocator(),
 	)
 	require.NoError(t, err)
-	decodedObject, err := DecodeCached(cacheData)
+	decodedObject, err := DecodeCached(cacheData, nil)
 	require.NoError(t, err)
 	decoded := decodedObject.(*vector.Vector)
 	require.Equal(t, source.Length(), decoded.Length())
@@ -249,7 +249,7 @@ func TestChunkedColumnSharedAreaFallsBackToLegacyWriter(t *testing.T) {
 	)
 	require.NoError(t, err)
 	defer read.Release()
-	decoded, err := DecodeCached(read.Entries[0].CachedData)
+	decoded, err := DecodeCached(read.Entries[0].CachedData, nil)
 	require.NoError(t, err)
 	got := decoded.(*vector.Vector)
 	require.Equal(t, 3, got.Length())

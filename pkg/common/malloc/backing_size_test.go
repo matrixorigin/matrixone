@@ -15,34 +15,10 @@
 package malloc
 
 import (
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestBackingSizeMatchesClassAllocation(t *testing.T) {
-	const request = 700 * 1024
-	const want = 1 << 20
-
-	allocator := NewClassAllocator(NewFixedSizeMakeAllocator)
-	got, err := BackingSize(allocator, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("backing size = %d, want %d", got, want)
-	}
-
-	buf, dec, err := allocator.Allocate(request, NoHints)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dec.Deallocate()
-	if len(buf) != request || cap(buf) != want {
-		t.Fatalf("allocated buffer len/cap = %d/%d, want %d/%d", len(buf), cap(buf), request, want)
-	}
-}
 
 type unsizedAllocator struct{}
 
@@ -57,43 +33,30 @@ func TestBackingSizeRejectsAllocatorWithoutCapacityContract(t *testing.T) {
 	}
 }
 
-type backingSizeOnlyAllocator struct{}
+// classStubAllocator rounds requests up to a power of two.
+type classStubAllocator struct{}
 
-func (backingSizeOnlyAllocator) Allocate(uint64, Hints) ([]byte, Deallocator, error) {
+func (classStubAllocator) Allocate(uint64, Hints) ([]byte, Deallocator, error) {
 	return nil, nil, nil
 }
 
-func (backingSizeOnlyAllocator) BackingSize(size uint64) (uint64, error) {
-	return size, nil
+func (classStubAllocator) BackingSize(size uint64) (uint64, error) {
+	n := uint64(1)
+	for n < size {
+		n <<= 1
+	}
+	return n, nil
 }
 
-type countingBackingSizeAllocator struct {
-	calls         atomic.Int32
-	contractCalls atomic.Int32
-}
-
-func (*countingBackingSizeAllocator) Allocate(uint64, Hints) ([]byte, Deallocator, error) {
-	return nil, nil, nil
-}
-
-func (c *countingBackingSizeAllocator) BackingSize(size uint64) (uint64, error) {
-	c.calls.Add(1)
-	return size, nil
-}
-
-func (c *countingBackingSizeAllocator) BackingSizeContract() (BackingSizeContract, error) {
-	c.contractCalls.Add(1)
-	return BackingSizeContractExact, nil
+func (classStubAllocator) BackingSizeContract() (BackingSizeContract, error) {
+	return BackingSizeContractClass, nil
 }
 
 func TestBackingSizePropagatesThroughDecorators(t *testing.T) {
 	const request = 3
 	const want = 4
 
-	newClassAllocator := func() *ClassAllocator[*fixedSizeMakeAllocator] {
-		return NewClassAllocator(NewFixedSizeMakeAllocator)
-	}
-	upstream := newClassAllocator()
+	upstream := &classStubAllocator{}
 	jemalloc := newJemallocAllocatorForTest(t)
 	jemallocBacking, err := jemalloc.BackingSize(request)
 	require.NoError(t, err)
@@ -104,19 +67,15 @@ func TestBackingSizePropagatesThroughDecorators(t *testing.T) {
 		want      uint64
 		contract  BackingSizeContract
 	}{
-		{"class", upstream, want, BackingSizeContractClass},
 		{"jemalloc", jemalloc, jemallocBacking, BackingSizeContractClass},
 		{"default-decorated-jemalloc", DecorateWithDefaultConfig(jemalloc), jemallocBacking, BackingSizeContractClass},
 		{"c", NewCAllocator(), request, BackingSizeContractExact},
-		{"sharded", NewShardedAllocator(1, newClassAllocator), want, BackingSizeContractClass},
 		{"metrics", NewMetricsAllocator(upstream, nil, nil, nil, nil, nil), want, BackingSizeContractClass},
-		{"random", NewRandomAllocator(upstream, NewReadOnlyAllocator(upstream), 100), want, BackingSizeContractClass},
-		{"read-only", NewReadOnlyAllocator(upstream), want, BackingSizeContractClass},
+		{"random", NewRandomAllocator(upstream, NewCheckedAllocator(upstream), 100), want, BackingSizeContractClass},
 		{"checked", NewCheckedAllocator(upstream), want, BackingSizeContractClass},
-		{"profile", &ProfileAllocator[*ClassAllocator[*fixedSizeMakeAllocator]]{upstream: upstream}, want, BackingSizeContractClass},
-		{"in-use-tracking", &InuseTrackingAllocator[*ClassAllocator[*fixedSizeMakeAllocator]]{upstream: upstream}, want, BackingSizeContractClass},
-		{"leaks-tracking", &LeaksTrackingAllocator[*ClassAllocator[*fixedSizeMakeAllocator]]{upstream: upstream}, want, BackingSizeContractClass},
-		{"size-bounded", &SizeBoundedAllocator[*ClassAllocator[*fixedSizeMakeAllocator]]{upstream: upstream}, want, BackingSizeContractClass},
+		{"profile", &ProfileAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
+		{"in-use-tracking", &InuseTrackingAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
+		{"size-bounded", &SizeBoundedAllocator[*classStubAllocator]{upstream: upstream}, want, BackingSizeContractClass},
 	}
 
 	for _, test := range tests {
@@ -139,68 +98,4 @@ func newJemallocAllocatorForTest(t *testing.T) *JemallocAllocator {
 		require.NoError(t, allocator.Close())
 	})
 	return allocator
-}
-
-func TestBackingSizeRejectsInconsistentContracts(t *testing.T) {
-	_, err := BackingSize(NewShardedAllocator(0, func() *ClassAllocator[*fixedSizeMakeAllocator] {
-		return NewClassAllocator(NewFixedSizeMakeAllocator)
-	}), 1)
-	require.Error(t, err)
-
-	classAllocator := NewClassAllocator(NewFixedSizeMakeAllocator)
-	randomWithInconsistentContracts := NewRandomAllocator(classAllocator, NewCAllocator(), 100)
-	_, err = BackingSize(randomWithInconsistentContracts, 3)
-	require.Error(t, err)
-	_, err = backingSizeContract(randomWithInconsistentContracts)
-	require.Error(t, err)
-
-	nextShard := 0
-	inconsistentShards := NewShardedAllocator[Allocator](2, func() Allocator {
-		nextShard++
-		if nextShard == 1 {
-			return NewCAllocator()
-		}
-		return NewClassAllocator(NewFixedSizeMakeAllocator)
-	})
-	_, err = BackingSize(inconsistentShards, 3)
-	require.Error(t, err)
-
-	_, err = BackingSize(NewShardedAllocator(2, func() backingSizeOnlyAllocator {
-		return backingSizeOnlyAllocator{}
-	}), 3)
-	require.Error(t, err)
-}
-
-func TestShardedBackingSizeValidatesContractOnce(t *testing.T) {
-	var allocators []*countingBackingSizeAllocator
-	allocator := NewShardedAllocator(2, func() *countingBackingSizeAllocator {
-		ret := new(countingBackingSizeAllocator)
-		allocators = append(allocators, ret)
-		return ret
-	})
-
-	for range 20 {
-		backingSize, err := BackingSize(allocator, 3)
-		require.NoError(t, err)
-		require.Equal(t, uint64(3), backingSize)
-	}
-	for i, shard := range allocators {
-		wantCalls := int32(0)
-		if i == 0 {
-			wantCalls = 20
-		}
-		require.Equal(t, wantCalls, shard.calls.Load())
-		require.Equal(t, int32(1), shard.contractCalls.Load())
-	}
-
-	_, err := BackingSize(allocator, 4)
-	require.NoError(t, err)
-	for i, shard := range allocators {
-		wantCalls := int32(0)
-		if i == 0 {
-			wantCalls = 21
-		}
-		require.Equal(t, wantCalls, shard.calls.Load())
-		require.Equal(t, int32(1), shard.contractCalls.Load())
-	}
 }

@@ -40,7 +40,7 @@ select id, j, j is null from array_dst order by id;
 create table not_null_dst (j json not null);
 load data infile {'filepath'='$resources/load_data/issue_31277_jsonline_json_null_nullonly.jl','format'='jsonline','jsondata'='object'} into table not_null_dst;
 -- @regex("cannot be null", true)
-constraint violation: Column 'j' cannot be null
+Column 'j' cannot be null
 select count(*) as rows_after_rejected_null from not_null_dst;
 ➤ rows_after_rejected_null[-5,64,0]  𝄀
 0

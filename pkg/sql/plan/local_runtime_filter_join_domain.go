@@ -131,15 +131,16 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 
 // joinBuildDomainNode admits the plan nodes a join-build domain may sit among.
 // It is the deep runtime filter's rule, which also requires an unshared tree,
-// ordinary scans and no correlated expressions, except that any LEFT, SEMI or
-// ANTI join may appear as well: a domain's wait depends on the tree shape, not
-// on the other joins' semantics.
+// ordinary scans and no correlated expressions, except that any LEFT, RIGHT,
+// SEMI or ANTI join may appear as well: a domain's wait depends on the tree
+// shape, not on the other joins' semantics. Which joins may be a domain's
+// source is decided by joinBuildLocalDomain.
 func joinBuildDomainNode(node *planpb.Node) bool {
 	if node.NodeType != planpb.Node_JOIN {
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 	switch node.JoinType {
-	case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI:
+	case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_RIGHT, planpb.Node_SEMI, planpb.Node_ANTI:
 	default:
 		return false
 	}

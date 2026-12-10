@@ -282,7 +282,7 @@ func (insert *Insert) checkExternalNotNull(proc *process.Process, bat *batch.Bat
 		}
 		vec := bat.Vecs[j]
 		if vec.IsConstNull() || vec.GetNulls().Any() {
-			return nil, moerr.NewConstraintViolationf(proc.Ctx, "Column '%s' cannot be null", insert.InsertCtx.Attrs[j])
+			return nil, moerr.NewBadNullError(proc.Ctx, insert.InsertCtx.Attrs[j])
 		}
 	}
 	return bat, nil
