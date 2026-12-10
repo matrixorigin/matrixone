@@ -284,6 +284,7 @@ func (f *exactKeys) containsKey(value []byte) bool {
 
 func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
 	result := make([]uint8, v.Length())
+	// typeswitch:partial NewExactSerialFloatKeys only admits FLOAT and DOUBLE; the default probes DOUBLE.
 	switch {
 	case len(result) == 0:
 		return result
@@ -300,7 +301,7 @@ func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uin
 				result[row] = 1
 			}
 		}
-	case f.serialFloatProbe == types.T_float32: // typeswitch:partial the constructor admits only FLOAT and DOUBLE.
+	case f.serialFloatProbe == types.T_float32:
 		probeSerialBits[uint32](f, v, result)
 	default:
 		probeSerialBits[uint64](f, v, result)
