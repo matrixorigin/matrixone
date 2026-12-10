@@ -98,7 +98,7 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 			require.NoError(t, rows.Close())
 			return explain.String()
 		}
-		checkDelete := func(tx *sql.Tx, filter string, indexRows int) {
+		checkDelete := func(tx *sql.Tx, filter string, indexRows int) string {
 			t.Helper()
 			text := readPlan(tx, "explain analyze delete from "+table+filter)
 			hidden := regexp.MustCompile(`Table Scan on [^\n]*\.(__mo_index_secondary_[^\n ]*)[^\n]*\n[^\n]*inputRows=([0-9]+)`).FindAllStringSubmatch(text, -1)
@@ -110,6 +110,7 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 			var count int
 			require.NoError(t, tx.QueryRowContext(ctx, "select count(*) from "+table+filter).Scan(&count))
 			require.Zero(t, count)
+			return text
 		}
 		run := func(conn *sql.Conn, insert, filter string, indexRows int) {
 			t.Helper()
@@ -133,6 +134,26 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 			require.NoError(t, err)
 			run(endpoint, "insert into "+table+" values ('extra','workspace','common','owner','token')", rare, 4)
 		}
+		// Retain the opposite join order to exercise key generation before
+		// the maintained indexes are built.
+		for _, endpoint := range []*sql.Conn{conn, conn2} {
+			_, err := endpoint.ExecContext(ctx, "set session optimizer_hints='joinOrdering=1,applyIndices=1'")
+			require.NoError(t, err)
+			run(endpoint, "insert into "+table+" values ('extra','workspace','common','owner','token')", rare, 4)
+			run(endpoint, "insert into "+table+" values ('extra','workspace','rare','owner','token')", rare, 5)
+			_, err = endpoint.ExecContext(ctx, "set session optimizer_hints='applyIndices=1'")
+			require.NoError(t, err)
+		}
+		_, err = conn.ExecContext(ctx, "set session optimizer_hints='joinOrdering=1'")
+		require.NoError(t, err)
+		tx, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		indexed := " where owner_key=md5('case-6249') and token_key=md5('token-49997')"
+		indexedPlan := checkDelete(tx, indexed, 1)
+		require.Contains(t, indexedPlan, "Join Type: INDEX")
+		require.NoError(t, tx.Rollback())
+		_, err = conn.ExecContext(ctx, "set session optimizer_hints='applyIndices=1'")
+		require.NoError(t, err)
 		run(conn, "", " where group_key='absent'", 0)
 
 		// The optional filter must publish PASS when actual distinct keys exceed
@@ -143,6 +164,17 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		run(conn, "insert into "+table+` select concat('batch-', result), 'workspace', 'batch',
 			concat('owner-', result), concat('token-', result) from generate_series(1, 65) g`,
 			" where group_key='batch'", 50065)
+		_, err = conn.ExecContext(ctx, "set session optimizer_hints='joinOrdering=1,applyIndices=1'")
+		require.NoError(t, err)
+		run(conn, "", " where group_key='absent'", 0)
+		run(conn, "insert into "+table+` select concat('batch-', result), 'workspace', 'batch',
+			concat('owner-', result), concat('token-', result) from generate_series(1, 64) g`,
+			" where group_key='batch'", 64)
+		run(conn, "insert into "+table+` select concat('batch-', result), 'workspace', 'batch',
+			concat('owner-', result), concat('token-', result) from generate_series(1, 65) g`,
+			" where group_key='batch'", 50065)
+		_, err = conn.ExecContext(ctx, "set session optimizer_hints='applyIndices=1'")
+		require.NoError(t, err)
 		var count int
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from "+table+rare).Scan(&count))
 		require.Equal(t, 4, count)
