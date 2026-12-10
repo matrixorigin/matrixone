@@ -66,9 +66,7 @@ select * from t1;
 delete from t1;
 insert into t1 values (1,1);
 insert into t1 values (1,11), (2,22), (3,33) on duplicate key update a=a+1,b=100;
--- @bvt:issue#4423
-select * from t1;
--- @bvt:issue
+select a,b from t1 order by a;
 delete from t1;
 insert into t1 values (1,1);
 insert into t1 values (1,2), (1,22) on duplicate key update b=b+10;
@@ -76,9 +74,11 @@ select * from t1;
 delete from t1;
 insert into t1 values (1,1),(3,3);
 insert into t1 values (1,2),(2,22) on duplicate key update a=a+1;
+select a,b from t1 order by a;
 delete from t1;
 insert into t1 values (1,1),(3,3);
 insert into t1 values (1,2),(2,22),(3,33) on duplicate key update a=a+1;
+select a,b from t1 order by a;
 drop table t1;
 create table t1(a int, b int, c int, unique key(a, b));
 delete from t1;
@@ -94,9 +94,7 @@ CREATE TABLE IF NOT EXISTS indup_00(`id` INT UNSIGNED,`act_name` VARCHAR(20) NOT
 insert into indup_00 values (1,'beijing','001',1,'2021-01-03'),(2,'shanghai','002',2,'2022-09-23'),(3,'guangzhou','003',3,'2022-09-23');
 select * from indup_00 order by id;
 insert into indup_00 values (6,'shanghai','002',21,'1999-09-23'),(7,'guangzhou','003',31,'1999-09-23') on duplicate key update `act_name`=VALUES(`act_name`), `spu_id`=VALUES(`spu_id`), `uv`=VALUES(`uv`);
--- @bvt:issue#4423
 select * from indup_00 order by id;
--- @bvt:issue
 drop table indup_00;
 CREATE TABLE IF NOT EXISTS indup(
 col1 INT primary key,
@@ -122,6 +120,7 @@ drop table if exists t1;
 create table t1(a int primary key, b int unique key);
 insert into t1 values (1,1),(2,2),(3,3);
 insert into t1 values (1,20) on duplicate key update b = b + 1;
+select a,b from t1 force index (b) where b between 1 and 3 order by a;
 insert into t1 values (20,1) on duplicate key update a = a + 1;
 delete from t1;
 insert into t1 values (1,1),(3,2);
