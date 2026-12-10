@@ -265,8 +265,9 @@ type clientConn struct {
 // internalStmt is used internally in proxy, which indicates the stmt
 // need to execute.
 type internalStmt struct {
-	cmdType MySQLCmd
-	s       string
+	cmdType        MySQLCmd
+	s              string
+	singleResponse bool // only an OK or ERR packet is valid
 }
 
 var _ ClientConn = (*clientConn)(nil)
@@ -1071,9 +1072,9 @@ func (c *clientConn) connectToBackendContext(
 		if cachePopErr != nil {
 			return nil, cachePopErr
 		}
-		if sc != nil {
-			// ResetSession clears the cached backend's database; restore the
-			// database requested by this login before publishing the cached response.
+		if sc != nil && !serverConnCacheReauthenticated(sc) {
+			// Legacy or standalone caches that did not reauthenticate through CN
+			// only reset the backend; restore the requested database here.
 			if db := c.mysqlProto.GetDatabaseName(); db != "" {
 				ok, err := execStmtWithContext(ctx, sc, internalStmt{
 					cmdType: cmdQuery,
@@ -1112,9 +1113,7 @@ func (c *clientConn) connectToBackendContext(
 				_ = sc.Close()
 				return nil, err
 			}
-			// get the response from the cn server.
-			re := sc.GetConnResponse()
-			if err := c.sendPacketToClient(re, sc); err != nil {
+			if err := c.sendPacketToClient(sc.GetConnResponse(), sc); err != nil {
 				return nil, err
 			}
 			v2.ProxyConnectSuccessCounter.Inc()
@@ -1256,9 +1255,6 @@ skipConnCache:
 					return nil, err
 				}
 			}
-
-			// set the response from the cn server.
-			sc.SetConnResponse(r[4:])
 
 			// whatever the response is, we always send it to client.
 			if err := c.sendPacketToClient(r[4:], sc); err != nil {
