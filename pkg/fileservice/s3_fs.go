@@ -673,6 +673,14 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) 
 		}
 		storageStart := time.Now()
 		if err := s.storage.Write(ctx, key, reader, size, expire); err != nil {
+			if freshAliyunPut && errors.Is(err, io.EOF) {
+				// The owner publishes references only after Write succeeds and
+				// allocates a new key on retry. Even a late PUT stays unreferenced.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return 0, moerr.NewInternalErrorf(ctx, "upload of fresh object %s returned EOF without confirmation", path.File)
+			}
 			return 0, err
 		}
 		metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
