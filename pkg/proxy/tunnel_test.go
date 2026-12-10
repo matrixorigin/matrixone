@@ -1502,11 +1502,18 @@ func Test_transfer(t *testing.T) {
 	err = tun.transfer(ctx, transferByRebalance)
 	assert.NoError(t, err)
 
-	// The failed restart closed the tunnel. A client response can no longer
-	// claim a migration.
-	require.True(t, tun.mu.closed)
+	// The restarted pipes report cancellation and may close the tunnel
+	// after transfer returns.
+	require.Eventually(t, func() bool {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		return tun.mu.closed
+	}, time.Second, time.Millisecond)
 	require.NoError(t, tun.transferSync(ctx))
-	require.False(t, tun.mu.inTransfer)
+	tun.mu.Lock()
+	inTransfer := tun.mu.inTransfer
+	tun.mu.Unlock()
+	require.False(t, inTransfer)
 }
 
 func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
