@@ -16,6 +16,7 @@ package loopjoin
 
 import (
 	"bytes"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -60,6 +61,10 @@ func (loopJoin *LoopJoin) Prepare(proc *process.Process) error {
 	var err error
 	if loopJoin.allocationAccount == nil {
 		return mpool.ErrAllocationAccountInvalid
+	}
+	if key := loopJoin.SingleDistinctKey; key != 0 &&
+		(key < 0 || int(key) > len(loopJoin.RightTypes) || loopJoin.JoinType != plan.Node_SINGLE) {
+		return moerr.NewInternalErrorNoCtx("loop join: invalid scalar DISTINCT key")
 	}
 	loopJoin.recursiveProbe = false
 	if loopJoin.ctr.resultBatchByteLimit <= 0 {

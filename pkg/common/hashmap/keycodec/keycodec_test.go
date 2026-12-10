@@ -136,6 +136,15 @@ func TestComputeXXHashScaledFloat32Contract(t *testing.T) {
 	require.Equal(t, hashes[4], hashes[5])
 	require.NotEqual(t, hashes[0], hashes[4])
 
+	witness := ReadGroupValue(vec, 0)
+	require.True(t, witness.Equal(vec, 1))
+	require.False(t, witness.Equal(vec, 4))
+	require.True(t, witness.Equal(constVec, 2))
+	require.False(t, witness.Equal(constNull, 2))
+	nullWitness := ReadGroupValue(constNull, 0)
+	require.True(t, nullWitness.Equal(constNull, 2))
+	require.False(t, nullWitness.Equal(vec, 1))
+
 	require.NoError(t, vector.AppendFixed(nullable, float32(1.234), false, m))
 	require.NoError(t, vector.AppendFixed(nullable, float32(99), true, m))
 	require.NoError(t, vector.AppendFixed(nullable, float32(1.23), false, m))
@@ -242,6 +251,14 @@ func TestComputeXXHashCanonicalizesGroupingRows(t *testing.T) {
 			ComputeXXHash([]*vector.Vector{ordinary}, rightHashes, 17)
 			require.NotEqual(t, rightHashes[0], leftHashes[0])
 			require.Equal(t, rightHashes[1:], leftHashes[1:])
+
+			grouping := ReadGroupValue(left, 0)
+			require.True(t, grouping.Equal(right, 0))
+			require.False(t, grouping.Equal(ordinary, 0))
+			value := ReadGroupValue(ordinary, 1)
+			require.True(t, value.Equal(left, 1))
+			require.False(t, value.Equal(right, 1))
+			require.False(t, value.Equal(ordinary, 2))
 		})
 	}
 }
