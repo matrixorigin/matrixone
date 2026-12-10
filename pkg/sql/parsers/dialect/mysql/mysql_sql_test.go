@@ -578,6 +578,27 @@ func TestPreparedWindowFrameMarkers(t *testing.T) {
 	require.IsType(t, &tree.ParamExpr{}, window.Frame.End.Expr)
 }
 
+func TestPreparedParameterMetadata(t *testing.T) {
+	stmts, count, err := ParseWithSQLModeAndParamCount(context.Background(),
+		"with unused as (select ? as v) select '?', ? /* ? */", 1, "")
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	require.Equal(t, 2, count)
+	stmts[0].Free()
+
+	parser := &MySQLParser{}
+	for i := 0; i < 2; i++ {
+		stmts, err = parser.Parse(context.Background(), "prepare a from select ?; prepare b from select ?, ?", 1)
+		require.NoError(t, err)
+		require.Len(t, stmts, 2)
+		require.Equal(t, &tree.ParameterRange{First: 1, Count: 1}, stmts[0].(*tree.PrepareStmt).Parameters)
+		require.Equal(t, &tree.ParameterRange{First: 2, Count: 2}, stmts[1].(*tree.PrepareStmt).Parameters)
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}
+}
+
 func TestVarianceWindowSpec(t *testing.T) {
 	stmt, err := ParseOne(context.Background(),
 		"select variance(amount) over (partition by customer_id) from orders",

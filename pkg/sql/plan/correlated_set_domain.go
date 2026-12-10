@@ -22,6 +22,63 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// repeatableCorrelatedSetPage admits a small, primary-key-ordered page only
+// when each read selects the same rows and can use an ordered scan.
+func (builder *QueryBuilder) repeatableCorrelatedSetPage(root int32, scan *plan.Node, columns []*Expr) *plan.Node {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.sqlCalcFoundRows || scan == nil || scan.TableDef == nil ||
+		len(scan.BindingTags) != 1 {
+		return nil
+	}
+	var page *plan.Node
+	for {
+		node := builder.qry.Nodes[root]
+		if _, ok := correlatedSetInputBeforePage(node); ok {
+			page = node
+			break
+		}
+		// A previous scalar join preserves the already-selected outer rows.
+		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_SINGLE || node.IsRightJoin ||
+			len(node.Children) != 2 || node.Limit != nil || node.Offset != nil || node.RankOption != nil ||
+			node.NotCacheable || node.IsEnd || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 ||
+			len(node.ProjectList) != 0 || len(node.OrderBy) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+			return nil
+		}
+		root = node.Children[0]
+	}
+	if page.Children[0] != scan.NodeId || len(page.BindingTags) != 0 || len(page.OrderBy) != 1 ||
+		!staticIntegerLiteral(page.Limit) || page.Offset != nil && !staticIntegerLiteral(page.Offset) ||
+		blockTopLimit(page.Limit, page.Offset) == nil || !builder.correlatedSetValueDomainSafe(scan.NodeId, columns) {
+		return nil
+	}
+	order := page.OrderBy[0]
+	if order == nil || order.Expr == nil || order.Expr.GetCol() == nil ||
+		!types.T(order.Expr.Typ.Id).IsInteger() ||
+		!canPushPrimaryKeyOrderedLimit(scan, order.Expr.GetCol()) || !packedOrderMatchesColumn(order, order.Expr.Typ) {
+		return nil
+	}
+	// A single integer primary key is both a total order and the row identity.
+	// Other types and composite keys need their own comparison proof.
+	key := scan.TableDef.Pkey
+	if len(key.Names) != 1 || key.Names[0] != key.PkeyColName ||
+		scan.TableDef.Cols[order.Expr.GetCol().ColPos].Typ.Id != order.Expr.Typ.Id {
+		return nil
+	}
+	return page
+}
+
+// The input of a plain pagination node is a superset of its output. Callers
+// must prove the correlated set expressions are total before using it as a
+// domain, since it may contain rows that pagination will discard.
+func correlatedSetInputBeforePage(node *plan.Node) (int32, bool) {
+	if node == nil || node.NodeType != plan.Node_SORT || len(node.Children) != 1 ||
+		(node.Limit == nil && node.Offset == nil) || node.RankOption != nil || node.NotCacheable || node.IsEnd ||
+		len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 || len(node.ProjectList) != 0 ||
+		len(node.OnList) != 0 || len(node.SourceStep) != 0 || len(node.LockTargets) != 0 {
+		return 0, false
+	}
+	return node.Children[0], true
+}
+
 // correlatedSetScanDomain finds a source identity that survives the outer
 // input. The boolean reports whether the scan alone is the full domain; an
 // inner join can filter source rows and must remain in the copied input.
@@ -31,6 +88,11 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 		return nil, nil, nil, false
 	}
 	scan := builder.qry.Nodes[scanID]
+	// Copying a limited scan can select a different set of rows on the two
+	// reads. Only an unbounded scan can provide a complete source domain.
+	if scan.Limit != nil || scan.Offset != nil || scan.RankOption != nil {
+		return nil, nil, nil, false
+	}
 	key := builder.paginationOuterIdentity(scanID)
 	if key == nil {
 		return nil, nil, nil, false
@@ -39,6 +101,13 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 	scanOnly := true
 	for outerID != scanID {
 		node := builder.qry.Nodes[outerID]
+		// The input below pagination contains the selected source rows, even
+		// when an earlier SINGLE join sits above the boundary. The caller
+		// completes the safety proof before it copies this candidate domain.
+		if input, ok := correlatedSetInputBeforePage(node); ok {
+			outerID = input
+			continue
+		}
 		if node.Limit != nil || node.Offset != nil || node.NotCacheable {
 			return nil, nil, nil, false
 		}

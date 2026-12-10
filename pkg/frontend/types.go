@@ -343,6 +343,8 @@ type PrepareStmt struct {
 	optimizerHints   string
 	roleRules        *roleRuleCache // policy encoded in the retained statement and plan
 	optionalRewrites bool
+	// parameters belongs to the retained statement, including unexecuted markers.
+	parameters *tree.ParameterRange
 }
 
 /*

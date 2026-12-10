@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -3337,7 +3336,13 @@ func bindFuncExprImplUdf(
 		// A SQL UDF body may be either a SELECT statement or an expression.
 		// Parse the body first so SELECT in an expression literal or identifier
 		// does not make us treat that expression as a statement.
-		substmts, parseErr := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+		substmts, paramCount, parseErr := mysqlparser.ParseWithSQLModeAndParamCount(b.GetContext(), sql, 1, parserSQLMode)
+		if parseErr == nil && paramCount != 0 {
+			for _, stmt := range substmts {
+				stmt.Free()
+			}
+			return nil, moerr.NewInvalidInput(b.GetContext(), "parameter markers are not allowed in SQL function bodies")
+		}
 		isSelect := false
 		if parseErr == nil && len(substmts) == 1 {
 			_, isSelect = substmts[0].(*tree.Select)
@@ -3353,7 +3358,7 @@ func bindFuncExprImplUdf(
 				stmt.Free()
 			}
 			sql = "select " + sql
-			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+			substmts, paramCount, err := mysqlparser.ParseWithSQLModeAndParamCount(b.GetContext(), sql, 1, parserSQLMode)
 			if err != nil {
 				return nil, err
 			}
@@ -3362,6 +3367,9 @@ func bindFuncExprImplUdf(
 					stmt.Free()
 				}
 			}()
+			if paramCount != 0 {
+				return nil, moerr.NewInvalidInput(b.GetContext(), "parameter markers are not allowed in SQL function bodies")
+			}
 			expr, err = b.impl.BindExpr(substmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, depth, false)
 			if err != nil {
 				return nil, err
@@ -4207,7 +4215,7 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 				return nil, err
 			}
 		}
-	case "oct", "bit_and", "bit_or", "bit_xor":
+	case "oct":
 		if len(args) == 0 {
 			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
 		}
@@ -4218,6 +4226,22 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 			})
 			if err != nil {
 				return nil, err
+			}
+		}
+	case "bit_and", "bit_or", "bit_xor":
+		if len(args) == 0 {
+			return nil, moerr.NewInvalidArg(ctx, name+" function have invalid input args length", len(args))
+		}
+		if len(args) == 1 {
+			switch types.T(args[0].Typ.Id) {
+			case types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256:
+				// Convert directly to integer bits. DECIMAL needs exact rounding
+				// and the full unsigned range, which a FLOAT64 cast would lose.
+				args[0], err = appendCastBeforeExprWithOverload(ctx, args[0],
+					makeSimplePlan2Type(types.T_int64), function.BitwiseAggregateCastOverload)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	case "like", "ilike":
