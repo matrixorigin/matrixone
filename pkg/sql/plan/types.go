@@ -533,6 +533,8 @@ type BindContext struct {
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
 	cteName string
+	// Exposed SQL database for an expanded view or remapped base table.
+	cteDatabase string
 	//cte in binding or bound already
 	boundCtes map[string]*CTERef
 	headings  []string
