@@ -577,6 +577,11 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	return mp.capability
 }
 
+// HasBufferedReadData reports whether unread bytes remain in the protocol read buffer.
+func (mp *MysqlProtocolImpl) HasBufferedReadData() bool {
+	return mp != nil && mp.tcpConn != nil && mp.tcpConn.HasBufferedReadData()
+}
+
 // GetCollationID returns the negotiated client collation. The value is part
 // of the immutable protocol shape of a cached backend connection.
 func (mp *MysqlProtocolImpl) GetCollationID() int {
@@ -1824,6 +1829,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 	if err = mp.applyNegotiatedSessionCharset(ctx); err != nil {
 		return err
 	}
+	ses.SetDatabaseName(normalizeSystemDatabaseName(mp.GetDatabaseName()))
 	return nil
 }
 
@@ -1892,6 +1898,13 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 
 func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	ses := mp.GetSession()
+	if ses == nil {
+		return moerr.NewInternalError(ctx, "cannot authenticate without a session")
+	}
+	txnHandler := ses.GetTxnHandler()
+	if txnHandler == nil {
+		return moerr.NewInternalError(ctx, "cannot authenticate without a transaction handler")
+	}
 	ses.timestampMap[TSAuthenticateStart] = time.Now()
 	defer func() {
 		ses.timestampMap[TSAuthenticateEnd] = time.Now()
@@ -1915,7 +1928,7 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 
 	ses.Debugf(ctx, "handle handshake end")
 	ses.timestampMap[TSSendOKPacketStart] = time.Now()
-	err := mp.sendOKPacket(0, 0, mp.responseStatus(0), 0, "")
+	err := mp.WriteOK(0, 0, txnHandler.GetServerStatus(), 0, "")
 	ses.timestampMap[TSSendOKPacketEnd] = time.Now()
 	v2.SendOKPacketDurationHistogram.Observe(ses.timestampMap[TSSendOKPacketEnd].Sub(ses.timestampMap[TSSendOKPacketStart]).Seconds())
 	ses.Debugf(ctx, "handle handshake response ok")
