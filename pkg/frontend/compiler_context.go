@@ -992,17 +992,12 @@ func (tcc *TxnCompilerContext) Stats(obj *plan2.ObjectRef, snapshot *plan2.Snaps
 	}()
 
 	tableID := uint64(obj.Obj)
+	cache := tcc.GetStatsCache()
+	// Sample before fetching stats so a concurrent patch forces a new lookup.
+	patchVersion := tcc.statsPatchVersion()
 
-	// Fast path: return cached result if visited within 3 seconds AND stats is valid
-	// Stats is valid if AccurateObjectNumber > 0 (meaning we have real data)
-	if w := tcc.GetStatsCache().Get(tableID); w.Exists() {
-		if time.Now().Unix()-w.GetLastVisit() < 3 {
-			s := w.GetStats()
-			if s != nil && s.AccurateObjectNumber > 0 {
-				return s, nil
-			}
-			// Stats is nil or empty, need to re-check
-		}
+	if cached := cache.GetRecent(tableID, patchVersion); cached != nil {
+		return cached, nil
 	}
 
 	// Slow path: do heavy work
@@ -1012,9 +1007,20 @@ func (tcc *TxnCompilerContext) Stats(obj *plan2.ObjectRef, snapshot *plan2.Snaps
 	}
 
 	// Cache the result
-	tcc.GetStatsCache().Set(tableID, result)
+	cache.SetWithPatchVersion(tableID, result, patchVersion)
 
 	return result, nil
+}
+
+func (tcc *TxnCompilerContext) statsPatchVersion() uint64 {
+	storage := tcc.GetTxnHandler().GetStorage()
+	if entire, ok := storage.(*engine.EntireEngine); ok {
+		storage = entire.Engine
+	}
+	if versioned, ok := storage.(interface{ StatsPatchVersion() uint64 }); ok {
+		return versioned.StatsPatchVersion()
+	}
+	return 0
 }
 
 func (tcc *TxnCompilerContext) doStatsHeavyWork(obj *plan2.ObjectRef, snapshot *plan2.Snapshot, tableID uint64) (*pb.StatsInfo, error) {
