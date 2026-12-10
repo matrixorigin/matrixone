@@ -256,13 +256,18 @@ func (builder *QueryBuilder) normalizeUpdateAssignment(
 ) (*plan.Expr, error) {
 	var err error
 	if isDefaultValExpr(rhs) {
-		rhs, err = getDefaultExprForAssignment(builder.GetContext(), col, table.DbName, builder.compCtx.GetProcess(), ignore)
-		if err != nil {
-			return nil, err
-		}
-		rhs, err = expandDefaultExprWithColumnExprs(builder.GetContext(), rhs, defaultValues)
-		if err != nil {
-			return nil, err
+		if col.Typ.AutoIncr {
+			// UPDATE DEFAULT stores zero. INSERT DEFAULT uses NULL to request a new ID.
+			rhs = makePlan2Int64ConstExprWithType(0)
+		} else {
+			rhs, err = getDefaultExprForAssignment(builder.GetContext(), col, table.DbName, builder.compCtx.GetProcess(), ignore)
+			if err != nil {
+				return nil, err
+			}
+			rhs, err = expandDefaultExprWithColumnExprs(builder.GetContext(), rhs, defaultValues)
+			if err != nil {
+				return nil, err
+			}
 		}
 	} else if radix := boundDecimalRadixAssignmentSource(rhs, col.Typ); radix != nil {
 		rhs = radix
