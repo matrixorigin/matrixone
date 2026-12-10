@@ -1524,12 +1524,15 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(resume) })
 	defer unblock()
 	var calls atomic.Int32
-	prepare := func(mode cacheAllocationMode) ToCacheDataFunc {
+	prepare := func(mode cacheAllocationMode, format string) ToCacheDataFunc {
 		v := selectedDecodeVector(1)
+		v.beginSourceRead(fs.memCache)
+		t.Cleanup(v.releaseSourceRead)
 		e := &v.Entries[1]
 		e.DecodeSharing.InFlightOnly = true
 		e.cacheAllocationMode = mode
-		e.ToCacheData = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+		e.ToCacheData.Format = format
+		e.ToCacheData.Decode = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 			if calls.Add(1) == 1 {
 				close(entered)
 				<-resume
@@ -1540,9 +1543,9 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, finish)
 		t.Cleanup(finish)
-		return e.ToCacheData
+		return e.ToCacheData.Decode
 	}
-	leader, follower, late := prepare(cacheAllocationTransient), prepare(cacheAllocationTransient), prepare(cacheAllocationTransient)
+	leader, follower, late := prepare(cacheAllocationTransient, rawCacheFormat), prepare(cacheAllocationTransient, rawCacheFormat), prepare(cacheAllocationTransient, rawCacheFormat)
 	run := func(c context.Context, f ToCacheDataFunc, a CacheDataAllocator) decodedTestResult {
 		d, err := f(c, nil, []byte("abc"), a)
 		return decodedTestResult{data: d, err: err}
@@ -1557,15 +1560,19 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	}
 	// Cacheable and transient misses must not inherit one another's
 	// admission policy, even for the same object and extent.
-	normal := &waitStartedContext{Context: ctx, started: make(chan struct{})}
-	independent := run(normal, prepare(cacheAllocationNormal), fs.memCache)
-	require.NoError(t, independent.err)
-	defer independent.data.Release()
-	select {
-	case <-normal.started:
-		t.Fatal("normal conversion joined transient allocation")
-	default:
+	independent := func(mode cacheAllocationMode, format string, allocator CacheDataAllocator, reason string) {
+		other := &waitStartedContext{Context: ctx, started: make(chan struct{})}
+		result := run(other, prepare(mode, format), allocator)
+		require.NoError(t, result.err)
+		t.Cleanup(result.data.Release)
+		select {
+		case <-other.started:
+			t.Fatal(reason)
+		default:
+		}
 	}
+	independent(cacheAllocationNormal, rawCacheFormat, fs.memCache, "normal conversion joined transient allocation")
+	independent(cacheAllocationTransient, "test/other-format", alloc, "different representation joined in-flight conversion")
 	wait := &waitStartedContext{Context: ctx, started: make(chan struct{})}
 	go func() { out <- run(wait, follower, alloc) }()
 	select {
@@ -1573,12 +1580,16 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("missing follower")
 	}
+	// A mutation detaches the old source generation even if its conversion
+	// still has a leader and follower.
+	require.NoError(t, fs.memCache.DeletePaths(ctx, []string{"columns"}))
+	independent(cacheAllocationTransient, rawCacheFormat, alloc, "new source generation joined old conversion")
 	unblock()
 	a, b := <-out, <-out
 	require.NoError(t, a.err)
 	require.NoError(t, b.err)
 	require.Same(t, a.data, b.data)
-	require.EqualValues(t, 2, calls.Load())
+	require.EqualValues(t, 4, calls.Load())
 	requireDecodeDrained(t, fs.decodedReads)
 	a.data.Release()
 	defer b.data.Release()
@@ -1587,7 +1598,7 @@ func TestSharedDecodeInFlightOnly(t *testing.T) {
 	require.NoError(t, c.err)
 	defer c.data.Release()
 	require.NotSame(t, b.data, c.data)
-	require.EqualValues(t, 3, calls.Load())
+	require.EqualValues(t, 5, calls.Load())
 	requireDecodeDrained(t, fs.decodedReads)
 }
 
