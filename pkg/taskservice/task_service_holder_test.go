@@ -314,10 +314,14 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	require.Equal(t, 2, store.calls)
 	require.Len(t, s.refreshC, 0, "ordinary conflicts must not enqueue a refresh")
 	require.Equal(t, int32(0), store.closes.Load())
-	s.mu.RLock()
-	require.Equal(t, "s1", s.mu.lastAddress)
-	require.Equal(t, store, s.mu.store)
-	s.mu.RUnlock()
+	snapshotState := func() (string, TaskStorage) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.mu.lastAddress, s.mu.store
+	}
+	actualAddress, actualStore := snapshotState()
+	require.Equal(t, "s1", actualAddress)
+	require.Equal(t, store, actualStore)
 
 	_, err := s.UpdateCDCTask(ctx, task.TaskStatus_RestartRequested, callback)
 	require.ErrorIs(t, err, storeErr)
@@ -326,10 +330,9 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 	require.Equal(t, "s1", lastAddress)
 	s.refresh(ctx, lastAddress)
 	require.Equal(t, int32(1), store.closes.Load())
-	s.mu.RLock()
-	require.Equal(t, "s2", s.mu.lastAddress)
-	require.Equal(t, replacement, s.mu.store)
-	s.mu.RUnlock()
+	actualAddress, actualStore = snapshotState()
+	require.Equal(t, "s2", actualAddress)
+	require.Equal(t, replacement, actualStore)
 }
 
 func TestRefreshTaskStorageCanClose(t *testing.T) {
