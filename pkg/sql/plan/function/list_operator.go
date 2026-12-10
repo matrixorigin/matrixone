@@ -3029,6 +3029,11 @@ var supportedOperators = []FuncNew{
 				retType:              func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:                func() executeLogicOfOverload { return NewPreparedBitCountCast },
 			},
+			{
+				overloadId: int(ExactDecimalCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return exactDecimalAggregateCast },
+			},
 		},
 	},
 
