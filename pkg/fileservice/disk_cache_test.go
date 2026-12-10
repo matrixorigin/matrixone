@@ -56,6 +56,13 @@ func countLoggedEvents(ctx context.Context, ev stringRef) int {
 	return count
 }
 
+func holdDiskCacheUpdate(t *testing.T, cache *DiskCache, path string) func() {
+	t.Helper()
+	done, err := cache.startUpdateWithCleanupContext(t.Context(), path, nil)
+	require.NoError(t, err)
+	return func() { require.NoError(t, done()) }
+}
+
 func TestDiskCache(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -501,7 +508,7 @@ func TestDiskCacheDeletePathsRejectsInvalidListAtomically(t *testing.T) {
 	require.Equal(t, []byte("foo"), vector.Entries[0].Data)
 }
 
-func TestDiskCacheEvictSkipsPathBeingUpdated(t *testing.T) {
+func TestDiskCacheEvictDefersPathBeingUpdated(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
@@ -514,13 +521,16 @@ func TestDiskCacheEvictSkipsPathBeingUpdated(t *testing.T) {
 	require.NoError(t, err)
 
 	diskPath := cache.pathForFile("foo")
-	doneUpdate := cache.startUpdate(diskPath)
+	doneUpdate := holdDiskCacheUpdate(t, cache, diskPath)
 	cache.cache.Delete(ctx, diskPath)
-	doneUpdate()
 
 	_, err = os.Stat(diskPath)
 	require.NoError(t, err)
 	require.False(t, cache.cache.Contains(diskPath))
+
+	doneUpdate()
+	_, err = os.Stat(diskPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestDiskCacheUpdateCleanupRemovesUnindexedFile(t *testing.T) {
@@ -536,9 +546,10 @@ func TestDiskCacheUpdateCleanupRemovesUnindexedFile(t *testing.T) {
 	require.NoError(t, err)
 
 	diskPath := cache.pathForFile("foo")
-	doneUpdate := cache.startUpdateWithCleanup(diskPath, func() error {
+	doneUpdate, err := cache.startUpdateWithCleanupContext(ctx, diskPath, func() error {
 		return cache.removeUnindexedFile(diskPath)
 	})
+	require.NoError(t, err)
 	cache.cache.Delete(ctx, diskPath)
 	require.NoError(t, doneUpdate())
 
@@ -555,7 +566,7 @@ func TestDiskCacheReadSkipsFullFileWhileUpdating(t *testing.T) {
 	defer cache.Close(ctx)
 
 	diskPath := cache.pathForFile("foo")
-	doneUpdate := cache.startUpdate(diskPath)
+	doneUpdate := holdDiskCacheUpdate(t, cache, diskPath)
 	defer doneUpdate()
 
 	readVector := &IOVector{
@@ -596,7 +607,7 @@ func TestDiskCacheReadWaitsForFullFileUpdateWithinShortWait(t *testing.T) {
 	require.NoError(t, err)
 
 	diskPath := cache.pathForFile("foo")
-	doneUpdate := cache.startUpdate(diskPath)
+	doneUpdate := holdDiskCacheUpdate(t, cache, diskPath)
 	released := false
 	release := func() {
 		if !released {
@@ -1006,33 +1017,35 @@ func TestDiskCacheClearFiles(t *testing.T) {
 
 func TestDiskCacheBadWrite(t *testing.T) {
 	live := context.Background()
-	canceled, cancel := context.WithCancel(live)
-	cancel()
-	expired, cancelExpired := context.WithDeadline(live, time.Unix(1, 0))
-	defer cancelExpired()
+
 	dir := t.TempDir()
 	cache, err := NewDiskCache(live, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { cache.Close(live) })
 	for _, tc := range []struct {
-		name       string
-		ctx        context.Context
-		err        error
-		errorDelta float64
+		name         string
+		cancelSource bool
+		err          error
+		errorDelta   float64
 	}{
-		{"read failure", live, io.ErrUnexpectedEOF, 1},
-		{"caller cancellation", canceled, context.Canceled, 0},
-		{"caller deadline", expired, context.DeadlineExceeded, 0},
-		{"independent deadline", canceled, context.DeadlineExceeded, 1},
-		{"unattributed cancellation", live, context.Canceled, 1},
-		{"mixed cancellation and read failure", canceled, errors.Join(context.Canceled, io.ErrUnexpectedEOF), 1},
+		{"read failure", false, io.ErrUnexpectedEOF, 1},
+		{"caller cancellation", true, context.Canceled, 0},
+
+		{"independent deadline", true, context.DeadlineExceeded, 1},
+		{"unattributed cancellation", false, context.Canceled, 1},
+		{"mixed cancellation and read failure", true, errors.Join(context.Canceled, io.ErrUnexpectedEOF), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := promtest.ToFloat64(metric.FSDiskCacheErrorCounter)
-			written, err := cache.writeFile(tc.ctx, filepath.Join(dir, "foo"), func(context.Context) (io.ReadCloser, error) {
+			ctx, cancel := context.WithCancel(live)
+			defer cancel()
+			written, err := cache.writeFile(ctx, filepath.Join(dir, "foo"), func(context.Context) (io.ReadCloser, error) {
+				if tc.cancelSource {
+					cancel()
+				}
 				return nil, tc.err
 			})
-			require.NoError(t, err)
+			require.ErrorIs(t, err, tc.err)
 			require.False(t, written)
 			require.Equal(t, before+tc.errorDelta, promtest.ToFloat64(metric.FSDiskCacheErrorCounter))
 
@@ -1044,13 +1057,16 @@ func TestDiskCacheBadWrite(t *testing.T) {
 	t.Run("caller cancellation with cleanup failure", func(t *testing.T) {
 		path := filepath.Join(dir, "foo")
 		before := promtest.ToFloat64(metric.FSDiskCacheErrorCounter)
-		written, err := cache.writeFile(canceled, path, func(context.Context) (io.ReadCloser, error) {
+		ctx, cancel := context.WithCancel(live)
+		defer cancel()
+		written, err := cache.writeFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
 			// A nonempty directory at the target path makes the cleanup's remove fail.
 			require.NoError(t, os.Mkdir(path, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(path, "child"), nil, 0o600))
+			cancel()
 			return nil, context.Canceled
 		})
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, written)
 		require.Equal(t, before+1, promtest.ToFloat64(metric.FSDiskCacheErrorCounter))
 	})
@@ -1058,7 +1074,9 @@ func TestDiskCacheBadWrite(t *testing.T) {
 		path := filepath.Join(dir, "temp-removal-failure")
 		var tempPath string
 		before := promtest.ToFloat64(metric.FSDiskCacheErrorCounter)
-		written, err := cache.writeFile(canceled, path, func(ctx context.Context) (io.ReadCloser, error) {
+		ctx, cancel := context.WithCancel(live)
+		defer cancel()
+		written, err := cache.writeFile(ctx, path, func(ctx context.Context) (io.ReadCloser, error) {
 			paths, err := filepath.Glob(filepath.Join(dir, "*"+cacheFileTempSuffix))
 			require.NoError(t, err)
 			require.Len(t, paths, 1)
@@ -1069,13 +1087,14 @@ func TestDiskCacheBadWrite(t *testing.T) {
 			require.NoError(t, os.Mkdir(tempPath, 0o700))
 			t.Cleanup(func() { require.NoError(t, os.RemoveAll(tempPath)) })
 			require.NoError(t, os.WriteFile(filepath.Join(tempPath, "child"), nil, 0o600))
+			cancel()
 			return nil, ctx.Err()
 		})
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, written)
 		require.NoFileExists(t, path)
 		require.DirExists(t, tempPath)
-		done, ok := cache.tryStartUpdate(path)
+		done, ok := cache.tryStartUpdateWithCleanup(path, nil)
 		require.True(t, ok, "failed write must release the update slot")
 		done()
 		require.Equal(t, before+1, promtest.ToFloat64(metric.FSDiskCacheErrorCounter))
