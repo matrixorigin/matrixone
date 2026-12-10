@@ -198,6 +198,9 @@ type tableInfo struct {
 	batchCloneIndexCatalog bool
 	parallelClone          bool
 	createSql              string
+
+	// Set on a cloned copy when its saved default resolves to the source database.
+	viewDefaultDatabaseOverride string
 }
 
 type accountRecord struct {
@@ -1582,7 +1585,7 @@ func sortedViewInfos(
 	return sortRestoreViewDependencies(defines.AttachAccountId(ctx, toAccountId), ses, snapshot, viewMap)
 }
 
-var errRestoreViewSkippedAlias = errors.New("view depends on a skipped query subscription")
+var errRestoreViewSkippedAlias = moerr.NewInternalErrorNoCtx("view depends on a skipped query subscription")
 
 func sortRestoreViewDependencies(
 	ctx context.Context,
@@ -2320,6 +2323,9 @@ func viewCreationSettingsForRestore(tblInfo *tableInfo) (defaultDatabase, parser
 		if data.SQLMode != nil {
 			parserSQLMode = *data.SQLMode
 		}
+	}
+	if tblInfo.viewDefaultDatabaseOverride != "" {
+		defaultDatabase = tblInfo.viewDefaultDatabaseOverride
 	}
 	return defaultDatabase, parserSQLMode, nil
 }
