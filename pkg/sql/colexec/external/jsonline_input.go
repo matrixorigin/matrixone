@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -373,7 +372,20 @@ func jsonLineRangeError(offset int64, err error) error {
 		annotated.SetDetail(position)
 		return &annotated
 	}
-	return errutil.Wrapf(err, "read JSONLINE range at byte %d", offset)
+	return &jsonLineRangeReadError{offset: offset, cause: err}
+}
+
+type jsonLineRangeReadError struct {
+	offset int64
+	cause  error
+}
+
+func (e *jsonLineRangeReadError) Error() string {
+	return fmt.Sprintf("read JSONLINE range at byte %d: %v", e.offset, e.cause)
+}
+
+func (e *jsonLineRangeReadError) Unwrap() error {
+	return e.cause
 }
 
 func (in *jsonLineInput) Read(dst []byte) (int, error) {
