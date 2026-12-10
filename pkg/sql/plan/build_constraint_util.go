@@ -276,9 +276,7 @@ func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, 
 			if _, ok := expr.(*tree.DefaultVal); ok {
 				return true, nil
 			}
-			return false, moerr.NewInvalidInputf(ctx.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed",
-				column, tableDef.Name)
+			return false, moerr.NewGeneratedColumnValue(ctx.GetContext(), column, tableDef.Name)
 		}
 		return false, nil
 	}
@@ -938,23 +936,23 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 		return nil
 	}
 	if col.Default != nil && !col.Default.NullAbility {
-		return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+		return moerr.NewBadNullError(ctx, col.Name)
 	}
 
 	// if col.NotNull {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+	// 	return moerr.NewBadNullError(ctx, col.Name)
 	// }
 
 	// if (col.Primary && !col.Typ.AutoIncr) ||
 	// 	(col.Default != nil && !col.Default.NullAbility) {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+	// 	return moerr.NewBadNullError(ctx, col.Name)
 	// }
 
 	// if tableDef.Pkey != nil && len(tableDef.Pkey.Names) > 1 {
 	// 	names := tableDef.Pkey.Names
 	// 	for _, name := range names {
 	// 		if name == col.Name {
-	// 			return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", name))
+	// 			return moerr.NewBadNullError(ctx, name)
 	// 		}
 	// 	}
 	// }

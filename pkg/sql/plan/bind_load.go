@@ -95,9 +95,7 @@ func (builder *QueryBuilder) bindExternalScan(
 					}
 					tbColIdx := tableDef.Name2ColIndex[colName]
 					if tableDef.Cols[tbColIdx].GeneratedCol != nil {
-						return -1, nil, moerr.NewInvalidInputf(ctx.GetContext(),
-							"the value specified for generated column '%s' in table '%s' is not allowed",
-							colName, tableDef.Name)
+						return -1, nil, moerr.NewGeneratedColumnValue(ctx.GetContext(), colName, tableDef.Name)
 					}
 					colExpr := &plan.Expr{
 						Typ: tableDef.Cols[tbColIdx].Typ,

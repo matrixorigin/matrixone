@@ -68,7 +68,7 @@ func (update *MultiUpdate) insert_main_table(
 		col := updateCtx.TableDef.Cols[insertIdx]
 		if col.Default != nil && !col.Default.NullAbility && !strings.HasPrefix(col.Name, catalog.PrefixCBColName) {
 			if inputBatch.Vecs[inputIdx].HasNull() {
-				return moerr.NewConstraintViolation(proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+				return moerr.NewBadNullError(proc.Ctx, col.Name)
 			}
 		}
 	}
@@ -269,11 +269,11 @@ func checkZeroTemporalInStrictMode(reject bool, proc *process.Process, bat *batc
 			switch vec.GetType().Oid {
 			case types.T_date:
 				if reject && vector.GetFixedAtNoTypeCheck[types.Date](vec, row) == types.ZeroDate {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "date", "0000-00-00", "value", row+1)
+					return moerr.NewTruncatedWrongValue(proc.Ctx, "date", "0000-00-00")
 				}
 			case types.T_datetime:
 				if reject && vector.GetFixedAtNoTypeCheck[types.Datetime](vec, row) == types.ZeroDatetime {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
+					return moerr.NewTruncatedWrongValue(proc.Ctx, "datetime", "0000-00-00 00:00:00")
 				}
 			case types.T_timestamp:
 				timestamp := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, row)
@@ -281,7 +281,7 @@ func checkZeroTemporalInStrictMode(reject bool, proc *process.Process, bat *batc
 					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", fmt.Sprintf("%d", int64(timestamp)), "value", row+1)
 				}
 				if reject && timestamp == types.ZeroTimestamp {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
+					return moerr.NewTruncatedWrongValue(proc.Ctx, "datetime", "0000-00-00 00:00:00")
 				}
 			}
 		}

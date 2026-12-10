@@ -577,11 +577,13 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into checked values (1,10,1)")
 			for _, value := range []string{"-1", "null"} {
 				_, e := conn.ExecContext(ctx, "insert into checked values (2,10,"+value+"),(3,10,2) on duplicate key update v=values(v)")
+				code := moerr.ER_CHECK_CONSTRAINT_VIOLATED
 				message := "Check constraint 'positive' is violated"
 				if value == "null" {
+					code = moerr.ER_BAD_NULL_ERROR
 					message = "Column 'v' cannot be null"
 				}
-				constraintError(t, e, moerr.ER_CHECK_CONSTRAINT_VIOLATED, message)
+				constraintError(t, e, code, message)
 				require.Equal(t, []string{"1|10|1"}, rows(t, "select * from checked"))
 			}
 			exec(t, "delete from checked")
@@ -636,9 +638,9 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into declared_nn values(9,10,null) on duplicate key update v=2")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select * from declared_nn force index(u) where u=10"))
 			_, err := conn.ExecContext(ctx, "insert into declared_nn values(9,10,1) on duplicate key update v=null")
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			_, err = conn.ExecContext(ctx, "insert into declared_nn values(2,20,null) on duplicate key update v=2")
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|10|2"}, rows(t, "select * from declared_nn"))
 
 			exec(t, "create table explicit_nn (id int primary key,v int,constraint require_v check(v is not null))")
@@ -654,7 +656,7 @@ func TestODKUSystematicSQL(t *testing.T) {
 			exec(t, "insert into incoming_batches values(1,10,1)")
 			statement := "insert into incoming_batches select result+100,10,if(result=8193,null,2) from generate_series(1,8193) g order by result on duplicate key update v=values(v)"
 			_, err := conn.ExecContext(ctx, statement)
-			constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "Column 'v' cannot be null")
+			constraintError(t, err, moerr.ER_BAD_NULL_ERROR, "Column 'v' cannot be null")
 			require.Equal(t, []string{"1|10|1"}, rows(t, "select id,u,v from incoming_batches"))
 			require.Equal(t, []string{"1|10|1"}, rows(t, "select id,u,v from incoming_batches force index(u) where u=10"))
 			exec(t, "insert into incoming_batches select result+100,10,2 from generate_series(1,8193) g order by result on duplicate key update v=values(v)")

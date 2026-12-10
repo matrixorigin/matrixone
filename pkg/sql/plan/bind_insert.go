@@ -1749,8 +1749,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 			if _, ok := assignment.Expr.(*tree.DefaultVal); ok {
 				continue
 			}
-			return nil, nil, nil, moerr.NewInvalidInputf(builder.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
+			return nil, nil, nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 		}
 		var expr *plan.Expr
 		var err error
@@ -3283,7 +3282,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 				return nil, moerr.NewBadFieldError(builder.GetContext(), colName, tableDef.Name)
 			}
 			if tableDef.Cols[idx].GeneratedCol != nil && !builder.canCopyGeneratedColumn(tableDef, tableDef.Cols[idx]) {
-				return nil, moerr.NewInvalidInputf(builder.GetContext(), "the value specified for generated column '%s' in table '%s' is not allowed", colName, tableDef.Name)
+				return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 			}
 			insertColNames = append(insertColNames, tableDef.Cols[idx].Name)
 		}
@@ -3317,9 +3316,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 		// For INSERT...SELECT with generated columns in column list, block it
 		for pos := range genPositions {
 			colName := string(astCols[pos])
-			return nil, moerr.NewInvalidInputf(builder.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed",
-				colName, tableDef.Name)
+			return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 		}
 	}
 
@@ -3333,9 +3330,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 			}
 			if _, ok := row[pos].(*tree.DefaultVal); !ok {
 				colName := string(astCols[pos])
-				return nil, moerr.NewInvalidInputf(builder.GetContext(),
-					"the value specified for generated column '%s' in table '%s' is not allowed",
-					colName, tableDef.Name)
+				return nil, moerr.NewGeneratedColumnValue(builder.GetContext(), colName, tableDef.Name)
 			}
 		}
 	}
