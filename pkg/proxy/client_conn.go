@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1017,6 +1018,16 @@ func (c *clientConn) connectToBackendContext(
 			ok, err := execStmtWithContext(ctx, sc, internalStmt{
 				cmdType: cmdInitDB, s: c.mysqlProto.GetDatabaseName(), captureLoginOK: true,
 			}, nil)
+			if err == nil && ok {
+				// COM_INIT_DB can open a catalog read transaction under
+				// autocommit=0. End only the checkout's own transaction.
+				payload := sc.GetConnResponse()
+				if len(payload) < 7 {
+					ok = false
+				} else if binary.LittleEndian.Uint16(payload[3:5])&frontend.SERVER_STATUS_IN_TRANS != 0 {
+					ok, err = execStmtWithContext(ctx, sc, internalStmt{cmdType: cmdQuery, s: "rollback", captureLoginOK: true}, nil)
+				}
+			}
 			if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
 				_ = sc.Close()
 				sc = nil

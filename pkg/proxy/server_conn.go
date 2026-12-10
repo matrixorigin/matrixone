@@ -669,7 +669,8 @@ func (s *serverConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, erro
 			// An active transaction or unread result cannot cross a checkout.
 			p := res.Payload
 			if res.SequenceID != 1 || len(p) < 7 || p[0] != 0 || p[1] != 0 || p[2] != 0 ||
-				binary.LittleEndian.Uint16(p[3:5])&(frontend.SERVER_STATUS_IN_TRANS|frontend.SERVER_MORE_RESULTS_EXISTS) != 0 ||
+				binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_MORE_RESULTS_EXISTS != 0 ||
+				(stmt.cmdType != cmdInitDB && binary.LittleEndian.Uint16(p[3:5])&frontend.SERVER_STATUS_IN_TRANS != 0) ||
 				s.mysqlProto.GetTcpConnection().HasBufferedReadData() {
 				return false, nil
 			}

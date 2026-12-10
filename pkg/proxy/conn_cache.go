@@ -484,6 +484,36 @@ func (c *connCache) PopContext(
 
 		// Check if the connection is expired.
 		if time.Since(sc.CreateTime()) < c.connTimeout {
+			// Before use the connection, we have to check the authentication.
+			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
+				c.logger.Error("authenticate failed",
+					zap.String("hash key", string(key)),
+					zap.Uint32("conn ID", connID),
+				)
+				// Preserve the existing behavior of keeping the connection reusable
+				// after an authentication mismatch. A concurrent Push may have filled
+				// the freed tenant slot; in that case discard this connection instead
+				// of exceeding the configured bound.
+				c.mu.Lock()
+				if c.mu.closed {
+					c.mu.Unlock()
+					return nil
+				}
+				store = c.mu.cache[key]
+				if store == nil {
+					store = newCacheStore()
+					c.mu.cache[key] = store
+				}
+				if len(store.connections) < c.maxNumPerTenant {
+					connOperator[c.opStrategy].push(store, sc, nil)
+					c.mu.Unlock()
+					return nil
+				}
+				c.mu.Unlock()
+				c.closeCachedConnection(sc)
+				return nil
+			}
+
 			ok, err := execStmtWithContext(ctx, sc, internalStmt{
 				cmdType:        cmdQuery,
 				s:              fmt.Sprintf(setConnectionIDSQL, connID),
@@ -515,36 +545,6 @@ func (c *connCache) PopContext(
 				)
 				c.closeCachedConnection(sc)
 				continue
-			}
-
-			// Before use the connection, we have to check the authentication.
-			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
-				c.logger.Error("authenticate failed",
-					zap.String("hash key", string(key)),
-					zap.Uint32("conn ID", connID),
-				)
-				// Preserve the existing behavior of keeping the connection reusable
-				// after an authentication mismatch. A concurrent Push may have filled
-				// the freed tenant slot; in that case discard this connection instead
-				// of exceeding the configured bound.
-				c.mu.Lock()
-				if c.mu.closed {
-					c.mu.Unlock()
-					return nil
-				}
-				store = c.mu.cache[key]
-				if store == nil {
-					store = newCacheStore()
-					c.mu.cache[key] = store
-				}
-				if len(store.connections) < c.maxNumPerTenant {
-					connOperator[c.opStrategy].push(store, sc, nil)
-					c.mu.Unlock()
-					return nil
-				}
-				c.mu.Unlock()
-				c.closeCachedConnection(sc)
-				return nil
 			}
 
 			// Transfer ownership to the caller. If Close linearized first, it
