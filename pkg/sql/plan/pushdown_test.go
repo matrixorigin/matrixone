@@ -21,15 +21,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	executortest "github.com/matrixorigin/matrixone/pkg/util/executor/test"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat"
+	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -1221,4 +1229,167 @@ func TestIvfCandidateTopKeepsOnlyConservativeBlockPruning(t *testing.T) {
 		require.Equal(t, tc.wantNative, len(scan.FilterList) == 0)
 		require.Equal(t, []*plan.Expr{prefix}, scan.BlockFilterList)
 	}
+}
+
+func TestPushdownIvfPostPhysicalKeyOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		marked   bool
+		desc     bool
+		offset   bool
+		wrongKey bool
+		noPush   bool
+	}{
+		{name: "marked", marked: true},
+		{name: "sql fallback", marked: true, noPush: true},
+		{name: "unmarked"},
+		{name: "descending", marked: true, desc: true},
+		{name: "offset", marked: true, offset: true},
+		{name: "arbitrary key", marked: true, wrongKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, scan, project := makeVectorTopPushdownBuilder(260)
+			proc := testutil.NewProcess(t)
+			probe := project.ProjectList[0].GetF().Args[1]
+			probe.Expr = &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{
+				VecVal: string(types.ArrayToBytes([]float32{0, 0})),
+			}}}
+			pkType := plan.Type{Id: int32(types.T_varchar), Width: 64, NotNullable: true}
+			if tc.marked {
+				marker := &plan.IndexReaderParam{
+					OrigFuncName: metric.DistFn_L2Distance,
+					OrderBy: []*plan.OrderBySpec{
+						{Expr: GetColExpr(project.ProjectList[0].Typ, 0, 1)},
+						{Expr: GetColExpr(pkType, 0, 0), Collation: types.OrderCollationBinary},
+					},
+				}
+				proc.Ctx = context.WithValue(proc.Ctx, defines.IvfReaderParam{}, marker)
+			}
+			builder.compCtx = &fixedProcessCompilerContext{MockCompilerContext: NewMockCompilerContext(true), proc: proc}
+			scan.TableDef.Cols = []*plan.ColDef{
+				{Name: catalog.CPrimaryKeyColName, Typ: pkType},
+				{Name: catalog.SystemSI_IVFFLAT_TblCol_Entries_entry, Typ: project.ProjectList[0].GetF().Args[0].Typ},
+				{Name: catalog.SystemSI_IVFFLAT_TblCol_Entries_pk, Typ: pkType},
+			}
+			scan.TableDef.Name2ColIndex = map[string]int32{
+				catalog.CPrimaryKeyColName: 0, catalog.SystemSI_IVFFLAT_TblCol_Entries_entry: 1, catalog.SystemSI_IVFFLAT_TblCol_Entries_pk: 2,
+			}
+			scan.FilterList = []*plan.Expr{{
+				Expr: &plan.Expr_F{F: &plan.Function{
+					Func: &plan.ObjectRef{ObjName: "prefix_eq"},
+					Args: []*plan.Expr{GetColExpr(pkType, scan.BindingTags[0], 0), makePlan2StringConstExprWithType("key")},
+				}},
+			}}
+			project.BindingTags = []int32{builder.GenNewBindTag()}
+			keyPos := int32(2)
+			if tc.wrongKey {
+				keyPos = 0
+			}
+			project.ProjectList = append(project.ProjectList, GetColExpr(pkType, scan.BindingTags[0], keyPos))
+			sort := builder.qry.Nodes[2]
+			sort.OrderBy[0].Expr.GetCol().RelPos = project.BindingTags[0]
+			sort.OrderBy = append(sort.OrderBy, &plan.OrderBySpec{Expr: GetColExpr(pkType, project.BindingTags[0], 1)})
+			if tc.desc {
+				sort.OrderBy[1].Flag = plan.OrderBySpec_DESC
+			}
+			if tc.offset {
+				sort.Offset = MakePlan2Uint64ConstExprWithType(1)
+			}
+			if tc.noPush {
+				builder.optimizerHints = &OptimizerHints{pushDownLimitToScan: 1}
+			}
+
+			builder.pushdownVectorIndexTopToTableScan(2)
+			accepted := tc.marked && !tc.desc && !tc.offset && !tc.wrongKey
+			pushed := accepted && !tc.noPush
+			require.Equal(t, pushed, scan.GetIndexReaderParam().GetLimit() != nil)
+			if accepted {
+				require.Equal(t, types.OrderCollationBinary, sort.OrderBy[1].Collation)
+			}
+			if pushed {
+				require.Len(t, scan.IndexReaderParam.OrderBy, 2)
+				require.Equal(t, keyPos, scan.IndexReaderParam.OrderBy[1].Expr.GetCol().ColPos)
+				require.EqualValues(t, 260, scan.IndexReaderParam.Limit.GetLit().GetU64Val())
+				require.EqualValues(t, 1, len(scan.FilterList))
+				require.NotNil(t, project.ProjectList[0].GetCol())
+				require.Len(t, scan.BindingTags, 2)
+			} else {
+				require.NotNil(t, project.ProjectList[0].GetF())
+			}
+		})
+	}
+}
+
+func TestPushdownGeneratedIvfEntriesRank(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctx := NewMockCompilerContext(true)
+	ctx.GetProcessFunc = func() *process.Process { return proc }
+	entry := makeTestColDef("embedding", types.T_array_float32)
+	entry.Typ.Width = 2
+	id := makeTestColDef("id", types.T_int64)
+	_, tables, err := (ivfflatplan.Hooks{}).BuildSecondaryIndexDefs(
+		ctx, makeIvfIndexWithInclude("embedding"), map[string]*ColDef{"id": id, "embedding": entry}, nil, "id")
+	require.NoError(t, err)
+	entries := tables[2]
+	ctx.tables[entries.Name] = entries
+	ctx.objects[entries.Name] = &ObjectRef{SchemaName: "tpch", ObjName: entries.Name}
+
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.IndexReaderParam = &plan.IndexReaderParam{
+		OrigFuncName: metric.DistFn_L2Distance,
+		OrderBy: []*plan.OrderBySpec{
+			{Expr: GetColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 1)},
+			{Expr: GetColExpr(id.Typ, 0, 0)},
+		},
+	}
+	rt := runtime.ServiceRuntime(proc.GetService())
+	previous, exists := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+	exec := executortest.NewMockSQLExecutor(gomock.NewController(t))
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, exec)
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(runtime.InternalSQLExecutor, exec)
+		}
+	})
+	exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(internalCtx context.Context, sql string, _ executor.Options) (executor.Result, error) {
+			require.Contains(t, sql, "vecf32_from_base64(")
+			stmt, err := mysql.ParseOne(internalCtx, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			previousCtx := proc.Ctx
+			proc.Ctx = internalCtx
+			defer func() { proc.Ctx = previousCtx }()
+			qry, err := NewBaseOptimizer(ctx).Optimize(stmt, false)
+			require.NoError(t, err)
+			for _, node := range qry.Nodes {
+				if node.NodeType != plan.Node_TABLE_SCAN || node.GetTableDef().GetName() != entries.Name {
+					continue
+				}
+				reader := node.GetIndexReaderParam()
+				require.Len(t, reader.GetOrderBy(), 2)
+				require.EqualValues(t, 260, reader.GetLimit().GetLit().GetU64Val())
+				distance := reader.OrderBy[0].Expr.GetF()
+				require.Equal(t, metric.DistFn_L2sqDistance, distance.GetFunc().GetObjName())
+				require.Equal(t, string(types.ArrayToBytes([]float32{1, 2})), distance.Args[1].GetLit().GetVecVal())
+				require.Equal(t, entries.Name+"."+catalog.SystemSI_IVFFLAT_TblCol_Entries_pk, reader.OrderBy[1].Expr.GetCol().Name)
+				for _, col := range node.ProjectList {
+					if col.GetCol().GetName() == "__dist_func__" {
+						return executor.Result{}, nil
+					}
+				}
+				t.Fatal("entries scan is missing the synthetic distance column")
+			}
+			t.Fatal("optimized query is missing the entries scan")
+			return executor.Result{}, nil
+		})
+	cfg := vectorindex.IndexConfig{}
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	// A fresh index uses centroid 1 without issuing a centroid lookup.
+	idx := &ivfflat.IvfflatSearchIndex[float32]{Version: 1}
+	_, _, err = idx.Search(sqlproc, cfg, vectorindex.IndexTableConfig{DbName: "tpch", EntriesTable: entries.Name},
+		[]float32{1, 2}, vectorindex.RuntimeConfig{Limit: 260}, 0)
+	require.NoError(t, err)
 }

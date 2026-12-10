@@ -16,9 +16,11 @@ package blockio
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -415,23 +417,25 @@ func TestBlockDataReadInnerPersistedVectorTopN(t *testing.T) {
 	require.Zero(t, queryMP.CurrNB())
 }
 
-func TestBlockDataReadInnerAppendableVectorTopNUsesLegacyPath(t *testing.T) {
+func TestBlockDataReadInnerAppendableVectorTopN(t *testing.T) {
 	ctx := context.Background()
 	fs := testutil.NewSharedFS()
 	writeMP := mpool.MustNewZero()
-	input := batch.NewWithSize(3)
+	input := batch.NewWithSize(4)
 	input.Vecs[0] = vector.NewVec(types.T_int32.ToType())
 	input.Vecs[1] = vector.NewVec(types.T_array_float32.ToType())
-	input.Vecs[2] = vector.NewVec(objectio.TSType)
+	input.Vecs[2] = vector.NewVec(types.T_int32.ToType())
+	input.Vecs[3] = vector.NewVec(objectio.TSType)
 	for row, value := range []float32{10, 1, 5, 2} {
 		require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(100+row), false, writeMP))
 		require.NoError(t, vector.AppendBytes(input.Vecs[1],
 			types.ArrayToBytes([]float32{value, 0}), false, writeMP))
-		require.NoError(t, vector.AppendFixed(input.Vecs[2], types.BuildTS(1, 0), false, writeMP))
+		require.NoError(t, vector.AppendFixed(input.Vecs[2], int32(200+row), false, writeMP))
+		require.NoError(t, vector.AppendFixed(input.Vecs[3], types.BuildTS(1, 0), false, writeMP))
 	}
 	input.SetRowCount(4)
 	writer := ioutil.ConstructWriter(
-		0, []uint16{0, 1, objectio.SEQNUM_COMMITTS}, -1, false, false, fs,
+		0, []uint16{0, 1, 2, objectio.SEQNUM_COMMITTS}, -1, false, false, fs,
 	)
 	writer.SetAppendable()
 	_, err := writer.WriteBatch(input)
@@ -447,9 +451,9 @@ func TestBlockDataReadInnerAppendableVectorTopNUsesLegacyPath(t *testing.T) {
 
 	queryMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(queryMP)
-	columns := []uint16{0, objectio.SEQNUM_ROWID, 1}
+	columns := []uint16{0, objectio.SEQNUM_ROWID, 1, 2}
 	columnTypes := []types.Type{
-		types.T_int32.ToType(), objectio.RowidType, types.T_array_float32.ToType(),
+		types.T_int32.ToType(), objectio.RowidType, types.T_array_float32.ToType(), types.T_int32.ToType(),
 	}
 	output := batch.NewWithSize(len(columns))
 	for i := range columnTypes {
@@ -469,13 +473,121 @@ func TestBlockDataReadInnerAppendableVectorTopNUsesLegacyPath(t *testing.T) {
 		vector.MustFixedColWithTypeCheck[int32](output.Vecs[0]))
 	require.Equal(t, []float64{1, 4},
 		vector.MustFixedColWithTypeCheck[float64](output.Vecs[len(columns)]))
-	require.Equal(t, 2, output.Vecs[2].Length(),
-		"appendable vector TopN must retain the legacy owned-vector materialization")
+	require.Zero(t, output.Vecs[2].Length(), "the scoring-only embedding column is pruned")
+	require.Equal(t, []int32{201, 203},
+		vector.MustFixedColWithTypeCheck[int32](output.Vecs[3]))
 	rowids := vector.MustFixedColWithTypeCheck[types.Rowid](output.Vecs[1])
 	require.Equal(t, uint32(1), rowids[0].GetRowOffset())
 	require.Equal(t, uint32(3), rowids[1].GetRowOffset())
 	output.Clean(queryMP)
 	require.Zero(t, queryMP.CurrNB())
+
+	// A caller that already qualified zero rows must not rank the live block.
+	output = batch.NewWithSize(len(columns))
+	for i := range columnTypes {
+		output.Vecs[i] = vector.NewOffHeapVecWithType(columnTypes[i])
+	}
+	defer output.Clean(queryMP)
+	top.DistHeap = top.DistHeap[:0]
+	require.NoError(t, BlockDataReadInner(
+		ctx, &info, &blockReadTestDataSource{}, columns, columnTypes, 1,
+		types.BuildTS(10, 0), []int64{}, top, fileservice.Policy(0), output,
+		containers.NewVectors(len(columns)+1), queryMP, fs,
+	))
+	for _, vec := range output.Vecs {
+		require.Zero(t, vec.Length())
+	}
+}
+
+func TestBlockDataReadRankedVectorTopNAcrossBlocks(t *testing.T) {
+	for _, appendable := range []bool{false, true} {
+		name := "persisted"
+		if appendable {
+			name = "appendable"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			fs := testutil.NewSharedFS()
+			t.Cleanup(func() { fs.Close(ctx) })
+			mp := mpool.MustNewZero()
+			t.Cleanup(func() {
+				require.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
+			})
+			keyType := types.T_int32.ToType()
+			vecType := types.T_array_float32.ToType()
+			write := func(keys []int32, values []float32) objectio.BlockInfo {
+				t.Helper()
+				seqs := []uint16{0, 1}
+				colTypes := []types.Type{keyType, vecType}
+				if appendable {
+					seqs = append(seqs, objectio.SEQNUM_COMMITTS)
+					colTypes = append(colTypes, objectio.TSType)
+				}
+				b := batch.NewWithSize(len(seqs))
+				defer b.Clean(mp)
+				for i, typ := range colTypes {
+					b.Vecs[i] = vector.NewVec(typ)
+				}
+				for i, key := range keys {
+					require.NoError(t, vector.AppendFixed(b.Vecs[0], key, false, mp))
+					require.NoError(t, vector.AppendBytes(b.Vecs[1], types.ArrayToBytes([]float32{values[i]}), key == 1, mp))
+					if appendable {
+						require.NoError(t, vector.AppendFixed(b.Vecs[2], types.BuildTS(1, 0), false, mp))
+					}
+				}
+				b.SetRowCount(len(keys))
+				w := ioutil.ConstructWriter(0, seqs, -1, false, false, fs)
+				if appendable {
+					w.SetAppendable()
+				}
+				_, err := w.WriteBatch(b)
+				require.NoError(t, err)
+				_, _, err = w.Sync(ctx)
+				require.NoError(t, err)
+				stats := w.GetObjectStats()
+				if appendable {
+					stats = w.GetObjectStats(objectio.WithAppendable())
+				}
+				return stats.ConstructBlockInfo(0)
+			}
+			first := write([]int32{10, 20}, []float32{1, 1})
+			second := write([]int32{2, 1, 0, 30}, []float32{1, 0, 0, 2})
+			cmp := compare.NewOrder(keyType, false, false)
+			op := &objectio.IndexReaderTopOp{
+				Typ: vecType.Oid, ColPos: 2, Limit: 2,
+				NumVec: types.ArrayToBytes([]float32{0}), MetricType: metric.Metric_L2sqDistance,
+				Ranked: &objectio.RankedVectorTop{KeyPos: 1, KeyType: keyType, Bind: cmp.Set, Compare: cmp.Compare},
+			}
+			t.Cleanup(op.Ranked.Reset)
+			read := func(info *objectio.BlockInfo, deleted []uint64, want []int32, offsets []uint32, wantScores []float64) {
+				t.Helper()
+				columns := []uint16{objectio.SEQNUM_ROWID, 0, 1}
+				typs := []types.Type{objectio.RowidType, keyType, vecType}
+				out := batch.NewWithSize(len(columns))
+				defer out.Clean(mp)
+				for i, typ := range typs {
+					out.Vecs[i] = vector.NewVec(typ)
+				}
+				require.NoError(t, BlockDataReadInner(ctx, info, &blockReadTestDataSource{deleted: deleted},
+					columns, typs, 0, types.BuildTS(10, 0), nil, op, 0, out, containers.NewVectors(len(columns)+1), mp, fs))
+				require.Equal(t, want, vector.MustFixedColWithTypeCheck[int32](out.Vecs[1]))
+				rowids := vector.MustFixedColWithTypeCheck[types.Rowid](out.Vecs[0])
+				require.Len(t, rowids, len(offsets))
+				for i, offset := range offsets {
+					require.Equal(t, offset, rowids[i].GetRowOffset())
+				}
+				dists := vector.MustFixedColWithTypeCheck[float64](out.Vecs[3])
+				require.Equal(t, wantScores, dists)
+				require.Zero(t, out.Vecs[2].Length(), "the ranking-only vector is pruned")
+			}
+			read(&first, nil, []int32{10, 20}, []uint32{0, 1}, []float64{1, 1})
+			read(&second, []uint64{2}, []int32{2}, []uint32{0}, []float64{1})
+			op.Ranked.Reset()
+			read(&second, []uint64{2}, []int32{2, 30}, []uint32{0, 3}, []float64{1, 4})
+			read(&first, nil, []int32{10}, []uint32{0}, []float64{1})
+		})
+	}
 }
 
 func TestBlockDataReadWithFilterDefersPayload(t *testing.T) {
@@ -1038,7 +1150,7 @@ func TestHandleOrderByLimitOnSelectRows(t *testing.T) {
 		DistHeap:   make(objectio.Float64Heap, 0, 2),
 	}
 
-	resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, nil, -1, cacheVectors)
+	resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, nil, -1, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Equal(t, 2, len(resSels))
 	require.Equal(t, 2, len(resDists))
@@ -1266,7 +1378,7 @@ func TestHandleOrderByLimitOnSelectRowsRejectsOverflowLimit(t *testing.T) {
 		MetricType: metric.Metric_L2Distance,
 	}
 
-	_, _, err := handleOrderByLimitOnSelectRows(context.Background(), []int64{0}, orderByLimit, nil, -1, cacheVectors)
+	_, _, err := handleOrderByLimitOnSelectRows(context.Background(), []int64{0}, orderByLimit, nil, -1, cacheVectors, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "overflows int")
 }
@@ -1277,13 +1389,13 @@ func TestHandleOrderByLimitOnSelectRowsForOrderedLimit(t *testing.T) {
 	info := &objectio.BlockInfo{ObjectFlags: objectio.ObjectFlag_Sorted}
 
 	descLimit := &objectio.IndexReaderTopOp{Limit: 2, OrderedLimit: true, Desc: true}
-	descRows, descDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, descLimit, info, -1, nil)
+	descRows, descDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, descLimit, info, -1, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, descDists)
 	require.Equal(t, []int64{6, 8}, descRows)
 
 	ascLimit := &objectio.IndexReaderTopOp{Limit: 2, OrderedLimit: true}
-	ascRows, ascDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, ascLimit, info, -1, nil)
+	ascRows, ascDists, err := handleOrderByLimitOnSelectRows(ctx, selectRows, ascLimit, info, -1, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, ascDists)
 	require.Equal(t, []int64{2, 4}, ascRows)
@@ -1309,7 +1421,7 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 	}
 	info := &objectio.BlockInfo{ObjectFlags: objectio.ObjectFlag_Sorted}
 
-	rows, dists, err := handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, objectio.Bitmap{}, cacheVectors)
+	rows, dists, err := handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, objectio.Bitmap{}, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{4, 5}, rows)
@@ -1320,7 +1432,7 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 		Limit:        2,
 		OrderedLimit: true,
 	}
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, objectio.Bitmap{}, cacheVectors)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, objectio.Bitmap{}, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{0, 1}, rows)
@@ -1328,19 +1440,19 @@ func TestHandleOrderByLimitOnLiveRowsForOrderedLimit(t *testing.T) {
 	deleteMask := objectio.GetReusableBitmap()
 	defer deleteMask.Release()
 	deleteMask.Add(4)
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, deleteMask, cacheVectors)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), descLimit, info, -1, deleteMask, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{3, 5}, rows)
 
 	deleteMask.Add(0)
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, deleteMask, cacheVectors)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, info, -1, deleteMask, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{1, 2}, rows)
 
 	unsortedInfo := &objectio.BlockInfo{}
-	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, unsortedInfo, -1, deleteMask, cacheVectors)
+	rows, dists, err = handleOrderByLimitOnLiveRows(context.Background(), ascLimit, unsortedInfo, -1, deleteMask, cacheVectors, nil)
 	require.NoError(t, err)
 	require.Nil(t, dists)
 	require.Equal(t, []int64{1, 2, 3, 5}, rows)
@@ -1399,11 +1511,69 @@ func TestHandleOrderByLimitOnSelectRows_Narrow(t *testing.T) {
 			MetricType: metric.Metric_L2Distance,
 			DistHeap:   make(objectio.Float64Heap, 0, 2),
 		}
-		resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, []int64{0, 1, 2}, orderByLimit, nil, -1, cacheVectors)
+		resSels, resDists, err := handleOrderByLimitOnSelectRows(ctx, []int64{0, 1, 2}, orderByLimit, nil, -1, cacheVectors, nil)
 		require.NoErrorf(t, err, c.name)
 		require.Lenf(t, resSels, 2, c.name)
 		require.Lenf(t, resDists, 2, c.name)
 		require.Equalf(t, int64(1), resSels[0], "%s closest", c.name)
 		require.Equalf(t, int64(2), resSels[1], "%s next", c.name)
+	}
+}
+
+func TestRankedVectorTopUsesPhysicalKeyTypes(t *testing.T) {
+	varcharCI := types.T_varchar.ToType()
+	varcharCI.Charset = uint8(types.EnumCollationGeneralCI)
+	packer := types.NewPacker()
+	t.Cleanup(packer.Close)
+	pack := func(n int64) []byte {
+		packer.Reset()
+		packer.EncodeInt64(n)
+		packer.EncodeStringType([]byte("component"))
+		return packer.Bytes()
+	}
+	for _, tc := range []struct {
+		name string
+		typ  types.Type
+		keys []any
+	}{
+		{"varchar binary", varcharCI, []any{[]byte("a"), []byte("B")}},
+		{"packed composite", types.T_varchar.ToType(), []any{pack(10), pack(2)}},
+		{"float32 signed zero", types.T_float32.ToType(), []any{float32(0), math.Float32frombits(1 << 31)}},
+		{"float64 NaN payload", types.T_float64.ToType(), []any{math.Float64frombits(0x7ff8000000000002), math.Float64frombits(0x7ff8000000000001)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			t.Cleanup(func() {
+				require.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
+			})
+			embeddings := vector.NewVec(types.T_array_float32.ToType())
+			t.Cleanup(func() { embeddings.Free(mp) })
+			require.NoError(t, vector.AppendBytes(embeddings, types.ArrayToBytes([]float32{1}), false, mp))
+			cmp := compare.NewOrderWithCollation(tc.typ, false, false, types.PhysicalKeyCollation(tc.typ.Oid))
+			op := &objectio.IndexReaderTopOp{
+				Typ: types.T_array_float32, Limit: 1,
+				NumVec: types.ArrayToBytes([]float32{0}), MetricType: metric.Metric_L2sqDistance,
+				Ranked: &objectio.RankedVectorTop{KeyType: tc.typ, Bind: cmp.Set, Compare: cmp.Compare},
+			}
+			t.Cleanup(op.Ranked.Reset)
+			read := func(key any, null bool) ([]int64, error) {
+				keys := vector.NewVec(tc.typ)
+				defer keys.Free(mp)
+				require.NoError(t, vector.AppendAny(keys, key, null, mp))
+				rows, _, err := objectio.TopNVectorWithKey(t.Context(), nil, embeddings, keys, op, mp)
+				return rows, err
+			}
+			for _, key := range tc.keys {
+				rows, err := read(key, false)
+				require.NoError(t, err)
+				require.Equal(t, []int64{0}, rows)
+			}
+			rows, err := read(tc.keys[0], false)
+			require.NoError(t, err)
+			require.Empty(t, rows, "the larger physical key must remain outside the cutoff")
+			_, err = read(tc.keys[0], true)
+			require.ErrorContains(t, err, "NULL source key")
+		})
 	}
 }

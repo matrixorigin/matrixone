@@ -777,11 +777,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 							if err != nil {
 								return err
 							}
+						} else if len(sels) >= minBuildGather {
+							if err = ctr.appendBuildColumn(ctr.resBat.Vecs[j], rp.Pos, sels, proc.Mp()); err != nil {
+								return err
+							}
 						} else {
 							for _, sel := range sels {
 								idx1, idx2 := ctr.locateBuildRow(int64(sel))
-								err = ctr.resBat.Vecs[j].UnionOne(ctr.rightBats[idx1].Vecs[rp.Pos], int64(idx2), proc.Mp())
-								if err != nil {
+								if err = ctr.resBat.Vecs[j].UnionOne(ctr.rightBats[idx1].Vecs[rp.Pos], idx2, proc.Mp()); err != nil {
 									return err
 								}
 							}

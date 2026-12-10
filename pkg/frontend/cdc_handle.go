@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
@@ -49,6 +50,18 @@ var (
 
 func isCDCRestart(status task.TaskStatus) bool {
 	return status == task.TaskStatus_RestartRequested
+}
+
+const cdcRestartConflictMaxAttempts = 3
+
+// isCDCRestartRetryableConflict accepts only bare statement conflicts. Joined
+// commit or rollback errors are excluded because the transaction outcome may
+// not be known, so replaying the whole request would not be safe.
+func isCDCRestartRetryableConflict(err error) bool {
+	if driverErr, ok := err.(*mysql.MySQLError); ok {
+		return driverErr.Number == moerr.ErrTxnWWConflict
+	}
+	return moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict)
 }
 
 func cdcRestartFields(taskName string, fields ...zap.Field) []zap.Field {
@@ -283,33 +296,41 @@ func doUpdateCDCTask(
 		)
 	}
 
-	affectedCount, err := ts.UpdateCDCTask(ctx,
-		targetTaskStatus,
-		func(
-			ctx context.Context,
-			targetStatus task.TaskStatus,
-			keys map[taskservice.CDCTaskKey]struct{},
-			tx taskservice.SqlExecutor,
-		) (int, error) {
-			if !isCDCRestart(targetStatus) {
-				logutil.Info("cdc.do_update_task.pre_update_callback",
-					zap.String("task-name", taskName),
-					zap.String("target-status", targetStatus.String()),
-					zap.Int("key-count", len(keys)),
+	var affectedCount int
+	for attempt := 1; ; attempt++ {
+		affectedCount, err = ts.UpdateCDCTask(ctx,
+			targetTaskStatus,
+			func(
+				ctx context.Context,
+				targetStatus task.TaskStatus,
+				keys map[taskservice.CDCTaskKey]struct{},
+				tx taskservice.SqlExecutor,
+			) (int, error) {
+				if !isCDCRestart(targetStatus) {
+					logutil.Info("cdc.do_update_task.pre_update_callback",
+						zap.String("task-name", taskName),
+						zap.String("target-status", targetStatus.String()),
+						zap.Int("key-count", len(keys)),
+					)
+				}
+				return onPreUpdateCDCTasks(
+					ctx,
+					targetStatus,
+					keys,
+					tx,
+					accountId,
+					taskName,
+					ifExists,
 				)
-			}
-			return onPreUpdateCDCTasks(
-				ctx,
-				targetStatus,
-				keys,
-				tx,
-				accountId,
-				taskName,
-				ifExists,
-			)
-		},
-		conds...,
-	)
+			},
+			conds...,
+		)
+		if !isCDCRestart(targetTaskStatus) || err == nil ||
+			attempt == cdcRestartConflictMaxAttempts || ctx.Err() != nil ||
+			!isCDCRestartRetryableConflict(err) {
+			break
+		}
+	}
 
 	if err != nil {
 		if isCDCRestart(targetTaskStatus) {

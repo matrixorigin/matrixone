@@ -931,6 +931,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// two physical slots for the primary key and the raw distance.
 		keepIvfInputs := isIvfSearchFunctionScan(node)
 
+		rankOrder := node.GetIndexReaderParam().GetOrderBy()
+		if keepIvfInputs {
+			for _, order := range rankOrder {
+				increaseRefCnt(order.Expr, 1, colRefCnt)
+			}
+		}
 		for i, col := range node.TableDef.Cols {
 			globalRef := [2]int32{tag, int32(i)}
 			if colRefCnt[globalRef] == 0 && !(keepIvfInputs && i < 2) {
@@ -951,6 +957,16 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		}
 
 		node.TableDef = newTableDef
+
+		if keepIvfInputs {
+			remapInfo.tip = "IVF candidate order"
+			for _, order := range rankOrder {
+				increaseRefCnt(order.Expr, -1, colRefCnt)
+				if err := builder.remapColRefForExpr(order.Expr, internalRemapping.globalToLocal, &remapInfo); err != nil {
+					return nil, err
+				}
+			}
+		}
 
 		remapInfo.tip = "FilterList"
 		remapInfo.interRemapping = internalRemapping

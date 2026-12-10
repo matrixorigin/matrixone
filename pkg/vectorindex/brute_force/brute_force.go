@@ -448,7 +448,10 @@ func (idx *GoBruteForceIndex[T, R]) Search(proc *sqlexec.SqlProcess, _queries an
 						if err2 != nil {
 							return err2
 						}
-						if dist < minDist {
+						if rt.CentroidOrder && dist != dist {
+							continue
+						}
+						if dist < minDist || rt.CentroidOrder && minIdx < 0 {
 							minDist = dist
 							minIdx = j
 						}
@@ -460,13 +463,18 @@ func (idx *GoBruteForceIndex[T, R]) Search(proc *sqlexec.SqlProcess, _queries an
 
 				// Max-heap logic for K > 1
 				h := vectorindex.NewFastMaxHeap[R, int64](limit, heapKeysBuf, heapDistBuf)
+				if rt.CentroidOrder {
+					h.BreakTiesByKey()
+				}
 
 				for j := range idx.Dataset {
 					dist, err2 := distfn(q, idx.Dataset[j])
 					if err2 != nil {
 						return err2
 					}
-					h.Push(int64(j), dist)
+					if !rt.CentroidOrder || dist == dist {
+						h.Push(int64(j), dist)
+					}
 				}
 
 				// Extract from heap and place into results in sorted order (smallest first)

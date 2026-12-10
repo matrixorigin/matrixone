@@ -14,7 +14,10 @@
 
 package fileservice
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+)
 
 type Policy uint64
 
@@ -63,6 +66,26 @@ func (c Policy) CacheFullFile() bool {
 }
 
 type contextKeyPolicy struct{}
+
+type freshObjectWriteKey struct{}
+
+type freshObjectWrite struct {
+	file string
+	used atomic.Bool
+}
+
+// WithFreshObjectWrite lets the first Write to file confirm a lost PUT reply
+// or return a preflight failure when no upload has started.
+// The owner must have just allocated the name exclusively for this output and
+// must allocate a different name on any subsequent task invocation or restart.
+func WithFreshObjectWrite(ctx context.Context, file string) context.Context {
+	return context.WithValue(ctx, freshObjectWriteKey{}, &freshObjectWrite{file: file})
+}
+
+func claimFreshObjectWrite(ctx context.Context, file string) bool {
+	w, _ := ctx.Value(freshObjectWriteKey{}).(*freshObjectWrite)
+	return w != nil && w.file == file && w.used.CompareAndSwap(false, true)
+}
 
 // WithFileServicePolicy attaches a read/write cache policy to ctx.
 // Callers deeper in the stack (e.g. LoadPersistedColumnData) will pick it

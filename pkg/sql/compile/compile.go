@@ -3947,6 +3947,14 @@ func (c *Compile) compileIvfSearchParallel(node *plan.Node) ([]*Scope, error) {
 			},
 			Flag: plan.OrderBySpec_ASC,
 		}}}
+		if order := node.GetIndexReaderParam().GetOrderBy(); len(order) == 2 {
+			candidateOrder.OrderBy = plan2.DeepCopyOrderBySpecList(order)
+			for _, spec := range candidateOrder.OrderBy {
+				col := spec.Expr.GetCol()
+				col.RelPos = 0
+				spec.Expr.Typ = node.TableDef.Cols[col.ColPos].Typ
+			}
+		}
 		ss = c.compileTop(candidateOrder, node.Limit, ss)
 	}
 	return ss, nil

@@ -16,6 +16,7 @@ package compile
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
@@ -260,5 +261,43 @@ func TestCompileIvfCandidateMergeResults(t *testing.T) {
 				require.Equal(t, expected, actual, "candidate identities, distances and INCLUDE payload must survive global selection")
 			}
 		})
+	}
+}
+
+func TestCompileIvfCandidateMergeTies(t *testing.T) {
+	c, node := ivfCandidateCompileFixture(t, 2, plan2.MakePlan2Uint64ConstExprWithType(2))
+	node.IndexReaderParam.OrderBy = []*plan.OrderBySpec{
+		{Expr: plan2.GetColExpr(node.TableDef.Cols[1].Typ, 0, 1), Flag: plan.OrderBySpec_ASC},
+		{Expr: plan2.GetColExpr(node.TableDef.Cols[0].Typ, 0, 0), Flag: plan.OrderBySpec_ASC},
+	}
+	scopes, err := c.compileIvfSearchParallel(node)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, scope := range scopes {
+			scope.FreeOperator(c)
+		}
+		ReleaseScopes(scopes)
+		require.Zero(t, c.proc.Mp().CurrNB())
+	})
+	global := scopes[0].RootOp.(*mergetop.MergeTop)
+	require.Len(t, global.Fs, 2)
+	require.Equal(t, node.TableDef.Cols[0].Typ, global.Fs[1].Expr.Typ)
+	parts := [][]ivfCandidateRow{
+		{{10, 1, "ten", false}, {7, 1, "seven", false}, {2, 1, "", true}},
+		{{20, 1, "twenty", false}, {3, 1, "three", false}},
+	}
+	for iteration := 0; iteration < 2; iteration++ {
+		mergedInput := make([]*batch.Batch, len(parts))
+		for i, rows := range parts {
+			local := scopes[0].PreScopes[i].RootOp.GetOperatorBase().GetChildren(0).(*top.Top)
+			got := ivfRunCandidateOperator(t, c.proc, local, []*batch.Batch{ivfCandidateBatch(t, c.proc, rows)})
+			mergedInput[i] = ivfCandidateBatch(t, c.proc, got)
+			slices.Reverse(rows)
+		}
+		if iteration == 1 {
+			slices.Reverse(mergedInput)
+		}
+		got := ivfRunCandidateOperator(t, c.proc, global, mergedInput)
+		require.Equal(t, []ivfCandidateRow{{2, 1, "", true}, {3, 1, "three", false}}, got)
 	}
 }

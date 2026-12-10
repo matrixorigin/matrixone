@@ -18,12 +18,16 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/compare"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 const maxVectorIndexTopPushdownLimit = uint64(^uint(0) >> 1)
@@ -857,7 +861,7 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 		return
 	}
 
-	if len(node.OrderBy) != 1 {
+	if len(node.OrderBy) == 0 || len(node.OrderBy) > 2 || len(node.Children) != 1 {
 		return
 	}
 
@@ -871,6 +875,9 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 		return
 	}
 
+	if orderCol.ColPos < 0 || int(orderCol.ColPos) >= len(projNode.ProjectList) {
+		return
+	}
 	orderFunc := projNode.ProjectList[orderCol.ColPos]
 	if metric.DistFuncOpTypes[orderFunc.GetF().GetFunc().GetObjName()] == "" {
 		return
@@ -881,20 +888,25 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 		return
 	}
 	limitVal, literal := getLiteralUint64(node.Limit)
-	if !literal || limitVal == 0 {
-		return
-	}
-	if limitVal > maxVectorIndexTopPushdownLimit {
-		return
-	}
-	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
+	validLimit := literal && limitVal > 0 && limitVal <= maxVectorIndexTopPushdownLimit
+	if len(node.OrderBy) == 1 && !validLimit || scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
 	proc := builder.compCtx.GetProcess()
+	readerParam, _ := proc.Ctx.Value(defines.IvfReaderParam{}).(*plan.IndexReaderParam)
 	exact := proc.Ctx.Value(defines.IvfExactSearch{}) != nil
+	var keyOrder *plan.OrderBySpec
+	if len(node.OrderBy) == 2 {
+		keyOrder = ivfEntriesRankKey(node, projNode, scanNode, readerParam)
+		if keyOrder == nil || exact {
+			return
+		}
+		// The SQL Top still owns the partition result on both scan paths.
+		node.OrderBy[1].Collation = keyOrder.Collation
+	}
 	if f := orderFunc.GetF(); f.Func.ObjName == metric.DistFn_InnerProduct &&
 		len(f.Args) == 2 && types.T(f.Args[0].Typ.Id) == types.T_array_float64 &&
-		(exact || proc.Ctx.Value(defines.IvfReaderParam{}) != nil) &&
+		(exact || readerParam != nil) &&
 		localProtocolAtLeast(proc.GetService(), defines.MORPCVersion13) {
 		// An internal entries query can rank in SQL when the reader cannot
 		// apply all predicates before Top-K. Rank on the full dot product.
@@ -907,13 +919,16 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 			}},
 		}
 	}
-	if builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
+	if !validLimit || builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
 		return
 	}
 	// The reader ranks before the table scan evaluates residual predicates.
 	// Keep the SQL sort/limit (and the real distance expression) if any
 	// qualifying row could be displaced by a row rejected after ranking.
 	if exact {
+		return
+	}
+	if keyOrder != nil && !ivfEntriesRankDistanceSupported(orderFunc, scanNode, proc) {
 		return
 	}
 	filters := scanNode.FilterList
@@ -948,11 +963,10 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 		},
 		Limit: DeepCopyExpr(node.Limit),
 	}
-	if ctxVal := builder.compCtx.GetProcess().Ctx.Value(defines.IvfReaderParam{}); ctxVal != nil {
-		if readerParam, ok := ctxVal.(*plan.IndexReaderParam); ok {
-			applyIvfReaderParamToEntriesScan(scanNode, readerParam)
-		}
+	if keyOrder != nil {
+		scanNode.IndexReaderParam.OrderBy = append(scanNode.IndexReaderParam.OrderBy, keyOrder)
 	}
+	applyIvfReaderParamToEntriesScan(scanNode, readerParam)
 
 	// if there is a limit, outcnt is limit number
 	scanNode.Stats.Outcnt = float64(scanNode.Stats.BlockNum) * float64(limitVal)
@@ -971,6 +985,50 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	}
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
+}
+
+// The second sort key is accepted only on the private bounded POST request
+// and only when it addresses the entries payload's physical source key.
+func ivfEntriesRankKey(sort, project, scan *plan.Node, param *plan.IndexReaderParam) *plan.OrderBySpec {
+	order := param.GetOrderBy()
+	if len(order) != 2 || len(project.BindingTags) != 1 || len(scan.BindingTags) != 1 ||
+		sort.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0 || sort.OrderBy[1].Flag&plan.OrderBySpec_DESC != 0 {
+		return nil
+	}
+	if sort.OrderBy[0].Expr.GetCol().RelPos != project.BindingTags[0] {
+		return nil
+	}
+	projectKey := sort.OrderBy[1].Expr.GetCol()
+	if projectKey == nil || projectKey.RelPos != project.BindingTags[0] ||
+		projectKey.ColPos < 0 || int(projectKey.ColPos) >= len(project.ProjectList) {
+		return nil
+	}
+	key := project.ProjectList[projectKey.ColPos]
+	pk, ok := scan.TableDef.Name2ColIndex[catalog.SystemSI_IVFFLAT_TblCol_Entries_pk]
+	if !ok || !exprIsCol(key, scan.BindingTags[0], pk) || key.Typ.Id != order[1].GetExpr().GetTyp().Id {
+		return nil
+	}
+	collation := types.PhysicalKeyCollation(types.T(key.Typ.Id))
+	if order[1].Collation != collation ||
+		compare.NewOrderWithCollation(vector.ProtoTypeToType(key.Typ), false, false, collation) == nil {
+		return nil
+	}
+	spec := DeepCopyOrderBySpec(sort.OrderBy[1])
+	spec.Expr = DeepCopyExpr(key)
+	spec.Collation = collation
+	return spec
+}
+
+func ivfEntriesRankDistanceSupported(expr *plan.Expr, scan *plan.Node, proc *process.Process) bool {
+	args := expr.GetF().Args
+	entry, ok := scan.TableDef.Name2ColIndex[catalog.SystemSI_IVFFLAT_TblCol_Entries_entry]
+	if !ok || len(args) != 2 || !exprIsCol(args[0], scan.BindingTags[0], entry) {
+		return false
+	}
+	// The generated entries SQL binds a base64 decoder. The optimizer folds
+	// the reader's expression later. Validate its probe without mutating it.
+	probe, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(args[1]), proc, false, true)
+	return err == nil && len(probe.GetLit().GetVecVal()) != 0
 }
 
 func ivfEntriesTopFiltersSupported(scan *plan.Node, filters []*plan.Expr) bool {

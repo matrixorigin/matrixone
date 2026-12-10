@@ -16,6 +16,7 @@ package ivfflat
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/brute_force"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
@@ -142,6 +144,10 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 		require.Contains(t, statement, "CASE WHEN l2_distance(")
 		require.Contains(t, statement, " <= 2e+00 THEN ")
 		require.Contains(t, statement, "ORDER BY vec_dist IS NULL, vec_dist LIMIT 4")
+	}
+	// Exact membership keeps its distance bound but never adds the round-only key.
+	sqlproc.IndexReaderParam.OrderBy = []*plan.OrderBySpec{
+		{Flag: plan.OrderBySpec_ASC}, {Flag: plan.OrderBySpec_ASC},
 	}
 	f64 := &IvfflatSearchIndex[float64]{Version: 9}
 	_, _, err = f64.Search(sqlproc, idxcfg, tblcfg, []float64{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2)}, 1)
@@ -640,4 +646,95 @@ func TestBuildActiveCentroidIDsUsesNonOverlappingBucketSlices(t *testing.T) {
 // box-free SearchOutput path yet; it must report "not supported", not silently no-op).
 func TestSearchIntoUnsupported(t *testing.T) {
 	require.ErrorContains(t, (&IvfflatSearch[float32]{}).SearchInto(nil, nil, vectorindex.RuntimeConfig{}, nil), "not supported")
+}
+
+func TestCentroidCutoffUsesIDOrder(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithMPool(t, "", mp))
+	proc.Proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return int8(0), nil })
+	cfg := vectorindex.IndexConfig{}
+	cfg.Ivfflat.Lists = 3
+	cfg.Ivfflat.Dimensions = 2
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	idx := &IvfflatSearchIndex[float32]{}
+	query := []float32{0, 0}
+	empty, err := idx.findCentroids(proc, query, cfg, 2, 1)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1}, empty)
+
+	previous := runSql
+	t.Cleanup(func() { runSql = previous })
+	for _, ids := range [][]int64{{0, 1, 2}, {2, 1, 0}} {
+		runSql = func(*sqlexec.SqlProcess, string) (executor.Result, error) {
+			centroids := [][]float32{{1, 1}, {-1, -1}, {1, 0}}
+			res := executor.Result{Mp: mp}
+			for _, id := range ids {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+				bat.Vecs[1] = vector.NewVec(types.T_array_float32.ToType())
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], id, false, mp))
+				require.NoError(t, vector.AppendBytes(bat.Vecs[1], types.ArrayToBytes(centroids[id]), false, mp))
+				bat.SetRowCount(1)
+				res.Batches = append(res.Batches, bat)
+			}
+			return res, nil
+		}
+		func() {
+			require.NoError(t, idx.LoadCentroids(proc, cfg, vectorindex.IndexTableConfig{}, 1))
+			defer idx.Destroy()
+			want := []int64{2, 0, 1}
+			for _, k := range []uint{2, 1, 3} {
+				got, err := idx.findCentroids(proc, query, cfg, k, 1)
+				require.NoError(t, err)
+				require.Equal(t, want[:k], got)
+			}
+			got, err := idx.rankCentroids(proc, query, cfg)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}()
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestNaNQueryHasNoCentroidProbes(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	cfg := vectorindex.IndexConfig{}
+	cfg.Ivfflat.Lists = 2
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	centroids, err := brute_force.NewCpuBruteForceIndex(
+		[][]float32{{0, 0}, {1, 0}}, 2, metric.Metric_L2sqDistance, 4)
+	require.NoError(t, err)
+	idx := &IvfflatSearchIndex[float32]{Centroids: centroids}
+	t.Cleanup(idx.Destroy)
+	query := []float32{float32(math.NaN()), 0}
+	for _, probe := range []uint{1, 2} {
+		got, err := idx.findCentroids(proc, query, cfg, probe, 0)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+	previous := runSql
+	t.Cleanup(func() { runSql = previous })
+	runSql = func(*sqlexec.SqlProcess, string) (executor.Result, error) {
+		t.Fatal("NaN probe must not issue an entries query")
+		return executor.Result{}, nil
+	}
+	cursor := &vectorindex.IvfSearchCursor{}
+	keys, distances, err := idx.Search(proc, cfg, vectorindex.IndexTableConfig{}, query,
+		vectorindex.RuntimeConfig{Limit: 1, Probe: 2, SearchCursor: cursor}, 0)
+	require.NoError(t, err)
+	require.Empty(t, keys)
+	require.Empty(t, distances)
+	require.True(t, cursor.Exhausted)
+}
+
+func TestExactSearchRejectsRawRankScores(t *testing.T) {
+	var rawScores []float64
+	idx := &IvfflatSearchIndex[float32]{}
+	keys, distances, err := idx.searchExact(nil, vectorindex.IndexConfig{}, vectorindex.IndexTableConfig{}, nil,
+		vectorindex.RuntimeConfig{RawRankScores: &rawScores}, nil, 1)
+	require.ErrorContains(t, err, "exact search does not support raw rank scores")
+	require.Empty(t, keys)
+	require.Empty(t, distances)
+	require.Empty(t, rawScores)
 }
