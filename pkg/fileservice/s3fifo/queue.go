@@ -92,8 +92,13 @@ func (q *fifo[K, V]) pop() (*entry[K, V], bool) {
 
 // forget accounts for member e leaving the queue other than by pop.
 func (q *fifo[K, V]) forget(e *entry[K, V]) {
-	e.queue = 0
 	q.resize(-e.size)
+	q.unlink(e)
+}
+
+// unlink drops the slot of a member whose bytes are no longer counted.
+func (q *fifo[K, V]) unlink(e *entry[K, V]) {
+	e.queue = 0
 	q.dead++
 	q.compact()
 	q.skipDead()

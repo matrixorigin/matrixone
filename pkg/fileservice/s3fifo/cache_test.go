@@ -17,6 +17,7 @@ package s3fifo
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -302,6 +303,89 @@ func TestReserveAndClaim(t *testing.T) {
 	c.EvictTo(context.Background(), 0)
 	require.Zero(t, c.Used())
 	require.Zero(t, misuse.Load())
+}
+
+func TestReplaceAccountingAtInt64Limit(t *testing.T) {
+	const large = int64(1 << 62)
+	for _, tc := range []struct {
+		name     string
+		capacity int64
+		size     int64
+		reserved int64
+		other    int64
+		wantOK   bool
+	}{
+		{name: "equal", capacity: large, size: large, wantOK: true},
+		{name: "grow", capacity: math.MaxInt64, size: large + 1, wantOK: true},
+		{name: "shrink", capacity: math.MaxInt64, size: large - 1, other: 1, wantOK: true},
+		{name: "equal with reservation", capacity: math.MaxInt64, size: large, reserved: large - 1, wantOK: true},
+		{name: "grow with reservation", capacity: math.MaxInt64, size: large + 1, reserved: 1, other: large - 2, wantOK: true},
+		{name: "shrink with reservation", capacity: math.MaxInt64, size: large - 1, reserved: large - 1, wantOK: true},
+		{name: "unrepresentable growth", capacity: math.MaxInt64, size: large + 1, other: large - 1},
+		{name: "unrepresentable growth with reservation", capacity: math.MaxInt64, size: large + 2, reserved: 1, other: large - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			old, next := newValue(1, &misuse), newValue(2, &misuse)
+			pending := tc.reserved
+			c := newCache(tc.capacity, func(o *Options[int, *value]) {
+				o.Reserved = func(v *value) int64 {
+					if v == next {
+						return pending
+					}
+					return 0
+				}
+				o.Claim = func(v *value) int64 {
+					bytes := pending
+					pending = 0
+					return bytes
+				}
+			})
+			inserted, rejected := c.Set(1, old, large)
+			require.True(t, inserted)
+			require.False(t, rejected)
+			require.True(t, c.Reserve(tc.reserved+tc.other, tc.capacity))
+			seq, ok := c.CurrentSeq(1)
+			require.True(t, ok)
+			ps := c.policyOf(hashInt(1))
+			queueHead := ps.small.head.Load()
+
+			require.Equal(t, tc.wantOK, c.Replace(1, next, tc.size))
+			resident, size := old, large
+			if tc.wantOK {
+				resident, size = next, tc.size
+				require.Zero(t, pending)
+				require.Equal(t, int32(1), old.refs.Load())
+				require.Equal(t, int32(2), next.refs.Load())
+			} else {
+				current, ok := c.CurrentSeq(1)
+				require.True(t, ok)
+				require.Equal(t, seq, current)
+				require.Equal(t, queueHead, ps.small.head.Load())
+				require.Equal(t, tc.reserved, pending)
+				require.Equal(t, int32(2), old.refs.Load())
+				require.Equal(t, int32(1), next.refs.Load())
+			}
+			got, _, ok, err := c.Get(1, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Same(t, resident, got)
+			got.Release()
+			require.Equal(t, size, liveBytes(c))
+			require.Equal(t, size+tc.other+pending, c.Used())
+			c.Delete(1)
+			require.False(t, c.Contains(1))
+			require.Equal(t, tc.other+pending, c.Used())
+			c.Unreserve(tc.other + pending)
+			require.Zero(t, c.Used())
+			require.Zero(t, liveBytes(c))
+			require.Equal(t, int32(1), old.refs.Load())
+			require.Equal(t, int32(1), next.refs.Load())
+			old.Release()
+			next.Release()
+			require.Zero(t, misuse.Load())
+		})
+	}
 }
 
 // DeleteGroup removes exactly the keys of a group.

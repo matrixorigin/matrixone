@@ -398,49 +398,34 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 	}
 }
 
-// charge accounts for value taking size bytes: it claims the bytes
-// reserved for value and adds the rest to Used. It changes nothing and fails when Used, with
-// any increase, would be over limit: a value whose bytes are reserved adds nothing, but is not
-// cached by a cache already over its limit either.
-func (c *Cache[K, V]) charge(value V, size, limit int64) bool {
+// charge applies the change in resident bytes to Used, less any reservation
+// it claims for value. It rejects increases that would take Used over limit.
+func (c *Cache[K, V]) charge(value V, delta, limit int64) bool {
 	reserved := c.reserved(value)
-	need := size - reserved
-	for {
-		used := c.used.Load()
-		if max(need, 0) > limit-used {
-			return false
-		}
-		if c.used.CompareAndSwap(used, used+need) {
-			break
-		}
+	// Do not release bytes based on a reservation that another shard may
+	// claim. Other admissions could use that room before we can restore it.
+	precharged := max(delta-reserved, 0)
+	if !c.Reserve(precharged, limit) {
+		return false
 	}
+	got := int64(0)
 	if reserved > 0 {
 		claimed := false
 		defer func() {
 			if !claimed {
-				c.used.Add(-need)
+				c.used.Add(-precharged)
 			}
 		}()
-		// A value is normally set under one key at a time, so its reservation is still
-		// the one read above. If another Set claimed it concurrently across shards, the
-		// missing reservation bytes must still fit within limit; otherwise roll back and
-		// reject so bounded paths (e.g. SetWithoutEviction or pressure Admission) cannot
-		// exceed limit.
-		if got := c.opts.Claim(value); got != reserved {
-			extra := reserved - got
-			for {
-				used := c.used.Load()
-				if max(extra, 0) > limit-used {
-					c.used.Add(-(need + got))
-					claimed = true
-					return false
-				}
-				if c.used.CompareAndSwap(used, used+extra) {
-					break
-				}
-			}
-		}
+		got = c.opts.Claim(value)
 		claimed = true
+	}
+	extra := delta - got - precharged
+	if extra > 0 && !c.Reserve(extra, limit) {
+		c.used.Add(-(precharged + got))
+		return false
+	}
+	if extra < 0 {
+		c.used.Add(extra)
 	}
 	return true
 }
@@ -512,13 +497,24 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if e == nil {
 		return r, nil, 0, false, false
 	}
-	// Keep the old bytes in Used until the old value is no longer queued.
-	c.charge(value, size, math.MaxInt64)
-	if q := ps.queueOf(e); q != nil {
+	q, oldSize := ps.queueOf(e), e.size
+	if q != nil {
 		inMain = q == &ps.main
-		q.forget(e)
+		// Exclude the old bytes from reachability sampling before charge can
+		// decrease Used. Keep the slot in place until the charge succeeds.
+		q.resize(-oldSize)
+		defer func() {
+			if !ok {
+				q.resize(oldSize)
+			}
+		}()
 	}
-	c.used.Add(-e.size)
+	if !c.charge(value, size-oldSize, math.MaxInt64) {
+		return r, nil, 0, false, false
+	}
+	if q != nil {
+		q.unlink(e)
+	}
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
 	return r, e, e.seq, inMain, true
