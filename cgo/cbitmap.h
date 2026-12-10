@@ -117,9 +117,6 @@ void *mo_cbitmap_deserialize(const uint8_t *buf, size_t len);
 // ORs every key of a finalized paged bitmap into cbitmap f, whose base must be a
 // multiple of 64 and whose span must hold every key.
 int mo_pbitmap_or_into(const void *pb, void *f);
-// Adds the keys of a finalized paged bitmap to exactly one of a CRoaring bitmap and a
-// sorted64 payload of capacity keys; false on failure.
-bool mo_pbitmap_emit(const void *pb, void *croaring, uint64_t *sorted64, size_t capacity);
 
 #ifdef __cplusplus
 }

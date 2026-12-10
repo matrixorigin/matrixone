@@ -16,6 +16,7 @@ package docfilter
 
 import (
 	"context"
+	"encoding/binary"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -266,11 +267,6 @@ func TestPagedBitmap(t *testing.T) {
 				require.NoError(t, err)
 				all = append(all, chunk...)
 			}
-			keys, free, err := p.Keys()
-			require.NoError(t, err)
-			got := vector.MustFixedColNoTypeCheck[uint64](keys)
-			require.True(t, slices.IsSorted(got))
-			free()
 			f, count, err := p.Build(context.Background(), admission)
 			require.NoError(t, err)
 			defer f.Free()
@@ -281,7 +277,6 @@ func TestPagedBitmap(t *testing.T) {
 				require.True(t, f.Test(types.EncodeFixed(k)), k)
 			}
 			require.EqualValues(t, len(distinct), count)
-			require.Len(t, got, len(distinct))
 			n, err := ExactKeyCount(f)
 			require.NoError(t, err)
 			require.Equal(t, count, n)
@@ -365,6 +360,35 @@ func TestPagedBitmapMembership(t *testing.T) {
 	share.Free()
 	require.Greater(t, len(admission.released), released)
 	require.Nil(t, TryShare(f))
+}
+
+// The load bound covers what a payload rebuilds, including pages of one offset whose page
+// table entry and smallest segment are larger than their payload.
+func TestPagedBitmapLoadBytesBoundsPayload(t *testing.T) {
+	payload := func(pages, offsets int) []byte {
+		seg := (offsets*2 + 7) &^ 7
+		out := binary.LittleEndian.AppendUint64(nil, uint64(pages))
+		out = binary.LittleEndian.AppendUint64(out, 0)
+		for i := 0; i < pages; i++ {
+			out = binary.LittleEndian.AppendUint64(out, uint64(i*2))
+			out = binary.LittleEndian.AppendUint64(out, 1|uint64(offsets)<<8)
+			for j := 0; j < offsets; j++ {
+				out = binary.LittleEndian.AppendUint16(out, uint16(j))
+			}
+			out = append(out, make([]byte, seg-offsets*2)...)
+		}
+		return out
+	}
+	for _, tc := range []struct{ pages, offsets int }{{65537, 1}, {65537, 16}, {1, 1}} {
+		data := payload(tc.pages, tc.offsets)
+		f, err := NewCPagedBitmapFilter(data)
+		require.NoError(t, err)
+		bound, ok := pagedBitmapLoadBytes(data)
+		require.True(t, ok)
+		held := (&PagedBitmap{ptr: f.ptr}).bytes()
+		f.Free()
+		require.LessOrEqual(t, held, bound, "%d pages of %d offsets", tc.pages, tc.offsets)
+	}
 }
 
 func TestPagedBitmapReservesBeforeAllocating(t *testing.T) {

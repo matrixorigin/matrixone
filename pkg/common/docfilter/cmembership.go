@@ -35,13 +35,14 @@ import "C"
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -582,39 +583,6 @@ func (p *PagedBitmap) count() uint64 {
 	return uint64(C.mo_pbitmap_count(p.ptr))
 }
 
-// Keys returns the keys in ascending order as a uint64 vector over C memory, reserved
-// with admission, and the function that frees it.
-func (p *PagedBitmap) Keys() (*vector.Vector, func(), error) {
-	if err := p.finalize(); err != nil {
-		return nil, nil, err
-	}
-	n := p.count()
-	if n == 0 {
-		return vector.NewVec(types.T_uint64.ToType(), nil), func() {}, nil
-	}
-	release, err := acquireMemory(p.admission, int64(n)*8)
-	if err != nil {
-		return nil, nil, err
-	}
-	buf := (*C.uint64_t)(C.malloc(C.size_t(n) * 8))
-	free := func() {
-		C.free(unsafe.Pointer(buf))
-		if release != nil {
-			release()
-		}
-	}
-	if buf == nil {
-		free()
-		return nil, nil, moerr.NewInternalErrorNoCtx("paged bitmap: key allocation failed")
-	}
-	if got := C.mo_pbitmap_keys(p.ptr, buf, C.size_t(n)); uint64(got) != n {
-		free()
-		return nil, nil, moerr.NewInternalErrorNoCtx("paged bitmap: key copy failed")
-	}
-	data := unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(n)*8)
-	return vector.NewVecWithData(types.T_uint64.ToType(), int(n), data, nil, nil), free, nil
-}
-
 // Build returns the exact membership of the keys and their number: a cbitmap when its
 // span bitmap is no larger than a sorted64 array, else the paged bitmap itself. A
 // bitmap without keys returns a nil filter.
@@ -666,6 +634,10 @@ func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
 			o.Free()
 		}
 	}()
+	if len(others) == 0 {
+		return nil
+	}
+	others = slices.DeleteFunc(others, func(o *PagedBitmap) bool { return o == nil || o.ptr == nil })
 	if len(others) == 0 {
 		return nil
 	}
@@ -816,13 +788,19 @@ func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
 	return newCPagedBitmapFilter(ptr, nil), nil
 }
 
-// pagedBitmapLoadBytes bounds the C memory a payload rebuilds: its pages with their
-// segment size classes and page table, and its flat keys with their bucket index.
+// pagedBitmapLoadBytes bounds the C memory a payload rebuilds: up to 128 bytes per page
+// for its page table entry and smallest segment, 4 times the payload for segments
+// rounded to their size classes and bitmaps in chunks, and the first allocations and
+// the flat keys' bucket index.
 func pagedBitmapLoadBytes(payload []byte) (int64, bool) {
-	if uint64(len(payload)) > uint64(math.MaxInt64/4) {
+	if uint64(len(payload)) > uint64(math.MaxInt64/8) {
 		return 0, false
 	}
-	return int64(len(payload))*4 + 64<<10, true
+	pages := uint64(0)
+	if len(payload) >= 8 {
+		pages = min(binary.LittleEndian.Uint64(payload), uint64(len(payload))/16)
+	}
+	return int64(len(payload))*4 + int64(pages)*128 + 128<<10, true
 }
 
 var _ CFilter = (*CPagedBitmapFilter)(nil)

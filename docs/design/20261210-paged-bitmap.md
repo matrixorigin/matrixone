@@ -51,8 +51,13 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
   the entry threshold in each, gets its storage in the merge when its total reaches it.
 - **One set per build.** A join that builds a membership is never shuffled
   (`20261012-filtered-vector-search.md`).
-- **Libc only.** `pbitmap.c` depends on no MO code; MO's own glue (OR into a cbitmap, emit to
-  CRoaring or sorted64) lives in `cbitmap.c`.
+- **Libc only.** `pbitmap.c` depends on no MO code; MO's own glue (OR into a cbitmap) lives in
+  `cbitmap.c`.
+- **The merge sorts on its own threads** (2026-12-10): up to 8 threads, from 64K flat keys up,
+  started by the C code outside MO's scheduler, for the duration of one merge.
+- **The shuffle rule covers every membership builder.** It changes plans only where a
+  membership spec exists before shuffle planning (the DML pass); vector PRE and fulltext
+  joins get their specs after it.
 
 ## Design
 
@@ -61,8 +66,10 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
 A key whose page has storage goes into it. Another key is appended to the flat buffer and its
 page's counter is incremented; at the entry threshold the page gets a segment. A segment that
 reaches the bitmap threshold becomes a bitmap. Keys of one page that arrive together (a run)
-are added in one step: a run that fills its page past the bitmap threshold goes straight into a
-bitmap, and a shorter one into a segment of the size it needs. Keys of a primary-key scan
+are added in one step: a run that brings its page to the bitmap threshold goes into a bitmap,
+and a shorter one into a segment of the size it needs. A run is collected in a scratch bitmap
+first and given to the page only once its distinct keys reach the threshold, so pages
+revisited between runs or runs of repeated keys do not make bitmaps of a few keys. Keys of a primary-key scan
 arrive in key order, so most keys of a dense or clustered set never pass through the flat
 buffer or a segment.
 
@@ -107,7 +114,9 @@ than a sorted key array (a dense set), else the paged bitmap itself.
 Every call that allocates (`add`, `finish`, `merge_all`, `finalize`) takes a byte budget: it
 makes room for an operation before changing anything, and when the room would exceed the
 budget it stops with `MO_PBITMAP_BUDGET`, the memory it needs, and for `add` the first row not
-added. Repeating the call with that budget completes it. The Go owner (`docfilter.PagedBitmap`)
+added. Repeating the call with that budget completes it. A serialized set is reserved before it
+is loaded at 4 times its size plus 128 bytes per page (the page table entry and smallest segment
+of a page of one key). The Go owner (`docfilter.PagedBitmap`)
 reserves each budget with the CN memory admission before the call and releases what the set
 does not hold after it; a refused budget doubles the next step, and a merge reserves its
 sources' bytes upfront, so a call repeats a bounded number of times.

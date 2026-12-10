@@ -87,19 +87,24 @@ static void *build(const uint64_t *k, size_t n, size_t rows) {
 }
 
 // Dense, lone, mixed and duplicated keys give the same keys back; dense pages become
-// bitmaps and lone keys stay in the buffer.
+// bitmaps and lone keys stay in the buffer. Shape 5 adds pages of 4 keys in pairs, each
+// page coming back 255 pairs later, so the key 511 rows ahead is in the same page.
 void test_shapes(void) {
     printf("Testing key shapes...\n");
     const size_t n = 300000;
     uint64_t *k = malloc(n * 8), *want = malloc(n * 8);
-    for (int shape = 0; shape < 5; shape++) {
+    for (int shape = 0; shape < 6; shape++) {
         for (size_t i = 0; i < n; i++) {
             switch (shape) {
             case 0: k[i] = i; break;                                  // dense
             case 1: k[i] = (uint64_t)i << 20; break;                  // lone
             case 2: k[i] = i % 2 ? i : rnd(); break;                   // mixed
             case 3: k[i] = rnd() % 5000; break;                        // duplicates
-            default: k[i] = (rnd() % 64) << 16 | (rnd() % 1500); break; // pages around the threshold
+            case 4: k[i] = (rnd() % 64) << 16 | (rnd() % 1500); break; // pages around the threshold
+            default: {                                                    // interleaved pairs
+                const size_t pair = i / 2, round = pair / 510, rep = pair % 510 / 255;
+                k[i] = (round * 255 + pair % 255) << 13 | (rep * 2 + i % 2);
+            }
             }
         }
         memcpy(want, k, n * 8);

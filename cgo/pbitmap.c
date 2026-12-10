@@ -271,8 +271,9 @@ static void mo_pb_to_bitmap(mo_pbitmap_t *b, mo_pb_page_t *p) {
 
 // mo_pb_off_room makes room for one more offset of p.
 static inline int mo_pb_off_room(mo_pbitmap_t *b, const mo_pb_page_t *p) {
-  if (p->kind == BITMAP || p->n < (1u << p->cls)) return MO_PBITMAP_OK;
-  return p->n >= b->dense ? mo_pb_ensure_bm(b) : mo_pb_ensure_seg(b, p->cls + 1);
+  if (p->kind == BITMAP) return MO_PBITMAP_OK;
+  if (p->n + 1u >= b->dense) return mo_pb_ensure_bm(b);
+  return p->n < (1u << p->cls) ? MO_PBITMAP_OK : mo_pb_ensure_seg(b, p->cls + 1);
 }
 
 // mo_pb_add_off adds offset o to p; mo_pb_off_room made its room.
@@ -281,12 +282,12 @@ static inline void mo_pb_add_off(mo_pbitmap_t *b, mo_pb_page_t *p, uint16_t o) {
     mo_pb_bm(b, p->off)[o >> 6] |= 1ULL << (o & 63);
     return;
   }
+  if (p->n + 1u >= b->dense) {
+    mo_pb_to_bitmap(b, p);
+    mo_pb_bm(b, p->off)[o >> 6] |= 1ULL << (o & 63);
+    return;
+  }
   if (p->n == (1u << p->cls)) {
-    if (p->n >= b->dense) {
-      mo_pb_to_bitmap(b, p);
-      mo_pb_bm(b, p->off)[o >> 6] |= 1ULL << (o & 63);
-      return;
-    }
     const uint32_t off = mo_pb_blk_alloc(b, p->cls + 1);
     memcpy(b->seg + off, b->seg + p->off, p->n * sizeof(uint16_t));
     mo_pb_blk_free(b, p->cls, p->off);
@@ -384,6 +385,8 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
     int status = MO_PBITMAP_OK;                                                         \
     size_t i = start, looked = start;                                                   \
     uint16_t run[SPAN];                                                                 \
+    uint64_t scratch[WORDS];                                                            \
+    memset(scratch, 0, sizeof(scratch));                                                \
     for (; i < nitem; i++) {                                                            \
       if (nulls && mo_pb_null(nulls, i)) continue;                                      \
       T x;                                                                              \
@@ -398,8 +401,9 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
         /* a run that fills its page to the bitmap threshold goes into a bitmap */    \
         p = mo_pb_find(b, idx);                                                         \
         cur = idx;                                                                      \
-        bool to_bitmap = p && p->kind == BITMAP;                                        \
-        const size_t need = p && p->kind != BITMAP ? b->dense - p->n : b->dense;        \
+        const bool was_bitmap = p && p->kind == BITMAP;                                 \
+        bool to_bitmap = was_bitmap;                                                    \
+        const size_t need = !p ? b->dense : p->n < b->dense ? b->dense - p->n : 1;      \
         if (!to_bitmap && i + need - 1 < nitem) {                                       \
           T z;                                                                          \
           memcpy(&z, data + (i + need - 1) * sizeof(T), sizeof(T));                     \
@@ -408,8 +412,10 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
         size_t j = i + 1;                                                               \
         uint64_t rlo = k, rhi = k;                                                      \
         if (to_bitmap) {                                                                \
-          if ((status = mo_pb_bitmap_for(b, idx, &p))) break;                           \
-          uint64_t *w = mo_pb_bm(b, p->off), acc = 1ULL << (k & 63);                    \
+          /* a page that is not a bitmap gets the run's bits through scratch once       \
+             the run brings it to the bitmap threshold */                               \
+          uint64_t *w = was_bitmap ? mo_pb_bm(b, p->off) : scratch;                     \
+          uint64_t acc = 1ULL << (k & 63);                                              \
           size_t word = (size_t)((k & MASK) >> 6), wlo = word, whi = word;              \
           for (; j < nitem; j++) {                                                      \
             T y;                                                                        \
@@ -427,15 +433,32 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
             acc |= 1ULL << (ky & 63);                                                   \
           }                                                                             \
           w[word] |= acc;                                                               \
-          looked = j;                                                                   \
-          added += j - i;                                                               \
-          /* the first and last set bits of the touched words are added keys */         \
-          rlo = (idx << BITS) + wlo * 64 + (uint64_t)__builtin_ctzll(w[wlo]);           \
-          rhi = (idx << BITS) + whi * 64 + 63 - (uint64_t)__builtin_clzll(w[whi]);      \
-          lo = rlo < lo ? rlo : lo;                                                     \
-          hi = rhi > hi ? rhi : hi;                                                     \
-          i = j - 1;                                                                    \
-          continue;                                                                     \
+          if (!was_bitmap) {                                                            \
+            size_t keys = p ? p->n : 0;                                                 \
+            for (size_t q = wlo; q <= whi; q++) keys += (size_t)__builtin_popcountll(w[q]);\
+            if (keys >= b->dense && !(status = mo_pb_bitmap_for(b, idx, &p))) {         \
+              uint64_t *d = mo_pb_bm(b, p->off);                                        \
+              for (size_t q = wlo; q <= whi; q++) d[q] |= w[q];                         \
+              memset(w + wlo, 0, (whi - wlo + 1) * sizeof(uint64_t));                   \
+              w = d;                                                                    \
+            } else {                                                                    \
+              memset(w + wlo, 0, (whi - wlo + 1) * sizeof(uint64_t));                   \
+              if (status) break;                                                        \
+              to_bitmap = false;                                                        \
+              j = i + 1;                                                                \
+            }                                                                           \
+          }                                                                             \
+          if (to_bitmap) {                                                              \
+            looked = j;                                                                 \
+            added += j - i;                                                             \
+            /* the first and last set bits of the touched words are added keys */       \
+            rlo = (idx << BITS) + wlo * 64 + (uint64_t)__builtin_ctzll(w[wlo]);         \
+            rhi = (idx << BITS) + whi * 64 + 63 - (uint64_t)__builtin_clzll(w[whi]);    \
+            lo = rlo < lo ? rlo : lo;                                                   \
+            hi = rhi > hi ? rhi : hi;                                                   \
+            i = j - 1;                                                                  \
+            continue;                                                                   \
+          }                                                                             \
         }                                                                               \
         bool sorted = true;                                                             \
         run[0] = (uint16_t)(k & MASK);                                                  \
