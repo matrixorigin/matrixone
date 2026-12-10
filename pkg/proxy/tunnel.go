@@ -403,18 +403,9 @@ func (t *tunnel) finishTrackedResponseLocked(status uint16) {
 	t.requestBoundary.prepareMetadataRemaining = 0
 }
 
-// A pre-4.1 option acknowledgement has no status. Preserve the previous
-// transaction state; other response types retain their existing handling.
-func (t *tunnel) statuslessOptionReply(msg []byte) bool {
-	if t == nil || mysqlPacketPayloadLength(msg) != 1 || !isEOFPacket(msg) {
-		return false
-	}
-	t.requestBoundary.Lock()
-	defer t.requestBoundary.Unlock()
-	return t.requestBoundary.inFlight && t.requestBoundary.command == frontend.COM_SET_OPTION
-}
-
-func (t *tunnel) trackServerResponse(msg []byte) {
+// An option reply has an unambiguous EOF boundary, including the old packet
+// without a status word. Report it to the pipe while holding the same request lock.
+func (t *tunnel) trackServerResponse(msg []byte) (optionReply bool, optionStatus uint16, hasStatus bool) {
 	if t == nil {
 		return
 	}
@@ -488,12 +479,17 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		return
 	}
 	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_STMT_FETCH || s.command == frontend.COM_SET_OPTION {
-		if s.command == frontend.COM_SET_OPTION && mysqlPacketPayloadLength(msg) == 1 && isEOFPacket(msg) {
+		optionReply = s.command == frontend.COM_SET_OPTION
+		status, ok := legacyEOFPacketStatus(msg)
+		if !ok {
+			status, ok = eofOKPacketStatus(msg)
+		}
+		if ok {
+			t.finishTrackedResponseLocked(status)
+			return optionReply, status, true
+		}
+		if optionReply && mysqlPacketPayloadLength(msg) == 1 && isEOFPacket(msg) {
 			t.finishTrackedResponseLocked(0)
-		} else if status, ok := legacyEOFPacketStatus(msg); ok {
-			t.finishTrackedResponseLocked(status)
-		} else if status, ok := eofOKPacketStatus(msg); ok {
-			t.finishTrackedResponseLocked(status)
 		}
 		return
 	}
@@ -504,6 +500,7 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	// All other first packets begin a result set. Its terminal packet depends
 	// on CLIENT_DEPRECATE_EOF; row packets cannot release request ownership.
 	s.phase = responsePhaseResult
+	return
 }
 
 func wrapPipeSendError(name string, err error) error {
@@ -1115,11 +1112,13 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 				firstCond = false
 			}
 
-			inTxn, ok := checkTxnStatus(tempBuf, mustOK)
-			if ok && !p.tun.statuslessOptionReply(tempBuf) {
+			if option, status, known := p.tun.trackServerResponse(tempBuf); option {
+				if known {
+					p.mu.inTxn = status&frontend.SERVER_STATUS_IN_TRANS != 0
+				}
+			} else if inTxn, ok := checkTxnStatus(tempBuf, mustOK); ok {
 				p.mu.inTxn = inTxn
 			}
-			p.tun.trackServerResponse(tempBuf)
 			if !p.mu.inTxn && p.tun.hasTransferIntent() && !rotated {
 				peer.wg.Add(1)
 				p.transferred = true
