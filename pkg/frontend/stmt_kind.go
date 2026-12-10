@@ -145,19 +145,13 @@ func IsCreateDropSequence(stmt tree.Statement) bool {
 	return false
 }
 
-/*
-NeedToBeCommittedInActiveTransaction checks the statement that need to be committed
-in an active transaction.
-
-Currently, it includes the drop statement, the administration statement ,
-
-	the parameter modification statement.
-*/
+// NeedToBeCommittedInActiveTransaction reports statements whose execution
+// must end an already active transaction.
 func NeedToBeCommittedInActiveTransaction(stmt tree.Statement) bool {
 	if stmt == nil {
 		return false
 	}
-	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || IsParameterModificationStatement(stmt) || isLockTableStatement(stmt)
+	return IsCreateDropSequence(stmt) || IsAdministrativeStatement(stmt) || isLockTableStatement(stmt)
 }
 
 func isLockTableStatement(stmt tree.Statement) bool {

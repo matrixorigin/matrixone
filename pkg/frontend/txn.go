@@ -147,6 +147,9 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 type FeTxnOption struct {
 	//byBegin denotes the txn started by the BEGIN stmt
 	byBegin bool
+	// startsTxn means Create started initializing a transaction for this
+	// statement, including partial initialization that needs rollback.
+	startsTxn bool
 	//autoCommit the variable AUTOCOMMIT is enabled
 	autoCommit bool
 	//byCommit denotes the txn committed by the COMMIT
@@ -158,6 +161,7 @@ type FeTxnOption struct {
 
 func (opt *FeTxnOption) Close() {
 	opt.byBegin = false
+	opt.startsTxn = false
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
@@ -282,8 +286,8 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 	th.mu.Lock()
 	defer th.mu.Unlock()
 
-	// check BEGIN stmt
-	if execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe() {
+	execCtx.txnOpt.startsTxn = execCtx.txnOpt.byBegin || !th.inActiveTxnUnsafe()
+	if execCtx.txnOpt.startsTxn {
 		//commit existed txn anyway
 		err = th.createUnsafe(execCtx)
 		if err != nil {
@@ -531,6 +535,20 @@ func (th *TxnHandler) GetTxn() TxnOperator {
 	return th.txnOp
 }
 
+func (th *TxnHandler) shouldFinishTxnUnsafe(execCtx *ExecCtx) bool {
+	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
+		return true
+	}
+	if !th.inActiveTxnUnsafe() {
+		return false
+	}
+	// A standalone SET owns its temporary transaction. A SET that reuses
+	// a transaction leaves it open unless SetAutocommit commits it on an
+	// OFF-to-ON transition.
+	return NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
+		execCtx.txnOpt.startsTxn && IsParameterModificationStatement(execCtx.stmt)
+}
+
 // Commit commits the txn.
 // option bits decide the actual commit behaviour
 func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
@@ -539,17 +557,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	/*
-		Commit Rules:
-		1, if it is in single-statement mode:
-			it commits.
-		2, if it is in multi-statement mode:
-			if the statement is the one can be executed in the active transaction,
-				the transaction need to be committed at the end of the statement.
-	*/
-	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
-		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byCommit {
+	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
 		defer execCtx.ses.ExitFPrint(FPCommitBeforeCommitUnsafe)
 		err = th.commitUnsafe(execCtx)
@@ -711,17 +719,7 @@ func (th *TxnHandler) rollback(
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	/*
-			Rollback Rules:
-			1, if it is in single-statement mode (Case2):
-				it rollbacks.
-			2, if it is in multi-statement mode (Case1,Case3,Case4):
-		        the transaction need to be rollback at the end of the statement.
-				(every error will abort the transaction.)
-	*/
-	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
-		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
-		execCtx.txnOpt.byRollback {
+	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byRollback {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe1)
 		//Case1.1: autocommit && not_begin
@@ -729,9 +727,7 @@ func (th *TxnHandler) rollback(
 		//Case1.3: the error that should rollback the whole txn
 		err = th.rollbackUnsafe(execCtx, operationCtx)
 	} else {
-		//Case2: not ( autocommit && !begin ) && not ( activeTxn && needToBeCommitted )
-		//<==>  ( not_autocommit || begin ) && not ( activeTxn && needToBeCommitted )
-		//just rollback statement
+		// Roll back only the failed statement in the existing transaction.
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe2)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe2)
 		//non derived statement
