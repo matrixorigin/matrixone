@@ -68,8 +68,7 @@ runs:
           test -s cgo/libmo.so && test -s cgo/libmo.a &&
             test -s cgo/xcall/xcall_sdk.so &&
             test -s thirdparties/install/include/usearch.h &&
-            test -s thirdparties/install/lib/libusearch_c.so &&
-            test -s thirdparties/install/lib/libroaring.a
+            test -s thirdparties/install/lib/libusearch_c.so
         }
         checksums() {
           find cgo/libmo.a cgo/libmo.so cgo/xcall/xcall_sdk.so thirdparties/install -type f -print0 |

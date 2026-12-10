@@ -1,10 +1,10 @@
-// Copyright 2022 Matrix Origin
+// Copyright 2021 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,160 +14,51 @@
 
 package docfilter
 
-/*
-#include <stdlib.h>
-#include "../../../cgo/croaring.h"
-*/
-import "C"
-
 import (
-	"runtime"
-	"unsafe"
+	"bytes"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-// TagCRoaring marks a legacy payload serialized by the CRoaring (C, roaring64)
-// filter. New producers use TagCbitmap or TagSorted64 for integer PKs, but the
-// reader keeps this portable format for rolling-upgrade compatibility.
+// TagCRoaring marks a legacy payload: a roaring64 bitmap in the portable
+// serialization shared by CRoaring and the Go roaring library. New producers
+// use TagCbitmap or TagSorted64 for integer PKs, but the reader keeps this
+// format for rolling-upgrade compatibility.
 const TagCRoaring byte = 2
 
-// CRoaringFilter wraps a C roaring64_bitmap_t (via cgo/croaring) and
-// implements engine.MembershipFilter. It uses CBloomFilter-style refcounting so the
-// same C bitmap can be shared across parallel readers and freed exactly once.
+// CRoaringFilter is a roaring64 bitmap (pure Go) read from a legacy payload. It
+// is probed from Go only: the vector-index search bridges take cbitmap and
+// sorted64 memberships, which NewForC builds. Shares refcount one bitmap.
 type CRoaringFilter struct {
-	ptr           unsafe.Pointer
+	bm            *roaring64.Bitmap
 	refcnt        refs.Count
 	memoryRelease func()
 }
 
-func newCRoaringFilter(ptr unsafe.Pointer, release func()) *CRoaringFilter {
-	f := &CRoaringFilter{ptr: ptr, memoryRelease: release}
-	f.refcnt.Store(1)
-	return f
-}
-
-// vecFixedArgs extracts the (data ptr, byte len, elemsz, nitem, nullmap ptr,
-// nullmap len) that the C *_fixed entry points expect, mirroring
-// cbloomfilter's fixed-vector path.
-// vecFixedArgs returns the C args for the PHYSICAL elements of v. A CONSTANT vector stores a
-// single physical value (or none, for const-null) but reports a logical Length() equal to the
-// row count; feeding the logical length over the 1-element (or empty) buffer causes
-// out-of-range reads (#25621). nitem is therefore the physical element count: 1 for a non-null
-// constant, 0 for a const-null, v.Length() otherwise. Callers broadcast the single result to
-// all logical rows.
-func vecFixedArgs(v *vector.Vector) (data unsafe.Pointer, dataLen C.size_t, elemsz C.size_t, nitem C.size_t, nullPtr unsafe.Pointer, nullLen C.size_t) {
-	fixed := v.GetData()
-	elemsz = C.size_t(v.GetType().TypeSize())
-	isConst := v.IsConst()
-	if isConst {
-		// A zero-logical-length constant retains its physical value (SetLength(0) on a
-		// reused/shrunk vector) but has no rows: treat it as empty so build/test stay
-		// no-ops instead of inserting/probing the retained value.
-		if v.IsConstNull() || v.Length() == 0 {
-			nitem = 0
-		} else {
-			nitem = 1
-		}
-	} else {
-		nitem = C.size_t(v.Length())
-	}
-	if len(fixed) > 0 && nitem > 0 {
-		data = unsafe.Pointer(&fixed[0])
-		dataLen = C.size_t(len(fixed))
-	}
-	// A non-null constant has no per-row nulls; a const-null produces no physical element.
-	// Only report the nullmap bytes actually needed for the logical nitem — the
-	// underlying bitmap may be larger (vector.SetLength preserves bits beyond the
-	// logical length), but C callers iterate [0, nitem) and should never read past
-	// the logical range.
-	// The bitmap ends at its highest null, so it can be shorter than nitem
-	// bits; C tests the bit of every row, so pass words covering every row.
-	if words := v.GetNulls().GetBitmap().WordsCovering(int(nitem)); words != nil && !isConst {
-		nullPtr = unsafe.Pointer(&words[0])
-		nullLen = C.size_t((uint64(nitem) + 7) / 8)
-	}
-	return
-}
-
-// finalizeVecResults expands a TestVector result to all logical rows and invokes cb per row.
-// For a CONSTANT vector only res[0] was filled by C (one physical element), so it is broadcast
-// to every row (const-null stays all-zero, every row NULL). For a regular vector res is already
-// per-row (#25621).
-//
-// A zero-length vector is safe to return immediately: both callers (CbitmapFilter.TestVector,
-// CRoaringFilter.TestVector) already return early for length==0, but this guard makes the
-// function self-sufficient so a future caller that skips that check cannot panic on res[0]
-// for a zero-length non-null constant.
-func finalizeVecResults(v *vector.Vector, res []uint8, cb func(bool, bool, int)) {
-	length := v.Length()
-	if length == 0 {
-		return
-	}
-	if v.IsConst() {
-		r := uint8(0)
-		if !v.IsConstNull() {
-			r = res[0]
-		}
-		for i := 0; i < length; i++ {
-			res[i] = r
-		}
-		if cb != nil {
-			isNull := v.IsConstNull()
-			for i := 0; i < length; i++ {
-				cb(res[i] != 0, isNull, i)
-			}
-		}
-		return
-	}
-	if cb != nil {
-		nulls := v.GetNulls()
-		for i := 0; i < length; i++ {
-			cb(res[i] != 0, nulls.Contains(uint64(i)), i)
-		}
-	}
-}
-
-// BuildCRoaringBytes builds a roaring64 bitset from an integer doc_id vector
-// (read directly in C) and returns its portable serialization (no tag prefix).
+// BuildCRoaringBytes builds a roaring64 bitmap of an integer doc_id vector and
+// returns its portable serialization (no tag prefix).
 func BuildCRoaringBytes(v *vector.Vector) ([]byte, error) {
 	return buildCRoaringBytes(v, false)
 }
 
-// buildCRoaringBytes builds a roaring64 bitset; when runOpt is true it adds a
-// run_optimize pass that converts consecutive runs to run-length containers —
-// far smaller for clustered/contiguous id sets (e.g. a BETWEEN range or
-// sequential PKs), at the cost of an extra pass over the containers.
 func buildCRoaringBytes(v *vector.Vector, runOpt bool) ([]byte, error) {
-	r := C.mo_croaring_create()
-	if r == nil {
-		return nil, moerr.NewInternalErrorNoCtx("croaring: create failed")
+	if v == nil || !SupportsBitset(*v.GetType()) {
+		return nil, moerr.NewInternalErrorNoCtx("croaring: integer vector required")
 	}
-	defer C.mo_croaring_free(r)
-
-	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
-		if !bool(C.mo_croaring_add_fixed(r, data, dataLen, elemsz, nitem, nullPtr, nullLen)) {
-			return nil, moerr.NewInternalErrorNoCtx("croaring: add failed")
-		}
-	}
+	bm := roaring64.New()
+	eachIntegerKey(v, bm.Add)
 	if runOpt {
-		C.mo_croaring_run_optimize(r)
+		bm.RunOptimize()
 	}
-
-	clen := C.mo_croaring_serialized_size(r)
-	if clen == 0 || uint64(clen) > uint64(^uint(0)>>1) {
-		return nil, moerr.NewInternalErrorNoCtx("croaring: serialize failed")
+	var out bytes.Buffer
+	out.Grow(int(bm.GetSerializedSizeInBytes()))
+	if _, err := bm.WriteTo(&out); err != nil {
+		return nil, moerr.NewInternalErrorNoCtxf("croaring: serialize failed: %v", err)
 	}
-	serialized := make([]byte, int(clen))
-	if !bool(C.mo_croaring_serialize_into(
-		r, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(serialized))), clen)) {
-		return nil, moerr.NewInternalErrorNoCtx("croaring: serialize failed")
-	}
-	runtime.KeepAlive(serialized)
-	return serialized, nil
+	return out.Bytes(), nil
 }
 
 // NewCRoaringFilter deserializes a portable roaring64 payload (no tag prefix).
@@ -175,62 +66,57 @@ func NewCRoaringFilter(data []byte) (*CRoaringFilter, error) {
 	if len(data) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("croaring: empty payload")
 	}
-	ptr := C.mo_croaring_deserialize((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)))
-	if ptr == nil {
+	bm := roaring64.New()
+	n, err := bm.ReadFrom(bytes.NewReader(data))
+	if err != nil || n != int64(len(data)) {
 		return nil, moerr.NewInternalErrorNoCtx("croaring: deserialize failed")
 	}
-	return newCRoaringFilter(ptr, nil), nil
+	f := &CRoaringFilter{bm: bm}
+	f.refcnt.Store(1)
+	return f, nil
+}
+
+func (f *CRoaringFilter) testKeys(keys []uint64, res []uint8) {
+	for i, k := range keys {
+		if f.bm.Contains(k) {
+			res[i] = 1
+		}
+	}
 }
 
 // Test reports whether the raw fixed bytes of a single doc_id are present.
 func (f *CRoaringFilter) Test(data []byte) bool {
-	if f == nil || f.ptr == nil {
+	if !f.Valid() {
 		return false
 	}
-	return bool(C.mo_croaring_contains(f.ptr, C.uint64_t(rawIntToUint64(data))))
+	return f.bm.Contains(rawIntToUint64(data))
 }
 
-// TestVector tests every row of an integer doc_id vector in one cgo call.
+// TestVector tests every row of an integer doc_id vector.
 func (f *CRoaringFilter) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
-	if f == nil || f.ptr == nil {
+	if !f.Valid() {
 		return nil
 	}
-	length := v.Length()
-	res := make([]uint8, length)
-	if length == 0 {
-		return res
-	}
-	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
-		C.mo_croaring_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
-	}
-	finalizeVecResults(v, res, cb)
-	return res
+	return probeIntegers(f, v, cb)
 }
 
 // Valid reports whether the filter is usable.
-func (f *CRoaringFilter) Valid() bool {
-	return f != nil && f.ptr != nil
-}
+func (f *CRoaringFilter) Valid() bool { return f != nil && f.bm != nil }
 
-// SharePointer increments the refcount and returns the same filter, so each
-// parallel reader holds a share and the C bitmap is freed exactly once.
+// SharePointer adds a reference and returns the same filter.
 func (f *CRoaringFilter) SharePointer() *CRoaringFilter {
 	f.refcnt.Add(1)
 	return f
 }
 
-// Share implements MembershipFilter (refcounted; returns the same C bitmap).
-func (f *CRoaringFilter) Share() MembershipFilter {
-	return f.SharePointer()
-}
+// Share implements MembershipFilter (refcounted; returns the same bitmap).
+func (f *CRoaringFilter) Share() MembershipFilter { return f.SharePointer() }
 
-// Free drops one reference; the C bitmap is released when the last is freed.
+// Free drops one reference; the last releases the bitmap and its admission.
 func (f *CRoaringFilter) Free() {
-	if f != nil && f.ptr != nil {
+	if f != nil && f.bm != nil {
 		if f.refcnt.TryRelease() {
-			C.mo_croaring_free(f.ptr)
-			f.ptr = nil
+			f.bm = nil
 			if f.memoryRelease != nil {
 				f.memoryRelease()
 				f.memoryRelease = nil
@@ -239,11 +125,5 @@ func (f *CRoaringFilter) Free() {
 	}
 }
 
-// Exact is true: a roaring bitset is an exact membership test (no false positives).
+// Exact is true: a bitmap has no false positives.
 func (f *CRoaringFilter) Exact() bool { return true }
-
-// CHandle returns the underlying C roaring64 handle for the cgo search bridge.
-func (f *CRoaringFilter) CHandle() unsafe.Pointer { return f.ptr }
-
-// CKind reports the roaring64 structure tag.
-func (f *CRoaringFilter) CKind() byte { return TagCRoaring }

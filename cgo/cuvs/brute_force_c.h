@@ -84,7 +84,7 @@ void gpu_brute_force_add_filter_chunk(gpu_brute_force_c index_c, uint32_t col_id
 // Filtered search variants. preds_json is a JSON predicate array;
 // passing NULL or "" yields unfiltered behavior (delegates to the deletes-only
 // fast path internally if any rows are tombstoned).
-// membership: primary keys ANDed into the filter mask (cbitmap, CRoaring or sorted64,
+// membership: primary keys ANDed into the filter mask (cbitmap or sorted64,
 // see ../membership.h); a NULL filter is none, any other kind is an error.
 gpu_brute_force_search_result_c gpu_brute_force_search_with_filter(gpu_brute_force_c index_c,
                                                                     const void* queries_data,

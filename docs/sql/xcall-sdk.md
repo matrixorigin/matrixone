@@ -300,7 +300,31 @@ The kernels are `XCall_l2distance_f32`, `_f64`, `_sq_f32`, `_sq_f64`, and the sa
   `vector.FillRawPtrLen`.
 - The `cl_host` system variable.
 - The cgo smoke fixture `optools/testdata/mo_cgo_native` called `Bitmap_Contains`; it now
-  probes libmo's `sorted64` filter instead.
+  counts bits through libmo's usearch filtered search.
+
+## The doc_id filters (pure Go)
+
+`pkg/common/bloomfilter` and `pkg/common/docfilter` no longer use cgo. Benchmarked first
+(8192-row blocks, C plus the cgo call vs Go over the same bits), Go won everywhere: cbitmap
+about 5x (3 ns/row to 0.6), roaring and sorted64 about 1.6x, bloom 10 to 30%, and a
+single-key `Test` 28 to 36 ns (one cgo call) to 1 to 7 ns.
+
+- Go builds and probes every filter. Filters a vector-index search hands to C (usearch,
+  cuVS) keep their probe structure in one native buffer from `malloc` (off the Go heap,
+  so C may hold it across calls), laid out exactly as `cgo/membership.h` reads it:
+  cbitmap `[base][nbits][words]`, sorted64 `[count][values]`, bloom the wire header and
+  words. `CFilter.CBytes` returns that buffer; `docfilter/filter.go` is the one file that
+  turns it into a pointer.
+- `cgo/membership.h` is header-only readers. usearch has its own bloom reader in
+  `usearchex.c`; cuVS reads only the exact kinds.
+- The bloom wire format and hash are unchanged (seeded XXH3-128, 1/2/4-byte keys
+  sign-extended to int64): a golden test holds payloads the C code produced.
+- Native builders (`NewForC`) now pick cbitmap or sorted64; roaring is only read, from
+  legacy `TagCRoaring` payloads, with the Go roaring64 library (same portable format).
+- Deleted: `cgo/bloom.c`, `cbitmap.c`, `croaring.c`, `sorted64.c`, their headers,
+  `bitmap.h`, `varlena.h`, `cgo/test`, and the vendored CRoaring build. libmo is now
+  `usearchex.o` alone; `pkg/vectorindex/usearchex` declares its link closure, which the
+  `mo-cgo-test` wrapper reads.
 
 ## The rest of cgo
 
@@ -309,8 +333,7 @@ After phase 1 these still use cgo. Each gets its own PR; the target is the right
 | Package | C it calls | Target |
 |---|---|---|
 | `pkg/common/malloc` | libc / jemalloc | stays cgo (the one exception) |
-| `pkg/common/bloomfilter` | `cgo/bloom.c` | pure Go (the AVX2/NEON Go bloom of #33945), or the SDK |
-| `pkg/common/docfilter` | `cgo/cbitmap.c`, `croaring.c`, `sorted64.c` | the SDK through `pkg/common/xcall`, or pure Go where it is as fast |
+| `pkg/common/bloomfilter`, `pkg/common/docfilter` | none | done: pure Go (above) |
 | `pkg/vectorindex/usearchex` + `usearch/golang` dependency | `usearch_c` | purego binding over `libusearch_c.so` |
 | `pkg/cuvs` (`gpu` tag) | `libmocuvs.so` | purego over the same C wrapper |
 | `pkg/sql/compile/siriusbridge` (`sirius` tag) | `sirius_c.h` | purego |
@@ -358,7 +381,8 @@ run.
 
 1. This change: `pkg/common/xcall`, the `cgo/xcall/` SDK, load at startup, the l2 kernels,
    the `_xc` builtins, dead C, `cgo/lib.go` and `cl_host` removed.
-2. Bloom filter and docfilter to pure Go or the SDK.
+2. Bloom filter and docfilter to pure Go (done in the same PR as phase 1; see "The
+   doc_id filters").
 3. usearch, cuvs, sirius, darwin memory, onnxruntime to purego, one PR each; then remove
    `libmo`.
 

@@ -14,38 +14,54 @@
 
 package bloomfilter
 
-/*
-// libmo's own native dependencies; libmo itself comes from CGO_LDFLAGS.
-#cgo LDFLAGS: -lm
-#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../../../thirdparties/install/lib -lusearch_c -lroaring
-#include <stdlib.h>
-#include <string.h>
-#include "../../../cgo/bloom.h"
-*/
-import "C"
 import (
-	"fmt"
+	"encoding/binary"
 	"math"
-	"runtime"
-	"unsafe"
+	"math/bits"
+	"math/rand/v2"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/zeebo/xxh3"
 )
 
-// CBloomFilter is a wrapper around the C implementation of a bloom filter.
+// CBloomFilter is a bloom filter kept in one native (malloc'd, off the Go heap)
+// buffer in its wire layout, so the same bytes are what Marshal sends and what C
+// readers (the usearch filtered search) test, with no conversion:
+//
+//	[0:4]   magic "XXBF"
+//	[4:8]   k, the number of probes (u32)
+//	[8:16]  nbits, a power of two (or 0)
+//	[16:24] seed
+//	[24:]   the bit words; the buffer is 32 + ceil(nbits/8) bytes
+//
+// A key hashes with seeded XXH3-128: a 1, 2 or 4 byte key is first sign-extended
+// to an int64, so equal integers of different widths hash alike; any other key
+// hashes as its bytes. Probe i is bit (low + i*high) & (nbits-1).
 type CBloomFilter struct {
-	ptr    *C.bloomfilter_t
-	refcnt refs.Count
+	buf     []byte
+	words   []uint64
+	k       int
+	mask    uint64
+	seed    uint64
+	dealloc malloc.Deallocator
+	refcnt  refs.Count
 }
 
-// MAX_K_SEED is the maximum number of hash functions allowed by the C implementation.
+// MAX_K_SEED is the maximum number of hash functions allowed.
 const MAX_K_SEED = 64
 
-// nextPow2 returns the next power of 2 greater than or equal to v.
-// If v is 0, it returns 0. If the next power of 2 overflows uint64, it also returns 0.
+const (
+	bloomMagic      = "XXBF"
+	bloomHeaderSize = 24
+	// bloomWireOverhead is the header plus the trailing word slot the C
+	// layout always carried; the wire length is bloomWireOverhead + nbyte.
+	bloomWireOverhead = 32
+)
+
 // nextPow2 returns the next power of 2 greater than or equal to v.
 // If v is 0, it returns 0. If the next power of 2 overflows uint64, it also returns 0.
 func nextPow2(v uint64) uint64 {
@@ -102,11 +118,11 @@ func ComputeMemAndHashCountC(rowCount int64, probability float64) (uint64, uint3
 	return m, k
 }
 
-// EstimateCBloomFilterMemoryBytes returns the exact C allocation made by
-// NewCBloomFilterWithProbability for the given cardinality. Callers that place
-// the filter outside MPool use this value for physical-memory admission before
-// entering C. ok=false means the size cannot be represented safely or the
-// cardinality is outside ComputeMemAndHashCountC's supported domain.
+// EstimateCBloomFilterMemoryBytes returns the exact native allocation made by
+// NewCBloomFilterWithProbability for the given cardinality. Callers use it for
+// physical-memory admission before building. ok=false means the size cannot be
+// represented safely or the cardinality is outside ComputeMemAndHashCountC's
+// supported domain.
 func EstimateCBloomFilterMemoryBytes(rowCount int64, probability float64) (bytes int64, ok bool) {
 	// ComputeMemAndHashCountC currently supports cardinalities below this bound
 	// and panics above it. Admission must fail closed rather than panic.
@@ -118,103 +134,188 @@ func EstimateCBloomFilterMemoryBytes(rowCount int64, probability float64) (bytes
 	}
 	nbits, _ := ComputeMemAndHashCountC(rowCount, probability)
 	bitmapBytes := (nbits + 7) / 8
-	headerBytes := uint64(C.sizeof_bloomfilter_t)
-	if bitmapBytes > math.MaxInt64-headerBytes {
+	if bitmapBytes > math.MaxInt64-bloomWireOverhead {
 		return 0, false
 	}
-	return int64(headerBytes + bitmapBytes), true
+	return int64(bloomWireOverhead + bitmapBytes), true
 }
 
-// NewCBloomFilterWithProbaility creates a new CBloomFilter with optimal parameters
+// NewCBloomFilterWithProbability creates a new CBloomFilter with optimal parameters
 // derived from the expected number of elements (rowcnt) and the desired false positive probability.
 func NewCBloomFilterWithProbability(rowcnt int64, probability float64) *CBloomFilter {
 	if rowcnt <= 0 {
 		rowcnt = 2
 	}
 	nbit, k := ComputeMemAndHashCountC(rowcnt, probability)
-	//os.Stderr.WriteString(fmt.Sprintf("bloom k %d m %d\n", k, nbit))
-	return NewCBloomFilter(uint64(nbit), uint32(k))
+	return NewCBloomFilter(nbit, k)
 }
 
-func newCBloomFilter(ptr *C.bloomfilter_t) *CBloomFilter {
-	bf := &CBloomFilter{ptr: ptr}
-	bf.refcnt.Store(1)
+// NewCBloomFilter creates a new CBloomFilter with the given number of bits
+// (rounded up to a power of two) and number of hash functions (k), and a random seed.
+func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
+	return NewCBloomFilterWithSeed(nbits, k, rand.Uint64())
+}
+
+// NewCBloomFilterWithSeed creates a new CBloomFilter with the given number of
+// bits (rounded up to a power of two), number of hash functions (k), and seed.
+func NewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) *CBloomFilter {
+	if k > MAX_K_SEED {
+		panic("CBloomFilter: k exceeds MAX_K_SEED")
+	}
+	nbits = nextPow2(nbits)
+	bf := &CBloomFilter{}
+	if err := bf.alloc(bloomWireOverhead + int((nbits+7)/8)); err != nil {
+		panic(err)
+	}
+	copy(bf.buf, bloomMagic)
+	binary.LittleEndian.PutUint32(bf.buf[4:], k)
+	binary.LittleEndian.PutUint64(bf.buf[8:], nbits)
+	binary.LittleEndian.PutUint64(bf.buf[16:], seed)
+	bf.bind()
 	return bf
 }
 
-// NewCBloomFilter creates a new CBloomFilter with a specific number of bits (nbits)
-// and number of hash functions (k).
-func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
-	ptr := C.bloomfilter_init(C.uint64_t(nbits), C.uint32_t(k))
-	if ptr == nil {
-		panic("C.bloomfilter_init: Failed to allocate C.bloomfilter_t")
+// alloc gets a zeroed native buffer of n bytes.
+func (bf *CBloomFilter) alloc(n int) error {
+	buf, dealloc, err := malloc.GetDefault(nil).Allocate(uint64(n), malloc.NoHints)
+	if err != nil {
+		return err
 	}
-	return newCBloomFilter(ptr)
-}
-
-// NewCBloomFilterWithSeed creates a new CBloomFilter with a specific number of bits (nbits),
-// number of hash functions (k), and a specific seed.
-func NewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) *CBloomFilter {
-	ptr := C.bloomfilter_init_with_seed(C.uint64_t(nbits), C.uint32_t(k), C.uint64_t(seed))
-	if ptr == nil {
-		panic("C.bloomfilter_init_with_seed: Failed to allocate C.bloomfilter_t")
+	if buf == nil {
+		return moerr.NewInternalErrorNoCtx("CBloomFilter: out of memory")
 	}
-	return newCBloomFilter(ptr)
+	bf.buf, bf.dealloc = buf[:n], dealloc
+	bf.refcnt.Store(1)
+	return nil
 }
 
-func (bf *CBloomFilter) Ptr() *C.bloomfilter_t {
-	return bf.ptr
+// bind caches the header fields and the word view of buf.
+func (bf *CBloomFilter) bind() {
+	bf.k = int(binary.LittleEndian.Uint32(bf.buf[4:]))
+	nbits := binary.LittleEndian.Uint64(bf.buf[8:])
+	bf.mask = nbits - 1
+	bf.seed = binary.LittleEndian.Uint64(bf.buf[16:])
+	w := bf.buf[bloomHeaderSize:]
+	bf.words = types.DecodeSlice[uint64](w[:len(w)/8*8])
 }
 
-// Free releases the C memory allocated for the bloom filter.
+func (bf *CBloomFilter) nbits() uint64 { return bf.mask + 1 }
+
+// Bytes returns the native buffer: the wire layout above, in memory off the Go
+// heap, for a C reader. It is valid until the last Free.
+func (bf *CBloomFilter) Bytes() []byte {
+	if bf == nil {
+		return nil
+	}
+	return bf.buf
+}
+
+// Free decrements the reference count and releases the buffer when it reaches zero.
 func (bf *CBloomFilter) Free() {
-	if bf != nil && bf.ptr != nil {
+	if bf != nil && bf.buf != nil {
 		if bf.refcnt.TryRelease() {
-			C.bloomfilter_free(bf.ptr)
-			bf.ptr = nil
+			bf.dealloc.Deallocate()
+			bf.buf, bf.words, bf.dealloc = nil, nil, nil
 		}
 	}
 }
 
-// Share the CBloomfilter and increment the reference counter
+// SharePointer increments the reference count and returns the same filter.
 func (bf *CBloomFilter) SharePointer() *CBloomFilter {
 	bf.refcnt.Add(1)
 	return bf
 }
 
-// Check CBloomFilter is Valid
+// Valid reports whether the filter holds a buffer.
 func (bf *CBloomFilter) Valid() bool {
-	return (bf != nil && bf.ptr != nil)
+	return bf != nil && bf.buf != nil
 }
 
-// Exact reports whether membership is exact. A bloom filter is approximate (it
-// has false positives), so this is always false. It lets CBloomFilter satisfy
-// the engine.MembershipFilter interface alongside the exact bitset filters.
+// Exact is false: a bloom filter has false positives.
 func (bf *CBloomFilter) Exact() bool { return false }
 
-// Add inserts a byte slice into the bloom filter.
-func (bf *CBloomFilter) Add(data []byte) {
-	if bf == nil || bf.ptr == nil || data == nil {
+func hash64(x, seed uint64) xxh3.Uint128 {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], x)
+	return xxh3.Hash128Seed(b[:], seed)
+}
+
+// bloomHash is the key hash; see CBloomFilter.
+func bloomHash(key []byte, seed uint64) xxh3.Uint128 {
+	switch len(key) {
+	case 1:
+		return hash64(uint64(int64(int8(key[0]))), seed)
+	case 2:
+		return hash64(uint64(int64(int16(binary.LittleEndian.Uint16(key)))), seed)
+	case 4:
+		return hash64(uint64(int64(int32(binary.LittleEndian.Uint32(key)))), seed)
+	default:
+		return xxh3.Hash128Seed(key, seed)
+	}
+}
+
+func (bf *CBloomFilter) testHash(h xxh3.Uint128) bool {
+	if bf.mask == math.MaxUint64 { // nbits == 0
+		return false
+	}
+	for i := 0; i < bf.k; i++ {
+		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		if bf.words[p>>6]&(1<<(p&63)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (bf *CBloomFilter) addHash(h xxh3.Uint128) {
+	if bf.mask == math.MaxUint64 {
 		return
 	}
-	C.bloomfilter_add(bf.ptr, unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data)))
-	runtime.KeepAlive(data)
+	for i := 0; i < bf.k; i++ {
+		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		bf.words[p>>6] |= 1 << (p & 63)
+	}
 }
 
-// Test checks if a byte slice is possibly in the bloom filter.
+// testAndAddHash reports whether every probe bit was already set, then sets them.
+func (bf *CBloomFilter) testAndAddHash(h xxh3.Uint128) bool {
+	if bf.mask == math.MaxUint64 {
+		return false
+	}
+	all := true
+	for i := 0; i < bf.k; i++ {
+		p := (h.Lo + uint64(i)*h.Hi) & bf.mask
+		bit := uint64(1) << (p & 63)
+		if bf.words[p>>6]&bit == 0 {
+			all = false
+			bf.words[p>>6] |= bit
+		}
+	}
+	return all
+}
+
+// Add adds a key to the bloom filter.
+func (bf *CBloomFilter) Add(data []byte) {
+	if bf == nil || bf.buf == nil || data == nil {
+		return
+	}
+	bf.addHash(bloomHash(data, bf.seed))
+}
+
+// Test reports whether a key may be in the bloom filter.
 func (bf *CBloomFilter) Test(data []byte) bool {
-	if bf == nil || bf.ptr == nil || data == nil {
+	if bf == nil || bf.buf == nil || data == nil {
 		return false
 	}
-	return bool(C.bloomfilter_test(bf.ptr, unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data))))
+	return bf.testHash(bloomHash(data, bf.seed))
 }
 
-// TestAndAdd checks if a byte slice is in the bloom filter and adds it if it's not.
+// TestAndAdd tests a key and then adds it, returning the test result.
 func (bf *CBloomFilter) TestAndAdd(data []byte) bool {
-	if bf == nil || bf.ptr == nil || data == nil {
+	if bf == nil || bf.buf == nil || data == nil {
 		return false
 	}
-	return bool(C.bloomfilter_test_and_add(bf.ptr, unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data))))
+	return bf.testAndAddHash(bloomHash(data, bf.seed))
 }
 
 // Marshal serializes the bloom filter into a byte slice.
@@ -222,107 +323,148 @@ func (bf *CBloomFilter) Marshal() ([]byte, error) {
 	return bf.marshal(0, false)
 }
 
-// MarshalWithPrefix serializes directly after a one-byte caller-owned wire
-// prefix. It avoids retaining a second payload-sized Go allocation solely to
-// prepend a tag.
+// MarshalWithPrefix serializes the bloom filter with one leading tag byte.
 func (bf *CBloomFilter) MarshalWithPrefix(prefix byte) ([]byte, error) {
 	return bf.marshal(prefix, true)
 }
 
 func (bf *CBloomFilter) marshal(prefix byte, prefixed bool) ([]byte, error) {
-	if bf == nil || bf.ptr == nil {
-		return nil, moerr.NewInternalErrorNoCtx("CBloomFilter.Marshal: CBloomFilter or C.bloomfilter_t is nil")
+	if bf == nil || bf.buf == nil {
+		return nil, moerr.NewInternalErrorNoCtx("CBloomFilter.Marshal: CBloomFilter is nil or freed")
 	}
-	var clen C.size_t
-	dataPtr := C.bloomfilter_marshal(bf.ptr, &clen)
-	if dataPtr == nil {
-		return nil, moerr.NewInternalErrorNoCtx("failed to marhsal CBloomFilter")
+	if !prefixed {
+		return append([]byte(nil), bf.buf...), nil
 	}
-	if uint64(clen) >= uint64(^uint(0)>>1) {
-		return nil, moerr.NewInternalErrorNoCtx("CBloomFilter.Marshal: payload too large")
-	}
-	offset := 0
-	if prefixed {
-		offset = 1
-	}
-	data := make([]byte, int(clen)+offset)
-	C.memcpy(unsafe.Pointer(&data[offset]), unsafe.Pointer(dataPtr), clen)
-	if prefixed {
-		data[0] = prefix
-	}
-	// bloomfilter_marshal aliases the explicitly ref-counted C allocation. The
-	// synchronous copy completes before this method returns; Go reachability
-	// does not own or free that allocation, and KeepAlive would not make a
-	// concurrent Free safe.
+	data := make([]byte, len(bf.buf)+1)
+	data[0] = prefix
+	copy(data[1:], bf.buf)
 	return data, nil
 }
 
-// Unmarshal reconstructs the bloom filter from a byte slice.
+// Unmarshal reconstructs the bloom filter from a byte slice. The payload is
+// validated before any probe trusts it: the magic, a nonzero power-of-two
+// nbits, and a length that covers the bitmap.
 func (bf *CBloomFilter) Unmarshal(data []byte) error {
-	if bf.ptr != nil {
-		return moerr.NewInternalErrorNoCtx("CBloomFilter:Unmarshal ptr is not nil")
+	if bf.buf != nil {
+		return moerr.NewInternalErrorNoCtx("CBloomFilter:Unmarshal filter is not empty")
 	}
-
 	if len(data) == 0 {
 		return moerr.NewInternalErrorNoCtx("Invalid bloomfilter data: empty slice")
 	}
-	// Allocate C memory and copy data to it, because bloomfilter_unmarshal
-	// just casts the pointer and we want a stable C allocation that we can free.
-	cData := C.malloc(C.size_t(len(data)))
-	if cData == nil {
-		return moerr.NewInternalErrorNoCtx("CBloomFilter:Unmarshal out of memory")
-	}
-	C.memcpy(cData, unsafe.Pointer(&data[0]), C.size_t(len(data)))
-	runtime.KeepAlive(data)
-
-	ptr := C.bloomfilter_unmarshal((*C.uint8_t)(cData), C.size_t(len(data)))
-	if ptr == nil {
-		C.free(cData)
+	if len(data) < bloomWireOverhead || string(data[:4]) != bloomMagic {
 		return moerr.NewInternalErrorNoCtx("Failed to unmarshal bloomfilter")
 	}
-	bf.ptr = ptr
-	bf.refcnt.Store(1)
+	nbits := binary.LittleEndian.Uint64(data[8:])
+	if nbits == 0 || bits.OnesCount64(nbits) != 1 ||
+		uint64(len(data)-bloomWireOverhead) < (nbits+7)/8 {
+		return moerr.NewInternalErrorNoCtx("Failed to unmarshal bloomfilter")
+	}
+	if binary.LittleEndian.Uint32(data[4:]) > MAX_K_SEED {
+		return moerr.NewInternalErrorNoCtx("Failed to unmarshal bloomfilter")
+	}
+	if err := bf.alloc(bloomWireOverhead + int((nbits+7)/8)); err != nil {
+		return err
+	}
+	copy(bf.buf, data)
+	bf.bind()
 	return nil
 }
 
 // TestAndAddVector tests and adds all elements in the vector to the bloom filter.
 // It invokes the callback function for all elements in the vector.
 func (bf *CBloomFilter) TestAndAddVector(v *vector.Vector, callBack func(bool, bool, int)) {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return
 	}
-
-	if v.GetType().IsFixedLen() {
-		bf.testAndAddFixedVector(v, callBack)
-	} else {
-		bf.testAndAddVarlenaVector(v, callBack)
+	if v.IsConstNull() {
+		emitConstNull(v, callBack)
+		return
 	}
+	nitem, isConst := vecPhysCount(v)
+	if nitem == 0 {
+		return
+	}
+	res := make([]uint8, nitem)
+	bf.eachKey(v, nitem, isConst, func(i int, h xxh3.Uint128) {
+		if bf.testAndAddHash(h) {
+			res[i] = 1
+		}
+	})
+	broadcastAddResults(v, res, isConst, callBack)
 }
 
 // TestVector tests all elements in the vector against the bloom filter.
 // It invokes the callback function for all elements in the vector.
 func (bf *CBloomFilter) TestVector(v *vector.Vector, callBack func(bool, bool, int)) []uint8 {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return nil
 	}
-
-	if v.GetType().IsFixedLen() {
-		return bf.testFixedVector(v, callBack)
-	} else {
-		return bf.testVarlenaVector(v, callBack)
+	if v.IsConstNull() {
+		return emitConstNull(v, callBack)
 	}
+	nitem, isConst := vecPhysCount(v)
+	if nitem == 0 {
+		return make([]uint8, v.Length())
+	}
+	res := make([]uint8, nitem)
+	bf.eachKey(v, nitem, isConst, func(i int, h xxh3.Uint128) {
+		if bf.testHash(h) {
+			res[i] = 1
+		}
+	})
+	return broadcastResults(v, res, isConst, callBack)
 }
 
 // AddVector adds all elements in the vector to the bloom filter.
 func (bf *CBloomFilter) AddVector(v *vector.Vector) {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil || v.IsConstNull() {
 		return
 	}
+	nitem, isConst := vecPhysCount(v)
+	if nitem == 0 {
+		return
+	}
+	bf.eachKey(v, nitem, isConst, func(_ int, h xxh3.Uint128) { bf.addHash(h) })
+}
 
-	if v.GetType().IsFixedLen() {
-		bf.addFixedVector(v)
-	} else {
-		bf.addVarlenaVector(v)
+// eachKey hashes the first nitem physical rows of v, skipping NULLs (a constant
+// has no per-row NULLs). The key width is resolved once for the vector.
+func (bf *CBloomFilter) eachKey(v *vector.Vector, nitem int, isConst bool, fn func(int, xxh3.Uint128)) {
+	var nulls interface{ Contains(uint64) bool }
+	if !isConst && v.GetNulls().Any() {
+		nulls = v.GetNulls()
+	}
+	seed := bf.seed
+	if !v.GetType().IsFixedLen() {
+		vs, area := vector.MustVarlenaRawData(v)
+		nitem = min(nitem, len(vs))
+		for i := 0; i < nitem; i++ {
+			if nulls == nil || !nulls.Contains(uint64(i)) {
+				fn(i, bloomHash(vs[i].GetByteSlice(area), seed))
+			}
+		}
+		return
+	}
+	data := v.GetData()
+	sz := v.GetType().TypeSize()
+	nitem = min(nitem, len(data)/sz)
+	for i := 0; i < nitem; i++ {
+		if nulls != nil && nulls.Contains(uint64(i)) {
+			continue
+		}
+		key := data[i*sz : i*sz+sz]
+		var h xxh3.Uint128
+		switch sz {
+		case 1:
+			h = hash64(uint64(int64(int8(key[0]))), seed)
+		case 2:
+			h = hash64(uint64(int64(int16(binary.LittleEndian.Uint16(key)))), seed)
+		case 4:
+			h = hash64(uint64(int64(int32(binary.LittleEndian.Uint32(key)))), seed)
+		default:
+			h = xxh3.Hash128Seed(key, seed)
+		}
+		fn(i, h)
 	}
 }
 
@@ -417,232 +559,50 @@ func broadcastAddResults(v *vector.Vector, physResults []uint8, isConst bool, ca
 	}
 }
 
-func (bf *CBloomFilter) testAndAddFixedVector(v *vector.Vector, callBack func(bool, bool, int)) {
-	if v.IsConstNull() {
-		emitConstNull(v, callBack)
-		return
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return
-	}
-	fixedData := v.GetData()
-	typeSize := v.GetType().TypeSize()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr unsafe.Pointer
-	var nulllen C.size_t
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = unsafe.Pointer(&words[0])
-			nulllen = C.size_t(len(words) * 8)
-		}
-	}
-
-	physResults := make([]uint8, nitem)
-	C.bloomfilter_test_and_add_fixed(bf.ptr, unsafe.Pointer(&fixedData[0]), C.size_t(len(fixedData)), C.size_t(typeSize), C.size_t(nitem), nullptr, nulllen, unsafe.Pointer(&physResults[0]))
-	runtime.KeepAlive(fixedData)
-	runtime.KeepAlive(nullptr)
-
-	broadcastAddResults(v, physResults, isConst, callBack)
-}
-
-func (bf *CBloomFilter) testAndAddVarlenaVector(v *vector.Vector, callBack func(bool, bool, int)) {
-	if v.IsConstNull() {
-		emitConstNull(v, callBack)
-		return
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return
-	}
-	varlenData := vector.MustFixedColWithTypeCheck[types.Varlena](v)
-	typeSize := v.GetType().TypeSize()
-	area := v.GetArea()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr *uint64
-	var nulllen int
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = &words[0]
-			nulllen = len(words) * 8
-		}
-	}
-
-	physResults := make([]uint8, nitem)
-	C.bloomfilter_test_and_add_varlena(bf.ptr, unsafe.Pointer(&varlenData[0]), C.size_t(len(varlenData)*typeSize), C.size_t(typeSize), C.size_t(nitem), unsafe.Pointer(unsafe.SliceData(area)), C.size_t(len(area)), unsafe.Pointer(nullptr), C.size_t(nulllen), unsafe.Pointer(&physResults[0]))
-
-	broadcastAddResults(v, physResults, isConst, callBack)
-	runtime.KeepAlive(varlenData)
-	runtime.KeepAlive(area)
-	runtime.KeepAlive(nullptr)
-}
-
-func (bf *CBloomFilter) testFixedVector(v *vector.Vector, callBack func(bool, bool, int)) []uint8 {
-	if v.IsConstNull() {
-		return emitConstNull(v, callBack)
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return make([]uint8, v.Length())
-	}
-	fixedData := v.GetData()
-	typeSize := v.GetType().TypeSize()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr unsafe.Pointer
-	var nulllen C.size_t
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = unsafe.Pointer(&words[0])
-			nulllen = C.size_t(len(words) * 8)
-		}
-	}
-
-	physResults := make([]uint8, nitem)
-	C.bloomfilter_test_fixed(bf.ptr, unsafe.Pointer(&fixedData[0]), C.size_t(len(fixedData)), C.size_t(typeSize), C.size_t(nitem), nullptr, nulllen, unsafe.Pointer(&physResults[0]))
-	runtime.KeepAlive(fixedData)
-	runtime.KeepAlive(nullptr)
-
-	return broadcastResults(v, physResults, isConst, callBack)
-}
-
-func (bf *CBloomFilter) testVarlenaVector(v *vector.Vector, callBack func(bool, bool, int)) []uint8 {
-	if v.IsConstNull() {
-		return emitConstNull(v, callBack)
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return make([]uint8, v.Length())
-	}
-	varlenData := vector.MustFixedColWithTypeCheck[types.Varlena](v)
-	typeSize := v.GetType().TypeSize()
-	area := v.GetArea()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr *uint64
-	var nulllen int
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = &words[0]
-			nulllen = len(words) * 8
-		}
-	}
-
-	physResults := make([]uint8, nitem)
-	C.bloomfilter_test_varlena(bf.ptr, unsafe.Pointer(&varlenData[0]), C.size_t(len(varlenData)*typeSize), C.size_t(typeSize), C.size_t(nitem), unsafe.Pointer(unsafe.SliceData(area)), C.size_t(len(area)), unsafe.Pointer(nullptr), C.size_t(nulllen), unsafe.Pointer(&physResults[0]))
-
-	out := broadcastResults(v, physResults, isConst, callBack)
-	runtime.KeepAlive(varlenData)
-	runtime.KeepAlive(area)
-	runtime.KeepAlive(nullptr)
-
-	return out
-}
-
-func (bf *CBloomFilter) addFixedVector(v *vector.Vector) {
-	if v.IsConstNull() {
-		return
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return
-	}
-	fixedData := v.GetData()
-	typeSize := v.GetType().TypeSize()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr unsafe.Pointer
-	var nulllen C.size_t
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = unsafe.Pointer(&words[0])
-			nulllen = C.size_t(len(words) * 8)
-		}
-	}
-
-	C.bloomfilter_add_fixed(bf.ptr, unsafe.Pointer(&fixedData[0]), C.size_t(len(fixedData)), C.size_t(typeSize), C.size_t(nitem), nullptr, nulllen)
-	runtime.KeepAlive(fixedData)
-	runtime.KeepAlive(nullptr)
-}
-func (bf *CBloomFilter) addVarlenaVector(v *vector.Vector) {
-	if v.IsConstNull() {
-		return
-	}
-	nitem, isConst := vecPhysCount(v)
-	if nitem == 0 {
-		return
-	}
-	varlenData := vector.MustFixedColWithTypeCheck[types.Varlena](v)
-	typeSize := v.GetType().TypeSize()
-	area := v.GetArea()
-	nulls := v.GetNulls()
-	nullbm := nulls.GetBitmap()
-
-	var nullptr *uint64
-	var nulllen int
-	if !isConst && nullbm != nil {
-		// The bitmap can end before nitem bits; C tests every row's bit.
-		if words := nullbm.WordsCovering(int(nitem)); words != nil {
-			nullptr = &words[0]
-			nulllen = len(words) * 8
-		}
-	}
-
-	C.bloomfilter_add_varlena(bf.ptr, unsafe.Pointer(&varlenData[0]), C.size_t(len(varlenData)*typeSize), C.size_t(typeSize), C.size_t(nitem), unsafe.Pointer(unsafe.SliceData(area)), C.size_t(len(area)), unsafe.Pointer(nullptr), C.size_t(nulllen))
-	runtime.KeepAlive(varlenData)
-	runtime.KeepAlive(area)
-	runtime.KeepAlive(nullptr)
-}
-
 // Merge merges another bloom filter into this one (bf becomes bf OR other).
 // The nbits, seed, and k MUST be the same for both bloom filters.
 func (bf *CBloomFilter) Merge(other *CBloomFilter) error {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return moerr.NewInternalErrorNoCtx("CBloomFilter:Merge called on a nil or invalid bloom filter")
 	}
-	if other == nil || other.ptr == nil {
+	if other == nil || other.buf == nil {
 		return moerr.NewInternalErrorNoCtx("CBloomFilter:Merge called with a nil or invalid 'other' bloom filter")
 	}
-
-	// The C function expects nbits, seed, and k to be the same.
-	// The C implementation already checks this and returns an error code if they differ.
-	ret := C.bloomfilter_or(bf.ptr, bf.ptr, other.ptr)
-	runtime.KeepAlive(other)
-	if ret != 0 {
-		return moerr.NewInternalErrorNoCtx(fmt.Sprintf("failed to merge bloom filters, error code: %d", ret))
+	code := 0
+	switch {
+	case bf.mask != other.mask:
+		code = 1
+	case bf.seed != other.seed:
+		code = 2
+	case bf.k != other.k:
+		code = 3
+	}
+	if code != 0 {
+		return moerr.NewInternalErrorNoCtxf("failed to merge bloom filters, error code: %d", code)
+	}
+	for i := range bf.words {
+		bf.words[i] |= other.words[i]
 	}
 	return nil
 }
 
 func (bf *CBloomFilter) GetNbits() uint64 {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return 0
 	}
-	return uint64(C.bloomfilter_get_nbits(bf.ptr))
+	return bf.nbits()
 }
 
 func (bf *CBloomFilter) GetSeed() uint64 {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return 0
 	}
-	return uint64(C.bloomfilter_get_seed(bf.ptr))
+	return bf.seed
 }
 
 func (bf *CBloomFilter) GetK() uint32 {
-	if bf == nil || bf.ptr == nil {
+	if bf == nil || bf.buf == nil {
 		return 0
 	}
-	return uint32(C.bloomfilter_get_k(bf.ptr))
+	return uint32(bf.k)
 }

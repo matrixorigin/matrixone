@@ -817,8 +817,8 @@ func TestNewHnswModelForBuild(t *testing.T) {
 	require.True(t, found)
 }
 
-// SearchWithMembership keeps only the keys of a C membership: a CRoaring bitmap (keys one
-// in 100 apart) and a C sorted64 (keys one in 2^32 apart).
+// SearchWithMembership keeps only the keys of a native membership: a sorted64 of keys
+// one in 100 apart (too sparse for a cbitmap) and one of keys one in 2^32 apart.
 func TestSearchWithCMembership(t *testing.T) {
 	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(3)}
 	cfg.Usearch.Metric = usearch.L2sq
@@ -846,7 +846,7 @@ func TestSearchWithCMembership(t *testing.T) {
 	}
 	roaring := build(roaringKeys)
 	defer roaring.Free()
-	require.Equal(t, docfilter.TagCRoaring, roaring.(docfilter.CFilter).CKind())
+	require.Equal(t, docfilter.TagSorted64, roaring.(docfilter.CFilter).CKind())
 	keys, _, err := idx.SearchWithMembership([]float32{0, 0, 0}, 5, roaring, false)
 	require.NoError(t, err)
 	require.Len(t, keys, 5)

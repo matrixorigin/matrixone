@@ -246,7 +246,6 @@ jobs:
           set -euo pipefail
           test -f thirdparties/install/include/xxhash.h
           test -f thirdparties/install/include/usearch.h
-          test -f thirdparties/install/lib/libroaring.a
           test -f thirdparties/install/lib/libusearch_c.a
           find thirdparties/install/lib -maxdepth 1 -type f -name 'onnxruntime*.so' -print -quit | grep -q .
           test -f cgo/libmo.a
