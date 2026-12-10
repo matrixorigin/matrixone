@@ -34,11 +34,11 @@ type planReuseDecision struct {
 
 func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 	switch stmt.(type) {
-	case *tree.ShowTables, *tree.ShowTableStatus:
+	case *tree.ShowTables, *tree.ShowTableStatus, *tree.ShowTableNumber:
 		// These rewrites embed the database route and publication table list.
 		// Rebind against the executing transaction and current publication
 		// authorization. A table version alone cannot validate these inputs.
-		// The AST identifies both forms even when WHERE produces a SELECT plan.
+		// Use the AST because a WHERE filter can produce a SELECT plan.
 		return false
 	default:
 		return planReuse(false, p, preparedLogicalPlan).reusable

@@ -14401,6 +14401,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				if tree.NewCStr(sub.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
 					return 0, "", moerr.NewNoSuchTable(builder.GetContext(), catalogDatabase, table)
 				}
+				if tbl.IcebergRef != nil {
+					return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
+				}
 				nodeID, err = builder.bindQueryPublication(sub, ctx, snapshot, table)
 				return nodeID, catalogDatabase, err
 			}

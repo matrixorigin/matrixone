@@ -16,14 +16,19 @@ create publication qpc_catalog_empty database qpc_catalog_source table to_drop a
 prepare qpc_initially_missing from 'show create publication qpc_catalog_switch';
 execute qpc_initially_missing;
 ➤ Publication[12,64,0]  ¦  Create Publication[-1,16383,0]
-create publication qpc_catalog_switch database qpc_catalog_source table base account qpc_catalog_reader;
+create publication qpc_catalog_switch database qpc_catalog_source table base, labels account qpc_catalog_reader;
 prepare qpc_initially_table from 'show create publication qpc_catalog_switch';
 execute qpc_initially_missing;
 ➤ Publication[12,64,0]  ¦  Create Publication[-1,16383,0]  𝄀
-qpc_catalog_switch  ¦  CREATE PUBLICATION qpc_catalog_switch DATABASE qpc_catalog_source TABLE base ACCOUNT qpc_catalog_reader
+qpc_catalog_switch  ¦  CREATE PUBLICATION qpc_catalog_switch DATABASE qpc_catalog_source TABLE base,labels ACCOUNT qpc_catalog_reader
 execute qpc_initially_table;
 ➤ Publication[12,64,0]  ¦  Create Publication[-1,16383,0]  𝄀
-qpc_catalog_switch  ¦  CREATE PUBLICATION qpc_catalog_switch DATABASE qpc_catalog_source TABLE base ACCOUNT qpc_catalog_reader
+qpc_catalog_switch  ¦  CREATE PUBLICATION qpc_catalog_switch DATABASE qpc_catalog_source TABLE base,labels ACCOUNT qpc_catalog_reader
+create database qpc_catalog_query_sub from sys publication qpc_catalog_switch;
+prepare qpc_table_count from 'show table_number from qpc_catalog_query_sub';
+execute qpc_table_count;
+➤ Number of tables in qpc_catalog_query_sub[-5,64,0]  𝄀
+2
 drop publication qpc_catalog_switch;
 create publication qpc_catalog_switch database qpc_catalog_source query
 (select id as exported_id, label as exported_label from base) account qpc_catalog_reader;
@@ -48,10 +53,31 @@ qpc_catalog_switch  ¦  CREATE PUBLICATION `qpc_catalog_switch` DATABASE `qpc_ca
 prepare qpc_initially_query from 'show create publication qpc_catalog_switch';
 deallocate prepare qpc_initially_missing;
 deallocate prepare qpc_initially_table;
-create database qpc_catalog_query_sub from sys publication qpc_catalog_switch;
+execute qpc_table_count;
+➤ Number of tables in qpc_catalog_query_sub[-5,64,0]  𝄀
+1
+show table_number from qpc_catalog_query_sub;
+➤ Number of tables in qpc_catalog_query_sub[-5,64,0]  𝄀
+1
+deallocate prepare qpc_table_count;
 create database qpc_catalog_table_sub from sys publication qpc_catalog_physical;
 create database qpc_catalog_empty_sub from sys publication qpc_catalog_empty;
+create database qpc_catalog_join_sub;
+create table qpc_catalog_join_sub.local_a(id int primary key);
+create table qpc_catalog_join_sub.local_b(id int primary key);
+prepare qpc_local_table_count from 'show table_number from qpc_catalog_join_sub';
+execute qpc_local_table_count;
+➤ Number of tables in qpc_catalog_join_sub[-5,64,0]  𝄀
+2
+drop database qpc_catalog_join_sub;
 create database qpc_catalog_join_sub from sys publication qpc_catalog_join;
+execute qpc_local_table_count;
+➤ Number of tables in qpc_catalog_join_sub[-5,64,0]  𝄀
+1
+show table_number from qpc_catalog_join_sub;
+➤ Number of tables in qpc_catalog_join_sub[-5,64,0]  𝄀
+1
+deallocate prepare qpc_local_table_count;
 select v.exported_id as shown_id, v.exported_label
 from qpc_catalog_query_sub.qpc_catalog_switch v where v.exported_id >= 2 order by shown_id;
 ➤ shown_id[4,32,0]  ¦  exported_label[12,20,0]  𝄀
@@ -64,12 +90,15 @@ execute qpc_projected_columns using @qpc_id;
 ➤ shown_label[12,20,0]  𝄀
 null
 deallocate prepare qpc_projected_columns;
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg snapshot 1;
+invalid input: FOR ICEBERG requires an Iceberg external table
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg timestamp as of '2026-01-01 00:00:00';
+invalid input: FOR ICEBERG requires an Iceberg external table
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg ref audit_branch;
+invalid input: FOR ICEBERG requires an Iceberg external table
 show full tables from qpc_catalog_query_sub;
 ➤ Tables_in_qpc_catalog_query_sub[12,18,0]  ¦  Table_type[12,4,0]  𝄀
 qpc_catalog_switch  ¦  VIEW
-show table_number from qpc_catalog_query_sub;
-➤ Number of tables in qpc_catalog_query_sub[-5,64,0]  𝄀
-1
 show columns from qpc_catalog_query_sub.qpc_catalog_switch;
 ➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
 exported_id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦    𝄀

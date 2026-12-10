@@ -58,6 +58,9 @@ func TestPreparedShowTableListRefreshesCatalogRoute(t *testing.T) {
 	for _, stmt := range []tree.Statement{&tree.ShowTables{}, &tree.ShowTableStatus{}} {
 		require.False(t, preparedLogicalPlanReusable(stmt, query))
 	}
+	// A local database has no publication marker and may become a subscription before EXECUTE.
+	require.False(t, preparedLogicalPlanReusable(&tree.ShowTableNumber{}, query))
+	require.Equal(t, planReuseDecision{valid: true, reusable: true}, planReuse(false, query, ordinaryPlanGeneration))
 	require.True(t, preparedLogicalPlanReusable(&tree.ShowColumns{}, query))
 	require.True(t, preparedLogicalPlanReusable(&tree.Select{}, query))
 }

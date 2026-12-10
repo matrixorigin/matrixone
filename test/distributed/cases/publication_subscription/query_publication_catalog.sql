@@ -17,10 +17,16 @@ create publication qpc_catalog_empty database qpc_catalog_source table to_drop a
 
 prepare qpc_initially_missing from 'show create publication qpc_catalog_switch';
 execute qpc_initially_missing;
-create publication qpc_catalog_switch database qpc_catalog_source table base account qpc_catalog_reader;
+create publication qpc_catalog_switch database qpc_catalog_source table base, labels account qpc_catalog_reader;
 prepare qpc_initially_table from 'show create publication qpc_catalog_switch';
 execute qpc_initially_missing;
 execute qpc_initially_table;
+-- @session:id=1&user=qpc_catalog_reader:admin&password=111
+create database qpc_catalog_query_sub from sys publication qpc_catalog_switch;
+prepare qpc_table_count from 'show table_number from qpc_catalog_query_sub';
+execute qpc_table_count;
+-- @session
+
 drop publication qpc_catalog_switch;
 create publication qpc_catalog_switch database qpc_catalog_source query
     (select id as exported_id, label as exported_label from base) account qpc_catalog_reader;
@@ -38,10 +44,28 @@ deallocate prepare qpc_initially_missing;
 deallocate prepare qpc_initially_table;
 
 -- @session:id=1&user=qpc_catalog_reader:admin&password=111
-create database qpc_catalog_query_sub from sys publication qpc_catalog_switch;
+execute qpc_table_count;
+show table_number from qpc_catalog_query_sub;
+deallocate prepare qpc_table_count;
 create database qpc_catalog_table_sub from sys publication qpc_catalog_physical;
 create database qpc_catalog_empty_sub from sys publication qpc_catalog_empty;
+-- Hold a plan for a local database across a same-name replacement by another session.
+create database qpc_catalog_join_sub;
+create table qpc_catalog_join_sub.local_a(id int primary key);
+create table qpc_catalog_join_sub.local_b(id int primary key);
+prepare qpc_local_table_count from 'show table_number from qpc_catalog_join_sub';
+execute qpc_local_table_count;
+-- @session
+
+-- @session:id=2&user=qpc_catalog_reader:admin&password=111
+drop database qpc_catalog_join_sub;
 create database qpc_catalog_join_sub from sys publication qpc_catalog_join;
+-- @session
+
+-- @session:id=1&user=qpc_catalog_reader:admin&password=111
+execute qpc_local_table_count;
+show table_number from qpc_catalog_join_sub;
+deallocate prepare qpc_local_table_count;
 select v.exported_id as shown_id, v.exported_label
     from qpc_catalog_query_sub.qpc_catalog_switch v where v.exported_id >= 2 order by shown_id;
 prepare qpc_projected_columns from 'select exported_label as shown_label
@@ -49,8 +73,10 @@ prepare qpc_projected_columns from 'select exported_label as shown_label
 set @qpc_id = 2;
 execute qpc_projected_columns using @qpc_id;
 deallocate prepare qpc_projected_columns;
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg snapshot 1;
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg timestamp as of '2026-01-01 00:00:00';
+select exported_id from qpc_catalog_query_sub.qpc_catalog_switch for iceberg ref audit_branch;
 show full tables from qpc_catalog_query_sub;
-show table_number from qpc_catalog_query_sub;
 show columns from qpc_catalog_query_sub.qpc_catalog_switch;
 show column_number from qpc_catalog_query_sub.qpc_catalog_switch;
 show column_number from qpc_catalog_query_sub.base;

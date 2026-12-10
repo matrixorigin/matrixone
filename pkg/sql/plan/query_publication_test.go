@@ -579,6 +579,34 @@ func TestQueryPublicationOutputRejectsLocksAndHidesPhysicalSource(t *testing.T) 
 	}
 }
 
+func TestQueryPublicationRejectsIcebergTimeTravel(t *testing.T) {
+	ctx := newQueryPublicationPlanContext(t)
+	ctx.install(t, "select id from publication_orders")
+	for _, tc := range []struct {
+		name    string
+		sql     string
+		errCode uint16
+	}{
+		{"snapshot", "select id from subscriber.export for iceberg snapshot 1", moerr.ErrInvalidInput},
+		{"timestamp", "select id from subscriber.export for iceberg timestamp as of '2026-01-01 00:00:00'", moerr.ErrInvalidInput},
+		{"named ref", "select id from subscriber.export for iceberg ref audit_branch", moerr.ErrInvalidInput},
+		{"unknown table", "select id from subscriber.missing for iceberg snapshot 1", moerr.ErrNoSuchTable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.True(t, moerr.IsMoErrCode(err, tc.errCode), "%v", err)
+			if tc.errCode == moerr.ErrInvalidInput {
+				require.ErrorContains(t, err, "FOR ICEBERG requires an Iceberg external table")
+			}
+		})
+	}
+	query := ctx.optimize(t, "select id from subscriber.export")
+	require.Len(t, query.GetQueryPublicationReferences(), 1)
+}
+
 func newQueryPublicationPlanContext(t *testing.T) queryPublicationTestContext {
 	t.Helper()
 	mock, _ := mysqlModeOptimizer(t)
