@@ -458,7 +458,7 @@ create table t38_rollback (id int primary key, a int, g int generated always as 
 insert into t38_rollback (id, a) values (1, null);
 alter table t38_rollback modify column a int not null;
 -- @regex("Column 'a' cannot be null", true)
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 insert into t38_rollback (id, a) values (2, null);
 select count(*) as null_rows from t38_rollback where a is null and g is null;
 ➤ null_rows[-5,64,0]  𝄀

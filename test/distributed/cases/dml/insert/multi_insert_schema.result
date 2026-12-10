@@ -142,7 +142,7 @@ select * from with_check order by id;
 4  ¦  0.000  𝄀
 5  ¦  99999.999
 insert all into with_nn (id, name) values (id + 10, note) select id, note from src;
-constraint violation: Column 'name' cannot be null
+Column 'name' cannot be null
 select count(*) from with_nn;
 ➤ count(*)[-5,64,0]  𝄀
 5

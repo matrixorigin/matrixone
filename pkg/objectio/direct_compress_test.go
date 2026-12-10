@@ -229,7 +229,7 @@ func TestDirectArenaWriterRoundTripMultipleColumns(t *testing.T) {
 	require.NoError(t, err)
 	defer read.Release()
 	for column := range 2 {
-		decoded, err := DecodeCached(read.Entries[column].CachedData)
+		decoded, err := DecodeCached(read.Entries[column].CachedData, nil)
 		require.NoError(t, err)
 		got := decoded.(*vector.Vector)
 		require.Equal(t, len(values), got.Length())

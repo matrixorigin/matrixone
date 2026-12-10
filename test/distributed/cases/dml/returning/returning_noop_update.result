@@ -22,7 +22,7 @@ select row_count();
 row_count()
 0
 update noop_t set v = null where id = 1 returning id, v;
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 select * from noop_t order by id;
 id    v
 1    8
