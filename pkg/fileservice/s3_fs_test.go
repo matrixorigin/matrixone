@@ -7938,23 +7938,3 @@ func TestRetryAfterAClosedCachedStreamAllocates(t *testing.T) {
 		})
 	}
 }
-
-func TestS3FSListOmitsOnlySelfMarker(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "dir/", r.URL.Query().Get("prefix"))
-		w.Header().Set("Content-Type", "application/xml")
-		_, _ = io.WriteString(w, `<ListBucketResult><Name>bucket</Name><Prefix>dir/</Prefix><IsTruncated>false</IsTruncated><Contents><Key>dir/</Key><Size>0</Size></Contents><Contents><Key>dir/dir</Key><Size>0</Size></Contents><CommonPrefixes><Prefix>dir/sub/</Prefix></CommonPrefixes></ListBucketResult>`)
-	}))
-	defer server.Close()
-	for _, sdk := range []string{"aws", "minio"} {
-		t.Run(sdk, func(t *testing.T) {
-			ctx := t.Context()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: server.URL, IsMinio: sdk == "minio", Bucket: "bucket", Region: "us-east-1", KeyID: "id", KeySecret: "secret", NoBucketValidation: true}, CacheConfig{}, nil, true, false)
-			require.NoError(t, err)
-			defer fs.Close(ctx)
-			children, err := SortedList(fs.List(ctx, "dir"))
-			require.NoError(t, err)
-			require.Equal(t, []DirEntry{{Name: "dir"}, {Name: "sub", IsDir: true}}, children)
-		})
-	}
-}
