@@ -102,20 +102,30 @@ func (c *cursor) readSource(ctx context.Context) (*pullTask, error) {
 	for c.sourceArm < len(c.template.node.SourceStep) {
 		step := c.template.node.SourceStep[c.sourceArm]
 		var edge *sourceEdge
+		owner := r
+		shared := r.execution.template.query.IsStatementSharedCTEStep(step)
+		if shared {
+			owner = r.execution.main
+		}
 		if c.template.node.NodeType == plan.Node_RECURSIVE_SCAN {
 			if r.frontier == nil || r.frontierStep != step {
 				return nil, moerr.NewInternalError(ctx, "recursive frontier ownership")
 			}
 			edge = r.frontier
 		} else {
-			edge = r.sources[step]
+			edge = owner.sources[step]
 			if edge == nil {
 				var err error
-				edge, err = r.newSource(r.template.sourceReaders[step])
+				edge, err = owner.newSource(owner.template.sourceReaders[step])
 				if err != nil {
 					return nil, err
 				}
-				r.sources[step] = edge
+				owner.sources[step] = edge
+			}
+		}
+		if shared && c.sourcePosition == 0 {
+			if err := edge.source.RewindReader(c.template.readerIDs[c.sourceArm]); err != nil {
+				return nil, err
 			}
 		}
 		c.edge = edge
@@ -136,7 +146,7 @@ func (c *cursor) readSource(ctx context.Context) (*pullTask, error) {
 			return nil, nil
 		}
 		c.sourcePending = true
-		return r.pull(r.execution.template.query.Steps[step])
+		return owner.pull(r.execution.template.query.Steps[step])
 	}
 	c.eof = true
 	return nil, nil

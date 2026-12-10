@@ -550,7 +550,7 @@ func compactCorrelationPlan(q *plan.Query) error {
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
 // tags identify semantic owners, so shadowed names cannot alias slots.
-func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan.Expr, error) {
+func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statementOwners ...*BindContext) (*plan.Expr, error) {
 	builder.stableCTERoots = nil
 	if sub == nil || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.qry.Nodes) {
 		return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent subquery root")
@@ -559,7 +559,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 	if ctx == nil || len(ctx.results) == 0 {
 		return nil, moerr.NewInternalError(builder.GetContext(), "dependent subquery has no result binding")
 	}
-	if err := builder.validateCTEInvocation(sub.NodeId); err != nil {
+	var statementOwner *BindContext
+	if len(statementOwners) > 0 {
+		statementOwner = statementOwners[0]
+	}
+	if err := builder.validateCTEInvocation(sub.NodeId, statementOwner); err != nil {
 		return nil, err
 	}
 	spec := builder.qry.Correlation
@@ -642,7 +646,11 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef) (*plan
 			if step < 0 || int(step) >= len(builder.qry.Steps) {
 				return nil, moerr.NewInternalError(builder.GetContext(), "invalid dependent source step")
 			}
-			pending = append(pending, builder.qry.Steps[step])
+			root := builder.qry.Steps[step]
+			if builder.qry.Nodes[root].StatementSharedCte {
+				continue
+			}
+			pending = append(pending, root)
 		}
 		if err := plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
 			return plan.VisitExprTree(expr, func(e *plan.Expr) error {
@@ -772,7 +780,11 @@ func (builder *QueryBuilder) refreshCorrelationBindings() error {
 				if step < 0 || int(step) >= len(q.Steps) {
 					return moerr.NewInternalError(builder.GetContext(), "invalid dependent step")
 				}
-				pending = append(pending, q.Steps[step])
+				root := q.Steps[step]
+				if q.Nodes[root].StatementSharedCte {
+					continue // statement-owned once-run CTE, not mutable invocation state
+				}
+				pending = append(pending, root)
 			}
 		}
 	}

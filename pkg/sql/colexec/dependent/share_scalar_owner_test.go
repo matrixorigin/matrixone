@@ -29,6 +29,7 @@
 package dependent
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -144,6 +145,45 @@ func TestShareScalarResultDeniedReserveKeepsDonorOwnership(t *testing.T) {
 	// created) still runs once and is idempotent.
 	e.close(nil)
 	e.close(nil)
+}
+
+func TestShareGuardedExistenceResultTransfersOneMeasuredRelease(t *testing.T) {
+	for _, kind := range []plan.SubqueryRef_Type{plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS} {
+		for _, found := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%v", kind, found), func(t *testing.T) {
+				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+				defer proc.Free()
+				call := &plan.DependentExpr{Reducer: kind}
+				r, err := colexec.NewDependentReducer(proc, call, []plan.Type{types.T_int64.ToType().PlanType()}, nil, proc.Mp())
+				require.NoError(t, err)
+				if found {
+					b := batch.NewWithSize(0)
+					b.SetRowCount(1)
+					stop, err := r.Feed(b)
+					require.NoError(t, err)
+					require.True(t, stop)
+				}
+				result, err := r.Finish()
+				require.NoError(t, err)
+				require.Equal(t, found == (kind == plan.SubqueryRef_EXISTS), vector.GetFixedAtNoTypeCheck[bool](result.Vecs[0], 0))
+				gen, err := proc.GetExecutionResourceBudget()
+				require.NoError(t, err)
+				cost := r.ExistenceResultCost()
+				require.NotZero(t, cost)
+				used := gen.Used()
+				e := &Execution{proc: proc, allocation: proc.Mp(), scalarShares: make(map[uint32]*batch.Batch), main: &region{}}
+				e.shareScalarResult(1, &invocation{proc: proc, reducer: r, result: result})
+				require.Equal(t, used, gen.Used())
+				require.Same(t, result, e.scalarShares[1])
+				require.Zero(t, r.ExistenceResultCost())
+				r.Close()
+				require.Equal(t, cost, gen.Used())
+				require.NoError(t, e.close(nil))
+				require.Zero(t, gen.Used())
+				require.NoError(t, e.close(nil))
+			})
+		}
+	}
 }
 
 func TestShareScalarResultSuccessTransfersOneMeasuredRelease(t *testing.T) {

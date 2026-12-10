@@ -53,7 +53,7 @@ type dependentMergeRadixContext struct{ plan2.CompilerContext }
 
 func (c dependentMergeRadixContext) Resolve(db, name string, snapshot *plan.Snapshot, borrowOutput *plan2.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
 	borrowOutput.Reset()
-	if name != "gold_orders" && name != "dim_orders" && name != "cf_scalar" {
+	if name != "gold_orders" && name != "dim_orders" && name != "cf_scalar" && name != "cf_scalar32" {
 		return c.CompilerContext.Resolve(db, name, snapshot, nil)
 	}
 	dType := types.T_decimal64.ToType()
@@ -79,13 +79,18 @@ func (c dependentMergeRadixContext) Resolve(db, name string, snapshot *plan.Snap
 	if name == "gold_orders" {
 		td.TableType = catalog.SystemExternalRel
 		td.Createsql = sqliceberg.BuildCreateSQLEnvelope(model.TableMapping{Namespace: "sales", TableName: "orders", DefaultRef: "main", ReadMode: model.ReadModeMergeOnRead, WriteMode: model.WriteModeMergeOnRead}, "ksa_gold")
-	} else if name == "cf_scalar" {
+	} else if name == "cf_scalar" || name == "cf_scalar32" {
 		// The DEDICATED capture-free inner relation: an ordinary two-column
 		// table whose v column feeds the test-round-controlled scalar.
 		td.TableType = catalog.SystemOrdinaryRel
 		td.TblId = 7
+		keyType := types.T_int64
+		if name == "cf_scalar32" {
+			keyType = types.T_int32
+			td.TblId = 8
+		}
 		td.Cols = []*plan.ColDef{
-			{Name: "k", Typ: types.T_int64.ToType().PlanType(), Default: &plan.Default{NullAbility: true}},
+			{Name: "k", Typ: keyType.ToType().PlanType(), Default: &plan.Default{NullAbility: true}},
 			{Name: "v", Typ: dTyp, Default: &plan.Default{NullAbility: true}},
 		}
 	} else {
@@ -209,11 +214,15 @@ type cfProbe struct {
 // cfCountingSource wraps a dependent.Source with the probe above.
 type cfCountingSource struct {
 	dependent.Source
-	probe *cfProbe
+	probe   *cfProbe
+	readErr error
 }
 
 func (c *cfCountingSource) Read(ctx context.Context) (*batch.Batch, error) {
 	c.probe.reads++
+	if c.readErr != nil {
+		return nil, c.readErr
+	}
 	return c.Source.Read(ctx)
 }
 
@@ -331,6 +340,8 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 	// by the harness closure, so a later execution observes fresh data through a
 	// new reader snapshot without any global hook.
 	cfRound := 1
+	cfEven := false
+	var cfReadErr error
 
 	compileMergeWithHook := func(sql, mode string, hook func(*plan.Query)) (*dependent.Template, *radixAssignmentWarningSink, *cfProbe) {
 		probe := &cfProbe{}
@@ -357,7 +368,7 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 						b.Clean(dependentFixtureMP(child, allocation))
 					}
 				}()
-				cfWrap := node.TableDef != nil && node.TableDef.Name == "cf_scalar"
+				cfWrap := node.TableDef != nil && (node.TableDef.Name == "cf_scalar" || node.TableDef.Name == "cf_scalar32")
 				for i, col := range node.TableDef.Cols {
 					typ, err := types.TypeFromPlan(col.Typ)
 					if err != nil {
@@ -368,7 +379,15 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 						if cfWrap {
 							switch strings.ToLower(col.Name) {
 							case "k":
-								err = vector.AppendFixed(b.Vecs[i], int64(row+1), false, dependentFixtureMP(child, allocation))
+								key := int64(row + 1)
+								if cfEven {
+									key *= 2
+								}
+								if typ.Oid == types.T_int32 {
+									err = vector.AppendFixed(b.Vecs[i], int32(key), false, dependentFixtureMP(child, allocation))
+								} else {
+									err = vector.AppendFixed(b.Vecs[i], key, false, dependentFixtureMP(child, allocation))
+								}
 							case "v":
 								// A test-local round-controlled value: a
 								// second execution can observe fresh data
@@ -415,7 +434,7 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 				src := &dependentFixtureSource{batch: b, rows: 1, close: func() { b.Clean(dependentFixtureMP(child, allocation)) }}
 				if cfWrap {
 					probe.opens++
-					return &cfCountingSource{Source: src, probe: probe}, nil
+					return &cfCountingSource{Source: src, probe: probe, readErr: cfReadErr}, nil
 				}
 				return src, nil
 			}, nil
@@ -1485,4 +1504,150 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 		"the cleared-stamp winner 33 gets the exact current round value")
 	require.Equal(t, 4, clearedProbe.opens, "the cleared-stamp scalar source is opened per row: no memo share")
 	require.Equal(t, 8, clearedProbe.reads, "the per-row reads are exactly the unstamped default's")
+	t.Run("guarded_when_exists_sharing", func(t *testing.T) {
+		const prefix = "merge into gold_orders t using (select a.id*10+b.id as id, b.d as d from dim_orders a, dim_orders b) s on t.id=s.id "
+		const subquery = "(select 1 from cf_scalar where mod(k,2)=1)"
+		const insert = " then insert (id,d) values (s.id,s.d)"
+		cfEven = true
+		defer func() { cfEven = false }()
+		// All four rows need the WHEN, but the dedicated source is empty
+		// after filtering. No winner; no repeated scan.
+		coord, codes, err, probe := runStatement(prefix+"when not matched and exists "+subquery+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionNoop, row.action)
+		}
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		// Clear only the new WHEN stamp on the same final plan. This is
+		// the pre-fix runtime behavior: four source opens for four rows.
+		unstamped, _, unstampedProbe := compileMergeWithHook(prefix+"when not matched and exists "+subquery+insert, "STRICT_TRANS_TABLES", func(q *plan.Query) {
+			for _, node := range q.Nodes {
+				for _, expr := range node.ProjectList {
+					_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+						if call := e.GetDependent(); call != nil {
+							call.GuardedMergeWhen = false
+						}
+						return nil
+					})
+				}
+			}
+		})
+		unstampedCoord, unstampedCodes, unstampedErr := runTemplate(unstamped)
+		require.NoError(t, unstampedErr)
+		require.Empty(t, unstampedCodes)
+		require.Equal(t, coord.rows, unstampedCoord.rows)
+		require.Equal(t, 4, unstampedProbe.opens)
+		require.Equal(t, 4, unstampedProbe.closes)
+		// INT columns can require a total widening cast before MOD.
+		coord32, codes32, err32, probe32 := runStatement(prefix+"when not matched and exists "+strings.Replace(subquery, "cf_scalar", "cf_scalar32", 1)+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err32)
+		require.Empty(t, codes32)
+		require.Equal(t, coord.rows, coord32.rows)
+		require.Equal(t, 1, probe32.opens)
+		require.Equal(t, 1, probe32.closes)
+		// NOT EXISTS observes the same empty relation, and writes each row.
+		coord, codes, err, probe = runStatement(prefix+"when not matched and not exists "+subquery+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		// A fresh execution with a true EXISTS must not reuse the false
+		// result from the previous statement snapshot.
+		cfEven = false
+		coord, codes, err, probe = runStatement(prefix+"when not matched and exists "+subquery+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		// Unproved dynamic divisors and volatile predicates are not
+		// memoized even though the subquery is capture-free.
+		for _, predicate := range []string{"mod(k,k)=0", "rand()>=0"} {
+			coord, codes, err, probe = runStatement(prefix+"when not matched and exists (select 1 from cf_scalar where "+predicate+")"+insert, "STRICT_TRANS_TABLES", true)
+			require.NoError(t, err)
+			require.Empty(t, codes)
+			require.Len(t, coord.rows, 4)
+			require.Equal(t, 4, probe.opens, predicate)
+			require.Equal(t, 4, probe.closes, predicate)
+		}
+		// MATCHED is not demanded by these four unmatched rows.
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists "+subquery+" then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+	})
+	t.Run("guarded_when_shared_statement_cte", func(t *testing.T) {
+		// Exact reviewer shape: a RAND CTE read by a matched guarded EXISTS.
+		exact := "with flags as (select rand() as v) merge into gold_orders t using dim_orders s on t.id=s.id " +
+			"when matched and exists(select 1 from flags where v<0.5) then update set d=s.d"
+		exactCoord, exactCodes, exactErr, _ := runStatement(exact, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, exactErr)
+		require.Empty(t, exactCodes)
+		require.NotEmpty(t, exactCoord.rows)
+		// Both WHEN clauses refer to the exact same volatile statement CTE.
+		// The complementary conditions are exhaustive for the single
+		// non-NULL RAND value. All four rows must choose the SAME branch;
+		// no repeated evaluation per invocation or between occurrences.
+		const sql = "with flags as (select rand() as v from cf_scalar where k=1) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id " +
+			"when not matched and exists(select 1 from flags where v<0.5) then insert (id,d) values(s.id,cast(10 as decimal(10,2))) " +
+			"when not matched and exists(select 1 from flags where v>=0.5) then insert (id,d) values(s.id,cast(20 as decimal(10,2)))"
+		coord, codes, err, probe := runStatement(sql, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		first := coord.rows[0].d
+		require.Contains(t, []types.Decimal64{1000, 2000}, first)
+		for _, row := range coord.rows {
+			require.Equal(t, first, row.d)
+		}
+		// The main USING relation and both dependent WHEN programs read
+		// the same producer. Both comparisons must agree with the value
+		// originated by the main relation's reader.
+		sharedMain := "with flags as (select rand() as v from cf_scalar where k=1) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d,f.v as v from dim_orders a,dim_orders b,flags f) s on t.id=s.id " +
+			"when not matched and s.v<0.5 and exists(select 1 from flags where v<0.5) then insert(id,d) values(s.id,cast(10 as decimal(10,2))) " +
+			"when not matched and s.v>=0.5 and exists(select 1 from flags where v>=0.5) then insert(id,d) values(s.id,cast(20 as decimal(10,2)))"
+		coord, codes, err, probe = runStatement(sharedMain, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		first = coord.rows[0].d
+		require.Contains(t, []types.Decimal64{1000, 2000}, first)
+		for _, row := range coord.rows {
+			require.Equal(t, first, row.d)
+			require.Equal(t, "insert", row.action)
+		}
+		// The same CTE appears only in a MATCHED WHEN; no row is matched.
+		// The statement must not eagerly open that source.
+		zero := "with flags as (select rand() as v from cf_scalar where k=1) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id " +
+			"when matched and exists(select 1 from flags where v<0.5) then update set d=s.d " +
+			"when not matched then insert (id,d) values(s.id,s.d)"
+		coord, codes, err, probe = runStatement(zero, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+		// A demanded shared producer's error must surface, retire its
+		// caller, and close the opened source exactly once. The existing
+		// account finalizer in runStatement proves no retained charge.
+		cfReadErr = errors.New("forced shared CTE source read failure")
+		defer func() { cfReadErr = nil }()
+		coord, _, err, probe = runStatement(sql, "STRICT_TRANS_TABLES", true)
+		require.ErrorContains(t, err, "forced shared CTE source read failure")
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		require.Zero(t, coord.commits)
+		require.Equal(t, 1, coord.aborts)
+	})
+
 }

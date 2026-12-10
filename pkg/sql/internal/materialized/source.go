@@ -841,6 +841,22 @@ func (s *Source) Finish(err error) {
 	s.tryCleanLocked()
 }
 
+// RewindReader allows a serial, statement-owned dependent cursor to replay
+// retained batches, including spilled records, from position zero. It must
+// not race an active read or a released reader. The source and all bytes
+// remain owned by the statement until its final Close.
+func (s *Source) RewindReader(readerID int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || readerID < 0 || readerID >= len(s.readerReleased) ||
+		s.readerReleased[readerID] || s.spillReadersActive[readerID] {
+		return moerr.NewInternalErrorNoCtx("invalid materialized sink reader rewind")
+	}
+	s.spillReadOffsets[readerID] = 0
+	s.spillReadPositions[readerID] = 0
+	return nil
+}
+
 func (s *Source) ReleaseReader(readerID int) {
 	if s == nil {
 		return
