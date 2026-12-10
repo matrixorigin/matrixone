@@ -53,7 +53,7 @@ type BranchHashmap interface {
 	// GetByEncodedKey retrieves rows using a pre-encoded key such as one obtained
 	// from ForEachShardParallel. Returned rows reference internal storage and must
 	// be treated as read-only.
-	GetByEncodedKey(encodedKey []byte) (GetResult, error)
+	GetByEncodedKey(ctx context.Context, encodedKey []byte) (GetResult, error)
 	// RemoveEncodedKeysMatching removes matching rows for a batch of distinct
 	// encoded keys and reports the number removed for each key. The predicate
 	// runs under the shard lock and must not retain the encoded row.
@@ -70,7 +70,7 @@ type BranchHashmap interface {
 	PopByVectorsStream(ctx context.Context, keyVecs []*vector.Vector, removeAll bool, fn func(idx int, key []byte, row []byte) error) (int, error)
 	// PopByEncodedKey removes rows using a pre-encoded key such as one obtained
 	// from ForEachShardParallel. It mirrors PopByVectors semantics.
-	PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error)
+	PopByEncodedKey(ctx context.Context, encodedKey []byte, removeAll bool) (GetResult, error)
 	// PopByEncodedKeysStream removes rows matching pre-encoded keys. When
 	// removeAll is false each probe removes at most one row. The callback
 	// receives the probe index and a detached copy of the row.
@@ -78,14 +78,14 @@ type BranchHashmap interface {
 	// PopByEncodedKeyValue removes rows matching both the encoded key and encoded
 	// value. When removeAll is true it removes all matching rows, otherwise it
 	// removes a single row. It returns the number of rows removed.
-	PopByEncodedKeyValue(encodedKey []byte, encodedValue []byte, removeAll bool) (int, error)
+	PopByEncodedKeyValue(ctx context.Context, encodedKey []byte, encodedValue []byte, removeAll bool) (int, error)
 	// PopByEncodedFullValue PopByEncodedFullValues removes rows by reconstructing the key from a full
 	// encoded row payload. The full row must match the value encoding used by
 	// PutByVectors. It mirrors PopByEncodedKey semantics.
-	PopByEncodedFullValue(encodedValue []byte, removeAll bool) (GetResult, error)
+	PopByEncodedFullValue(ctx context.Context, encodedValue []byte, removeAll bool) (GetResult, error)
 	// PopByEncodedFullValueExact removes rows by matching the full encoded row
 	// payload, including the value bytes. It mirrors PopByEncodedKeyValue semantics.
-	PopByEncodedFullValueExact(encodedValue []byte, removeAll bool) (int, error)
+	PopByEncodedFullValueExact(ctx context.Context, encodedValue []byte, removeAll bool) (int, error)
 	// ForEachShardParallel provides exclusive access to each shard. The callback
 	// receives a cursor offering read-only iteration plus mutation helpers that
 	// avoid blocking other shards. parallelism <= 0 selects the default value:
@@ -135,13 +135,13 @@ type ShardCursor interface {
 	RemoveEncodedKeysMatching(ctx context.Context, keys [][]byte, match func(int, []byte) (bool, error)) ([]int, error)
 	// GetByEncodedKey retrieves rows using a pre-encoded key while the caller
 	// still owns the iteration lock.
-	GetByEncodedKey(encodedKey []byte) (GetResult, error)
+	GetByEncodedKey(ctx context.Context, encodedKey []byte) (GetResult, error)
 	// PopByEncodedKey removes entries from the shard while the caller still owns
 	// the iteration lock, ensuring In-shard mutations stay non-blocking.
-	PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error)
+	PopByEncodedKey(ctx context.Context, encodedKey []byte, removeAll bool) (GetResult, error)
 	// PopByEncodedKeyValue removes entries matching both key and value while the
 	// caller still owns the iteration lock.
-	PopByEncodedKeyValue(encodedKey []byte, encodedValue []byte, removeAll bool) (int, error)
+	PopByEncodedKeyValue(ctx context.Context, encodedKey []byte, encodedValue []byte, removeAll bool) (int, error)
 }
 
 // GetResult bundles the original rows associated with a probed key.
@@ -218,14 +218,14 @@ type branchHashmap struct {
 // BranchHashmapOption configures a branchHashmap instance.
 type BranchHashmapOption func(*branchHashmap)
 
-// BranchHashmapMetadataBudget accounts for Go-heap indexes alongside row buffers.
+// BranchHashmapMetadataBudget accounts for resident indexes and staged row copies.
 type BranchHashmapMetadataBudget interface {
 	Acquire(int64) (int64, bool)
 	Release(int64) int64
 }
 
-// WithBranchHashmapMetadataBudget charges resident index growth to the supplied
-// budget. Rows whose index or payload allocation is denied are written to spill.
+// WithBranchHashmapMetadataBudget charges index growth and temporary row copies to
+// the supplied budget. Rows that cannot be admitted are written to spill.
 func WithBranchHashmapMetadataBudget(budget BranchHashmapMetadataBudget) BranchHashmapOption {
 	return func(bh *branchHashmap) {
 		bh.metadataBudget = budget
@@ -379,41 +379,129 @@ func (bh *branchHashmap) PutByVectors(vecs []*vector.Vector, keyCols []int) erro
 	defer bh.putPacker(keyPacker)
 	defer bh.putPacker(valuePacker)
 
-	batchSize := putBatchSize
-	if batchSize > rowCount {
-		batchSize = rowCount
+	staged := preparedRows{hashmap: bh, shardEntries: make([][]int, bh.shardCount)}
+	if bh.metadataBudget == nil {
+		staged.rows = bh.getPreparedEntryBatch(min(putBatchSize, rowCount))
 	}
-	shardEntries := make([][]int, bh.shardCount)
-	for batchStart := 0; batchStart < rowCount; batchStart += batchSize {
-		batchEnd := batchStart + batchSize
-		if batchEnd > rowCount {
-			batchEnd = rowCount
-		}
-		chunk := bh.getPreparedEntryBatch(batchEnd - batchStart)
-		for idx := batchStart; idx < batchEnd; idx++ {
-			keyPacker.Reset()
-			if err := encodeRow(keyPacker, vecs, keyCols, idx); err != nil {
-				bh.putPreparedEntryBatch(chunk)
+	defer staged.reset()
+	for idx := 0; idx < rowCount; idx++ {
+		if len(staged.rows) == putBatchSize {
+			if err := staged.flush(); err != nil {
 				return err
 			}
-			valuePacker.Reset()
-			if err := encodeRow(valuePacker, vecs, valueCols, idx); err != nil {
-				bh.putPreparedEntryBatch(chunk)
-				return err
-			}
-			chunk = append(chunk, preparedEntry{
-				key:   keyPacker.Bytes(),
-				value: valuePacker.Bytes(),
-			})
 		}
-		if err := bh.flushPreparedEntries(shardEntries, chunk); err != nil {
-			bh.putPreparedEntryBatch(chunk)
+		keyPacker.Reset()
+		if err := encodeRow(keyPacker, vecs, keyCols, idx); err != nil {
 			return err
 		}
-		bh.putPreparedEntryBatch(chunk)
+		valuePacker.Reset()
+		if err := encodeRow(valuePacker, vecs, valueCols, idx); err != nil {
+			return err
+		}
+		if err := staged.add(keyPacker.GetBuf(), valuePacker.GetBuf(), true); err != nil {
+			return err
+		}
+	}
+	return staged.flush()
+}
+
+type preparedRows struct {
+	hashmap       *branchHashmap
+	shardEntries  [][]int
+	rows          []preparedEntry
+	payloadBytes  int
+	usedBytes     int64
+	reservedBytes int64
+}
+
+var preparedEntryBytes = int64(reflect.TypeFor[preparedEntry]().Size())
+
+func (p *preparedRows) add(key, value []byte, copyValue bool) error {
+	copyBytes := len(key)
+	if copyValue {
+		copyBytes += len(value)
+	}
+	if p.hashmap.metadataBudget != nil {
+		reserved := p.reserve(copyBytes)
+		if !reserved && len(p.rows) != 0 {
+			if err := p.flush(); err != nil {
+				return err
+			}
+			reserved = p.reserve(copyBytes)
+		}
+		if !reserved {
+			// The spill write consumes the borrowed buffers synchronously.
+			return p.hashmap.spillPreparedEntries([]preparedEntry{{key: key, value: value}})
+		}
+	} else if p.rows == nil {
+		p.rows = p.hashmap.getPreparedEntryBatch(0)
 	}
 
+	copied := make([]byte, copyBytes)
+	copy(copied, key)
+	if copyValue {
+		copy(copied[len(key):], value)
+		value = copied[len(key):]
+	}
+	p.rows = append(p.rows, preparedEntry{key: copied[:len(key):len(key)], value: value})
+	p.payloadBytes += len(key) + len(value)
 	return nil
+}
+
+func (p *preparedRows) reserve(copyBytes int) bool {
+	budget := p.hashmap.metadataBudget
+	required := p.usedBytes + int64(copyBytes)
+	newCapacity := cap(p.rows)
+	if len(p.rows) == cap(p.rows) {
+		newCapacity = max(1, 2*cap(p.rows))
+		// The old and new descriptor arrays coexist while growing.
+		required += int64(newCapacity) * preparedEntryBytes
+	}
+	if missing := required - p.reservedBytes; missing > 0 {
+		// Reserve in chunks to avoid contending on the budget for each small key.
+		grant := max(missing, 64*mpool.KB)
+		if _, ok := budget.Acquire(grant); !ok {
+			if grant == missing {
+				return false
+			}
+			grant = missing
+			if _, ok := budget.Acquire(grant); !ok {
+				return false
+			}
+		}
+		p.reservedBytes += grant
+	}
+	if newCapacity > cap(p.rows) {
+		rows := make([]preparedEntry, len(p.rows), newCapacity)
+		copy(rows, p.rows)
+		required -= int64(cap(p.rows)) * preparedEntryBytes
+		p.rows = rows
+	}
+	p.usedBytes = required
+	return true
+}
+
+func (p *preparedRows) flush() error {
+	if len(p.rows) == 0 {
+		return nil
+	}
+	if unused := p.reservedBytes - p.usedBytes; unused > 0 {
+		p.hashmap.metadataBudget.Release(unused)
+		p.reservedBytes -= unused
+	}
+	defer p.reset()
+	return p.hashmap.flushPreparedEntries(p.shardEntries, p.rows)
+}
+
+func (p *preparedRows) reset() {
+	if p.hashmap.metadataBudget == nil && p.rows != nil {
+		p.hashmap.putPreparedEntryBatch(p.rows)
+	}
+	p.rows = nil
+	if p.reservedBytes > 0 {
+		p.hashmap.metadataBudget.Release(p.reservedBytes)
+	}
+	p.payloadBytes, p.usedBytes, p.reservedBytes = 0, 0, 0
 }
 
 func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []preparedEntry) error {
@@ -557,7 +645,7 @@ func (bh *branchHashmap) GetByVectorsWithContext(ctx context.Context, keyVecs []
 	return bh.lookupByVectors(ctx, keyVecs, nil)
 }
 
-func (bh *branchHashmap) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
+func (bh *branchHashmap) GetByEncodedKey(ctx context.Context, encodedKey []byte) (GetResult, error) {
 	var result GetResult
 
 	bh.metaMu.RLock()
@@ -578,7 +666,7 @@ func (bh *branchHashmap) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
 
 	hash := hashKey(encodedKey)
 	shard := bh.shards[int(hash%uint64(shardCount))]
-	rows, err := shard.getRows(hash, encodedKey)
+	rows, err := shard.getRows(ctx, hash, encodedKey)
 	if err != nil {
 		return result, err
 	}
@@ -947,7 +1035,7 @@ func (bh *branchHashmap) lookupByVectors(ctx context.Context, keyVecs []*vector.
 	}
 	return results, nil
 }
-func (bh *branchHashmap) PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error) {
+func (bh *branchHashmap) PopByEncodedKey(ctx context.Context, encodedKey []byte, removeAll bool) (GetResult, error) {
 	var result GetResult
 
 	bh.metaMu.RLock()
@@ -968,7 +1056,7 @@ func (bh *branchHashmap) PopByEncodedKey(encodedKey []byte, removeAll bool) (Get
 
 	hash := hashKey(encodedKey)
 	shard := bh.shards[int(hash%uint64(shardCount))]
-	rows, err := shard.popRows(hash, encodedKey, removeAll)
+	rows, err := shard.popRows(ctx, hash, encodedKey, removeAll)
 	if err != nil {
 		return result, err
 	}
@@ -977,7 +1065,7 @@ func (bh *branchHashmap) PopByEncodedKey(encodedKey []byte, removeAll bool) (Get
 	return result, nil
 }
 
-func (bh *branchHashmap) PopByEncodedKeyValue(encodedKey []byte, encodedValue []byte, removeAll bool) (int, error) {
+func (bh *branchHashmap) PopByEncodedKeyValue(ctx context.Context, encodedKey []byte, encodedValue []byte, removeAll bool) (int, error) {
 	bh.metaMu.RLock()
 	if bh.closed {
 		bh.metaMu.RUnlock()
@@ -996,10 +1084,10 @@ func (bh *branchHashmap) PopByEncodedKeyValue(encodedKey []byte, encodedValue []
 
 	hash := hashKey(encodedKey)
 	shard := bh.shards[int(hash%uint64(shardCount))]
-	return shard.popRowsByValue(hash, encodedKey, encodedValue, removeAll)
+	return shard.popRowsByValue(ctx, hash, encodedKey, encodedValue, removeAll)
 }
 
-func (bh *branchHashmap) PopByEncodedFullValue(encodedValue []byte, removeAll bool) (GetResult, error) {
+func (bh *branchHashmap) PopByEncodedFullValue(ctx context.Context, encodedValue []byte, removeAll bool) (GetResult, error) {
 	var result GetResult
 
 	if bh.ItemCount() == 0 {
@@ -1043,10 +1131,10 @@ func (bh *branchHashmap) PopByEncodedFullValue(encodedValue []byte, removeAll bo
 		}
 	}
 	encodedKey := packer.Bytes()
-	return bh.PopByEncodedKey(encodedKey, removeAll)
+	return bh.PopByEncodedKey(ctx, encodedKey, removeAll)
 }
 
-func (bh *branchHashmap) PopByEncodedFullValueExact(encodedValue []byte, removeAll bool) (int, error) {
+func (bh *branchHashmap) PopByEncodedFullValueExact(ctx context.Context, encodedValue []byte, removeAll bool) (int, error) {
 	if bh.ItemCount() == 0 {
 		return 0, nil
 	}
@@ -1088,7 +1176,7 @@ func (bh *branchHashmap) PopByEncodedFullValueExact(encodedValue []byte, removeA
 		}
 	}
 	encodedKey := packer.Bytes()
-	return bh.PopByEncodedKeyValue(encodedKey, encodedValue, removeAll)
+	return bh.PopByEncodedKeyValue(ctx, encodedKey, encodedValue, removeAll)
 }
 func (bh *branchHashmap) ForEachShardParallel(fn func(cursor ShardCursor) error, parallelism int) error {
 	if fn == nil {
@@ -1241,29 +1329,19 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 
 	batchBytes := projectBatchBytes / max(1, shardCount)
 	err = bh.forEachShardParallel(func(shard *hashShard) error {
-		shardEntries := make([][]int, target.shardCount)
+		staged := preparedRows{hashmap: target, shardEntries: make([][]int, target.shardCount)}
+		defer staged.reset()
 		keyPacker := target.getPacker()
-		chunk := target.getPreparedEntryBatch(0)
-		var chunkBytes int
+		defer target.putPacker(keyPacker)
 		flushChunk := func() error {
-			if len(chunk) == 0 {
+			if len(staged.rows) == 0 {
 				return nil
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := target.flushPreparedEntries(shardEntries, chunk); err != nil {
-				return err
-			}
-			target.putPreparedEntryBatch(chunk)
-			chunk = target.getPreparedEntryBatch(0)
-			chunkBytes = 0
-			return nil
+			return staged.flush()
 		}
-		defer func() {
-			target.putPacker(keyPacker)
-			target.putPreparedEntryBatch(chunk)
-		}()
 
 		copyRow := consume || shard.spill != nil
 		err := shard.iterateUnsafe(ctx, func(_, row []byte) error {
@@ -1283,19 +1361,14 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 					return err
 				}
 			}
-			rowBytes := len(keyPacker.Bytes()) + len(row)
-			if len(chunk) >= putBatchSize || len(chunk) > 0 && chunkBytes+rowBytes > batchBytes {
+			key := keyPacker.GetBuf()
+			rowBytes := len(key) + len(row)
+			if len(staged.rows) >= putBatchSize || len(staged.rows) > 0 && staged.payloadBytes+rowBytes > batchBytes {
 				if err := flushChunk(); err != nil {
 					return err
 				}
 			}
-			valueBytes := row
-			if copyRow {
-				valueBytes = bytes.Clone(row)
-			}
-			chunk = append(chunk, preparedEntry{key: bytes.Clone(keyPacker.Bytes()), value: valueBytes})
-			chunkBytes += rowBytes
-			return nil
+			return staged.add(key, row, copyRow)
 		}, consume)
 		if err != nil {
 			return err
@@ -1474,12 +1547,12 @@ func (sc *shardCursor) RemoveEncodedKeysMatching(
 	})
 }
 
-func (sc *shardCursor) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
+func (sc *shardCursor) GetByEncodedKey(ctx context.Context, encodedKey []byte) (GetResult, error) {
 	var result GetResult
 	if sc == nil || sc.shard == nil {
 		return result, nil
 	}
-	rows, err := sc.shard.getRowsDuringIteration(hashKey(encodedKey), encodedKey)
+	rows, err := sc.shard.getRowsDuringIteration(ctx, hashKey(encodedKey), encodedKey)
 	if err != nil {
 		return result, err
 	}
@@ -1488,12 +1561,12 @@ func (sc *shardCursor) GetByEncodedKey(encodedKey []byte) (GetResult, error) {
 	return result, nil
 }
 
-func (sc *shardCursor) PopByEncodedKey(encodedKey []byte, removeAll bool) (GetResult, error) {
+func (sc *shardCursor) PopByEncodedKey(ctx context.Context, encodedKey []byte, removeAll bool) (GetResult, error) {
 	var result GetResult
 	if sc == nil || sc.shard == nil {
 		return result, nil
 	}
-	rows, err := sc.shard.popRowsDuringIteration(hashKey(encodedKey), encodedKey, removeAll)
+	rows, err := sc.shard.popRowsDuringIteration(ctx, hashKey(encodedKey), encodedKey, removeAll)
 	if err != nil {
 		return result, err
 	}
@@ -1502,11 +1575,11 @@ func (sc *shardCursor) PopByEncodedKey(encodedKey []byte, removeAll bool) (GetRe
 	return result, nil
 }
 
-func (sc *shardCursor) PopByEncodedKeyValue(encodedKey []byte, encodedValue []byte, removeAll bool) (int, error) {
+func (sc *shardCursor) PopByEncodedKeyValue(ctx context.Context, encodedKey []byte, encodedValue []byte, removeAll bool) (int, error) {
 	if sc == nil || sc.shard == nil {
 		return 0, nil
 	}
-	return sc.shard.popRowsByValueDuringIteration(hashKey(encodedKey), encodedKey, encodedValue, removeAll)
+	return sc.shard.popRowsByValueDuringIteration(ctx, hashKey(encodedKey), encodedKey, encodedValue, removeAll)
 }
 func (bh *branchHashmap) DecodeRow(data []byte) (types.Tuple, []types.Type, error) {
 	t, err := types.Unpack(data)
@@ -1649,109 +1722,104 @@ func (hs *hashShard) appendSpilledEntriesLocked(rows []spillEntry) error {
 	}
 	return nil
 }
-func (hs *hashShard) getRows(hash uint64, key []byte) ([][]byte, error) {
+func (hs *hashShard) getRows(ctx context.Context, hash uint64, key []byte) ([][]byte, error) {
 	hs.lock()
 	defer hs.unlock()
-	rows, _, _ := hs.mem.collect(hash, key, nil, false, true)
-	if hs.spill == nil {
-		return rows, nil
-	}
-	if err := hs.spill.collect(hs.spill.bucketID(hash), hash, key, &rows, nil, true, scanReasonGet); err != nil {
-		return nil, err
-	}
-	return rows, nil
+	return hs.getRowsUnsafe(ctx, hash, key)
 }
-func (hs *hashShard) getRowsDuringIteration(hash uint64, key []byte) ([][]byte, error) {
+
+func (hs *hashShard) getRowsDuringIteration(ctx context.Context, hash uint64, key []byte) ([][]byte, error) {
 	if !hs.iterating {
 		return nil, moerr.NewInternalErrorNoCtx("shard iteration context required")
 	}
-	rows, _, _ := hs.mem.collect(hash, key, nil, false, true)
-	if hs.spill == nil {
-		return rows, nil
-	}
-	if err := hs.spill.collect(hs.spill.bucketID(hash), hash, key, &rows, nil, true, scanReasonGet); err != nil {
+	return hs.getRowsUnsafe(ctx, hash, key)
+}
+
+func (hs *hashShard) getRowsUnsafe(ctx context.Context, hash uint64, key []byte) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return rows, nil
-}
-func (hs *hashShard) popRows(hash uint64, key []byte, removeAll bool) ([][]byte, error) {
-	hs.lock()
-	defer hs.unlock()
-	return hs.popRowsUnsafe(hash, key, removeAll)
-}
-
-func (hs *hashShard) popRowsByValue(hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
-	hs.lock()
-	defer hs.unlock()
-	return hs.popRowsByValueUnsafe(hash, key, value, removeAll)
-}
-
-func (hs *hashShard) popRowsDuringIteration(hash uint64, key []byte, removeAll bool) ([][]byte, error) {
-	if !hs.iterating {
-		return nil, moerr.NewInternalErrorNoCtx("shard iteration context required")
-	}
-	return hs.popRowsUnsafe(hash, key, removeAll)
-}
-
-func (hs *hashShard) popRowsByValueDuringIteration(hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
-	if !hs.iterating {
-		return 0, moerr.NewInternalErrorNoCtx("shard iteration context required")
-	}
-	return hs.popRowsByValueUnsafe(hash, key, value, removeAll)
-}
-
-func (hs *hashShard) popRowsUnsafe(hash uint64, key []byte, removeAll bool) ([][]byte, error) {
-	plan := newRemovalPlan(removeAll)
-	rows, removedBytes, removedCount := hs.mem.collect(hash, key, plan, true, true)
-	if removedBytes > 0 {
-		hs.memInUse -= removedBytes
-	}
-	if hs.spill == nil {
-		if removedCount > 0 {
-			atomic.AddInt64(&hs.items, -int64(removedCount))
-		}
-		return rows, nil
-	}
-	if plan != nil && plan.hasRemaining() {
-		if err := hs.spill.collect(hs.spill.bucketID(hash), hash, key, &rows, plan, true, scanReasonPop); err != nil {
+	rows, _, _ := hs.mem.collect(hash, key, nil, false, true)
+	if hs.spill != nil {
+		if err := hs.spill.collect(ctx, hs.spill.bucketID(hash), hash, key, &rows, nil, true, scanReasonGet); err != nil {
 			return nil, err
 		}
 	}
-	if removed := len(rows); removed > 0 {
-		atomic.AddInt64(&hs.items, -int64(removed))
+	return rows, nil
+}
+
+func (hs *hashShard) popRows(ctx context.Context, hash uint64, key []byte, removeAll bool) ([][]byte, error) {
+	hs.lock()
+	defer hs.unlock()
+	return hs.popRowsUnsafe(ctx, hash, key, removeAll)
+}
+
+func (hs *hashShard) popRowsByValue(ctx context.Context, hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
+	hs.lock()
+	defer hs.unlock()
+	return hs.popRowsByValueUnsafe(ctx, hash, key, value, removeAll)
+}
+
+func (hs *hashShard) popRowsDuringIteration(ctx context.Context, hash uint64, key []byte, removeAll bool) ([][]byte, error) {
+	if !hs.iterating {
+		return nil, moerr.NewInternalErrorNoCtx("shard iteration context required")
+	}
+	return hs.popRowsUnsafe(ctx, hash, key, removeAll)
+}
+
+func (hs *hashShard) popRowsByValueDuringIteration(ctx context.Context, hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
+	if !hs.iterating {
+		return 0, moerr.NewInternalErrorNoCtx("shard iteration context required")
+	}
+	return hs.popRowsByValueUnsafe(ctx, hash, key, value, removeAll)
+}
+
+func (hs *hashShard) popRowsUnsafe(ctx context.Context, hash uint64, key []byte, removeAll bool) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	plan := newRemovalPlan(removeAll)
+	rows, removedBytes, _ := hs.mem.collect(hash, key, plan, true, true)
+	hs.memInUse -= removedBytes
+	var err error
+	if hs.spill != nil && plan.hasRemaining() {
+		err = hs.spill.collect(ctx, hs.spill.bucketID(hash), hash, key, &rows, plan, true, scanReasonPop)
+	}
+	if plan.removed > 0 {
+		atomic.AddInt64(&hs.items, -int64(plan.removed))
+	}
+	if err != nil {
+		return nil, err
 	}
 	return rows, nil
 }
 
-func (hs *hashShard) popRowsByValueUnsafe(hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
+func (hs *hashShard) popRowsByValueUnsafe(ctx context.Context, hash uint64, key []byte, value []byte, removeAll bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	matchValue := value
 	if removeAll && len(value) > 0 {
 		matchValue = make([]byte, len(value))
 		copy(matchValue, value)
 	}
 	plan := newValueRemovalPlan(removeAll, matchValue)
-	_, removedBytes, removedCount := hs.mem.collect(hash, key, plan, false, false)
-	if removedBytes > 0 {
-		hs.memInUse -= removedBytes
+	_, removedBytes, _ := hs.mem.collect(hash, key, plan, false, false)
+	hs.memInUse -= removedBytes
+	var err error
+	if hs.spill != nil && plan.hasRemaining() {
+		var unused [][]byte
+		err = hs.spill.collect(ctx, hs.spill.bucketID(hash), hash, key, &unused, plan, false, scanReasonPopValue)
 	}
-	if hs.spill == nil {
-		if removedCount > 0 {
-			atomic.AddInt64(&hs.items, -int64(removedCount))
-		}
-		return removedCount, nil
+	if plan.removed > 0 {
+		atomic.AddInt64(&hs.items, -int64(plan.removed))
 	}
-	var unused [][]byte
-	if plan != nil && plan.hasRemaining() {
-		if err := hs.spill.collect(hs.spill.bucketID(hash), hash, key, &unused, plan, false, scanReasonPopValue); err != nil {
-			return 0, err
-		}
+	if err != nil {
+		return 0, err
 	}
-	removed := plan.removed
-	if removed > 0 {
-		atomic.AddInt64(&hs.items, -int64(removed))
-	}
-	return removed, nil
+	return plan.removed, nil
 }
+
 func (hs *hashShard) spillLocked(required uint64) (evicted, reclaimed uint64, err error) {
 	if required == 0 {
 		return
@@ -3137,14 +3205,14 @@ func (ss *spillStore) forEachEntry(ctx context.Context, bucketID uint32, scan *s
 	})
 }
 
-func (ss *spillStore) collect(bucketID uint32, hash uint64, key []byte, dst *[][]byte, plan *removalPlan, collectValues bool, reason scanReason) error {
+func (ss *spillStore) collect(ctx context.Context, bucketID uint32, hash uint64, key []byte, dst *[][]byte, plan *removalPlan, collectValues bool, reason scanReason) error {
 	bucket := &ss.buckets[bucketID]
 	if bucket.rowCount == 0 {
 		return nil
 	}
 	ss.stats.recordProbe(reason, 1, 1)
 	var scan spillScanBuffer
-	return ss.scanBucket(context.Background(), bucketID, reason, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+	return ss.scanBucket(ctx, bucketID, reason, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
 		if entryHash != hash || !bytes.Equal(entryKey, key) {
 			return false, nil
 		}

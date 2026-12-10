@@ -378,7 +378,7 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 		t.Helper()
 		var rows [][]byte
 		encoded := []byte(key)
-		require.NoError(t, store.collect(bucket, hashKey(encoded), encoded, &rows,
+		require.NoError(t, store.collect(t.Context(), bucket, hashKey(encoded), encoded, &rows,
 			newRemovalPlan(false), true, scanReasonPop))
 		require.Equal(t, [][]byte{[]byte(value)}, rows)
 	}
@@ -590,7 +590,7 @@ func TestBranchHashmapDecimal256DecodedReencodePaths(t *testing.T) {
 		require.True(t, results[0].Exists)
 		require.Len(t, results[0].Rows, 1)
 
-		removed, err := bh.PopByEncodedFullValue(results[0].Rows[0], true)
+		removed, err := bh.PopByEncodedFullValue(t.Context(), results[0].Rows[0], true)
 		require.NoError(t, err)
 		require.True(t, removed.Exists)
 		require.Len(t, removed.Rows, 1)
@@ -621,7 +621,7 @@ func TestBranchHashmapDecimal256DecodedReencodePaths(t *testing.T) {
 		require.Len(t, results[0].Rows, 2)
 
 		valueCopy := append([]byte(nil), results[0].Rows[0]...)
-		removed, err := bh.PopByEncodedFullValueExact(valueCopy, false)
+		removed, err := bh.PopByEncodedFullValueExact(t.Context(), valueCopy, false)
 		require.NoError(t, err)
 		require.Equal(t, 1, removed)
 
@@ -661,7 +661,7 @@ func TestBranchHashmapPopByEncodedFullValues(t *testing.T) {
 	require.True(t, results[1].Exists)
 	require.Len(t, results[1].Rows, 1)
 
-	removed, err := bh.PopByEncodedFullValue(results[0].Rows[0], true)
+	removed, err := bh.PopByEncodedFullValue(t.Context(), results[0].Rows[0], true)
 	require.NoError(t, err)
 	require.True(t, removed.Exists)
 	require.Len(t, removed.Rows, 2)
@@ -915,7 +915,7 @@ func TestBranchHashmapMigrateCancelsBeforeRemovedSpillRecord(t *testing.T) {
 	require.NotNil(t, shard.spill)
 
 	packer.EncodeStringType([]byte("deleted"))
-	removed, err := bh.PopByEncodedKeyValue(key, packer.Bytes(), false)
+	removed, err := bh.PopByEncodedKeyValue(t.Context(), key, packer.Bytes(), false)
 	require.NoError(t, err)
 	require.Equal(t, 1, removed)
 
@@ -1223,7 +1223,7 @@ func TestBranchHashmapForEachShardPop(t *testing.T) {
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
 		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			keyCopy := append([]byte(nil), key...)
-			res, err := cursor.PopByEncodedKey(keyCopy, true)
+			res, err := cursor.PopByEncodedKey(t.Context(), keyCopy, true)
 			require.NoError(t, err)
 			require.True(t, res.Exists)
 			require.Len(t, res.Rows, 1)
@@ -1264,7 +1264,7 @@ func testBranchHashmapForEachShardParallelPop(t *testing.T, parallelism int) {
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
 		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			keyCopy := append([]byte(nil), key...)
-			res, err := cursor.PopByEncodedKey(keyCopy, true)
+			res, err := cursor.PopByEncodedKey(t.Context(), keyCopy, true)
 			require.NoError(t, err)
 			require.True(t, res.Exists)
 			require.Len(t, res.Rows, 1)
@@ -1304,7 +1304,7 @@ func TestBranchHashmapPopByEncodedKeyInMemory(t *testing.T) {
 	encodedKey, ok := encodedKeys[1]
 	require.True(t, ok, "expected encoded key for value 1 from ForEach")
 
-	popOnce, err := bh.PopByEncodedKey(encodedKey, false)
+	popOnce, err := bh.PopByEncodedKey(t.Context(), encodedKey, false)
 	require.NoError(t, err)
 	require.True(t, popOnce.Exists)
 	require.Len(t, popOnce.Rows, 1)
@@ -1324,7 +1324,7 @@ func TestBranchHashmapPopByEncodedKeyInMemory(t *testing.T) {
 	require.True(t, remaining[0].Exists)
 	require.Len(t, remaining[0].Rows, 1)
 
-	popRest, err := bh.PopByEncodedKey(encodedKey, true)
+	popRest, err := bh.PopByEncodedKey(t.Context(), encodedKey, true)
 	require.NoError(t, err)
 	require.True(t, popRest.Exists)
 	require.Len(t, popRest.Rows, 1)
@@ -1363,7 +1363,7 @@ func TestBranchHashmapGetByEncodedKey(t *testing.T) {
 	encodedKey, ok := encodedKeys[1]
 	require.True(t, ok)
 
-	got, err := bh.GetByEncodedKey(encodedKey)
+	got, err := bh.GetByEncodedKey(t.Context(), encodedKey)
 	require.NoError(t, err)
 	require.True(t, got.Exists)
 	require.Len(t, got.Rows, 2)
@@ -1425,7 +1425,7 @@ func TestBranchHashmapPopByEncodedKeyValue(t *testing.T) {
 	require.NotEmpty(t, keyCopy)
 	require.NotEmpty(t, valueCopy)
 
-	removed, err := bh.PopByEncodedKeyValue(keyCopy, valueCopy, false)
+	removed, err := bh.PopByEncodedKeyValue(t.Context(), keyCopy, valueCopy, false)
 	require.NoError(t, err)
 	require.Equal(t, 1, removed)
 
@@ -1796,12 +1796,12 @@ func TestBranchHashmapCursorGetAndPopByEncodedValueDuringIteration(t *testing.T)
 			keyCopy := append([]byte(nil), key...)
 			rowCopy := append([]byte(nil), row...)
 
-			got, err := cursor.GetByEncodedKey(keyCopy)
+			got, err := cursor.GetByEncodedKey(t.Context(), keyCopy)
 			require.NoError(t, err)
 			require.True(t, got.Exists)
 			require.Len(t, got.Rows, 2)
 
-			removed, err := cursor.PopByEncodedKeyValue(keyCopy, rowCopy, false)
+			removed, err := cursor.PopByEncodedKeyValue(t.Context(), keyCopy, rowCopy, false)
 			require.NoError(t, err)
 			require.Equal(t, 1, removed)
 			popped = true
@@ -1823,12 +1823,12 @@ func TestBranchHashmapCursorNilMethods(t *testing.T) {
 	var cursor *shardCursor
 	require.Equal(t, -1, cursor.ShardID())
 
-	got, err := cursor.GetByEncodedKey([]byte("k"))
+	got, err := cursor.GetByEncodedKey(t.Context(), []byte("k"))
 	require.NoError(t, err)
 	require.False(t, got.Exists)
 	require.Empty(t, got.Rows)
 
-	removed, err := cursor.PopByEncodedKeyValue([]byte("k"), []byte("v"), true)
+	removed, err := cursor.PopByEncodedKeyValue(t.Context(), []byte("k"), []byte("v"), true)
 	require.NoError(t, err)
 	require.Equal(t, 0, removed)
 }
@@ -1871,7 +1871,7 @@ func TestBranchHashmapPopByEncodedFullValueExact(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, valueCopy)
 
-	removed, err := bh.PopByEncodedFullValueExact(valueCopy, false)
+	removed, err := bh.PopByEncodedFullValueExact(t.Context(), valueCopy, false)
 	require.NoError(t, err)
 	require.Equal(t, 1, removed)
 
@@ -1920,7 +1920,7 @@ func TestBranchHashmapPopByEncodedKeySpilled(t *testing.T) {
 	encodedKey, ok := encodedKeys[1]
 	require.True(t, ok)
 
-	popPartial, err := bhIface.PopByEncodedKey(encodedKey, false)
+	popPartial, err := bhIface.PopByEncodedKey(t.Context(), encodedKey, false)
 	require.NoError(t, err)
 	require.True(t, popPartial.Exists)
 	require.Len(t, popPartial.Rows, 1)
@@ -1933,7 +1933,7 @@ func TestBranchHashmapPopByEncodedKeySpilled(t *testing.T) {
 	require.True(t, afterPartial[0].Exists)
 	require.Len(t, afterPartial[0].Rows, 9)
 
-	popRemaining, err := bhIface.PopByEncodedKey(encodedKey, true)
+	popRemaining, err := bhIface.PopByEncodedKey(t.Context(), encodedKey, true)
 	require.NoError(t, err)
 	require.True(t, popRemaining.Exists)
 	require.Len(t, popRemaining.Rows, 9)
@@ -2098,6 +2098,80 @@ func TestMemStoreReusesIndexAfterEviction(t *testing.T) {
 	require.Zero(t, ms.tombstones)
 	require.Equal(t, inserted, ms.index[limit+evicted])
 	require.True(t, ms.entries[evicted].inUse)
+}
+
+type stagingBudgetObserver struct {
+	*limitedAllocator
+	request        uint64
+	reservedBefore int64
+}
+
+func (a *stagingBudgetObserver) Allocate(size uint64, hints malloc.Hints) ([]byte, malloc.Deallocator, error) {
+	if a.request == 0 {
+		a.request = size
+		available, _ := a.Acquire(0)
+		a.reservedBefore = int64(a.limit) - available
+	}
+	return a.limitedAllocator.Allocate(size, hints)
+}
+
+func TestBranchHashmapChargesStagedRowCopies(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	const limit = 4 * mpool.MB
+	allocator := &stagingBudgetObserver{limitedAllocator: newLimitedAllocator(limit)}
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(allocator),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+	wide := strings.Repeat("k", 128*mpool.KB)
+	keys := buildStringVector(t, mp, []string{wide + "1", wide + "2"})
+	defer keys.Free(mp)
+
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{keys}, []int{0}))
+	// The final payload allocation runs while the staging copies are live.
+	require.GreaterOrEqual(t, allocator.request, uint64(4*len(wide)))
+	require.GreaterOrEqual(t, allocator.reservedBefore, int64(allocator.request))
+	got, err := bh.GetByVectors([]*vector.Vector{keys})
+	require.NoError(t, err)
+	for _, result := range got {
+		require.True(t, result.Exists)
+	}
+	require.NoError(t, bh.Close())
+	available, _ := allocator.Acquire(0)
+	require.EqualValues(t, limit, available)
+}
+
+func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.close()) }()
+	key := []byte("key")
+	hash := hashKey(key)
+	require.NoError(t, store.appendEntries(0, []spillEntry{
+		{hash: hash, key: key, value: []byte("keep")},
+		{hash: hash, key: key, value: []byte("deleted")},
+	}))
+	bucket := &store.buckets[0]
+	bucket.setTombstone(1)
+	// The trailing deleted record must not be read once the first match
+	// cancels the request. Reading it would return EOF.
+	require.NoError(t, os.Truncate(store.file.Name(), bucket.segments[1].offset))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	plan := newRemovalPlan(true)
+	plan.matchRow = func([]byte) bool {
+		cancel()
+		return false
+	}
+	var rows [][]byte
+	err = store.collect(ctx, 0, hash, key, &rows, plan, false, scanReasonPopValue)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestBranchHashmapSpillsWhenResidentMetadataExceedsBudget(t *testing.T) {
