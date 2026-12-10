@@ -161,6 +161,7 @@ func InformationSchemaColumnsUTF8MB4DDL() string {
 	return strings.NewReplacer(
 		"WHEN 1 then 'utf8' else NULL", "WHEN 1 then 'utf8mb4' WHEN 2 then 'utf8mb4' WHEN 3 then 'utf8mb4' else NULL",
 		"WHEN 1 then 'utf8_bin' else NULL", "WHEN 1 then 'utf8mb4_bin' WHEN 2 then 'utf8mb4_bin' WHEN 3 then 'utf8mb4_general_ci' else NULL",
+		"and mc.att_relname!=", "and mc.att_is_hidden = 0 and mc.att_relname!=",
 	).Replace(InformationSchemaColumnsDDL)
 }
 
