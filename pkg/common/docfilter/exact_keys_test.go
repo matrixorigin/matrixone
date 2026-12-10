@@ -103,6 +103,7 @@ func TestExactKeysFloatNullAndCancellation(t *testing.T) {
 	require.True(t, f.Test(types.EncodeFixed(math.Copysign(0, -1))))
 	require.False(t, f.Test(types.EncodeFixed(math.NaN())))
 	require.False(t, f.Test(types.EncodeFixed(float64(99))))
+	require.Equal(t, []uint8{1, 0, 1, 0}, f.TestVector(v, nil), "ordinary float equality still excludes NaN")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	admission := &recordingMemoryAdmission{grant: true}
@@ -158,12 +159,69 @@ func TestExactSerialFloatKeysPreserveStoredIdentity(t *testing.T) {
 				require.Zero(t, testing.AllocsPerRun(10, func() { f.Test(raw) }))
 			}
 			require.False(t, f.Test([]byte{0}), "wrong physical width")
+			probe := vector.NewVec(tc.typ.ToType(), mp)
+			defer probe.Free(mp)
+			for _, bits := range []uint64{tc.bits[0], tc.bits[1], tc.bits[2], tc.bits[3], tc.bits[2]} {
+				if tc.typ == types.T_float32 {
+					err = vector.AppendFixed(probe, math.Float32frombits(uint32(bits)), false, mp)
+				} else {
+					err = vector.AppendFixed(probe, math.Float64frombits(bits), false, mp)
+				}
+				require.NoError(t, err)
+			}
+			probe.SetNull(4) // backing bits match; NULL must still be a miss
+			var constant *vector.Vector
+			if tc.typ == types.T_float32 {
+				constant, err = vector.NewConstFixed(tc.typ.ToType(), math.Float32frombits(uint32(tc.bits[2])), 3, mp)
+			} else {
+				constant, err = vector.NewConstFixed(tc.typ.ToType(), math.Float64frombits(tc.bits[2]), 3, mp)
+			}
+			require.NoError(t, err)
+			defer constant.Free(mp)
+			check := func(v *vector.Vector, want []uint8, isNull func(int) bool) {
+				t.Helper()
+				require.Equal(t, want, f.TestVector(v, nil))
+				calls := 0
+				require.Equal(t, want, f.TestVector(v, func(hit, null bool, row int) {
+					require.Equal(t, calls, row)
+					require.Equal(t, want[row] != 0, hit)
+					require.Equal(t, isNull(row), null)
+					calls++
+				}))
+				require.Equal(t, len(want), calls)
+			}
+			check(probe, []uint8{0, 1, 1, 0, 0}, func(i int) bool { return i == 4 })
+			check(constant, []uint8{1, 1, 1}, func(int) bool { return false })
+			for _, n := range []int{0, 3} {
+				v := vector.NewConstNull(tc.typ.ToType(), n, mp)
+				check(v, make([]uint8, n), func(int) bool { return true })
+				v.Free(mp)
+			}
+
+			raw := vector.NewVec(packedType, mp)
+			defer raw.Free(mp)
+			require.NoError(t, vector.AppendBytes(raw, constant.GetRawBytesAt(0), false, mp))
+			require.NoError(t, vector.AppendBytes(raw, []byte{0}, false, mp))
+			check(raw, []uint8{1, 0}, func(int) bool { return false })
+			short := vector.NewVec(types.T_uint16.ToType(), mp)
+			defer short.Free(mp)
+			require.NoError(t, vector.AppendFixed(short, uint16(0), false, mp))
+			check(short, []uint8{0}, func(int) bool { return false })
 		})
 	}
 }
 
 // Measure the required PRE domain build, not just one tuple decode or a Top-K probe.
 func BenchmarkExactSerialFloatDomain(b *testing.B) {
+	benchmarkExactSerialFloat(b, false)
+}
+
+// Measure a storage PK-filter scan separately from construction of its candidate set.
+func BenchmarkExactSerialFloatTestVector(b *testing.B) {
+	benchmarkExactSerialFloat(b, true)
+}
+
+func benchmarkExactSerialFloat(b *testing.B, scan bool) {
 	for _, typ := range []types.T{types.T_float32, types.T_float64} {
 		b.Run(typ.String(), func(b *testing.B) {
 			ctx := context.Background()
@@ -189,6 +247,26 @@ func BenchmarkExactSerialFloatDomain(b *testing.B) {
 			require.NoError(b, err)
 			defer keys.Release()
 			b.ReportAllocs()
+			if scan {
+				f, err := NewExactSerialFloatKeys(ctx, keys, typ, nil)
+				require.NoError(b, err)
+				defer f.Free()
+				probe := vector.NewVec(typ.ToType(), mp)
+				defer probe.Free(mp)
+				for i := range keycodec.KeyChunkRows {
+					// Interleave hits and misses in a repeatable block of finite keys.
+					value := float64(i) + float64(i%2)/2
+					if typ == types.T_float32 {
+						require.NoError(b, vector.AppendFixed(probe, float32(value), false, mp))
+					} else {
+						require.NoError(b, vector.AppendFixed(probe, value, false, mp))
+					}
+				}
+				for b.Loop() {
+					f.TestVector(probe, nil)
+				}
+				return
+			}
 			for b.Loop() {
 				f, err := NewExactSerialFloatKeys(ctx, keys, typ, nil)
 				if err != nil {

@@ -237,7 +237,7 @@ func newExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 }
 
 func (f *exactKeys) Test(value []byte) bool {
-	if !f.Valid() || f.notJoinable(value) {
+	if !f.Valid() {
 		return false
 	}
 	if f.serialFloatProbe != 0 {
@@ -255,12 +255,23 @@ func (f *exactKeys) Test(value []byte) bool {
 			}
 			bits = types.DecodeFixed[uint64](value)
 		}
-		i := sort.Search(len(f.rows), func(i int) bool { row := f.rows[i]; return row[len(row)-1] >= bits })
-		if i == len(f.rows) {
-			return false
-		}
-		_, found := slices.BinarySearch(f.rows[i], bits)
-		return found
+		return f.containsBits(bits)
+	}
+	return f.containsKey(value)
+}
+
+func (f *exactKeys) containsBits(bits uint64) bool {
+	i := sort.Search(len(f.rows), func(i int) bool { row := f.rows[i]; return row[len(row)-1] >= bits })
+	if i == len(f.rows) {
+		return false
+	}
+	_, found := slices.BinarySearch(f.rows[i], bits)
+	return found
+}
+
+func (f *exactKeys) containsKey(value []byte) bool {
+	if f.notJoinable(value) {
+		return false
 	}
 	i := sort.Search(len(f.rows), func(i int) bool { row := f.rows[i]; return f.compare(f.value(row[len(row)-1]), value) >= 0 })
 	if i == len(f.rows) {
@@ -273,17 +284,57 @@ func (f *exactKeys) Test(value []byte) bool {
 
 func (f *exactKeys) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
 	result := make([]uint8, v.Length())
-	for row := 0; row < v.Length(); row++ {
-		null := v.IsNull(uint64(row))
-		found := !null && f.Test(v.GetRawBytesAt(row))
-		if found {
+	switch {
+	case len(result) == 0:
+		return result
+	case !f.Valid():
+		// Preserve the all-misses result and per-row NULL callbacks.
+	case v.IsConst():
+		if !v.IsConstNull() && f.Test(v.GetRawBytesAt(0)) {
+			result[0] = 1
+		}
+	case f.serialFloatProbe == 0:
+		nulls := v.GetNulls()
+		for row := range result {
+			if !nulls.Contains(uint64(row)) && f.containsKey(v.GetRawBytesAt(row)) {
+				result[row] = 1
+			}
+		}
+	case f.serialFloatProbe == types.T_float32: // typeswitch:partial the constructor admits only FLOAT and DOUBLE.
+		probeSerialBits[uint32](f, v, result)
+	default:
+		probeSerialBits[uint64](f, v, result)
+	}
+	finalizeVecResults(v, result, cb)
+	return result
+}
+
+func probeSerialBits[T uint32 | uint64](f *exactKeys, v *vector.Vector, result []uint8) {
+	nulls := v.GetNulls()
+	width := f.serialFloatProbe.TypeLen()
+	if v.GetType().IsVarlen() {
+		// Raw byte probes can have different widths within one vector.
+		values, area := vector.MustVarlenaRawData(v)
+		for row := range values {
+			if !nulls.Contains(uint64(row)) {
+				raw := values[row].GetByteSlice(area)
+				if len(raw) == width && f.containsBits(uint64(types.DecodeFixed[T](raw))) {
+					result[row] = 1
+				}
+			}
+		}
+		return
+	}
+	// Storage PK vectors have one width for the whole block. Read the bits
+	// directly, without applying SQL float equality or NaN canonicalization.
+	if v.GetType().TypeSize() != width {
+		return
+	}
+	for row, value := range vector.MustFixedColNoTypeCheck[T](v) {
+		if !nulls.Contains(uint64(row)) && f.containsBits(uint64(value)) {
 			result[row] = 1
 		}
-		if cb != nil {
-			cb(found, null, row)
-		}
 	}
-	return result
 }
 
 func (f *exactKeys) Valid() bool { return f != nil && f.refs.Load() > 0 }
