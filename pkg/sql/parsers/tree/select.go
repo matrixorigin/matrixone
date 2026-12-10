@@ -931,6 +931,8 @@ func tableExprHasInto(expr TableExpr) bool {
 		return tableExprHasInto(node.Expr)
 	case *ParenTableExpr:
 		return tableExprHasInto(node.Expr)
+	case *UnpivotTableExpr:
+		return tableExprHasInto(node.Source)
 	case *JoinTableExpr:
 		return tableExprHasInto(node.Left) || tableExprHasInto(node.Right) || joinCondHasInto(node.Cond)
 	case *ApplyTableExpr:
@@ -1114,6 +1116,8 @@ func tableExprHasUserVariableInto(expr TableExpr) bool {
 		return tableExprHasUserVariableInto(node.Expr)
 	case *ParenTableExpr:
 		return tableExprHasUserVariableInto(node.Expr)
+	case *UnpivotTableExpr:
+		return tableExprHasUserVariableInto(node.Source)
 	case *JoinTableExpr:
 		return tableExprHasUserVariableInto(node.Left) ||
 			tableExprHasUserVariableInto(node.Right) ||
@@ -1854,6 +1858,39 @@ func NewAliasedTableExpr(e TableExpr, a string, i IdentifierList) *AliasedTableE
 			Cols:  i,
 		},
 	}
+}
+
+// UnpivotTableExpr exposes the source's remaining columns followed by a
+// column name and its corresponding non-NULL value.
+type UnpivotTableExpr struct {
+	TableExpr
+	Source  TableExpr
+	Value   Identifier
+	Name    Identifier
+	Columns IdentifierList
+	Alias   Identifier
+}
+
+func (node *UnpivotTableExpr) Format(ctx *FmtCtx) {
+	quoted := ctx.quoteIdentifier
+	ctx.quoteIdentifier = true
+	defer func() { ctx.quoteIdentifier = quoted }()
+	switch node.Source.(type) {
+	case *JoinTableExpr, *ApplyTableExpr:
+		ctx.WriteByte('(')
+		parenthesizeRightJoins(node.Source).Format(ctx)
+		ctx.WriteByte(')')
+	default:
+		node.Source.Format(ctx)
+	}
+	ctx.WriteString(" unpivot (")
+	ctx.WriteIdentifier(node.Value)
+	ctx.WriteString(" for ")
+	ctx.WriteIdentifier(node.Name)
+	ctx.WriteString(" in (")
+	node.Columns.Format(ctx)
+	ctx.WriteString(")) as ")
+	ctx.WriteIdentifier(node.Alias)
 }
 
 // the statements as a data source includes the select statement.

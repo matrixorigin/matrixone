@@ -13464,6 +13464,9 @@ func (builder *QueryBuilder) checkRecursiveTable(stmt tree.TableExpr, name strin
 	case *tree.ParenTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name)
 
+	case *tree.UnpivotTableExpr:
+		return builder.checkRecursiveTable(tbl.Source, name)
+
 	case *tree.AliasedTableExpr:
 		return builder.checkRecursiveTable(tbl.Expr, name)
 
@@ -14771,6 +14774,10 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 	case *tree.ParenTableExpr:
 		return builder.buildTable(tbl.Expr, ctx, tableInput)
+
+	case *tree.UnpivotTableExpr:
+		nodeID, err = builder.buildUnpivot(tbl, ctx, tableInput)
+		return
 
 	case *tree.AliasedTableExpr: //allways AliasedTableExpr first
 		derivedSelect := numericProjectionTableSelect(tbl.Expr)

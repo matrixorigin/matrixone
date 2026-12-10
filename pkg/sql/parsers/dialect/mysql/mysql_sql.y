@@ -997,7 +997,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <str> equal_opt column_keyword_opt
 %type <str> as_opt_id name_string
 %type <cstr> ident as_name_opt db_name_ident
-%type <str> table_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
+%type <str> table_alias unpivot_alias explain_sym prepare_sym deallocate_sym stmt_name reset_sym
 %type <unresolvedObjectName> unresolved_object_name table_column_name
 %type <unresolvedObjectName> table_name_unresolved
 %type <comparisionExpr> like_opt
@@ -1200,6 +1200,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // boundary so existing generated lexer constants remain stable.
 %token <str> SERIAL
 %token <str> FLUSH
+%token UNPIVOT
 %type<tableLock> table_lock_elem
 %type<tableLocks> table_lock_list
 %type<tableLockType> table_lock_type
@@ -8671,6 +8672,26 @@ table_factor:
 	{
 		$$ = $2
 	}
+|   table_factor UNPIVOT '(' ident FOR ident IN '(' column_list ')' ')' unpivot_alias
+    {
+        $$ = &tree.UnpivotTableExpr{
+            Source: $1,
+            Value: tree.Identifier($4.Origin()),
+            Name: tree.Identifier($6.Origin()),
+            Columns: $9,
+            Alias: tree.Identifier($12),
+        }
+    }
+
+unpivot_alias:
+    ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($1.Origin())
+    }
+|   AS ident
+    {
+        $$ = yylex.(*Lexer).GetDbOrTblName($2.Origin())
+    }
 
 table_subquery:
     // The scanner returns ID when OFFSET is an implicit alias. A real OFFSET
