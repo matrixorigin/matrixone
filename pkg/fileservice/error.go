@@ -15,10 +15,13 @@
 package fileservice
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -26,7 +29,37 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/minio/minio-go/v7"
 	"github.com/tencentyun/cos-go-sdk-v5"
+	"go.uber.org/zap"
 )
+
+// Storage errors can include signed URLs, request headers or STS responses.
+// Record the operation and recognized cause without formatting provider messages.
+func storageErrorField(name string, err error) zap.Field {
+	if err == nil {
+		return zap.Skip()
+	}
+	var serviceErr oss.ServiceError
+	if errors.As(err, &serviceErr) {
+		return zap.String(name, fmt.Sprintf("OSS HTTP %d, request ID %s", serviceErr.StatusCode, serviceErr.RequestID))
+	}
+	kind := fmt.Sprintf("%T", err)
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		kind = fmt.Sprintf("%s (%T)", requestErr.Op, requestErr.Err)
+	}
+	var networkErr net.Error
+	switch {
+	case errors.Is(err, io.EOF):
+		kind += ": EOF"
+	case errors.Is(err, context.DeadlineExceeded):
+		kind += ": context deadline exceeded"
+	case errors.Is(err, context.Canceled):
+		kind += ": context canceled"
+	case errors.As(err, &networkErr) && networkErr.Timeout():
+		kind += ": network timeout"
+	}
+	return zap.String(name, kind)
+}
 
 // An unsatisfiable GET has no bytes in the requested range. The buffered
 // reader decides whether that means an empty tail or a short fixed entry.
