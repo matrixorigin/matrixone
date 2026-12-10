@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -612,6 +613,7 @@ func (c *connCache) PushWithIdentity(
 	}
 
 	var scWithAuth *serverConnAuth
+	setServerConnCacheReauthenticated(sc, false)
 	if c.authConstructor != nil {
 		scWithAuth = newServerConnAuth(sc, c.authConstructor(authString))
 	} else {
@@ -865,10 +867,12 @@ func (c *connCache) PopContextWithIdentityError(
 					sc.Authenticator = c.authConstructor(freshAuthString)
 				}
 			}
+			response := make(chan []byte, 1)
 			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
-			}, nil)
+				cmdType:        cmdQuery,
+				s:              fmt.Sprintf(setConnectionIDSQL, connID),
+				singleResponse: true,
+			}, response)
 			if err != nil || !ok {
 				if operationContextCause(ctx) != nil {
 					c.logger.Debug("set conn id canceled",
@@ -881,6 +885,18 @@ func (c *connCache) PopContextWithIdentityError(
 						zap.Error(err),
 					)
 				}
+				c.closeCachedConnection(sc)
+				continue
+			}
+			// SET CONNECTION ID runs in the reauthenticated session without
+			// opening a transaction. Its OK has the login OK layout and carries
+			// that session's current status.
+			var packet []byte
+			select {
+			case packet = <-response:
+			default:
+			}
+			if !isCacheLoginOK(packet, identity.capability) {
 				c.closeCachedConnection(sc)
 				continue
 			}
@@ -936,11 +952,32 @@ func (c *connCache) PopContextWithIdentityError(
 			}
 			delete(c.mu.allConns, sc.ServerConn)
 			c.mu.Unlock()
+			sc.SetConnResponse(packet[mysqlHeadLen:])
+			setServerConnCacheReauthenticated(sc.ServerConn, freshlyAuthenticated)
 			return sc.ServerConn, nil
 		} else {
 			c.closeCachedConnection(sc)
 		}
 	}
+}
+
+// isCacheLoginOK checks the control reply framing and login OK payload.
+func isCacheLoginOK(packet []byte, capability uint32) bool {
+	if !isOKPacket(packet) || packet[3] != 1 {
+		return false
+	}
+	payload := packet[mysqlHeadLen:]
+	if len(payload) < 3 || len(payload) > proxyBackendAuthResponseLimit || payload[1] != 0 || payload[2] != 0 {
+		return false
+	}
+	if capability&frontend.CLIENT_PROTOCOL_41 != 0 && len(payload) < 7 {
+		return false
+	}
+	if capability&(frontend.CLIENT_PROTOCOL_41|frontend.CLIENT_TRANSACTIONS) != 0 {
+		const invalidStatus = frontend.SERVER_STATUS_IN_TRANS | frontend.SERVER_MORE_RESULTS_EXISTS
+		return len(payload) >= 5 && binary.LittleEndian.Uint16(payload[3:5])&invalidStatus == 0
+	}
+	return true
 }
 
 // Count implements the ConnCache interface.
