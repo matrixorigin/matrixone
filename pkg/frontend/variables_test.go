@@ -411,3 +411,19 @@ func TestInformationSchemaStatsExpirySessionScope(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int64(86400), got)
 }
+
+func TestSessionMaxAllowedPacketUpdatesReader(t *testing.T) {
+	ctx := context.Background()
+	conn := &Conn{}
+	conn.allowedPacketSize.Store(4096)
+	ses := &Session{}
+	ses.respr = NewMysqlResp(&MysqlProtocolImpl{tcpConn: conn})
+	assert.NoError(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", int64(8192)))
+	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+	value, err := ses.GetSessionSysVar("max_allowed_packet")
+	assert.NoError(t, err)
+	assert.Equal(t, int64(8192), value)
+
+	assert.Error(t, ses.SetSessionSysVar(ctx, "max_allowed_packet", "invalid"))
+	assert.Equal(t, int64(8192), conn.allowedPacketSize.Load())
+}
