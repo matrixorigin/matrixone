@@ -974,6 +974,22 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
+	accountRecreated := false
+	var sourceViewMode ViewMetadataMode
+	if stmt.Level == tree.RESTORELEVELACCOUNT &&
+		snapshot.level == tree.RESTORELEVELACCOUNT.String() &&
+		len(stmt.ToAccountName) == 0 &&
+		ses.GetTenantInfo().IsSysTenant() &&
+		string(stmt.AccountName) != sysAccountName {
+		if _, existErr := getAccountId(ctx, bh, string(stmt.AccountName)); existErr != nil {
+			accountRecreated = true
+			sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshot.ts, string(stmt.AccountName))
+			if err != nil {
+				return stats, err
+			}
+		}
+	}
+
 	// default restore to src account
 	restoreAccount, toAccountId, err = getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
 	if err != nil {
@@ -1169,6 +1185,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			return stats, err
 		}
 		if err = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
+			return stats, err
+		}
+		if err = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), sourceViewMode, accountRecreated); err != nil {
 			return stats, err
 		}
 	}

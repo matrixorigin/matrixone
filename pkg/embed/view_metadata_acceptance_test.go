@@ -196,7 +196,10 @@ func TestViewMetadataCrossCNAndExplicitTxnAcceptance(t *testing.T) {
 		_, err = sys0.ExecContext(ctx, "create account "+account+" admin_name 'root' identified by '111'")
 		require.NoError(t, err)
 		defer func() {
-			_, _ = sys0.ExecContext(context.Background(), "drop account "+account)
+			dropCtx, dropCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer dropCancel()
+			_, dropErr := sys0.ExecContext(dropCtx, "drop account if exists "+account)
+			require.NoError(t, dropErr)
 		}()
 
 		// Reject ALTER ACCOUNT ... SET VIEW_METADATA inside an explicit transaction.
@@ -271,10 +274,20 @@ func TestViewMetadataCrossCNAndExplicitTxnAcceptance(t *testing.T) {
 		var inFlightColType string
 		var inFlightErr error
 		inFlightDone := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseHeldCompat := func() {
+			releaseOnce.Do(func() {
+				close(releaseCompat)
+			})
+		}
 		go func() {
 			defer close(inFlightDone)
 			inFlightErr = tenant0.QueryRowContext(ctx,
 				"select column_type from information_schema.columns where table_schema='app' and table_name='v' and column_name='b'").Scan(&inFlightColType)
+		}()
+		defer func() {
+			releaseHeldCompat()
+			<-inFlightDone
 		}()
 
 		select {
@@ -291,7 +304,7 @@ func TestViewMetadataCrossCNAndExplicitTxnAcceptance(t *testing.T) {
 			"select view_metadata_version from mo_catalog.mo_account where account_name = ?", account).Scan(&accVer))
 		require.Equal(t, uint64(1), accVer)
 
-		close(releaseCompat)
+		releaseHeldCompat()
 		<-inFlightDone
 		require.NoError(t, inFlightErr)
 		require.Equal(t, "varchar(30)", inFlightColType)
@@ -577,5 +590,28 @@ func TestViewMetadataPreparedISAndDMLAndUncommittedShowAcceptance(t *testing.T) 
 		require.Equal(t, []string{"a:int", "b:varchar(25)"}, descCols)
 		_, err = conn.ExecContext(ctx, "rollback")
 		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+		require.NoError(t, tenant.Close())
+
+		// 4. Account-level snapshot restore of a dropped DERIVED account preserves view_metadata_version = 1.
+		const snapName = "snap_view_meta_acc_restore"
+		_, err = sysDB.ExecContext(ctx, "drop snapshot if exists "+snapName)
+		require.NoError(t, err)
+		_, err = sysDB.ExecContext(ctx, "create snapshot "+snapName+" for account "+account)
+		require.NoError(t, err)
+		defer func() {
+			dropSnapCtx, cancelSnap := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancelSnap()
+			_, _ = sysDB.ExecContext(dropSnapCtx, "drop snapshot if exists "+snapName)
+		}()
+		_, err = sysDB.ExecContext(ctx, "drop account "+account)
+		require.NoError(t, err)
+		_, err = sysDB.ExecContext(ctx, `restore account `+account+`{snapshot="`+snapName+`"}`)
+		require.NoError(t, err)
+
+		var restoredMode uint64
+		require.NoError(t, sysDB.QueryRowContext(ctx,
+			"select view_metadata_version from mo_catalog.mo_account where account_name = ?", account).Scan(&restoredMode))
+		require.Equal(t, uint64(1), restoredMode)
 	})
 }

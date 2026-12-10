@@ -447,14 +447,19 @@ func TestPreflightTenantViewsEnforcesBudgetBeforeMaterializing(t *testing.T) {
 	bh := &backgroundExecTest{}
 	bh.init()
 	sawOctetLengthCheck := false
+	sawDefQuery := false
 	wrapper := &viewModeExecWrapper{
 		backgroundExecTest: bh,
 		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "select viewdef from mo_catalog.mo_tables") {
+				sawDefQuery = true
+				return nil, moerr.NewInternalErrorNoCtx("oversized view must not trigger per-row viewdef read")
+			}
 			if strings.Contains(sql, "octet_length(viewdef)") {
 				sawOctetLengthCheck = true
 			}
 			mrs := &MysqlResultSet{}
-			for _, colName := range []string{"rel_id", "reldatabase", "relname", "def_bytes", "viewdef"} {
+			for _, colName := range []string{"rel_id", "reldatabase", "relname", "def_bytes"} {
 				col := &MysqlColumn{}
 				col.SetName(colName)
 				if colName == "rel_id" || colName == "def_bytes" {
@@ -464,7 +469,7 @@ func TestPreflightTenantViewsEnforcesBudgetBeforeMaterializing(t *testing.T) {
 				}
 				mrs.AddColumn(col)
 			}
-			mrs.AddRow([]any{uint64(101), "app", "huge_view", uint64(viewMetadataActivationMaxDefBytes + 1), ""})
+			mrs.AddRow([]any{uint64(101), "app", "huge_view", uint64(viewMetadataActivationMaxDefBytes + 1)})
 			return mrs, nil
 		},
 	}
@@ -472,4 +477,5 @@ func TestPreflightTenantViewsEnforcesBudgetBeforeMaterializing(t *testing.T) {
 	err := preflightTenantViewsForDerivedMode(t.Context(), wrapper, 10)
 	require.ErrorIs(t, err, plan2.ErrViewSchemaLimit)
 	require.True(t, sawOctetLengthCheck)
+	require.False(t, sawDefQuery)
 }

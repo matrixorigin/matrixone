@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 )
 
 // ViewAdmissionSurface identifies the SQL surface requesting View derivation.
@@ -202,15 +203,31 @@ func admitInfoSchemaFromEpoch(
 	database string,
 	name string,
 ) (ViewAdmissionOutcome, error) {
-	entry, err := epoch.getOrLoadDatabaseAdmission(catalogCtx, ses, database, currentProtocolVersion(ses.GetProc()))
+	res, err := epoch.checkInfoSchemaCandidate(catalogCtx, ses, database, name, currentProtocolVersion(ses.GetProc()))
 	if err != nil {
 		return ViewAdmissionDenied, err
 	}
-	if _, ok := entry.visibleTables[strings.ToLower(name)]; ok {
+	if res.visible {
+		if res.relID != 0 {
+			relID, found, relErr := resolveUserTxnLocalRelationID(catalogCtx, ses, database, name)
+			if relErr != nil {
+				return ViewAdmissionDenied, relErr
+			}
+			if found && relID != 0 && relID != res.relID {
+				uncommittedAllowed, uncommittedErr := verifyUncommittedLocalRelationInAuthSnapshot(catalogCtx, ses, database, name, relID)
+				if uncommittedErr != nil {
+					return ViewAdmissionDenied, uncommittedErr
+				}
+				if uncommittedAllowed {
+					return ViewAdmissionAdmitted, nil
+				}
+				return ViewAdmissionInvisible, nil
+			}
+		}
 		return ViewAdmissionAdmitted, nil
 	}
-	if entry.subAllowed {
-		if entry.subConfirmedAbsent || (entry.subMeta != nil && !subscriptionCoversTable(entry.subMeta, name)) {
+	if res.subAllowed {
+		if res.subConfirmedAbsent || (res.subMeta != nil && !subscriptionCoversTable(res.subMeta, name)) {
 			return ViewAdmissionInvisible, nil
 		}
 		return ViewAdmissionAdmitted, nil
@@ -225,45 +242,63 @@ func admitInfoSchemaFromEpoch(
 	return ViewAdmissionInvisible, nil
 }
 
-func admitUncommittedLocalRelation(catalogCtx context.Context, ses *Session, database, name string) (bool, error) {
+func resolveUserTxnLocalRelationID(catalogCtx context.Context, ses *Session, database, name string) (uint64, bool, error) {
 	if err := catalogCtx.Err(); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if ses == nil || database == "" || name == "" || ses.GetTxnHandler() == nil {
+		return 0, false, nil
+	}
+	userTxn := ses.GetTxnHandler().GetTxn()
+	if userTxn == nil {
+		return 0, false, nil
+	}
+	pu := getPu(ses.GetService())
+	if pu == nil || pu.StorageEngine == nil {
+		return 0, false, nil
+	}
+	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, userTxn)
+	if dbErr != nil {
+		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
+			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
+			return 0, false, nil
+		}
+		return 0, false, dbErr
+	}
+	if dbMeta == nil || dbMeta.IsSubscription(catalogCtx) {
+		return 0, false, nil
+	}
+	rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
+	if relErr != nil {
+		if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
+			moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
+			return 0, false, nil
+		}
+		return 0, false, relErr
+	}
+	if rel == nil {
+		return 0, false, nil
+	}
+	return rel.GetTableID(catalogCtx), true, nil
+}
+
+func admitUncommittedLocalRelation(catalogCtx context.Context, ses *Session, database, name string) (bool, error) {
+	relID, found, err := resolveUserTxnLocalRelationID(catalogCtx, ses, database, name)
+	if err != nil {
+		return false, err
+	}
+	if !found || relID == 0 {
 		return false, nil
 	}
 	userTxn := ses.GetTxnHandler().GetTxn()
 	if userTxn == nil {
 		return false, nil
 	}
-	pu := getPu(ses.GetService())
-	if pu == nil || pu.StorageEngine == nil {
+	ws, ok := userTxn.GetWorkspace().(client.TableCreationView)
+	if !ok || !ws.IsTableCreatedInTxn(relID) {
 		return false, nil
 	}
-	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, userTxn)
-	if dbErr != nil {
-		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
-			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) ||
-			moerr.IsMoErrCode(dbErr, moerr.ErrNoDB) {
-			return false, nil
-		}
-		return false, dbErr
-	}
-	if dbMeta == nil || dbMeta.IsSubscription(catalogCtx) {
-		return false, nil
-	}
-	rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
-	if relErr != nil {
-		if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
-			moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
-			return false, nil
-		}
-		return false, relErr
-	}
-	if rel == nil {
-		return false, nil
-	}
-	return verifyUncommittedLocalRelationInAuthSnapshot(catalogCtx, ses, database, name)
+	return verifyUncommittedLocalRelationInAuthSnapshot(catalogCtx, ses, database, name, relID)
 }
 
 func showColumnsAdmissionStmt(database, name string) *tree.ShowColumns {

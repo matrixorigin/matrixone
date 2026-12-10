@@ -375,6 +375,7 @@ func TestAdmitViewSurfaceReusesDatabaseWorkWithinEpoch(t *testing.T) {
 	})
 
 	var dbQueries atomic.Int32
+	var sawPointLookup atomic.Bool
 	bh := &backgroundExecTest{}
 	bh.init()
 	wrapper := &viewModeExecWrapper{
@@ -382,13 +383,27 @@ func TestAdmitViewSurfaceReusesDatabaseWorkWithinEpoch(t *testing.T) {
 		onQuery: func(sql string) (*MysqlResultSet, error) {
 			if strings.Contains(sql, "__mo_visible_tables") {
 				dbQueries.Add(1)
+				if strings.Contains(sql, "AND relname = 'v1'") {
+					sawPointLookup.Store(true)
+					mrs := &MysqlResultSet{}
+					col := &MysqlColumn{}
+					col.SetName("rel_id")
+					col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					mrs.AddColumn(col)
+					mrs.AddRow([]any{uint64(101)})
+					return mrs, nil
+				}
 				mrs := &MysqlResultSet{}
-				col := &MysqlColumn{}
-				col.SetName("relname")
-				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-				mrs.AddColumn(col)
-				mrs.AddRow([]any{"v1"})
-				mrs.AddRow([]any{"v3"})
+				colName := &MysqlColumn{}
+				colName.SetName("relname")
+				colName.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				colID := &MysqlColumn{}
+				colID.SetName("rel_id")
+				colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				mrs.AddColumn(colName)
+				mrs.AddColumn(colID)
+				mrs.AddRow([]any{"v1", uint64(101)})
+				mrs.AddRow([]any{"v3", uint64(103)})
 				return mrs, nil
 			}
 			return newSingleInt64ResultSet(0, false), nil
@@ -401,19 +416,23 @@ func TestAdmitViewSurfaceReusesDatabaseWorkWithinEpoch(t *testing.T) {
 	defer epoch.end()
 	pinEpochSnapshot(epoch, eng)
 
+	// 1st target uses a point lookup without enumerating the database.
 	out, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
+	require.True(t, sawPointLookup.Load())
+	require.Equal(t, int32(1), dbQueries.Load())
 
+	// 2nd distinct target triggers bounded batch load; 3rd reuses cached map.
 	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v2", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionInvisible, out)
+	require.Equal(t, int32(2), dbQueries.Load())
 
 	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v3", nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
-
-	require.Equal(t, int32(1), dbQueries.Load())
+	require.Equal(t, int32(2), dbQueries.Load())
 }
 
 func TestIsSystemVisibleMetadataDatabase(t *testing.T) {
@@ -455,11 +474,24 @@ func (d *stubNonSubDatabase) IsSubscription(context.Context) bool {
 	return false
 }
 
+type stubTableCreationWorkspace struct {
+	client.Workspace
+	created map[uint64]bool
+}
+
+func (w *stubTableCreationWorkspace) IsTableCreatedInTxn(tableID uint64) bool {
+	return w != nil && w.created[tableID]
+}
+
 type stubTxnOperator struct {
 	client.TxnOperator
+	ws client.Workspace
 }
 
 func (*stubTxnOperator) SetFootPrints(int, bool) {}
+func (op *stubTxnOperator) GetWorkspace() client.Workspace {
+	return op.ws
+}
 
 type commitFailExecWrapper struct {
 	*backgroundExecTest
@@ -478,7 +510,9 @@ func (w *commitFailExecWrapper) Exec(ctx context.Context, sql string) error {
 func TestCheckSubscriptionShowCoverageRetainsOperationalAndFinishErrors(t *testing.T) {
 	ses, _, cleanup := setupViewModeEpochSession(t, 12)
 	defer cleanup()
-	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{
+		ws: &stubTableCreationWorkspace{created: map[uint64]bool{201: true}},
+	}
 
 	var dbFn func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error)
 	stubEng := &stubSubscriptionEngine{
@@ -538,7 +572,10 @@ func (d *stubLocalViewDatabase) Relation(ctx context.Context, name string, proc 
 
 type stubLocalViewRelation struct {
 	engine.Relation
+	tableID uint64
 }
+
+func (r *stubLocalViewRelation) GetTableID(context.Context) uint64 { return r.tableID }
 
 func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	ses, _, cleanup := setupViewModeEpochSession(t, 12)
@@ -551,7 +588,9 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 		DefaultRole:   "r1",
 		DefaultRoleID: 9,
 	})
-	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{
+		ws: &stubTableCreationWorkspace{created: map[uint64]bool{201: true}},
+	}
 
 	var dbLookupErr atomic.Pointer[error]
 	stubEng := &stubSubscriptionEngine{
@@ -562,8 +601,14 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 			if name == "app" {
 				return &stubLocalViewDatabase{
 					relFn: func(ctx context.Context, relName string, _ any) (engine.Relation, error) {
-						if relName == "v_uncommitted" || relName == "v_revoked" {
-							return &stubLocalViewRelation{}, nil
+						if relName == "v_uncommitted" {
+							return &stubLocalViewRelation{tableID: 201}, nil
+						}
+						if relName == "v_revoked" {
+							return &stubLocalViewRelation{tableID: 202}, nil
+						}
+						if relName == "v_dropped_in_auth" {
+							return &stubLocalViewRelation{tableID: 203}, nil
 						}
 						return nil, moerr.NewNoSuchTable(ctx, name, relName)
 					},
@@ -594,7 +639,7 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 				return mrs, nil
 			}
 			if strings.Contains(sql, "FROM mo_catalog.mo_tables") {
-				if strings.Contains(sql, "relname = 'v_revoked'") {
+				if strings.Contains(sql, "rel_id = 202") {
 					return newSingleInt64ResultSet(1, true), nil
 				}
 				return newSingleInt64ResultSet(1, false), nil
@@ -624,6 +669,12 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, ViewAdmissionDenied, out)
 
+	// 2b. Committed view visible in older data snapshot T but dropped in newer auth snapshot A
+	//     lacks workspace creation evidence (IsTableCreatedInTxn == false) and is denied.
+	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v_dropped_in_auth", nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, out)
+
 	// 3. Caller lacks DB-level grant -> uncommitted view is denied.
 	allowDBPriv.Store(false)
 	ctxDenied, epochDenied := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
@@ -632,11 +683,12 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, ViewAdmissionDenied, out)
 
-	// 4. Operational storage error in local-relation fallback is propagated, not swallowed as invisible.
+	// 4. Operational storage error (including ErrNoDB) in local-relation fallback is propagated, not swallowed as invisible.
 	allowDBPriv.Store(true)
-	var boom error = moerr.NewInternalErrorNoCtx("storage read failed")
+	var boom error = moerr.NewNoDB(t.Context())
 	dbLookupErr.Store(&boom)
 	out, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v_uncommitted", nil)
-	require.ErrorIs(t, err, boom)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDB))
 	require.Equal(t, ViewAdmissionDenied, out)
 }
