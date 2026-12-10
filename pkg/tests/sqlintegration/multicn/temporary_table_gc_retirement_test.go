@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,8 +52,11 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 	state, err := keeper.GetClusterState(ctx)
 	require.NoError(t, err)
 	require.Contains(t, state.CNState.Stores, retiredID)
+	retiredGeneration := state.CNState.Stores[retiredID].ViewMetadataAdmissionGeneration
+	require.NotZero(t, retiredGeneration)
 	require.NoError(t, retired.Close())
 
+	var evidence *logpb.CNDeletionSessionEvidence
 	require.Eventually(t, func() bool {
 		pollCtx, stop := context.WithTimeout(ctx, time.Second)
 		defer stop()
@@ -62,6 +66,7 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 		}
 		for _, store := range details.DeletedStores {
 			if store.StoreType == "CN" && store.UUID == retiredID {
+				evidence = store.CNDeletionSessionEvidence
 				return true
 			}
 		}
@@ -107,4 +112,7 @@ func TestTemporaryTableGCCleansLocalOrphanAfterGracefulCNRetirement(t *testing.T
 	assert.NoError(t, frontend.RunTempTableGC(survivorID))
 	assert.NotContains(t, readTempGCCatalog(t, ctx, survivor, schema), physical,
 		"a gracefully retired peer cannot own a table created later on the surviving CN")
+	require.NotNil(t, evidence)
+	assert.Equal(t, retiredGeneration, evidence.Generation)
+	assert.Equal(t, logpb.CNSQLSessionDrained, evidence.State)
 }

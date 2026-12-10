@@ -299,7 +299,7 @@ func TestServiceCloseDoesNotHangOnNeverReadyClusterAfterEarlyError(t *testing.T)
 		func(rt moruntime.Runtime) {
 			frontendErr := errors.New("frontend close failed")
 			refreshErr := errors.New("hakeeper refresh failed")
-			hc := &testHAKClient{clusterErr: refreshErr}
+			hc := &recordingCNHeartbeatClient{testHAKClient: &testHAKClient{clusterErr: refreshErr}}
 			moCluster := clusterservice.NewMOCluster(t.Name(), hc, time.Hour)
 			defer moCluster.Close()
 			ctrl := gomock.NewController(t)
@@ -308,16 +308,18 @@ func TestServiceCloseDoesNotHangOnNeverReadyClusterAfterEarlyError(t *testing.T)
 			ls.EXPECT().Close().Times(0)
 			engineCloses := 0
 			sv := &service{
-				cfg:                &Config{UUID: t.Name()},
-				logger:             zap.NewNop(),
-				stopper:            stopper.NewStopper("test-cn-close"),
-				bootstrapService:   &testBootService{},
-				mo:                 closeErrorMOServer{err: frontendErr},
-				cancelMoServerFunc: func() {},
-				_hakeeperClient:    hc,
-				moCluster:          moCluster,
-				server:             closeOnlyRPCServer{},
-				lockService:        ls,
+				cfg:                             &Config{UUID: t.Name()},
+				config:                          util.NewConfigData(nil),
+				logger:                          zap.NewNop(),
+				stopper:                         stopper.NewStopper("test-cn-close"),
+				bootstrapService:                &testBootService{},
+				mo:                              closeErrorMOServer{err: frontendErr},
+				cancelMoServerFunc:              func() {},
+				_hakeeperClient:                 hc,
+				viewMetadataAdmissionGeneration: 7,
+				moCluster:                       moCluster,
+				server:                          closeOnlyRPCServer{},
+				lockService:                     ls,
 				storeEngine: closableEngine{closeFn: func() error {
 					engineCloses++
 					return nil
@@ -333,6 +335,7 @@ func TestServiceCloseDoesNotHangOnNeverReadyClusterAfterEarlyError(t *testing.T)
 			case err := <-done:
 				require.ErrorIs(t, err, frontendErr)
 				require.Equal(t, 0, hc.closed, "unknown producer failure must preserve dependencies")
+				require.Empty(t, hc.heartbeat.UUID, "a failed frontend drain cannot publish a final heartbeat")
 				require.Zero(t, engineCloses, "unknown producer failure must preserve the engine")
 				require.False(t, sv.CloseComplete())
 			case <-time.After(time.Second):

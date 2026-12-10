@@ -1306,6 +1306,14 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 		panic(err)
 	}
 	previous, registered := s.state.CNState.Stores[hb.UUID]
+	// A final heartbeat can withdraw only the generation already registered
+	// under this UUID, including when view metadata admission is disabled.
+	if hb.SQLSessionsDrained && (!registered || hb.UUID == "" ||
+		!hb.ViewMetadataAdmissionSupported || hb.ViewMetadataIngressReady ||
+		hb.ViewMetadataAdmissionGeneration == 0 ||
+		hb.ViewMetadataAdmissionGeneration != previous.ViewMetadataAdmissionGeneration) {
+		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
+	}
 	deliveryReady := s.state.CommandDeliveryCNReady[hb.UUID]
 	admissionReady := s.state.ViewMetadataAdmissionCNReady[hb.UUID]
 	defer func() {
@@ -1329,6 +1337,12 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	if !s.updateCNViewMetadataAdmission(hb) {
 		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
 	}
+	sessionState := cnSQLSessionState(previous, registered, hb)
+	if sessionState != previous.SQLSessionState {
+		current := s.state.CNState.Stores[hb.UUID]
+		current.SQLSessionState = sessionState
+		s.state.CNState.Stores[hb.UUID] = current
+	}
 	if s.state.CommandDeliveryPreparing {
 		if s.state.CommandDeliveryCNReady == nil {
 			s.state.CommandDeliveryCNReady = make(map[string]bool)
@@ -1350,6 +1364,31 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	}
 	result = s.getCommandBatch(hb.UUID)
 	return s.attachViewMetadataAdmission(result, hb.UUID, false)
+}
+
+func cnSQLSessionState(previous pb.CNStoreInfo, registered bool, hb pb.CNStoreHeartbeat) pb.CNSQLSessionState {
+	generation := hb.ViewMetadataAdmissionGeneration
+	if hb.UUID == "" || !hb.ViewMetadataAdmissionSupported || generation == 0 {
+		return pb.CNSQLSessionUnresolved
+	}
+	if !registered {
+		return pb.CNSQLSessionTracked
+	}
+	if previous.ViewMetadataAdmissionGeneration == 0 ||
+		(previous.SQLSessionState != pb.CNSQLSessionTracked && previous.SQLSessionState != pb.CNSQLSessionDrained) {
+		return pb.CNSQLSessionUnresolved
+	}
+	if generation != previous.ViewMetadataAdmissionGeneration {
+		if previous.SQLSessionState == pb.CNSQLSessionDrained {
+			return pb.CNSQLSessionTracked
+		}
+		return pb.CNSQLSessionUnresolved
+	}
+	if hb.SQLSessionsDrained {
+		return pb.CNSQLSessionDrained
+	}
+	// Any accepted ordinary heartbeat makes this instance relevant again.
+	return pb.CNSQLSessionTracked
 }
 
 func (s *stateMachine) handleTNHeartbeat(cmd []byte) (result sm.Result) {
@@ -1746,6 +1785,10 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 			Address:   addr,
 			UpTime:    store.UpTime,
 			DownTime:  downTime,
+			CNDeletionSessionEvidence: &pb.CNDeletionSessionEvidence{
+				Generation: store.ViewMetadataAdmissionGeneration,
+				State:      store.SQLSessionState,
+			},
 		})
 	}
 	return sm.Result{}
@@ -2246,13 +2289,20 @@ func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails 
 		})
 	}
 	for _, store := range s.state.DeletedStores {
-		cd.DeletedStores = append(cd.DeletedStores, pb.DeletedStore{
+		deleted := pb.DeletedStore{
 			UUID:      store.UUID,
 			StoreType: store.StoreType,
 			Address:   store.Address,
 			UpTime:    store.UpTime,
 			DownTime:  store.DownTime,
-		})
+		}
+		if evidence := store.CNDeletionSessionEvidence; evidence != nil {
+			deleted.CNDeletionSessionEvidence = &pb.CNDeletionSessionEvidence{
+				Generation: evidence.Generation,
+				State:      evidence.State,
+			}
+		}
+		cd.DeletedStores = append(cd.DeletedStores, deleted)
 	}
 	return cd
 }

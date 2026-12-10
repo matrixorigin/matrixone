@@ -266,7 +266,13 @@ func TestWithdrawViewMetadataAdmissionPublishesFinalHeartbeat(t *testing.T) {
 	}
 	require.NoError(t, s.viewMetadataEpochFence.Advance(context.Background(), 3))
 	s.viewMetadataCatalogFencedEpoch.Store(3)
+	startup := s.newCNStoreHeartbeat()
+	require.False(t, startup.ViewMetadataIngressReady)
+	require.False(t, startup.SQLSessionsDrained)
 	s.viewMetadataIngressReady.Store(true)
+	ordinary := s.newCNStoreHeartbeat()
+	require.True(t, ordinary.ViewMetadataIngressReady)
+	require.False(t, ordinary.SQLSessionsDrained)
 
 	require.NoError(t, s.withdrawViewMetadataAdmission())
 	require.False(t, s.viewMetadataIngressReady.Load())
@@ -276,6 +282,8 @@ func TestWithdrawViewMetadataAdmissionPublishesFinalHeartbeat(t *testing.T) {
 	require.Equal(t, uint64(3), client.heartbeat.ViewMetadataObservedEpoch)
 	require.Equal(t, uint64(3), client.heartbeat.ViewMetadataCatalogFencedEpoch)
 	require.False(t, client.heartbeat.ViewMetadataIngressReady)
+	require.True(t, client.heartbeat.SQLSessionsDrained)
+	require.False(t, s.newCNStoreHeartbeat().SQLSessionsDrained)
 }
 
 func TestWithdrawViewMetadataAdmissionFailureIsNotCleanHandoff(t *testing.T) {
