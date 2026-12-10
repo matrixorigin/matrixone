@@ -81,7 +81,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/ci.yaml@f98fee2418c4f8d81474927c2a010a2508b98b66
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@4f572176adbce054c7dfa0ea01268629d0942171
     with:
       cs_race_runner: ${{ fromJSON(inputs.ticket).label }}
       shared_race_ticket: ${{ inputs.ticket }}
