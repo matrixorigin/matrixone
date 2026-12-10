@@ -1630,7 +1630,7 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	mp.tcpConn.allowedPacketSize = int(allowedPacketSize.(int64))
+	mp.tcpConn.allowedPacketSize.Store(allowedPacketSize.(int64))
 	return nil
 }
 

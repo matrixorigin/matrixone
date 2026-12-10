@@ -1122,6 +1122,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableIntType("max_allowed_packet", 1024, 1073741824, false),
 		Default:           int64(67108864),
+		UpdateSessVar:     updateMaxAllowedPacket,
 	},
 	"version_comment": {
 		Name:              "version_comment",
@@ -4211,6 +4212,18 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableStringType("sidecar_url"),
 		Default:           "",
 	},
+}
+
+// A 4.2 session may set its own packet limit. Apply it to the same
+// connection that reads the next command, including after prepared SET.
+func updateMaxAllowedPacket(_ context.Context, ses *Session, vars *SystemVariables, name string, value interface{}) error {
+	if resp, ok := ses.GetResponser().(*MysqlResp); ok {
+		if protocol, ok := resp.mysqlRrWr.(*MysqlProtocolImpl); ok && protocol.tcpConn != nil {
+			protocol.tcpConn.allowedPacketSize.Store(value.(int64))
+		}
+	}
+	vars.Set(name, value)
+	return nil
 }
 
 func updateTimeZone(ctx context.Context, sess *Session, sv *SystemVariables, name string, val interface{}) error {

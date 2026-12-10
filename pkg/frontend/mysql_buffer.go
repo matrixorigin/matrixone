@@ -227,7 +227,7 @@ type Conn struct {
 	packetLength      int
 	maxBytesToFlush   int
 	packetInBuf       int
-	allowedPacketSize int
+	allowedPacketSize atomic.Int64
 	timeout           time.Duration
 	readTimeout       time.Duration
 	writeTimeout      time.Duration
@@ -324,9 +324,10 @@ func NewIOSessionWithOptions(
 		loadLocalReadTimeout:  pu.SV.LoadLocalReadTimeout.Duration,
 		loadLocalWriteTimeout: pu.SV.LoadLocalWriteTimeout.Duration,
 		maxBytesToFlush:       int(pu.SV.MaxBytesInOutbufToFlush * 1024),
-		allowedPacketSize:     opts.allowedPacketSize,
 		service:               service,
 	}
+
+	c.allowedPacketSize.Store(int64(opts.allowedPacketSize))
 
 	defer func() {
 		if err != nil {
@@ -462,7 +463,7 @@ func (c *Conn) Close() error {
 
 func (c *Conn) CheckAllowedPacketSize(totalLength int) error {
 	var err error
-	if totalLength > c.allowedPacketSize {
+	if int64(totalLength) > c.allowedPacketSize.Load() {
 		errMsg := moerr.MysqlErrorMsgRefer[moerr.ER_SERVER_NET_PACKET_TOO_LARGE]
 		err = c.respErr(errMsg.ErrorCode, strings.Join(errMsg.SqlStates, ","), errMsg.ErrorMsgOrFormat)
 		if err != nil {
