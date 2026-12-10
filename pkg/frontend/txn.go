@@ -27,6 +27,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -150,6 +151,9 @@ type FeTxnOption struct {
 	// startsTxn means Create started initializing a transaction for this
 	// statement, including partial initialization that needs rollback.
 	startsTxn bool
+	// statementRollbackReady means the workspace established this statement's
+	// checkpoint, allowing a failure to roll back only this statement.
+	statementRollbackReady bool
 	//autoCommit the variable AUTOCOMMIT is enabled
 	autoCommit bool
 	//byCommit denotes the txn committed by the COMMIT
@@ -162,6 +166,7 @@ type FeTxnOption struct {
 func (opt *FeTxnOption) Close() {
 	opt.byBegin = false
 	opt.startsTxn = false
+	opt.statementRollbackReady = false
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
@@ -715,16 +720,18 @@ func (th *TxnHandler) rollback(
 	// this statement's rows non-durable: deferred Kafka progress must be
 	// discarded, never published — the chain replays, it never skips
 	sessionFinalizeKafkaProgress(execCtx, false)
+	// Resolve a prepared SET without holding th.mu, because prepared
+	// statement lookup locks the session.
+	setWithoutCheckpoint := setFailedBeforeCheckpoint(execCtx)
 	var err error
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
-	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byRollback {
+	// Without a checkpoint for SET, rolling back the last statement could
+	// undo an earlier successful statement and leave the transaction open.
+	if th.shouldFinishTxnUnsafe(execCtx) || execCtx.txnOpt.byRollback || setWithoutCheckpoint {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
 		defer execCtx.ses.ExitFPrint(FPRollbackUnsafe1)
-		//Case1.1: autocommit && not_begin
-		//Case1.2: (not_autocommit || begin) && activeTxn && needToBeCommitted
-		//Case1.3: the error that should rollback the whole txn
 		err = th.rollbackUnsafe(execCtx, operationCtx)
 	} else {
 		// Roll back only the failed statement in the existing transaction.
@@ -746,6 +753,22 @@ func (th *TxnHandler) rollback(
 		}
 	}
 	return err
+}
+
+func setFailedBeforeCheckpoint(execCtx *ExecCtx) bool {
+	if execCtx.txnOpt.statementRollbackReady {
+		return false
+	}
+	stmt := execCtx.stmt
+	if execute, ok := stmt.(*tree.Execute); ok {
+		// Workspace admission precedes replacing EXECUTE with its prepared AST.
+		prepared, err := execCtx.ses.GetPrepareStmt(execCtx.reqCtx, string(execute.Name))
+		if err != nil || prepared == nil {
+			return false
+		}
+		stmt = prepared.PrepareStmt
+	}
+	return IsParameterModificationStatement(stmt)
 }
 
 func (th *TxnHandler) rollbackUnsafe(

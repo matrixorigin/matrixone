@@ -46,6 +46,7 @@ type testWorkspace struct {
 	mu                  sync.Mutex
 	stack               []uint64
 	stmtId              uint64
+	incrErr             error
 	reportErr1          bool
 	haveDDL             bool
 	protectedCloneFiles []string
@@ -128,6 +129,9 @@ func (txn *testWorkspace) IncrStatementID(ctx context.Context, commit bool) erro
 	}
 	txn.mu.Lock()
 	defer txn.mu.Unlock()
+	if txn.incrErr != nil {
+		return txn.incrErr
+	}
 	txn.stack = append(txn.stack, txn.stmtId)
 	txn.stmtId++
 	return nil
@@ -917,6 +921,7 @@ func TestSetVarPreservesExistingTransaction(t *testing.T) {
 				require.NoError(t, th.Create(ec))
 				op.wp.StartStatement()
 				require.NoError(t, op.wp.IncrStatementID(ctx, false))
+				ec.txnOpt.statementRollbackReady = true
 				op.wp.EndStatement()
 				require.Equal(t, step.err, finishTxnFunc(ses, step.err, ec))
 				require.Same(t, op, th.GetTxn())
@@ -931,6 +936,47 @@ func TestSetVarPreservesExistingTransaction(t *testing.T) {
 			require.NoError(t, finishTxnFunc(ses, nil, ec))
 			require.Equal(t, 1, op.rollbackCalls)
 			require.False(t, th.InActiveTxn())
+		})
+	}
+}
+
+func TestSetVarRollbackBeforeStatementCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+	}{
+		{name: "direct SET"},
+		{name: "SQL EXECUTE", prepared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+			op := newTestTxnOp()
+			ses := newMockErrSession4(t, ctx, ctrl, func(context.Context, timestamp.Timestamp, ...TxnOption) (client.TxnOperator, error) {
+				return op, nil
+			})
+			t.Cleanup(ses.Close)
+			th := ses.GetTxnHandler()
+			ec := &ExecCtx{reqCtx: ctx, ses: ses, proc: ses.GetProc()}
+			ec.txnOpt = FeTxnOption{autoCommit: true, byBegin: true}
+			require.NoError(t, th.Create(ec))
+
+			op.wp.StartStatement()
+			require.NoError(t, op.wp.IncrStatementID(ctx, false))
+			op.wp.EndStatement()
+			ec.txnOpt.statementRollbackReady = true
+
+			ec.stmt = &tree.SetVar{}
+			if tc.prepared {
+				require.NoError(t, ses.SetPrepareStmt(ctx, "set_stmt", &PrepareStmt{PrepareStmt: ec.stmt}))
+				ec.stmt = tree.NewExecute("set_stmt")
+			}
+			op.wp.incrErr = moerr.NewInternalErrorNoCtx("failed to establish statement checkpoint")
+			require.Same(t, op.wp.incrErr, executeStmtWithWorkspace(ses, nil, ec))
+			require.Equal(t, 1, op.rollbackCalls)
+			require.Zero(t, op.commitCalls)
+			require.Nil(t, th.GetTxn())
+			require.Equal(t, []uint64{0}, op.wp.stack, "do not use the previous statement's checkpoint")
 		})
 	}
 }
