@@ -5788,6 +5788,7 @@ func convertEngineTypeToMysqlType(ctx context.Context, engineType types.T, col *
 		col.SetColumnType(defines.MYSQL_TYPE_TIMESTAMP)
 	case types.T_year:
 		col.SetColumnType(defines.MYSQL_TYPE_YEAR)
+		col.SetFlag(col.Flag() | uint16(defines.UNSIGNED_FLAG|defines.ZEROFILL_FLAG))
 	case types.T_decimal64:
 		col.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
 	case types.T_decimal128:
