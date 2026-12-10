@@ -333,7 +333,11 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 		c.mainEpoch.Load() == cv.epoch &&
 		cv.e.freq.Load() == 0 &&
 		c.protectedBytes.Load() <= c.protectedLimit(capacity) {
-		return c.sketch.estimate(c.opts.Hash(key)) > c.sketch.estimate(cv.hash)
+		admitted := c.sketch.estimate(c.opts.Hash(key)) > c.sketch.estimate(cv.hash)
+		// A promotion can reset freq after the initial epoch check.
+		if c.mainEpoch.Load() == cv.epoch {
+			return admitted
+		}
 	}
 	c.evictor.Lock()
 	v, found := c.mainVictim(capacity)
@@ -870,6 +874,9 @@ func (c *Cache[K, V]) evictVictim(v victim[K, V]) (removal[K, V], bool) {
 // probation. found is false when main is empty. The caller holds the evictor.
 func (c *Cache[K, V]) mainVictim(capacity int64) (v victim[K, V], found bool) {
 	for {
+		// Capture the version before inspecting any queue. Replace can requeue
+		// a probation entry while we are examining a protected entry.
+		epoch := c.mainEpoch.Load()
 		if c.protectedBytes.Load() > c.protectedLimit(capacity) {
 			if ps, head := c.oldest(inProtected); ps != nil {
 				c.examine(ps, inProtected, head, true)
@@ -878,12 +885,14 @@ func (c *Cache[K, V]) mainVictim(capacity int64) (v victim[K, V], found bool) {
 		}
 		if ps, head := c.oldest(inProbation); ps != nil {
 			if v, found = c.examine(ps, inProbation, head, false); found {
+				v.epoch = epoch
 				return v, true
 			}
 			continue
 		}
 		if ps, head := c.oldest(inProtected); ps != nil {
 			if v, found = c.examine(ps, inProtected, head, false); found {
+				v.epoch = epoch
 				return v, true
 			}
 			continue
@@ -917,7 +926,7 @@ func (c *Cache[K, V]) examine(ps *policyShard[K, V], q queueID, head uint64, dem
 		queue.pop()
 		ps.probation.push(e, c.order.Add(1))
 	default:
-		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order, epoch: c.mainEpoch.Load()}, true
+		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order}, true
 	}
 	return v, false
 }

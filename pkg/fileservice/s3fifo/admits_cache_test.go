@@ -76,6 +76,62 @@ func TestAdmitsFastPathSkipsEvictorLockWhenVictimUnchanged(t *testing.T) {
 	require.NotEqual(t, victimKey, cv2.e.key, "hit victim must be promoted and replaced by next victim")
 }
 
+func TestAdmitsRechecksVictimAfterConcurrentPromotion(t *testing.T) {
+	const size = 100
+	const candidate = 999
+	var misuse atomic.Int32
+	var pause atomic.Bool
+	hashing := make(chan struct{})
+	resume := make(chan struct{})
+	done := make(chan bool, 1)
+	c := New(Options[int, *value]{
+		Capacity: func() int64 { return 1000 },
+		Hash: func(key int) uint64 {
+			if key == candidate && pause.CompareAndSwap(true, false) {
+				close(hashing)
+				<-resume
+			}
+			return hashInt(key)
+		},
+	})
+	defer func() {
+		c.EvictTo(context.Background(), 0)
+		require.Zero(t, misuse.Load())
+	}()
+
+	for key := 1; key <= 12; key++ {
+		v := newValue(key, &misuse)
+		c.Set(key, v, size)
+		v.Release()
+	}
+	require.False(t, c.Admits(candidate, size))
+	old := c.cachedVictim.Load()
+	require.NotNil(t, old)
+	c.sketch.increment(hashInt(candidate), noReset)
+
+	pause.Store(true)
+	go func() { done <- c.Admits(candidate, size) }()
+	defer func() {
+		close(resume)
+		require.True(t, <-done)
+	}()
+	<-hashing
+
+	// Promote the old victim while the first caller is hashing its key.
+	got, _, hit, err := c.Get(old.e.key, nil)
+	require.NoError(t, err)
+	require.True(t, hit)
+	got.Release()
+	c.sketch.increment(old.hash, noReset)
+	c.Admits(candidate+1, size)
+	next := c.cachedVictim.Load()
+	require.NotNil(t, next)
+	require.NotEqual(t, old.e, next.e)
+	require.Zero(t, old.e.freq.Load())
+	require.Greater(t, c.sketch.estimate(hashInt(candidate)), c.sketch.estimate(next.hash))
+	require.LessOrEqual(t, c.sketch.estimate(hashInt(candidate)), c.sketch.estimate(old.hash))
+}
+
 func TestAdmitsInvalidatedByDeleteReplaceCapacityShrinkAndAging(t *testing.T) {
 	var misuse atomic.Int32
 	var capVal atomic.Int64
@@ -293,6 +349,34 @@ func BenchmarkMixedGetAdmitsFullParallel(b *testing.B) {
 				miss++
 			}
 			idx++
+		}
+	})
+}
+
+func BenchmarkAdmitsWithReplacementParallel(b *testing.B) {
+	const entries = 2048
+	c := newIntCache(entries, shardInt)
+	for i := range entries {
+		c.Set(i, intValue(i), 1)
+	}
+	for i := 256; i < 1280; i++ {
+		if !c.Contains(i) {
+			b.Fatalf("replacement key %d is missing", i)
+		}
+	}
+
+	var workers atomic.Int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		start := int(workers.Add(1)) << 20
+		for i := 0; pb.Next(); i++ {
+			if i%8 == 0 {
+				key := 256 + ((start>>13 + i/8) & 1023)
+				c.Replace(key, intValue(key), 1)
+			} else {
+				c.Admits(entries+start+i, 1)
+			}
 		}
 	})
 }
