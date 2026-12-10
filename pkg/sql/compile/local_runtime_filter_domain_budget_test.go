@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,6 +50,8 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 		unrelated     float64 // estimated keys of a later scan domain, if any
 		edit          func(*hashbuild.HashBuild)
 		split         bool
+		live          uint64 // memory available when the query runs; 0 is ample
+		refused       bool   // the build domain is refused that memory
 	}{
 		{name: "split fits", source: 2e6, build: 1.5e6, split: true},
 		// 20M and 15M keys each need a 32 MiB filter: two exceed the 64 MiB
@@ -58,6 +61,9 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 		// 20M keys need 32 MiB, 10M keys 16 MiB: the shared domain and the
 		// later one fit, the split and the later one do not.
 		{name: "split would displace a later domain", source: 20e6, build: 10e6, unrelated: 10e6},
+		// The split fits the query cap (32 MiB + 16 MiB), but only 40 MiB is
+		// free when the query runs: the shared domain must get it.
+		{name: "split fits the cap but not the live memory", source: 20e6, build: 10e6, split: true, live: 40 << 20, refused: true},
 		{name: "join build cannot be a source", source: 2e6, build: 1.5e6, edit: func(b *hashbuild.HashBuild) {
 			b.Conditions = append(b.Conditions, b.Conditions[0])
 		}},
@@ -70,6 +76,14 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.SetMessageBoard(message.NewMessageBoard())
 			t.Cleanup(proc.Free)
+			live := tc.live
+			if live == 0 {
+				live = 1 << 30
+			}
+			generation, err := process.MustNewExecutionResourceBudget(live, live).OpenGeneration(1)
+			require.NoError(t, err)
+			t.Cleanup(generation.Close)
+			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(generation))
 			cn := engine.Node{Addr: "local", Mcpu: 1}
 			scan := func(id int32) (*table_scan.TableScan, *Scope) {
 				op := table_scan.NewArgument()
@@ -112,7 +126,6 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			shared := sourceOp.LocalDomainBuilds[0].Domain
 			require.Len(t, factOp.LocalDomainProbes, 1, "scan 3 keeps the scan domain")
 			require.Same(t, shared, factOp.LocalDomainProbes[0].Domain)
-			require.Len(t, probeOp.LocalDomainProbes, 1, "scan 0 is filtered exactly once")
 			domains := 1
 			if tc.unrelated != 0 {
 				require.Len(t, laterSourceOp.LocalDomainBuilds, 1, "the later domain keeps its filter")
@@ -122,13 +135,32 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			}
 			if tc.split {
 				require.NotNil(t, build.LocalDomain)
-				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[0].Domain)
+				// Scan 0 keeps the shared domain as the fallback of the build
+				// domain and uses exactly one of the two.
+				require.Len(t, probeOp.LocalDomainProbes, 2)
+				require.Same(t, shared, probeOp.LocalDomainProbes[0].Domain)
+				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[0].Unless)
+				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[1].Domain)
+				require.Nil(t, probeOp.LocalDomainProbes[1].Unless)
 				domains++
 			} else {
 				require.Nil(t, build.LocalDomain)
+				require.Len(t, probeOp.LocalDomainProbes, 1, "scan 0 is filtered exactly once")
 				require.Same(t, shared, probeOp.LocalDomainProbes[0].Domain)
+				require.Nil(t, probeOp.LocalDomainProbes[0].Unless)
 			}
 			require.Len(t, c.localRuntimeDomains, domains)
+			require.Nil(t, factOp.LocalDomainProbes[0].Unless)
+			if !tc.split {
+				return
+			}
+			// The build's operator starts first: the worst order for the
+			// shared domain, which must still reserve before the build domain.
+			require.NoError(t, build.LocalDomain.PrepareProbe(proc))
+			require.Equal(t, tc.refused, build.LocalDomain.AdmissionRefused())
+			require.Equal(t, !tc.refused, build.LocalDomain.Enabled())
+			require.True(t, shared.Enabled(), "scan 3, and scan 0 if the build domain is refused, keep the shared filter")
+			require.False(t, shared.AdmissionRefused())
 		})
 	}
 

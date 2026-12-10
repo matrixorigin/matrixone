@@ -411,3 +411,41 @@ func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
 		})
 	}
 }
+
+// A target bound to a preferred domain and to its fallback probes the
+// fallback only when the preferred domain was refused its memory.
+func TestLocalDomainProbeFallsBackWhenPreferredIsRefused(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused=%v", refused), func(t *testing.T) {
+			capacity := uint64(64 << 20)
+			if refused {
+				capacity = 40 << 20
+			}
+			proc := testutil.NewProcess(t)
+			proc.SetMessageBoard(message.NewMessageBoard())
+			t.Cleanup(proc.Free)
+			g, err := process.MustNewExecutionResourceBudget(capacity, capacity).OpenGeneration(1)
+			require.NoError(t, err)
+			t.Cleanup(g.Close)
+			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
+			shared, _ := runtimefilter.NewLocalDomain(types.T_int64, 20e6, 1, 2, 250e6)
+			build, _ := runtimefilter.NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+			t.Cleanup(shared.Close)
+			t.Cleanup(build.Close)
+			runtimefilter.NewLocalDomainAdmission([]*runtimefilter.LocalDomain{shared}, []*runtimefilter.LocalDomain{build})
+
+			scan := &TableScan{Attrs: []string{"key"}, Types: []plan.Type{{Id: int32(types.T_int64)}}}
+			scan.LocalDomainProbes = []runtimefilter.LocalDomainBinding{
+				{Domain: shared, Column: "key", ProbeNDV: 250e6, Unless: build},
+				{Domain: build, Column: "key", ProbeNDV: 250e6},
+			}
+			require.NoError(t, scan.prepareLocalDomains(proc))
+			require.Len(t, scan.ctr.domainProbes, 1, "the target is filtered exactly once")
+			if refused {
+				require.Same(t, shared, scan.ctr.domainProbes[0].domain)
+			} else {
+				require.Same(t, build, scan.ctr.domainProbes[0].domain)
+			}
+		})
+	}
+}

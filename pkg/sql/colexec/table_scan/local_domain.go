@@ -83,6 +83,16 @@ func (tableScan *TableScan) prepareLocalDomains(proc *process.Process) error {
 		tableScan.ctr.domainSources = append(tableScan.ctr.domainSources, localDomainSourceState{producer: producer, column: column})
 	}
 	for _, binding := range tableScan.LocalDomainProbes {
+		if binding.Unless != nil {
+			// The preferred domain filters this target unless it was refused
+			// its memory; only then does the scan fall back to this domain.
+			if err := binding.Unless.PrepareProbe(proc); err != nil {
+				return err
+			}
+			if !binding.Unless.AdmissionRefused() {
+				continue
+			}
+		}
 		if binding.ProbeNDV <= 1 || math.IsNaN(binding.ProbeNDV) || math.IsInf(binding.ProbeNDV, 0) {
 			if tableScan.ParallelID == 0 {
 				tableScan.OpAnalyzer.GetOpStats().AddExtraStat("RuntimeDomainInvalidProbeNDV", 1)

@@ -293,3 +293,80 @@ func TestLocalDomainMaxPass(t *testing.T) {
 	source2.Complete(false)
 	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
 }
+
+// A join-build domain preferred for a target of a scan domain is admitted
+// with the query's other domains: they reserve first, whichever operator
+// starts first, and a shared domain whose every target moved returns its
+// memory only when the build domains hold theirs.
+func TestLocalDomainAdmissionReservesBaselineFirst(t *testing.T) {
+	// 20M keys need about 32 MiB, 10M keys about 16 MiB.
+	newDomains := func() (shared, later, build *LocalDomain) {
+		shared, _ = NewLocalDomain(types.T_int64, 20e6, 1, 2, 250e6)
+		later, _ = NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+		build, _ = NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+		for _, d := range []*LocalDomain{shared, later, build} {
+			require.NotNil(t, d)
+			t.Cleanup(d.Close)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name     string
+		capacity uint64
+		later    bool // an unrelated baseline domain takes part
+		replace  bool // the build domain covers every target of shared
+		refused  bool // the build domain is refused
+	}{
+		{name: "both fit", capacity: 64 << 20},
+		{name: "only the shared domain fits", capacity: 40 << 20, refused: true},
+		{name: "a later baseline domain is served before the build domain", capacity: 56 << 20, later: true, refused: true},
+		{name: "the build domain replaces the shared domain", capacity: 64 << 20, replace: true},
+		{name: "a refused build domain replaces nothing", capacity: 40 << 20, replace: true, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc, g := localDomainTestProcess(t, tc.capacity)
+			shared, later, build := newDomains()
+			baseline := []*LocalDomain{shared}
+			want := shared.peak
+			if tc.later {
+				baseline = append(baseline, later)
+				want += later.peak
+			}
+			admission := NewLocalDomainAdmission(baseline, []*LocalDomain{build})
+			if tc.replace {
+				admission.Replace(shared, build)
+			}
+			// The build domain's operator starts first.
+			require.NoError(t, build.PrepareProbe(proc))
+			require.Equal(t, tc.refused, build.AdmissionRefused())
+			require.Equal(t, !tc.refused, build.Enabled())
+			replaced := tc.replace && !tc.refused
+			require.Equal(t, !replaced, shared.Enabled())
+			require.False(t, shared.AdmissionRefused())
+			if tc.later {
+				require.True(t, later.Enabled())
+			}
+			if replaced {
+				want = 0
+				require.Equal(t, LocalDomainReplaced, shared.Snapshot().PassReason)
+			}
+			if !tc.refused {
+				want += build.peak
+			}
+			require.Equal(t, want, g.Snapshot().Used)
+
+			// A replaced domain's source and probes pass without work.
+			source, err := shared.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			source.Complete(false)
+			bloom, empty, err := shared.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.False(t, empty && replaced)
+			require.Equal(t, replaced, bloom == nil)
+			for _, d := range []*LocalDomain{shared, later, build} {
+				d.Close()
+			}
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+}

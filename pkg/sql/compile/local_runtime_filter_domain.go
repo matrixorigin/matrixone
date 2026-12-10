@@ -113,12 +113,13 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	if !safe {
 		return
 	}
-	// A target the planner moved from a scan domain to a join-build domain
-	// runs there only if the split fits the query's domain budget. The split
-	// needs a filter more than the shared scan domain, so it may only spend
-	// what the domains admitted without it leave: first admit every domain as
-	// if the planner preferred no join build, then replace a shared domain by
-	// its split where the remaining budget holds the difference.
+	// A target the planner moved from a scan domain to a join-build domain is
+	// filtered there only if the build domain fits the query's domain budget
+	// beside every domain admitted without it: first admit every domain as if
+	// the planner preferred no join build, then add the build domains the
+	// remaining budget holds. The scan domain stays bound to the moved target
+	// as its fallback, because the memory available when the query runs can
+	// be less than this budget (runtimefilter.LocalDomainAdmission).
 	displaced := plan2.LocalDomainDisplaced(q, domains)
 	deferred := make(map[*plan.LocalRuntimeFilterDomain]bool)
 	for _, builds := range displaced {
@@ -152,39 +153,85 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			admitted[i] = []localDomainAdmission{a}
 		}
 	}
+	// fallbacks are the moved targets a shared domain keeps: the target of
+	// build, also bound to shared.
+	type fallback struct {
+		shared *runtimefilter.LocalDomain
+		build  *runtimefilter.LocalDomain
+		target *plan.LocalRuntimeFilterTarget
+	}
+	var fallbacks []fallback
+	var replaced [][]*runtimefilter.LocalDomain
+	preferred := false
 	for i, descriptor := range domains {
 		moved := displaced[descriptor]
 		if len(moved) == 0 {
 			continue
 		}
-		split := splitLocalDomain(descriptor, moved, prepare)
-		var shared uint64
 		if len(admitted[i]) != 0 {
-			shared = admitted[i][0].peak
-		}
-		if fits(shared, split...) {
-			admitted[i] = split
-			reserved -= shared
-			for _, a := range split {
-				reserved += a.peak
+			shared := admitted[i][0]
+			split := make([]localDomainAdmission, 0, len(moved))
+			for _, build := range moved {
+				split = append(split, prepare(build))
 			}
+			// A shared domain left without a target of its own does not run
+			// beside the build domains, so they may use its budget.
+			var freed uint64
+			if len(moved) == len(descriptor.Targets) {
+				freed = shared.peak
+			}
+			if !fits(freed, split...) {
+				continue
+			}
+			reserved -= freed
+			pair := []*runtimefilter.LocalDomain{shared.domain}
+			for k, a := range split {
+				reserved += a.peak
+				a.preferred = true
+				admitted[i] = append(admitted[i], a)
+				fallbacks = append(fallbacks, fallback{shared: shared.domain, build: a.domain, target: moved[k].Targets[0]})
+				pair = append(pair, a.domain)
+			}
+			if freed != 0 {
+				replaced = append(replaced, pair)
+			}
+			preferred = true
 			continue
 		}
-		if len(admitted[i]) != 0 {
-			continue
-		}
-		// Neither the shared domain nor its split fits: run what parts do.
-		for _, a := range split {
+		// The shared domain cannot run or does not fit: run what parts of its
+		// split do.
+		for _, a := range splitLocalDomain(descriptor, moved, prepare) {
 			if fits(0, a) {
 				reserved += a.peak
+				preferred = preferred || a.preferred
 				admitted[i] = append(admitted[i], a)
 			}
 		}
 	}
+	var baseline, preferredDomains []*runtimefilter.LocalDomain
 	for _, admissions := range admitted {
 		for _, a := range admissions {
 			c.localRuntimeDomains = append(c.localRuntimeDomains, a.domain)
 			a.bind()
+			if a.preferred {
+				preferredDomains = append(preferredDomains, a.domain)
+			} else {
+				baseline = append(baseline, a.domain)
+			}
+		}
+	}
+	for _, f := range fallbacks {
+		probes := scans[f.target.ScanNodeId][0].scan.LocalDomainProbes
+		for i := range probes {
+			if probes[i].Domain == f.shared && probes[i].Column == f.target.ColumnName {
+				probes[i].Unless = f.build
+			}
+		}
+	}
+	if preferred {
+		admission := runtimefilter.NewLocalDomainAdmission(baseline, preferredDomains)
+		for _, pair := range replaced {
+			admission.Replace(pair[0], pair[1:]...)
 		}
 	}
 }
@@ -207,7 +254,9 @@ func splitLocalDomain(descriptor *plan.LocalRuntimeFilterDomain, moved []*plan.L
 		split = append(split, prepare(rest))
 	}
 	for _, build := range moved {
-		split = append(split, prepare(build))
+		a := prepare(build)
+		a.preferred = true
+		split = append(split, a)
 	}
 	return split
 }
@@ -218,6 +267,9 @@ type localDomainAdmission struct {
 	domain *runtimefilter.LocalDomain
 	peak   uint64
 	bind   func()
+	// preferred marks a join-build domain that takes a target from a scan
+	// domain; it is admitted after every other domain.
+	preferred bool
 }
 
 // prepareLocalDomain checks that a planned domain can run on the compiled
