@@ -33,7 +33,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	aggNode *plan.Node,
 	subCtx, outerCtx *BindContext,
 	joinPreds []*plan.Expr,
-	selective bool,
+	selective, canEvaluateAllRows bool,
 	demand *plan.Expr,
 ) (int32, *plan.Expr, bool, error) {
 	if subID < 0 || int(subID) >= len(builder.qry.Nodes) || aggNode == nil ||
@@ -66,10 +66,12 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 		resultPos = result.ColPos
 	}
 
+	aggregatesTotal := true
 	for _, aggregate := range aggNode.AggList {
 		if !correlatedScalarDomainAggregateSafe(aggregate) {
 			return 0, nil, false, nil
 		}
+		aggregatesTotal = aggregatesTotal && correlatedScalarDomainAggregateTotal(aggregate)
 	}
 	outerTags := make(map[int32]bool, len(outerCtx.bindings))
 	for _, binding := range outerCtx.bindings {
@@ -93,13 +95,19 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	var outerFilters []*plan.Expr
 	innerTotal := builder.correlatedScalarAggregateInputTotal(innerID)
 	joinPredicatesTotal := correlatedScalarDomainPredicatesTotal(joinPreds)
+	total := innerTotal && joinPredicatesTotal && aggregatesTotal
+	// A projection before LIMIT/OFFSET can be evaluated for rows that never
+	// reach the caller. Do so only if the whole aggregate is total.
+	if !canEvaluateAllRows && !total {
+		return 0, nil, false, nil
+	}
 	for _, filter := range splitPlanConjunctions(outerCtx.whereFilters) {
 		// The predicate containing this scalar subquery cannot be copied into
 		// the independent domain plan. Keep safe outer-only conjuncts so they
 		// still reduce the domain before aggregation.
 		if hasSubquery(filter) {
 			current, other := correlatedScalarDomainSubqueries(filter, subID)
-			if (!current || other) && (!innerTotal || !joinPredicatesTotal) {
+			if (!current || other) && !total {
 				return 0, nil, false, nil
 			}
 			continue
@@ -110,13 +118,11 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 		}
 		outerFilters = append(outerFilters, filter)
 	}
-	// A proved selective demand only reduces domain work. The eligible inner
-	// plan is total and repeatable, so an unavailable demand can be omitted
-	// without changing SQL-visible errors. A non-total plan needs a proved
-	// demand to keep errors inside the branch that evaluates the subquery.
+	// An unproved conditional demand is safe only if evaluating the entire
+	// aggregate for the extra parameter tuples cannot raise a SQL error.
 	demandSafe := selective && demand != nil && !hasCorrCol(demand) && containsOnlyTags(demand, outerTags) &&
 		correlatedScalarDomainPredicateSafe(demand)
-	if selective && !demandSafe && (!innerTotal || !joinPredicatesTotal) {
+	if selective && !demandSafe && !total {
 		return 0, nil, false, nil
 	}
 	if demandSafe {
@@ -149,44 +155,6 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	outerKey.Typ.NotNullable = true
 
 	aggregates := DeepCopyExprList(aggNode.AggList)
-	var rowMarker *plan.Expr
-	// The LEFT JOIN contributes a NULL row for an empty parameter tuple. Count
-	// must ignore that row so its empty-input result remains zero.
-	for _, aggregate := range aggregates {
-		fn := aggregate.GetF()
-		if fn == nil || fn.Func == nil {
-			continue
-		}
-		switch fn.Func.ObjName {
-		case "starcount":
-			rowMarker = builder.findRowIDColRef(innerID)
-			if rowMarker == nil {
-				return 0, nil, false, nil
-			}
-			retType, err := function.GetFunctionByName(builder.GetContext(), "count", []types.Type{makeTypeByPlan2Expr(rowMarker)})
-			if err != nil {
-				return 0, nil, true, err
-			}
-			fn.Func.ObjName = "count"
-			fn.Func.Obj = retType.GetEncodedOverloadID()
-			fn.Args = []*plan.Expr{DeepCopyExpr(rowMarker)}
-			resultType := retType.GetReturnType()
-			aggregate.Typ = makePlan2Type(&resultType)
-		case "count":
-			if len(fn.Args) != 1 {
-				return 0, nil, false, nil
-			}
-			rowMarker = builder.findRowIDColRef(innerID)
-			if rowMarker == nil {
-				return 0, nil, false, nil
-			}
-			arg, err := builder.nullExtendScalarValue(rowMarker, fn.Args[0])
-			if err != nil {
-				return 0, nil, true, err
-			}
-			fn.Args[0] = arg
-		}
-	}
 
 	domainID, domainKey, mapping := builder.copyCorrelatedSetValueDomain(
 		outerID, outerCtx, outerFilters, columns, parameterKey,
@@ -199,10 +167,12 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 				"correlated scalar aggregate domain lost a parameter column")
 		}
 	}
+	// Aggregate only real matches. An outer join here would create a synthetic
+	// row and make, for example, MIN(1) non-NULL for an empty input.
 	matchedRows := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_JOIN,
 		Children: []int32{domainID, innerID},
-		JoinType: plan.Node_LEFT,
+		JoinType: plan.Node_INNER,
 		OnList:   joinPredicates,
 		SpillMem: builder.joinSpillMem,
 	}, outerCtx)
@@ -232,6 +202,13 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 
 	result := GetColExpr(aggregates[resultPos].Typ, aggregateTag, resultPos)
 	result.Typ = *DeepCopyType(&subCtx.results[0].Typ)
+	result.Typ.NotNullable = false
+	// A missing group represents an empty aggregate input; COUNT returns zero
+	// while the other supported aggregates return NULL.
+	result, err = builder.restoreAggregateEmptyResult(result, aggregates[resultPos], aggregates[resultPos].GetF().Func.ObjName)
+	if err != nil {
+		return 0, nil, true, err
+	}
 	return root, result, true, nil
 }
 
@@ -269,6 +246,22 @@ func correlatedScalarDomainAggregateSafe(expr *plan.Expr) bool {
 		}
 	}
 	return true
+}
+
+func correlatedScalarDomainAggregateTotal(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	switch fn.Func.ObjName {
+	case "count", "starcount", "min", "max":
+		for _, arg := range fn.Args {
+			if !correlatedSetExpressionSafe(arg) {
+				return false
+			}
+		}
+		return true
+	default:
+		// SUM and AVG can overflow even when their input expressions cannot.
+		return false
+	}
 }
 
 func correlatedScalarDomainExprSafe(expr *plan.Expr) bool {

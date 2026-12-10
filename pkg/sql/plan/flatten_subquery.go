@@ -177,6 +177,22 @@ func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) boo
 	return false
 }
 
+// A scalar aggregate can fail even when its input expressions are total, so
+// preserve the enclosing branch's demand before decorrelating it.
+func (builder *QueryBuilder) hasCorrelatedScalarAggregateSubquery(expr *plan.Expr) bool {
+	found := false
+	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
+		sub := node.GetSub()
+		if sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.NodeId >= 0 &&
+			int(sub.NodeId) < len(builder.ctxByNode) {
+			ctx := builder.ctxByNode[sub.NodeId]
+			found = found || ctx != nil && ctx.isCorrelated && len(ctx.aggregates) > 0
+		}
+		return nil
+	})
+	return found
+}
+
 func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 	ctx *BindContext,
 	nodeID int32,
@@ -323,8 +339,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE)
 			childSelective := selective || conditional
 			childDemand := demand
-			if conditional && allowDemand && arg != nil && hasSubquery(arg) &&
-				(builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) {
+			if conditional && arg != nil && hasSubquery(arg) &&
+				(allowDemand && (builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) ||
+					(allowDemand || scope != nil && scope.where) && builder.hasCorrelatedScalarAggregateSubquery(arg)) {
 				if selective && demand == nil {
 					childDemand = nil
 				} else {
@@ -397,7 +414,8 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			}
 		}
 		unmaskedSet := false
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, demand, &unmaskedSet, existenceProof)
+		canEvaluateAllRows := allowDemand || scope != nil && scope.where
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
 		if err == nil && ownsSet {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -649,6 +667,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	nullResultRejected bool,
 	selective bool,
 	allowDeepGate bool,
+	canEvaluateAllRows bool,
 	demand *plan.Expr,
 	unmaskedSet *bool,
 	existenceProof *correlatedExistenceProof,
@@ -913,7 +932,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		if mayDiscardScalarRow {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate with row-discarding pagination")
 		}
-		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, selective, demand)
+		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, selective, canEvaluateAllRows, demand)
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
@@ -2499,7 +2518,7 @@ func containsCorrelatedNonEqComparison(expr *plan.Expr) bool {
 // producing the correct result.
 func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	nodeID, subID int32, subCtx *BindContext, preds []*plan.Expr, ctx *BindContext,
-	selective bool, demand *plan.Expr,
+	selective, canEvaluateAllRows bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
 	// Find the AGG node in the subquery plan
 	aggNode := builder.findAggNodeBelow(subID)
@@ -2592,7 +2611,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	}
 	if !hasHiddenCol {
 		if root, expr, handled, err := builder.flattenScalarSubqueryWithNonEqAggDomain(
-			nodeID, subID, innerID, aggNode, subCtx, ctx, joinPreds, selective, demand,
+			nodeID, subID, innerID, aggNode, subCtx, ctx, joinPreds, selective, canEvaluateAllRows, demand,
 		); handled || err != nil {
 			return root, expr, err
 		}

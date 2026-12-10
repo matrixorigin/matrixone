@@ -11,6 +11,7 @@ create table i (k int, n int, v enum('seven','eight'));
 insert into o values (1),(1),(3),(null);
 insert into a values (1),(1),(3),(null);
 insert into i values (1,1,'seven'),(2,2,'eight'),(3,3,null);
+insert into i values (2,null,null);
 
 -- Two correlated keys, empty aggregate input and duplicate rows from both inputs.
 select o.k, a.k,
@@ -49,6 +50,16 @@ select o.k, a.k,
 from o join a on true
 where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
 order by o.k, a.k;
+
+-- No synthetic row may enter an aggregate when there is no inner match.
+select o.k, (select min(1) from i where i.k<o.k) as min_literal
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select sum(coalesce(i.n,0)) from i where i.k<o.k) as sum_coalesce
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select sum(coalesce(i.n,7)) from i where i.k<o.k and i.n is null) as sum_null
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select count(distinct 1) from i where i.k<o.k) as distinct_count
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
 
 -- A NULL parameter tuple remains a real domain key and preserves the row.
 select o.k is null as null_outer_key,
@@ -102,5 +113,43 @@ deallocate prepare p;
 
 -- The new aggregate rewrite must not hide cardinality errors from ordinary scalar subqueries.
 select (select i.v from i where i.k<o.k) from o join a on true where o.k=3 and a.k=3;
+
+-- Aggregate overflow must occur only when its conditional branch is selected.
+insert into o values (2);
+create table overflow_i (k int, n decimal(38,0));
+insert into overflow_i values
+  (1,99999999999999999999999999999999999999),
+  (2,99999999999999999999999999999999999999);
+-- COUNT also works when the inner input has no single scan row marker.
+select o.k, (select count(*) from i join overflow_i on i.k=overflow_i.k where i.k<o.k) as n
+from o join a on true where (o.k=1 or o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k, if(o.k=3, 0, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k, if(o.k=2, (select sum(n) from overflow_i where overflow_i.k<o.k), 0) as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k
+from o join a on true
+where (o.k=2 or o.k=3) and a.k=3
+  and if(o.k=3, true, (select sum(n) from overflow_i where overflow_i.k<o.k)>0)
+order by o.k;
+select o.k, case when o.k=3 then 0 else (select sum(n) from overflow_i where overflow_i.k<o.k) end as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+create table chosen (v decimal(38,0));
+insert into chosen values (3),(null);
+select o.k, coalesce(chosen.v, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join chosen on true where o.k=3 and chosen.v is not null;
+select o.k, coalesce(chosen.v, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join chosen on true where o.k=2 and chosen.v is null;
+-- The selected overflow is still an error.
+select (select sum(n) from overflow_i where overflow_i.k<o.k)
+from o join a on true where o.k=3 and a.k=3;
+-- An unproved demand or a LIMIT boundary cannot speculatively run a fallible aggregate.
+select if(o.k+1=4, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
+select o.k, (select sum(n) from overflow_i where overflow_i.k<o.k)
+from o join a on true where a.k=3 order by o.k limit 1;
+-- A total aggregate remains safe under the same outer LIMIT.
+select o.k, (select min(i.k) from i where i.k<o.k) as v
+from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
 
 drop database test_correlated_scalar_aggregate_join;
