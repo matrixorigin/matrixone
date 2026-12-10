@@ -500,7 +500,9 @@ select * from t1;
 [unknown result because it is related to issue#5790]
 drop table t1;
 [unknown result because it is related to issue#5790]
-create database ssb;use ssb;
+create database ssb;
+[unknown result because it is related to issue#5790]
+use ssb;
 [unknown result because it is related to issue#5790]
 create table t2(c1 int) cluster by c1;
 [unknown result because it is related to issue#5790]
