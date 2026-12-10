@@ -364,7 +364,7 @@ func TestBranchHashmapFailedSpillDoesNotDuplicate(t *testing.T) {
 	bh := bhIface.(*branchHashmap)
 	t.Cleanup(func() { require.NoError(t, bh.Close()) })
 	initial := []preparedEntry{{key: keys[0], value: values[0]}, {key: keys[1], value: values[1]}}
-	require.NoError(t, bh.flushPreparedEntries(make([][]int, bh.shardCount), initial))
+	require.NoError(t, bh.flushPreparedEntries(t.Context(), make([][]int, bh.shardCount), initial))
 	shard := bh.shards[int(hashKey(keys[0])%uint64(bh.shardCount))]
 	store, err := shard.ensureSpillStore()
 	require.NoError(t, err)
@@ -2309,6 +2309,99 @@ func TestMemStoreReusesIndexAfterEviction(t *testing.T) {
 	require.Zero(t, ms.tombstones)
 	require.Equal(t, inserted, ms.index[limit+evicted])
 	require.True(t, ms.entries[evicted].inUse)
+}
+
+type cancelingStagingBudget struct {
+	cancel context.CancelFunc
+}
+
+func (b cancelingStagingBudget) Acquire(size int64) (int64, bool) {
+	if size > 0 {
+		b.cancel()
+	}
+	return 0, size == 0
+}
+
+func (cancelingStagingBudget) Release(int64) int64 { return 0 }
+
+func TestBranchHashmapStopsDeniedRowsOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapMetadataBudget(cancelingStagingBudget{cancel: cancel}),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+	keys := buildInt64Vector(t, mp, []int64{1, 2, 3})
+	defer keys.Free(mp)
+
+	err = bh.PutByVectorsWithContext(ctx, []*vector.Vector{keys}, []int{0})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, bh.ItemCount())
+}
+
+type countingSpillWriteFile struct {
+	spillFile
+	writes int
+}
+
+func (f *countingSpillWriteFile) WriteAt(p []byte, offset int64) (int, error) {
+	f.writes++
+	return f.spillFile.WriteAt(p, offset)
+}
+
+func TestBranchHashmapCoalescesDeniedRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	allocator := newLimitedAllocator(0)
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(allocator),
+		WithBranchHashmapSpillBucketCount(1),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeInt64(0)
+	key := packer.Bytes()
+	source := bh.(*branchHashmap)
+	shard := source.shards[hashKey(key)%uint64(source.shardCount)]
+	store, err := shard.ensureSpillStore()
+	require.NoError(t, err)
+	file := &countingSpillWriteFile{spillFile: store.file}
+	store.file = file
+
+	// A full input batch targets the same shard and bucket. The writer can
+	// group its small rows into a handful of writes even with no headroom.
+	const rowCount = putBatchSize
+	keys := buildInt64Vector(t, mp, make([]int64, rowCount))
+	defer keys.Free(mp)
+	values := make([]int64, rowCount)
+	for i := range values {
+		values[i] = int64(i)
+	}
+	rows := buildInt64Vector(t, mp, values)
+	defer rows.Free(mp)
+	require.NoError(t, bh.PutByVectorsWithContext(t.Context(), []*vector.Vector{keys, rows}, []int{0}))
+	t.Logf("%d spill writes for %d rows under sustained staging denial", file.writes, rowCount)
+	require.Less(t, file.writes, rowCount)
+
+	got, err := bh.GetByEncodedKey(t.Context(), key)
+	require.NoError(t, err)
+	stored := make([]int64, 0, len(got.Rows))
+	for _, row := range got.Rows {
+		tuple, _, err := bh.DecodeRow(row)
+		require.NoError(t, err)
+		stored = append(stored, tuple[1].(int64))
+	}
+	require.Equal(t, values, stored)
 }
 
 type stagingBudgetObserver struct {

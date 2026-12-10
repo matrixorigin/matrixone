@@ -1185,6 +1185,10 @@ type closeTrackingBranchHashmap struct {
 	closeCalls         int
 }
 
+func (h *closeTrackingBranchHashmap) PutByVectorsWithContext(_ context.Context, vecs []*vector.Vector, keyCols []int) error {
+	return h.PutByVectors(vecs, keyCols)
+}
+
 func (h *closeTrackingBranchHashmap) PutByVectors(_ []*vector.Vector, _ []int) error {
 	return nil
 }

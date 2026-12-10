@@ -1398,7 +1398,7 @@ func hashDiffIfHasLCA(
 				change.rows, change.meta = rows, wrapped
 				change.meta.batch = nil
 			}
-			return change.rows.PutByVectors(wrapped.batch.Vecs, clearKeyIdxes)
+			return change.rows.PutByVectorsWithContext(ctx, wrapped.batch.Vecs, clearKeyIdxes)
 		}
 		retained := false
 		defer func() {
@@ -1734,7 +1734,7 @@ func hashDiffIfHasLCA(
 			// In DIFF, distinct updates for the same key must both be
 			// emitted. Put back only the probed destination rows left over.
 			if preserveUnmatched && matches.RowCount() != 0 {
-				return rows.PutByVectors(matches.Vecs, clearKeyIdxes)
+				return rows.PutByVectorsWithContext(ctx, matches.Vecs, clearKeyIdxes)
 			}
 			return nil
 		}
@@ -1901,7 +1901,7 @@ func hashDiffIfHasLCA(
 			var retainMatch func(*batch.Batch) error
 			if forBase && baseClearMatches != nil {
 				retainMatch = func(matches *batch.Batch) error {
-					return baseClearMatches.PutByVectors(matches.Vecs, clearKeyIdxes)
+					return baseClearMatches.PutByVectorsWithContext(ctx, matches.Vecs, clearKeyIdxes)
 				}
 			}
 			return reconcileDataBranchClear(ctx, ses, tblStuff, baseline, layoutNames, name, side,
@@ -2070,7 +2070,7 @@ func hashDiffIfHasLCA(
 			}
 			defer func() { err = errors.Join(err, rows.Close()) }()
 			for _, update := range baseUpdateBatches {
-				if err := rows.PutByVectors(update.batch.Vecs, clearKeyIdxes); err != nil {
+				if err := rows.PutByVectorsWithContext(ctx, update.batch.Vecs, clearKeyIdxes); err != nil {
 					return err
 				}
 			}
@@ -2099,7 +2099,7 @@ func hashDiffIfHasLCA(
 					}
 					deletions = append(deletions, deletedKeys)
 				}
-				if err = deletedKeys.PutByVectors([]*vector.Vector{deleted.batch.Vecs[tblStuff.def.pkColIdx]}, []int{0}); err != nil {
+				if err = deletedKeys.PutByVectorsWithContext(ctx, []*vector.Vector{deleted.batch.Vecs[tblStuff.def.pkColIdx]}, []int{0}); err != nil {
 					return err
 				}
 			}
@@ -3420,9 +3420,9 @@ func buildHashmapForTable(
 				}
 
 				if isTombstone {
-					taskErr = tombstoneHashmap.PutByVectors(bat.Vecs[:ll], []int{1})
+					taskErr = tombstoneHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], []int{1})
 				} else {
-					taskErr = dataHashmap.PutByVectors(bat.Vecs[:ll], dataKeyIdxes)
+					taskErr = dataHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], dataKeyIdxes)
 				}
 			}
 			if taskErr != nil {
