@@ -933,6 +933,19 @@ func TestRestartTimeoutPersistenceDoesNotWaitForActiveCatalogExecutor(t *testing
 		t.Run(test.name, func(t *testing.T) {
 			primary := newSerializedBlockingCDCExecutor()
 			t.Cleanup(primary.unblock)
+			restartTimeout := make(chan time.Time, 1)
+			t.Cleanup(func() {
+				select {
+				case restartTimeout <- time.Now():
+				default:
+				}
+			})
+			restartStartupTimeout := 25 * time.Millisecond
+			var restartTimeoutSignal <-chan time.Time
+			if !test.blockOldStart {
+				restartStartupTimeout = 5 * time.Second
+				restartTimeoutSignal = restartTimeout
+			}
 			timeoutCatalog := &captureExecContextIE{}
 			exec := &CDCTaskExecutor{
 				activeRoutine: cdc.NewCdcActiveRoutine(),
@@ -941,11 +954,12 @@ func TestRestartTimeoutPersistenceDoesNotWaitForActiveCatalogExecutor(t *testing
 					TaskName: "restart-timeout-independent-catalog",
 					Accounts: []*task.Account{{Id: 1}},
 				},
-				ie:                    primary,
-				stateMachine:          NewExecutorStateMachine(),
-				holdCh:                make(chan int, 1),
-				restartStartupTimeout: 25 * time.Millisecond,
-				taskService:           &ownedCatalogTestService{factory: func() ie.InternalExecutor { return timeoutCatalog }},
+				ie:                          primary,
+				stateMachine:                NewExecutorStateMachine(),
+				holdCh:                      make(chan int, 1),
+				restartStartupTimeout:       restartStartupTimeout,
+				restartStartupTimeoutSignal: restartTimeoutSignal,
+				taskService:                 &ownedCatalogTestService{factory: func() ie.InternalExecutor { return timeoutCatalog }},
 			}
 			require.NoError(t, exec.stateMachine.Transition(TransitionStart))
 			require.NoError(t, exec.stateMachine.Transition(TransitionStartSuccess))
@@ -977,6 +991,7 @@ func TestRestartTimeoutPersistenceDoesNotWaitForActiveCatalogExecutor(t *testing
 				case <-time.After(time.Second):
 					t.Fatal("replacement did not acquire the serialized catalog executor")
 				}
+				restartTimeout <- time.Now()
 			}
 
 			select {
