@@ -389,6 +389,15 @@ func determineShuffleForJoin(node *plan.Node, builder *QueryBuilder) {
 	determineShuffleForJoinWithColRefMode(node, builder, false)
 }
 
+func buildsMembershipFilter(node *plan.Node) bool {
+	for _, spec := range node.RuntimeFilterBuildList {
+		if spec.GetUseMembershipFilter() {
+			return true
+		}
+	}
+	return false
+}
+
 func isSupportedShuffleJoinKeyType(typ int32) bool {
 	switch types.T(typ) {
 	case types.T_int64, types.T_int32, types.T_int16,
@@ -563,6 +572,11 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 	// recursive subtree on the join's broadcast path so the round marker remains
 	// ordered after all frontier data.
 	if builder.hasRecursiveScan(node) {
+		return
+	}
+	// A join that builds a membership runtime filter builds it once from its whole
+	// build side; a shuffle build has one partial build per bucket.
+	if buildsMembershipFilter(node) {
 		return
 	}
 
