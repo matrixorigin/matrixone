@@ -6,6 +6,12 @@
 drop database if exists foreign_exttab;
 create database foreign_exttab;
 use foreign_exttab;
+-- TIMESTAMP text crosses the loopback connection, whose session uses the
+-- server's default time zone (SYSTEM); this session must use the same zone for
+-- the text to name the same instant. An earlier case file may have left
+-- another zone set on this connection.
+set @foreign_exttab_saved_tz = @@time_zone;
+set time_zone = 'SYSTEM';
 create table src(id int, name varchar(50), amount decimal(12,2), created datetime);
 insert into src values
  (1,'alice',100.50,'2026-01-01 10:00:00'),
@@ -137,3 +143,4 @@ create external table bad_ext (id int, __mo_query varchar(10)) engine = sql with
 -- so one disconnect (reconnect returns the same deterministic handle).
 select sql_tvf_disconnect(sql_tvf_connect('{"driver":"mysql","dsn":"dump:111@tcp(127.0.0.1:6001)/foreign_exttab"}'));
 drop database foreign_exttab;
+set time_zone = @foreign_exttab_saved_tz;

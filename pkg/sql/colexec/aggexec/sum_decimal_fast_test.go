@@ -1089,6 +1089,7 @@ func TestSumDecimal64Fast_BatchFillSlotInitialization(t *testing.T) {
 				counts[group]++
 			}
 			require.NoError(t, actual.BatchFill(offset, groups, []*vector.Vector{input}))
+			require.NoError(t, actual.widenIfNarrow())
 			sums := vector.MustFixedColNoTypeCheck[types.Decimal128](actual.state[0].vecs[0])
 			cnts := vector.MustFixedColNoTypeCheck[int64](actual.state[0].vecs[1])
 			for group, value := range want {
@@ -1123,6 +1124,7 @@ func TestSumDecimal64Fast_BatchFillMultiChunkInitialization(t *testing.T) {
 			}
 			groups := []uint64{1, AggBatchSize + 1, 1, GroupNotMatched, AggBatchSize + 1}
 			require.NoError(t, actual.BatchFill(0, groups, []*vector.Vector{input}))
+			require.NoError(t, actual.widenIfNarrow())
 			for chunk, value := range []int64{2, -3} {
 				sums := vector.MustFixedColNoTypeCheck[types.Decimal128](actual.state[chunk].vecs[0])
 				cnts := vector.MustFixedColNoTypeCheck[int64](actual.state[chunk].vecs[1])

@@ -60,7 +60,9 @@ type LocalDomain struct {
 	typ           types.T
 	peak          uint64
 	estimatedRows int64
-	maxProbeNDV   float64
+	// filterKeys is the number of keys the filter is sized for.
+	filterKeys  int64
+	maxProbeNDV float64
 	// maxPass is the largest fraction of probe keys the domain may pass and
 	// still be worth probing: build keys / probe NDV must stay below it.
 	maxPass     float64
@@ -97,16 +99,22 @@ type LocalDomainSource struct {
 }
 
 func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
+	return NewSizedLocalDomain(typ, rows, rows, sources, probes, maxProbeNDV)
+}
+
+// NewSizedLocalDomain is NewLocalDomain with a filter sized for filterKeys
+// keys rather than for the estimated rows.
+func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
 	switch typ {
 	case types.T_int16, types.T_int32, types.T_int64, types.T_uint16, types.T_uint32, types.T_uint64:
 	default:
 		return nil, 0
 	}
-	if rows <= 0 || rows >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
+	if rows <= 0 || filterKeys < rows || filterKeys >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
 		maxProbeNDV <= 1 || math.IsNaN(maxProbeNDV) || math.IsInf(maxProbeNDV, 0) {
 		return nil, 0
 	}
-	bytes, ok := bloomfilter.BlockedFilterBytes(rows)
+	bytes, ok := bloomfilter.BlockedFilterBytes(filterKeys)
 	if !ok {
 		return nil, 0
 	}
@@ -114,7 +122,7 @@ func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV fl
 	if peak > LocalDomainQueryCap {
 		return nil, 0
 	}
-	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, maxProbeNDV: maxProbeNDV, maxSources: sources,
+	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, filterKeys: filterKeys, maxProbeNDV: maxProbeNDV, maxSources: sources,
 		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
 }
 
@@ -163,7 +171,7 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 		return nil
 	}
 	var ok bool
-	d.bloom, ok = bloomfilter.NewBlockedFilter(d.estimatedRows)
+	d.bloom, ok = bloomfilter.NewBlockedFilter(d.filterKeys)
 	if !ok {
 		d.disableLocked(LocalDomainAllocationRefused)
 	}
@@ -285,7 +293,17 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
 		d.bloom.Shrink(d.buildRows)
+		// More keys than the filter was sized for leave it passing absent
+		// keys too: the domain passes its keys plus that share of the rest.
+		// It must still pass under maxPass, as AddVector requires of the
+		// keys alone.
+		keys := min(1, float64(d.buildRows)/d.maxProbeNDV)
+		fpr := d.bloom.FalsePositiveRate()
 		d.buildTime += time.Since(start)
+		if keys+fpr*(1-keys) >= d.maxPass {
+			d.disableLocked(LocalDomainUnprofitable)
+			return
+		}
 		d.sealed = true
 		close(d.done)
 	}

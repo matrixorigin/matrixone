@@ -72,6 +72,9 @@ func (exec *sumDecimal64FastExec) BatchFillInt64(offset int, groups []uint64, va
 			return exec.foldNarrow(&d)
 		}
 	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	// Each row's add, as batchFill would make it.
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
@@ -138,6 +141,9 @@ func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, val
 		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
 			return exec.foldNarrow(&d)
 		}
+	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
 	}
 	// Each row's checked add, in row order, as Fill would make it.
 	for i, grp := range groups {
