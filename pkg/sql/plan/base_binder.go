@@ -559,19 +559,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			err = moerr.NewInvalidInputf(localErrCtx, "column %s does not exist", name)
 		}
 	} else {
-		var binding *Binding
-		var ok bool
-		// try resolve table in current context
-		if binding, ok = b.ctx.bindingByTable[table]; !ok {
-			// if remap option exists, try with db-qualified name
-			if b.ctx.remapOption != nil {
-				if len(db) == 0 {
-					db = b.builder.compCtx.DefaultDatabase()
-				}
-				binding, ok = b.ctx.bindingByTable[db+"."+table]
-			}
-		}
-		if ok {
+		binding := b.resolveTableBinding(b.ctx, db, table)
+		if binding != nil {
 			colPos = binding.FindColumn(col)
 			if colPos == AmbiguousName {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
@@ -582,12 +571,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			} else {
 				err = moerr.NewInvalidInputf(localErrCtx, "column '%s' does not exist", name)
 			}
+		} else if db != "" {
+			err = moerr.NewBadFieldError(localErrCtx, name, "field list")
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
 		}
 	}
 
-	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok {
+	if groupPos, ok := b.correlatedGroupByColPos(depth, name, table, col); ok && (db == "" || colPos != NotFound) {
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
 			return nil, err
@@ -1961,19 +1952,30 @@ func (b *baseBinder) numericColumnTypeInContext(
 		return Type{}, false, false
 	}
 
-	binding, ok := ctx.bindingByTable[table]
-	if !ok && ctx.remapOption != nil {
-		db := astExpr.DbName()
-		if db == "" && b.builder != nil {
-			db = b.builder.compCtx.DefaultDatabase()
-		}
-		binding, ok = ctx.bindingByTable[db+"."+table]
-	}
-	if !ok {
+	binding := b.resolveTableBinding(ctx, astExpr.DbName(), table)
+	if binding == nil {
 		return Type{}, false, false
 	}
 	typ, found = bindingColumnType(binding, col)
 	return typ, found, false
+}
+
+// An explicit database qualifies the relation in this scope. A different
+// database must fall through to the enclosing binder for a correlated name.
+func (b *baseBinder) resolveTableBinding(ctx *BindContext, db, table string) *Binding {
+	binding := ctx.bindingByTable[table]
+	// Derived aliases and CTEs have no database namespace of their own.
+	if binding != nil && (db == "" || binding.db == "" || db == binding.db || db == tree.NewCStr(binding.db, ctx.lower).Compare() ||
+		(slices.Contains(mysqlparser.CaseInsensitiveDbs, binding.db) && strings.EqualFold(db, binding.db))) {
+		return binding
+	}
+	if ctx.remapOption != nil {
+		if db == "" && b.builder != nil {
+			db = b.builder.compCtx.DefaultDatabase()
+		}
+		return ctx.bindingByTable[db+"."+table]
+	}
+	return nil
 }
 
 func bindingColumnType(binding *Binding, col string) (Type, bool) {

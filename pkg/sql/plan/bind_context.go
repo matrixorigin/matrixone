@@ -137,6 +137,7 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 
 	if parent != nil {
 		bc.publishedView = parent.publishedView
+		bc.viewSubscription = parent.viewSubscription
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName
 		if parent.bindingCte() {
