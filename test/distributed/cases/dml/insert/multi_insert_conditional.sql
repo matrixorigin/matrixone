@@ -35,7 +35,10 @@ select count(*) from t_div3 d join t_big b on d.id = b.id;
 select (select count(*) from t_even) + (select count(*) from t_div3) + (select count(*) from t_big) + (select count(*) from t_rest) as total_written;
 
 -- ================= INSERT FIRST: same conditions, a row lands in the FIRST matching target only
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert first
   when val % 2 = 0 then into t_even (id, val) values (id, val)
   when val % 3 = 0 then into t_div3 (id, val) values (id, val)
@@ -55,7 +58,10 @@ select (select count(*) from t_even) + (select count(*) from t_div3) + (select c
 select count(*) from t_big;
 
 -- ================= ELSE receives rows matching no WHEN; NULL conditions never match
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert first
   when score > 90 then into t_big  (id, val) values (id, score)
   when score < 10 then into t_even (id, val) values (id, score)
@@ -69,7 +75,10 @@ select count(*) from t_rest where val = -1;
 select (select count(*) from t_big) + (select count(*) from t_even) + (select count(*) from t_rest) = 1000 as covers_source_once;
 
 -- INSERT ALL with NULL condition and no ELSE: NULL-score rows are dropped
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert all
   when score >= 50 then into t_big  (id, val) values (id, score)
   when score <  50 then into t_even (id, val) values (id, score)
@@ -78,7 +87,10 @@ select (select count(*) from t_big) + (select count(*) from t_even) as non_null_
 select count(*) from src where score is null;
 
 -- ELSE only (no WHEN matches at all)
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert first
   when id < 0 then into t_big (id, val) values (id, val)
   else             into t_rest (id, val) values (id, val)
@@ -87,7 +99,10 @@ select count(*) from t_big;
 select count(*) from t_rest;
 
 -- ================= conditions of every shape
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 create table vip (id int primary key);
 insert into vip values (5), (50), (500);
 insert first
@@ -102,7 +117,10 @@ select (select count(*) from t_div3) = (select count(*) from src where (score is
 select (select count(*) from t_even) + (select count(*) from t_div3) + (select count(*) from t_big) + (select count(*) from t_rest) = 1000 as covers_source_once;
 
 -- conditions on computed source columns (aliases) and expressions in VALUES
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert first
   when bucket = 'high' then into t_big  (id, val) values (id, doubled)
   when bucket = 'mid'  then into t_even (id, val) values (id, doubled + 1)
@@ -113,7 +131,10 @@ select count(*), min(val), max(val) from t_even;
 select count(*), min(val), max(val) from t_rest;
 
 -- ================= several INTO clauses under one WHEN; the same table under several WHENs
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 create table audit (seq int auto_increment primary key, id int, tag varchar(10));
 insert first
   when cat = 0 then into t_even (id, val) values (id, val)
@@ -127,7 +148,10 @@ select tag, count(*) from audit group by tag order by tag;
 select count(*) from audit;
 
 -- ================= source shapes: aggregate, join, union, distinct, order by + limit
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 create table per_cat (cat int primary key, n int, total bigint);
 insert all
   when n >= 200 then into per_cat (cat, n, total) values (cat, n, total)
@@ -146,7 +170,8 @@ select s.id, s.val, v.id as vid from src s left join vip v on s.id = v.id where 
 select * from t_big order by id;
 select count(*) from t_rest;
 
-delete from t_big; delete from t_rest;
+delete from t_big;
+delete from t_rest;
 insert all
   when id <= 2 then into t_big (id, val) values (id, val)
   else              into t_rest (id, val) values (id, val)
@@ -154,7 +179,8 @@ select id, val from src where id <= 3 union all select id + 10, val from src whe
 select * from t_big order by id;
 select * from t_rest order by id;
 
-delete from t_big; delete from t_rest;
+delete from t_big;
+delete from t_rest;
 insert first
   when cat = 4 then into t_big (id, val) values (id, val)
   else              into t_rest (id, val) values (id, val)
@@ -186,7 +212,9 @@ select (select count(*) from v3) + (select count(*) from v4) = (select count(*) 
 select count(*) from v3 a join v4 b on a.id = b.id;
 select count(*) from src s where s.id not in (select id from v3) and s.id not in (select id from v4);
 -- the same holds with an ELSE branch and a volatile condition in the middle
-delete from v3; delete from v4; delete from v1;
+delete from v3;
+delete from v4;
+delete from v1;
 insert first
   when id > 100000     then into v1 (id) values (id)
   when rand() < 0.5    then into v3 (id) values (id)
@@ -210,7 +238,8 @@ select id, s from esrc;
 select * from e1 order by id;
 select * from e2 order by id;
 -- the same predicate no longer errors when reached: explicit CAST of 'bad' yields 0 + a truncated warning (#30417), so the s='1' row lands in e2
-delete from e1; delete from e2;
+delete from e1;
+delete from e2;
 insert first
   when id = 99 then into e1 (id) values (id)
   when cast(s as signed) = 1 then into e2 (id) values (id)
@@ -227,7 +256,8 @@ insert first
   when (select cast(s as signed) from bad limit 1) = 1 then into e2 (id) values (id)
 select id, s from esrc;
 -- the FIRST WHEN may still contain a subquery: it applies to every row anyway
-delete from e1; delete from e2;
+delete from e1;
+delete from e2;
 insert first
   when (select count(*) from bad) > 0 then into e1 (id) values (id)
   else into e2 (id) values (id)
@@ -235,7 +265,8 @@ select id, s from esrc;
 select count(*) from e1;
 select count(*) from e2;
 -- The selected ELSE row reaches its bad cast; explicit CAST yields 0 + a truncated warning (#30417), so both rows commit (id=0 lands in e2).
-delete from e1; delete from e2;
+delete from e1;
+delete from e2;
 insert first
   when id = 1 then into e1 (id) values (id)
   else into e2 (id) values ((select cast(s as signed) from bad limit 1))
@@ -247,7 +278,8 @@ insert all into e1 (id) values ((select count(*) from bad)) select id from esrc;
 select count(*) from e1;
 
 -- INSERT ALL has no first-match rule, so a subquery in any WHEN is fine
-delete from e1; delete from e2;
+delete from e1;
+delete from e2;
 insert all
   when id >= 0 then into e1 (id) values (id)
   when (select count(*) from bad) > 0 then into e2 (id) values (id)
@@ -263,13 +295,17 @@ insert all
 select id, s from esrc;
 
 -- ================= empty source: nothing written, no error
-delete from t_big; delete from t_rest;
+delete from t_big;
+delete from t_rest;
 insert first when id > 0 then into t_big (id, val) values (id, val) else into t_rest (id, val) values (id, val) select id, val from src where id > 100000;
 select count(*) from t_big;
 select count(*) from t_rest;
 
 -- ================= a failure in one branch rolls back every branch
-delete from t_even; delete from t_div3; delete from t_big; delete from t_rest;
+delete from t_even;
+delete from t_div3;
+delete from t_big;
+delete from t_rest;
 insert into t_div3 values (996, 0);
 insert first
   when cat = 0 then into t_even (id, val) values (id, val)
@@ -301,7 +337,9 @@ select count(*) from t_even;
 select count(*) from t_rest;
 
 -- Nested captures execute in the selected branch and retain statement atomicity.
-delete from t_even; delete from t_rest; delete from t_big;
+delete from t_even;
+delete from t_rest;
+delete from t_big;
 insert first
   when id=1 then into t_even(id,val) values(id,(select (select id+10)))
   when (select (select id))<=3 then into t_rest(id,val) values(id,(select (select id+20)))
@@ -311,7 +349,8 @@ select * from t_even order by id;
 select * from t_rest order by id;
 select count(*) from t_big;
 -- The first WHEN wins, so the later scalar's cardinality error stays unobserved.
-delete from t_even; delete from t_rest;
+delete from t_even;
+delete from t_rest;
 insert first when id=1 then into t_even(id,val) values(id,id)
   when (select s.id from src s where s.id<=2)>0 then into t_rest(id,val) values(id,id)
 select id from src where id=1;
