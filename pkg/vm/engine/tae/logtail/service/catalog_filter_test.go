@@ -80,7 +80,7 @@ func TestSessionPrepareLazyCatalogPublishWrapsFiltersCatalogRowsByAccount(t *tes
 	}}
 	filtered, closeCB, err := ss.prepareLazyCatalogPublishWrapsFromIndex(wraps, slices.IndexFunc(wraps, func(w wrapLogtail) bool {
 		return catalog.IsLazyCatalogTableID(w.tail.Table.TbId)
-	}))
+	}), nil)
 	require.NoError(t, err)
 	if closeCB != nil {
 		t.Cleanup(closeCB)
@@ -126,7 +126,7 @@ func TestLazyCatalogPublishSplitsMixedAccountEntries(t *testing.T) {
 			}
 			baseline := lazyCatalogSubscribeFilterMP.CurrNB() + lazyCatalogSubscribeFilterMP.OnHeapCurrNB()
 			filtered, changed, closeCB, err := filterLazyCatalogPublishRowsInTail(tail,
-				newLazyCatalogAllowedAccounts(10, 20))
+				newLazyCatalogAllowedAccounts(10, 20), nil)
 			require.NoError(t, err)
 			if closeCB != nil {
 				t.Cleanup(func() {
@@ -139,8 +139,121 @@ func TestLazyCatalogPublishSplitsMixedAccountEntries(t *testing.T) {
 			require.Equal(t, []uint32{10, 10}, accounts(t, filtered.Commands[0]))
 			require.Equal(t, []uint32{20}, accounts(t, filtered.Commands[1]))
 			require.Equal(t, []uint32{0, 10, 20, 10}, accounts(t, entry), "shared source must remain unchanged")
+
+			budget := &catalogBufferBudget{limit: 1 << 20}
+			w := &activationWindow{buffer: &catalogDeltaBuffer{budget: budget}}
+			defer w.discard()
+			tail.Commands = append(tail.Commands, api.Entry{EntryType: api.Entry_TombstoneObject})
+			live, _, release, err := filterLazyCatalogPublishRowsInTail(tail, newLazyCatalogAllowedAccounts(20), activationWindows{10: w})
+			require.NoError(t, err)
+			require.Len(t, live.Commands, 2)
+			require.Equal(t, []uint32{20}, accounts(t, live.Commands[0]))
+			require.Equal(t, api.Entry_TombstoneObject, live.Commands[1].EntryType)
+			closeCallbacks(release)
+			staged := w.buffer.tails[lazyCatalogTableCount:]
+			require.Len(t, staged, 1)
+			require.Len(t, staged[0].Commands, 2)
+			require.Equal(t, []uint32{10, 10}, accounts(t, staged[0].Commands[0]))
+			require.Equal(t, api.Entry_TombstoneObject, staged[0].Commands[1].EntryType)
 		})
 	}
+}
+
+type observedCatalogBatch struct {
+	api.EncodedBatch
+	beforeEncode func()
+}
+
+func (b observedCatalogBatch) EncodeTo(dst []byte) error {
+	b.beforeEncode()
+	_, err := b.MarshalTo(dst)
+	return err
+}
+
+func catalogFilterPoolBytes() int64 {
+	return lazyCatalogSubscribeFilterMP.CurrNB() + lazyCatalogSubscribeFilterMP.OnHeapCurrNB()
+}
+
+func TestLazyCatalogPublishReleasesDiscardedCopiesBeforeNextCommand(t *testing.T) {
+	mixed := mustCatalogColumnInsertEntry(t, []uint32{10, 11})
+	live := mustCatalogColumnInsertEntry(t, []uint32{20, 11})
+	for _, tc := range []struct {
+		name     string
+		headroom int64
+	}{{"estimate", 0}, {"reservation", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := &catalogBufferBudget{limit: 1 << 20}
+			w := &activationWindow{buffer: &catalogDeltaBuffer{budget: budget}}
+			t.Cleanup(w.discard)
+			base := catalogFilterPoolBytes()
+			beforeReject, afterReject := int64(-1), int64(-1)
+			var estimateAllowed bool
+			rejected := mixed
+			rejected.TableName += "x" // Same batch estimate, larger actual reservation.
+			rejected.Bat = api.NewBorrowedEncodedBatch(observedCatalogBatch{mixed.Bat, func() {
+				beforeReject = catalogFilterPoolBytes()
+				// At the watermark the estimate fails. One byte below it the
+				// estimate passes, but the larger reservation fails after Union.
+				budget.limit = budget.used.Load() + tc.headroom
+				estimateAllowed = budget.allows(int64(mixed.Bat.Len()) / 2)
+			}}, mixed.Bat.Len())
+			next := live
+			next.Bat = api.NewBorrowedEncodedBatch(observedCatalogBatch{live.Bat, func() {
+				afterReject = catalogFilterPoolBytes()
+			}}, live.Bat.Len())
+			tail := logtail.TableLogtail{Commands: []api.Entry{mixed, rejected, next}}
+			out, _, release, err := filterLazyCatalogPublishRowsInTail(tail,
+				newLazyCatalogAllowedAccounts(20), activationWindows{10: w})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				closeCallbacks(release)
+				require.Equal(t, base, catalogFilterPoolBytes())
+			})
+			require.Equal(t, tc.headroom != 0, estimateAllowed)
+			require.Greater(t, beforeReject, base, "the earlier staged copy must still be owned")
+			require.Equal(t, base, afterReject, "no discarded copy should reach the next command")
+			require.Nil(t, w.buffer)
+			require.Zero(t, budget.used.Load())
+			require.Len(t, out.Commands, 1)
+			require.Equal(t, []uint32{20}, mustAccountIDsFromEntry(t, out.Commands[0]))
+			require.Greater(t, catalogFilterPoolBytes(), base, "the live copy belongs to the caller")
+		})
+	}
+}
+
+func TestLazyCatalogPublishReleasesEachWindowAfterAppendCopy(t *testing.T) {
+	mixed := mustCatalogColumnInsertEntry(t, []uint32{10, 20, 30})
+	var duringCopy []int64
+	// Object metadata is staged in both windows, so its encoder observes
+	// both appendCopy calls regardless of window iteration order.
+	object := api.Entry{EntryType: api.Entry_DataObject, Bat: api.NewBorrowedEncodedBatch(
+		observedCatalogBatch{mixed.Bat, func() { duringCopy = append(duringCopy, catalogFilterPoolBytes()) }}, mixed.Bat.Len())}
+	windows := make(activationWindows)
+	for _, id := range []uint32{10, 20} {
+		w := &activationWindow{buffer: &catalogDeltaBuffer{budget: &catalogBufferBudget{limit: 1 << 20}}}
+		t.Cleanup(w.discard)
+		windows[id] = w
+	}
+	base := catalogFilterPoolBytes()
+	tail := logtail.TableLogtail{Commands: []api.Entry{mixed, object}}
+	out, _, release, err := filterLazyCatalogPublishRowsInTail(tail, newLazyCatalogAllowedAccounts(30), windows)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		closeCallbacks(release)
+		require.Equal(t, base, catalogFilterPoolBytes())
+	})
+	require.Len(t, duringCopy, 2)
+	require.Greater(t, duringCopy[0], duringCopy[1], "the first window's copy must already be released")
+	require.Greater(t, duringCopy[1], catalogFilterPoolBytes(), "the last window's copy must be released on return")
+	for id, w := range windows {
+		require.NotNil(t, w.buffer)
+		staged := w.buffer.tails[lazyCatalogTableCount:]
+		require.Len(t, staged, 1)
+		require.Len(t, staged[0].Commands, 2)
+		require.Equal(t, []uint32{id}, mustAccountIDsFromEntry(t, staged[0].Commands[0]))
+	}
+	require.Len(t, out.Commands, 2)
+	require.Equal(t, []uint32{30}, mustAccountIDsFromEntry(t, out.Commands[0]))
 }
 
 func TestSessionPrepareLazyCatalogPublishWrapsLeavesNormalTableUntouched(t *testing.T) {
@@ -165,7 +278,7 @@ func TestSessionPrepareLazyCatalogPublishWrapsLeavesNormalTableUntouched(t *test
 	wraps := []wrapLogtail{normal}
 	filtered, closeCB, err := ss.prepareLazyCatalogPublishWrapsFromIndex(wraps, slices.IndexFunc(wraps, func(w wrapLogtail) bool {
 		return catalog.IsLazyCatalogTableID(w.tail.Table.TbId)
-	}))
+	}), nil)
 	require.NoError(t, err)
 	require.Nil(t, closeCB)
 	require.Len(t, filtered, 1)
@@ -255,7 +368,7 @@ func TestFilterLazyCatalogPublishRowsInTailUsesEntryAccountSummary(t *testing.T)
 
 	filtered, changed, closeCB, err := filterLazyCatalogPublishRowsInTail(
 		tail,
-		newLazyCatalogAllowedAccounts(10),
+		newLazyCatalogAllowedAccounts(10), nil,
 	)
 	require.NoError(t, err)
 	require.Nil(t, closeCB)
@@ -264,7 +377,7 @@ func TestFilterLazyCatalogPublishRowsInTailUsesEntryAccountSummary(t *testing.T)
 
 	filtered, changed, closeCB, err = filterLazyCatalogPublishRowsInTail(
 		tail,
-		newLazyCatalogAllowedAccounts(20),
+		newLazyCatalogAllowedAccounts(20), nil,
 	)
 	require.NoError(t, err)
 	require.Nil(t, closeCB)

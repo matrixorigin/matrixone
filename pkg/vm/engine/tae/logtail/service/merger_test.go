@@ -70,10 +70,12 @@ func TestLogtailMerge(t *testing.T) {
 	tail2.tail.Commands[0].EntryType = api.Entry_Delete
 	tail, cb = mergeActivationPhases(*tail1, *tail2)
 	assert.Equal(t, tail2.tail.Commands, tail.Commands)
+	assert.Equal(t, tail2.tail.CkpLocation, tail.CkpLocation)
 	cb()
 	tail2.tail.CkpLocation = ""
 	tail, cb = mergeActivationPhases(*tail1, *tail2)
 	assert.Len(t, tail.Commands, 2)
+	assert.Equal(t, tail1.tail.CkpLocation, tail.CkpLocation)
 	cb()
 	assert.Equal(t, 6, cbValue)
 }

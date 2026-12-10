@@ -160,9 +160,18 @@ func newUnitLogtailServerWithStart(
 	t *testing.T, logtailer *controlledLogtailer, start bool,
 ) *LogtailServer {
 	t.Helper()
+	s := newUnitLogtailServerWithPoolSize(t, logtailer, 1)
+	if start {
+		startUnitLogtailServer(t, s, logtailer)
+	}
+	return s
+}
+
+func newUnitLogtailServerWithPoolSize(t *testing.T, logtailer *controlledLogtailer, size int64) *LogtailServer {
+	t.Helper()
 	cfg := options.NewDefaultLogtailServerCfg()
 	cfg.RpcMaxMessageSize = 1024
-	cfg.PullWorkerPoolSize = 1
+	cfg.PullWorkerPoolSize = size
 	cfg.RPCStreamPoisonTime = 20 * time.Millisecond
 	cfg.ResponseSendTimeout = time.Second
 
@@ -173,10 +182,6 @@ func newUnitLogtailServerWithStart(
 		},
 	)
 	require.NoError(t, err)
-	if start {
-		startUnitLogtailServer(t, server, logtailer)
-	}
-
 	t.Cleanup(func() { require.NoError(t, server.Close()) })
 	return server
 }

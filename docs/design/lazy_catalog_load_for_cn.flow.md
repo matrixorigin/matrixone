@@ -34,7 +34,7 @@
 
 **C. TN 侧**：
 1. Phase1 worker 从 0 拉三表历史 delta（**立即过滤**），入 `activationTailChan`。
-2. Sender 串行完成 phase2（`phase1To → targetTS`），合并，发送 response。
+2. Sender 登记已发布水位并暂存 X 的后续增量；worker 补到切点，遇到新 checkpoint 则先过 TN 读屏障。暂存完整才合并交付，否则释放执行名额并排队补缺口，见[冷激活流程图](lazy_catalog_load_for_cn.plan.md#冷激活流程图)。
 3. Response 入 FIFO 后才将 X 加入 `activeCatalogAccounts`。
 
 **D. CN 落地**：

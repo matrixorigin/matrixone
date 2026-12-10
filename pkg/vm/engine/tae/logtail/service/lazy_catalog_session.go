@@ -175,6 +175,7 @@ func (ss *Session) abortLazyCatalogActivation(accountID uint32, seq uint64) bool
 func (ss *Session) prepareLazyCatalogPublishWrapsFromIndex(
 	wraps []wrapLogtail,
 	firstLazyIndex int,
+	windows activationWindows,
 ) ([]wrapLogtail, func(), error) {
 	// Hot path fast path: non-catalog events should return before taking locks or
 	// cloning account state.
@@ -186,7 +187,7 @@ func (ss *Session) prepareLazyCatalogPublishWrapsFromIndex(
 	if !ok {
 		return wraps, nil, nil
 	}
-	return rewriteLazyCatalogPublishWraps(wraps, firstLazyIndex, allowedAccounts)
+	return rewriteLazyCatalogPublishWraps(wraps, firstLazyIndex, allowedAccounts, windows)
 }
 
 // rewriteLazyCatalogPublishWraps assumes firstLazyIndex already points at the
@@ -196,6 +197,7 @@ func rewriteLazyCatalogPublishWraps(
 	wraps []wrapLogtail,
 	firstLazyIndex int,
 	allowedAccounts *lazyCatalogAllowedAccounts,
+	windows activationWindows,
 ) ([]wrapLogtail, func(), error) {
 	var filtered []wrapLogtail
 	var closeCBs []func()
@@ -208,7 +210,7 @@ func rewriteLazyCatalogPublishWraps(
 			continue
 		}
 
-		filteredTail, changed, closeCB, err := filterLazyCatalogPublishRowsInTail(wrap.tail, allowedAccounts)
+		filteredTail, changed, closeCB, err := filterLazyCatalogPublishRowsInTail(wrap.tail, allowedAccounts, windows)
 		if err != nil {
 			closeCallbacks(closeCB)
 			closeCallbacks(closeCBs...)

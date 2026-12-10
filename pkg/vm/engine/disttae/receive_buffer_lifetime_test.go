@@ -205,8 +205,8 @@ func TestStatsLogtailIsTakenAtEnqueue(t *testing.T) {
 	}}})
 
 	gs := &GlobalStats{tailC: make(chan statsLogtail, 4)}
-	gs.enqueue(&response.LogtailList[0])
-	gs.enqueue(&response.LogtailList[1])
+	gs.enqueue(response.LogtailList[:1])
+	gs.enqueue(response.LogtailList[1:])
 	free()
 	require.Len(t, gs.tailC, 1, "a logtail without changes is not enqueued")
 	change := <-gs.tailC
