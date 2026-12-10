@@ -17,6 +17,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -165,6 +166,10 @@ func (builder *QueryBuilder) correlatedSetScanDomain(outerID, tag int32) (*plan.
 // are total and repeatable. The regular single-scan domain remains the cheap
 // path for the common case.
 func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []*Expr) bool {
+	return builder.correlatedSetValueDomainInputSafe(root, columns, false)
+}
+
+func (builder *QueryBuilder) correlatedSetValueDomainInputSafe(root int32, columns []*Expr, allowUnionAll bool) bool {
 	for _, expr := range columns {
 		if expr.GetCorr() == nil || !function.SerialTypeSupported(types.T(expr.Typ.Id)) {
 			return false
@@ -207,6 +212,11 @@ func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []
 				(node.JoinType != plan.Node_INNER && node.JoinType != plan.Node_LEFT && node.JoinType != plan.Node_RIGHT) {
 				return false
 			}
+		case plan.Node_UNION_ALL:
+			if !allowUnionAll || len(node.Children) != 2 || len(node.BindingTags) != 1 || node.IsEnd ||
+				len(node.OnList) != 0 || len(node.FilterList) != 0 || len(node.BlockFilterList) != 0 {
+				return false
+			}
 		default:
 			return false
 		}
@@ -223,12 +233,28 @@ func (builder *QueryBuilder) correlatedSetValueDomainSafe(root int32, columns []
 				return false
 			}
 		}
+		if node.NodeType == plan.Node_UNION_ALL {
+			left, right := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
+			// The set output is a positional projection of the left arm.
+			// Both arms must supply that schema before their tags are rebound.
+			if len(left.BindingTags) != 1 || len(right.BindingTags) != 1 || len(node.ProjectList) == 0 ||
+				len(left.ProjectList) != len(node.ProjectList) || len(right.ProjectList) != len(node.ProjectList) {
+				return false
+			}
+			for pos, expr := range node.ProjectList {
+				col := expr.GetCol()
+				typ := setOperationOutputType(node.NodeType, left.ProjectList[pos].Typ, right.ProjectList[pos].Typ)
+				if col == nil || col.RelPos != left.BindingTags[0] || col.ColPos != int32(pos) || !proto.Equal(&expr.Typ, &typ) {
+					return false
+				}
+			}
+		}
 		return true
 	}
 	return visit(root)
 }
 
-// copyCorrelatedSetInput is called only after correlatedSetValueDomainSafe.
+// copyCorrelatedSetInput is called only after correlatedSetValueDomainInputSafe.
 // Every copied binding has a fresh tag; no expression or snapshot is shared
 // with the original outer input.
 func (builder *QueryBuilder) copyCorrelatedSetInput(id int32, ctx *BindContext, tags map[int32]int32) int32 {

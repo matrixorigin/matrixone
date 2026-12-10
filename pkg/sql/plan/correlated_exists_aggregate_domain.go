@@ -1,0 +1,630 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"math"
+	"slices"
+	"unicode/utf8"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+)
+
+// A reference in HAVING above an independent aggregate does not cross it.
+// Inspect the bound graph before pull-up can hide the original boundary.
+func (builder *QueryBuilder) existsCorrelationCrossesAggregate(subID int32) bool {
+	return builder.subtreeContains(subID, func(node *plan.Node) bool {
+		if node.NodeType != plan.Node_AGG {
+			return false
+		}
+		if existsAggregateNodeHasCorrelation(node) {
+			return true
+		}
+		for _, child := range node.Children {
+			if builder.subtreeContains(child, existsAggregateNodeHasCorrelation) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func existsAggregateNodeHasCorrelation(node *plan.Node) bool {
+	for _, list := range [][]*plan.Expr{node.FilterList, node.BlockFilterList, node.OnList,
+		node.ProjectList, node.GroupBy, node.AggList, node.WinSpecList} {
+		for _, expr := range list {
+			if paginationHasCorrCol(expr) {
+				return true
+			}
+		}
+	}
+	for _, order := range node.OrderBy {
+		if order != nil && paginationHasCorrCol(order.Expr) {
+			return true
+		}
+	}
+	return paginationHasCorrCol(node.Limit) || paginationHasCorrCol(node.Offset)
+}
+
+// Pull-up adds the inner operands of correlated predicates to GROUP BY.
+// Exact equality fixes those keys for each outer row. A plain EXISTS can
+// also tolerate splitting groups, since only their presence is observed.
+// This proof does not need either input to be eligible for domain copying.
+func (builder *QueryBuilder) existsAggregateGroupingSafe(subID int32, selective bool) (safe, errorFree, repeatable bool) {
+	agg := builder.qry.Nodes[subID]
+	groupInsensitive, atRoot := true, true
+	errorFree, repeatable = true, true
+	for agg.NodeType != plan.Node_AGG {
+		if len(agg.Children) != 1 || agg.Offset != nil || agg.RankOption != nil || agg.RollupFilter ||
+			existsAggregateNodeHasCorrelation(agg) {
+			return false, false, false
+		}
+		if agg.Limit != nil {
+			limit, literal := getLiteralUint64(agg.Limit)
+			if !atRoot || !literal || limit == 0 || limit > math.MaxInt64 {
+				return false, false, false
+			}
+		}
+		if len(agg.FilterList) != 0 || len(agg.BlockFilterList) != 0 {
+			groupInsensitive = false
+		}
+		errorFree = errorFree && existsAggregateWrapperErrorFree(agg)
+		repeatable = repeatable && existsAggregateWrapperExpressionsSafe(agg, correlatedScalarDomainRepeatableExpr)
+		switch agg.NodeType {
+		case plan.Node_PROJECT, plan.Node_SORT:
+			atRoot = atRoot && agg.Limit == nil
+		case plan.Node_FILTER, plan.Node_DISTINCT:
+			if agg.Limit != nil {
+				return false, false, false
+			}
+			atRoot = false
+			groupInsensitive = groupInsensitive && agg.NodeType != plan.Node_DISTINCT
+		default:
+			return false, false, false
+		}
+		agg = builder.qry.Nodes[agg.Children[0]]
+	}
+	if len(agg.Children) != 1 || len(agg.GroupBy) == 0 || slices.Contains(agg.GroupingFlag, false) ||
+		agg.Limit != nil || agg.Offset != nil || agg.RollupFilter || agg.RankOption != nil ||
+		existsAggregateNodeHasCorrelation(agg) {
+		return false, false, false
+	}
+	groupInsensitive = groupInsensitive && len(agg.FilterList) == 0 && len(agg.BlockFilterList) == 0
+	for _, key := range agg.GroupBy {
+		if !correlatedSetExpressionSafe(key) {
+			return false, false, false
+		}
+	}
+	errorFree = errorFree && existsAggregateWrapperErrorFree(agg)
+	repeatable = repeatable && existsAggregateWrapperExpressionsSafe(agg, correlatedScalarDomainRepeatableExpr)
+	for _, expr := range agg.AggList {
+		errorFree = errorFree && existsAggregatePullupTotal(expr)
+		repeatable = repeatable && correlatedScalarDomainRepeatableExpr(expr)
+	}
+
+	innerID := agg.Children[0]
+	for input := builder.qry.Nodes[innerID]; input.NodeType == plan.Node_FILTER; input = builder.qry.Nodes[innerID] {
+		if len(input.Children) != 1 || input.Limit != nil || input.Offset != nil || input.RankOption != nil {
+			return false, false, false
+		}
+		for _, pred := range splitTotalCorrelatedConjunctions(input.FilterList) {
+			if hasCorrCol(pred) && (!correlatedSetExpressionSafe(pred) ||
+				!groupInsensitive && !existsAggregateExactEquality(pred)) {
+				return false, false, false
+			}
+			errorFree = errorFree && existsAggregateExprErrorFree(pred)
+			repeatable = repeatable && correlatedScalarDomainRepeatableExpr(pred)
+		}
+		innerID = input.Children[0]
+	}
+	if selective {
+		errorFree = errorFree && builder.correlatedSetValueDomainInputSafe(innerID, nil, true)
+	} else if !errorFree {
+		repeatable = repeatable && !builder.scalarSubqueryPlanMayVary(innerID)
+	}
+	return !builder.subtreeContains(innerID, existsAggregateNodeHasCorrelation), errorFree, repeatable
+}
+
+func existsAggregatePullupTotal(expr *plan.Expr) bool {
+	// Pull-up can evaluate unrelated inner groups, so preserve demand for
+	// aggregates such as SUM that can fail even with total arguments.
+	if correlatedScalarDomainAggregateTotal(expr) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn.Func.Obj != aggexec.AggIdOfGroupConcat || len(fn.Args) != 2 || len(fn.AggConfig) != 0 || fn.Args[1].GetLit() == nil ||
+		!correlatedSetExpressionSafe(fn.Args[0]) {
+		return false
+	}
+	// GROUP_CONCAT can reject a single value longer than MaxUint16 bytes.
+	// A bounded character argument cannot hit that executor limit.
+	typ := fn.Args[0].Typ
+	return (types.T(typ.Id) == types.T_char || types.T(typ.Id) == types.T_varchar) &&
+		typ.Width > 0 && typ.Width <= math.MaxUint16/utf8.UTFMax
+}
+
+func existsAggregateDomainSafe(expr *plan.Expr) bool {
+	if correlatedScalarDomainAggregateSafe(expr) {
+		return true
+	}
+	fn := expr.GetF()
+	switch fn.GetFunc().GetObj() & function.DistinctMask {
+	case aggexec.AggIdOfBitAnd, aggexec.AggIdOfBitOr, aggexec.AggIdOfBitXor, aggexec.AggIdOfStdDevPop, aggexec.AggIdOfStdDevSample:
+		// The implicit-group completion already uses the executor's empty
+		// result, including the typed neutral values for binary BIT_* inputs.
+		return len(fn.Args) == 1 && correlatedScalarDomainExprSafe(fn.Args[0]) && !hasCorrCol(fn.Args[0])
+	case aggexec.AggIdOfGroupConcat:
+		return len(fn.Args) == 2 && len(fn.AggConfig) == 0 && fn.Args[1].GetLit() != nil &&
+			correlatedScalarDomainExprSafe(fn.Args[0]) && !hasCorrCol(fn.Args[0])
+	default:
+		return false
+	}
+}
+
+// flattenCorrelatedExistsAggregate groups real inner matches by the complete
+// parameter tuple and the original GROUP BY keys. In particular, a range
+// comparison cannot make its inner operand a grouping key. A nil result with
+// no error leaves the original plan available to the legacy pull-up.
+func (builder *QueryBuilder) flattenCorrelatedExistsAggregate(
+	outerID, subID int32, ctx *BindContext, negate, selective, canEvaluateAllRows, allowLegacy bool, demand *plan.Expr,
+) (int32, *plan.Expr, error) {
+	unsupported := func() (int32, *plan.Expr, error) {
+		if allowLegacy {
+			return outerID, nil, nil
+		}
+		return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated EXISTS across an aggregate without a safe tuple domain")
+	}
+	var wrappers []*plan.Node
+	var page *plan.Node
+	var limit, offset uint64
+	errorFree := true
+	agg := builder.qry.Nodes[subID]
+	for agg.NodeType != plan.Node_AGG {
+		if len(agg.Children) != 1 || !existsAggregateWrapperSafe(agg) {
+			return unsupported()
+		}
+		errorFree = errorFree && existsAggregateWrapperErrorFree(agg)
+		if agg.Limit != nil || agg.Offset != nil {
+			if page != nil || agg.NodeType == plan.Node_FILTER {
+				return unsupported()
+			}
+			page = agg
+			limit = math.MaxInt64
+			if page.Limit != nil {
+				var ok bool
+				if limit, ok = getLiteralUint64(page.Limit); !ok {
+					return unsupported()
+				}
+			}
+			if page.Offset != nil {
+				var ok bool
+				if offset, ok = getLiteralUint64(page.Offset); !ok {
+					return unsupported()
+				}
+			}
+			if limit > math.MaxInt64 || offset > math.MaxInt64 || page.Limit != nil && limit > math.MaxInt64-offset {
+				return unsupported()
+			}
+		}
+		wrappers = append(wrappers, agg)
+		agg = builder.qry.Nodes[agg.Children[0]]
+	}
+	if len(agg.Children) != 1 || len(agg.BindingTags) != 2 || slices.Contains(agg.GroupingFlag, false) ||
+		len(agg.FilterList) != 0 || len(agg.BlockFilterList) != 0 || agg.RollupFilter ||
+		agg.NotCacheable || agg.IsEnd || agg.Limit != nil || agg.Offset != nil || agg.RankOption != nil {
+		return unsupported()
+	}
+
+	innerID := agg.Children[0]
+	var localFilters, corrFilters []*plan.Expr
+	for input := builder.qry.Nodes[innerID]; input.NodeType == plan.Node_FILTER; input = builder.qry.Nodes[innerID] {
+		if len(input.Children) != 1 || !existsAggregateWrapperSafeExceptFilters(input) ||
+			input.Limit != nil || input.Offset != nil {
+			return unsupported()
+		}
+		for _, expr := range splitTotalCorrelatedConjunctions(input.FilterList) {
+			if !correlatedScalarDomainRepeatableExpr(expr) {
+				return unsupported()
+			}
+			if hasCorrCol(expr) {
+				if !correlatedSetExpressionSafe(expr) {
+					return unsupported()
+				}
+				corrFilters = append(corrFilters, expr)
+			} else {
+				// These predicates still run on the independent inner input.
+				if !existsAggregateExprErrorFree(expr) {
+					return unsupported()
+				}
+				localFilters = append(localFilters, expr)
+			}
+		}
+		innerID = input.Children[0]
+	}
+	if !builder.correlatedSetValueDomainSafe(innerID, nil) {
+		return unsupported()
+	}
+
+	groups, aggregates := DeepCopyExprList(agg.GroupBy), DeepCopyExprList(agg.AggList)
+	joinPreds := DeepCopyExprList(corrFilters)
+	parameters := make([]*plan.Expr, 0, len(joinPreds)+len(groups)+len(aggregates))
+	parameters = append(parameters, joinPreds...)
+	parameters = append(parameters, groups...)
+	parameters = append(parameters, aggregates...)
+	for i, expr := range parameters {
+		if expr == nil {
+			return unsupported()
+		}
+		if hasCorrCol(expr) {
+			err := visitPlanExprTree(expr, func(item *plan.Expr) error {
+				if ref := item.GetCorr(); ref != nil && (ref.Depth != 1 || ctx.bindingByTag[ref.RelPos] == nil) {
+					return moerr.NewNYI(builder.GetContext(), "correlated EXISTS aggregate reference outside the outer scope")
+				}
+				return nil
+			})
+			if err != nil {
+				return 0, nil, err
+			}
+			parameters[i], _ = decreaseDepth(expr)
+		}
+	}
+	for _, expr := range aggregates {
+		if !existsAggregateDomainSafe(expr) {
+			return unsupported()
+		}
+		errorFree = errorFree && correlatedScalarDomainAggregateTotal(expr)
+	}
+	for _, key := range groups {
+		if !correlatedScalarDomainRepeatableExpr(key) || !correlatedSetExpressionSafe(key) {
+			return unsupported()
+		}
+	}
+	if builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT || !canEvaluateAllRows && !errorFree {
+		return unsupported()
+	}
+	columns, ok := correlatedScalarDomainColumns(parameters, ctx)
+	if !ok {
+		return unsupported()
+	}
+	// A preceding MARK in a Boolean expression preserves the left row
+	// multiset. Its marker is local to that expression, never a SQL binding.
+	outerInput := outerID
+	for node := builder.qry.Nodes[outerInput]; node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_MARK &&
+		!node.IsRightJoin && len(node.Children) == 2 && len(node.FilterList) == 0 && len(node.ProjectList) == 0 &&
+		node.Limit == nil && node.Offset == nil; node = builder.qry.Nodes[outerInput] {
+		outerInput = node.Children[0]
+	}
+	if !builder.correlatedSetValueDomainInputSafe(outerInput, columns, true) {
+		return unsupported()
+	}
+	outerTags := builder.collectBindingTags(builder.qry.Nodes[outerInput])
+	for _, col := range columns {
+		if !outerTags[col.GetCorr().RelPos] {
+			return unsupported()
+		}
+		// A binding from the nullable side of an outer join has the same
+		// storage type, but its domain column can contain NULL.
+		col.Typ.NotNullable = false
+	}
+
+	domainFilterSafe := func(expr *plan.Expr) bool {
+		return expr != nil && containsOnlyTags(expr, outerTags) &&
+			correlatedScalarDomainRepeatableExpr(expr) && correlatedSetExpressionSafe(expr)
+	}
+	var outerFilters []*plan.Expr
+	for _, filter := range splitPlanConjunctions(ctx.whereFilters) {
+		if domainFilterSafe(filter) {
+			outerFilters = append(outerFilters, filter)
+			continue
+		}
+		if !errorFree {
+			current, other := correlatedScalarDomainSubqueries(filter, subID)
+			if !current || other {
+				return unsupported()
+			}
+		}
+	}
+	if selective {
+		if domainFilterSafe(demand) {
+			outerFilters = append(outerFilters, demand)
+		} else if !errorFree {
+			return unsupported()
+		}
+	}
+
+	parameterKey, err := BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFullFunctionName, DeepCopyExprList(columns))
+	if err != nil {
+		return 0, nil, err
+	}
+	outerKeyArgs := make([]*plan.Expr, len(columns))
+	for i, col := range columns {
+		ref := col.GetCorr()
+		outerKeyArgs[i] = GetColExpr(col.Typ, ref.RelPos, ref.ColPos)
+	}
+	outerKey, err := BindFuncExprImplByPlanExpr(builder.GetContext(), function.SerialFullFunctionName, outerKeyArgs)
+	if err != nil {
+		return 0, nil, err
+	}
+	// serial_full encodes NULL as a component value, so ordinary equality
+	// over these non-NULL byte keys is a NULL-preserving tuple match.
+	parameterKey.Typ.NotNullable, outerKey.Typ.NotNullable = true, true
+	domainID, domainKey, mapping := builder.copyCorrelatedSetValueDomain(outerInput, ctx, outerFilters, columns, parameterKey)
+	innerTags := make(map[int32]int32)
+	innerID = builder.copyCorrelatedSetInput(innerID, ctx, innerTags)
+	if len(localFilters) != 0 {
+		localFilters = DeepCopyExprList(localFilters)
+		for _, expr := range localFilters {
+			remapCorrelatedSetDomainExpr(expr, innerTags)
+		}
+		innerID = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_FILTER, Children: []int32{innerID}, FilterList: localFilters,
+		}, ctx)
+	}
+	for _, expr := range parameters {
+		if !remapCorrelatedScalarDomainPredicate(expr, outerTags, mapping) {
+			return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing parameter in correlated EXISTS aggregate domain")
+		}
+		remapCorrelatedSetDomainExpr(expr, innerTags)
+	}
+	if len(joinPreds) == 0 {
+		joinPreds = []*plan.Expr{DeepCopyExpr(constTrue)}
+	}
+	for i, pred := range joinPreds {
+		fn := pred.GetF()
+		if !IsEqualFunc(fn.GetFunc().GetObj()) || len(fn.GetArgs()) != 2 {
+			continue
+		}
+		typ := types.T(fn.Args[0].Typ.Id)
+		if typ.IsFloat() || typ == types.T_json {
+			// Hash keys can match equal NaN encodings and miss numerically
+			// equal JSON values with distinct encodings. Use SQL equality.
+			joinPreds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*plan.Expr{pred})
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	// The aggregate must see real rows only. A synthetic NULL-extended
+	// row would make COUNT(*) and even MIN(1) wrong on empty input.
+	matches := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{innerID, domainID},
+		OnList: joinPreds, SpillMem: builder.joinSpillMem,
+	}, ctx)
+	aggregate := DeepCopyNode(agg)
+	aggregate.Children = []int32{matches}
+	aggregate.GroupBy = append(groups, domainKey)
+	keyPos := int32(len(groups))
+	if len(aggregate.GroupingFlag) != 0 {
+		aggregate.GroupingFlag = append(aggregate.GroupingFlag, true)
+	}
+	if len(aggregate.GroupByHashKey) != 0 {
+		aggregate.GroupByHashKey = append(aggregate.GroupByHashKey, keyPos)
+	}
+	aggregate.AggList = aggregates
+	tags := make(map[int32]int32, len(wrappers)+2)
+	for i, oldTag := range aggregate.BindingTags {
+		tag := builder.genNewBindTag()
+		aggregate.BindingTags[i], tags[oldTag] = tag, tag
+	}
+	right := builder.appendNode(aggregate, ctx)
+	key := GetColExpr(domainKey.Typ, aggregate.BindingTags[0], keyPos)
+	if len(groups) == 0 {
+		// Complete the implicit group before replaying its HAVING filter.
+		right, key, err = builder.completeCorrelatedSetAggregate(right, key, func() (int32, *plan.Expr) {
+			id, key, _ := builder.copyCorrelatedSetValueDomain(outerInput, ctx, outerFilters, columns, parameterKey)
+			return id, key
+		}, ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+
+	for i := len(wrappers) - 1; i >= 0; i-- {
+		wrapper := wrappers[i]
+		node := DeepCopyNode(wrapper)
+		node.Children[0] = right
+		node.Limit, node.Offset = nil, nil
+		for _, list := range [][]*plan.Expr{node.ProjectList, node.FilterList} {
+			for _, expr := range list {
+				remapCorrelatedSetDomainExpr(expr, tags)
+			}
+		}
+		for _, order := range node.OrderBy {
+			remapCorrelatedSetDomainExpr(order.Expr, tags)
+		}
+		order := node.OrderBy
+		if node.NodeType == plan.Node_PROJECT {
+			tag := builder.genNewBindTag()
+			tags[wrapper.BindingTags[0]], node.BindingTags[0] = tag, tag
+			// DISTINCT above this projection deduplicates within each tuple.
+			node.ProjectList = append(node.ProjectList, key)
+			key = GetColExpr(key.Typ, tag, int32(len(node.ProjectList)-1))
+		}
+		if node.NodeType != plan.Node_SORT || wrapper != page {
+			right = builder.appendNode(node, ctx)
+		}
+		if wrapper == page {
+			right, err = builder.paginateExistsAggregateDomain(right, ctx, key, order, limit, offset, page.Limit != nil)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	match, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{outerKey, key})
+	if err != nil {
+		return 0, nil, err
+	}
+	root, result, err := builder.insertMarkJoin(outerID, right, []*plan.Expr{match}, nil, negate, ctx)
+	return root, result, err
+}
+
+func existsAggregateWrapperSafeExceptFilters(node *plan.Node) bool {
+	return !node.NotCacheable && !node.IsEnd && !node.RollupFilter && node.RankOption == nil &&
+		len(node.OnList) == 0 && len(node.BlockFilterList) == 0 && len(node.SourceStep) == 0 &&
+		len(node.LockTargets) == 0 && len(node.WinSpecList) == 0
+}
+
+func existsAggregateWrapperSafe(node *plan.Node) bool {
+	if !existsAggregateWrapperSafeExceptFilters(node) {
+		return false
+	}
+	switch node.NodeType {
+	case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT:
+		if len(node.BindingTags) != 0 {
+			return false
+		}
+	case plan.Node_PROJECT:
+		if len(node.BindingTags) != 1 {
+			return false
+		}
+	default:
+		return false
+	}
+	// The tuple domain can evaluate erroring wrappers on demand. A volatile
+	// expression cannot share a result between equal outer tuples.
+	return existsAggregateWrapperExpressionsSafe(node, func(expr *plan.Expr) bool {
+		return correlatedScalarDomainRepeatableExpr(expr) && !hasCorrCol(expr)
+	})
+}
+
+func existsAggregateWrapperErrorFree(node *plan.Node) bool {
+	return existsAggregateWrapperExpressionsSafe(node, existsAggregateExprErrorFree)
+}
+
+func existsAggregateExprErrorFree(expr *plan.Expr) bool {
+	if correlatedSetExpressionSafe(expr) {
+		return true
+	}
+	fn := expr.GetF()
+	if fn.GetFunc() == nil {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(fn.Func.Obj)
+	if id == function.RANDOM {
+		// Unseeded RAND is volatile and cannot raise a data-dependent error.
+		return len(fn.Args) == 0
+	}
+	if id == function.CAST && len(fn.Args) == 2 && fn.Args[0].GetLit() != nil && fn.Args[1].GetT() != nil {
+		// Binding LIKE and comparisons with RAND can widen their literals.
+		source, target := makeTypeByPlan2Expr(fn.Args[0]), makeTypeByPlan2Expr(expr)
+		return (source.Oid.IsInteger() && target.Oid == types.T_float64 && target.Width == 0 ||
+			source.Oid == target.Oid && source.Oid.IsMySQLString() && source.Charset == target.Charset) &&
+			checkNoNeedCast(source, target, fn.Args[0])
+	}
+	like := id == function.LIKE || id == function.ILIKE
+	if !like && !paginationBooleanOperator(fn.Func.ObjName) {
+		return false
+	}
+	for _, arg := range fn.Args {
+		if !existsAggregateExprErrorFree(arg) {
+			return false
+		}
+	}
+	return !like || len(fn.Args) == 2 || len(fn.Args) == 3 && existsAggregateLikeEscapeSafe(fn.Args)
+}
+
+func existsAggregateLikeEscapeSafe(args []*plan.Expr) bool {
+	escape := args[2]
+	// Argument safety has already proved any string CAST is a widening cast.
+	// Fixed-width BINARY can pad the literal, changing the escape length.
+	if cast := escape.GetF(); cast.GetFunc().GetObjName() == "cast" &&
+		types.T(escape.Typ.Id).IsMySQLString() && types.T(escape.Typ.Id) != types.T_binary {
+		escape = cast.Args[0]
+	}
+	lit := escape.GetLit()
+	value := lit.GetSval()
+	if lit.GetIsnull() || len(value) == 1 && utf8.ValidString(value) {
+		return true
+	}
+	// Empty escapes can fail under NO_BACKSLASH_ESCAPES. Multibyte escapes
+	// require text mode, which a binary parameter or literal can override.
+	charset := makeTypeByPlan2Expr(args[0]).Charset
+	if charset == types.CharsetBinary || !utf8.ValidString(value) || utf8.RuneCountInString(value) != 1 {
+		return false
+	}
+	if charset == types.CharsetUTF8 {
+		for _, arg := range args {
+			literal := arg.GetLit()
+			if literal.GetIsBin() || literal.GetRuntimeParameterKind() == uint32(vector.PrepareParamBinaryString) || containsDynamicParam(arg) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func existsAggregateWrapperExpressionsSafe(node *plan.Node, safe func(*plan.Expr) bool) bool {
+	for _, list := range [][]*plan.Expr{node.ProjectList, node.FilterList, node.BlockFilterList} {
+		for _, expr := range list {
+			if !safe(expr) {
+				return false
+			}
+		}
+	}
+	for _, order := range node.OrderBy {
+		if order == nil || !safe(order.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func existsAggregateExactEquality(expr *plan.Expr) bool {
+	// The inner operand must be a bare column and both operands must have
+	// compatible key encodings. A mixed comparison such as JSON versus a
+	// scalar cannot prove that all matches share one original grouping key.
+	if !correlatedSetEquality(expr) {
+		return false
+	}
+	fn := expr.GetF()
+	if fn.Func.ObjName == "istrue" {
+		fn = fn.Args[0].GetF()
+	}
+	return exactHashJoinEquality(fn.Args[0], fn.Args[1])
+}
+
+func (builder *QueryBuilder) paginateExistsAggregateDomain(
+	input int32, ctx *BindContext, key *plan.Expr, order []*plan.OrderBySpec, limit, offset uint64, hasLimit bool,
+) (int32, error) {
+	window, row, err := builder.appendPaginationWindow(input, ctx, []*plan.Expr{key}, order, "row_number", nil)
+	if err != nil {
+		return 0, err
+	}
+	node := builder.qry.Nodes[window]
+	addBound := func(op string, bound uint64) error {
+		filter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), op,
+			[]*plan.Expr{DeepCopyExpr(row), makePlan2Int64ConstExprWithType(int64(bound))})
+		if err == nil {
+			node.FilterList = append(node.FilterList, filter)
+		}
+		return err
+	}
+	if offset != 0 {
+		if err := addBound(">", offset); err != nil {
+			return 0, err
+		}
+	}
+	if hasLimit {
+		if err := addBound("<=", offset+limit); err != nil {
+			return 0, err
+		}
+	}
+	return window, nil
+}
