@@ -5124,10 +5124,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		// set it (e.g. a status statement) does not inherit a stale AffectRows.
 		execCtx.runResult = nil
 		// The process is reused for every statement in a multi-statement
-		// COM_QUERY.  The generated-key field belongs to this statement's OK
-		// packet, so clear it before executing each statement while leaving the
-		// session-visible LAST_INSERT_ID state in LastInsertID untouched.
-		proc.SetStatementLastInsertID(0)
+		// COM_QUERY. Clear the generated IDs for this statement. Keep the
+		// session's LAST_INSERT_ID until another statement generates a value.
+		proc.ResetStatementInsertIDs()
 		if i > 0 && !stagedSQLMode {
 			beginStatementAuthorization(ses, execCtx)
 		}

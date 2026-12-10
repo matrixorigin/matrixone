@@ -86,6 +86,13 @@ func (node *Insert) Format(ctx *FmtCtx) {
 
 func (node *Insert) HasReturning() bool { return len(node.Returning) > 0 }
 
+// ReportsFirstGeneratedID selects ordinary INSERT for first generated ID reporting.
+// Conflict-aware writes can discard a generated candidate before it is stored.
+func (node *Insert) ReportsFirstGeneratedID() bool {
+	return len(node.OnDuplicateUpdate) == 0 && !node.Overwrite &&
+		!node.IsRestore && !node.IsRestoreByTs && !node.HasReturning()
+}
+
 func (node *Insert) GetStatementType() string { return "Insert" }
 func (node *Insert) GetQueryType() string     { return QueryTypeDML }
 

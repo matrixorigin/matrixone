@@ -14,6 +14,9 @@
 package v4_0_6
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -27,6 +30,8 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	ensureInformationSchemaCharacterSetsTable(),
 	populateInformationSchemaCharacterSets(),
 	upgradeColumnCharsetView(),
+	populateInformationSchemaCollations(),
+	upgradeInformationSchemaCollationCharacterSetApplicability(),
 }
 
 func upgradeColumnCharsetView() versions.UpgradeEntry {
@@ -87,5 +92,66 @@ func newMongoDBCatalogTable(name, ddl string) versions.UpgradeEntry {
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, name)
 		},
+	}
+}
+
+func populateInformationSchemaCollations() versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLLATIONS",
+		UpgType:   versions.MODIFY_METADATA,
+		UpgSql:    sysview.InformationSchemaCollationsData,
+		PreSql:    "DELETE FROM information_schema.COLLATIONS",
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDataExist(txn, accountID, informationSchemaCollationsCheckSQL())
+		},
+	}
+}
+
+func informationSchemaCollationsCheckSQL() string {
+	if len(sysview.SupportedCollationDefinitions) == 0 {
+		return "SELECT 1 WHERE FALSE"
+	}
+
+	conditions := make([]string, 0, len(sysview.SupportedCollationDefinitions))
+	for _, collation := range sysview.SupportedCollationDefinitions {
+		conditions = append(conditions, fmt.Sprintf(
+			"COLLATION_NAME = '%s' AND CHARACTER_SET_NAME = '%s' AND ID = %d AND IS_DEFAULT = '%s' AND IS_COMPILED = '%s' AND SORTLEN = %d AND PAD_ATTRIBUTE = '%s'",
+			collation.Name,
+			collation.Charset,
+			collation.ID,
+			collation.IsDefault,
+			collation.IsCompiled,
+			collation.SortLen,
+			collation.PadAttribute,
+		))
+	}
+
+	checks := make([]string, 0, len(conditions))
+	checks = append(checks, conditions[0])
+	for _, condition := range conditions[1:] {
+		checks = append(checks, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM information_schema.COLLATIONS WHERE %s)", condition,
+		))
+	}
+	return fmt.Sprintf("SELECT 1 FROM information_schema.COLLATIONS WHERE (SELECT COUNT(*) FROM information_schema.COLLATIONS) = %d AND %s LIMIT 1", len(sysview.SupportedCollationDefinitions), strings.Join(checks, " AND "))
+}
+
+func upgradeInformationSchemaCollationCharacterSetApplicability() versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema:    sysview.InformationDBConst,
+		TableName: "COLLATION_CHARACTER_SET_APPLICABILITY",
+		UpgType:   versions.CREATE_VIEW,
+		UpgSql:    sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			exists, viewDef, err := versions.CheckViewDefinition(txn, accountID,
+				sysview.InformationDBConst, "collation_character_set_applicability")
+			if err != nil {
+				return false, err
+			}
+			return exists && viewDef == sysview.InformationSchemaCollationCharacterSetApplicabilityDDL, nil
+		},
+		PreSql: fmt.Sprintf("DROP VIEW IF EXISTS %s.COLLATION_CHARACTER_SET_APPLICABILITY;",
+			sysview.InformationDBConst),
 	}
 }

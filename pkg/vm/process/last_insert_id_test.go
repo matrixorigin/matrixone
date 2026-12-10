@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,46 +29,53 @@ func newLastInsertIDTestProc() *Process {
 	}}
 }
 
-func TestSetStatementLastInsertIDIfLater(t *testing.T) {
+func TestPublishStatementGeneratedIDs(t *testing.T) {
 	proc := newLastInsertIDTestProc()
 	proc.SetLastInsertID(7)
 
-	require.Equal(t, uint64(0), proc.SetStatementLastInsertIDIfLater(0))
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{})
 	require.Equal(t, uint64(7), proc.GetLastInsertID())
-	require.Equal(t, uint64(0), proc.GetStatementLastInsertID())
+	require.Zero(t, proc.GetStatementLastInsertID())
+	require.Zero(t, proc.GetStatementFirstGeneratedID())
 
-	require.Equal(t, uint64(20), proc.SetStatementLastInsertIDIfLater(20))
-	require.Equal(t, uint64(20), proc.SetStatementLastInsertIDIfLater(10))
-	require.Equal(t, uint64(20), proc.SetStatementLastInsertIDIfLater(0))
-	require.Equal(t, uint64(20), proc.GetLastInsertID())
-	require.Equal(t, uint64(20), proc.GetStatementLastInsertID())
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 20, Last: 30})
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 10, Last: 15})
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 50, Last: 60})
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{})
+	require.Equal(t, uint64(10), proc.GetStatementFirstGeneratedID())
+	require.Equal(t, uint64(60), proc.GetStatementLastInsertID())
+	require.Equal(t, uint64(60), proc.GetLastInsertID())
 
-	require.Equal(t, uint64(30), proc.SetStatementLastInsertIDIfLater(30))
-	require.Equal(t, uint64(30), proc.GetLastInsertID())
-	require.Equal(t, uint64(30), proc.GetStatementLastInsertID())
+	proc.ResetStatementInsertIDs()
+	require.Equal(t, uint64(60), proc.GetLastInsertID())
+	require.Zero(t, proc.GetStatementFirstGeneratedID())
+	require.Zero(t, proc.GetStatementLastInsertID())
+	proc.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 70, Last: 80})
+	require.Equal(t, uint64(70), proc.GetStatementFirstGeneratedID())
 
 	noStatement := &Process{Base: &BaseProcess{LastInsertID: new(uint64)}}
-	require.Equal(t, uint64(5), noStatement.SetStatementLastInsertIDIfLater(5))
+	noStatement.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 4, Last: 5})
 	require.Equal(t, uint64(5), noStatement.GetLastInsertID())
-	require.Equal(t, uint64(0), noStatement.GetStatementLastInsertID())
+	require.Zero(t, noStatement.GetStatementLastInsertID())
 
 	noBase := &Process{}
-	require.Equal(t, uint64(3), noBase.SetStatementLastInsertIDIfLater(3))
+	noBase.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: 3, Last: 3})
 	noBase.SetLastInsertID(3)
-	noBase.SetStatementLastInsertID(3)
-	require.Equal(t, uint64(0), noBase.GetStatementLastInsertID())
+	noBase.ResetStatementInsertIDs()
+	require.Zero(t, noBase.GetStatementLastInsertID())
+	require.Zero(t, noBase.GetStatementFirstGeneratedID())
 }
 
 // TestParallelScopesPublishOneLastInsertID runs two statements on one shared
 // BaseProcess. Each statement's scopes publish concurrently; afterwards the
-// session and statement values are both the statement's largest value.
+// first and last candidates are stable across concurrent publications.
 func TestParallelScopesPublishOneLastInsertID(t *testing.T) {
 	proc := newLastInsertIDTestProc()
 	const scopes = 16
 	const batches = 100
 
 	for stmt, base := range []uint64{100000, 100} {
-		proc.SetStatementLastInsertID(0)
+		proc.ResetStatementInsertIDs()
 		var wg sync.WaitGroup
 		for i := 0; i < scopes; i++ {
 			scope := &Process{Base: proc.Base}
@@ -76,11 +84,13 @@ func TestParallelScopesPublishOneLastInsertID(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := uint64(0); j < batches; j++ {
-					scope.SetStatementLastInsertIDIfLater(value + j*scopes)
+					id := value + j*scopes
+					scope.PublishStatementGeneratedIDs(incrservice.GeneratedIDs{First: id, Last: id})
 				}
 			}()
 		}
 		wg.Wait()
+		require.Equal(t, base, proc.GetStatementFirstGeneratedID(), "statement %d", stmt)
 		want := base + scopes*batches - 1
 		require.Equal(t, want, proc.GetStatementLastInsertID(), "statement %d", stmt)
 		require.Equal(t, want, proc.GetLastInsertID(), "statement %d", stmt)

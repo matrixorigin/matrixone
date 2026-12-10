@@ -669,6 +669,9 @@ func (exec *txnExecutor) Exec(
 	}
 
 	result.LastInsertID = proc.GetLastInsertID()
+	if insert, ok := stmts[0].(*tree.Insert); ok && insert.ReportsFirstGeneratedID() {
+		result.LastInsertID = proc.GetStatementFirstGeneratedID()
+	}
 	result.Batches = batches
 	result.AffectedRows = runResult.AffectRows
 	result.LogicalPlan = pn.GetQuery()

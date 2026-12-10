@@ -133,8 +133,8 @@ func (c *tableCache) insertAutoValues(
 	vecs []*vector.Vector,
 	rows int,
 	estimate int64,
-) (uint64, error) {
-	lastInsert := uint64(0)
+) (GeneratedIDs, error) {
+	var generated GeneratedIDs
 	txnOp := c.getTxn()
 	for _, col := range c.cols {
 		cc := c.getColumnCache(col.ColName)
@@ -147,25 +147,17 @@ func (c *tableCache) insertAutoValues(
 		}
 
 		vec := vecs[col.ColIndex]
-		if v, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp); err != nil {
-			return 0, err
-		} else if lastInsert == 0 && !col.isInternal {
-			// A statement may carry more than one auto-increment cache. Keep
-			// the first generated value for the statement-level protocol result.
-			//
-			// Only a user-visible column's value may become LAST_INSERT_ID. The
-			// allocator-owned hidden fake primary key MO appends to a table with
-			// no user primary key -- the hidden fulltext/vector index tables among
-			// them -- also generates here, but its value must never surface as the
-			// statement result (#29903). isInternal is authoritative hidden-fake-PK
-			// ownership from the table definition, not a SQL-visible column name,
-			// so a user column that happens to be named __mo_fake_pk_col still
-			// publishes, and a mixed table that generates only the hidden key (its
-			// user auto column was given an explicit value) publishes nothing.
-			lastInsert = v
+		if ids, err := cc.insertAutoValues(ctx, tableID, vec, rows, txnOp); err != nil {
+			return GeneratedIDs{}, err
+		} else if generated.First == 0 && !col.isInternal {
+			// Keep the generated IDs from the first visible auto-increment
+			// column that generates values. isInternal comes from table
+			// metadata so a visible column named __mo_fake_pk_col can still
+			// publish its IDs, and allocator-owned fake keys never do (#29903).
+			generated = ids
 		}
 	}
-	return lastInsert, nil
+	return generated, nil
 }
 
 func (c *tableCache) currentValue(

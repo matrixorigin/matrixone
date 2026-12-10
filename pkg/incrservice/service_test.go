@@ -166,8 +166,8 @@ func (c *countingIncrTableCache) retire() {
 }
 func (c *countingIncrTableCache) commit()               {}
 func (c *countingIncrTableCache) columns() []AutoColumn { return nil }
-func (c *countingIncrTableCache) insertAutoValues(context.Context, uint64, []*vector.Vector, int, int64) (uint64, error) {
-	return 0, nil
+func (c *countingIncrTableCache) insertAutoValues(context.Context, uint64, []*vector.Vector, int, int64) (GeneratedIDs, error) {
+	return GeneratedIDs{}, nil
 }
 func (c *countingIncrTableCache) currentValue(context.Context, uint64, string) (uint64, error) {
 	return 0, nil
@@ -442,7 +442,7 @@ func TestSetOffsetPreservesMaxUint64TerminalValue(t *testing.T) {
 			input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 			last, err := s.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(math.MaxUint64), last)
+			require.Equal(t, uint64(math.MaxUint64), last.Last)
 			require.Equal(t, uint64(math.MaxUint64), vector.MustFixedColWithTypeCheck[uint64](input)[0])
 
 			input = newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
@@ -719,7 +719,7 @@ func TestReloadAfterSetOffsetDropsStalePreAllocatedRange(t *testing.T) {
 		input := newTestVector[uint64](1, vecType, nil, nil)
 		last, err := cn1.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1), last)
+		require.Equal(t, GeneratedIDs{First: 1, Last: 1}, last)
 
 		require.NoError(t, cn2.SetOffset(ctx, 0, def[0].ColName, 100, nil))
 		require.NoError(t, cn1.Reload(ctx, 0))
@@ -727,7 +727,7 @@ func TestReloadAfterSetOffsetDropsStalePreAllocatedRange(t *testing.T) {
 		input = newTestVector[uint64](1, vecType, nil, nil)
 		last, err = cn1.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(101), last)
+		require.Equal(t, uint64(101), last.Last)
 	})
 }
 
@@ -759,7 +759,7 @@ func TestSetOffsetRollbackKeepsCommittedOffsetAndSafelyRebuildsCache(t *testing.
 		committedCols := append([]AutoColumn(nil), store.caches[0]...)
 		store.Unlock()
 		committedOffset := committedCols[0].Offset
-		require.Greater(t, committedOffset, lastBeforeAlter)
+		require.Greater(t, committedOffset, lastBeforeAlter.Last)
 
 		alterTxn, err := tc.New(ctx, timestamp.Timestamp{})
 		require.NoError(t, err)
@@ -781,8 +781,8 @@ func TestSetOffsetRollbackKeepsCommittedOffsetAndSafelyRebuildsCache(t *testing.
 		input = newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		lastAfterRollback, err := s.InsertValues(ctx, 0, autoIncrEpoch, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Greater(t, lastAfterRollback, committedOffset)
-		require.Greater(t, lastAfterRollback, lastBeforeAlter)
+		require.Greater(t, lastAfterRollback.Last, committedOffset)
+		require.Greater(t, lastAfterRollback.Last, lastBeforeAlter.Last)
 	})
 }
 
@@ -809,7 +809,7 @@ func TestSetOffsetTransactionUsesPendingOffsetForInsert(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 1, alterTxn, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), last)
+		require.Equal(t, uint64(1000), last.Last)
 	})
 }
 
@@ -838,7 +838,7 @@ func TestSetOffsetOnNewTablePublishesFreshCacheAfterCommit(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), last)
+		require.Equal(t, uint64(1000), last.Last)
 	})
 }
 
@@ -864,7 +864,7 @@ func TestDiscardOffsetResetRestoresCreatedTableCache(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 0, createTxn, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), last)
+		require.Equal(t, uint64(1000), last.Last)
 		key := privateResetKey{txnID: string(createTxn.Txn().ID), tableID: 0}
 		s.mu.Lock()
 		previous := s.mu.createdResets[key]
@@ -918,7 +918,7 @@ func TestSetOffsetWithoutInsertDoesNotReservePrivateRange(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), last)
+		require.Equal(t, uint64(1000), last.Last)
 	})
 }
 
@@ -1316,7 +1316,7 @@ func TestPrivateOffsetResetIsVisibleOnlyToOwningTransaction(t *testing.T) {
 		otherInput := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		otherLast, err := s.InsertValues(ctx, 0, 1, other, []*vector.Vector{otherInput}, 1, 0)
 		require.NoError(t, err)
-		require.Less(t, otherLast, uint64(1000))
+		require.Less(t, otherLast.Last, uint64(1000))
 
 		key := privateResetKey{txnID: string(owner.Txn().ID), tableID: 0}
 		s.mu.Lock()
@@ -1340,7 +1340,7 @@ func TestPrivateOffsetResetIsVisibleOnlyToOwningTransaction(t *testing.T) {
 		ownerInput := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		ownerLast, err := s.InsertValues(ctx, 0, 1, owner, []*vector.Vector{ownerInput}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), ownerLast)
+		require.Equal(t, uint64(1000), ownerLast.Last)
 
 		privateCol.Lock()
 		privateCol.ranges.values = nil
@@ -1399,13 +1399,13 @@ func TestInsertValuesReplacesCacheOnAutoIncrementEpochChange(t *testing.T) {
 		input := newTestVector[uint64](1, vecType, nil, nil)
 		last, err := s.InsertValues(ctx, 0, 7, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(101), last)
+		require.Equal(t, uint64(101), last.Last)
 
 		require.NoError(t, store.ForceSetOffset(ctx, 0, def[0].ColName, 1000, nil))
 		input = newTestVector[uint64](1, vecType, nil, nil)
 		last, err = s.InsertValues(ctx, 0, 8, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1001), last)
+		require.Equal(t, uint64(1001), last.Last)
 
 		s.mu.Lock()
 		cached := s.mu.tables[0]
@@ -1447,10 +1447,10 @@ func TestTwoServicesKeepStaleRangesAcrossTransactionalReset(t *testing.T) {
 		require.NoError(t, err)
 		// Create reserves the first range in its transaction; the first epoch-7
 		// committed caches therefore start at 101 and 201 respectively.
-		require.Equal(t, uint64(101), last1)
-		require.Equal(t, uint64(201), last2)
-		require.LessOrEqual(t, last1, effectiveOffset)
-		require.LessOrEqual(t, last2, effectiveOffset)
+		require.Equal(t, uint64(101), last1.Last)
+		require.Equal(t, uint64(201), last2.Last)
+		require.LessOrEqual(t, last1.Last, effectiveOffset)
+		require.LessOrEqual(t, last2.Last, effectiveOffset)
 
 		alterTxn, err := tc.New(ctx, timestamp.Timestamp{})
 		require.NoError(t, err)
@@ -1463,15 +1463,15 @@ func TestTwoServicesKeepStaleRangesAcrossTransactionalReset(t *testing.T) {
 		input2 = newTestVector[uint64](1, vecType, nil, nil)
 		staleGenerated, err := cn2.InsertValues(ctx, 0, oldEpoch, nil, []*vector.Vector{input2}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(202), staleGenerated)
-		require.LessOrEqual(t, staleGenerated, effectiveOffset)
+		require.Equal(t, uint64(202), staleGenerated.Last)
+		require.LessOrEqual(t, staleGenerated.Last, effectiveOffset)
 
 		// A retry planned at epoch 8 replaces CN2's stale cache from durable metadata.
 		input2 = newTestVector[uint64](1, vecType, nil, nil)
 		retryGenerated, err := cn2.InsertValues(ctx, 0, newEpoch, nil, []*vector.Vector{input2}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1000), retryGenerated)
-		require.Greater(t, retryGenerated, effectiveOffset)
+		require.Equal(t, uint64(1000), retryGenerated.Last)
+		require.Greater(t, retryGenerated.Last, effectiveOffset)
 	})
 }
 
@@ -1506,7 +1506,7 @@ func TestInsertValuesFailedEpochReplacementPreservesOldCache(t *testing.T) {
 		input = newTestVector[uint64](1, vecType, nil, nil)
 		next, err := s.InsertValues(ctx, 0, 7, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, last+1, next)
+		require.Equal(t, last.Last+1, next.Last)
 	})
 }
 
@@ -1656,7 +1656,7 @@ func TestSetOffsetWaitsForQueuedOldAllocation(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 0, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1), last)
+		require.Equal(t, GeneratedIDs{First: 1, Last: 1}, last)
 		<-started
 
 		setResult := make(chan error, 1)
@@ -1670,7 +1670,7 @@ func TestSetOffsetWaitsForQueuedOldAllocation(t *testing.T) {
 		input = newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err = s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(100), last)
+		require.Equal(t, uint64(100), last.Last)
 	})
 }
 
@@ -1693,7 +1693,7 @@ func TestGetLastAllocateTSUsesRequestedEpochCache(t *testing.T) {
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(100), last)
+		require.Equal(t, uint64(100), last.Last)
 	})
 }
 
@@ -2031,20 +2031,20 @@ func TestInsertValuesExcludesInternalFakePKFromLastInsertID(t *testing.T) {
 			v := gen()
 			last, err := s.InsertValues(ctx, 1, 0, nil, []*vector.Vector{v}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(0), last, "hidden fake PK must not surface as LAST_INSERT_ID")
+			require.Equal(t, GeneratedIDs{}, last, "hidden fake PK must not surface as LAST_INSERT_ID")
 			require.NotEqual(t, uint64(0), vector.MustFixedColWithTypeCheck[uint64](v)[0], "fake PK column still populated")
 
 			// user-visible auto column: returned
 			v = gen()
 			last, err = s.InsertValues(ctx, 2, 0, nil, []*vector.Vector{v}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(1), last)
+			require.Equal(t, GeneratedIDs{First: 1, Last: 1}, last)
 
 			// a user column named like the fake PK but visible (isInternal=false): returned (P2-1)
 			v = gen()
 			last, err = s.InsertValues(ctx, 3, 0, nil, []*vector.Vector{v}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(1), last, "a visible column named __mo_fake_pk_col must still surface")
+			require.Equal(t, GeneratedIDs{First: 1, Last: 1}, last, "a visible column named __mo_fake_pk_col must still surface")
 
 			// mixed: user auto column given an explicit value, only the hidden fake PK
 			// generates -> LAST_INSERT_ID stays unchanged (P2-2)
@@ -2052,7 +2052,7 @@ func TestInsertValuesExcludesInternalFakePKFromLastInsertID(t *testing.T) {
 			fakeVec := gen()
 			last, err = s.InsertValues(ctx, 4, 0, nil, []*vector.Vector{idVec, fakeVec}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(0), last, "when only the hidden fake PK generates, nothing surfaces")
+			require.Equal(t, GeneratedIDs{}, last, "when only the hidden fake PK generates, nothing surfaces")
 			require.NotEqual(t, uint64(0), vector.MustFixedColWithTypeCheck[uint64](fakeVec)[0], "fake PK still populated")
 		})
 }
@@ -2108,7 +2108,7 @@ func TestResetResolvesFakePKOwnershipFromReplacementTable(t *testing.T) {
 
 		last, err := s.InsertValues(ctx, 5, 0, nil, []*vector.Vector{gen(), gen()}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(1), last)
+		require.Equal(t, GeneratedIDs{First: 1, Last: 1}, last)
 
 		// the truncate removed table 5's catalog rows and created table 6
 		store.hidden = map[uint64]bool{6: true}
@@ -2120,7 +2120,7 @@ func TestResetResolvesFakePKOwnershipFromReplacementTable(t *testing.T) {
 		fakeVec := gen()
 		last, err = s.InsertValues(ctx, 6, 0, nil, []*vector.Vector{explicit(100), fakeVec}, 1, 0)
 		require.NoError(t, err)
-		require.Equal(t, uint64(0), last, "the hidden fake PK must not surface after reset")
+		require.Equal(t, GeneratedIDs{}, last, "the hidden fake PK must not surface after reset")
 		require.NotEqual(t, uint64(0), vector.MustFixedColWithTypeCheck[uint64](fakeVec)[0])
 	})
 }
@@ -2147,10 +2147,10 @@ func TestInsertValuesReportsFirstGeneratedUserColumn(t *testing.T) {
 
 			last, err := s.InsertValues(ctx, 7, 0, nil, []*vector.Vector{gen(), gen()}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(11), last, "both generated: the first column")
+			require.Equal(t, GeneratedIDs{First: 11, Last: 11}, last, "both generated: the first column")
 
 			last, err = s.InsertValues(ctx, 7, 0, nil, []*vector.Vector{explicit(500), gen()}, 1, 0)
 			require.NoError(t, err)
-			require.Equal(t, uint64(22), last, "first explicit: the later generated column")
+			require.Equal(t, GeneratedIDs{First: 22, Last: 22}, last, "first explicit: the later generated column")
 		})
 }
