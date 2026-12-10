@@ -319,6 +319,14 @@ func TestDeepCopyRuntimeFilterSpecPreservesProbeLayout(t *testing.T) {
 	require.NotEqual(t, cloned.Expr.Typ.Scale, source.Expr.Typ.Scale)
 }
 
+func TestDeepCopyNodePreservesPartitionTopNWithTies(t *testing.T) {
+	for _, withTies := range []bool{false, true} {
+		original := &planpb.Node{NodeType: planpb.Node_PARTITION, PartitionTopNWithTies: withTies}
+		copied := DeepCopyNode(original)
+		require.Equal(t, withTies, copied.PartitionTopNWithTies)
+	}
+}
+
 func TestDeepCopyNodePreservesFuzzyRuntimeFilterDecision(t *testing.T) {
 	physicalKey := MakePlan2Int64ConstExprWithType(7)
 	buildSpec := &planpb.RuntimeFilterSpec{
