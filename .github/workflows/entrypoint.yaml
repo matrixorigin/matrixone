@@ -25,6 +25,7 @@ jobs:
       pr_valid: ${{ steps.check_pr_valid.outputs.pull_valid }}
       scope: ${{ steps.scope.outputs.scope }}
       sdk_required: ${{ steps.scope.outputs.sdk_required }}
+      shared_ut: ${{ steps.shared_ut.outputs.enabled }}
       compose_group: ${{ steps.plan.outputs.compose_group }}
       launch_group: ${{ steps.plan.outputs.launch_group }}
       generation: ${{ steps.plan.outputs.generation }}
@@ -70,6 +71,17 @@ jobs:
             core.setOutput('scope', plan.scope);
             core.setOutput('sdk_required', String(plan.sdk_required));
             await core.summary.addHeading('CI change scope').addRaw(`Selected: ${plan.scope}; SDK required: ${plan.sdk_required}`).write();
+      - id: shared_ut
+        name: Select the reviewed shared CS route only when explicitly enabled
+        if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && steps.scope.outputs.scope == 'full' && contains(fromJSON('["main","4.2-dev"]'), github.base_ref) }}
+        env:
+          ENABLED: ${{ vars.CS_SHARED_PR_UT_ENABLED }}
+        run: |
+          if [[ "$ENABLED" == true ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+          fi
       - id: plan
         name: Assign both BVT groups
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && contains(fromJSON('["full","bvt"]'), steps.scope.outputs.scope) && github.base_ref != '3.0-dev' }}
@@ -125,7 +137,7 @@ jobs:
   matrixone-ci:
     name: Matrixone CI execution
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","ut"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","ut"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' }}
     uses: matrixorigin/CI/.github/workflows/ci.yaml@main
     with:
       ut_parallel: 8
@@ -135,7 +147,7 @@ jobs:
   matrixone-ut-coverage:
     name: Matrixone UT Coverage execution
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' }}
     # Only the GitHub-hosted single-group dispatcher uses actions:write.
     # The pinned reusable workflow narrows the test jobs to read.
     permissions:
@@ -146,6 +158,26 @@ jobs:
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
+    secrets: inherit
+
+  matrixone-ci-shared-sca:
+    name: Matrixone SCA alongside shared UT
+    needs: [preflight]
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@4feeceacbab020a671c1a3f3e528d397c54325d9
+    with:
+      run_ut: false
+    secrets: inherit
+
+  matrixone-shared-ut:
+    name: Matrixone shared CS Coverage and Race
+    needs: [preflight]
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    uses: matrixorigin/CI/.github/workflows/shared-pr-ut.yaml@4feeceacbab020a671c1a3f3e528d397c54325d9
     secrets: inherit
 
   matrixone-upgrade-ci:
@@ -203,7 +235,7 @@ jobs:
 
   matrixone-coverage-merge:
     name: Matrixone Coverage execution
-    needs: [preflight, matrixone-ut-coverage, matrixone-compose-ci, matrixone-standalone-ci]
+    needs: [preflight, matrixone-ut-coverage, matrixone-shared-ut, matrixone-compose-ci, matrixone-standalone-ci]
     if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
     permissions:
       contents: read
@@ -211,14 +243,18 @@ jobs:
       actions: read
     uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@7fd858f2c3cd75bf896c5836644cb7d1bec57ee1
     with:
-      prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
+      prerequisites_ready: >-
+        ${{ needs.preflight.result == 'success' &&
+            ((needs.preflight.outputs.shared_ut == 'true' && needs.matrixone-shared-ut.result == 'success' && needs.matrixone-shared-ut.outputs.coverage_ready == 'true') ||
+             (needs.preflight.outputs.shared_ut != 'true' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true')) &&
+            needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
-      ut_group_runs: ${{ needs.matrixone-ut-coverage.outputs.ut_group_runs }}
+      ut_group_runs: ${{ needs.preflight.outputs.shared_ut == 'true' && needs.matrixone-shared-ut.outputs.ut_group_runs || needs.matrixone-ut-coverage.outputs.ut_group_runs }}
       coverage_artifact_ids: >-
         ${{ format('["{0}","{1}","{2}"]',
             needs.matrixone-compose-ci.outputs.coverage_artifact_id,
             needs.matrixone-standalone-ci.outputs.coverage_artifact_id,
-            needs.matrixone-ut-coverage.outputs.coverage_artifact_id) }}
+            needs.preflight.outputs.shared_ut == 'true' && '' || needs.matrixone-ut-coverage.outputs.coverage_artifact_id) }}
     secrets: inherit
 
   # One required check validates the selected suite as an AND gate; failed/cancelled/missing
@@ -228,7 +264,7 @@ jobs:
     # Keep cancellation fail-closed. ci-cancellation.yml independently escalates
     # cancellation of superseded runs if this always() job holds the group.
     if: ${{ always() && github.base_ref != '3.0-dev' }}
-    needs: [preflight, docs-check, python-sdk, matrixone-ci, matrixone-ut-coverage, matrixone-compose-ci, matrixone-standalone-ci, matrixone-coverage-merge]
+    needs: [preflight, docs-check, python-sdk, matrixone-ci, matrixone-ut-coverage, matrixone-ci-shared-sca, matrixone-shared-ut, matrixone-compose-ci, matrixone-standalone-ci, matrixone-coverage-merge]
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:

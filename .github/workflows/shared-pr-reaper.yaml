@@ -1,0 +1,16 @@
+name: Shared CS PR reservation recovery
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    if: ${{ github.repository == 'matrixorigin/matrixone' && vars.CS_SHARED_PR_UT_ENABLED == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: matrixorigin/CI/.github/workflows/shared-pr-reaper.yaml@4feeceacbab020a671c1a3f3e528d397c54325d9
+    secrets: inherit
