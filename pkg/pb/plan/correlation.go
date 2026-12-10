@@ -81,6 +81,14 @@ func WalkQueryNodes(q *Query, visit func(int32, *Node) error) error {
 // frontier: only its exact member feedback edge is excluded from the DAG
 // traversal, never a general source cycle or another invocation's frontier.
 func (q *Query) StatementSharedCTEClosure(root int32) bool {
+	return q.ProveStatementSharedCTEClosure(root, nil)
+}
+
+// ProveStatementSharedCTEClosure also permits a planner-supplied proof of
+// ownership for an as-yet unmarked publication read by a recursive member.
+// Wire validation never supplies this proof: the committed plan must already
+// carry the ownership markers. The callback must not change the graph.
+func (q *Query) ProveStatementSharedCTEClosure(root int32, admit func(int32) bool) bool {
 	if q == nil || root < 0 || int(root) >= len(q.Nodes) || q.Nodes[root] == nil {
 		return false
 	}
@@ -174,10 +182,25 @@ func (q *Query) StatementSharedCTEClosure(root int32) bool {
 			// materialized source read there is only statement-owned if
 			// its publication was explicitly marked; otherwise there is
 			// no proof that fresh per-round copies preserve its values.
-			if frontier >= 0 && n.NodeType == Node_SINK_SCAN && !target.StatementSharedCte {
-				return false
-			}
 			sourceFrontier := frontier
+			if n.NodeType == Node_SINK_SCAN {
+				shared := target.StatementSharedCte
+				if frontier >= 0 && !shared && admit != nil {
+					shared = admit(q.Steps[step])
+				}
+				if frontier >= 0 && !shared {
+					return false
+				}
+				if shared {
+					// The producer executes in the statement region,
+					// not the caller's round. Its closure cannot claim
+					// that round's private feedback edge.
+					if target.NodeType != Node_SINK || target.RecursiveSink || target.RecursiveCte {
+						return false
+					}
+					sourceFrontier = -1
+				}
+			}
 			if memberFrontier >= 0 && i > 0 {
 				if !target.RecursiveCte {
 					return false

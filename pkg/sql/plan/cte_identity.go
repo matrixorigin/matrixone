@@ -243,6 +243,34 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 	return evaluation
 }
 
+// admitStatementSharedCTE proves the entire reached publication closure
+// before publishing any ownership marker. Nested statement-declared sources
+// of a recursive member need the same statement lifetime as the outer
+// publication; invocation-local or captured sources are not eligible.
+func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner *BindContext) bool {
+	pending := make(map[int32]bool)
+	eligible := func(id int32) bool {
+		bound := builder.semanticCTESinks[id]
+		if bound == nil || bound.output.isCorrelated || bound.ref.declarationCtx == nil ||
+			bound.ref.declarationCtx.queryBlockOwner != statementOwner {
+			return false
+		}
+		n := builder.qry.Nodes[id]
+		if n.NodeType != planpb.Node_SINK || n.RecursiveSink || n.RecursiveCte {
+			return false
+		}
+		pending[id] = true
+		return true
+	}
+	if statementOwner == nil || !eligible(root) || !builder.qry.ProveStatementSharedCTEClosure(root, eligible) {
+		return false
+	}
+	for id := range pending {
+		builder.qry.Nodes[id].StatementSharedCte = true
+	}
+	return true
+}
+
 // A dependent invocation owns its own sources. It cannot capture a statement's
 // unstable materialized value or carry that value through fresh recursive rounds.
 // Validate before dependent binding substitutes any correlated expression.
@@ -280,10 +308,7 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 				// that producer instead of rebinding or re-evaluating it.
 				// Recursive dependencies may keep their private rounds
 				// behind this nonrecursive publication boundary.
-				if statementOwner != nil && round == nil && !bound.output.isCorrelated &&
-					ref.declarationCtx != nil && ref.declarationCtx.queryBlockOwner == statementOwner &&
-					builder.qry.StatementSharedCTEClosure(id) {
-					node.StatementSharedCte = true
+				if round == nil && builder.admitStatementSharedCTE(id, statementOwner) {
 					return nil
 				}
 				return moerr.NewNYI(builder.GetContext(), "shared CTE capture across dependent invocations")

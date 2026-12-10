@@ -1676,6 +1676,52 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 		require.Equal(t, 1, coord.aborts)
 	})
 
+	t.Run("guarded_when_recursive_member_shared_cte", func(t *testing.T) {
+		// The volatile publication is INSIDE the recursive member's input,
+		// not just a value projected after recursion. Both rounds must
+		// read the same statement producer without opening it twice.
+		const prefix = "with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select n+1 from r join seed s on s.k=1 where n<3 and s.v<1), flags as (select n from r) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const insert = " then insert(id,d) values(s.id,s.d)"
+		const demanded = prefix + "when not matched and exists(select 1 from flags where n=3)" + insert
+		coord, codes, err, probe := runStatement(demanded, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		// The seed's values themselves (not just its base scan) are
+		// identical when read by the outer guard and recursive member.
+		valuePrefix := strings.Replace(prefix, "r(n) as (select 1 union all select n+1", "r(n,v) as (select 1,cast(0 as double) union all select n+1,s.v", 1)
+		valuePrefix = strings.Replace(valuePrefix, "flags as (select n from r)", "flags as (select n,v from r)", 1)
+		valueSQL := valuePrefix + "when not matched and exists(select 1 from flags f join seed s on f.v=s.v where f.n=3)" + insert
+		coord, codes, err, probe = runStatement(valueSQL, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists(select 1 from flags where n=3) then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+		cfReadErr = errors.New("forced recursive member shared source error")
+		defer func() { cfReadErr = nil }()
+		coord, _, err, probe = runStatement(demanded, "STRICT_TRANS_TABLES", true)
+		require.ErrorContains(t, err, "forced recursive member shared source error")
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		require.Zero(t, coord.commits)
+		require.Equal(t, 1, coord.aborts)
+	})
+
 	t.Run("guarded_when_shared_statement_cte", func(t *testing.T) {
 		// Exact reviewer shape: a RAND CTE read by a matched guarded EXISTS.
 		exact := "with flags as (select rand() as v) merge into gold_orders t using dim_orders s on t.id=s.id " +
