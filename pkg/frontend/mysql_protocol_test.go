@@ -4414,6 +4414,14 @@ func Test_handleHandshake_Recover(t *testing.T) {
 	})
 }
 
+func TestMysqlProtocolAuthenticateRequiresSessionState(t *testing.T) {
+	proto := &MysqlProtocolImpl{}
+	require.ErrorContains(t, proto.Authenticate(t.Context()), "cannot authenticate without a session")
+
+	proto = &MysqlProtocolImpl{ses: &Session{}}
+	require.ErrorContains(t, proto.Authenticate(t.Context()), "cannot authenticate without a transaction handler")
+}
+
 func TestMysqlProtocolImpl_Close(t *testing.T) {
 	sv, err := getSystemVariables("test/system_vars_config.toml")
 	if err != nil {

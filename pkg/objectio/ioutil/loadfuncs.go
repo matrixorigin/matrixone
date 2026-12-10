@@ -152,7 +152,7 @@ func readColumnsData(
 	name := location.Name().UnsafeString()
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	ioVectors, err = objectio.ReadOneBlock(
-		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy,
+		ctx, &dataMeta, name, location.ID(), readColumns, readTypes, m, fs, policy, objectio.ShareInFlightArray,
 	)
 	if err != nil {
 		return ioVectors, false, err
