@@ -55,11 +55,14 @@ type objectDownload struct {
 	class       requestClass
 	readers     refs.LockedCount
 	onReadsDone []func() // eviction accounting deferred until active readers finish
-	retired     bool
-	finished    bool          // finishDownload ended it
-	served      int64         // bytes readers took from the download before credited
-	credited    bool          // the cached file counts the bytes readers take
-	credit      func(n int64) // counts n bytes read toward the published file
+	// writebackRelease returns the dirty-page reservation of a discarded file
+	// when its last read handle closes. Only the file writer installs it.
+	writebackRelease func()
+	retired          bool
+	finished         bool          // finishDownload ended it
+	served           int64         // bytes readers took from the download before credited
+	credited         bool          // the cached file counts the bytes readers take
+	credit           func(n int64) // counts n bytes read toward the published file
 
 	// failedStart and failedEnd, when failedEnd is set, are the bytes of the part whose
 	// read failed with err.
@@ -217,6 +220,16 @@ func (o *objectDownload) retire() {
 	o.closeIfUnusedLocked()
 }
 
+func (o *objectDownload) releaseWritebackWhenClosed(release func()) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.file == nil {
+		release()
+		return
+	}
+	o.writebackRelease = release
+}
+
 func (o *objectDownload) closeIfUnusedLocked() {
 	if !o.retired || o.readers > 0 {
 		return
@@ -224,6 +237,10 @@ func (o *objectDownload) closeIfUnusedLocked() {
 	if o.file != nil {
 		_ = o.file.Close()
 		o.file = nil
+		if o.writebackRelease != nil {
+			o.writebackRelease()
+			o.writebackRelease = nil
+		}
 	}
 	if o.buf != nil {
 		putFlightBuf(o.buf)
@@ -813,7 +830,7 @@ func (d *DiskCache) planWhole(p *cacheFill, lo, hi, size, splitAt int64) []whole
 // response tells the size; the other pieces start once it does, while that part's bytes
 // still arrive. sized is called with the size once known. It returns the bytes written; a
 // failed piece fails the copy.
-func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, splitAt int64, sized func(int64)) (int64, error) {
+func (d *DiskCache) copyWhole(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, p *cacheFill, splitAt int64, sized func(int64)) (int64, error) {
 	size := p.objectEnd()
 	if size != math.MaxInt64 {
 		return d.copyPieces(ctx, f, download, src, p, 0, size, splitAt, nil)
@@ -894,7 +911,7 @@ func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectD
 // copyPieces writes the bytes [lo, size) of the object of p, of size bytes, into f
 // through download as copyWhole does, the parts after the one at lo recorded from 1 when lo
 // is not 0. A failed piece cancels the others, and stop, when set.
-func (d *DiskCache) copyPieces(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, lo, size, splitAt int64, stop func()) (int64, error) {
+func (d *DiskCache) copyPieces(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, p *cacheFill, lo, size, splitAt int64, stop func()) (int64, error) {
 	pieces := d.planWhole(p, lo, size, size, splitAt)
 	defer func() {
 		for _, piece := range pieces {
@@ -964,7 +981,7 @@ func (d *DiskCache) copyPieces(ctx context.Context, f *os.File, download *object
 // copyPiece writes piece, the part part of download, into f: from the cached ranges of
 // p's object or from the fill it holds, as far as they have its bytes, and the rest from
 // src.
-func (d *DiskCache) copyPiece(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, part int, piece wholePiece) error {
+func (d *DiskCache) copyPiece(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, p *cacheFill, part int, piece wholePiece) error {
 	pos := piece.start
 	if piece.cached || piece.o != nil {
 		download.begin(part)
@@ -1003,7 +1020,7 @@ func (d *DiskCache) copyPiece(ctx context.Context, f *os.File, download *objectD
 // copyFirstPart writes the bytes [0, first) of src, or as many as the object has, into f
 // in one request, recorded as the first part of download, noting the object's size into
 // objectSize as the response tells it.
-func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, first int64, objectSize *objectSizeNote) (int64, error) {
+func copyFirstPart(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, first int64, objectSize *objectSizeNote) (int64, error) {
 	ctx, idle := newIdleReader(ctx)
 	defer idle.Close()
 	defer download.idle.add(idle)()
@@ -1017,7 +1034,7 @@ func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, sr
 // copyRest writes the bytes of src from start, where a first part that read all its bytes
 // ended, to the object's end into f at start, recorded as the second part of download. An
 // object that ends at start gives no bytes.
-func copyRest(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, start int64) (int64, error) {
+func copyRest(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, start int64) (int64, error) {
 	ctx, idle := newIdleReader(ctx)
 	defer idle.Close()
 	defer download.idle.add(idle)()
@@ -1031,7 +1048,7 @@ func copyRest(ctx context.Context, f *os.File, download *objectDownload, src *ob
 // copyPart writes the bytes [start, end) of src, to its end when end is negative, into f
 // at start in one request, recorded as the part of download. The last part of a whole
 // object reads to its end, so an object of another size fails the copy.
-func copyPart(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, part int, start, end int64) (int64, error) {
+func copyPart(ctx context.Context, f io.WriterAt, download *objectDownload, src *objectSource, part int, start, end int64) (int64, error) {
 	readEnd := src.start + end
 	if src.end < 0 && part == len(download.parts)-1 || end < 0 {
 		readEnd = src.end

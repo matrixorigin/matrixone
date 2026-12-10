@@ -23,7 +23,6 @@ import (
 	"iter"
 	"math"
 	"net/http"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -831,7 +830,7 @@ type rangeRead struct {
 	// that read all its bytes.
 	rest     bool
 	buf      []byte
-	file     *os.File
+	file     io.WriterAt
 	offset   int64
 	progress fillProgress
 	idle     *idleReader

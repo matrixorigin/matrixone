@@ -80,6 +80,7 @@ type DiskCache struct {
 	wholeFileMax atomic.Int64
 	// writeCopies is the bytes of the temporary files writes copy their bytes into.
 	writeCopies atomic.Int64
+	writeBudget *cacheWriteBudget
 	// wholePublications holds, by range file, the whole-object fills publishing it.
 	wholePublications sync.Map
 	// statFilesystem overrides statDiskCacheFilesystem in tests.
@@ -200,6 +201,7 @@ func newDiskCache(
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
+		writeBudget:        &processCacheWriteBudget,
 
 		capacityFunc:      capacityFunc,
 		dirEntries:        opts.dirEntries,
@@ -1079,15 +1081,22 @@ func (d *DiskCache) writeFileTo(
 	if target.held(ctx) {
 		return false, nil
 	}
+	// When the process budget is already full, avoid starting an optional
+	// download just to discard it on its first write. The writer itself
+	// takes the reservation before every write, including concurrent fills.
+	if d.writeBudget.used.Load() >= d.writeBudget.limit {
+		return false, nil
+	}
 
 	// write data
 	f, err := target.createTemp()
 	if err != nil {
 		return false, err
 	}
-	w.file = f
+	writer := &cacheFileWriter{file: f, budget: d.writeBudget, fileSync: d.fileSync}
+	w.writer = writer
 	var download *objectDownload
-	var dst io.Writer = f
+	var dst io.Writer = writer
 	if fill != notWholeFill {
 		// The fill of ctx, or one of the bytes the write path holds.
 		own := p
@@ -1095,24 +1104,26 @@ func (d *DiskCache) writeFileTo(
 			own = d.newContentFill(diskPath)
 		}
 		download = newObjectDownload(f.Name(), nil)
+		w.download = download
 		if t, ok := target.(*wholeFillTarget); ok {
 			t.download = download
 		}
 		if !d.startDownload(own, download, fc) {
 			download.end(false)
+			download.retire()
 			return false, nil
 		}
 		w.finish = func() { d.finishDownload(download, own) }
 		own.started(download)
-		var to io.Writer = f
+		var to io.Writer = writer
 		if fill == contentFill {
-			w.staged = &stagedCopy{d: d, w: f}
+			w.staged = &stagedCopy{d: d, w: writer}
 			to = w.staged
 		}
 		dst = downloadProgressWriter{w: to, download: download}
 	}
 
-	n, err := d.copyFrom(ctx, openReader, f, dst, download, whole, splitAt, sized)
+	n, err := d.copyFrom(ctx, openReader, writer, dst, download, whole, splitAt, sized)
 	if errors.Is(err, errStagingFull) {
 		return false, nil
 	}
@@ -1144,11 +1155,11 @@ func (d *DiskCache) writeFileTo(
 		diskPath: diskPath,
 		object:   object,
 		publish: func(ctx context.Context) (bool, error) {
-			err := d.finalizeFileTo(ctx, diskPath, f, func() bool { return pub.claimFenced(fc) }, target, fc, object)
+			err := d.finalizeFileTo(ctx, diskPath, writer, func() bool { return pub.claimFenced(fc) }, target, fc, object)
 			return err == nil, err
 		},
 		release: func() error {
-			err := cleanupDiskCacheTempFile(f)
+			err := writer.cleanup(download)
 			staged.release()
 			pub.unfence(fenceKey, fc)
 			if finish != nil {
@@ -1180,7 +1191,7 @@ func (d *DiskCache) writeFileTo(
 func (d *DiskCache) copyFrom(
 	ctx context.Context,
 	openReader func(context.Context) (io.ReadCloser, error),
-	f *os.File,
+	f *cacheFileWriter,
 	dst io.Writer,
 	download *objectDownload,
 	whole *cacheFill,
@@ -1258,16 +1269,17 @@ type fileWrite struct {
 	fence    *fence
 	fenceKey string
 	// staged charges the bytes of file to the write copies of the disk cache.
-	staged *stagedCopy
-	file   *os.File
+	staged   *stagedCopy
+	writer   *cacheFileWriter
+	download *objectDownload
 	// finish ends the download of the file, once the file is published or dropped.
 	finish func()
 }
 
 // endFileWrite releases what w holds, joining the errors into err.
 func (d *DiskCache) endFileWrite(diskPath string, w *fileWrite, err *error) {
-	if w.file != nil {
-		d.mergeWriteCleanupError(diskPath, err, cleanupDiskCacheTempFile(w.file))
+	if w.writer != nil {
+		d.mergeWriteCleanupError(diskPath, err, w.writer.cleanup(w.download))
 	}
 	w.staged.release()
 	if w.fence != nil {
@@ -1309,19 +1321,19 @@ func (c *stagedCopy) release() {
 	c.n = 0
 }
 
-// errStagingFull drops the cache file of a write whose bytes do not fit the write copies.
+// errStagingFull drops an optional cache file whose bytes do not fit a staging budget.
 var errStagingFull error = stagingFullError{}
 
 type stagingFullError struct{}
 
-func (stagingFullError) Error() string { return "disk cache write copies full" }
+func (stagingFullError) Error() string { return "disk cache staging budget full" }
 
 // finalizeFileTo makes f durable, makes room for it and publishes it into target once
 // claimPublication holds.
 func (d *DiskCache) finalizeFileTo(
 	ctx context.Context,
 	diskPath string,
-	f *os.File,
+	writer *cacheFileWriter,
 	claimPublication func() bool,
 	target fillTarget,
 	fc *fence,
@@ -1330,7 +1342,8 @@ func (d *DiskCache) finalizeFileTo(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := d.fileSync(f); err != nil {
+	f := writer.file
+	if err := writer.sync(func() error { return d.fileSync(f) }); err != nil {
 		return err
 	}
 	// Sync is an uninterruptible syscall on the supported platforms. Recheck
