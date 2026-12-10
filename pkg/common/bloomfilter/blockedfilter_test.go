@@ -387,3 +387,33 @@ func BenchmarkBlockedFilterTest(b *testing.B) {
 		f.Free()
 	}
 }
+
+// FalsePositiveRate predicts the share of absent keys that pass, both for a
+// filter at its sized load and for one holding many more keys than it was
+// sized for.
+func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
+	const n, probes = 20_000, 400_000
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewPCG(7, 8))
+	require.Zero(t, newTestBlockedFilter(t, n).FalsePositiveRate(), "an empty filter passes nothing")
+	for _, load := range []int{1, 3, 9} {
+		t.Run(fmt.Sprintf("%dx", load), func(t *testing.T) {
+			f := newTestBlockedFilter(t, n)
+			added := make([]int64, n*load)
+			for i := range added {
+				added[i] = int64(r.Uint64() | 1)
+			}
+			require.True(t, f.AddVector(blockedFilterVector(t, mp, types.T_int64, added, nil)))
+			absent := make([]int64, probes)
+			for i := range absent {
+				absent[i] = int64(r.Uint64() &^ 1)
+			}
+			passed := 0
+			for _, member := range blockedFilterMembers(t, mp, f, types.T_int64, absent) {
+				passed += int(member)
+			}
+			measured, predicted := float64(passed)/probes, f.FalsePositiveRate()
+			require.InDelta(t, measured, predicted, 0.002+0.05*measured, "load %dx", load)
+		})
+	}
+}
