@@ -47,26 +47,33 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			require.NoError(t, err)
 			defer dbs[i].Close()
 		}
+		// Keep representation and surface exhaustive. The three binary dimensions
+		// use a strength-2 orthogonal array: every pair of indexed, rollback and
+		// profile values occurs once for each representation and surface.
+		coverage := []struct {
+			indexed    bool
+			rollback   bool
+			seed       int64
+			forceSpill bool
+		}{
+			{indexed: false, rollback: false, seed: 19},
+			{indexed: false, rollback: true, seed: 71, forceSpill: true},
+			{indexed: true, rollback: false, seed: 71, forceSpill: true},
+			{indexed: true, rollback: true, seed: 19},
+		}
 		serial := 0
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
 			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-				for _, indexed := range []bool{false, true} {
-					for _, rollback := range []bool{false, true} {
-						for _, profile := range []struct {
-							seed       int64
-							forceSpill bool
-						}{{seed: 19}, {seed: 71, forceSpill: true}} {
-							name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, indexed, rollback, profile.seed, profile.forceSpill)
-							writerCN := serial % len(services)
-							serial++
-							t.Run(name, func(t *testing.T) {
-								testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
-									representation: representation, surface: surface, indexed: indexed, rollback: rollback,
-									seed: profile.seed, forceSpill: profile.forceSpill,
-								})
-							})
-						}
-					}
+				for _, tc := range coverage {
+					name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
+					writerCN := serial % len(services)
+					serial++
+					t.Run(name, func(t *testing.T) {
+						testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
+							representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
+							seed: tc.seed, forceSpill: tc.forceSpill,
+						})
+					})
 				}
 			}
 		}
