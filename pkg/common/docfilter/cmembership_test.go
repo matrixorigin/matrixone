@@ -157,14 +157,6 @@ func TestCExactMembershipOf(t *testing.T) {
 	require.ErrorContains(t, err, "not a bloom filter")
 }
 
-func sparseRange(from, to, step int64) []int64 {
-	var keys []int64
-	for k := from; k < to; k += step {
-		keys = append(keys, k)
-	}
-	return keys
-}
-
 // NewForCVectors chooses the representation from the distinct count, so repeated keys
 // and NULLs across vectors build the same set NewForCKeys builds for the unique keys.
 func TestNewForCVectorsMatchesUniqueKeys(t *testing.T) {
