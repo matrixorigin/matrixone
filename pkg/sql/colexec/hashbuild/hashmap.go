@@ -647,6 +647,7 @@ func (hb *HashmapBuilder) buildHashmap(
 	var err error
 	var itr hashmap.Iterator
 	rejectNaN := hb.hasNonReflexiveFloatKey()
+	hugePages := proc.HugePagesEnabled()
 	useIntHashMap := hb.keyWidth <= 8
 	if hb.mapAllocation == nil || hb.mapAllocationAccount == nil ||
 		hb.iteratorAllocation == nil || hb.batchAllocation == nil {
@@ -669,6 +670,9 @@ func (hb *HashmapBuilder) buildHashmap(
 			if err = hb.IntHashMap.SetRejectNaN(); err != nil {
 				return err
 			}
+		}
+		if err = hb.IntHashMap.SetHugePages(hugePages); err != nil {
+			return err
 		}
 		if hb.cachedIntIterator != nil {
 			hashmap.IteratorChangeOwner(hb.cachedIntIterator, hb.IntHashMap)
@@ -695,6 +699,9 @@ func (hb *HashmapBuilder) buildHashmap(
 			if err = hb.StrHashMap.SetRejectNaN(); err != nil {
 				return err
 			}
+		}
+		if err = hb.StrHashMap.SetHugePages(hugePages); err != nil {
+			return err
 		}
 		if hb.cachedStrIterator != nil {
 			hashmap.IteratorChangeOwner(hb.cachedStrIterator, hb.StrHashMap)

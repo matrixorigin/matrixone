@@ -15,6 +15,7 @@
 package process
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -93,5 +94,35 @@ func TestIsStrictNoZeroDateMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, IsStrictNoZeroDateMode(tc.mode))
 		})
+	}
+}
+
+// Huge pages are on only when the session's variable is on; any other
+// answer, or no resolver at all, means the default: off.
+func TestHugePagesEnabled(t *testing.T) {
+	require.False(t, (*Process)(nil).HugePagesEnabled())
+	proc := &Process{Base: &BaseProcess{}}
+	require.False(t, proc.HugePagesEnabled())
+	for _, tc := range []struct {
+		value any
+		err   error
+		want  bool
+	}{
+		{int8(1), nil, true},
+		{int64(1), nil, true},
+		{true, nil, true},
+		{int8(0), nil, false},
+		{int64(0), nil, false},
+		{false, nil, false},
+		{"on", nil, false},
+		{int8(1), errors.New("unknown variable"), false},
+	} {
+		proc.SetResolveVariableFunc(func(name string, isSystem, isGlobal bool) (interface{}, error) {
+			require.Equal(t, EnableHugePagesVariable, name)
+			require.True(t, isSystem)
+			require.False(t, isGlobal)
+			return tc.value, tc.err
+		})
+		require.Equal(t, tc.want, proc.HugePagesEnabled(), "%+v", tc)
 	}
 }
