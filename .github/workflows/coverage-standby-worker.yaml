@@ -75,7 +75,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
       fromJSON(inputs.ticket).isolated == true && fromJSON(inputs.ticket).shared == true &&
       fromJSON(inputs.ticket).kind == 'coverage'
-    uses: matrixorigin/CI/.github/workflows/isolated-startup-gate.yaml@6b781eaed9f8c319abca9623ceea7920219035dd
+    uses: matrixorigin/CI/.github/workflows/isolated-startup-gate.yaml@a689cac4bd4b0382ec4ec7764388fcc4c488eef9
     with:
       runner_label: ${{ fromJSON(inputs.ticket).label }}
       ticket: ${{ inputs.ticket }}
@@ -84,7 +84,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' &&
       fromJSON(inputs.ticket).isolated == true && fromJSON(inputs.ticket).shared == true &&
       fromJSON(inputs.ticket).kind == 'race'
-    uses: matrixorigin/CI/.github/workflows/ci.yaml@f7b15e2cc3daa901c474cbe4819bc2b354a4dee8
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@a689cac4bd4b0382ec4ec7764388fcc4c488eef9
     with:
       cs_race_runner: ${{ fromJSON(inputs.ticket).label }}
       ut_startup_probe: true
