@@ -1,4 +1,4 @@
-name: Isolated three independent shared-capacity controllers
+name: Isolated one-PR grant-404 retry smoke test
 on:
   push:
     branches: [weilu-runner-test]
@@ -10,12 +10,12 @@ jobs:
   controller:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == '3cafd42a489cf4b61fc0a59c2cacb6054e3967cf'
+      github.run_attempt == 1 && github.event.before == 'a27c384e9cba92666183c997c8a8dcab941201a9'
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
-        id: [a, b, c]
+        id: [a]
     name: controller-${{ matrix.id }}
     env:
       PR_COUNT: '1'
