@@ -1228,7 +1228,7 @@ func hashDiffIfHasLCA(
 				mergeConflictKeys = append(mergeConflictKeys, store)
 			}
 			pk := wrapped.batch.Vecs[tblStuff.def.pkColIdx]
-			return (*keys).PutByVectors([]*vector.Vector{pk}, []int{0})
+			return (*keys).PutByVectorsWithContext(ctx, []*vector.Vector{pk}, []int{0})
 		}
 		if err2 := sortDataBranchBatchByPrimaryKey(
 			wrapped.batch, tblStuff.def.pkColIdx, ses.proc.Mp(),
@@ -2904,9 +2904,9 @@ func buildHashmapForTable(
 				}
 
 				if isTombstone {
-					taskErr = tombstoneHashmap.PutByVectors(bat.Vecs[:ll], []int{1})
+					taskErr = tombstoneHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], []int{1})
 				} else {
-					taskErr = dataHashmap.PutByVectors(bat.Vecs[:ll], []int{tblStuff.def.pkColIdx + 1})
+					taskErr = dataHashmap.PutByVectorsWithContext(ctx, bat.Vecs[:ll], []int{tblStuff.def.pkColIdx + 1})
 				}
 			}
 			if taskErr != nil {

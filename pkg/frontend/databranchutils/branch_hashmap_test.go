@@ -2100,6 +2100,38 @@ func TestMemStoreReusesIndexAfterEviction(t *testing.T) {
 	require.True(t, ms.entries[evicted].inUse)
 }
 
+type cancelingStagingBudget struct {
+	cancel context.CancelFunc
+}
+
+func (b cancelingStagingBudget) Acquire(size int64) (int64, bool) {
+	if size > 0 {
+		b.cancel()
+	}
+	return 0, size == 0
+}
+
+func (cancelingStagingBudget) Release(int64) int64 { return 0 }
+
+func TestBranchHashmapStopsDeniedRowsOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapMetadataBudget(cancelingStagingBudget{cancel: cancel}),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+	keys := buildInt64Vector(t, mp, []int64{1, 2, 3})
+	defer keys.Free(mp)
+
+	err = bh.PutByVectorsWithContext(ctx, []*vector.Vector{keys}, []int{0})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, bh.ItemCount())
+}
+
 type stagingBudgetObserver struct {
 	*limitedAllocator
 	request        uint64

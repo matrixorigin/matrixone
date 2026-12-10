@@ -44,6 +44,7 @@ type BranchHashmap interface {
 	// PutByVectors stores the provided vectors. Each row across the vectors is
 	// treated as a single record and the columns referenced by keyCols build the key.
 	PutByVectors(vecs []*vector.Vector, keyCols []int) error
+	PutByVectorsWithContext(ctx context.Context, vecs []*vector.Vector, keyCols []int) error
 	// GetByVectors probes the map using the supplied key vectors and returns one
 	// GetResult per probed row, preserving the order of the original vectors. The
 	// returned rows reference the internal storage and must be treated as read-only.
@@ -349,6 +350,13 @@ func (bh *branchHashmap) ensurePutTypes(vecs []*vector.Vector, keyCols []int) er
 	return bh.validatePutTypesLocked(vecs, keyCols)
 }
 func (bh *branchHashmap) PutByVectors(vecs []*vector.Vector, keyCols []int) error {
+	return bh.PutByVectorsWithContext(context.Background(), vecs, keyCols)
+}
+
+func (bh *branchHashmap) PutByVectorsWithContext(ctx context.Context, vecs []*vector.Vector, keyCols []int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(vecs) == 0 {
 		return nil
 	}
@@ -385,8 +393,11 @@ func (bh *branchHashmap) PutByVectors(vecs []*vector.Vector, keyCols []int) erro
 	}
 	defer staged.reset()
 	for idx := 0; idx < rowCount; idx++ {
-		if len(staged.rows) == putBatchSize {
-			if err := staged.flush(); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if idx != 0 && idx%putBatchSize == 0 {
+			if err := staged.flush(ctx); err != nil {
 				return err
 			}
 		}
@@ -398,11 +409,11 @@ func (bh *branchHashmap) PutByVectors(vecs []*vector.Vector, keyCols []int) erro
 		if err := encodeRow(valuePacker, vecs, valueCols, idx); err != nil {
 			return err
 		}
-		if err := staged.add(keyPacker.GetBuf(), valuePacker.GetBuf(), true); err != nil {
+		if err := staged.add(ctx, keyPacker.GetBuf(), valuePacker.GetBuf(), true); err != nil {
 			return err
 		}
 	}
-	return staged.flush()
+	return staged.flush(ctx)
 }
 
 type preparedRows struct {
@@ -412,11 +423,17 @@ type preparedRows struct {
 	payloadBytes  int
 	usedBytes     int64
 	reservedBytes int64
+	spilling      bool
+	spillBuffer   []byte
+	spillRows     []preparedEntry
 }
 
 var preparedEntryBytes = int64(reflect.TypeFor[preparedEntry]().Size())
 
-func (p *preparedRows) add(key, value []byte, copyValue bool) error {
+func (p *preparedRows) add(ctx context.Context, key, value []byte, copyValue bool) error {
+	if p.spilling {
+		return p.addSpilledRow(ctx, key, value)
+	}
 	copyBytes := len(key)
 	if copyValue {
 		copyBytes += len(value)
@@ -424,14 +441,14 @@ func (p *preparedRows) add(key, value []byte, copyValue bool) error {
 	if p.hashmap.metadataBudget != nil {
 		reserved := p.reserve(copyBytes)
 		if !reserved && len(p.rows) != 0 {
-			if err := p.flush(); err != nil {
+			if err := p.flush(ctx); err != nil {
 				return err
 			}
 			reserved = p.reserve(copyBytes)
 		}
 		if !reserved {
-			// The spill write consumes the borrowed buffers synchronously.
-			return p.hashmap.spillPreparedEntries([]preparedEntry{{key: key, value: value}})
+			p.spilling = true
+			return p.addSpilledRow(ctx, key, value)
 		}
 	} else if p.rows == nil {
 		p.rows = p.hashmap.getPreparedEntryBatch(0)
@@ -445,6 +462,54 @@ func (p *preparedRows) add(key, value []byte, copyValue bool) error {
 	}
 	p.rows = append(p.rows, preparedEntry{key: copied[:len(key):len(key)], value: value})
 	p.payloadBytes += len(key) + len(value)
+	return nil
+}
+
+func (p *preparedRows) addSpilledRow(ctx context.Context, key, value []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rowBytes := len(key) + len(value)
+	if len(p.spillRows) == putBatchSize || len(p.spillBuffer)+rowBytes > spillBatchWriteBufferSize {
+		if err := p.flushSpilledRows(ctx); err != nil {
+			return err
+		}
+	}
+	if rowBytes > spillBatchWriteBufferSize {
+		// Large rows go directly from the encoder to the spill writer.
+		if err := p.hashmap.spillPreparedEntries(ctx, []preparedEntry{{key: key, value: value}}); err != nil {
+			return err
+		}
+	} else {
+		// Hold at most one writer buffer of payload and one vector batch of
+		// row descriptors, even when the shared row budget is exhausted.
+		if p.spillBuffer == nil {
+			p.spillBuffer = make([]byte, 0, spillBatchWriteBufferSize)
+		}
+		start := len(p.spillBuffer)
+		p.spillBuffer = p.spillBuffer[:start+rowBytes]
+		row := p.spillBuffer[start:]
+		copy(row, key)
+		copy(row[len(key):], value)
+		p.spillRows = append(p.spillRows, preparedEntry{key: row[:len(key):len(key)], value: row[len(key):]})
+	}
+	p.payloadBytes += rowBytes
+	return nil
+}
+
+func (p *preparedRows) flushSpilledRows(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(p.spillRows) == 0 {
+		return nil
+	}
+	if err := p.hashmap.spillPreparedEntries(ctx, p.spillRows); err != nil {
+		return err
+	}
+	clear(p.spillRows)
+	p.spillRows = p.spillRows[:0]
+	p.spillBuffer = p.spillBuffer[:0]
 	return nil
 }
 
@@ -481,16 +546,19 @@ func (p *preparedRows) reserve(copyBytes int) bool {
 	return true
 }
 
-func (p *preparedRows) flush() error {
+func (p *preparedRows) flush(ctx context.Context) error {
+	defer p.reset()
+	if p.spilling {
+		return p.flushSpilledRows(ctx)
+	}
 	if len(p.rows) == 0 {
-		return nil
+		return ctx.Err()
 	}
 	if unused := p.reservedBytes - p.usedBytes; unused > 0 {
 		p.hashmap.metadataBudget.Release(unused)
 		p.reservedBytes -= unused
 	}
-	defer p.reset()
-	return p.hashmap.flushPreparedEntries(p.shardEntries, p.rows)
+	return p.hashmap.flushPreparedEntries(ctx, p.shardEntries, p.rows)
 }
 
 func (p *preparedRows) reset() {
@@ -498,13 +566,17 @@ func (p *preparedRows) reset() {
 		p.hashmap.putPreparedEntryBatch(p.rows)
 	}
 	p.rows = nil
+	p.spillRows, p.spillBuffer, p.spilling = nil, nil, false
 	if p.reservedBytes > 0 {
 		p.hashmap.metadataBudget.Release(p.reservedBytes)
 	}
 	p.payloadBytes, p.usedBytes, p.reservedBytes = 0, 0, 0
 }
 
-func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []preparedEntry) error {
+func (bh *branchHashmap) flushPreparedEntries(ctx context.Context, shardEntries [][]int, chunk []preparedEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(chunk) == 0 {
 		return nil
 	}
@@ -526,7 +598,7 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 				return err
 			}
 			if bh.metadataBudget != nil {
-				return bh.spillPreparedEntries(chunk)
+				return bh.spillPreparedEntries(ctx, chunk)
 			}
 			if len(chunk) <= 1 {
 				if bh.strictCapacity {
@@ -541,10 +613,10 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 				if mid == 0 {
 					mid = 1
 				}
-				if err := bh.flushPreparedEntries(shardEntries, chunk[:mid]); err != nil {
+				if err := bh.flushPreparedEntries(ctx, shardEntries, chunk[:mid]); err != nil {
 					return err
 				}
-				return bh.flushPreparedEntries(shardEntries, chunk[mid:])
+				return bh.flushPreparedEntries(ctx, shardEntries, chunk[mid:])
 			}
 		}
 	}
@@ -599,7 +671,11 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 		}
 		shard := bh.shards[idx]
 		shard.lock()
-		err := shard.storeEntriesLocked(entries, entryIdxs)
+		if err := ctx.Err(); err != nil {
+			shard.unlock()
+			return err
+		}
+		err := shard.storeEntriesLocked(ctx, entries, entryIdxs)
 		shard.unlock()
 		processed += len(entryIdxs)
 		if err != nil {
@@ -610,7 +686,10 @@ func (bh *branchHashmap) flushPreparedEntries(shardEntries [][]int, chunk []prep
 	return nil
 }
 
-func (bh *branchHashmap) spillPreparedEntries(chunk []preparedEntry) error {
+func (bh *branchHashmap) spillPreparedEntries(ctx context.Context, chunk []preparedEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rowsByShard := make([][]spillEntry, bh.shardCount)
 	for _, row := range chunk {
 		hash := hashKey(row.key)
@@ -628,7 +707,7 @@ func (bh *branchHashmap) spillPreparedEntries(chunk []preparedEntry) error {
 		}
 		shard := bh.shards[i]
 		shard.lock()
-		err := shard.appendSpilledEntriesLocked(rows)
+		err := shard.appendSpilledEntriesLocked(ctx, rows)
 		shard.unlock()
 		if err != nil {
 			return err
@@ -1333,15 +1412,6 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 		defer staged.reset()
 		keyPacker := target.getPacker()
 		defer target.putPacker(keyPacker)
-		flushChunk := func() error {
-			if len(staged.rows) == 0 {
-				return nil
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return staged.flush()
-		}
 
 		copyRow := consume || shard.spill != nil
 		err := shard.iterateUnsafe(ctx, func(_, row []byte) error {
@@ -1363,17 +1433,17 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 			}
 			key := keyPacker.GetBuf()
 			rowBytes := len(key) + len(row)
-			if len(staged.rows) >= putBatchSize || len(staged.rows) > 0 && staged.payloadBytes+rowBytes > batchBytes {
-				if err := flushChunk(); err != nil {
+			if len(staged.rows) >= putBatchSize || staged.payloadBytes > 0 && staged.payloadBytes+rowBytes > batchBytes {
+				if err := staged.flush(ctx); err != nil {
 					return err
 				}
 			}
-			return staged.add(key, row, copyRow)
+			return staged.add(ctx, key, row, copyRow)
 		}, consume)
 		if err != nil {
 			return err
 		}
-		return flushChunk()
+		return staged.flush(ctx)
 	}, parallelism)
 	if err != nil {
 		_ = target.Close()
@@ -1682,14 +1752,14 @@ func (hs *hashShard) endIteration() {
 	hs.cond.Broadcast()
 }
 
-func (hs *hashShard) storeEntriesLocked(entries []memEntry, indices []int) error {
+func (hs *hashShard) storeEntriesLocked(ctx context.Context, entries []memEntry, indices []int) error {
 	if hs.mem.budget != nil && !hs.mem.ensureCapacity(len(indices)) {
 		rows := make([]spillEntry, 0, len(indices))
 		for _, i := range indices {
 			entry := &entries[i]
 			rows = append(rows, spillEntry{hash: entry.hash, key: entry.keyBytes(), value: entry.valueBytes()})
 		}
-		err := hs.appendSpilledEntriesLocked(rows)
+		err := hs.appendSpilledEntriesLocked(ctx, rows)
 		for _, i := range indices {
 			entries[i].block.release()
 		}
@@ -1704,7 +1774,10 @@ func (hs *hashShard) storeEntriesLocked(entries []memEntry, indices []int) error
 	return nil
 }
 
-func (hs *hashShard) appendSpilledEntriesLocked(rows []spillEntry) error {
+func (hs *hashShard) appendSpilledEntriesLocked(ctx context.Context, rows []spillEntry) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	store, err := hs.ensureSpillStore()
 	if err != nil {
 		return err
@@ -1715,12 +1788,15 @@ func (hs *hashShard) appendSpilledEntriesLocked(rows []spillEntry) error {
 		grouped[bucket] = append(grouped[bucket], row)
 	}
 	for bucket, entries := range grouped {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := store.appendEntries(bucket, entries); err != nil {
 			return err
 		}
 		atomic.AddInt64(&hs.items, int64(len(entries)))
 	}
-	return nil
+	return ctx.Err()
 }
 func (hs *hashShard) getRows(ctx context.Context, hash uint64, key []byte) ([][]byte, error) {
 	hs.lock()

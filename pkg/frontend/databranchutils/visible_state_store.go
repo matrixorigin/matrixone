@@ -73,6 +73,7 @@ func (s *branchHashmapVisibleStateStore) PutBatch(entries []engine.VisibleStateE
 		prepared[i] = preparedEntry{key: visibleStateStorageKey(entries[i].Key), value: entries[i].Value}
 	}
 	return s.hashmap.flushPreparedEntries(
+		context.Background(),
 		make([][]int, s.hashmap.shardCount),
 		prepared,
 	)
