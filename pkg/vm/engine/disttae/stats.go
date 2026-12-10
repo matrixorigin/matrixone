@@ -17,9 +17,12 @@ package disttae
 import (
 	"context"
 	"encoding/binary"
+	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -245,6 +248,8 @@ type GlobalStats struct {
 		// statsInfoMap is the real stats info data.
 		statsInfoMap map[pb.StatsInfoKey]*pb.StatsInfo
 	}
+	// Session stats caches use this version to observe explicit patches promptly.
+	patchVersion atomic.Uint64
 
 	// updateWorkerFactor is the times of CPU number of this node
 	// to start update worker. Default is 8.
@@ -758,9 +763,12 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 
 	stats := gs.mu.statsInfoMap[key]
 	if stats == nil {
-		// Create new stats if not exists
 		stats = plan2.NewStatsInfo()
-		gs.mu.statsInfoMap[key] = stats
+	} else {
+		// Readers can retain a published snapshot after Get releases gs.mu.
+		// Detach the stats and the fields this patch will write.
+		next := *stats
+		stats = &next
 	}
 
 	// Apply table-level stats
@@ -775,48 +783,24 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 	}
 
 	// Apply column-level stats (merge mode)
-	for col, v := range patch.NdvMap {
-		if stats.NdvMap == nil {
-			stats.NdvMap = make(map[string]float64)
-		}
-		stats.NdvMap[col] = v
-	}
-	for col, v := range patch.MinValMap {
-		if stats.MinValMap == nil {
-			stats.MinValMap = make(map[string]float64)
-		}
-		stats.MinValMap[col] = v
-	}
-	for col, v := range patch.MaxValMap {
-		if stats.MaxValMap == nil {
-			stats.MaxValMap = make(map[string]float64)
-		}
-		stats.MaxValMap[col] = v
-	}
-	for col, v := range patch.NullCntMap {
-		if stats.NullCntMap == nil {
-			stats.NullCntMap = make(map[string]uint64)
-		}
-		stats.NullCntMap[col] = v
-	}
-	for col, v := range patch.SizeMap {
-		if stats.SizeMap == nil {
-			stats.SizeMap = make(map[string]uint64)
-		}
-		stats.SizeMap[col] = v
-	}
+	stats.NdvMap = patchStatsMap(stats.NdvMap, patch.NdvMap)
+	stats.MinValMap = patchStatsMap(stats.MinValMap, patch.MinValMap)
+	stats.MaxValMap = patchStatsMap(stats.MaxValMap, patch.MaxValMap)
+	stats.NullCntMap = patchStatsMap(stats.NullCntMap, patch.NullCntMap)
+	stats.SizeMap = patchStatsMap(stats.SizeMap, patch.SizeMap)
 
 	// Apply ShuffleRange partial updates (fine-grained)
-	for col, update := range patch.ShuffleRangeMap {
+	if len(patch.ShuffleRangeMap) > 0 {
+		stats.ShuffleRangeMap = maps.Clone(stats.ShuffleRangeMap)
 		if stats.ShuffleRangeMap == nil {
-			stats.ShuffleRangeMap = make(map[string]*pb.ShuffleRange)
+			stats.ShuffleRangeMap = make(map[string]*pb.ShuffleRange, len(patch.ShuffleRangeMap))
 		}
+	}
 
-		// Get or create ShuffleRange for this column
-		sr := stats.ShuffleRangeMap[col]
-		if sr == nil {
-			sr = &pb.ShuffleRange{}
-			stats.ShuffleRangeMap[col] = sr
+	for col, update := range patch.ShuffleRangeMap {
+		var sr pb.ShuffleRange
+		if previous := stats.ShuffleRangeMap[col]; previous != nil {
+			sr = *previous
 		}
 
 		// Apply individual field updates (only if not nil)
@@ -827,17 +811,32 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 			sr.Uniform = *update.Uniform
 		}
 		if update.Result != nil {
-			sr.Result = update.Result
+			sr.Result = slices.Clone(update.Result)
 			sr.StringResult = nil
 		}
+		stats.ShuffleRangeMap[col] = &sr
 	}
 
+	gs.mu.statsInfoMap[key] = stats
+	gs.patchVersion.Add(1)
 	gs.broadcastStats(key)
 
 	// Broadcast update
 	gs.mu.cond.Broadcast()
 
 	return nil
+}
+
+func patchStatsMap[V float64 | uint64](current, updates map[string]V) map[string]V {
+	if len(updates) == 0 {
+		return current
+	}
+	if current == nil {
+		return maps.Clone(updates)
+	}
+	next := maps.Clone(current)
+	maps.Copy(next, updates)
+	return next
 }
 
 // broadcastStats send the table stats key to gossip manager.

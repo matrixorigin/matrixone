@@ -110,8 +110,9 @@ const (
 
 // The StatsInfoWrapper caches the stats query result for a table.
 type StatsInfoWrapper struct {
-	stats     *pb.StatsInfo // last query result (may be nil)
-	lastVisit int64         // last visit time (unix seconds), 0 means not cached
+	stats        *pb.StatsInfo // last query result (may be nil)
+	lastVisit    int64         // last visit time (unix seconds), 0 means not cached
+	patchVersion uint64
 }
 
 // Exists returns true if the wrapper has been set (lastVisit > 0).
@@ -150,6 +151,21 @@ func (sc *StatsCache) Get(tableID uint64) StatsInfoWrapper {
 
 // Set caches the stats result for the table.
 func (sc *StatsCache) Set(tableID uint64, stats *pb.StatsInfo) {
+	sc.SetWithPatchVersion(tableID, stats, 0)
+}
+
+func (sc *StatsCache) GetRecent(tableID, patchVersion uint64) *pb.StatsInfo {
+	w := sc.Get(tableID)
+	if !w.Exists() || w.patchVersion != patchVersion || time.Now().Unix()-w.lastVisit >= 3 {
+		return nil
+	}
+	if w.stats == nil || w.stats.AccurateObjectNumber <= 0 {
+		return nil
+	}
+	return w.stats
+}
+
+func (sc *StatsCache) SetWithPatchVersion(tableID uint64, stats *pb.StatsInfo, patchVersion uint64) {
 	if sc == nil {
 		return
 	}
@@ -158,8 +174,9 @@ func (sc *StatsCache) Set(tableID uint64, stats *pb.StatsInfo) {
 		logutil.Infof("statscache entries more than %v in long session, release memory", statsCacheMaxSize)
 	}
 	sc.cache[tableID] = StatsInfoWrapper{
-		stats:     stats,
-		lastVisit: time.Now().Unix(),
+		stats:        stats,
+		lastVisit:    time.Now().Unix(),
+		patchVersion: patchVersion,
 	}
 }
 

@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"encoding/binary"
 	"sync"
 	"testing"
@@ -79,20 +80,37 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	gs := &GlobalStats{}
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
 	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{
-		key: {ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+		key: {NdvMap: map[string]float64{"replace": 100}, ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
 			"replace": {IsStrType: true, StringResult: exact},
 			"clear":   {IsStrType: true, StringResult: exact},
 			"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
 		}},
 	}
+	ctx := context.Background()
+	retained := gs.Get(ctx, key, false)
+	require.NotNil(t, retained)
 	uniform := 0.25
-	patch := &PatchArgs{ShuffleRangeMap: map[string]*ShuffleRangePartialUpdate{
-		"replace": {Result: []float64{7, 8}},
-		"clear":   {Result: []float64{}},
-		"keep":    {Uniform: &uniform},
-	}}
+	replacement := []float64{7, 8}
+	patch := &PatchArgs{
+		NdvMap: map[string]float64{"replace": 200},
+		ShuffleRangeMap: map[string]*ShuffleRangePartialUpdate{
+			"replace": {Result: replacement},
+			"clear":   {Result: []float64{}},
+			"keep":    {Uniform: &uniform},
+			"new":     {Uniform: &uniform},
+		},
+	}
 	require.NoError(t, gs.PatchStats(key, patch))
-	got := gs.mu.statsInfoMap[key].ShuffleRangeMap
+	require.Equal(t, exact, retained.ShuffleRangeMap["replace"].StringResult)
+	require.Equal(t, exact, retained.ShuffleRangeMap["clear"].StringResult)
+	require.Zero(t, retained.ShuffleRangeMap["keep"].Uniform)
+	require.NotContains(t, retained.ShuffleRangeMap, "new")
+	require.Equal(t, float64(100), retained.NdvMap["replace"])
+
+	published := gs.Get(ctx, key, false)
+	require.Equal(t, float64(200), published.NdvMap["replace"])
+	replacement[0] = 99
+	got := published.ShuffleRangeMap
 	require.Equal(t, []float64{7, 8}, got["replace"].Result)
 	require.Nil(t, got["replace"].StringResult)
 	require.Equal(t, []float64{}, got["clear"].Result)
@@ -100,4 +118,5 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	require.Equal(t, exact, got["keep"].StringResult)
 	require.Equal(t, legacy, got["keep"].Result)
 	require.Equal(t, uniform, got["keep"].Uniform)
+	require.Equal(t, uniform, got["new"].Uniform)
 }
