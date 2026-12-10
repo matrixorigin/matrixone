@@ -1149,10 +1149,16 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 		}
 	}()
 
-	// Record S3 IO and netwokIO(un memory IO) time Consumption
+	// Record S3 IO and netwokIO(un memory IO) time Consumption. A read the
+	// memory cache serves whole on its first lookup, before any wait for
+	// another read's IO, is not IO: it is not timed.
 	stats := statistic.StatsInfoFromContext(ctx)
 	ioStart := time.Now()
+	memoryHit, memoryLookups := false, 0
 	defer func() {
+		if memoryHit {
+			return
+		}
 		stats.AddIOAccessTimeConsumption(time.Since(ioStart))
 		metric.FSReadDurationTotal.Observe(time.Since(ioStart).Seconds())
 	}()
@@ -1226,15 +1232,15 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 read_memory_cache:
 	if s.memCache != nil {
 
-		t0 := time.Now()
+		memoryLookups++
 		LogEvent(ctx, str_read_memory_cache_Caches_begin)
 		cacheReadErr := readCache(ctx, s.memCache, vector)
 		LogEvent(ctx, str_read_memory_cache_Caches_end)
-		metric.FSReadDurationReadMemoryCache.Observe(time.Since(t0).Seconds())
 		if cacheReadErr != nil {
 			return cacheReadErr
 		}
 		if vector.allDone() {
+			memoryHit = memoryLookups == 1
 			return finishCacheUpdates()
 		}
 

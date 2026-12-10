@@ -50,17 +50,18 @@ const maxAutoIDPrefetch = 1_000_000
 
 type columnCache struct {
 	sync.RWMutex
-	logger        *log.MOLogger
-	col           AutoColumn
-	cfg           Config
-	ranges        *ranges
-	allocator     valueAllocator
-	allocating    bool
-	allocatingC   chan error
-	overflow      bool
-	terminal      bool
-	terminalValue uint64
-	terminalTS    timestamp.Timestamp
+	logger         *log.MOLogger
+	col            AutoColumn
+	cfg            Config
+	ranges         *ranges
+	allocator      valueAllocator
+	allocating     bool
+	allocatingC    chan error
+	overflow       bool
+	storeExhausted bool // An exhausted store can leave locally owned ranges.
+	terminal       bool
+	terminalValue  uint64
+	terminalTS     timestamp.Timestamp
 	// For the load scenario, if the machine is good enough, there will be very many goroutines to
 	// concurrently fetch the value of the self-increasing column, which will immediately trigger
 	// the cache of the self-increasing column to be insufficient and thus go to the store to allocate
@@ -393,13 +394,6 @@ func (col *columnCache) applyAutoValues(
 		}
 
 		for allocations := 0; ; allocations++ {
-			if allocations >= maxAutoIncrementAllocationsPerRow {
-				return moerr.NewInternalErrorf(
-					ctx,
-					"AUTO_INCREMENT could not find a value in the requested session series after %d allocations",
-					maxAutoIncrementAllocationsPerRow,
-				)
-			}
 			if col.overflow {
 				return apply(i, 0)
 			}
@@ -428,6 +422,16 @@ func (col *columnCache) applyAutoValues(
 				break
 			}
 
+			if col.storeExhausted {
+				return apply(i, 0)
+			}
+			if allocations >= maxAutoIncrementAllocationsPerRow {
+				return moerr.NewInternalErrorf(
+					ctx,
+					"AUTO_INCREMENT could not find a value in the requested session series after %d allocations",
+					maxAutoIncrementAllocationsPerRow,
+				)
+			}
 			requestRows := rows
 			if col.cfg.demandOnly {
 				requestRows = remaining
@@ -481,8 +485,7 @@ func (col *columnCache) preAllocate(
 		return
 	}
 
-	if col.allocating ||
-		col.overflow {
+	if col.allocating || col.overflow || col.storeExhausted {
 		return
 	}
 	col.allocating = true
@@ -590,7 +593,7 @@ func (col *columnCache) maybeAllocate(ctx context.Context, tableID uint64, txnOp
 	}
 	col.Lock()
 	committed := col.committed
-	low := col.ranges.left() <= col.cfg.LowCapacity && !col.terminal
+	low := !col.storeExhausted && !col.terminal && col.ranges.left() <= col.cfg.LowCapacity
 	retired := col.retired
 	col.Unlock()
 	if low && committed && !retired {
@@ -629,16 +632,17 @@ func (col *columnCache) applyAllocateLocked(
 	to uint64,
 	allocateAt timestamp.Timestamp,
 	err error) {
-	if err != nil {
+	switch {
+	case err != nil:
 		select {
 		case col.allocatingC <- err:
 		default:
 		}
-	}
-
-	// A wrapped exclusive upper bound means the allocation reached the end of
-	// uint64. Keep its final value separately because max+step is not representable.
-	if to < from {
+	case from == math.MaxUint64 && to == math.MaxUint64:
+		col.storeExhausted = true
+	case to < from:
+		// Keep the final value separately, using the column step to undo
+		// the wrap of its exclusive upper bound.
 		terminalValue := to - col.col.Step
 		if from < terminalValue {
 			col.ranges.addWithTimestamp(from, terminalValue, allocateAt)
@@ -646,7 +650,7 @@ func (col *columnCache) applyAllocateLocked(
 		col.terminal = true
 		col.terminalValue = terminalValue
 		col.terminalTS = allocateAt
-	} else if to > from {
+	case to > from:
 		col.ranges.addWithTimestamp(from, to, allocateAt)
 	}
 	close(col.allocatingC)
@@ -747,7 +751,7 @@ func insertAutoValues[T constraints.Integer](
 		}
 		col.Lock()
 		err = col.waitPrevAllocatingLocked(ctx)
-		if err == nil && !col.overflow && !col.terminal && col.ranges.left() < count {
+		if err == nil && !col.overflow && !col.terminal && !col.storeExhausted && col.ranges.left() < count {
 			err = col.allocateLocked(ctx, tableID, count-col.ranges.left(), col.concurrencyApply.Load(), txnOp)
 		}
 		col.Unlock()
