@@ -842,6 +842,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	// branch below.
 	var joinOnUnresolved error
 
+	deferred, hasDeferred := b.ctx.paginationCarryLookup[[2]string{table, col}]
+	hasDeferred = hasDeferred && depth > 0 && db == ""
 	if ordinal, registered := b.pageStarOrdinal(astExpr); registered && b.ctx != nil {
 		// The wrap's generated page star reference: bind positionally to the
 		// sole derived binding's column by relation tag and ordinal. A
@@ -852,6 +854,22 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		colPos = ordinal.colPos
 		typ = DeepCopyType(ordinal.binding.types[colPos])
 		table = ordinal.binding.table
+	} else if hasDeferred {
+		// This fallback is reached only after the nested binder has
+		// attempted its own actual FROM bindings. It resolves the
+		// original subject's value, not a renamed local SQL name.
+		if deferred.ambiguousTable {
+			return nil, moerr.NewInvalidInputf(localErrCtx, "ambiguous table reference '%s'", table)
+		}
+		if deferred.ambiguous {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
+		}
+		resolvedBinding = deferred.binding
+		relPos = deferred.binding.tag
+		colPos = deferred.pos
+		typ = DeepCopyType(deferred.binding.types[colPos])
+		table = deferred.binding.table
+		col = deferred.binding.cols[colPos]
 	} else if len(table) == 0 {
 		if binding, ok := b.ctx.bindingByCol[col]; ok {
 			if binding != nil {

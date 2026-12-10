@@ -449,6 +449,20 @@ type SelectClause struct {
 	// PaginationVisibleHeadings maps a generated carry projection's visible
 	// prefix to the authored headings for view capture. It is never SQL syntax.
 	PaginationVisibleHeadings []string
+	// PaginationCarryProbes and PaginationCarryLookup are planner-only
+	// metadata for an unknown local schema in a nested ORDER subquery.
+	// The subject binds a slot against its real FROM and the page consumes
+	// the result by its internal alias; neither field is SQL syntax.
+	PaginationCarryProbes []PaginationCarryProbe
+	PaginationCarryLookup []PaginationCarryProbe
+}
+
+// PaginationCarryProbe carries the original lookup identity and four
+// disjoint internal headings. Exactly one heading is emitted by the
+// subject's actual bind: bound value, absent name or ambiguity.
+type PaginationCarryProbe struct {
+	Qualifier, Column                                             string
+	ValueAlias, MissingAlias, AmbiguousAlias, AmbiguousTableAlias string
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -212,17 +213,20 @@ func (builder *QueryBuilder) pageTableFunctionAliasNames(tf *tree.TableFunction,
 // visitPageScalarFreeNames finds scalar references that are not owned by any
 // intervening SELECT. The caller must still prove ownership in the page's
 // subject. Unknown local output contracts are deliberately not negative
-// ownership evidence. Only traverse a local block when every FROM source has
-// a complete output-name proof.
+// ownership evidence. References crossing an unproved local scope stay
+// authored: the page can provide a deferred subject lookup that the real
+// binder reaches only after attempting the local bindings.
 func visitPageScalarFreeNames(
 	stmt tree.SelectStatement,
 	orderScopes []*tree.With,
 	columns func(tree.TableExpr, []*tree.With) []string,
 	reserved map[string]struct{},
 	visit func(*tree.UnresolvedName),
+	uncertain func(*tree.UnresolvedName),
 ) {
 	type scope struct {
 		cols, quals map[string]struct{}
+		incomplete  bool
 	}
 	type declaration struct {
 		withs  []*tree.With
@@ -271,6 +275,16 @@ func visitPageScalarFreeNames(
 			case *tree.UnresolvedName:
 				if !collect || n.Star || n.NumParts < 1 || n.NumParts > 2 || n.CStrParts[0] == nil {
 					return true
+				}
+				// Do not decide ownership, or rename the reference, if
+				// any intervening source contract is incomplete. The
+				// actual binder will still resolve local columns and
+				// report local ambiguity before reaching the page.
+				for _, frame := range frames {
+					if frame.incomplete {
+						uncertain(n)
+						return true
+					}
 				}
 				for _, frame := range frames {
 					if n.NumParts == 1 {
@@ -338,13 +352,12 @@ func visitPageScalarFreeNames(
 			source = func(te tree.TableExpr) bool {
 				switch tbl := te.(type) {
 				case *tree.JoinTableExpr:
-					if !source(tbl.Left) || (tbl.Right != nil && !source(tbl.Right)) {
-						return false
-					}
+					left := source(tbl.Left)
+					right := tbl.Right == nil || source(tbl.Right)
 					if on, ok := tbl.Cond.(*tree.OnJoinCond); ok {
 						joinExprs = append(joinExprs, on.Expr)
 					}
-					return true
+					return left && right
 				case *tree.ParenTableExpr:
 					return source(tbl.Expr)
 				}
@@ -447,7 +460,7 @@ func visitPageScalarFreeNames(
 				}
 				for _, te := range sel.From.Tables {
 					if !source(te) {
-						return
+						local.incomplete = true
 					}
 				}
 			}
@@ -509,4 +522,87 @@ func visitPageScalarFreeNames(
 		}
 	}
 	scan(stmt, orderScopes, nil, nil, true)
+}
+
+// paginationCarryBinding is a binding in the actual synthetic page, not
+// a rewritten name in the unknown local SELECT. This makes the fallback
+// independent of the local schema, including collisions with generated names.
+type paginationCarryBinding struct {
+	binding        *Binding
+	pos            int32
+	ambiguous      bool
+	ambiguousTable bool
+}
+
+// Bind the possible dependency against the subject's actual FROM. Only a
+// real unique input becomes a value projection. Absent/ambiguous inputs
+// carry an inert marker; if the local binder owns the name the marker is
+// never consulted, and an ambiguous subject cannot cause an eager error.
+func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe) tree.SelectExpr {
+	var binding *Binding
+	var ok, ambiguousTable bool
+	ambiguous := false
+	if p.Qualifier == "" {
+		binding, ok = bc.bindingByCol[p.Column]
+		ambiguous = ok && binding == nil
+	} else {
+		binding, ambiguousTable = bc.resolveTableBinding("", p.Qualifier)
+	}
+	if binding != nil {
+		pos := binding.FindColumn(p.Column)
+		if pos >= 0 {
+			ref := tree.NewUnresolvedColName(p.Column)
+			if p.Qualifier != "" {
+				ref.NumParts = 2
+				ref.CStrParts[1] = tree.NewCStr(p.Qualifier, bc.lower)
+			}
+			return tree.SelectExpr{Expr: ref, As: tree.NewCStr(p.ValueAlias, 1)}
+		}
+		ambiguous = pos == AmbiguousName
+	}
+	alias := p.MissingAlias
+	if ambiguousTable {
+		alias = p.AmbiguousTableAlias
+	} else if ambiguous {
+		alias = p.AmbiguousAlias
+	}
+	return tree.SelectExpr{Expr: tree.NewNumVal(int64(0), "0", false, tree.P_int64), As: tree.NewCStr(alias, 1)}
+}
+
+// Read the subject probe result by its unique internal heading. Exactly
+// one heading must exist per probe, even if the input name was ambiguous.
+// The probe and wrapper can be independently cloned: no mutable AST-side
+// publication or pointer identity is needed.
+func (bc *BindContext) installPaginationCarryLookup(c context.Context, probes []tree.PaginationCarryProbe) error {
+	if len(bc.bindings) != 1 {
+		return moerr.NewInternalError(c, "pagination carry lookup requires one derived input")
+	}
+	b := bc.bindings[0]
+	bc.paginationCarryLookup = make(map[[2]string]paginationCarryBinding, len(probes))
+	for _, p := range probes {
+		key := [2]string{p.Qualifier, p.Column}
+		found := 0
+		for i, alias := range []string{p.ValueAlias, p.MissingAlias, p.AmbiguousAlias, p.AmbiguousTableAlias} {
+			pos := b.FindColumn(alias)
+			if pos == NotFound {
+				continue
+			}
+			if pos < 0 {
+				return moerr.NewInternalError(c, "ambiguous pagination carry slot")
+			}
+			found++
+			switch i {
+			case 0:
+				bc.paginationCarryLookup[key] = paginationCarryBinding{binding: b, pos: pos}
+			case 2:
+				bc.paginationCarryLookup[key] = paginationCarryBinding{ambiguous: true}
+			case 3:
+				bc.paginationCarryLookup[key] = paginationCarryBinding{ambiguousTable: true}
+			}
+		}
+		if found != 1 {
+			return moerr.NewInternalError(c, "invalid pagination carry slot")
+		}
+	}
+	return nil
 }

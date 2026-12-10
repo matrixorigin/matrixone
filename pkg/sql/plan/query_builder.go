@@ -7710,6 +7710,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	var stageQualRenames map[string]string
 	var stageVisibleArity int
 	var stageCorrelatedRefs map[*tree.UnresolvedName]struct{}
+	var stageCarryProbes []tree.PaginationCarryProbe
 	// carryUnprojectedSortNames clones a PROVEN-SCALAR-CAPTURE declined
 	// stage's subject with the authored terminal projection extended by
 	// the sort inputs (including proved free scalar references) this stage needs
@@ -8200,6 +8201,11 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// subject-owned carries. Resolve local schemas in the ORDER's
 		// authored scope, NOT the deeper subject's same-name CTEs.
 		correlatedRefs := make(map[*tree.UnresolvedName]struct{})
+		// Unknown-schema references are not free-name proofs. Preserve the
+		// authored spelling and let the real subject bind provide a
+		// deferred lookup when a child binder actually needs it.
+		var deferredKeys [][2]string
+		deferredSeen := make(map[[2]string]bool)
 		localColumns := func(te tree.TableExpr, localScopes []*tree.With) []string {
 			savedProvided, savedOrdered, savedCapturing := provided, starOrdered, starCapturing
 			savedScopes, savedNested := scopes, nestedScopeStack
@@ -8226,11 +8232,17 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					if un.NumParts == 1 {
 						exprShadowNames[strings.ToLower(un.ColName())] = struct{}{}
 					}
+				}, func(un *tree.UnresolvedName) {
+					key := [2]string{un.TblName(), un.ColName()}
+					if !deferredSeen[key] {
+						deferredSeen[key] = true
+						deferredKeys = append(deferredKeys, key)
+					}
 				})
 				return false
 			})
 		}
-		if len(needed) == 0 && len(needQualified) == 0 {
+		if len(needed) == 0 && len(needQualified) == 0 && len(deferredKeys) == 0 {
 			return nil, nil, nil, nil, false
 		}
 
@@ -8252,6 +8264,14 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		if !okSc || sc.Distinct || sc.From == nil {
 			return nil, nil, nil, nil, false
 		}
+		// Probes may add values to an ordinary row projection. For a
+		// grouped terminal, restrict them to the same legal group-key
+		// contract used by existing carries; an implicit aggregate
+		// must not be widened by a reference which might be local.
+		if selectClauseHasSampleExpr(sc) || sc.GroupBy == nil && queryBlockHasPendingAggregate(sc.Exprs, sc.Having, terminal.OrderBy) {
+			deferredKeys = nil
+		}
+
 		// Review 6103121699 P2-4: a grouped terminal still owns ONE well-
 		// defined value for each GROUP BY expression per output row, so a
 		// needed sort name that IS a genuine group-by key (a bare name
@@ -8271,6 +8291,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			// reference, which must then still be a grouping key). A genuinely
 			// invalid non-grouped reference stays behind the typed error.
 			groupKeyNames := map[string]struct{}{}
+			deferredGroupKeys := make(map[[2]string]bool)
 			qualifiedGroupCols := map[string]struct{}{}
 			fromMembers := map[string]struct{}{}
 			var collectFromMembers func(fe []tree.TableExpr)
@@ -8302,11 +8323,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						continue
 					}
 					if gun.NumParts == 1 {
+						deferredGroupKeys[[2]string{"", gun.ColName()}] = true
 						groupKeyNames[strings.ToLower(gun.ColName())] = struct{}{}
 					} else if gun.NumParts == 2 && gun.CStrParts[1] != nil {
 						col := strings.ToLower(gun.ColName())
 						qual := strings.ToLower(gun.CStrParts[1].Compare())
 						if _, isMember := fromMembers[qual]; isMember {
+							deferredGroupKeys[[2]string{gun.TblName(), gun.ColName()}] = true
 							if _, isVisible := provided[col]; isVisible {
 								qualifiedGroupCols[col] = struct{}{}
 							}
@@ -8345,6 +8368,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					return nil, nil, nil, nil, false
 				}
 			}
+			deferred := deferredKeys[:0]
+			for _, key := range deferredKeys {
+				if deferredGroupKeys[key] {
+					deferred = append(deferred, key)
+				}
+			}
+			deferredKeys = deferred
 		} else if sc.GroupBy != nil {
 			return nil, nil, nil, nil, false
 		}
@@ -8637,7 +8667,37 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			qualRenames["\x00"+strings.ToLower(nm)] = cqSh
 			carryQualified = append(carryQualified, carryQualifiedCol{qual: "", col: nm, alias: cqSh})
 		}
-		if len(missing) == 0 && len(carryQualified) == 0 {
+		probes := make([]tree.PaginationCarryProbe, 0, len(deferredKeys))
+		for i, key := range deferredKeys {
+			for attempt := 0; ; attempt++ {
+				prefix := fmt.Sprintf("ordinary_carry_probe_%d_%d", i, attempt)
+				aliases := [4]string{prefix + "_v", prefix + "_m", prefix + "_a", prefix + "_t"}
+				free := true
+				for _, alias := range aliases {
+					_, p := projected[alias]
+					_, n := needed[alias]
+					_, r := orderReserved[alias]
+					_, c := cqAllocated[alias]
+					_, t := trimReserve[alias]
+					if p || n || r || c || t {
+						free = false
+						break
+					}
+				}
+				if !free {
+					continue
+				}
+				for _, alias := range aliases {
+					cqAllocated[alias] = struct{}{}
+				}
+				probes = append(probes, tree.PaginationCarryProbe{
+					Qualifier: key[0], Column: key[1],
+					ValueAlias: aliases[0], MissingAlias: aliases[1], AmbiguousAlias: aliases[2], AmbiguousTableAlias: aliases[3],
+				})
+				break
+			}
+		}
+		if len(missing) == 0 && len(carryQualified) == 0 && len(probes) == 0 {
 
 			return nil, nil, nil, nil, false
 		}
@@ -8696,6 +8756,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// width (authored slots + any star expansion), not the slot count.
 		stageVisibleArity = len(trimExprs)
 		stageCorrelatedRefs = correlatedRefs
+		scClone.PaginationCarryProbes = probes
+		stageCarryProbes = probes
 		if capture {
 			scClone.PaginationVisibleHeadings = make([]string, len(trimExprs))
 			for i, expr := range trimExprs {
@@ -8830,6 +8892,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// carried columns.
 		stageQualRenames = nil
 		stageCorrelatedRefs = nil
+		stageCarryProbes = nil
 		stageVisibleArity = 0
 		carried := false
 		var stageTrimExprs []tree.SelectExpr
@@ -8956,7 +9019,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 
 		wrapped := &tree.Select{
 			Select: &tree.SelectClause{
-				Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
+				PaginationCarryLookup: stageCarryProbes,
+				Exprs:                 tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
 				From: &tree.From{
 					Tables: tree.TableExprs{
 						// The parser's table_factor rule for a FROM subquery
@@ -12788,6 +12852,19 @@ func (builder *QueryBuilder) bindSelectClause(
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
 	}
+	if len(clause.PaginationCarryLookup) > 0 {
+		if err = ctx.installPaginationCarryLookup(builder.GetContext(), clause.PaginationCarryLookup); err != nil {
+			return
+		}
+	}
+	projections := clause.Exprs
+	if len(clause.PaginationCarryProbes) > 0 {
+		projections = append(make(tree.SelectExprs, 0, len(projections)+len(clause.PaginationCarryProbes)), projections...)
+		for _, probe := range clause.PaginationCarryProbes {
+			projections = append(projections, ctx.paginationCarryProjection(probe))
+		}
+	}
+
 	if clause.GroupBy != nil && clause.GroupBy.Apart {
 		if clause.GroupBy.GroupingSetOrderHiddenCount > 0 {
 			ctx.groupingSetOrderHiddenCount = clause.GroupBy.GroupingSetOrderHiddenCount
@@ -12814,7 +12891,7 @@ func (builder *QueryBuilder) bindSelectClause(
 			ctx.syntheticPageStar = false
 		}
 	}()
-	if selectList, err = appendSelectList(builder, ctx, selectList, clause.Exprs...); err != nil {
+	if selectList, err = appendSelectList(builder, ctx, selectList, projections...); err != nil {
 		return
 	}
 	if capture, metadataBinding := builder.compCtx.(viewDependencyScope); metadataBinding {

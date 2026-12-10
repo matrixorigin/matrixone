@@ -1571,6 +1571,61 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			}
 		})
 
+		t.Run("unknown_schema_page_correlation", func(t *testing.T) {
+			exec("create table page_result(value int, ordinary_carry_probe_0_0_v int)")
+			exec("insert into page_result values(7,99)")
+			exec("set save_query_result=on")
+			defer exec("set save_query_result=off")
+			query(t, "/* save_result */ select value,ordinary_carry_probe_0_0_v from page_result", []string{"value", "ordinary_carry_probe_0_0_v"}, [][]int{{7, 99}})
+			var id string
+			require.NoError(t, conn.QueryRowContext(ctx, "select last_query_id()").Scan(&id))
+			require.NotEmpty(t, id)
+			source := fmt.Sprintf("result_scan('%s') g", id)
+			query(t, "select value from "+source, []string{"value"}, [][]int{{7}})
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, spec := range []string{"partition by b", "order by x.b"} {
+				scalar := "with c as (select 1 as k from " + source + " window w as (" + spec + ")) select max(k) from c"
+				query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+			}
+			// The value-producing reference distinguishes an input b from
+			// the same-named projection alias. The unknown local metadata
+			// also contains a generated-looking heading; the reference must
+			// never be rewritten to that local spelling.
+			for _, key := range []string{"b", "x.b"} {
+				scalar := "select " + key + " from " + source + " limit 1"
+				query(t, fmt.Sprintf(page, "x.a,x.a as b", scalar), []string{"a"}, [][]int{{2}})
+			}
+			// The subject can itself author an internal-looking heading.
+			query(t, fmt.Sprintf(page, "x.a,x.a as ORDINARY_CARRY_PROBE_0_0_V", "select b from "+source+" limit 1"), []string{"a"}, [][]int{{2}})
+			grouped := strings.Replace(page, "select %s from x)", "select %s from x group by a,b)", 1)
+			query(t, fmt.Sprintf(grouped, "x.a", "with c as (select 1 as k from "+source+" window w as (partition by b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			// The inherited star has an unproved schema as well; the real
+			// binder, not the source-specific inference, owns the lookup.
+			inherited := strings.Replace(page, "nation as (select 1 as n_nationkey), q", "tv as (select * from "+source+"), nation as (select 1 as n_nationkey), q", 1)
+			query(t, fmt.Sprintf(inherited, "x.a", "with c as (select 1 as k from tv window w as (partition by b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			// The mechanism also applies to an unproved derived heading,
+			// independent of the kind of table function.
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select 1 as k from (select 1+1) g window w as (partition by b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			const ambiguous = "with x as (select 1 as a,2 as value,2 as b union all select 2,1,1), y as (select 1 as id,9 as c,7 as value,7 as b union all select 2,8,6,6), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.id) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			// A local key must not cause an eager error even if the
+			// subject has two contributors of the same spelling.
+			for _, key := range []string{"value", "g.value"} {
+				scalar := "with c as (select 1 as k from " + source + " window w as (partition by " + key + ")) select max(k) from c"
+				query(t, fmt.Sprintf(ambiguous, scalar), []string{"a"}, [][]int{{2}})
+			}
+			assertBindingError := func(sql, contains string) {
+				t.Helper()
+				_, err := conn.ExecContext(ctx, sql)
+				require.ErrorContains(t, err, contains, sql)
+			}
+			// An ambiguous subject is an error only if the real local
+			// lookup misses. Local ambiguity must also remain an error.
+			assertBindingError(fmt.Sprintf(ambiguous, "with c as (select 1 as k from "+source+" window w as (partition by b)) select max(k) from c"), "ambiguous column")
+			assertBindingError(fmt.Sprintf(page, "x.a", "with c as (select 1 as k from "+source+" join "+fmt.Sprintf("result_scan('%s') h", id)+" on true window w as (partition by value)) select max(k) from c"), "ambiguous column")
+			assertBindingError(fmt.Sprintf(page, "x.a", "with c as (select 1 as k from "+source+" window w as (partition by no_such_page_col)) select max(k) from c"), "does not exist")
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})
