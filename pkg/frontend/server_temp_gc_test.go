@@ -274,6 +274,7 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 	}
 	drained := deletion(retired, 1, logpb.CNSQLSessionDrained)
 	unknown := deletion(retired, 1, logpb.CNSQLSessionUnknown)
+	tracked := deletion(retired, 1, logpb.CNSQLSessionTracked)
 	transportErr := errors.New("query transport failed")
 	empty := func() *querypb.Response {
 		return &querypb.Response{
@@ -334,8 +335,16 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			deleted: []logpb.DeletedStore{unknown, drained}},
 		{name: "unknown deletion follows drained", wantError: incomplete,
 			deleted: []logpb.DeletedStore{drained, unknown}},
+		{name: "drained cannot cover unresolved predecessors", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(retired, 1, logpb.CNSQLSessionUnresolved), drained}},
+		{name: "drained cannot cover zero generation", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(retired, 0, logpb.CNSQLSessionTracked), drained}},
+		{name: "drained cannot cover another CN", wantError: incomplete,
+			deleted: []logpb.DeletedStore{tracked, deletion("cn-other-retired", 1, logpb.CNSQLSessionDrained)}},
+		{name: "drained cannot cover legacy deletion", wantError: "has not re-registered",
+			deleted: []logpb.DeletedStore{{UUID: retired, StoreType: "CN"}, drained}},
 		{name: "tracked generation missing", wantError: incomplete,
-			deleted: []logpb.DeletedStore{deletion(retired, 1, logpb.CNSQLSessionTracked)}},
+			deleted: []logpb.DeletedStore{tracked}},
 		{name: "new registration cannot cover deleted generation", wantError: incomplete,
 			deleted: []logpb.DeletedStore{deletion(peer, 1, logpb.CNSQLSessionTracked)}},
 		{name: "same generation can report live owner", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
