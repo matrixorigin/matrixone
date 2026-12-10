@@ -136,6 +136,27 @@ Lookups: a bitmap about 1.5 ns, a segment about 20 ns, a flat key 25 to 35 ns th
 bucket index (100 ns over one 2M-key sorted array). 88M random keys sort in about 0.4 s on one
 thread with the bucket sort, against 2.7 s for one in-place radix sort.
 
+Memory per key of 2M keys added in ascending order (random 62-bit keys in random order),
+after `finalize`, against CRoaring roaring64 (live `malloc` bytes, before and after
+`run_optimize`), sorted64 and a flat bitmap over the key range (2026-12-10):
+
+| keys | key range | paged bitmap | CRoaring | CRoaring + runs | sorted64 | flat bitmap | paged, serialized | CRoaring, serialized |
+|---|---|---|---|---|---|---|---|---|
+| dense 100% | 2M | 0.13 | 0.13 | 0.00 | 8 | 0.125 | 0.13 | 0.00 |
+| dense 50% | 4M | 0.26 | 0.26 | 0.25 | 8 | 0.25 | 0.25 | 0.25 |
+| dense 10% | 20M | 1.32 | 1.26 | 1.26 | 8 | 1.25 | 1.27 | 1.25 |
+| uniform 1% | 200M | 4.72 | 2.44 | 2.43 | 8 | 12.5 | 2.23 | 2.01 |
+| uniform 0.1% | 2B | 8.02 | 3.34 | 3.26 | 8 | 125 | 8.00 | 2.12 |
+| runs of 1000 | 100M | 1.20 | 2.57 | 0.05 | 8 | 6.4 | 1.07 | 0.01 |
+| runs of 100 | 100M | 4.48 | 2.56 | 0.09 | 8 | 6.4 | 2.10 | 0.05 |
+| runs of 10 | 100M | 4.46 | 2.48 | 0.49 | 8 | 6.4 | 2.11 | 0.41 |
+| 2 keys per page | 8.2B | 8.02 | 5.20 | 5.13 | 8 | 512 | 8.00 | 2.50 |
+| random 62-bit | 4.6e18 | 8.02 | 93 | 81 | 8 | — | 8.00 | 22 |
+
+The paged bitmap is never above 8 bytes per key. Between the entry and bitmap thresholds it
+holds about twice its serialized size: segments are rounded up to their size class and the
+shared segment buffer to a power of two.
+
 ## Alternatives rejected
 
 | Alternative | Why not |
