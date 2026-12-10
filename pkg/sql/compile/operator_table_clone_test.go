@@ -141,7 +141,7 @@ func TestConstructTableCloneUsesPhysicalTemporaryDestination(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(tc.Release)
 	require.Equal(t,
-		defines.GenTempTableName(proc.Base.SessionInfo.SessionId, "clone_db", "temp_dst"),
+		defines.GenTempTableNameForCN(proc.GetService(), proc.Base.SessionInfo.SessionId, "clone_db", "temp_dst"),
 		tc.Ctx.DstTblName,
 	)
 }

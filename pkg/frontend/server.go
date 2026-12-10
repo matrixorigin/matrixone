@@ -21,22 +21,22 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -292,74 +292,102 @@ func (mo *MOServer) releaseConnection(conn net.Conn) {
 	mo.connectionWG.Done()
 }
 
-func (mo *MOServer) cleanOrphanTempTables() error {
-	if mo.pu == nil || mo.pu.StorageEngine == nil || mo.pu.TxnClient == nil {
-		return nil
+// RunTempTableGC runs one cleanup round for a local CN using its frontend lifetime.
+func RunTempTableGC(service string) error {
+	vars := getServerLevelVars(service)
+	if vars == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC frontend is not initialized")
 	}
-	if mo.rm == nil || mo.rm.sessionManager == nil {
+	rm, _ := vars.RtMgr.Load().(*RoutineManager)
+	if rm == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC frontend is not initialized")
+	}
+	return rm.cleanOrphanTempTables()
+}
+
+func (rm *RoutineManager) cleanOrphanTempTables() error {
+	if rm.ctx == nil || rm.sessionManager == nil || rm.pu == nil ||
+		rm.pu.StorageEngine == nil || rm.pu.TxnClient == nil {
 		return nil
 	}
 
-	var (
-		ctx    = mo.rm.ctx
-		cancel context.CancelFunc
-	)
-
-	if ctx == nil {
-		return nil
-	}
-
-	ctx, cancel = context.WithTimeoutCause(ctx, time.Second*60, context.DeadlineExceeded)
+	ctx, cancel := context.WithTimeoutCause(rm.ctx, 60*time.Second, context.DeadlineExceeded)
+	defer cancel()
 	ctx = defines.AttachTemporaryTableAccess(ctx)
-	defer func() {
-		cancel()
-	}()
 
-	if _, ok := moruntime.ServiceRuntime(mo.service).GetGlobalVariables(moruntime.InternalSQLExecutor); !ok {
+	rt := moruntime.ServiceRuntime(rm.service)
+	if rt == nil {
+		return nil
+	}
+	if _, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor); !ok {
 		logutil.Warn("temp-table-cleanup: internal sql executor not ready")
 		return nil
 	}
 
-	candidates, err := mo.queryTempTables(ctx, nil)
-	if err != nil {
+	candidates, err := queryTempTables(ctx, rm.service)
+	if err != nil || len(candidates) == 0 {
 		return err
 	}
 
-	activeSessions := mo.rm.sessionManager.GetAllSessions()
-	activeSet := make(map[string]struct{}, len(activeSessions))
-	for _, ss := range activeSessions {
-		// temp table names strip '-' from session UUID; normalize here as well.
-		activeSet[strings.ReplaceAll(ss.GetUUIDString(), "-", "")] = struct{}{}
+	// Read raw registrations, including draining CNs hidden from routing.
+	// A registered peer owns its whole namespace, even if it cannot answer RPCs.
+	if rm.pu.HAKeeperClient == nil || rm.service == "" {
+		return moerr.NewInvalidStateNoCtx("temporary table GC requires CN membership")
+	}
+	state, err := rm.pu.HAKeeperClient.GetClusterState(ctx)
+	if err != nil {
+		return err
+	}
+	stores := state.CNState.Stores
+	if _, ok := stores[rm.service]; !ok {
+		return moerr.NewInvalidStatef(ctx, "temporary table GC: local CN %q is not registered", rm.service)
+	}
+
+	// Snapshot local sessions after the catalog scan so a concurrent CREATE
+	// cannot appear in the scan before its owner appears in the snapshot.
+	sessions := rm.sessionManager.GetAllSessions()
+	active := make(map[uuid.UUID]struct{}, len(sessions))
+	for _, session := range sessions {
+		id, err := uuid.Parse(session.GetUUIDString())
+		if err != nil || id == uuid.Nil {
+			return moerr.NewInvalidStateNoCtx("temporary table GC: invalid local session ID")
+		}
+		active[id] = struct{}{}
 	}
 
 	for _, tbl := range candidates {
-		dbName, name := tbl.db, tbl.name
-		parts := strings.SplitN(strings.TrimPrefix(name, defines.TempTableNamePrefix), "_", 2)
-		if len(parts) < 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, live := active[tbl.owner]; live {
 			continue
 		}
-		if _, ok := activeSet[parts[0]]; ok {
+		// Registration removal retires a peer's namespace for GC. Untagged
+		// tables predate the shutdown upgrade, so no session can inherit them.
+		if _, registered := stores[tbl.cn]; registered && tbl.cn != rm.service {
 			continue
 		}
-		dropSQL := fmt.Sprintf("drop table if exists `%s`.`%s`", dbName, name)
-		res, err := iscp.ExecWithResult(ctx, dropSQL, mo.service, nil)
+		dropSQL := "drop table if exists " + sqlquote.QualifiedIdent(tbl.db, tbl.name)
+		res, err := iscp.ExecWithResult(ctx, dropSQL, rm.service, nil)
 		if err != nil {
-			logutil.Warnf("temp-table-cleanup: drop %s.%s failed: %v", dbName, name, err)
+			logutil.Warnf("temp-table-cleanup: drop %s.%s failed: %v", tbl.db, tbl.name, err)
 			continue
 		}
 		res.Close()
 	}
-	return nil
+	return ctx.Err()
 }
 
 type tempTableEntry struct {
-	db   string
-	name string
+	cn    string
+	db    string
+	name  string
+	owner uuid.UUID
 }
 
-func (mo *MOServer) queryTempTables(ctx context.Context, txnOp client.TxnOperator) ([]tempTableEntry, error) {
+func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, error) {
 	sql := "select reldatabase, relname from mo_catalog.mo_tables where relkind = 'temporary_table'"
-	res, err := iscp.ExecWithResult(ctx, sql, mo.service, txnOp)
+	res, err := iscp.ExecWithResult(ctx, sql, service, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -369,12 +397,13 @@ func (mo *MOServer) queryTempTables(ctx context.Context, txnOp client.TxnOperato
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		dbs := executor.GetStringRows(cols[0])
 		names := executor.GetStringRows(cols[1])
-		for i := range dbs {
+		for i, db := range dbs {
 			name := names[i]
-			if !defines.IsTempTableName(name) {
+			cn, id, ok := defines.ParseTempTableOwner(db, name)
+			if !ok {
 				continue
 			}
-			entries = append(entries, tempTableEntry{db: dbs[i], name: name})
+			entries = append(entries, tempTableEntry{cn: cn, db: db, name: name, owner: id})
 		}
 		return true
 	})
@@ -399,7 +428,7 @@ func (mo *MOServer) startTempTableGC(interval time.Duration) {
 				return
 			case <-ticker.C:
 				_, _ = ExecuteFuncWithRecover(func() error {
-					if err := mo.cleanOrphanTempTables(); err != nil {
+					if err := mo.rm.cleanOrphanTempTables(); err != nil {
 						logutil.Warnf("temp table gc failed: %v", err)
 					}
 					return nil

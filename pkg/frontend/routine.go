@@ -229,6 +229,15 @@ func (rt *Routine) setSession(ses *Session) {
 	rt.ses = ses
 }
 
+func (rt *Routine) publishResetSession(oldSession, newSession *Session) {
+	rt.setSession(newSession)
+	// The replacement inherits the UUID. Publish it in the same inventory slot
+	// before closing the old session so a GC sweep always sees the owner.
+	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	oldSession.ReserveConn()
+	oldSession.Close()
+}
+
 func (rt *Routine) getSession() *Session {
 	if rt == nil {
 		return nil
@@ -583,7 +592,7 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
-	if err = oldSession.closeForReset(operationCtx); err != nil {
+	if err = oldSession.prepareForReset(operationCtx); err != nil {
 		return err
 	}
 
@@ -598,8 +607,7 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if protocol.tcpConn != nil {
 		protocol.tcpConn.allowedPacketSize = int(maxPacketSize)
 	}
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	committed = true
 	return nil
 }
@@ -1139,7 +1147,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	if cause := context.Cause(operationCtx); cause != nil {
 		return cause
 	}
-	if err = oldSession.closeForReset(operationCtx); err != nil {
+	if err = oldSession.prepareForReset(operationCtx); err != nil {
 		return err
 	}
 
@@ -1157,8 +1165,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	protocol.m.Lock()
 	protocol.authString = append(protocol.authString[:0], authString...)
 	protocol.m.Unlock()
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	resp.Success = true
 	resp.AuthString = append([]byte(nil), authString...)
 	committed = true
@@ -1259,8 +1266,7 @@ func (rt *Routine) resetSessionWithAdmission(
 	}
 	// reset the new session in other instances.
 	protocol.Reset(newSession)
-	rt.setSession(newSession)
-	newSession.getRoutineManager().sessionManager.AddSession(newSession)
+	rt.publishResetSession(oldSession, newSession)
 	resetCommitted = true
 
 	// update the password filed in response.
