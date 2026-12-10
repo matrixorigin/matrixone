@@ -2069,6 +2069,8 @@ func appendStringHashBuckets(
 	bucketNum uint64,
 	withNull bool,
 ) {
+	// The key's type picks its route once; rows only hash.
+	route, charset := stringKeyRoute(*vec.GetType()), vec.GetType().Charset
 	{
 		routingRows := len(col)
 		if routingRows > 0 {
@@ -2078,7 +2080,7 @@ func appendStringHashBuckets(
 
 				regIndex := uint64(0)
 				if !withNull || !vec.IsNull(uint64(row)) {
-					regIndex = stringHashToRangeForType(ap, *vec.GetType(), col[row].GetByteSlice(area), bucketNum)
+					regIndex = route(ap, charset, col[row].GetByteSlice(area), bucketNum)
 				}
 				routedBucket = regIndex
 
@@ -2090,7 +2092,7 @@ func appendStringHashBuckets(
 
 				regIndex := uint64(0)
 				if !withNull || !vec.IsNull(uint64(row)) {
-					regIndex = stringHashToRangeForType(ap, *vec.GetType(), col[row].GetByteSlice(area), bucketNum)
+					regIndex = route(ap, charset, col[row].GetByteSlice(area), bucketNum)
 				}
 				routedBucket = regIndex
 
@@ -2106,7 +2108,7 @@ func appendStringHashBuckets(
 
 					regIndex := uint64(0)
 					if !withNull || !vec.IsNull(uint64(row)) {
-						regIndex = stringHashToRangeForType(ap, *vec.GetType(), col[row].GetByteSlice(area), bucketNum)
+						regIndex = route(ap, charset, col[row].GetByteSlice(area), bucketNum)
 					}
 					routedBucket = regIndex
 
@@ -2119,17 +2121,36 @@ func appendStringHashBuckets(
 
 // stringHashToRangeForType hashes the value's equality identity, not its
 // stored bytes: rows that a group or join hash table treats as one key must
-// reach one owner. The identity is the one pkg/common/hashmap hashes: the
-// collation key under a Unicode collation, and a CHAR value without its
-// trailing spaces.
+// reach one owner. Loops over rows resolve stringKeyRoute once instead.
 func stringHashToRangeForType(ap *Shuffle, typ types.Type, value []byte, bucketNum uint64) uint64 {
+	return stringKeyRoute(typ)(ap, typ.Charset, value, bucketNum)
+}
+
+// stringKeyRoute picks how a string key type reaches the identity
+// pkg/common/hashmap hashes: the collation key under a Unicode collation, a
+// CHAR value without its trailing spaces, and otherwise the stored bytes.
+func stringKeyRoute(typ types.Type) func(ap *Shuffle, charset uint8, value []byte, bucketNum uint64) uint64 {
 	if types.IsUnicodeCollation(typ.Charset) {
-		value = types.CollationKeyOrOriginal(typ.Charset, value)
-	} else if typ.Oid == types.T_char {
-		for len(value) > 0 && value[len(value)-1] == ' ' {
-			value = value[:len(value)-1]
-		}
+		return routeCollationKey
 	}
+	if typ.Oid == types.T_char {
+		return routeCharValue
+	}
+	return routeStoredBytes
+}
+
+func routeCollationKey(ap *Shuffle, charset uint8, value []byte, bucketNum uint64) uint64 {
+	return stringHashToRange(ap, types.CollationKeyOrOriginal(charset, value), bucketNum)
+}
+
+func routeCharValue(ap *Shuffle, _ uint8, value []byte, bucketNum uint64) uint64 {
+	for len(value) > 0 && value[len(value)-1] == ' ' {
+		value = value[:len(value)-1]
+	}
+	return stringHashToRange(ap, value, bucketNum)
+}
+
+func routeStoredBytes(ap *Shuffle, _ uint8, value []byte, bucketNum uint64) uint64 {
 	return stringHashToRange(ap, value, bucketNum)
 }
 
