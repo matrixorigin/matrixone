@@ -337,11 +337,19 @@ After phase 1 these still use cgo. Each gets its own PR; the target is the right
 | `pkg/vectorindex/usearchex` + `usearch/golang` dependency | `usearch_c` | purego binding over `libusearch_c.so` |
 | `pkg/cuvs` (`gpu` tag) | `libmocuvs.so` | purego over the same C wrapper |
 | `pkg/sql/compile/siriusbridge` (`sirius` tag) | `sirius_c.h` | purego |
-| `pkg/common/system/memory_darwin.go` | mach host statistics | `golang.org/x/sys/unix` sysctl, or purego into libSystem |
+| `pkg/common/system/memory_darwin.go` | none | done: `xcall.HostVMPages` (purego into libSystem) |
 | `yalue/onnxruntime_go` dependency | onnxruntime | evaluate: purego binding or keep behind a build tag |
 
 When the last one is done, `libmo` and the `-lmo` link flags go away, and only
 `pkg/common/malloc` needs `CGO_CFLAGS`/`CGO_LDFLAGS`.
+
+`make static-check` enforces the rule on MatrixOne's own code with
+`optools/check-native-boundary` (`make native-boundary-check`). It parses every Go file
+regardless of build tags. `import "C"` is allowed only in `pkg/common/malloc`, and purego
+only in `pkg/common/xcall`. The packages in the table above that still use cgo are listed
+in the checker's `cgoPending`, together with the `optools/testdata/mo_cgo_native` fixture.
+A new cgo user fails the check, and so does a listed package that no longer uses cgo, so
+the list only shrinks. Third-party modules are out of its scope.
 
 ## Tests
 

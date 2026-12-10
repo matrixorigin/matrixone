@@ -1627,7 +1627,7 @@ STATIC_CHECK_PACKAGES ?= ./...
 STATIC_CHECK_MOLINT = $(STATIC_CHECK_MOLINT_ENV) $(STATIC_CHECK_ENV) molint check $(GO_MODULE_MODE) $(STATIC_CHECK_PACKAGES)
 STATIC_CHECK_GOLANGCI = $(STATIC_CHECK_ENV) golangci-lint run -v $(GOLANGCI_LINT_CONCURRENCY_FLAG) -c .golangci.yml $(STATIC_CHECK_PACKAGES)
 static-check: override STATIC_CHECK_PACKAGES = ./...
-static-check: config err-check
+static-check: config err-check native-boundary-check
 	$(STATIC_CHECK_MOLINT)
 	$(CGO_OPTS) license-eye -c .licenserc.yml header check
 	$(CGO_OPTS) license-eye -c .licenserc.yml dep check
@@ -1696,5 +1696,10 @@ $(if $(strip $(1)$(2)),\
 endef
 
 .PHONY: err-check
+# Only pkg/common/malloc uses cgo; other native calls go through pkg/common/xcall (#34224).
+.PHONY: native-boundary-check
+native-boundary-check:
+	go run ./optools/check-native-boundary
+
 err-check:
 	$(call report-err-check,$(fmtErrs),$(errNews),$(withTimeout),$(withDeadline))
