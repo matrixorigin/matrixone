@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -62,7 +63,17 @@ func (ctr *container) sortAndSend(proc *process.Process, result *vm.CallResult) 
 			ctr.resultOrderList[i] = int64(i)
 		}
 
-		sort.SortByVectors(ctr.resultOrderList, ctr.sortVectors, ctr.desc, ctr.nullsLast)
+		for i, cmp := range ctr.compares {
+			if cmp != nil {
+				cmp.Set(0, ctr.sortVectors[i])
+			}
+		}
+		sort.SortByVectorsWithComparators(ctr.resultOrderList, ctr.sortVectors, ctr.desc, ctr.nullsLast, ctr.compareRows)
+		for _, cmp := range ctr.compares {
+			if cmp != nil {
+				cmp.Set(0, nil)
+			}
+		}
 
 		// The selectors are a permutation of [0, rowCount). If they are still
 		// increasing, the order did not change and there is nothing to copy.
@@ -135,6 +146,19 @@ func (order *Order) Prepare(proc *process.Process) (err error) {
 			if err != nil {
 				return err
 			}
+		}
+		for i, spec := range order.OrderBySpec {
+			if spec.Collation == "" {
+				continue
+			}
+			if ctr.compares == nil {
+				ctr.compares = make([]compare.Compare, len(order.OrderBySpec))
+				ctr.compareRows = make([]func(int64, int64) int, len(order.OrderBySpec))
+			}
+			cmp := compare.NewOrderWithCollation(
+				vector.ProtoTypeToType(spec.Expr.Typ), ctr.desc[i], ctr.nullsLast[i], spec.Collation)
+			ctr.compares[i] = cmp
+			ctr.compareRows[i] = func(a, b int64) int { return cmp.Compare(0, 0, a, b) }
 		}
 	}
 

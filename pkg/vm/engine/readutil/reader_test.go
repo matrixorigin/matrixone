@@ -549,3 +549,94 @@ func TestReaderSetIndexParamIgnoresUnevaluatedLimit(t *testing.T) {
 		require.Nil(t, r.orderByLimit)
 	}
 }
+
+type rankedInMemSource struct {
+	readerOwnershipDataSource
+	batches [][]int64
+}
+
+func (s *rankedInMemSource) Next(
+	ctx context.Context, _ []string, _ []types.Type, _ []uint16, _ int32,
+	_ any, mp *mpool.MPool, out *batch.Batch,
+) (*objectio.BlockInfo, engine.DataState, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, engine.End, err
+	}
+	if len(s.batches) == 0 {
+		return nil, engine.End, nil
+	}
+	keys := s.batches[0]
+	s.batches = s.batches[1:]
+	for _, key := range keys {
+		if err := vector.AppendFixed(out.Vecs[0], key, false, mp); err != nil {
+			return nil, engine.End, err
+		}
+		if err := vector.AppendBytes(out.Vecs[1], types.ArrayToBytes([]float32{1}), false, mp); err != nil {
+			return nil, engine.End, err
+		}
+	}
+	out.SetRowCount(len(keys))
+	return nil, engine.InMem, nil
+}
+
+func TestRankedVectorReaderInMemRebindAndCancel(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	})
+	pkType := plan.Type{Id: int32(types.T_int64)}
+	vecType := plan.Type{Id: int32(types.T_array_float32), Width: 1}
+	def := &plan.TableDef{
+		Name: "ranked_inmem", Pkey: &plan.PrimaryKeyDef{Names: []string{"pk"}, PkeyColName: "pk"},
+		Name2ColIndex: map[string]int32{"pk": 0, "embedding": 1},
+		Cols:          []*plan.ColDef{{Name: "pk", Typ: pkType, Primary: true}, {Name: "embedding", Typ: vecType, Seqnum: 1}},
+	}
+	source := &rankedInMemSource{batches: [][]int64{{10, 20}, {2, 30}, {40}, {20}}}
+	r, err := NewReader(ctx, mp, nil, nil, def, timestamp.Timestamp{}, nil, source, 0, engine.FilterHint{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	probe := &plan.Expr{Typ: vecType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_VecVal{
+		VecVal: string(types.ArrayToBytes([]float32{0})),
+	}}}}
+	param := &plan.IndexReaderParam{
+		Limit: plan2.MakePlan2Uint64ConstExprWithType(2),
+		OrderBy: []*plan.OrderBySpec{
+			{Expr: &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{ObjName: metric.DistFn_L2sqDistance},
+				Args: []*plan.Expr{plan2.GetColExpr(vecType, 0, 1), probe},
+			}}}},
+			{Expr: plan2.GetColExpr(pkType, 0, 0)},
+		},
+	}
+	r.SetIndexParam(param)
+	require.False(t, r.invalidRankOrder)
+	out := batch.NewWithSize(2)
+	t.Cleanup(func() { out.Clean(mp) })
+	out.Vecs[0], out.Vecs[1] = vector.NewVec(types.T_int64.ToType()), vector.NewVec(types.T_array_float32.ToType())
+	cols := []string{"pk", "embedding"}
+	read := func(want []int64) {
+		t.Helper()
+		end, err := r.Read(ctx, cols, nil, mp, out)
+		require.NoError(t, err)
+		require.False(t, end)
+		require.Equal(t, len(want), out.RowCount())
+		require.ElementsMatch(t, want, vector.MustFixedColWithTypeCheck[int64](out.Vecs[0]))
+		scores := vector.MustFixedColWithTypeCheck[float64](out.Vecs[2])
+		require.Len(t, scores, len(want))
+		for _, score := range scores {
+			require.EqualValues(t, 1, score)
+		}
+	}
+	read([]int64{10, 20})
+	read([]int64{2})
+	read(nil)
+	r.SetIndexParam(param)
+	read([]int64{20})
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = r.Read(cancelled, cols, nil, mp, out)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, r.orderByLimit)
+}
