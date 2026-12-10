@@ -88,15 +88,17 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			})
 		}
 		// More than one wave of independent table/index writers must publish
-		// together. All tables also share source object RowIDs, so table-ID
-		// isolation remains essential when retiring and ordering their deletes.
+		// together. src, peer, control and five extra tables form two full waves
+		// with the four-worker clone limit. All tables also share source object
+		// RowIDs, so table-ID isolation remains essential when retiring and
+		// ordering their deletes.
 		for _, surface := range []string{"database_clone", "database_branch"} {
 			for _, failCommit := range []bool{false, true} {
 				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
 						representation: "unflushed_delete", surface: surface, indexed: true,
 						rollback: failCommit, seed: 19, failCommit: failCommit,
-						additionalTables: 20, forceCommitSpill: true,
+						additionalTables: 5, forceCommitSpill: true,
 					})
 				})
 			}
