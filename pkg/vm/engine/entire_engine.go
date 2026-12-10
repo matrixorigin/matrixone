@@ -32,6 +32,14 @@ func (e *EntireEngine) LatestLogtailAppliedTime() timestamp.Timestamp {
 	return e.Engine.LatestLogtailAppliedTime()
 }
 
+func (e *EntireEngine) LatestLogtailAdmissionTime(ctx context.Context) (timestamp.Timestamp, error) {
+	watermark, ok := e.Engine.(LogtailAdmissionWatermark)
+	if !ok {
+		return timestamp.Timestamp{}, moerr.NewNotSupported(ctx, "logtail admission watermark")
+	}
+	return watermark.LatestLogtailAdmissionTime(ctx)
+}
+
 func (e *EntireEngine) AcquireLogtailReadBarrier(
 	ctx context.Context,
 ) (timestamp.Timestamp, error) {

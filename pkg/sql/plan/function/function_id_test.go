@@ -753,7 +753,8 @@ var predefinedFunids = map[int]int{
 	ENUM_PARAM_COMPARE:          656,
 	COLLATION_UTF8_BIN_KEY:      657,
 	COLLATION_UTF8_BIN_COMPARE:  658,
-	FUNCTION_END_NUMBER:         659,
+	MO_LOGTAIL_APPLIED_TIME:     659,
+	FUNCTION_END_NUMBER:         660,
 }
 
 func Test_funids(t *testing.T) {
