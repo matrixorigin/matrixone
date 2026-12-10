@@ -204,7 +204,12 @@ func (s *sqlStore) Allocate(
 					}
 				}
 
-				next = getNext(current, count, int(step))
+				next = getNext(current, count, step)
+				if next == current {
+					// No reservation advanced the locked offset.
+					ok = true
+					return nil
+				}
 				sql := fmt.Sprintf(`update %s set offset = %d
 				where table_id = %d and col_name = '%s' and offset = %d`,
 					incrTableName,
@@ -266,7 +271,7 @@ func (s *sqlStore) Allocate(
 		}
 	}
 
-	from, to := getNextRange(current, next, int(step))
+	from, to := getNextRange(current, next, step)
 	commitTs := txnOp.GetOverview().Meta.CommitTS
 	// Fix: When the transaction has not committed yet (e.g., during CREATE TABLE),
 	// CommitTS is zero. Use SnapshotTS as a fallback to avoid setting lastAllocateAt to zero,

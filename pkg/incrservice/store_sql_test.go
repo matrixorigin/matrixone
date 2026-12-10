@@ -443,6 +443,40 @@ func Test_Allocate(t *testing.T) {
 	)
 }
 
+func TestSQLStoreAllocateAtExhaustedOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset uint64
+		step   uint64
+	}{
+		{"unit_step", math.MaxUint64, 1},
+		{"unaligned_limit", math.MaxUint64 - 2, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 12)
+			commitTS := timestamp.Timestamp{PhysicalTime: 20}
+			txnOp := &testTxnOperator{commitTS: commitTS}
+			mp := mpool.MustNewZero()
+			exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+				require.True(t, strings.HasPrefix(sql, "select offset, step from mo_increment_columns"))
+				res := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+				res.NewBatchWithRowCount(1)
+				executor.AppendFixedRows(res, 0, []uint64{tc.offset})
+				executor.AppendFixedRows(res, 1, []uint64{tc.step})
+				return res.GetResult(), nil
+			}, txnOp)
+			store := &sqlStore{exec: exec}
+
+			from, to, allocatedAt, err := store.Allocate(ctx, 10, "id", 1, nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(math.MaxUint64), from)
+			require.Equal(t, from, to)
+			require.Equal(t, commitTS, allocatedAt)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
 // TestAllocateWithEmptyCommitTS verifies that when CommitTS is empty (e.g., during CREATE TABLE),
 // the Allocate function falls back to using SnapshotTS for lastAllocateAt.
 // This fix prevents PrimaryKeysMayBeUpserted from scanning an excessively large time range.
