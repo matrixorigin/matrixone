@@ -269,6 +269,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Rows in the objects sampled for column statistics
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -418,9 +419,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				histogram := info.ShuffleRanges[i]
+				histogram.Eval()
+				// A late start or missing zone map can leave sampled rows
+				// unrepresented. Keep the legacy estimate in that case.
+				if histogram.IsStrType && histogram.Sz != info.SampledRowCount {
+					histogram.StringResult = nil
+				}
+				histogram.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = histogram
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -1750,6 +1757,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 					}
 				}
 			}
+			builder.boundDeterminedGroupNDVs(node)
 			if outcnt > incnt {
 				outcnt = math.Min(incnt, outcnt*math.Pow(childStats.Selectivity, 0.8))
 			}
@@ -3762,6 +3770,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

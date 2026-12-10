@@ -28,6 +28,13 @@ import (
 // form of Union: a selection is a bitmap, and no row list is built. w may be
 // v itself or a window of it; mask is only read.
 func (v *Vector) UnionByMask(w *Vector, mask *bitmap.Bitmap, mp *mpool.MPool) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		rows := w.Length()
+		return v.appendDictRowSet(w, selectedCount(mask, rows), dictRows{mask: mask, rows: rows}, mp)
+	}
 	rows := w.Length()
 	cnt := selectedCount(mask, rows)
 	if cnt == 0 {
@@ -447,6 +454,9 @@ func gatherVarlenaDescriptorsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, cnt
 // copies of w's one value when w is constant), and every other row is NULL.
 // mask must cover rows [0, rows); bits at or above rows are ignored.
 func (v *Vector) ScatterByMask(w *Vector, mask *bitmap.Bitmap, rows int, mp *mpool.MPool) error {
+	if err := flatSource(w); err != nil {
+		return err
+	}
 	if rows == 0 {
 		return nil
 	}

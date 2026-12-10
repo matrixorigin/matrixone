@@ -40,7 +40,7 @@ func TestBuildAnalyzeAuthorizationProbeQuotesIdentifiers(t *testing.T) {
 	probe := buildAnalyzeAuthorizationProbe(
 		"select-db", "tick`table", tree.IdentifierList{"select", "a-b", "tick`name"})
 	require.Equal(t,
-		"select `select`,`a-b`,`tick``name` from `select-db`.`tick``table` where false",
+		"select `select`,`a-b`,`tick``name` from `select-db`.`tick``table` limit 0",
 		probe)
 }
 

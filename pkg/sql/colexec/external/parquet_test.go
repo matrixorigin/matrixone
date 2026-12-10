@@ -5129,6 +5129,7 @@ func TestParquet_RowGroupSelection_NotNullViolation(t *testing.T) {
 	param := nullableInt32ParquetParam(data, []*pipeline.ParquetRowGroupShard{
 		{FileIndex: 0, RowGroupStart: 1, RowGroupEnd: 2},
 	}, true)
+	param.Extern.ExternType = int32(plan.ExternType_LOAD)
 	proc := testutil.NewProc(t)
 	r := NewParquetReader(param, proc)
 	fileEmpty, err := r.Open(param, proc)
@@ -5139,8 +5140,55 @@ func TestParquet_RowGroupSelection_NotNullViolation(t *testing.T) {
 	bat := vectorBatch([]types.Type{types.New(types.T_int32, 0, 0)}, proc.Mp())
 	_, err = r.ReadBatch(context.Background(), bat, proc, nil)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), "unexpected error: %v", err)
-	require.Contains(t, err.Error(), "cannot load NULL value into NOT NULL column")
+	var badNull *moerr.Error
+	require.ErrorAs(t, err, &badNull)
+	require.Equal(t, moerr.ErrBadNullError, badNull.ErrorCode())
+	require.Equal(t, uint16(moerr.ER_BAD_NULL_ERROR), badNull.MySQLCode())
+	require.Equal(t, "23000", badNull.SqlState())
+	require.EqualError(t, err, "Column 'c' cannot be null")
+	require.Zero(t, bat.Vecs[0].Length())
+}
+
+func TestParquetNestedNotNullViolation(t *testing.T) {
+	var buf bytes.Buffer
+	schema := parquet.NewSchema("nested", parquet.Group{
+		"c": parquet.Optional(parquet.Group{"v": parquet.Leaf(parquet.Int32Type)}),
+	})
+	writer := parquet.NewWriter(&buf, schema)
+	_, err := writer.WriteRows([]parquet.Row{{parquet.NullValue().Level(0, 0, 0)}})
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	for _, tc := range []struct {
+		name       string
+		externType plan.ExternType
+		wantCode   uint16
+	}{
+		{"load", plan.ExternType_LOAD, moerr.ErrBadNullError},
+		{"external table", plan.ExternType_EXTERNAL_TB, moerr.ErrConstraintViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			param := nullableInt32ParquetParam(buf.Bytes(), nil, true)
+			param.Cols[0] = &plan.ColDef{
+				Name: "c", Typ: plan.Type{Id: int32(types.T_text), NotNullable: true}, NotNull: true,
+			}
+			param.Extern.ExternType = int32(tc.externType)
+			proc := testutil.NewProc(t)
+			reader := NewParquetReader(param, proc)
+			empty, err := reader.Open(param, proc)
+			require.NoError(t, err)
+			require.False(t, empty)
+			defer reader.Close()
+
+			bat := vectorBatch([]types.Type{types.T_text.ToType()}, proc.Mp())
+			t.Cleanup(bat.CleanOwned)
+			_, err = reader.ReadBatch(context.Background(), bat, proc, nil)
+			var nullErr *moerr.Error
+			require.ErrorAs(t, err, &nullErr)
+			require.Equal(t, tc.wantCode, nullErr.ErrorCode())
+			require.Zero(t, bat.Vecs[0].Length())
+		})
+	}
 }
 
 func TestParquet_RowGroupSelection_SerialVsShards_NestedRowMode(t *testing.T) {

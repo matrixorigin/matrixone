@@ -418,6 +418,7 @@ type QueryBuilder struct {
 	correlationRouteNodes map[int32]bool
 	dependentRelations    map[int32]bool
 	preparedBindingProof  *bool
+	groupedExtremumHaving []int32
 	// Deep existential regions are owned by a SQL block, never by a partially
 	// constructed node. The registry stays nil on the ordinary flattening path.
 	nextExistentialBlock    uint64
@@ -463,6 +464,7 @@ type QueryBuilder struct {
 	// grouping keys. Each alias keeps its original column identity through
 	// final column pruning without changing the executable plan format.
 	scalarReaggAliases             map[int32][]scalarReaggAlias
+	rangeScalarDedupCandidates     []int32
 	headingProvenanceByNode        map[int32]headingProvenanceMap
 	validationPrivilegeCarriers    []*plan.Node
 	validationPrivilegeCarrierKeys map[string]struct{}
@@ -506,6 +508,7 @@ type QueryBuilder struct {
 	// SELECT window expressions. Internal ROW_NUMBER windows used by correlated
 	// LIMIT and DML deduplication must stay on their dedicated paths.
 	userWindowNodes          map[int32]struct{}
+	literalZeroValueWindows  map[*plan.Expr]struct{}
 	internalTopNWindows      map[int32]struct{}
 	partitionTopNWindowNodes map[int32]struct{}
 	// distinctKeyLocalPreAggs marks the first (group keys, DISTINCT key)
