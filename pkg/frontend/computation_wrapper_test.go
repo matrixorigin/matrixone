@@ -1136,6 +1136,68 @@ func TestRebuildPreparePlanRetainsUnusedParameters(t *testing.T) {
 	require.Equal(t, "selected", root.ProjectList[0].GetLit().GetSval())
 }
 
+func TestCompileRetryPreservesPreparedParameterPositions(t *testing.T) {
+	for _, tc := range []struct {
+		name, executeSQL string
+	}{
+		{"execute", "execute prepared_retry"},
+		{"cloud execute", "/* cloud_nonuser */execute prepared_retry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, 110,
+				"with c as (select ? as v) select ?")
+			defer prepared.Close()
+			prepared.parameters = &tree.ParameterRange{First: 1, Count: 2}
+			execCtx.prepareStmt = prepared
+			execCtx.cw = cw
+			cw.hasPreparedSchedulingSQLMode = true
+			ses.SetSql(tc.executeSQL)
+
+			retry, err := buildCurrentPlanForCompileRetry(execCtx.reqCtx, ses, prepared.PrepareStmt, false)
+			require.NoError(t, err)
+			filled, err := plan2.FillValuesOfParamsInPlan(execCtx.reqCtx, retry, []any{"unused", "selected"})
+			require.NoError(t, err)
+			query := filled.GetQuery()
+			root := query.Nodes[query.Steps[len(query.Steps)-1]]
+			require.Equal(t, "selected", root.ProjectList[0].GetLit().GetSval())
+		})
+	}
+}
+
+func TestCompileRetryPreservesInlinePreparedParameterRange(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnv(t, 111)
+	defer prepared.Close()
+	execCtx.prepareStmt = prepared
+	execCtx.cw = cw
+	cw.hasPreparedSchedulingSQLMode = true
+	ses.SetSql("execute prepared_retry")
+
+	stmts, err := mysql.Parse(execCtx.reqCtx,
+		"prepare a from select ?; prepare b from with c as (select ? as v) select ?", 1)
+	require.NoError(t, err)
+	defer func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	}()
+	require.Len(t, stmts, 2)
+	inline := stmts[1].(*tree.PrepareStmt)
+	require.Equal(t, &tree.ParameterRange{First: 2, Count: 2}, inline.Parameters)
+	prepared.parameters = inline.Parameters
+
+	retry, err := buildCurrentPlanForCompileRetry(execCtx.reqCtx, ses, inline.Stmt, false)
+	require.NoError(t, err)
+	filled, err := plan2.FillValuesOfParamsInPlan(execCtx.reqCtx, retry, []any{"unused", "selected"})
+	require.NoError(t, err)
+	query := filled.GetQuery()
+	root := query.Nodes[query.Steps[len(query.Steps)-1]]
+	require.Equal(t, "selected", root.ProjectList[0].GetLit().GetSval())
+
+	prepared.parameters = &tree.ParameterRange{First: 2, Count: 1}
+	_, err = buildCurrentPlanForCompileRetry(execCtx.reqCtx, ses, inline.Stmt, false)
+	require.ErrorContains(t, err, "parameter marker does not belong to the prepared statement")
+}
+
 func TestRebuildPreparePlanUsesFreshCloneStatement(t *testing.T) {
 	ses, prepareStmt, _, execCtx := newPreparedExecuteEnv(t, 108)
 	defer prepareStmt.Close()

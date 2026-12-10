@@ -3093,6 +3093,17 @@ func buildPlanWithPrepareMode(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 	forcePrepare bool,
+) (*plan2.Plan, error) {
+	return buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, forcePrepare, forcePrepare)
+}
+
+func buildPlanWithPrepareOptions(
+	reqCtx context.Context,
+	ses FeSession,
+	ctx plan2.CompilerContext,
+	stmt tree.Statement,
+	forcePrepare bool,
+	normalizeParams bool,
 ) (ret *plan2.Plan, err error) {
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
@@ -3176,7 +3187,7 @@ func buildPlanWithPrepareMode(
 	}
 	if ret != nil {
 		ret.IsPrepare = isPrepareStmt
-		if forcePrepare && err == nil {
+		if normalizeParams && err == nil {
 			err = plan2.NormalizePrepareParamRefs(reqCtx, ret)
 		}
 	}

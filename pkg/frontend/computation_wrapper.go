@@ -1452,17 +1452,19 @@ func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tr
 	compilerCtx.mu.Lock()
 	execCtx := compilerCtx.execCtx
 	compilerCtx.mu.Unlock()
+	var prepared *PrepareStmt
 	if execCtx != nil {
-		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.hasPreparedSchedulingSQLMode && execCtx.prepareStmt != nil {
+		prepared = execCtx.prepareStmt
+		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.hasPreparedSchedulingSQLMode && prepared != nil {
 			var retryPlan *plan2.Plan
-			err := withPreparedPlanningContext(execCtx, compilerCtx, execCtx.prepareStmt, func() (err error) {
-				retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare)
+			err := withPreparedPlanningContext(execCtx, compilerCtx, prepared, func() (err error) {
+				retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
 				return err
 			})
 			return retryPlan, err
 		}
 	}
-	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare)
+	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, prepared)
 }
 
 func buildPlanForCompileRetry(
@@ -1471,21 +1473,25 @@ func buildPlanForCompileRetry(
 	compilerContext plan2.CompilerContext,
 	stmt tree.Statement,
 	forcePrepare bool,
+	prepared *PrepareStmt,
 ) (*plan2.Plan, error) {
 	// No permission verification is required when retry execute buildPlan.
-	retryPlan, err := buildPlanWithPrepareMode(
-		ctx, ses, compilerContext, stmt, forcePrepare)
+	retryPlan, err := buildPlanWithPrepareOptions(
+		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
 	if err != nil {
 		return nil, err
 	}
 	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
-	// Forced SET-expression plans were already normalized from the parser's
-	// global one-based ordinals. Generic prepared plans retain the existing
-	// compacting normalization path.
+	// SET-expression plans use the surrounding statement's parser ordinals.
+	// An EXECUTE retry instead uses its saved PREPARE signature.
 	if retryPlan.IsPrepare && !forcePrepare {
-		_, _, err = plan2.ResetPreparePlan(compilerContext, retryPlan)
+		var parameters *tree.ParameterRange
+		if prepared != nil {
+			parameters = prepared.parameters
+		}
+		_, _, err = plan2.ResetPreparePlanWithParameters(compilerContext, retryPlan, parameters)
 	}
 	return retryPlan, err
 }

@@ -627,6 +627,8 @@ drop function signature_bad_select();
 drop function signature_bad_expr();
 drop function signature_literal();
 drop table prepared_signature_input;
+select count(*) as remaining_signature_tables from mo_catalog.mo_tables where reldatabase=database() and relname='prepared_signature_input';
+select count(*) as remaining_signature_functions from mo_catalog.mo_user_defined_function where db=database() and name in ('signature_first','signature_bad_select','signature_bad_expr','signature_literal');
 
 # reset
 SET TIME_ZONE = "SYSTEM";

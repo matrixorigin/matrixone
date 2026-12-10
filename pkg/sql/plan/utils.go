@@ -2757,6 +2757,12 @@ func ResetPreparePlan(ctx CompilerContext, preparePlan *Plan) ([]*plan.ObjectRef
 	return resetPreparePlan(ctx, preparePlan, nil, nil)
 }
 
+// ResetPreparePlanWithParameters preserves the parsed signature when a
+// prepared statement is rebuilt and some parameter expressions have vanished.
+func ResetPreparePlanWithParameters(ctx CompilerContext, preparePlan *Plan, parameters *tree.ParameterRange) ([]*plan.ObjectRef, []int32, error) {
+	return resetPreparePlan(ctx, preparePlan, nil, parameters)
+}
+
 // setPrepareParameterOrder uses the signature of the parsed SQL rather than
 // the subset of parameter expressions left in the executable plan.
 func setPrepareParameterOrder(ctx context.Context, rule *GetParamRule, parameters *tree.ParameterRange) error {
