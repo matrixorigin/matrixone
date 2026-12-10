@@ -448,3 +448,68 @@ func reachableLiteralValuesNodes(query *plan.Query) []*plan.Node {
 	}
 	return nodes
 }
+
+func TestSingletonValuesProductPublishIsAtomic(t *testing.T) {
+	// A later changed node can reject restoration after an earlier one was
+	// already validated. Publishing must stay all-or-nothing: the caller
+	// treats a rejected rewrite as not happened, so a half-published plan
+	// would silently mix trial payloads into the original graph.
+	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
+	originalFirst := GetColExpr(typ, 1, 0)
+	original := &plan.Query{Nodes: []*plan.Node{
+		{NodeId: 0, ProjectList: []*plan.Expr{originalFirst}},
+		{NodeId: 1, ProjectList: []*plan.Expr{GetColExpr(typ, 2, 0)}},
+	}}
+	trial := &plan.Query{Nodes: []*plan.Node{
+		{NodeId: 0, ProjectList: []*plan.Expr{GetColExpr(typ, 11, 0)}},
+		// Two expressions against the original one make the paired walk
+		// diverge, so restoring this node fails.
+		{NodeId: 1, ProjectList: []*plan.Expr{GetColExpr(typ, 12, 0), GetColExpr(typ, 13, 0)}},
+	}}
+
+	require.False(t, publishSingletonValuesProductRewrite(
+		original, trial, map[int32]struct{}{0: {}, 1: {}}, nil))
+	require.Same(t, originalFirst, original.Nodes[0].ProjectList[0])
+	require.Equal(t, int32(1), original.Nodes[0].ProjectList[0].GetCol().RelPos)
+	require.Len(t, original.Nodes[1].ProjectList, 1)
+}
+
+func TestSingletonValuesProductPublishRestoresThenPublishes(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
+	untouched := GetColExpr(typ, 1, 0)
+	untouched.GetCol().TblName = "z"
+	original := &plan.Query{Nodes: []*plan.Node{
+		{NodeId: 0, ProjectList: []*plan.Expr{untouched, GetColExpr(typ, 2, 0)}},
+	}}
+	trialPayload := GetColExpr(typ, 12, 0)
+	trial := &plan.Query{Nodes: []*plan.Node{
+		{NodeId: 0, ProjectList: []*plan.Expr{GetColExpr(typ, 11, 0), trialPayload}},
+	}}
+	replaced := map[*plan.Expr]struct{}{trialPayload: {}}
+
+	require.True(t, publishSingletonValuesProductRewrite(
+		original, trial, map[int32]struct{}{0: {}}, replaced))
+	published := original.Nodes[0]
+	require.Len(t, published.ProjectList, 2)
+	// The untouched slot is restored from the original expression before
+	// publishing, keeping the bound names the copier would have dropped.
+	require.Equal(t, "z", published.ProjectList[0].GetCol().GetTblName())
+	require.Equal(t, int32(1), published.ProjectList[0].GetCol().RelPos)
+	// The substituted slot keeps the trial payload.
+	require.Same(t, trialPayload, published.ProjectList[1])
+}
+
+func TestSingletonValuesProductRestoreRejectsSharedOrderBySpec(t *testing.T) {
+	// A sort whose two entries share one OrderBySpec is visited once on
+	// the original (the walk deduplicates non-expression pointers) but
+	// twice on the deep-copied trial, so the paired walk diverges and the
+	// restoration fails closed.
+	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
+	spec := &plan.OrderBySpec{Expr: GetColExpr(typ, 1, 0)}
+	original := &plan.Node{OrderBy: []*plan.OrderBySpec{spec, spec}}
+	trial := &plan.Node{OrderBy: []*plan.OrderBySpec{
+		{Expr: GetColExpr(typ, 11, 0)},
+		{Expr: GetColExpr(typ, 12, 0)},
+	}}
+	require.False(t, restoreSingletonValuesProductUntouchedExpressions(original, trial, nil))
+}

@@ -84,22 +84,42 @@ func (builder *QueryBuilder) eliminateSingletonValuesProducts(rootID int32) (int
 	// expressions here; republishing their lossy copies would let
 	// result-column metadata replace the user alias with the physical table
 	// name.
-	for id := range rewrite.changedNodes {
-		if id < 0 || int(id) >= len(builder.qry.Nodes) || int(id) >= len(trialQuery.Nodes) ||
-			builder.qry.Nodes[id] == nil || trialQuery.Nodes[id] == nil {
-			return rootID, false
-		}
-	}
-	for id := range rewrite.changedNodes {
-		if !restoreSingletonValuesProductUntouchedExpressions(builder.qry.Nodes[id], trialQuery.Nodes[id], rewrite.replacedExpressions) {
-			return rootID, false
-		}
-		*builder.qry.Nodes[id] = *trialQuery.Nodes[id]
+	if !publishSingletonValuesProductRewrite(builder.qry, trialQuery, rewrite.changedNodes, rewrite.replacedExpressions) {
+		return rootID, false
 	}
 	builder.qry.Steps = append(builder.qry.Steps[:0], trialQuery.Steps...)
 	builder.optimizationHistory = append(builder.optimizationHistory,
 		fmt.Sprintf("singleton-values-product: joins=%d", rewrite.eliminatedJoins))
 	return newRoot, true
+}
+
+// publishSingletonValuesProductRewrite restores the untouched expressions
+// of every changed node on the trial copy first, and only after all
+// restorations succeed writes the payloads into the original nodes.
+// Restoration mutates only the trial, so a node that rejects restoration
+// leaves the original graph completely untouched and the caller can treat
+// the rewrite as not happened. Publishing node by node instead would
+// already have written earlier nodes by the time a later one rejects:
+// for example a sort whose two entries share one OrderBySpec is visited
+// once on the original but twice on the deep-copied trial, so restoring
+// it fails after other nodes were already republished.
+func publishSingletonValuesProductRewrite(
+	original, trial *plan.Query, changedNodes map[int32]struct{},
+	replacedExpressions map[*plan.Expr]struct{},
+) bool {
+	for id := range changedNodes {
+		if id < 0 || int(id) >= len(original.Nodes) || int(id) >= len(trial.Nodes) ||
+			original.Nodes[id] == nil || trial.Nodes[id] == nil {
+			return false
+		}
+		if !restoreSingletonValuesProductUntouchedExpressions(original.Nodes[id], trial.Nodes[id], replacedExpressions) {
+			return false
+		}
+	}
+	for id := range changedNodes {
+		*original.Nodes[id] = *trial.Nodes[id]
+	}
+	return true
 }
 
 func (builder *QueryBuilder) hasSingletonValuesProductShape(rootID int32) bool {
