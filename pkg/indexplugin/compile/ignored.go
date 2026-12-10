@@ -74,8 +74,8 @@ func countIgnoredRows(ctx CompileContext, tbl string) (int64, error) {
 
 func readIgnoredRow(ctx CompileContext, tbl string) (string, string, error) {
 	var pk, detail string
-	err := readRows(ctx, fmt.Sprintf("SELECT CAST(%s AS VARCHAR), %s, %s FROM %s LIMIT 1",
-		sqlquote.Ident(catalog.IndexIgnored_TblCol_Pk), sqlquote.Ident(catalog.IndexIgnored_TblCol_Code),
+	err := readRows(ctx, fmt.Sprintf("SELECT %s, %s, %s FROM %s LIMIT 1",
+		ignoredPkSql(ctx.OriginalTableDef()), sqlquote.Ident(catalog.IndexIgnored_TblCol_Code),
 		sqlquote.Ident(catalog.IndexIgnored_TblCol_Reason), tbl), func(cols []*vector.Vector, i int) {
 		pk = cols[0].GetStringAt(i)
 		if cols[2].IsNull(uint64(i)) {
@@ -85,6 +85,17 @@ func readIgnoredRow(ctx CompileContext, tbl string) (string, string, error) {
 		}
 	})
 	return pk, detail, err
+}
+
+// ignoredPkSql formats the ignored table's primary key column identically to
+// SHOW INDEX IGNORED: single-column keys as VARCHAR text, composite keys
+// (stored as serialized tuples) as uppercase X'...' hex literals.
+func ignoredPkSql(tableDef *plan.TableDef) string {
+	pk := sqlquote.Ident(catalog.IndexIgnored_TblCol_Pk)
+	if tableDef == nil || tableDef.Pkey == nil || tableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName {
+		return fmt.Sprintf("CAST(%s AS VARCHAR)", pk)
+	}
+	return fmt.Sprintf("CONCAT('X''', HEX(%s), '''')", pk)
 }
 
 // readRows calls f for each row of the result of sql.

@@ -932,6 +932,20 @@ func alterTableAddsForeignKey(actions []*plan.AlterTable_Action) bool {
 	return false
 }
 
+func alterTableReindexMergeIndex(actions []*plan.AlterTable_Action, indexName string) bool {
+	for _, action := range actions {
+		if action == nil {
+			continue
+		}
+		if reindex := action.GetAlterReindex(); reindex != nil &&
+			reindex.Merge &&
+			strings.EqualFold(reindex.IndexName, indexName) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	cleanup := newAlterAutoIncrementResetCleanup(c)
 	defer cleanup.finish(&err)
@@ -1118,7 +1132,16 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		if qry.TableDef.Indexes != nil {
 			for _, indexdef := range qry.TableDef.Indexes {
 				if indexdef.TableExist {
-					if err = lockIndexTableForAlter(
+					// ALTER REINDEX MERGE validates existing ignored rows against the
+					// updated MAX_BAD_RECORDS bound without rebuilding from source.
+					// Advance an RC snapshot past any commit on the ignored table
+					// before CheckIgnoredRowLimit counts it (and reject stale SI).
+					lockIdx := lockIndexTable
+					if indexdef.IndexAlgoTableType == catalog.IndexIgnored_TblType &&
+						alterTableReindexMergeIndex(qry.Actions, indexdef.IndexName) {
+						lockIdx = lockIndexTableForSnapshotRefresh
+					}
+					if err = lockIndexTableForAlterWithLock(
 						c.proc.Ctx,
 						dbSource,
 						c.e,
@@ -1127,6 +1150,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 						qry.TableDef.TblId,
 						indexdef,
 						retryErr != nil,
+						lockIdx,
 					); err != nil {
 						if !moerr.IsMoErrCode(err, moerr.ErrParseError) &&
 							!moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) &&
@@ -6483,6 +6507,14 @@ var lockIndexTable = func(ctx context.Context, dbSource engine.Database, eng eng
 	return doLockTable(eng, proc, rel, defChanged)
 }
 
+var lockIndexTableForSnapshotRefresh = func(ctx context.Context, dbSource engine.Database, eng engine.Engine, proc *process.Process, tableName string, defChanged bool) error {
+	rel, err := dbSource.Relation(ctx, tableName, nil)
+	if err != nil {
+		return err
+	}
+	return doLockTableForSnapshotRefresh(ctx, eng, proc, rel, defChanged)
+}
+
 func lockIndexTableForAlter(
 	ctx context.Context,
 	dbSource engine.Database,
@@ -6493,10 +6525,34 @@ func lockIndexTableForAlter(
 	plannedIndex *plan.IndexDef,
 	parentDefinitionChanged bool,
 ) error {
+	return lockIndexTableForAlterWithLock(
+		ctx,
+		dbSource,
+		eng,
+		proc,
+		parentTableName,
+		plannedParentTableID,
+		plannedIndex,
+		parentDefinitionChanged,
+		lockIndexTable,
+	)
+}
+
+func lockIndexTableForAlterWithLock(
+	ctx context.Context,
+	dbSource engine.Database,
+	eng engine.Engine,
+	proc *process.Process,
+	parentTableName string,
+	plannedParentTableID uint64,
+	plannedIndex *plan.IndexDef,
+	parentDefinitionChanged bool,
+	lockFn func(context.Context, engine.Database, engine.Engine, *process.Process, string, bool) error,
+) error {
 	if plannedIndex == nil {
 		return moerr.NewInternalError(ctx, "nil index definition while locking ALTER TABLE index")
 	}
-	err := lockIndexTable(ctx, dbSource, eng, proc, plannedIndex.IndexTableName, true)
+	err := lockFn(ctx, dbSource, eng, proc, plannedIndex.IndexTableName, true)
 	if err == nil || !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return err
 	}

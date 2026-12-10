@@ -66,10 +66,13 @@ func TestCountTextRows(t *testing.T) {
 
 const countIgnoredSQL = "SELECT COUNT(*) FROM `db`.`__mo_ign`"
 const sampleIgnoredSQL = "SELECT CAST(`__mo_index_pk` AS VARCHAR), `__mo_index_code`, `__mo_index_reason` FROM `db`.`__mo_ign` LIMIT 1"
+const sampleCompositeIgnoredSQL = "SELECT CONCAT('X''', HEX(`__mo_index_pk`), ''''), `__mo_index_code`, `__mo_index_reason` FROM `db`.`__mo_ign` LIMIT 1"
 
 type mergeIgnoredCtx struct {
 	*stubCtx
-	t *testing.T
+	t        *testing.T
+	wantSQL  string
+	samplePK string
 }
 
 func (ctx *mergeIgnoredCtx) RunSqlWithResult(sql string) (executor.Result, error) {
@@ -81,12 +84,20 @@ func (ctx *mergeIgnoredCtx) RunSqlWithResult(sql string) (executor.Result, error
 		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(ctx.t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
 	} else {
-		require.Equal(ctx.t, sampleIgnoredSQL, sql)
+		wantSQL := ctx.wantSQL
+		if wantSQL == "" {
+			wantSQL = sampleIgnoredSQL
+		}
+		samplePK := ctx.samplePK
+		if samplePK == "" {
+			samplePK = "2"
+		}
+		require.Equal(ctx.t, wantSQL, sql)
 		bat = batch.NewWithSize(3)
 		bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
 		bat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
 		bat.Vecs[2] = vector.NewVec(types.T_varchar.ToType(), mp)
-		require.NoError(ctx.t, vector.AppendBytes(bat.Vecs[0], []byte("2"), false, mp))
+		require.NoError(ctx.t, vector.AppendBytes(bat.Vecs[0], []byte(samplePK), false, mp))
 		require.NoError(ctx.t, vector.AppendFixed(bat.Vecs[1], int32(moerr.ErrIndexInvalidJSON), false, mp))
 		require.NoError(ctx.t, vector.AppendBytes(bat.Vecs[2], []byte("invalid JSON"), false, mp))
 	}
@@ -126,6 +137,29 @@ func TestFulltext2MergeChecksIgnoredRowLimit(t *testing.T) {
 			require.True(t, strings.HasPrefix(ctx.sqls[len(ctx.sqls)-1], "SELECT * FROM fulltext2_compact("), "%v", ctx.sqls)
 		})
 	}
+
+	t.Run("over the limit with composite primary key", func(t *testing.T) {
+		stub := newStubCtx()
+		stub.origTable = &plan.TableDef{
+			Name: "tc",
+			Pkey: &plan.PrimaryKeyDef{
+				PkeyColName: catalog.CPrimaryKeyColName,
+				Names:       []string{"a", "b"},
+			},
+		}
+		ctx := &mergeIgnoredCtx{
+			stubCtx:  stub,
+			t:        t,
+			wantSQL:  sampleCompositeIgnoredSQL,
+			samplePK: "X'3A1502460162616400'",
+		}
+		defs := indexDefs(`{"parser":"json_value"}`)
+		defs[catalog.IndexIgnored_TblType] = ignoredDef("0")
+		err := Hooks{}.HandleReindex(ctx, defs, false, true)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexTooManyBadRecords), "%v", err)
+		require.EqualError(t, err, "the index cannot store more than max_bad_records = 0 rows; row X'3A1502460162616400': invalid JSON")
+		require.Equal(t, []string{countIgnoredSQL, sampleCompositeIgnoredSQL}, ctx.sqls)
+	})
 }
 
 func TestValidateReindexParams_MaxBadRecords(t *testing.T) {

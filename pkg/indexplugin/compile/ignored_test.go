@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -33,13 +34,17 @@ import (
 // reason ("" is NULL).
 type ignoredCtx struct {
 	CompileContext
-	t      *testing.T
-	n      int64
-	reason string
-	err    error
-	rowErr error
-	sqls   []string
+	t        *testing.T
+	tableDef *plan.TableDef
+	n        int64
+	pk       string
+	reason   string
+	err      error
+	rowErr   error
+	sqls     []string
 }
+
+func (c *ignoredCtx) OriginalTableDef() *plan.TableDef { return c.tableDef }
 
 func (c *ignoredCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	c.sqls = append(c.sqls, sql)
@@ -57,11 +62,15 @@ func (c *ignoredCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 	if c.rowErr != nil {
 		return executor.Result{}, c.rowErr
 	}
+	pk := c.pk
+	if pk == "" {
+		pk = "7"
+	}
 	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
 	bat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
 	bat.Vecs[2] = vector.NewVec(types.T_varchar.ToType(), mp)
-	require.NoError(c.t, vector.AppendBytes(bat.Vecs[0], []byte("7"), false, mp))
+	require.NoError(c.t, vector.AppendBytes(bat.Vecs[0], []byte(pk), false, mp))
 	require.NoError(c.t, vector.AppendFixed(bat.Vecs[1], int32(moerr.ErrIndexDatalink), false, mp))
 	require.NoError(c.t, vector.AppendBytes(bat.Vecs[2], []byte(c.reason), c.reason == "", mp))
 	bat.SetRowCount(1)
@@ -146,5 +155,42 @@ func TestCheckIgnoredRowLimit(t *testing.T) {
 		ctx = &ignoredCtx{t: t, n: 3, rowErr: rowErr}
 		require.Same(t, rowErr, CheckIgnoredRowLimit(ctx, def, "db"))
 		require.Len(t, ctx.sqls, 2)
+	})
+
+	t.Run("composite primary key uses X'...' hex literal matching SHOW INDEX IGNORED", func(t *testing.T) {
+		cpkDef := &plan.TableDef{
+			Pkey: &plan.PrimaryKeyDef{
+				PkeyColName: catalog.CPrimaryKeyColName,
+				Names:       []string{"a", "b"},
+			},
+		}
+		ctx := &ignoredCtx{
+			t:        t,
+			tableDef: cpkDef,
+			n:        3,
+			pk:       "X'3A1502460162616400'",
+			reason:   "invalid JSON",
+		}
+		err := CheckIgnoredRowLimit(ctx, def, "db")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexTooManyBadRecords), "%v", err)
+		require.EqualError(t, err, "the index cannot store more than max_bad_records = 2 rows; row X'3A1502460162616400': invalid JSON")
+		require.Equal(t, []string{
+			"SELECT COUNT(*) FROM `db`.`ign`",
+			"SELECT CONCAT('X''', HEX(`__mo_index_pk`), ''''), `__mo_index_code`, `__mo_index_reason` FROM `db`.`ign` LIMIT 1",
+		}, ctx.sqls)
+
+		ctxAllBad := &ignoredCtx{
+			t:        t,
+			tableDef: cpkDef,
+			n:        2,
+			pk:       "X'3A1502460162616400'",
+		}
+		err = CheckIgnoredRows(ctxAllBad, def, "db", 2)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexAllRowsBad), "%v", err)
+		require.Contains(t, err.Error(), "row X'3A1502460162616400': ")
+		require.Equal(t,
+			"SELECT CONCAT('X''', HEX(`__mo_index_pk`), ''''), `__mo_index_code`, `__mo_index_reason` FROM `db`.`ign` LIMIT 1",
+			ctxAllBad.sqls[1],
+		)
 	})
 }

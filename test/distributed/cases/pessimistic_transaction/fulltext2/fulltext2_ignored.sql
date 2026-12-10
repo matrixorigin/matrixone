@@ -93,4 +93,16 @@ select id from t where match(v) against('laterword');
 -- @ignore:6
 show index status from t;
 
+-- composite primary key MERGE rejection formats the key as X'...' matching SHOW INDEX IGNORED
+create table tc(a int, b varchar(10), v text, primary key(a, b));
+insert into tc values (1,'ok','{"a":"alpha"}'),(2,'bad','{bad');
+create fulltext2 index ixc on tc(v) with parser json_value max_bad_records 1 comment 'composite key index';
+-- @ignore:4
+show index ignored from tc;
+alter table tc alter reindex ixc fulltext2 merge max_bad_records=0;
+select a, b from tc where serial(a, b) = X'3A1502460162616400';
+show create table tc;
+-- @ignore:6
+show index status from tc;
+
 drop database ft2_ignored;

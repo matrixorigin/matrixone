@@ -100,10 +100,10 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			if !ok {
 				segs, ferr := tb.Finish()
 				if ferr != nil {
-					errch <- ferr
+					reportIndexConsumerErr(errch, ferr)
 					return
 				}
-				err = sqlexec.RunTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
+				err = runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil,
 					func(sqlproc *sqlexec.SqlProcess, cbdata any) (err error) {
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
@@ -122,6 +122,10 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 						if err != nil {
 							return err
 						}
+						// Flush ignored rows after writing the storage tail and before advancing
+						// the watermark; flushIgnored writes ignoredDef first and then checks
+						// mo_catalog.mo_indexes with LOCK IN SHARE MODE, preserving the same
+						// lock order as ALTER REINDEX (hidden tables -> mo_indexes).
 						if err = c.flushIgnored(sqlproc); err != nil {
 							return err
 						}
@@ -138,7 +142,7 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 						return nil
 					})
 				if err != nil {
-					errch <- err
+					reportIndexConsumerErr(errch, err)
 					return
 				}
 				// The tail this flush committed is now durable, but the querying CN may
