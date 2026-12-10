@@ -898,8 +898,8 @@ retryInsertValues:
 	// InsertValues may consume that range and advance the cache to a newer one,
 	// but conflict detection must still cover every value generated for this batch.
 	lastAllocateTSMap := make(map[string]timestamp.Timestamp)
-	for col := range needReCheck {
-		ts, err := proc.GetIncrService().GetLastAllocateTS(policyCtx, tableID, preInsert.TableDef.AutoIncrEpoch, currentTxn, col)
+	for col, idx := range needReCheck {
+		ts, err := proc.GetIncrService().GetLastAllocateTS(policyCtx, tableID, preInsert.TableDef.AutoIncrEpoch, currentTxn, idx)
 		if err != nil {
 			return err
 		}

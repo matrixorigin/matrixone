@@ -105,7 +105,7 @@ func TestPreInsertIgnoreStatementAdjustsInsteadOfAborting(t *testing.T) {
 		require.NoError(t, arg.Prepare(proc))
 		_, err := vm.Exec(arg, proc)
 		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 		arg.Free(proc, false, err)
 		colexec.FreeMockChildren(arg)
 	}
@@ -416,7 +416,7 @@ func TestPreInsertIgnoreNewUpdateKeepsStrictRejection(t *testing.T) {
 	require.NoError(t, arg.Prepare(proc))
 	_, err := vm.Exec(arg, proc)
 	require.Error(t, err)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation),
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError),
 		"UPDATE-owned rows keep the strict NOT NULL rejection")
 	require.Equal(t, uint64(0), session.total, "no adjustment warning leaks out")
 	arg.Free(proc, true, err)

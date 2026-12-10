@@ -132,7 +132,7 @@ select last_seq_num, is_called from s;
 2  ¦  1
 insert into tk(v) select n from kn;
 -- @regex("null", true)
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 insert into tk(v) values (62);
 select id, v from tk order by id;
 ➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀

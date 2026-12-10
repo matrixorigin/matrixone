@@ -205,7 +205,12 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 			tableScan.ctr.earlyColumns[i] = i
 		}
 	}
-	if len(tableScan.ctr.earlyColumns) == 0 && tableScan.OutputAllocation != nil && len(tableScan.ctr.allFilterExecutors) > 0 &&
+	// The reader takes a schedule of every column only with an exact program
+	// or a selection callback; an Apply-only request must leave late columns.
+	// PAD_CHAR_TO_FULL_LENGTH pads before filtering, so it gets neither and
+	// stays on the eager path, which pads and filters the whole batch.
+	selectable := tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength
+	if len(tableScan.ctr.earlyColumns) == 0 && selectable && len(tableScan.ctr.allFilterExecutors) > 0 &&
 		len(tableScan.Attrs) == len(tableScan.Types) {
 		// Keep the eager path's all-column schedule. Scoped filtering may
 		// still avoid intermediate copies when publication requires owned data.
@@ -242,7 +247,7 @@ func (tableScan *TableScan) prepareReaderFilter(proc *process.Process) {
 			tableScan.ctr.filterLateMaterialized = false
 		},
 	}
-	if tableScan.OutputAllocation != nil && !tableScan.ctr.padCharToFullLength {
+	if selectable {
 		tableScan.ctr.readerFilter.Select = func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 			return tableScan.selectReaderFilter(proc, bat, loaded)
 		}

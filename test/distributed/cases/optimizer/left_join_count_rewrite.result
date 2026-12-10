@@ -1,0 +1,22 @@
+drop database if exists left_join_count_rewrite;
+create database left_join_count_rewrite;
+use left_join_count_rewrite;
+create table c(k int primary key);
+create table f(id int primary key, k int not null, v int not null);
+insert into c values (1),(2),(3),(4);
+insert into f values (1,1,10),(2,1,11),(3,1,12),(4,3,13);
+select count(f.v) as n from c left join f on c.k=f.k;
+➤ n[-5,64,0]  𝄀
+4
+select count(f.v) as n from c join f on c.k=f.k;
+➤ n[-5,64,0]  𝄀
+4
+create table fn(id int primary key, k int, v int);
+insert into fn values (1,1,10),(2,1,null),(3,1,12),(4,3,13);
+select count(fn.v) as n from c left join fn on c.k=fn.k;
+➤ n[-5,64,0]  𝄀
+3
+drop database left_join_count_rewrite;
+select count(*) as residue from mo_catalog.mo_database where datname = 'left_join_count_rewrite';
+➤ residue[-5,64,0]  𝄀
+0

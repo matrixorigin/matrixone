@@ -204,7 +204,12 @@ func (s *sqlStore) Allocate(
 					}
 				}
 
-				next = getNext(current, count, int(step))
+				next = getNext(current, count, step)
+				if next == current {
+					// No reservation advanced the locked offset.
+					ok = true
+					return nil
+				}
 				sql := fmt.Sprintf(`update %s set offset = %d
 				where table_id = %d and col_name = '%s' and offset = %d`,
 					incrTableName,
@@ -266,7 +271,7 @@ func (s *sqlStore) Allocate(
 		}
 	}
 
-	from, to := getNextRange(current, next, int(step))
+	from, to := getNextRange(current, next, step)
 	commitTs := txnOp.GetOverview().Meta.CommitTS
 	// Fix: When the transaction has not committed yet (e.g., during CREATE TABLE),
 	// CommitTS is zero. Use SnapshotTS as a fallback to avoid setting lastAllocateAt to zero,
@@ -371,9 +376,8 @@ func (s *sqlStore) SetOffset(
 	return nil
 }
 
-// ForceSetOffset sets the offset and current name of an auto-increment column
-// to any value, bypassing the monotonic guard. Only called from service.SetOffset
-// during ALTER TABLE AUTO_INCREMENT, which holds an exclusive DDL lock.
+// ForceSetOffset resets the allocator row at colIndex while preserving its
+// storage name. The caller holds the exclusive DDL lock.
 func (s *sqlStore) ForceSetOffset(
 	ctx context.Context,
 	tableID uint64,
@@ -396,7 +400,7 @@ func (s *sqlStore) ForceSetOffset(
 	currentRes, err := s.exec.Exec(
 		ctx,
 		fmt.Sprintf(
-			"select col_name, offset from %s where table_id = %d and col_index = %d for update",
+			"select offset from %s where table_id = %d and col_index = %d for update",
 			incrTableName, tableID, colIndex,
 		),
 		opts,
@@ -404,30 +408,27 @@ func (s *sqlStore) ForceSetOffset(
 	if err != nil {
 		return err
 	}
-	var (
-		currentNames   []string
-		currentOffsets []uint64
-	)
+	var currentOffsets []uint64
 	currentRes.ReadRows(func(_ int, cols []*vector.Vector) bool {
-		currentNames = append(currentNames, executor.GetStringRows(cols[0])...)
-		currentOffsets = append(currentOffsets, executor.GetFixedRows[uint64](cols[1])...)
+		currentOffsets = append(currentOffsets, executor.GetFixedRows[uint64](cols[0])...)
 		return true
 	})
 	currentRes.Close()
-	if len(currentNames) != 1 || len(currentOffsets) != 1 {
+	if len(currentOffsets) != 1 {
 		return moerr.NewInternalErrorf(
 			ctx,
-			"incrservice: expected one auto-increment column at index %d for table %d, found %d rows",
+			"incrservice: expected one auto-increment column at index %d for table %d, found %d rows for %q",
 			colIndex,
 			tableID,
-			min(len(currentNames), len(currentOffsets)),
+			len(currentOffsets),
+			colName,
 		)
 	}
 	res, err := s.exec.Exec(
 		ctx,
 		fmt.Sprintf(
-			"update %s set col_name = '%s', offset = %d where table_id = %d and col_index = %d",
-			incrTableName, sqlquote.EscapeString(colName), offset, tableID, colIndex,
+			"update %s set offset = %d where table_id = %d and col_index = %d",
+			incrTableName, offset, tableID, colIndex,
 		),
 		opts,
 	)
@@ -435,7 +436,7 @@ func (s *sqlStore) ForceSetOffset(
 		return err
 	}
 	defer res.Close()
-	if res.AffectedRows != 1 && !(res.AffectedRows == 0 && currentNames[0] == colName && currentOffsets[0] == offset) {
+	if res.AffectedRows != 1 && !(res.AffectedRows == 0 && currentOffsets[0] == offset) {
 		return moerr.NewInternalErrorf(
 			ctx,
 			"incrservice: expected to reset one auto-increment column at index %d for table %d, updated %d rows",

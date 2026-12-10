@@ -1,0 +1,68 @@
+drop database if exists grouped_extremum_having;
+create database grouped_extremum_having;
+use grouped_extremum_having;
+create table t(k bigint primary key, v bigint, d bigint);
+insert into t values (1,-1,1),(2,1,1),(3,null,1),(4,0,2),(5,null,3),(6,-9223372036854775808,null),(7,9223372036854775807,null),(8,1,4),(9,1,4),(10,null,5);
+explain select count(*) n,coalesce(sum(d),0) total from (select d from t group by d having min(k)>max(k)) q;
+-- @regex("Filter Cond: false", true)
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]
+select count(*) n,coalesce(sum(d),0) total from (select d from t group by d having min(k)>max(k)) q;
+➤ n[-5,64,0]  ¦  total[3,38,0]  𝄀
+0  ¦  0
+select d from t group by d having max(k)<min(k);
+➤ d[-5,64,0]  𝄀
+select d from t group by d having min(v)>max(v);
+➤ d[-5,64,0]  𝄀
+select count(*) n from (select d from t group by d having min(k)>=max(k)) q;
+➤ n[-5,64,0]  𝄀
+3
+select count(*) n from (select d from t group by d having min(k)>max(v)) q;
+➤ n[-5,64,0]  𝄀
+2
+select count(*) n from (select d from t group by d having min(k)>max(k) or count(*)>0) q;
+➤ n[-5,64,0]  𝄀
+6
+with s as (select k,d from t where rand()<2) select a.n as observed,b.n as rejected from (select count(*) n from s) a cross join (select count(*) n from (select d from s group by d having min(k)>max(k)) q) b;
+➤ observed[-5,64,0]  ¦  rejected[-5,64,0]  𝄀
+10  ¦  0
+explain select d,m from (select d,max(v) m from t group by d having max(v)>0) q order by d;
+-- @regex("Filter Cond: [(]t.v > 0[)]", true)
+-- @regex("Filter Cond: [(]max", false)
+➤ TP QUERY PLAN[12,-1,0]
+select d,m from (select d,max(v) m from t group by d having max(v)>0) q order by d;
+➤ d[-5,64,0]  ¦  m[-5,64,0]  𝄀
+null  ¦  9223372036854775807  𝄀
+1  ¦  1  𝄀
+4  ¦  1
+explain select d,m from (select d,min(v) m from t group by d having 0>=min(v)) q order by d;
+-- @regex("Filter Cond: [(]t.v <= 0[)]", true)
+-- @regex("Filter Cond: [(]min", false)
+➤ TP QUERY PLAN[12,-1,0]
+select d,m from (select d,min(v) m from t group by d having 0>=min(v)) q order by d;
+➤ d[-5,64,0]  ¦  m[-5,64,0]  𝄀
+null  ¦  -9223372036854775808  𝄀
+1  ¦  -1  𝄀
+2  ¦  0
+select d,max(v) m,count(*) n,sum(v) total from t where d=1 group by d having max(v)>0;
+➤ d[-5,64,0]  ¦  m[-5,64,0]  ¦  n[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  1  ¦  3  ¦  0
+prepare bound from 'select count(*) n from (select d,max(v) m from t group by d having max(v)>?) q';
+set @edge=1;
+execute bound using @edge;
+➤ n[-5,64,0]  𝄀
+1
+set @edge=0;
+execute bound using @edge;
+➤ n[-5,64,0]  𝄀
+3
+set @edge=null;
+execute bound using @edge;
+➤ n[-5,64,0]  𝄀
+0
+set @edge=0;
+execute bound using @edge;
+➤ n[-5,64,0]  𝄀
+3
+deallocate prepare bound;
+drop database grouped_extremum_having;

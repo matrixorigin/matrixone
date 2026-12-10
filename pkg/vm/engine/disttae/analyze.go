@@ -40,6 +40,7 @@ import (
 	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -101,6 +102,7 @@ type analyzeColumnState struct {
 	column       *plan.ColDef
 	tableVersion uint32
 	name         string
+	seqnum       uint16
 	typ          types.Type
 	ndv          *analyzestats.NDVAccumulator
 	sampleNulls  uint64
@@ -190,6 +192,7 @@ func (tbl *txnTable) AnalyzeTable(
 	if err = selectedData.AttachTombstones(tombstones); err != nil {
 		return nil, err
 	}
+	scanCtx := analyzeScanReadContext(ctx, tableDef, len(columns), uint64(len(selectedBlocks)), populationBlocks)
 
 	stats := plan2.NewStatsInfo()
 	stats.TableName = tbl.tableName
@@ -242,9 +245,10 @@ func (tbl *txnTable) AnalyzeTable(
 				ndv = analyzestats.NewFullScanNDVAccumulator()
 			}
 			states[i] = analyzeColumnState{
-				name: column.Name,
-				typ:  types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
-				ndv:  ndv,
+				name:   column.Name,
+				seqnum: uint16(column.Seqnum),
+				typ:    types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale),
+				ndv:    ndv,
 			}
 			if stringSlots > 0 && !column.Typ.PadSpace && analyzestats.SupportsByteRange(types.NewWithCharset(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale, uint8(column.Typ.Charset))) {
 				states[i].distribution = analyzestats.NewByteRangeSampler(stringSlots)
@@ -282,9 +286,9 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 		var passRows, passBytes uint64
 		if workers > 1 {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(ctx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnParallel(scanCtx, proc, selectedData, selected, states, request.Seed, workers, memo.rows)
 		} else {
-			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(ctx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
+			passRows, passBytes, err = tbl.scanAnalyzeColumnGroup(scanCtx, proc, selectedData, selected, states, request.Seed, memo.rows, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -334,6 +338,28 @@ func (tbl *txnTable) AnalyzeTable(
 		}
 	}
 	return result, nil
+}
+
+// A sparse block or column selection must not download unrelated object data.
+// Preserve whole-object caching for dense scans, where later column passes
+// can reuse the downloaded bytes. The decision covers all passes, not just
+// the width of an individual reader.
+func analyzeScanReadContext(ctx context.Context, tableDef *plan.TableDef, columns int, selectedBlocks, populationBlocks uint64) context.Context {
+	if selectedBlocks == populationBlocks {
+		visible := 0
+		for _, col := range tableDef.Cols {
+			if !col.Hidden {
+				visible++
+			}
+		}
+		if columns == visible {
+			return ctx
+		}
+	}
+	// ColumnPrefetch may fetch unselected blocks of an object's column.
+	// The collector prefetches only its selected extents instead.
+	policy := fileservice.GetFileServicePolicy(ctx) &^ fileservice.ColumnPrefetch
+	return fileservice.WithFileServicePolicy(ctx, policy|fileservice.ExactColumnsRead)
 }
 
 // At K=32768 the incidence arrays use 1.375 MiB. Allow for the bounded
@@ -687,7 +713,7 @@ func (tbl *txnTable) scanAnalyzeColumnParallel(ctx context.Context, proc *proces
 		}
 		p := &parts[i]
 		typ := states[0].typ
-		p.s = []analyzeColumnState{{name: states[0].name, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
+		p.s = []analyzeColumnState{{name: states[0].name, seqnum: states[0].seqnum, typ: typ, ndv: analyzestats.NewNDVAccumulator(defaultAnalyzeDistinctValues), zoneMap: index.NewZM(typ.Oid, typ.Scale)}}
 		shard := data.DataSlice(lo, hi)
 		memo := analyzeDecisionShard(decisions, lo, hi)
 		g.Go(func() error {
@@ -741,7 +767,16 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 
 	data := batch.NewWithTypes(attrTypes, proc.Mp())
 	defer data.Clean(proc.Mp())
+	fs := tbl.getTxn().engine.fs
+	var prefetch fileservice.PrefetchScan
+	defer prefetch.End()
+	policy := fileservice.GetFileServicePolicy(ctx)
+	prefetcher, canPrefetch := fs.(fileservice.ObjectPrefetcher)
+	canPrefetch = canPrefetch && policy.Any(fileservice.ExactRead) && policy.SkipsFullFilePreloads() && !policy.Any(fileservice.SkipDiskCache)
 	for rangeIndex := range selected {
+		if canPrefetch && rangeIndex%readutil.BatchPrefetchSize == 0 {
+			prefetchAnalyzeBlocks(ctx, fs, prefetcher, &prefetch, selected[rangeIndex:min(rangeIndex+readutil.BatchPrefetchSize, len(selected))], states)
+		}
 		descriptor := &selected[rangeIndex]
 		var cache *analyzeRowDecisions
 		if rangeIndex < len(decisions) && !descriptor.block.IsMemBlk() {
