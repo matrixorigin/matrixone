@@ -5644,7 +5644,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if err != nil {
 			return NewGeneralErrorResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus(), err), nil
 		}
-		return NewGeneralOkResponse(COM_SET_OPTION, ses.GetTxnHandler().GetServerStatus()), nil
+		return NewResponse(EoFResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_SET_OPTION), nil), nil
 
 	default:
 		markRowCountFailed(ses, ses.GetProc())

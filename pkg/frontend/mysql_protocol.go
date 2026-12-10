@@ -314,6 +314,8 @@ func (mp *MysqlProtocolImpl) SetU32(id PropertyID, v uint32) {
 	switch id {
 	case CONNID:
 		mp.connectionID = v
+	case CAPABILITY:
+		mp.SetCapability(v)
 	default:
 	}
 }
@@ -2053,12 +2055,9 @@ func (mp *MysqlProtocolImpl) makeOKPayloadWithEof(affectedRows, lastInsertId uin
 		pos = mp.io.WriteUint16(data, pos, statusFlags)
 	}
 
-	if mp.capability&CLIENT_SESSION_TRACK != 0 {
-		//TODO:implement it
-	} else {
-		//string<lenenc> instead of string<EOF> in the manual of mysql
-		pos = mp.writeStringLenEnc(data, pos, message)
-		return data[:pos]
+	if mp.capability&CLIENT_SESSION_TRACK == 0 {
+		// An EOF-framed OK uses string<EOF> for info. Empty info has no bytes.
+		return append(data[:pos], message...)
 	}
 	return data[:pos]
 }
