@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "../pbitmap.h"
 
 #define CHECK(cond, msg) if (!(cond)) { printf("Error: %s (line %d)\n", msg, __LINE__); exit(1); }
@@ -287,6 +289,68 @@ void test_thresholds(void) {
     mo_pbitmap_free(pb);
 }
 
+// Regressions: a NULL map read within the length given, distinct keys deciding the
+// bitmap form, a merged page taking the destination's threshold, and or_words writing
+// only the bits requested.
+void test_regressions(void) {
+    printf("Testing regressions...\n");
+    // a 1-byte NULL map ending at a page that cannot be read
+    const long psz = sysconf(_SC_PAGESIZE);
+    unsigned char *mem = mmap(NULL, (size_t)psz * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(mem != MAP_FAILED && mprotect(mem + psz, (size_t)psz, PROT_NONE) == 0, "guard page");
+    unsigned char *nulls = mem + psz - 1;
+    *nulls = 0;
+    void *pb = NULL;
+    const uint64_t one = 42;
+    CHECK(mo_pbitmap_create(&pb, 0, 0) == MO_PBITMAP_OK, "create");
+    CHECK(mo_pbitmap_add_fixed(pb, &one, 8, 8, 1, nulls, 1) == MO_PBITMAP_OK && mo_pbitmap_contains(pb, 42), "1-byte NULL map");
+    mo_pbitmap_free(pb);
+    munmap(mem, (size_t)psz * 2);
+
+    // the same 300 keys twice stay offsets; 300 and 212 other keys become a bitmap
+    for (int repeated = 0; repeated < 2; repeated++) {
+        uint64_t k[600], want[512];
+        const size_t n = repeated ? 600 : 512, distinct_keys = repeated ? 300 : 512;
+        for (size_t i = 0; i < n; i++) k[i] = repeated && i >= 300 ? i - 300 : i;
+        CHECK(mo_pbitmap_create(&pb, 0, 0) == MO_PBITMAP_OK, "create");
+        CHECK(mo_pbitmap_add_fixed_from(pb, k, 300 * 8, 8, 300, NULL, 0, 0, 0) == MO_PBITMAP_OK, "first run");
+        CHECK(mo_pbitmap_add_fixed_from(pb, k + 300, (n - 300) * 8, 8, n - 300, NULL, 0, 0, 0) == MO_PBITMAP_OK, "second run");
+        CHECK(mo_pbitmap_finalize(pb, 0) == MO_PBITMAP_OK, "finalize");
+        CHECK(mo_pbitmap_serialized_size(pb) == (repeated ? 16u + 16 + 600 : 16u + 16 + 1024), "page form by distinct keys");
+        for (size_t i = 0; i < distinct_keys; i++) want[i] = i;
+        check(pb, want, distinct_keys, "repeated runs");
+        mo_pbitmap_free(pb);
+    }
+
+    // a 300-key page merged into a set whose bitmap threshold is 128 keys
+    for (int ratio = 16; ratio <= 64; ratio *= 4) {
+        uint64_t k[300];
+        for (int i = 0; i < 300; i++) k[i] = (uint64_t)i * 3;
+        void *dst = NULL, *src = NULL;
+        CHECK(mo_pbitmap_create(&dst, (uint32_t)ratio, 0) == MO_PBITMAP_OK && mo_pbitmap_create(&src, 16, 0) == MO_PBITMAP_OK, "create");
+        CHECK(mo_pbitmap_add_fixed_from(src, k, sizeof(k), 8, 300, NULL, 0, 0, 0) == MO_PBITMAP_OK, "add");
+        CHECK(mo_pbitmap_merge_all(dst, &src, 1, 0) == MO_PBITMAP_OK, "merge");
+        CHECK(mo_pbitmap_serialized_size(dst) == (ratio == 64 ? 16u + 16 + 1024 : 16u + 16 + 600), "destination threshold");
+        check(dst, k, 300, "merged page");
+        mo_pbitmap_free(dst);
+        mo_pbitmap_free(src);
+    }
+
+    // or_words of 1 bit from a bitmap page and from a packed range page
+    for (int dense = 0; dense < 2; dense++) {
+        uint64_t k[600];
+        const size_t n = dense ? 600 : 100;
+        for (size_t i = 0; i < n; i++) k[i] = i;
+        CHECK(mo_pbitmap_create(&pb, 0, 0) == MO_PBITMAP_OK, "create");
+        CHECK(mo_pbitmap_add_fixed(pb, k, n * 8, 8, n, NULL, 0) == MO_PBITMAP_OK, "add");
+        uint64_t w = 0;
+        CHECK(mo_pbitmap_or_words(pb, 0, 1, &w) == MO_PBITMAP_OK && w == 1, "or_words keeps to nbits");
+        w = 0;
+        CHECK(mo_pbitmap_or_words(pb, 0, 64, &w) == MO_PBITMAP_OK && w == ~0ULL, "or_words of a whole word");
+        mo_pbitmap_free(pb);
+    }
+}
+
 int main(void) {
     test_thresholds();
     test_shapes();
@@ -294,6 +358,7 @@ int main(void) {
     test_budget();
     test_merge();
     test_deserialize_rejects();
+    test_regressions();
     printf("All pbitmap tests passed\n");
     return 0;
 }
