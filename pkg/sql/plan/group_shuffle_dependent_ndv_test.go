@@ -329,3 +329,95 @@ func TestGroupShuffleKeyTieBreakNeverMovesToChar(t *testing.T) {
 		})
 	}
 }
+
+// GROUP BY a.k, a.v, b.x with a.k the BIGINT primary key of a, a.v its BIGINT
+// dependent and b.x a key of another table, at estimates 2,500,000 / 2,500,020
+// / 2,500,010. Without the cap the shuffle distributes on a.v. Capping a.v at
+// a.k would leave b.x strictly highest, so the cap must not apply when b.x is
+// CHAR: the choice stays on a.v.
+func TestDeterminedNDVCapNeverPromotesChar(t *testing.T) {
+	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
+	a := &planpb.TableDef{
+		Cols: []*planpb.ColDef{{Name: "k", Typ: intType}, {Name: "v", Typ: intType}},
+		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}},
+	}
+	const aTag, bTag = int32(10), int32(11)
+	col := func(tag, pos int32, typ types.T, ndv float64) *planpb.Expr {
+		return &planpb.Expr{Typ: planpb.Type{Id: int32(typ), Width: 8}, Ndv: ndv,
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: pos}}}
+	}
+	for _, test := range []struct {
+		name     string
+		groupBy  []*planpb.Expr
+		wantNDVs []float64
+		wantTag  int32
+		wantCol  int32
+	}{
+		{
+			name: "a strictly higher CHAR key of another table undoes the cap",
+			groupBy: []*planpb.Expr{col(aTag, 0, types.T_int64, 2_500_000), col(aTag, 1, types.T_int64, 2_500_020),
+				col(bTag, 0, types.T_char, 2_500_010)},
+			wantNDVs: []float64{2_500_000, 2_500_020, 2_500_010},
+			wantTag:  aTag, wantCol: 1,
+		},
+		{
+			name: "a CHAR key listed first and tied by the cap undoes the cap",
+			groupBy: []*planpb.Expr{col(bTag, 0, types.T_char, 2_500_000), col(aTag, 0, types.T_int64, 2_500_000),
+				col(aTag, 1, types.T_int64, 2_500_020)},
+			wantNDVs: []float64{2_500_000, 2_500_000, 2_500_020},
+			wantTag:  aTag, wantCol: 1,
+		},
+		{
+			name: "a CHAR key that was already highest keeps the cap",
+			groupBy: []*planpb.Expr{col(aTag, 0, types.T_int64, 2_500_000), col(aTag, 1, types.T_int64, 2_500_020),
+				col(bTag, 0, types.T_char, 2_500_030)},
+			wantNDVs: []float64{2_500_000, 2_500_000, 2_500_030},
+			wantTag:  bTag, wantCol: 0,
+		},
+		{
+			// Control: the same estimates with a BIGINT key keep the cap.
+			name: "a strictly higher BIGINT key of another table keeps the cap",
+			groupBy: []*planpb.Expr{col(aTag, 0, types.T_int64, 2_500_000), col(aTag, 1, types.T_int64, 2_500_020),
+				col(bTag, 0, types.T_int64, 2_500_010)},
+			wantNDVs: []float64{2_500_000, 2_500_000, 2_500_010},
+			wantTag:  bTag, wantCol: 0,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hashKey := make([]int32, 0, len(test.groupBy))
+			for i, expr := range test.groupBy {
+				if c := expr.GetCol(); c.RelPos != aTag || c.ColPos == 0 {
+					hashKey = append(hashKey, int32(i))
+				}
+			}
+			agg := &planpb.Node{
+				NodeType:       planpb.Node_AGG,
+				Children:       []int32{0},
+				GroupBy:        test.groupBy,
+				GroupByHashKey: hashKey,
+				Stats: &planpb.Stats{Outcnt: 10_000_000, Selectivity: 1, HashmapStats: &planpb.HashMapStats{
+					HashmapSize: 3_000_000,
+				}},
+			}
+			builder := NewQueryBuilder(planpb.Query_SELECT, &statsCacheCompilerContext{
+				MockCompilerContext: &MockCompilerContext{ctx: context.Background()},
+				statsCache:          NewStatsCache(),
+			}, false, false)
+			builder.tag2Table = map[int32]*planpb.TableDef{aTag: a}
+			builder.qry.Nodes = []*planpb.Node{makeShuffleJoinTestChild(10, 10_000_000), agg}
+
+			builder.boundDeterminedGroupNDVs(agg)
+			got := make([]float64, len(agg.GroupBy))
+			for i, expr := range agg.GroupBy {
+				got[i] = expr.Ndv
+			}
+			require.Equal(t, test.wantNDVs, got)
+
+			determineShuffleForGroupBy(agg, builder, false)
+			require.True(t, agg.Stats.HashmapStats.Shuffle)
+			chosen := agg.GroupBy[agg.Stats.HashmapStats.ShuffleColIdx].GetCol()
+			require.Equal(t, test.wantTag, chosen.RelPos)
+			require.Equal(t, test.wantCol, chosen.ColPos)
+		})
+	}
+}

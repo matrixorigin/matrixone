@@ -19,6 +19,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -210,10 +211,33 @@ func (builder *QueryBuilder) determineGroupByHashKey(node *pbplan.Node) {
 // a grouped physical key; that key determines every column of its row. A
 // composite key is left alone: a dependent may have more values than any one
 // of its columns.
+//
+// The group shuffle distributes on the key with the highest NDV, so a cap can
+// change that key. It must not change it to a CHAR key: the exchange hashes a
+// CHAR value's stored bytes while the group compares CHAR values without their
+// trailing spaces (#34197). When the caps would put a CHAR key first that was
+// not first before, they are all undone and the keys keep their estimates.
 func (builder *QueryBuilder) boundDeterminedGroupNDVs(node *pbplan.Node) {
 	if len(node.GroupByHashKey) == 0 {
 		return
 	}
+	before := highestNDVGroupKey(node)
+	var uncapped []float64
+	defer func() {
+		if uncapped == nil {
+			return
+		}
+		after := highestNDVGroupKey(node)
+		if after < 0 || after == before {
+			return
+		}
+		if _, typ := GetHashColumn(node.GroupBy[after]); types.T(typ) != types.T_char {
+			return
+		}
+		for i, expr := range node.GroupBy {
+			expr.Ndv = uncapped[i]
+		}
+	}()
 	for i, expr := range node.GroupBy {
 		col := expr.GetCol()
 		if col == nil || isPhysicalGroupByKey(node, i) {
@@ -229,11 +253,32 @@ func (builder *QueryBuilder) boundDeterminedGroupNDVs(node *pbplan.Node) {
 				continue
 			}
 			if keyExpr.Ndv > 1 && expr.Ndv > keyExpr.Ndv {
+				if uncapped == nil {
+					uncapped = make([]float64, len(node.GroupBy))
+					for k, groupBy := range node.GroupBy {
+						uncapped[k] = groupBy.Ndv
+					}
+				}
 				expr.Ndv = keyExpr.Ndv
 			}
 			break
 		}
 	}
+}
+
+// highestNDVGroupKey returns the first active group key with the highest NDV,
+// the key determineShuffleForGroupBy starts from, or -1 when none is active.
+func highestNDVGroupKey(node *pbplan.Node) int {
+	idx := -1
+	for i, expr := range node.GroupBy {
+		if i < len(node.GroupingFlag) && !node.GroupingFlag[i] {
+			continue
+		}
+		if idx < 0 || expr.Ndv > node.GroupBy[idx].Ndv {
+			idx = i
+		}
+	}
+	return idx
 }
 
 func hasInactiveGroupingColumn(flags []bool) bool {
