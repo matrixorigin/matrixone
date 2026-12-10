@@ -80,8 +80,12 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		mustExec("analyze table " + table)
 		mustExec("select mo_ctl('dn','flush','" + table + "')")
 
-		readPlan := func(rows *sql.Rows) string {
+		readPlan := func(queryer interface {
+			QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+		}, statement string) string {
 			t.Helper()
+			rows, err := queryer.QueryContext(ctx, statement)
+			require.NoError(t, err)
 			defer rows.Close()
 			var explain strings.Builder
 			for rows.Next() {
@@ -96,9 +100,7 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		}
 		checkDelete := func(tx *sql.Tx, filter string, indexRows int) {
 			t.Helper()
-			rows, err := tx.QueryContext(ctx, "explain analyze delete from "+table+filter)
-			require.NoError(t, err)
-			text := readPlan(rows)
+			text := readPlan(tx, "explain analyze delete from "+table+filter)
 			hidden := regexp.MustCompile(`Table Scan on [^\n]*\.(__mo_index_secondary_[^\n ]*)[^\n]*\n[^\n]*inputRows=([0-9]+)`).FindAllStringSubmatch(text, -1)
 			require.Len(t, hidden, 2, text)
 			require.NotEqual(t, hidden[0][1], hidden[1][1], text)
@@ -157,9 +159,7 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		mustExec("set session optimizer_hints='joinOrdering=1'")
 		query := "select s.owner_key from " + probe + " d join " + table +
 			" s force index(idx_group) on s.row_key=d.row_key where s.group_key='rare'"
-		rows, err := conn.QueryContext(ctx, "explain analyze "+query)
-		require.NoError(t, err)
-		indexPlan := readPlan(rows)
+		indexPlan := readPlan(conn, "explain analyze "+query)
 		require.Contains(t, indexPlan, "Join Type: INDEX")
 		require.Contains(t, indexPlan, "Runtime Filter Probe: d.row_key")
 		probeRows := regexp.MustCompile(`Table Scan on qa_indexed_eq_delete\.probe[^\n]*\n[^\n]*inputRows=([0-9]+)`).FindStringSubmatch(indexPlan)
