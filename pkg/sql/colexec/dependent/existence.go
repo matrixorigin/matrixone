@@ -17,6 +17,7 @@ package dependent
 import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 // EXISTS observes row presence, including OFFSET and LIMIT, but neither the
@@ -59,8 +60,18 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 		default:
 			continue
 		}
+		setCount, expand := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+		groupCount := 0
+		if expand {
+			groupCount = len(n.GroupingFlag) / setCount
+		}
 		copy := proto.Clone(n).(*plan.Node)
 		for i, expr := range copy.ProjectList {
+			// Expansion consumes the grouping keys and the two synthetic
+			// columns even when its caller does not project them.
+			if expand && (i < groupCount || i >= len(copy.ProjectList)-2) {
+				continue
+			}
 			if !required[int32(i)] {
 				copy.ProjectList[i] = &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
 				copy.ProjectList[i].Typ.NotNullable = false
@@ -146,6 +157,11 @@ func existenceProjectionNodes(q *plan.Query, root int32) map[int32]*plan.Node {
 			collect(expr)
 		}
 		result[d.node] = copy
+		if plan2.IsSortRollupOption(n.ExtraOptions) {
+			// The rollup kernel depends on the child's order even when
+			// its caller only observes existence.
+			continue
+		}
 		for _, child := range n.Children {
 			pending = append(pending, demand{node: child, columns: childRequired})
 		}

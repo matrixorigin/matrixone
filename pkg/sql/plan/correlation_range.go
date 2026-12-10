@@ -20,6 +20,86 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// existentialAggregateNeedsDependent checks the filter-to-root paths used by
+// pull-up. Splitting an ordinary group preserves existence when nothing above
+// it can inspect its values or count its rows. Otherwise, pull-up needs an
+// equality partition that preserves each group. An empty-input group must be
+// evaluated for each invocation even when its correlation uses equality.
+func (builder *QueryBuilder) existentialAggregateNeedsDependent(sub *plan.SubqueryRef) bool {
+	if sub.Typ != plan.SubqueryRef_EXISTS && sub.Typ != plan.SubqueryRef_NOT_EXISTS {
+		return false
+	}
+
+	type aggregateBoundary uint8
+	const (
+		noAggregate aggregateBoundary = iota
+		unobservedGroup
+		groupedAggregate
+		invocationAggregate
+	)
+	type path struct {
+		id              int32
+		boundary        aggregateBoundary
+		observesGroups  bool
+		needsPagination bool
+	}
+	seen := make(map[path]bool)
+	var visit func(path) bool
+	visit = func(p path) bool {
+		if seen[p] {
+			return false
+		}
+		seen[p] = true
+		n := builder.qry.Nodes[p.id]
+		if n.Offset != nil {
+			offset, literal := getLiteralUint64(n.Offset)
+			p.needsPagination = p.needsPagination || !literal || offset != 0
+		}
+		if n.Limit != nil {
+			_, literal := getLiteralUint64(n.Limit)
+			p.needsPagination = p.needsPagination || !literal || n.RankOption != nil
+		}
+		p.observesGroups = p.observesGroups || len(n.FilterList) != 0
+		switch n.NodeType {
+		case plan.Node_PROJECT, plan.Node_SORT:
+		case plan.Node_AGG:
+			switch {
+			case p.boundary == invocationAggregate, p.needsPagination, len(n.GroupBy) == 0,
+				IsSortRollupOption(n.ExtraOptions), hasInactiveGroupingColumn(n.GroupingFlag):
+				p.boundary = invocationAggregate
+			case p.observesGroups:
+				p.boundary = groupedAggregate
+			default:
+				p.boundary = unobservedGroup
+			}
+			// A lower aggregate's rows are inputs to this one.
+			p.observesGroups = true
+		case plan.Node_FILTER:
+			if p.boundary != noAggregate {
+				for _, pred := range n.FilterList {
+					// Even an unobserved group must preserve the number
+					// of evaluations of a volatile input predicate.
+					if hasCorrCol(pred) && (p.boundary == invocationAggregate || containsVolatileFunction(pred) ||
+						p.boundary == groupedAggregate && !collectCorrelatedPaginationPartitionKeys(pred, nil)) {
+						return true
+					}
+				}
+			}
+		default:
+			p.observesGroups = true
+		}
+		for _, child := range n.Children {
+			next := p
+			next.id = child
+			if visit(next) {
+				return true
+			}
+		}
+		return false
+	}
+	return visit(path{id: sub.NodeId})
+}
+
 // For one-level candidates not claimed by the existing deep/dependent routing,
 // select complete relation execution before pull-up can split aggregate groups
 // or remove filters. A range predicate above an independent aggregate does not

@@ -3325,3 +3325,244 @@ func TestValidationCarrierPreservesCatalogIdentity(t *testing.T) {
 	require.Equal(t, "table_changes", carrier.GetTableDef().GetTblFunc().GetName())
 	require.Equal(t, node.ObjRef, carrier.ObjRef)
 }
+
+func TestCorrelatedExistsAggregateBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		reducer  plan.SubqueryRef_Type
+		groups   int
+		captures int
+		having   string
+		offset   bool
+	}{
+		{
+			name: "grouped having",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey < o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+			reducer: plan.SubqueryRef_EXISTS, groups: 1, captures: 1, having: ">=",
+		},
+		{
+			name: "grouped offset and two captures",
+			sql: `SELECT NOT EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i
+				WHERE i.n_regionkey <=> o.n_regionkey AND i.n_nationkey < o.n_nationkey + 1
+				GROUP BY i.n_regionkey LIMIT 1 OFFSET 1) FROM nation o`,
+			reducer: plan.SubqueryRef_NOT_EXISTS, groups: 1, captures: 2, offset: true,
+		},
+		{
+			name: "implicit group and empty input HAVING",
+			sql: `SELECT EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey
+				HAVING COUNT(*) = 0) FROM nation o`,
+			reducer: plan.SubqueryRef_EXISTS, captures: 1, having: "=",
+		},
+		{
+			name: "implicit group and empty input without HAVING",
+			sql: `SELECT EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey)
+				FROM nation o`,
+			reducer: plan.SubqueryRef_EXISTS, captures: 1,
+		},
+		{
+			name: "grouped equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey = o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped null-safe equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey <=> o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped expression equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey + 1 = o.n_nationkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "grouped two-key equality",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT MAX(i.n_nationkey) FROM nation i
+				WHERE i.n_nationkey = o.n_nationkey AND i.n_regionkey = o.n_regionkey
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`,
+		},
+		{
+			name: "correlation above an independent aggregate",
+			sql: `SELECT o.n_nationkey FROM nation o WHERE EXISTS (
+				SELECT d.k FROM (SELECT MAX(i.n_nationkey) AS k FROM nation i) d WHERE d.k < o.n_nationkey)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if tc.captures == 0 {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				require.True(t, reachablePlanHasNodeType(q, plan.Node_AGG))
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_SEMI) || reachablePlanHasJoinType(q, plan.Node_MARK))
+				return
+			}
+
+			require.NoError(t, q.ValidateCorrelation())
+			programs := q.GetCorrelation().GetPrograms()
+			require.Len(t, programs, 1)
+			program := programs[0]
+			require.Len(t, program.InputTypes, tc.captures)
+			var calls []*plan.DependentExpr
+			require.NoError(t, plan.WalkQueryNodes(q, func(_ int32, node *plan.Node) error {
+				return plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
+					return plan.VisitExprTree(expr, func(e *plan.Expr) error {
+						if call := e.GetDependent(); call != nil {
+							calls = append(calls, call)
+						}
+						return nil
+					})
+				})
+			}))
+			require.Len(t, calls, 1)
+			require.Equal(t, tc.reducer, calls[0].Reducer)
+			require.Len(t, calls[0].Inputs, tc.captures)
+
+			child := func(n *plan.Node) *plan.Node {
+				t.Helper()
+				require.Len(t, n.Children, 1)
+				return q.Nodes[n.Children[0]]
+			}
+			root := q.Nodes[program.RootNode]
+			require.Equal(t, plan.Node_PROJECT, root.NodeType)
+			if tc.offset {
+				limit, ok := getLiteralUint64(root.Limit)
+				require.True(t, ok)
+				require.EqualValues(t, 1, limit)
+				offset, ok := getLiteralUint64(root.Offset)
+				require.True(t, ok)
+				require.EqualValues(t, 1, offset)
+			}
+			agg := child(root)
+			if tc.having != "" {
+				require.Equal(t, plan.Node_FILTER, agg.NodeType)
+				require.Len(t, agg.FilterList, 1)
+				having := agg.FilterList[0].GetF()
+				require.NotNil(t, having)
+				require.Equal(t, tc.having, having.Func.ObjName)
+				require.NotNil(t, having.Args[0].GetCol())
+				agg = child(agg)
+			}
+			require.Equal(t, plan.Node_AGG, agg.NodeType)
+			require.Len(t, agg.GroupBy, tc.groups)
+			if tc.groups != 0 {
+				require.Regexp(t, `(?i)(^|\.)n_regionkey$`, agg.GroupBy[0].GetCol().GetName())
+			}
+			filter := child(agg)
+			require.Equal(t, plan.Node_FILTER, filter.NodeType)
+			require.Equal(t, plan.Node_TABLE_SCAN, child(filter).NodeType)
+			slots := make(map[uint32]bool)
+			var comparisons []string
+			for _, predicate := range filter.FilterList {
+				comparisons = append(comparisons, predicate.GetF().GetFunc().GetObjName())
+				require.NoError(t, plan.VisitExprTree(predicate, func(e *plan.Expr) error {
+					if slot := e.GetSlot(); slot != nil {
+						require.Equal(t, calls[0].ProgramId, slot.ProgramId)
+						slots[slot.Ordinal] = true
+					}
+					return nil
+				}))
+			}
+			require.Len(t, slots, tc.captures)
+			require.Contains(t, comparisons, "<")
+			if tc.captures == 2 {
+				require.Contains(t, comparisons, "<=>")
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsUnobservedGroups(t *testing.T) {
+	const grouped = `(SELECT MAX(i.n_nationkey) FROM nation i
+		WHERE i.n_nationkey < o.n_nationkey GROUP BY i.n_regionkey`
+	for _, tc := range []struct {
+		name, predicate string
+		dependent       bool
+	}{
+		{"exists", "EXISTS " + grouped + ")", false},
+		{"not exists", "NOT EXISTS " + grouped + ")", false},
+		{"sorted positive limit", "EXISTS " + grouped + " ORDER BY MAX(i.n_nationkey) LIMIT 1)", false},
+		{"limit zero", "EXISTS " + grouped + " LIMIT 0)", false},
+		{"offset", "EXISTS " + grouped + " LIMIT 1 OFFSET 1)", true},
+		{"dynamic offset", "EXISTS " + grouped + " LIMIT 1 OFFSET ?)", true},
+		{"having", "EXISTS " + grouped + " HAVING COUNT(*) >= 2)", true},
+		{"implicit aggregate", "EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_nationkey < o.n_nationkey)", true},
+		{"rollup", "EXISTS " + grouped + " WITH ROLLUP)", true},
+		{"volatile input filter", "EXISTS (SELECT MAX(i.n_nationkey) FROM nation i WHERE i.n_nationkey < o.n_nationkey + RAND() GROUP BY i.n_regionkey)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "SELECT o.n_nationkey FROM nation o WHERE " + tc.predicate
+			if tc.name == "dynamic offset" {
+				sql = "PREPARE grouped_page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			if tc.name == "dynamic offset" {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			if tc.dependent {
+				require.NoError(t, q.ValidateCorrelation())
+				require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+			} else {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				if tc.name != "limit zero" {
+					require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) ||
+						reachablePlanHasJoinType(q, plan.Node_SEMI) || reachablePlanHasJoinType(q, plan.Node_ANTI))
+				}
+			}
+		})
+	}
+}
+
+func TestCorrelatedExistsBoundEqualityDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		inner       plan.Type
+		outer       plan.Type
+		op          string
+		wantProgram bool
+	}{
+		{"JSON and BOOL equality", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_bool)}, "=", true},
+		{"JSON and BOOL null-safe equality", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_bool)}, "<=>", true},
+		{"JSON and FLOAT", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_float32)}, "=", true},
+		{"JSON and VARCHAR", plan.Type{Id: int32(types.T_json)}, plan.Type{Id: int32(types.T_varchar), Width: 32}, "=", false},
+		{"DATETIME and TIMESTAMP equality normalized by the binder", plan.Type{Id: int32(types.T_datetime), Scale: 6}, plan.Type{Id: int32(types.T_timestamp)}, "=", false},
+		{"nullable integers", plan.Type{Id: int32(types.T_int32)}, plan.Type{Id: int32(types.T_int32)}, "<=>", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			nation := opt.ctxt.tables["nation"]
+			for _, col := range nation.Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = tc.inner
+				case "n_comment":
+					col.Typ = tc.outer
+				}
+			}
+			p, err := runOneStmt(opt, t, fmt.Sprintf(`SELECT o.n_nationkey FROM nation o
+				WHERE EXISTS (SELECT COUNT(*) FROM nation i WHERE i.n_name %s o.n_comment
+				GROUP BY i.n_regionkey HAVING COUNT(*) >= 2)`, tc.op))
+			require.NoError(t, err)
+			q := p.GetQuery()
+			if tc.wantProgram {
+				require.NoError(t, q.ValidateCorrelation())
+				programs := q.GetCorrelation().GetPrograms()
+				require.Len(t, programs, 1)
+				require.Len(t, programs[0].InputTypes, 1)
+				require.Equal(t, tc.outer.Id, programs[0].InputTypes[0].Id)
+			} else {
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				require.True(t, reachablePlanHasJoinType(q, plan.Node_MARK) || reachablePlanHasJoinType(q, plan.Node_SEMI))
+			}
+		})
+	}
+}

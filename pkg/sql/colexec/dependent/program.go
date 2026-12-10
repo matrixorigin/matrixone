@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -192,6 +193,8 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 					return nil, err
 				}
 			}
+			_, expand := plan2.DecodeGroupingSetExpandOption(n.ExtraOptions)
+			expand = expand && n.NodeType == plan.Node_PROJECT
 			switch n.NodeType {
 			case plan.Node_VALUE_SCAN, plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN:
 				if compileSource == nil {
@@ -212,6 +215,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				if len(n.Children) != 1 {
 					return nil, moerr.NewInternalError(ctx, "dependent unary input")
 				}
+				if !expand {
+					break
+				}
+				// Expansion can produce several rows per input row and can
+				// also emit an empty grouping set at end of input.
+				fallthrough
 			default:
 				if len(kernelCompilers) == 0 {
 					return nil, moerr.NewNYIf(ctx, "dependent relational adapter %s", n.NodeType)
@@ -266,6 +275,12 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				}
 				for j, e := range n.ProjectList {
 					roots[len(n.FilterList)+j] = &plan.Expr{Typ: e.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: int32(j)}}}
+				}
+			}
+			if expand {
+				// The native projection has already built the expanded row.
+				for j, e := range n.ProjectList {
+					roots[len(n.FilterList)+j] = plan2.GetColExpr(e.Typ, 0, int32(j))
 				}
 			}
 			if n.NodeType == plan.Node_AGG || n.NodeType == plan.Node_WINDOW || n.NodeType == plan.Node_SAMPLE || n.NodeType == plan.Node_TIME_WINDOW || n.NodeType == plan.Node_FILL {

@@ -612,13 +612,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
-	// The existing deep-correlation proof owns its complete domain. The range
-	// admission only supplements otherwise legacy, one-level relations.
+	// Preserve the deep-correlation proof. Check other aggregate crossings
+	// on the original relation before pull-up can change its groups.
 	dependent := builder.subqueryNeedsDependent(subquery.NodeId)
 	if dependent {
 		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
 	} else {
-		dependent = builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
+		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
+			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded)
 	}
 	rootZeroDependent := builder.scalarRootZeroNeedsDependent(subquery)
 	if rootZeroDependent {
@@ -5034,12 +5035,14 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 		return true
 	}
 
-	// The inner key must define the same equality domain as the correlation.
-	// Mixed JSON/numeric comparisons do not: distinct JSON numbers can both
-	// match one FLOAT32 peer after rounding, but form separate raw JSON groups.
+	// A single caller value must select at most one partition of the bound
+	// inner key. Ordinary coercions already appear as casts in the operands.
+	// Mixed comparisons left by the binder can collapse distinct keys, e.g.
+	// nonzero JSON numbers compared with TRUE or DATETIME values compared
+	// at the TIMESTAMP operand's fractional precision.
 	if fn != nil && fn.Func != nil &&
 		(fn.Func.ObjName == "=" || fn.Func.ObjName == "<=>") && len(fn.Args) == 2 &&
-		!isJSONNumericComparisonArgs(fn.Args) {
+		sameCorrelationPartitionDomain(fn.Args[0].Typ, fn.Args[1].Typ) {
 		leftCorr := hasCorrCol(fn.Args[0])
 		rightCorr := hasCorrCol(fn.Args[1])
 		if leftCorr != rightCorr {
@@ -5051,7 +5054,7 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 			if exprHasColRef(outerExpr) || !allCorrColsAtDepthOne(outerExpr) {
 				return false
 			}
-			if exprHasColRef(innerExpr) {
+			if keys != nil && exprHasColRef(innerExpr) {
 				*keys = append(*keys, DeepCopyExpr(innerExpr))
 			}
 			return true
@@ -5061,6 +5064,18 @@ func collectCorrelatedPaginationPartitionKeys(expr *plan.Expr, keys *[]*plan.Exp
 	// A predicate depending only on outer columns does not change which inner
 	// rows belong to an equality partition; the eventual join still applies it.
 	return !exprHasColRef(expr) && allCorrColsAtDepthOne(expr)
+}
+
+func sameCorrelationPartitionDomain(left, right plan.Type) bool {
+	if left.Id != right.Id {
+		return false
+	}
+	// A Unicode comparison uses the first operand's collation. Both keys
+	// must have that same identity to use it for grouping and partitioning.
+	if types.IsUnicodeCollation(uint8(left.Charset)) || types.IsUnicodeCollation(uint8(right.Charset)) {
+		return left.Charset == right.Charset && left.CollationVersion == right.CollationVersion
+	}
+	return true
 }
 
 func exprHasColRef(expr *plan.Expr) bool {
