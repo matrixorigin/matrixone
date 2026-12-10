@@ -15,7 +15,9 @@
 package table_scan
 
 import (
+	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -255,26 +257,77 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 	if combined == nil {
 		return nil, true, nil
 	}
-	tableScan.ctr.domainRows = tableScan.ctr.domainRows[:0]
+	tableScan.ctr.domainRows = appendNonZeroRows(tableScan.ctr.domainRows[:0], combined)
 	if first != nil {
-		rejected := int64(0)
-		for row, keep := range combined {
-			if keep != 0 {
-				tableScan.ctr.domainRows = append(tableScan.ctr.domainRows, int64(row))
-			} else {
-				rejected++
-			}
-		}
-		first.recordRejections(rejected)
-	} else {
-		for row, keep := range combined {
-			if keep != 0 {
-				tableScan.ctr.domainRows = append(tableScan.ctr.domainRows, int64(row))
-			}
-		}
+		first.recordRejections(int64(len(combined) - len(tableScan.ctr.domainRows)))
 	}
 	return tableScan.ctr.domainRows, len(tableScan.ctr.domainRows) == bat.RowCount(), nil
 }
+
+// appendNonZeroRows appends to rows the index of every non-zero entry of mask.
+// A per-row branch on the mask mispredicts whenever the filter's verdicts look
+// random, so the mask is read eight rows at a time: a word that keeps nothing
+// is skipped, and any other word turns into an 8-bit set whose kept row
+// offsets come from a table. All eight slots are written unconditionally and
+// the output advances by the number of kept rows.
+func appendNonZeroRows(rows []int64, mask []uint8) []int64 {
+	base := len(rows)
+	rows = slices.Grow(rows, len(mask))[:base+len(mask)]
+	out := rows[base:]
+	n, i := 0, 0
+	for ; i+8 <= len(mask); i += 8 {
+		w := binary.LittleEndian.Uint64(mask[i : i+8])
+		if w == 0 {
+			continue
+		}
+		set := nonZeroByteSet(w)
+		offsets := &nonZeroRowOffsets[set]
+		// n <= i, so the word's at most eight outputs fit in out[n:n+8].
+		o := (*[8]int64)(out[n : n+8])
+		row := int64(i)
+		o[0] = row + int64(offsets[0])
+		o[1] = row + int64(offsets[1])
+		o[2] = row + int64(offsets[2])
+		o[3] = row + int64(offsets[3])
+		o[4] = row + int64(offsets[4])
+		o[5] = row + int64(offsets[5])
+		o[6] = row + int64(offsets[6])
+		o[7] = row + int64(offsets[7])
+		n += bits.OnesCount8(set)
+	}
+	for ; i < len(mask); i++ {
+		out[n] = int64(i)
+		if mask[i] != 0 {
+			n++
+		}
+	}
+	return rows[:base+n]
+}
+
+// nonZeroByteSet returns a set whose bit j is 1 when byte j of w (little
+// endian) is non-zero.
+func nonZeroByteSet(w uint64) uint8 {
+	const low7, high = 0x7f7f7f7f7f7f7f7f, 0x8080808080808080
+	// The top bit of each byte is set iff the byte is non-zero.
+	t := (((w & low7) + low7) | w) & high
+	// Gather the eight top bits into one byte, byte j to bit j.
+	return uint8(((t >> 7) * 0x0102040810204080) >> 56)
+}
+
+// nonZeroRowOffsets[set] lists the positions of set's 1 bits in increasing
+// order; the unused tail repeats the last position (any value in 0..7 works).
+var nonZeroRowOffsets = func() (t [256][8]uint8) {
+	for set := range t {
+		k := 0
+		for j := range 8 {
+			if set&(1<<j) != 0 {
+				t[set][k] = uint8(j)
+				k++
+			}
+		}
+	}
+	return t
+}()
 
 func (p *localDomainProbeState) recordRejections(rejected int64) {
 	p.rejected += rejected

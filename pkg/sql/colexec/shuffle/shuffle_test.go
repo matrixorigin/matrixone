@@ -1121,6 +1121,70 @@ func TestAppendStringHashSelsUsesUnicodeComparisonDomain(t *testing.T) {
 	}
 }
 
+// A group compares CHAR values without their trailing spaces, so every
+// spelling of one CHAR value must reach the same owner. VARCHAR keeps its
+// trailing spaces in the key.
+func TestStringHashShuffleUsesCharComparisonDomain(t *testing.T) {
+	const buckets = 16
+	keys := make([]string, 0, 64)
+	for i := 0; i < 64; i++ {
+		keys = append(keys, fmt.Sprintf("k%d", i))
+	}
+	for _, stable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stable=%t", stable), func(t *testing.T) {
+			arg := &Shuffle{}
+			arg.ctr.stableStringHash = stable
+			charType := types.T_char.ToType()
+			varcharType := types.T_varchar.ToType()
+			for _, key := range keys {
+				want := stringHashToRange(arg, []byte(key), buckets)
+				for _, padded := range []string{key, key + " ", key + "    "} {
+					require.Equal(t, want, stringHashToRangeForType(arg, charType, []byte(padded), buckets),
+						"CHAR %q", padded)
+					require.Equal(t, stringHashToRange(arg, []byte(padded), buckets),
+						stringHashToRangeForType(arg, varcharType, []byte(padded), buckets), "VARCHAR %q", padded)
+				}
+			}
+			// All spaces is the empty CHAR value.
+			require.Equal(t, stringHashToRange(arg, nil, buckets),
+				stringHashToRangeForType(arg, charType, []byte("   "), buckets))
+		})
+	}
+
+	// The batch path routes both spellings of each key to one bucket.
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(types.T_char.ToType(), mp)
+	defer func() {
+		vec.Free(mp)
+		require.Equal(t, int64(0), mp.CurrNB())
+	}()
+	rows := make([]string, 0, 2*len(keys))
+	for _, key := range keys {
+		rows = append(rows, key, key+"  ")
+	}
+	require.NoError(t, vector.AppendStringList(vec, rows, nil, mp))
+	col, area := vector.MustVarlenaRawData(vec)
+	arg := &Shuffle{}
+	arg.ctr.stableStringHash = true
+	sels := make([][]int64, buckets)
+	appendStringHashSels(arg, sels, vec, col, area, buckets, false)
+	owner := make(map[int64]int, len(rows))
+	used := 0
+	for bucket, selected := range sels {
+		if len(selected) > 0 {
+			used++
+		}
+		for _, row := range selected {
+			owner[row] = bucket
+		}
+	}
+	require.Len(t, owner, len(rows))
+	require.Greater(t, used, 1, "the keys must spread over several buckets")
+	for i := 0; i < len(rows); i += 2 {
+		require.Equal(t, owner[int64(i)], owner[int64(i+1)], "%q and %q", rows[i], rows[i+1])
+	}
+}
+
 func BenchmarkAppendStringHashSelsByKeyLength(b *testing.B) {
 	for _, keyLength := range []int{8, 32, 64, 1024, 64 << 10, 1 << 20} {
 		rows := min(256, max(1, (4<<20)/keyLength))

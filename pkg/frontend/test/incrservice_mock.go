@@ -65,7 +65,7 @@ func (mr *MockAutoIncrementServiceMockRecorder) Create(arg0, arg1, arg2, arg3 in
 }
 
 // CurrentValue mocks base method.
-func (m *MockAutoIncrementService) CurrentValue(arg0 context.Context, arg1 uint64, arg2 string) (uint64, error) {
+func (m *MockAutoIncrementService) CurrentValue(arg0 context.Context, arg1 uint64, arg2 int) (uint64, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "CurrentValue", arg0, arg1, arg2)
 	ret0, _ := ret[0].(uint64)
@@ -108,7 +108,7 @@ func (mr *MockAutoIncrementServiceMockRecorder) DiscardOffsetReset(arg0, arg1, a
 }
 
 // GetLastAllocateTS mocks base method.
-func (m *MockAutoIncrementService) GetLastAllocateTS(arg0 context.Context, arg1 uint64, arg2 uint32, arg3 client.TxnOperator, arg4 string) (timestamp.Timestamp, error) {
+func (m *MockAutoIncrementService) GetLastAllocateTS(arg0 context.Context, arg1 uint64, arg2 uint32, arg3 client.TxnOperator, arg4 int) (timestamp.Timestamp, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetLastAllocateTS", arg0, arg1, arg2, arg3, arg4)
 	ret0, _ := ret[0].(timestamp.Timestamp)
