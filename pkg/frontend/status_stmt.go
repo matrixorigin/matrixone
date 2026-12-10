@@ -328,7 +328,14 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
 		case *tree.Insert:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+			if st.ReportsFirstGeneratedID() {
+				res.lastInsertId = execCtx.proc.GetStatementFirstGeneratedID()
+				if res.lastInsertId != 0 {
+					execCtx.proc.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+			}
 			if res.lastInsertId != 0 {
 				ses.SetLastInsertID(res.lastInsertId)
 			}

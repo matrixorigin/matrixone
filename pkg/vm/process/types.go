@@ -421,14 +421,13 @@ type BaseProcess struct {
 	IncrService      incrservice.AutoIncrementService
 
 	LastInsertID *uint64
-	// StatementLastInsertID is the generated-key value reported by the
-	// current statement's OK packet.  LastInsertID intentionally keeps the
-	// session value so LAST_INSERT_ID() continues to observe the previous
-	// value when an INSERT supplies all auto-increment values explicitly.
+	// StatementLastInsertID retains the existing local last generated value
+	// for statements that may discard generated candidates. LastInsertID
+	// carries the session value across statements that generate no visible ID.
 	StatementLastInsertID *uint64
-	// statementInsertIDMu serializes writes to LastInsertID and
-	// StatementLastInsertID so parallel PRE_INSERT scopes of one statement
-	// leave both fields holding the same value.
+	// statementFirstGeneratedID includes batches materialized on remote CNs.
+	statementFirstGeneratedID atomic.Uint64
+	// statementInsertIDMu serializes candidate updates across parallel scopes.
 	statementInsertIDMu sync.Mutex
 	// AffectedRows carries the number of rows affected by the previous
 	// statement in the same session, used by the ROW_COUNT() builtin.
@@ -698,49 +697,55 @@ func (proc *Process) GetSessionInfo() *SessionInfo {
 	return &proc.Base.SessionInfo
 }
 
-// SetStatementLastInsertID sets the generated-key value of the current
-// statement's OK packet.
-func (proc *Process) SetStatementLastInsertID(num uint64) {
+// ResetStatementInsertIDs starts a statement or retry with no generated IDs.
+func (proc *Process) ResetStatementInsertIDs() {
 	if proc.Base == nil {
 		return
 	}
 	proc.Base.statementInsertIDMu.Lock()
 	defer proc.Base.statementInsertIDMu.Unlock()
 	if proc.Base.StatementLastInsertID != nil {
-		atomic.StoreUint64(proc.Base.StatementLastInsertID, num)
+		atomic.StoreUint64(proc.Base.StatementLastInsertID, 0)
 	}
+	proc.Base.statementFirstGeneratedID.Store(0)
 }
 
-// SetStatementLastInsertIDIfLater publishes a generated value as the
-// statement's insert id and the session-visible LAST_INSERT_ID when it is the
-// largest value published since StatementLastInsertID was reset. Both fields
-// are written under one lock, so parallel scopes of one statement leave them
-// equal. It returns the published statement value.
-func (proc *Process) SetStatementLastInsertIDIfLater(num uint64) uint64 {
-	if proc.Base == nil {
-		return num
+// PublishStatementGeneratedIDs reduces the generated IDs across batches.
+// Independent scopes can finish in any order. Remote terminal messages
+// contribute only their first ID. The existing local last ID remains visible
+// during execution and for statements that can discard generated candidates.
+func (proc *Process) PublishStatementGeneratedIDs(ids incrservice.GeneratedIDs) {
+	if proc.Base == nil || ids == (incrservice.GeneratedIDs{}) {
+		return
 	}
 	proc.Base.statementInsertIDMu.Lock()
 	defer proc.Base.statementInsertIDMu.Unlock()
-	if proc.Base.StatementLastInsertID == nil {
-		if num != 0 && proc.Base.LastInsertID != nil {
-			atomic.StoreUint64(proc.Base.LastInsertID, num)
+	if current := proc.Base.statementFirstGeneratedID.Load(); ids.First != 0 && (current == 0 || ids.First < current) {
+		proc.Base.statementFirstGeneratedID.Store(ids.First)
+	}
+	if ids.Last == 0 {
+		return
+	}
+	if local := proc.Base.StatementLastInsertID; local != nil {
+		if ids.Last <= atomic.LoadUint64(local) {
+			return
 		}
-		return num
+		atomic.StoreUint64(local, ids.Last)
 	}
-	current := atomic.LoadUint64(proc.Base.StatementLastInsertID)
-	if num <= current {
-		return current
-	}
-	atomic.StoreUint64(proc.Base.StatementLastInsertID, num)
 	if proc.Base.LastInsertID != nil {
-		atomic.StoreUint64(proc.Base.LastInsertID, num)
+		atomic.StoreUint64(proc.Base.LastInsertID, ids.Last)
 	}
-	return num
 }
 
-// GetStatementLastInsertID returns the generated-key value of the current
-// statement's OK packet; 0 when the statement generated none.
+func (proc *Process) GetStatementFirstGeneratedID() uint64 {
+	if proc.Base != nil {
+		return proc.Base.statementFirstGeneratedID.Load()
+	}
+	return 0
+}
+
+// GetStatementLastInsertID returns the last generated ID from the local scopes
+// or zero when none generated a visible value.
 func (proc *Process) GetStatementLastInsertID() uint64 {
 	if proc.Base != nil && proc.Base.StatementLastInsertID != nil {
 		return atomic.LoadUint64(proc.Base.StatementLastInsertID)
