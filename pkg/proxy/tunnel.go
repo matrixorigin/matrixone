@@ -471,8 +471,9 @@ func (t *tunnel) trackServerResponse(msg []byte) (optionReply bool, optionStatus
 		return
 	}
 	if status, ok := okPacketStatus(msg); ok {
+		optionReply = s.command == frontend.COM_SET_OPTION
 		t.finishTrackedResponseLocked(status)
-		return
+		return optionReply, status, true
 	}
 	if s.command == frontend.COM_STATISTICS {
 		t.finishTrackedResponseLocked(0)
