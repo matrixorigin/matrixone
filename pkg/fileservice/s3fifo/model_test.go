@@ -220,6 +220,7 @@ func (m *model) replace(key int, size int64) bool {
 		}
 	}
 	o.size = size
+	o.victimChecks = 0
 	m.maintain()
 	return true
 }
@@ -233,6 +234,46 @@ func (m *model) delete(key int) {
 	for _, q := range []*[]*modelObject{&m.window, &m.probation, &m.protected} {
 		*q = without(*q, o)
 	}
+}
+
+func TestModelReplaceRestartsVictimChecks(t *testing.T) {
+	const capacity, size = 4 << 10, 3 << 10
+	const resident, challenger = 1, 2
+	c := newIntCache(capacity, hashInt)
+	m := newModel(capacity)
+
+	// Warm both frequencies on misses, before either key has a queue position.
+	for _, key := range []int{resident, challenger} {
+		for range sketchMaxFrequency {
+			_, _, hit, err := c.Get(key, nil)
+			require.NoError(t, err)
+			require.False(t, hit)
+			m.get(key)
+		}
+	}
+	set := func(key int) {
+		c.Set(key, intValue(key), size)
+		m.set(key, size)
+	}
+	set(resident)
+	for range staleVictimChecks - 1 {
+		set(challenger)
+	}
+	require.True(t, c.Replace(resident, intValue(resident), size))
+	require.True(t, m.replace(resident, size))
+
+	for range staleVictimChecks - 1 {
+		set(challenger)
+	}
+	require.True(t, c.Contains(resident))
+	require.False(t, c.Contains(challenger))
+	require.Contains(t, m.objects, resident)
+	require.NotContains(t, m.objects, challenger)
+	set(challenger)
+	require.False(t, c.Contains(resident))
+	require.True(t, c.Contains(challenger))
+	require.NotContains(t, m.objects, resident)
+	require.Contains(t, m.objects, challenger)
 }
 
 // Used sequentially, the cache keeps the keys, and fills its queues, as the model does: the
