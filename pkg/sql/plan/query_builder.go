@@ -7031,7 +7031,7 @@ func (builder *QueryBuilder) bindWhere(
 	clause *tree.Where,
 	nodeID int32,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
-	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
+	convertedExpr := normalizeSqlAutoIsNullPredicate(builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr))
 	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	if err != nil {
 		return
@@ -7142,6 +7142,9 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 	// The statement matched the MySQL `WHERE <auto_incr> IS NULL` shape.
 	// Unless the session enables the rewrite, plain IS NULL semantics keep
 	// applying, but the statement still must not enter the plan cache.
+	// Optimization can remove the filter and projection under ORDER BY.
+	// Preserve the dependency on the final query step as well.
+	builder.hasUntrackedSessionDependency = true
 	value, resolveErr := builder.compCtx.ResolveVariable(sqlAutoIsNullVariableName, true, false)
 	if resolveErr != nil || !sqlAutoIsNullEnabled(value) {
 		return boundFilters, true, nil
@@ -7156,6 +7159,33 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 		return nil, false, bindErr
 	}
 	return []*plan.Expr{eqExpr}, true, nil
+}
+
+// MySQL folds NOT around a null test before applying sql_auto_is_null.
+func normalizeSqlAutoIsNullPredicate(where tree.Expr) tree.Expr {
+	expr := where
+	negated := false
+	for {
+		switch test := expr.(type) {
+		case *tree.ParenExpr:
+			expr = test.Expr
+		case *tree.NotExpr:
+			negated = !negated
+			expr = test.Expr
+		case *tree.IsNotNullExpr:
+			if negated {
+				return tree.NewIsNullExpr(test.Expr)
+			}
+			return where
+		case *tree.IsNullExpr:
+			if !negated {
+				return test
+			}
+			return where
+		default:
+			return where
+		}
+	}
 }
 
 // sqlAutoIsNullWholeClauseExpr reports whether the already paren-unwrapped
