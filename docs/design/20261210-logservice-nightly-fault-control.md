@@ -1,6 +1,8 @@
 # LogService fault control for isolated nightly runs
 
-Status: design proposed for review; the nightly lane is not ready to enable.
+Status: the PR author reports misuxi approved this design outside GitHub, as
+recorded in [the PR discussion](https://github.com/matrixorigin/matrixone/pull/33846#issuecomment-7577600236).
+GitHub review requirements still apply; the nightly lane is not ready to enable.
 
 Owner: `jiangxinmeng1` owns the MatrixOne implementation and the nightly
 workflow integration. `@LeftHandCold` and `@XuPeng-SH` are the LogService code
@@ -105,9 +107,10 @@ not enable a scheduled nightly job or change release image construction.
   reply loss, heartbeat/replay hits, TN restart reconciliation, final ledger,
   and teardown. These observations were exercised on an isolated remote test
   cluster, but do not establish the scheduled image boundary above.
-- Before approval, the LogService code owners must review this revision and
-  record the design decision on `matrixone#33846`. Before the scheduled lane
-  is enabled, the nightly workflow owner must implement and review the
+- The PR author has recorded misuxi's off-GitHub design approval on
+  `matrixone#33846`. This is an author-reported decision, not a GitHub review
+  by misuxi; repository review requirements still apply. Before the scheduled
+  lane is enabled, the nightly workflow owner must implement and review the
   separate-image and network gates in `mo-nightly-regression#1994`.
 
 The tradeoff is maintaining a test-only build variant and an extra control
