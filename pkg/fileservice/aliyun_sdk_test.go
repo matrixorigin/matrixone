@@ -146,21 +146,21 @@ func TestAliyunPutObjectPhysicalAccounting(t *testing.T) {
 	size := int64(len(data))
 	counter := new(perfcounter.CounterSet)
 	ctx := perfcounter.WithCounterSet(context.Background(), counter)
-	require.NoError(t, sdk.putObject(ctx, "object", bytes.NewReader(data), &size, nil))
+	require.NoError(t, sdk.putObject(ctx, "object", bytes.NewReader(data), &size, nil, 1))
 	require.Equal(t, int64(1), counter.FileService.S3.Put.Load())
 	require.Equal(t, size, counter.FileService.S3WriteSize.Load())
 
 	unknownSize := new(perfcounter.CounterSet)
 	ctx = perfcounter.WithCounterSet(context.Background(), unknownSize)
 	expire := time.Now().Add(time.Hour)
-	require.NoError(t, sdk.putObject(ctx, "unknown", bytes.NewReader(data), nil, &expire))
+	require.NoError(t, sdk.putObject(ctx, "unknown", bytes.NewReader(data), nil, &expire, 1))
 	require.Equal(t, int64(1), unknownSize.FileService.S3.Put.Load())
 	require.Equal(t, size, unknownSize.FileService.S3WriteSize.Load())
 
 	fail = true
 	failed := new(perfcounter.CounterSet)
 	ctx = perfcounter.WithCounterSet(context.Background(), failed)
-	require.Error(t, sdk.putObject(ctx, "object", bytes.NewReader(data), &size, nil))
+	require.Error(t, sdk.putObject(ctx, "object", bytes.NewReader(data), &size, nil, 1))
 	require.Equal(t, int64(1), failed.FileService.S3.Put.Load())
 	require.Zero(t, failed.FileService.S3WriteSize.Load())
 }
