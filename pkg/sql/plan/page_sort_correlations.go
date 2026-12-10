@@ -46,10 +46,11 @@ func pageTableFunctionSource(te tree.TableExpr) *tree.TableFunction {
 }
 
 // tableFunctionOutputNames obtains headings from the same column definitions
-// used by FUNCTION_SCAN binding. No argument binding, data access, plugin
-// execution or speculative evaluation is involved. Unknown/data-dependent
+// used by FUNCTION_SCAN binding. No argument binding, execution or
+// speculative evaluation is involved; catalog-driven schemas use the same
+// source resolution as the actual binder. Unknown/data-dependent
 // contracts aren't negative ownership evidence.
-func tableFunctionOutputNames(tf *tree.TableFunction) []string {
+func (builder *QueryBuilder) tableFunctionOutputNames(tf *tree.TableFunction) []string {
 	if tf == nil || tf.Func == nil {
 		return nil
 	}
@@ -137,6 +138,8 @@ func tableFunctionOutputNames(tf *tree.TableFunction) []string {
 		defs = moChangedTablesColDefs()
 	case "change_watermark":
 		defs = changeWatermarkColDefs()
+	case "table_changes":
+		defs = builder.tableChangesDeclaredColDefs(tf)
 	case "mo_index_stats":
 		defs = indexStatsColDefs()
 	case subscriptionTablesFunctionName:
@@ -195,8 +198,8 @@ func pageOutputNames(source []string) []string {
 
 // FUNCTION_SCAN uses addBinding's positional prefix rename, not the
 // derived-table full-arity rename. The unrenamed suffix is still local.
-func pageTableFunctionAliasNames(tf *tree.TableFunction, aliases tree.IdentifierList) []string {
-	names := tableFunctionOutputNames(tf)
+func (builder *QueryBuilder) pageTableFunctionAliasNames(tf *tree.TableFunction, aliases tree.IdentifierList) []string {
+	names := builder.tableFunctionOutputNames(tf)
 	if len(aliases) > len(names) {
 		return nil
 	}

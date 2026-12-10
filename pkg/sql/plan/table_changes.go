@@ -74,11 +74,8 @@ func (builder *QueryBuilder) buildTableChanges(
 		)
 	}
 
-	objectRef, sourceDef, err := builder.compCtx.Resolve(databaseName, tableName, nil, nil)
+	objectRef, sourceDef, err := builder.resolveTableChangesSource(databaseName, tableName)
 	if err != nil {
-		return 0, err
-	}
-	if err := catalog.ValidateTableChangesSource(objectRef, sourceDef); err != nil {
 		return 0, err
 	}
 	// The function's output schema is synthetic. Cached and prepared plans
@@ -86,26 +83,7 @@ func (builder *QueryBuilder) buildTableChanges(
 	builder.qry.CatalogDependencies = appendPrepareSchemas(
 		builder.qry.CatalogDependencies, prepareSchemaRef(objectRef, sourceDef))
 
-	cols := []*plan.ColDef{
-		varcharChangeColumn(catalog.TableChangesAttrChangeType),
-		varcharChangeColumn(catalog.TableChangesAttrCommitTS),
-		{
-			Name: catalog.TableChangesAttrTableID,
-			Typ:  plan.Type{Id: int32(types.T_uint64)},
-		},
-		{
-			Name: catalog.TableChangesAttrSchemaVersion,
-			Typ:  plan.Type{Id: int32(types.T_uint32)},
-		},
-	}
-	for _, sourceCol := range sourceDef.Cols {
-		if sourceCol.Hidden {
-			continue
-		}
-		col := *sourceCol
-		col.Typ.NotNullable = false
-		cols = append(cols, &col)
-	}
+	cols := tableChangesOutputColDefs(sourceDef)
 
 	node := newChangeFunctionScan(
 		builder,
@@ -129,6 +107,83 @@ func (builder *QueryBuilder) buildTableChanges(
 		node.TableDef.TblFunc.Param = []byte{1}
 	}
 	return builder.appendNode(node, ctx), nil
+}
+
+// resolveTableChangesSource is also used for the pagination heading proof.
+// Use the actual function's explicit source database/table and current catalog
+// (not the lexical CTE's names or the query's inherited historical snapshot).
+// The real bind remains responsible for dependencies and authorization.
+func (builder *QueryBuilder) resolveTableChangesSource(databaseName, tableName string) (*plan.ObjectRef, *plan.TableDef, error) {
+	objectRef, sourceDef, err := builder.compCtx.Resolve(databaseName, tableName, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := catalog.ValidateTableChangesSource(objectRef, sourceDef); err != nil {
+		return nil, nil, err
+	}
+	return objectRef, sourceDef, nil
+}
+
+// tableChangesOutputColDefs is the authoritative synthetic schema used by
+// both FUNCTION_SCAN and the names-only inference. Never mutate catalog cols.
+func tableChangesOutputColDefs(sourceDef *plan.TableDef) []*plan.ColDef {
+	cols := []*plan.ColDef{
+		varcharChangeColumn(catalog.TableChangesAttrChangeType),
+		varcharChangeColumn(catalog.TableChangesAttrCommitTS),
+		{
+			Name: catalog.TableChangesAttrTableID,
+			Typ:  plan.Type{Id: int32(types.T_uint64)},
+		},
+		{
+			Name: catalog.TableChangesAttrSchemaVersion,
+			Typ:  plan.Type{Id: int32(types.T_uint32)},
+		},
+	}
+	for _, sourceCol := range sourceDef.Cols {
+		if sourceCol.Hidden {
+			continue
+		}
+		col := *sourceCol
+		col.Typ.NotNullable = false
+		cols = append(cols, &col)
+	}
+
+	return cols
+}
+
+// tableChangesDeclaredColDefs proves the dynamic heading only for the
+// literal source arguments admitted by the actual binder. There is no
+// data scan, argument evaluation, plan mutation or dependency publication.
+func (builder *QueryBuilder) tableChangesDeclaredColDefs(tbl *tree.TableFunction) []*plan.ColDef {
+	if builder == nil || builder.compCtx == nil || tbl == nil || tbl.Func == nil || len(tbl.Func.Exprs) != 4 {
+		return nil
+	}
+	name := func(expr tree.Expr) (string, bool) {
+		lit, ok := stripNameConstParens(expr).(*tree.NumVal)
+		if !ok || lit.ValType != tree.P_char {
+			return "", false
+		}
+		value := lit.String()
+		return value, strings.TrimSpace(value) != ""
+	}
+	db, ok := name(tbl.Func.Exprs[0])
+	if !ok {
+		return nil
+	}
+	table, ok := name(tbl.Func.Exprs[1])
+	if !ok {
+		return nil
+	}
+	_, def, err := builder.resolveTableChangesSource(db, table)
+	if err != nil {
+		return nil
+	}
+	for _, col := range def.Cols {
+		if col == nil {
+			return nil
+		}
+	}
+	return tableChangesOutputColDefs(def)
 }
 
 func stringLiteral(expr *plan.Expr) (string, bool) {

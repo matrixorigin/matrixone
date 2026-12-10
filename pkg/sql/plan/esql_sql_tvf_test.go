@@ -264,7 +264,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 				require.True(t, ok)
 				tf := pageTableFunctionSource(aliased.Expr)
 				require.NotNil(t, tf)
-				expected = pageTableFunctionAliasNames(tf, aliased.As.Cols)
+				expected = (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, aliased.As.Cols)
 				return len(expected) > 0
 			}))
 			p, err := runOneStmt(mock, t, sql)
@@ -295,7 +295,7 @@ func TestPageTableFunctionHeadingContract(t *testing.T) {
 		sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
 		require.False(t, walkUnmergedStarSources(sc.From.Tables[0], func(leaf tree.TableExpr) bool {
 			tf := pageTableFunctionSource(leaf.(*tree.AliasedTableExpr).Expr)
-			return len(tableFunctionOutputNames(tf)) > 0
+			return len((*QueryBuilder)(nil).tableFunctionOutputNames(tf)) > 0
 		}))
 		stmt.Free()
 	}

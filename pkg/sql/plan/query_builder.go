@@ -6881,7 +6881,7 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 			switch t := leaf.(type) {
 			case *tree.AliasedTableExpr:
 				if tf := pageTableFunctionSource(t.Expr); tf != nil {
-					return pageTableFunctionAliasNames(tf, t.As.Cols)
+					return builder.pageTableFunctionAliasNames(tf, t.As.Cols)
 				}
 				if len(t.As.Cols) > 0 {
 					cols := make([]string, 0, len(t.As.Cols))
@@ -6904,7 +6904,7 @@ func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindConte
 				}
 				return nil
 			case *tree.TableFunction:
-				return tableFunctionOutputNames(t)
+				return builder.tableFunctionOutputNames(t)
 			case *tree.TableName:
 				if scope == nil {
 					return nil
@@ -8134,13 +8134,13 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					}
 				}
 			case *tree.TableFunction:
-				for _, col := range tableFunctionOutputNames(tbl) {
+				for _, col := range builder.tableFunctionOutputNames(tbl) {
 					provided[col] = struct{}{}
 					starNote(col)
 				}
 			case *tree.AliasedTableExpr:
 				if tf := pageTableFunctionSource(tbl.Expr); tf != nil {
-					for _, col := range pageTableFunctionAliasNames(tf, tbl.As.Cols) {
+					for _, col := range builder.pageTableFunctionAliasNames(tf, tbl.As.Cols) {
 						provided[col] = struct{}{}
 						starNote(col)
 					}

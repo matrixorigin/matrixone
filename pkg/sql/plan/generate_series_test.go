@@ -483,9 +483,9 @@ func TestPageTableFunctionAliasNames(t *testing.T) {
 	tf := &tree.TableFunction{Func: &tree.FuncExpr{Func: tree.ResolvableFunctionReference{
 		FunctionReference: tree.NewUnresolvedName(tree.NewCStr("generate_random_int64", 1)),
 	}}}
-	require.Equal(t, []string{"nth", "i64"}, pageTableFunctionAliasNames(tf, nil))
-	require.Equal(t, []string{"first", "i64"}, pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
-	require.Nil(t, pageTableFunctionAliasNames(tf, tree.IdentifierList{"a", "b", "c"}))
+	require.Equal(t, []string{"nth", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, nil))
+	require.Equal(t, []string{"first", "i64"}, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"a", "b", "c"}))
 	tf.Func.Func.FunctionReference = tree.NewUnresolvedName(tree.NewCStr("result_scan", 1))
-	require.Nil(t, pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
+	require.Nil(t, (*QueryBuilder)(nil).pageTableFunctionAliasNames(tf, tree.IdentifierList{"first"}))
 }

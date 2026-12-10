@@ -1538,6 +1538,39 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			}
 		})
 
+		t.Run("table_changes_named_window_ownership", func(t *testing.T) {
+			exec("create table change_rows(id int primary key, value int)")
+			exec("set @before_change=(select watermark from change_watermark() w)")
+			exec("insert into change_rows values(1,7)")
+			exec("set @after_change=(select watermark from change_watermark() w)")
+			const source = "table_changes('r6254_db','change_rows',@before_change,@after_change) g"
+			query(t, "select value from "+source, []string{"value"}, [][]int{{7}})
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), change_rows as (select 99 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, spec := range []string{"partition by b", "order by x.b"} {
+				scalar := "with c as (select 1 as k from " + source + " window w as (" + spec + ")) select max(k) from c"
+				query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+			}
+			const local = "with x as (select 1 as a,2 as value union all select 2,1), y as (select 1 as id,9 as c,7 as value union all select 2,8,6), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.id) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			for _, key := range []string{"value", "g.value"} {
+				query(t, fmt.Sprintf(local, "with c as (select 1 as k from "+source+" window w as (partition by "+key+")) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			}
+		})
+		t.Run("inherited_table_changes_star_ownership", func(t *testing.T) {
+			exec("create table change_star(id int primary key, value int)")
+			exec("set @before_star=(select watermark from change_watermark() w)")
+			exec("insert into change_star values(1,7)")
+			exec("set @after_star=(select watermark from change_watermark() w)")
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), tv as (select %s from table_changes('r6254_db','change_star',@before_star,@after_star) g), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, star := range []string{"*", "g.*"} {
+				for _, spec := range []string{"partition by b", "order by x.b"} {
+					scalar := "with c as (select 1 as k from tv window w as (" + spec + ")) select max(k) from c"
+					query(t, fmt.Sprintf(page, star, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, star, "x.a", scalar), []string{"a"}, [][]int{{2}})
+				}
+			}
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})
