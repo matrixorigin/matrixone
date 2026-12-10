@@ -314,6 +314,56 @@ func TestParallelJSONLineOrderedWork(t *testing.T) {
 	}
 }
 
+func TestJSONLineRangeError(t *testing.T) {
+	readErr := errors.New("response read failed")
+	native := moerr.NewFileNotFoundNoCtx("data.jl")
+	native.SetDetail("source detail")
+	t.Run("native detail", func(t *testing.T) {
+		err := jsonLineRangeError(17, native)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+		require.EqualError(t, err, native.Error()+" (JSONLINE range at byte 17)")
+		require.Equal(t, "source detail", native.Detail())
+		require.Same(t, err, moerr.ConvertGoError(t.Context(), err))
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		code uint16
+	}{
+		{"read error", readErr, moerr.ErrInternal},
+		{"wrapped native", fmt.Errorf("open file: %w", native), moerr.ErrInternal},
+		{"identity failure", fileservice.ErrObjectChanged, moerr.ErrInternal},
+		{"canceled", context.Canceled, moerr.ErrContextCanceled},
+		{"deadline", context.DeadlineExceeded, moerr.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := jsonLineRangeError(17, tc.err)
+			require.ErrorIs(t, err, tc.err)
+			require.EqualError(t, err, "read JSONLINE range at byte 17: "+tc.err.Error())
+			var cause, annotated *moerr.Error
+			if errors.As(tc.err, &cause) {
+				require.ErrorAs(t, err, &annotated)
+				require.Same(t, cause, annotated)
+			}
+			converted := moerr.ConvertGoError(t.Context(), err)
+			require.True(t, moerr.IsMoErrCode(converted, tc.code))
+			require.ErrorContains(t, converted, err.Error())
+			if tc.code == moerr.ErrContextCanceled || tc.code == moerr.ErrDeadlineExceeded {
+				require.ErrorIs(t, converted, tc.err)
+			}
+		})
+	}
+
+	for _, cause := range []error{nil, io.EOF, io.ErrUnexpectedEOF} {
+		err := jsonLineRangeError(17, cause)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF))
+		require.EqualError(t, err, "unexpected end of file JSONLINE range at byte 17")
+		require.False(t, errors.Is(err, io.EOF))
+		require.False(t, errors.Is(err, io.ErrUnexpectedEOF))
+	}
+}
+
 func TestParallelJSONLineTailErrors(t *testing.T) {
 	closeErr := errors.New("response close failed")
 	readErr := errors.New("response read failed")

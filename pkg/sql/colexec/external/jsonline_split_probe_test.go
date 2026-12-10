@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -190,6 +191,7 @@ func TestReadFileOffsetJSONLineProbe(t *testing.T) {
 
 func TestReadFileOffsetJSONLineProbeErrors(t *testing.T) {
 	readErr, closeErr := errors.New("read failed"), errors.New("close failed")
+	similarErr := moerr.NewInternalError(moerr.NoReportContext(), "JSONLINE split probe budget exhausted")
 	for _, tc := range []struct {
 		name                      string
 		readErr, closeErr, expect error
@@ -201,6 +203,7 @@ func TestReadFileOffsetJSONLineProbeErrors(t *testing.T) {
 		{name: "close before requesting the next page", closeErr: closeErr, expect: closeErr, more: true},
 		{name: "open error after closing the previous page", failReadAt: 2, expect: context.Canceled, more: true},
 		{name: "truncated page is an IO error", readErr: io.EOF, expect: io.ErrUnexpectedEOF},
+		{name: "read error with budget sentinel message", readErr: similarErr, expect: similarErr},
 		{name: "cancellation beats read and close", readErr: readErr, closeErr: closeErr, expect: context.Canceled, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
