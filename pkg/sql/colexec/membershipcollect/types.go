@@ -77,7 +77,7 @@ func (c *MembershipCollect) Call(proc *process.Process) (vm.CallResult, error) {
 	if !c.registered {
 		c.registered = true
 		c.Group.Register()
-		keys, err := NewKeyCollector(proc.Mp(), docfilter.AdmissionForService(proc.GetService()))
+		keys, err := NewKeyCollector(docfilter.AdmissionForService(proc.GetService()))
 		if err != nil {
 			if err = c.stop(err); err != nil {
 				return vm.CancelResult, err
@@ -91,6 +91,12 @@ func (c *MembershipCollect) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 	if result.Batch == nil {
 		if !c.stopped {
+			if err = c.keys.Finish(); err != nil {
+				if err = c.stop(err); err != nil {
+					return vm.CancelResult, err
+				}
+				return result, nil
+			}
 			c.Group.Publish(c.keys, nil)
 			c.keys, c.stopped = nil, true
 		}

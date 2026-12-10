@@ -906,7 +906,7 @@ TEST(EvalFilterMembershipTest, PagedBitmapNarrowAndWideSpan) {
         for (uint64_t i = 0; i < nrows; ++i) ids[i] = 1000 + step * static_cast<int64_t>(i);
         std::vector<int64_t> keys = {ids[3], ids[31], ids[32], ids[64], ids[150], ids[199], 5};
         void* pb = nullptr;
-        ASSERT_EQ(mo_pbitmap_create(&pb), MO_CBITMAP_OK);
+        ASSERT_EQ(mo_pbitmap_create(&pb, 0, 0), MO_CBITMAP_OK);
         ASSERT_EQ(mo_pbitmap_add_fixed(pb, keys.data(), keys.size() * 8, 8, keys.size(), nullptr, 0),
                   MO_CBITMAP_OK);
         const mo_membership_t mem{pb, MO_MEMBERSHIP_PBITMAP};

@@ -24,6 +24,8 @@
 #ifndef MO_CBITMAP_H
 #define MO_CBITMAP_H
 
+#include "pbitmap.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -112,59 +114,12 @@ bool mo_cbitmap_serialize_into(void *f, uint8_t *buf, size_t len);
 // Deserialize a buffer produced by mo_cbitmap_serialize; returns NULL on error.
 void *mo_cbitmap_deserialize(const uint8_t *buf, size_t len);
 
-// A paged bitmap: the integer keys added so far, in 2^16-bit pages allocated when a
-// key first falls in them, so no span is needed up front. mo_pbitmap_add_fixed adds
-// the non-NULL keys of a fixed-width column (zero-extended as mo_cbitmap). It returns
-// MO_PBITMAP_SPARSE, keeping the keys added before it, when a new page would make the
-// pages larger than 8 bytes per key added (at least MO_PBITMAP_MIN_BYTES).
-#define MO_PBITMAP_SPARSE 4
-#define MO_PBITMAP_PAGE_BITS 16
-#define MO_PBITMAP_MIN_BYTES (1u << 20)
-int mo_pbitmap_create(void **out);
-void mo_pbitmap_free(void *pb);
-int mo_pbitmap_add_fixed(void *pb, const void *key, size_t len, size_t elemsz,
-                         size_t nitem, const void *nullmap, size_t nullmaplen);
-// mo_pbitmap_add_fixed_from adds rows start..nitem-1 like mo_pbitmap_add_fixed, with at
-// most max_pages pages (0: no limit). It returns MO_PBITMAP_BUDGET, keeping the keys
-// added before it, when a new page would exceed max_pages; mo_pbitmap_next is then the
-// first row not added (nitem when every row was added).
-#define MO_PBITMAP_BUDGET 5
-int mo_pbitmap_add_fixed_from(void *pb, const void *key, size_t len, size_t elemsz,
-                              size_t nitem, const void *nullmap, size_t nullmaplen,
-                              size_t start, uint64_t max_pages);
-size_t mo_pbitmap_next(const void *pb);
-// Number of pages, and the smallest and largest key added (false when none).
-uint64_t mo_pbitmap_pages(const void *pb);
-// Number of non-NULL keys added, duplicates included.
-uint64_t mo_pbitmap_added(const void *pb);
-bool mo_pbitmap_range(const void *pb, uint64_t *min, uint64_t *max);
-// Number of keys set.
-uint64_t mo_pbitmap_count(const void *pb);
-// ORs every page into cbitmap f, whose base must be a multiple of 64 and whose span
-// must hold every key.
+// ORs every key of a finalized paged bitmap into cbitmap f, whose base must be a
+// multiple of 64 and whose span must hold every key.
 int mo_pbitmap_or_into(const void *pb, void *f);
-// Writes the keys in ascending order into out (cap values); returns the number
-// written, or SIZE_MAX when cap is too small or allocation fails.
-size_t mo_pbitmap_keys(const void *pb, uint64_t *out, size_t cap);
-// Adds the keys, a page at a time in ascending order, to exactly one of a CRoaring
-// bitmap and a sorted64 payload of capacity keys; false on failure.
+// Adds the keys of a finalized paged bitmap to exactly one of a CRoaring bitmap and a
+// sorted64 payload of capacity keys; false on failure.
 bool mo_pbitmap_emit(const void *pb, void *croaring, uint64_t *sorted64, size_t capacity);
-// Read-only tests, safe from concurrent readers: one key, and the non-NULL keys of a
-// fixed-width column (result[i] = 1 when present, 0 when absent or NULL).
-bool mo_pbitmap_contains(const void *pb, uint64_t key);
-void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t elemsz,
-                           size_t nitem, const void *nullmap, size_t nullmaplen,
-                           void *result);
-// Calls fn on each key in ascending order until fn returns false.
-void mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
-// [npages u64] then, in ascending page order, [idx u64][2^MO_PBITMAP_PAGE_BITS bits].
-// Size of the serialized pages, and the serialization written into buf of exactly that
-// size (false when len differs or allocation fails).
-size_t mo_pbitmap_serialized_size(const void *pb);
-bool mo_pbitmap_serialize_into(const void *pb, uint8_t *buf, size_t len);
-int mo_pbitmap_deserialize(const void *data, size_t len, void **out);
-// ORs every page of src into dst, allocating the pages dst lacks.
-int mo_pbitmap_merge(void *dst, const void *src);
 
 #ifdef __cplusplus
 }

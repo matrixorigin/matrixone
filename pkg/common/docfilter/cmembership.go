@@ -22,7 +22,7 @@ package docfilter
 #include "../../../cgo/membership.h"
 static void *mo_pbitmap_new(void) {
   void *out = NULL;
-  if (mo_pbitmap_create(&out) != MO_CBITMAP_OK) return NULL;
+  if (mo_pbitmap_create(&out, 0, 0) != MO_PBITMAP_OK) return NULL;
   return out;
 }
 static void *mo_cbitmap_create_keys(uint64_t base, uint64_t nbits) {
@@ -429,17 +429,16 @@ func (f *CSorted64Filter) taggedBytes() ([]byte, error) {
 
 const pagedBitmapPageBytes = int64(1) << (C.MO_PBITMAP_PAGE_BITS - 3)
 
-// croaringPageOverheadBytes is a CRoaring container's bytes besides its keys.
-const croaringPageOverheadBytes = 96
-
-// PagedBitmap collects integer keys in 2^16-bit pages, allocated when a key first
-// falls in them, so the key range is not needed up front. Before each add it reserves,
-// with admission, the most its pages may grow to, and after it keeps only what its pages
-// use, until Free.
+// PagedBitmap collects integer keys without knowing their range (cgo/pbitmap.h): a page
+// of 2^MO_PBITMAP_PAGE_BITS keys holds 16-bit offsets, or a bitmap from
+// MO_PBITMAP_DENSE_KEYS keys, and pages with few keys keep them as 8-byte keys. Each call that allocates
+// reserves, with admission, a budget beyond the memory held, and keeps only what it
+// holds after, until Free.
 type PagedBitmap struct {
 	ptr       unsafe.Pointer
 	admission MemoryAdmission
 	reserved  int64
+	finished  bool // finished, or finalized, since the last Add
 }
 
 // NewPagedBitmap returns an empty paged bitmap.
@@ -469,52 +468,79 @@ func TestVectorInto(f MembershipFilter, v *vector.Vector, buf []uint8) []uint8 {
 	return t.testVectorInto(v, buf[:n], nil)
 }
 
-// pagedBitmapAddStepPages is the page budget of an add's first try; each try that
-// runs out of pages doubles it.
-const pagedBitmapAddStepPages = 8
+// pagedBitmapStepBytes is the budget beyond the memory held of a call's first try.
+const pagedBitmapStepBytes = int64(64 << 10)
 
-// Add adds the non-NULL keys of an integer vector. It reports sparse, keeping the
-// keys added before, when the pages would exceed 8 bytes per key added. Each try
-// reserves, with admission, a page budget, up to the sparse limit.
-func (p *PagedBitmap) Add(v *vector.Vector) (sparse bool, err error) {
-	if !SupportsBitset(*v.GetType()) {
-		return false, moerr.NewInvalidInputNoCtx("paged bitmap: needs integer keys")
-	}
-	data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
-	// The sparse limit bounds the pages by 8 bytes per key added, at least
-	// MO_PBITMAP_MIN_BYTES.
-	bound := max(8*(int64(C.mo_pbitmap_added(p.ptr))+int64(nitem)), int64(C.MO_PBITMAP_MIN_BYTES))
-	step := int64(pagedBitmapAddStepPages) * pagedBitmapPageBytes
-	next := C.size_t(0)
-	for ; ; next = C.mo_pbitmap_next(p.ptr) {
-		budget := min(bound, p.pageBytes()+step)
+// withBudget runs call with a budget beyond the memory held, reserved with admission,
+// until it no longer stops for memory.
+func (p *PagedBitmap) withBudget(call func(budget C.uint64_t) C.int) error {
+	return p.withBudgetStep(pagedBitmapStepBytes, call)
+}
+
+// withBudgetStep is withBudget with a first step of step bytes beyond the memory held;
+// each stop reserves at least what it asked for and doubles the step, so a call that
+// keeps allocating repeats a bounded number of times.
+func (p *PagedBitmap) withBudgetStep(step int64, call func(budget C.uint64_t) C.int) error {
+	need := int64(0)
+	for {
+		budget := max(p.bytes()+step, need)
 		if err := p.reserve(budget - p.reserved); err != nil {
 			p.settle()
-			return false, err
+			return err
 		}
-		status := C.mo_pbitmap_add_fixed_from(p.ptr, data, length, width, nitem, nulls, nullLen,
-			next, C.uint64_t(budget/pagedBitmapPageBytes))
+		status := call(C.uint64_t(budget))
 		p.settle()
 		switch status {
-		case C.MO_CBITMAP_OK:
-			return false, nil
-		case C.MO_PBITMAP_SPARSE:
-			return true, nil
+		case C.MO_PBITMAP_OK:
+			return nil
 		case C.MO_PBITMAP_BUDGET:
-			if budget == bound {
-				return true, nil
-			}
+			need = int64(C.mo_pbitmap_need(p.ptr))
 			step *= 2
 		default:
-			return false, moerr.NewInternalErrorNoCtxf("paged bitmap: add failed with status %d", int(status))
+			return moerr.NewInternalErrorNoCtxf("paged bitmap: failed with status %d", int(status))
 		}
 	}
 }
 
-// StopRow is the first row of the vector of the last Add that it did not add; after a
-// sparse stop the rows from it on are not in the pages.
-func (p *PagedBitmap) StopRow() int {
-	return int(C.mo_pbitmap_next(p.ptr))
+// Add adds the non-NULL keys of an integer vector.
+func (p *PagedBitmap) Add(v *vector.Vector) error {
+	if !SupportsBitset(*v.GetType()) {
+		return moerr.NewInvalidInputNoCtx("paged bitmap: needs integer keys")
+	}
+	data, length, width, nitem, nulls, nullLen := vecFixedArgs(v)
+	next := C.size_t(0)
+	p.finished = false
+	return p.withBudget(func(budget C.uint64_t) C.int {
+		status := C.mo_pbitmap_add_fixed_from(p.ptr, data, length, width, nitem, nulls, nullLen, next, budget)
+		next = C.mo_pbitmap_next(p.ptr)
+		return status
+	})
+}
+
+// Finish readies the keys for a merge; adding after it is allowed.
+func (p *PagedBitmap) Finish() error {
+	return p.finish()
+}
+
+// finish readies the bitmap for a merge, in its collector's own pipeline.
+func (p *PagedBitmap) finish() error {
+	if p.finished {
+		return nil
+	}
+	err := p.withBudget(func(budget C.uint64_t) C.int {
+		return C.mo_pbitmap_finish(p.ptr, budget)
+	})
+	p.finished = err == nil
+	return err
+}
+
+// finalize makes the bitmap readable: it sorts the keys that have no page of their own.
+func (p *PagedBitmap) finalize() error {
+	err := p.withBudget(func(budget C.uint64_t) C.int {
+		return C.mo_pbitmap_finalize(p.ptr, budget)
+	})
+	p.finished = p.finished || err == nil
+	return err
 }
 
 func (p *PagedBitmap) reserve(bytes int64) error {
@@ -541,25 +567,28 @@ func (p *PagedBitmap) unreserve(bytes int64) {
 	p.reserved -= bytes
 }
 
-// pageBytes is the memory of the pages.
-func (p *PagedBitmap) pageBytes() int64 {
-	return int64(C.mo_pbitmap_pages(p.ptr)) * pagedBitmapPageBytes
+// bytes is the C memory held.
+func (p *PagedBitmap) bytes() int64 {
+	return int64(C.mo_pbitmap_bytes(p.ptr))
 }
 
 // settle releases the reservation the pages do not use.
 func (p *PagedBitmap) settle() {
-	p.unreserve(p.reserved - p.pageBytes())
+	p.unreserve(p.reserved - p.bytes())
 }
 
 // Count returns the number of keys.
-func (p *PagedBitmap) Count() uint64 {
+func (p *PagedBitmap) count() uint64 {
 	return uint64(C.mo_pbitmap_count(p.ptr))
 }
 
 // Keys returns the keys in ascending order as a uint64 vector over C memory, reserved
 // with admission, and the function that frees it.
 func (p *PagedBitmap) Keys() (*vector.Vector, func(), error) {
-	n := p.Count()
+	if err := p.finalize(); err != nil {
+		return nil, nil, err
+	}
+	n := p.count()
 	if n == 0 {
 		return vector.NewVec(types.T_uint64.ToType(), nil), func() {}, nil
 	}
@@ -587,15 +616,17 @@ func (p *PagedBitmap) Keys() (*vector.Vector, func(), error) {
 }
 
 // Build returns the exact membership of the keys and their number: a cbitmap when its
-// span bitmap is no larger than a sorted64 array; else the pages themselves when they
-// are no larger than a CRoaring bitmap or a sorted64 array; else the smaller of those,
-// filled from the pages in ascending order. A bitmap without keys returns a nil filter.
+// span bitmap is no larger than a sorted64 array, else the paged bitmap itself. A
+// bitmap without keys returns a nil filter.
 func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (MembershipFilter, uint64, error) {
 	var lo, hi C.uint64_t
 	if !C.mo_pbitmap_range(p.ptr, &lo, &hi) {
 		return nil, 0, nil
 	}
-	count := p.Count()
+	if err := p.finalize(); err != nil {
+		return nil, 0, err
+	}
+	count := p.count()
 	base := uint64(0)
 	if CbitmapUseOffset {
 		base = uint64(lo) &^ 63
@@ -623,75 +654,41 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	rng := integerRange{min: uint64(lo), max: uint64(hi), count: count}
-	roaringBytes, roaringOK := croaringBuildUpperBound(rng)
-	sortedBytes, sortedOK := csorted64BuildUpperBound(count)
-	if !sortedOK {
-		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: membership size overflow")
-	}
-	// A CRoaring bitmap holds about 2 bytes per key (array containers) or a page-sized
-	// bitmap container per dense page; keep the pages when they are no larger.
-	roaringActual := min(int64(count)*2, p.pageBytes()) + int64(C.mo_pbitmap_pages(p.ptr))*croaringPageOverheadBytes
-	if pages := p.pageBytes(); pages <= sortedBytes && pages <= roaringActual {
-		return p.membership(), count, nil
-	}
-	if roaringOK && roaringBytes < sortedBytes {
-		release, err := acquireMemory(admission, roaringBytes)
-		if err != nil {
-			return nil, 0, err
-		}
-		ptr := C.mo_croaring_create()
-		if ptr == nil {
-			if release != nil {
-				release()
-			}
-			return nil, 0, moerr.NewInternalErrorNoCtx("croaring: allocation failed")
-		}
-		filter := newCRoaringFilter(ptr, release)
-		if !C.mo_pbitmap_emit(p.ptr, ptr, nil, 0) {
-			filter.Free()
-			return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: croaring add failed")
-		}
-		C.mo_croaring_run_optimize(ptr)
-		return filter, count, nil
-	}
-	release, err := acquireMemory(admission, sortedBytes)
-	if err != nil {
-		return nil, 0, err
-	}
-	ptr := C.mo_sorted64_create(C.size_t(count))
-	if ptr == nil {
-		if release != nil {
-			release()
-		}
-		return nil, 0, moerr.NewInternalErrorNoCtx("sorted64: allocation failed")
-	}
-	filter := newCSorted64Filter(ptr, release)
-	if !C.mo_pbitmap_emit(p.ptr, nil, ptr, C.size_t(count)) {
-		filter.Free()
-		return nil, 0, moerr.NewInternalErrorNoCtx("paged bitmap: sorted64 add failed")
-	}
-	C.mo_sorted64_finalize(ptr)
-	return filter, count, nil
+	return p.membership(), count, nil
 }
 
-// Merge ORs the pages of other into p, reserving them before it allocates the pages p
-// lacks, and frees other.
-func (p *PagedBitmap) Merge(other *PagedBitmap) error {
-	defer other.Free()
-	if err := p.reserve(other.pageBytes()); err != nil {
-		return err
+// Merge adds the keys of others to p in one pass, reserving what p allocates, and
+// frees others. Each of others is finished first, as its collector does in its own
+// pipeline.
+func (p *PagedBitmap) Merge(others ...*PagedBitmap) error {
+	defer func() {
+		for _, o := range others {
+			o.Free()
+		}
+	}()
+	if len(others) == 0 {
+		return nil
 	}
-	status := C.mo_pbitmap_merge(p.ptr, other.ptr)
-	p.settle()
-	if status != C.MO_CBITMAP_OK {
-		return moerr.NewInternalErrorNoCtxf("paged bitmap: merge failed with status %d", int(status))
+	for _, o := range append(others, p) {
+		if err := o.finish(); err != nil {
+			return err
+		}
 	}
-	return nil
+	srcs := (*[1 << 30]unsafe.Pointer)(C.malloc(C.size_t(len(others)) * C.size_t(unsafe.Sizeof(unsafe.Pointer(nil)))))[:len(others):len(others)]
+	defer C.free(unsafe.Pointer(&srcs[0]))
+	// A merge adds at most what the others hold.
+	step := pagedBitmapStepBytes
+	for i, o := range others {
+		srcs[i] = o.ptr
+		step += o.bytes()
+	}
+	return p.withBudgetStep(step, func(budget C.uint64_t) C.int {
+		return C.mo_pbitmap_merge_all(p.ptr, &srcs[0], C.size_t(len(srcs)), budget)
+	})
 }
 
-// membership hands the pages, and their reservation, to an exact membership; p is
-// then empty.
+// membership hands the finalized bitmap, and its reservation, to an exact membership;
+// p is then empty.
 func (p *PagedBitmap) membership() *CPagedBitmapFilter {
 	admission, reserved := p.admission, p.reserved
 	f := newCPagedBitmapFilter(p.ptr, func() {
@@ -704,7 +701,7 @@ func (p *PagedBitmap) membership() *CPagedBitmapFilter {
 	return f
 }
 
-// Free releases the pages and their reservation.
+// Free releases the bitmap and its reservation.
 func (p *PagedBitmap) Free() {
 	if p == nil || p.ptr == nil {
 		return
@@ -813,18 +810,19 @@ func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
 		return nil, moerr.NewInvalidInputNoCtx("paged bitmap: empty payload")
 	}
 	var ptr unsafe.Pointer
-	if status := C.mo_pbitmap_deserialize(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.MO_CBITMAP_OK {
+	if status := C.mo_pbitmap_deserialize(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.MO_PBITMAP_OK {
 		return nil, moerr.NewInvalidInputNoCtxf("paged bitmap: invalid payload (status %d)", int(status))
 	}
 	return newCPagedBitmapFilter(ptr, nil), nil
 }
 
-// pagedBitmapLoadBytes is the C memory a payload rebuilds: its pages and the page table.
+// pagedBitmapLoadBytes bounds the C memory a payload rebuilds: its pages with their
+// segment size classes and page table, and its flat keys with their bucket index.
 func pagedBitmapLoadBytes(payload []byte) (int64, bool) {
-	if uint64(len(payload)) > uint64(math.MaxInt64/2) {
+	if uint64(len(payload)) > uint64(math.MaxInt64/4) {
 		return 0, false
 	}
-	return int64(len(payload)) * 2, true
+	return int64(len(payload))*4 + 64<<10, true
 }
 
 var _ CFilter = (*CPagedBitmapFilter)(nil)

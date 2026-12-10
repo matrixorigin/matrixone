@@ -348,7 +348,7 @@ func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 	if hashBuild.MembershipGroup != nil {
 		return nil
 	}
-	keys, err := membershipcollect.NewKeyCollector(proc.Mp(), docfilter.AdmissionForService(proc.GetService()))
+	keys, err := membershipcollect.NewKeyCollector(docfilter.AdmissionForService(proc.GetService()))
 	if err != nil {
 		return hashBuild.stopMembershipKeys(err)
 	}

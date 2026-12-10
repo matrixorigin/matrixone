@@ -643,10 +643,13 @@ func BenchmarkPagedBitmap(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if _, err := p.Add(keyvec); err != nil {
+				if err := p.Add(keyvec); err != nil {
 					b.Fatal(err)
 				}
-				b.ReportMetric(float64(p.pageBytes()), "bytes")
+				if err := p.finalize(); err != nil {
+					b.Fatal(err)
+				}
+				b.ReportMetric(float64(p.bytes()), "bytes")
 				p.Free()
 			}
 		})
@@ -672,7 +675,10 @@ func BenchmarkPagedBitmap(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := p.Add(keyvec); err != nil {
+		if err := p.Add(keyvec); err != nil {
+			b.Fatal(err)
+		}
+		if err := p.finalize(); err != nil {
 			b.Fatal(err)
 		}
 		paged := p.membership()

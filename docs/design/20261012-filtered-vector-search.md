@@ -437,14 +437,24 @@ leading rows of the exact answer, and a page can be short (2026-12-09 decision).
 The exact integer set is collected from every input batch of the hash build, before the
 batch is retained, into a paged bitmap. When the join runs on one CN with several build
 pipelines, a `MembershipCollect` at the top of each build pipeline collects instead, in
-parallel, and passes its batches on; the hash build ORs their pages (or joins their keys) once
-its input ends, and fails a required membership, or publishes none for an optional one, when a
-collector failed or did not report. On several CNs each CN's hash build collects what it
-receives, and the set never leaves its CN. Each set is a paged bitmap: 2^16-bit pages allocated when a key first falls in
-them, reserved with memory admission. When the pages would exceed 8 bytes per key added, the
-keys are kept as key vectors instead. At the end the set is a cbitmap when its span bitmap is
-no larger than a sorted key array, else the pages themselves when they are no larger than a
-CRoaring bitmap or a sorted array, else the smaller of those. A left SEMI join that probes only
+parallel, readies its set at the end of its input and passes its batches on; the hash build
+merges the sets once its input ends, and fails a required membership, or publishes none for an
+optional one, when a collector failed or did not report. On several CNs each CN's hash build
+collects what it receives, and the set never leaves its CN. A join that builds a membership is
+never shuffled: it builds its set once, from its whole build side (2026-12-10).
+
+A paged bitmap holds keys in pages of 8192 keys (2026-12-10 decision). A page gets its own
+storage once a hashed count of its keys reaches the entry threshold (16): its keys are then
+16-bit offsets, and a bitmap of the page once they reach the bitmap threshold (512, 1/16 of
+the page: a bitmap is then no larger than the offsets it replaces). Keys of pages below the
+entry threshold stay 8-byte keys. Both thresholds are set when the bitmap is created. Keys are
+added unsorted; the merge first places every key whose page has storage in any set into it,
+gives a page whose keys over all sets reach a threshold its storage without sorting, and only
+then sorts the 8-byte keys left, in buckets on several threads. The set stays within about
+9 bytes per key for any key distribution, every allocation is reserved with memory admission
+before it is made, and the set is never turned into key vectors. At the end the set is a
+cbitmap when its span bitmap is no larger than a sorted key array, else the paged bitmap itself.
+A left SEMI join that probes only
 for key presence (one equality, the same key type on both sides; the PRE membership join) tests
 probe keys against that exact set: the hash build then builds no hash map, and with a required
 membership keeps no build batches either (`HashBuildMembershipProbe` in the hash build's
@@ -583,6 +593,8 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 21 | `pre` and `iterative` with a `nextval` filter return the `force` rows and advance the sequence once per row, on all four indexes. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/sql/plan/vector_pre_replay_test.go` `TestVectorPreVolatileFilterRunsOnce` |
 | 22 | `itopk` at the largest unsigned 64-bit value returns `LIMIT` rows on hnsw, ivfflat (INCLUDE columns) and ivfpq, in the default mode and `pre`; on cagra it is an error (above 1024). | `cases/vector/vector_filtered_search_knobs.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/vectorindex/ivfflat` `TestIvfSearchIncludeModeOversizedRoundLimit`, `TestSortAndLimitExactResultsOversizedLimit`, `TestScanEntriesOversizedLimitKeepsStorageTopK` |
 | 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL`, `GROUP BY` and a window function in the select list (whose values match the `v IS NOT NULL` query), and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
+| 24 | A paged bitmap returns exactly the keys added (count, range, membership, ascending order, serialization) for dense, sparse, clustered, duplicated and NULL keys, at any thresholds; with a byte budget it stops at a row and resumes there, never holding more than the budget; merging collectors' sets gives the set of all their keys, with at most a few reservations per merge. | `cgo/test/test_pbitmap.c`; `cgo/test/test_pbitmap_comb.c` (the design against a sorted reference and a sorted64 build, single and 8 collectors); `pkg/common/docfilter/cbitmap_test.go` `TestPagedBitmap*`; `pkg/sql/colexec/membershipcollect/collect_test.go` |
+| 25 | A join that builds a membership is not shuffled however large its build side; the same join without a membership is. | `pkg/sql/plan/shuffle_test.go` `TestDetermineShuffleForJoinKeepsMembershipBuildWhole` |
 
 ## Decision log
 
@@ -662,6 +674,15 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-09 (#34106 review): a hash build that takes collected membership keys
   (`MembershipGroup`) is the root of a merge scope, which runs single-parallel, so it is never
   duplicated; the operator duplication does not copy the group.
+- 2026-12-10 (#34106): the paged bitmap has 8192-key pages, 16-bit offsets below the bitmap
+  threshold (512) and 8-byte keys below the entry threshold (16), both set at create, instead
+  of 2^16-bit pages that turned into key vectors past 8 bytes per key. A small page costs
+  little for a sparse key and lets clustered keys fill bitmaps; keys are sorted once, in the
+  merge, in buckets on threads (20M-row tables: 10% to 47% faster with sparse or random keys,
+  the same with dense keys). The hash build no longer copies the set into CRoaring or sorted64.
+- 2026-12-10 (#34106): a join that builds a membership is never shuffled. IVF-Flat builds its
+  PRE shape before join ordering, and from about 2M build rows a hash shuffle split the build:
+  the default mode failed to compile and `pre` failed its runtime-filter topology check.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

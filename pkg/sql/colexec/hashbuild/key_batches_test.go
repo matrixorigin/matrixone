@@ -205,9 +205,9 @@ func TestHashBuildMembershipChoosesExactIntegerSet(t *testing.T) {
 		want docfilter.MembershipFilter
 	}{
 		{name: "dense with duplicates", keys: dense, card: 50, want: &docfilter.CbitmapFilter{}},
-		{name: "few wide-range keys", keys: []int64{1, 1 << 40, 1 << 50}, card: 3, want: &docfilter.CSorted64Filter{}},
-		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CRoaringFilter{}},
-		{name: "sparse keys switch from pages", keys: sparse, card: 200, want: &docfilter.CSorted64Filter{}},
+		{name: "few wide-range keys", keys: []int64{1, 1 << 40, 1 << 50}, card: 3, want: &docfilter.CPagedBitmapFilter{}},
+		{name: "clustered keys", keys: spread, card: 1000, want: &docfilter.CPagedBitmapFilter{}},
+		{name: "lone keys", keys: sparse, card: 200, want: &docfilter.CPagedBitmapFilter{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			admission := &countingMembershipAdmission{}
@@ -671,7 +671,7 @@ func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
 			tc2.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 191, Expr: newExpr(0, typ), UseMembershipFilter: true, MustApply: tc.mustApply}
 			require.NoError(t, tc2.arg.Prepare(tc2.proc))
 			publish := func(keys ...int64) {
-				c, err := membershipcollect.NewKeyCollector(tc2.proc.Mp(), nil)
+				c, err := membershipcollect.NewKeyCollector(nil)
 				require.NoError(t, err)
 				v := testutil.MakeInt64Vector(keys, nil, tc2.proc.Mp())
 				defer v.Free(tc2.proc.Mp())
