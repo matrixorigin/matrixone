@@ -86,6 +86,9 @@ type persistedDDLReplay struct {
 	// short CHAR / VARCHAR columns are stored as the current session's
 	// map_short_char_type says, whatever stores the source's.
 	declaresAnew bool
+	// Only an internal CREATE that replaces an existing table can retain a
+	// tail-only AUTO_INCREMENT column from its already validated definition.
+	allowedAutoIncrementTails map[string]struct{}
 }
 
 type replayedColumnExpressions struct {
@@ -434,11 +437,32 @@ func WithAlterTableDDLReplay(ctx context.Context, database string, original, tar
 	if err := validateAlterColumnCount(ctx, original, target); err != nil {
 		return nil, err
 	}
-	ctx = WithPersistedDDLReplay(ctx, original, target)
+	ctx = withReplacementDDLReplay(ctx, original, target)
 	if count := userColumnCount(target.Cols, util.TableIsClusterTable(target.TableType)); count > TableColumnCountLimit {
 		ctx = defines.WithAlterCopyColumnLimit(ctx, database, target.Name, count)
 	}
 	return ctx, nil
+}
+
+// WithTruncateDDLReplay preserves the definition of the existing table that
+// TRUNCATE reconstructs.
+func WithTruncateDDLReplay(ctx context.Context, tableName string, table *planpb.TableDef) context.Context {
+	if table == nil || table.Name == tableName {
+		return withReplacementDDLReplay(ctx, table, table)
+	}
+	// SHOW CREATE emits a temporary table's logical alias, not its
+	// catalog relation name. Scope replay to the executed CREATE spelling.
+	target := *table
+	target.Name = tableName
+	return withReplacementDDLReplay(ctx, table, &target)
+}
+
+func withReplacementDDLReplay(ctx context.Context, original, target *planpb.TableDef) context.Context {
+	ctx = WithPersistedDDLReplay(ctx, original, target)
+	if original != nil && target != nil {
+		ddlReplayForTable(ctx, target.Name).allowedAutoIncrementTails = autoIncrementTailColumns(target)
+	}
+	return ctx
 }
 
 func ddlReplayForTable(ctx context.Context, tableName string) *persistedDDLReplay {

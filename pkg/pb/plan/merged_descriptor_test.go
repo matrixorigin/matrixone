@@ -42,14 +42,23 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	file := decodePlanDescriptor(t, proto.FileDescriptor("plan.proto"))
 	for _, message := range file.GetMessageType() {
 		if message.GetName() == "Node" {
-			require.Contains(t, message.GetReservedName(), "query_publication_output")
-			reservedOutputNumber := false
-			for _, fieldRange := range message.GetReservedRange() {
-				if fieldRange.GetStart() <= 99 && 99 < fieldRange.GetEnd() {
-					reservedOutputNumber = true
+			for _, field := range []struct {
+				name   string
+				number int32
+			}{
+				{"adaptive_top_fallback_on_empty", 92},
+				{"query_publication_output", 99},
+			} {
+				require.Contains(t, message.GetReservedName(), field.name)
+				reserved := false
+				for _, span := range message.GetReservedRange() {
+					if span.GetStart() <= field.number && field.number < span.GetEnd() {
+						reserved = true
+						break
+					}
 				}
+				require.True(t, reserved, "Node must reserve former %s tag %d", field.name, field.number)
 			}
-			require.True(t, reservedOutputNumber, "Node must reserve former query publication output tag 99")
 		}
 		if message.GetName() == "Expr" || message.GetName() == "FoldVal" {
 			for _, field := range message.GetField() {

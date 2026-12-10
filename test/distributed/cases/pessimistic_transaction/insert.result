@@ -143,11 +143,11 @@ select * from t1;
 drop table if exists t1;
 create table t1(a int, b int, primary key(a));
 insert into t1 values(null, 1);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table if exists t1;
 create table t1(a int, b int, primary key(a, b));
 insert into t1 values(null, 1);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table if exists t1;
 create table t1(a int, b varchar(20), primary key(a, b));
 insert into t1 values(1, '2');
@@ -417,7 +417,7 @@ select count(*) from t;
 ➤ count(*)[-5,64,0]  𝄀
 200000
 insert into t select null;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table t;
 create table t(a int,b int);
 [unknown result because it is related to issue#5790]

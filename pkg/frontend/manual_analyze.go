@@ -270,7 +270,9 @@ func buildAnalyzeAuthorizationProbe(
 	ctx.WriteIdentifier(tree.Identifier(databaseName))
 	ctx.WriteByte('.')
 	ctx.WriteIdentifier(tree.Identifier(tableName))
-	ctx.WriteString(" where false")
+	// Keep the SELECT privilege check and column bindings, but eliminate the
+	// physical scan. A constant-false filter alone can still open table readers.
+	ctx.WriteString(" limit 0")
 	return ctx.String()
 }
 

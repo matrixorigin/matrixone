@@ -107,6 +107,15 @@ func WithChunkedColumnPolicy(policy objectio.ChunkedColumnPolicy) SinkerOption {
 	}
 }
 
+// WithDictColumns has the object writers created by this Sinker write table
+// data columns dictionary-coded where their values allow it (see
+// BlockWriter.SetDictColumns). A FileSinker without the setter writes plain.
+func WithDictColumns() SinkerOption {
+	return func(sinker *Sinker) {
+		sinker.config.dictColumns = true
+	}
+}
+
 // WithBeforePersist installs a hook that runs after the active object name is
 // known and immediately before Sync can make the object durable. Callers can
 // use it to establish restart-safe ownership before a commit-ambiguous write.
@@ -146,10 +155,15 @@ type FSinkerImpl struct {
 	schemaVersion       uint32
 	hiddenSelection     objectio.HiddenColumnSelection
 	chunkedColumnPolicy objectio.ChunkedColumnPolicy
+	dictColumns         bool
 }
 
 func (s *FSinkerImpl) SetChunkedColumnPolicy(policy objectio.ChunkedColumnPolicy) {
 	s.chunkedColumnPolicy = policy
+}
+
+func (s *FSinkerImpl) SetDictColumns() {
+	s.dictColumns = true
 }
 
 func (s *FSinkerImpl) Sink(ctx context.Context, b *batch.Batch) error {
@@ -176,6 +190,9 @@ func (s *FSinkerImpl) Sink(ctx context.Context, b *batch.Batch) error {
 			)
 		}
 		s.writer.SetChunkedColumnPolicy(s.chunkedColumnPolicy)
+		if s.dictColumns {
+			s.writer.SetDictColumns()
+		}
 	}
 
 	_, err := s.writer.WriteBatch(b)
@@ -362,6 +379,16 @@ func NewSinker(
 			return fileSinker
 		}
 	}
+	if sinker.config.dictColumns {
+		factory := sinker.fSinker.factory
+		sinker.fSinker.factory = func(mp *mpool.MPool, fs fileservice.FileService) FileSinker {
+			fileSinker := factory(mp, fs)
+			if setter, ok := fileSinker.(interface{ SetDictColumns() }); ok {
+				setter.SetDictColumns()
+			}
+			return fileSinker
+		}
+	}
 
 	sinker.fillDefaults()
 	return sinker
@@ -415,6 +442,7 @@ type Sinker struct {
 		tailSizeCap         int
 		boundedRuns         bool
 		chunkedColumnPolicy objectio.ChunkedColumnPolicy
+		dictColumns         bool
 		// capacityHook gates each object right before it persists; nil
 		// in every caller without an engine capacity ledger.
 		capacityHook UncommittedCapacityHook

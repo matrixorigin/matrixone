@@ -508,6 +508,7 @@ type QueryBuilder struct {
 	// SELECT window expressions. Internal ROW_NUMBER windows used by correlated
 	// LIMIT and DML deduplication must stay on their dedicated paths.
 	userWindowNodes          map[int32]struct{}
+	literalZeroValueWindows  map[*plan.Expr]struct{}
 	internalTopNWindows      map[int32]struct{}
 	partitionTopNWindowNodes map[int32]struct{}
 	// distinctKeyLocalPreAggs marks the first (group keys, DISTINCT key)

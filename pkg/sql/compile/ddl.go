@@ -4458,7 +4458,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 		// TRUNCATE replaces the physical table, so replay its bound expressions.
 		originalCtx := c.proc.Ctx
-		c.proc.Ctx = plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		c.proc.Ctx = plan2.WithTruncateDDLReplay(originalCtx, table, tableDef)
 		defer func() { c.proc.Ctx = originalCtx }()
 		if len(columnOrigins) != 0 {
 			c.proc.Ctx = api.WithCopyColumnOrigins(c.proc.Ctx, db, table, plan2.SnapshotTableID(tableDef), columnOrigins)
