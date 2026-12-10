@@ -39,10 +39,12 @@ type windowDistinctEntry struct {
 	member      int
 }
 
-// slidingDistinct belongs to one aggregate expression and one sorted
-// partition. The table owns its keys. Numeric aggregates also link duplicate
-// rows in frame order, using logical row numbers modulo the ring capacity.
+// slidingDistinct binds the key encoder to one aggregate input and tracks
+// the current sorted partition. The table owns its keys. Numeric aggregates
+// also link duplicate rows in frame order modulo the ring capacity.
 type slidingDistinct struct {
+	appendKey func(dst, raw []byte) []byte
+
 	seed     maphash.Seed
 	table    []windowDistinctEntry
 	count    int
@@ -55,6 +57,22 @@ type slidingDistinct struct {
 	value   *vector.Vector
 }
 
+func bindSlidingDistinctKey(typ types.Type) func(dst, raw []byte) []byte {
+	if typ.Oid == types.T_float32 {
+		codec := keycodec.NewFloat32Codec(typ.Scale)
+		return func(dst, raw []byte) []byte {
+			if len(raw) != types.T_float32.TypeLen() {
+				return append(dst, raw...)
+			}
+			key := codec.CanonicalBytes(types.DecodeFixed[float32](raw))
+			return append(dst, key[:]...)
+		}
+	}
+	return func(dst, raw []byte) []byte {
+		return keycodec.AppendCanonicalValue(dst, typ, raw)
+	}
+}
+
 func (s *slidingDistinct) free(proc *process.Process, a *colexec.AnalyticAllocation) {
 	size := s.keyBytes + colexec.AnalyticSliceBytes(s.scratch) +
 		colexec.AnalyticSliceBytes(s.table) + colexec.AnalyticSliceBytes(s.next) +
@@ -62,6 +80,13 @@ func (s *slidingDistinct) free(proc *process.Process, a *colexec.AnalyticAllocat
 	a.FreeVector(proc, s.value)
 	*s = slidingDistinct{}
 	a.ReleaseMetadata(size)
+}
+
+func (s *slidingDistinct) resetFrame(proc *process.Process, a *colexec.AnalyticAllocation) {
+	appendKey := s.appendKey
+	s.free(proc, a)
+	s.appendKey = appendKey
+	s.seed = maphash.MakeSeed()
 }
 
 func (ctr *container) freeSlidingDistinct(proc *process.Process) {
@@ -123,7 +148,7 @@ func (s *slidingDistinct) changeRow(proc *process.Process, a *colexec.AnalyticAl
 	if err != nil {
 		return err
 	}
-	key := keycodec.AppendCanonicalValue(s.scratch[:0], typ, raw)
+	key := s.appendKey(s.scratch[:0], raw)
 	if len(key) != size {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -292,12 +317,15 @@ func (ctr *container) processSlidingDistinctRange(idx int, ap *Window, proc *pro
 	if err != nil {
 		return nil, err
 	}
+	vec := ctr.aggVecs[idx].Vec[0]
 	if ctr.runningDistinct == nil {
-		ctr.runningDistinct = &slidingDistinct{seed: maphash.MakeSeed()}
+		ctr.runningDistinct = &slidingDistinct{
+			appendKey: bindSlidingDistinctKey(*vec.GetType()),
+			seed:      maphash.MakeSeed(),
+		}
 	}
 	s := ctr.runningDistinct
 	numeric := ap.Aggs[idx].GetAggID() != aggexec.AggIdOfCountColumn
-	vec := ctr.aggVecs[idx].Vec[0]
 	n := ctr.bat.RowCount()
 	start := 0
 	if len(ctr.ps) > 0 {
@@ -309,8 +337,7 @@ func (ctr *container) processSlidingDistinctRange(idx int, ap *Window, proc *pro
 			return nil, err
 		}
 		if row == end {
-			s.free(proc, &ctr.allocation)
-			s.seed = maphash.MakeSeed()
+			s.resetFrame(proc, &ctr.allocation)
 			ctr.runningPartition++
 			start, end = row, partitionEnd(ctr.ps, ctr.runningPartition, n)
 			ctr.runningLeft, ctr.runningRight, ctr.runningPeerEnd = row, row, row
@@ -324,8 +351,7 @@ func (ctr *container) processSlidingDistinctRange(idx int, ap *Window, proc *pro
 			right = max(left, min(right, end))
 			if left < ctr.runningLeft || right < ctr.runningRight {
 				// A non-monotonic contiguous interval cannot use edge deltas.
-				s.free(proc, &ctr.allocation)
-				s.seed = maphash.MakeSeed()
+				s.resetFrame(proc, &ctr.allocation)
 				ctr.runningLeft, ctr.runningRight = left, left
 			}
 			changed := left != ctr.runningLeft || right != ctr.runningRight
