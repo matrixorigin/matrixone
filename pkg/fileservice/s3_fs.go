@@ -536,6 +536,13 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 		return err
 	}
 	key := s.pathToKey(path.File)
+	// Consume the owner's grant before Exists. A delete-and-rewrite after
+	// FileAlreadyExists must not inherit permission to confirm an EOF.
+	_, isAliyun := s.rawStorage.(*AliyunSDK)
+	freshAliyunPut := isAliyun && claimFreshObjectWrite(ctx, path.File)
+	if freshAliyunPut {
+		ctx = context.WithValue(ctx, aliyunFreshKey{}, key)
+	}
 	existsStart := time.Now()
 	exists, err := s.storage.Exists(ctx, key)
 	metric.FSWriteDurationExists.Observe(time.Since(existsStart).Seconds())
@@ -547,7 +554,7 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	}
 
 	stage = "write"
-	bytesWritten, err = s.write(ctx, vector)
+	bytesWritten, err = s.write(ctx, vector, freshAliyunPut)
 	return err
 }
 
@@ -565,7 +572,7 @@ func canReplayWriteEntries(entries []IOEntry) bool {
 	return true
 }
 
-func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, err error) {
+func (s *S3FS) write(ctx context.Context, vector IOVector, freshAliyunPut bool) (bytesWritten int, err error) {
 	ctx, span := trace.Start(ctx, "S3FS.write")
 	defer span.End()
 
@@ -588,8 +595,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		source = s.diskCache.reads.begin(canonicalCachePath(path.File))
 		defer source.release()
 	}
-	_, isAliyun := s.rawStorage.(*AliyunSDK)
-	largeAliyunPut := isAliyun && size != nil && *size >= smallObjectThreshold
+	largeAliyunPut := freshAliyunPut && size != nil && *size >= smallObjectThreshold
 	replayable := (writeDiskCache || largeAliyunPut) && vector.Policy.Any(ReplayDataForDiskCache) &&
 		size != nil && canReplayWriteEntries(vector.Entries)
 	replayDiskCache := writeDiskCache && replayable

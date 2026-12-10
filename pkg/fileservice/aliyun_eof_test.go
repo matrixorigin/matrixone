@@ -115,7 +115,7 @@ func TestAliyunEOFWriteConfirmation(t *testing.T) {
 				}},
 			)
 
-			err := sdk.Write(aliyunEOFContext(t), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+			err := sdk.Write(aliyunEOFOwnedContext(aliyunEOFContext(t)), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
 			require.ErrorIs(t, putReplyErr, io.EOF)
 			if tc.confirmed {
 				require.NoError(t, err)
@@ -237,7 +237,7 @@ func TestAliyunEOFWritePreservesReplyErrorOnCancel(t *testing.T) {
 		}},
 	)
 
-	err := sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+	err := sdk.Write(aliyunEOFOwnedContext(ctx), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.ErrorIs(t, err, io.EOF)
 	require.NotErrorIs(t, err, context.Canceled)
@@ -299,7 +299,7 @@ func TestAliyunEOFWriteRetry(t *testing.T) {
 				})
 			}, steps...)
 
-			err := sdk.Write(aliyunEOFContext(t), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+			err := sdk.Write(aliyunEOFOwnedContext(aliyunEOFContext(t)), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
 			if tc.eofMessage != "" {
 				require.ErrorIs(t, putReplyErr, io.EOF)
 				require.ErrorIs(t, err, putReplyErr)
@@ -388,7 +388,7 @@ func TestAliyunEOFWriteDoesNotConfirmAfterRetry(t *testing.T) {
 		}},
 	)
 
-	err := sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+	err := sdk.Write(aliyunEOFOwnedContext(ctx), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
 	require.True(t, timedOut, "the first PUT did not time out with a live caller")
 	require.NoError(t, ctx.Err())
 	first, second := firstObject.Load(), published.Load()
@@ -410,6 +410,111 @@ func TestAliyunEOFWriteDoesNotConfirmAfterRetry(t *testing.T) {
 	require.ErrorIs(t, lostReply, io.EOF)
 	assert.ErrorIs(t, err, lostReply)
 	assert.Zero(t, confirmationHEADs.Load())
+}
+
+func TestAliyunEOFOnReusedKeyAcrossWrites(t *testing.T) {
+	const key = "prefix/ckp/meta_0-0_42-0.ckp"
+	first := []byte("previous metadata")
+	second := []byte("replacement metadata")
+	size := int64(len(second))
+	var visible aliyunEOFObject
+	var putCount, headCount atomic.Int32
+	var lostReply error
+	sdk := newAliyunEOFFixtureAt(t, key, func(next *http.Transport) http.RoundTripper {
+		return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+			resp, err := next.RoundTrip(r)
+			if r.Method == http.MethodPut {
+				if putCount.Add(1) == 1 && err == nil {
+					_ = resp.Body.Close()
+					return nil, aliyunRetryTimeoutError{}
+				}
+				if errors.Is(err, io.EOF) {
+					lostReply = fmt.Errorf("second write lost its reply: %w", err)
+					return resp, lostReply
+				}
+			}
+			return resp, err
+		})
+	}, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(first, body) {
+			t.Error("first PUT did not supply its metadata")
+		}
+		w.WriteHeader(http.StatusOK)
+	}}, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(second, body) {
+			t.Error("second PUT did not supply its metadata")
+		}
+		visible = aliyunEOFObject{id: r.Header.Get(aliyunEOFWriteIDHeader), size: len(body),
+			crc: strconv.FormatUint(crc64.Checksum(body, aliyunCRCTable), 10)}
+		dropAliyunEOFReply(t, w)
+	}}, aliyunEOFStep{aliyunEOFOptionalHEAD, func(w http.ResponseWriter, _ *http.Request) {
+		headCount.Add(1)
+		visible.setHeaders(w.Header())
+	}})
+
+	ctx := aliyunEOFContext(t)
+	// Unknown length makes the first call a single streaming PUT. The next
+	// buffered Write starts at attempt one on the same key and a live context.
+	err := sdk.Write(ctx, key, bytes.NewReader(first), nil, nil)
+	require.ErrorAs(t, err, new(aliyunRetryTimeoutError))
+	require.NoError(t, ctx.Err())
+	err = sdk.Write(ctx, key, bytes.NewReader(second), &size, nil)
+	require.ErrorIs(t, lostReply, io.EOF)
+	t.Logf("PUTs=%d confirmation HEADs=%d success=%t", putCount.Load(), headCount.Load(), err == nil)
+	assert.ErrorIs(t, err, lostReply)
+	assert.Equal(t, int32(2), putCount.Load())
+	assert.Zero(t, headCount.Load())
+}
+
+func TestAliyunEOFUnownedPreflightPreservesEOF(t *testing.T) {
+	sdk := newAliyunEOFFixture(t, nil, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+		dropAliyunEOFReply(t, w)
+	}})
+	_, err := sdk.Exists(aliyunEOFContext(t), aliyunEOFKey)
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestAliyunEOFFreshNameCannotAuthorizeAnotherWrite(t *testing.T) {
+	data := []byte("replacement")
+	for _, tc := range []struct {
+		name      string
+		file      string
+		collision bool
+	}{
+		{name: "different file", file: "another-object"},
+		{name: "rewrite after existing file", file: "object", collision: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var steps []aliyunEOFStep
+			if tc.collision {
+				steps = append(steps, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}})
+			}
+			steps = append(steps, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+				aliyunEOFNotFound(w)
+			}}, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(aliyunEOFWriteIDHeader) != "" {
+					t.Error("unexpected write ID for a name without ownership")
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || !bytes.Equal(data, body) {
+					t.Error("unexpected PUT body")
+				}
+				dropAliyunEOFReply(t, w)
+			}})
+			sdk := newAliyunEOFFixture(t, nil, steps...)
+			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
+			ctx := WithFreshObjectWrite(aliyunEOFContext(t), tc.file)
+			vector := IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}
+			if tc.collision {
+				require.True(t, moerr.IsMoErrCode(fs.Write(ctx, vector), moerr.ErrFileAlreadyExists))
+			}
+			require.PanicsWithValue(t, "found EOF in Write", func() { _ = fs.Write(ctx, vector) })
+		})
+	}
 }
 
 func TestAliyunEOFSmallLocalSizeError(t *testing.T) {
@@ -451,9 +556,9 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 			source := io.LimitReader(bytes.NewReader(payload), size)
 			if tc.size != nil {
 				// Use the single-PUT path that Write takes for large opaque streams.
-				require.ErrorIs(t, sdk.putObject(ctx, aliyunEOFKey, source, tc.size, nil, 1), io.EOF)
+				require.ErrorIs(t, sdk.putObject(aliyunEOFOwnedContext(ctx), aliyunEOFKey, source, tc.size, nil, 1), io.EOF)
 			} else {
-				require.ErrorIs(t, sdk.Write(ctx, aliyunEOFKey, source, nil, nil), io.EOF)
+				require.ErrorIs(t, sdk.Write(aliyunEOFOwnedContext(ctx), aliyunEOFKey, source, nil, nil), io.EOF)
 			}
 		})
 	}
@@ -475,7 +580,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 			Reader:  io.LimitReader(bytes.NewReader(payload), size),
 			entries: []IOEntry{{Data: payload, Size: size}},
 		}
-		require.ErrorIs(t, sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, source, &size, nil, 1), io.EOF)
+		require.ErrorIs(t, sdk.putObject(aliyunEOFOwnedContext(aliyunEOFContext(t)), aliyunEOFKey, source, &size, nil, 1), io.EOF)
 	})
 
 	t.Run("incomplete source", func(t *testing.T) {
@@ -508,7 +613,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 		}})
 
 		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
-		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil, 1)
+		err := sdk.putObject(aliyunEOFOwnedContext(aliyunEOFContext(t)), aliyunEOFKey, replayable, &size, nil, 1)
 		require.ErrorIs(t, err, io.EOF)
 		require.Zero(t, reads.Load())
 	})
@@ -546,7 +651,7 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 		)
 
 		replayable := &aliyunReplayablePut{Reader: source, entries: []IOEntry{{Data: payload, Size: size}}}
-		err := sdk.putObject(aliyunEOFContext(t), aliyunEOFKey, replayable, &size, nil, 1)
+		err := sdk.putObject(aliyunEOFOwnedContext(aliyunEOFContext(t)), aliyunEOFKey, replayable, &size, nil, 1)
 		require.ErrorIs(t, err, io.EOF)
 	})
 }
@@ -591,7 +696,7 @@ func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
 				}},
 			)
 
-			exists, err := sdk.Exists(t.Context(), aliyunEOFKey)
+			exists, err := sdk.Exists(aliyunEOFOwnedContext(t.Context()), aliyunEOFKey)
 			require.Equal(t, tc.exists, exists)
 			if tc.status == 0 {
 				require.ErrorIs(t, err, io.EOF)
@@ -651,10 +756,10 @@ func TestAliyunEOFSupplementalHEADCredentialFailure(t *testing.T) {
 			ctx := aliyunEOFContext(t)
 			var err error
 			if tc.request == http.MethodPut {
-				err = sdk.Write(ctx, aliyunEOFKey, bytes.NewReader(payload), &size, nil)
+				err = sdk.Write(aliyunEOFOwnedContext(ctx), aliyunEOFKey, bytes.NewReader(payload), &size, nil)
 			} else {
 				var exists bool
-				require.NotPanics(t, func() { exists, err = sdk.Exists(ctx, aliyunEOFKey) })
+				require.NotPanics(t, func() { exists, err = sdk.Exists(aliyunEOFOwnedContext(ctx), aliyunEOFKey) })
 				require.False(t, exists)
 			}
 			require.True(t, refreshFailed, "the supplemental HEAD did not attempt to sign")
@@ -747,8 +852,8 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 
 			// Dynamic S3 services may have no configured name. Pass the full
 			// inline path so both EOF panic stages exercise its parsed file name.
-			fs := &S3FS{keyPrefix: "prefix", storage: sdk}
-			ctx := aliyunEOFContext(t)
+			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
+			ctx := WithFreshObjectWrite(aliyunEOFContext(t), "object")
 			write := func() error {
 				return fs.Write(ctx, IOVector{
 					FilePath: inlinePath,
@@ -788,11 +893,14 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		replayable bool
+		fresh      bool
 	}{
-		{name: "stable opt-in entries confirm", replayable: true},
-		{name: "one-shot opt-in entry remains opaque"},
+		{name: "fresh key with stable entries confirms", replayable: true, fresh: true},
+		{name: "stable entries on reusable key preserve EOF", replayable: true},
+		{name: "one-shot entry on fresh key remains opaque", fresh: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			wantConfirmation := tc.fresh && tc.replayable
 			writeEntries := slices.Clone(entries)
 			if !tc.replayable {
 				writeEntries[0].ReaderForWrite = bytes.NewReader(writeEntries[0].Data)
@@ -815,16 +923,16 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 					object = aliyunEOFObject{
 						id: r.Header.Get(aliyunEOFWriteIDHeader), size: int(n), crc: strconv.FormatUint(gotSum, 10),
 					}
-					if tc.replayable && object.id == "" {
+					if wantConfirmation && object.id == "" {
 						t.Error("the replayable PUT has no write ID")
 					}
-					if !tc.replayable && r.Header.Values(aliyunEOFWriteIDHeader) != nil {
-						t.Error("the one-shot PUT sent a write ID")
+					if !wantConfirmation && r.Header.Values(aliyunEOFWriteIDHeader) != nil {
+						t.Error("the ineligible PUT sent a write ID")
 					}
 					dropAliyunEOFReply(t, w)
 				}},
 			}
-			if tc.replayable {
+			if wantConfirmation {
 				steps = append(steps, aliyunEOFStep{http.MethodHead, func(w http.ResponseWriter, _ *http.Request) {
 					object.setHeaders(w.Header())
 					w.WriteHeader(http.StatusOK)
@@ -839,6 +947,9 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 				storage:    newObjectStorageHTTPTrace(newObjectStorageMetrics(newObjectStorageSemaphore(sdk, 1), "s3")),
 			}
 			ctx := aliyunEOFContext(t)
+			if tc.fresh {
+				ctx = WithFreshObjectWrite(ctx, "object")
+			}
 			write := func() error {
 				return fs.Write(ctx, IOVector{
 					FilePath: "object",
@@ -846,7 +957,7 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 					Policy:   ReplayDataForDiskCache,
 				})
 			}
-			if tc.replayable {
+			if wantConfirmation {
 				require.NoError(t, write())
 			} else {
 				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
@@ -911,6 +1022,15 @@ func newAliyunEOFFixture(
 	steps ...aliyunEOFStep,
 ) *AliyunSDK {
 	t.Helper()
+	return newAliyunEOFFixtureAt(t, aliyunEOFKey, wrapTransport, steps...)
+}
+
+func newAliyunEOFFixtureAt(
+	t *testing.T, key string,
+	wrapTransport func(*http.Transport) http.RoundTripper,
+	steps ...aliyunEOFStep,
+) *AliyunSDK {
+	t.Helper()
 	var mu sync.Mutex
 	var requests []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -923,7 +1043,7 @@ func newAliyunEOFFixture(
 		}
 		i := len(requests)
 		requests = append(requests, request)
-		if r.URL.Path != "/"+aliyunEOFBucket+"/"+aliyunEOFKey ||
+		if r.URL.Path != "/"+aliyunEOFBucket+"/"+key ||
 			i >= len(steps) ||
 			(request != steps[i].request && !(request == http.MethodHead && steps[i].request == aliyunEOFOptionalHEAD)) {
 			t.Errorf("unexpected OSS request %d: %s %s", i+1, r.Method, r.URL)
@@ -969,6 +1089,11 @@ type aliyunEOFRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f aliyunEOFRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+// SDK-only controls enter at the boundary after S3FS has claimed the name.
+func aliyunEOFOwnedContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, aliyunFreshKey{}, aliyunEOFKey)
 }
 
 func aliyunEOFContext(t *testing.T) context.Context {

@@ -238,6 +238,15 @@ func (a *AliyunSDK) Stat(
 	return
 }
 
+type aliyunFreshKey struct{}
+
+// S3FS installs the storage key only for the call that claimed the owner's
+// fresh file name. Upstream Write calls retain their original context.
+func isFreshAliyunKey(ctx context.Context, key string) bool {
+	name, ok := ctx.Value(aliyunFreshKey{}).(string)
+	return ok && name == key
+}
+
 func (a *AliyunSDK) Exists(
 	ctx context.Context,
 	key string,
@@ -255,7 +264,7 @@ func (a *AliyunSDK) Exists(
 		key,
 		isRetryableAliyunNonEOF,
 	)
-	if errors.Is(err, io.EOF) && ctx.Err() == nil {
+	if errors.Is(err, io.EOF) && ctx.Err() == nil && isFreshAliyunKey(ctx, key) {
 		// No PUT has started. Only a definitive existence result supersedes
 		// the original EOF; a failed probe must not change the caller's policy.
 		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
@@ -610,7 +619,7 @@ func (a *AliyunSDK) putObject(
 	var writeID string
 	if sizeHint != nil {
 		opts = append(opts, oss.ContentLength(*sizeHint))
-		if *sizeHint >= 0 {
+		if *sizeHint >= 0 && isFreshAliyunKey(ctx, key) {
 			switch source := r.(type) {
 			case *bytes.Reader:
 				snapshot := *source
@@ -637,7 +646,7 @@ func (a *AliyunSDK) putObject(
 		opts...,
 	)
 	if errors.Is(err, io.EOF) {
-		reason := "ineligible-source"
+		reason := "ineligible-key-or-source"
 		var probeErr error
 		if attempt > 1 {
 			// HEAD can verify this PUT, but an earlier attempt can still publish
