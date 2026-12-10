@@ -37,9 +37,9 @@ null  ¦  3  ¦  null  𝄀
 10  ¦  20  ¦  30  𝄀
 100  ¦  200  ¦  300
 insert into t1(a, b, c) values (1, 2, 3);
-invalid input: the value specified for generated column 'c' in table 't1' is not allowed
+The value specified for generated column 'c' in table 't1' is not allowed.
 update t1 set c = 999 where a = 1;
-invalid input: the value specified for generated column 'c' in table 't1' is not allowed
+The value specified for generated column 'c' in table 't1' is not allowed.
 update t1 set a = 50, b = 60 where a = 10;
 select * from t1 order by a;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
@@ -110,9 +110,9 @@ select * from t7 order by a;
 10  ¦  20  ¦  30  𝄀
 100  ¦  200  ¦  300
 insert into t7(a, b, c) values (1, 2, 3);
-invalid input: the value specified for generated column 'c' in table 't7' is not allowed
+The value specified for generated column 'c' in table 't7' is not allowed.
 update t7 set c = 999 where a = 1;
-invalid input: the value specified for generated column 'c' in table 't7' is not allowed
+The value specified for generated column 'c' in table 't7' is not allowed.
 update t7 set a = 50, b = 60 where a = 10;
 select * from t7 order by a;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
@@ -284,7 +284,7 @@ select * from t25;
 insert into t25 (a, b, c) values (7, 8);
 Column count doesn't match value count at row 1
 insert into t25 (a, b, c) values (9, 10, 99);
-invalid input: the value specified for generated column 'c' in table 't25' is not allowed
+The value specified for generated column 'c' in table 't25' is not allowed.
 create table t26 (a int, b int, c int generated always as (a + b) stored);
 insert into t26 (a, b) values (1, 2);
 select * from t26;
@@ -295,7 +295,7 @@ select * from t26;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
 10  ¦  2  ¦  12
 update t26 set c = 99;
-invalid input: the value specified for generated column 'c' in table 't26' is not allowed
+The value specified for generated column 'c' in table 't26' is not allowed.
 create table t27_fail (a int, b double generated always as (rand()) stored);
 invalid input: expression of generated column cannot refer to a non-deterministic function 'rand'
 create table t28_fail (a int, b varchar(36) generated always as (uuid()) stored);
@@ -307,7 +307,7 @@ select * from t29_dup;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
 1  ¦  2  ¦  3
 insert into t29_dup (a, b) values (1, 3) on duplicate key update c = 99;
-invalid input: the value specified for generated column 'c' in table 't29_dup' is not allowed
+The value specified for generated column 'c' in table 't29_dup' is not allowed.
 insert into t29_dup (a, b) values (1, 4) on duplicate key update c = default, b = values(b);
 select * from t29_dup;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
@@ -325,7 +325,7 @@ select * from t33_load;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  𝄀
 1  ¦  2  ¦  3
 load data inline format='csv', data='3,4,99' into table t33_load fields terminated by ',' (a, b, c);
-invalid input: the value specified for generated column 'c' in table 't33_load' is not allowed
+The value specified for generated column 'c' in table 't33_load' is not allowed.
 create table t34_remap (a int, b int, c int generated always as (a + b) stored);
 insert into t34_remap (a, b) values (1, 2);
 alter table t34_remap add column x int default 0 first;

@@ -1482,7 +1482,7 @@ create table abnormal01 (col1 int default null );
 insert into abnormal01 values (1), (null);
 drop table if exists abnormal02;
 create table test.abnormal02 (col1 int not null) as select col1 from abnormal01;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 drop table abnormal01;
 drop table if exists abnormal03;
 create table abnormal03 (col1 int, col2 bigint);
@@ -2291,7 +2291,7 @@ scalar_result  ¦  v  ¦  YES  𝄀
 union_null  ¦  c  ¦  YES
 create table explicit_guard (v int not null);
 insert into explicit_guard select r.v from l left join r on l.id=r.id;
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 select count(*) from explicit_guard;
 ➤ count(*)[-5,64,0]  𝄀
 0

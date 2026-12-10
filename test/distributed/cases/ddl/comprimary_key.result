@@ -86,9 +86,9 @@ invalid input: column 'e' doesn't exist in table
 create table cpk_table_9(col1 int,col2 varchar(255),col3 timestamp, col4 double,col5 date,primary key(col1, col2,col5));
 insert into cpk_table_9 values (3,'','2019-02-10 00:00:00',78.90,'2001-07-10');
 insert into cpk_table_9 values (4,'beijing','2019-02-10 00:00:00',78.90,NULL);
-constraint violation: Column 'col5' cannot be null
+Column 'col5' cannot be null
 insert into cpk_table_9 values (NULL,NULL,'2019-02-10 00:00:00',78.90,NULL);
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 create table cpk_table_10(col1 tinyint,col2 smallint,col3 int,col4 bigint,col5 tinyint unsigned,col6 smallint unsigned,col7 int unsigned,col8 bigint unsigned,col9 float,col10 double,col11 varchar(255),col12 Date,col13 DateTime,col14 timestamp,col15 bool,col16 decimal(5,2),col17 text,col18 varchar(255),col19 varchar(255),col20 varchar(255),primary key(col3,col11,col12,col3));
 invalid input: duplicate column name 'col3' in primary key
 create table cpk_table_10(col1 int,col2 text,col3 double,primary key(col1,col2));
