@@ -42,7 +42,11 @@ select count(*) from t_none where cat = 6;
 select count(*) from t_none where val = 11;
 
 -- ================= INSERT ALL: every row matches the dominant WHEN; the others match nothing; no ELSE
-delete from t_all; delete from t_few; delete from t_one; delete from t_none; delete from t_else;
+delete from t_all;
+delete from t_few;
+delete from t_one;
+delete from t_none;
+delete from t_else;
 insert all
   when cat >= 0       then into t_all  (id, cat, val, pad) values (id, cat, val, pad)
   when cat > 100      then into t_none (id, cat, val, pad) values (id, cat, val, pad)
@@ -55,7 +59,11 @@ select count(*) > 0 as has_objects, sum(rows_cnt) from metadata_scan('mi_skew.t_
 select count(*) > 0 as has_objects from metadata_scan('mi_skew.t_none', 'id') g;
 
 -- ================= ELSE receives everything: no WHEN ever matches
-delete from t_all; delete from t_few; delete from t_one; delete from t_none; delete from t_else;
+delete from t_all;
+delete from t_few;
+delete from t_one;
+delete from t_none;
+delete from t_else;
 insert first
   when cat < 0  then into t_none (id, cat, val, pad) values (id, cat, val, pad)
   when id = 0   then into t_one  (id, cat, val, pad) values (id, cat, val, pad)
@@ -68,7 +76,11 @@ select count(*) > 0 as has_objects, sum(rows_cnt) from metadata_scan('mi_skew.t_
 select count(*) > 0 as has_objects from metadata_scan('mi_skew.t_none', 'id') g;
 
 -- ================= nothing matches and there is no ELSE: the statement succeeds and writes nothing
-delete from t_all; delete from t_few; delete from t_one; delete from t_none; delete from t_else;
+delete from t_all;
+delete from t_few;
+delete from t_one;
+delete from t_none;
+delete from t_else;
 insert all
   when cat < 0 then into t_all  (id, cat, val, pad) values (id, cat, val, pad)
   when id = 0  then into t_none (id, cat, val, pad) values (id, cat, val, pad)
@@ -101,7 +113,8 @@ select count(*), sum(cat) from t_narrow;
 select count(*) > 0 as has_objects, sum(rows_cnt) from metadata_scan('mi_skew.t_narrow', 'id') g;
 
 -- ================= the same table receives the dominant share from one clause and nothing from another
-delete from t_all; delete from t_narrow;
+delete from t_all;
+delete from t_narrow;
 insert all
   when cat >= 0 then into t_all (id, cat, val, pad) values (id, cat, val, pad)
   when cat < 0  then into t_all (id, cat, val, pad) values (id + 1000000, cat, val, pad)
@@ -132,7 +145,8 @@ select id, k from s_src;
 select * from s_a order by id;
 select * from s_b order by id;
 select count(*) from s_c;
-delete from s_a; delete from s_b;
+delete from s_a;
+delete from s_b;
 insert all
   when k = 3 then into s_a (id, k) values (id, k)
   when k = 4 then into s_b (id, k) values (id, k)

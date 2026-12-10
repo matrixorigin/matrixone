@@ -232,6 +232,32 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 	require.NotContains(t, info.msgs, "stale diagnostic marker")
 }
 
+func TestDoComQueryRejectsMultiStatementWrappers(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	ses, execCtx := newAnalyzeHandlerTestSession(t, ctrl)
+	defer ses.Close()
+	ses.SetCmd(COM_QUERY)
+	ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, CLIENT_MULTI_RESULTS)
+	execCtx.reqCtx = ctx
+
+	first := mock_frontend.NewMockComputationWrapper(ctrl)
+	second := mock_frontend.NewMockComputationWrapper(ctrl)
+	first.EXPECT().Free()
+	second.EXPECT().Free()
+	stubs := gostub.Stub(&GetComputationWrapper, func(
+		*ExecCtx, string, string, engine.Engine, *process.Process, *Session,
+	) ([]ComputationWrapper, error) {
+		return []ComputationWrapper{first, second}, nil
+	})
+	t.Cleanup(stubs.Reset)
+
+	// A wrapper may be produced after SQL rewrite. Check the wrapper boundary
+	// independently of the early decision about staged input.
+	err := doComQuery(ses, execCtx, &UserInput{sql: "select 1"})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError), "%v", err)
+}
+
 func TestDoComQueryStopsAfterStatementError(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
@@ -11659,7 +11685,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			proto.SetCapability(tt.capability)
+			initial := tt.capability
+			if tt.option == 0 {
+				initial &^= CLIENT_MULTI_STATEMENTS
+			}
+			proto.SetCapability(initial)
 			proto.SetSequenceID(0)
 			rawConn.data = nil
 
@@ -11669,9 +11699,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, tt.category, resp.GetCategory())
-			if tt.option == 1 {
-				require.Zero(t, proto.GetCapability()&CLIENT_MULTI_STATEMENTS)
+			want := initial &^ CLIENT_MULTI_STATEMENTS
+			if tt.option == 0 {
+				want |= CLIENT_MULTI_STATEMENTS
 			}
+			require.Equal(t, want, proto.GetCapability())
 			require.NoError(t, proto.SendResponse(context.Background(), resp))
 
 			packets := splitProtocolPackets(t, rawConn.data)

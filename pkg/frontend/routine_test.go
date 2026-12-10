@@ -717,6 +717,28 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 	require.True(t, resp.TempTableStateExported)
 }
 
+func TestMigrateConnectionFromPreservesMultiStatementOption(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	t.Cleanup(ses.Close)
+	protocol := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	protocol.loginMultiStatements = CLIENT_MULTI_STATEMENTS
+	protocol.SetCapability(DefaultCapability &^ CLIENT_MULTI_STATEMENTS)
+	protocol.SetEstablished()
+	rt := &Routine{mc: newMigrateController()}
+	rt.protocol.Store(&holder[MysqlRrWr]{value: protocol})
+	rt.setSession(ses)
+
+	resp := &query.MigrateConnFromResponse{}
+	err := rt.migrateConnectionFrom(resp)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.Nil(t, resp.Principal)
+
+	protocol.SetCapability(DefaultCapability)
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.NotNil(t, resp.Principal)
+}
+
 func TestMigrateConnectionFromRejectsMissingLastInsertIDCapability(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1543,6 +1565,8 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	routine.setSession(oldSession)
 	rm.sessionManager.AddSession(oldSession)
 	protocol := oldSession.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	protocol.loginMultiStatements = CLIENT_MULTI_STATEMENTS
+	protocol.SetCapability(DefaultCapability &^ CLIENT_MULTI_STATEMENTS)
 	oldSession.SetDatabaseName("db1")
 	conn := protocol.GetTcpConnection()
 	rm.setRoutine(conn, protocol.ConnectionID(), routine)
@@ -1562,6 +1586,7 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
 	require.Equal(t, connectionID, newSession.GetConnectionID())
 	require.Equal(t, "db1", newSession.GetDatabaseName(), "COM_RESET_CONNECTION preserves the selected database")
+	require.Zero(t, protocol.GetCapability()&CLIENT_MULTI_STATEMENTS, "wire reset preserves connection options")
 	_, err = newSession.GetUserDefinedVar("must_not_leak")
 	require.ErrorContains(t, err, "does not exist")
 	_, err = newSession.GetPrepareStmt(context.Background(), "must_not_leak")
@@ -1585,6 +1610,12 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	registered = rm.sessionManager.GetAllSessions()
 	require.Len(t, registered, 1, "repeated reset must replace rather than accumulate sessions")
 	require.Same(t, newSession, registered[0])
+
+	oldWireSession := newSession
+	require.NoError(t, routine.resetSessionWithContext(t.Context(), oldSession.GetService(), &query.ResetSessionResponse{}))
+	newSession = routine.getSession()
+	require.NotSame(t, oldWireSession, newSession)
+	require.Equal(t, DefaultCapability, protocol.GetCapability(), "cache reset restores the login option")
 }
 
 func TestRoutineResetSessionFailureRestoresProtocolState(t *testing.T) {
