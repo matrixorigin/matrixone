@@ -201,7 +201,7 @@ func TestConnectorMergeSmallBatchesStopWithLast(t *testing.T) {
 	for _, rows := range [][]int{{1}, {3, 5}, {3, 0}} {
 		t.Run(fmt.Sprint(rows), func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			var inputs []*batch.Batch
+			inputs := make([]*batch.Batch, 0, len(rows))
 			next, total := 0, 0
 			for _, n := range rows {
 				inputs = append(inputs, mergeTestBatch(t, proc, next, n, false))
