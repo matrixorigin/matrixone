@@ -128,7 +128,8 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 			} {
 				exec("set session sql_mode='" + mode.sqlMode + "'")
 				for _, value := range tc.inputs {
-					exec("delete from row_warning")
+					// Reset the rows without the table rewrite used by a full DELETE.
+					exec("delete from row_warning where true")
 					exec(mode.insert + " into row_warning values (1),(" + value + ")")
 					checkIntegerAssignment("Out of range value for "+tc.warning+" at row 2", tc.stored)
 				}
