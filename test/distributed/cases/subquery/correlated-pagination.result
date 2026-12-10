@@ -251,7 +251,9 @@ set @outer_var=1;
 select (select c.value+@outer_var from outer_only_child c where p.seq>0 order by c.seq limit 1) from outer_only_parent p;
 correlated pagination with expressions or input that cannot be safely decorrelated is not yet implemented
 prepare p_outer from 'select p.seq,(select c.value from outer_only_child c where p.seq>? order by c.seq limit ? offset ?) as value from outer_only_parent p order by p.seq';
-set @threshold=0; set @count=0; set @offset=0;
+set @threshold=0;
+set @count=0;
+set @offset=0;
 execute p_outer using @threshold,@count,@offset;
 ➤ seq[4,32,0]  ¦  value[4,32,0]  𝄀
 0  ¦  null  𝄀
