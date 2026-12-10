@@ -908,7 +908,7 @@ func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 	}()
 
 	require.NoError(t, targetDataHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		return cursor.ForEach(func(key []byte, _ []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			ret, err := baseDataHashmap.PopByEncodedKey(key, false)
 			require.NoError(t, err)
 			require.True(t, ret.Exists)

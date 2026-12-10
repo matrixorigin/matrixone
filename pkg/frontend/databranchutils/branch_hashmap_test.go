@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -385,7 +386,7 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 		t.Helper()
 		rows := make(map[string]string)
 		var scan spillScanBuffer
-		require.NoError(t, store.forEachEntry(bucket, &scan, func(key, value []byte) error {
+		require.NoError(t, store.forEachEntry(t.Context(), bucket, &scan, func(key, value []byte) error {
 			rows[string(key)] = string(value)
 			return nil
 		}))
@@ -421,7 +422,7 @@ func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
 
 	require.ErrorIs(t, store.appendEntries(0, rows), os.ErrClosed)
 	var scan spillScanBuffer
-	require.ErrorIs(t, store.forEachEntry(0, &scan, func(_, _ []byte) error {
+	require.ErrorIs(t, store.forEachEntry(t.Context(), 0, &scan, func(_, _ []byte) error {
 		t.Error("read returned a row after a spill write failed")
 		return nil
 	}), os.ErrClosed)
@@ -866,6 +867,76 @@ func testBranchHashmapRekeySpilled(t *testing.T, consume bool) {
 	}
 }
 
+type cancelOnHashmapAllocation struct {
+	malloc.Allocator
+	cancel context.CancelFunc
+}
+
+func (a cancelOnHashmapAllocation) Allocate(size uint64, hints malloc.Hints) ([]byte, malloc.Deallocator, error) {
+	a.cancel()
+	return a.Allocator.Allocate(size, hints)
+}
+
+func TestBranchHashmapMigrateCancelsBeforeRemovedSpillRecord(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// The second live row forces the migration worker to flush and allocate
+	// before it reaches the trailing, deleted spill record.
+	payload := strings.Repeat("x", projectBatchBytes/maxShardCount)
+	keys := buildInt64Vector(t, mp, []int64{1, 1, 1})
+	defer keys.Free(mp)
+	values := buildStringVector(t, mp, []string{payload, payload, "deleted"})
+	defer values.Free(mp)
+
+	const memoryLimit = 4 * mpool.MB
+	allocator := newLimitedAllocator(memoryLimit)
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapShardCount(maxShardCount),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+		WithBranchHashmapSpillBucketCount(1),
+		WithBranchHashmapSpillSegmentMaxBytes(1),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+	require.NoError(t, bh.PutByVectors([]*vector.Vector{keys, values}, []int{0}))
+
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeInt64(1)
+	key := packer.Bytes()
+	source := bh.(*branchHashmap)
+	shard := source.shards[hashKey(key)%uint64(source.shardCount)]
+	shard.lock()
+	_, _, err = shard.spillLocked(1)
+	shard.unlock()
+	require.NoError(t, err)
+	require.NotNil(t, shard.spill)
+
+	packer.EncodeStringType([]byte("deleted"))
+	removed, err := bh.PopByEncodedKeyValue(key, packer.Bytes(), false)
+	require.NoError(t, err)
+	require.Equal(t, 1, removed)
+
+	// An attempted read after cancellation would return EOF instead of the
+	// cancellation error. The first two segments are still readable.
+	segments := shard.spill.buckets[0].segments
+	require.NoError(t, os.Truncate(shard.spill.file.Name(), segments[len(segments)-1].offset))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source.allocator = cancelOnHashmapAllocation{Allocator: allocator, cancel: cancel}
+	target, err := bh.Migrate(ctx, []int{1}, 1)
+	if target != nil {
+		defer func() { require.NoError(t, target.Close()) }()
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, target)
+	available, _ := allocator.Acquire(0)
+	require.EqualValues(t, memoryLimit, available)
+}
+
 func TestBranchHashmapMigrateStopsOnCancellation(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -1068,7 +1139,7 @@ func TestBranchHashmapForEach(t *testing.T) {
 
 	collected := make(map[int64][]string)
 	err = bhIface.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(key []byte, row []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, row []byte) error {
 			tuple, _, err := bhIface.DecodeRow(key)
 			require.NoError(t, err)
 			require.Len(t, tuple, 1)
@@ -1150,7 +1221,7 @@ func TestBranchHashmapForEachShardPop(t *testing.T) {
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
 
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(key []byte, _ []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			keyCopy := append([]byte(nil), key...)
 			res, err := cursor.PopByEncodedKey(keyCopy, true)
 			require.NoError(t, err)
@@ -1191,7 +1262,7 @@ func testBranchHashmapForEachShardParallelPop(t *testing.T, parallelism int) {
 	require.NoError(t, bh.PutByVectors([]*vector.Vector{keyVec, valVec}, []int{0}))
 
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(key []byte, _ []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			keyCopy := append([]byte(nil), key...)
 			res, err := cursor.PopByEncodedKey(keyCopy, true)
 			require.NoError(t, err)
@@ -1336,7 +1407,7 @@ func TestBranchHashmapPopByEncodedKeyValue(t *testing.T) {
 		removedValue string
 	)
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(key []byte, row []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, row []byte) error {
 			if len(row) == 0 || len(keyCopy) > 0 {
 				return nil
 			}
@@ -1664,7 +1735,7 @@ func TestBranchHashmapCursorGetAndPopByEncodedValueDuringIteration(t *testing.T)
 		if popped {
 			return nil
 		}
-		return cursor.ForEach(func(key []byte, row []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, row []byte) error {
 			if popped {
 				return nil
 			}
@@ -1730,7 +1801,7 @@ func TestBranchHashmapPopByEncodedFullValueExact(t *testing.T) {
 		removedValue string
 	)
 	err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(_ []byte, row []byte) error {
+		return cursor.ForEach(t.Context(), func(_ []byte, row []byte) error {
 			if len(row) == 0 || len(valueCopy) > 0 {
 				return nil
 			}
@@ -2312,7 +2383,7 @@ func collectInt64EncodedKeys(t *testing.T, bh BranchHashmap) map[int64][]byte {
 
 	result := make(map[int64][]byte)
 	err := bh.ForEachShardParallel(func(cursor ShardCursor) error {
-		return cursor.ForEach(func(key []byte, _ []byte) error {
+		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
 			tuple, _, err := bh.DecodeRow(key)
 			require.NoError(t, err)
 			require.Len(t, tuple, 1)
@@ -2584,7 +2655,7 @@ func BenchmarkForEachShardParallel(b *testing.B) {
 
 		for i := 0; i < b.N; i++ {
 			err := bh.ForEachShardParallel(func(cursor ShardCursor) error {
-				return cursor.ForEach(func(_ []byte, _ []byte) error {
+				return cursor.ForEach(b.Context(), func(_ []byte, _ []byte) error {
 					return nil
 				})
 			}, 1)
@@ -2601,7 +2672,7 @@ func BenchmarkForEachShardParallel(b *testing.B) {
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
 				err = bh.ForEachShardParallel(func(cursor ShardCursor) error {
-					return cursor.ForEach(func(_ []byte, _ []byte) error {
+					return cursor.ForEach(b.Context(), func(_ []byte, _ []byte) error {
 						return nil
 					})
 				}, -1)

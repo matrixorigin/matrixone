@@ -168,7 +168,7 @@ func (s *branchHashmapVisibleStateStore) drainKeys(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		err := shard.spill.forEachEntry(s.drainBucket, &scan, func(key, _ []byte) error {
+		err := shard.spill.forEachEntry(ctx, s.drainBucket, &scan, func(key, _ []byte) error {
 			if len(keys) == limit {
 				return errVisibleStateDrainFull
 			}
