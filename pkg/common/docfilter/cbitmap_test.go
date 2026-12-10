@@ -362,6 +362,28 @@ func TestPagedBitmapMembership(t *testing.T) {
 	require.Nil(t, TryShare(f))
 }
 
+// A build with a canceled context returns the cancellation, whether or not admission
+// grants the memory to finalize.
+func TestPagedBitmapBuildCanceled(t *testing.T) {
+	for _, grant := range []bool{true, false} {
+		mp := mpool.MustNewZero()
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(v, []int64{1, 1 << 40}, nil, mp))
+		admission := &recordingMemoryAdmission{grant: true}
+		p, err := NewPagedBitmap(admission)
+		require.NoError(t, err)
+		require.NoError(t, p.Add(v))
+		v.Free(mp)
+		admission.grant = grant
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f, _, err := p.Build(ctx, admission)
+		require.Nil(t, f)
+		require.ErrorIs(t, err, context.Canceled, "grant %v", grant)
+		p.Free()
+	}
+}
+
 // The load bound covers what a payload rebuilds, including pages of one offset whose page
 // table entry and smallest segment are larger than their payload.
 func TestPagedBitmapLoadBytesBoundsPayload(t *testing.T) {

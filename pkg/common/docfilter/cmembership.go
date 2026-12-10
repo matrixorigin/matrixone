@@ -591,7 +591,13 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 	if !C.mo_pbitmap_range(p.ptr, &lo, &hi) {
 		return nil, 0, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if err := p.finalize(); err != nil {
+		return nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
 	count := p.count()
@@ -618,9 +624,6 @@ func (p *PagedBitmap) Build(ctx context.Context, admission MemoryAdmission) (Mem
 			return nil, 0, moerr.NewInternalErrorNoCtxf("paged bitmap: or failed with status %d", int(status))
 		}
 		return filter, count, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
 	}
 	return p.membership(), count, nil
 }
