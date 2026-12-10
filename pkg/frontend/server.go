@@ -392,7 +392,15 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 	if err != nil {
 		return fmt.Errorf("temporary table GC cluster details: %w", err)
 	}
-	for _, deleted := range details.DeletedStores {
+	// ClusterDetails preserves the HAKeeper Raft application order. Walk it
+	// backward so a drain can cover earlier Tracked deletions of the same CN instance.
+	type cnInstance struct {
+		id         string
+		generation uint64
+	}
+	drained := make(map[cnInstance]struct{})
+	for i := len(details.DeletedStores) - 1; i >= 0; i-- {
+		deleted := details.DeletedStores[i]
 		if deleted.StoreType != "CN" {
 			continue
 		}
@@ -406,12 +414,16 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 			continue
 		}
 		if deleted.UUID != "" && evidence.Generation != 0 {
+			instance := cnInstance{id: deleted.UUID, generation: evidence.Generation}
 			if evidence.State == logpb.CNSQLSessionDrained {
+				drained[instance] = struct{}{}
 				continue
 			}
-			if evidence.State == logpb.CNSQLSessionTracked && live &&
-				registered.ViewMetadataAdmissionGeneration == evidence.Generation {
-				continue
+			if evidence.State == logpb.CNSQLSessionTracked {
+				if _, covered := drained[instance]; covered ||
+					(live && registered.ViewMetadataAdmissionGeneration == evidence.Generation) {
+					continue
+				}
 			}
 		}
 		return fmt.Errorf("temporary table GC: deleted CN %q lacks complete SQL session evidence", deleted.UUID)
