@@ -1,0 +1,106 @@
+-- @case
+-- @desc: Non-equality scalar aggregates preserve joined outer rows and demand
+-- @label:bvt
+drop database if exists test_correlated_scalar_aggregate_join;
+create database test_correlated_scalar_aggregate_join;
+use test_correlated_scalar_aggregate_join;
+
+create table o (k int);
+create table a (k int);
+create table i (k int, n int, v enum('seven','eight'));
+insert into o values (1),(1),(3),(null);
+insert into a values (1),(1),(3),(null);
+insert into i values (1,1,'seven'),(2,2,'eight'),(3,3,null);
+
+-- Two correlated keys, empty aggregate input and duplicate rows from both inputs.
+select o.k, a.k,
+       (select min(i.v) from i where i.k<o.k and i.n<a.k) as min_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select max(i.v) from i where i.k<o.k and i.n<a.k) as max_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select sum(i.n) from i where i.k<o.k and i.n<a.k) as sum_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select avg(i.n) from i where i.k<o.k and i.n<a.k) as avg_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select count(*) from i where i.k<o.k and i.n<a.k) as row_count
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+-- COUNT of a constant returns zero when no aggregate group exists.
+select o.k, a.k,
+       (select count(1) from i where i.k<o.k and i.n<a.k) as literal_count
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+-- A NULL parameter tuple remains a real domain key and preserves the row.
+select o.k is null as null_outer_key,
+       a.k is null as null_other_key,
+       (select min(i.v) from i where i.k<o.k and i.n<a.k) as min_value
+from o join a on true
+where o.k is null and a.k is null;
+
+-- A null-extended outer binding remains a real outer row for the aggregate.
+insert into o values (4);
+select o.k, a.k,
+       (select count(*) from i where i.k<o.k and i.n<a.k) as row_count
+from o left join a on a.k=o.k
+where o.k=4;
+
+-- A scalar aggregate in WHERE is evaluated before its own predicate can filter rows.
+select o.k, a.k
+from o join a on a.k=o.k
+where o.k<4 and (select count(*) from i where i.k<o.k)>0
+order by o.k, a.k;
+
+-- An identical scalar UNION over an empty aggregate remains one NULL value.
+select count(*)
+from o join a on true
+where o.k=1 and a.k=3 and
+      (select min(i.k) from i where i.k<o.k
+       union
+       select min(i.k) from i where i.k<o.k) is null;
+
+-- The original single-binding path remains covered as a control.
+select o.k,
+       (select min(i.v) from i where i.k<o.k) as min_value
+from o
+where o.k=3
+order by o.k;
+
+-- Unselected correlated aggregate rows do not need a domain result.
+select o.k, a.k,
+       if(a.k=3, (select min(i.v) from i where i.k<o.k) is null, false) as selected_min_is_null
+from o join a on true
+where o.k=1 and (a.k=1 or a.k=3)
+order by a.k;
+
+-- Prepared parameters are evaluated for each execution, not captured in a plan key.
+prepare p from 'select o.k, a.k, (select count(*) from i where i.k<o.k and i.n<?) as row_count from o join a on true where o.k=3 and (a.k=1 or a.k=3) order by a.k';
+set @aggregate_limit=2;
+execute p using @aggregate_limit;
+set @aggregate_limit=3;
+execute p using @aggregate_limit;
+deallocate prepare p;
+
+-- The new aggregate rewrite must not hide cardinality errors from ordinary scalar subqueries.
+select (select i.v from i where i.k<o.k) from o join a on true where o.k=3 and a.k=3;
+
+drop database test_correlated_scalar_aggregate_join;

@@ -913,7 +913,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		if mayDiscardScalarRow {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate with row-discarding pagination")
 		}
-		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx)
+		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, selective, demand)
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
@@ -2499,6 +2499,7 @@ func containsCorrelatedNonEqComparison(expr *plan.Expr) bool {
 // producing the correct result.
 func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	nodeID, subID int32, subCtx *BindContext, preds []*plan.Expr, ctx *BindContext,
+	selective bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
 	// Find the AGG node in the subquery plan
 	aggNode := builder.findAggNodeBelow(subID)
@@ -2573,29 +2574,32 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	// Reuse the outer binding tag as the AGG's group tag so that existing
 	// column references to the outer table remain valid after the AGG.
 	//
-	// Restrictions (avoid known correctness traps):
-	//  1. Exactly one outer binding.  Multiple bindings would force us to
-	//     pick a single tag for the AGG, dropping access to the others.
-	//  2. The single binding must have at least one hidden column (Row_ID).
+	// The direct rewrite needs a binding-local row identity. When that is not
+	// available, use the correlated value domain, which preserves the original
+	// outer relation and rejoins one aggregate result per parameter tuple.
+	// The single-binding fast path needs at least one hidden column (Row_ID).
 	//     Without a unique row identifier in GROUP BY, duplicate outer rows
 	//     would be merged by the AGG, producing wrong results.  Base table
 	//     scans always carry Row_ID; derived tables (FROM (...) sub) do not.
-	if len(ctx.bindings) != 1 {
-		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery referencing multiple outer tables will be supported in future version")
-	}
-	outerBinding := ctx.bindings[0]
 	hasHiddenCol := false
-	for _, hidden := range outerBinding.colIsHidden {
-		if hidden {
-			hasHiddenCol = true
-			break
+	if len(ctx.bindings) == 1 {
+		for _, hidden := range ctx.bindings[0].colIsHidden {
+			if hidden {
+				hasHiddenCol = true
+				break
+			}
 		}
 	}
 	if !hasHiddenCol {
+		if root, expr, handled, err := builder.flattenScalarSubqueryWithNonEqAggDomain(
+			nodeID, subID, innerID, aggNode, subCtx, ctx, joinPreds, selective, demand,
+		); handled || err != nil {
+			return root, expr, err
+		}
 		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery on derived tables will be supported in future version")
+			"non-equality scalar aggregate shape cannot be safely decorrelated")
 	}
+	outerBinding := ctx.bindings[0]
 	outerGroupBy := make([]*plan.Expr, 0, len(outerBinding.cols))
 	for i := range outerBinding.cols {
 		outerGroupBy = append(outerGroupBy, &plan.Expr{
