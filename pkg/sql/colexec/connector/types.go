@@ -17,6 +17,7 @@ package connector
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -28,7 +29,12 @@ var _ vm.Operator = new(Connector)
 type Connector struct {
 	ctr container
 
-	Reg               *process.WaitRegister
+	Reg *process.WaitRegister
+	// MergeSmallBatches makes the connector merge small batches before it
+	// sends them; see mergeSmallBatch. Compile sets it only where every batch
+	// is plain rows: no selection, aggregate state or control marker is merged.
+	MergeSmallBatches bool
+
 	cleanupSpool      *pSpool.PipelineSpool
 	allocationAccount *mpool.AllocationAccount
 	vm.OperatorBase
@@ -36,6 +42,20 @@ type Connector struct {
 
 type container struct {
 	sp *pSpool.PipelineSpool
+	// pending holds merged rows not yet sent. It is allocated from pendingMP
+	// once per execution, reused after every send, and freed by Reset and Free.
+	pending   *batch.Batch
+	pendingMP *mpool.MPool
+	// ended records that the input ended and the last merged rows were sent.
+	ended bool
+}
+
+func (ctr *container) freePending() {
+	if ctr.pending != nil {
+		ctr.pending.Clean(ctr.pendingMP)
+		ctr.pending, ctr.pendingMP = nil, nil
+	}
+	ctr.ended = false
 }
 
 func (connector *Connector) GetOperatorBase() *vm.OperatorBase {
@@ -141,11 +161,15 @@ func (connector *Connector) DrainAllocationAccount(account *mpool.AllocationAcco
 
 func (connector *Connector) Release() {
 	if connector != nil {
+		connector.ctr.freePending()
 		reuse.Free[Connector](connector, nil)
 	}
 }
 
 func (connector *Connector) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	// A successful end has sent the merged rows; after a failure they are
+	// dropped with the rest of the pipeline's output.
+	connector.ctr.freePending()
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
 	terminalErr := terminalSignal.TerminalErr()
 	effective, published := connector.publishTerminalWithLog(proc, terminalSignal)
@@ -217,4 +241,5 @@ func (connector *Connector) CleanupDeferredSpool() {
 }
 
 func (connector *Connector) Free(proc *process.Process, pipelineFailed bool, err error) {
+	connector.ctr.freePending()
 }

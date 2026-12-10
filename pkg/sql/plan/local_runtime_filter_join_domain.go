@@ -28,12 +28,12 @@ import (
 // an unmatched probe row. The build keys exist only after the join's build
 // input is complete, which is what a scan can wait for: the build subtree never
 // depends on its own join's probe side.
-func joinBuildLocalDomains(q *planpb.Query, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
-	if q == nil || q.StmtType != planpb.Query_SELECT || len(q.Steps) != 1 || q.Correlation != nil ||
+func joinBuildLocalDomains(q *planpb.Query, root int32, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
+	if q == nil || q.StmtType != planpb.Query_SELECT || q.Correlation != nil ||
 		len(q.Params) != 0 || len(q.BackgroundQueries) != 0 || len(q.SelectLockReferences) != 0 {
 		return nil
 	}
-	tree := newRuntimeFilterTree(q, q.Steps[0], joinBuildDomainNode)
+	tree := newRuntimeFilterTree(q, runtimeFilterTreeRoot(q, root), joinBuildDomainNode)
 	if tree == nil {
 		return nil
 	}

@@ -9531,6 +9531,13 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 		// so every remote producer scope is independently executable.
 		ss = c.groupShuffleBucketsByCNIfNeeded(ss)
 		rs = c.newMergeScope(ss)
+		// The source stores plain rows only: merge small batches in each
+		// producer pipeline, so all of them do not wait on this one scope.
+		for _, pre := range rs.PreScopes {
+			if conn, ok := pre.RootOp.(*connector.Connector); ok {
+				conn.MergeSmallBatches = true
+			}
+		}
 	} else if c.IsSingleScope(ss) {
 		rs = ss[0]
 	} else {

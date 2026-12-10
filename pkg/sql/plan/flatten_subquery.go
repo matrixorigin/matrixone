@@ -3338,6 +3338,10 @@ func (builder *QueryBuilder) pushdownScalarAggregateKeys(subID int32, preds []*p
 		SpillMem: builder.joinSpillMem,
 	}, ctx)
 	aggNode.Children[0] = joinID
+	if builder.scalarAggregateKeyDomains == nil {
+		builder.scalarAggregateKeyDomains = make(map[int32]struct{})
+	}
+	builder.scalarAggregateKeyDomains[joinID] = struct{}{}
 }
 
 type scalarAggregateKeyPair struct {
