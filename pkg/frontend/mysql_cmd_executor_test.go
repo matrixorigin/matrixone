@@ -6178,36 +6178,31 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 		name       string
 		capability uint32
 		option     uint16
-		header     byte
-		category   int
+		size       int
 	}{
 		{
 			name:       "legacy EOF terminator option on",
 			capability: DefaultCapability &^ CLIENT_DEPRECATE_EOF,
 			option:     0,
-			header:     defines.EOFHeader,
-			category:   EoFResponse,
+			size:       5,
 		},
 		{
 			name:       "legacy EOF terminator option off",
 			capability: DefaultCapability &^ CLIENT_DEPRECATE_EOF,
 			option:     1,
-			header:     defines.EOFHeader,
-			category:   EoFResponse,
+			size:       5,
 		},
 		{
 			name:       "deprecate EOF OK terminator option on",
 			capability: DefaultCapability,
 			option:     0,
-			header:     defines.OKHeader,
-			category:   OkResponse,
+			size:       7,
 		},
 		{
 			name:       "deprecate EOF OK terminator option off",
 			capability: DefaultCapability,
 			option:     1,
-			header:     defines.OKHeader,
-			category:   OkResponse,
+			size:       7,
 		},
 	}
 
@@ -6222,7 +6217,7 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 				data: []byte{byte(tt.option), byte(tt.option >> 8)},
 			})
 			require.NoError(t, err)
-			require.Equal(t, tt.category, resp.GetCategory())
+			require.Equal(t, EoFResponse, resp.GetCategory())
 			if tt.option == 1 {
 				require.Zero(t, proto.GetCapability()&CLIENT_MULTI_STATEMENTS)
 			}
@@ -6230,8 +6225,8 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 
 			packets := splitProtocolPackets(t, rawConn.data)
 			require.Len(t, packets, 1)
-			require.NotEmpty(t, packets[0])
-			require.Equal(t, tt.header, packets[0][0])
+			require.Len(t, packets[0], tt.size)
+			require.Equal(t, byte(defines.EOFHeader), packets[0][0])
 		})
 	}
 }
