@@ -15,9 +15,12 @@ select count(*) n from (select d from t group by d having min(k)>max(k) or count
 with s as (select k,d from t where rand()<2) select a.n as observed,b.n as rejected from (select count(*) n from s) a cross join (select count(*) n from (select d from s group by d having min(k)>max(k)) q) b;
 -- @regex("Filter Cond: [(]t.v > 0[)]", true)
 -- @regex("Filter Cond: [(]max", false)
-explain select d,max(v) m from t group by d having max(v)>0;
-select count(*) n from (select d,max(v) m from t group by d having max(v)>0) q;
-select count(*) n from (select d,min(v) m from t group by d having 0>=min(v)) q;
+explain select d,m from (select d,max(v) m from t group by d having max(v)>0) q order by d;
+select d,m from (select d,max(v) m from t group by d having max(v)>0) q order by d;
+-- @regex("Filter Cond: [(]t.v <= 0[)]", true)
+-- @regex("Filter Cond: [(]min", false)
+explain select d,m from (select d,min(v) m from t group by d having 0>=min(v)) q order by d;
+select d,m from (select d,min(v) m from t group by d having 0>=min(v)) q order by d;
 select d,max(v) m,count(*) n,sum(v) total from t where d=1 group by d having max(v)>0;
 prepare bound from 'select count(*) n from (select d,max(v) m from t group by d having max(v)>?) q';
 set @edge=1;
