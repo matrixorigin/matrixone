@@ -2685,13 +2685,7 @@ func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, of
 	}
 }
 
-// HasTableWrites reports whether the workspace has pending writes to a physical table.
-// Spilled data and tombstone files also have workspace entries. Deletes of
-// uncommitted block rows are covered by the entries that added those blocks.
-func (txn *Transaction) HasTableWrites(tableID uint64) bool {
-	return txn.tableMayHaveWrites(tableID, math.MaxInt)
-}
-
+// Skip optional index costing rather than scan a large write workspace.
 func (txn *Transaction) tableMayHaveWrites(tableID uint64, maxEntries int) bool {
 	txn.Lock()
 	defer txn.Unlock()

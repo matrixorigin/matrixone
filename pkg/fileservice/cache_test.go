@@ -29,8 +29,6 @@ import (
 func Test_readCache(t *testing.T) {
 	ctx := context.Background()
 
-	slowCacheReadThreshold = time.Second
-
 	size := int64(128)
 	m := NewMemCache(fscache.ConstCapacity(size), nil, nil, "")
 	defer m.Close(ctx)
@@ -113,8 +111,6 @@ func (cache *testCache) Close(ctx context.Context) {}
 
 func Test_readCache2(t *testing.T) {
 	ctx := context.Background()
-
-	slowCacheReadThreshold = time.Second
 
 	m := &testCache{}
 	defer m.Close(ctx)

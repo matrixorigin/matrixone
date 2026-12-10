@@ -158,8 +158,6 @@ type IOVectorCache interface {
 	Close(ctx context.Context)
 }
 
-var slowCacheReadThreshold = time.Second * 0
-
 // A read may fill memory from disk. Retire those sources first, then invalidate
 // memory so a decoder already holding their old bytes cannot republish them.
 func invalidateFileCaches(ctx context.Context, paths []string, disk *DiskCache, memory *MemCache, storageErr error) error {
@@ -232,12 +230,6 @@ func readCacheOnly(ctx context.Context, vector *IOVector, memory *MemCache) (err
 func readCacheWith(ctx context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
 	if vector.allDone() {
 		return nil
-	}
-
-	if slowCacheReadThreshold > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, slowCacheReadThreshold, moerr.CauseReadCache)
-		defer cancel()
 	}
 
 	err := read(ctx, vector)

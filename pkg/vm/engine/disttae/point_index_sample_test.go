@@ -93,7 +93,7 @@ func TestIndexPrefixStatsRejectLateAnalyze(t *testing.T) {
 	workspace.readOnly.Store(false)
 	workspace.writes = make([]Entry, 1024)
 	require.Nil(t, lookup(table), "large writer workspaces skip optional costing")
-	require.False(t, workspace.HasTableWrites(table.TblId), "exact callers still examine the whole workspace")
+	require.False(t, workspace.tableMayHaveWrites(table.TblId, len(workspace.writes)), "at the budget, scan for actual writes")
 	workspace.writes = nil
 	workspace.readOnly.Store(true)
 	snapshot = change(20)
