@@ -215,18 +215,21 @@ func TestSlidingDistinctWindowAccountCleanup(t *testing.T) {
 }
 
 func TestSlidingDistinctWindowGrowth(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	proc, budget, account := localRankTestBudget(t, 1<<20)
 	mp := proc.Mp()
-	t.Cleanup(proc.Free)
 	values := []int32{3, 3, 1, 2, 4, 5, 6, 6, 8, 9, 8, 3, 3, 3, 90, 2, 2}
 	in := testutil.MakeInt32Vector(values, nil, mp)
 	t.Cleanup(func() { in.Free(mp) })
 	w := distinctTestWindow(aggexec.AggIdOfSum, "sum", *in.GetType(),
 		rowsDistinctFrame(plan.FrameBound_PRECEDING, 5, plan.FrameBound_CURRENT_ROW, 0))
+	require.NoError(t, w.SetAllocationAccount(account))
 	t.Cleanup(func() { w.Free(proc, false, nil) })
 	out, err := evalDistinctTestWindow(w, proc, in, 0, in.Length())
 	require.NoError(t, err)
-	defer w.ctr.allocation.FreeVector(proc, out)
+	defer func() {
+		w.ctr.allocation.FreeVector(proc, out)
+		require.Zero(t, budget.Used(), "completed window releases its grown metadata")
+	}()
 	for row := range values {
 		members := make(map[int32]struct{})
 		var want int64
