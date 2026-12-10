@@ -1468,6 +1468,28 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			query(t, fmt.Sprintf(local, "with unused as (select 1 as k window w as (order by b)), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{2}})
 		})
 
+		t.Run("table_function_named_window_ownership", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, source := range []string{"generate_series(1,2) g", "generate_random_int64(2,42) g", "generate_random_float64(2,42) g", "json_table('[1,2]', '$[*]' columns(j int path '$')) g"} {
+				for _, spec := range []string{"partition by b", "order by x.b"} {
+					scalar := "with c as (select 1 as k from " + source + " window w as (" + spec + ")) select max(k) from c"
+					query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+				}
+			}
+			const local = "with x as (select 1 as a,2 as result,2 as nth,2 as j union all select 2,1,1,1), y as (select 1 as id,9 as c,7 as result,7 as nth,7 as j union all select 2,8,6,6,6), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.id) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			for _, source := range []struct{ from, key string }{
+				{"generate_series(1,2) g", "result"},
+				{"generate_random_int64(2,42) g", "nth"},
+				{"json_table('[1,2]', '$[*]' columns(j int path '$')) g", "j"},
+			} {
+				for _, key := range []string{source.key, "g." + source.key} {
+					scalar := "with c as (select 1 as k from " + source.from + " window w as (partition by " + key + ")) select max(k) from c"
+					query(t, fmt.Sprintf(local, scalar), []string{"a"}, [][]int{{2}})
+				}
+			}
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})

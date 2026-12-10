@@ -17,8 +17,120 @@ package plan
 import (
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+// pageTableFunctionSource unwraps single-source parentheses/joins. A
+// multi-source join is not one table-function output contract.
+func pageTableFunctionSource(te tree.TableExpr) *tree.TableFunction {
+	for te != nil {
+		switch v := te.(type) {
+		case *tree.TableFunction:
+			return v
+		case *tree.ParenTableExpr:
+			te = v.Expr
+		case *tree.JoinTableExpr:
+			if v.Right != nil {
+				return nil
+			}
+			te = v.Left
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// tableFunctionOutputNames obtains headings from the same column definitions
+// used by FUNCTION_SCAN binding. No argument binding, data access, plugin
+// execution or speculative evaluation is involved. Unknown/data-dependent
+// contracts aren't negative ownership evidence.
+func tableFunctionOutputNames(tf *tree.TableFunction) []string {
+	if tf == nil || tf.Func == nil {
+		return nil
+	}
+	id := tf.Id()
+	// The real binder dispatches registered functions before built-ins.
+	if _, registered := planplugin.TableFunc(id); registered {
+		return nil
+	}
+	var defs []*plan.ColDef
+	switch id {
+	case "generate_series":
+		// Endpoint types specialize the result type, never its heading.
+		defs = generateSeriesColDefs(types.T_int64.ToType())
+	case "generate_random_int64":
+		defs = generateRandomInt64ColDefs()
+	case "generate_random_float64":
+		defs = generateRandomFloat64ColDefs()
+	case "unnest":
+		defs = defaultColDefs
+	case "current_account":
+		defs = currentAccountColDefs()
+	case "mo_current_roles":
+		defs = currentRolesColDefs
+	case "processlist", "mo_sessions":
+		defs = processlistColDefs()
+	case "meta_scan":
+		defs = MetaColDefs
+	case "metadata_scan":
+		defs = MetadataScanColDefs
+	case "table_stats":
+		defs = TableStatsColDefs
+	case "mo_check_constraints":
+		defs = checkConstraintsColDefs
+	case "load_file_chunks":
+		defs = loadFileChunksColDefs
+	case indexFileChunksFuncName:
+		defs = indexFileChunksColDefs
+	case "json_table":
+		if tf.JSONTable == nil {
+			return nil
+		}
+		// The declared leaves (including nested paths) are the binder's
+		// complete output contract. Path/default/type validation remains
+		// exclusively with the real binder.
+		var names []string
+		var appendNames func([]*tree.JSONTableColumn)
+		appendNames = func(columns []*tree.JSONTableColumn) {
+			for _, col := range columns {
+				if col.Kind == "nested" {
+					appendNames(col.Children)
+				} else {
+					names = append(names, strings.ToLower(col.Name))
+				}
+			}
+		}
+		appendNames(tf.JSONTable.Columns)
+		return names
+	default:
+		return nil
+	}
+	names := make([]string, 0, len(defs))
+	for _, col := range defs {
+		if col == nil || col.Hidden {
+			return nil
+		}
+		names = append(names, strings.ToLower(col.Name))
+	}
+	return names
+}
+
+// FUNCTION_SCAN uses addBinding's positional prefix rename, not the
+// derived-table full-arity rename. The unrenamed suffix is still local.
+func pageTableFunctionAliasNames(tf *tree.TableFunction, aliases tree.IdentifierList) []string {
+	names := tableFunctionOutputNames(tf)
+	if len(aliases) > len(names) {
+		return nil
+	}
+	for i, alias := range aliases {
+		names[i] = strings.ToLower(string(alias))
+	}
+	return names
+}
 
 // visitPageScalarFreeNames finds scalar references that are not owned by any
 // intervening SELECT. The caller must still prove ownership in the page's
@@ -196,8 +308,10 @@ func visitPageScalarFreeNames(
 							return false
 						}
 					}
-					for _, col := range tbl.As.Cols {
-						names = append(names, string(col))
+					if pageTableFunctionSource(tbl.Expr) == nil {
+						for _, col := range tbl.As.Cols {
+							names = append(names, string(col))
+						}
 					}
 				case *tree.TableName:
 					if isPlaceholderTableName(string(tbl.SchemaName), string(tbl.ObjectName)) {

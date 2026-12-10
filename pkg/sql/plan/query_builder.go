@@ -8125,7 +8125,19 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						}
 					}
 				}
+			case *tree.TableFunction:
+				for _, col := range tableFunctionOutputNames(tbl) {
+					provided[col] = struct{}{}
+					starNote(col)
+				}
 			case *tree.AliasedTableExpr:
+				if tf := pageTableFunctionSource(tbl.Expr); tf != nil {
+					for _, col := range pageTableFunctionAliasNames(tf, tbl.As.Cols) {
+						provided[col] = struct{}{}
+						starNote(col)
+					}
+					return
+				}
 				switch inner := tbl.Expr.(type) {
 				case *tree.TableName:
 					if inner.SchemaName == "" && resolveRelation(string(inner.ObjectName)) {
