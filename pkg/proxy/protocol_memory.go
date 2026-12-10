@@ -496,7 +496,10 @@ type protocolMemoryServerConn struct {
 	once  sync.Once
 }
 
-var _ cacheReuseServerConn = (*protocolMemoryServerConn)(nil)
+var (
+	_ cacheReuseServerConn = (*protocolMemoryServerConn)(nil)
+	_ cacheReauthStateConn = (*protocolMemoryServerConn)(nil)
+)
 
 func (c *protocolMemoryServerConn) releaseProtocolMemory() {
 	if c == nil {
@@ -536,6 +539,14 @@ func (c *protocolMemoryServerConn) waitCacheReuseReady(ctx context.Context) erro
 
 func (c *protocolMemoryServerConn) rebindTunnel(next *tunnel) bool {
 	return rebindServerConnTunnel(c.ServerConn, next)
+}
+
+func (c *protocolMemoryServerConn) SetCacheReauthenticated(reauthenticated bool) {
+	setServerConnCacheReauthenticated(c.ServerConn, reauthenticated)
+}
+
+func (c *protocolMemoryServerConn) CacheReauthenticated() bool {
+	return serverConnCacheReauthenticated(c.ServerConn)
 }
 
 func acquireProtocolMemoryBefore(

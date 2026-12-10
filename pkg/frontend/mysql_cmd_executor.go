@@ -1235,35 +1235,45 @@ func discardPreparedCursorRetryOutput(execCtx *ExecCtx) error {
 	return abortPreparedCursorAttemptStaging(execCtx)
 }
 
-func doUse(ctx context.Context, ses FeSession, db string) (err error) {
+// normalizeSystemDatabaseName keeps MySQL system DBs case-insensitive even
+// when lower_case_table_names preserves ordinary identifiers.
+func normalizeSystemDatabaseName(db string) string {
+	if lower := strings.ToLower(db); slices.Contains(mysql.CaseInsensitiveDbs, lower) {
+		return lower
+	}
+	return db
+}
+
+func validateDatabaseSelection(ctx context.Context, ses FeSession, db string, txn TxnOperator, bh BackgroundExec) error {
+	dbMeta, err := getPu(ses.GetService()).StorageEngine.Database(ctx, db, txn)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || moerr.IsMoErrCode(err, moerr.ErrBadDB) {
+			return moerr.NewBadDB(ctx, db)
+		}
+		return err
+	}
+	if !dbMeta.IsSubscription(ctx) {
+		return nil
+	}
+	if bh == nil {
+		bh = ses.GetShareTxnBackgroundExec(ctx, false)
+		defer bh.Close()
+	}
+	_, err = checkSubscriptionValid(ctx, ses, db, bh)
+	return err
+}
+
+func doUse(ctx context.Context, ses FeSession, db string) error {
 	defer RecordStatementTxnID(ctx, ses)
 
-	// In order to be compatible with various GUI clients and BI tools, lower case db name if it's a mysql system db
-	if slices.Contains(mysql.CaseInsensitiveDbs, strings.ToLower(db)) {
-		db = strings.ToLower(db)
-	}
-
-	var dbMeta engine.Database
-	txnHandler := ses.GetTxnHandler()
-	txn := txnHandler.GetTxn()
-	//TODO: check meta data
-	if dbMeta, err = getPu(ses.GetService()).StorageEngine.Database(ctx, db, txn); err != nil {
-		//echo client. no such database
-		return moerr.NewBadDB(ctx, db)
-	}
-
-	if dbMeta.IsSubscription(ctx) {
-		bh := ses.GetShareTxnBackgroundExec(ctx, false)
-		defer bh.Close()
-		if _, err = checkSubscriptionValid(ctx, ses, db, bh); err != nil {
-			return
-		}
+	db = normalizeSystemDatabaseName(db)
+	if err := validateDatabaseSelection(ctx, ses, db, ses.GetTxnHandler().GetTxn(), nil); err != nil {
+		return err
 	}
 	oldDB := ses.GetDatabaseName()
 	ses.SetDatabaseName(db)
-
-	ses.Debugf(ctx, "User %s change database from [%s] to [%s]", ses.GetUserName(), oldDB, ses.GetDatabaseName())
-	return
+	ses.Debugf(ctx, "User %s change database from [%s] to [%s]", ses.GetUserName(), oldDB, db)
+	return nil
 }
 
 func handleChangeDB(ses FeSession, execCtx *ExecCtx, db string) error {
@@ -6079,6 +6089,10 @@ func executeStmtWithWorkspace(ses FeSession,
 	execCtx.txnOpt.activeTxnAtStart = ses.GetTxnHandler().InActiveTxn()
 	execCtx.txnOpt.activeTxnAtStartKnown = true
 	switch execCtx.stmt.(type) {
+	case *tree.SetConnectionID:
+		// Proxy assigns the client ID after reauthentication. This changes
+		// only protocol state and must preserve the session's transaction status.
+		return dispatchStmt(ses, statsArr, execCtx)
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
 		beginStmt = true
@@ -6620,6 +6634,18 @@ func cleanupRetiredTempTablesAfterTxn(ses FeSession, execCtx *ExecCtx) {
 	}
 }
 
+// checkMultiStatementQuery applies the wire option before any statement in a
+// text request executes. Internal and derived SQL have their own entry points.
+func checkMultiStatementQuery(ses *Session, execCtx *ExecCtx, input *UserInput) error {
+	if !isTopLevelClientStatement(ses, execCtx, input) || ses.GetIsInternal() ||
+		ses.GetResponser().GetU32(CAPABILITY)&CLIENT_MULTI_STATEMENTS != 0 {
+		return nil
+	}
+	resetDiagnosticsForStatement(ses, execCtx, input, nil)
+	ses.sentRows.Store(0)
+	return moerr.NewParseError(execCtx.reqCtx, "multiple statements are disabled for this connection")
+}
+
 func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error) {
 	requestCtx := execCtx.reqCtx
 	epoch := authorizationEpochFor(requestCtx, ses)
@@ -6791,6 +6817,10 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if stageErr != nil {
 			err = stageErr
 		} else if staged {
+			// The first wrapper cannot tell whether the request has more statements.
+			if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+				return err
+			}
 			stagedSQLMode = true
 			stagedRemaining = remaining
 			executionInput = newSQLStatementInput(input, first)
@@ -6853,6 +6883,24 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		return recordParseError(input, err)
 	}
 
+	Cached := false
+	defer func() {
+		execCtx.stmt = nil
+		execCtx.cw = nil
+		execCtx.cws = nil
+		execCtx.runner = nil
+		if !Cached {
+			for i := 0; i < len(cws); i++ {
+				cws[i].Free()
+			}
+		}
+	}()
+
+	if ses.GetCmd() == COM_QUERY && len(cws) > 1 {
+		if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+			return err
+		}
+	}
 	singleStatement := len(cws) == 1 && !stagedSQLMode
 	if ses.GetCmd() == COM_STMT_PREPARE && !singleStatement {
 		if len(cws) > 0 {
@@ -6870,18 +6918,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	canCache := !stagedSQLMode && input.canUsePlanCache() &&
 		!containsJSONMergeCall(input.getSql()) &&
 		reusablePlanGenerationSupported(proc)
-	Cached := false
-	defer func() {
-		execCtx.stmt = nil
-		execCtx.cw = nil
-		execCtx.cws = nil
-		execCtx.runner = nil
-		if !Cached {
-			for i := 0; i < len(cws); i++ {
-				cws[i].Free()
-			}
-		}
-	}()
 	var sqlRecord []string
 	if !stagedSQLMode {
 		sqlRecord, err = input.sqlForRecord(execCtx.reqCtx, sessionSQLModeForParser(ses), len(cws))
@@ -7816,7 +7852,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		status := ses.GetTxnHandler().GetServerStatus()
 		if ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)&CLIENT_DEPRECATE_EOF == 0 {
-			return NewResponse(EoFResponse, 0, 0, 0, status, int(COM_SET_OPTION), nil), nil
+			return NewResponse(EoFResponse, 0, 0, 0, extendStatus(status), int(COM_SET_OPTION), nil), nil
 		}
 		return NewGeneralOkResponse(COM_SET_OPTION, status), nil
 
@@ -8573,21 +8609,17 @@ func handleSetOption(ses *Session, execCtx *ExecCtx, data []byte) (err error) {
 	if len(data) < 2 {
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data length")
 	}
-	cap := ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)
+	protocol := ses.GetResponser().MysqlRrWr()
+	capability := protocol.GetU32(CAPABILITY)
 	switch binary.LittleEndian.Uint16(data[:2]) {
 	case 0:
-		// MO do not support CLIENT_MULTI_STATEMENTS in prepare, so do nothing here(Like MySQL)
-		// cap |= CLIENT_MULTI_STATEMENTS
-		// GetSession().GetMysqlProtocol().SetCapability(cap)
-
+		capability |= CLIENT_MULTI_STATEMENTS
 	case 1:
-		cap &^= CLIENT_MULTI_STATEMENTS
-		ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, cap)
-
+		capability &^= CLIENT_MULTI_STATEMENTS
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data")
 	}
-
+	protocol.SetU32(CAPABILITY, capability)
 	return nil
 }
 

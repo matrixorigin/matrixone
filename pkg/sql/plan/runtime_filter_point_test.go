@@ -39,14 +39,20 @@ func TestPointUpdateRuntimeFiltersWithMissingStats(t *testing.T) {
 		{name: "binary column cast", keyType: planpb.Type{Id: int32(types.T_varbinary), Width: 32, NotNullable: true}, predicate: "id = x'616263'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testPointUpdateRuntimeFiltersWithMissingStats(t, tc.keyType, tc.predicate, tc.want)
+			testPointUpdateRuntimeFiltersWithMissingStats(t, tc.keyType, tc.predicate, tc.want, false)
 		})
 	}
 }
 
-func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.Type, predicate string, want bool) {
+func TestNonUniqueEqualityUpdateRuntimeFiltersWithMissingStats(t *testing.T) {
+	testPointUpdateRuntimeFiltersWithMissingStats(t,
+		planpb.Type{Id: int32(types.T_int32), NotNullable: true}, "a = 42", true, true)
+}
+
+func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.Type, predicate string, want, skewed bool) {
 	t.Helper()
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	proc := newPlanTestProcess(t)
+	mock := NewMockOptimizer(true, proc)
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
 	table.Indexes = table.Indexes[:2]
@@ -55,6 +61,14 @@ func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.
 		MockCompilerContext: &mock.ctxt,
 		statsCache:          NewStatsCache(),
 		statsByID:           make(map[uint64]*statspb.StatsInfo),
+	}
+	if skewed {
+		setPlanTestGlobalVariable(t, proc.GetService(), "optimizer_hints", "applyIndices=1")
+		stats := NewStatsInfo()
+		stats.TableCnt, stats.BlockNumber = 100_000, 13
+		stats.NdvMap["a"], stats.NdvMap["id"] = 2, 100_000
+		ctx.statsByID[table.TblId] = stats
+		ctx.statsCache.Set(table.TblId, stats)
 	}
 	indexIDs := make([]uint64, 0, len(table.Indexes))
 	for _, index := range table.Indexes {
@@ -82,14 +96,14 @@ func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.
 	query := built.GetQuery()
 	require.NotNil(t, query)
 	probes := make(map[uint64]*planpb.Node)
-	buildTags := make(map[int32]bool)
+	buildTags := make(map[int32]*planpb.RuntimeFilterSpec)
 	for id := range cteReachablePlanNodes(query) {
 		node := query.Nodes[id]
-		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil {
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil && len(node.FilterList) == 0 {
 			probes[node.TableDef.TblId] = node
 		}
 		for _, spec := range node.RuntimeFilterBuildList {
-			buildTags[spec.Tag] = true
+			buildTags[spec.Tag] = spec
 		}
 	}
 	for _, id := range indexIDs {
@@ -100,7 +114,12 @@ func testPointUpdateRuntimeFiltersWithMissingStats(t *testing.T, keyType planpb.
 			continue
 		}
 		require.Len(t, probe.RuntimeFilterProbeList, 1, "both index scans should use a runtime filter")
-		require.True(t, buildTags[probe.RuntimeFilterProbeList[0].Tag], "probe must have a matching build")
+		build := buildTags[probe.RuntimeFilterProbeList[0].Tag]
+		require.NotNil(t, build, "probe must have a matching build")
+		if skewed {
+			require.GreaterOrEqual(t, build.UpperLimit, int32(5))
+			require.LessOrEqual(t, build.UpperLimit, pointRuntimeFilterKeyLimit)
+		}
 	}
 }
 
@@ -121,11 +140,66 @@ func newPointRuntimeFilterTestBuilder(t testing.TB) *QueryBuilder {
 	return b
 }
 
-func TestPointRuntimeFilterAdmission(t *testing.T) {
+func TestPointRuntimeFilterWithIndexAccess(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		mutate func(*QueryBuilder)
 		want   bool
+	}{
+		{name: "index access", want: true},
+		{name: "unowned probe", mutate: func(b *QueryBuilder) {
+			b.qry.Nodes[1].RuntimeFilterProbeList[0].Tag++
+		}},
+		{name: "not an index scan", mutate: func(b *QueryBuilder) {
+			b.qry.Nodes[3].IndexScanInfo.IsIndexScan = false
+		}},
+		{name: "unpaired producer", mutate: func(b *QueryBuilder) {
+			b.qry.Nodes[4].RuntimeFilterBuildList = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newPointRuntimeFilterTestBuilder(t)
+			source := b.qry.Nodes[1]
+			source.TableDef.Pkey.PkeyColName = catalog.FakePrimaryKeyColName
+			indexScan := &planpb.Node{
+				NodeId: 3, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{3},
+				TableDef: b.qry.Nodes[0].TableDef, Stats: b.qry.Nodes[0].Stats,
+				IndexScanInfo: planpb.IndexScanInfo{IsIndexScan: true},
+			}
+			indexJoin := &planpb.Node{
+				NodeId: 4, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INDEX,
+				Children: []int32{1, 3}, Stats: &planpb.Stats{HashmapStats: &planpb.HashMapStats{}},
+			}
+			probeExpr := GetColExpr(source.TableDef.Cols[0].Typ, 2, 0)
+			buildExpr := GetColExpr(source.TableDef.Cols[0].Typ, -1, 0)
+			probe, build, ok := b.makeExactRuntimeFilterPair(100, false, 100, probeExpr, buildExpr, false)
+			require.True(t, ok)
+			source.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{probe}
+			indexJoin.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{build}
+			b.qry.Nodes = append(b.qry.Nodes, indexScan, indexJoin)
+			b.qry.Nodes[2].Children[1] = 4
+			if tc.mutate != nil {
+				tc.mutate(b)
+			}
+			b.generateRuntimeFilters(2)
+			if tc.want {
+				require.Len(t, b.qry.Nodes[2].RuntimeFilterBuildList, 1)
+				require.Equal(t, pointRuntimeFilterKeyLimit, b.qry.Nodes[2].RuntimeFilterBuildList[0].UpperLimit)
+				require.Len(t, b.qry.Nodes[0].RuntimeFilterProbeList, 1)
+			} else {
+				require.Empty(t, b.qry.Nodes[2].RuntimeFilterBuildList)
+				require.Empty(t, b.qry.Nodes[0].RuntimeFilterProbeList)
+			}
+		})
+	}
+}
+
+func TestPointRuntimeFilterAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*QueryBuilder)
+		want      bool
+		wantLimit int32
 	}{
 		{name: "point", want: true},
 		{name: "direct probe projection", want: true, mutate: func(b *QueryBuilder) {
@@ -144,8 +218,8 @@ func TestPointRuntimeFilterAdmission(t *testing.T) {
 			source.FilterList = append(source.FilterList, eq)
 		}},
 		{name: "no point predicate", mutate: func(b *QueryBuilder) { b.qry.Nodes[1].FilterList = nil }},
-		{name: "fake primary key", mutate: func(b *QueryBuilder) { b.qry.Nodes[1].TableDef.Pkey.PkeyColName = catalog.FakePrimaryKeyColName }},
-		{name: "partial composite key", mutate: func(b *QueryBuilder) {
+		{name: "fake primary key uses speculative budget", want: true, wantLimit: 64, mutate: func(b *QueryBuilder) { b.qry.Nodes[1].TableDef.Pkey.PkeyColName = catalog.FakePrimaryKeyColName }},
+		{name: "partial composite key uses speculative budget", want: true, wantLimit: 64, mutate: func(b *QueryBuilder) {
 			table := b.qry.Nodes[1].TableDef
 			table.Cols = append(table.Cols, &planpb.ColDef{Name: "part", Typ: planpb.Type{Id: int32(types.T_int64)}})
 			table.Name2ColIndex["part"] = 1
@@ -166,8 +240,12 @@ func TestPointRuntimeFilterAdmission(t *testing.T) {
 		}},
 		{name: "outer join", mutate: func(b *QueryBuilder) { b.qry.Nodes[2].JoinType = planpb.Node_LEFT }},
 		{name: "right join", mutate: func(b *QueryBuilder) { b.qry.Nodes[2].IsRightJoin = true }},
-		{name: "large build guard", mutate: func(b *QueryBuilder) { b.qry.Nodes[1].Stats.Outcnt = 5_000_001 }},
-		{name: "hash on primary key guard", mutate: func(b *QueryBuilder) {
+		{name: "large estimated build", mutate: func(b *QueryBuilder) { b.qry.Nodes[1].Stats.Outcnt = 5_000_001 }},
+		{name: "large build without equality", mutate: func(b *QueryBuilder) {
+			b.qry.Nodes[1].Stats.Outcnt = 5_000_001
+			b.qry.Nodes[1].FilterList = nil
+		}},
+		{name: "large estimated primary-key build", mutate: func(b *QueryBuilder) {
 			b.qry.Nodes[2].Stats.HashmapStats.HashOnPK = true
 			b.qry.Nodes[1].Stats.Outcnt = 320_001
 		}},
@@ -193,10 +271,32 @@ func TestPointRuntimeFilterAdmission(t *testing.T) {
 			require.Len(t, probe.RuntimeFilterProbeList, 1)
 			require.Len(t, join.RuntimeFilterBuildList, 1)
 			require.Equal(t, probe.RuntimeFilterProbeList[0].Tag, join.RuntimeFilterBuildList[0].Tag)
-			require.EqualValues(t, 1, join.RuntimeFilterBuildList[0].UpperLimit)
+			limit := tc.wantLimit
+			if limit == 0 {
+				limit = 1
+			}
+			require.Equal(t, limit, join.RuntimeFilterBuildList[0].UpperLimit)
 			require.Equal(t, before, probe.Stats, "a benefit estimate must not rewrite statistics")
 		})
 	}
+}
+
+func TestRuntimeFilterForSkewedEquality(t *testing.T) {
+	b := newPointRuntimeFilterTestBuilder(t)
+	source := b.qry.Nodes[1]
+	typ := source.TableDef.Cols[0].Typ
+	source.TableDef.Cols = append(source.TableDef.Cols, &planpb.ColDef{Name: "bucket", Typ: typ})
+	source.TableDef.Name2ColIndex["bucket"] = 1
+	eq := makeRuntimeFilterTestEq(typ, 2, 3, 1, 0)
+	eq.GetF().Args[1] = makePlan2Int64ConstExprWithType(1)
+	source.FilterList = []*planpb.Expr{eq}
+
+	b.generateRuntimeFilters(2)
+	probe, join := b.qry.Nodes[0], b.qry.Nodes[2]
+	require.Len(t, probe.RuntimeFilterProbeList, 1, "an uncertain estimate must not force a full scan when the actual key set is small")
+	require.Len(t, join.RuntimeFilterBuildList, 1)
+	require.Equal(t, probe.RuntimeFilterProbeList[0].Tag, join.RuntimeFilterBuildList[0].Tag)
+	require.Equal(t, pointRuntimeFilterKeyLimit, join.RuntimeFilterBuildList[0].UpperLimit)
 }
 
 func TestPointRuntimeFilterPreservesOriginalPaths(t *testing.T) {
@@ -229,6 +329,7 @@ func TestPointRuntimeFilterBenefitBoundary(t *testing.T) {
 			b := newPointRuntimeFilterTestBuilder(t)
 			probe := b.qry.Nodes[0]
 			probe.TableDef.TblId = 41
+			probe.Stats.TableCnt = tc.ndv
 			ctx := &statsCacheCompilerContext{MockCompilerContext: b.compCtx.(*MockCompilerContext), statsCache: NewStatsCache()}
 			ctx.statsCache.Set(41, &statspb.StatsInfo{NdvMap: map[string]float64{"id": tc.ndv}})
 			b.compCtx = ctx
@@ -237,6 +338,18 @@ func TestPointRuntimeFilterBenefitBoundary(t *testing.T) {
 			require.Equal(t, tc.want, len(probe.RuntimeFilterProbeList) == 1)
 		})
 	}
+}
+
+func TestPointRuntimeFilterUsesKnownPrimaryKeyCardinality(t *testing.T) {
+	b := newPointRuntimeFilterTestBuilder(t)
+	probe := b.qry.Nodes[0]
+	probe.TableDef.TblId = 41
+	ctx := &statsCacheCompilerContext{MockCompilerContext: b.compCtx.(*MockCompilerContext), statsCache: NewStatsCache()}
+	ctx.statsCache.Set(41, &statspb.StatsInfo{NdvMap: map[string]float64{"id": 9}})
+	b.compCtx = ctx
+	b.tag2Table = map[int32]*TableDef{1: probe.TableDef}
+	b.generateRuntimeFilters(2)
+	require.Len(t, probe.RuntimeFilterProbeList, 1, "stale key NDV must not hide a large primary-key scan")
 }
 
 func TestPointRuntimeFilterNestedOwnership(t *testing.T) {
