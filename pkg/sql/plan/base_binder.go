@@ -571,6 +571,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 			} else {
 				err = moerr.NewInvalidInputf(localErrCtx, "column '%s' does not exist", name)
 			}
+		} else if db != "" {
+			err = moerr.NewBadFieldError(localErrCtx, name, "field list")
 		} else {
 			err = moerr.NewInvalidInputf(localErrCtx, "missing FROM-clause entry for table '%v'", table)
 		}
