@@ -141,6 +141,12 @@ func (d *LocalDomain) SetMaxPass(fraction float64) {
 	}
 }
 
+// ExpectedProfitable reports whether the estimated build keys stay below the
+// domain's bound, so that it is expected to complete with a filter.
+func (d *LocalDomain) ExpectedProfitable() bool {
+	return float64(d.estimatedRows)/d.maxProbeNDV < d.maxPass
+}
+
 func (d *LocalDomain) prepare(proc *process.Process) error {
 	g, err := proc.GetExecutionResourceBudget()
 	if err != nil {

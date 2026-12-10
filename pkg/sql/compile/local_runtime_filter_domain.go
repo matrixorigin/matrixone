@@ -175,11 +175,15 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			for _, build := range moved {
 				split = append(split, prepare(build))
 			}
-			// A shared domain left without a target of its own does not run
-			// beside the build domains: they run on its reservation, which is
+			// A shared domain left without a target of its own still runs as
+			// their fallback if its estimate says it would filter them: a build
+			// domain can give up as PASS once it is admitted, and the targets
+			// must then keep the filter they have without the preference. Only
+			// a shared domain expected to give up itself is replaced: it does
+			// not run, and the build domains run on its reservation, which is
 			// held either way, and add only what they need beyond it.
 			var freed, peak uint64
-			if len(moved) == len(descriptor.Targets) {
+			if len(moved) == len(descriptor.Targets) && !shared.domain.ExpectedProfitable() {
 				freed = shared.peak
 			}
 			if !fits(freed, split...) {
