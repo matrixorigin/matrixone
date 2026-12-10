@@ -33,7 +33,7 @@ func WithCounterSet(ctx context.Context, sets ...*CounterSet) context.Context {
 			}
 			v[s] = struct{}{}
 		}
-		return context.WithValue(ctx, CtxKeyCounters, v)
+		return hideBatch(context.WithValue(ctx, CtxKeyCounters, v))
 	}
 
 	counters := v.(CounterSets)
@@ -62,7 +62,7 @@ func WithCounterSet(ctx context.Context, sets ...*CounterSet) context.Context {
 		}
 		newCounters[s] = struct{}{}
 	}
-	return context.WithValue(ctx, CtxKeyCounters, newCounters)
+	return hideBatch(context.WithValue(ctx, CtxKeyCounters, newCounters))
 }
 
 func WithCounterSetFrom(ctx context.Context, fromCtx context.Context) context.Context {
@@ -83,21 +83,21 @@ type S3RequestKey struct{}
 
 // AttachS3RequestKey attaches a *CounterSet to the given context with an S3RequestKey.
 func AttachS3RequestKey(ctx context.Context, counter *CounterSet) context.Context {
-	return context.WithValue(ctx, S3RequestKey{}, counter)
+	return hideBatch(context.WithValue(ctx, S3RequestKey{}, counter))
 }
 
 // Background Executor Internal Executor
 type BackgroundExecutorKey struct{}
 
 func AttachBackgroundExecutorKey(ctx context.Context) context.Context {
-	return context.WithValue(ctx, BackgroundExecutorKey{}, struct{}{})
+	return hideBatch(context.WithValue(ctx, BackgroundExecutorKey{}, struct{}{}))
 }
 
 // TxnExecutorKey `refers to `TxnExecuter`
 type TxnExecutorKey struct{}
 
 func AttachTxnExecutorKey(ctx context.Context) context.Context {
-	return context.WithValue(ctx, TxnExecutorKey{}, struct{}{})
+	return hideBatch(context.WithValue(ctx, TxnExecutorKey{}, struct{}{}))
 }
 
 // IsInternalExecutor checks if the given context contains the TxnExecutorKey
@@ -111,7 +111,7 @@ type BuildPlanMarkKey struct{}
 
 // AttachBuildPlanMarkKey attaches a *CounterSet to the given context with a BuildPlanMarkKey.
 func AttachBuildPlanMarkKey(ctx context.Context, counter *CounterSet) context.Context {
-	return context.WithValue(ctx, BuildPlanMarkKey{}, counter)
+	return hideBatch(context.WithValue(ctx, BuildPlanMarkKey{}, counter))
 }
 
 // CompilePlanMarkKey is an empty struct used as a key for attaching a compile plan counter to a context.
@@ -119,7 +119,7 @@ type CompilePlanMarkKey struct{}
 
 // AttachCompilePlanMarkKey attaches a *CounterSet to the given context with a CompilePlanMarkKey.
 func AttachCompilePlanMarkKey(ctx context.Context, counter *CounterSet) context.Context {
-	return context.WithValue(ctx, CompilePlanMarkKey{}, counter)
+	return hideBatch(context.WithValue(ctx, CompilePlanMarkKey{}, counter))
 }
 
 // ExecPipelineMarkKey is an empty struct used as a key for attaching an execution pipeline counter to a context.
@@ -127,7 +127,7 @@ type ExecPipelineMarkKey struct{}
 
 // AttachExecPipelineKey attaches a *CounterSet to the given context with an ExecPipelineMarkKey.
 func AttachExecPipelineKey(ctx context.Context, counter *CounterSet) context.Context {
-	return context.WithValue(ctx, ExecPipelineMarkKey{}, counter)
+	return hideBatch(context.WithValue(ctx, ExecPipelineMarkKey{}, counter))
 }
 
 // ------------------------------------------------------------------------------------------------
