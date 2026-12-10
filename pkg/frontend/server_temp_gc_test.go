@@ -262,6 +262,15 @@ func TestCleanOrphanTempTables(t *testing.T) {
 
 func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 	const local, peer = "cn-gc-local", "cn-gc-peer"
+	const retired = "cn-retired"
+	const peerGeneration = 2
+	const incomplete = "lacks complete SQL session evidence"
+	deletion := func(id string, generation uint64, state logpb.CNSQLSessionState) logpb.DeletedStore {
+		return logpb.DeletedStore{UUID: id, StoreType: "CN",
+			CNDeletionSessionEvidence: &logpb.CNDeletionSessionEvidence{Generation: generation, State: state}}
+	}
+	drained := deletion(retired, 1, logpb.CNSQLSessionDrained)
+	unknown := deletion(retired, 1, logpb.CNSQLSessionUnknown)
 	transportErr := errors.New("query transport failed")
 	empty := func() *querypb.Response {
 		return &querypb.Response{
@@ -272,6 +281,7 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		topology     func(*logpb.CheckerState, *logpb.ClusterDetails)
+		deleted      []logpb.DeletedStore
 		peerResponse func(context.CancelFunc) (*querypb.Response, error)
 		wantError    string
 		wantCalls    int
@@ -305,17 +315,38 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 				details.CNStores = details.CNStores[:1]
 			}},
 		{name: "still deleted", wantError: "has not re-registered",
-			topology: func(_ *logpb.CheckerState, details *logpb.ClusterDetails) {
-				details.DeletedStores = []logpb.DeletedStore{{UUID: "cn-deleted", StoreType: "CN"}}
-			}},
+			deleted: []logpb.DeletedStore{{UUID: "cn-deleted", StoreType: "CN"}}},
 		{name: "re-registered owner still active", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
-			topology: func(_ *logpb.CheckerState, details *logpb.ClusterDetails) {
-				details.DeletedStores = []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}
-			}},
+			deleted: []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}},
 		{name: "re-registered owner ended", wantCalls: 2, wantReleases: 2,
-			topology: func(_ *logpb.CheckerState, details *logpb.ClusterDetails) {
-				details.DeletedStores = []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}
-			}},
+			deleted: []logpb.DeletedStore{{UUID: peer, StoreType: "CN"}}},
+		{name: "drained missing CN", wantCalls: 2, wantReleases: 2,
+			deleted: []logpb.DeletedStore{drained}},
+		{name: "drained CN is now a live owner", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
+			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionDrained)}},
+		{name: "drained tombstone does not replace failed live RPC", wantError: transportErr.Error(), wantCalls: 2, wantReleases: 1,
+			deleted:      []logpb.DeletedStore{deletion(peer, 1, logpb.CNSQLSessionDrained)},
+			peerResponse: func(context.CancelFunc) (*querypb.Response, error) { return nil, transportErr }},
+		{name: "unknown deletion precedes drained", wantError: incomplete,
+			deleted: []logpb.DeletedStore{unknown, drained}},
+		{name: "unknown deletion follows drained", wantError: incomplete,
+			deleted: []logpb.DeletedStore{drained, unknown}},
+		{name: "tracked generation missing", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(retired, 1, logpb.CNSQLSessionTracked)}},
+		{name: "new registration cannot cover deleted generation", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(peer, 1, logpb.CNSQLSessionTracked)}},
+		{name: "same generation can report live owner", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
+			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionTracked)}},
+		{name: "same generation can report ended owner", wantCalls: 2, wantReleases: 2,
+			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionTracked)}},
+		{name: "same generation cannot cover unresolved predecessors", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionUnresolved)}},
+		{name: "future state cannot cover deletion", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionState(100))}},
+		{name: "drained claim without generation", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion(retired, 0, logpb.CNSQLSessionDrained)}},
+		{name: "drained claim without UUID", wantError: incomplete,
+			deleted: []logpb.DeletedStore{deletion("", 1, logpb.CNSQLSessionDrained)}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -328,6 +359,11 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			rm := newTempGCRoutineManager(t, local, exec)
 			rm.ctx = ctx
 			state, details := tempGCInventory(local, peer, "cn-gc-third")
+			peerStore := state.CNState.Stores[peer]
+			peerStore.ViewMetadataAdmissionGeneration = peerGeneration
+			state.CNState.Stores[peer] = peerStore
+			details.CNStores[1].ViewMetadataAdmissionGeneration = peerGeneration
+			details.DeletedStores = test.deleted
 			if test.topology != nil {
 				test.topology(&state, &details)
 			}

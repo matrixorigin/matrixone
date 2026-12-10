@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	queryclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
@@ -392,12 +393,28 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 		return fmt.Errorf("temporary table GC cluster details: %w", err)
 	}
 	for _, deleted := range details.DeletedStores {
-		if deleted.StoreType == "CN" {
-			if _, ok := stores[deleted.UUID]; !ok {
-				// Heartbeat expiry does not close the departed CN's SQL sessions.
+		if deleted.StoreType != "CN" {
+			continue
+		}
+		registered, live := stores[deleted.UUID]
+		evidence := deleted.CNDeletionSessionEvidence
+		if evidence == nil {
+			// Legacy tombstones only identify the registration by UUID.
+			if !live {
 				return fmt.Errorf("temporary table GC: deleted CN %q has not re-registered", deleted.UUID)
 			}
+			continue
 		}
+		if deleted.UUID != "" && evidence.Generation != 0 {
+			if evidence.State == logpb.CNSQLSessionDrained {
+				continue
+			}
+			if evidence.State == logpb.CNSQLSessionTracked && live &&
+				registered.ViewMetadataAdmissionGeneration == evidence.Generation {
+				continue
+			}
+		}
+		return fmt.Errorf("temporary table GC: deleted CN %q lacks complete SQL session evidence", deleted.UUID)
 	}
 	visible := make(map[string]struct{}, len(details.CNStores))
 	for _, store := range details.CNStores {
