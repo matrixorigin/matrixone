@@ -127,11 +127,11 @@ type AutoIncrementService interface {
 	// InsertValues inserts auto-column values, using a reset cache owned by txn when present.
 	InsertValues(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, vecs []*vector.Vector, rows int, estimate int64) (uint64, error)
 	// CurrentValue return current incr column value.
-	CurrentValue(ctx context.Context, tableID uint64, col string) (uint64, error)
+	CurrentValue(ctx context.Context, tableID uint64, colIndex int) (uint64, error)
 	// Reload reload auto increment cache.
 	Reload(ctx context.Context, tableID uint64) error
 	// SetOffset sets the offset of an auto-increment column identified by its stable
-	// ordinal, synchronizes its current name, and refreshes local cache.
+	// ordinal and refreshes local cache. colName is for diagnostics.
 	SetOffset(ctx context.Context, tableID uint64, colIndex int, colName string, offset uint64, txn client.TxnOperator) error
 	// DiscardOffsetReset synchronously retires a transaction-private reset cache.
 	DiscardOffsetReset(ctx context.Context, tableID uint64, txn client.TxnOperator) error
@@ -142,7 +142,7 @@ type AutoIncrementService interface {
 	ReloadForPKRetry(ctx context.Context, tableID uint64, expectedEpoch uint32, txn client.TxnOperator) (bool, error)
 	// GetLastAllocateTS gets the oldest allocation timestamp that can still
 	// issue a value from the transaction-private or committed column cache.
-	GetLastAllocateTS(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, colName string) (timestamp.Timestamp, error)
+	GetLastAllocateTS(ctx context.Context, tableID uint64, autoIncrEpoch uint32, txn client.TxnOperator, colIndex int) (timestamp.Timestamp, error)
 }
 
 // incrTableCache a cache containing auto-incremented columns of a table, an incrCache may
@@ -181,8 +181,8 @@ type incrTableCache interface {
 	commit()
 	columns() []AutoColumn
 	insertAutoValues(ctx context.Context, tableID uint64, vecs []*vector.Vector, rows int, estimate int64) (uint64, error)
-	currentValue(ctx context.Context, tableID uint64, col string, store IncrValueStore) (uint64, error)
-	getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error)
+	currentValue(ctx context.Context, tableID uint64, colIndex int, store IncrValueStore) (uint64, error)
+	getLastAllocateTS(ctx context.Context, colIndex int) (timestamp.Timestamp, error)
 	adjust(ctx context.Context, cols []AutoColumn) error
 	close() error
 }
@@ -213,7 +213,7 @@ type IncrValueStore interface {
 	// SetOffset updates the offset of an auto-increment column, only raising it when the new
 	// value exceeds the current. If the current offset is already >= the new offset, this is a no-op.
 	SetOffset(ctx context.Context, tableID uint64, colName string, offset uint64, txnOp client.TxnOperator) error
-	// ForceSetOffset sets the offset and current name of an auto-increment column to any
+	// ForceSetOffset sets the offset of an auto-increment column to any
 	// value, bypassing the monotonic guard. Only called during ALTER TABLE AUTO_INCREMENT
 	// which holds an exclusive DDL lock, ensuring no concurrent inserts.
 	ForceSetOffset(ctx context.Context, tableID uint64, colIndex int, colName string, offset uint64, txnOp client.TxnOperator) error

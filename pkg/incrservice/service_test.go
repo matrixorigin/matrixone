@@ -212,10 +212,10 @@ func (c *countingIncrTableCache) columns() []AutoColumn { return nil }
 func (c *countingIncrTableCache) insertAutoValues(context.Context, uint64, []*vector.Vector, int, int64) (uint64, error) {
 	return 0, nil
 }
-func (c *countingIncrTableCache) currentValue(context.Context, uint64, string, IncrValueStore) (uint64, error) {
+func (c *countingIncrTableCache) currentValue(context.Context, uint64, int, IncrValueStore) (uint64, error) {
 	return 0, nil
 }
-func (c *countingIncrTableCache) getLastAllocateTS(context.Context, string) (timestamp.Timestamp, error) {
+func (c *countingIncrTableCache) getLastAllocateTS(context.Context, int) (timestamp.Timestamp, error) {
 	return timestamp.Timestamp{}, nil
 }
 func (c *countingIncrTableCache) adjust(context.Context, []AutoColumn) error { return nil }
@@ -475,7 +475,7 @@ func TestConcurrentColdCurrentValueUsesSingleBuild(t *testing.T) {
 	const callers = 8
 	results := make(chan error, callers)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		results <- err
 	}()
 	<-started
@@ -486,7 +486,7 @@ func TestConcurrentColdCurrentValueUsesSingleBuild(t *testing.T) {
 		waiting = append(waiting, observed)
 		waiterCtx := &observedDoneContext{Context: ctx, observed: observed}
 		go func() {
-			_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+			_, err := s.CurrentValue(waiterCtx, 0, 0)
 			results <- err
 		}()
 	}
@@ -518,7 +518,7 @@ func TestColdCurrentValueWaiterCancellationDoesNotCancelBuild(t *testing.T) {
 	defer release()
 	ownerResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		ownerResult <- err
 	}()
 	<-started
@@ -527,7 +527,7 @@ func TestColdCurrentValueWaiterCancellationDoesNotCancelBuild(t *testing.T) {
 	waiterCtx := &observedDoneContext{Context: waiterBase, observed: make(chan struct{})}
 	waiterResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+		_, err := s.CurrentValue(waiterCtx, 0, 0)
 		waiterResult <- err
 	}()
 	<-waiterCtx.observed
@@ -562,14 +562,14 @@ func TestColdCurrentValueFailedBuildWakesWaitersAndCanRetry(t *testing.T) {
 	defer release()
 	ownerResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		ownerResult <- err
 	}()
 	<-started
 	waiterCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 	waiterResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+		_, err := s.CurrentValue(waiterCtx, 0, 0)
 		waiterResult <- err
 	}()
 	<-waiterCtx.observed
@@ -580,7 +580,7 @@ func TestColdCurrentValueFailedBuildWakesWaitersAndCanRetry(t *testing.T) {
 	require.Equal(t, int64(1), store.getColumnsCalls.Load())
 
 	failing.failWith(nil)
-	_, err := s.CurrentValue(ctx, 0, "auto_0")
+	_, err := s.CurrentValue(ctx, 0, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), store.getColumnsCalls.Load())
 }
@@ -601,14 +601,14 @@ func TestColdCurrentValueCanceledOwnerCanBeRebuilt(t *testing.T) {
 	ownerCtx, cancelOwner := context.WithCancel(ctx)
 	ownerResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ownerCtx, 0, "auto_0")
+		_, err := s.CurrentValue(ownerCtx, 0, 0)
 		ownerResult <- err
 	}()
 	<-started
 	waiterCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 	waiterResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+		_, err := s.CurrentValue(waiterCtx, 0, 0)
 		waiterResult <- err
 	}()
 	<-waiterCtx.observed
@@ -616,7 +616,7 @@ func TestColdCurrentValueCanceledOwnerCanBeRebuilt(t *testing.T) {
 	cancelOwner()
 	require.ErrorIs(t, <-ownerResult, context.Canceled)
 	require.ErrorIs(t, <-waiterResult, context.Canceled)
-	_, err := s.CurrentValue(ctx, 0, "auto_0")
+	_, err := s.CurrentValue(ctx, 0, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), store.getColumnsCalls.Load())
 }
@@ -637,12 +637,12 @@ func TestCurrentValueAcceptsAnyEpochPublishedDuringBuild(t *testing.T) {
 	defer release()
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		result <- err
 	}()
 	<-started
 
-	_, err := s.GetLastAllocateTS(ctx, 0, 8, nil, "auto_0")
+	_, err := s.GetLastAllocateTS(ctx, 0, 8, nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, uint32(8), mustGetTableCache(t, s, ctx, 0).epoch())
 
@@ -671,7 +671,7 @@ func testCurrentValueIOAllowsDelete(
 		defer release()
 		currentResult := make(chan error, 1)
 		go func() {
-			_, err := s.CurrentValue(ctx, 0, "auto_0")
+			_, err := s.CurrentValue(ctx, 0, 0)
 			currentResult <- err
 		}()
 		select {
@@ -715,7 +715,7 @@ func TestCurrentValueBuilderCannotReviveCacheAfterDelete(t *testing.T) {
 		defer release()
 		currentResult := make(chan error, 1)
 		go func() {
-			_, err := s.CurrentValue(ctx, 0, "auto_0")
+			_, err := s.CurrentValue(ctx, 0, 0)
 			currentResult <- err
 		}()
 		select {
@@ -726,7 +726,7 @@ func TestCurrentValueBuilderCannotReviveCacheAfterDelete(t *testing.T) {
 		waiterCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 		waiterResult := make(chan error, 1)
 		go func() {
-			_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+			_, err := s.CurrentValue(waiterCtx, 0, 0)
 			waiterResult <- err
 		}()
 		<-waiterCtx.observed
@@ -755,7 +755,7 @@ func TestCurrentValueBuilderCannotReviveCacheAfterDelete(t *testing.T) {
 		require.False(t, generationExists)
 		require.False(t, generationBuildExists)
 
-		_, err = s.CurrentValue(ctx, 0, "auto_0")
+		_, err = s.CurrentValue(ctx, 0, 0)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
 	})
 }
@@ -776,7 +776,7 @@ func TestRolledBackDeleteKeepsCurrentValueBuilder(t *testing.T) {
 		defer release()
 		result := make(chan error, 1)
 		go func() {
-			_, err := s.CurrentValue(ctx, 0, "auto_0")
+			_, err := s.CurrentValue(ctx, 0, 0)
 			result <- err
 		}()
 		select {
@@ -799,7 +799,7 @@ func TestRolledBackDeleteKeepsCurrentValueBuilder(t *testing.T) {
 		s.mu.Unlock()
 		require.True(t, installed)
 		require.False(t, destroyed)
-		_, err = s.CurrentValue(ctx, 0, "auto_0")
+		_, err = s.CurrentValue(ctx, 0, 0)
 		require.NoError(t, err)
 	})
 }
@@ -819,7 +819,7 @@ func TestCurrentValueRejectsBuilderInvalidatedByReload(t *testing.T) {
 	defer release()
 	currentResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		currentResult <- err
 	}()
 	select {
@@ -830,7 +830,7 @@ func TestCurrentValueRejectsBuilderInvalidatedByReload(t *testing.T) {
 	waiterCtx := &observedDoneContext{Context: ctx, observed: make(chan struct{})}
 	waiterResult := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(waiterCtx, 0, "auto_0")
+		_, err := s.CurrentValue(waiterCtx, 0, 0)
 		waiterResult <- err
 	}()
 	<-waiterCtx.observed
@@ -855,11 +855,11 @@ func TestCurrentValueRejectsClosedServiceWithCachedTable(t *testing.T) {
 	store := NewMemStore()
 	require.NoError(t, store.Create(ctx, 0, newTestTableDef(1), nil))
 	s := NewIncrService("", store, Config{CountPerAllocate: 1}).(*service)
-	_, err := s.CurrentValue(ctx, 0, "auto_0")
+	_, err := s.CurrentValue(ctx, 0, 0)
 	require.NoError(t, err)
 
 	s.Close()
-	_, err = s.CurrentValue(ctx, 0, "auto_0")
+	_, err = s.CurrentValue(ctx, 0, 0)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
 
@@ -872,7 +872,7 @@ func TestCurrentValuePropagatesStoreRetryWithoutLooping(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.CurrentValue(ctx, 0, "auto_0")
+		_, err := s.CurrentValue(ctx, 0, 0)
 		result <- err
 	}()
 	select {
@@ -1243,7 +1243,7 @@ func TestDeleteStatementRollbackPreservesOnlyEarlierActions(t *testing.T) {
 		require.Same(t, original, secondCache)
 		require.True(t, secondStored)
 		require.False(t, secondQueued)
-		_, err := s.CurrentValue(ctx, 11, "auto_0")
+		_, err := s.CurrentValue(ctx, 11, 0)
 		require.NoError(t, err)
 	})
 }
@@ -1856,7 +1856,7 @@ func TestDiscardOffsetResetRestoresNextImplicitAllocation(t *testing.T) {
 	})
 }
 
-func TestSetOffsetTransactionSynchronizesRenamedColumnForInsert(t *testing.T) {
+func TestSetOffsetTransactionPreservesStorageNameAfterRename(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		defer leaktest.AfterTest(t)()
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 10*time.Second)
@@ -1879,8 +1879,8 @@ func TestSetOffsetTransactionSynchronizesRenamedColumnForInsert(t *testing.T) {
 
 		pending, err := store.GetColumns(ctx, 0, alterTxn)
 		require.NoError(t, err)
-		require.Equal(t, renamedColumn, pending[0].ColName)
-		_, err = s.GetLastAllocateTS(ctx, 0, 1, alterTxn, renamedColumn)
+		require.Equal(t, def[0].ColName, pending[0].ColName)
+		_, err = s.GetLastAllocateTS(ctx, 0, 1, alterTxn, def[0].ColIndex)
 		require.NoError(t, err)
 
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
@@ -1941,7 +1941,7 @@ func TestSetOffsetOnNewTableUsesPostResetEpochBeforeCommit(t *testing.T) {
 		require.NoError(t, s.Create(ctx, 0, def, createTxn))
 		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColIndex, def[0].ColName, 999, createTxn))
 
-		_, err = s.GetLastAllocateTS(ctx, 0, 1, createTxn, def[0].ColName)
+		_, err = s.GetLastAllocateTS(ctx, 0, 1, createTxn, def[0].ColIndex)
 		require.NoError(t, err)
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 1, createTxn, []*vector.Vector{input}, 1, 0)
@@ -2071,7 +2071,7 @@ func TestDiscardOffsetResetRestoresOriginalCreatedTableCacheAfterRepeatedResets(
 		require.True(t, secondCache.lifecycle.retired)
 		require.True(t, secondCache.lifecycle.closed)
 		secondCache.lifecycle.Unlock()
-		_, err = s.GetLastAllocateTS(ctx, 0, 0, createTxn, def[0].ColName)
+		_, err = s.GetLastAllocateTS(ctx, 0, 0, createTxn, def[0].ColIndex)
 		require.NoError(t, err)
 		require.NoError(t, createTxn.Rollback(ctx))
 	})
@@ -2110,7 +2110,7 @@ func TestDiscardOffsetResetRestoresOriginalCreatedTableCacheAfterLaterResetFailu
 		require.True(t, firstCache.lifecycle.retired)
 		require.True(t, firstCache.lifecycle.closed)
 		firstCache.lifecycle.Unlock()
-		_, err = s.GetLastAllocateTS(ctx, 0, 0, createTxn, def[0].ColName)
+		_, err = s.GetLastAllocateTS(ctx, 0, 0, createTxn, def[0].ColIndex)
 		require.NoError(t, err)
 		require.NoError(t, createTxn.Rollback(ctx))
 	})
@@ -2556,7 +2556,7 @@ func TestPrivateOffsetResetIsVisibleOnlyToOwningTransaction(t *testing.T) {
 		privateCol.Lock()
 		privateCol.ranges.allocatedAt[0] = privateTS
 		privateCol.Unlock()
-		gotTS, err := s.GetLastAllocateTS(ctx, 0, 1, owner, def[0].ColName)
+		gotTS, err := s.GetLastAllocateTS(ctx, 0, 1, owner, def[0].ColIndex)
 		require.NoError(t, err)
 		require.Equal(t, privateTS, gotTS)
 
@@ -2922,7 +2922,7 @@ func TestGetLastAllocateTSUsesRequestedEpochCache(t *testing.T) {
 		require.NoError(t, op.Commit(ctx))
 		require.NoError(t, s.SetOffset(ctx, 0, def[0].ColIndex, def[0].ColName, 99, nil))
 
-		_, err = s.GetLastAllocateTS(ctx, 0, 1, nil, def[0].ColName)
+		_, err = s.GetLastAllocateTS(ctx, 0, 1, nil, def[0].ColIndex)
 		require.NoError(t, err)
 		input := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
 		last, err := s.InsertValues(ctx, 0, 1, nil, []*vector.Vector{input}, 1, 0)

@@ -46,23 +46,23 @@ func TestAutoIDCacheUncommittedObservation(t *testing.T) {
 					return newTableCache(ctx, "", 42, 0, cols, s.cfg, s.allocator, txn, false)
 				})
 				defer lazy.close()
-				value, err := lazy.currentValue(ctx, 42, "id", store)
+				value, err := lazy.currentValue(ctx, 42, 0, store)
 				require.NoError(t, err)
 				require.Equal(t, uint64(10), value)
 				for range 2 {
-					value, err := s.CurrentValue(ctx, 42, "id")
+					value, err := s.CurrentValue(ctx, 42, 0)
 					require.NoError(t, err)
 					require.Equal(t, uint64(10), value)
 				}
 				require.Empty(t, store.requests(), "observation must not reserve IDs")
 				if commit {
 					require.NoError(t, txn.Commit(ctx))
-					value, err := s.CurrentValue(ctx, 42, "id")
+					value, err := s.CurrentValue(ctx, 42, 0)
 					require.NoError(t, err)
 					require.Equal(t, uint64(10), value)
 				} else {
 					require.NoError(t, txn.Rollback(ctx))
-					_, err := s.CurrentValue(ctx, 42, "id")
+					_, err := s.CurrentValue(ctx, 42, 0)
 					require.Error(t, err)
 				}
 				require.Empty(t, store.requests())
