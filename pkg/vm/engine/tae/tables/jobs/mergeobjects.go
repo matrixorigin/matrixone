@@ -425,6 +425,11 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 	if task.arena != nil {
 		task.arena.Reset()
 	}
+	// num is the uint16 suffix in an object name. The next writer after a
+	// wrap must still have a fresh name, including on tombstone-only jobs.
+	if task.num == 0 && len(task.createdOutputNames) != 0 {
+		task.segmentID = objectio.NewSegmentid()
+	}
 	writer := ioutil.ConstructWriterWithSegmentID(
 		task.segmentID,
 		task.num,
@@ -438,11 +443,9 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 	)
 	// Register the name before any write can publish the output. Until the
 	// transaction entry is logged, cleanup remains owned by this task. Object
-	// stats are not fully populated until Sync, so derive the name from the same
-	// segment and sequence used to construct the writer.
-	outputID := objectio.NewObjectidWithSegmentIDAndNum(task.segmentID, task.num)
-	outputName := objectio.BuildObjectNameWithObjectID(outputID).String()
-	task.createdOutputNames = append(task.createdOutputNames, outputName)
+	// stats are not fully populated until Sync, so use the writer's own name.
+	task.createdOutputNames = append(task.createdOutputNames, writer.GetName().String())
+	writer.MarkFreshObjectWrite()
 	if !task.isTombstone && task.schema.HasFakePK() {
 		writer.SetFakePK(uint16(task.schema.GetPrimaryKey().Idx))
 	}
