@@ -35,14 +35,18 @@ import (
 // the shared domain needs one, and only compilation knows whether the query's
 // domain budget holds both. When it does not, or the join's build cannot be a
 // source, the shared domain must keep the target rather than leave it
-// unfiltered.
+// unfiltered. The split may also spend only what the domains admitted
+// without it leave: a later domain that fits beside the shared domain must
+// not lose its filter to the split.
 //
 // Plan: a filtered scan 1 (the source) feeds a domain on scans 0 and 3; join 2
-// probes scan 0 and builds on scan 1's rows after a projection.
+// probes scan 0 and builds on scan 1's rows after a projection. With
+// unrelated keys, a filtered scan 6 also feeds a domain on scan 7.
 func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		source, build float64 // estimated keys of the scan domain and the join build
+		unrelated     float64 // estimated keys of a later scan domain, if any
 		edit          func(*hashbuild.HashBuild)
 		split         bool
 	}{
@@ -50,12 +54,16 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 		// 20M and 15M keys each need a 32 MiB filter: two exceed the 64 MiB
 		// query cap, one fits.
 		{name: "split exceeds the budget", source: 20e6, build: 15e6},
+		{name: "split and a later domain fit", source: 2e6, build: 1.5e6, unrelated: 1e6, split: true},
+		// 20M keys need 32 MiB, 10M keys 16 MiB: the shared domain and the
+		// later one fit, the split and the later one do not.
+		{name: "split would displace a later domain", source: 20e6, build: 10e6, unrelated: 10e6},
 		{name: "join build cannot be a source", source: 2e6, build: 1.5e6, edit: func(b *hashbuild.HashBuild) {
 			b.Conditions = append(b.Conditions, b.Conditions[0])
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := localDomainSplitQuery(tc.source, tc.build)
+			q := localDomainSplitQuery(tc.source, tc.build, tc.unrelated)
 			q.LocalRuntimeFilterDomains = plan2.LocalRuntimeFilterDomains(q, func(*plan.Node, string) float64 { return 250e6 })
 			require.Len(t, plan2.LocalDomainDisplaced(q, q.LocalRuntimeFilterDomains), 1, "the planner prefers the join build for scan 0")
 
@@ -83,6 +91,15 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			}
 			probe.PreScopes = []*Scope{source, {Magic: Merge, NodeInfo: cn, Proc: proc, RootOp: build}}
 			fact.PreScopes = []*Scope{probe}
+			var laterSourceOp, laterTargetOp *table_scan.TableScan
+			if tc.unrelated != 0 {
+				var laterSource, laterTarget *Scope
+				laterSourceOp, laterSource = scan(6)
+				laterTargetOp, laterTarget = scan(7)
+				laterSource.Magic = Normal
+				laterTarget.PreScopes = []*Scope{laterSource}
+				fact.PreScopes = append(fact.PreScopes, laterTarget)
+			}
 			c := &Compile{addr: "local", cnList: engine.Nodes{cn}, proc: proc, execType: plan2.ExecTypeAP_ONECN}
 			t.Cleanup(func() {
 				for _, d := range c.localRuntimeDomains {
@@ -96,15 +113,22 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			require.Len(t, factOp.LocalDomainProbes, 1, "scan 3 keeps the scan domain")
 			require.Same(t, shared, factOp.LocalDomainProbes[0].Domain)
 			require.Len(t, probeOp.LocalDomainProbes, 1, "scan 0 is filtered exactly once")
+			domains := 1
+			if tc.unrelated != 0 {
+				require.Len(t, laterSourceOp.LocalDomainBuilds, 1, "the later domain keeps its filter")
+				require.Len(t, laterTargetOp.LocalDomainProbes, 1)
+				require.Same(t, laterSourceOp.LocalDomainBuilds[0].Domain, laterTargetOp.LocalDomainProbes[0].Domain)
+				domains++
+			}
 			if tc.split {
 				require.NotNil(t, build.LocalDomain)
 				require.Same(t, build.LocalDomain, probeOp.LocalDomainProbes[0].Domain)
-				require.Len(t, c.localRuntimeDomains, 2)
+				domains++
 			} else {
 				require.Nil(t, build.LocalDomain)
 				require.Same(t, shared, probeOp.LocalDomainProbes[0].Domain)
-				require.Len(t, c.localRuntimeDomains, 1)
 			}
+			require.Len(t, c.localRuntimeDomains, domains)
 		})
 	}
 
@@ -115,12 +139,23 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 	_, restPeak := runtimefilter.NewLocalDomain(types.T_int64, 20e6, 1, 1, 250e6)
 	require.LessOrEqual(t, scanPeak, runtimefilter.LocalDomainQueryCap)
 	require.Greater(t, buildPeak+restPeak, runtimefilter.LocalDomainQueryCap)
+
+	// The displacement case: the split alone fits, and so do the shared
+	// domain and the later one, but not the split and the later one.
+	_, buildPeak = runtimefilter.NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+	_, laterPeak := runtimefilter.NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+	require.LessOrEqual(t, restPeak+buildPeak, runtimefilter.LocalDomainQueryCap)
+	require.LessOrEqual(t, scanPeak+laterPeak, runtimefilter.LocalDomainQueryCap)
+	require.Greater(t, restPeak+buildPeak+laterPeak, runtimefilter.LocalDomainQueryCap)
 }
 
 // localDomainSplitQuery plans scans 0 and 3 (100M rows each) against a filtered
 // scan 1 of source rows. Join 2 probes scan 0 with a build of build rows taken
 // from scan 1 through projection 5; join 4 probes scan 3 with join 2's output.
-func localDomainSplitQuery(source, build float64) *plan.Query {
+// With unrelated rows, join 8 probes scan 7 (100M rows) with a filtered scan 6
+// of unrelated rows, and join 9 joins it to join 4 on the other column, which
+// no domain sources.
+func localDomainSplitQuery(source, build, unrelated float64) *plan.Query {
 	typ := plan.Type{Id: int32(types.T_int64)}
 	col := func(rel, pos int32) *plan.Expr { return plan2.GetColExpr(typ, rel, pos) }
 	eq := func(leftRel, rightRel, leftPos, rightPos int32) *plan.Expr {
@@ -142,9 +177,24 @@ func localDomainSplitQuery(source, build float64) *plan.Query {
 		OnList: []*plan.Expr{eq(0, 1, 0, 0)}, ProjectList: []*plan.Expr{col(0, 0), col(0, 1), col(1, 0)},
 		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}
 	upper := &plan.Node{NodeId: 4, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{3, 2},
-		OnList: []*plan.Expr{eq(0, 1, 0, 2), eq(0, 1, 1, 1)}, ProjectList: []*plan.Expr{col(0, 0)}}
+		OnList: []*plan.Expr{eq(0, 1, 0, 2), eq(0, 1, 1, 1)}, ProjectList: []*plan.Expr{col(0, 0), col(0, 1)}}
 	project := &plan.Node{NodeId: 5, NodeType: plan.Node_PROJECT, Children: []int32{1},
 		ProjectList: []*plan.Expr{col(0, 0), col(0, 1)}, Stats: &plan.Stats{Outcnt: build}}
-	return &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{4},
+	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{4},
 		Nodes: []*plan.Node{probe, filtered, lower, fact, upper, project}}
+	if unrelated == 0 {
+		return q
+	}
+	laterSource, laterTarget := scan(6, 200e6), scan(7, 100e6)
+	laterSource.Stats.Outcnt = unrelated
+	laterSource.TableDef.Pkey = &plan.PrimaryKeyDef{PkeyColName: "key", Names: []string{"key"}}
+	laterSource.FilterList = []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)}
+	later := &plan.Node{NodeId: 8, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{7, 6},
+		OnList: []*plan.Expr{eq(0, 1, 0, 0)}, ProjectList: []*plan.Expr{col(0, 0), col(0, 1)},
+		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}
+	top := &plan.Node{NodeId: 9, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{4, 8},
+		OnList: []*plan.Expr{eq(0, 1, 1, 1)}, ProjectList: []*plan.Expr{col(0, 0)}}
+	q.Steps = []int32{9}
+	q.Nodes = append(q.Nodes, laterSource, laterTarget, later, top)
+	return q
 }

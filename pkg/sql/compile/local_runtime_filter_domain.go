@@ -114,8 +114,11 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 		return
 	}
 	// A target the planner moved from a scan domain to a join-build domain
-	// runs there only if the split fits the query's domain budget; otherwise
-	// the shared scan domain, which needs one filter fewer, keeps it.
+	// runs there only if the split fits the query's domain budget. The split
+	// needs a filter more than the shared scan domain, so it may only spend
+	// what the domains admitted without it leave: first admit every domain as
+	// if the planner preferred no join build, then replace a shared domain by
+	// its split where the remaining budget holds the difference.
 	displaced := plan2.LocalDomainDisplaced(q, domains)
 	deferred := make(map[*plan.LocalRuntimeFilterDomain]bool)
 	for _, builds := range displaced {
@@ -123,8 +126,13 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			deferred[build] = true
 		}
 	}
+	prepare := func(descriptor *plan.LocalRuntimeFilterDomain) localDomainAdmission {
+		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
+	}
 	var reserved uint64
-	admit := func(admissions ...localDomainAdmission) bool {
+	// fits reports whether admissions, all able to run, fit once freed bytes
+	// return to the budget.
+	fits := func(freed uint64, admissions ...localDomainAdmission) bool {
 		var peak uint64
 		for _, a := range admissions {
 			if a.domain == nil {
@@ -132,51 +140,76 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 			}
 			peak += a.peak
 		}
-		if peak > runtimefilter.LocalDomainQueryCap-reserved {
-			return false
+		return peak <= runtimefilter.LocalDomainQueryCap-reserved+freed
+	}
+	admitted := make([][]localDomainAdmission, len(domains))
+	for i, descriptor := range domains {
+		if deferred[descriptor] {
+			continue
 		}
-		reserved += peak
+		if a := prepare(descriptor); fits(0, a) {
+			reserved += a.peak
+			admitted[i] = []localDomainAdmission{a}
+		}
+	}
+	for i, descriptor := range domains {
+		moved := displaced[descriptor]
+		if len(moved) == 0 {
+			continue
+		}
+		split := splitLocalDomain(descriptor, moved, prepare)
+		var shared uint64
+		if len(admitted[i]) != 0 {
+			shared = admitted[i][0].peak
+		}
+		if fits(shared, split...) {
+			admitted[i] = split
+			reserved -= shared
+			for _, a := range split {
+				reserved += a.peak
+			}
+			continue
+		}
+		if len(admitted[i]) != 0 {
+			continue
+		}
+		// Neither the shared domain nor its split fits: run what parts do.
+		for _, a := range split {
+			if fits(0, a) {
+				reserved += a.peak
+				admitted[i] = append(admitted[i], a)
+			}
+		}
+	}
+	for _, admissions := range admitted {
 		for _, a := range admissions {
 			c.localRuntimeDomains = append(c.localRuntimeDomains, a.domain)
 			a.bind()
 		}
-		return true
 	}
-	prepare := func(descriptor *plan.LocalRuntimeFilterDomain) localDomainAdmission {
-		return prepareLocalDomain(q, descriptor, scans, builds, receivers)
-	}
-	for _, descriptor := range domains {
-		if deferred[descriptor] {
-			continue
-		}
-		moved := displaced[descriptor]
-		if len(moved) == 0 {
-			admit(prepare(descriptor))
-			continue
-		}
-		var split []localDomainAdmission
-		rest := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: descriptor.SourceScanNodeId,
-			SourceColumnName: descriptor.SourceColumnName, KeyType: descriptor.KeyType}
-		for _, target := range descriptor.Targets {
-			if !slices.ContainsFunc(moved, func(build *plan.LocalRuntimeFilterDomain) bool {
-				return build.Targets[0].ScanNodeId == target.ScanNodeId && build.Targets[0].ColumnName == target.ColumnName
-			}) {
-				rest.Targets = append(rest.Targets, target)
-			}
-		}
-		if len(rest.Targets) != 0 {
-			split = append(split, prepare(rest))
-		}
-		for _, build := range moved {
-			split = append(split, prepare(build))
-		}
-		if admit(split...) || admit(prepare(descriptor)) {
-			continue
-		}
-		for _, a := range split {
-			admit(a)
+}
+
+// splitLocalDomain prepares a scan domain without the targets moved to join
+// builds, if any remain, and the join-build domains that take them.
+func splitLocalDomain(descriptor *plan.LocalRuntimeFilterDomain, moved []*plan.LocalRuntimeFilterDomain,
+	prepare func(*plan.LocalRuntimeFilterDomain) localDomainAdmission) []localDomainAdmission {
+	var split []localDomainAdmission
+	rest := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: descriptor.SourceScanNodeId,
+		SourceColumnName: descriptor.SourceColumnName, KeyType: descriptor.KeyType}
+	for _, target := range descriptor.Targets {
+		if !slices.ContainsFunc(moved, func(build *plan.LocalRuntimeFilterDomain) bool {
+			return build.Targets[0].ScanNodeId == target.ScanNodeId && build.Targets[0].ColumnName == target.ColumnName
+		}) {
+			rest.Targets = append(rest.Targets, target)
 		}
 	}
+	if len(rest.Targets) != 0 {
+		split = append(split, prepare(rest))
+	}
+	for _, build := range moved {
+		split = append(split, prepare(build))
+	}
+	return split
 }
 
 // localDomainAdmission is a domain ready to bind and its memory peak. A nil
