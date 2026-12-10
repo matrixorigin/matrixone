@@ -485,8 +485,9 @@ func (c *connCache) PopContext(
 		// Check if the connection is expired.
 		if time.Since(sc.CreateTime()) < c.connTimeout {
 			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
+				cmdType:        cmdQuery,
+				s:              fmt.Sprintf(setConnectionIDSQL, connID),
+				captureLoginOK: true,
 			}, nil)
 			if err != nil || !ok {
 				if operationContextCause(ctx) != nil {

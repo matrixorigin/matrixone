@@ -904,6 +904,18 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 	return nil
 }
 
+func (th *TxnHandler) initLoginAutocommit(on bool) {
+	if on {
+		th.setAutocommitOn()
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	clearBits(&th.optionBits, OPTION_AUTOCOMMIT|OPTION_BEGIN)
+	setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
+	clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+}
+
 func (th *TxnHandler) setAutocommitOn() {
 	th.mu.Lock()
 	defer th.mu.Unlock()

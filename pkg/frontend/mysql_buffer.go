@@ -150,6 +150,8 @@ func (block *MemBlock) BufferLen() int {
 }
 
 // AvailableDataLen get unconsumed byte from the read buf
+func (c *Conn) HasBufferedReadData() bool { return c != nil && c.fixBuf.AvailableDataLen() != 0 }
+
 func (block *MemBlock) AvailableDataLen() int {
 	return block.writeIndex - block.readIndex
 }

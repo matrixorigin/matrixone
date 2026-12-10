@@ -260,8 +260,9 @@ type clientConn struct {
 // internalStmt is used internally in proxy, which indicates the stmt
 // need to execute.
 type internalStmt struct {
-	cmdType MySQLCmd
-	s       string
+	captureLoginOK bool
+	cmdType        MySQLCmd
+	s              string
 }
 
 var _ ClientConn = (*clientConn)(nil)
@@ -1011,6 +1012,18 @@ func (c *clientConn) connectToBackendContext(
 				c.mysqlProto.GetAuthResponse(),
 				c.clientInfo,
 			)
+		}
+		if sc != nil && c.mysqlProto.GetDatabaseName() != "" {
+			ok, err := execStmtWithContext(ctx, sc, internalStmt{
+				cmdType: cmdInitDB, s: c.mysqlProto.GetDatabaseName(), captureLoginOK: true,
+			}, nil)
+			if err != nil || !ok || clearServerConnReadDeadline(sc) != nil {
+				_ = sc.Close()
+				sc = nil
+				if cause := operationContextCause(ctx); cause != nil {
+					return nil, cause
+				}
+			}
 		}
 		if sc != nil {
 			// Pop transfers the physical backend, but serverConn and connManager
