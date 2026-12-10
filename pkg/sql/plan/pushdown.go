@@ -372,13 +372,22 @@ func (builder *QueryBuilder) canPushKeyedMinusAllFilters(node *plan.Node, filter
 	return left != right && builder.plainMinusAllFilterArm(left) && builder.plainMinusAllFilterArm(right)
 }
 
-// Restrict the rewrite to projections over ordinary scans so filtering cannot
-// hide an input-side error, warning, or effect from a skipped row.
+// A filtered-out row must have no branch projection diagnostics. Only
+// admit direct reads from an ordinary scan: even a deterministic CAST can
+// error or warn for particular values, depending on its target and overload.
 func (builder *QueryBuilder) plainMinusAllFilterArm(project *plan.Node) bool {
-	return project.NodeType == plan.Node_PROJECT && len(project.Children) == 1 &&
-		len(project.BindingTags) == 1 && plainUnboundedInputNode(project) &&
-		SetMembershipNodeEvaluationIsTotal(project) &&
-		builder.isPlainOrdinaryScan(project.Children[0], builder.ctxByNode[project.NodeId])
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.BindingTags) != 1 || !plainUnboundedInputNode(project) ||
+		!builder.isPlainOrdinaryScan(project.Children[0], builder.ctxByNode[project.NodeId]) {
+		return false
+	}
+	scan := builder.qry.Nodes[project.Children[0]]
+	for _, expr := range project.ProjectList {
+		if !existsLocalColumn(expr, scan.BindingTags[0]) {
+			return false
+		}
+	}
+	return SetMembershipNodeEvaluationIsTotal(project)
 }
 
 func minusAllIntegerOperand(set, left, right *plan.Node, operand *plan.Expr) bool {

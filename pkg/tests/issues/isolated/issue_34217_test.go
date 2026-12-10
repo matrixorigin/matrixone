@@ -24,7 +24,8 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -206,6 +207,38 @@ func TestIssue34217MinusAllIntegerFilter(t *testing.T) {
 	require.Equal(t, "Warning", level)
 	require.Equal(t, 1292, code)
 	require.Contains(t, message, "'malformed'")
+}
+
+func TestIssue34217MinusAllPreservesProjectionErrors(t *testing.T) {
+	db, ctx := startMinusAllFilterFixture(t)
+	for _, statement := range []string{
+		"create table projection_left(k int, c char(32), v int)",
+		"create table projection_right(k int, c char(32), v int)",
+		"insert into projection_left values (1,'a',10),(3,'b',1000)",
+		"insert into projection_right values (2,'c',20),(4,'d',1001)",
+	} {
+		_, err := db.ExecContext(ctx, statement)
+		require.NoError(t, err, statement)
+	}
+	for _, tc := range []struct {
+		name, left, right, value string
+	}{
+		{"double_left", "cast(v as double(4,1))", "cast(20 as double(4,1))", "1000"},
+		{"float_right", "cast(10 as float(4,1))", "cast(v as float(4,1))", "1001"},
+		{"nested_right", "cast(10 as double)", "cast(cast(v as double(4,1)) as double)", "1001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statement := fmt.Sprintf("select k,c,x from (select k,c,%s as x from projection_left minus all select k,c,%s as x from projection_right) q where k<=2", tc.left, tc.right)
+			var k int
+			var c string
+			var x float64
+			err := db.QueryRowContext(ctx, statement).Scan(&k, &c, &x)
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, moerr.ER_DATA_OUT_OF_RANGE, sqlErr.Number)
+			require.Contains(t, sqlErr.Message, "data type float, value '"+tc.value+"'")
+		})
+	}
 }
 
 func BenchmarkMinusAllIntegerFilter(b *testing.B) {
