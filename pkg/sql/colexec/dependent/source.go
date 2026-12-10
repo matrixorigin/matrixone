@@ -32,7 +32,6 @@ type sourceEdge struct {
 	source  *materialized.Source
 	budget  *process.ExecutionResourceGeneration
 	charged uint64
-	count   int
 	done    bool
 }
 
@@ -93,7 +92,6 @@ func (s *sourceEdge) accept(b *batch.Batch) error {
 	if err := s.source.Append(b); err != nil {
 		return err
 	}
-	s.count++
 	return nil
 }
 
@@ -129,7 +127,7 @@ func (c *cursor) readSource(ctx context.Context) (*pullTask, error) {
 			}
 		}
 		c.edge = edge
-		if c.sourcePosition < edge.count || edge.done {
+		if edge.source.HasRecord(c.sourcePosition) || edge.done {
 			b, end, err := edge.source.Next(ctx, c.template.readerIDs[c.sourceArm], c.sourcePosition)
 			if err != nil {
 				return nil, err

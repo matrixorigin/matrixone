@@ -753,6 +753,12 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32, existence ..
 				types.T(fn.Args[0].Typ.Id) == types.T(fn.Args[1].Typ.Id) &&
 				types.T(fn.Args[0].Typ.Id) == types.T(e.Typ.Id) &&
 				positiveLiteral(fn.Args[1]) && auditExpr(fn.Args[0])
+		case function.ISNULL, function.ISNOTNULL:
+			// These overloads observe only the argument's NULL bitmap.
+			// An otherwise unproved argument is still evaluated per row.
+			_, overload := function.DecodeOverloadID(fn.Func.Obj)
+			return exists && overload == 0 && len(fn.Args) == 1 && fn.Args[0] != nil &&
+				e.Typ.Id == int32(types.T_bool) && auditExpr(fn.Args[0])
 		case function.AND, function.OR, function.NOT:
 			// The boolean combinators of the same machinery; every operand
 			// must itself be an admitted member.

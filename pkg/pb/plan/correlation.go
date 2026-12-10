@@ -75,28 +75,45 @@ func WalkQueryNodes(q *Query, visit func(int32, *Node) error) error {
 	return nil
 }
 
-// The shared producer has no row-dependent captures or nested dependent
-// program. Recursive frontiers stay invocation-owned. This is an admission
-// check on the complete source graph before its ownership is changed.
+// StatementSharedCTEClosure proves that the nonrecursive publication
+// boundary has no row-dependent captures or nested dependent programs.
+// A recursive producer inside the closure may keep its own round-local
+// frontier: only its exact member feedback edge is excluded from the DAG
+// traversal, never a general source cycle or another invocation's frontier.
 func (q *Query) StatementSharedCTEClosure(root int32) bool {
-	if q == nil {
+	if q == nil || root < 0 || int(root) >= len(q.Nodes) || q.Nodes[root] == nil {
 		return false
 	}
-	seen, active := make(map[int32]bool), make(map[int32]bool)
-	var walk func(int32) bool
-	walk = func(id int32) bool {
+	if n := q.Nodes[root]; n.NodeType != Node_SINK || n.RecursiveSink || n.RecursiveCte {
+		return false
+	}
+	type visitKey struct {
+		id, frontier int32
+	}
+	seen := make(map[visitKey]bool)
+	active := make(map[int32]bool)
+	nodeAtStep := func(step int32) *Node {
+		if step < 0 || int(step) >= len(q.Steps) {
+			return nil
+		}
+		id := q.Steps[step]
+		if id < 0 || int(id) >= len(q.Nodes) {
+			return nil
+		}
+		return q.Nodes[id]
+	}
+	var walk func(int32, int32) bool
+	walk = func(id, frontier int32) bool {
 		if id < 0 || int(id) >= len(q.Nodes) || q.Nodes[id] == nil || active[id] {
 			return false
 		}
-		if seen[id] {
+		key := visitKey{id, frontier}
+		if seen[key] {
 			return true
 		}
 		active[id] = true
 		defer delete(active, id)
 		n := q.Nodes[id]
-		if n.RecursiveCte || n.RecursiveSink || n.NodeType == Node_RECURSIVE_CTE || n.NodeType == Node_RECURSIVE_SCAN {
-			return false
-		}
 		ok := true
 		err := VisitExpressionsInOwner(n, func(e *Expr) error {
 			return VisitExprTree(e, func(e *Expr) error {
@@ -109,20 +126,72 @@ func (q *Query) StatementSharedCTEClosure(root int32) bool {
 		if err != nil || !ok {
 			return false
 		}
+		if n.NodeType == Node_RECURSIVE_SCAN {
+			// A recursive cursor reads its round's private frontier, not the
+			// statement output source. The owning recursive CTE is already
+			// on this traversal path via the member's source step.
+			return frontier >= 0 && len(n.Children) == 0 &&
+				len(n.SourceStep) == 1 && n.SourceStep[0] == frontier
+		}
+		if n.RecursiveSink && (n.NodeType != Node_SINK || len(n.Children) != 1) {
+			return false
+		}
+		if n.RecursiveCte && (n.NodeType != Node_SINK || frontier < 0) {
+			return false
+		}
 		for _, child := range n.Children {
-			if !walk(child) {
+			if !walk(child, frontier) {
 				return false
 			}
 		}
-		for _, step := range n.SourceStep {
-			if step < 0 || int(step) >= len(q.Steps) || !walk(q.Steps[step]) {
+		memberFrontier := int32(-1)
+		if n.NodeType == Node_RECURSIVE_CTE {
+			if len(n.SourceStep) < 2 {
+				return false
+			}
+			// Match the exact frontier owner used by openRecursive. The
+			// sink must be in the closure already, not another publication.
+			for step, sinkID := range q.Steps {
+				sink := nodeAtStep(int32(step))
+				if sink != nil && sink.NodeType == Node_SINK && sink.RecursiveSink &&
+					len(sink.Children) == 1 && sink.Children[0] == id {
+					if memberFrontier >= 0 || !active[sinkID] {
+						return false
+					}
+					memberFrontier = int32(step)
+				}
+			}
+			if memberFrontier < 0 {
 				return false
 			}
 		}
-		seen[id] = true
+		for i, step := range n.SourceStep {
+			target := nodeAtStep(step)
+			if target == nil {
+				return false
+			}
+			// A member executes in a fresh round region. An ordinary
+			// materialized source read there is only statement-owned if
+			// its publication was explicitly marked; otherwise there is
+			// no proof that fresh per-round copies preserve its values.
+			if frontier >= 0 && n.NodeType == Node_SINK_SCAN && !target.StatementSharedCte {
+				return false
+			}
+			sourceFrontier := frontier
+			if memberFrontier >= 0 && i > 0 {
+				if !target.RecursiveCte {
+					return false
+				}
+				sourceFrontier = memberFrontier
+			}
+			if !walk(q.Steps[step], sourceFrontier) {
+				return false
+			}
+		}
+		seen[key] = true
 		return true
 	}
-	return walk(root)
+	return walk(root, -1)
 }
 
 // IsStatementSharedCTEStep identifies a once-run CTE source explicitly
