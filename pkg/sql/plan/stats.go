@@ -110,8 +110,9 @@ const (
 
 // The StatsInfoWrapper caches the stats query result for a table.
 type StatsInfoWrapper struct {
-	stats     *pb.StatsInfo // last query result (may be nil)
-	lastVisit int64         // last visit time (unix seconds), 0 means not cached
+	stats        *pb.StatsInfo // last query result (may be nil)
+	lastVisit    int64         // last visit time (unix seconds), 0 means not cached
+	patchVersion uint64
 }
 
 // Exists returns true if the wrapper has been set (lastVisit > 0).
@@ -150,6 +151,21 @@ func (sc *StatsCache) Get(tableID uint64) StatsInfoWrapper {
 
 // Set caches the stats result for the table.
 func (sc *StatsCache) Set(tableID uint64, stats *pb.StatsInfo) {
+	sc.SetWithPatchVersion(tableID, stats, 0)
+}
+
+func (sc *StatsCache) GetRecent(tableID, patchVersion uint64) *pb.StatsInfo {
+	w := sc.Get(tableID)
+	if !w.Exists() || w.patchVersion != patchVersion || time.Now().Unix()-w.lastVisit >= 3 {
+		return nil
+	}
+	if w.stats == nil || w.stats.AccurateObjectNumber <= 0 {
+		return nil
+	}
+	return w.stats
+}
+
+func (sc *StatsCache) SetWithPatchVersion(tableID uint64, stats *pb.StatsInfo, patchVersion uint64) {
 	if sc == nil {
 		return
 	}
@@ -158,8 +174,9 @@ func (sc *StatsCache) Set(tableID uint64, stats *pb.StatsInfo) {
 		logutil.Infof("statscache entries more than %v in long session, release memory", statsCacheMaxSize)
 	}
 	sc.cache[tableID] = StatsInfoWrapper{
-		stats:     stats,
-		lastVisit: time.Now().Unix(),
+		stats:        stats,
+		lastVisit:    time.Now().Unix(),
+		patchVersion: patchVersion,
 	}
 }
 
@@ -194,6 +211,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Total rows in objects sampled for column stats
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -408,9 +426,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				r := info.ShuffleRanges[i]
+				r.Eval()
+				// A late start can omit earlier sampled objects. Preserve the
+				// legacy estimate and require full sample coverage for exact ranges.
+				if r.IsStrType && r.Sz != info.SampledRowCount {
+					r.StringResult = nil
+				}
+				r.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = r
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -2495,6 +2519,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

@@ -511,6 +511,8 @@ message HashMapStats {
   ShuffleMethod shuffleMethod = 9;
   int64 nullcnt = 10;
   repeated double ranges = 11;
+  // Exact eight-byte string prefixes. Older plans use ranges for strings.
+  repeated fixed64 stringRanges = 12;
 }
 
 message Stats {

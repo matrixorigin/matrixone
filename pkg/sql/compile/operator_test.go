@@ -936,3 +936,22 @@ func TestDupOperatorTableFunctionPreservesProbeState(t *testing.T) {
 	require.Equal(t, uint64(7), dup.IndexReaderParam.GetLimit().GetLit().GetU64Val())
 	require.Equal(t, "l2_distance", dup.IndexReaderParam.GetOrigFuncName())
 }
+
+func TestConstructShuffleArgForGroupUsesLegacyStringRanges(t *testing.T) {
+	key := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_varchar)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 3}},
+	}
+	node := &plan.Node{
+		GroupBy: []*plan.Expr{key},
+		Stats: &plan.Stats{TableCnt: 100, HashmapStats: &plan.HashMapStats{
+			ShuffleType:  plan.ShuffleType_Range,
+			Ranges:       []float64{10, 20, 30, 40},
+			StringRanges: []uint64{1<<63 | 1, 1<<63 | 3, 1<<63 | 5, 1<<63 | 7},
+		}},
+	}
+	arg := constructShuffleArgForGroup(2, node)
+	defer arg.Release()
+	require.Equal(t, int32(3), arg.ShuffleColIdx)
+	require.Equal(t, []uint64{20}, arg.ShuffleRangeUint64)
+}

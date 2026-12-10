@@ -1270,6 +1270,13 @@ func (e *Engine) GetGlobalStats() *GlobalStats {
 	return e.globalStats
 }
 
+func (e *Engine) StatsPatchVersion() uint64 {
+	if e.globalStats == nil {
+		return 0
+	}
+	return e.globalStats.patchVersion.Load()
+}
+
 // return true if the prefetch is received
 // return false if the prefetch is not rejected
 func (e *Engine) PrefetchTableMeta(ctx context.Context, key pb.StatsInfoKey) bool {

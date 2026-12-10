@@ -400,6 +400,23 @@ func TestStatsSelectivityClampAvoidsNonFiniteJoin(t *testing.T) {
 	})
 }
 
+func TestStatsCachePatchVersion(t *testing.T) {
+	cache := NewStatsCache()
+	const tableID = 1
+
+	first := NewStatsInfo()
+	first.AccurateObjectNumber = 1
+	cache.SetWithPatchVersion(tableID, first, 0)
+	retained := cache.Get(tableID)
+	require.Nil(t, cache.GetRecent(tableID, 1))
+
+	second := NewStatsInfo()
+	second.AccurateObjectNumber = 2
+	cache.SetWithPatchVersion(tableID, second, 1)
+	require.Same(t, second, cache.GetRecent(tableID, 1))
+	require.Same(t, first, retained.GetStats())
+}
+
 func newStatsTestBuilderWithNDV(colName string, ndv float64) *QueryBuilder {
 	statsCache := NewStatsCache()
 	stats := NewStatsInfo()
