@@ -2321,6 +2321,15 @@ func (mp *MysqlProtocolImpl) makeLocalInfileRequestPayload(filename string) []by
 	return data[:pos]
 }
 
+// makeStatisticsPayload builds the COM_STATISTICS response: a single packet
+// whose body is the statistics text as string<EOF>, without any header byte.
+func (mp *MysqlProtocolImpl) makeStatisticsPayload(stats string) []byte {
+	data := make([]byte, HeaderOffset+len(stats))
+	pos := HeaderOffset
+	pos = mp.writeStringFix(data, pos, stats, len(stats))
+	return data[:pos]
+}
+
 func (mp *MysqlProtocolImpl) WriteLocalInfileRequest(filename string) error {
 	req := mp.makeLocalInfileRequestPayload(filename)
 	return mp.writePackets(req)

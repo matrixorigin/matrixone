@@ -1035,11 +1035,32 @@ func buildShowTarget(stmt *tree.ShowTarget, ctx CompilerContext) (*Plan, error) 
 		}
 	case tree.ShowTriggers:
 		return buildShowTriggers(stmt, ctx)
+	case tree.ShowPlugins:
+		// MySQL's five SHOW PLUGINS columns (#34280). MatrixOne has no
+		// loadable plugins; it reports the storage engine name it accepts in
+		// DDL and the authentication method its handshake implements.
+		sql = showPluginsSQL
+		if stmt.Like != nil && stmt.Where != nil {
+			return nil, moerr.NewSyntaxError(ctx.GetContext(), "like clause and where clause cannot exist at the same time")
+		}
+		if stmt.Where != nil {
+			return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+		}
+		if stmt.Like != nil {
+			stmt.Like.Left = tree.NewUnresolvedColName("Name")
+			return returnByLikeAndSQL(ctx, sql, stmt.Like, ddlType)
+		}
 	default:
 		sql = "select 1 where 0"
 	}
 	return returnByRewriteSQL(ctx, sql, ddlType)
 }
+
+const showPluginsSQL = "SELECT `Name`, `Status`, `Type`, `Library`, `License` FROM (" +
+	"SELECT 'InnoDB' AS `Name`, 'ACTIVE' AS `Status`, 'STORAGE ENGINE' AS `Type`, " +
+	"CAST(NULL AS VARCHAR(64)) AS `Library`, 'GPL' AS `License` " +
+	"UNION ALL SELECT 'mysql_native_password', 'ACTIVE', 'AUTHENTICATION', " +
+	"CAST(NULL AS VARCHAR(64)), 'GPL') AS `plugins`"
 
 func buildShowLocks(stmt *tree.ShowLocks, ctx CompilerContext) (*Plan, error) {
 	ddlType := plan.DataDefinition_SHOW_TARGET

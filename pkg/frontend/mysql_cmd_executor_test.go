@@ -3629,6 +3629,19 @@ func Test_mce(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(resp.category, convey.ShouldEqual, OkResponse)
 
+		// COM_STATISTICS (mysqli::stat) answers with the statistics text
+		// instead of an "unsupported command" error (#34277).
+		req = &Request{
+			cmd: COM_STATISTICS,
+		}
+
+		resp, err = ExecRequest(ses, ec, req)
+		convey.So(err, convey.ShouldBeNil)
+		convey.So(resp.category, convey.ShouldEqual, StatisticsResponse)
+		convey.So(resp.data, convey.ShouldStartWith, "Uptime: ")
+		convey.So(resp.data, convey.ShouldContainSubstring, "  Threads: ")
+		convey.So(resp.data, convey.ShouldContainSubstring, "  Questions: ")
+
 		req = &Request{
 			cmd:  COM_QUIT,
 			data: []byte("test anywhere"),

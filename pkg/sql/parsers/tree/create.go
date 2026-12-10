@@ -5415,6 +5415,9 @@ const (
 type AccountIdentified struct {
 	Typ AccountIdentifiedOption
 	Str Expr
+	// AuthPlugin is the authentication plugin named by the MySQL 8.0
+	// `IDENTIFIED WITH <plugin> BY 'password'` form; empty otherwise.
+	AuthPlugin string
 }
 
 func NewAccountIdentified(t AccountIdentifiedOption, s Expr) *AccountIdentified {
@@ -5430,10 +5433,15 @@ func (node *AccountIdentified) Format(ctx *FmtCtx) {
 
 	switch node.Typ {
 	case AccountIdentifiedByPassword:
+		ctx.WriteString(" identified")
+		if node.AuthPlugin != "" {
+			ctx.WriteString(" with ")
+			ctx.WriteString(node.AuthPlugin)
+		}
 		if isParam {
-			ctx.WriteString(" identified by ?")
+			ctx.WriteString(" by ?")
 		} else {
-			ctx.WriteString(" identified by '******'")
+			ctx.WriteString(" by '******'")
 		}
 	case AccountIdentifiedByRandomPassword:
 		ctx.WriteString(" identified by random password")

@@ -3649,6 +3649,9 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 			Hostname: u.Hostname,
 		}
 		if u.AuthOption != nil {
+			if err := checkAccountAuthPlugin(execCtx.reqCtx, u.AuthOption); err != nil {
+				return err
+			}
 			v.AuthExist = true
 			v.IdentTyp = u.AuthOption.Typ
 			switch v.IdentTyp {
@@ -3666,6 +3669,22 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 
 	//step1 : create the user
 	return InitUser(execCtx.reqCtx, ses.(*Session), tenant, cu)
+}
+
+// checkAccountAuthPlugin admits the MySQL authentication plugins named by
+// `IDENTIFIED WITH <plugin> BY 'password'`. MatrixOne stores one password
+// verifier and negotiates the handshake plugin itself, so each admitted name
+// is accepted as a spelling of password authentication; any other plugin is
+// rejected rather than silently ignored.
+func checkAccountAuthPlugin(ctx context.Context, ident *tree.AccountIdentified) error {
+	if ident == nil || ident.AuthPlugin == "" {
+		return nil
+	}
+	switch strings.ToLower(ident.AuthPlugin) {
+	case "mysql_native_password", "caching_sha2_password", "sha256_password":
+		return nil
+	}
+	return moerr.NewNotSupportedf(ctx, "authentication plugin '%s'", ident.AuthPlugin)
 }
 
 // handleDropUser drops the user for the tenant
@@ -3689,6 +3708,9 @@ func handleAlterUser(ses FeSession, execCtx *ExecCtx, st *tree.AlterUser) error 
 			Hostname: su.Hostname,
 		}
 		if su.AuthOption != nil {
+			if err := checkAccountAuthPlugin(execCtx.reqCtx, su.AuthOption); err != nil {
+				return err
+			}
 			u.AuthExist = true
 			u.IdentTyp = su.AuthOption.Typ
 			switch u.IdentTyp {
@@ -7667,6 +7689,13 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())
+
+		return resp, nil
+
+	case COM_STATISTICS:
+		// MySQL answers COM_STATISTICS with one string<EOF> packet rather than
+		// an OK packet; mysqli::stat() and mysqladmin status depend on it.
+		resp = NewResponse(StatisticsResponse, 0, 0, 0, ses.GetTxnHandler().GetServerStatus(), int(COM_STATISTICS), comStatisticsText(ses))
 
 		return resp, nil
 
