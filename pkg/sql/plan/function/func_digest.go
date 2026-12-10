@@ -80,6 +80,7 @@ func evalStatementDigest(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
+	discloseParseError bool,
 	computeFn func(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (string, bool, error),
 ) error {
 	ctx := context.Background()
@@ -113,7 +114,10 @@ func evalStatementDigest(
 		} else {
 			out, outNull, err = computeFn(ctx, string(valBytes), sqlMode, maxDigestLength)
 			if err != nil {
-				return moerr.NewParseErrorInDigestFn(ctx, err.Error())
+				if discloseParseError {
+					return moerr.NewParseErrorInDigestFn(ctx, err.Error())
+				}
+				return moerr.NewUndisclosedParseErrorInDigestFn(ctx)
 			}
 		}
 		outBytes := []byte(out)
@@ -153,10 +157,36 @@ func evalStatementDigest(
 	return nil
 }
 
+const statementDigestUndisclosedOverloadOffset = 3
+
+// IsStatementDigestUndisclosedOverload reports whether overload is a planner-only
+// variant whose input did not originate from a literal and must not disclose
+// parser error details.
+func IsStatementDigestUndisclosedOverload(overload int32) bool {
+	return overload >= statementDigestUndisclosedOverloadOffset
+}
+
+// StatementDigestUndisclosedOverload maps a public STATEMENT_DIGEST(_TEXT)
+// overload index to its undisclosed-error counterpart.
+func StatementDigestUndisclosedOverload(overload int32) int32 {
+	if IsStatementDigestUndisclosedOverload(overload) {
+		return overload
+	}
+	return overload + statementDigestUndisclosedOverloadOffset
+}
+
 func StatementDigest(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return evalStatementDigest(ivecs, result, proc, length, mysql.ComputeStatementDigest)
+	return evalStatementDigest(ivecs, result, proc, length, true, mysql.ComputeStatementDigest)
 }
 
 func StatementDigestText(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return evalStatementDigest(ivecs, result, proc, length, mysql.ComputeStatementDigestText)
+	return evalStatementDigest(ivecs, result, proc, length, true, mysql.ComputeStatementDigestText)
+}
+
+func StatementDigestUndisclosed(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return evalStatementDigest(ivecs, result, proc, length, false, mysql.ComputeStatementDigest)
+}
+
+func StatementDigestTextUndisclosed(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return evalStatementDigest(ivecs, result, proc, length, false, mysql.ComputeStatementDigestText)
 }

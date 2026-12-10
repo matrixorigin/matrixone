@@ -153,3 +153,31 @@ SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
 Unknown column 'alias_col' in 'field list'
 DROP VIEW v_def_func;
 DROP TABLE t_def_func;
+CREATE TABLE t_def_bitcast (id INT PRIMARY KEY, a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED);
+INSERT INTO t_def_bitcast (id) VALUES (1);
+SELECT id, g FROM t_def_bitcast;
+➤ id[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5
+ALTER TABLE t_def_bitcast ALTER a SET DEFAULT 0x08000000;
+INSERT INTO t_def_bitcast (id) VALUES (2);
+SELECT id, g FROM t_def_bitcast ORDER BY id;
+➤ id[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  8  𝄀
+2  ¦  8
+DROP TABLE t_def_bitcast;
+CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
+INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
+ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+SHOW CREATE TABLE t_def_inplace;
+➤ Table[12,13,0]  ¦  Create Table[12,194,0]  𝄀
+t_def_inplace  ¦  CREATE TABLE `t_def_inplace` (
+  `id` int NOT NULL,
+  `a` int DEFAULT 5,
+  `b` int DEFAULT NULL COMMENT 'updated',
+  `g` int GENERATED ALWAYS AS ((default(a) + 1)) STORED,
+  PRIMARY KEY (`id`)
+)
+SELECT id, a, b, g FROM t_def_inplace;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  5  ¦  10  ¦  6
+DROP TABLE t_def_inplace;

@@ -142,6 +142,23 @@ func TestStatementDigestFunctions(t *testing.T) {
 		err = StatementDigest([]*vector.Vector{colBad}, wrapper2, proc, 1)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrUndisclosedParseErrorInDigestFn))
+
+		// Undisclosed overloads must return 3677 even when the runtime vector is const
+		// (for example user variables or folded non-literal expressions).
+		require.NoError(t, wrapper.PreExtendAndReset(1))
+		err = StatementDigestTextUndisclosed([]*vector.Vector{constBad}, wrapper, proc, 1)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrUndisclosedParseErrorInDigestFn))
+
+		require.NoError(t, wrapper2.PreExtendAndReset(1))
+		err = StatementDigestUndisclosed([]*vector.Vector{constBad}, wrapper2, proc, 1)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrUndisclosedParseErrorInDigestFn))
+
+		require.False(t, IsStatementDigestUndisclosedOverload(0))
+		require.True(t, IsStatementDigestUndisclosedOverload(3))
+		require.Equal(t, int32(4), StatementDigestUndisclosedOverload(1))
+		require.Equal(t, int32(4), StatementDigestUndisclosedOverload(4))
 	})
 
 	t.Run("json input vector decoded before parsing", func(t *testing.T) {

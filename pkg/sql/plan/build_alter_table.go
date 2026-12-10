@@ -1917,7 +1917,7 @@ Loop:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableModifyColumnClause:
 			algorithm = plan.AlterTable_COPY
-			if !tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
+			if !columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.NewColumn.Name.ColName()) {
 				var ok bool
 				ok, err = isInplaceModifyColumn(ctx, option, tableDef)
 				if err != nil {
@@ -1929,7 +1929,7 @@ Loop:
 			}
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
-			if !tableHasGeneratedColWithDefaultFunc(ctx, tableDef) {
+			if !columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.OldColumnName.ColName()) {
 				var ok bool
 				ok, err = isInplaceChangeColumn(ctx, option, tableDef)
 				if err != nil {
@@ -2320,12 +2320,16 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, tableDef *Table
 	return rebound, nil
 }
 
-func tableHasGeneratedColWithDefaultFunc(ctx context.Context, tableDef *TableDef) bool {
-	if tableDef == nil {
+func columnChangeAffectsGeneratedDefaultFunc(ctx context.Context, tableDef *TableDef, targetColName string) bool {
+	if tableDef == nil || targetColName == "" {
 		return false
 	}
 	for _, col := range tableDef.Cols {
-		if col != nil && col.GeneratedCol != nil && generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, "") {
+		if col == nil || col.GeneratedCol == nil {
+			continue
+		}
+		if (strings.EqualFold(col.Name, targetColName) && generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, "")) ||
+			generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, targetColName) {
 			return true
 		}
 	}
@@ -2422,6 +2426,8 @@ func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
 	case *tree.RangeCond:
 		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.From, targetCol) || astFindDefaultFunc(e.To, targetCol)
 	case *tree.CastExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.BitCastExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)
 	case *tree.CollateExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)

@@ -46,7 +46,7 @@ SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaa
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
 FROM t # hash)[-1,16383,0]  𝄀
-SELECT /*+ NO_RANGE_OPTIMIZATION ( t ) */ `a` FROM `t`
+SELECT /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ `a` FROM `t`
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*!50001 DISTINCT */ a FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*!50001 DISTINCT */ a FROM t)[-1,16383,0]  𝄀
 SELECT DISTINCT `a` FROM `t`
@@ -58,7 +58,7 @@ SELECT STATEMENT_DIGEST('SELECT /*+ max_execution_time(1000) */ 1') = STATEMENT_
 1
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ set_var(sort_buffer_size = 16M) */ 1');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*+ set_var(sort_buffer_size = 16M) */ 1)[-1,16383,0]  𝄀
-SELECT /*+ SET_VAR ( sort_buffer_size = ? ) */ ?
+SELECT /*+ SET_VAR ( `sort_buffer_size` = ? ) */ ?
 SELECT STATEMENT_DIGEST('SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1') = STATEMENT_DIGEST('SELECT /*+ set_var(sort_buffer_size = 32k) */ 1');
 ➤ STATEMENT_DIGEST(SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1) = STATEMENT_DIGEST(SELECT /*+ set_var(sort_buffer_size = 32k) */ 1)[-6,8,0]  𝄀
 1
@@ -123,3 +123,19 @@ INSERT INTO t_digest_bad VALUES (1, 'SELECT FROM');
 SELECT STATEMENT_DIGEST(s) FROM t_digest_bad;
 Could not parse argument to digest function.
 DROP TABLE t_digest_bad;
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t)[-1,16383,0]  𝄀
+SELECT ?, ... , `a` - ? , `a` - ? FROM `t`
+SELECT STATEMENT_DIGEST('SELECT -0x10') = STATEMENT_DIGEST('SELECT 1'), STATEMENT_DIGEST('SELECT -0b10') = STATEMENT_DIGEST('SELECT 1');
+➤ STATEMENT_DIGEST(SELECT -0x10) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  ¦  STATEMENT_DIGEST(SELECT -0b10) = STATEMENT_DIGEST(SELECT 1)[-6,8,0]  𝄀
+1  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @`u` , @@`max_digest_length`
+SET @digest_sql = 'SELECT FROM';
+SELECT STATEMENT_DIGEST(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
+Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));
+Could not parse argument to digest function.

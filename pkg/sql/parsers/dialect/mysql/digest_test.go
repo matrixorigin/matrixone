@@ -172,7 +172,7 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "comments stripped and optimizer hint retained",
 			sql:      "SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* plain comment */ a -- line comment\nFROM t # hash comment",
 			maxLen:   1024,
-			wantText: "SELECT /*+ NO_RANGE_OPTIMIZATION ( t ) */ `a` FROM `t`",
+			wantText: "SELECT /*+ NO_RANGE_OPTIMIZATION ( `t` ) */ `a` FROM `t`",
 		},
 		{
 			name:     "executable comment expanded",
@@ -203,7 +203,7 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "variables and operators",
 			sql:      "SELECT @u, @@max_digest_length, a <=> b, a != b, a <> b, a << 1, a >> 1",
 			maxLen:   1024,
-			wantText: "SELECT @ `u` , @@ `max_digest_length` , `a` <=> `b` , `a` != `b` , `a` != `b` , `a` << ? , `a` >> ?",
+			wantText: "SELECT @`u` , @@`max_digest_length` , `a` <=> `b` , `a` != `b` , `a` != `b` , `a` << ? , `a` >> ?",
 		},
 		{
 			name:     "max_digest_length zero returns null",
@@ -412,7 +412,7 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	// SET_VAR with K/M/G suffixed numeric literals and hint keywords like INDEX/MERGE.
 	tSetVar, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ set_var(sort_buffer_size = 16M) */ 1", "", 1024)
 	require.NoError(t, err)
-	require.Equal(t, "SELECT /*+ SET_VAR ( sort_buffer_size = ? ) */ ?", tSetVar)
+	require.Equal(t, "SELECT /*+ SET_VAR ( `sort_buffer_size` = ? ) */ ?", tSetVar)
 	hSetVar1, _, err := ComputeStatementDigest(ctx, "SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ 1", "", 1024)
 	require.NoError(t, err)
 	hSetVar2, _, err := ComputeStatementDigest(ctx, "SELECT /*+ set_var(sort_buffer_size = 32k) */ 1", "", 1024)
@@ -420,9 +420,9 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	require.Equal(t, hSetVar1, hSetVar2)
 	tIdxHint, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ index(t idx1) merge(dt) */ 1", "", 1024)
 	require.NoError(t, err)
-	require.Equal(t, "SELECT /*+ INDEX ( t idx1 ) MERGE ( dt ) */ ?", tIdxHint)
+	require.Equal(t, "SELECT /*+ INDEX ( `t` `idx1` ) MERGE ( `dt` ) */ ?", tIdxHint)
 
-	// Consecutive unary +/- signs before numeric literals are folded.
+	// Consecutive unary +/- signs before numeric, hex, and bit literals are folded.
 	tUnary1, _, err := ComputeStatementDigestText(ctx, "SELECT - - 1, + - + 2.5, a - - 1, a - - - 2 FROM t", "", 1024)
 	require.NoError(t, err)
 	require.Equal(t, "SELECT ?, ... , `a` - ? , `a` - ? FROM `t`", tUnary1)
@@ -431,6 +431,15 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	hUnary2, _, err := ComputeStatementDigest(ctx, "SELECT 1", "", 1024)
 	require.NoError(t, err)
 	require.Equal(t, hUnary1, hUnary2)
+	tUnaryHexBit, _, err := ComputeStatementDigestText(ctx, "SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?, ... , `a` - ? , `a` - ? FROM `t`", tUnaryHexBit)
+	hHexUnary, _, err := ComputeStatementDigest(ctx, "SELECT -0x10", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hUnary2, hHexUnary)
+	hBitUnary, _, err := ComputeStatementDigest(ctx, "SELECT -0b10", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hUnary2, hBitUnary)
 	tUnaryHint, _, err := ComputeStatementDigestText(ctx, "SELECT /*+ MAX_EXECUTION_TIME(1000) */ - - 1", "", 1024)
 	require.NoError(t, err)
 	require.Equal(t, "SELECT /*+ MAX_EXECUTION_TIME (?) */ ?", tUnaryHint)

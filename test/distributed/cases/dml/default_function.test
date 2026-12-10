@@ -141,3 +141,20 @@ SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
 
 DROP VIEW v_def_func;
 DROP TABLE t_def_func;
+
+# Generated column with BIT_CAST(DEFAULT(a) AS INT) rebinds on ALTER DEFAULT
+CREATE TABLE t_def_bitcast (id INT PRIMARY KEY, a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED);
+INSERT INTO t_def_bitcast (id) VALUES (1);
+SELECT id, g FROM t_def_bitcast;
+ALTER TABLE t_def_bitcast ALTER a SET DEFAULT 0x08000000;
+INSERT INTO t_def_bitcast (id) VALUES (2);
+SELECT id, g FROM t_def_bitcast ORDER BY id;
+DROP TABLE t_def_bitcast;
+
+# Unrelated metadata-only MODIFY COLUMN remains eligible for INPLACE
+CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
+INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
+ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+SHOW CREATE TABLE t_def_inplace;
+SELECT id, a, b, g FROM t_def_inplace;
+DROP TABLE t_def_inplace;

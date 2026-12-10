@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -485,6 +486,7 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			"DEFAULT(a) IS NOT FALSE",
 			"a BETWEEN DEFAULT(a) AND 10",
 			"CAST(DEFAULT(a) AS SIGNED)",
+			"BIT_CAST(DEFAULT(a) AS INT)",
 			"IF(a > 0, DEFAULT(a), 0)",
 			"CASE WHEN a = 1 THEN DEFAULT(a) ELSE 0 END",
 		} {
@@ -497,5 +499,75 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 			_, _, ok := parseGeneratedColExprWithDefaultFunc(mock.ctxt.GetContext(), badExprStr)
 			require.False(t, ok, badExprStr)
 		}
+
+		// BIT_CAST(DEFAULT(a) AS INT) must be tracked for rebind and RENAME COLUMN guard.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_bitcast_t (a BINARY(4) DEFAULT 0x05000000, g INT GENERATED ALWAYS AS (BIT_CAST(DEFAULT(a) AS INT)) STORED)")
+		bitcastAlterPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_bitcast_t ALTER a SET DEFAULT 0x08000000")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_COPY, bitcastAlterPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		bitcastCopyTd := bitcastAlterPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+		require.NotNil(t, bitcastCopyTd)
+		require.Contains(t, bitcastCopyTd.Cols[1].GeneratedCol.Expr.String(), `\010`)
+		require.NotContains(t, bitcastCopyTd.Cols[1].GeneratedCol.Expr.String(), `\005`)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_bitcast_t RENAME COLUMN a TO b")
+		require.Error(t, err)
+
+		// Unrelated metadata-only MODIFY/CHANGE COLUMN must remain eligible for INPLACE
+		// even when the table has a generated column referencing DEFAULT(other_col).
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_inplace_t (a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED)")
+		modUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		chgUnrelatedPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN b b INT COMMENT 'updated2', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, chgUnrelatedPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Modifying the referenced column or the DEFAULT()-bearing generated column must require COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 9, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 9, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN g INT GENERATED ALWAYS AS (DEFAULT(a) + 2) STORED, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		require.False(t, columnChangeAffectsGeneratedDefaultFunc(mock.ctxt.GetContext(), nil, "a"))
+
+		// STATEMENT_DIGEST argument provenance: literal selects public overload,
+		// while user variable, column, and non-literal expression select undisclosed overload.
+		extractDigestFunc := func(p *planpb.Plan) *planpb.Function {
+			t.Helper()
+			nodes := p.GetQuery().GetNodes()
+			require.NotEmpty(t, nodes)
+			projList := nodes[len(nodes)-1].GetProjectList()
+			require.NotEmpty(t, projList)
+			fn := projList[0].GetF()
+			require.NotNil(t, fn)
+			return fn
+		}
+
+		litDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST('SELECT FROM')")
+		require.NoError(t, err)
+		litFn := extractDigestFunc(litDigestPlan)
+		_, litOv := function.DecodeOverloadID(litFn.GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(litOv))
+
+		varDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST_TEXT(@digest_sql)")
+		require.NoError(t, err)
+		varFn := extractDigestFunc(varDigestPlan)
+		_, varOv := function.DecodeOverloadID(varFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(varOv))
+
+		exprDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'))")
+		require.NoError(t, err)
+		exprFn := extractDigestFunc(exprDigestPlan)
+		_, exprOv := function.DecodeOverloadID(exprFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(exprOv))
+
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE digest_src_t (s VARCHAR(100))")
+		colDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(s) FROM digest_src_t")
+		require.NoError(t, err)
+		colFn := extractDigestFunc(colDigestPlan)
+		_, colOv := function.DecodeOverloadID(colFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(colOv))
 	})
 }

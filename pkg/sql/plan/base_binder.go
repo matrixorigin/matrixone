@@ -9797,6 +9797,21 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
+	if err == nil && (name == "statement_digest" || name == "statement_digest_text") && len(args) == 1 && args[0] != nil {
+		keepUndisclosed := false
+		if fn := originalBoundExpr.GetF(); fn != nil && fn.Func != nil {
+			fid, overload := function.DecodeOverloadID(fn.Func.Obj)
+			if (fid == function.STATEMENT_DIGEST || fid == function.STATEMENT_DIGEST_TEXT) &&
+				function.IsStatementDigestUndisclosedOverload(overload) {
+				keepUndisclosed = true
+			}
+		}
+		if keepUndisclosed || args[0].GetLit() == nil {
+			_, overload := function.DecodeOverloadID(fGet.GetEncodedOverloadID())
+			fGet, err = function.GetFunctionByNameWithOverload(
+				ctx, name, lookupTypes, function.StatementDigestUndisclosedOverload(overload))
+		}
+	}
 	if err != nil {
 		if name == "between" {
 			return bindBetweenAsComparisons(ctx, args)

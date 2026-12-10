@@ -248,17 +248,18 @@ func (s *digestStorage) tokenString(tokID uint16) string {
 func (s *digestStorage) renderText() string {
 	var sb strings.Builder
 	pos := 0
-	inHint := false
 	first := true
+	noSpaceBeforeNext := false
 	writePart := func(part string) {
 		if part == "" {
 			return
 		}
-		if !first {
+		if !first && !noSpaceBeforeNext {
 			sb.WriteByte(' ')
 		}
 		sb.WriteString(part)
 		first = false
+		noSpaceBeforeNext = false
 	}
 	for pos+2 <= len(s.data) {
 		tokID := binary.LittleEndian.Uint16(s.data[pos : pos+2])
@@ -274,26 +275,26 @@ func (s *digestStorage) renderText() string {
 			}
 			ident := string(s.data[pos : pos+identLen])
 			pos += identLen
-			if inHint {
-				writePart(ident)
-			} else {
-				writePart(quoteDigestIdent(ident))
-			}
+			writePart(quoteDigestIdent(ident))
 			continue
 		}
 		if tokID == mysqlDigestTokHintCommentOpen {
-			inHint = true
 			writePart("/*+")
 			continue
 		}
 		if tokID == mysqlDigestTokHintCommentClose {
-			inHint = false
 			writePart("*/")
 			continue
 		}
 		if tokID == uint16('@') && pos+2 <= len(s.data) && binary.LittleEndian.Uint16(s.data[pos:pos+2]) == uint16('@') {
 			pos += 2
 			writePart("@@")
+			noSpaceBeforeNext = true
+			continue
+		}
+		if tokID == uint16('@') {
+			writePart("@")
+			noSpaceBeforeNext = true
 			continue
 		}
 		writePart(s.tokenString(tokID))
@@ -644,7 +645,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			// Comments do not change unary-sign or predicate context for adjacent tokens.
 			continue
 
-		case INTEGRAL, FLOAT:
+		case INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL:
 			// Fold consecutive unary + / - immediately preceding a numeric literal
 			// (MySQL 8.4 sql/sql_digest.cc:370-428).
 			for len(out) > 0 {
@@ -666,7 +667,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			}
 			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
 
-		case HEXNUM, BIT_LITERAL, STRING, VALUE_ARG, LIST_ARG:
+		case STRING, VALUE_ARG, LIST_ARG:
 			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
 
 		case NULL:

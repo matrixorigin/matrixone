@@ -81,3 +81,17 @@ INSERT INTO t_digest_bad VALUES (1, 'SELECT FROM');
 --error 3677
 SELECT STATEMENT_DIGEST(s) FROM t_digest_bad;
 DROP TABLE t_digest_bad;
+
+# Unary hex/bit literals and variable prefix formatting
+SELECT STATEMENT_DIGEST_TEXT('SELECT -0x10, +0b10, a - 0x10, a - 0b10 FROM t');
+SELECT STATEMENT_DIGEST('SELECT -0x10') = STATEMENT_DIGEST('SELECT 1'), STATEMENT_DIGEST('SELECT -0b10') = STATEMENT_DIGEST('SELECT 1');
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
+
+# User variables and non-literal expressions do not disclose parse errors (3677)
+SET @digest_sql = 'SELECT FROM';
+--error 3677
+SELECT STATEMENT_DIGEST(@digest_sql);
+--error 3677
+SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
+--error 3677
+SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));

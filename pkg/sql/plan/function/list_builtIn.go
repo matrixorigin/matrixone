@@ -17477,6 +17477,42 @@ var supportedOthersBuiltIns = []FuncNew{
 					return StatementDigest
 				},
 			},
+			{
+				overloadId:      3,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return fixedVarcharReturnType(64)
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestUndisclosed
+				},
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return fixedVarcharReturnType(64)
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestUndisclosed
+				},
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return fixedVarcharReturnType(64)
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestUndisclosed
+				},
+			},
 		},
 	},
 
@@ -17520,6 +17556,42 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return StatementDigestText
+				},
+			},
+			{
+				overloadId:      3,
+				args:            []types.T{types.T_varchar},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
+				},
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_text},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
+				},
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_blob},
+				volatile:        true,
+				executionStable: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_text.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return StatementDigestTextUndisclosed
 				},
 			},
 		},
