@@ -14,6 +14,9 @@
 drop database if exists sql_auto_is_null_bvt;
 create database sql_auto_is_null_bvt;
 use sql_auto_is_null_bvt;
+-- @session:id=1{
+select @@session.sql_auto_is_null;
+-- @session}
 set sql_auto_is_null=1;
 create table t30717(id bigint auto_increment primary key, v int, w int);
 create table s30717(b int);
@@ -24,10 +27,25 @@ set sql_auto_is_null=0;
 select id,v from t30717 where id is null;
 set sql_auto_is_null=1;
 select id,v from t30717 where id is null;
+-- An ordered query warmed while OFF must observe each SET immediately.
+set sql_auto_is_null=0;
+select id,v from t30717 where id is null order by id;
+set sql_auto_is_null=1;
+select id,v from t30717 where id is null order by id;
+set sql_auto_is_null=0;
+select id,v from t30717 where id is null order by id;
+set sql_auto_is_null=1;
+select id,v from t30717 where id is null order by id;
+-- Predicate normalization preserves the simple null test, while a Boolean comparison stays ordinary.
+select id,v from t30717 where not(id is not null) order by id;
+select id,v from t30717 where not(not(id is null)) order by id;
+select id,v from t30717 where (id is null)=true order by id;
 select id,v from t30717 where id is null and v=7;
 select id,v from t30717 where id=last_insert_id();
 insert into t30717(v) values (8),(9),(10);
 select id,v from t30717 where id is null;
+select id,v from t30717 where id is null or v=9 order by id;
+select id,v from t30717 where (id+0) is null order by id;
 insert into t30717(id,v) values (100,11);
 select id,v from t30717 where id is null;
 insert into t30717(v) values (15);
