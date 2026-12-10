@@ -29,6 +29,7 @@ import (
 
 	mysql "github.com/go-sql-driver/mysql"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/stretchr/testify/require"
 )
@@ -184,6 +185,8 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 			require.Equal(t, want, got)
 		}
 		testingContext := moruntime.MustGetTestingContext(cn.ServiceID())
+		coordinatorCPUs := system.GoMaxProcs()
+		require.GreaterOrEqual(t, coordinatorCPUs, 2, "the fixture needs two coordinator workers to observe overlap")
 		for _, tc := range []struct {
 			name, shape, table, mode string
 			dop                      int
@@ -195,6 +198,9 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 			{"explicit nonstrict", "object", "wide", "", 2, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				// The embedded UT runner can cap the coordinator at two CPUs
+				// even when the SQL statement requests three workers.
+				workers := min(tc.dop, coordinatorCPUs)
 				exec(t, "truncate table "+tc.table)
 				exec(t, "set sql_mode='"+tc.mode+"'")
 				exec(t, fmt.Sprintf("set max_dop=%d", tc.dop))
@@ -229,7 +235,7 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 				var readArrivals, workArrivals atomic.Int64
 				readReady, workReady := make(chan struct{}), make(chan struct{})
 				barrier := func(ctx context.Context, seen *atomic.Int64, ready chan struct{}) {
-					if seen.Add(1) == int64(tc.dop) {
+					if seen.Add(1) == int64(workers) {
 						close(ready)
 					}
 					select {
@@ -287,7 +293,7 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 				defer observed.Unlock()
 				require.Len(t, observed.ranges, 1)
 				offsets := observed.ranges[0]
-				require.Len(t, offsets, 2*tc.dop)
+				require.Len(t, offsets, 2*workers)
 				require.EqualValues(t, len(header), offsets[0])
 				require.EqualValues(t, -1, offsets[len(offsets)-1])
 				if tc.nonStrict {
@@ -298,29 +304,29 @@ func TestLoadStrictJSONLineParallelWork(t *testing.T) {
 					return
 				}
 				require.Len(t, observed.plans, 1)
-				require.Equal(t, tc.dop, observed.plans[0].Readers)
-				require.Equal(t, tc.dop, observed.plans[0].Candidates)
+				require.Equal(t, workers, observed.plans[0].Readers)
+				require.Equal(t, workers, observed.plans[0].Candidates)
 				require.NotEmpty(t, observed.plans[0].Coordinator)
 				require.Len(t, observed.results, 1)
 				result := observed.results[0]
 				require.NoError(t, result.Err)
 				require.Empty(t, result.Reasons)
-				require.Equal(t, tc.dop, result.RawReaders)
-				require.Equal(t, tc.dop, result.ConvertWorkers)
+				require.Equal(t, workers, result.RawReaders)
+				require.Equal(t, workers, result.ConvertWorkers)
 				require.Equal(t, ends[len(ends)-1], result.LastPublished)
-				require.Len(t, result.Cuts, tc.dop-1)
-				wantRows := make([]int, tc.dop)
+				require.Len(t, result.Cuts, workers-1)
+				wantRows := make([]int, workers)
 				start, span := offsets[0], result.Size-offsets[0]
 				first := 0
 				for i, cut := range result.Cuts {
-					target := start + span/int64(tc.dop)*int64(i+1) + min(int64(i+1), span%int64(tc.dop))
+					target := start + span/int64(workers)*int64(i+1) + min(int64(i+1), span%int64(workers))
 					j, _ := slices.BinarySearch(ends, target)
 					require.Equal(t, ends[j], cut)
 					require.Equal(t, cut, offsets[2*i+1])
 					require.Equal(t, cut, offsets[2*i+2])
 					wantRows[i], first = j+1-first, j+1
 				}
-				wantRows[tc.dop-1] = count - first
+				wantRows[workers-1] = count - first
 				checkJSONLineReadWork(t, result, observed.reads)
 				checkJSONLineConvertWork(t, wantRows, observed.work)
 			})
