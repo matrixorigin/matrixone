@@ -1729,13 +1729,13 @@ func TestPublicationColdForeignOwnerLookup(t *testing.T) {
 	bh.sql2result[target] = newMrsForPublicationColumns(
 		[]string{"account_id", "account_name"}, [][]interface{}{{uint64(2), "owner"}})
 
-	_, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, pubsub.AccountAll)
+	_, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, pubsub.AccountAll, nil)
 	require.ErrorContains(t, err, "does not exist")
 	require.Equal(t, []string{exact}, bh.executedSQLs)
 
 	bh.executedSQLs = nil
 	bh.sql2err[exact] = context.Canceled
-	_, _, err = getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader")
+	_, _, err = getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader", nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []string{exact}, bh.executedSQLs)
 
@@ -1747,10 +1747,45 @@ func TestPublicationColdForeignOwnerLookup(t *testing.T) {
 				[]string{"account_id", "dat_type"}, [][]interface{}{{uint64(2), ""}})
 		}
 	}
-	id, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader")
+	id, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader", nil)
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), id)
 	require.Equal(t, []string{exact, target, exact}, bh.executedSQLs)
+
+	// A stale or inconsistent hint must not authorize the row found by name/ID.
+	wrong := uint32(1)
+	_, _, err = getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, pubsub.AccountAll, &wrong)
+	require.ErrorContains(t, err, "does not match")
+}
+
+func TestPublicationSourceHint(t *testing.T) {
+	for _, tc := range []struct {
+		raw            any
+		want           uint32
+		known, invalid bool
+	}{
+		{nil, 0, false, false},
+		{`null`, 0, false, true},
+		{`[]`, 0, false, true},
+		{`{"future_key":true}`, 0, false, false},
+		{`{"source_account_id":0}`, 0, true, false},
+		{`{"source_account_id":42,"future_key":[1]}`, 42, true, false},
+		{`{"source_account_id":4294967296}`, 0, false, true},
+	} {
+		rows := newMrsForRestoreStringRows([]string{"extra"}, [][]interface{}{{tc.raw}})
+		source, err := publicationSourceHint(t.Context(), rows, 0, 0)
+		if tc.invalid {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		if tc.known {
+			require.NotNil(t, source)
+			require.Equal(t, tc.want, *source)
+		} else {
+			require.Nil(t, source)
+		}
+	}
 }
 
 // TestCheckSubscriptionValidCommonResolvesPhysicalSource proves the

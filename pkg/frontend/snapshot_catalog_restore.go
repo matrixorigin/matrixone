@@ -351,19 +351,27 @@ func historicalRoutineSQLModeExpression(
 	tableName, sourceSnapshot string,
 	sourceAccount uint32,
 ) (string, error) {
-	query := fmt.Sprintf("select attname from mo_catalog.mo_columns%s where account_id = %d and att_database = 'mo_catalog' and att_relname = %s and attname = 'sql_mode' limit 2",
-		sourceSnapshot, sourceAccount, quoteSQLStringLiteral(tableName))
-	rows, err := getStringColsList(defines.AttachAccountId(ctx, sourceAccount), bh, query, 0)
+	exists, err := historicalCatalogHasColumn(ctx, bh, tableName, "sql_mode", sourceSnapshot, sourceAccount)
 	if err != nil {
 		return "", err
 	}
-	if len(rows) > 1 {
-		return "", moerr.NewInvalidStateNoCtxf("duplicate historical sql_mode columns in %s", tableName)
-	}
-	if len(rows) == 0 {
+	if !exists {
 		return quoteSQLStringLiteral(legacyRoutineSQLMode), nil
 	}
 	return "sql_mode", nil
+}
+
+func historicalCatalogHasColumn(ctx context.Context, bh BackgroundExec, tableName, column, sourceSnapshot string, sourceAccount uint32) (bool, error) {
+	query := fmt.Sprintf("select attname from mo_catalog.mo_columns%s where account_id = %d and att_database = 'mo_catalog' and att_relname = %s and attname = %s limit 2",
+		sourceSnapshot, sourceAccount, quoteSQLStringLiteral(tableName), quoteSQLStringLiteral(column))
+	rows, err := getStringColsList(defines.AttachAccountId(ctx, sourceAccount), bh, query, 0)
+	if err != nil {
+		return false, err
+	}
+	if len(rows) > 1 {
+		return false, moerr.NewInvalidStateNoCtxf("duplicate historical %s columns in %s", column, tableName)
+	}
+	return len(rows) == 1, nil
 }
 
 // Restore routine rows into the running binary's schema. UDF arg_types is

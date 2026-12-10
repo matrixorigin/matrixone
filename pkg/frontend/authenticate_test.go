@@ -13617,6 +13617,7 @@ func (bt *backgroundExecTest) ClearExecResultBatches() {
 
 func (bt *backgroundExecTest) init() {
 	bt.sql2result = make(map[string]ExecResult)
+	bt.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows(nil, nil)
 	bt.sql2err = make(map[string]error)
 	bt.sqlPrefixErr = make(map[string]error)
 }

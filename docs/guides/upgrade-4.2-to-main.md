@@ -33,6 +33,13 @@ defaults to 64 MiB; if startup reports that an object exceeds it, provision
 sufficient memory and set the same higher `cn.upgrade-catalog-object-limit` on
 all upgrading CNs before retrying. This limit does not bound total engine memory.
 
+Run the stopped upgrade on CNs with `catalog-subscription-mode = "full"`
+(the default). Start lazy CNs only after the catalog is ready. The migration
+matches each named publication's database ID and name in the full catalog to
+record its physical source account, which need not be the publisher. A stale
+database binding must be repaired on the source before retrying from backup;
+the upgrader does not guess an owner from the database name or subscribers.
+
 The new CN also rejects startup if tasks remain. This is a last safety check,
 not a replacement for the preflight: by then a new logservice may already have
 written log entries that 4.2 cannot read. If that happens, restore the complete

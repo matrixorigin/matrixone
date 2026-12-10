@@ -22,12 +22,14 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
 type bootstrapLockClient struct {
@@ -65,6 +67,28 @@ func TestBootstrapLockerRejectsClientWithoutIdempotentAllocation(t *testing.T) {
 	_, err := l.Get(context.Background(), "bootstrap")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "idempotent bootstrap lock allocation")
+}
+
+type unreadyCatalogBootstrap struct {
+	*testBootService
+	err error
+}
+
+func (b unreadyCatalogBootstrap) CheckManualUpgradeReadiness(context.Context) error { return b.err }
+
+func TestLazyCNRequiresReadyCatalogBeforeAutomaticUpgrade(t *testing.T) {
+	unready := errors.New("catalog is not ready")
+	boot := &testBootService{}
+	s := newViewMetadataAdmissionStartService(t, boot, executor.NewMemExecutor(func(string) (executor.Result, error) {
+		return executor.Result{}, nil
+	}), time.Second)
+	s.cfg.Engine.CatalogSubscriptionMode = "lazy"
+	s.bootstrapService = unreadyCatalogBootstrap{boot, unready}
+	t.Cleanup(func() { _ = s.Close() })
+	err := s.bootstrap()
+	require.ErrorIs(t, err, unready)
+	require.ErrorContains(t, err, "full catalog CN")
+	require.False(t, s.startUpgradeActive)
 }
 
 func TestHandleBootstrapErr(t *testing.T) {

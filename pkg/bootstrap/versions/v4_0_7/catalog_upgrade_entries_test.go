@@ -63,6 +63,48 @@ func TestConsolidatedTenantEntriesKeepWriterProtocolGates(t *testing.T) {
 	}
 }
 
+func TestPublicationSourcePageRetriesNoProgress(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	attempts := 0
+	tx := newVersionTxnExecutor(t, func(sql string) (executor.Result, error) {
+		switch {
+		case strings.HasPrefix(sql, pendingPublicationSources):
+			if attempts == 2 {
+				return executor.Result{}, nil
+			}
+			result := executor.NewMemResult([]types.Type{
+				types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_bool.ToType(),
+			}, mp)
+			result.NewBatchWithRowCount(1)
+			require.NoError(t, executor.AppendStringRows(result, 0, []string{"0"}))
+			require.NoError(t, executor.AppendStringRows(result, 1, []string{"pub"}))
+			require.NoError(t, executor.AppendStringRows(result, 2, []string{"4294967295"}))
+			require.NoError(t, executor.AppendFixedRows(result, 3, []bool{true}))
+			return result.GetResult(), nil
+		case strings.HasPrefix(sql, "update mo_catalog.mo_pubs set extra"):
+			attempts++
+			if attempts == 1 {
+				return executor.Result{}, nil
+			}
+			return executor.Result{AffectedRows: 1}, nil
+		default:
+			t.Fatalf("unexpected SQL: %s", sql)
+			return executor.Result{}, nil
+		}
+	})
+	opts := versions.UpgradeStatementOption(catalog.System_Account)
+	_, err := backfillPublicationSourcePage(tx, opts)
+	require.ErrorContains(t, err, "updated 0 rows")
+	more, err := backfillPublicationSourcePage(tx, opts)
+	require.NoError(t, err)
+	require.True(t, more)
+	more, err = backfillPublicationSourcePage(tx, opts)
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Equal(t, 2, attempts)
+}
+
 func TestAddCdcWatermarkSourceTableIDWaitsForCompatibleWriters(t *testing.T) {
 	entry := cdcWatermarkColumn("source_table_id", "bigint unsigned not null default 0 after watermark")
 	entry.CheckFunc = func(executor.TxnExecutor, uint32) (bool, error) {

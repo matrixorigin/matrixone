@@ -87,12 +87,14 @@ func cdcWatermarkColumn(name, definition string) versions.UpgradeEntry {
 	}
 }
 
+const publicationDatabaseIndexSQL = "create index idx_mo_pubs_database_id on mo_catalog.mo_pubs(database_id)"
+
 func publicationDatabaseIndex() versions.UpgradeEntry {
 	return versions.UpgradeEntry{
 		Schema:    catalog.MO_CATALOG,
 		TableName: catalog.MO_PUBS,
 		UpgType:   versions.ADD_INDEX,
-		UpgSql:    "create index idx_mo_pubs_database_id on mo_catalog.mo_pubs(database_id)",
+		UpgSql:    publicationDatabaseIndexSQL,
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
 			invalid, err := versions.CheckTableDataExist(txn, accountID,
 				"select 1 from mo_catalog.mo_pubs p where p.database_name <> '*' and "+

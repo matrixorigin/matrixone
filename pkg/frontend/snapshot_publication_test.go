@@ -45,11 +45,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// snapshotPublicationPubSQL is the byte-exact mo_pubs read of
-// readSnapshotPublicationRow; tests must mock it with the same trailing
-// whitespace the production query carries.
+// snapshotPublicationPubSQL is the current (not historical) mo_pubs projection.
 func snapshotPublicationPubSQL(pubAccountName, pubName string, forUpdate bool) string {
-	sql := fmt.Sprintf("SELECT account_id, account_name, pub_name, database_name, database_id, table_list, account_list \n"+
+	sql := fmt.Sprintf("SELECT account_id, account_name, pub_name, database_name, database_id, table_list, account_list, cast(extra as varchar) \n"+
 		"\t\t\tFROM mo_catalog.mo_pubs \n"+
 		"\t\t\tWHERE account_name = '%s' AND pub_name = '%s'", pubAccountName, pubName)
 	if forUpdate {
@@ -58,9 +56,15 @@ func snapshotPublicationPubSQL(pubAccountName, pubName string, forUpdate bool) s
 	return sql
 }
 
-func stubPublicationRow(bh *backgroundExecTest, pubAccountName, pubName string, forUpdate bool, accountID uint64, accountName, dbName string, dbID uint64, tableList, accountList string) {
-	bh.sql2result[snapshotPublicationPubSQL(pubAccountName, pubName, forUpdate)] =
-		newMrsForPublicationInfo(accountID, accountName, pubName, dbName, dbID, tableList, accountList)
+func stubSnapshotPublicationExtraColumn(bh *backgroundExecTest) {
+	bh.sql2result[publicationExtraColumnSQL] = newMrsForPublicationColumns([]string{"1"}, [][]interface{}{{1}})
+}
+
+func stubPublicationRow(bh *backgroundExecTest, pubAccountName, pubName string, forUpdate bool, accountID uint64, accountName, dbName string, dbID uint64, tableList, accountList string, extra any) {
+	stubSnapshotPublicationExtraColumn(bh)
+	bh.sql2result[snapshotPublicationPubSQL(pubAccountName, pubName, forUpdate)] = newMrsForPublicationColumns(
+		[]string{"account_id", "account_name", "pub_name", "database_name", "database_id", "table_list", "account_list", "cast(extra as varchar)"},
+		[][]interface{}{{accountID, accountName, pubName, dbName, dbID, tableList, accountList, extra}})
 }
 
 func stubDatabaseOwnerByID(bh *backgroundExecTest, dbName string, dbID uint64, ownerID uint64) {
@@ -83,7 +87,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 	t.Run("ordinary database-scoped publication binds its publisher", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
-		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "sub_acc")
+		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "sub_acc", nil)
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 
 		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
@@ -94,6 +98,7 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		require.Equal(t, "pubacc", binding.physName,
 			"an ordinary publication's physical owner equals the publisher: one name, no extra resolution")
 		require.Equal(t, []string{
+			publicationExtraColumnSQL,
 			snapshotPublicationPubSQL("pubacc", "pub1", false),
 			fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(42), "tdb"),
 		}, bh.executedSQLs)
@@ -102,20 +107,20 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 	t.Run("account-covering publication resolves to the publisher without an id-0 probe", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
-		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "*", 0, "*", "all")
+		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "*", 0, "*", "all", nil)
 
 		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "pubacc", "pub1")
 		require.NoError(t, err)
 		require.Equal(t, uint32(100), binding.physID)
 		require.Equal(t, "pubacc", binding.physName)
-		require.Equal(t, []string{snapshotPublicationPubSQL("pubacc", "pub1", false)}, bh.executedSQLs,
+		require.Equal(t, []string{publicationExtraColumnSQL, snapshotPublicationPubSQL("pubacc", "pub1", false)}, bh.executedSQLs,
 			"no getDbAccountIdAndTypeById call runs for database_id 0 (design §9 U5)")
 	})
 
 	t.Run("sys-published foreign source records under the physical owner", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
-		stubPublicationRow(bh, "sys", "pub1", false, 0, "sys", "fsrc_db", 42, "base,v_x", "sub_acc")
+		stubPublicationRow(bh, "sys", "pub1", false, 0, "sys", "fsrc_db", 42, "base,v_x", "all", `{"source_account_id":2}`)
 		stubDatabaseOwnerByID(bh, "fsrc_db", 42, 2)
 		stubAccountNameByID(bh, 2, "owner_acc")
 
@@ -124,6 +129,24 @@ func TestSnapshotPublicationBindingResolution(t *testing.T) {
 		require.Equal(t, uint32(0), binding.row.accountID, "P_pub stays sys")
 		require.Equal(t, uint32(2), binding.physID, "P_src is the physical owner (design §4.4 step 1)")
 		require.Equal(t, "owner_acc", binding.physName)
+
+		stubPublicationRow(bh, "sys", "pub1", false, 0, "sys", "fsrc_db", 42, "base,v_x", "all", `{"source_account_id":0}`)
+		require.ErrorContains(t, revalidateSnapshotPublicationBinding(ctx, bh, binding), "does not match database",
+			"a changed hint must not override the physical owner of the locked database ID")
+	})
+
+	t.Run("pre-extra schema uses the legacy projection and lookup", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2result[publicationExtraColumnSQL] = newMrsEmpty()
+		sql := strings.Replace(snapshotPublicationPubSQL("sys", "pub1", false), ", cast(extra as varchar)", "", 1)
+		bh.sql2result[sql] = newMrsForPublicationInfo(0, "sys", "pub1", "tdb", 42, "*", "all")
+		stubDatabaseOwnerByID(bh, "tdb", 42, 2)
+		stubAccountNameByID(bh, 2, "owner_acc")
+		binding, err := resolveSnapshotPublicationBinding(ctx, bh, 3, "sub_acc", "sys", "pub1")
+		require.NoError(t, err)
+		require.Nil(t, binding.row.sourceHint)
+		require.Equal(t, uint32(2), binding.physID)
 	})
 }
 
@@ -337,7 +360,7 @@ func snapshotPublicationTestBinding() *snapshotPublicationBinding {
 
 func stubBindingReread(bh *backgroundExecTest, row *snapshotPublicationRow) {
 	stubPublicationRow(bh, row.accountName, row.pubName, false,
-		uint64(row.accountID), row.accountName, row.databaseName, row.databaseID, row.tableList, row.accountList)
+		uint64(row.accountID), row.accountName, row.databaseName, row.databaseID, row.tableList, row.accountList, nil)
 }
 
 // TestRevalidateSnapshotPublicationBinding is design §9 U5 for the
@@ -362,6 +385,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		stubDatabaseOwnerByID(bh, "tdb", 42, 100)
 		require.NoError(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
 		require.Equal(t, []string{
+			publicationExtraColumnSQL,
 			snapshotPublicationPubSQL("pubacc", "pub1", false),
 			fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(42), "tdb"),
 		}, bh.executedSQLs, "the revalidation performs reads only")
@@ -371,6 +395,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		binding := snapshotPublicationTestBinding()
+		stubSnapshotPublicationExtraColumn(bh)
 		bh.sql2result[snapshotPublicationPubSQL("pubacc", "pub1", false)] = newMrsEmpty()
 		requireRetry(t, revalidateSnapshotPublicationBinding(ctx, bh, binding))
 	})
@@ -379,7 +404,7 @@ func TestRevalidateSnapshotPublicationBinding(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
 		binding := snapshotPublicationTestBinding()
-		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "other_acc")
+		stubPublicationRow(bh, "pubacc", "pub1", false, 100, "pubacc", "tdb", 42, "*", "other_acc", nil)
 		require.ErrorContains(t, revalidateSnapshotPublicationBinding(ctx, bh, binding),
 			"does not have permission to access publication")
 	})
@@ -1173,8 +1198,7 @@ func newPublicationCreateFixture(
 // canPublicationWorld cans every catalog answer the statement path reads for
 // the given publication name; mutating single keys later simulates drift.
 func (f *publicationCreateFixture) canPublicationWorld(pubName string) {
-	f.bh.sql2result[snapshotPublicationPubSQL(pubCreatePhysName, pubName, false)] =
-		newMrsForPublicationInfo(uint64(pubCreatePhysID), pubCreatePhysName, pubName, pubCreateDatabase, pubCreateDatabaseID, "*", pubCreateSubTenant)
+	stubPublicationRow(f.bh, pubCreatePhysName, pubName, false, uint64(pubCreatePhysID), pubCreatePhysName, pubCreateDatabase, pubCreateDatabaseID, "*", pubCreateSubTenant, nil)
 	stubDatabaseOwnerByID(f.bh, pubCreateDatabase, pubCreateDatabaseID, uint64(pubCreatePhysID))
 	snapshotQuotaAdmissionSurface(f.bh, pubCreatePhysID, "table")
 	f.bh.sql2result["select account_id from mo_catalog.mo_account where account_name = '"+pubCreateSubTenant+"'"] =
@@ -1317,12 +1341,12 @@ func TestDoCreateSnapshotPublicationAdmission(t *testing.T) {
 		require.Len(t, steps, 4)
 		require.Equal(t, catalog.MO_DATABASE, steps[0].relation)
 		require.Equal(t, pubCreateSubID, steps[0].group, "A heads the alias order")
-		require.Equal(t, admissionLockStep{relation: catalog.MO_DATABASE, mode: lock.LockMode_Shared, group: pubCreatePhysID, encoded: steps[1].encoded, sqlCount: 4}, steps[1],
-			"D follows A; the pre-admission reads are begin; alias-id, mo_pubs, db-owner")
-		require.Equal(t, admissionLockStep{relation: catalog.MO_TABLES, mode: lock.LockMode_Shared, group: pubCreatePhysID, encoded: steps[2].encoded, sqlCount: 4}, steps[2])
+		require.Equal(t, admissionLockStep{relation: catalog.MO_DATABASE, mode: lock.LockMode_Shared, group: pubCreatePhysID, encoded: steps[1].encoded, sqlCount: 5}, steps[1],
+			"D follows A; the pre-admission statements are begin, alias-id, schema, mo_pubs, db-owner")
+		require.Equal(t, admissionLockStep{relation: catalog.MO_TABLES, mode: lock.LockMode_Shared, group: pubCreatePhysID, encoded: steps[2].encoded, sqlCount: 5}, steps[2])
 		require.Equal(t, catalog.MO_PUBS, steps[3].relation)
 		require.Equal(t, catalog.System_Account, steps[3].group)
-		require.Equal(t, 8, steps[3].sqlCount,
+		require.Equal(t, 9, steps[3].sqlCount,
 			"the owner's quota pair SQL (registry, quota, locked x2) precedes the publication key")
 		require.Equal(t, int32(1), atomic.LoadInt32(&f.fake.finishes))
 		require.Equal(t, int32(1), atomic.LoadInt32(&f.fake.frees))
@@ -1344,8 +1368,8 @@ func TestDoCreateSnapshotPublicationAdmission(t *testing.T) {
 		requireCommittedSnapshotRow(t, f.bh)
 		steps := f.fake.recordedSteps()
 		require.Len(t, steps, 3, "no A key without the alias form")
-		require.Equal(t, 3, steps[0].sqlCount, "begin; mo_pubs and db-owner reads precede admission")
-		require.Equal(t, 7, steps[2].sqlCount)
+		require.Equal(t, 4, steps[0].sqlCount, "begin, schema, mo_pubs and db-owner reads precede admission")
+		require.Equal(t, 8, steps[2].sqlCount)
 		require.Equal(t, catalog.MO_PUBS, steps[2].relation)
 		require.Equal(t, int32(1), atomic.LoadInt32(&f.fake.frees))
 	})
@@ -1510,16 +1534,13 @@ func TestDoCreateSnapshotPublicationRebind(t *testing.T) {
 			f.bh.sql2result[snapshotPublicationPubSQL(pubCreatePhysName, "pub1", false)] = newMrsEmpty()
 		}},
 		{"retargeted database identity", func(f *publicationCreateFixture) {
-			f.bh.sql2result[snapshotPublicationPubSQL(pubCreatePhysName, "pub1", false)] =
-				newMrsForPublicationInfo(uint64(pubCreatePhysID), pubCreatePhysName, "pub1", pubCreateDatabase, 43, "*", pubCreateSubTenant)
+			stubPublicationRow(f.bh, pubCreatePhysName, "pub1", false, uint64(pubCreatePhysID), pubCreatePhysName, pubCreateDatabase, 43, "*", pubCreateSubTenant, nil)
 		}},
 		{"shape retarget to account-covering", func(f *publicationCreateFixture) {
-			f.bh.sql2result[snapshotPublicationPubSQL(pubCreatePhysName, "pub1", false)] =
-				newMrsForPublicationInfo(uint64(pubCreatePhysID), pubCreatePhysName, "pub1", "*", 0, "*", pubCreateSubTenant)
+			stubPublicationRow(f.bh, pubCreatePhysName, "pub1", false, uint64(pubCreatePhysID), pubCreatePhysName, "*", 0, "*", pubCreateSubTenant, nil)
 		}},
 		{"table dropped from the publication list", func(f *publicationCreateFixture) {
-			f.bh.sql2result[snapshotPublicationPubSQL(pubCreatePhysName, "pub1", false)] =
-				newMrsForPublicationInfo(uint64(pubCreatePhysID), pubCreatePhysName, "pub1", pubCreateDatabase, pubCreateDatabaseID, "t2", pubCreateSubTenant)
+			stubPublicationRow(f.bh, pubCreatePhysName, "pub1", false, uint64(pubCreatePhysID), pubCreatePhysName, pubCreateDatabase, pubCreateDatabaseID, "t2", pubCreateSubTenant, nil)
 		}},
 	}
 	for _, tc := range driftAtPublicationKey {
@@ -1685,7 +1706,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 		bh.init()
 		liveSQL := "select account_id from mo_catalog.mo_account where account_name = 'sub_acc'"
 		bh.sql2result[liveSQL] = newMrsForCheckTenant([][]interface{}{{uint64(3), "sub_acc", "open", 0}})
-		stubPublicationRow(bh, "sys", "pub1", true, 0, "sys", "fsrc_db", 42, "*", "sub_acc")
+		stubPublicationRow(bh, "sys", "pub1", true, 0, "sys", "fsrc_db", 42, "*", "sub_acc", `{"source_account_id":2}`)
 		stubDatabaseOwnerByID(bh, "fsrc_db", 42, 2)
 
 		row, physID, err := lockPublicationSnapshotOwner(ctx, bh, "sys", "pub1", "sub_acc", 3)
@@ -1694,6 +1715,7 @@ func TestLockPublicationSnapshotOwnerSequence(t *testing.T) {
 		require.Equal(t, uint32(2), physID)
 		require.Equal(t, []string{
 			liveSQL,
+			publicationExtraColumnSQL,
 			snapshotPublicationPubSQL("sys", "pub1", true),
 			fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(42), "fsrc_db"),
 		}, bh.executedSQLs)

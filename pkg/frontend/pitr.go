@@ -70,12 +70,6 @@ var (
 
 	getSqlForCheckAccountFmt = `select account_id from mo_catalog.mo_account {MO_TS = %d} where account_name = '%s';`
 
-	// The layout must stay in sync with extractPubInfosFromExecResult: the
-	// parser reads account_id and account_name first. A projection starting
-	// at pub_name fed the pub name into ParseInt and aborted database
-	// restores for published databases (#30607).
-	getPubInfoWithPitrFormat = `select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and database_name = '%s';`
-
 	// update mo_pitr object id
 	updateMoPitrAccountObjectIdFmt = `update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = %d where account_name = '%s' and pitr_status = 1 and obj_id = %d;`
 
@@ -180,8 +174,8 @@ func getSqlForCheckDupPitrFormat(accountId, objId uint64) string {
 	return fmt.Sprintf(checkDupPitrFormat, accountId, objId)
 }
 
-func getPubInfoWithPitr(ts int64, accountId uint32, dbName string) string {
-	return fmt.Sprintf(getPubInfoWithPitrFormat, ts, accountId, sqlquote.EscapeString(dbName))
+func pitrPublicationFilter(accountID uint32, dbName string) string {
+	return fmt.Sprintf(" where account_id = %d and database_name = %s;", accountID, sqlquote.String(dbName))
 }
 
 func getSqlForUpdateMoPitrAccountObjectId(accountName string, objId uint64, ts int64) string {
@@ -2685,20 +2679,7 @@ func createPubByPitr(
 	toAccountId uint32,
 	ts int64,
 	omittedViews map[restoreObjectName]struct{}) (err error) {
-	// read pub info from mo_pubs
-	sql := getPubInfoWithPitr(ts, toAccountId, dbName)
-	getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
-
-	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		return
-	}
-
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return
-	}
-	pubInfos, err := extractPubInfosFromExecResult(ctx, erArray)
+	pubInfos, err := historicalPublicationRows(ctx, bh, ts, pitrPublicationFilter(toAccountId, dbName))
 	if err != nil {
 		return err
 	}
@@ -2710,7 +2691,7 @@ func createPubByPitr(
 		// identities in their respective context slots while replaying the CREATE.
 		toCtx := defines.AttachAccount(ctx, toAccountId, pubInfo.Creator, pubInfo.Owner)
 		getLogger(sid).Info(fmt.Sprintf("[%s] recreate publication %s for database %s", pitrName, pubInfo.PubName, pubInfo.DbName))
-		if err = createPublicationFromRestoreInfo(toCtx, bh, pubInfo, ts, omittedViews); err != nil {
+		if err = replayRestoredPublication(toCtx, bh, pubInfo, ts, omittedViews, true); err != nil {
 			return
 		}
 	}

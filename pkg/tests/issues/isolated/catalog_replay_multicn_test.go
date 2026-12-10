@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
@@ -218,16 +219,19 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		subscriber := open("mixed_b#root#accountadmin", lazy)
 		require.NoError(t, subscriber.PingContext(ctx))
 		require.False(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
+		// ACCOUNT ALL does not enumerate candidate owners. The publication
+		// must activate the physical source without a login by that tenant.
+		execSQLRequire(t, ctx, subscriber, "create database mixed_alias from sys publication mixed_pub")
+		var value int
+		require.NoError(t, subscriber.QueryRowContext(ctx, "select replacement from mixed_alias.after_start").Scan(&value))
+		require.Equal(t, 41, value)
+		require.True(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
 		tenant := open("mixed_a#root#accountadmin", lazy)
 		require.NoError(t, tenant.PingContext(ctx))
 		require.True(t, cold.CanServeAccount(owner, types.MaxTs().ToTimestamp()))
 		var oldValue int
 		require.NoError(t, tenant.QueryRowContext(ctx, "select id from mixed.after_start {snapshot=mixed_before_replace}").Scan(&oldValue))
 		require.Equal(t, 17, oldValue)
-		execSQLRequire(t, ctx, subscriber, "create database mixed_alias from sys publication mixed_pub")
-		var value int
-		require.NoError(t, subscriber.QueryRowContext(ctx, "select replacement from mixed_alias.after_start").Scan(&value))
-		require.Equal(t, 41, value)
 	})
 
 	t.Run("restore reads the dropped source without reviving it", func(t *testing.T) {
@@ -290,6 +294,73 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 		execSQLRequire(t, ctx, reader, "drop account history_src")
 		execSQLRequire(t, ctx, reader, "restore account history_src {snapshot=hist_snap}")
 		checkData("history_src")
+	})
+
+	t.Run("cold catalog matches full after flush and DDL", func(t *testing.T) {
+		execSQLRequire(t, ctx, reader, "create account gap_owner admin_name 'root' identified by '111'")
+		writer := open("gap_owner#root#accountadmin", full)
+		execSQLRequire(t, ctx, writer, "create database gapdb")
+		execSQLRequire(t, ctx, writer, "create table gapdb.old_table(old_col int)")
+		var tenantID uint32
+		require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='gap_owner'").Scan(&tenantID))
+		require.False(t, cold.CanServeAccount(tenantID, types.MaxTs().ToTimestamp()))
+		tenant := open("gap_owner#root#accountadmin", lazy)
+		if fault.Enable() {
+			t.Cleanup(func() { fault.Disable() })
+		}
+		const gate = "catalog_activation_gap_pull"
+		add := func(name, freq, action string, arg int64, target string) {
+			t.Helper()
+			require.NoError(t, fault.AddFaultPoint(ctx, name, freq, action, arg, target, false))
+			t.Cleanup(func() { _, _ = fault.RemoveFaultPoint(context.Background(), name) })
+		}
+		add(gate, "1:1::", "WAIT", 0, "")
+		add("catalog_activation_window_bytes", "1:1::", "ECHO", 1, "")
+		add("catalog_gap_waiters", ":::", "GETWAITERS", 0, gate)
+		add("catalog_gap_rounds", ":::", "GETCOUNT", 0, gate)
+		add("catalog_gap_resume", ":::", "NOTIFY", 0, gate)
+		login := make(chan error, 1)
+		go func() { login <- tenant.PingContext(ctx) }()
+		require.Eventually(t, func() bool {
+			n, _, _ := fault.TriggerFault("catalog_gap_waiters")
+			return n == 1
+		}, 10*time.Second, 10*time.Millisecond)
+
+		// The first suffix overflows on this DDL. Checkpoint while the
+		// history worker is still parked; the next gap must span it.
+		execSQLRequire(t, ctx, writer, "create table gapdb.during_gap(during_col int)")
+		execSQLRequire(t, ctx, reader, "select mo_ctl('dn','flush','mo_catalog.mo_columns')")
+		execSQLRequire(t, ctx, reader, "select mo_ctl('dn','checkpoint','')")
+		execSQLRequire(t, ctx, writer, "drop table gapdb.old_table")
+		execSQLRequire(t, ctx, writer, "create table gapdb.new_table(new_col int)")
+		execSQLRequire(t, ctx, writer, "create snapshot gap_snap for account")
+		_, err := eng.AcquireLogtailReadBarrier(ctx)
+		require.NoError(t, err)
+		require.False(t, cold.CanServeAccount(tenantID, types.MaxTs().ToTimestamp()))
+		fault.TriggerFault("catalog_gap_resume")
+		select {
+		case err := <-login:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		rounds, _, _ := fault.TriggerFault("catalog_gap_rounds")
+		require.GreaterOrEqual(t, rounds, int64(2))
+		require.True(t, cold.CanServeAccount(tenantID, types.MaxTs().ToTimestamp()))
+		for _, db := range []*sql.DB{writer, tenant} {
+			for _, asOf := range []string{"", " {snapshot=gap_snap}"} {
+				for _, q := range []struct{ expr, table, predicate, want string }{
+					{"datname", "mo_database", "datname='gapdb'", "gapdb"},
+					{"relname", "mo_tables", "reldatabase='gapdb'", "during_gap,new_table"},
+					{"attname", "mo_columns", "att_database='gapdb' and attname in ('old_col','new_col','during_col')", "during_col,new_col"},
+				} {
+					var got string
+					query := fmt.Sprintf("select group_concat(%s order by %s) from mo_catalog.%s%s where account_id=? and %s", q.expr, q.expr, q.table, asOf, q.predicate)
+					require.NoError(t, db.QueryRowContext(ctx, query, tenantID).Scan(&got))
+					require.Equal(t, q.want, got)
+				}
+			}
+		}
 	})
 }
 
