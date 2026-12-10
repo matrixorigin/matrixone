@@ -1092,6 +1092,7 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 	// Consider the input below pagination as a candidate domain. The checks
 	// below must prove it safe before copying it; the final join still
 	// enforces cardinality on the actual selected rows.
+	outerRoot := outerID
 	if input, ok := correlatedSetInputBeforePage(builder.qry.Nodes[outerID]); ok {
 		outerID = input
 	}
@@ -1260,13 +1261,37 @@ func (builder *QueryBuilder) partitionCorrelatedSet(outerID, subID int32, kind p
 			}
 		}
 	}
+	var outerPage *plan.Node
+	if scanDomain {
+		outerPage = builder.repeatableCorrelatedSetPage(outerRoot, outerScan, columns)
+	}
 	outerDomain := func() (int32, *Expr, map[[2]int32]*Expr) {
 		if !scanDomain {
 			return builder.copyCorrelatedSetValueDomain(outerID, ctx, outerFilters, columns, outerKey)
 		}
-		filters := append(append([]*Expr(nil), outerScan.FilterList...), outerFilters...)
+		filters := outerScan.FilterList
+		if outerPage == nil {
+			filters = append(append([]*Expr(nil), filters...), outerFilters...)
+		}
 		source := builder.copyScanForIndexPrefilter(ctx, outerScan, filters)
 		tag := builder.qry.Nodes[source].BindingTags[0]
+		if outerPage != nil {
+			tags := map[int32]int32{sourceTag: tag}
+			page := DeepCopyNode(outerPage)
+			page.Children = []int32{source}
+			for _, order := range page.OrderBy {
+				remapCorrelatedSetDomainExpr(order.Expr, tags)
+			}
+			source = builder.appendNode(page, ctx)
+			// Demand is evaluated on the selected page, not before OFFSET.
+			if len(outerFilters) != 0 {
+				filters := DeepCopyExprList(outerFilters)
+				for _, filter := range filters {
+					remapCorrelatedSetDomainExpr(filter, tags)
+				}
+				source = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{source}, FilterList: filters}, ctx)
+			}
+		}
 		mapping := make(map[[2]int32]*Expr, len(columns))
 		for _, column := range columns {
 			corr := column.GetCorr()

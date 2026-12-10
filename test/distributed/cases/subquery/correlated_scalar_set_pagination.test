@@ -86,4 +86,27 @@ select o.k,(select distinct i.v from inner_order i where i.k=o.k) as value from 
 -- A hidden descending sort key must survive the scalar join too.
 -- @metacmp(true)
 select (select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k desc limit 2;
+-- A repeatable primary-key page can bound each UNION branch's correlation domain.
+create table outer_page(k int primary key);
+insert into outer_page values (1),(2),(3),(4);
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1;
+-- An OFFSET retains the row after duplicate UNION values are removed.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 2;
+-- Descending order must select the same page in both UNION branches.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k desc limit 1 offset 1;
+-- Conditional demand must be filtered after, not before, pagination.
+-- @metacmp(true)
+select o.k,case when o.k=1 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) end as value from outer_page o order by o.k limit 1 offset 1;
+-- Each scalar must retain the same page even after a previous scalar join.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as second_value from outer_page o order by o.k limit 1 offset 2;
+-- A selected multi-value scalar must still fail.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 3;
+-- UNION ALL must retain duplicate values on the selected row.
+-- @metacmp(true)
+select o.k,(select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 1;
 drop database correlated_scalar_set_pagination;

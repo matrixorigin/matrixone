@@ -88,4 +88,25 @@ select (select distinct i.v from inner_order i where i.k=o.k) as value from oute
 ➤ value[4,32,0]  𝄀
 7  𝄀
 null
+create table outer_page(k int primary key);
+insert into outer_page values (1),(2),(3),(4);
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+1  ¦  null
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 2;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k desc limit 1 offset 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,case when o.k=1 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) end as value from outer_page o order by o.k limit 1 offset 1;
+➤ k[4,32,0]  ¦  value[-5,64,0]  𝄀
+2  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as second_value from outer_page o order by o.k limit 1 offset 2;
+➤ k[4,32,0]  ¦  first_value[4,32,0]  ¦  second_value[4,32,0]  𝄀
+3  ¦  7  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 3;
+Subquery returns more than 1 row
+select o.k,(select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 1;
+Subquery returns more than 1 row
 drop database correlated_scalar_set_pagination;
