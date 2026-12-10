@@ -341,7 +341,15 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 		seq, result := c.publish(ix, e, limit, version)
 		removed, done := buf[:0], false
 		if result == insertRejected {
-			removed, _, done = c.evictBatch(limit-max(e.size-c.reserved(e.value), 0), removed)
+			target := limit - max(e.size-c.reserved(e.value), 0)
+			// Active reservations (and not-yet-queued inserts) live in Used outside
+			// small/main and cannot be evicted. If even evicting every queued entry
+			// cannot reach target, reject immediately instead of draining residents.
+			if target < 0 || c.used.Load()-(c.smallBytes.Load()+c.mainBytes.Load()) > target {
+				c.evictor.Unlock()
+				return 0, insertRejected
+			}
+			removed, _, done = c.evictBatch(target, removed)
 			seq, result = c.publish(ix, e, limit, version)
 		}
 		c.evictor.Unlock()
@@ -413,11 +421,24 @@ func (c *Cache[K, V]) charge(value V, size, freed, limit int64) bool {
 				c.used.Add(-need)
 			}
 		}()
-		// A value is set under one key at a time, so its reservation is normally still the
-		// one read above; if another Set claimed it first, its bytes are charged here
-		// without a limit, never counted twice.
+		// A value is normally set under one key at a time, so its reservation is still
+		// the one read above. If another Set claimed it concurrently across shards, the
+		// missing reservation bytes must still fit within limit; otherwise roll back and
+		// reject so bounded paths (e.g. SetWithoutEviction or pressure Admission) cannot
+		// exceed limit.
 		if got := c.opts.Claim(value); got != reserved {
-			c.used.Add(reserved - got)
+			extra := reserved - got
+			for {
+				used := c.used.Load()
+				if max(extra, 0) > limit-used {
+					c.used.Add(-(need + got))
+					claimed = true
+					return false
+				}
+				if c.used.CompareAndSwap(used, used+extra) {
+					break
+				}
+			}
 		}
 		claimed = true
 	}

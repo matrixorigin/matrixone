@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -422,4 +423,215 @@ func TestConcurrentLifetime(t *testing.T) {
 		return true
 	})
 	require.Zero(t, misuse.Load())
+}
+
+// Under Admission pressure, a ghost hit whose size cannot fit even after evicting
+// all queued entries (because non-evictable reservations occupy Used) must reject
+// immediately without draining live resident entries.
+func TestEvictAndPublishUnsatisfiableUnderPressurePreservesResidents(t *testing.T) {
+	var misuse atomic.Int32
+	var pressureTarget atomic.Int64
+	c := newCache(200, func(o *Options[int, *value]) {
+		o.Admission = func(int64) (int64, bool) {
+			if target := pressureTarget.Load(); target > 0 {
+				return target, true
+			}
+			return 0, false
+		}
+	})
+
+	for i := 0; i < 4; i++ {
+		inserted, rejected := c.Set(i, newValue(i, &misuse), 50)
+		require.True(t, inserted)
+		require.False(t, rejected)
+	}
+	c.EvictTo(context.Background(), 50)
+	resident, ghostKey := -1, -1
+	for i := 0; i < 4; i++ {
+		if c.Contains(i) {
+			resident = i
+		} else if ghostKey < 0 {
+			ghostKey = i
+		}
+	}
+	require.GreaterOrEqual(t, resident, 0)
+	require.GreaterOrEqual(t, ghostKey, 0)
+	require.Equal(t, int64(50), c.Used())
+
+	require.True(t, c.Reserve(50, 200))
+	pressureTarget.Store(100)
+
+	ghostVal := newValue(ghostKey, &misuse)
+	inserted, rejected := c.Set(ghostKey, ghostVal, 100)
+	require.False(t, inserted)
+	require.True(t, rejected)
+	require.True(t, c.Contains(resident), "resident entry must survive unsatisfiable ghost admission")
+	got, _, ok, err := c.Get(resident, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	got.Release()
+	require.Equal(t, int64(100), c.Used())
+
+	c.Unreserve(50)
+	c.EvictTo(context.Background(), 0)
+	require.Zero(t, c.Used())
+	require.Zero(t, misuse.Load())
+}
+
+// Two concurrent publishes on different shards sharing one pending reservation must
+// still honor admission limits once the losing shard discovers its claim returned 0.
+func TestConcurrentSharedReservationRespectsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		limit        int64
+		wantInserted int
+		wantUsed     int64
+	}{
+		{name: "bounded_rejects_loser", limit: 64, wantInserted: 1, wantUsed: 64},
+		{name: "room_admits_both", limit: 128, wantInserted: 2, wantUsed: 128},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			var pending atomic.Int64
+			pending.Store(64)
+			var entered atomic.Int32
+			bothInClaim := make(chan struct{})
+
+			c := newCache(tc.limit, func(o *Options[int, *value]) {
+				o.Admission = func(int64) (int64, bool) { return tc.limit, true }
+				o.Reserved = func(*value) int64 { return pending.Load() }
+				o.Claim = func(*value) int64 {
+					if entered.Add(1) == 2 {
+						close(bothInClaim)
+					}
+					<-bothInClaim
+					return pending.Swap(0)
+				}
+			})
+			require.True(t, c.Reserve(64, tc.limit))
+
+			k1 := 1
+			k2 := 2
+			for c.indexOf(c.opts.Hash(k1)) == c.indexOf(c.opts.Hash(k2)) {
+				k2++
+			}
+
+			shared := newValue(99, &misuse)
+			type res struct {
+				inserted bool
+				rejected bool
+			}
+			out := make(chan res, 2)
+			for _, k := range []int{k1, k2} {
+				go func(key int) {
+					ins, rej := c.Set(key, shared, 64)
+					out <- res{ins, rej}
+				}(k)
+			}
+			r1, r2 := <-out, <-out
+			insertedCount := 0
+			rejectedCount := 0
+			for _, r := range []res{r1, r2} {
+				if r.inserted {
+					insertedCount++
+				}
+				if r.rejected {
+					rejectedCount++
+				}
+			}
+			require.Equal(t, tc.wantInserted, insertedCount)
+			require.Equal(t, 2-tc.wantInserted, rejectedCount)
+			require.Equal(t, tc.wantUsed, c.Used())
+
+			present := 0
+			for _, k := range []int{k1, k2} {
+				if c.Contains(k) {
+					present++
+				}
+			}
+			require.Equal(t, tc.wantInserted, present)
+			c.EvictTo(context.Background(), 0)
+			require.Zero(t, c.Used())
+			require.Zero(t, misuse.Load())
+		})
+	}
+}
+
+type barrierReservedData struct {
+	buf         []byte
+	refs        atomic.Int32
+	pending     *atomic.Int64
+	entered     *atomic.Int32
+	bothInClaim chan struct{}
+}
+
+func (d *barrierReservedData) Bytes() []byte            { return d.buf }
+func (d *barrierReservedData) Slice(n int) fscache.Data { return d }
+func (d *barrierReservedData) Retain()                  { d.refs.Add(1) }
+func (d *barrierReservedData) Release()                 { d.refs.Add(-1) }
+func (d *barrierReservedData) Size() int64              { return int64(len(d.buf)) }
+func (d *barrierReservedData) BackingSize() int64       { return int64(len(d.buf)) }
+func (d *barrierReservedData) CacheReservationBytes() int64 {
+	return d.pending.Load()
+}
+func (d *barrierReservedData) ClaimCacheReservation() int64 {
+	if d.entered.Add(1) == 2 {
+		close(d.bothInClaim)
+	}
+	<-d.bothInClaim
+	return d.pending.Swap(0)
+}
+
+// SetWithoutEviction must never exceed capacity when two distinct shards race to
+// publish the same reserved Data concurrently.
+func TestSetWithoutEvictionConcurrentSharedReservationRespectsCapacity(t *testing.T) {
+	dc := NewDataCache(DataOptions{Capacity: fscache.ConstCapacity(64)})
+	require.True(t, dc.Reserve(64, 64))
+
+	var pending atomic.Int64
+	pending.Store(64)
+	var entered atomic.Int32
+	shared := &barrierReservedData{
+		buf:         make([]byte, 64),
+		pending:     &pending,
+		entered:     &entered,
+		bothInClaim: make(chan struct{}),
+	}
+	shared.refs.Store(1)
+
+	k1 := fscache.CacheKey{Path: "k1", Sz: 64}
+	k2 := fscache.CacheKey{Path: "k2", Sz: 64}
+	for i := 2; dc.c.indexOf(hashKey(k1)) == dc.c.indexOf(hashKey(k2)); i++ {
+		k2.Path = fmt.Sprintf("k%d", i)
+	}
+
+	type res struct {
+		inserted bool
+		err      error
+	}
+	out := make(chan res, 2)
+	for _, k := range []fscache.CacheKey{k1, k2} {
+		go func(key fscache.CacheKey) {
+			ins, err := dc.SetWithoutEviction(context.Background(), key, shared, fscache.ReadVersion{}, nil)
+			out <- res{ins, err}
+		}(k)
+	}
+	r1, r2 := <-out, <-out
+	insertedCount := 0
+	rejectedCount := 0
+	for _, r := range []res{r1, r2} {
+		if r.inserted {
+			require.NoError(t, r.err)
+			insertedCount++
+		} else {
+			require.ErrorIs(t, r.err, fscache.ErrCacheAdmissionRejected)
+			rejectedCount++
+		}
+	}
+	require.Equal(t, 1, insertedCount)
+	require.Equal(t, 1, rejectedCount)
+	require.Equal(t, int64(64), dc.Used())
+	dc.Flush(context.Background())
+	require.Zero(t, dc.Used())
+	require.Equal(t, int32(1), shared.refs.Load())
 }

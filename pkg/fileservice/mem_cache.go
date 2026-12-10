@@ -402,6 +402,13 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 			continue
 		}
 
+		// Active reservations are in Used and cannot be evicted by the FIFO.
+		// Fall back immediately when they leave too little room for want,
+		// instead of draining live resident entries for nothing.
+		if want > capacity-m.reservedBytes.Load() {
+			return nil
+		}
+
 		target := capacity - want
 		if target < 0 {
 			return nil

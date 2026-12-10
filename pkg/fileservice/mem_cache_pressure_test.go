@@ -118,6 +118,67 @@ func BenchmarkMemCachePressureTargetParallel(b *testing.B) {
 	})
 }
 
+func TestMemCacheUnsatisfiableReservationPreservesResidents(t *testing.T) {
+	ctx := context.Background()
+	unit := int64(DefaultCacheDataAllocator().(*bytesAllocator).BackingSize(64))
+	capacity := 2 * unit
+
+	t.Run("active_reservation_preserves_resident", func(t *testing.T) {
+		cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
+		defer cache.Close(ctx)
+
+		// Cache 1 unit of resident data.
+		hot := cache.AllocateCacheDataWithHint(ctx, 64, malloc.DoNotReuse)
+		copy(hot.Bytes(), "hot-resident")
+		seed := &IOVector{FilePath: "hot", Entries: []IOEntry{{Size: 64, CachedData: hot}}}
+		require.NoError(t, cache.Update(ctx, seed, false))
+		hot.Release()
+		require.Equal(t, unit, cachedBytes(cache))
+
+		// Hold 1 unit as an active (non-idle) pending reservation.
+		active := cache.AllocateCacheDataWithHint(ctx, 64, malloc.DoNotReuse)
+		defer active.Release()
+		require.Equal(t, unit, cache.reservedBytes.Load())
+		require.Equal(t, capacity, cache.cache.Used())
+
+		// Requesting 2 units cannot fit alongside the active 1-unit reservation:
+		// allocation must fall back to transient WITHOUT evicting the live resident.
+		oversized := cache.AllocateCacheDataWithHint(ctx, int(capacity), malloc.DoNotReuse)
+		defer oversized.Release()
+		require.False(t, cache.cacheAdmissionAllowed(oversized))
+		require.Equal(t, unit, cachedBytes(cache), "resident must not be evicted for an unsatisfiable reservation")
+
+		hitVec := &IOVector{FilePath: "hot", Entries: []IOEntry{{Size: 64}}}
+		defer hitVec.Release()
+		require.NoError(t, cache.Read(ctx, hitVec))
+		require.True(t, hitVec.Entries[0].WasFromCache())
+		require.Equal(t, []byte("hot-resident"), hitVec.Entries[0].CachedData.Bytes()[:len("hot-resident")])
+	})
+
+	t.Run("idle_reservation_is_reclaimed_to_satisfy_request", func(t *testing.T) {
+		cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
+		defer cache.Close(ctx)
+
+		// Cache 1 unit of resident data.
+		hot := cache.AllocateCacheDataWithHint(ctx, 64, malloc.DoNotReuse)
+		seed := &IOVector{FilePath: "hot", Entries: []IOEntry{{Size: 64, CachedData: hot}}}
+		require.NoError(t, cache.Update(ctx, seed, false))
+		hot.Release()
+
+		// Create 1 unit of recyclable idle reservation.
+		idle := cache.AllocateCacheData(ctx, 64)
+		idle.Release()
+		require.Equal(t, unit, cache.reservedBytes.Load())
+
+		// Requesting 2 units releases the idle reservation and evicts resident, succeeding.
+		big := cache.AllocateCacheDataWithHint(ctx, int(capacity), malloc.DoNotReuse)
+		defer big.Release()
+		require.True(t, cache.cacheAdmissionAllowed(big))
+		require.Zero(t, cachedBytes(cache))
+		require.Equal(t, capacity, cache.cache.Used())
+	})
+}
+
 func TestMemCacheNoEvictConcurrentRace(t *testing.T) {
 	ctx := context.Background()
 	cache := NewMemCache(fscache.ConstCapacity(64<<10), nil, nil, "")
