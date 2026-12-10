@@ -93,6 +93,17 @@ func Invalid(format string, args ...any) error {
 	return &InvalidDefinition{Reason: fmt.Sprintf(format, args...)}
 }
 
+type catalogLookupFailure struct {
+	subject string
+	cause   error
+}
+
+func (e *catalogLookupFailure) Error() string {
+	return e.subject + " is unavailable: " + e.cause.Error()
+}
+
+func (e *catalogLookupFailure) Unwrap() error { return e.cause }
+
 // CatalogLookupError distinguishes a missing dependency from a failed lookup.
 // A transaction retry, timeout or unavailable catalog must not permanently
 // retire an otherwise valid materialized-view job.
@@ -100,7 +111,7 @@ func CatalogLookupError(err error, subject string) error {
 	if moerr.IsMoErrCode(err, moerr.ErrBadDB) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 		return Invalid("%s is unavailable: %v", subject, err)
 	}
-	return fmt.Errorf("%s is unavailable: %w", subject, err)
+	return &catalogLookupFailure{subject: subject, cause: err}
 }
 
 func (d *Definition) Validate(final bool) error {

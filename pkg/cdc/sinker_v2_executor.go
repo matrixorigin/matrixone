@@ -673,7 +673,8 @@ func (e *Executor) AcquireTargetLock(
 			// GET_LOCK can have an ambiguous response. Best-effort release on
 			// the same pinned session before returning it to database/sql; if
 			// the session was lost, the server already released the lock.
-			releaseCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			releaseCtx, cancel := context.WithTimeoutCause(context.Background(), time.Second,
+				moerr.NewInternalErrorNoCtx("CDC target lock release timeout"))
 			var ignored sql.NullInt64
 			releaseErr := lockConn.QueryRowContext(
 				releaseCtx,
