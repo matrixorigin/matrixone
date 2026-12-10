@@ -4705,6 +4705,11 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		colGroup := make([]int, 0)
 		builder.removeRedundantJoinCond(rootID, colMap, colGroup)
 		ReCalcNodeStats(rootID, builder, true, false, true)
+		// Eliminate adjacent ANTI joins before right-oriented physical planning
+		// and pushdown expose projections that reference the removed witness.
+		if builder.removeImpliedAntiJoins(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		rootID = builder.applyAssociativeLaw(rootID)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
