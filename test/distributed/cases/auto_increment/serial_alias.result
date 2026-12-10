@@ -4,19 +4,19 @@ use serial_alias_bvt;
 create table t_alias (id serial, v int);
 create table t_canon (id bigint unsigned not null auto_increment unique, v int);
 show create table t_alias;
-➤ Table[12,7,0]  ¦  Create Table[12,123,0]  𝄀
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t_alias  ¦  CREATE TABLE `t_alias` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `v` int DEFAULT NULL,
   UNIQUE KEY `id` (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table t_canon;
-➤ Table[12,7,0]  ¦  Create Table[12,123,0]  𝄀
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t_canon  ¦  CREATE TABLE `t_canon` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `v` int DEFAULT NULL,
   UNIQUE KEY `id` (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t_alias (v) values (10), (NULL);
 insert into t_alias (id, v) values (NULL, 20), (NULL, 30);
 insert into t_canon (v) values (10), (NULL);
@@ -61,12 +61,12 @@ select max(id) from t_alias;
 create table t_alt (v int);
 alter table t_alt add column id serial;
 show create table t_alt;
-➤ Table[12,5,0]  ¦  Create Table[12,121,0]  𝄀
+➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t_alt  ¦  CREATE TABLE `t_alt` (
   `v` int DEFAULT NULL,
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   UNIQUE KEY `id` (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t_alt (v) values (1), (2);
 select id, v from t_alt order by id;
 ➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
