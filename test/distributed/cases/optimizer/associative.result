@@ -149,7 +149,7 @@ Project  𝄀
               -- HINT: Cast expression may prevent index usage  𝄀
               ->  Join  𝄀
                     Join Type: LEFT  𝄀
-                    Join Cond: (#[0,0] = lineitem.l_partkey)  𝄀
+                    Join Cond: (#[0,2] = lineitem.l_partkey)  𝄀
                     ->  Sink Scan  𝄀
                           DataSource: Plan 0  𝄀
                     ->  Aggregate  𝄀
@@ -196,7 +196,7 @@ Project  𝄀
               -- HINT: Cast expression may prevent index usage  𝄀
               ->  Join  𝄀
                     Join Type: LEFT  𝄀
-                    Join Cond: (#[0,0] = lineitem.l_partkey)  𝄀
+                    Join Cond: (#[0,2] = lineitem.l_partkey)  𝄀
                     ->  Sink Scan  𝄀
                           DataSource: Plan 0  𝄀
                     ->  Aggregate  𝄀

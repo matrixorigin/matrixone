@@ -17,6 +17,10 @@ analyze table f;
 -- @regex("Sink Scan", true)
 explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
 select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+-- The query returns both keys; X stores d.k apart from f.k.
+-- @regex("Sink Scan", true)
+explain select d.k, f.k, v from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k) order by v desc, d.k limit 5;
+select d.k, f.k, v from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k) order by v desc, d.k limit 5;
 -- @regex("Sink Scan", true)
 explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
 select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
@@ -44,6 +48,7 @@ select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and size > q 
 
 -- The same answers without the rewrite.
 set optimizer_hints = 'sharedComputation=1';
+select d.k, f.k, v from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k) order by v desc, d.k limit 5;
 select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
 select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
 select size, count(*), sum(v) from f, d where f.k = d.k and brand = 'B0' and v * 5 > (select sum(v) / count(*) from f where d.k = f.k) group by size order by size;

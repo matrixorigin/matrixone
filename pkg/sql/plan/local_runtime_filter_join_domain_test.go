@@ -22,6 +22,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -262,7 +263,16 @@ func tpchSF100Plan(t *testing.T, name string) *planpb.Query {
 
 // tpchSF100PlanSQL plans a query against the TPC-H tables at SF100 sizes.
 func tpchSF100PlanSQL(t *testing.T, sql string) *planpb.Query {
+	return tpchSF100PlanSQLWithHints(t, sql, "")
+}
+
+// tpchSF100PlanSQLWithHints plans sql as tpchSF100PlanSQL does, under the
+// given optimizer_hints.
+func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	if hints != "" {
+		mock.SetContext(context.WithValue(mock.GetContext(), defines.OptimizerHints{}, hints))
+	}
 	cache := NewStatsCache()
 	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
 		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}

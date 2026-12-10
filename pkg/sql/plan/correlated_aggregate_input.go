@@ -51,8 +51,6 @@ type correlatedAggregateInput struct {
 	inputTags  map[int32]int32
 	// shared conjuncts of f move into X; kept ones stay above the join.
 	shared, kept []*planpb.Expr
-	// sameKey maps each correlated S column to the R column X equates it with.
-	sameKey map[[2]int32][2]int32
 }
 
 // shareCorrelatedAggregateInputs computes each proven correlatedAggregateInput
@@ -302,12 +300,6 @@ func (builder *QueryBuilder) matchCorrelatedAggregateInput(
 		return m, false
 	}
 
-	// Both key types make SQL equality storage identity, so X can store r.k
-	// alone and give it to readers of s.x.
-	m.sameKey = make(map[[2]int32][2]int32, len(pairs))
-	for pair := range pairs {
-		m.sameKey[[2]int32{extraTag, pair[2]}] = [2]int32{pair[0], pair[1]}
-	}
 	m.filterID, m.outerID, m.inputID = filterID, outerID, inputID
 	m.filter, m.join, m.agg = filter, join, agg
 	return m, true
@@ -508,10 +500,10 @@ func (builder *QueryBuilder) shareCorrelatedAggregateInput(rootID int32, m corre
 	}
 	walk(rootID)
 	needed := make(map[[2]int32]bool)
+	// X stores s.x even though it equals r.k: a column the query returns
+	// keeps the table and key metadata of the column it names.
 	for ref := range refs {
-		if key, ok := m.sameKey[ref]; ok {
-			needed[key] = true
-		} else if _, ok := m.outerScans[ref[0]]; ok {
+		if _, ok := m.outerScans[ref[0]]; ok {
 			needed[ref] = true
 		} else if tag, ok := m.inputTags[ref[0]]; ok {
 			needed[[2]int32{tag, ref[1]}] = true
@@ -596,9 +588,6 @@ func (builder *QueryBuilder) shareCorrelatedAggregateInput(rootID int32, m corre
 			Typ:  outputTypes[i],
 			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: outerTag, ColPos: int32(i), Name: names[i]}},
 		}
-	}
-	for ref, key := range m.sameKey {
-		remap[ref] = remap[key]
 	}
 	for from, to := range m.inputTags {
 		for i, ref := range cols {

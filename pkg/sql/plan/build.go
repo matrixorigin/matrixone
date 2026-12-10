@@ -1267,6 +1267,10 @@ func findResultColumnSourceAtNode(
 		}
 	}
 
+	if node.NodeType == plan.Node_SINK_SCAN {
+		return findResultColumnSourceAtSinkScan(query, node, ref, visited, preferLocal)
+	}
+
 	if node.NodeType == plan.Node_VECTOR_QUERY_TOP {
 		// The provider is control input. Result provenance belongs to the
 		// preserved relational branch, not its one-column vector schema.
@@ -1299,17 +1303,7 @@ func findResultColumnSourceAtNode(
 
 	var found *resultColumnSource
 	for _, childID := range node.Children {
-		childPreferLocal := false
-		if childID >= 0 && int(childID) < len(query.Nodes) {
-			child := query.Nodes[childID]
-			// 透明节点的列引用指向 JOIN 输出槽位，不是 JOIN 两侧的
-			// 源列位置；左右两侧重排后这两种编号可能碰撞。
-			if child != nil {
-				childPreferLocal = isResultColumnTransparentNode(child.NodeType) ||
-					(child.NodeType == plan.Node_JOIN && len(child.BindingTags) == 0)
-			}
-		}
-		candidate := findResultColumnSourceAtNode(query, childID, projectedRef, cloneVisitedResultColumnNodes(visited), childPreferLocal)
+		candidate := findResultColumnSourceAtNode(query, childID, projectedRef, cloneVisitedResultColumnNodes(visited), resultColumnChildPrefersLocal(query, childID))
 		if candidate == nil {
 			continue
 		}
@@ -1321,6 +1315,64 @@ func findResultColumnSourceAtNode(
 		found = candidate
 	}
 	return found
+}
+
+// resultColumnChildPrefersLocal reports whether a reference a transparent
+// node passes to this child names one of the child's output slots.
+func resultColumnChildPrefersLocal(query *plan.Query, childID int32) bool {
+	if childID < 0 || int(childID) >= len(query.Nodes) || query.Nodes[childID] == nil {
+		return false
+	}
+	child := query.Nodes[childID]
+	// 透明节点的列引用指向 JOIN 输出槽位，不是 JOIN 两侧的
+	// 源列位置；左右两侧重排后这两种编号可能碰撞。
+	return isResultColumnTransparentNode(child.NodeType) ||
+		(child.NodeType == plan.Node_JOIN && len(child.BindingTags) == 0) ||
+		child.NodeType == plan.Node_SINK_SCAN
+}
+
+// findResultColumnSourceAtSinkScan follows a reader of a materialized step to
+// the step that computes the column. The reader emits the batches of the
+// step's SINK, so the ColPos of its projection is a SINK output slot. A query
+// that reads a shared result reports the metadata it reports when it computes
+// the result in place.
+func findResultColumnSourceAtSinkScan(
+	query *plan.Query,
+	node *plan.Node,
+	ref *plan.ColRef,
+	visited map[int32]bool,
+	preferLocal bool,
+) *resultColumnSource {
+	if len(node.SourceStep) != 1 {
+		return nil
+	}
+	var projected *plan.Expr
+	if preferLocal && ref.RelPos == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(node.ProjectList) {
+		projected = node.ProjectList[ref.ColPos]
+	} else {
+		projected = resultColumnProjectionByIdentity(node, ref)
+	}
+	slot := projected.GetCol()
+	step := node.SourceStep[0]
+	if slot == nil || step < 0 || int(step) >= len(query.Steps) {
+		return nil
+	}
+	sinkID := query.Steps[step]
+	if sinkID < 0 || int(sinkID) >= len(query.Nodes) || visited[sinkID] {
+		return nil
+	}
+	visited[sinkID] = true
+	sink := query.Nodes[sinkID]
+	if sink == nil || sink.NodeType != plan.Node_SINK || len(sink.Children) != 1 ||
+		slot.ColPos < 0 || int(slot.ColPos) >= len(sink.ProjectList) {
+		return nil
+	}
+	childRef := sink.ProjectList[slot.ColPos].GetCol()
+	if childRef == nil {
+		return nil
+	}
+	childID := sink.Children[0]
+	return findResultColumnSourceAtNode(query, childID, childRef, visited, resultColumnChildPrefersLocal(query, childID))
 }
 
 func findResultColumnSourceAtJoin(

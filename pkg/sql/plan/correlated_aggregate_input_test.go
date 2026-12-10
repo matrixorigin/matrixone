@@ -58,20 +58,20 @@ func TestShareCorrelatedAggregateInput(t *testing.T) {
 		return "select sum(l_extendedprice) / 7.0 from lineitem, part where p_partkey = l_partkey and " + part +
 			outer + " and l_quantity < (select 0.2 * avg(l_quantity) from lineitem where l_partkey = p_partkey" + inner + ")"
 	}
-	// stored counts the columns the readers need: p_partkey equals l_partkey
-	// in every stored row, so it is never one of them.
+	// stored counts the columns the readers need. p_partkey equals l_partkey
+	// in every stored row, but X stores both: the query may return either.
 	shared := []struct {
 		name, sql string
 		stored    int
 	}{
-		{"q17", q17("", ""), 3},
-		{"same input filter on both sides", q17(" and l_shipmode = 'AIR'", " and l_shipmode = 'AIR'"), 3},
+		{"q17", q17("", ""), 4},
+		{"same input filter on both sides", q17(" and l_shipmode = 'AIR'", " and l_shipmode = 'AIR'"), 4},
 		{"equalities written the other way", "select count(*) from lineitem, part where l_partkey = p_partkey and " + part +
-			" and l_quantity < (select max(l_quantity) from lineitem where p_partkey = l_partkey)", 2},
+			" and l_quantity < (select max(l_quantity) from lineitem where p_partkey = l_partkey)", 3},
 		{"grouped outer query", "select p_size, sum(l_extendedprice) from lineitem, part where p_partkey = l_partkey and " +
-			part + " and l_quantity > (select avg(l_quantity) from lineitem where l_partkey = p_partkey) group by p_size", 4},
+			part + " and l_quantity > (select avg(l_quantity) from lineitem where l_partkey = p_partkey) group by p_size", 5},
 		{"outer column in the subquery's result", "select sum(l_extendedprice) from lineitem, part where p_partkey = l_partkey and " +
-			part + " and l_quantity < (select avg(l_quantity) * p_size / 10 from lineitem where l_partkey = p_partkey)", 4},
+			part + " and l_quantity < (select avg(l_quantity) * p_size / 10 from lineitem where l_partkey = p_partkey)", 5},
 	}
 	for _, tc := range shared {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,4 +106,65 @@ func TestShareCorrelatedAggregateInput(t *testing.T) {
 			require.Zero(t, readers)
 		})
 	}
+}
+
+// Reading a shared result changes how the plan computes a column, not what the
+// query returns: each result column keeps the table, origin and key flags it
+// has when the plan reads the tables itself. In the first query p_partkey
+// equals l_partkey in every shared row, but only p_partkey is part's key.
+func TestSharedResultKeepsResultColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		origins   []string
+	}{
+		{"correlated aggregate input", "select p_partkey, l_partkey, l_extendedprice, p_brand from lineitem, part" +
+			" where p_partkey = l_partkey and p_brand = 'Brand#54' and p_container = 'LG BAG'" +
+			" and l_quantity < (select 0.2 * avg(l_quantity) from lineitem where l_partkey = p_partkey)",
+			[]string{"part", "lineitem", "lineitem", "part"}},
+		{"reused CTE", "with x as (select l_orderkey, l_partkey, l_extendedprice from lineitem" +
+			" where l_shipdate > date '1998-11-01')" +
+			" select a.l_orderkey, a.l_partkey, b.l_extendedprice from x a join x b on a.l_orderkey = b.l_partkey",
+			[]string{"lineitem", "lineitem", "lineitem"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := tpchSF100PlanSQL(t, tc.sql)
+			inPlace := tpchSF100PlanSQLWithHints(t, tc.sql, "sharedComputation=1")
+			require.NotZero(t, sinkScans(shared))
+			require.Zero(t, sinkScans(inPlace))
+
+			got := resultColumnOrigins(shared)
+			require.Equal(t, resultColumnOrigins(inPlace), got)
+			origins := make([]string, len(got))
+			for i, col := range got {
+				origins[i] = col.table
+			}
+			require.Equal(t, tc.origins, origins)
+		})
+	}
+}
+
+type resultColumnOrigin struct {
+	table, column            string
+	primary, unique, notNull bool
+	typ                      planpb.Type
+}
+
+// resultColumnOrigins is the metadata a result column takes from the column it
+// reads. TblName is left out: a reused CTE names its columns by the alias.
+func resultColumnOrigins(q *planpb.Query) []resultColumnOrigin {
+	cols := GetResultColumnsFromPlan(&planpb.Plan{Plan: &planpb.Plan_Query{Query: q}})
+	origins := make([]resultColumnOrigin, len(cols))
+	for i, col := range cols {
+		origins[i] = resultColumnOrigin{col.OriginTblName, col.OriginName, col.Primary, col.Unique, col.NotNull, col.Typ}
+	}
+	return origins
+}
+
+func sinkScans(q *planpb.Query) (n int) {
+	for _, node := range q.Nodes {
+		if node.NodeType == planpb.Node_SINK_SCAN {
+			n++
+		}
+	}
+	return
 }
