@@ -567,6 +567,29 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 	return c.evictTo(ctx, target, buf[:0])
 }
 
+// EvictToIfReachable behaves like EvictTo, except it stops before evicting any
+// batch when non-evictable bytes in Used (active reservations and not-yet-queued
+// inserts) already exceed target so eviction cannot reach target.
+func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
+	var buf [evictBatch]removal[K, V]
+	target = max(target, 0)
+	for {
+		c.evictor.Lock()
+		used := c.used.Load()
+		if used <= target || used-(c.smallBytes.Load()+c.mainBytes.Load()) > target {
+			c.evictor.Unlock()
+			return used
+		}
+		removed, used, done := c.evictBatch(target, buf[:0])
+		c.evictor.Unlock()
+		c.finishAll(removed)
+		clear(removed)
+		if done || ctx.Err() != nil {
+			return used
+		}
+	}
+}
+
 // evictTo is EvictTo evicting in batches of the capacity of buf.
 func (c *Cache[K, V]) evictTo(ctx context.Context, target int64, buf []removal[K, V]) int64 {
 	target = max(target, 0)

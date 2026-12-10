@@ -163,3 +163,7 @@ func (d *DataCache) Evict(ctx context.Context, done chan int64) {
 func (d *DataCache) EvictToTargetWithWait(ctx context.Context, target int64) int64 {
 	return d.c.EvictTo(ctx, min(target, d.c.Capacity()))
 }
+
+func (d *DataCache) EvictToIfReachable(ctx context.Context, target int64) int64 {
+	return d.c.EvictToIfReachable(ctx, min(target, d.c.Capacity()))
+}

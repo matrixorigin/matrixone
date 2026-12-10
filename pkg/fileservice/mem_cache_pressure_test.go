@@ -155,6 +155,37 @@ func TestMemCacheUnsatisfiableReservationPreservesResidents(t *testing.T) {
 		require.Equal(t, []byte("hot-resident"), hitVec.Entries[0].CachedData.Bytes()[:len("hot-resident")])
 	})
 
+	t.Run("reserve_before_reservedBytes_increment_preserves_resident", func(t *testing.T) {
+		cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
+		defer cache.Close(ctx)
+
+		// Cache 1 unit of resident data.
+		hot := cache.AllocateCacheDataWithHint(ctx, 64, malloc.DoNotReuse)
+		copy(hot.Bytes(), "hot-window")
+		seed := &IOVector{FilePath: "hot", Entries: []IOEntry{{Size: 64, CachedData: hot}}}
+		require.NoError(t, cache.Update(ctx, seed, false))
+		hot.Release()
+		require.Equal(t, unit, cachedBytes(cache))
+
+		// Simulate the window after dataCache.Reserve updated Used but before
+		// reservedBytes.Add(unit) has executed.
+		require.True(t, cache.dataCache.Reserve(unit, capacity))
+		defer cache.dataCache.Unreserve(unit)
+		require.Zero(t, cache.reservedBytes.Load())
+		require.Equal(t, capacity, cache.cache.Used())
+
+		oversized := cache.AllocateCacheDataWithHint(ctx, int(capacity), malloc.DoNotReuse)
+		defer oversized.Release()
+		require.False(t, cache.cacheAdmissionAllowed(oversized))
+		require.Equal(t, capacity, cache.cache.Used())
+
+		hitVec := &IOVector{FilePath: "hot", Entries: []IOEntry{{Size: 64}}}
+		defer hitVec.Release()
+		require.NoError(t, cache.Read(ctx, hitVec))
+		require.True(t, hitVec.Entries[0].WasFromCache())
+		require.Equal(t, []byte("hot-window"), hitVec.Entries[0].CachedData.Bytes()[:len("hot-window")])
+	})
+
 	t.Run("idle_reservation_is_reclaimed_to_satisfy_request", func(t *testing.T) {
 		cache := NewMemCache(fscache.ConstCapacity(capacity), nil, nil, "")
 		defer cache.Close(ctx)
