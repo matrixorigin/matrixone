@@ -191,6 +191,14 @@ func NewStandbyClient(ctx context.Context, sid string, cfg ClientConfig) (Standb
 func NewStandbyClientWithRetry(
 	ctx context.Context, sid string, cfg ClientConfig,
 ) StandbyClient {
+	return newStandbyClientWithRetry(ctx, sid, cfg, nil)
+}
+
+// onBackoff is an optional test observer. It runs after the retry timer is
+// created, immediately before the cancellation-aware wait begins.
+func newStandbyClientWithRetry(
+	ctx context.Context, sid string, cfg ClientConfig, onBackoff func(),
+) StandbyClient {
 	var c StandbyClient
 	createFn := func() error {
 		ctx, cancel := context.WithTimeoutCause(ctx, time.Second*5, moerr.CauseNewStandbyClientWithRetry)
@@ -220,6 +228,9 @@ func NewStandbyClientWithRetry(
 		default:
 			if err := createFn(); err != nil {
 				retry := time.NewTimer(time.Second * 3)
+				if onBackoff != nil {
+					onBackoff()
+				}
 				select {
 				case <-ctx.Done():
 					retry.Stop()

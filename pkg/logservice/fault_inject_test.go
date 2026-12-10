@@ -57,10 +57,22 @@ func TestStandbyRetryHonorsCancellationDuringBackoff(t *testing.T) {
 	cancelNow()
 	require.Nil(t, NewStandbyClientWithRetry(cancelled, "", cfg))
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	backoffStarted := make(chan struct{}, 1)
 	done := make(chan StandbyClient, 1)
-	go func() { done <- NewStandbyClientWithRetry(ctx, "", cfg) }()
-	// The validation failure enters the retry backoff almost immediately.
-	time.Sleep(100 * time.Millisecond)
+	go func() {
+		done <- newStandbyClientWithRetry(ctx, "", cfg, func() {
+			select {
+			case backoffStarted <- struct{}{}:
+			default:
+			}
+		})
+	}()
+	select {
+	case <-backoffStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("standby retry never entered backoff")
+	}
 	cancel()
 	select {
 	case client := <-done:
