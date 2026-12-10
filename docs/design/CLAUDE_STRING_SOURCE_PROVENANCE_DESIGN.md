@@ -4,7 +4,7 @@
 - Owning issue：[matrixorigin/matrixone#27215](https://github.com/matrixorigin/matrixone/issues/27215)
 - Implementation PR：[matrixorigin/matrixone#27467](https://github.com/matrixorigin/matrixone/pull/27467)
 - 设计 owner：SQL execution / container vector maintainers
-- 实现核对表：[CLAUDE_STRING_SOURCE_BOUNDARY_INVENTORY.md](../../CLAUDE_STRING_SOURCE_BOUNDARY_INVENTORY.md)
+- 实现核对表：[CLAUDE_STRING_SOURCE_BOUNDARY_INVENTORY.md](CLAUDE_STRING_SOURCE_BOUNDARY_INVENTORY.md)
 - 设计审批记录：等待 maintainer 对精确 commit revision 给出独立 approval；实现审批在此之前保持阻塞
 
 ## 1. 背景、问题证据与成功标准
