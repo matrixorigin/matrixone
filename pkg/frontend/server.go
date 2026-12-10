@@ -26,17 +26,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	queryclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -292,74 +295,192 @@ func (mo *MOServer) releaseConnection(conn net.Conn) {
 	mo.connectionWG.Done()
 }
 
-func (mo *MOServer) cleanOrphanTempTables() error {
-	if mo.pu == nil || mo.pu.StorageEngine == nil || mo.pu.TxnClient == nil {
-		return nil
+// RunTempTableGC runs one cleanup round for a local CN using its frontend lifetime.
+func RunTempTableGC(service string) error {
+	vars := getServerLevelVars(service)
+	if vars == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC frontend is not initialized")
 	}
-	if mo.rm == nil || mo.rm.sessionManager == nil {
+	rm, _ := vars.RtMgr.Load().(*RoutineManager)
+	if rm == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC frontend is not initialized")
+	}
+	return rm.cleanOrphanTempTables()
+}
+
+func (rm *RoutineManager) cleanOrphanTempTables() error {
+	if rm.ctx == nil || rm.sessionManager == nil || rm.pu == nil ||
+		rm.pu.StorageEngine == nil || rm.pu.TxnClient == nil {
 		return nil
 	}
 
-	var (
-		ctx    = mo.rm.ctx
-		cancel context.CancelFunc
-	)
-
-	if ctx == nil {
-		return nil
-	}
-
-	ctx, cancel = context.WithTimeoutCause(ctx, time.Second*60, context.DeadlineExceeded)
+	ctx, cancel := context.WithTimeoutCause(rm.ctx, 60*time.Second, context.DeadlineExceeded)
+	defer cancel()
 	ctx = defines.AttachTemporaryTableAccess(ctx)
-	defer func() {
-		cancel()
-	}()
 
-	if _, ok := moruntime.ServiceRuntime(mo.service).GetGlobalVariables(moruntime.InternalSQLExecutor); !ok {
+	rt := moruntime.ServiceRuntime(rm.service)
+	if rt == nil {
+		return nil
+	}
+	if _, ok := rt.GetGlobalVariables(moruntime.InternalSQLExecutor); !ok {
 		logutil.Warn("temp-table-cleanup: internal sql executor not ready")
 		return nil
 	}
 
-	candidates, err := mo.queryTempTables(ctx, nil)
-	if err != nil {
+	candidates, err := queryTempTables(ctx, rm.service)
+	if err != nil || len(candidates) == 0 {
 		return err
 	}
 
-	activeSessions := mo.rm.sessionManager.GetAllSessions()
-	activeSet := make(map[string]struct{}, len(activeSessions))
-	for _, ss := range activeSessions {
-		// temp table names strip '-' from session UUID; normalize here as well.
-		activeSet[strings.ReplaceAll(ss.GetUUIDString(), "-", "")] = struct{}{}
+	// Only consider tables already visible before taking the session inventories.
+	// Remove live owners from the candidate set, and use the remainder only after
+	// every possible owner CN has supplied a complete inventory.
+	unowned := make(map[uuid.UUID]struct{}, len(candidates))
+	for _, tbl := range candidates {
+		unowned[tbl.owner] = struct{}{}
+	}
+	if err := rm.excludeLiveTempTableOwners(ctx, unowned); err != nil {
+		return err
 	}
 
 	for _, tbl := range candidates {
-		dbName, name := tbl.db, tbl.name
-		parts := strings.SplitN(strings.TrimPrefix(name, defines.TempTableNamePrefix), "_", 2)
-		if len(parts) < 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, ok := unowned[tbl.owner]; !ok {
 			continue
 		}
-		if _, ok := activeSet[parts[0]]; ok {
-			continue
-		}
-		dropSQL := fmt.Sprintf("drop table if exists `%s`.`%s`", dbName, name)
-		res, err := iscp.ExecWithResult(ctx, dropSQL, mo.service, nil)
+		dropSQL := "drop table if exists " + sqlquote.QualifiedIdent(tbl.db, tbl.name)
+		res, err := iscp.ExecWithResult(ctx, dropSQL, rm.service, nil)
 		if err != nil {
-			logutil.Warnf("temp-table-cleanup: drop %s.%s failed: %v", dbName, name, err)
+			logutil.Warnf("temp-table-cleanup: drop %s.%s failed: %v", tbl.db, tbl.name, err)
 			continue
 		}
 		res.Close()
+	}
+	return ctx.Err()
+}
+
+func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowned map[uuid.UUID]struct{}) error {
+	keeper := rm.pu.HAKeeperClient
+	if keeper == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC requires HAKeeper")
+	}
+	state, err := keeper.GetClusterState(ctx)
+	if err != nil {
+		return fmt.Errorf("temporary table GC registrations: %w", err)
+	}
+	// Routing and ClusterDetails can hide registered CNs that still have SQL
+	// sessions. Use the raw registrations and supplement them with deletions.
+	stores := state.CNState.Stores
+	if _, ok := stores[rm.service]; !ok {
+		return fmt.Errorf("temporary table GC: local CN %q is missing from HAKeeper", rm.service)
+	}
+	endpoints := make(map[string]string, len(stores))
+	for id, store := range stores {
+		if id == "" || store.QueryAddress == "" {
+			return fmt.Errorf("temporary table GC: incomplete registration for CN %q", id)
+		}
+		if other, exists := endpoints[store.QueryAddress]; exists {
+			return fmt.Errorf("temporary table GC: CNs %q and %q share a query address", other, id)
+		}
+		endpoints[store.QueryAddress] = id
+	}
+
+	details, err := keeper.GetClusterDetails(ctx)
+	if err != nil {
+		return fmt.Errorf("temporary table GC cluster details: %w", err)
+	}
+	for _, deleted := range details.DeletedStores {
+		if deleted.StoreType == "CN" {
+			if _, ok := stores[deleted.UUID]; !ok {
+				// Heartbeat expiry does not close the departed CN's SQL sessions.
+				return fmt.Errorf("temporary table GC: deleted CN %q has not re-registered", deleted.UUID)
+			}
+		}
+	}
+	visible := make(map[string]struct{}, len(details.CNStores))
+	for _, store := range details.CNStores {
+		registered, ok := stores[store.UUID]
+		if _, duplicate := visible[store.UUID]; duplicate || !ok ||
+			registered.QueryAddress != store.QueryAddress || registered.UpTime != store.UpTime ||
+			registered.ViewMetadataAdmissionGeneration != store.ViewMetadataAdmissionGeneration {
+			return fmt.Errorf("temporary table GC: inconsistent registration for CN %q", store.UUID)
+		}
+		visible[store.UUID] = struct{}{}
+	}
+	for id, store := range stores {
+		if _, ok := visible[id]; !ok &&
+			!(details.ViewMetadataAdmission != nil && !store.ViewMetadataAdmissionReady &&
+				store.ViewMetadataAdmissionGeneration == 0) {
+			return fmt.Errorf("temporary table GC: CN %q is missing from cluster details", id)
+		}
+	}
+
+	for _, session := range rm.sessionManager.GetAllSessions() {
+		id, err := uuid.Parse(session.GetUUIDString())
+		if err != nil || id == uuid.Nil {
+			return moerr.NewInvalidStateNoCtx("temporary table GC: invalid local session ID")
+		}
+		delete(unowned, id)
+	}
+	for id, store := range stores {
+		if id == rm.service {
+			continue
+		}
+		if err := excludePeerTempTableOwners(ctx, rm.pu.QueryClient, id, store.QueryAddress, unowned); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func excludePeerTempTableOwners(
+	ctx context.Context,
+	qc queryclient.QueryClient,
+	cnID, address string,
+	unowned map[uuid.UUID]struct{},
+) error {
+	if qc == nil {
+		return moerr.NewInvalidStateNoCtx("temporary table GC requires the CN query client")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	req := qc.NewRequest(querypb.CmdMethod_ShowProcessList)
+	req.ShowProcessListRequest = &querypb.ShowProcessListRequest{SysTenant: true}
+	resp, err := qc.SendMessage(ctx, address, req)
+	if resp != nil {
+		defer qc.Release(resp)
+	}
+	if err != nil {
+		return fmt.Errorf("temporary table GC sessions on CN %q: %w", cnID, err)
+	}
+	if resp == nil || resp.CmdMethod != querypb.CmdMethod_ShowProcessList || resp.ShowProcessListResponse == nil {
+		return fmt.Errorf("temporary table GC: incomplete session inventory from CN %q", cnID)
+	}
+	for _, session := range resp.ShowProcessListResponse.Sessions {
+		if session == nil || (session.NodeID != "" && session.NodeID != cnID) {
+			return fmt.Errorf("temporary table GC: invalid session inventory from CN %q", cnID)
+		}
+		id, err := uuid.Parse(session.SessionID)
+		if err != nil || id == uuid.Nil {
+			return fmt.Errorf("temporary table GC: invalid session ID from CN %q", cnID)
+		}
+		delete(unowned, id)
 	}
 	return nil
 }
 
 type tempTableEntry struct {
-	db   string
-	name string
+	db    string
+	name  string
+	owner uuid.UUID
 }
 
-func (mo *MOServer) queryTempTables(ctx context.Context, txnOp client.TxnOperator) ([]tempTableEntry, error) {
+func queryTempTables(ctx context.Context, service string) ([]tempTableEntry, error) {
 	sql := "select reldatabase, relname from mo_catalog.mo_tables where relkind = 'temporary_table'"
-	res, err := iscp.ExecWithResult(ctx, sql, mo.service, txnOp)
+	res, err := iscp.ExecWithResult(ctx, sql, service, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -369,12 +490,18 @@ func (mo *MOServer) queryTempTables(ctx context.Context, txnOp client.TxnOperato
 	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
 		dbs := executor.GetStringRows(cols[0])
 		names := executor.GetStringRows(cols[1])
-		for i := range dbs {
+		for i, db := range dbs {
 			name := names[i]
-			if !defines.IsTempTableName(name) {
+			physical, temporary := strings.CutPrefix(name, defines.TempTableNamePrefix)
+			owner, _, hasSuffix := strings.Cut(physical, "_")
+			if db == "" || !temporary || !hasSuffix || len(owner) != 32 {
 				continue
 			}
-			entries = append(entries, tempTableEntry{db: dbs[i], name: name})
+			id, err := uuid.Parse(owner)
+			if err != nil || id == uuid.Nil {
+				continue
+			}
+			entries = append(entries, tempTableEntry{db: db, name: name, owner: id})
 		}
 		return true
 	})
@@ -399,7 +526,7 @@ func (mo *MOServer) startTempTableGC(interval time.Duration) {
 				return
 			case <-ticker.C:
 				_, _ = ExecuteFuncWithRecover(func() error {
-					if err := mo.cleanOrphanTempTables(); err != nil {
+					if err := mo.rm.cleanOrphanTempTables(); err != nil {
 						logutil.Warnf("temp table gc failed: %v", err)
 					}
 					return nil
