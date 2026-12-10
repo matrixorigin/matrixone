@@ -1,4 +1,3 @@
--- @bvt:issue#25103
 -- MySQL exposes this mapping as an information_schema object.  It must carry
 -- the supported collation-to-character-set rows used by metadata consumers.
 SELECT COUNT(*)
