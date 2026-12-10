@@ -101,7 +101,7 @@ func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Sta
 	ses.SetAccountId(accountID)
 	var attempt *publishedViewAttempt
 	var manifestChanged bool
-	p, err := plan.BuildPublishedViewPrepare(tcc, string(prepare.Name), selectStmt, func(candidate *tree.Select) (*plan.PublishedViewBindingPlan, error) {
+	p, err := plan.BuildPublishedViewPrepare(tcc, string(prepare.Name), selectStmt, prepare.Parameters, func(candidate *tree.Select) (*plan.PublishedViewBindingPlan, error) {
 		var selectPlan *plan.Plan
 		var bindErr error
 		selectPlan, attempt, manifestChanged, bindErr = buildForegroundPublishedView(tcc, candidate, true)

@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -3366,7 +3365,13 @@ func bindFuncExprImplUdf(
 		// A SQL UDF body may be either a SELECT statement or an expression.
 		// Parse the body first so SELECT in an expression literal or identifier
 		// does not make us treat that expression as a statement.
-		substmts, parseErr := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+		substmts, paramCount, parseErr := mysqlparser.ParseWithSQLModeAndParamCount(b.GetContext(), sql, 1, parserSQLMode)
+		if parseErr == nil && paramCount != 0 {
+			for _, stmt := range substmts {
+				stmt.Free()
+			}
+			return nil, moerr.NewInvalidInput(b.GetContext(), "parameter markers are not allowed in SQL function bodies")
+		}
 		isSelect := false
 		if parseErr == nil && len(substmts) == 1 {
 			_, isSelect = substmts[0].(*tree.Select)
@@ -3382,7 +3387,7 @@ func bindFuncExprImplUdf(
 				stmt.Free()
 			}
 			sql = "select " + sql
-			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+			substmts, paramCount, err := mysqlparser.ParseWithSQLModeAndParamCount(b.GetContext(), sql, 1, parserSQLMode)
 			if err != nil {
 				return nil, err
 			}
@@ -3391,6 +3396,9 @@ func bindFuncExprImplUdf(
 					stmt.Free()
 				}
 			}()
+			if paramCount != 0 {
+				return nil, moerr.NewInvalidInput(b.GetContext(), "parameter markers are not allowed in SQL function bodies")
+			}
 			expr, err = b.impl.BindExpr(substmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr, depth, false)
 			if err != nil {
 				return nil, err

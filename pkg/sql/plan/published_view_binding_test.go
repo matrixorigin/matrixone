@@ -187,12 +187,13 @@ func TestPublishedViewAndQueryPublicationPreparedBinding(t *testing.T) {
 	for _, tc := range []struct {
 		name, sql         string
 		query, view, push bool
-		argument          string
+		arguments         [][]byte
 	}{
-		{"QUERY only", "select id from src.export where id = ?", true, false, true, "7"},
-		{"VIEW only", "select n from sub.v where n = ?", false, true, false, "7"},
-		{"mixed with valid key", "select q.id, v.n from src.export q cross join sub.v v where q.id = ?", true, true, true, "7"},
-		{"mixed with invalid key", "select q.id, v.n from sub.v v cross join src.export q where q.id = ?", true, true, false, "2147483648"},
+		{"QUERY only", "select id from src.export where id = ?", true, false, true, [][]byte{[]byte("7")}},
+		{"VIEW only", "select n from sub.v where n = ?", false, true, false, [][]byte{[]byte("7")}},
+		{"mixed with valid key", "select q.id, v.n from src.export q cross join sub.v v where q.id = ?", true, true, true, [][]byte{[]byte("7")}},
+		{"mixed with invalid key", "select q.id, v.n from sub.v v cross join src.export q where q.id = ?", true, true, false, [][]byte{[]byte("2147483648")}},
+		{"mixed with a pruned marker", "select q.id, v.n from (select id, ? as unused from src.export where id = ?) q cross join sub.v v", true, true, true, [][]byte{[]byte("2147483648"), []byte("7")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
@@ -203,10 +204,10 @@ func TestPublishedViewAndQueryPublicationPreparedBinding(t *testing.T) {
 			f := &mixedPublicationBindingFixture{publishedViewBindingFixture: newPublishedViewBindingFixture(t), query: query}
 			f.CompilerContext = query
 			stmt := newQueryPublicationPrepareForTest(t, tc.sql)
-			bindQueryPublicationPrepareArgsForTest(t, f, nil, []byte(tc.argument))
+			bindQueryPublicationPrepareArgsForTest(t, f, nil, tc.arguments...)
 			var last *PublishedViewBindingPlan
 			attempts := 0
-			prepared, err := BuildPublishedViewPrepare(f, "q", stmt.Stmt.(*tree.Select), func(candidate *tree.Select) (*PublishedViewBindingPlan, error) {
+			prepared, err := BuildPublishedViewPrepare(f, "q", stmt.Stmt.(*tree.Select), stmt.Parameters, func(candidate *tree.Select) (*PublishedViewBindingPlan, error) {
 				attempts++
 				f.queryProbes, f.private = 0, nil
 				var bindErr error
@@ -218,12 +219,14 @@ func TestPublishedViewAndQueryPublicationPreparedBinding(t *testing.T) {
 			})
 			require.NoError(t, err)
 			control := prepared.GetDcl().GetPrepare()
-			require.Len(t, control.GetParamTypes(), 1)
+			require.Len(t, control.GetParamTypes(), len(tc.arguments))
 			require.Same(t, last.Plan, control.GetPlan())
-			_, scanFilters := queryPublicationFilterParamSlots(last.Plan)
-			require.Equal(t, tc.push, scanFilters[0])
+			filters, scanFilters := queryPublicationFilterParamSlots(last.Plan)
+			keySlot := int32(len(tc.arguments) - 1)
+			require.Equal(t, tc.push, scanFilters[keySlot])
 			refs := last.Plan.GetQuery().GetQueryPublicationReferences()
 			if tc.query {
+				require.Equal(t, map[int32]bool{keySlot: true}, filters)
 				require.Len(t, refs, 1)
 				require.Equal(t, "src", refs[0].GetSubscriptionName())
 				require.Equal(t, "export", refs[0].GetPublicationName())

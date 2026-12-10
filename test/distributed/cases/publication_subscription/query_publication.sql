@@ -145,6 +145,12 @@ select p.order_id, m.label, p.region
     left join (select 1 as id, 'a' as label union all select 1, 'b') m on p.order_id = m.id
     where p.amount >= 4 order by p.order_id, m.label;
 select p.second_id from query_sub_direct.projected_orders p where p.amount = 12;
+prepare projected_order_slots from 'select ? as label, p.second_id from (select second_id, ? as unused from query_sub_direct.projected_orders where second_id = ?) p';
+set @slot_label = 'first', @slot_unused = '2', @slot_key = '1';
+execute projected_order_slots using @slot_label, @slot_unused, @slot_key;
+set @slot_label = 'second', @slot_key = '3';
+execute projected_order_slots using @slot_label, @slot_unused, @slot_key;
+deallocate prepare projected_order_slots;
 drop database query_sub_direct;
 
 select order_id from query_sub.paid_orders

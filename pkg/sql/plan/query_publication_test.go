@@ -824,10 +824,19 @@ func freezeQueryPublicationForTest(t *testing.T, ctx queryPublicationOptimizerCo
 
 func newQueryPublicationPrepareForTest(t *testing.T, sql string) *tree.PrepareStmt {
 	t.Helper()
-	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	stmts, paramCount, err := mysql.ParseWithSQLModeAndParamCount(t.Context(), sql, 1, "")
 	require.NoError(t, err)
-	t.Cleanup(stmt.Free)
-	return &tree.PrepareStmt{Name: "q", Stmt: stmt}
+	t.Cleanup(func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	})
+	require.Len(t, stmts, 1)
+	return &tree.PrepareStmt{
+		Name:       "q",
+		Stmt:       stmts[0],
+		Parameters: &tree.ParameterRange{First: 1, Count: paramCount},
+	}
 }
 
 func bindQueryPublicationPrepareArgsForTest(t *testing.T, ctx CompilerContext, binary []bool, raw ...[]byte) {
@@ -901,11 +910,11 @@ func TestQueryPublicationPreparedIntegerPredicateUsesCurrentArgument(t *testing.
 
 func TestQueryPublicationPreparedPredicateWithDisplayParameter(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		sql  string
+		name, sql string
+		keySlot   int32
 	}{
-		{"dense", "select ? as label, id from sub.export where id = ?"},
-		{"pruned", "select ? as label, p.id from (select id, ? as unused from sub.export where id = ?) p"},
+		{"dense", "select ? as label, id from sub.export where id = ?", 1},
+		{"pruned", "select ? as label, p.id from (select id, ? as unused from sub.export where id = ?) p", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
@@ -920,14 +929,19 @@ func TestQueryPublicationPreparedPredicateWithDisplayParameter(t *testing.T) {
 				{"display text and another valid key", "label", "8", true},
 			} {
 				t.Run(args.name, func(t *testing.T) {
-					bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte(args.label), []byte(args.key))
+					params := [][]byte{[]byte(args.label)}
+					if tc.keySlot == 2 {
+						params = append(params, []byte("2147483648"))
+					}
+					params = append(params, []byte(args.key))
+					bindQueryPublicationPrepareArgsForTest(t, ctx, nil, params...)
 					prepared, err := buildPrepare(stmt, ctx)
 					require.NoError(t, err)
 					control := prepared.GetDcl().GetPrepare()
-					require.Len(t, control.GetParamTypes(), 2)
+					require.Len(t, control.GetParamTypes(), int(tc.keySlot)+1)
 					filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
-					require.Equal(t, map[int32]bool{1: true}, filters)
-					require.Equal(t, args.wantScan, scanFilters[1])
+					require.Equal(t, map[int32]bool{tc.keySlot: true}, filters)
+					require.Equal(t, args.wantScan, scanFilters[tc.keySlot])
 
 					query := control.GetPlan().GetQuery()
 					require.Equal(t, []string{"label", "id"}, query.GetHeadings())
@@ -943,27 +957,38 @@ func TestQueryPublicationPreparedPredicateWithDisplayParameter(t *testing.T) {
 }
 
 func TestQueryPublicationPreparedPredicateWithPrunedParameter(t *testing.T) {
-	const sql = "select p.id from (select id, ? as unused from sub.export where id = ?) p where p.id >= ?"
+	const sql = "prepare prior from select ?; prepare q from select p.id from (select id, ? as unused from sub.export where id = ?) p where p.id >= ?"
 	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
-	stmt := newQueryPublicationPrepareForTest(t, sql)
+	stmts, err := mysql.Parse(t.Context(), sql, 1)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, stmt := range stmts {
+			stmt.Free()
+		}
+	})
+	require.Len(t, stmts, 2)
+	stmt := stmts[1].(*tree.PrepareStmt)
+	require.Equal(t, &tree.ParameterRange{First: 2, Count: 3}, stmt.Parameters)
+
 	for _, tc := range []struct {
 		name  string
-		args  [][]byte
+		key   []byte
+		lower string
 		slots map[int32]bool
 	}{
-		{"invalid key and valid range", [][]byte{[]byte("invalid"), []byte("7")}, map[int32]bool{1: true}},
-		{"valid key and invalid range", [][]byte{[]byte("7"), []byte("2147483648")}, map[int32]bool{0: true}},
-		{"NULL key and valid range", [][]byte{nil, []byte("7")}, map[int32]bool{0: true, 1: true}},
-		{"valid key and valid range", [][]byte{[]byte("8"), []byte("7")}, map[int32]bool{0: true, 1: true}},
+		{"invalid key and valid range", []byte("invalid"), "7", map[int32]bool{2: true}},
+		{"valid key and invalid range", []byte("7"), "2147483648", map[int32]bool{1: true}},
+		{"NULL key and valid range", nil, "7", map[int32]bool{1: true, 2: true}},
+		{"valid key and valid range", []byte("8"), "7", map[int32]bool{1: true, 2: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bindQueryPublicationPrepareArgsForTest(t, ctx, nil, tc.args...)
+			bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte("2147483648"), tc.key, []byte(tc.lower))
 			prepared, err := buildPrepare(stmt, ctx)
 			require.NoError(t, err)
 			control := prepared.GetDcl().GetPrepare()
-			require.Len(t, control.GetParamTypes(), 2)
+			require.Len(t, control.GetParamTypes(), 3)
 			filters, scanFilters := queryPublicationFilterParamSlots(control.GetPlan())
-			require.Equal(t, map[int32]bool{0: true, 1: true}, filters)
+			require.Equal(t, map[int32]bool{1: true, 2: true}, filters)
 			require.Equal(t, tc.slots, scanFilters)
 		})
 	}
@@ -1018,7 +1043,7 @@ func TestQueryPublicationPreparedFallsBackWhenParamCountChanges(t *testing.T) {
 	require.Empty(t, scanFilters)
 }
 
-func TestQueryPublicationPreparedParamProofRechecksCompactedSlots(t *testing.T) {
+func TestQueryPublicationPreparedParamProofRechecksParameterSlots(t *testing.T) {
 	ctx := newQueryPublicationOptimizerContext(t, "select id from sales.terms where amount > 2")
 	bindQueryPublicationPrepareArgsForTest(t, ctx, nil, []byte("128"), []byte("label"), []byte("18446744073709551615"))
 	wider := queryPublicationParamCast{ordinal: 3, target: types.T_int32}

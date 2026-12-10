@@ -19,10 +19,153 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCorrelatedSetPageBoundsUnionBranches(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
+	for id, name := range []string{"page_outer", "page_inner"} {
+		table := &plan.TableDef{Name: name, TblId: uint64(8000 + id), TableType: catalog.SystemOrdinaryRel,
+			Cols: []*plan.ColDef{{Name: "k", Typ: typ}, {Name: "v", Typ: typ}},
+			Pkey: &plan.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}}, Name2ColIndex: map[string]int32{"k": 0, "v": 1}}
+		ctx.tables[name] = table
+		ctx.objects[name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: name, Obj: int64(table.TblId)}
+	}
+	stmts, err := mysql.Parse(ctx.GetContext(), `select o.k,
+		(select i.v from page_inner i where i.k<o.k union select i.v from page_inner i where i.k<o.k and i.k>0)
+		from page_outer o order by o.k limit 1`, 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	defer stmts[0].Free()
+	p, err := BuildPlan(ctx, stmts[0], false)
+	require.NoError(t, err)
+	q := p.GetQuery()
+	require.NotNil(t, q)
+	var unions []*plan.Node
+	var findUnions func(int32)
+	findUnions = func(id int32) {
+		n := q.Nodes[id]
+		if n.NodeType == plan.Node_UNION {
+			unions = append(unions, n)
+		}
+		for _, child := range n.Children {
+			findUnions(child)
+		}
+	}
+	for _, root := range q.Steps {
+		findUnions(root)
+	}
+	require.Len(t, unions, 1)
+	require.Len(t, unions[0].Children, 2)
+	var boundedOuter func(int32, bool) bool
+	boundedOuter = func(id int32, bounded bool) bool {
+		n := q.Nodes[id]
+		if n.NodeType == plan.Node_SORT {
+			limit, ok := getLiteralUint64(n.Limit)
+			bounded = bounded || ok && limit == 1
+		}
+		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef != nil && n.TableDef.Name == "page_outer" {
+			return bounded
+		}
+		for _, child := range n.Children {
+			if boundedOuter(child, bounded) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, branch := range unions[0].Children {
+		require.True(t, boundedOuter(branch, false), "each UNION branch must read only the selected outer page")
+	}
+}
+
+func TestRepeatableCorrelatedSetPage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*QueryBuilder, *plan.Node, *plan.Node) int32
+		want bool
+	}{
+		{"primary key order", func(*QueryBuilder, *plan.Node, *plan.Node) int32 { return 1 }, true},
+		{"descending offset", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy[0].Flag = plan.OrderBySpec_DESC
+			p.Offset = makePlan2Uint64ConstExprWithType(2)
+			return 1
+		}, true},
+		{"previous scalar", func(b *QueryBuilder, _ *plan.Node, _ *plan.Node) int32 {
+			b.qry.Nodes = append(b.qry.Nodes, &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE, Children: []int32{1, 0}})
+			return 2
+		}, true},
+		{"limited previous scalar", func(b *QueryBuilder, _ *plan.Node, _ *plan.Node) int32 {
+			b.qry.Nodes = append(b.qry.Nodes, &plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SINGLE,
+				Children: []int32{1, 0}, Limit: makePlan2Uint64ConstExprWithType(1)})
+			return 2
+		}, false},
+		{"non-unique ordering", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy[0].Expr.GetCol().ColPos = 1
+			return 1
+		}, false},
+		{"multiple order keys", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy = append(p.OrderBy, p.OrderBy[0])
+			return 1
+		}, false},
+		{"new page binding", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 { p.BindingTags = []int32{2}; return 1 }, false},
+		{"non-integer key", func(_ *QueryBuilder, s *plan.Node, p *plan.Node) int32 {
+			s.TableDef.Cols[0].Typ.Id = int32(types.T_varchar)
+			p.OrderBy[0].Expr.Typ.Id = int32(types.T_varchar)
+			return 1
+		}, false},
+		{"mismatched order type", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.OrderBy[0].Expr.Typ.Id = int32(types.T_int32)
+			return 1
+		}, false},
+		{"composite key", func(_ *QueryBuilder, s *plan.Node, _ *plan.Node) int32 {
+			s.TableDef.Pkey.Names = append(s.TableDef.Pkey.Names, "value")
+			return 1
+		}, false},
+		{"no primary key", func(_ *QueryBuilder, s *plan.Node, _ *plan.Node) int32 { s.TableDef.Pkey = nil; return 1 }, false},
+		{"filtered scan", func(_ *QueryBuilder, s *plan.Node, _ *plan.Node) int32 { s.FilterList = []*Expr{constTrue}; return 1 }, false},
+		{"unstable scan", func(_ *QueryBuilder, s *plan.Node, _ *plan.Node) int32 { s.NotCacheable = true; return 1 }, false},
+		{"dynamic limit", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.Limit = &Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+			return 1
+		}, false},
+		{"dynamic offset", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.Offset = &Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{}}}
+			return 1
+		}, false},
+		{"empty page", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.Limit = makePlan2Uint64ConstExprWithType(0)
+			return 1
+		}, false},
+		{"unbounded page", func(_ *QueryBuilder, _ *plan.Node, p *plan.Node) int32 {
+			p.Limit = makePlan2Uint64ConstExprWithType(uint64(objectio.BlockMaxRows))
+			return 1
+		}, false},
+		{"locking read", func(b *QueryBuilder, _ *plan.Node, _ *plan.Node) int32 { b.isForUpdate = true; return 1 }, false},
+		{"update", func(b *QueryBuilder, _ *plan.Node, _ *plan.Node) int32 { b.qry.StmtType = plan.Query_UPDATE; return 1 }, false},
+		{"calculate found rows", func(b *QueryBuilder, _ *plan.Node, _ *plan.Node) int32 { b.sqlCalcFoundRows = true; return 1 }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+			typ := plan.Type{Id: int32(types.T_int64), NotNullable: true}
+			scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, NodeId: 0, BindingTags: []int32{1}, TableDef: &plan.TableDef{
+				TableType: catalog.SystemOrdinaryRel, Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+				Cols: []*plan.ColDef{{Name: "id", Typ: typ}, {Name: "value", Typ: typ}}, Name2ColIndex: map[string]int32{"id": 0, "value": 1},
+			}}
+			page := &plan.Node{NodeType: plan.Node_SORT, NodeId: 1, Children: []int32{0},
+				OrderBy: []*plan.OrderBySpec{{Expr: GetColExpr(typ, 1, 0)}}, Limit: makePlan2Uint64ConstExprWithType(1)}
+			b.qry.Nodes = []*plan.Node{scan, page}
+			root := tc.edit(b, scan, page)
+			corr := &Expr{Typ: typ, Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 1, ColPos: 0, Depth: 1}}}
+			require.Equal(t, tc.want, b.repeatableCorrelatedSetPage(root, scan, []*Expr{corr}) != nil)
+		})
+	}
+}
 
 func TestCorrelatedSetScanDomainRequiresRowPreservingJoins(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)

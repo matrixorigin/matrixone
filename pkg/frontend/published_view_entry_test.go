@@ -133,7 +133,7 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 	require.Equal(t, currentProtocolVersion(exec.proc), ordinary.protocolVersion)
 	ordinary.indexStats = []indexPrefixDependency{{}}
 	ordinary.protocolVersion = -1
-	retryPlan, err := buildPlanForCompileRetry(exec.reqCtx, ses, ctx, stmt, false)
+	retryPlan, err := buildPlanForCompileRetry(exec.reqCtx, ses, ctx, stmt, false, nil)
 	require.NoError(t, err)
 	require.NotSame(t, ordinary.plan, retryPlan)
 	require.Empty(t, ordinary.indexStats)

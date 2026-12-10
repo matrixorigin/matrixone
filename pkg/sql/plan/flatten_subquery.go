@@ -157,6 +157,87 @@ func (builder *QueryBuilder) flattenWhereSubqueries(nodeID int32, expr *plan.Exp
 	return builder.flattenSubqueriesWithContext(nodeID, expr, ctx, true, false, false, nil, scope)
 }
 
+func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if sub := expr.GetSub(); sub != nil {
+		if sub.Typ == plan.SubqueryRef_SCALAR && sub.NodeId >= 0 && int(sub.NodeId) < len(builder.ctxByNode) &&
+			builder.ctxByNode[sub.NodeId] != nil && builder.ctxByNode[sub.NodeId].isCorrelated &&
+			builder.subtreeContainsSet(sub.NodeId) {
+			return true
+		}
+		return builder.hasCorrelatedScalarSetSubquery(sub.Child)
+	}
+	for _, child := range scalarExprChildren(expr) {
+		if builder.hasCorrelatedScalarSetSubquery(child) {
+			return true
+		}
+	}
+	return false
+}
+
+func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
+	ctx *BindContext,
+	nodeID int32,
+	resultLen int,
+	hasHaving bool,
+	notCacheable bool,
+	orderBys []*plan.OrderBySpec,
+	limit, offset *Expr,
+	rankOption *plan.RankOption,
+) ([]*plan.OrderBySpec, bool) {
+	if ctx == nil || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) ||
+		builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || notCacheable ||
+		ctx.isDistinct || ctx.normalizeGroupingSetDistinct || len(ctx.groups) != 0 ||
+		len(ctx.aggregates) != 0 || len(ctx.windows) != 0 ||
+		len(ctx.times) != 0 || ctx.sampleFunc.hasSampleFunc || hasHaving || rankOption != nil ||
+		(limit == nil && offset == nil) || resultLen < 0 || resultLen > len(ctx.projects) {
+		return nil, false
+	}
+
+	found := false
+	for _, project := range ctx.projects {
+		if builder.hasCorrelatedScalarSetSubquery(project) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	inputTags := builder.collectBindingTags(builder.qry.Nodes[nodeID])
+	preProjectionOrderBys := make([]*plan.OrderBySpec, len(orderBys))
+	usedProjects := make([]bool, len(ctx.projects))
+	for i, orderBy := range orderBys {
+		if orderBy == nil || orderBy.Expr == nil {
+			return nil, false
+		}
+		expr := orderBy.Expr
+		if col := expr.GetCol(); col != nil && col.RelPos == ctx.projectTag {
+			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+				return nil, false
+			}
+			if int(col.ColPos) < resultLen && ctx.projects[col.ColPos].GetCol() == nil {
+				return nil, false
+			}
+			usedProjects[col.ColPos] = true
+			expr = ctx.projects[col.ColPos]
+		}
+		if hasSubquery(expr) || !containsOnlyTags(expr, inputTags) || exprMayChangeWhenRepeated(expr) {
+			return nil, false
+		}
+		preProjectionOrderBys[i] = DeepCopyOrderBySpec(orderBy)
+		preProjectionOrderBys[i].Expr = DeepCopyExpr(expr)
+	}
+	for i := resultLen; i < len(ctx.projects); i++ {
+		if !usedProjects[i] {
+			return nil, false
+		}
+	}
+	return preProjectionOrderBys, true
+}
+
 // selectiveSubqueryDemand describes the rows on which a conditional argument
 // is evaluated. Only total, repeatable prefixes can be copied to an outer
 // domain; a nil result means that the demand cannot be proved here.
@@ -242,7 +323,8 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE)
 			childSelective := selective || conditional
 			childDemand := demand
-			if conditional && allowDemand && builder.hasCorrelatedSet && arg != nil && hasSubquery(arg) {
+			if conditional && allowDemand && arg != nil && hasSubquery(arg) &&
+				(builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) {
 				if selective && demand == nil {
 					childDemand = nil
 				} else {
@@ -759,11 +841,14 @@ func (builder *QueryBuilder) flattenSubquery(
 			return root, result, err
 		}
 		var probe scalarDistinctProbeInput
-		if !strictSetKeys && !selective && subquery.Typ == plan.SubqueryRef_SCALAR &&
+		if !strictSetKeys && (!selective || demand != nil) && subquery.Typ == plan.SubqueryRef_SCALAR &&
 			!subCtx.hasSingleRow && scalarMatch == nil && builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate {
 			probe = builder.scalarDistinctProbe(subID)
 		}
-		if probe.project != nil && builder.distinctProbeNeedsActualInput(nodeID, ctx) {
+		pagedInput := probe.project != nil && builder.subtreeContains(nodeID, func(node *plan.Node) bool {
+			return node.Limit != nil || node.Offset != nil
+		})
+		if probe.project != nil && (pagedInput || builder.distinctProbeNeedsActualInput(nodeID, ctx)) {
 			singleDistinctKey, err = builder.appendScalarDistinctProbeKey(probe)
 			if err != nil {
 				return 0, nil, err
@@ -833,6 +918,13 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
 	if guardedPartition {
+		joinPreds = append(joinPreds, DeepCopyExpr(demand))
+	} else if selective && demand != nil && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
+		!hasCorrCol(demand) && containsOnlyTags(demand, builder.collectBindingTags(builder.qry.Nodes[nodeID])) &&
+		paginationExpressionSafeWithLiteralCasts(demand, true) {
+		// A failed domain proof does not make a safe control-flow predicate
+		// unsafe as a scalar join condition. Rows that do not demand this value
+		// receive the ordinary empty-scalar NULL result.
 		joinPreds = append(joinPreds, DeepCopyExpr(demand))
 	}
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {

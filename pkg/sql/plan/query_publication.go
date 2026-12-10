@@ -505,7 +505,7 @@ func queryPublicationExprIsTotalWithParams(expr *Expr, proof *queryPublicationPa
 }
 
 // Optimization still sees parser ordinals. Record the cast for validation
-// against the current argument once PREPARE has compacted the final plan.
+// against the current argument once PREPARE has assigned the execution slots.
 func (proof *queryPublicationParamProof) assumeIntegerCast(expr *Expr) bool {
 	if proof == nil {
 		return false

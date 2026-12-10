@@ -5098,41 +5098,67 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
-	// append PROJECT node
-	if ctx.normalizeGroupingSetDistinct {
-		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
-	} else {
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
-	}
-	if err != nil {
-		return
-	}
-
-	// append DISTINCT node
 	resultSourceTag := ctx.projectTag
-	if ctx.isDistinct {
-		nodeID = builder.appendDistinctNode(ctx, nodeID)
+	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
+		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
+		boundCountExpr, boundOffsetExpr, rankOption,
+	)
+	if deferScalarProjection {
+		// ORDER BY is proven to use only the current input. Select the output
+		// rows first, then evaluate scalar-set projections for those rows.
+		// Keep pagination on its own node even without ORDER BY. The domain
+		// builder may need the complete input below this boundary.
+		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
+		if boundCountExpr != nil || boundOffsetExpr != nil {
+			node := builder.qry.Nodes[nodeID]
+			node.Limit = boundCountExpr
+			node.Offset = boundOffsetExpr
+		}
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		if err == nil && len(boundOrderBys) > 0 {
+			// Flattening the scalar creates joins that may reorder the selected
+			// rows. Restore the user-visible order after those joins.
+			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
+		}
+	} else {
+		// append PROJECT node
+		if ctx.normalizeGroupingSetDistinct {
+			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
+		} else {
+			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+		}
+		if err != nil {
+			return
+		}
+
+		// append DISTINCT node
+		if ctx.isDistinct {
+			nodeID = builder.appendDistinctNode(ctx, nodeID)
+			if len(boundOrderBys) > 0 {
+				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+					return
+				}
+			}
+		}
+
+		// append SORT node (include limit, offset)
 		if len(boundOrderBys) > 0 {
-			if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
-				return
+			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
+		}
+
+		// attach limit/offset to last node
+		if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
+			node := builder.qry.Nodes[nodeID]
+
+			node.Limit = boundCountExpr
+			node.Offset = boundOffsetExpr
+			if rankOption != nil {
+				node.RankOption = rankOption
 			}
 		}
 	}
-
-	// append SORT node (include limit, offset)
-	if len(boundOrderBys) > 0 {
-		nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
-	}
-
-	// attach limit/offset to last node
-	if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
-		node := builder.qry.Nodes[nodeID]
-
-		node.Limit = boundCountExpr
-		node.Offset = boundOffsetExpr
-		if rankOption != nil {
-			node.RankOption = rankOption
-		}
+	if err != nil {
+		return
 	}
 
 	// append result PROJECT node

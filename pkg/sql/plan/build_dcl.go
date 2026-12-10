@@ -66,12 +66,14 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 	ctx.SetViews(nil)
 
 	var preparedStmt tree.Statement
+	var parameters *tree.ParameterRange
 	var stmtName string
 
 	switch pstmt := stmt.(type) {
 	case *tree.PrepareStmt:
 		stmtName = string(pstmt.Name)
 		preparedStmt = pstmt.Stmt
+		parameters = pstmt.Parameters
 
 	case *tree.PrepareString:
 		v, err := ctx.ResolveVariable("lower_case_table_names", true, false)
@@ -84,7 +86,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 				sqlMode = mysql.SessionSQLModeForParser(modeStr)
 			}
 		}
-		stmts, err := mysql.ParseWithSQLMode(ctx.GetContext(), pstmt.Sql, v.(int64), sqlMode)
+		stmts, paramCount, err := mysql.ParseWithSQLModeAndParamCount(ctx.GetContext(), pstmt.Sql, v.(int64), sqlMode)
 		if err != nil {
 			return nil, err
 		}
@@ -98,6 +100,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		}
 		stmtName = string(pstmt.Name)
 		preparedStmt = stmts[0]
+		parameters = &tree.ParameterRange{First: 1, Count: paramCount}
 	}
 
 	return buildPreparedStatementWithProof(ctx, preparedStmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
@@ -105,19 +108,19 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		if err != nil {
 			return nil, err
 		}
-		return finishPreparePlan(ctx, stmtName, stmt, preparePlan, transientQuery, nil, slots)
+		return finishPreparePlan(ctx, stmtName, stmt, preparePlan, transientQuery, nil, parameters, slots)
 	})
 }
 
 // BuildPublishedViewPrepare finalizes the binding paired with this PREPARE
 // attempt. Every parameter-proof retry has to bind the views afresh.
-func BuildPublishedViewPrepare(ctx CompilerContext, name string, stmt *tree.Select, bind func(*tree.Select) (*PublishedViewBindingPlan, error)) (*Plan, error) {
+func BuildPublishedViewPrepare(ctx CompilerContext, name string, stmt *tree.Select, parameters *tree.ParameterRange, bind func(*tree.Select) (*PublishedViewBindingPlan, error)) (*Plan, error) {
 	return buildPreparedStatementWithProof(ctx, stmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
 		bound, err := bind(stmt.(*tree.Select))
 		if err != nil {
 			return nil, err
 		}
-		return finishPreparePlan(ctx, name, stmt, bound.Plan, nil, bound.Requirements, slots)
+		return finishPreparePlan(ctx, name, stmt, bound.Plan, nil, bound.Requirements, parameters, slots)
 	})
 }
 
@@ -141,7 +144,7 @@ func buildQueryPublicationPreparedStatement(
 	var allowed map[queryPublicationParamCast]struct{}
 
 	// Try all eligible casts first, then only the casts proved by that plan.
-	// A retry must start from the same AST and prove its own compacted slots.
+	// A retry must start from the same AST and prove its casts against the execution parameter slots.
 	for range 2 {
 		proof := &queryPublicationParamProof{used: make(map[queryPublicationParamCast]struct{}), allowed: allowed}
 		var slots map[int]int
@@ -172,9 +175,9 @@ func buildQueryPublicationPreparedStatement(
 	return build(cloneTreeNode(stmt), nil)
 }
 
-func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, paramSlots *map[int]int) (*Plan, error) {
+func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, parameters *tree.ParameterRange, paramSlots *map[int]int) (*Plan, error) {
 	preparePlan.IsPrepare = true
-	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, paramSlots)
+	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, parameters, paramSlots)
 	if err != nil {
 		return nil, err
 	}
