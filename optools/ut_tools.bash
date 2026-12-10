@@ -119,7 +119,8 @@ function install_go_ut_analysis() {
 
 # Partition roots from the exact race binary. Keep each root indivisible so
 # subtests, fuzz seeds and internal stress loops retain their ordinary selection.
-# Callers own shard_patterns, shard_counts and test_count in their local scope.
+# Callers own shard_patterns, shard_counts and test_count in their local scope;
+# cost-lpt also returns profiled_count.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
@@ -186,6 +187,7 @@ function partition_race_test_inventory() {
         # Profile costs are positive milliseconds. An unprofiled root has
         # cost zero and stays after measured roots in binary order. Read the
         # profile once so a growing test inventory does not make this quadratic.
+        profiled_count=0
         [[ -n "${package}" && -f "${profile}" && -r "${profile}" ]] || return 2
         local ranked_rows
         ranked_rows=$(
@@ -213,6 +215,7 @@ function partition_race_test_inventory() {
         while IFS=$'\t' read -r cost index name; do
             ranked_names+=("${name}")
             ranked_costs+=("${cost}")
+            if [[ "${cost}" != 0 ]]; then profiled_count=$((profiled_count + 1)); fi
         done <<< "${ranked_rows}"
         (( ${#ranked_names[@]} == ${#names[@]} )) || return 2
         names=("${ranked_names[@]}")

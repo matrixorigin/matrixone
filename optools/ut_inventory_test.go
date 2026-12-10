@@ -119,6 +119,7 @@ func TestRaceInventoryLPTPartition(t *testing.T) {
 	}
 	out, err := exec.Command("bash", "-c", `set -u; source ./ut_tools.bash
 partition_race_test_inventory "$1" 2 cost-lpt "" example/pkg "$2" || exit $?
+[[ "$profiled_count" == 7 && "$test_count" == 8 ]] || exit 3
 for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[i]}" "${shard_counts[i]}"; done`,
 		"bash", inventory, profile).CombinedOutput()
 	if err != nil {

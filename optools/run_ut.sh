@@ -2871,7 +2871,7 @@ function run_race_test_batches_impl(){
     local directory import_path test_file deadline=0 status=0 index effective_go_flags
     local remaining fallback_timeout
     local -a shard_patterns=() shard_counts=()
-    local test_count=0
+    local test_count=0 profiled_count=0
     local -a race_packages=() race_dirs=() race_binaries=() race_patterns=() race_deadlines=()
     # Preparation may finish without batch JSON (ordinary fallback or timeout).
     # Establish report ownership now; the dispatcher replaces it with partials
@@ -3010,7 +3010,11 @@ function run_race_test_batches_impl(){
         local GOMAXPROCS=${child_go_budget}
         export GOMAXPROCS
     fi
-    logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]} before priority ordering)" >&2
+    local profile_summary=""
+    if [[ "${partition_layout}" == cost-lpt ]]; then
+        profile_summary=", profiled=${profiled_count}/${test_count}"
+    fi
+    logger "INF" "Run ${batches} ${package} batches with bounded parallelism ${parallel} and ${partition_layout} partition (roots=${test_count}, partition_counts=${shard_counts[*]} before priority ordering${profile_summary})" >&2
     if batched_race_cancel_requested; then return 125; fi
     status=0
     MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" \
