@@ -241,6 +241,10 @@ func readOneBlockWithMeta(
 		col := blkmeta.ColumnMeta(seqnum)
 		ext := col.Location()
 		entry := newColumnIOEntry(ext, factory)
+		if dictColumnCandidate(meta, blkmeta, seqnum, col) {
+			entry.ToCacheData = dictColumnConstructor(entry.ToCacheData, int64(ext.OriginSize()), ext.Alg())
+			entry.CachedDataSize = dictCachedDataSize(meta, blkmeta, seqnum, col)
+		}
 		if i == sharedPosition && selectedEntry != nil {
 			entry = *selectedEntry
 		} else if i == sharedPosition && typs[i].Oid.IsArrayRelate() {
@@ -487,7 +491,10 @@ func ReadOneBlockAllColumnsWindow(
 			}
 			continue
 		}
-		if maxSourceBytes > 0 && int64(ext.OriginSize()) > int64(maxSourceBytes) {
+		// A DICT column is smaller than any plain form of its rows, and the
+		// streaming reader reads only plain ones.
+		if maxSourceBytes > 0 && int64(ext.OriginSize()) > int64(maxSourceBytes) &&
+			!writtenAsDict(col, types.T(col.DataType()).ToType(), int(meta.GetBlockMeta(id).GetRows())) {
 			bat.Vecs[i], err = readLegacyColumnWindow(
 				ctx, name, ext, offset, length, fs, mp, spillFactory,
 			)

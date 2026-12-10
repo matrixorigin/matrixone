@@ -139,7 +139,7 @@ func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 		if err := context.Cause(ctx); err != nil {
 			return vm.ContinuationStep{}, err
 		}
-		b, need, task, err := s.kernel.read()
+		b, need, task, err := s.kernel.read(s.parent.analyzer())
 		if err != nil {
 			return vm.ContinuationStep{}, err
 		}

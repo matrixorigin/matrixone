@@ -51,10 +51,12 @@ create temporary table temp_dst clone src;
 select count(*) from temp_dst;
 drop temporary table temp_dst;
 
--- Temporary aliases must follow the same statement and transaction lifecycle
--- as their physical relations. COMMIT keeps a clone; both CREATE and DROP keep
--- their definition change across ROLLBACK; IF NOT EXISTS never changes the
--- pre-transaction mapping.
+-- CREATE TEMPORARY TABLE ... CLONE runs in the internal executor's transaction.
+-- In an explicit transaction, COMMIT keeps the clone and ROLLBACK removes the
+-- new table and restores the previous alias mapping.
+-- A failed clone creation leaves no new table or alias behind.
+-- An IF NOT EXISTS no-op leaves the alias mapping and rollback state unchanged.
+-- A top-level DROP of a previously created clone stays effective after ROLLBACK.
 begin;
 create temporary table temp_txn_commit clone src;
 commit;

@@ -79,16 +79,33 @@ func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[stri
 	if !ok {
 		return false, "", moerr.NewInternalErrorNoCtx("ivfflat metadata index definition not found")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s ivfflat FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(metaDef.IndexName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, metaDef.IndexName, "ivfflat")
+	return err == nil, initSQL, err
 }
 
 // AlterCopyInitSQL — ivf-flat clones metadata+centroids and rebuilds entries from the
-// CDC ts=0 replay (its per-hidden-table clone policy), so the COPY ALTER unaffected path
-// needs no InitSQL: (false, "") keeps the current behavior (#28837).
-func (Hooks) AlterCopyInitSQL(_ compileplugin.CompileContext, _ map[string]*plan.IndexDef) (bool, string, error) {
-	return false, "", nil
+// CDC ts=0 replay (its per-hidden-table clone policy). With cloned centroids it returns
+// (false, ""); with none it returns the REINDEX FORCE_SYNC of RestoreInitSQL (#33280).
+func (h Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) (bool, string, error) {
+	centroidsDef, ok := indexDefs[catalog.SystemSI_IVFFLAT_TblType_Centroids]
+	if !ok {
+		return false, "", moerr.NewInternalErrorNoCtx("ivfflat centroids index definition not found")
+	}
+	rs, err := ctx.RunSqlWithResult(fmt.Sprintf("SELECT 1 FROM %s LIMIT 1",
+		sqlquote.QualifiedIdent(ctx.QryDatabase(), centroidsDef.IndexTableName)))
+	if err != nil {
+		return false, "", err
+	}
+	defer rs.Close()
+	cloned := false
+	rs.ReadRows(func(rows int, _ []*vector.Vector) bool {
+		cloned = cloned || rows > 0
+		return !cloned
+	})
+	if cloned {
+		return false, "", nil
+	}
+	return h.RestoreInitSQL(ctx, indexDefs)
 }
 
 // ValidateReindexParams handles the IVF-FLAT `lists` update at ALTER
@@ -401,7 +418,8 @@ func ivfIndexCentroidsTable(
 		return err
 	}
 
-	var sql string
+	var sql, initSQL string
+	var buildTemplate *compileplugin.InitSQLTemplate
 	if totalCnt == 0 || totalCnt < int64(centroidParamsLists) {
 		// not enough rows: seed centroids with a single NULL placeholder.
 		// Re-running ALTER REINDEX once the table is populated upgrades
@@ -418,6 +436,7 @@ func ivfIndexCentroidsTable(
 			sqlquote.QualifiedIdent(qryDatabase, metadataTableName),
 			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Metadata_key),
 		)
+		initSQL = sql
 	} else {
 		threads, err := ctx.ResolveVariable("ivf_threads_build", true, false)
 		if err != nil {
@@ -427,13 +446,16 @@ func ivfIndexCentroidsTable(
 
 		// kmeans_train_percent / kmeans_max_iteration now ride algo_params as
 		// flat keys (written at CREATE INDEX); ivf_create reads them from there.
-		cfgbytes, err := json.Marshal(cfg)
+		buildTemplate, err = ivfCreateTemplate(qryDatabase, originalTableDef, indexDef, cfg)
 		if err != nil {
 			return err
 		}
-
-		sql = fmt.Sprintf("SELECT * FROM ivf_create('%s', '%s') AS f;",
-			sqlquote.EscapeString(indexDef.IndexAlgoParams), sqlquote.EscapeString(string(cfgbytes)))
+		if sql, err = renderOne(buildTemplate); err != nil {
+			return err
+		}
+		if initSQL, err = buildTemplate.Encode(); err != nil {
+			return err
+		}
 	}
 
 	async, err := catalog.IndexParamAsync(indexDef.IndexAlgoParams)
@@ -478,7 +500,7 @@ func ivfIndexCentroidsTable(
 		}
 		logutil.Infof("Ivfflat index Async is true")
 		return ctx.CreateIndexCdcTask(qryDatabase, originalTableDef.Name,
-			originalTableDef.TblId, indexName, sinkerType, false, sql, originalTableDef)
+			originalTableDef.TblId, indexName, sinkerType, false, initSQL, originalTableDef)
 	}
 
 	// synchronous: build now and don't register CDC.
@@ -614,7 +636,13 @@ func ivfIndexEntriesTable(
 	for _, c := range originalTableDef.Cols {
 		switch c.Name {
 		case cfg.PKey:
-			cfg.PKeyType, cfg.PKeyEnum = c.Typ.Id, c.Typ.Enumvalues
+			cfg.PKeyType = c.Typ.Id
+			if types.T(c.Typ.Id) == types.T_enum {
+				cfg.PKeyEnum, err = types.DecodeEnumMembers(c.Typ.Enumvalues, c.Typ.GetEnumEncoding())
+				if err != nil {
+					return err
+				}
+			}
 		case indexColumnName:
 			cfg.KeyPartType = c.Typ.Id
 		}
@@ -729,4 +757,36 @@ func ivfIndexDeleteOldEntries(
 		return err
 	}
 	return logTimestamp(ctx, qryDatabase, metadataTableName, "pruning_end")
+}
+
+// ivfCreateTemplate returns `SELECT * FROM ivf_create('params', 'cfg') AS f;` for the
+// index as an InitSQL template.
+func ivfCreateTemplate(
+	qryDatabase string, originalTableDef *plan.TableDef, indexDef *plan.IndexDef, cfg vectorindex.IndexTableConfig,
+) (*compileplugin.InitSQLTemplate, error) {
+	var ph compileplugin.Placeholders
+	compileplugin.BuildConfigPlaceholders(&ph, &cfg.DbName, &cfg.SrcTable, &cfg.PKey, &cfg.KeyPart, "src")
+	cfgText, err := ph.JSON(cfg)
+	if err != nil {
+		return nil, err
+	}
+	paramsText, include, renamed := compileplugin.ParamsTemplate(indexDef.IndexAlgoParams)
+	if !renamed {
+		include = []string{}
+	}
+	t := compileplugin.NewInitSQLTemplate(qryDatabase, originalTableDef.Name, indexDef.IndexName)
+	t.SetColumn("pk", originalTableDef.Pkey.PkeyColName)
+	t.SetColumn("part", indexDef.Parts[0])
+	t.SetColumnList("include", include)
+	t.Templates = map[string]string{"params": paramsText, "cfg": cfgText}
+	t.SQL = []string{`SELECT * FROM ivf_create('{{esc (render "params" .)}}', '{{esc (render "cfg" .)}}') AS f;`}
+	return t, nil
+}
+
+func renderOne(t *compileplugin.InitSQLTemplate) (string, error) {
+	stmts, err := t.Render()
+	if err != nil {
+		return "", err
+	}
+	return stmts[0], nil
 }

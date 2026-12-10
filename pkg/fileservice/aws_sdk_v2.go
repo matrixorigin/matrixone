@@ -15,8 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,6 +58,8 @@ type AwsSDKv2 struct {
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int32
 	disableMultiDelete   atomic.Bool
+	// readClient, when set, is the HTTP client of the object reads.
+	readClient *nethttp.Client
 }
 
 const awsMultipartAbortTimeout = 30 * time.Second
@@ -249,7 +249,21 @@ func NewAwsSDKv2(
 }
 
 var _ ObjectStorage = new(AwsSDKv2)
-var _ ParallelMultipartWriter = new(AwsSDKv2)
+
+var _ objectStorageWithStreams = new(AwsSDKv2)
+
+func (a *AwsSDKv2) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	return &AwsSDKv2{
+		name:                 a.name,
+		endpoint:             a.endpoint,
+		bucket:               a.bucket,
+		client:               a.client,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		readClient:           newHTTPClient(args),
+	}, nil
+}
 
 func (a *AwsSDKv2) List(
 	ctx context.Context,
@@ -445,85 +459,13 @@ func (a *AwsSDKv2) Write(
 ) {
 	defer wrapSizeMismatchErr(&err)
 
-	if sizeHint == nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		content, readErr := io.ReadAll(io.LimitReader(r, 64*(1<<20)))
-		if readErr != nil {
-			return readErr
-		}
-		if len(content) == 0 {
-			size := int64(0)
-			return a.Write(ctx, key, bytes.NewReader(nil), &size, expire)
-		}
-
-		// multipart
-		output, createErr := DoWithRetryContext(ctx, "create multipart upload", func() (*s3.CreateMultipartUploadOutput, error) {
-			return a.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-				Bucket:  ptrTo(a.bucket),
-				Key:     ptrTo(key),
-				Expires: expire,
-			})
-		}, maxRetryAttemps, IsRetryableError)
-		if createErr != nil {
-			return createErr
-		}
-
-		defer func() {
-			// abort
-			if err != nil {
-				abortErr := a.abortMultipartUpload(ctx, key, output.UploadId, awsMultipartAbortTimeout)
-				err = errors.Join(err, abortErr)
-			}
-		}()
-
-		// upload
-		num := int32(1)
-		completed := new(types.CompletedMultipartUpload)
-		for len(content) > 0 {
-			uploadOutput, uploadErr := DoWithRetryContext(ctx, "upload part", func() (*s3.UploadPartOutput, error) {
-				recordS3PutRequest(ctx, a.perfCounterSets...)
-				return a.client.UploadPart(ctx, &s3.UploadPartInput{
-					Bucket:     ptrTo(a.bucket),
-					Key:        ptrTo(key),
-					PartNumber: &num,
-					UploadId:   output.UploadId,
-					Body:       bytes.NewReader(content),
-				})
-			}, maxRetryAttemps, IsRetryableError)
-			if uploadErr != nil {
-				return uploadErr
-			}
-			recordS3AcceptedBytes(ctx, int64(len(content)), a.perfCounterSets...)
-			completed.Parts = append(completed.Parts, types.CompletedPart{
-				ETag:       uploadOutput.ETag,
-				PartNumber: ptrTo(num),
-			})
-			num++
-			content, err = io.ReadAll(io.LimitReader(r, 64*(1<<20)))
-			if err != nil {
-				return err
-			}
-		}
-
-		// complete
-		_, err = DoWithRetryContext(ctx, "complete multipart upload", func() (*s3.CompleteMultipartUploadOutput, error) {
-			return a.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-				Bucket:          ptrTo(a.bucket),
-				Key:             ptrTo(key),
-				UploadId:        output.UploadId,
-				MultipartUpload: completed,
-			})
-		}, maxRetryAttemps, IsRetryableError)
+	if _, seeker := r.(io.Seeker); sizeHint == nil || !seeker || *sizeHint < smallObjectThreshold || exclusiveWrite(ctx) {
+		body, size, err := bodyOf(r)
 		if err != nil {
 			return err
 		}
-
-	} else if *sizeHint < smallObjectThreshold || exclusiveWrite(ctx) {
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return err
+		if sizeHint == nil {
+			sizeHint = &size
 		}
 		_, err = DoWithRetryContext(ctx, "write", func() (*s3.PutObjectOutput, error) {
 			return a.putObject(
@@ -531,7 +473,7 @@ func (a *AwsSDKv2) Write(
 				&s3.PutObjectInput{
 					Bucket:        ptrTo(a.bucket),
 					Key:           ptrTo(key),
-					Body:          bytes.NewReader(data),
+					Body:          io.NewSectionReader(body, 0, size),
 					ContentLength: sizeHint,
 					Expires:       expire,
 				},
@@ -539,23 +481,12 @@ func (a *AwsSDKv2) Write(
 					opts.Retryer = aws.NopRetryer{}
 				},
 			)
-		}, maxRetryAttemps, IsRetryableError)
+		}, maxRetryAttemps, awsRetryable())
 		if err != nil {
 			return err
 		}
 
 	} else {
-		if _, ok := r.(io.Seeker); !ok {
-			// Large non-seekable readers are incompatible with the raw PutObject path
-			// on some S3-compatible backends (for example OBS behind non-TLS or custom
-			// payload-hash behavior). Fall back to multipart upload with concurrency=1
-			// so callers do not need parallel-mode=1 just to avoid the 64MB raw PUT path.
-			return a.WriteMultipartParallel(ctx, key, r, sizeHint, &ParallelMultipartOption{
-				PartSize:    defaultParallelMultipartPartSize,
-				Concurrency: 1,
-				Expire:      expire,
-			})
-		}
 		_, err = a.putObject(
 			ctx,
 			&s3.PutObjectInput{
@@ -590,112 +521,58 @@ func (a *AwsSDKv2) abortMultipartUpload(ctx context.Context, key string, uploadI
 	return err
 }
 
-func (a *AwsSDKv2) SupportsParallelMultipart() bool {
-	return true
-}
+var _ multipartStorage = new(AwsSDKv2)
 
-func (a *AwsSDKv2) WriteMultipartParallel(
-	ctx context.Context,
-	key string,
-	r io.Reader,
-	sizeHint *int64,
-	opt *ParallelMultipartOption,
-) (err error) {
-	defer wrapSizeMismatchErr(&err)
-
-	options := normalizeParallelOption(opt)
-	if sizeHint != nil {
-		r = &exactSizeReader{
-			R:        r,
-			Expected: *sizeHint,
-			Key:      key,
-		}
-		if *sizeHint < minMultipartPartSize {
-			return a.Write(ctx, key, r, sizeHint, options.Expire)
-		}
-		expectedParts := (*sizeHint + options.PartSize - 1) / options.PartSize
-		if expectedParts > maxMultipartParts {
-			return moerr.NewInternalErrorNoCtxf("too many parts for multipart upload: %d", expectedParts)
-		}
-	}
-
-	parentCtx := ctx
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	firstPart, err := readParallelUploadPart(ctx, r, options.PartSize)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	if firstPart == nil && errors.Is(err, io.EOF) {
-		size := int64(0)
-		return a.Write(ctx, key, bytes.NewReader(nil), &size, options.Expire)
-	}
-	if errors.Is(err, io.EOF) && int64(firstPart.n) < minMultipartPartSize {
-		data := make([]byte, firstPart.n)
-		copy(data, firstPart.buf[:firstPart.n])
-		size := int64(firstPart.n)
-		releaseParallelUploadPart(firstPart)
-		return a.Write(ctx, key, bytes.NewReader(data), &size, options.Expire)
-	}
-
-	output, createErr := DoWithRetryContext(ctx, "create multipart upload", func() (*s3.CreateMultipartUploadOutput, error) {
+func (a *AwsSDKv2) createMultipart(ctx context.Context, key string, expire *time.Time) (string, error) {
+	output, err := DoWithRetryContext(ctx, "create multipart upload", func() (*s3.CreateMultipartUploadOutput, error) {
 		return a.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 			Bucket:  ptrTo(a.bucket),
 			Key:     ptrTo(key),
-			Expires: options.Expire,
-		})
-	}, maxRetryAttemps, IsRetryableError)
-	if createErr != nil {
-		releaseParallelUploadPart(firstPart)
-		return createErr
-	}
-
-	defer func() {
-		if err != nil {
-			abortErr := a.abortMultipartUpload(parentCtx, key, output.UploadId, awsMultipartAbortTimeout)
-			err = errors.Join(err, abortErr)
-		}
-	}()
-
-	parts, err := uploadParallelParts(ctx, cancel, r, options, firstPart, func(ctx context.Context, num int32, part *parallelUploadPart) (types.CompletedPart, error) {
-		uploadOutput, uploadErr := DoWithRetryContext(ctx, "upload part", func() (*s3.UploadPartOutput, error) {
-			recordS3PutRequest(ctx, a.perfCounterSets...)
-			return a.client.UploadPart(ctx, &s3.UploadPartInput{
-				Bucket:     ptrTo(a.bucket),
-				Key:        ptrTo(key),
-				PartNumber: &num,
-				UploadId:   output.UploadId,
-				Body:       bytes.NewReader(part.buf[:part.n]),
-			})
-		}, maxRetryAttemps, IsRetryableError)
-		if uploadErr != nil {
-			return types.CompletedPart{}, uploadErr
-		}
-		recordS3AcceptedBytes(ctx, int64(part.n), a.perfCounterSets...)
-		return types.CompletedPart{ETag: uploadOutput.ETag, PartNumber: ptrTo(num)}, nil
-	})
+			Expires: expire,
+		}, withoutSDKRetries(nil)...)
+	}, maxRetryAttemps, awsRetryable())
 	if err != nil {
-		return err
+		return "", err
 	}
+	return aws.ToString(output.UploadId), nil
+}
 
-	slices.SortFunc(parts, func(a, b types.CompletedPart) int {
-		return cmp.Compare(*a.PartNumber, *b.PartNumber)
-	})
+func (a *AwsSDKv2) uploadPart(ctx context.Context, key, uploadID string, num int32, body io.ReaderAt, size int64) (string, error) {
+	output, err := DoWithRetryContext(ctx, "upload part", func() (*s3.UploadPartOutput, error) {
+		recordS3PutRequest(ctx, a.perfCounterSets...)
+		return a.client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     ptrTo(a.bucket),
+			Key:        ptrTo(key),
+			PartNumber: &num,
+			UploadId:   &uploadID,
+			Body:       io.NewSectionReader(body, 0, size),
+		}, withoutSDKRetries(nil)...)
+	}, maxRetryAttemps, awsRetryable())
+	if err != nil {
+		return "", err
+	}
+	recordS3AcceptedBytes(ctx, size, a.perfCounterSets...)
+	return aws.ToString(output.ETag), nil
+}
 
-	_, err = DoWithRetryContext(ctx, "complete multipart upload", func() (*s3.CompleteMultipartUploadOutput, error) {
+func (a *AwsSDKv2) completeMultipart(ctx context.Context, key, uploadID string, parts []multipartPart) error {
+	completed := make([]types.CompletedPart, len(parts))
+	for i, p := range parts {
+		completed[i] = types.CompletedPart{ETag: ptrTo(p.etag), PartNumber: ptrTo(p.num)}
+	}
+	_, err := DoWithRetryContext(ctx, "complete multipart upload", func() (*s3.CompleteMultipartUploadOutput, error) {
 		return a.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 			Bucket:          ptrTo(a.bucket),
 			Key:             ptrTo(key),
-			UploadId:        output.UploadId,
-			MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
-		})
-	}, maxRetryAttemps, IsRetryableError)
-	if err != nil {
-		return err
-	}
+			UploadId:        &uploadID,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
+		}, withoutSDKRetries(nil)...)
+	}, maxRetryAttemps, awsRetryable())
+	return err
+}
 
-	return nil
+func (a *AwsSDKv2) abortMultipart(ctx context.Context, key, uploadID string) error {
+	return a.abortMultipartUpload(ctx, key, &uploadID, awsMultipartAbortTimeout)
 }
 
 func (a *AwsSDKv2) Read(
@@ -877,10 +754,10 @@ func (a *AwsSDKv2) listObjects(ctx context.Context, params *s3.ListObjectsInput,
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.List.Add(1)
 			}, a.perfCounterSets...)
-			return a.client.ListObjects(ctx, params, optFns...)
+			return a.client.ListObjects(ctx, params, withoutSDKRetries(optFns)...)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		awsRetryable(),
 	)
 }
 
@@ -894,10 +771,10 @@ func (a *AwsSDKv2) headObject(ctx context.Context, params *s3.HeadObjectInput, o
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.Head.Add(1)
 			}, a.perfCounterSets...)
-			return a.client.HeadObject(ctx, params, optFns...)
+			return a.client.HeadObject(ctx, params, withoutSDKRetries(optFns)...)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		awsRetryable(),
 	)
 }
 
@@ -928,10 +805,23 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 	if min == nil {
 		min = ptrTo[int64](0)
 	}
+	if a.readClient != nil {
+		optFns = append(slices.Clip(optFns), func(opts *s3.Options) {
+			opts.HTTPClient = a.readClient
+		})
+	}
+	retry := &bodyRetry{ctx: ctx}
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
 			LogEvent(ctx, str_retryable_reader_new_reader_begin, offset)
 			defer LogEvent(ctx, str_retryable_reader_new_reader_end)
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			if etag != "" && params.VersionId == nil && params.IfMatch == nil {
+				params.IfMatch = ptrTo(etag)
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("bytes=%d-%d", offset, *max-1)
@@ -939,6 +829,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 				rang = fmt.Sprintf("bytes=%d-", offset)
 			}
 			params.Range = &rang
+			reqCtx, cancel := context.WithCancel(ctx)
 			output, err := DoWithRetryContext(
 				ctx,
 				"s3 get object",
@@ -948,20 +839,24 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 					perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 						counter.FileService.S3.Get.Add(1)
 					}, a.perfCounterSets...)
-					return a.client.GetObject(ctx, params, optFns...)
+					return a.client.GetObject(reqCtx, params, withoutSDKRetries(optFns)...)
 				},
 				maxRetryAttemps,
-				IsRetryableError,
+				awsRetryable(),
 			)
 			if err != nil {
+				cancel()
+				if etag != "" {
+					return nil, mapAWSConditionalReadError(err)
+				}
 				return nil, err
 			}
+			retry.read(aws.ToString(output.ETag))
+			noteObjectSize(ctx, responseObjectSize(aws.ToString(output.ContentRange), aws.ToInt64(output.ContentLength), offset, max == nil))
 			return &readCloser{
 				r: output.Body,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, output.Body)
-					return output.Body.Close()
+					return drainAndClose(output.Body, output.Body, cancel)
 				},
 			}, nil
 		},
@@ -984,10 +879,10 @@ func (a *AwsSDKv2) deleteObject(ctx context.Context, params *s3.DeleteObjectInpu
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.Delete.Add(1)
 			}, a.perfCounterSets...)
-			return a.client.DeleteObject(ctx, params, optFns...)
+			return a.client.DeleteObject(ctx, params, withoutSDKRetries(optFns)...)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		awsRetryable(),
 	)
 }
 
@@ -1001,10 +896,10 @@ func (a *AwsSDKv2) deleteObjects(ctx context.Context, params *s3.DeleteObjectsIn
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.DeleteMulti.Add(1)
 			}, a.perfCounterSets...)
-			return a.client.DeleteObjects(ctx, params, optFns...)
+			return a.client.DeleteObjects(ctx, params, withoutSDKRetries(optFns)...)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		awsRetryable(),
 	)
 }
 
@@ -1106,6 +1001,33 @@ func (o ObjectStorageArguments) credentialsProviderForAwsSDKv2(ctx context.Conte
 		upstream = aws.NewCredentialsCache(upstream)
 	}
 	return upstream, nil
+}
+
+// awsRetryables are the checks of the SDK's standard retryer.
+var awsRetryables = retry.IsErrorRetryables(retry.DefaultRetryables)
+
+// awsRetryable returns the retry check of one call: an error IsRetryableError retries is
+// retried; another error the SDK's standard retryer retries is retried as often as that
+// retryer retries it.
+func awsRetryable() func(error) bool {
+	sdkRetries := retry.DefaultMaxAttempts - 1
+	return func(err error) bool {
+		if IsRetryableError(err) {
+			return true
+		}
+		if sdkRetries > 0 && awsRetryables.IsErrorRetryable(err) == aws.TrueTernary {
+			sdkRetries--
+			return true
+		}
+		return false
+	}
+}
+
+// withoutSDKRetries returns optFns and an option that makes the operation one attempt.
+func withoutSDKRetries(optFns []func(*s3.Options)) []func(*s3.Options) {
+	return append(slices.Clip(optFns), func(opts *s3.Options) {
+		opts.Retryer = aws.NopRetryer{}
+	})
 }
 
 type awsRetryer struct {

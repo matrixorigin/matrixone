@@ -4237,7 +4237,7 @@ func TestTransparentOutputSourceExprRejectsSemanticExpressions(t *testing.T) {
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{ObjName: moEnumCastIndexToValueFun},
 			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_varchar)}},
+				makePlan2StringConstExprWithType(enumType.Enumvalues),
 				{Typ: enumType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}}},
 			},
 		}},
@@ -5603,6 +5603,53 @@ func TestBuildAlterTable(t *testing.T) {
 		//"alter table nation add FOREIGN KEY fk_t1(n_nationkey) REFERENCES nation2(n_nationkey)",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestAlterCopyChangePrimaryKeyAndAddIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		clause string
+		unique bool
+	}{
+		{name: "regular", clause: "add index idx_region(n_regionkey)"},
+		{name: "unique", clause: "add unique key idx_region(n_regionkey)", unique: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			// A catalog-loaded single-column primary key has no composite column.
+			mock.ctxt.tables["nation"].Pkey.CompPkeyCol = nil
+			logicPlan, err := runOneStmt(mock, t,
+				"alter table nation algorithm=copy, change column n_nationkey renamed_key int, "+tc.clause)
+			require.NoError(t, err)
+			copyDef := logicPlan.GetDdl().GetAlterTable().GetCopyTableDef()
+			require.Equal(t, []string{"renamed_key"}, copyDef.GetPkey().GetNames())
+			require.Equal(t, "renamed_key", copyDef.GetPkey().GetPkeyColName())
+			require.Len(t, copyDef.GetIndexes(), 1)
+			index := copyDef.GetIndexes()[0]
+			require.Equal(t, "idx_region", index.IndexName)
+			require.Equal(t, tc.unique, index.Unique)
+			if !tc.unique {
+				require.Equal(t, []string{"n_regionkey", catalog.CreateAlias("renamed_key")}, index.Parts)
+			}
+		})
+	}
+}
+
+func TestAlterCopyChangePrimaryKeyToEquivalentName(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	table := mock.ctxt.tables["nation"]
+	table.Pkey.CompPkeyCol = nil
+	table.Cols[0].Name = "sort_id"
+	table.Cols[0].OriginName = "sort_id"
+	table.Pkey.Names = []string{"sort_id"}
+	table.Pkey.PkeyColName = "sort_id"
+	alter, err := runOneStmt(mock, t,
+		"alter table nation algorithm=copy, change column sort_id `ſort_id` int, add index idx_region(n_regionkey)")
+	require.NoError(t, err)
+	copyDef := alter.GetDdl().GetAlterTable().GetCopyTableDef()
+	require.Equal(t, []string{"ſort_id"}, copyDef.GetPkey().GetNames())
+	require.Equal(t, "ſort_id", copyDef.GetPkey().GetPkeyColName())
+	require.Equal(t, []string{"n_regionkey", catalog.CreateAlias("ſort_id")}, copyDef.GetIndexes()[0].GetParts())
 }
 
 func TestBuildCreateIndexOnExternalTableError(t *testing.T) {
@@ -6997,7 +7044,7 @@ func Test_buildTableDefs(t *testing.T) {
 		},
 	}
 
-	err := buildTableDefs(stmt, ctx, createTable, nil)
+	err := buildTableDefs(stmt, ctx, createTable, nil, false)
 	assert.Error(t, err)
 }
 

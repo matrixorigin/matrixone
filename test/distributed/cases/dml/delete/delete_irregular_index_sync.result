@@ -198,7 +198,7 @@ execute check_pk;
 ft  ¦  0  ¦  0  𝄀
 ivf  ¦  0  ¦  0  𝄀
 ms  ¦  0  ¦  0
-update pk set id = 7 - id;
+update pk set id = 8 - id;
 execute check_pk;
 ➤ idx[12,3,0]  ¦  orphan[-5,64,0]  ¦  missing[-5,64,0]  𝄀
 ft  ¦  0  ¦  0  𝄀
@@ -206,22 +206,22 @@ ivf  ¦  0  ¦  0  𝄀
 ms  ¦  0  ¦  0
 select id from pk where match(body) against('alpha');
 ➤ id[-5,64,0]  𝄀
-2
+3
 select id from pk order by l2_distance(v, '[1,0,0]') limit 1;
 ➤ id[-5,64,0]  𝄀
-2
+3
 select id from pk where a = 'x1' and b = 'y1';
 ➤ id[-5,64,0]  𝄀
-2
+3
 begin;
-update pk set id = 100 where id = 2;
+update pk set id = 100 where id = 3;
 rollback;
 execute check_pk;
 ➤ idx[12,3,0]  ¦  orphan[-5,64,0]  ¦  missing[-5,64,0]  𝄀
 ft  ¦  0  ¦  0  𝄀
 ivf  ¦  0  ¦  0  𝄀
 ms  ¦  0  ¦  0
-update pk set v = if(id = 2, '[0,0,1]', '[0,0,9]'), id = id + 10, body = concat(body, ' gamma');
+update pk set v = if(id = 3, '[0,0,1]', '[0,0,9]'), id = id + 10, body = concat(body, ' gamma');
 execute check_pk;
 ➤ idx[12,3,0]  ¦  orphan[-5,64,0]  ¦  missing[-5,64,0]  𝄀
 ft  ¦  0  ¦  0  𝄀
@@ -229,11 +229,11 @@ ivf  ¦  0  ¦  0  𝄀
 ms  ¦  0  ¦  0
 select id from pk where match(body) against('gamma') order by id;
 ➤ id[-5,64,0]  𝄀
-12  𝄀
-15
+13  𝄀
+16
 select id from pk order by l2_distance(v, '[0,0,1]') limit 1;
 ➤ id[-5,64,0]  𝄀
-12
+13
 deallocate prepare check_pk;
 create table fp (id int primary key);
 insert into fp values (1), (2), (3), (4);

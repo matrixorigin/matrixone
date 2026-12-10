@@ -262,3 +262,34 @@ func TestLocalDomainUnprofitableSourcePassesEarly(t *testing.T) {
 	source.Complete(false)
 	second.Complete(false)
 }
+
+// A join-build domain may pass a larger share of the probe keys: 10 keys of
+// 50 stay profitable under a 0.5 bound (not under the default 0.1), and the
+// bound still turns the domain into PASS once reached.
+func TestLocalDomainMaxPass(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	keys := testutil.MakeInt64Vector([]int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, nil, proc.Mp())
+	t.Cleanup(func() { keys.Free(proc.Mp()) })
+
+	d, _ := NewLocalDomain(types.T_int64, 20, 1, 1, 50)
+	t.Cleanup(d.Close)
+	d.SetMaxPass(.5)
+	source, err := d.Begin(proc, 0, 1)
+	require.NoError(t, err)
+	require.NoError(t, source.AddVector(proc.Ctx, keys, 10))
+	source.Complete(false)
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.NotNil(t, bloom, "20% of the probe NDV is under the 0.5 bound")
+	require.False(t, empty)
+	require.True(t, d.ProbeEligible(50))
+	require.False(t, d.ProbeEligible(20), "10 keys over an NDV of 20 reach the bound")
+
+	d2, _ := NewLocalDomain(types.T_int64, 20, 1, 1, 50)
+	t.Cleanup(d2.Close)
+	source2, err := d2.Begin(proc, 0, 1)
+	require.NoError(t, err)
+	require.NoError(t, source2.AddVector(proc.Ctx, keys, 10))
+	source2.Complete(false)
+	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
+}

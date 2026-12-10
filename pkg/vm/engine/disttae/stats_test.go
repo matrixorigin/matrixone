@@ -1204,6 +1204,50 @@ func TestGlobalStatsConcurrency_ReductionVerification(t *testing.T) {
 	}
 }
 
+func TestSampledIndexBlockSpan(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS(t.Name(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(ctx) })
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	const seq = 3
+	typ := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name   string
+		blocks [2][]int64
+		want   float64
+	}{
+		{name: "locally sorted with short tail", blocks: [2][]int64{{0, 5, 10}, {99, 100}}, want: (3*10.0 + 2*1.0) / (5 * 100)},
+		{name: "broad interleaved", blocks: [2][]int64{{0, 99}, {1, 100}}, want: 0.99},
+		{name: "outside exact integer range", blocks: [2][]int64{{1 << 53, 1<<53 + 99}, {1<<53 + 1, 1<<53 + 100}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(typ, mp)
+			defer bat.Clean(mp)
+			writer := ioutil.ConstructWriter(0, []uint16{seq}, -1, false, false, fs)
+			for _, values := range tc.blocks {
+				bat.CleanOnlyData()
+				require.NoError(t, vector.AppendFixedList(bat.Vecs[0], values, nil, mp))
+				bat.SetRowCount(len(values))
+				_, err := writer.WriteBatch(bat)
+				require.NoError(t, err)
+			}
+			_, _, err := writer.Sync(ctx)
+			require.NoError(t, err)
+			stats := writer.GetObjectStats()
+			loc := stats.ObjectLocation()
+			meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+			require.NoError(t, err)
+			data := meta.MustDataMeta()
+			require.EqualValues(t, len(tc.blocks), data.BlockCount())
+			require.InDelta(t, tc.want, sampledIndexBlockSpan(data, seq, typ), 1e-12)
+			require.Zero(t, sampledIndexBlockSpan(data, seq-1, typ), "missing column")
+		})
+	}
+}
+
 // TestSamplingRatioCalculation tests the sampling ratio calculation logic
 func TestSamplingRatioCalculation(t *testing.T) {
 	defer leaktest.AfterTest(t)()

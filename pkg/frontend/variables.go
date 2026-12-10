@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 )
 
@@ -2099,6 +2100,16 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableIntType("delayed_queue_size", 1, math.MaxInt64, false),
 		Default:           int64(1000),
 	},
+	plan2.MapShortCharTypeVariable: {
+		// Store CHAR(N) / VARCHAR(N), N <= 4, columns declared by DDL as the
+		// fixed-width RuneX types. Columns already stored keep their type.
+		Name:              plan2.MapShortCharTypeVariable,
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableBoolType(plan2.MapShortCharTypeVariable),
+		Default:           int64(1),
+	},
 	"delete_opt_to_truncate": {
 		Name:              "delete_opt_to_truncate",
 		Scope:             ScopeSession,
@@ -4072,7 +4083,31 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("enable_vector_auto_mode_by_default"),
-		Default:           int8(0),
+		Default:           int8(1),
+	},
+	"vector_auto_exact_rows": {
+		Name:              "vector_auto_exact_rows",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("vector_auto_exact_rows", 0, math.MaxInt64, false),
+		Default:           int64(10000),
+	},
+	"vector_auto_exact_blocks": {
+		Name:              "vector_auto_exact_blocks",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("vector_auto_exact_blocks", 0, math.MaxInt32, false),
+		Default:           int64(0),
+	},
+	"ivf_candidate_factor": {
+		Name:              "ivf_candidate_factor",
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("ivf_candidate_factor", 1, 1024, false),
+		Default:           int64(4),
 	},
 	"fulltext_bloom_filter_pushdown": {
 		Name:              "fulltext_bloom_filter_pushdown",

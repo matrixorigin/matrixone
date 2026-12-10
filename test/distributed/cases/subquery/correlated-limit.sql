@@ -32,6 +32,14 @@ insert into child_t values
     (8, 3, 60),
     (9, null, 70);
 
+-- Issue #28296: prepared bounds and ordering that depends on the outer row.
+prepare correlated_projection_limit from 'select p.id, (select p.corr_key from child_t c order by c.id limit ?) as v from parent_t p order by p.id';
+set @correlated_limit = 1;
+execute correlated_projection_limit using @correlated_limit;
+deallocate prepare correlated_projection_limit;
+select p.id, (select c.amount from child_t c where c.parent_id = p.corr_key order by p.id, c.id limit 1) as v
+from parent_t p order by p.id;
+
 -- Ordered scalar pagination must select independently within every key.
 select p.id,
        (select c.amount

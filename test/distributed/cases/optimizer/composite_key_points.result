@@ -150,7 +150,7 @@ insert into char_keys values ('u','s ',1), ('u','é',2);
 select hex(b),id from char_keys
 where a='u' and ((b='s ' and id=1) or (b='é' and id=2)) order by id;
 ➤ hex(b)[12,32,0]  ¦  id[4,32,0]  𝄀
-7320  ¦  1  𝄀
+73  ¦  1  𝄀
 C3A9  ¦  2
 select id from char_keys
 where a='u' and ((b='s' and id=1) or (b='é' and id=2)) order by id;

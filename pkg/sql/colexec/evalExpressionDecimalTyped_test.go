@@ -37,8 +37,11 @@ func TestDecimalTypedBinaryAggregate(t *testing.T) {
 			a := bindTestCast(t, proc, 0, col(0), types.New(types.T_decimal128, 15, 2))
 			b := bindTestCast(t, proc, 0, col(1), types.New(types.T_decimal128, 15, 2))
 			expression := bindTestFunction(t, proc, tc.op, a, b)
-			ex, err := newTestDecimalAggregateExecutor(proc, expression)
+			// FuseDecimalAggregateArgument prefers a chain that runs in int64.
+			generic, err := NewExpressionExecutor(proc, expression)
 			require.NoError(t, err)
+			ex := prepareDecimalTyped(expression, generic)
+			require.NotNil(t, ex)
 			t.Cleanup(ex.Free)
 			typed, ok := ex.(*decimalTypedExecutor)
 			require.True(t, ok)
@@ -110,7 +113,17 @@ func TestDecimalNativeBinaryKeepsExistingKernel(t *testing.T) {
 		expression := bindTestFunction(t, proc, op, col(0), col(1))
 		generic, err := NewExpressionExecutor(proc, expression)
 		require.NoError(t, err)
-		t.Cleanup(generic.Free)
-		require.Same(t, generic, FuseDecimalAggregateArgument(expression, generic))
+		fused := FuseDecimalAggregateArgument(expression, generic)
+		t.Cleanup(fused.Free)
+		if op != "*" {
+			require.Same(t, generic, fused)
+			continue
+		}
+		// The product is a Decimal128: the int64 chain lets a reader such as
+		// SUM take it as int64 instead.
+		chain, ok := fused.(*decimalChainExecutor)
+		require.True(t, ok)
+		require.NotNil(t, chain.narrow)
+		require.Same(t, generic, chain.root)
 	}
 }

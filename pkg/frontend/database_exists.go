@@ -39,7 +39,7 @@ func checkDatabaseExistsAtSnapshot(
 	snapshotSpec := ""
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			snapshotSpec = moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)

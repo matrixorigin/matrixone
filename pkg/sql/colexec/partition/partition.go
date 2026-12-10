@@ -64,6 +64,10 @@ func (partition *Partition) Prepare(proc *process.Process) (err error) {
 	} else {
 		partition.OpAnalyzer.Reset()
 	}
+	if partition.BatchRank != nil {
+		partition.partial = &batchRankState{limit: partition.BatchRank.MaxBytes}
+		return nil
+	}
 	if partition.Limit != nil {
 		return partition.prepareTopN(proc)
 	}
@@ -105,6 +109,9 @@ func nonLiteralOrderSpecs(specs []*plan2.OrderBySpec) []*plan2.OrderBySpec {
 }
 
 func (partition *Partition) Call(proc *process.Process) (vm.CallResult, error) {
+	if partition.partial != nil {
+		return partition.partial.call(proc, partition)
+	}
 	if partition.Limit != nil {
 		return partition.callTopN(proc)
 	}

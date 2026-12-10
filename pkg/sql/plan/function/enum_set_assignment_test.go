@@ -28,6 +28,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func enumAssignmentTestInputs(domain, value FunctionTestInput) []FunctionTestInput {
+	number := types.T_int64.ToType()
+	return []FunctionTestInput{domain, value,
+		NewFunctionTestConstInput(number, []int64{1}, nil),
+		NewFunctionTestConstInput(number, []int64{int64(types.EnumCollationUTF8Bin)}, nil)}
+}
+
 func TestEnumSetAssignmentModes(t *testing.T) {
 	for _, mode := range []string{"strict", "nonstrict", "ignore"} {
 		t.Run(mode, func(t *testing.T) {
@@ -51,7 +58,7 @@ func TestEnumSetAssignmentModes(t *testing.T) {
 				warnings  uint64
 				fn        executeLogicOfOverload
 			}{
-				{"enum labels", "a,b", types.T_varchar.ToType(), []string{"bad", "a", "0"}, types.T_enum.ToType(), []types.Enum{0, 1, 0}, 1, CastValueToIndex},
+				{"enum labels", "2#1:a1:b", types.T_varchar.ToType(), []string{"bad", "a", "0"}, types.T_enum.ToType(), []types.Enum{0, 1, 0}, 1, castCollatedEnumValueToIndex},
 				{"enum wide signed", "a,b", types.T_int64.ToType(), []int64{-1, 0, 2}, types.T_enum.ToType(), []types.Enum{0, 0, 2}, 2, castIntegerToEnum[int64]},
 				{"enum wide unsigned", "a,b", types.T_uint64.ToType(), []uint64{65537, ^uint64(0), 2}, types.T_enum.ToType(), []types.Enum{0, 0, 2}, 2, castIntegerToEnum[uint64]},
 				{"set partial names", "a,b", types.T_varchar.ToType(), []string{"a,x,y", "a,2", "b"}, types.T_uint64.ToType(), []uint64{1, 1, 2}, 2, CastSetValueToIndex},
@@ -63,7 +70,11 @@ func TestEnumSetAssignmentModes(t *testing.T) {
 					sink := &arithmeticWarningSink{limit: 3}
 					proc.WarningSink = sink
 					budget := process.WarningDiagnosticBudgetForProcess(proc)
-					fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.def, tc.def, tc.def}, nil), NewFunctionTestInput(tc.source, tc.values, nil)}, NewFunctionTestResult(tc.target, mode == "strict", tc.want, nil), tc.fn)
+					inputs := []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.def, tc.def, tc.def}, nil), NewFunctionTestInput(tc.source, tc.values, nil)}
+					if tc.name == "enum labels" {
+						inputs = enumAssignmentTestInputs(inputs[0], inputs[1])
+					}
+					fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tc.target, mode == "strict", tc.want, nil), tc.fn)
 					defer fc.Free()
 					if mode == "strict" {
 						require.NoError(t, fc.result.PreExtendAndReset(3))
@@ -120,7 +131,7 @@ func TestEnumSetAssignmentPolicySources(t *testing.T) {
 			}
 			sink := &arithmeticWarningSink{limit: 1}
 			proc.WarningSink = sink
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"a,b"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil)}, NewFunctionTestResult(types.T_enum.ToType(), !tc.adjust, []types.Enum{0}, nil), CastValueToIndex)
+			fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(NewFunctionTestInput(types.T_varchar.ToType(), []string{"2#1:a1:b"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil)), NewFunctionTestResult(types.T_enum.ToType(), !tc.adjust, []types.Enum{0}, nil), castCollatedEnumValueToIndex)
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 			if tc.adjust {
@@ -134,7 +145,7 @@ func TestEnumSetAssignmentPolicySources(t *testing.T) {
 		proc := testutil.NewProcess(t)
 		func() {
 			defer proc.Free()
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"a"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil)}, NewFunctionTestResult(types.T_enum.ToType(), true, nil, nil), CastValueToIndex)
+			fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(NewFunctionTestInput(types.T_varchar.ToType(), []string{"1#1:a"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad"}, nil)), NewFunctionTestResult(types.T_enum.ToType(), true, nil, nil), castCollatedEnumValueToIndex)
 			defer fc.Free()
 			require.NoError(t, fc.result.PreExtendAndReset(1))
 			err := fc.fn(fc.parameters, fc.result, callProc, 1)
@@ -151,7 +162,7 @@ func TestEnumSetAssignmentMasksAndFailures(t *testing.T) {
 		fn             executeLogicOfOverload
 		def            string
 	}{
-		{"enum text", types.T_varchar.ToType(), types.T_enum.ToType(), []string{"a", "bad", "b"}, []string{"bad", "a", "bad"}, CastValueToIndex, "a,b"},
+		{"enum text", types.T_varchar.ToType(), types.T_enum.ToType(), []string{"a", "bad", "b"}, []string{"bad", "a", "bad"}, castCollatedEnumValueToIndex, "2#1:a1:b"},
 		{"enum integer", types.T_int64.ToType(), types.T_enum.ToType(), []int64{1, 9, 2}, []int64{9, 1, 9}, castIntegerToEnum[int64], "a,b"},
 		{"set text", types.T_varchar.ToType(), types.T_uint64.ToType(), []string{"a", "bad", "b"}, []string{"bad", "a", "bad"}, CastSetValueToIndex, "a,b"},
 		{"set integer", types.T_int64.ToType(), types.T_uint64.ToType(), []int64{1, 9, 2}, []int64{9, 1, 9}, castIntegerToSet[int64], "a,b"},
@@ -162,7 +173,12 @@ func TestEnumSetAssignmentMasksAndFailures(t *testing.T) {
 			sink := &arithmeticWarningSink{limit: 1}
 			proc.WarningSink = sink
 			inputs := func(values any) []FunctionTestInput {
-				return []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.def, tc.def, tc.def}, nil), NewFunctionTestInput(tc.source, values, nil)}
+				domain := NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.def, tc.def, tc.def}, nil)
+				value := NewFunctionTestInput(tc.source, values, nil)
+				if tc.name == "enum text" {
+					return enumAssignmentTestInputs(domain, value)
+				}
+				return []FunctionTestInput{domain, value}
 			}
 			proc.GetSessionInfo().SqlMode = process.EmptySqlModeSentinel
 			zero := any([]uint64{0, 0, 0})
@@ -171,7 +187,9 @@ func TestEnumSetAssignmentMasksAndFailures(t *testing.T) {
 			}
 			// NULL rows cannot parse even malformed metadata.
 			badDef := ""
-			if tc.target.Oid == types.T_enum {
+			if tc.name == "enum text" {
+				badDef = "1#3:a"
+			} else if tc.target.Oid == types.T_enum {
 				badDef = strings.Repeat("x,", types.MaxEnumLen)
 			}
 			in := inputs(tc.bad)
@@ -218,7 +236,7 @@ func TestEnumSetAssignmentMasksAndFailures(t *testing.T) {
 			nulls[i] = true
 		}
 		input := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"bad"}, []bool{true})
-		fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{invalid}, nil), input}, NewFunctionTestResult(types.T_enum.ToType(), false, make([]types.Enum, 64), nulls), CastValueToIndex)
+		fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(NewFunctionTestConstInput(types.T_varchar.ToType(), []string{invalid}, nil), input), NewFunctionTestResult(types.T_enum.ToType(), false, make([]types.Enum, 64), nulls), castCollatedEnumValueToIndex)
 		fc.fnLength = 64
 		ok, info := fc.RunAndFree()
 		require.True(t, ok, info)
@@ -250,7 +268,7 @@ func TestEnumSetWarningRetentionAndFullBitmap(t *testing.T) {
 			sink := &arithmeticWarningSink{limit: limit}
 			proc.WarningSink = sink
 			bad := strings.Repeat("界", 100)
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a,b"}, nil), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{bad}, nil)}, NewFunctionTestResult(types.T_enum.ToType(), false, []types.Enum{0, 0, 0}, nil), CastValueToIndex)
+			fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"2#1:a1:b"}, nil), NewFunctionTestConstInput(types.T_varchar.ToType(), []string{bad}, nil)), NewFunctionTestResult(types.T_enum.ToType(), false, []types.Enum{0, 0, 0}, nil), castCollatedEnumValueToIndex)
 			fc.fnLength = 3
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
@@ -275,56 +293,28 @@ func TestEnumSetWarningRetentionAndFullBitmap(t *testing.T) {
 	require.True(t, ok, info)
 }
 
-func TestEnumValueIndexAssignmentBoundaries(t *testing.T) {
-	for _, labelCount := range []int{7, 8} {
-		labels := []string{"a ", "a", "02", "2", "e", "f", "g", "h"}[:labelCount]
-		def := strings.Join(labels, ",")
+// The same framed domain must resolve identically across the batch/index threshold.
+func TestCollatedEnumAssignmentBatchBoundaries(t *testing.T) {
+	for _, count := range []int{7, 8} {
+		labels := []string{"a", "", "02", "2", "e", "f", "g", "h"}[:count]
+		domain, _, err := types.EncodeEnumMembers(labels)
+		require.NoError(t, err)
 		for _, rows := range []int{63, 64} {
-			t.Run(fmt.Sprintf("%d-labels/%d-rows", labelCount, rows), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%d-labels/%d-rows", count, rows), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
 				defer proc.Free()
 				proc.GetSessionInfo().SqlMode = process.EmptySqlModeSentinel
-				// "a " and "a" are equal after trimming (a legacy definition;
-				// new DDL rejects it). Raw labels keep precedence on both the
-				// linear (<8 labels / <64 rows) and indexed paths.
-				inputs := []string{"a ", "a  ", "A ", "02", "2 ", "+2", "0", "0x2", "000002", "a"}
-				wantCycle := []types.Enum{1, 2, 1, 3, 4, 2, 0, 0, 0, 2}
+				inputs := []string{"a", "", "02", "2 ", "+2", "0", "bad"}
+				wantCycle := []types.Enum{1, 2, 3, 4, 2, 0, 0}
 				values := make([]string, rows)
 				want := make([]types.Enum, rows)
 				for i := range rows {
-					values[i] = inputs[i%len(inputs)]
-					want[i] = wantCycle[i%len(inputs)]
+					values[i], want[i] = inputs[i%len(inputs)], wantCycle[i%len(inputs)]
 				}
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{def}, nil), NewFunctionTestInput(types.T_varchar.ToType(), values, nil)}, NewFunctionTestResult(types.T_enum.ToType(), false, want, nil), CastValueToIndex)
-				fc.fnLength = rows
-				ok, info := fc.RunAndFree()
-				require.True(t, ok, info)
-			})
-		}
-	}
-}
-
-// A released definition may store padded and empty labels side by side, e.g.
-// a space, "red " and the empty string. The empty string must keep selecting its own member,
-// and the padded label must still match its trimmed spelling.
-func TestEnumValueIndexLegacyPaddedLabels(t *testing.T) {
-	for _, labelCount := range []int{7, 8} {
-		labels := []string{" ", "red ", "", "x", "y", "z", "w", "v"}[:labelCount]
-		def := strings.Join(labels, ",")
-		for _, rows := range []int{63, 64} {
-			t.Run(fmt.Sprintf("%d-labels/%d-rows", labelCount, rows), func(t *testing.T) {
-				proc := testutil.NewProcess(t)
-				defer proc.Free()
-				proc.GetSessionInfo().SqlMode = process.EmptySqlModeSentinel
-				inputs := []string{"", " ", "  ", "red", "RED  ", "red ", "x ", "X"}
-				wantCycle := []types.Enum{3, 1, 3, 2, 2, 2, 4, 4}
-				values := make([]string, rows)
-				want := make([]types.Enum, rows)
-				for i := range rows {
-					values[i] = inputs[i%len(inputs)]
-					want[i] = wantCycle[i%len(inputs)]
-				}
-				fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{def}, nil), NewFunctionTestInput(types.T_varchar.ToType(), values, nil)}, NewFunctionTestResult(types.T_enum.ToType(), false, want, nil), CastValueToIndex)
+				fc := NewFunctionTestCase(proc, enumAssignmentTestInputs(
+					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{domain}, nil),
+					NewFunctionTestInput(types.T_varchar.ToType(), values, nil)),
+					NewFunctionTestResult(types.T_enum.ToType(), false, want, nil), castCollatedEnumValueToIndex)
 				fc.fnLength = rows
 				ok, info := fc.RunAndFree()
 				require.True(t, ok, info)

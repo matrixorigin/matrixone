@@ -20,6 +20,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -51,7 +52,7 @@ func TestExactScanOwnsSelectedOutputAndReusesState(t *testing.T) {
 	t.Cleanup(func() { dst.Free(mp) })
 	for pass := 0; pass < 2; pass++ {
 		dst.CleanOnlyData()
-		stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{0, 2, 3, 4}), state, mp)
+		stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{0, 2, 3, 4}), state, nil, mp)
 		require.NoError(t, err)
 		require.True(t, stats.Applied)
 		require.Equal(t, 4, stats.InputRows)
@@ -66,13 +67,13 @@ func TestExactScanOwnsSelectedOutputAndReusesState(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	dst.CleanOnlyData()
-	_, err := MaterializeExactScan(ctx, []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, mp)
+	_, err := MaterializeExactScan(ctx, []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, nil, mp)
 	require.ErrorIs(t, err, context.Canceled)
 	for i := range state.views {
 		require.Empty(t, state.views[i].GetData())
 	}
 	dst.CleanOnlyData()
-	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{1, 5}), state, mp)
+	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{1, 5}), state, nil, mp)
 	require.Error(t, err)
 	require.Zero(t, dst.Length())
 	state.Close()
@@ -102,7 +103,7 @@ func TestExactScanScalarBoundariesAndConstants(t *testing.T) {
 			t.Cleanup(func() { dst.Free(mp) })
 			state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{{Column: 0, Type: tc.typ, Op: tc.op, Value: tc.bound}}))
 			t.Cleanup(state.Close)
-			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{tc.typ}, []*vector.Vector{dst}, nil, state, mp)
+			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{tc.typ}, []*vector.Vector{dst}, nil, state, nil, mp)
 			require.NoError(t, err)
 			require.True(t, stats.Applied)
 			require.Equal(t, tc.want, vector.MustFixedColNoTypeCheck[uint64](dst))
@@ -125,7 +126,7 @@ func TestExactScanScalarBoundariesAndConstants(t *testing.T) {
 			t.Cleanup(func() { dst.Free(mp) })
 			state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{{Column: 0, Type: typ, Op: ExactScanEQ, Value: 7}}))
 			t.Cleanup(state.Close)
-			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, mp)
+			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, nil, mp)
 			require.NoError(t, err)
 			require.True(t, stats.Applied)
 			if isNull {
@@ -162,7 +163,7 @@ func TestExactScanAllocationFailureClearsBorrowedViews(t *testing.T) {
 	t.Cleanup(func() { dst.Free(view) })
 	state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{{Column: 0, Type: typ, Op: ExactScanGE, Value: 2}}))
 	t.Cleanup(state.Close)
-	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, view)
+	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, nil, view)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	for i := range state.views {
 		require.Empty(t, state.views[i].GetData())
@@ -226,7 +227,7 @@ func TestExactScanPrimitiveTruthTables(t *testing.T) {
 					a, b := vector.NewVec(typ, mp), vector.NewVec(types.T_int32.ToType(), mp)
 					defer a.Free(mp)
 					defer b.Free(mp)
-					stats, readErr := MaterializeExactScan(t.Context(), entries, []types.Type{typ, types.T_int32.ToType()}, []*vector.Vector{a, b}, nil, state, mp)
+					stats, readErr := MaterializeExactScan(t.Context(), entries, []types.Type{typ, types.T_int32.ToType()}, []*vector.Vector{a, b}, nil, state, nil, mp)
 					require.NoError(t, readErr)
 					require.True(t, stats.Applied)
 					require.Equal(t, tc.want, vector.MustFixedColNoTypeCheck[int32](b))
@@ -250,7 +251,7 @@ func TestExactScanAllNoneAndMalformedSource(t *testing.T) {
 			defer state.Close()
 			dst := vector.NewVec(typ, mp)
 			defer dst.Free(mp)
-			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, mp)
+			stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, nil, mp)
 			require.NoError(t, err)
 			require.True(t, stats.Applied)
 			if bound == 0 {
@@ -274,17 +275,190 @@ func TestExactScanAllNoneAndMalformedSource(t *testing.T) {
 		{[]int64{0, 1}, []int64{1, 2}},
 	} {
 		dst.CleanOnlyData()
-		_, readErr := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, tc.rows), state, mp)
+		_, readErr := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, tc.rows), state, nil, mp)
 		require.NoError(t, readErr)
 		require.Equal(t, tc.want, vector.MustFixedColNoTypeCheck[int64](dst))
 	}
 	dst.CleanOnlyData()
 	bad := fileservice.NewBytes([]byte{1})
 	defer bad.Release()
-	_, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{{CachedData: bad}}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, mp)
+	_, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{{CachedData: bad}}, []types.Type{typ}, []*vector.Vector{dst}, nil, state, nil, mp)
 	require.Error(t, err)
 	require.Zero(t, dst.Length())
 	for i := range state.views {
 		require.Empty(t, state.views[i].GetData())
+	}
+}
+
+// The bitmap kernels agree with a row-by-row reference for every operator,
+// with NULLs, an input selection, a partial last word and predicate chains.
+// A dense result is published with the block's physical rows when the caller
+// allows it; a sparse one, or one the caller cannot read selected, is
+// compacted. Skipped columns stay empty.
+func TestExactScanBitmapMatchesReference(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+	const n = 1000 // not a multiple of 64
+	typ := types.T_int32.ToType()
+	other := types.T_int64.ToType()
+	values := make([]int32, n)
+	nulls := make([]bool, n)
+	wide := make([]int64, n)
+	for i := range values {
+		values[i] = int32((i * 7919) % 50)
+		nulls[i] = i%97 == 13
+		wide[i] = int64(i) * 10
+	}
+	src := vector.NewVec(typ, mp)
+	t.Cleanup(func() { src.Free(mp) })
+	require.NoError(t, vector.AppendFixedList(src, values, nulls, mp))
+	src2 := vector.NewVec(other, mp)
+	t.Cleanup(func() { src2.Free(mp) })
+	require.NoError(t, vector.AppendFixedList(src2, wide, nil, mp))
+	entries := []fileservice.IOEntry{exactEntry(t, src), exactEntry(t, src2)}
+	typs := []types.Type{typ, other}
+
+	pass := func(op ExactScanOp, v, bound int32) bool {
+		switch op {
+		case ExactScanEQ:
+			return v == bound
+		case ExactScanNE:
+			return v != bound
+		case ExactScanLT:
+			return v < bound
+		case ExactScanLE:
+			return v <= bound
+		case ExactScanGT:
+			return v > bound
+		}
+		return v >= bound
+	}
+	var everyThird []int64
+	for i := int64(0); i < n; i += 3 {
+		everyThird = append(everyThird, i)
+	}
+	type pred struct {
+		op    ExactScanOp
+		bound int32
+	}
+	for _, chain := range [][]pred{
+		{{ExactScanEQ, 7}}, {{ExactScanNE, 7}}, {{ExactScanLT, 20}}, {{ExactScanLE, 20}},
+		{{ExactScanGT, 20}}, {{ExactScanGE, 20}}, {{ExactScanGE, 10}, {ExactScanLT, 30}},
+		{{ExactScanNE, 49}, {ExactScanNE, 48}},
+	} {
+		for _, input := range [][]int64{nil, everyThird} {
+			for _, out := range []*ExactScanOutput{nil, {Publish: true}, {Publish: true, Skip: []bool{true, false}}} {
+				var predicates []ExactScanPredicate
+				for _, p := range chain {
+					predicates = append(predicates, ExactScanPredicate{Column: 0, Type: typ, Op: p.op, Value: uint64(int64(p.bound))})
+				}
+				var want []int64
+				for i := 0; i < n; i++ {
+					if nulls[i] || input != nil && i%3 != 0 {
+						continue
+					}
+					keep := true
+					for _, p := range chain {
+						keep = keep && pass(p.op, values[i], p.bound)
+					}
+					if keep {
+						want = append(want, int64(i))
+					}
+				}
+				state := NewExactScanState(NewExactScanFilter(predicates))
+				dsts := []*vector.Vector{vector.NewVec(typ, mp), vector.NewVec(other, mp)}
+				var sel *bitmap.Bitmap
+				if input != nil {
+					sel = rowsMask(t, input)
+				}
+				stats, err := MaterializeExactScan(t.Context(), entries, typs, dsts, sel, state, out, mp)
+				require.NoError(t, err)
+				require.True(t, stats.Applied)
+				require.Equal(t, len(want), stats.OutputRows)
+				dense := len(want) == n || len(want)*100 > n*90
+				published := out != nil && out.Publish && len(want) > 0 && dense
+				require.Equal(t, published, stats.Published, "%v input=%v", chain, input != nil)
+				var gotRows []int64
+				if published {
+					if len(want) == n {
+						require.Nil(t, stats.Selection)
+					} else {
+						gotRows = bitmap.AppendRows(stats.Selection, gotRows)
+						require.Equal(t, want, gotRows)
+					}
+					for c, dst := range dsts {
+						if out.skips(c) {
+							require.Zero(t, dst.Length())
+							continue
+						}
+						require.Equal(t, n, dst.Length())
+					}
+					require.Equal(t, wide[n-1], vector.MustFixedColNoTypeCheck[int64](dsts[1])[n-1])
+				} else {
+					require.Equal(t, len(want), dsts[1].Length())
+					for i, row := range want {
+						require.Equal(t, wide[row], vector.MustFixedColNoTypeCheck[int64](dsts[1])[i])
+					}
+					if out.skips(0) {
+						require.Zero(t, dsts[0].Length())
+					} else {
+						require.Equal(t, len(want), dsts[0].Length())
+					}
+				}
+				for _, dst := range dsts {
+					dst.Free(mp)
+				}
+				state.Close()
+			}
+		}
+	}
+}
+
+// TestExactKernelsMatchScalar checks every comparison kernel, word by word,
+// against a per-row reference, at input densities on both sides of the
+// sparse threshold, with many rows equal to the bound and a partial last
+// word.
+func TestExactKernelsMatchScalar(t *testing.T) {
+	const n = 64*40 + 37
+	values := make([]int32, n)
+	for i := range values {
+		values[i] = int32((i*7919 + i/3) % 9)
+	}
+	const bound = int32(4)
+	kernels := []struct {
+		name string
+		f    func([]int32, int32, []uint64)
+		ref  func(int32) bool
+	}{
+		{"EQ", andExactEQ[int32, int32], func(v int32) bool { return v == bound }},
+		{"NE", andExactNE[int32, int32], func(v int32) bool { return v != bound }},
+		{"LT", andExactLT[int32, int32], func(v int32) bool { return v < bound }},
+		{"LE", andExactLE[int32, int32], func(v int32) bool { return v <= bound }},
+		{"GT", andExactGT[int32, int32], func(v int32) bool { return v > bound }},
+		{"GE", andExactGE[int32, int32], func(v int32) bool { return v >= bound }},
+	}
+	nw := (n + 63) / 64
+	// Each word w keeps every row whose position in it is a multiple of
+	// stride(w): from all 64 rows to one, so words land on both paths.
+	strides := []int{1, 2, 3, 4, 5, 8, 13, 64}
+	input := make([]uint64, nw)
+	for i := 0; i < n; i++ {
+		if (i%64)%strides[(i/64)%len(strides)] == 0 {
+			input[i/64] |= 1 << uint(i%64)
+		}
+	}
+	input[1] = 0
+	for _, k := range kernels {
+		words := append([]uint64(nil), input...)
+		k.f(values, bound, words)
+		for w := range words {
+			var want uint64
+			for r := w * 64; r < min(w*64+64, n); r++ {
+				if input[w]&(1<<uint(r%64)) != 0 && k.ref(values[r]) {
+					want |= 1 << uint(r%64)
+				}
+			}
+			require.Equal(t, want, words[w], "%s word %d", k.name, w)
+		}
 	}
 }

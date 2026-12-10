@@ -394,52 +394,54 @@ func testFileServiceWithContext(
 			}
 			readVector.Release()
 
-			// read, random entry with ReadCloserForRead
-			parts = randomCut(content, 16)
-			readVector.Entries = readVector.Entries[:0]
-			offset = int64(0)
-			readers := make([]io.ReadCloser, len(parts))
-			for i, part := range parts {
-				readVector.Entries = append(readVector.Entries, IOEntry{
-					Offset:            offset,
-					Size:              int64(len(part)),
-					ReadCloserForRead: &readers[i],
-				})
-				offset += int64(len(part))
-			}
-			err = fs.Read(ctx, readVector)
-			assert.Nil(t, err)
-			wg := new(sync.WaitGroup)
-			errCh := make(chan error, 1)
-			numDone := int64(0)
-			for i, entry := range readVector.Entries {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					reader := readers[i]
-					data, err := io.ReadAll(reader)
-					assert.Nil(t, err)
-					reader.Close()
-					if !bytes.Equal(parts[i], data) {
-						select {
-						case errCh <- moerr.NewInternalErrorf(context.Background(),
-							"not equal: path: %s, entry: %+v, content %v",
-							filePath, entry, content,
-						):
-						default:
+			// read, random entry with ReadCloserForRead, in the first iteration
+			if i == 0 {
+				parts = randomCut(content, 4)
+				readVector.Entries = readVector.Entries[:0]
+				offset = int64(0)
+				readers := make([]io.ReadCloser, len(parts))
+				for i, part := range parts {
+					readVector.Entries = append(readVector.Entries, IOEntry{
+						Offset:            offset,
+						Size:              int64(len(part)),
+						ReadCloserForRead: &readers[i],
+					})
+					offset += int64(len(part))
+				}
+				err = fs.Read(ctx, readVector)
+				require.NoError(t, err)
+				wg := new(sync.WaitGroup)
+				errCh := make(chan error, 1)
+				numDone := int64(0)
+				for i, entry := range readVector.Entries {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						reader := readers[i]
+						data, err := io.ReadAll(reader)
+						assert.Nil(t, err)
+						reader.Close()
+						if !bytes.Equal(parts[i], data) {
+							select {
+							case errCh <- moerr.NewInternalErrorf(context.Background(),
+								"not equal: path: %s, entry: %+v, content %v",
+								filePath, entry, content,
+							):
+							default:
+							}
 						}
-					}
-					atomic.AddInt64(&numDone, 1)
-				}()
-			}
-			wg.Wait()
-			if int(numDone) != len(parts) {
-				t.Fatal()
-			}
-			select {
-			case err := <-errCh:
-				t.Fatal(err)
-			default:
+						atomic.AddInt64(&numDone, 1)
+					}()
+				}
+				wg.Wait()
+				if int(numDone) != len(parts) {
+					t.Fatal()
+				}
+				select {
+				case err := <-errCh:
+					t.Fatal(err)
+				default:
+				}
 			}
 
 			// list

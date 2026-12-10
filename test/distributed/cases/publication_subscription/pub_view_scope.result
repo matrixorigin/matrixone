@@ -1,3 +1,4 @@
+drop snapshot if exists pub_view_scope_sub_namespace;
 drop account if exists vw01;
 drop account if exists vw02;
 drop account if exists vw03;
@@ -28,45 +29,222 @@ drop database if exists s_alluser;
 create database s_alluser from sys publication p_alluser;
 select * from s_alluser.v_alluser order by user_name;
 ➤ user_name[12,300,0]  𝄀
-dump  𝄀
-root
+test_account
 drop database s_alluser;
+create view v_private as select id from base where v = 10;
+set view_security_type = 'INVOKER';
+create view v_private_invoker as select id from base where v = 10;
+create view v_nested_invoker as select id from v_private_invoker;
+set view_security_type = 'DEFINER';
+drop publication if exists p_private;
+create publication p_private database view_pub_db table v_private account vw01;
+drop database if exists s_private;
+create database s_private from sys publication p_private;
+show tables from s_private;
+➤ Tables_in_s_private[12,5000,0]  𝄀
+v_private
+show columns from s_private.v_private;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦  
+create database view_pub_db;
+create table view_pub_db.base(id int primary key, v int);
+insert into view_pub_db.base values (99,10);
+select * from s_private.v_private;
+➤ id[4,32,0]  𝄀
+1
+select * from s_private.v_private for update;
+not supported: locking a private published View dependency
+select * from view_pub_db.base;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+99  ¦  10
+select a.id from s_private.v_private a, s_private.base b;
+SQL parser error: table "base" does not exist
+select * from s_private.base;
+SQL parser error: table "base" does not exist
+create role private_reader;
+create user private_reader_user identified by '111' default role private_reader;
+grant connect on account * to private_reader;
+grant select on view *.* to private_reader;
+grant select on table *.* to private_reader;
+alter publication p_private table v_private,v_private_invoker;
+prepare pvs_reader from 'select * from s_private.v_private';
+execute pvs_reader;
+➤ id[4,32,0]  𝄀
+1
+select * from s_private.v_private_invoker;
+internal error: do not have privilege to execute the statement
+alter publication p_private table v_private,v_nested_invoker,base;
+select * from s_private.v_nested_invoker;
+internal error: do not have privilege to execute the statement
+alter publication p_private table v_private,v_nested_invoker,v_private_invoker,base;
+select * from s_private.v_private_invoker;
+➤ id[4,32,0]  𝄀
+1
+select * from s_private.v_nested_invoker;
+➤ id[4,32,0]  𝄀
+1
+create snapshot pub_view_scope_sub_namespace for account vw01;
+select table_name, column_name from information_schema.columns {snapshot = 'pub_view_scope_sub_namespace'}
+where table_schema = 's_private' and table_name in ('base', 'v_nested_invoker') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  𝄀
+base  ¦  id  𝄀
+base  ¦  v  𝄀
+v_nested_invoker  ¦  id
+drop snapshot pub_view_scope_sub_namespace;
+drop snapshot if exists pub_view_scope_invoker_history;
+create snapshot pub_view_scope_invoker_history for account;
+set view_security_type = 'INVOKER';
+create view view_pub_db.local_history as select id from s_private.base {snapshot = 'pub_view_scope_invoker_history'};
+select * from view_pub_db.local_history order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+drop publication if exists p_private_alt;
+create publication p_private_alt database view_pub_db table v_private account vw01;
+drop database s_private;
+create database s_private from sys publication p_private_alt;
+select * from s_private.base {snapshot = 'pub_view_scope_invoker_history'} order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+select * from view_pub_db.local_history order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select * from s_private.v_private_invoker {snapshot = 'pub_view_scope_invoker_history'};
+➤ id[4,32,0]  𝄀
+1
+select * from s_private.v_nested_invoker {snapshot = 'pub_view_scope_invoker_history'};
+➤ id[4,32,0]  𝄀
+1
+alter publication p_private table v_private,v_nested_invoker,v_private_invoker;
+select * from view_pub_db.local_history order by id;
+SQL parser error: table "base" does not exist
+select * from s_private.v_private_invoker {snapshot = 'pub_view_scope_invoker_history'};
+internal error: do not have privilege to execute the statement
+alter publication p_private table v_private,v_nested_invoker,base;
+select * from s_private.v_nested_invoker {snapshot = 'pub_view_scope_invoker_history'};
+internal error: do not have privilege to execute the statement
+drop view view_pub_db.local_history;
+drop snapshot pub_view_scope_invoker_history;
+drop database s_private;
+create database s_private from sys publication p_private;
+drop publication p_private_alt;
+alter publication p_private table v_private,v_private_invoker;
+revoke select on view *.* from private_reader;
+execute pvs_reader;
+internal error: do not have privilege to execute the statement
+deallocate prepare pvs_reader;
+drop user private_reader_user;
+drop role private_reader;
+drop database view_pub_db;
+drop database s_private;
+drop publication p_private;
+drop view v_nested_invoker;
+drop view v_private_invoker;
+drop view v_private;
 drop publication if exists p_view;
-create publication p_view database view_pub_db table v_only account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'
-select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and database_name = 'view_pub_db' order by pub_name;
-➤ pub_name[12,64,0]  ¦  database_name[12,5000,0]  ¦  table_list[-1,16383,0]  𝄀
-p_alluser  ¦  view_pub_db  ¦  v_alluser
 create publication p_view database view_pub_db table base,v_only account vw01;
 select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and database_name = 'view_pub_db' order by pub_name;
 ➤ pub_name[12,64,0]  ¦  database_name[12,5000,0]  ¦  table_list[-1,16383,0]  𝄀
 p_alluser  ¦  view_pub_db  ¦  v_alluser  𝄀
 p_view  ¦  view_pub_db  ¦  base,v_only
+drop publication if exists p_view_filter;
+create publication p_view_filter database view_pub_db table t2,v_join account vw01;
 drop database if exists s_view;
 create database s_view from sys publication p_view;
 show create view s_view.v_only;
 ➤ View[12,6,0]  ¦  Create View[12,58,0]  ¦  character_set_client[12,7,0]  ¦  collation_connection[12,18,0]  𝄀
 v_only  ¦  create view v_only as select id,v from base where v >= 10;  ¦  utf8mb4  ¦  utf8mb4_general_ci
 select count(*), sum(v) from s_view.v_only;
-➤ count(*)[-5,64,0]  ¦  sum(v)[-5,64,0]  𝄀
+➤ count(*)[-5,64,0]  ¦  sum(v)[3,32,0]  𝄀
 2  ¦  30
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select * from base where id = 2"}}';
+select id, v from s_view.v_only order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  20
+create database s_view_filter from sys publication p_view_filter;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select base.id, base.v from base join s_view_filter.t2 x on x.a = base.id"}}';
+select id, v from s_view.v_only order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select base.id, base.v from base join s_view_filter.v_join x on x.a = base.id"}}';
+select id, v from s_view.v_only order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+drop database s_view_filter;
 select * from s_view.t1;
 SQL parser error: table "t1" does not exist
 drop database s_view;
+drop publication p_view_filter;
 drop publication if exists p_db_level;
 create publication p_db_level database view_pub_db account vw01;
 drop database if exists s_db_level;
 create database s_db_level from sys publication p_db_level;
 select count(*), sum(v) from s_db_level.v_only;
-➤ count(*)[-5,64,0]  ¦  sum(v)[-5,64,0]  𝄀
+➤ count(*)[-5,64,0]  ¦  sum(v)[3,32,0]  𝄀
 2  ¦  30
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select * from base where id = 2"}}';
+select id, v from s_db_level.v_only order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  20
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+show columns from s_db_level.v_nested;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+a  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦  
 drop database s_db_level;
-drop publication if exists p_nested_bad;
-create publication p_nested_bad database view_pub_db table t1,v_nested account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'v_join' required by view 'v_nested'
-drop publication if exists p_join_bad;
-create publication p_join_bad database view_pub_db table t1,v_join account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 't2' required by view 'v_join'
+drop publication if exists p_nested_only;
+create publication p_nested_only database view_pub_db table v_nested account vw01;
+drop database if exists s_nested_only;
+create database s_nested_only from sys publication p_nested_only;
+show tables from s_nested_only;
+➤ Tables_in_s_nested_only[12,5000,0]  𝄀
+v_nested
+select * from s_nested_only.v_nested;
+➤ a[4,32,0]  𝄀
+1
+show columns from s_nested_only.v_nested;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+a  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦  
+select table_name, column_name, lower(column_type) as column_type
+from information_schema.columns where table_schema = 's_nested_only'
+order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+v_nested  ¦  a  ¦  int
+create database pub_view_copy;
+create table pub_view_copy.nested_copy as select * from s_nested_only.v_nested;
+show columns from pub_view_copy.nested_copy;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+a  ¦  int  ¦  NO  ¦    ¦  null  ¦    ¦  
+select * from pub_view_copy.nested_copy;
+➤ a[4,32,0]  𝄀
+1
+create view pub_view_copy.direct_v as select a from s_nested_only.v_nested;
+select * from pub_view_copy.direct_v;
+➤ a[4,32,0]  𝄀
+1
+prepare pvs_create from 'create view pub_view_copy.prepared_v as select a from s_nested_only.v_nested';
+execute pvs_create;
+deallocate prepare pvs_create;
+select * from pub_view_copy.prepared_v;
+➤ a[4,32,0]  𝄀
+1
+prepare pvs_alter from 'alter view pub_view_copy.prepared_v as select a + 1 as a from s_nested_only.v_nested';
+execute pvs_alter;
+deallocate prepare pvs_alter;
+select * from pub_view_copy.prepared_v;
+➤ a[-5,12,0]  𝄀
+2
+drop database pub_view_copy;
+select * from s_nested_only.v_join;
+SQL parser error: table "v_join" does not exist
+drop database s_nested_only;
+drop publication p_nested_only;
 create database other_db_27767;
 use other_db_27767;
 create table src(a int);
@@ -82,13 +260,69 @@ internal error: table-level publication for database 'view_pub_db' cannot publis
 drop view v_account;
 create view v_sysuser as select user_name from mo_catalog.mo_user;
 drop publication if exists p_sysuser;
-create publication p_sysuser database view_pub_db table v_sysuser account vw01;
+create view v_catalog_tables as select reldatabase, relname from mo_catalog.mo_tables;
+create view v_catalog_schemas as select schema_name from information_schema.schemata;
+create cluster table mo_catalog.pvs_system_history (id int);
+insert into mo_catalog.pvs_system_history select 7, account_id from mo_catalog.mo_account where account_name = 'vw01';
+create view v_system_history as select id from mo_catalog.pvs_system_history;
+create publication p_sysuser database view_pub_db table v_sysuser,v_catalog_tables,v_catalog_schemas,v_system_history account vw01;
 drop database if exists s_sysuser;
 create database s_sysuser from sys publication p_sysuser;
 select * from s_sysuser.v_sysuser order by user_name;
 ➤ user_name[12,300,0]  𝄀
-dump  𝄀
-root
+test_account
+create database subscriber_catalog;
+create table subscriber_catalog.local_table (a int);
+select relname from s_sysuser.v_catalog_tables where reldatabase = 'subscriber_catalog';
+➤ relname[12,5000,0]  𝄀
+local_table
+select schema_name from s_sysuser.v_catalog_schemas where schema_name = 'subscriber_catalog';
+➤ schema_name[12,5000,0]  𝄀
+subscriber_catalog
+create database subscriber_catalog_hidden;
+select schema_name from s_sysuser.v_catalog_schemas
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+➤ schema_name[12,5000,0]  𝄀
+subscriber_catalog  𝄀
+subscriber_catalog_hidden
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"information_schema.schemata":"select * from information_schema.schemata where schema_name = ''subscriber_catalog''"}}';
+select schema_name from information_schema.schemata
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+➤ schema_name[12,5000,0]  𝄀
+subscriber_catalog
+select schema_name from s_sysuser.v_catalog_schemas
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+➤ schema_name[12,5000,0]  𝄀
+subscriber_catalog
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+show tables from s_sysuser;
+➤ Tables_in_s_sysuser[12,5000,0]  𝄀
+v_catalog_schemas  𝄀
+v_catalog_tables  𝄀
+v_system_history  𝄀
+v_sysuser
+drop database subscriber_catalog_hidden;
+drop database subscriber_catalog;
+create snapshot pub_view_scope_system_history for account;
+select id from s_sysuser.v_system_history {snapshot = 'pub_view_scope_system_history'};
+➤ id[4,32,0]  𝄀
+7
+drop table mo_catalog.pvs_system_history;
+select id from mo_catalog.pvs_system_history {snapshot = 'pub_view_scope_system_history'};
+➤ id[4,32,0]  𝄀
+7
+select id from s_sysuser.v_system_history {snapshot = 'pub_view_scope_system_history'};
+➤ id[4,32,0]  𝄀
+7
+select id from s_sysuser.v_system_history;
+invalid view 's_sysuser.v_system_history'
+select table_name, column_name from information_schema.columns
+where table_schema = 's_sysuser' and table_name in ('v_system_history', 'v_sysuser') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  𝄀
+v_sysuser  ¦  user_name
+drop snapshot pub_view_scope_system_history;
 drop database s_sysuser;
 create snapshot sp_pub_view_scope for account sys;
 create view v_snap as select a from t1 {snapshot = 'sp_pub_view_scope'};
@@ -152,11 +386,8 @@ select * from s_unusedcte.v_unusedcte;
 1
 drop database s_unusedcte;
 create view v_usedcte as with used as (select id from base) select count(*) as c from used;
-drop publication if exists p_usedcte_bad;
-create publication p_usedcte_bad database view_pub_db table v_usedcte account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_usedcte'
 drop publication if exists p_usedcte;
-create publication p_usedcte database view_pub_db table base,v_usedcte account vw01;
+create publication p_usedcte database view_pub_db table v_usedcte account vw01;
 drop database if exists s_usedcte;
 create database s_usedcte from sys publication p_usedcte;
 select * from s_usedcte.v_usedcte;
@@ -164,11 +395,8 @@ select * from s_usedcte.v_usedcte;
 2
 drop database s_usedcte;
 create view v_fwd as with a as (select id from base), base as (select 1 as id) select id from a;
-drop publication if exists p_fwd_bad;
-create publication p_fwd_bad database view_pub_db table v_fwd account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_fwd'
 drop publication if exists p_fwd;
-create publication p_fwd database view_pub_db table base,v_fwd account vw01;
+create publication p_fwd database view_pub_db table v_fwd account vw01;
 drop database if exists s_fwd;
 create database s_fwd from sys publication p_fwd;
 select * from s_fwd.v_fwd order by id;
@@ -186,11 +414,8 @@ select * from s_nestedcte.v_nestedcte;
 1
 drop database s_nestedcte;
 create view v_nestedcte2 as select * from (with used as (select id from base) select * from used) as d;
-drop publication if exists p_nestedcte2_bad;
-create publication p_nestedcte2_bad database view_pub_db table v_nestedcte2 account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_nestedcte2'
 drop publication if exists p_nestedcte2;
-create publication p_nestedcte2 database view_pub_db table base,v_nestedcte2 account vw01;
+create publication p_nestedcte2 database view_pub_db table v_nestedcte2 account vw01;
 drop database if exists s_nestedcte2;
 create database s_nestedcte2 from sys publication p_nestedcte2;
 select * from s_nestedcte2.v_nestedcte2 order by id;
@@ -201,9 +426,6 @@ drop database s_nestedcte2;
 create table src(id int);
 insert into src values (4);
 create view v_mask as with src as (select 9 as id) select * from (with a as (select id from src), src as (select 1 as id) select id from a) as d;
-drop publication if exists p_mask_bad;
-create publication p_mask_bad database view_pub_db table v_mask account vw01;
-internal error: table-level publication for database 'view_pub_db' must include table 'src' required by view 'v_mask'
 drop publication if exists p_mask;
 create publication p_mask database view_pub_db table src,v_mask account vw01;
 drop database if exists s_mask;
@@ -254,30 +476,41 @@ p_dualcte  ¦  view_pub_db  ¦  v_dualcte  𝄀
 p_dualtab2  ¦  view_pub_db  ¦  dualctl,v_dualtab2  𝄀
 p_dup  ¦  view_pub_db  ¦  base,v_only  𝄀
 p_full  ¦  view_pub_db  ¦  t1,t2,v_join,v_nested  𝄀
-p_fwd  ¦  view_pub_db  ¦  base,v_fwd  𝄀
+p_fwd  ¦  view_pub_db  ¦  v_fwd  𝄀
 p_mask  ¦  view_pub_db  ¦  src,v_mask  𝄀
 p_nestedcte  ¦  view_pub_db  ¦  v_nestedcte  𝄀
-p_nestedcte2  ¦  view_pub_db  ¦  base,v_nestedcte2  𝄀
-p_sysuser  ¦  view_pub_db  ¦  v_sysuser  𝄀
+p_nestedcte2  ¦  view_pub_db  ¦  v_nestedcte2  𝄀
+p_sysuser  ¦  view_pub_db  ¦  v_catalog_schemas,v_catalog_tables,v_system_history,v_sysuser  𝄀
 p_unusedcte  ¦  view_pub_db  ¦  v_unusedcte  𝄀
-p_usedcte  ¦  view_pub_db  ¦  base,v_usedcte  𝄀
+p_usedcte  ¦  view_pub_db  ¦  v_usedcte  𝄀
 p_view  ¦  view_pub_db  ¦  base,v_only
 drop publication p_dup;
 drop publication if exists p_narrow;
 create publication p_narrow database view_pub_db table t1,t2,v_join,v_nested account vw01;
 drop database if exists s_narrow;
 create database s_narrow from sys publication p_narrow;
-select count(*) as nested_count from s_narrow.v_nested;
-➤ nested_count[-5,64,0]  𝄀
+prepare pvs_base from 'select * from s_narrow.t2 order by a';
+prepare pvs_view from 'select * from s_narrow.v_nested';
+execute pvs_base;
+➤ a[4,32,0]  𝄀
+1  𝄀
+3
+execute pvs_view;
+➤ a[4,32,0]  𝄀
 1
 alter publication p_narrow table t1,v_nested;
-internal error: table-level publication for database 'view_pub_db' must include table 'v_join' required by view 'v_nested'
 select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'p_narrow' order by pub_name;
 ➤ pub_name[12,64,0]  ¦  database_name[12,5000,0]  ¦  table_list[-1,16383,0]  𝄀
-p_narrow  ¦  view_pub_db  ¦  t1,t2,v_join,v_nested
-select count(*) as nested_count from s_narrow.v_nested;
-➤ nested_count[-5,64,0]  𝄀
+p_narrow  ¦  view_pub_db  ¦  t1,v_nested
+execute pvs_base;
+SQL parser error: table "t2" does not exist
+execute pvs_view;
+➤ a[4,32,0]  𝄀
 1
+select * from s_narrow.t2;
+SQL parser error: table "t2" does not exist
+deallocate prepare pvs_base;
+deallocate prepare pvs_view;
 drop database s_narrow;
 create account vw02 admin_name = 'test_account' identified by '111';
 alter publication p_narrow account vw01,vw02;
@@ -307,7 +540,7 @@ p_view  ¦  other_view_db  ¦  base,v_only
 drop database if exists s_switch;
 create database s_switch from sys publication p_view;
 select count(*), sum(v) from s_switch.v_only;
-➤ count(*)[-5,64,0]  ¦  sum(v)[-5,64,0]  𝄀
+➤ count(*)[-5,64,0]  ¦  sum(v)[3,32,0]  𝄀
 1  ¦  30
 drop database s_switch;
 drop publication if exists p_all_good;
@@ -317,8 +550,7 @@ drop database if exists s_all_good;
 create database s_all_good from sys publication p_all_good;
 select * from s_all_good.v_sysuser order by user_name;
 ➤ user_name[12,300,0]  𝄀
-dump  𝄀
-root
+test_account
 drop database s_all_good;
 drop database if exists vw01_pub_db;
 create database vw01_pub_db;
@@ -383,9 +615,11 @@ use view_pub_db;
 create table healthy(id int);
 insert into healthy values (7);
 create table other(id int);
+insert into other values (42);
 create view v_late as select id from base;
+create view v_healthy as select id from healthy;
 drop publication if exists p_late;
-create publication p_late database view_pub_db table healthy,base,v_late account vw01,vw02,vw03;
+create publication p_late database view_pub_db table healthy,base,v_late,v_healthy account vw01,vw02,vw03;
 drop database if exists s_late;
 create database s_late from sys publication p_late;
 select * from s_late.healthy;
@@ -409,12 +643,45 @@ select * from s_late.healthy;
 ➤ id[4,32,0]  𝄀
 7
 select * from s_late.v_late order by id;
-SQL parser error: table "other" does not exist
+➤ id[4,32,0]  𝄀
+42
+show columns from s_late.v_late;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦  
+alter view v_late as select a as id from other_db_27767.src;
+select * from s_late.v_late order by id;
+invalid view 's_late.v_late'
+show columns from s_late.v_late;
+invalid view 's_late.v_late'
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  𝄀
+v_healthy  ¦  id
+alter view v_late as select id from view_pub_db.other;
+select * from s_late.v_late order by id;
+invalid view 's_late.v_late'
+show columns from s_late.v_late;
+invalid view 's_late.v_late'
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  𝄀
+v_healthy  ¦  id
+alter view v_late as select mo_table_rows('view_pub_db', 'base') as id;
+select * from s_late.v_late order by id;
+invalid view 's_late.v_late'
+show columns from s_late.v_late;
+invalid view 's_late.v_late'
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+➤ table_name[12,256,0]  ¦  column_name[12,256,0]  𝄀
+v_healthy  ¦  id
+alter view v_late as select id from other;
+alter table other rename column id to removed_id;
 drop database if exists s_late3;
 create database s_late3 from sys publication p_late;
-internal error: table-level publication for database 'view_pub_db' must include table 'other' required by view 'v_late'
+internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_late': its stored definition no longer binds the published relations: invalid input: column id does not exist
 alter publication p_late account all;
-internal error: table-level publication for database 'view_pub_db' must include table 'other' required by view 'v_late'
+internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_late': its stored definition no longer binds the published relations: invalid input: column id does not exist
 select pub_name, account_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'p_late' order by pub_name;
 ➤ pub_name[12,64,0]  ¦  account_list[-1,16383,0]  𝄀
 p_late  ¦  vw01,vw02,vw03
@@ -576,17 +843,17 @@ create table ftab2(id int primary key);
 insert into ftab2 values (2);
 create view v_fiw as select id as i from ftab2 where enable_fault_injection();
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication if exists p_fi_ok;
 create publication p_fi_ok database view_pub_db table ftab,v_fi account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication if exists p_fi_w;
 create publication p_fi_w database view_pub_db table ftab2,v_fiw account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 create table bkt(a int primary key);
 create view v_zbrk as select a from bkt;
@@ -595,7 +862,7 @@ drop publication if exists p_fi_bad;
 create publication p_fi_bad database view_pub_db table ftab2,ftab,v_fi,v_fiw,bkt,v_zbrk account vw01;
 internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_zbrk': its stored definition no longer binds the published relations: invalid input: column a does not exist
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 select pub_name from mo_catalog.mo_pubs where pub_name = 'p_fi_bad' order by pub_name;
 ➤ pub_name[12,64,0]
@@ -605,7 +872,7 @@ create view v_eager as select id as i from etab order by id limit 1 + 1;
 drop publication if exists p_eager_lim;
 create publication p_eager_lim database view_pub_db table etab,v_eager account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop database if exists s_fi_ok;
 create database s_fi_ok from sys publication p_fi_ok;
@@ -624,7 +891,7 @@ drop publication p_fi_ok;
 drop publication p_fi_w;
 drop publication p_eager_lim;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop view v_zbrk;
 drop table bkt;
@@ -640,16 +907,16 @@ insert into ctab values (1, 1.50, 2.5);
 create view v_ccast as select id as i from ctab where d = cast('1.50' as char);
 create view v_fdc as select id as i from ctab where d = cast(enable_fault_injection() as char) and id >= 1;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 create view v_ffl as select id as i from ctab where f > cast(enable_fault_injection() as double);
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication if exists p_cast_ok;
 create publication p_cast_ok database view_pub_db table ctab,v_ccast,v_fdc,v_ffl account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 create table bktc(a int primary key);
 create view v_zbrkc as select a from bktc;
@@ -658,7 +925,7 @@ drop publication if exists p_cast_bad;
 create publication p_cast_bad database view_pub_db table bktc,ctab,v_ccast,v_fdc,v_ffl,v_zbrkc account vw01;
 internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_zbrkc': its stored definition no longer binds the published relations: invalid input: column a does not exist
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 select pub_name from mo_catalog.mo_pubs where pub_name = 'p_cast_bad' order by pub_name;
 ➤ pub_name[12,64,0]
@@ -669,7 +936,7 @@ select i from s_cast.v_ccast order by i;
 1
 drop database s_cast;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication p_cast_ok;
 drop view v_zbrkc;
@@ -679,7 +946,7 @@ drop view v_fdc;
 drop view v_ffl;
 drop table ctab;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop database if exists tcdb_27767;
 create database tcdb_27767;
@@ -725,7 +992,7 @@ insert into ltab values (1, 'abcdefgh');
 create view v_lens as select left(n, 1 + 1) as s2 from ltab;
 create view v_lenl as select left('abc', cast(enable_fault_injection() as signed)) as s;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 create table bktl(a int primary key);
 create view v_zbrkl as select a from bktl;
@@ -733,13 +1000,13 @@ alter table bktl rename column a to z;
 drop publication if exists p_len_ok;
 create publication p_len_ok database view_pub_db table ltab,v_lens,v_lenl account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication if exists p_len_bad;
 create publication p_len_bad database view_pub_db table bktl,ltab,v_lenl,v_lens,v_zbrkl account vw01;
 internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_zbrkl': its stored definition no longer binds the published relations: invalid input: column a does not exist
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 select pub_name from mo_catalog.mo_pubs where pub_name = 'p_len_bad' order by pub_name;
 ➤ pub_name[12,64,0]
@@ -750,7 +1017,7 @@ select s2 from s_len.v_lens;
 ab
 drop database s_len;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication p_len_ok;
 drop view v_zbrkl;
@@ -759,7 +1026,7 @@ drop view v_lenl;
 drop view v_lens;
 drop table ltab;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop database if exists qdb_27767;
 create database qdb_27767;
@@ -772,8 +1039,8 @@ create publication p_qt_ok database qdb_27767 table ` t` account vw02;
 alter publication p_q_ok account vw02,vw03;
 select pub_name, account_list from mo_catalog.mo_pubs where pub_name in ('p_q_ok','p_qt_ok') order by pub_name;
 ➤ pub_name[12,64,0]  ¦  account_list[-1,16383,0]  𝄀
-p_q_ok  ¦  vw02,vw03  𝄀
-p_qt_ok  ¦  vw02
+p_qt_ok  ¦  vw02  𝄀
+p_q_ok  ¦  vw02,vw03
 drop database if exists s_q_ok;
 drop database if exists s_qt_ok;
 create database s_q_ok from vw01 publication p_q_ok;
@@ -802,10 +1069,10 @@ insert into base_cor values (1,10),(2,20);
 create view v_corc as select o.id, (with x as (select count(*) as c from base_cor i where i.id = o.id) select c + 1 - 1 from x) as n2 from base_cor o;
 create view v_corl as select o.id, (with x as (select count(*) as c from base_cor i where i.id = o.id) select c + cast(enable_fault_injection() as signed) from x) as n from base_cor o;
 select disable_fault_injection();
-➤ disable_fault_injection()[-7,1,0]  𝄀
+➤ disable_fault_injection()[-6,8,0]  𝄀
 1
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 create table bkt_cor(a int primary key);
 create view v_zcor as select a from bkt_cor;
@@ -813,13 +1080,13 @@ alter table bkt_cor rename column a to z;
 drop publication if exists p_cor_ok;
 create publication p_cor_ok database view_pub_db table base_cor,v_corc,v_corl account vw01;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication if exists p_cor_bad;
 create publication p_cor_bad database view_pub_db table bkt_cor,base_cor,v_corc,v_corl,v_zcor account vw01;
 internal error: table-level publication for database 'view_pub_db' cannot publish view 'v_zcor': its stored definition no longer binds the published relations: invalid input: column a does not exist
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 select pub_name from mo_catalog.mo_pubs where pub_name = 'p_cor_bad' order by pub_name;
 ➤ pub_name[12,64,0]
@@ -831,7 +1098,7 @@ select id, n2 from s_cor.v_corc order by id;
 2  ¦  1
 drop database s_cor;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop publication p_cor_ok;
 drop view v_zcor;
@@ -840,7 +1107,7 @@ drop view v_corl;
 drop view v_corc;
 drop table base_cor;
 select fault_inject('all.','status_fault_point','') like '%Fault injection is disabled%' as disabled;
-➤ disabled[-7,1,0]  𝄀
+➤ disabled[-6,8,0]  𝄀
 1
 drop database if exists sdb_27767;
 create database sdb_27767;
@@ -1311,7 +1578,7 @@ create account vw04 admin_name = 'test_account' identified by '111';
 create account vw05 admin_name = 'test_account' identified by '111';
 set global lower_case_table_names = 0;
 select @@lower_case_table_names;
-➤ @@lower_case_table_names[-1,16383,0]  𝄀
+➤ @@lower_case_table_names[-5,64,0]  𝄀
 0
 drop database if exists cdb21b;
 create database cdb21b;
@@ -1334,13 +1601,13 @@ select id, x from cdb21b.v_Base order by id;
 2  ¦  20
 create publication p_case_ok database cdb21b table Base,v_Base account vw05;
 create publication p_case_wrong database cdb21b table base,v_Base account vw05;
-internal error: table-level publication for database 'cdb21b' must include table 'Base' required by view 'v_Base'
 select pub_name, table_list from mo_catalog.mo_pubs where pub_name like 'p_case%' order by pub_name;
 ➤ pub_name[12,64,0]  ¦  table_list[-1,16383,0]  𝄀
-p_case_ok  ¦  Base,v_Base
+p_case_ok  ¦  Base,v_Base  𝄀
+p_case_wrong  ¦  base,v_Base
 set global lower_case_table_names = 0;
 select @@lower_case_table_names;
-➤ @@lower_case_table_names[-1,16383,0]  𝄀
+➤ @@lower_case_table_names[-5,64,0]  𝄀
 0
 drop database if exists s_case_ok;
 create database s_case_ok from vw04 publication p_case_ok;
@@ -1348,15 +1615,23 @@ select id, x from s_case_ok.v_Base order by id;
 ➤ id[4,32,0]  ¦  x[4,32,0]  𝄀
 1  ¦  10  𝄀
 2  ¦  20
-drop database if exists s_case_ok;
+drop database s_case_ok;
+create database s_case_ok from vw04 publication p_case_wrong;
+select id, x from s_case_ok.v_Base order by id;
+➤ id[4,32,0]  ¦  x[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+select id, x from s_case_ok.base order by id;
+➤ id[4,32,0]  ¦  x[4,32,0]  𝄀
+9  ¦  90
+drop database s_case_ok;
 set global lower_case_table_names = 1;
 set global lower_case_table_names = 1;
 select @@lower_case_table_names;
-➤ @@lower_case_table_names[-1,16383,0]  𝄀
+➤ @@lower_case_table_names[-5,64,0]  𝄀
 1
 drop publication p_case_ok;
 drop publication p_case_wrong;
-internal error: publication 'p_case_wrong' does not exist
 drop database cdb21b;
 drop database if exists tp_shadow;
 create database tp_shadow;
@@ -1411,6 +1686,7 @@ drop publication p_rebind;
 drop publication p_alive;
 drop publication p_late;
 drop view v_late;
+drop view v_healthy;
 drop view v_rebind;
 drop view v_alive;
 drop view v_alluser;

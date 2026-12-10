@@ -85,6 +85,7 @@ func (group *Group) ProducesGroupingSets() bool {
 }
 
 func (group *Group) Prepare(proc *process.Process) (err error) {
+	group.releaseMembership()
 	group.diagnosticsLogged = false
 	group.ctr.state = vm.Build
 	if group.ctr.mp != nil {
@@ -92,7 +93,15 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	}
 	group.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
-	group.ctr.aggExprs = group.Aggs
+	// The ordered ROLLUP executor writes each aggregate's result into its
+	// output column itself, so it runs the query's aggregates as they are. It
+	// has no merge stage that would need the same list.
+	group.ctr.aggPlan = aggexec.GroupAggregates{Run: group.Aggs}
+	if !group.SortRollup {
+		group.ctr.aggPlan = aggexec.PlanGroupAggregates(group.Aggs, colexec.RepeatableExpression)
+	}
+	group.ctr.aggExprs = group.ctr.aggPlan.Run
+	group.prepareMembership()
 	group.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	group.ctr.warningRetentionSet = true
 	group.ctr.groupConcatWarnings.SetWarningBudget(
@@ -250,15 +259,18 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	}
 
 	needMakeAggArg := true
-	if len(group.ctr.aggArgEvaluate) == len(group.Aggs) {
+	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
 		needMakeAggArg = false
 		for i := range group.ctr.aggArgEvaluate {
-			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.Aggs[i].GetArgExpressions()) {
+			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
 				needMakeAggArg = true
 				break
 			} else {
 				group.ctr.aggArgEvaluate[i].ResetForNextQuery()
 			}
+		}
+		if !needMakeAggArg {
+			group.ctr.aggArgShared.ResetForNextQuery()
 		}
 	}
 
@@ -266,8 +278,21 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
 		}
-		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.Aggs))
-		for _, ag := range group.Aggs {
+		group.ctr.aggArgShared = nil
+		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.ctr.aggExprs))
+		// roots and slots are the arguments evaluated here, and their
+		// executors: an aggregate that uses another's evaluation has none.
+		var roots []*plan.Expr
+		var slots []*colexec.ExpressionExecutor
+		for i, ag := range group.ctr.aggExprs {
+			if group.ctr.aggPlan.ArgumentSource(i) != i {
+				// Only the vectors, which the evaluation copies from the
+				// aggregate whose evaluation of the arguments this one uses.
+				group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, colexec.ExprEvalVector{
+					Vec: make([]*vector.Vector, len(ag.GetArgExpressions())),
+				})
+				continue
+			}
 			e, err := colexec.MakeEvalVectorWithAllocation(
 				proc,
 				ag.GetArgExpressions(),
@@ -276,19 +301,26 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 			if err != nil {
 				return err
 			}
-			for i, arg := range ag.GetArgExpressions() {
-				// Most aggregate arguments need no specialization discovery.
-				if f := arg.GetF(); f != nil && f.Func != nil && (f.Func.ObjName == "+" || f.Func.ObjName == "-" || f.Func.ObjName == "*") && types.T(arg.Typ.Id).IsDecimal() {
-					e.Executor[i] = colexec.FuseDecimalAggregateArgument(arg, e.Executor[i])
-				}
-			}
 			group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, e)
+			roots = append(roots, ag.GetArgExpressions()...)
+		}
+		for i := range group.ctr.aggArgEvaluate {
+			for j := range group.ctr.aggArgEvaluate[i].Executor {
+				slots = append(slots, &group.ctr.aggArgEvaluate[i].Executor[j])
+			}
+		}
+		// Every argument is evaluated on every input batch, without a
+		// selection: what they have in common is evaluated once per batch.
+		group.ctr.aggArgShared = colexec.ShareCommonSubexpressions(roots, slots)
+		group.ctr.aggArgShared.Specialize(colexec.FuseDecimalAggregateArgument)
+		for i, root := range roots {
+			*slots[i] = colexec.FuseDecimalAggregateArgument(root, *slots[i])
 		}
 	}
 
 	// have not generated aggList agg exec yet, lets do it.
-	if len(group.Aggs) > 0 {
-		if len(group.ctr.aggList) == len(group.Aggs) {
+	if len(group.ctr.aggExprs) > 0 {
+		if len(group.ctr.aggList) == len(group.ctr.aggExprs) {
 			for _, ag := range group.ctr.aggList {
 				ag.Free()
 				if group.ctr.mtyp == H0 {
@@ -298,7 +330,7 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				}
 			}
 		} else {
-			group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+			group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 			if err != nil {
 				return err
 			}
@@ -413,8 +445,8 @@ func (group *Group) Call(
 				continue
 			}
 
-			if len(group.ctr.aggList) != len(group.Aggs) {
-				group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+			if len(group.ctr.aggList) != len(group.ctr.aggExprs) {
+				group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 				if err != nil {
 					return vm.CancelResult, err
 				}
@@ -422,7 +454,14 @@ func (group *Group) Call(
 
 			// build one batch.
 			var needSpill bool
-			needSpill, err = group.buildOneBatch(proc, r.Batch)
+			input := r.Batch
+			if group.membership != nil {
+				input = group.filterMembership(input)
+				if input == nil {
+					continue
+				}
+			}
+			needSpill, err = group.buildOneBatch(proc, input)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -473,7 +512,7 @@ func (group *Group) Call(
 					return vm.CancelResult, err
 				}
 			}
-			if _, err = group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.Aggs); err != nil {
+			if _, err = group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.ctr.aggExprs); err != nil {
 				return vm.CancelResult, err
 			}
 		}
@@ -525,8 +564,8 @@ func (group *Group) ensureRuntimeEmptyGroupingSet() error {
 	if err != nil {
 		return err
 	}
-	if len(group.ctr.aggList) != len(group.Aggs) {
-		group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+	if len(group.ctr.aggList) != len(group.ctr.aggExprs) {
+		group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 		if err != nil {
 			group.ctr.cleanGroupBatch(output)
 			return err
@@ -597,10 +636,10 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						return false, retryErr
 					}
 				}
+				counts := group.rowCounts(groups, 1)
 				for i, agg := range group.ctr.aggList {
 					aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-					if err = agg.BatchFill(
-						offset, groups, group.ctr.aggArgEvaluate[i].Vec); err != nil {
+					if err = group.batchFillAgg(i, offset, groups, counts); err != nil {
 						return false, err
 					}
 				}
@@ -755,12 +794,15 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 								return false, err
 							}
 						}
+						counts := group.rowCounts(aggregateGroups, int(group.ctr.hr.Hash.GroupCount()))
 						for j, agg := range group.ctr.aggList {
 							aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-							if err = agg.BatchFill(
-								i, aggregateGroups, group.ctr.aggArgEvaluate[j].Vec); err != nil {
+							if err = group.batchFillAgg(j, i, aggregateGroups, counts); err != nil {
 								return false, err
 							}
+						}
+						if group.membership != nil {
+							group.observeMembership(i, aggregateGroups)
 						}
 						if preview.existingOnly {
 							compactHitRows += int64(n)
@@ -899,11 +941,13 @@ func dynamicGroupingAggregateGroups(
 	return scratch[:len(groups)], nil
 }
 
+// evaluateBuildInput evaluates bat for buildOneBatch, which fills
+// aggregates with batchFillAgg.
 func (group *Group) evaluateBuildInput(
 	proc *process.Process,
 	bat *batch.Batch,
 ) error {
-	return group.evaluateGroupByAndAggArgs(proc, bat)
+	return group.evaluateGroupByAndAggArgs(proc, bat, true)
 }
 
 func (group *Group) retryBuildBatchAfterCapacity(
@@ -935,7 +979,7 @@ func (group *Group) retryBuildBatchAfterCapacity(
 	}
 	group.OpAnalyzer.Spill(bytes)
 	group.OpAnalyzer.SpillRows(rows)
-	group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+	group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 	if err != nil {
 		return false, err
 	}
@@ -1278,14 +1322,14 @@ func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error)
 	}
 
 	if group.NeedEval {
-		return group.ctr.outputOneBatchFinal(proc, group.OpAnalyzer, group.Aggs)
+		return group.ctr.outputOneBatchFinal(proc, group.OpAnalyzer, group.ctr.aggExprs)
 	} else {
 		// Retire the previous batch only after it has returned to the caller.
 		// Generic reload can drain more exact keys, so finish its queue before
 		// consuming exact-key leaves. Those leaves remain deferred until EOF.
 		if group.ctr.currBatchIdx >= len(group.ctr.groupByBatches) {
 			if len(group.ctr.spillBkts) != 0 {
-				if _, err := group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.Aggs); err != nil {
+				if _, err := group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.ctr.aggExprs); err != nil {
 					return vm.CancelResult, err
 				}
 			} else if group.ctr.inputDone && group.ctr.distinctSpill != nil {

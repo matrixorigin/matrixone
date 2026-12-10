@@ -975,7 +975,7 @@ func functionalExprReferencesCharColumn(expr *Expr, cols []*ColDef, visiting map
 			return true
 		}
 		col := cols[pos]
-		if col == nil || col.Typ.Id == int32(types.T_char) {
+		if col == nil || makeTypeByPlan2Type(col.Typ).DeclaredType().Oid == types.T_char {
 			return true
 		}
 		if col.GeneratedCol != nil {

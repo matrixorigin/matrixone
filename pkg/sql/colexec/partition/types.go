@@ -33,9 +33,13 @@ const (
 )
 
 type Partition struct {
-	ctr  container
-	top  *topNContainer
-	hash *hashContainer
+	ctr     container
+	top     *topNContainer
+	hash    *hashContainer
+	partial *batchRankState
+
+	// BatchRank is local-only. Non-nil on branch prefilters only, never on the exact final reducer.
+	BatchRank *BatchRankSpec
 
 	OrderBySpecs []*plan.OrderBySpec
 	Limit        *plan.Expr
@@ -111,6 +115,11 @@ type container struct {
 }
 
 func (partition *Partition) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	if partition.partial != nil {
+		partition.partial.release(proc)
+		partition.partial = nil
+		return
+	}
 	if partition.top != nil {
 		partition.top.reset(proc)
 		return
@@ -131,6 +140,11 @@ func (partition *Partition) Reset(proc *process.Process, pipelineFailed bool, er
 }
 
 func (partition *Partition) Free(proc *process.Process, pipelineFailed bool, err error) {
+	if partition.partial != nil {
+		partition.partial.release(proc)
+		partition.partial = nil
+		return
+	}
 	if partition.top != nil {
 		partition.top.free(proc)
 		partition.top = nil

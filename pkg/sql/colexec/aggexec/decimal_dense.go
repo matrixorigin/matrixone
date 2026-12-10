@@ -70,6 +70,9 @@ func (exec *sumAvgDecExec[A, S]) batchFillDense(offset int, groups []uint64, vec
 		return nil
 	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
+	if done, err := exec.batchFillNarrow(offset, groups, vec); done {
+		return err
+	}
 	if done, err := exec.batchFillDense192(offset, groups, vec, vals); done {
 		return err
 	}
@@ -127,6 +130,73 @@ func (exec *sumAvgDecExec[A, S]) batchFillDense(offset int, groups []uint64, vec
 				return err
 			}
 			cnts[g] += counts[g]
+		}
+	}
+	return nil
+}
+
+// batchFillNarrow is batchFillDense for decimal arguments whose values and
+// per-group sums over the call fit int64, whatever their declared type: it
+// sums them in a narrowDense and adds each group's total to the state once,
+// with the same checked add the general loop uses for its local sums. It
+// returns false, before changing any state, when the call does not qualify
+// or a value or sum does not fit; the caller then takes its general path.
+func (exec *sumAvgDecExec[A, S]) batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	return exec.batchFillNarrowCounted(offset, groups, vec, nil)
+}
+
+// batchFillNarrowCounted is batchFillNarrow taking each group's row count
+// from counts, when it is not nil, for a Decimal64 argument.
+func (exec *sumAvgDecExec[A, S]) batchFillNarrowCounted(offset int, groups []uint64, vec *vector.Vector, counts *[RowCountSlots]int64) (bool, error) {
+	if !narrowDenseApplies(exec.state, vec.HasNull()) {
+		return false, nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[A](vec)
+	constMask := -min(1, len(vals)-1)
+	var d narrowDense
+	var fits bool
+	// Integer arguments keep their own executors' paths.
+	switch args := any(vals).(type) {
+	case []types.Decimal64:
+		fits = d.fillDecimal64(groups, args, offset, constMask, counts)
+	case []types.Decimal128:
+		fits = d.addDecimal128(groups, args, offset, constMask)
+	case []types.Decimal256:
+		fits = d.addDecimal256(groups, args, offset, constMask)
+	}
+	if !fits {
+		return false, nil
+	}
+	return true, exec.foldNarrow(&d)
+}
+
+// foldNarrow adds each group's total in d to its state, with the same
+// checked add the general loop uses for its local sums.
+func (exec *sumAvgDecExec[A, S]) foldNarrow(d *narrowDense) error {
+	sumVec := exec.state[0].vecs[0]
+	sums := chunkArr[S](sumVec)
+	var cnts []int64
+	if !exec.isSum {
+		cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
+	}
+	for g := 1; g <= int(exec.state[0].length); g++ {
+		lo, hi, count := d.total(g)
+		if count == 0 {
+			continue
+		}
+		y := uint64(g - 1)
+		total := decimalStateFromArg[types.Decimal128, S](types.Decimal128{B0_63: lo, B64_127: hi}, 0)
+		if exec.isSum && sumVec.IsNull(y) {
+			sumVec.UnsetNull(y)
+			sums[y] = total
+			continue
+		}
+		var err error
+		if sums[y], err = decimalStateAdd(sums[y], total); err != nil {
+			return err
+		}
+		if cnts != nil {
+			cnts[y] += count
 		}
 	}
 	return nil

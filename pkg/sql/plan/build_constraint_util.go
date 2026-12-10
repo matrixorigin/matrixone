@@ -1041,17 +1041,8 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 		return nil
 	}
 	if col.Default != nil && !col.Default.NullAbility {
-		return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+		return moerr.NewBadNullError(ctx, col.Name)
 	}
-
-	// if col.NotNull {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
-
-	// if (col.Primary && !col.Typ.AutoIncr) ||
-	// 	(col.Default != nil && !col.Default.NullAbility) {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
 
 	return nil
 }
@@ -1070,13 +1061,15 @@ func useAssignmentStrictCast(targetType Type) bool {
 	case int32(types.T_blob), int32(types.T_text):
 		return true
 	default:
-		return false
+		// a RuneX stands for a CHAR / VARCHAR
+		return types.T(targetType.Id).IsRune()
 	}
 }
 
 func useSqlModeStringAssignmentCast(targetType Type) bool {
 	return targetType.Id == int32(types.T_char) ||
 		targetType.Id == int32(types.T_varchar) ||
+		types.T(targetType.Id).IsRune() ||
 		targetType.Id == int32(types.T_binary) ||
 		targetType.Id == int32(types.T_varbinary) ||
 		targetType.Id == int32(types.T_blob) ||
@@ -1194,6 +1187,12 @@ func forceUnsignedDecimalAdmissionExpr(
 	admissionFuncName string,
 	columnName string,
 ) (*Expr, error) {
+	// the admission parses a RuneX source as the CHAR / VARCHAR it stands for
+	promoted, err := promoteRuneArguments(ctx, admissionFuncName, []*Expr{expr})
+	if err != nil {
+		return nil, err
+	}
+	expr = promoted[0]
 	t1 := makeTypeByPlan2Expr(expr)
 	t2 := makeTypeByPlan2Type(targetType)
 	nameType := types.T_varchar.ToType()
@@ -1923,7 +1922,7 @@ func (builder *QueryBuilder) isProjectedNullValueAtNode(
 
 // materializeTransparentMySQLSpecialValue carries storage identity only through
 // row-preserving projections. Prove the relational path before changing any
-// projection: following tags alone can jump below an untagged DISTINCT or LIMIT.
+// projection: following tags alone can jump below an untagged DISTINCT.
 func (builder *QueryBuilder) materializeTransparentMySQLSpecialValue(expr *Expr) (*Expr, bool) {
 	if !builder.proveTransparentMySQLSpecialValue(expr, make(map[[2]int32]bool)) {
 		return nil, false
@@ -1951,18 +1950,53 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 	if visiting[key] || node.NodeType != plan.Node_PROJECT || col.ColPos < 0 || int(col.ColPos) >= len(node.ProjectList) {
 		return false
 	}
+	var owner *BindContext
 	if int(nodeID) < len(builder.ctxByNode) {
-		owner := builder.ctxByNode[nodeID]
-		if owner != nil && (owner.isDistinct || len(owner.groups) != 0 || len(owner.aggregates) != 0) {
+		owner = builder.ctxByNode[nodeID]
+	}
+	if owner != nil && owner.isDistinct {
+		return false
+	}
+	if owner != nil && len(owner.groups) != 0 {
+		if !builder.mysqlSpecialGroupInput(nodeID, owner.groupTag, make(map[int32]bool)) {
 			return false
 		}
-	}
-	if !builder.mysqlSpecialRowPreservingInput(nodeID, make(map[int32]bool)) {
-		return false
+		raw := owner.mysqlSpecialGroupStorageSlotFor(node.ProjectList[col.ColPos])
+		// ENUM groups use the ordinal-aware equality key. A SET display group
+		// can combine different bitmaps, so its storage slot is not an exact
+		// cross-block representation of that group.
+		if raw != nil {
+			return isEnumPlanType(&raw.Typ)
+		}
+	} else {
+		if owner != nil && len(owner.aggregates) != 0 {
+			return false
+		}
+		if !builder.mysqlSpecialRowPreservingInput(nodeID, make(map[int32]bool)) {
+			return false
+		}
 	}
 	visiting[key] = true
 	defer delete(visiting, key)
 	return builder.proveTransparentMySQLSpecialValue(node.ProjectList[col.ColPos], visiting)
+}
+
+// mysqlSpecialGroupInput proves that a projected group slot still comes from
+// its owning aggregate, with only row-preserving operators above it.
+func (builder *QueryBuilder) mysqlSpecialGroupInput(nodeID, groupTag int32, visiting map[int32]bool) bool {
+	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || visiting[nodeID] {
+		return false
+	}
+	node := builder.qry.Nodes[nodeID]
+	if node.NodeType == plan.Node_AGG {
+		return len(node.BindingTags) > 0 && node.BindingTags[0] == groupTag
+	}
+	if (node.NodeType != plan.Node_PROJECT && node.NodeType != plan.Node_FILTER && node.NodeType != plan.Node_SORT) || len(node.Children) != 1 {
+		return false
+	}
+	visiting[nodeID] = true
+	defer delete(visiting, nodeID)
+	return builder.mysqlSpecialGroupInput(node.Children[0], groupTag, visiting)
 }
 
 func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiting map[int32]bool) bool {
@@ -1970,9 +2004,6 @@ func (builder *QueryBuilder) mysqlSpecialRowPreservingInput(nodeID int32, visiti
 		return false
 	}
 	node := builder.qry.Nodes[nodeID]
-	if node.Limit != nil || node.Offset != nil {
-		return false
-	}
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN, plan.Node_VALUE_SCAN:
 		return true
@@ -2001,7 +2032,15 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	if pos, ok := builder.setBitmapByDisplayNode[key]; ok {
 		return GetColExpr(node.ProjectList[pos].Typ, col.RelPos, pos)
 	}
-	raw := builder.materializeTransparentMySQLSpecialValueImpl(node.ProjectList[col.ColPos])
+	var raw *Expr
+	if int(nodeID) < len(builder.ctxByNode) {
+		if owner := builder.ctxByNode[nodeID]; owner != nil {
+			raw = owner.mysqlSpecialGroupStorageSlotFor(node.ProjectList[col.ColPos])
+		}
+	}
+	if raw == nil {
+		raw = builder.materializeTransparentMySQLSpecialValueImpl(node.ProjectList[col.ColPos])
+	}
 	pos := int32(len(node.ProjectList))
 	node.ProjectList = append(node.ProjectList, raw)
 	builder.setBitmapByDisplayNode[key] = pos
@@ -2313,6 +2352,17 @@ func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal
 	if colType.Oid.IsInteger() && (colType.IsMediumInt() ||
 		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
 		return bindIntegerAssignmentLiteral(proc, numVal, colType, isIgnore)
+	}
+	if colType.Oid.IsRune() {
+		// The literal is written as the CHAR / VARCHAR the RuneX stands for,
+		// then packed by the assignment cast.
+		str := colType.RuneStringType()
+		canInsert, num, err := util.SetInsertValueString(proc, numVal, &str)
+		if err != nil || !canInsert {
+			return nil, err
+		}
+		expr := MakePlan2StringConstExprWithType(string(num))
+		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	}
 	// typeswitch:partial only float32/64 and vecf32/vecf64 have this literal
 	// fast path; low-precision floats and other vectors use generic binding.

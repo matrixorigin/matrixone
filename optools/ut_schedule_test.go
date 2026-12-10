@@ -1553,7 +1553,7 @@ cmp "$CASE_DIR/ready.out" "$CASE_DIR/recovered.out" || exit 93
 python3 -B ./optools/summarize_ut_slow_cases.py "$CASE_DIR/ready.out" \
     --active-out "$CASE_DIR/lifecycle" || exit 94
 grep -q 'unresolved UT case .*test=TestOne' "$CASE_DIR/lifecycle" || exit 95
-[[ $(wc -l < "$CASE_DIR/lifecycle") == 1 ]] || exit 96
+[[ $(awk 'NF { count++ } END { print count + 0 }' "$CASE_DIR/lifecycle") == 1 ]] || exit 96
 `
 	mock := `#!/bin/bash
 case "$1" in

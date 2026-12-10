@@ -39,14 +39,14 @@ func TestAlterCopyInitSQL(t *testing.T) {
 	// startTs, so the first normal iteration would CollectChanges from ts=0 and replay every
 	// copied row into the tail on top of the freshly built base.
 	require.True(t, startFromNow, "false would arm the tail from ts=0 -> full-table replay on top of the base")
-	require.Equal(t, "ALTER TABLE `db1`.`t` ALTER REINDEX `ix` ivfpq FORCE_SYNC", initSQL)
+	require.Equal(t, "ALTER TABLE `db1`.`t` ALTER REINDEX `ix` ivfpq FORCE_SYNC", renderedInitSQL(t, initSQL))
 
 	// Contrast: RestoreInitSQL rebuilds too, but from the block-cloned rows. It builds the
 	// same statement and must escape identifiers the same way -- a restore whose InitSQL is
 	// malformed can never execute, so the restored index stays base-less forever.
 	_, restoreSQL, err := (Hooks{}).RestoreInitSQL(ctx, ivfpqIndexDefs())
 	require.NoError(t, err)
-	require.Equal(t, "ALTER TABLE `db1`.`t` ALTER REINDEX `ix` ivfpq FORCE_SYNC", restoreSQL)
+	require.Equal(t, "ALTER TABLE `db1`.`t` ALTER REINDEX `ix` ivfpq FORCE_SYNC", renderedInitSQL(t, restoreSQL))
 
 	// Embedded backticks in db/table/index names are escaped (doubled) via the shared identifier
 	// helper, so the post-commit REINDEX is valid SQL rather than malformed.
@@ -59,11 +59,11 @@ func TestAlterCopyInitSQL(t *testing.T) {
 	btdefs := map[string]*plan.IndexDef{catalog.Ivfpq_TblType_Metadata: {IndexName: "id`x"}}
 	_, btSQL, err := (Hooks{}).AlterCopyInitSQL(btctx, btdefs)
 	require.NoError(t, err)
-	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` ivfpq FORCE_SYNC", btSQL)
+	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` ivfpq FORCE_SYNC", renderedInitSQL(t, btSQL))
 
 	_, btRestoreSQL, err := (Hooks{}).RestoreInitSQL(btctx, btdefs)
 	require.NoError(t, err)
-	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` ivfpq FORCE_SYNC", btRestoreSQL)
+	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` ivfpq FORCE_SYNC", renderedInitSQL(t, btRestoreSQL))
 
 	// Fail closed when the metadata def is absent: a silent (false, "") would leave the
 	// replacement index base-less with no way to notice.

@@ -1,0 +1,40 @@
+drop publication if exists show_route_pub;
+drop account if exists show_route_sub;
+drop database if exists show_route_source;
+create database show_route_source;
+create table show_route_source.pub_t (id int primary key);
+create account show_route_sub admin_name 'root' identified by '111';
+create publication show_route_pub database show_route_source table pub_t account show_route_sub;
+create database show_route_home;
+create database show_route_alias;
+create table show_route_alias.local_t (id int primary key);
+use show_route_home;
+prepare p_tables from 'show tables from show_route_alias';
+prepare p_status from 'show table status from show_route_alias';
+execute p_tables;
+➤ Tables_in_show_route_alias[12,5000,0]  𝄀
+local_t
+execute p_status;
+➤ Name[12,5000,0]  ¦  Engine[12,3,0]  ¦  Row_format[12,7,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,4,0]  ¦  Auto_increment[3,20,0]  ¦  Create_time[93,19,0]  ¦  Update_time[12,4,0]  ¦  Check_time[12,4,0]  ¦  Collation[12,64,0]  ¦  Checksum[12,4,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,5000,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,1,0]  𝄀
+local_t  ¦  Tae  ¦  Dynamic  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  NULL  ¦  0  ¦  2000-01-01 00:00:00  ¦  NULL  ¦  NULL  ¦  utf8mb4_general_ci  ¦  NULL  ¦    ¦    ¦  2  ¦  accountadmin
+drop database show_route_alias;
+create database show_route_alias from sys publication show_route_pub;
+execute p_tables;
+➤ Tables_in_show_route_alias[12,5000,0]  𝄀
+pub_t
+execute p_status;
+➤ Name[12,5000,0]  ¦  Engine[12,3,0]  ¦  Row_format[12,7,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,4,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,19,0]  ¦  Update_time[12,4,0]  ¦  Check_time[12,4,0]  ¦  Collation[12,64,0]  ¦  Checksum[12,4,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,5000,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,1,0]  𝄀
+pub_t  ¦  Tae  ¦  Dynamic  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  NULL  ¦  0  ¦  2000-01-01 00:00:00  ¦  NULL  ¦  NULL  ¦  utf8mb4_general_ci  ¦  NULL  ¦    ¦    ¦  0  ¦  moadmin
+show tables from show_route_alias;
+➤ Tables_in_show_route_alias[12,5000,0]  𝄀
+pub_t
+show table status from show_route_alias;
+➤ Name[12,5000,0]  ¦  Engine[12,3,0]  ¦  Row_format[12,7,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,4,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,19,0]  ¦  Update_time[12,4,0]  ¦  Check_time[12,4,0]  ¦  Collation[12,64,0]  ¦  Checksum[12,4,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,5000,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,1,0]  𝄀
+pub_t  ¦  Tae  ¦  Dynamic  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  ¦  NULL  ¦  0  ¦  2000-01-01 00:00:00  ¦  NULL  ¦  NULL  ¦  utf8mb4_general_ci  ¦  NULL  ¦    ¦    ¦  0  ¦  moadmin
+deallocate prepare p_tables;
+deallocate prepare p_status;
+drop database show_route_alias;
+drop database show_route_home;
+drop publication show_route_pub;
+drop account show_route_sub;
+drop database show_route_source;

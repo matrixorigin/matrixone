@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -332,6 +333,10 @@ func (s *storage) Create(
 			return err
 		}
 	}
+	// Each partition is created from the parent's CREATE text by internal
+	// SQL, which declares CHAR / VARCHAR but not which of them the parent
+	// stores as RuneX: store every column as the parent does.
+	ctx = withParentColumnStorage(ctx, def)
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
@@ -378,6 +383,13 @@ func (s *storage) Redefine(
 	if txnOp != nil {
 		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, tableID))
 		opts = opts.WithDisableIncrStatement()
+		// The table is recreated from its CREATE text by internal SQL: keep
+		// each column stored as it is now, RuneX or CHAR / VARCHAR.
+		current, err := s.GetTableDef(ctx, tableID, txnOp)
+		if err != nil {
+			return err
+		}
+		ctx = withParentColumnStorage(ctx, current)
 	}
 
 	return s.exec.ExecTxn(
@@ -1111,4 +1123,16 @@ func getInsertMetadataSQL(
 		metadata.Description,
 		len(metadata.Partitions),
 	)
+}
+
+// withParentColumnStorage returns ctx, in which DDL stores every short CHAR /
+// VARCHAR column as the partitioned table def stores it: RuneX or not.
+func withParentColumnStorage(ctx context.Context, def *plan.TableDef) context.Context {
+	var runeColumns []string
+	for _, col := range def.GetCols() {
+		if types.T(col.Typ.Id).IsRune() {
+			runeColumns = append(runeColumns, col.Name)
+		}
+	}
+	return defines.WithShortCharColumns(ctx, runeColumns)
 }

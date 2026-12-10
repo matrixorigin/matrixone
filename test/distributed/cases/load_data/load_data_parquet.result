@@ -124,6 +124,21 @@ select * from t7;
 1  ¦  Alice  ¦  [85, 90, 78]  ¦  {"city": "Beijing", "zip": "100000"}  ¦  {"key1": "value1", "key2": "value2"}  𝄀
 2  ¦  Bob  ¦  [92, 88]  ¦  {"city": "Shanghai", "zip": "200000"}  ¦  {"a": "b"}  𝄀
 3  ¦  Charlie  ¦  [76, 85, 90, 95]  ¦  {"city": "Guangzhou", "zip": "510000"}  ¦  {"m": "n", "x": "y", "z": "w"}
+create table pq_optional_list(id int, col_vec_f32 vecf32(3));
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+➤ id[4,32,0]  ¦  col_vec_f32[12,3,0]  𝄀
+1  ¦  [1, 2, 3]  𝄀
+2  ¦  [4.5, 5.5, 6.5]
+drop table pq_optional_list;
+create table pq_optional_list(id int primary key, col_vec_f32 vecf32(3) not null);
+insert into pq_optional_list values(-1, '[7,8,9]');
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+load LIST(optional) to VECF32 NULL is not yet implemented
+select id, col_vec_f32 from pq_optional_list order by id;
+➤ id[4,32,0]  ¦  col_vec_f32[12,3,0]  𝄀
+-1  ¦  [7, 8, 9]
+drop table pq_optional_list;
 create table pq_nested_char(id int, address char(4));
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table pq_nested_char;
 internal error: Src length 36 is larger than Dest length 4
@@ -359,6 +374,26 @@ select * from pq_stats_check;
 select 'no_stats' as source, count(*), MIN(id), MAX(score) from pq_stats_check;
 ➤ source[12,-1,0]  ¦  count(*)[-5,64,0]  ¦  MIN(id)[-5,64,0]  ¦  MAX(score)[8,54,0]  𝄀
 no_stats  ¦  5  ¦  10  ¦  95.5
+drop table if exists pq_coalesced_bool;
+create table pq_coalesced_bool(a int primary key, s varchar(6000));
+load data infile {'filepath'='$resources/parquet/coalesced_bool_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool;
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+➤ a[4,32,0]  ¦  length(s)[-5,64,0]  ¦  s = case a when 1 then a else repeat(z, 5000) end[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  5000  ¦  1
+truncate table pq_coalesced_bool;
+load data infile {'filepath'='$resources/parquet/coalesced_bool_no_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool;
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+➤ a[4,32,0]  ¦  length(s)[-5,64,0]  ¦  s = case a when 1 then a else repeat(z, 5000) end[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  5000  ¦  1
+truncate table pq_coalesced_bool;
+load data infile {'filepath'='$resources/parquet/coalesced_bool_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool parallel 'false';
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+➤ a[4,32,0]  ¦  length(s)[-5,64,0]  ¦  s = case a when 1 then a else repeat(z, 5000) end[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  5000  ¦  1
+drop table pq_coalesced_bool;
 drop table if exists empty_table;
 create table empty_table(col1 bigint, col2 varchar);
 load data infile {'filepath'='$resources/parquet/empty_test.parquet', 'format'='parquet'} into table empty_table;
@@ -577,7 +612,7 @@ col_all_null double
 );
 insert into pq_not_null_rollback values(-1, 0.0, 'seed', 0, null);
 load data infile {'filepath'='$resources/parquet/nullable_test.parquet', 'format'='parquet'} into table pq_not_null_rollback parallel 'true';
-constraint violation: cannot load NULL value into NOT NULL column
+Column 'col_nullable_with_null' cannot be null
 select count(*), min(id), max(id), sum(col_nullable_with_null) from pq_not_null_rollback;
 ➤ count(*)[-5,64,0]  ¦  min(id)[-5,64,0]  ¦  max(id)[-5,64,0]  ¦  sum(col_nullable_with_null)[8,54,0]  𝄀
 1  ¦  -1  ¦  -1  ¦  0.0

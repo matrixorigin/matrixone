@@ -967,6 +967,11 @@ func (s *Scanner) scanIdentifier(isVariable bool) (int, string) {
 			}
 			return BEGIN, text
 		}
+		// A quoted label can start the block body. Leave it for Scan to consume.
+		if ch := s.cur(); ch == '`' || ch == '"' && s.sqlMode.Has(SQLModeANSIQuotes) {
+			s.Pos = position
+			return SPBEGIN, text
+		}
 		next, nextText := s.scanIdentifierToken(false)
 		if next == LEX_ERROR {
 			return next, nextText

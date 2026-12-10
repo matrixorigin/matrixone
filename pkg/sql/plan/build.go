@@ -82,7 +82,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	validate func(*Query) error,
 ) (*Plan, error) {
 	return bindAndOptimizeSelectQueryWithValidatorAndCapture(
-		stmtType, ctx, stmt, isPrepareStmt, skipStats, validate, nil, false, "", zeroScalarExecutable, nil,
+		stmtType, ctx, stmt, isPrepareStmt, skipStats, validate, nil, false, "", zeroScalarExecutable, nil, false,
 	)
 }
 
@@ -98,6 +98,7 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 	persistedViewTarget string,
 	zeroScalarPolicy zeroScalarPolicy,
 	planningInput *PlanningInput,
+	standaloneSelect bool,
 ) (*Plan, error) {
 	start := time.Now()
 	defer func() {
@@ -115,6 +116,18 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 		ctx, stmt, builder.isReusablePlan(),
 	)
 	bindCtx := NewBindContext(builder, nil)
+	// Only the persisted definition's entry block may install its resolver.
+	// NewBindContext is also used for other, independently bound View bodies.
+	if captureCtx, ok := ctx.(*viewDependencyCaptureContext); ok {
+		if stored, ok := captureCtx.CompilerContext.(*viewRegenerationContext); ok {
+			bindCtx.publishedViewSubscription = stored.publishedViewSubscription
+			bindCtx.publishedViewInPublisherCatalog = stored.publishedViewInPublisherCatalog
+			if stored.publishedViewSource != nil {
+				bindCtx.defaultDatabase = stored.defaultDatabase
+				bindCtx.publishedViewSource = stored.publishedViewSource
+			}
+		}
+	}
 	builder.zeroScalarPolicy = zeroScalarPolicy
 	bindCtx.restoreViewMySQLSpecialTypes = restoreViewMySQLSpecialTypes
 	if capture != nil {
@@ -183,7 +196,7 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 			},
 		}, nil
 	}
-	query, err := builder.createQuery()
+	query, err := builder.optimizeQuery(standaloneSelect)
 	if err != nil {
 		return nil, err
 	}
@@ -782,14 +795,14 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool, pla
 		if stmt.IsPerform && selectHasExportParam(stmt) {
 			return nil, moerr.NewNotSupported(ctx.GetContext(), "PERFORM SELECT INTO OUTFILE")
 		}
-		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput)
+		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true)
 		if err != nil {
 			return nil, err
 		}
 		applySQLSelectLimit(stmt, queryPlan)
 		return queryPlan, nil
 	case *tree.ParenSelect:
-		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt.Select, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput)
+		queryPlan, err := bindAndOptimizeSelectQueryWithValidatorAndCapture(plan.Query_SELECT, ctx, stmt.Select, isPrepareStmt, false, nil, nil, false, "", zeroScalarExecutable, planningInput, true)
 		if err != nil {
 			return nil, err
 		}

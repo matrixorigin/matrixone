@@ -38,6 +38,81 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type afterExportListFS struct {
+	vfs.FS
+	path      string
+	afterList func() error
+}
+
+func (fs *afterExportListFS) List(path string) ([]string, error) {
+	names, err := fs.FS.List(path)
+	if err == nil && path == fs.path && fs.afterList != nil {
+		afterList := fs.afterList
+		fs.afterList = nil
+		err = afterList()
+	}
+	return names, err
+}
+
+func TestInterruptedExportFencesReplacementAfterList(t *testing.T) {
+	const shardID, replicaID = uint64(1), uint64(2)
+	fs := &afterExportListFS{FS: vfs.Default}
+	mgr := newSnapshotManager(&Config{FS: fs, SnapshotExportDir: t.TempDir()})
+	l := &store{snapshotMgr: mgr}
+	l.mu.metadata.Shards = []metadata.LogShard{{
+		LogShardRecord: metadata.LogShardRecord{ShardID: shardID},
+		ReplicaID:      replicaID,
+	}}
+	fs.path = mgr.exportPath(shardID, replicaID)
+	generating := mgr.snapshotPath(nodeID{shardID: shardID, replicaID: replicaID}, 300) + "-2.generating"
+	sentinel := fs.PathJoin(generating, "generation.txt")
+	require.NoError(t, fs.MkdirAll(generating, defaultExportedDirMode))
+	require.NoError(t, os.WriteFile(sentinel, []byte("old-generation"), 0600))
+
+	writeReplacement := func(replace bool) error {
+		if err := l.beginExport(shardID, replicaID); err != nil {
+			return err
+		}
+		defer mgr.FinishExport(shardID, replicaID, false)
+		if replace {
+			if err := fs.Rename(generating, generating+".previous"); err != nil {
+				return err
+			}
+		}
+		if err := fs.MkdirAll(generating, defaultExportedDirMode); err != nil {
+			return err
+		}
+		return os.WriteFile(sentinel, []byte("new-generation"), 0600)
+	}
+
+	var reached, admitted bool
+	fs.afterList = func() error {
+		reached = true
+		// The synchronous hook runs before the first destructive filesystem
+		// operation for this pathname. If the admission mutex is held, a
+		// producer cannot reach this write until reconciliation releases it.
+		if !mgr.mu.TryLock() {
+			return nil
+		}
+		mgr.mu.Unlock()
+		admitted = true
+		return writeReplacement(true)
+	}
+	require.NoError(t, mgr.ReconcileInterruptedExport(shardID, replicaID))
+	require.True(t, reached)
+	if admitted {
+		contents, err := os.ReadFile(sentinel)
+		t.Fatalf("replacement admitted after List: contents=%q readErr=%v", contents, err)
+	}
+	_, err := fs.Stat(generating)
+	require.ErrorIs(t, err, os.ErrNotExist, "the abandoned generation must be removed")
+
+	require.NoError(t, writeReplacement(false))
+	contents, err := os.ReadFile(sentinel)
+	require.NoError(t, err)
+	require.Equal(t, "new-generation", string(contents), "the next export can reuse the path")
+}
+
 type pausedExportRenameFS struct {
 	vfs.FS
 	entered chan struct{}

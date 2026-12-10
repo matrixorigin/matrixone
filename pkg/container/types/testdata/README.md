@@ -14,9 +14,10 @@ member of one subfamily and no other family member:
 | vector | every `T_array_*` constant (`T_array_float32`, `T_array_float64`, `T_array_bf16`, ..., `T_array_float8`, `T_array_float4`) | block-scaled: `T_array_float8`, `T_array_float4` |
 | decimal | every type whose traits row has the decimal flag (`T.IsDecimal`): `T_decimal64`, `T_decimal128`, `T_decimal256` | — |
 | temporal | every type whose traits row has the date-related flag (`T.IsDateRelate`): `T_date`, `T_time`, `T_datetime`, `T_timestamp`, `T_year` | — |
+| rune | every type whose traits row has the rune flag (`T.IsRune`): `T_rune1`, `T_rune2`, `T_rune3`, `T_rune4` | — |
 
-The decimal and temporal families come from the flags in `../traits_table.go`, so a type
-joins them by its row there. In a chain, `IsDecimal()` and `IsDateRelate()` name their
+The decimal, temporal and rune families come from the flags in `../traits_table.go`, so a type
+joins them by its row there. In a chain, `IsDecimal()`, `IsDateRelate()` and `IsRune()` name their
 family's members, like `IsFloat()` does.
 
 Members are read from the `T` constants in `types.go`, so a type added there is checked at

@@ -67,7 +67,7 @@ func TestGroupedSumPushdown(t *testing.T) {
 		if reverse {
 			join.Children[0], join.Children[1] = join.Children[1], join.Children[0]
 		}
-		b.pushDownGroupedSums(root)
+		b.pushDownGroupedMeasures(root)
 		restore := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
 		require.Equal(t, plan.Node_PROJECT, restore.NodeType)
 		require.Equal(t, oldType, restore.ProjectList[1].Typ, "published SUM precision/scale must not widen")
@@ -83,6 +83,23 @@ func TestGroupedSumPushdown(t *testing.T) {
 		require.Equal(t, oldType, partial.AggList[0].Typ)
 		require.Equal(t, partial.BindingTags[1], agg.AggList[0].GetF().Args[0].GetCol().RelPos)
 	}
+}
+
+func TestGroupedSumPushdownRuneDimension(t *testing.T) {
+	b, root := groupedSumTestBuilder(t)
+	runeType, ok := types.NewRuneType(1, false, types.CharsetLegacy)
+	require.True(t, ok)
+	typ := makePlan2Type(&runeType)
+	b.qry.Nodes[1].TableDef.Cols[1].Typ = typ
+	b.qry.Nodes[3].GroupBy[0].Typ = typ
+	b.qry.Nodes[root].ProjectList[0].Typ = typ
+
+	b.pushDownGroupedMeasures(root)
+	partial := b.qry.Nodes[b.qry.Nodes[2].Children[0]]
+	require.Equal(t, plan.Node_AGG, partial.NodeType)
+	require.Len(t, partial.GroupBy, 1)
+	require.Equal(t, plan.Node_AGG, b.qry.Nodes[3].NodeType)
+	require.Equal(t, typ, b.qry.Nodes[root].ProjectList[0].Typ)
 }
 
 func TestGroupedSumPushdownRejections(t *testing.T) {
@@ -148,8 +165,40 @@ func TestGroupedSumPushdownRejections(t *testing.T) {
 				b.qry.Steps = []int32{root, root}
 			}
 			count := len(b.qry.Nodes)
-			require.Equal(t, root, b.pushDownGroupedSums(root))
+			require.Equal(t, root, b.pushDownGroupedMeasures(root))
 			require.Len(t, b.qry.Nodes, count, "rejection must not publish partial nodes")
 		})
 	}
+}
+
+func TestGroupedExtremaPushdown(t *testing.T) {
+	b, root := groupedSumTestBuilder(t)
+	agg, join := b.qry.Nodes[3], b.qry.Nodes[2]
+	fact, dim := b.qry.Nodes[join.Children[0]], b.qry.Nodes[join.Children[1]]
+	bind := func(name string, arg *plan.Expr) *plan.Expr {
+		m, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, []*plan.Expr{arg})
+		require.NoError(t, err)
+		return m
+	}
+	decimal := agg.AggList[0].GetF().Args[0]
+	minimum := bind("min", DeepCopyExpr(decimal))
+	maximum := bind("max", DeepCopyExpr(decimal))
+	agg.AggList = append(agg.AggList, minimum, maximum)
+	b.pushDownGroupedMeasures(root)
+	partial := b.qry.Nodes[join.Children[0]]
+	require.Equal(t, plan.Node_AGG, partial.NodeType)
+	require.Len(t, agg.GroupBy, 1, "customers with the same displayed attributes must still coalesce")
+	for i, name := range []string{"sum", "min", "max"} {
+		require.Equal(t, name, partial.AggList[i].GetF().Func.ObjName)
+		require.Equal(t, name, agg.AggList[i].GetF().Func.ObjName)
+		require.Equal(t, partial.BindingTags[1], agg.AggList[i].GetF().Args[0].GetCol().RelPos)
+		if name != "sum" {
+			require.Equal(t, partial.AggList[i].Typ, agg.AggList[i].Typ)
+		}
+	}
+	tags := map[int32]bool{fact.BindingTags[0]: true}
+	require.False(t, b.canPreaggregateMeasure(bind("max", GetColExpr(dim.TableDef.Cols[0].Typ, dim.BindingTags[0], 0)), tags))
+	negated, err := BindFuncExprImplByPlanExpr(b.GetContext(), "unary_plus", []*plan.Expr{DeepCopyExpr(decimal)})
+	require.NoError(t, err)
+	require.False(t, b.canPreaggregateMeasure(bind("min", negated), tags), "do not evaluate extra expressions on unmatched facts")
 }

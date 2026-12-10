@@ -77,6 +77,34 @@ func TestCreateTableLikePreservesTextCollationMetadata(t *testing.T) {
 	require.Equal(t, uint32(types.CharsetBinary), FindColumn(clone.Cols, "packed").Typ.Charset)
 }
 
+func TestCreateTableLikePreservesStoredUnsupportedDefault(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	stmt, err := mysql.ParseOne(t.Context(), "create table source_t (e enum('a','b') collate utf8mb4_bin)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
+	require.NoError(t, err)
+	source := built.GetDdl().GetCreateTable().GetTableDef()
+	source.DefaultCharset = 0
+	source.EnumUnsupportedDefault = &plan.EnumUnsupportedDefault{Charset: "latin1"}
+	mock.ctxt.tables["source_t"] = source
+
+	show, _, err := ConstructCreateTableSQL(&mock.ctxt, source, nil, false, nil)
+	require.NoError(t, err)
+	require.Contains(t, show, "DEFAULT CHARACTER SET `latin1`")
+	require.Contains(t, show, "COLLATE utf8mb4_bin")
+	likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
+	require.NoError(t, err)
+	defer likeStmt.Free()
+	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
+	require.NoError(t, err)
+	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
+	require.Zero(t, clone.DefaultCharset)
+	require.Equal(t, source.EnumUnsupportedDefault, clone.EnumUnsupportedDefault)
+	require.NotSame(t, source.EnumUnsupportedDefault, clone.EnumUnsupportedDefault)
+	require.Equal(t, types.EnumCollationUTF8Bin, FindColumn(clone.Cols, "e").Typ.EnumCollation)
+}
+
 func TestCreateTableLikePreservesGeneralCIDefaultWhenServerUsesBin(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	mock.ctxt.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (interface{}, error) {
@@ -480,18 +508,15 @@ func TestCloneRestorePreservesExplicitCheckNames(t *testing.T) {
 	}
 }
 
-// A released catalog may store ENUM labels that are equal after trimming, e.g.
-// a space, red and the empty string. CREATE TABLE LIKE (and CLONE/restore, which share this
-// planner) must reproduce that domain and its ordinals instead of rejecting it.
-func TestCreateTableLikePreservesLegacyPaddedEnumDomain(t *testing.T) {
+// CREATE TABLE LIKE must preserve the complete, framed ENUM domain.
+func TestCreateTableLikePreservesEnumDomain(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(t.Context(), "create table legacy_enum_src(v enum('x','red'))", 1)
+	stmt, err := mysql.ParseOne(t.Context(), "create table legacy_enum_src(v enum('a,b','','red'))", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	source := built.GetDdl().GetCreateTable().GetTableDef()
-	FindColumn(source.Cols, "v").Typ.Enumvalues = " ,red,"
 	mock.ctxt.tables["legacy_enum_src"] = source
 
 	likeStmt, err := mysql.ParseOne(t.Context(), "create table legacy_enum_clone like legacy_enum_src", 1)
@@ -500,5 +525,5 @@ func TestCreateTableLikePreservesLegacyPaddedEnumDomain(t *testing.T) {
 	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 	require.NoError(t, err)
 	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
-	require.Equal(t, " ,red,", FindColumn(clone.Cols, "v").Typ.Enumvalues)
+	require.Equal(t, FindColumn(source.Cols, "v").Typ, FindColumn(clone.Cols, "v").Typ)
 }

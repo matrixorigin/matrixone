@@ -191,38 +191,48 @@ func TestLegacyPartitionColumnLimitCopy(t *testing.T) {
 			require.Zero(t, count)
 		}
 		verify(4098)
-		nextPhase("rollback")
-		execSQL("begin")
-		execSQL("alter table wide drop c4097")
-		// In-transaction partition COPY visibility also fails with ordinary-width
-		// tables on the merge-base control. Assert the rollback boundary here;
-		// committed COPY data is checked below.
-		execSQL("rollback")
-		verify(4098)
+		if !testing.Short() {
+			nextPhase("rollback")
+			execSQL("begin")
+			execSQL("alter table wide drop c4097")
+			// In-transaction partition COPY visibility also fails with ordinary-width
+			// tables on the merge-base control. Assert the rollback boundary here;
+			// committed COPY data is checked below.
+			execSQL("rollback")
+			verify(4098)
+		}
 		nextPhase("committed shrink")
 		execSQL("alter table wide drop c4097")
 		verify(4097)
-		nextPhase("replacement")
-		execSQL("alter table wide add replacement int, drop c4096")
-		verify(4097)
+		if testing.Short() {
+			nextPhase("final reduction")
+			execSQL("alter table wide drop c4096")
+			verify(4096)
+		} else {
+			nextPhase("replacement")
+			execSQL("alter table wide add replacement int, drop c4096")
+			verify(4097)
+			_, err = conn.ExecContext(ctx, "alter table wide add forbidden int")
+			require.ErrorContains(t, err, "Too many columns")
+			var packet *mysql.MySQLError
+			require.ErrorAs(t, err, &packet)
+			require.Equal(t, uint16(1117), packet.Number)
+			require.Equal(t, "HY000", string(packet.SQLState[:]))
+			verify(4097)
+			nextPhase("final reduction")
+			execSQL("alter table wide drop replacement")
+			verify(4096)
+		}
 		_, err = conn.ExecContext(ctx, "alter table wide add forbidden int")
 		require.ErrorContains(t, err, "Too many columns")
-		var packet *mysql.MySQLError
-		require.ErrorAs(t, err, &packet)
-		require.Equal(t, uint16(1117), packet.Number)
-		require.Equal(t, "HY000", string(packet.SQLState[:]))
-		verify(4097)
-		nextPhase("final reduction")
-		execSQL("alter table wide drop replacement")
 		verify(4096)
-		_, err = conn.ExecContext(ctx, "alter table wide add forbidden int")
-		require.ErrorContains(t, err, "Too many columns")
-		verify(4096)
-		nextPhase("cleanup")
-		execSQL("create table session_alive(id int)")
-		execSQL("drop database " + database)
-		var count int
-		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=?", database).Scan(&count))
-		require.Zero(t, count)
+		if !testing.Short() {
+			nextPhase("cleanup")
+			execSQL("create table session_alive(id int)")
+			execSQL("drop database " + database)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase=?", database).Scan(&count))
+			require.Zero(t, count)
+		}
 	})
 }

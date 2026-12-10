@@ -1888,6 +1888,13 @@ func (backSes *backSession) AppendWarningDiagnostic(code uint16, msg string) {
 	backSes.upstream.AppendWarningDiagnostic(code, msg)
 }
 
+func (backSes *backSession) AppendNoteDiagnostic(code uint16, msg string) {
+	if backSes == nil || backSes.upstream == nil {
+		return
+	}
+	backSes.upstream.AppendNoteDiagnostic(code, msg)
+}
+
 func (backSes *backSession) AppendWarningCount(total uint64) {
 	if backSes == nil || backSes.upstream == nil {
 		return

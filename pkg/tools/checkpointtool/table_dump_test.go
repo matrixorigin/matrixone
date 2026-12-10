@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
@@ -1143,10 +1144,10 @@ func TestMoColumnExpressionDecoders(t *testing.T) {
 	typ := types.T_decimal64.ToTypeWithScale(2)
 	raw, err := types.Encode(&typ)
 	require.NoError(t, err)
-	sqlType, ok := decodeMoColumnSQLType(string(raw))
+	sqlType, ok := decodeMoColumnSQLType(string(raw), nil)
 	require.True(t, ok)
 	require.Equal(t, "DECIMAL(18,2)", sqlType)
-	_, ok = decodeMoColumnSQLType(string([]byte{0xff}))
+	_, ok = decodeMoColumnSQLType(string([]byte{0xff}), nil)
 	require.False(t, ok)
 	debug := debugMoColumnTypeCell(string(raw), []string{"obj", "3", "7"})
 	assert.Contains(t, debug, "decode_err=<nil>")
@@ -1612,6 +1613,50 @@ func TestBuildColumnsFromMoColumnsRows(t *testing.T) {
 	assert.Equal(t, "VARCHAR(100)", cols[1].SQLType)
 	assert.Equal(t, 2, cols[1].Position)
 	assert.Equal(t, 1, cols[1].PhysicalPosition)
+}
+
+func TestCheckpointEnumDomainFromCatalog(t *testing.T) {
+	typ := types.T_enum.ToType()
+	require.NoError(t, typ.SetEnumEncoding(types.EnumEncodingFramed))
+	typ.Charset = uint8(types.EnumCollationUTF8Bin)
+	payload, _, err := types.EncodeEnumMembers([]string{"a,b", "", "Blue"})
+	require.NoError(t, err)
+	view := &LogicalTableView{
+		Headers: []string{"object", "block", "row", "att_relname_id", "attname", "atttyp", "attnum", "att_is_hidden", "attr_enum"},
+		Rows:    [][]string{{"obj", "0", "0", "12345", "e", encodedSQLType(t, typ), "1", "0", payload}},
+	}
+	cols := buildColumnsFromMoColumnsRows(view, 12345)
+	require.Len(t, cols, 1)
+	schema := cloneTableSchema(&TableSchema{TableName: "t", Columns: cols})
+	require.Contains(t, RenderCreateTableDDLFromSchema(schema), "`e` ENUM('a,b','','Blue') COLLATE utf8mb4_bin")
+	schema.Columns[0].EnumValues = "1#8:x"
+	require.Empty(t, RenderCreateTableDDLFromSchema(schema), "corrupt framing must not produce a misleading CREATE TABLE")
+}
+
+func TestCheckpointPreservesTableDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra api.SchemaExtra
+		want  string
+	}{
+		{"binary", api.SchemaExtra{DefaultCharset: uint32(types.CharsetUTF8MB4Bin)}, "DEFAULT CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin`"},
+		{"unsupported", api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1", Collation: "latin1_swedish_ci"}}, "DEFAULT CHARACTER SET `latin1` COLLATE `latin1_swedish_ci`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.extra.Marshal()
+			require.NoError(t, err)
+			row := moTablesCatalogTestRow(t, "12345", "t", "db", "1", "r", "0", "")
+			setCatalogCell(t, catalog.MoTablesSchema, row[logicalViewMetaCols:], catalog.SystemRelAttr_ExtraInfo, string(raw))
+			view := &LogicalTableView{Headers: append(append([]string(nil), logicalTableViewMetaHeaders...), catalog.MoTablesSchema...), Rows: [][]string{row}}
+			schema := findTableSchemaFromMoTables(view, 12345)
+			require.NotNil(t, schema)
+			require.Equal(t, string(raw), schema.ExtraInfo)
+			schema.Columns = []TableColumn{{Name: "id", SQLType: "INT"}}
+			require.Contains(t, RenderCreateTableDDLFromSchema(cloneTableSchema(schema)), tc.want)
+		})
+	}
+	schema := &TableSchema{TableName: "t", Columns: []TableColumn{{Name: "id", SQLType: "INT"}}, ExtraInfo: "\xff"}
+	require.Empty(t, RenderCreateTableDDLFromSchema(schema))
 }
 
 func TestBuildColumnsFromMoColumnsRows_FallbackToAttnumWhenSeqnumMissing(t *testing.T) {
@@ -2448,7 +2493,7 @@ func TestDecodeMoColumnEncodedSQLType_TextBlobFamily(t *testing.T) {
 		{types.New(types.T_blob, 0, 0), "LONGBLOB"},
 	} {
 		t.Run(tc.want+fmt.Sprint(tc.typ.Width), func(t *testing.T) {
-			got, ok := decodeMoColumnEncodedSQLType(encodedSQLType(t, tc.typ))
+			got, ok := decodeMoColumnSQLType(encodedSQLType(t, tc.typ), nil)
 			require.True(t, ok)
 			assert.Equal(t, tc.want, got)
 		})
@@ -2456,15 +2501,15 @@ func TestDecodeMoColumnEncodedSQLType_TextBlobFamily(t *testing.T) {
 }
 
 func TestDecodeMoColumnEncodedSQLType_TemporalScale(t *testing.T) {
-	sqlType, ok := decodeMoColumnEncodedSQLType(encodedSQLType(t, types.New(types.T_time, 0, 6)))
+	sqlType, ok := decodeMoColumnSQLType(encodedSQLType(t, types.New(types.T_time, 0, 6)), nil)
 	require.True(t, ok)
 	assert.Equal(t, "TIME(6)", sqlType)
 
-	sqlType, ok = decodeMoColumnEncodedSQLType(encodedSQLType(t, types.New(types.T_datetime, 0, 3)))
+	sqlType, ok = decodeMoColumnSQLType(encodedSQLType(t, types.New(types.T_datetime, 0, 3)), nil)
 	require.True(t, ok)
 	assert.Equal(t, "DATETIME(3)", sqlType)
 
-	sqlType, ok = decodeMoColumnEncodedSQLType(encodedSQLType(t, types.New(types.T_timestamp, 0, 6)))
+	sqlType, ok = decodeMoColumnSQLType(encodedSQLType(t, types.New(types.T_timestamp, 0, 6)), nil)
 	require.True(t, ok)
 	assert.Equal(t, "TIMESTAMP(6)", sqlType)
 }
@@ -3339,4 +3384,12 @@ func TestRenderCreateTableDDLFromSchema_ZerofillRequiresUnsigned(t *testing.T) {
 	assert.Contains(t, ddl, "`odd` DECIMAL(6,1)")
 	assert.NotContains(t, ddl, "ZEROFILL")
 	assert.NotContains(t, ddl, "UNSIGNED")
+}
+
+// TestShouldQuoteRuneLoadType: a RuneX value is quoted as the CHAR / VARCHAR
+// it stands for.
+func TestShouldQuoteRuneLoadType(t *testing.T) {
+	rt, ok := types.NewRuneType(1, true, types.CharsetUTF8)
+	require.True(t, ok)
+	require.True(t, shouldQuoteSQLLoadType(rt))
 }

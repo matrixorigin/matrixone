@@ -18,6 +18,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -32,4 +34,32 @@ func Test_objGetArg(t *testing.T) {
 
 	_, err = get.GetData(ctx)
 	assert.Error(t, err)
+}
+
+// TestOfflineCommandsCloseTheFileServiceTheyOpen runs the object stat and object get
+// commands without an inspect context: each opens an offline file service on its directory
+// and closes it when it returns.
+func TestOfflineCommandsCloseTheFileServiceTheyOpen(t *testing.T) {
+	listFails := func(fs fileservice.FileService) bool {
+		for _, err := range fs.List(context.Background(), "") {
+			if err != nil {
+				return true
+			}
+		}
+		return false
+	}
+	open, err := objectio.NewOfflineFS(context.Background(), t.TempDir(), objectio.OfflineKindS3)
+	assert.NoError(t, err)
+	assert.False(t, listFails(open), "an open file service lists")
+	open.Close(context.Background())
+
+	stat := &moObjStatArg{dir: t.TempDir(), name: "abc", s3: true}
+	assert.Error(t, stat.Run())
+	assert.NotNil(t, stat.fs)
+	assert.True(t, listFails(stat.fs), "the stat command closed its file service")
+
+	get := &objGetArg{dir: t.TempDir(), name: "abc", s3: true}
+	assert.Error(t, get.Run())
+	assert.NotNil(t, get.fs)
+	assert.True(t, listFails(get.fs), "the get command closed its file service")
 }

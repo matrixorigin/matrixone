@@ -122,6 +122,7 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 			return nil
 		})
 	}
+	hashJoin.siblingLookup = lookupProbeState{eligible: strictIntLookup(hashJoin)}
 	if hashJoin.AsofBuildLeft && hashJoin.recursiveProbe {
 		return moerr.NewInternalError(proc.Ctx,
 			"ASOF build-left does not support a recursive probe")
@@ -534,6 +535,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 	ctr.probeLeftSemi = hashJoin.IsLeftSemi()
 	ctr.probeLeftAnti = hashJoin.IsLeftAnti()
 	ctr.probeMark = hashJoin.IsMark()
+	ctr.probeResidualMarks = hashJoin.usesResidualMarks()
 	ctr.buildHasNullKey = false
 	ctr.globalBuildRowCnt = 0
 
@@ -570,7 +572,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				NeedsProbeForEmptyBuild: needsProbeForEmptyBuild,
 				NeedsBuildForEmptyProbe: needsBuildForEmptyProbe,
 				HashOnPK:                hashJoin.HashOnPK,
-				NeedAllocateSels:        !hashJoin.HashOnPK,
+				NeedAllocateSels:        !hashJoin.HashOnPK && !hashJoin.ProbesBuildKeyOnly(),
 				NeedBatches:             hashJoin.NeedBuildBatches(),
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
@@ -632,6 +634,11 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 func (hashJoin *HashJoin) getInputBatch(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	if hashJoin.ctr.spillEngine == nil {
+		if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
+			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && hashJoin.lendLookup(child) {
+				defer func() { child.siblingLookup.parent = nil }()
+			}
+		}
 		return vm.ChildrenCall(hashJoin.GetChildren(0), proc, analyzer)
 	}
 	return hashJoin.getSpilledInputBatch(proc, analyzer)
@@ -735,19 +742,6 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 	}
 }
 
-func (hashJoin *HashJoin) usesMembershipProjection() bool {
-	ctr := &hashJoin.ctr
-	if (!ctr.probeLeftSemi && !ctr.probeLeftAnti) || ctr.probeTrackBuildMatches || hashJoin.NonEqCond != nil {
-		return false
-	}
-	for _, column := range hashJoin.ResultCols {
-		if column.Rel != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
@@ -799,7 +793,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
-	batchMembership := hashJoin.usesMembershipProjection()
+	batchMembership := hashJoin.ProbesBuildKeyOnly()
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -813,11 +807,13 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			if ctr.lastIdx < leftRowCnt {
 				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
 				var err error
-				ctr.vs, ctr.zvs, err = ctr.itr.Find(
-					ctr.lastIdx,
-					hashBatch,
-					ctr.eqCondVecs,
-				)
+				var filtered bool
+				if hashJoin.siblingLookup.parent != nil {
+					ctr.vs, ctr.zvs, filtered = hashJoin.probeLookupChunk(ctr.lastIdx, hashBatch)
+				}
+				if !filtered {
+					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, hashBatch, ctr.eqCondVecs)
+				}
 				if err != nil {
 					return err
 				}
@@ -833,6 +829,13 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			}
 
 		case psBatchRow:
+			if ctr.probeResidualMarks {
+				if err = ctr.markResidualMatches(hashJoin, proc); err != nil {
+					return err
+				}
+				ctr.probeState = psNextBatch
+				continue
+			}
 			if batchUnique || batchMembership {
 				count := min(len(ctr.vs)-ctr.vsIdx, outputLimit-resRowCnt)
 				if len(areas) > 0 {

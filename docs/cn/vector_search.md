@@ -26,8 +26,17 @@ BY RANK WITH OPTION 'mode=auto';
 只读索引而不回原表。读取实现背景见 [INCLUDE Top-K RFC](../rfcs/20260904_ivfflat_filtered_include_topk.md)，
 多轮探测与未覆盖条件示例见 [`vector_ivfflat_include_rounds.sql`](../../test/distributed/cases/vector/vector_ivfflat_include_rounds.sql)。
 
-显式 `mode=post` 若含可由 INCLUDE 列覆盖的过滤条件，且查询形状支持安全重放，
-首轮结果为空时会在该 Top-K 子树内回退到精确扫描；非空但不足 `LIMIT` 的页保留 POST 结果。
+显式 `mode=post` 只做一次索引搜索，不扩大搜索，也不回退到精确扫描：结果为空或不足 `LIMIT`
+的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
+
+IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
+用 `iterative`，运行时先选出通过过滤的索引条目；通过过滤的条目不超过 `vector_auto_exact_rows`（默认 10000），或精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
+一次扫描全部列表做精确搜索，否则按索引轮次搜索，每轮列表扩展到通过过滤的条目达到
+`ivf_candidate_factor`（默认 4）倍本轮行数上限；其他过滤条件用 `iterative`，表行数或估算通过过滤的行数少于 `LIMIT × 2`
+时精确扫描（`force`）。有过滤条件时 `auto` 不使用 `post`。
+过滤条件只涉及 INCLUDE 列和主键时，`pre` 和 `iterative` 也先一次性选出通过过滤的索引条目再搜索；
+`pre` 只搜索 `nprobe` 个列表一次，`iterative` 每轮扩展列表直到其中通过过滤的条目达到本轮行数上限。
+`enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。
 
 AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `LIMIT` 的页。
 不适合安全重放的查询形状会直接使用精确路径。没有 `OFFSET` 时，若只有

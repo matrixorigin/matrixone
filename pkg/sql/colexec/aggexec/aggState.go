@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -1450,7 +1451,7 @@ func (ag *aggState) writeAllStatesToBuf(
 
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
-			if err := vec.MarshalBinaryTo(writer); err != nil {
+			if err := marshalStateRows(vec, writer); err != nil {
 				return err
 			}
 		}
@@ -1495,6 +1496,34 @@ func (ag *aggState) writeAllStatesToBuf(
 		}
 	}
 	return nil
+}
+
+// resultRows readies a state vector that an aggregate hands out as its result.
+// A state whose groups start NULL also marks the rows it has not grown into, up
+// to the chunk's capacity; those marks are cleared, so the result reports NULLs
+// on its own rows only.
+func resultRows(vec *vector.Vector) *vector.Vector {
+	if vec == nil {
+		return nil
+	}
+	if empty := vec.GetNulls(); empty.Len() > int64(vec.Length()) {
+		nulls.RemoveRange(empty, uint64(vec.Length()), uint64(empty.Len()))
+	}
+	return vec
+}
+
+// marshalStateRows writes the rows of a state vector. A state whose groups
+// start NULL also marks the rows it has not grown into yet, up to the chunk's
+// capacity; those marks stay behind, so the bytes sent cover the rows only.
+func marshalStateRows(vec *vector.Vector, writer io.Writer) error {
+	if vec.GetNulls().Len() <= int64(vec.Length()) {
+		return vec.MarshalBinaryTo(writer)
+	}
+	var rows vector.Vector
+	if err := vec.WindowInto(&rows, 0, vec.Length()); err != nil {
+		return err
+	}
+	return rows.MarshalBinaryTo(writer)
 }
 
 func writeStableEmptyOpaqueState(info *aggInfo, writer io.Writer) error {

@@ -79,15 +79,7 @@ func snapshotSourceColumnMetadata(col *plan.ColDef) SourceColumnMetadata {
 	typ := col.Typ
 	metadata := SourceColumnMetadata{
 		NullAbility: col.Default == nil || col.Default.NullAbility,
-		Typ: plan.Type{
-			Id:          typ.Id,
-			NotNullable: typ.NotNullable,
-			AutoIncr:    typ.AutoIncr,
-			Width:       typ.Width,
-			Scale:       typ.Scale,
-			Table:       typ.Table,
-			Enumvalues:  typ.Enumvalues,
-		},
+		Typ:         *DeepCopyType(&typ),
 	}
 	if col.Default == nil {
 		metadata.NullAbility = !typ.NotNullable
@@ -164,7 +156,7 @@ func transparentOutputSourceExpr(expr *plan.Expr) (*plan.Expr, bool) {
 		return nil, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || len(fn.Args) != 2 || fn.Args[1] == nil || fn.Args[1].GetCol() == nil {
+	if !validMySQLSpecialDisplayCall(fn) || fn.Args[1].GetCol() == nil {
 		return nil, false
 	}
 

@@ -19,6 +19,9 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -145,4 +148,42 @@ func legacyConstraintDefMarshalBinary(def *ConstraintDef) ([]byte, error) {
 		}
 	}
 	return buf.Bytes(), nil
+}
+
+// A membership scratch reuses each column's predicate view and its row mask
+// from block to block, replaces a view whose type or pool changed, and frees
+// everything with FreeMembership.
+func TestReaderMembershipScratchReuse(t *testing.T) {
+	mp := mpool.MustNewZero()
+	other := mpool.MustNewZero()
+	request := &ReaderFilterRequest{Membership: &ReaderMembershipFilter{}}
+	s, err := request.MembershipScratch(3, mp)
+	require.NoError(t, err)
+
+	view := s.View(1, types.T_int32.ToType(), mp)
+	require.NoError(t, vector.AppendFixedList(view, []int32{1, 2, 3}, nil, mp))
+	again := s.View(1, types.T_int32.ToType(), mp)
+	require.Same(t, view, again, "same column, type and pool: the view is reused")
+	require.Zero(t, again.Length(), "a reused view comes back empty")
+
+	retyped := s.View(1, types.T_int64.ToType(), mp)
+	require.NotSame(t, view, retyped)
+	require.Equal(t, types.T_int64, retyped.GetType().Oid)
+	moved := s.View(1, types.T_int64.ToType(), other)
+	require.NotSame(t, retyped, moved)
+	require.Zero(t, mp.CurrNB(), "views from the old pool are freed when the pool changes")
+	require.NoError(t, vector.AppendFixedList(moved, []int64{4}, nil, other))
+
+	mask := s.RowMask(mp)
+	require.NoError(t, mask.InitWithRows(8192, []int64{0, 7, 8191}, mp))
+	before := mp.CurrNB()
+	mask = s.RowMask(mp)
+	require.NoError(t, mask.InitWithRows(8192, []int64{5}, mp))
+	require.Equal(t, before, mp.CurrNB(), "the row mask keeps its words")
+	require.EqualValues(t, 1, mask.Count())
+	require.True(t, mask.Contains(5))
+
+	request.FreeMembership(mp)
+	require.Zero(t, mp.CurrNB())
+	require.Zero(t, other.CurrNB())
 }

@@ -16,7 +16,9 @@ package iscp
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -26,6 +28,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -246,4 +249,125 @@ func newTableIDResult(t *testing.T, tableIDBatches, dbIDBatches [][]uint64) (exe
 		require.NoError(t, executor.AppendFixedRows(memRes, 1, dbIDBatches[i]))
 	}
 	return memRes.GetResult(), mp
+}
+
+// A rename changes the vars of the InitSQL template of each job that has not run it, and
+// leaves the jobs that did, the jobs without InitSQL and InitSQLs that are not templates
+// as they are.
+func TestRenamePendingInitSQL(t *testing.T) {
+	oldExecWithResult := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
+	ctx := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	mp := mpool.MustNewZero()
+
+	template := func(table string) string {
+		tmpl := compileplugin.NewInitSQLTemplate("db", table, "ivf")
+		tmpl.SetColumn("pk", "id")
+		tmpl.SetColumn("part", "v")
+		tmpl.SetColumnList("include", []string{"a", "b"})
+		tmpl.SQL = []string{"SELECT {{ident .columns.pk}} FROM {{qident .db .table}}"}
+		payload, err := tmpl.Encode()
+		require.NoError(t, err)
+		return payload
+	}
+	type job struct {
+		name    string
+		index   string
+		initSQL string
+		stage   int8
+	}
+	var jobs []job
+	newRows := func() executor.Result {
+		rows := executor.NewMemResult([]types.Type{
+			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
+		}, mp)
+		rows.NewBatchWithRowCount(len(jobs))
+		encodeJSON := func(text string) []byte {
+			byteJSON, err := types.ParseStringToByteJson(text)
+			require.NoError(t, err)
+			encoded, err := types.EncodeJson(byteJSON)
+			require.NoError(t, err)
+			return encoded
+		}
+		names := make([]string, 0, len(jobs))
+		specs := make([][]byte, 0, len(jobs))
+		statuses := make([][]byte, 0, len(jobs))
+		ids := make([]uint64, 0, len(jobs))
+		for i, j := range jobs {
+			spec := &JobSpec{ConsumerInfo: ConsumerInfo{IndexName: j.index}}
+			if j.initSQL != "" {
+				spec.ConsumerInfo.InitSQL = base64.StdEncoding.EncodeToString([]byte(j.initSQL))
+			}
+			specStr, err := MarshalJobSpec(spec)
+			require.NoError(t, err)
+			statusStr, err := MarshalJobStatus(&JobStatus{Stage: j.stage})
+			require.NoError(t, err)
+			names, specs, statuses, ids = append(names, j.name), append(specs, encodeJSON(specStr)), append(statuses, encodeJSON(statusStr)), append(ids, uint64(i+1))
+		}
+		require.NoError(t, executor.AppendStringRows(rows, 0, names))
+		require.NoError(t, executor.AppendFixedRows(rows, 1, ids))
+		require.NoError(t, executor.AppendBytesRows(rows, 2, specs))
+		require.NoError(t, executor.AppendBytesRows(rows, 3, statuses))
+		return rows.GetResult()
+	}
+	var updates []string
+	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		if strings.HasPrefix(sql, "SELECT") {
+			require.Contains(t, sql, "account_id = 7 AND table_id = 42 AND drop_at IS NULL")
+			return newRows(), nil
+		}
+		updates = append(updates, sql)
+		return executor.Result{}, nil
+	}
+
+	jobs = []job{
+		{"pending", "ivf", template("t"), JobStage_Init},
+		{"built", "ivf2", template("t"), JobStage_Running},
+		{"no-init", "hnsw", "", JobStage_Init},
+		{"legacy", "ft", "ALTER TABLE `db`.`t` ALTER REINDEX `ft` fulltext2 FORCE_SYNC", JobStage_Init},
+		{"stale", "ivf3", template("stale"), JobStage_Init},
+	}
+	r := compileplugin.InitSQLRename{DbName: "db", OldTable: "t", NewTable: "t2",
+		Columns: map[string]string{"id": "pk2", "b": "b2"}}
+	require.NoError(t, RenamePendingInitSQL(ctx, "", nil, 42, r))
+	require.Len(t, updates, 2)
+	require.Contains(t, updates[0], "'pending'")
+	require.Contains(t, updates[1], "'stale'")
+	want := compileplugin.NewInitSQLTemplate("db", "t2", "ivf")
+	want.SetColumn("pk", "pk2")
+	want.SetColumn("part", "v")
+	want.SetColumnList("include", []string{"a", "b2"})
+	want.SQL = []string{"SELECT {{ident .columns.pk}} FROM {{qident .db .table}}"}
+	payload, err := want.Encode()
+	require.NoError(t, err)
+	require.Contains(t, updates[0], base64.StdEncoding.EncodeToString([]byte(payload)))
+
+	updates, jobs = nil, jobs[:1]
+	require.NoError(t, RenamePendingInitSQL(ctx, "", nil, 42,
+		compileplugin.InitSQLRename{DbName: "db", OldTable: "t", NewTable: "t", Columns: map[string]string{"x": "y"}}))
+	require.Empty(t, updates)
+
+	jobs = []job{{"bad", "ivf", "{not json", JobStage_Init}}
+	require.Error(t, RenamePendingInitSQL(ctx, "", nil, 42, r))
+	require.Empty(t, updates)
+}
+
+// initSQLStatements renders a template with the job's names and splits other payloads.
+func TestInitSQLStatements(t *testing.T) {
+	tmpl := compileplugin.NewInitSQLTemplate("db", "stale", "stale_ix")
+	tmpl.SetColumn("pk", "id")
+	tmpl.SQL = []string{"ALTER TABLE {{qident .db .table}} ALTER REINDEX {{ident .index}} ivfflat FORCE_SYNC",
+		"SELECT {{ident .columns.pk}}"}
+	payload, err := tmpl.Encode()
+	require.NoError(t, err)
+	stmts, err := initSQLStatements(payload, "db", "t`2", "ix")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ALTER TABLE `db`.`t``2` ALTER REINDEX `ix` ivfflat FORCE_SYNC", "SELECT `id`"}, stmts)
+
+	stmts, err = initSQLStatements(`["SELECT 1","SELECT 2"]`, "db", "t", "ix")
+	require.NoError(t, err)
+	require.Equal(t, []string{"SELECT 1", "SELECT 2"}, stmts)
+
+	_, err = initSQLStatements(`{"vars":{},"sql":["{{.missing}}"]}`, "db", "t", "ix")
+	require.Error(t, err)
 }

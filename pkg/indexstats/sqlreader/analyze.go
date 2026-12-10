@@ -132,8 +132,12 @@ func (s *ivfStats) analyzeIndex(proc *process.Process, sp *sqlexec.SqlProcess) (
 	}
 	membership := map[string]int64{}
 	err = runIndexKeyLookup(sp, s.config, exact.Keys(), func(selected string) string {
-		return "SELECT " + indexSourceKey("sampled", s.config.PrimaryKey) + ",e." + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id) +
-			" FROM " + sqlquote.QualifiedIdent(s.config.Database, s.config.Entries) + " AS e JOIN " + selected + " ON e." + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk) + "=" + sqlquote.QualifiedIdent("sampled", s.config.PrimaryKey) +
+		entryPK := "e." + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk)
+		if isEnumSerializedKey(s.config) {
+			entryPK = "CAST(" + entryPK + " AS UNSIGNED)"
+		}
+		return "SELECT " + sqlquote.QualifiedIdent("sampled", indexSampleKey) + ",e." + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id) +
+			" FROM " + sqlquote.QualifiedIdent(s.config.Database, s.config.Entries) + " AS e JOIN " + selected + " ON " + entryPK + "=" + sqlquote.QualifiedIdent("sampled", indexSamplePK) +
 			" WHERE e." + sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version) + "=" + fmt.Sprint(s.version)
 	}, func(bat *batch.Batch) error {
 		for row := 0; row < bat.RowCount(); row++ {

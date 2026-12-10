@@ -22,14 +22,71 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	btoml "github.com/BurntSushi/toml"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
-	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/buffer"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
+
+// Settings the redesigned cache does not use are accepted from a config and ignored, with
+// one log each when a file service starts, and the file service caches as without them.
+// The control sets none and logs none.
+func TestIgnoredCacheSettingsAreLogged(t *testing.T) {
+	for _, set := range []bool{true, false} {
+		t.Run(map[bool]string{true: "set", false: "control"}[set], func(t *testing.T) {
+			ctx := context.Background()
+			text := "disk-capacity = \"64MiB\"\nmemory-capacity = \"1B\"\n"
+			if set {
+				text += "disk-download-max-extra-wait = \"200ms\"\ndisk-prefetch-object-split-downloads = 3\n"
+			}
+			var config CacheConfig
+			_, err := btoml.Decode(text, &config)
+			require.NoError(t, err)
+			config.DiskPath = ptrTo(t.TempDir())
+			const event = "fileservice: setting ignored"
+			core, logs := observer.New(zap.DebugLevel)
+			previous := logutil.GetReportZapFunc()
+			logutil.SetLogReporter(&logutil.TraceReporter{
+				ReportZap: func(enc zapcore.Encoder, entry zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
+					if entry.Message == event {
+						_ = core.Write(entry, fields)
+					}
+					return previous(enc, entry, fields)
+				},
+			})
+			defer logutil.SetLogReporter(&logutil.TraceReporter{ReportZap: previous})
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "ignored", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			entries := logs.FilterMessage(event).All()
+			settings := make([]string, 0, len(entries))
+			for _, e := range entries {
+				settings = append(settings, e.ContextMap()["setting"].(string))
+			}
+			if set {
+				require.ElementsMatch(t, []string{"disk-download-max-extra-wait", "disk-prefetch-object-split-downloads"}, settings)
+			} else {
+				require.Empty(t, settings)
+			}
+			data := bytes.Repeat([]byte("x"), 4096)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: 4096, Data: data}}}))
+			vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 10, Size: 10}}}
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, data[10:20], vec.Entries[0].Data)
+			vec.Release()
+			fs.diskCache.Flush(ctx)
+			require.NotEmpty(t, fs.diskCache.ranges.of(fs.diskCache.objectKey("object")), "the disk cache caches")
+		})
+	}
+}
 
 // downloading starts a whole-object fill of "obj" whose source is a pipe the test writes.
 func downloading(t *testing.T) (*DiskCache, *io.PipeWriter, chan error) {
@@ -48,7 +105,7 @@ func downloading(t *testing.T) (*DiskCache, *io.PipeWriter, chan error) {
 		defer close(done)
 		filled <- cache.SetFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) { return pr, nil })
 	}()
-	require.Eventually(t, func() bool { return cache.download(cache.pathForFile("obj")) != nil },
+	require.Eventually(t, func() bool { return cache.download(cache.objectKey("obj")) != nil },
 		diskCacheLifecycleTestTimeout, time.Millisecond)
 	return cache, pw, filled
 }
@@ -82,47 +139,8 @@ func waitVector(t *testing.T, done chan *IOVector) *IOVector {
 	}
 }
 
-// rangeReadsCost makes every range read take latency for the test.
-func rangeReadsCost(t *testing.T, latency time.Duration) {
-	latency0, bytesPerS0 := rangeReadCosts.latency, rangeReadCosts.bytesPerS
-	t.Cleanup(func() { rangeReadCosts.latency, rangeReadCosts.bytesPerS = latency0, bytesPerS0 })
-	rangeReadCosts.latency, rangeReadCosts.bytesPerS = latency.Seconds(), 1<<40
-}
-
-// A read of an object being downloaded returns its bytes once they are written, without
-// waiting for the rest of the object.
-func TestDiskCacheReadWaitsForDownloadedBytes(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, pw, filled := downloading(t)
-	_, err := pw.Write([]byte("hello"))
-	require.NoError(t, err)
-
-	vec := waitVector(t, readRange(t, context.Background(), cache, 1, 3))
-	require.True(t, vec.Entries[0].done, "bytes already written")
-	require.Equal(t, []byte("ell"), vec.Entries[0].Data)
-
-	later := readRange(t, context.Background(), cache, 6, 5)
-	select {
-	case <-later:
-		t.Fatal("read returned before its bytes were written")
-	case <-time.After(20 * time.Millisecond):
-	}
-	_, err = pw.Write([]byte(" world"))
-	require.NoError(t, err)
-	vec = waitVector(t, later)
-	require.True(t, vec.Entries[0].done)
-	require.Equal(t, []byte("world"), vec.Entries[0].Data)
-
-	_, err = pw.Write([]byte("!"))
-	require.NoError(t, err)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-	require.Nil(t, cache.download(cache.pathForFile("obj")), "a finished download is forgotten")
-}
-
 // A read whose bytes the download never writes is not served from it.
 func TestDiskCacheReadFallsBackWhenDownloadFails(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
 	cache, pw, filled := downloading(t)
 	_, err := pw.Write([]byte("hello"))
 	require.NoError(t, err)
@@ -132,41 +150,6 @@ func TestDiskCacheReadFallsBackWhenDownloadFails(t *testing.T) {
 	vec := waitVector(t, pending)
 	require.False(t, vec.Entries[0].done)
 	require.Error(t, <-filled)
-}
-
-// A read waiting for a download stops when its context is done.
-func TestDiskCacheReadOfDownloadStopsOnCancel(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, _, _ := downloading(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	pending := readRange(t, ctx, cache, 6, 5)
-	cancel()
-	require.False(t, waitVector(t, pending).Entries[0].done)
-}
-
-func TestDiskCacheReadCleanupCancelsPendingRead(t *testing.T) {
-	t.Run("unconsumed result", func(t *testing.T) {
-		rangeReadsCost(t, time.Hour)
-		cache, pw, _ := downloading(t)
-		_, err := pw.Write([]byte("hello"))
-		require.NoError(t, err)
-		var pending <-chan *IOVector
-		// This runs after readRange's cleanup and before the download is closed.
-		t.Cleanup(func() {
-			select {
-			case <-pending:
-			default:
-				t.Error("pending read did not finish before download cleanup")
-			}
-			require.NotNil(t, cache.download(cache.pathForFile("obj")))
-		})
-		pending = readRange(t, context.Background(), cache, 6, 5)
-		select {
-		case <-pending:
-			t.Fatal("read returned before its bytes were written")
-		case <-time.After(20 * time.Millisecond):
-		}
-	})
 }
 
 func TestDiskCacheDownloadCleanupJoinsAbandonedFill(t *testing.T) {
@@ -188,7 +171,6 @@ func TestDiskCacheDownloadCleanupJoinsAbandonedFill(t *testing.T) {
 
 // A download that ends with the object shorter than a read leaves the read unserved.
 func TestDiskCacheReadBeyondDownloadedObject(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
 	cache, pw, filled := downloading(t)
 	pending := readRange(t, context.Background(), cache, 2, 10)
 	_, err := pw.Write([]byte("hello"))
@@ -203,10 +185,10 @@ func TestDiskCacheReadBeyondDownloadedObject(t *testing.T) {
 func TestObjectDownloadReadableAfterPublishOrRemoval(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		cache, pw, filled := downloading(t)
-		download := cache.download(cache.pathForFile("obj"))
+		download := cache.download(cache.objectKey("obj"))
 		_, err := pw.Write([]byte("hello"))
 		require.NoError(t, err)
-		require.Eventually(t, func() bool { written, _ := download.estimate(5); return written == 5 },
+		require.Eventually(t, func() bool { return download.writtenTo(0, 5) },
 			diskCacheLifecycleTestTimeout, time.Millisecond)
 		f, ok := download.acquire()
 		require.True(t, ok)
@@ -227,188 +209,215 @@ func TestObjectDownloadReadableAfterPublishOrRemoval(t *testing.T) {
 	}
 }
 
-// A read whose bytes the download writes later than a range read fetches them goes to a
-// range read at once, and a read of bytes already written still reads the download.
-func TestDiskCacheReadDeclinesDownloadFarBehind(t *testing.T) {
-	rangeReadsCost(t, time.Nanosecond)
-	cache, pw, filled := downloading(t)
-	_, err := pw.Write([]byte("hello"))
-	require.NoError(t, err)
-	download := cache.download(cache.pathForFile("obj"))
-	require.Eventually(t, func() bool { written, _ := download.estimate(5); return written == 5 },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-
-	vec := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 1, Size: 3}, {Offset: 100 << 20, Size: 3}}}
-	defer vec.Release()
-	require.NoError(t, cache.Read(context.Background(), vec))
-	require.True(t, vec.Entries[0].done, "bytes already written")
-	require.Equal(t, []byte("ell"), vec.Entries[0].Data)
-	require.False(t, vec.Entries[1].done)
-	require.True(t, vec.downloadDeclined)
-
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-}
-
-func TestDiskDownloadMaxExtraWaitConfig(t *testing.T) {
-	config := func(extra *toml.Duration) CacheConfig {
-		path := t.TempDir()
-		capacity := toml.ByteSize(1 << 20)
-		return CacheConfig{DiskPath: &path, DiskCapacity: &capacity, DiskDownloadMaxExtraWait: extra}
-	}
-	caches := newTestFileServiceCaches(t, config(nil))
-	require.Equal(t, DefaultDiskDownloadMaxExtraWait, caches.disk.downloadMaxExtraWait)
-	caches = newTestFileServiceCaches(t, config(&toml.Duration{Duration: 7 * time.Millisecond}))
-	require.Equal(t, 7*time.Millisecond, caches.disk.downloadMaxExtraWait)
-}
-
-// A read whose bytes are most of what the download still writes before them waits for
-// the download even without a margin, instead of fetching those bytes again.
-func TestDiskCacheReadWaitsWhenItWouldDuplicateTheDownload(t *testing.T) {
-	rangeReadsCost(t, time.Nanosecond)
-	rate0 := downloadRates.rate()
-	downloadRates.mu.Lock()
-	downloadRates.bytesPerS = 1
-	downloadRates.mu.Unlock()
-	t.Cleanup(func() { downloadRates.mu.Lock(); downloadRates.bytesPerS = rate0; downloadRates.mu.Unlock() })
-	cache, pw, filled := downloading(t)
-	cache.downloadMaxExtraWait = 0
-	_, err := pw.Write([]byte("hello"))
-	require.NoError(t, err)
-	download := cache.download(cache.pathForFile("obj"))
-	require.Eventually(t, func() bool { written, _ := download.estimate(5); return written == 5 },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-
-	pending := readRange(t, context.Background(), cache, 5, 20)
-	select {
-	case <-pending:
-		t.Fatal("a read most of the download's next bytes did not wait for them")
-	case <-time.After(20 * time.Millisecond):
-	}
-	_, err = pw.Write([]byte("0123456789abcdefghij"))
-	require.NoError(t, err)
-	vec := waitVector(t, pending)
-	require.True(t, vec.Entries[0].done)
-	require.Equal(t, []byte("0123456789abcdefghij"), vec.Entries[0].Data)
-	require.False(t, vec.downloadDeclined)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-}
-
-// Bytes a read takes from a download count as read from the cached file once the
-// download publishes it.
-func TestDiskCacheDownloadReadsCountAsCachedFileReads(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	cache, pw, filled := downloading(t)
-	_, err := pw.Write([]byte("hello"))
-	require.NoError(t, err)
-	require.True(t, waitVector(t, readRange(t, context.Background(), cache, 1, 3)).Entries[0].done)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-
-	cache.preloads.mu.Lock()
-	served, ok := cache.preloads.served[cache.pathForFile("obj")]
-	cache.preloads.mu.Unlock()
-	require.True(t, ok)
-	require.Equal(t, int64(3), served)
-}
-
-// Caching content already in memory does not feed the download rate, while a fill from
-// object storage does; both count toward the size of whole objects.
-func TestDiskCacheContentFillDoesNotFeedDownloadRate(t *testing.T) {
-	ctx := context.Background()
-	rate0 := downloadRates.bytesPerS
-	t.Cleanup(func() { downloadRates.bytesPerS = rate0 })
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(64<<20), nil, false, nil, "")
-	require.NoError(t, err)
-	defer cache.Close(ctx)
-	content := make([]byte, 4<<20)
-
-	downloadRates.bytesPerS = 1
-	require.NoError(t, cache.setFileContent(ctx, "content", content, false))
-	require.Equal(t, float64(1), downloadRates.bytesPerS)
-	require.Equal(t, int64(len(content)), cache.wholeFileMax.Load())
-
-	require.NoError(t, cache.SetFile(ctx, "download", func(context.Context) (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(content)), nil
-	}))
-	require.NotEqual(t, float64(1), downloadRates.bytesPerS)
-}
-
-// A range read is timed only when the file service drains it itself.
-func TestS3FSRangeReadCostTimesOnlyDrainedReads(t *testing.T) {
-	ctx := context.Background()
-	latency0, bytesPerS0 := rangeReadCosts.latency, rangeReadCosts.bytesPerS
-	t.Cleanup(func() { rangeReadCosts.latency, rangeReadCosts.bytesPerS = latency0, bytesPerS0 })
-	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
-		DisabledCacheConfig, nil, false, false)
-	require.NoError(t, err)
-	defer fs.Close(ctx)
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: 1 << 10, Data: make([]byte, 1<<10)}}}))
-	const sentinel = 1e6
-	rangeReadCosts.latency = sentinel
-
-	var streamed io.ReadCloser
-	streamVector := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 1, Size: 100, ReadCloserForRead: &streamed}}}
-	defer streamVector.Release()
-	require.NoError(t, fs.Read(ctx, streamVector))
-	_, err = io.ReadAll(streamed)
-	require.NoError(t, err)
-	require.NoError(t, streamed.Close())
-	require.Equal(t, float64(sentinel), rangeReadCosts.latency, "a read streamed to the caller")
-
-	bufferVector := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 1, Size: 100}}}
-	defer bufferVector.Release()
-	require.NoError(t, fs.Read(ctx, bufferVector))
-	require.NotEqual(t, float64(sentinel), rangeReadCosts.latency, "a read the file service drains")
-}
-
-// A fill from memory is tracked as a download that readers can read, without measuring
-// its rate.
-func TestDiskCacheContentFillIsAnUnmeasuredDownload(t *testing.T) {
+// A read waits for a download whose source stops sending until its context ends; the
+// download then fails after the idle timeout.
+func TestDiskCacheReadLeavesStalledDownload(t *testing.T) {
+	idle0 := sourceIdleTimeout
+	sourceIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { sourceIdleTimeout = idle0 })
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
-	defer cache.Close(ctx)
-	pr, pw := io.Pipe()
+	t.Cleanup(func() { cache.Close(ctx) })
 	filled := make(chan error, 1)
 	go func() {
-		filled <- cache.fillFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) { return pr, nil }, false, contentFill)
+		filled <- cache.SetFile(ctx, "obj", func(ctx context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(&stalledReader{ctx: ctx, data: []byte("0")}), nil
+		})
 	}()
-	require.Eventually(t, func() bool { return cache.download(cache.pathForFile("obj")) != nil },
+	require.Eventually(t, func() bool { return cache.download(cache.objectKey("obj")) != nil },
 		diskCacheLifecycleTestTimeout, time.Millisecond)
-	require.False(t, cache.download(cache.pathForFile("obj")).measured)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
+	readCtx, cancel := context.WithTimeout(ctx, 10*sourceIdleTimeout)
+	defer cancel()
+	vec := waitVector(t, readRange(t, readCtx, cache, 1, 3))
+	require.False(t, vec.Entries[0].done)
+	select {
+	case err := <-filled:
+		require.ErrorIs(t, err, errSourceIdle)
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the stalled download did not fail")
+	}
+}
+
+// stalledReader returns data, then blocks until ctx is done.
+type stalledReader struct {
+	ctx  context.Context
+	data []byte
+}
+
+func (r *stalledReader) Read(b []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(b, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
+// lateReader returns data once release is closed, then io.EOF.
+type lateReader struct {
+	ctx     context.Context
+	release chan struct{}
+	data    []byte
+}
+
+func (r *lateReader) Read(b []byte) (int, error) {
+	select {
+	case <-r.release:
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	}
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// shortIdle sets the source idle timeout for the test.
+func shortIdle(t *testing.T, d time.Duration) {
+	idle0 := sourceIdleTimeout
+	sourceIdleTimeout = d
+	t.Cleanup(func() { sourceIdleTimeout = idle0 })
+}
+
+// A whole-object download that a read waits for is not stopped by the idle timeout.
+func TestDiskCacheWaitedDownloadIsNotTimed(t *testing.T) {
+	shortIdle(t, 200*time.Millisecond)
+	ctx := context.Background()
+	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { cache.Close(ctx) })
+	release := make(chan struct{})
+	filled := make(chan error, 1)
+	go func() {
+		filled <- cache.SetFile(ctx, "obj", func(ctx context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(&lateReader{ctx: ctx, release: release, data: []byte("abcdef")}), nil
+		})
+	}()
+	var o *objectDownload
+	require.Eventually(t, func() bool { o = cache.download(cache.objectKey("obj")); return o != nil },
+		diskCacheLifecycleTestTimeout, time.Millisecond)
+	waited := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, diskCacheLifecycleTestTimeout)
+		defer cancel()
+		_, ok := o.waitFor(ctx, 0, 3)
+		waited <- ok
+	}()
+	require.Eventually(t, func() bool {
+		o.idle.mu.Lock()
+		defer o.idle.mu.Unlock()
+		return o.idle.waiting == 1
+	}, diskCacheLifecycleTestTimeout, time.Millisecond)
+	time.AfterFunc(3*sourceIdleTimeout, func() { close(release) })
+	require.True(t, <-waited)
+	select {
+	case err := <-filled:
+		require.NoError(t, err)
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the download did not end")
+	}
+	require.True(t, cache.cache.Contains(cache.wholePath("obj", 6)))
 }
 
 // Bytes read from a download count toward its file's read share also when the file is
-// evicted as soon as it is published.
+// evicted as soon as it is published: those of a read, of a read still running when the
+// download publishes the file, and those the read that started the download captures. A
+// read that fails across publication counts none.
 func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1024), nil, false, nil, "")
-	require.NoError(t, err)
-	t.Cleanup(func() { cache.Close(ctx) })
-	const group = 7
-	diskPath := cache.pathForFile("obj")
-	cache.preloads.narrowRead(diskPath, group, func() bool { return true })
-	pw, filled := startTestCacheFill(t, ctx, cache)
-	require.Eventually(t, func() bool { return cache.download(diskPath) != nil },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-	data := make([]byte, 4096)
-	_, err = pw.Write(data)
-	require.NoError(t, err)
-	vec := waitVector(t, readRange(t, ctx, cache, 0, 4096))
-	require.True(t, vec.Entries[0].done)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
+	type readFunc func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error)
+	acrossPublication := func(werr error, read func(ctx context.Context, cache *DiskCache, w blockingWriter) error) readFunc {
+		return func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
+			w := blockingWriter{entered: make(chan struct{}), release: make(chan struct{}), err: werr}
+			done, release := startTestBlockedRead(t, pw, w, func() error { return read(ctx, cache, w) })
+			select {
+			case <-w.entered:
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("read did not reach its writer")
+			}
+			require.NoError(t, pw.Close())
+			require.NoError(t, <-filled)
+			require.False(t, cache.cache.Contains(cache.wholePath("obj", 4096)), "a file larger than the cache is evicted")
+			release()
+			if werr == nil {
+				require.NoError(t, <-done)
+			} else {
+				require.Error(t, <-done)
+			}
+		}
+	}
+	for _, c := range []struct {
+		name string
+		// read reads the 4096 bytes written to pw and ends the fill.
+		read readFunc
+		// want is the group's average share, or -1 for any positive share.
+		want float64
+	}{
+		{"read", func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
+			vec := waitVector(t, readRange(t, ctx, cache, 0, 4096))
+			require.True(t, vec.Entries[0].done)
+			require.NoError(t, pw.Close())
+			require.NoError(t, <-filled)
+		}, -1},
+		{"read across publication", acrossPublication(nil, func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
+			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
+			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{})
+			if err == nil && !filled {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}), -1},
+		{"failed read across publication", acrossPublication(errors.New("injected writer error"), func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
+			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
+			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{})
+			return err
+		}), 0},
+		{"capture", func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
+			read := newFullObjectDiskCacheReader(&IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 4096}}})
+			download := cache.download(cache.objectKey("obj"))
+			file, finish := acquireCapture(t, read, download)
+			defer finish(false)
+			captured, err := read.capture(ctx, download, file, "obj")
+			require.NoError(t, err)
+			require.True(t, captured)
+			require.NoError(t, pw.Close())
+			require.NoError(t, <-filled)
+			finish(true)
+		}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1024), nil, false, nil, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { cache.Close(ctx) })
+			const group = 7
+			diskPath := cache.objectKey("obj")
+			cache.preloads.narrowRead(diskPath, group, func() bool { return true })
+			pw, filled := startTestCacheFill(t, ctx, cache)
+			require.Eventually(t, func() bool { return cache.download(diskPath) != nil },
+				diskCacheLifecycleTestTimeout, time.Millisecond)
+			_, err = pw.Write(make([]byte, 4096))
+			require.NoError(t, err)
+			c.read(t, ctx, cache, pw, filled)
 
-	require.False(t, cache.cache.Contains(diskPath), "a file larger than the cache is evicted")
-	cache.preloads.mu.Lock()
-	defer cache.preloads.mu.Unlock()
-	require.NotNil(t, cache.preloads.groups[group])
-	require.Greater(t, cache.preloads.groups[group].average, 0.0)
+			require.False(t, cache.cache.Contains(cache.wholePath("obj", 4096)), "a file larger than the cache is evicted")
+			cache.preloads.mu.Lock()
+			defer cache.preloads.mu.Unlock()
+			require.NotNil(t, cache.preloads.groups[group])
+			switch c.want {
+			case -1:
+				require.Greater(t, cache.preloads.groups[group].average, 0.0)
+			case 0:
+				require.Zero(t, cache.preloads.groups[group].average)
+			default:
+				require.Equal(t, c.want, cache.preloads.groups[group].average)
+				require.Equal(t, 1, cache.preloads.groups[group].samples)
+			}
+		})
+	}
 }
 
 func startTestCacheFill(t *testing.T, ctx context.Context, cache *DiskCache) (*io.PipeWriter, <-chan error) {
@@ -466,82 +475,7 @@ func startTestBlockedRead(t *testing.T, pw *io.PipeWriter, w blockingWriter, fn 
 	return read, release
 }
 
-// Bytes of a read still running when its download publishes the file, which is then
-// evicted at once, count toward the file's read share.
-func TestDiskCacheDownloadReadOverlappingPublicationCounts(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1024), nil, false, nil, "")
-	require.NoError(t, err)
-	t.Cleanup(func() { cache.Close(ctx) })
-	const group = 7
-	diskPath := cache.pathForFile("obj")
-	cache.preloads.narrowRead(diskPath, group, func() bool { return true })
-	pw, filled := startTestCacheFill(t, ctx, cache)
-	require.Eventually(t, func() bool { return cache.download(diskPath) != nil },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-	_, err = pw.Write(make([]byte, 4096))
-	require.NoError(t, err)
-
-	w := blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
-	read, release := startTestBlockedRead(t, pw, w, func() error {
-		vec := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 4096, WriterForRead: w}}}
-		defer vec.Release()
-		return cache.Read(ctx, vec)
-	})
-	select {
-	case <-w.entered:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("read did not reach its writer")
-	}
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-	require.False(t, cache.cache.Contains(diskPath), "a file larger than the cache is evicted")
-	release()
-	require.NoError(t, <-read)
-
-	cache.preloads.mu.Lock()
-	defer cache.preloads.mu.Unlock()
-	require.NotNil(t, cache.preloads.groups[group])
-	require.Greater(t, cache.preloads.groups[group].average, 0.0)
-}
-
-// Bytes the read that started a download captures count toward the file's read share also
-// when the file is evicted as soon as it is published.
-func TestDiskCacheDownloadCaptureCountsWhenEvictedOnPublish(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1024), nil, false, nil, "")
-	require.NoError(t, err)
-	t.Cleanup(func() { cache.Close(ctx) })
-	const group = 7
-	diskPath := cache.pathForFile("obj")
-	cache.preloads.narrowRead(diskPath, group, func() bool { return true })
-	pw, filled := startTestCacheFill(t, ctx, cache)
-	require.Eventually(t, func() bool { return cache.download(diskPath) != nil },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-	_, err = pw.Write(make([]byte, 4096))
-	require.NoError(t, err)
-	read := newFullObjectDiskCacheReader(&IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 4096}}})
-	download := cache.download(diskPath)
-	file, finish := acquireCapture(t, read, download)
-	defer finish(false)
-	captured, err := read.capture(ctx, download, file, "obj")
-	require.NoError(t, err)
-	require.True(t, captured)
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-	finish(true)
-
-	require.False(t, cache.cache.Contains(diskPath), "a file larger than the cache is evicted")
-	cache.preloads.mu.Lock()
-	defer cache.preloads.mu.Unlock()
-	require.NotNil(t, cache.preloads.groups[group])
-	require.Equal(t, 1.0, cache.preloads.groups[group].average)
-	require.Equal(t, 1, cache.preloads.groups[group].samples)
-}
-
-func acquireCapture(t *testing.T, read *fullObjectDiskCacheReader, download *objectDownload) (*os.File, func(bool)) {
+func acquireCapture(t *testing.T, read *fullObjectDiskCacheReader, download *objectDownload) (io.ReaderAt, func(bool)) {
 	t.Helper()
 	file, ok := download.acquire()
 	require.True(t, ok)
@@ -556,14 +490,35 @@ func acquireCapture(t *testing.T, read *fullObjectDiskCacheReader, download *obj
 	}
 }
 
+// download returns the download of the registered fill of the whole object at diskPath,
+// of either cache.
+func (d *DiskCache) download(diskPath string) *objectDownload {
+	p := d.wholeFill(diskPath, false)
+	if p == nil {
+		p = d.wholeFill(diskPath, true)
+	}
+	if p == nil {
+		return nil
+	}
+	return p.joinableDownload()
+}
+
+// registerWholeFill registers o as the download of a fill of the whole object at diskPath.
+func registerWholeFill(d *DiskCache, diskPath string, o *objectDownload) *cacheFill {
+	p := d.newContentFill(diskPath)
+	d.startDownload(p, o, nil)
+	p.started(o)
+	return p
+}
+
 func newPreloadGeneration(t *testing.T, p *preloadUsage, diskPath string, data []byte) *objectDownload {
 	t.Helper()
 	tempPath := filepath.Join(t.TempDir(), "download")
 	require.NoError(t, os.WriteFile(tempPath, data, 0600))
-	o := newObjectDownload(tempPath, false)
+	o := newObjectDownload(tempPath, nil)
 	t.Cleanup(o.retire)
 	o.credit = func(n int64) { p.readDownload(diskPath, o, n) }
-	p.cachedDownload(diskPath, o)
+	p.cachedDownload(diskPath, diskPath, o)
 	return o
 }
 
@@ -578,10 +533,10 @@ func newReadShareDownload(t *testing.T, data []byte, advertised int64) (*DiskCac
 	require.NoError(t, err)
 	t.Cleanup(func() { cache.Close(ctx) })
 
-	diskPath := cache.pathForFile("obj")
+	diskPath := cache.objectKey("obj")
 	o := newPreloadGeneration(t, cache.preloads, diskPath, data)
-	cache.downloads.m = map[string]*objectDownload{diskPath: o}
-	o.advance(advertised)
+	registerWholeFill(cache, diskPath, o)
+	o.advance(0, advertised)
 	o.end(true)
 	return cache, o, diskPath
 }
@@ -621,7 +576,7 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 				if stage == "after_publish" {
 					cache.preloads.readDownload(diskPath, o, o.takeServed())
 				}
-				downloading, filled, err := cache.readFromDownload(ctx, diskPath, &entry)
+				downloading, filled, err := cache.readFromDownload(ctx, diskPath, false, &entry, &IOVector{})
 				vector := IOVector{Entries: []IOEntry{entry}}
 				defer vector.Release()
 				require.True(t, downloading)
@@ -646,46 +601,6 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 			})
 		}
 	}
-}
-
-// A failed read that overlaps publication and immediate eviction must not turn
-// its reservation into a non-zero read-share sample.
-func TestDiskCacheDownloadFailedReadDoesNotCountWhenEvictedOnPublish(t *testing.T) {
-	rangeReadsCost(t, time.Hour)
-	ctx := context.Background()
-	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1024), nil, false, nil, "")
-	require.NoError(t, err)
-	t.Cleanup(func() { cache.Close(ctx) })
-	const group = 7
-	diskPath := cache.pathForFile("obj")
-	cache.preloads.narrowRead(diskPath, group, func() bool { return true })
-	pw, filled := startTestCacheFill(t, ctx, cache)
-	require.Eventually(t, func() bool { return cache.download(diskPath) != nil },
-		diskCacheLifecycleTestTimeout, time.Millisecond)
-	_, err = pw.Write(make([]byte, 4096))
-	require.NoError(t, err)
-
-	w := blockingWriter{entered: make(chan struct{}), release: make(chan struct{}), err: errors.New("injected writer error")}
-	read, release := startTestBlockedRead(t, pw, w, func() error {
-		entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-		_, _, err := cache.readFromDownload(ctx, diskPath, &entry)
-		return err
-	})
-	select {
-	case <-w.entered:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("read did not reach its writer")
-	}
-	require.NoError(t, pw.Close())
-	require.NoError(t, <-filled)
-	require.False(t, cache.cache.Contains(diskPath), "a file larger than the cache is evicted")
-	release()
-	require.Error(t, <-read)
-
-	cache.preloads.mu.Lock()
-	defer cache.preloads.mu.Unlock()
-	require.NotNil(t, cache.preloads.groups[group])
-	require.Zero(t, cache.preloads.groups[group].average)
 }
 
 // Eviction after finishDownload still waits for an acquired reader. The final
@@ -877,37 +792,6 @@ func TestFullObjectDiskCacheReaderCapturesAfterRetirement(t *testing.T) {
 	require.True(t, closed, "the last release must close the retired file")
 }
 
-// A short capture is not a successful download read and must not be charged.
-func TestDiskCacheDownloadCaptureDoesNotCountShortReads(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		data       string
-		advertised int64
-		size       int64
-	}{
-		{name: "fixed range", advertised: 1, size: 1},
-		{name: "read to end", data: "abc", advertised: 4, size: -1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tempPath := filepath.Join(t.TempDir(), "download")
-			require.NoError(t, os.WriteFile(tempPath, []byte(tc.data), 0600))
-			o := newObjectDownload(tempPath, false)
-			defer o.retire()
-			o.advance(tc.advertised)
-			o.end(true)
-			vector := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: tc.size}}}
-			read := newFullObjectDiskCacheReader(vector)
-			file, finish := acquireCapture(t, read, o)
-			defer finish(false)
-			captured, err := read.capture(context.Background(), o, file, "obj")
-			require.False(t, captured)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "got %v", err)
-			require.Empty(t, vector.Entries[0].Data)
-			require.Zero(t, o.takeServed())
-		})
-	}
-}
-
 type failingCaptureSource struct {
 	err      error
 	onFailed func()
@@ -923,34 +807,264 @@ func (s failingCaptureSource) ReadAt(p []byte, offset int64) (int, error) {
 	return copy(p, "cde"), s.err
 }
 
-func TestDiskCacheDownloadCapturePreservesReadError(t *testing.T) {
-	for _, cancelDuringRead := range []bool{false, true} {
-		name := "read error"
-		if cancelDuringRead {
-			name = "cancellation takes precedence"
-		}
-		t.Run(name, func(t *testing.T) {
-			_, o, _ := newReadShareDownload(t, []byte("abcdef"), 6)
-			vector := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 2}, {Offset: 2, Size: -1}}}
+// A capture that reads fewer bytes than its entries need, or whose file read fails,
+// captures nothing and is not charged; cancellation takes precedence over the read error.
+func TestDiskCacheDownloadCaptureReportsUnreadableFile(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		data       string
+		advertised int64
+		entries    []IOEntry
+		failing    bool
+		cancel     bool
+	}{
+		{name: "short fixed range", advertised: 1, entries: []IOEntry{{Size: 1}}},
+		{name: "short read to end", data: "abc", advertised: 4, entries: []IOEntry{{Size: -1}}},
+		{name: "read error", data: "abcdef", advertised: 6, entries: []IOEntry{{Size: 2}, {Offset: 2, Size: -1}}, failing: true},
+		{name: "cancellation takes precedence", data: "abcdef", advertised: 6, entries: []IOEntry{{Size: 2}, {Offset: 2, Size: -1}}, failing: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, o, _ := newReadShareDownload(t, []byte(tc.data), tc.advertised)
+			vector := &IOVector{FilePath: "obj", Entries: tc.entries}
 			read := newFullObjectDiskCacheReader(vector)
-			_, finish := acquireCapture(t, read, o)
+			file, finish := acquireCapture(t, read, o)
 			defer finish(false)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			injected := errors.New("injected file read error")
-			source := failingCaptureSource{err: injected}
-			want := injected
-			if cancelDuringRead {
-				source.onFailed = cancel
-				want = context.Canceled
+			var want error = errCaptureUnreadable
+			if tc.failing {
+				source := failingCaptureSource{err: errors.New("injected file read error")}
+				if tc.cancel {
+					source.onFailed = cancel
+					want = context.Canceled
+				}
+				file = source
 			}
-			captured, err := read.capture(ctx, o, source, "obj")
+			captured, err := read.capture(ctx, o, file, "obj")
 			require.False(t, captured)
 			require.ErrorIs(t, err, want)
-			require.Empty(t, vector.Entries[0].Data)
-			require.Empty(t, vector.Entries[1].Data)
+			for _, e := range vector.Entries {
+				require.Empty(t, e.Data)
+			}
 			finish(false)
 			require.Zero(t, o.takeServed())
+		})
+	}
+}
+
+// A download the disk cache keeps for its cached file holds no reader of its source once
+// the fill ends, so the bytes it was filled from are not kept.
+func TestDiskCacheDownloadKeepsNoSourceReader(t *testing.T) {
+	ctx := context.Background()
+	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(ctx)
+	diskPath := cache.wholePath("obj", 4096)
+	data := make([]byte, 4096)
+	require.NoError(t, cache.fillFile(ctx, "obj", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}, false, contentFill, nil))
+	require.True(t, cache.cache.Contains(diskPath))
+	cache.preloads.mu.Lock()
+	o := cache.preloads.downloads[diskPath]
+	cache.preloads.mu.Unlock()
+	require.NotNil(t, o, "the cached file keeps its download")
+	o.idle.mu.Lock()
+	defer o.idle.mu.Unlock()
+	require.Empty(t, o.idle.readers)
+}
+
+// An asynchronous update writes its entry's file before it returns, so the caller's bytes
+// are not kept for its publication; an entry read before its object was deleted is not
+// published.
+func TestDiskCacheAsyncUpdateWritesBeforePublication(t *testing.T) {
+	ctx := context.Background()
+	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(ctx)
+	data := []byte("0123456789")
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 10, Data: data}}}, true))
+	clear(data)
+	cache.Flush(ctx)
+	vec := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: 10}}}
+	require.NoError(t, cache.Read(ctx, vec))
+	require.True(t, vec.Entries[0].done)
+	require.Equal(t, []byte("0123456789"), vec.Entries[0].Data)
+	vec.Release()
+}
+
+type shortWriter struct {
+	written int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	n := len(p) - 1
+	w.written += n
+	return n, nil
+}
+
+func TestRangeFillReturnsShortWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"baseline_source_stream", SkipDiskCache},
+		{"materialized_range_fill", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			fs.server.memoryLimit = 1 << 20
+			w := new(shortWriter)
+			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache | tc.policy,
+				Entries: []IOEntry{{Offset: 64, Size: size, WriterForRead: w}}}
+			defer vector.Release()
+			err := fs.Read(context.Background(), vector)
+			require.Equal(t, size-1, w.written)
+			require.ErrorIs(t, err, io.ErrShortWrite, "the writer accepted %d of %d bytes", w.written, size)
+		})
+	}
+}
+
+// A read whose stream fails to open, or whose entry after an opened stream fails, returns
+// the error with its stream closed, its slot free and its output empty.
+func TestFailedReadClosesItsStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failOffset int64
+	}{
+		{"baseline_stream_open_fails", 0},
+		{"later_entry_fails", 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			setOpenStreamLimit(t, 1)
+			want := errors.New("storage open failed")
+			storage := &readTestObjectStorage{open: func(_ context.Context, _ string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+				if *from == tc.failOffset {
+					return nil, want
+				}
+				return io.NopCloser(bytes.NewReader(make([]byte, *to-*from))), nil
+			}}
+			fs.server.raw, fs.streams = storage, storage
+			var stream io.ReadCloser
+			// An exact read of entries apart reads them by offset: the stream opens first.
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache | ExactRead,
+				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}, {Offset: 64, Size: size}}}
+			err := fs.Read(context.Background(), vector)
+			require.ErrorIs(t, err, want)
+			vector.ReleaseReadResultOnError()
+			require.Nil(t, stream)
+			require.Zero(t, openStreamsInUse(), "a failed Read holds its stream's slot")
+		})
+	}
+}
+
+func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offsets []int64
+	}{
+		{"baseline_one_joined_fill_fails", []int64{128}},
+		{"later_joined_fill_fails_first", []int64{0, 128}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, storage, _ := newPrefetchRangeFS(t, 0, 4096)
+			d := fs.diskCache
+			<-d.load.done
+			fs.server.memoryLimit = 1 << 20
+			limitRoom(t, fs.server, 4, 1)
+			// Keep the selected fills waiting until Read joins and promotes them.
+			d.prefetchObjects.fillsMax = 1
+			require.True(t, fs.server.takeFill(1))
+			defer fs.server.endFill()
+			want := errors.New("joined fill failed")
+			var failingOpens atomic.Int32
+			firstGate, failingGate := make(chan struct{}), make(chan struct{})
+			releaseFirst := sync.OnceFunc(func() { close(firstGate) })
+			releaseFailure := sync.OnceFunc(func() { close(failingGate) })
+			defer releaseFirst()
+			defer releaseFailure()
+			fs.server.raw = &readTestObjectStorage{open: func(ctx context.Context, key string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+				switch {
+				case *from == 128 && failingOpens.Add(1) == 1:
+					select {
+					case <-failingGate:
+						return nil, want
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case *from == 0:
+					select {
+					case <-firstGate:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return storage.Read(ctx, key, from, to)
+			}}
+			var ranges []PrefetchRange
+			for _, off := range tc.offsets {
+				ranges = append(ranges, PrefetchRange{Offset: off, Size: size})
+			}
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 4096, Ranges: ranges}))
+			fills := &d.prefetchObjects
+			fills.mu.Lock()
+			waiting := append([]*cacheFill(nil), fills.waitingFills...)
+			fills.mu.Unlock()
+			require.Len(t, waiting, len(tc.offsets))
+			var failed *cacheFill
+			for _, fill := range waiting {
+				if fill.start == 128 {
+					failed = fill
+				}
+			}
+			require.NotNil(t, failed)
+
+			result := make(chan error, 1)
+			go func() {
+				vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache}
+				for _, off := range tc.offsets {
+					vector.Entries = append(vector.Entries, IOEntry{Offset: off, Size: size})
+				}
+				defer vector.Release()
+				result <- fs.Read(ctx, vector)
+			}()
+			require.Eventually(t, func() bool {
+				first := failed
+				if len(waiting) == 2 {
+					for _, fill := range waiting {
+						if fill.start == 0 {
+							first = fill
+						}
+					}
+				}
+				download := first.joinableDownload()
+				if download == nil {
+					return false
+				}
+				download.mu.Lock()
+				defer download.mu.Unlock()
+				return len(download.waiters) > 0
+			}, 5*time.Second, time.Millisecond, "the reader is waiting on the first joined fill")
+			require.True(t, failed.isPromoted(), "Read promoted the failing fill")
+			releaseFailure()
+			select {
+			case <-failed.endedCh:
+			case <-ctx.Done():
+				t.Fatal("the failing fill did not finish")
+			}
+			releaseFirst()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, want, "the failed fill's range was opened %d times", failingOpens.Load())
+			case <-ctx.Done():
+				t.Fatal("Read did not return")
+			}
 		})
 	}
 }

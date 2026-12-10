@@ -24,17 +24,57 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
+
+func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, proc), false, false)
+	column := func(pos int32, typ types.T) *planpb.Expr {
+		colType := typ.ToType()
+		return &planpb.Expr{
+			Typ:  makePlan2Type(&colType),
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}},
+		}
+	}
+	guarded, err := builder.guardTargetLocalExpr(
+		column(0, types.T_bool), column(1, types.T_year), column(2, types.T_year))
+	require.NoError(t, err)
+	require.Equal(t, int32(types.T_year), guarded.Typ.Id)
+
+	input := batch.NewWithSize(3)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_bool.ToType(), proc.Mp())
+	input.Vecs[1] = vector.NewVec(types.T_year.ToType(), proc.Mp())
+	input.Vecs[2] = vector.NewVec(types.T_year.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixedList(input.Vecs[0], []bool{true, false, true, false}, nil, proc.Mp()))
+	require.NoError(t, vector.AppendFixedList(input.Vecs[1], []types.MoYear{69, 2026, 0, 2026},
+		[]bool{false, false, true, false}, proc.Mp()))
+	require.NoError(t, vector.AppendFixedList(input.Vecs[2], []types.MoYear{2020, 70, 2022, 0}, nil, proc.Mp()))
+	input.SetRowCount(4)
+
+	executor, err := colexec.NewExpressionExecutor(proc, guarded)
+	require.NoError(t, err)
+	defer executor.Free()
+	result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.T_year, result.GetType().Oid)
+	require.Equal(t, []types.MoYear{69, 70, 0, 0}, vector.MustFixedColWithTypeCheck[types.MoYear](result))
+	require.True(t, result.GetNulls().Contains(2))
+	require.Equal(t, 1, result.GetNulls().Count())
+}
 
 func TestBuildIrregularUpdateTargetProjectionUsesTargetLocalLayout(t *testing.T) {
 	tableDef := &planpb.TableDef{
@@ -1479,7 +1519,7 @@ func TestBindUpdateParentForeignKeySafetyGates(t *testing.T) {
 				builder.qry, foreignKeyAmbiguousMappingAssert))
 			windowCount := 0
 			for _, node := range builder.qry.Nodes {
-				if node.NodeType == planpb.Node_WINDOW {
+				if node.NodeType == planpb.Node_WINDOW && len(node.WinSpecList[0].GetW().PartitionBy) > 0 {
 					windowCount++
 				}
 			}
@@ -2258,7 +2298,12 @@ func countUpdateFkAsserts(query *planpb.Query) int {
 	count := 0
 	for _, node := range query.Nodes {
 		for _, filter := range node.FilterList {
-			if filter.GetF() != nil && filter.GetF().Func.ObjName == "assert" {
+			fn := filter.GetF()
+			if fn == nil || fn.Func.ObjName != "assert" || len(fn.Args) != 3 {
+				continue
+			}
+			switch fn.Args[2].GetLit().GetSval() {
+			case foreignKeyNoReferencedRowAssert, foreignKeyRowIsReferencedAssert, foreignKeyAmbiguousMappingAssert:
 				count++
 			}
 		}

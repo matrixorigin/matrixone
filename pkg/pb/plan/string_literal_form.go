@@ -24,7 +24,9 @@ import (
 
 func isPlanMySQLStringType(id int32) bool {
 	switch id {
-	case 60, 61, 64, 65, 70, 71:
+	// char, varchar, binary, varbinary, blob, text, and the RuneX types
+	// (77..80) that back short CHAR / VARCHAR columns
+	case 60, 61, 64, 65, 70, 71, 77, 78, 79, 80:
 		return true
 	default:
 		return false
@@ -590,11 +592,19 @@ const (
 	remoteHausdorffDistanceFunctionID int32 = 507
 )
 
+// isPlanRuneType reports the RuneX types (77..80). The binder casts a RuneX
+// argument to the CHAR / VARCHAR it stands for, so no integer argument reads
+// one.
+func isPlanRuneType(id int32) bool {
+	return id >= 77 && id <= 80
+}
+
 func isValidIntegerArgumentSource(id, source int32) bool {
+	text := isPlanMySQLStringType(source) && !isPlanRuneType(source)
 	standard := source == 0 || source == 10 || isPlanNumericType(source) ||
-		source == 55 || source == 66 || isPlanMySQLStringType(source)
+		source == 55 || source == 66 || text
 	if id == 7 {
-		return source == 0 || isPlanMySQLStringType(source)
+		return source == 0 || text
 	}
 	if id == 8 {
 		return standard || (source >= 50 && source <= 53) || source == 63

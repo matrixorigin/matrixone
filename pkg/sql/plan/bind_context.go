@@ -98,6 +98,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.remapOption = parent.remapOption
 		bc.numericCteByName = parent.numericCteByName
 		bc.viewPath = append([]*plan.ViewStep(nil), parent.viewPath...)
+		bc.publishedViewSource = parent.publishedViewSource
+		bc.publishedViewSubscription = parent.publishedViewSubscription
+		bc.publishedViewInPublisherCatalog = parent.publishedViewInPublisherCatalog
 		bc.restoreViewMySQLSpecialTypes = parent.restoreViewMySQLSpecialTypes
 		bc.captureViewStarExpansion = parent.captureViewStarExpansion
 		bc.expandedSelectLists = parent.expandedSelectLists

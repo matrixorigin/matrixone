@@ -15,8 +15,10 @@
 package fileservice
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -30,13 +32,28 @@ import (
 )
 
 var (
-	connectTimeout      = time.Second * 5
-	readWriteTimeout    = time.Second * 20
-	maxIdleConns        = 100
-	maxIdleConnsPerHost = 100
-	maxConnsPerHost     = 100
-	idleConnTimeout     = 10 * time.Second
+	connectTimeout   = time.Second * 5
+	readWriteTimeout = time.Second * 20
+	maxConnsPerHost  = 128
+	idleConnTimeout  = 10 * time.Second
 )
+
+// maxDrainBytes is the most a response body closed before its end is read on close.
+const maxDrainBytes = 64 << 10
+
+// maxDrainWait is the longest a response body closed before its end is read on close.
+const maxDrainWait = 100 * time.Millisecond
+
+// drainAndClose reads at most maxDrainBytes of r, canceling its request with cancel if that
+// takes longer than maxDrainWait, then closes c and cancels the request.
+func drainAndClose(r io.Reader, c io.Closer, cancel context.CancelFunc) error {
+	t := time.AfterFunc(maxDrainWait, cancel)
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
+	t.Stop()
+	err := c.Close()
+	cancel()
+	return err
+}
 
 var dnsResolver = dns.NewCachingResolver(
 	nil,
@@ -143,19 +160,23 @@ func cleanupStaleConnections() {
 	})
 }
 
-var httpTransport = &http.Transport{
-	DialContext:           wrapDialContext(httpDialer.DialContext),
-	MaxIdleConns:          maxIdleConns,
-	IdleConnTimeout:       idleConnTimeout,
-	MaxIdleConnsPerHost:   maxIdleConnsPerHost,
-	MaxConnsPerHost:       maxConnsPerHost,
-	TLSHandshakeTimeout:   connectTimeout,
-	ResponseHeaderTimeout: readWriteTimeout,
-	TLSClientConfig: &tls.Config{
-		InsecureSkipVerify: true,
-		RootCAs:            caPool,
-	},
-	Proxy: http.ProxyFromEnvironment,
+// newHTTPTransport returns a transport of its own, with at most maxConns connections, and
+// as many idle ones, to each host.
+var newHTTPTransport = func(maxConns int) http.RoundTripper {
+	return wrapRoundTripper(&http.Transport{
+		DialContext:           wrapDialContext(httpDialer.DialContext),
+		MaxIdleConns:          maxConns,
+		IdleConnTimeout:       idleConnTimeout,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxConnsPerHost:       maxConns,
+		TLSHandshakeTimeout:   connectTimeout,
+		ResponseHeaderTimeout: readWriteTimeout,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true,
+			RootCAs:            caPool,
+		},
+		Proxy: http.ProxyFromEnvironment,
+	})
 }
 
 func init() {
@@ -170,8 +191,6 @@ func init() {
 		}
 	}()
 }
-
-var httpRoundTripper = wrapRoundTripper(httpTransport)
 
 var caPool = func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()
@@ -202,26 +221,9 @@ func newHTTPClient(args ObjectStorageArguments) *http.Client {
 		}
 	}
 
-	// use default transport if MaxConnsPerHost is not configured
-	transport := httpRoundTripper
-	if args.MaxConnsPerHost > 0 {
-		// create a custom transport with configured MaxConnsPerHost
-		customTransport := &http.Transport{
-			DialContext:           wrapDialContext(httpDialer.DialContext),
-			MaxIdleConns:          maxIdleConns,
-			IdleConnTimeout:       idleConnTimeout,
-			MaxIdleConnsPerHost:   maxIdleConnsPerHost,
-			MaxConnsPerHost:       args.MaxConnsPerHost,
-			TLSHandshakeTimeout:   connectTimeout,
-			ResponseHeaderTimeout: readWriteTimeout,
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true,
-				RootCAs:            caPool,
-			},
-			Proxy: http.ProxyFromEnvironment,
-		}
-		transport = wrapRoundTripper(customTransport)
-	}
+	// Each client has a transport of its own, shared with no other.
+	transport := newHTTPTransport(args.connsPerHost())
+	args.transports.add(transport)
 
 	// client
 	client := &http.Client{
@@ -229,4 +231,33 @@ func newHTTPClient(args ObjectStorageArguments) *http.Client {
 	}
 
 	return client
+}
+
+// httpTransports holds the transports of the HTTP clients of one file service.
+type httpTransports struct {
+	mu         sync.Mutex
+	transports []http.RoundTripper
+}
+
+func (t *httpTransports) add(transport http.RoundTripper) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.transports = append(t.transports, transport)
+}
+
+// closeIdleConnections closes the idle connections of every transport.
+func (t *httpTransports) closeIdleConnections() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, transport := range t.transports {
+		if c, ok := transport.(interface{ CloseIdleConnections() }); ok {
+			c.CloseIdleConnections()
+		}
+	}
 }

@@ -91,15 +91,13 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 
 	targetCacheKeys := make(TargetCacheKeys, len(vector.Entries))
 	for i, entry := range vector.Entries {
-		if entry.done {
-			continue
-		}
-		if entry.Size < 0 {
+		// A stream entry takes its bytes as a stream, which the remote cache does not give.
+		if entry.done || entry.Size < 0 || entry.streams() {
 			continue
 		}
 
 		cacheKey := fscache.CacheKey{
-			Path:   path.File,
+			Path:   cleanObjectPath(path.File),
 			Offset: entry.Offset,
 			Sz:     entry.Size,
 		}

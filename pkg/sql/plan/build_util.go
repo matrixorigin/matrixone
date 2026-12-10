@@ -148,6 +148,9 @@ func GetFunctionTypeFromAst(typRef tree.ResolvableTypeReference) (types.Type, er
 	if typ.NumericAttributes != 0 {
 		return types.Type{}, moerr.NewNotSupportedNoCtx("Python UDF does not support attributed DECIMAL declarations")
 	}
+	if isEnumPlanType(&typ) {
+		return types.TypeFromPlan(typ)
+	}
 	return types.NewWithCharset(types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset)), nil
 }
 
@@ -189,31 +192,32 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 	}
 	// AST-authored types are new metadata. Assign their explicit charset here so
 	// CharsetLegacy remains reserved for types decoded from pre-collation catalogs.
-	ret.Charset = uint32(types.CharsetType(types.T(ret.Id)))
+	if ret.Id != int32(types.T_enum) {
+		ret.Charset = uint32(types.CharsetType(types.T(ret.Id)))
+	}
 	return ret, nil
 }
 
-// rawEnumDomainKey marks a replayed ENUM declaration whose labels must be kept
-// exactly as stored rather than normalized as a new declaration.
-type rawEnumDomainKey struct{}
-
-// replayedEnumDomainUnchanged reports whether column re-declares, during
-// persisted DDL replay, the exact ENUM domain its source column already stores.
-func replayedEnumDomainUnchanged(column *tree.ColumnTableDef, astType *tree.T, replay *persistedDDLReplay) bool {
-	if replay == nil || astType == nil ||
-		defines.MysqlType(astType.InternalType.Oid) != defines.MYSQL_TYPE_ENUM {
-		return false
+// getColumnTypeFromAst resolves the type that stores a DDL column
+// declaration: the declared type, or the RuneX type columnStorageType picks
+// for it.
+func getColumnTypeFromAst(
+	ctx context.Context,
+	column *tree.ColumnTableDef,
+	tableCharset uint32,
+	replay *persistedDDLReplay,
+) (plan.Type, error) {
+	typ, err := getDeclaredColumnTypeFromAst(ctx, column, tableCharset, replay)
+	if err != nil {
+		return plan.Type{}, err
 	}
-	preserved := replay.columns[strings.ToLower(column.Name.ColName())]
-	if preserved == nil || preserved.columnType.Id != int32(types.T_enum) {
-		return false
-	}
-	return preserved.columnType.Enumvalues == strings.Join(astType.InternalType.EnumValues, ",")
+	return columnStorageType(ctx, column, typ, replay), nil
 }
 
-// getColumnTypeFromAst resolves a DDL declaration before applying its charset's
-// byte budget. Expression and CAST types deliberately keep their wider domain.
-func getColumnTypeFromAst(
+// getDeclaredColumnTypeFromAst resolves a DDL declaration before applying its
+// charset's byte budget. Expression and CAST types deliberately keep their
+// wider domain.
+func getDeclaredColumnTypeFromAst(
 	ctx context.Context,
 	column *tree.ColumnTableDef,
 	tableCharset uint32,
@@ -231,23 +235,29 @@ func getColumnTypeFromAst(
 		bounded.InternalType.DisplayWith = types.MaxVarcharLen
 		parseType = &bounded
 	}
-	typCtx := ctx
-	if replayedEnumDomainUnchanged(column, astType, replay) {
-		// LIKE/CLONE/COPY replay of an existing column renders its stored labels
-		// verbatim. Keep that authoritative domain and its ordinals instead of
-		// applying the CREATE-time trimming, which can reject or renumber
-		// definitions stored before trimming existed (e.g. ENUM(' ','red','')).
-		typCtx = context.WithValue(ctx, rawEnumDomainKey{}, true)
-	}
-	typ, err := getTypeFromAst(typCtx, parseType)
+	typ, err := getTypeFromAst(ctx, parseType)
 	if err != nil {
 		return plan.Type{}, err
+	}
+	// Reconstructed DDL already has a target schema. When its domain matches,
+	// reuse that column's identity rather than re-inheriting a table default.
+	var replayedEnum *ColDef
+	if replay != nil && replay.target != nil && typ.Id == int32(types.T_enum) {
+		candidate := FindColumn(replay.target.Cols, column.Name.ColName())
+		if candidate != nil && candidate.Typ.Id == typ.Id && candidate.Typ.Charset == typ.Charset &&
+			candidate.Typ.Enumvalues == typ.Enumvalues {
+			replayedEnum = candidate
+			tableCharset = candidate.Typ.EnumCollation
+		}
 	}
 	if isVarchar && astType.InternalType.DisplayWith > types.MaxVarcharLen {
 		typ.Width = astType.InternalType.DisplayWith
 	}
 	if err = applyDefaultAndColumnAttributesToType(ctx, &typ, tableCharset, column.Attributes); err != nil {
 		return plan.Type{}, err
+	}
+	if replayedEnum != nil {
+		typ.EnumCollation = replayedEnum.Typ.EnumCollation
 	}
 	if internal {
 		// Trusted internal DDL includes bootstrap and versioned catalog upgrades.
@@ -521,14 +531,15 @@ func getTypeFromAstWithoutCharset(ctx context.Context, typ tree.ResolvableTypeRe
 				return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
 			}
 
-			if raw, _ := ctx.Value(rawEnumDomainKey{}).(bool); raw {
-				return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
+			members := make([]string, len(n.InternalType.EnumValues))
+			for i, value := range n.InternalType.EnumValues {
+				members[i] = strings.TrimRight(value, " ")
 			}
-			enumValues, err := types.NormalizeEnumValues(ctx, n.InternalType.EnumValues)
+			payload, encoding, err := types.EncodeEnumMembers(members)
 			if err != nil {
 				return plan.Type{}, err
 			}
-			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(enumValues, ",")}, nil
+			return plan.Type{Id: int32(types.T_enum), Enumvalues: payload, Charset: encoding}, nil
 		case defines.MYSQL_TYPE_SET:
 			setValues, err := types.EncodeSetValues(n.InternalType.EnumValues)
 			if err != nil {
@@ -612,10 +623,10 @@ func applyDefaultAndColumnAttributesToType(
 			return moerr.NewInvalidInputf(ctx, "unsupported character set '%s'", columnCharset)
 		}
 	}
-	var collation uint32
+	var columnCollationID uint32
 	if columnCollation != "" {
 		var ok bool
-		collation, ok = collationForName(columnCollation)
+		columnCollationID, ok = collationForName(columnCollation)
 		if !ok {
 			return unsupportedCollationError(ctx, columnCollation)
 		}
@@ -626,6 +637,23 @@ func applyDefaultAndColumnAttributesToType(
 			"COLLATION '%s' is not valid for CHARACTER SET '%s'",
 			columnCollation, columnCharset)
 	}
+	if colType.Id == int32(types.T_enum) {
+		identity := tableCharset
+		if columnCharset != "" {
+			identity = charset
+		}
+		if columnCollation != "" {
+			identity = columnCollationID
+		}
+		if identity == 0 {
+			return moerr.NewInvalidInput(ctx, "ENUM requires a supported column or table collation")
+		}
+		if err := collation.ValidateEnumIdentity(identity); err != nil {
+			return err
+		}
+		colType.EnumCollation = identity
+		return nil
+	}
 	// Resolve the effective identity before applying it. In particular, a binary
 	// table default converts VARCHAR to VARBINARY; applying that conversion before
 	// an explicit nonbinary column override would make the override irreversible.
@@ -633,10 +661,10 @@ func applyDefaultAndColumnAttributesToType(
 	case columnCharset != "":
 		applyCharsetToPlanType(colType, charset)
 		if columnCollation != "" {
-			applyTextCharsetToPlanType(colType, collation)
+			applyTextCharsetToPlanType(colType, columnCollationID)
 		}
 	case columnCollation != "":
-		applyTextCharsetToPlanType(colType, collation)
+		applyTextCharsetToPlanType(colType, columnCollationID)
 	default:
 		applyTableDefaultCharsetToPlanType(colType, tableCharset)
 	}
@@ -1118,6 +1146,9 @@ func buildDefaultExprWithColumnsForceDomain(
 	observe func(source, assigned *plan.Expr),
 	signedDecimalLiteralDomain bool,
 ) (*plan.Default, error) {
+	if types.T(typ.Id).IsRune() {
+		return buildRuneDefaultExpr(bindCtx, col, typ, proc, columns, purpose, observe, signedDecimalLiteralDomain)
+	}
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {
@@ -1150,6 +1181,9 @@ func buildDefaultExprWithColumnsForceDomain(
 		}
 	}
 	if !nullAbility && isNullAstExpr(semanticExpr) {
+		if isEnumPlanType(&typ) {
+			return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+		}
 		return nil, moerr.NewInvalidInputf(bindCtx, "invalid default value for column '%s'", colNameOrigin)
 	}
 
@@ -1170,6 +1204,12 @@ func buildDefaultExprWithColumnsForceDomain(
 	// numeric literal precision and raw string text must reach the admission
 	// boundary unrounded (the same predicate as the VALUES builders).
 	if isAttributedDecimalPlanType(typ) {
+		binder.baseBinder.suppressDefaultValueBindType = true
+	}
+	enumLiteral, enumOrdinal := enumLiteralDefault(typ, semanticExpr, isExpressionDefault, purpose)
+	if enumLiteral {
+		// A quoted number is a label; an integer literal is an ordinal. The
+		// destination must not erase that distinction while binding the source.
 		binder.baseBinder.suppressDefaultValueBindType = true
 	}
 	// A bare signed plain-decimal literal into CHAR/VARCHAR must bind its
@@ -1235,7 +1275,19 @@ func buildDefaultExprWithColumnsForceDomain(
 	if observe != nil {
 		observe(planExpr, nil)
 	}
-	defaultExpr, err := makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, colNameOrigin)
+	if enumLiteral {
+		if err := validateEnumLiteralDefault(bindCtx, proc, typ, planExpr, colNameOrigin, enumOrdinal); err != nil {
+			return nil, err
+		}
+	}
+	assignmentSource := planExpr
+	if enumLiteral && !enumOrdinal {
+		assignmentSource, err = enumNumericLiteralAssignment(bindCtx, planExpr)
+		if err != nil {
+			return nil, err
+		}
+	}
+	defaultExpr, err := makePlan2AssignmentCastExprForColumn(bindCtx, assignmentSource, typ, colNameOrigin)
 	if err != nil {
 		return nil, err
 	}

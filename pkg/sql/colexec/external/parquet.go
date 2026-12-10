@@ -70,6 +70,12 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 		icebergDMLDataFilePathColIndex: -1,
 		icebergDMLRowOrdinalColIndex:   -1,
 	}
+	opened := false
+	defer func() {
+		if !opened {
+			h.closeFS()
+		}
+	}()
 	err := h.openFile(param, hasPhysicalParquetAttrs(param))
 	if err != nil {
 		return nil, err
@@ -107,7 +113,16 @@ func newParquetHandler(param *ExternalParam) (*ParquetHandler, error) {
 		return nil, err
 	}
 
+	opened = true
 	return &h, nil
+}
+
+// closeFS closes the file service openFile created, if any.
+func (h *ParquetHandler) closeFS() {
+	if h.ownedFS != nil {
+		h.ownedFS.Close(context.Background())
+		h.ownedFS = nil
+	}
 }
 
 func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
@@ -116,14 +131,14 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 		h.rowGroups = all
 	} else {
 		rowGroupStarts := parquetRowGroupStartOrdinals(all)
-		currentFileIndex := int32(0)
+		currentFileIndex := 0
 		if param.Fileparam != nil && param.Fileparam.FileIndex > 0 {
-			currentFileIndex = int32(param.Fileparam.FileIndex - 1)
+			currentFileIndex = param.Fileparam.FileIndex - 1
 		}
 		var lastEnd int
 		matched := 0
 		for _, shard := range param.ParquetRowGroupShards {
-			if shard.FileIndex != currentFileIndex {
+			if int(shard.FileIndex) != currentFileIndex {
 				continue
 			}
 			start := int(shard.RowGroupStart)
@@ -144,6 +159,10 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 			lastEnd = end
 			matched++
 		}
+		// Iceberg can mix whole-file tasks and row-group shards in one scan.
+		if matched == 0 && isIcebergWholeFileTask(param, currentFileIndex) {
+			h.rowGroups = all
+		}
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -153,6 +172,16 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 	h.rowGroup = parquet.MultiRowGroup(h.rowGroups...)
 	h.rowGroupRows = h.rowGroup.NumRows()
 	return nil
+}
+
+func isIcebergWholeFileTask(param *ExternalParam, fileIndex int) bool {
+	if param.Extern == nil || param.Extern.ExternType != int32(plan.ExternType_ICEBERG_TB) ||
+		param.Fileparam == nil || param.Fileparam.FileIndex <= 0 || fileIndex >= len(param.IcebergDataTasks) {
+		return false
+	}
+	task := param.IcebergDataTasks[fileIndex]
+	return task != nil && task.FilePath != "" && task.FilePath == param.Fileparam.Filepath &&
+		task.RowGroupStart == 0 && task.RowGroupEnd == 0
 }
 
 func parquetRowGroupStartOrdinals(rowGroups []parquet.RowGroup) []int64 {
@@ -206,6 +235,9 @@ func (h *ParquetHandler) openFile(param *ExternalParam, prefetchS3 bool) error {
 		fs, readPath, err := parquetFileServiceForCurrentFile(param)
 		if err != nil {
 			return err
+		}
+		if parquetOwnsFileService(param) {
+			h.ownedFS = fs
 		}
 		// Validate FileIndex to avoid out-of-bounds access
 		if param.Fileparam.FileIndex <= 0 || param.Fileparam.FileIndex > len(param.FileSize) {
@@ -273,6 +305,12 @@ func parquetFileServiceForCurrentFile(param *ExternalParam) (fileservice.ETLFile
 		return icebergio.ResolveObjectIORef(param.Ctx, param.IcebergObjectIORef, param.Fileparam.Filepath)
 	}
 	return plan2.GetForETLWithType(param.Extern, param.Fileparam.Filepath)
+}
+
+// parquetOwnsFileService reports whether parquetFileServiceForCurrentFile creates the file
+// service of the current file.
+func parquetOwnsFileService(param *ExternalParam) bool {
+	return strings.TrimSpace(param.IcebergObjectIORef) == "" && plan2.OwnsETLWithType(param.Extern, param.Fileparam.Filepath)
 }
 
 func shouldPrefetchS3Parquet(scanType int, prefetchS3 bool, fileSize int64, hasRowGroupShards, parallelLoadFileFanout bool) bool {
@@ -393,7 +431,8 @@ func (h *ParquetHandler) findColumnIgnoreCase(ctx context.Context, name string) 
 }
 
 func (h *ParquetHandler) prepare(param *ExternalParam) error {
-	h.timeAssignment = param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
+	isLoad := param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
+	h.timeAssignment = isLoad
 	if h.rowGroup == nil && h.file != nil {
 		if len(h.rowGroups) == 0 {
 			h.rowGroups = h.file.RowGroups()
@@ -526,6 +565,9 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 				dt += " NULL"
 			}
 			return moerr.NewNYIf(param.Ctx, "load %s to %s", st, dt)
+		}
+		if isLoad {
+			fn.loadTargetColumn = attr.ColName
 		}
 		h.cols[colIdx] = physicalCol
 		fn.pool = h.outputMP
@@ -2598,29 +2640,44 @@ func (h *ParquetHandler) getMapperWithStaging(sc *parquet.Column, dt plan.Type, 
 			)
 		}
 	case types.T_enum:
+		members, domainErr := types.DecodeEnumMembers(dt.Enumvalues, dt.GetEnumEncoding())
+		if domainErr != nil {
+			mp.mapper = func(*columnMapper, parquet.Page, *process.Process, *vector.Vector) error { return domainErr }
+			break
+		}
 		if st.Kind() != parquet.ByteArray && st.Kind() != parquet.FixedLenByteArray {
 			if isParquetIntegerSource(st, false) {
-				enumValues := dt.Enumvalues
 				mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
 					return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Enum(0), func(v parquet.Value) (types.Enum, error) {
 						val, err := parquetValueToUint64(proc.Ctx, st, v)
 						if err != nil {
 							return 0, err
 						}
-						if val > math.MaxUint16 {
-							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows enum index", val)
+						if val == 0 || val > uint64(len(members)) {
+							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d is outside enum ordinal range [1, %d]", val, len(members))
 						}
-						return types.ParseEnumValue(enumValues, uint16(val))
+						return types.Enum(val), nil
 					})
 				}
 			}
 			break
 		}
-		enumValues := dt.Enumvalues
+		lookup, lookupErr := types.NewEnumLookup(members, dt.EnumCollation, len(members) >= 16)
 		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			if lookupErr != nil {
+				return lookupErr
+			}
 			return processStringToFixed(proc.Ctx, mp, page, proc, vec,
 				func(data []byte) (types.Enum, error) {
-					return types.ParseEnum(enumValues, util.UnsafeBytesToString(data))
+					value := util.UnsafeBytesToString(data)
+					ordinal, truncated, err := lookup.Assign(value)
+					if err != nil {
+						return 0, err
+					}
+					if truncated {
+						return 0, moerr.NewInvalidInputf(proc.Ctx, "invalid enum value %q", value)
+					}
+					return ordinal, nil
 				},
 				types.Enum(0),
 			)
@@ -2748,6 +2805,13 @@ func (nc *nullCheckInfo) isNull(index int) bool {
 	return nc.levels[index] != nc.maxDefinitionLevel
 }
 
+func (mp *columnMapper) nullViolation(ctx context.Context) error {
+	if mp.loadTargetColumn != "" {
+		return moerr.NewBadNullError(ctx, mp.loadTargetColumn)
+	}
+	return moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column")
+}
+
 // prepareNullCheck prepares null check information outside of the loop.
 // It traverses DefinitionLevels to compute actual non-null count, not trusting NumNulls().
 func prepareNullCheck(ctx context.Context, mp *columnMapper, page parquet.Page) (nullCheckInfo, error) {
@@ -2795,8 +2859,7 @@ func prepareNullCheck(ctx context.Context, mp *columnMapper, page parquet.Page) 
 
 	// Page has NULLs - check if destination allows them
 	if !mp.dstNull {
-		return nullCheckInfo{}, moerr.NewConstraintViolationf(ctx,
-			"cannot load NULL value into NOT NULL column")
+		return nullCheckInfo{}, mp.nullViolation(ctx)
 	}
 
 	levels := page.DefinitionLevels()
@@ -3643,7 +3706,7 @@ func processParquetValuesToFixed[T any](
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendFixed(vec, zeroVal, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3694,7 +3757,7 @@ func processParquetValuesToBytes(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendBytes(vec, nil, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3749,7 +3812,7 @@ func processParquetValuesToStagingBytes(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendBytes(vec, nil, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3883,7 +3946,7 @@ func processParquetValuesToJson(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendByteJson(vec, bytejson.ByteJson{}, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)

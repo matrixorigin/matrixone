@@ -1807,6 +1807,10 @@ func TestClusterAndLegacyPortAllocatorsShareLeases(t *testing.T) {
 // A frontend constructor can fail after the engine starts catalog replay and
 // before the CN heartbeat is published. Teardown must retire both owners.
 func TestCNFrontendConstructionFailureReleasesResources(t *testing.T) {
+	// This scenario owns its cluster independently of earlier shared-fixture
+	// tests: the exclusive admission lease must be free before Start runs.
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
 	socket := filepath.Join(t.TempDir(), strings.Repeat("s", 160))
 	var frontendAddress string
 	value, err := NewCluster(WithTesting(), WithCNCount(1), WithPreStart(func(op ServiceOperator) {

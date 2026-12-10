@@ -15,10 +15,14 @@
 package bloomfilter
 
 import (
+	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -249,7 +253,12 @@ func TestBlockedFilterSizing(t *testing.T) {
 	// 10 bits per key, rounded up to a power of two blocks of 256 bits.
 	bytes, ok := BlockedFilterBytes(1_000_000)
 	require.True(t, ok)
-	require.EqualValues(t, 64+2<<20, bytes)
+	// The request is a power of two: a size-class allocator backs it exactly,
+	// not with the next class.
+	require.EqualValues(t, 2<<20, bytes)
+	backing, err := malloc.BackingSize(malloc.GetDefault(nil), 2<<20)
+	require.NoError(t, err)
+	require.Equal(t, backing, bytes)
 	f := newTestBlockedFilter(t, 1_000_000)
 	require.EqualValues(t, 2<<20, f.Bytes())
 	f.Shrink(100_000)
@@ -259,9 +268,122 @@ func TestBlockedFilterSizing(t *testing.T) {
 
 	bytes, ok = BlockedFilterBytes(0)
 	require.True(t, ok)
-	require.EqualValues(t, 128, bytes, "one block plus the header, aligned to 64 bytes")
+	require.EqualValues(t, 32, bytes, "one block")
 	_, ok = BlockedFilterBytes(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
+}
+
+// The add and probe kernels in use (SIMD where the build has it) agree with
+// the scalar loops for every key width, on random keys, sorted keys and runs
+// of repeated keys that cross the probe's chunks, including the absent keys
+// that pass by chance.
+func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 7))
+	for _, size := range []int64{1, 100, 50_000} {
+		f := newTestBlockedFilter(t, size)
+		added := make([]int64, size)
+		for i := range added {
+			added[i] = rng.Int64N(4 * size)
+		}
+		nulls := []uint64{0x8000_0000_0000_0002} // rows 1 and 63
+		blockedFilterAdd(f.blocks, added, nulls)
+		scalar := make([][8]uint32, len(f.blocks))
+		blockedFilterAddScalar(scalar, added, nulls)
+		require.Equal(t, scalar, f.blocks, "the add kernel in use builds the scalar loop's blocks")
+		probe := make([]int64, 4096)
+		for i := range probe {
+			probe[i] = rng.Int64N(8 * size)
+		}
+		sorted := slices.Clone(probe)
+		slices.Sort(sorted)
+		runs := make([]int64, 0, 5000)
+		for k := int64(0); len(runs) < cap(runs); k += 1 + rng.Int64N(3) {
+			for r := 1 + rng.IntN(7); r > 0 && len(runs) < cap(runs); r-- {
+				runs = append(runs, k)
+			}
+		}
+		for _, keys := range [][]int64{probe, sorted, runs, runs[blockedFilterProbeChunk-3 : blockedFilterProbeChunk+5]} {
+			checkProbeMatchesScalar(t, f.blocks, keys)
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int32](keys))
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int16](keys))
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int8](keys))
+		}
+	}
+}
+
+func convertKeys[T blockedFilterInt](keys []int64) []T {
+	out := make([]T, len(keys))
+	for i, k := range keys {
+		out[i] = T(k)
+	}
+	return out
+}
+
+func checkProbeMatchesScalar[T blockedFilterInt](t *testing.T, blocks [][8]uint32, keys []T) {
+	t.Helper()
+	want, got := make([]uint8, len(keys)), make([]uint8, len(keys))
+	blockedFilterTestReference(blocks, keys, want)
+	blockedFilterTest(blocks, keys, got)
+	require.Equal(t, want, got)
+	hits := 0
+	for _, r := range want {
+		hits += int(r)
+	}
+	if len(keys) > 100 {
+		require.Positive(t, hits)
+		require.Less(t, hits, len(keys))
+	}
+}
+
+// blockedFilterTestReference tests one key at a time.
+func blockedFilterTestReference[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	hashes := make([]uint64, len(keys))
+	for i, k := range keys {
+		hashes[i] = blockedFilterHash(uint64(int64(k)))
+	}
+	blockedFilterTestHashesScalar(blocks, hashes, result)
+}
+
+// BenchmarkBlockedFilterTest probes filters of the sizes TPC-H Q21 builds
+// (40K, 664K and 15.2M order keys) on 8192-row batches as lineitem scans
+// present them, from GOMAXPROCS goroutines. Keys are TPC-H order keys, which
+// use 8 of every 32 values, repeated once per line (1 to 7). The batches span
+// 16M rows, so the whole filter is in play as in a real scan.
+func BenchmarkBlockedFilterTest(b *testing.B) {
+	const orders = 150_000_000
+	orderKey := func(j int) int64 { return int64(j/8*32 + j%8 + 1) }
+	rng := rand.New(rand.NewPCG(1, 1))
+	keys := make([]int64, 0, 16_000_000+8)
+	for j := 0; len(keys) < 16_000_000; j++ {
+		for r := 1 + rng.IntN(7); r > 0; r-- {
+			keys = append(keys, orderKey(j))
+		}
+	}
+	const batch = 8192
+	batches := len(keys) / batch
+	for _, n := range []int64{40_000, 664_000, 15_200_000} {
+		f, ok := NewBlockedFilter(n)
+		if !ok {
+			b.Fatal("alloc")
+		}
+		build := make([]int64, n)
+		for i := range build {
+			build[i] = orderKey(rng.IntN(orders))
+		}
+		blockedFilterAdd(f.blocks, build, nil)
+		b.Run(fmt.Sprintf("keys=%d/%dKiB", n, f.Bytes()>>10), func(b *testing.B) {
+			var next atomic.Int64
+			b.RunParallel(func(pb *testing.PB) {
+				result := make([]uint8, batch)
+				for pb.Next() {
+					i := int(next.Add(7919) % int64(batches))
+					blockedFilterTest(f.blocks, keys[i*batch:(i+1)*batch], result)
+				}
+			})
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())*float64(runtime.GOMAXPROCS(0))/float64(b.N*batch), "ns/row")
+		})
+		f.Free()
+	}
 }

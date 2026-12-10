@@ -25,7 +25,6 @@ type cacheAllocationMode uint8
 
 const (
 	cacheAllocationNormal cacheAllocationMode = iota
-	cacheAllocationNoEvict
 	cacheAllocationTransient
 )
 
@@ -51,74 +50,9 @@ func (a *transientDecodeAllocator) BackingSize(size int) int {
 	return a.cache.uncachedAllocator.BackingSize(size)
 }
 
-type nonEvictingDecodeAllocator struct{ cache *MemCache }
-
-func (a *nonEvictingDecodeAllocator) AllocateCacheData(ctx context.Context, size int) fscache.Data {
-	return a.AllocateCacheDataWithHint(ctx, size, malloc.NoHints)
-}
-
-func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
-	m := a.cache
-	if m.cannotReserveWithoutEviction(int64(size)) {
-		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
-	}
-	backing := m.BackingSize(size)
-	m.capacityMu.Lock()
-	_, pressure := memoryCachePressureTarget(m.cache.Capacity())
-	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= m.cache.Capacity() {
-		if data := m.reuseReservedCacheData(size, backing, hints); data != nil {
-			m.capacityMu.Unlock()
-			return data
-		}
-		if int64(backing) <= m.cache.Capacity()-m.backingBytes.Load() &&
-			int64(backing) <= m.cache.Capacity()-m.cache.Used()-m.reservedBytes.Load() {
-			m.reservedBytes.Add(int64(backing))
-			m.backingBytes.Add(int64(backing))
-			reservation := &memoryCacheReservation{cache: m, bytes: int64(backing)}
-			m.capacityMu.Unlock()
-			data, err := m.allocator.tryAllocateCacheBytes(size, hints)
-			if err != nil {
-				reservation.release()
-				panic(err)
-			}
-			data.reservation = reservation
-			return data
-		}
-	}
-	m.capacityMu.Unlock()
-	return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
-}
-
-func (a *nonEvictingDecodeAllocator) CopyToCacheData(ctx context.Context, raw []byte) fscache.Data {
-	data := a.AllocateCacheDataWithHint(ctx, len(raw), malloc.NoClear)
-	copy(data.Bytes(), raw)
-	return data
-}
-
-func (a *nonEvictingDecodeAllocator) BackingSize(size int) int { return a.cache.BackingSize(size) }
-
-// This is a negative hint, never an admission grant. Pending reservations may
-// include reusable idle buffers or an active fill another read can join. When
-// there are none, a known full cache needs no allocator/pressure locks or fill
-// coordination: this read will remain transient. Concurrent release may make
-// this conservative; actual allocation still validates and reserves capacity.
-func (m *MemCache) cannotReserveWithoutEviction(size int64) bool {
-	return size <= 0 || m.closed.Load() ||
-		(m.reservedBytes.Load() == 0 && size > m.cache.Capacity()-m.backingBytes.Load())
-}
-
-// Called under capacityMu by conditional cache publication. The backing charge
-// also covers this fill, so it must fit without releasing any resident buffer.
-func (m *MemCache) nonEvictingPublicationAllowed() bool {
-	return !m.closed.Load() && m.backingBytes.Load() <= m.cache.Capacity()
-}
-
 func (i *IOEntry) allocatorForDecode(fallback CacheDataAllocator) CacheDataAllocator {
 	if i.cacheAdmissionOwner != nil {
-		switch i.cacheAllocationMode {
-		case cacheAllocationNoEvict:
-			return &i.cacheAdmissionOwner.nonEvictingDecoder
-		case cacheAllocationTransient:
+		if i.cacheAllocationMode == cacheAllocationTransient {
 			return &i.cacheAdmissionOwner.transientDecoder
 		}
 	}
@@ -133,14 +67,51 @@ func (i *IOVector) resetCacheAdmission() {
 	}
 }
 
+// cacheAdmitter is a cache that tells whether a missed value is worth putting into cache memory.
+type cacheAdmitter interface {
+	Admits(key fscache.CacheKey, size int64) bool
+}
+
 func (m *MemCache) prepareDecodeAllocation(v *IOVector) {
-	mode := cacheAllocationNormal
-	if v.Policy.Any(MemoryCacheNoEvict) {
-		mode = cacheAllocationNoEvict
-	}
 	if v.Policy.Any(SkipMemoryCacheWrites) {
-		mode = cacheAllocationTransient
+		m.setDecodeAllocation(v, cacheAllocationTransient)
+		return
 	}
+	m.admitDecodes(v)
+}
+
+// admitDecodes makes each entry of v not done that the cache would not admit decode into a
+// transient allocation: once the cache is full, a value the cache has seen no more often than
+// the value it would displace would only be allocated in the cache and evicted again.
+func (m *MemCache) admitDecodes(v *IOVector) {
+	admitter, ok := m.cache.(cacheAdmitter)
+	if !ok {
+		return
+	}
+	path, err := ParsePath(v.FilePath)
+	if err != nil {
+		return
+	}
+	path.File = cleanObjectPath(path.File)
+	for idx := range v.Entries {
+		entry := &v.Entries[idx]
+		if entry.done || entry.streams() {
+			continue
+		}
+		size := entry.CachedDataSize
+		if size <= 0 {
+			size = entry.Size
+		}
+		key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
+		if size > 0 && !admitter.Admits(key, int64(m.BackingSize(int(size)))) {
+			entry.cacheAdmissionOwner = m
+			entry.cacheAllocationMode = cacheAllocationTransient
+		}
+	}
+}
+
+// setDecodeAllocation makes the entries of v not done allocate their decoded data under mode.
+func (m *MemCache) setDecodeAllocation(v *IOVector, mode cacheAllocationMode) {
 	if mode == cacheAllocationNormal {
 		return
 	}

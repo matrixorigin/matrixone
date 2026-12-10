@@ -23,6 +23,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"go.uber.org/zap"
 )
 
 // SiriusRuntimeKey isolates native engine ownership between CN services.
@@ -100,12 +101,22 @@ func (o *siriusReadOwner) finish(ctx context.Context, succeeded bool) error {
 		return nil
 	}
 	cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), o.runtime.CleanupTimeout,
-		moerr.NewInternalErrorNoCtx("substrait: timed out cleaning up Sirius execution"))
+		moerr.CauseSiriusExecutionCleanup)
 	defer cancel()
+	var err error
 	if succeeded {
-		return o.execution.CleanupAfterRun(cleanupCtx, nil)
+		err = o.execution.CleanupAfterRun(cleanupCtx, nil)
+	} else {
+		err = o.execution.Cleanup(cleanupCtx)
 	}
-	return o.execution.Cleanup(cleanupCtx)
+	// Name the expired cleanup budget even when the execution returns only the
+	// generic context error.
+	if ctxErr := cleanupCtx.Err(); err != nil && ctxErr != nil {
+		if cause := context.Cause(cleanupCtx); cause != nil && cause != ctxErr && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+	}
+	return err
 }
 
 func (c *Compile) tryCompileSiriusRead(ctx context.Context, queryPlan *planpb.Plan) (bool, error) {
@@ -122,6 +133,11 @@ func (c *Compile) tryCompileSiriusRead(ctx context.Context, queryPlan *planpb.Pl
 	return c.compileEmbeddedSiriusRead(ctx, queryPlan, runtime)
 }
 
+// reportSiriusPanicCleanupError is a variable so tests can observe reports.
+var reportSiriusPanicCleanupError = func(ctx context.Context, c *Compile, err error) {
+	c.proc.Error(ctx, "failed to clean up Sirius read after panic", zap.Error(err))
+}
+
 func (c *Compile) runSiriusRead(ctx context.Context) (err error) {
 	owner := c.siriusRead
 	if owner == nil {
@@ -129,7 +145,11 @@ func (c *Compile) runSiriusRead(ctx context.Context) (err error) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			_ = owner.finish(ctx, false)
+			// The panic owns the return path, so a cleanup failure here, such as
+			// an expired budget that sealed Sirius admission, must be reported.
+			if cleanupErr := owner.finish(ctx, false); cleanupErr != nil {
+				reportSiriusPanicCleanupError(ctx, c, cleanupErr)
+			}
 			panic(recovered)
 		}
 	}()

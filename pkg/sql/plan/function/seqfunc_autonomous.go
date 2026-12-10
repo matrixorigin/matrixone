@@ -763,30 +763,30 @@ func seqRowFromValues(ctx context.Context, values []interface{}) (seqRowData, er
 // seqEmission is the computed outcome of one nextval against a metadata row.
 type seqEmission struct {
 	bits     uint64
-	wrapped  bool // pass wrapped (or narrow-width edge arm): reseed the obligation pass
+	wrapped  bool // pass wrapped: reseed the obligation pass
 	uncalled bool // the row was uncalled: emit last and mark it called
 }
 
-// emitFromRow computes the next emission with the historical per-type
-// semantics, including the narrow-width edge arms and the exact overflow
-// edge comparisons of advanceSeq. No SQL runs here.
+// emitFromRow computes the next emission from the stored sequence bounds.
+// No SQL runs here.
 func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission, error) {
 	if !r.isCalled {
 		return seqEmission{bits: r.last, uncalled: true}, nil
 	}
 	minus := r.incr < 0
 	switch r.domain {
-	case SeqDomainInt16:
-		lsn, minv, maxv := int16(r.last), int16(r.minv), int16(r.maxv)
-		if r.incr > math.MaxInt16 || r.incr < math.MinInt16 {
+	case SeqDomainInt16, SeqDomainInt32:
+		// Signed bounds are sign-extended by seqBits. Compare against the
+		// distance to the relevant bound before adding: the step can exceed the
+		// column type's range while still landing inside the sequence.
+		lsn, minv, maxv := int64(r.last), int64(r.minv), int64(r.maxv)
+		if (minus && r.incr < minv-lsn) || (!minus && r.incr > maxv-lsn) {
 			if !r.cycle {
 				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
 			}
 			return emitEdge(minv, maxv, minus), nil
 		}
-		return emitAdvance(ctx, lsn, minv, maxv, makePosIncr[int16](r.incr), r.cycle, minus, tblname)
-	case SeqDomainInt32:
-		return emitAdvance(ctx, int32(r.last), int32(r.minv), int32(r.maxv), makePosIncr[int32](r.incr), r.cycle, minus, tblname)
+		return seqEmission{bits: seqBits(lsn + r.incr)}, nil
 	case SeqDomainInt64:
 		return emitAdvance(ctx, int64(r.last), int64(r.minv), int64(r.maxv), makePosIncr[int64](r.incr), r.cycle, minus, tblname)
 	case SeqDomainUint16:
@@ -813,8 +813,7 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 	return seqEmission{}, moerr.NewInternalError(ctx, "Wrong types of sequence number or failed to read the sequence table")
 }
 
-// emitEdge replicates the narrow-width setEdge arm: a permanent
-// out-of-width increment emits the far edge on every call.
+// emitEdge wraps a cycling sequence to the bound opposite its direction.
 func emitEdge[T constraints.Integer](minv, maxv T, minus bool) seqEmission {
 	if minus {
 		return seqEmission{bits: seqBits(maxv), wrapped: true}

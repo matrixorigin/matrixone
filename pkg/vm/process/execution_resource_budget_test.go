@@ -519,6 +519,97 @@ func TestExecutionResourceBudgetSpillLedgers(t *testing.T) {
 	}
 }
 
+func TestExecutionResourceBudgetAvailableSpillResources(t *testing.T) {
+	var absent *ExecutionResourceGeneration
+	_, _, err := absent.AvailableSpillResources()
+	require.ErrorIs(t, err, ErrExecutionResourceInvalid)
+	budget := MustNewExecutionResourceBudget(1024, 1024)
+	t.Cleanup(budget.Close)
+	require.NoError(t, budget.SetSpillCaps(256, 4))
+	first, err := budget.OpenGenerationWithSpillCaps(1, 1024, 128, 2)
+	require.NoError(t, err)
+	t.Cleanup(first.Close)
+	other, err := budget.OpenGenerationWithSpillCaps(2, 1024, 256, 4)
+	require.NoError(t, err)
+	t.Cleanup(other.Close)
+	firstDisk, err := first.ReserveSpillDisk(32)
+	require.NoError(t, err)
+	t.Cleanup(func() { firstDisk.Release() })
+	firstFD, err := first.ReserveSpillFD(1)
+	require.NoError(t, err)
+	t.Cleanup(func() { firstFD.Release() })
+	otherDisk, err := other.ReserveSpillDisk(200)
+	require.NoError(t, err)
+	t.Cleanup(func() { otherDisk.Release() })
+	otherFD, err := other.ReserveSpillFD(2)
+	require.NoError(t, err)
+	t.Cleanup(func() { otherFD.Release() })
+
+	disk, fds, err := first.AvailableSpillResources()
+	require.NoError(t, err)
+	require.Equal(t, uint64(24), disk)
+	require.Equal(t, uint64(1), fds)
+	require.NoError(t, otherDisk.Grow(24))
+	lastFD, err := other.ReserveSpillFD(1)
+	require.NoError(t, err)
+	t.Cleanup(func() { lastFD.Release() })
+	disk, fds, err = first.AvailableSpillResources()
+	require.NoError(t, err)
+	require.Zero(t, disk)
+	require.Zero(t, fds)
+	otherDisk.Release()
+	otherFD.Release()
+	lastFD.Release()
+	disk, fds, err = first.AvailableSpillResources()
+	require.NoError(t, err)
+	require.Equal(t, uint64(96), disk)
+	require.Equal(t, uint64(1), fds)
+	first.Close()
+	_, _, err = first.AvailableSpillResources()
+	require.ErrorIs(t, err, ErrExecutionResourceClosed)
+}
+
+func TestExecutionResourceBudgetAvailableSpillResourcesConcurrent(t *testing.T) {
+	budget := MustNewExecutionResourceBudget(1024, 1024)
+	t.Cleanup(budget.Close)
+	require.NoError(t, budget.SetSpillCaps(256, 4))
+	generation, err := budget.OpenGenerationWithSpillCaps(1, 1024, 256, 4)
+	require.NoError(t, err)
+	t.Cleanup(generation.Close)
+	start := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		<-start
+		for range 1000 {
+			disk, err := generation.ReserveSpillDisk(1)
+			if err != nil {
+				done <- err
+				return
+			}
+			fd, err := generation.ReserveSpillFD(1)
+			if err != nil {
+				disk.Release()
+				done <- err
+				return
+			}
+			fd.Release()
+			disk.Release()
+		}
+		done <- nil
+	}()
+	close(start)
+	var snapshotErr error
+	for range 1000 {
+		disk, fds, err := generation.AvailableSpillResources()
+		if err != nil || disk > 256 || fds > 4 {
+			snapshotErr = fmt.Errorf("invalid spill availability: disk=%d fds=%d err=%v", disk, fds, err)
+			break
+		}
+	}
+	require.NoError(t, <-done)
+	require.NoError(t, snapshotErr)
+}
+
 func TestExecutionResourceBudgetSpillReleaseRejectsLedgerUnderflow(t *testing.T) {
 	for _, test := range []struct {
 		name    string

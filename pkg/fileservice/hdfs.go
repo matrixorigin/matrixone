@@ -282,6 +282,8 @@ func (h *HDFS) Read(ctx context.Context, key string, min *int64, max *int64) (r 
 	}
 	defer closeOnError(&err, f)
 
+	noteObjectSize(ctx, f.Stat().Size())
+
 	reader, err := readObjectRange(f, key, min, max)
 	if err != nil {
 		return nil, err

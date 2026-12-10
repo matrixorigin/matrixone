@@ -4183,7 +4183,42 @@ var supportedStringBuiltIns = []FuncNew{
 					return newImplPrefixIn().doPrefixIn
 				},
 			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_varchar, types.T_varbinary},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return prefixInScalar
+				},
+			},
 		},
+	},
+
+	// Row-dependent candidates cannot use the shared candidate-set matcher or
+	// zone-map extrema: neither represents pairs of values from the same row.
+	{
+		functionId: PREFIX_IN_ROW,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) < 2 {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			for _, input := range inputs {
+				if !input.Oid.IsMySQLString() && input.Oid != types.T_any {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
+			}
+			return newCheckResultWithSuccess(0)
+		},
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return prefixInRow },
+		}},
 	},
 
 	// function `prefix_between`
@@ -16086,6 +16121,31 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: ENUM_GENERAL_CI_KEY,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCIKey },
+		}},
+	},
+	{
+		functionId: ENUM_GENERAL_CI_COMPARE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}},
+	},
+
 	// function `cast_index_to_value`
 	{
 		functionId: CAST_INDEX_TO_VALUE,
@@ -16148,6 +16208,34 @@ var supportedOthersBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castCollatedEnumValueToIndex },
+			},
+			{
+				overloadId: 3,
+				args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
+					types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castEnumToEnum },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return validateEnumOrdinal },
 			},
 		},
 	},
@@ -16217,6 +16305,24 @@ var supportedOthersBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[uint64] },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[int64] },
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[uint64] },
 			},
 		},
 	},
@@ -17423,14 +17529,31 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			newOp: func() executeLogicOfOverload {
 				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-					if length > 0 && parameters[0].HasNull() {
-						column := parameters[1]
+					input, column := parameters[0], parameters[1]
+					res := vector.MustFunctionResult[bool](result)
+					if length > 0 && input.HasNull() {
 						if column.IsNull(0) {
 							return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
 						}
-						return moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+						err := moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+						if !statementIgnore(proc) {
+							return err
+						}
+						// Preserve the assertion's filter result and one warning
+						// per rejected row when the statement uses IGNORE.
+						var warnings process.WarningAccumulator
+						warnings.SetWarningRetentionForProcess(proc)
+						defer warnings.Reset()
+						for i := range length {
+							ok := !input.IsNull(uint64(i))
+							if !ok {
+								warnings.Add(err.MySQLCode(), err.Error())
+							}
+							res.AppendMustValue(ok)
+						}
+						warnings.Flush(proc)
+						return nil
 					}
-					res := vector.MustFunctionResult[bool](result)
 					for range length {
 						res.AppendMustValue(true)
 					}

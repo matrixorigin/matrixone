@@ -771,32 +771,38 @@ func TestIssue29399PartialRestorePrincipalIdentity(t *testing.T) {
 			require.NoError(t, admin.QueryRowContext(ctx, "select id from app.t").Scan(&value))
 			require.Equal(t, 9, value)
 		}
+		rejectedStatements := statements
+		if testing.Short() {
+			rejectedStatements = statements[:1]
+		}
 		execSQLRequire(t, ctx, admin, "update app.t set id=9")
 		execSQLRequire(t, ctx, admin, "drop role maker2")
-		for _, statement := range statements {
+		for _, statement := range rejectedStatements {
 			checkRejected(statement, "owner role no longer exists")
 		}
 		execSQLRequire(t, ctx, admin, "drop user builder")
 		execSQLRequire(t, ctx, admin, "create user builder identified by '111'")
-		for _, statement := range statements {
+		for _, statement := range rejectedStatements {
 			checkRejected(statement, "creator no longer exists")
 		}
 
-		// A full rollback changes the catalog generation and really reuses ID 3.
-		execSQLRequire(t, ctx, admin, "restore account "+account+" {snapshot='issue_29399_identity_floor'}")
-		for _, q := range []string{"create role replacement", "create user replacement_user identified by '111' default role replacement", "grant replacement to replacement_user", "grant connect on account * to replacement", "create database app", "create table app.t(id int)", "insert into app.t values(9)"} {
-			execSQLRequire(t, ctx, admin, q)
+		if !testing.Short() {
+			// A full rollback changes the catalog generation and really reuses ID 3.
+			execSQLRequire(t, ctx, admin, "restore account "+account+" {snapshot='issue_29399_identity_floor'}")
+			for _, q := range []string{"create role replacement", "create user replacement_user identified by '111' default role replacement", "grant replacement to replacement_user", "grant connect on account * to replacement", "create database app", "create table app.t(id int)", "insert into app.t values(9)"} {
+				execSQLRequire(t, ctx, admin, q)
+			}
+			var reusedRole, reusedUser uint64
+			require.NoError(t, admin.QueryRowContext(ctx, "select role_id from mo_catalog.mo_role where role_name='replacement'").Scan(&reusedRole))
+			require.NoError(t, admin.QueryRowContext(ctx, "select user_id from mo_catalog.mo_user where user_name='replacement_user'").Scan(&reusedUser))
+			require.Equal(t, originalRole, reusedRole)
+			require.Equal(t, originalUser, reusedUser)
+			checkRejected(statements[0], "catalog was rebuilt")
+			checkRejected(statements[1], "catalog was rebuilt")
+			replacement := open(account + "#replacement_user#replacement")
+			_, err = replacement.ExecContext(ctx, "drop table app.t")
+			require.Error(t, err)
 		}
-		var reusedRole, reusedUser uint64
-		require.NoError(t, admin.QueryRowContext(ctx, "select role_id from mo_catalog.mo_role where role_name='replacement'").Scan(&reusedRole))
-		require.NoError(t, admin.QueryRowContext(ctx, "select user_id from mo_catalog.mo_user where user_name='replacement_user'").Scan(&reusedUser))
-		require.Equal(t, originalRole, reusedRole)
-		require.Equal(t, originalUser, reusedUser)
-		checkRejected(statements[0], "catalog was rebuilt")
-		checkRejected(statements[1], "catalog was rebuilt")
-		replacement := open(account + "#replacement_user#replacement")
-		_, err = replacement.ExecContext(ctx, "drop table app.t")
-		require.Error(t, err)
 	})
 }
 

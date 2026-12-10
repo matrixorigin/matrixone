@@ -28,6 +28,7 @@ import (
 type remoteWarningDiagnostic struct {
 	Code    uint16 `json:"code"`
 	Message string `json:"message"`
+	Level   string `json:"level,omitempty"`
 }
 
 type warningDiagnosticSink = process.WarningDiagnosticAppender
@@ -51,6 +52,26 @@ type groupConcatCutMarker interface {
 // attempt, so a closed collector rejects late callbacks from a failed retry.
 func appendWarningBatchToSink(destination any, total uint64, codes []uint16, messages []string) {
 	process.AppendWarningBatchToSink(destination, total, codes, messages)
+}
+
+// forwardDiagnosticBatch keeps SQL note levels while preserving order and the
+// exact count of records dropped by the bounded diagnostic buffer.
+func forwardDiagnosticBatch(destination any, total uint64, records []remoteWarningDiagnostic) {
+	if uint64(len(records)) > total {
+		records = records[:total]
+	}
+	for _, record := range records {
+		if record.Level == "Note" {
+			if sink, ok := destination.(process.NoteDiagnosticAppender); ok {
+				sink.AppendNoteDiagnostic(record.Code, record.Message)
+				continue
+			}
+		}
+		appendWarningBatchToSink(destination, 1, []uint16{record.Code}, []string{record.Message})
+	}
+	if total > uint64(len(records)) {
+		appendWarningBatchToSink(destination, total-uint64(len(records)), nil, nil)
+	}
 }
 
 const remoteWarningRetentionLimit = process.WarningDiagnosticLegacyRetentionLimit
@@ -131,6 +152,7 @@ type remoteWarningCollector struct {
 	warningChargeBytes             uint64
 	warningBudget                  *process.WarningDiagnosticBudget
 	warningRetentionSealed         bool
+	hasNotes                       bool
 	maxRetained                    int
 	maxRetainedSet                 bool
 	groupConcatCut                 bool
@@ -206,6 +228,32 @@ func (s *remoteWarningCollector) AppendWarningDiagnostic(code uint16, msg string
 		return
 	}
 	s.AppendWarningBatch(1, []uint16{code}, []string{msg})
+}
+
+func (s *remoteWarningCollector) AppendNoteDiagnostic(code uint16, msg string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.hasNotes = true
+	before := len(s.warnings)
+	s.appendWarningBatchLocked(1, []uint16{code}, []string{msg}, nil, 0, nil)
+	if len(s.warnings) > before {
+		s.warnings[before].Level = "Note"
+	}
+}
+
+func (s *remoteWarningCollector) containsNotes() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hasNotes
 }
 
 func (s *remoteWarningCollector) AppendWarningCount(total uint64) {

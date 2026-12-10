@@ -789,3 +789,64 @@ JOIN multi_update_generated_partition_guard y ON x.g=y.g AND x.g=3
 SET x.n=11,y.n=9;
 SELECT a,n,g FROM multi_update_generated_partition_guard ORDER BY g;
 DROP TABLE multi_update_generated_partition_guard;
+
+CREATE TABLE join_storage_source (id INT PRIMARY KEY, d DATE);
+CREATE TABLE join_storage_enum (id INT PRIMARY KEY, v ENUM('a','b','c') NOT NULL);
+CREATE TABLE join_storage_year (id INT PRIMARY KEY, v YEAR, d DATE, touched TIMESTAMP DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP);
+CREATE TABLE join_storage_geometry (id INT PRIMARY KEY, v GEOMETRY);
+INSERT INTO join_storage_source VALUES (1,'0069-01-01');
+INSERT INTO join_storage_enum VALUES (1,'b');
+INSERT INTO join_storage_year (id,v,d) VALUES (1,'2020','0069-01-01'),(2,NULL,NULL);
+INSERT INTO join_storage_geometry VALUES (1,ST_GeomFromText('POINT(3 4)'));
+
+-- #33394: compare and write the normalized assignment value.
+-- mo-tester negotiates CLIENT_FOUND_ROWS, so ROW_COUNT() counts matched rows.
+UPDATE join_storage_enum t JOIN join_storage_source s ON t.id=s.id SET t.v='a';
+SELECT ROW_COUNT();
+SELECT id,v,v+0 AS ordinal FROM join_storage_enum;
+UPDATE join_storage_enum t JOIN join_storage_source s ON t.id=s.id SET t.v='a';
+SELECT ROW_COUNT();
+
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v='2020';
+SELECT ROW_COUNT();
+SELECT id,v+0 AS year_value,touched='2000-01-01 00:00:00' AS original_timestamp FROM join_storage_year ORDER BY id;
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v='2026';
+SELECT ROW_COUNT();
+SELECT id,v+0 AS year_value,touched='2000-01-01 00:00:00' AS original_timestamp FROM join_storage_year ORDER BY id;
+UPDATE join_storage_year t LEFT JOIN join_storage_source s ON t.id=s.id SET t.v=IF(s.id IS NULL,NULL,0);
+SELECT ROW_COUNT();
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+UPDATE join_storage_year t LEFT JOIN join_storage_source s ON t.id=s.id SET t.v=IF(s.id IS NULL,NULL,0);
+SELECT ROW_COUNT();
+
+SET @join_storage_sql_mode = @@session.sql_mode;
+SET SESSION sql_mode = 'STRICT_TRANS_TABLES';
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v='2156';
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+SET SESSION sql_mode = @join_storage_sql_mode;
+
+UPDATE join_storage_enum SET v='b' WHERE id=1;
+UPDATE join_storage_year SET v='2026' WHERE id=1;
+SELECT id,v,v+0 AS ordinal FROM join_storage_enum;
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+
+-- The guard must preserve DATE-to-YEAR results without interpreting them as short numeric input.
+UPDATE join_storage_year SET v=CAST(d AS YEAR) WHERE id=1;
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+UPDATE join_storage_year SET v='2026' WHERE id=1;
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v=CAST(s.d AS YEAR);
+SELECT ROW_COUNT();
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v=CAST(s.d AS YEAR);
+SELECT ROW_COUNT();
+
+-- #33395: the internal guard must accept GEOMETRY for both join kinds.
+UPDATE join_storage_geometry t JOIN join_storage_source s ON t.id=s.id SET t.v=ST_GeomFromText('POINT(1 2)');
+SELECT id,ST_AsText(v) AS wkt FROM join_storage_geometry;
+UPDATE join_storage_geometry t LEFT JOIN join_storage_source s ON t.id=s.id SET t.v=ST_GeomFromText('POINT(2 1)');
+SELECT id,ST_AsText(v) AS wkt FROM join_storage_geometry;
+
+DROP TABLE join_storage_geometry;
+DROP TABLE join_storage_year;
+DROP TABLE join_storage_enum;
+DROP TABLE join_storage_source;

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
@@ -110,6 +111,8 @@ func TestIcebergScanPlanToRuntime(t *testing.T) {
 	require.Equal(t, int64(22), runtime.snapshot.SnapshotId)
 	require.Equal(t, []int32{0, 2}, runtime.snapshot.PartitionSpecIds)
 	require.Equal(t, "meta-hash", runtime.snapshot.MetadataLocationHash)
+	require.Equal(t, []string{"s3://warehouse/sales/orders/data/file-0.parquet"}, runtime.fileList)
+	require.Equal(t, []int64{100}, runtime.physicalFileSizes)
 	require.Len(t, runtime.dataTasks, 1)
 	require.Equal(t, "s3://warehouse/sales/orders/data/file-0.parquet", runtime.dataTasks[0].FilePath)
 	require.Equal(t, "parquet", runtime.dataTasks[0].FileFormat)
@@ -117,6 +120,9 @@ func TestIcebergScanPlanToRuntime(t *testing.T) {
 	require.Equal(t, int64(5), runtime.dataTasks[0].RecordCount)
 	require.Equal(t, int32(2), runtime.dataTasks[0].RowGroupStart)
 	require.Equal(t, int32(3), runtime.dataTasks[0].RowGroupEnd)
+	shards := icebergDataTaskRowGroupShards(runtime.dataTasks)
+	require.Len(t, shards, 1)
+	require.Equal(t, int64(50), shards[0].Bytes)
 	require.Equal(t, int64(9), runtime.dataTasks[0].ContentSequenceNumber)
 	require.Equal(t, int64(8), runtime.dataTasks[0].FileSequenceNumber)
 	require.Equal(t, "scope-hmac", runtime.dataTasks[0].CredentialScope)
@@ -155,6 +161,42 @@ func TestIcebergScanPlanToRuntime(t *testing.T) {
 	require.Equal(t, int64(9), runtime.planningStats.IcebergDataFileBytesPruned)
 	require.Equal(t, int64(10), runtime.planningStats.IcebergPlanningCacheHits)
 	require.Equal(t, int64(11), runtime.planningStats.IcebergPlanningCacheMiss)
+}
+
+func TestIcebergScanPlanToRuntimeRejectsGroupedTask(t *testing.T) {
+	file := api.DataFile{FilePath: "shared.parquet", FileFormat: "parquet", FileSizeInBytes: 100, RecordCount: 3}
+	runtime, err := icebergScanPlanToRuntime(t.Context(), &api.IcebergScanPlan{DataTasks: []api.DataFileTask{
+		{DataFile: file, RowGroups: []api.RowGroupSplit{{Ordinal: 1, RowCount: 1}}},
+		{DataFile: file, RowGroups: []api.RowGroupSplit{{Ordinal: 0, RowCount: 1}, {Ordinal: 2, RowCount: 1}}},
+	}}, "")
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	require.Empty(t, runtime.dataTasks)
+}
+
+func TestIcebergDataTasksToPipelineFileSizes(t *testing.T) {
+	sharedFile := api.DataFile{FilePath: "shared.parquet", FileSizeInBytes: 100, RecordCount: 10}
+	wholeFile := api.DataFile{FilePath: "whole.parquet", FileSizeInBytes: 200, RecordCount: 20}
+	unestimatedFile := api.DataFile{FilePath: "unestimated.parquet", FileSizeInBytes: 300, RecordCount: 30}
+	dataTasks, fileList, physicalFileSizes, err := icebergDataTasksToPipeline(t.Context(), []api.DataFileTask{
+		{DataFile: sharedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 0, RowCount: 2, Bytes: 20}}},
+		{DataFile: sharedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 2, RowCount: 3, Bytes: 30}}},
+		{DataFile: wholeFile},
+		{DataFile: unestimatedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 1, RowCount: 4}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"shared.parquet", "shared.parquet", "whole.parquet", "unestimated.parquet"}, fileList)
+	require.Equal(t, []int64{100, 100, 200, 300}, physicalFileSizes)
+	require.Len(t, dataTasks, 4)
+	require.Equal(t, int64(20), dataTasks[0].FileSize)
+	require.Equal(t, int64(30), dataTasks[1].FileSize)
+	require.Equal(t, int64(200), dataTasks[2].FileSize)
+	require.Equal(t, int64(300), dataTasks[3].FileSize)
+	require.Equal(t, []*pipeline.ParquetRowGroupShard{
+		{FileIndex: 0, RowGroupStart: 0, RowGroupEnd: 1, NumRows: 2, Bytes: 20},
+		{FileIndex: 1, RowGroupStart: 2, RowGroupEnd: 3, NumRows: 3, Bytes: 30},
+		{FileIndex: 3, RowGroupStart: 1, RowGroupEnd: 2, NumRows: 4, Bytes: 300},
+	}, icebergDataTaskRowGroupShards(dataTasks))
 }
 
 func TestIcebergDataTaskRowGroupShards(t *testing.T) {

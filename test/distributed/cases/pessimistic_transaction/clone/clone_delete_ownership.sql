@@ -58,5 +58,30 @@ select id from rewritten order by id;
 select id from inherited_deletes order by id;
 commit;
 select id from rewritten order by id;
+-- Issue #33828: an unflushed source delete must survive a second clone's rewrite.
+-- Keep the reported (id,a) data and operation order as a public SQL regression.
+create table unflushed_source(id int primary key, a int);
+insert into unflushed_source values (1,11),(2,22),(3,33),(4,44);
+set @flush_result = (select mo_ctl('dn','flush','clone_delete_ownership.unflushed_source'));
+delete from unflushed_source where id=2;
+create table unflushed_sibling clone unflushed_source;
+begin;
+create table unflushed_copy clone unflushed_source;
+select id,a from unflushed_copy order by id;
+delete from unflushed_copy where id=3;
+select id,a from unflushed_copy order by id;
+commit;
+select id,a from unflushed_copy order by id;
+select id,a from unflushed_source order by id;
+select id,a from unflushed_sibling order by id;
+begin;
+create table unflushed_rollback clone unflushed_source;
+delete from unflushed_rollback where id=4;
+select id,a from unflushed_rollback order by id;
+rollback;
+select count(*) as rolled_back_clone from mo_catalog.mo_tables
+ where reldatabase='clone_delete_ownership' and relname='unflushed_rollback';
+select id,a from unflushed_source order by id;
+select id,a from unflushed_sibling order by id;
 set session transaction_isolation=default;
 drop database clone_delete_ownership;

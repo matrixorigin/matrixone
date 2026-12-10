@@ -154,6 +154,38 @@ prepare check_info from @check_info_sql;
 execute check_info;
 deallocate prepare check_info;
 
+-- A rename while the COPY ALTER's REINDEX is still pending keeps that rebuild (#33278 follow-up).
+-- The COPY ALTER and the in-place RENAME COLUMN run in one transaction, so the rebuild cannot
+-- start before the rename. The renamed table must build the same base and MATCH result as the
+-- no-rename control.
+create table docs_ctl(id bigint primary key, body text, note int);
+create table docs_ren(id bigint primary key, body text, note int);
+insert into docs_ctl values (1,'quantum physics is deep',0),(2,'classical mechanics only',0),(3,'quantum computing rocks',0);
+insert into docs_ren values (1,'quantum physics is deep',0),(2,'classical mechanics only',0),(3,'quantum computing rocks',0);
+create fulltext2 index ftidx on docs_ctl(body);
+create fulltext2 index ftidx on docs_ren(body);
+begin;
+alter table docs_ctl add column extra int;
+commit;
+begin;
+alter table docs_ren add column extra int;
+alter table docs_ren rename column note to note2;
+commit;
+set @wait_ren_sql = concat(
+    'select (select count(*) from `', database(), '`.`',
+    (select index_table_name from mo_catalog.mo_indexes where name = 'ftidx' and algo_table_type = 'ftv2_index'
+       and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs_ctl') limit 1),
+    '` where tag = 0) > 0 as ctl_ready, (select count(*) from `', database(), '`.`',
+    (select index_table_name from mo_catalog.mo_indexes where name = 'ftidx' and algo_table_type = 'ftv2_index'
+       and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs_ren') limit 1),
+    '` where tag = 0) > 0 as ren_ready');
+prepare wait_ren from @wait_ren_sql;
+-- @wait_expect(1, 120)
+execute wait_ren;
+deallocate prepare wait_ren;
+select id from docs_ctl where match(body) against('quantum') order by id;
+select id from docs_ren where match(body) against('quantum') order by id;
+
 -- Restore the default freshness cadence so later cases run with the normal ~10m bound.
 -- @ignore:0
 select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');

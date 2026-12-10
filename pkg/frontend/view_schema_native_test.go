@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -492,6 +493,132 @@ func openNativeViewSchemaSQL(t *testing.T, ctx context.Context, cn embed.Service
 	return db
 }
 
+func testNativeReleasedPublishedView(t *testing.T, ctx context.Context, svc cnservice.Service, publisher, subscriber *sql.DB, qualified bool) {
+	t.Helper()
+	const publication = "legacy_release_pub"
+	fixture, view, subscription := "viewdef.json", "legacy_release_view", "legacy_release_sub"
+	if qualified {
+		// v4.2.9 resolves the qualified source through a same-named subscription.
+		fixture, view, subscription = "qualified-viewdef.json", "legacy_qualified_view", "schema_publisher"
+	}
+	definition, err := os.ReadFile("testdata/view-v4.2.9/" + fixture)
+	require.NoError(t, err)
+	exec := func(db *sql.DB, query string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+	exec(publisher, "create table legacy_source (id int primary key, amount int)")
+	t.Cleanup(func() { exec(publisher, "drop table legacy_source") })
+	exec(publisher, "insert into legacy_source values (1,7),(2,-3)")
+
+	// Install the release's viewdef verbatim, with the column shape reported
+	// by that release. Do not run current CREATE VIEW or seed dependencies.
+	publisherCtx := defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
+	storage := svc.GetEngine()
+	require.NoError(t, svc.GetSQLExecutor().ExecTxn(publisherCtx, func(txn executor.TxnExecutor) error {
+		db, err := storage.Database(publisherCtx, "schema_publisher", txn.Txn())
+		if err != nil {
+			return err
+		}
+		return db.Create(publisherCtx, view, []engine.TableDef{
+			&engine.AttributeDef{Attr: engine.Attribute{Name: "id", Type: types.New(types.T_int32, 32, 0), Default: &pb.Default{NullAbility: false}}},
+			&engine.AttributeDef{Attr: engine.Attribute{Name: "doubled", Type: types.T_int64.ToType(), Default: &pb.Default{NullAbility: true}}},
+			&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemViewRel}}},
+			&engine.ViewDef{View: string(definition)},
+		})
+	}, executor.Options{}.WithWaitCommittedLogApplied()))
+	t.Cleanup(func() { exec(publisher, "drop view "+view) })
+	var stored []byte
+	require.NoError(t, publisher.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='schema_publisher' and relname=?", view).Scan(&stored))
+	require.Equal(t, definition, stored)
+	var dependencies int
+	require.NoError(t, publisher.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_view_dependencies where account_id=0 and target_database_name='schema_publisher' and target_relation_name=?", view).Scan(&dependencies))
+	require.Zero(t, dependencies)
+
+	// The unqualified fixture exercises a private dependency. For the qualified
+	// fixture, establish the subscription before replaying the legacy membership:
+	// current CREATE and ALTER PUBLICATION do not admit the qualified view.
+	members := view
+	if qualified {
+		members = "legacy_source"
+	}
+	exec(publisher, "create publication "+publication+" database schema_publisher table "+members+" account schema_subscriber")
+	t.Cleanup(func() { exec(publisher, "drop publication "+publication) })
+	exec(subscriber, "create database "+subscription+" from sys publication "+publication)
+	t.Cleanup(func() { exec(subscriber, "drop database "+subscription) })
+
+	// Keep both catalogs consistent when replaying and withdrawing membership.
+	setMembers := func(members string) {
+		t.Helper()
+		require.NoError(t, svc.GetSQLExecutor().ExecTxn(publisherCtx, func(txn executor.TxnExecutor) error {
+			for _, query := range []string{
+				"update mo_catalog.mo_pubs set table_list='" + members + "' where account_id=0 and pub_name='" + publication + "'",
+				"update mo_catalog.mo_subs set pub_tables='" + members + "' where pub_account_name='sys' and pub_name='" + publication + "' and sub_name='" + subscription + "'",
+			} {
+				res, err := txn.Exec(query, executor.StatementOption{})
+				if err != nil {
+					return err
+				}
+				res.Close()
+				if res.AffectedRows != 1 {
+					return fmt.Errorf("expected one changed row for %q, got %d", query, res.AffectedRows)
+				}
+			}
+			return nil
+		}, executor.Options{}.WithWaitCommittedLogApplied()))
+	}
+	if qualified {
+		setMembers(view + ",legacy_source")
+	}
+
+	selectView := func(database, hint string) string {
+		return "select * from " + database + "." + view + hint + " order by id"
+	}
+	assertRows := func(db *sql.DB, query string, want [][2]int64) {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, query)
+		require.NoError(t, err)
+		defer rows.Close()
+		columns, err := rows.Columns()
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "doubled"}, columns)
+		var got [][2]int64
+		for rows.Next() {
+			var row [2]int64
+			require.NoError(t, rows.Scan(&row[0], &row[1]))
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, want, got, query)
+		t.Logf("%s: %v", query, got)
+	}
+	publisherRead, subscriberRead := selectView("schema_publisher", ""), selectView(subscription, "")
+	seed := [][2]int64{{1, 14}}
+	assertRows(publisher, publisherRead, seed)
+	assertRows(subscriber, subscriberRead, seed)
+	const snapshot = "legacy_qualified_membership"
+	if qualified {
+		exec(subscriber, "create snapshot "+snapshot+" for account")
+		t.Cleanup(func() { exec(subscriber, "drop snapshot "+snapshot) })
+	}
+	exec(publisher, "insert into legacy_source values (3,11),(4,-5)")
+	want := [][2]int64{{1, 14}, {3, 22}}
+	assertRows(publisher, publisherRead, want)
+	assertRows(subscriber, subscriberRead, want)
+	if qualified {
+		historicalRead := selectView(subscription, " {snapshot = '"+snapshot+"'}")
+		assertRows(subscriber, historicalRead, seed)
+		setMembers(view)
+		for _, query := range []string{subscriberRead, historicalRead} {
+			var id, doubled int64
+			err := subscriber.QueryRowContext(ctx, query).Scan(&id, &doubled)
+			require.ErrorContains(t, err, "invalid view '"+subscription+"."+view+"'", query)
+		}
+		assertRows(publisher, publisherRead, want)
+	}
+}
+
 func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 	runNativeViewSchemaCluster(t, func(cn embed.ServiceOperator, svc cnservice.Service) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -586,6 +713,138 @@ func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 		tenant := &frontend.TenantInfo{Tenant: "schema_subscriber", User: "root", DefaultRole: frontend.GetAccountAdminRole(),
 			TenantID: account, UserID: frontend.GetAdminUserId(), DefaultRoleID: frontend.GetAccountAdminRoleId()}
 		tenantCtx := defines.AttachAccount(ctx, account, tenant.UserID, tenant.DefaultRoleID)
+		t.Run("table publication records subscriber system relation", func(t *testing.T) {
+			_, err := system.ExecContext(ctx, "create view schema_publisher.v_system_user as select user_name from mo_catalog.mo_user")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_system_user")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create view schema_publisher.v_system_schema as select schema_name, default_character_set_name from information_schema.schemata")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_system_schema")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create cluster table mo_catalog.schema_system_source (id int)")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop table if exists mo_catalog.schema_system_source")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create view schema_publisher.v_dropped_system as select id from mo_catalog.schema_system_source")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_dropped_system")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create publication schema_system_user database schema_publisher table v_system_user,v_system_schema,v_dropped_system account schema_subscriber")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop publication schema_system_user")
+				require.NoError(t, err)
+			})
+			_, err = subscriber.ExecContext(ctx, "create database scoped_sub from sys publication schema_system_user")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := subscriber.ExecContext(ctx, "drop database scoped_sub")
+				require.NoError(t, err)
+			})
+			const catalogID = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_user' and account_id = ?"
+			var publisherID, subscriberID uint64
+			require.NoError(t, system.QueryRowContext(ctx, catalogID, catalog.System_Account).Scan(&publisherID))
+			require.NoError(t, subscriber.QueryRowContext(ctx, catalogID, account).Scan(&subscriberID))
+			require.NotEqual(t, publisherID, subscriberID)
+			withNativeViewSchemaRead(t, tenantCtx, cn, svc, "scoped_sub", tenant, func(compiler *frontend.TxnCompilerContext, _ client.TxnOperator, _ *process.Process) {
+				request := compiler.NewViewSchemaRequest(tenantCtx, frontend.NativeViewSchemaRoleAuthorizerForTest(compiler))
+				defer request.Close()
+				description := describeNativeViewSchema(t, request, "scoped_sub", "v_system_user", nil)
+				var source []plan.ViewDependency
+				for _, dep := range description.dependencies {
+					if dep.RelationName == "mo_user" {
+						source = append(source, dep)
+					}
+				}
+				require.Len(t, source, 1)
+				require.Equal(t, account, source[0].AccountID)
+				require.Equal(t, subscriberID, source[0].RelationID)
+				statements, err := mysql.Parse(ctx, "select user_name from scoped_sub.v_system_user", 1)
+				require.NoError(t, err)
+				defer statements[0].Free()
+				built, err := request.BuildPlan(statements[0], false)
+				require.NoError(t, err)
+				assertSource := func(ref *pb.ObjectRef) {
+					require.EqualValues(t, subscriberID, ref.Obj)
+					// No cross-account override: execution uses the subscriber.
+					require.Nil(t, ref.PubInfo)
+					require.Empty(t, ref.SubscriptionName)
+				}
+				var sources, scans int
+				for _, ref := range built.GetQuery().GetCatalogDependencies() {
+					if ref.GetObjName() == "mo_user" {
+						assertSource(ref)
+						sources++
+					}
+				}
+				for _, node := range built.GetQuery().GetNodes() {
+					if ref := node.GetObjRef(); node.NodeType == pb.Node_TABLE_SCAN && ref.GetObjName() == "mo_user" {
+						assertSource(ref)
+						scans++
+					}
+				}
+				require.Equal(t, 1, sources)
+				require.Equal(t, 1, scans)
+
+				const defaults = "mo_database_defaults"
+				const defaultsID = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_database_defaults' and account_id = ?"
+				var publisherDefaults, subscriberDefaults uint64
+				require.NoError(t, system.QueryRowContext(ctx, defaultsID, catalog.System_Account).Scan(&publisherDefaults))
+				require.NoError(t, subscriber.QueryRowContext(ctx, defaultsID, account).Scan(&subscriberDefaults))
+				require.NotEqual(t, publisherDefaults, subscriberDefaults)
+				nested := describeNativeViewSchema(t, request, "scoped_sub", "v_system_schema", nil)
+				require.Len(t, nested.columns, 2)
+				var nestedSources int
+				for _, dep := range nested.dependencies {
+					if dep.RelationName == defaults {
+						require.Equal(t, account, dep.AccountID)
+						require.Equal(t, subscriberDefaults, dep.RelationID)
+						nestedSources++
+					}
+				}
+				require.Equal(t, 1, nestedSources)
+				nestedStmts, err := mysql.Parse(ctx, "select default_character_set_name from scoped_sub.v_system_schema", 1)
+				require.NoError(t, err)
+				defer nestedStmts[0].Free()
+				nestedPlan, err := request.BuildPlan(nestedStmts[0], false)
+				require.NoError(t, err)
+				sources, scans = 0, 0
+				for _, ref := range nestedPlan.GetQuery().GetCatalogDependencies() {
+					if ref.GetObjName() == defaults {
+						require.EqualValues(t, subscriberDefaults, ref.Obj)
+						require.Nil(t, ref.PubInfo)
+						sources++
+					}
+				}
+				for _, node := range nestedPlan.GetQuery().GetNodes() {
+					if ref := node.GetObjRef(); node.NodeType == pb.Node_TABLE_SCAN && ref.GetObjName() == defaults {
+						require.EqualValues(t, subscriberDefaults, ref.Obj)
+						require.Nil(t, ref.PubInfo)
+						require.Empty(t, ref.SubscriptionName)
+						scans++
+					}
+				}
+				require.Equal(t, 1, sources)
+				require.Equal(t, 1, scans)
+			})
+			_, err = system.ExecContext(ctx, "drop table mo_catalog.schema_system_source")
+			require.NoError(t, err)
+			testNativeViewMetadataCase(t, tenantCtx, cn, svc, "scoped_sub", tenant, nativeViewMetadataCase{
+				name:    "missing system dependency in request batch",
+				sql:     "select table_name, column_name from information_schema.columns where table_schema='scoped_sub' and table_name in ('v_dropped_system', 'v_system_user') order by table_name, ordinal_position",
+				want:    [][]string{{"v_system_user", "user_name"}},
+				allowed: []string{"v_dropped_system", "v_system_user"},
+			})
+		})
 		cases := []struct{ view, sourceDatabase, sourceView string }{
 			{"v_collision", "subscribed", ""}, {"v_nested", "subscribed", ""},
 			{"v_saved_collision", "subscribed", ""}, {"v_other", "schema_other", ""},
@@ -595,6 +854,12 @@ func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 			{"v_history_other", "schema_other", ""},
 		}
 		t.Run("derived subscription metadata", func(t *testing.T) { testNativeSubscribedViewMetadata(t, tenantCtx, cn, svc, tenant) })
+		t.Run("v4.2.9 published view", func(t *testing.T) {
+			testNativeReleasedPublishedView(t, ctx, svc, publisher, subscriber, false)
+		})
+		t.Run("v4.2.9 qualified published view", func(t *testing.T) {
+			testNativeReleasedPublishedView(t, ctx, svc, publisher, subscriber, true)
+		})
 		var historical timestamp.Timestamp
 		var baseline nativeViewSchemaValue
 		withNativeViewSchemaRead(t, tenantCtx, cn, svc, "subscribed", tenant, func(compiler *frontend.TxnCompilerContext, op client.TxnOperator, proc *process.Process) {

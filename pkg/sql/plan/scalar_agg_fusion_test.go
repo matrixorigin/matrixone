@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -22,6 +23,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConditionalScalarCountReport(t *testing.T) {
+	const report = `select a.n, b.n from
+		(select count(*) n from lineitem l join supplier s on l.l_suppkey = s.s_suppkey where %s) a,
+		(select %s n from lineitem x join supplier y on x.l_suppkey = y.s_suppkey where %s) b`
+	for _, tc := range []struct {
+		name, first, measure, second string
+		scans                        int
+	}{
+		{"overlapping supplier cohorts", "s.s_nationkey >= 2", "count(*)", "y.s_nationkey <= 7", 1},
+		{"independent primary key probes", "s.s_suppkey = 2", "count(*)", "y.s_suppkey = 7", 2},
+		{"different aggregate", "s.s_nationkey >= 2", "count(distinct x.l_orderkey)", "y.s_nationkey <= 7", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, fmt.Sprintf(report, tc.first, tc.measure, tc.second))
+			require.NoError(t, err)
+			for _, table := range []string{"lineitem", "supplier"} {
+				require.Equal(t, tc.scans, countReachableTableScans(p.GetQuery(), table))
+			}
+		})
+	}
+}
 
 func TestFuseScalarAggregatesPlan(t *testing.T) {
 	for _, tc := range []struct {

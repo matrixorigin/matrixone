@@ -4363,80 +4363,10 @@ func newDataBatchWithBatch(src *batch.Batch, retainRowID bool, logicalSeqnums []
 func appendFromEntry(src, vec *vector.Vector, offset int, mp *mpool.MPool) {
 	if src.IsNull(uint64(offset)) {
 		vector.AppendAny(vec, nil, true, mp)
-	} else {
-		var val any
-		switch vec.GetType().Oid {
-		case types.T_bool:
-			val = vector.GetFixedAtNoTypeCheck[bool](src, offset)
-		case types.T_bit:
-			val = vector.GetFixedAtNoTypeCheck[uint64](src, offset)
-		case types.T_int8:
-			val = vector.GetFixedAtNoTypeCheck[int8](src, offset)
-		case types.T_int16:
-			val = vector.GetFixedAtNoTypeCheck[int16](src, offset)
-		case types.T_int32:
-			val = vector.GetFixedAtNoTypeCheck[int32](src, offset)
-		case types.T_int64:
-			val = vector.GetFixedAtNoTypeCheck[int64](src, offset)
-		case types.T_uint8:
-			val = vector.GetFixedAtNoTypeCheck[uint8](src, offset)
-		case types.T_uint16:
-			val = vector.GetFixedAtNoTypeCheck[uint16](src, offset)
-		case types.T_uint32:
-			val = vector.GetFixedAtNoTypeCheck[uint32](src, offset)
-		case types.T_uint64:
-			val = vector.GetFixedAtNoTypeCheck[uint64](src, offset)
-		case types.T_decimal64:
-			val = vector.GetFixedAtNoTypeCheck[types.Decimal64](src, offset)
-		case types.T_decimal128:
-			val = vector.GetFixedAtNoTypeCheck[types.Decimal128](src, offset)
-		case types.T_decimal256:
-			val = vector.GetFixedAtNoTypeCheck[types.Decimal256](src, offset)
-		case types.T_uuid:
-			val = vector.GetFixedAtNoTypeCheck[types.Uuid](src, offset)
-		case types.T_float32:
-			val = vector.GetFixedAtNoTypeCheck[float32](src, offset)
-		case types.T_bf16:
-			val = vector.GetFixedAtNoTypeCheck[types.BF16](src, offset)
-		case types.T_float16:
-			val = vector.GetFixedAtNoTypeCheck[types.Float16](src, offset)
-		case types.T_float8:
-			val = vector.GetFixedAtNoTypeCheck[types.Float8](src, offset)
-		case types.T_float4:
-			val = vector.GetFixedAtNoTypeCheck[types.Float4](src, offset)
-		case types.T_float64:
-			val = vector.GetFixedAtNoTypeCheck[float64](src, offset)
-		case types.T_date:
-			val = vector.GetFixedAtNoTypeCheck[types.Date](src, offset)
-		case types.T_year:
-			val = vector.GetFixedAtNoTypeCheck[types.MoYear](src, offset)
-		case types.T_time:
-			val = vector.GetFixedAtNoTypeCheck[types.Time](src, offset)
-		case types.T_datetime:
-			val = vector.GetFixedAtNoTypeCheck[types.Datetime](src, offset)
-		case types.T_timestamp:
-			val = vector.GetFixedAtNoTypeCheck[types.Timestamp](src, offset)
-		case types.T_enum:
-			val = vector.GetFixedAtNoTypeCheck[types.Enum](src, offset)
-		case types.T_TS:
-			val = vector.GetFixedAtNoTypeCheck[types.TS](src, offset)
-		case types.T_Rowid:
-			val = vector.GetFixedAtNoTypeCheck[types.Rowid](src, offset)
-		case types.T_Blockid:
-			val = vector.GetFixedAtNoTypeCheck[types.Blockid](src, offset)
-		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-			types.T_array_float32, types.T_array_float64,
-			types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
-			types.T_array_float8, types.T_array_float4,
-			types.T_datalink, types.T_geometry, types.T_geometry32:
-			val = src.GetBytesAt(offset)
-		default:
-			//return vector.ErrVecTypeNotSupport
-			panic(any("No Support"))
-		}
-		vector.AppendAny(vec, val, false, mp)
+		return
 	}
-
+	// AppendAny copies the value, so a view of it is enough
+	vector.AppendAny(vec, vector.GetAny(src, offset, false), false, mp)
 }
 
 // The output may receive rows from several storage representations. Keep

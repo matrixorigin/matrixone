@@ -16,6 +16,7 @@ package plan
 
 const (
 	moEnumCastIndexToValueFun      = "cast_index_to_value"
+	moEnumDisplayToIndexFun        = "_enum_display_to_index"
 	moEnumCastValueToIndexFun      = "cast_value_to_index"
 	moEnumCastIndexValueToIndexFun = "cast_index_value_to_index"
 

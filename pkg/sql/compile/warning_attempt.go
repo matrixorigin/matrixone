@@ -25,6 +25,14 @@ import (
 type warningAttempt struct {
 	collector *remoteWarningCollector
 	previous  map[*process.Process]any
+	terminal  *warningAttemptDiagnostics
+}
+
+type warningAttemptDiagnostics struct {
+	total   uint64
+	records []remoteWarningDiagnostic
+	budget  *process.WarningDiagnosticBudget
+	charged uint64
 }
 
 func newWarningAttempt(proc *process.Process, required bool) *warningAttempt {
@@ -146,14 +154,19 @@ func (a *warningAttempt) finish(success bool, destination any) {
 	if a == nil {
 		return
 	}
-	total, warnings, cut, cutMessage, incomplete, budget, charged := a.collector.closeWarnings(success)
+	preserveFailure := !success && destination != nil && a.collector.containsNotes()
+	total, warnings, cut, cutMessage, incomplete, budget, charged := a.collector.closeWarnings(success || preserveFailure)
+	if a.terminal != nil {
+		total, warnings, budget, charged = a.terminal.total, a.terminal.records, a.terminal.budget, a.terminal.charged
+		a.terminal = nil
+	}
 	a.restore()
-	if incomplete {
+	if success && incomplete {
 		if marker, ok := destination.(groupConcatCutMarker); ok {
 			marker.markGroupConcatReportingIncomplete()
 		}
 	}
-	if cut {
+	if success && cut {
 		if marker, ok := destination.(groupConcatCutMarker); ok {
 			marker.markGroupConcatCut(cutMessage)
 		}
@@ -161,6 +174,15 @@ func (a *warningAttempt) finish(success bool, destination any) {
 	if total == 0 {
 		budget.Release(charged)
 		return
+	}
+	for _, warning := range warnings {
+		if warning.Level == "Note" {
+			// Notes need the level-aware sink. Release the closed attempt's
+			// charge before the destination reserves its bounded copy.
+			budget.Release(charged)
+			forwardDiagnosticBatch(destination, total, warnings)
+			return
+		}
 	}
 	codes := make([]uint16, len(warnings))
 	messages := make([]string, len(warnings))
@@ -170,8 +192,17 @@ func (a *warningAttempt) finish(success bool, destination any) {
 	process.AppendWarningBatchToSinkOwned(destination, total, codes, messages, budget, charged)
 }
 
-func (a *warningAttempt) discard() {
-	if a != nil {
+// sealFailure rejects late writers before cancellation. A terminal error may
+// follow an earlier DDL note; retain that generation until finish publishes it.
+// Retried generations are always discarded.
+func (a *warningAttempt) sealFailure(retry bool) {
+	if a == nil {
+		return
+	}
+	if !retry && a.collector.containsNotes() {
+		total, records, _, _, _, budget, charged := a.collector.closeWarnings(true)
+		a.terminal = &warningAttemptDiagnostics{total: total, records: records, budget: budget, charged: charged}
+	} else {
 		a.collector.closeWarnings(false)
 	}
 }

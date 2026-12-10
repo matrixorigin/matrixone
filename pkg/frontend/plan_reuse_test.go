@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,4 +51,13 @@ func TestPlanReuseSeparatesExistingOwners(t *testing.T) {
 	require.Equal(t, planReuseDecision{}, planReuse(false, malformed, ordinaryPlanGeneration))
 	require.Equal(t, planReuseDecision{valid: true}, planReuse(true, nil, preparedLogicalPlan))
 	require.Equal(t, planReuseDecision{}, planReuse(false, query(&plan.Query{}), planReuseLayer(255)))
+}
+
+func TestPreparedShowTableListRefreshesCatalogRoute(t *testing.T) {
+	query := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{}}}
+	for _, stmt := range []tree.Statement{&tree.ShowTables{}, &tree.ShowTableStatus{}} {
+		require.False(t, preparedLogicalPlanReusable(stmt, query))
+	}
+	require.True(t, preparedLogicalPlanReusable(&tree.ShowColumns{}, query))
+	require.True(t, preparedLogicalPlanReusable(&tree.Select{}, query))
 }

@@ -124,5 +124,59 @@ select id from rewritten order by id;
 ➤ id[4,32,0]  𝄀
 1  𝄀
 4
+create table unflushed_source(id int primary key, a int);
+insert into unflushed_source values (1,11),(2,22),(3,33),(4,44);
+set @flush_result = (select mo_ctl('dn','flush','clone_delete_ownership.unflushed_source'));
+delete from unflushed_source where id=2;
+create table unflushed_sibling clone unflushed_source;
+begin;
+create table unflushed_copy clone unflushed_source;
+select id,a from unflushed_copy order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33  𝄀
+4  ¦  44
+delete from unflushed_copy where id=3;
+select id,a from unflushed_copy order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+4  ¦  44
+commit;
+select id,a from unflushed_copy order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+4  ¦  44
+select id,a from unflushed_source order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33  𝄀
+4  ¦  44
+select id,a from unflushed_sibling order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33  𝄀
+4  ¦  44
+begin;
+create table unflushed_rollback clone unflushed_source;
+delete from unflushed_rollback where id=4;
+select id,a from unflushed_rollback order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33
+rollback;
+select count(*) as rolled_back_clone from mo_catalog.mo_tables
+where reldatabase='clone_delete_ownership' and relname='unflushed_rollback';
+➤ rolled_back_clone[-5,64,0]  𝄀
+0
+select id,a from unflushed_source order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33  𝄀
+4  ¦  44
+select id,a from unflushed_sibling order by id;
+➤ id[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  11  𝄀
+3  ¦  33  𝄀
+4  ¦  44
 set session transaction_isolation=default;
 drop database clone_delete_ownership;

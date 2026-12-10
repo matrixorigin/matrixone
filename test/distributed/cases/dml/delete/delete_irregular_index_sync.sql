@@ -165,19 +165,19 @@ set @check_pk_sql = concat(
 prepare check_pk from @check_pk_sql;
 update pk set id = 5 where id = 1;
 execute check_pk;
--- swap keys inside one statement
-update pk set id = 7 - id;
+-- move both rows to unused primary keys in one statement
+update pk set id = 8 - id;
 execute check_pk;
 select id from pk where match(body) against('alpha');
 select id from pk order by l2_distance(v, '[1,0,0]') limit 1;
 select id from pk where a = 'x1' and b = 'y1';
 -- a rolled-back PK UPDATE leaves the indexes untouched
 begin;
-update pk set id = 100 where id = 2;
+update pk set id = 100 where id = 3;
 rollback;
 execute check_pk;
 -- PK and indexed values change together
-update pk set v = if(id = 2, '[0,0,1]', '[0,0,9]'), id = id + 10, body = concat(body, ' gamma');
+update pk set v = if(id = 3, '[0,0,1]', '[0,0,9]'), id = id + 10, body = concat(body, ' gamma');
 execute check_pk;
 select id from pk where match(body) against('gamma') order by id;
 select id from pk order by l2_distance(v, '[0,0,1]') limit 1;

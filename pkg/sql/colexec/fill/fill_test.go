@@ -1512,3 +1512,22 @@ func TestConsumeNextReleasesSnapshotOnWriteFailure(t *testing.T) {
 func (s *fillStubExpressionExecutor) TypeName() string {
 	return "fillStubExpressionExecutor"
 }
+
+// Test_setValueRune: a type without a case of its own is filled through the
+// vector's row copy.
+func Test_setValueRune(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	rt, ok := types.NewRuneType(2, false, types.CharsetUTF8)
+	require.True(t, ok)
+	ab, err := types.ParseValue(rt, "ab", nil)
+	require.NoError(t, err)
+	v1 := vector.NewVec(rt, proc.Mp())
+	v2 := vector.NewVec(rt, proc.Mp())
+	defer v1.Free(proc.Mp())
+	defer v2.Free(proc.Mp())
+	require.NoError(t, vector.AppendAny(v2, ab, false, proc.Mp()))
+	require.NoError(t, vector.AppendAny(v1, nil, true, proc.Mp()))
+	require.NoError(t, setValue(v1, v2, 0, 0, proc.Mp()))
+	require.False(t, v1.IsNull(0))
+	require.Equal(t, v2.GetRawBytesAt(0), v1.GetRawBytesAt(0))
+}

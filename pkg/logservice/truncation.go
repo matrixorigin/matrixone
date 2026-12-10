@@ -289,9 +289,9 @@ func (l *store) exportSnapshot(ctx context.Context, shardID uint64, replicaID ui
 	if err := l.beginExport(shardID, replicaID); err != nil {
 		return err
 	}
-	var mayFinishLater, transferred bool
+	var mayFinishLater, released bool
 	defer func() {
-		if !transferred {
+		if !released {
 			l.snapshotMgr.FinishExport(shardID, replicaID, mayFinishLater)
 		}
 	}()
@@ -324,7 +324,7 @@ func (l *store) exportSnapshot(ctx context.Context, shardID uint64, replicaID ui
 		idx, err = exportedSnapshotResult(result)
 	case <-ctx.Done():
 		l.snapshotMgr.RetainPendingExport(shardID, replicaID, rs)
-		transferred = true
+		released = true
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return dragonboat.ErrTimeout
 		}
@@ -337,8 +337,10 @@ func (l *store) exportSnapshot(ctx context.Context, shardID uint64, replicaID ui
 			// directory and reload a final export if commit finished before the
 			// filesystem reported an error. This permits a quiescent shard to
 			// retry at the same index on the next tick.
+			l.snapshotMgr.MarkFailedExportCleanup(shardID, replicaID)
+			l.snapshotMgr.FinishExport(shardID, replicaID, false)
+			released = true
 			if cleanupErr := l.reconcileFailedExport(shardID, replicaID); cleanupErr != nil {
-				l.snapshotMgr.MarkFailedExportCleanup(shardID, replicaID)
 				return errors.Join(err, cleanupErr)
 			}
 		}
@@ -397,6 +399,7 @@ func (l *store) reconcileFailedExport(shardID, replicaID uint64) error {
 	}
 	l.shardSnapshotInfo.setSnapshotIndex(shardID,
 		l.snapshotMgr.NewestIndex(shardID, replicaID))
+	l.snapshotMgr.ClearFailedExportCleanup(shardID, replicaID)
 	return nil
 }
 
@@ -698,22 +701,21 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 	if pending {
 		return nil
 	}
-	if resolved && result.Error() != nil {
+	var resultErr error
+	if resolved {
+		resultErr = result.Error()
 		var exportErr *dragonboat.SnapshotExportError
-		if errors.As(result.Error(), &exportErr) {
-			if err := l.reconcileFailedExport(shardID, replicaID); err != nil {
-				l.snapshotMgr.MarkFailedExportCleanup(shardID, replicaID)
-				return errors.Join(result.Error(), err)
-			}
-		} else {
-			return result.Error()
+		if resultErr != nil && !errors.As(resultErr, &exportErr) {
+			return resultErr
 		}
 	}
 	if l.snapshotMgr.NeedsFailedExportCleanup(shardID, replicaID) {
 		if err := l.reconcileFailedExport(shardID, replicaID); err != nil {
+			if resultErr != nil {
+				return errors.Join(resultErr, err)
+			}
 			return err
 		}
-		l.snapshotMgr.ClearFailedExportCleanup(shardID, replicaID)
 	}
 	// Do NOT process truncation before leader is OK.
 	leaderID, err := l.leaderID(shardID)

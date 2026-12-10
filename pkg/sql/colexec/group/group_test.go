@@ -4382,13 +4382,20 @@ func TestGroupDecimalAggregateArgumentFusion(t *testing.T) {
 	input.SetRowCount(3)
 	child.WithBatchs([]*batch.Batch{input})
 	require.NoError(t, g.Prepare(proc))
-	require.Equal(t, "decimal multiply/subtract", g.ctr.aggArgEvaluate[0].Executor[0].TypeName())
+	// revenue is also part of charge: one executor evaluates it for both.
+	require.NotNil(t, g.ctr.aggArgShared)
+	require.Equal(t, "memo expression", g.ctr.aggArgEvaluate[0].Executor[0].TypeName())
 	require.IsType(t, &colexec.FixedVectorExpressionExecutor{}, g.ctr.aggArgEvaluate[1].Executor[0])
 	require.Equal(t, "bounded decimal arithmetic", g.ctr.aggArgEvaluate[2].Executor[0].TypeName())
-	require.Equal(t, "typed decimal arithmetic", g.ctr.aggArgEvaluate[3].Executor[0].TypeName())
-	require.Equal(t, "typed decimal arithmetic", g.ctr.aggArgEvaluate[4].Executor[0].TypeName())
+	require.Equal(t, "bounded decimal arithmetic", g.ctr.aggArgEvaluate[3].Executor[0].TypeName())
+	require.Equal(t, "bounded decimal arithmetic", g.ctr.aggArgEvaluate[4].Executor[0].TypeName())
 	results := collectBatches(t, g, proc)
 	require.Len(t, results, 1)
+	// Every SUM took its argument as int64, without a decimal vector.
+	for _, i := range []int{0, 2, 3, 4} {
+		require.NotNil(t, g.ctr.aggArgInt64[i], "aggregate %d", i)
+		require.Nil(t, g.ctr.aggArgEvaluate[i].Vec[0], "aggregate %d", i)
+	}
 	// SUM uses its existing Decimal256 carrier; the fused argument remains Decimal128.
 	require.Equal(t, types.T_decimal128, g.ctr.aggArgEvaluate[0].Typ[0].Oid)
 	sumResult := results[0].Vecs[0]

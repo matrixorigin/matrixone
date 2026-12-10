@@ -49,7 +49,7 @@ func TestCDCVecBlock(t *testing.T) {
 			vec := vecBlockTestVector(t, oid, values, mp)
 			row := make([]any, 1)
 			require.NoError(t, extractRowFromVector(ctx, vec, 0, row, 0))
-			sql, err := convertColIntoSql(ctx, row[0], vec.GetType(), nil)
+			sql, err := convertColIntoSql(ctx, row[0], vec.GetType(), nil, false)
 			require.NoError(t, err)
 			text, err := types.BlockScaledToJSON(vec.GetBytesAt(0))
 			require.NoError(t, err)
@@ -60,7 +60,7 @@ func TestCDCVecBlock(t *testing.T) {
 			vec.Free(mp)
 		}
 		typ := types.New(oid, 4, 0)
-		_, err := convertColIntoSql(ctx, []byte{0x7f}, &typ, nil)
+		_, err := convertColIntoSql(ctx, []byte{0x7f}, &typ, nil, false)
 		require.Error(t, err)
 	}
 }

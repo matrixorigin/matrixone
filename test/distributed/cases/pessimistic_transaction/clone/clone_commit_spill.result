@@ -1,0 +1,227 @@
+drop database if exists clone_commit_spill;
+drop database if exists clone_commit_spill_branch;
+create database clone_commit_spill;
+use clone_commit_spill;
+set session transaction_isolation='READ-COMMITTED';
+create table src(id int primary key, v int);
+insert into src select result,result*10 from generate_series(1,5004)g;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.src'));
+create table ordinary like src;
+insert into ordinary select * from src;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.ordinary'));
+begin;
+delete from ordinary where id<=4999;
+create table below_limit clone src;
+delete from below_limit where id<=4999;
+insert into ordinary values (6000,60000);
+insert into below_limit values (6000,60000);
+commit;
+select id,v from ordinary order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5000  ¦  50000  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040  𝄀
+6000  ¦  60000
+select id,v from below_limit order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5000  ¦  50000  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040  𝄀
+6000  ¦  60000
+select id,v from src where id in (1,2,4999,5000,5001,5002,5003,5004) order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20  𝄀
+4999  ¦  49990  𝄀
+5000  ¦  50000  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+truncate table ordinary;
+insert into ordinary select * from src;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.ordinary'));
+begin;
+delete from ordinary where id<=5000;
+create table at_limit clone src;
+delete from at_limit where id<=5000;
+insert into ordinary values (1,-10);
+insert into at_limit values (1,-10);
+commit;
+select id,v from ordinary order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  -10  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+select id,v from at_limit order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  -10  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+truncate table ordinary;
+insert into ordinary select * from src;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.ordinary'));
+begin;
+delete from ordinary where id<=5001;
+create table above_limit clone src;
+delete from above_limit where id<=5001;
+select id,v from ordinary order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+select id,v from above_limit order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+rollback;
+select id,v from ordinary where id in (1,2,4999,5000,5001,5002,5003,5004) order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20  𝄀
+4999  ¦  49990  𝄀
+5000  ¦  50000  𝄀
+5001  ¦  50010  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+select relname from mo_catalog.mo_tables where reldatabase='clone_commit_spill' and relname='above_limit';
+➤ relname[12,-1,0]
+begin;
+delete from ordinary where id<=5001;
+create table above_limit clone src;
+delete from above_limit where id<=5001;
+commit;
+select id,v from ordinary order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+select id,v from above_limit order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5002  ¦  50020  𝄀
+5003  ¦  50030  𝄀
+5004  ¦  50040
+create table large_d(id int primary key, v int);
+insert into large_d select result,result*10 from generate_series(1,4097)g;
+create table small_d(id int primary key, v int);
+insert into small_d select result,result*10 from generate_series(1,902)g;
+create table tiny_d(id int primary key, v int);
+insert into tiny_d values (1,10),(2,20),(3,30),(4,40),(5,50),(6,60);
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.large_d'));
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.small_d'));
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.tiny_d'));
+begin;
+delete from large_d where id<=4096;
+delete from small_d where id<=900;
+delete from tiny_d where id<=4;
+commit;
+select id,v from large_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+4097  ¦  40970
+select id,v from small_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+901  ¦  9010  𝄀
+902  ¦  9020
+select id,v from tiny_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  50  𝄀
+6  ¦  60
+begin;
+data branch create database clone_commit_spill_branch from clone_commit_spill;
+delete from clone_commit_spill_branch.small_d where id=901;
+update clone_commit_spill_branch.tiny_d set id=50,v=500 where id=5;
+insert into clone_commit_spill_branch.large_d values (1,-1);
+commit;
+select id,v from clone_commit_spill_branch.large_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  -1  𝄀
+4097  ¦  40970
+select id,v from clone_commit_spill_branch.small_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+902  ¦  9020
+select id,v from clone_commit_spill_branch.tiny_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+6  ¦  60  𝄀
+50  ¦  500
+select id,v from large_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+4097  ¦  40970
+select id,v from small_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+901  ¦  9010  𝄀
+902  ¦  9020
+select id,v from tiny_d order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+5  ¦  50  𝄀
+6  ¦  60
+create table wide_src(k varchar(4096) primary key, v int);
+insert into wide_src select concat(lpad(cast(result as char),4,'0'),repeat('x',4090)),result from generate_series(1,302)g;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.wide_src'));
+create table wide_ordinary like wide_src;
+insert into wide_ordinary select * from wide_src;
+set @flush_result = (select mo_ctl('dn','flush','clone_commit_spill.wide_ordinary'));
+begin;
+delete from wide_ordinary where v<=300;
+create table wide_copy clone wide_src;
+delete from wide_copy where v<=300;
+update wide_copy set v=-301 where v=301;
+commit;
+select left(k,4),length(k),v from wide_ordinary order by k;
+➤ left(k, 4)[12,-1,0]  ¦  length(k)[-5,64,0]  ¦  v[4,32,0]  𝄀
+0301  ¦  4094  ¦  301  𝄀
+0302  ¦  4094  ¦  302
+select left(k,4),length(k),v from wide_copy order by k;
+➤ left(k, 4)[12,-1,0]  ¦  length(k)[-5,64,0]  ¦  v[4,32,0]  𝄀
+0301  ¦  4094  ¦  -301  𝄀
+0302  ¦  4094  ¦  302
+select left(k,4),length(k),v from wide_src where v in (1,300,301,302) order by k;
+➤ left(k, 4)[12,-1,0]  ¦  length(k)[-5,64,0]  ¦  v[4,32,0]  𝄀
+0001  ¦  4094  ¦  1  𝄀
+0300  ¦  4094  ¦  300  𝄀
+0301  ¦  4094  ¦  301  𝄀
+0302  ¦  4094  ¦  302
+create table inserted_a(id int primary key, v int);
+create table inserted_b like inserted_a;
+begin;
+insert into inserted_a select result,result*10 from generate_series(1,5000)g;
+insert into inserted_b select result,-result from generate_series(1,5001)g;
+update inserted_a set v=-v where id in (1,2500,5000);
+delete from inserted_b where id in (1,2500,5001);
+commit;
+select a.id,a.v from inserted_a a where a.v<>case when a.id in (1,2500,5000) then -a.id*10 else a.id*10 end or a.id not between 1 and 5000 order by a.id;
+➤ id[4,32,0]  ¦  v[4,32,0]
+select g.result from generate_series(1,5000)g left join inserted_a a on a.id=g.result where a.id is null order by g.result;
+➤ result[-5,64,0]
+select b.id,b.v from inserted_b b where b.v<>-b.id or b.id not between 2 and 5000 or b.id=2500 order by b.id;
+➤ id[4,32,0]  ¦  v[4,32,0]
+select g.result from generate_series(2,5000)g left join inserted_b b on b.id=g.result where g.result<>2500 and b.id is null order by g.result;
+➤ result[-5,64,0]
+select id,v from inserted_a where id in (1,2,2499,2500,2501,4999,5000) order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  -10  𝄀
+2  ¦  20  𝄀
+2499  ¦  24990  𝄀
+2500  ¦  -25000  𝄀
+2501  ¦  25010  𝄀
+4999  ¦  49990  𝄀
+5000  ¦  -50000
+select id,v from inserted_b where id in (1,2,2499,2500,2501,4999,5000,5001) order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  -2  𝄀
+2499  ¦  -2499  𝄀
+2501  ¦  -2501  𝄀
+4999  ¦  -4999  𝄀
+5000  ¦  -5000
+set session transaction_isolation=default;
+drop database clone_commit_spill_branch;
+drop database clone_commit_spill;

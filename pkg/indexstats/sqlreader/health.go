@@ -152,6 +152,15 @@ func indexSourceKey(alias, pk string) string {
 	return "HEX(SERIAL(" + sqlquote.QualifiedIdent(alias, pk) + "))"
 }
 
+const (
+	indexSamplePK  = "__mo_index_stats_pk"
+	indexSampleKey = "__mo_index_stats_key"
+)
+
+func isEnumSerializedKey(cfg indexstats.Config) bool {
+	return strings.HasPrefix(cfg.SerializedKeyType, "ENUM(")
+}
+
 // Lookups retain bounded keys. Typed PK joins preserve SQL collation/enum and
 // composite-key semantics; vectors are never carried by their build side.
 func readIndexOldKeys(proc *process.Process, sp *sqlexec.SqlProcess, cfg indexstats.Config, base *diagnostic.BuildInfo, keys []string) (map[string]bool, error) {
@@ -175,7 +184,7 @@ func readIndexOldKeys(proc *process.Process, sp *sqlexec.SqlProcess, cfg indexst
 	}
 	found := map[string]bool{}
 	err = runIndexKeyLookup(&historic, cfg, keys, func(selected string) string {
-		return "SELECT " + indexSourceKey("sampled", cfg.PrimaryKey) + " FROM " + selected
+		return "SELECT " + sqlquote.QualifiedIdent("sampled", indexSampleKey) + " FROM " + selected
 	}, func(bat *batch.Batch) error {
 		for row := 0; row < bat.RowCount(); row++ {
 			found[strings.Clone(bat.Vecs[0].GetStringAt(row))] = true
@@ -197,6 +206,7 @@ func runIndexKeyLookup(sp *sqlexec.SqlProcess, cfg indexstats.Config, keys []str
 	sort.Strings(ordered)
 	pk := sqlquote.Ident(cfg.PrimaryKey)
 	predicate := pk
+	enumKey := isEnumSerializedKey(cfg)
 	if cfg.SerializedKeyType == "" {
 		// A plan produced before typed lookups contains only the encoded keys.
 		predicate = "HEX(SERIAL(" + pk + "))"
@@ -209,6 +219,11 @@ func runIndexKeyLookup(sp *sqlexec.SqlProcess, cfg indexstats.Config, keys []str
 			literal := sqlquote.String(ordered[end])
 			if cfg.SerializedKeyType != "" {
 				literal = "SERIAL_EXTRACT(X" + literal + ", 0 AS " + cfg.SerializedKeyType + ")"
+				if enumKey {
+					// The physical key is an ordinal. Numeric comparison avoids
+					// collapsing distinct members with equal display labels.
+					literal = "CAST(" + literal + " AS UNSIGNED)"
+				}
 			}
 			if len(literal) > 256<<10 {
 				return moerr.NewInvalidInput(sp.GetContext(), "analysis key exceeds lookup budget")
@@ -221,7 +236,14 @@ func runIndexKeyLookup(sp *sqlexec.SqlProcess, cfg indexstats.Config, keys []str
 			end++
 		}
 		if err := func() error {
-			selected := fmt.Sprintf("(SELECT %s FROM %s WHERE %s IN (%s) LIMIT %d) AS sampled", pk, source, predicate, strings.Join(parts, ","), len(parts))
+			projectedPK := pk
+			if enumKey {
+				projectedPK = "CAST(" + pk + " AS UNSIGNED)"
+			}
+			// Serialize before the derived-table boundary, where ENUM would
+			// otherwise be projected as its display label.
+			selected := fmt.Sprintf("(SELECT %s AS %s, HEX(SERIAL(%s)) AS %s FROM %s WHERE %s IN (%s) LIMIT %d) AS sampled",
+				projectedPK, sqlquote.Ident(indexSamplePK), pk, sqlquote.Ident(indexSampleKey), source, predicate, strings.Join(parts, ","), len(parts))
 			result, err := indexStatsRunSQL(sp, query(selected))
 			if err != nil {
 				return err

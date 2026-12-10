@@ -173,11 +173,11 @@ func TestLogicalOperatorsAndCaseCastEnumSetStorage(t *testing.T) {
 func TestStringComparisonsKeepEnumSetDisplayLabels(t *testing.T) {
 	// String comparisons keep the display value; the boolean-context rewrite
 	// must not swallow the label semantics of an ordinary equality predicate.
-	p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select id from enum_order_t where e = 'low'")
+	p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select id from enum_order_t where concat(e, '') = 'low'")
 	require.NoError(t, err)
 	require.NotNil(t, findPlanFunctionExpr(p, moEnumCastIndexToValueFun))
 
-	p, err = runOneStmt(newMySQLSpecialOrderMock(t), t, "select if(e = 'low', 1, 0) from enum_order_t")
+	p, err = runOneStmt(newMySQLSpecialOrderMock(t), t, "select if(concat(e, '') = 'low', 1, 0) from enum_order_t")
 	require.NoError(t, err)
 	require.NotNil(t, findPlanFunctionExpr(p, moEnumCastIndexToValueFun),
 		"an IF condition that is itself a comparison keeps the comparison's display operand")

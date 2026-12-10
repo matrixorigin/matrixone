@@ -98,6 +98,14 @@ func applyAlterTableCharsetDefault(ctx CompilerContext, table *plan.TableDef, op
 // Reuse MODIFY's type/default/generated/constraint binding rather than changing
 // only the Type tag. COPY owns row validation, index rebuild, publication and
 // failure cleanup. The parsed replay schema and its added attributes stay local.
+// isCharacterColumnType reports whether typ is a character string type with
+// a character set: CHAR, VARCHAR, TEXT, and the RuneX types that store CHAR /
+// VARCHAR.
+func isCharacterColumnType(typ plan.Type) bool {
+	id := types.T(typ.Id)
+	return id == types.T_char || id == types.T_varchar || id == types.T_text || id.IsRune()
+}
+
 func convertAlterTableCharacterColumns(ctx CompilerContext, alter *plan.AlterTable, state *AlterTableContext, conversion *plan.DatabaseDefaults) error {
 	_, parsed, err := constructCreateTableSQL(ctx, alter.CopyTableDef, nil, true, nil, true, nil, false, *parserSQLModeFromContext(ctx), nil, nil, nil)
 	if err != nil {
@@ -122,12 +130,11 @@ func convertAlterTableCharacterColumns(ctx CompilerContext, alter *plan.AlterTab
 		if old == nil {
 			return moerr.NewInternalError(ctx.GetContext(), "missing character set conversion column")
 		}
-		switch types.T(old.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isCharacterColumnType(old.Typ) {
 			column.Attributes = append(column.Attributes,
 				tree.NewAttributeCharset(conversion.CharacterSet),
 				tree.NewAttributeCollate(conversion.Collation))
-			old.Typ, err = getColumnTypeFromAst(ctx.GetContext(), column, target.DefaultCharset, nil)
+			old.Typ, err = getColumnTypeFromAst(tableRuneRemap(ctx, target), column, target.DefaultCharset, nil)
 			if err != nil {
 				return err
 			}
@@ -149,9 +156,7 @@ func convertAlterTableCharacterColumns(ctx CompilerContext, alter *plan.AlterTab
 		if old == nil {
 			return moerr.NewInternalError(ctx.GetContext(), "missing character set conversion column")
 		}
-		switch types.T(old.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
-		default:
+		if !isCharacterColumnType(old.Typ) {
 			// Existing binary strings and non-character values are not converted.
 			continue
 		}

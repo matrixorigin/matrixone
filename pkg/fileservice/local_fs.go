@@ -56,8 +56,9 @@ type LocalFS struct {
 	memCache       *MemCache
 	diskCache      *DiskCache
 	indexFileCache *IndexFileCache
-	remoteCache    *RemoteCache
-	asyncUpdate    bool
+	// closeCaches releases the caches once, however many times Close runs.
+	closeCaches sync.Once
+	remoteCache *RemoteCache
 
 	perfCounterSets []*perfcounter.CounterSet
 
@@ -67,6 +68,34 @@ type LocalFS struct {
 	// framing), matching the S3 (disk-backed) on-disk format. Selected by the
 	// DISK-V2 backend.
 	noChecksum bool
+
+	// dropPageCacheOnRead, when true, advises the kernel (fadvise DONTNEED) to
+	// drop the page cache of every byte range served by Read/ReadCache/NewReader.
+	// The advice is best effort: it lowers the page cache charged to the process
+	// (cgroup) but does not cap it, and every scan then re-reads the disk. When
+	// LocalFS is the primary object store (DISK / DISK-V2 backends), the page
+	// cache is the only cache large enough to hold a scan working set (the memory
+	// cache stores decoded columns and is usually far smaller), so the default
+	// keeps the pages. Writes are unaffected: NewWriter and LocalFSMutator advise
+	// dropping what they wrote after syncing it, and Write gives no advice.
+	//
+	// Set by newDiskFileService/newDiskV2FileService before the LocalFS is
+	// returned, and never changed afterwards, so reads need no synchronization.
+	dropPageCacheOnRead bool
+}
+
+// readPageCacheDropper drops the page cache of a range served by a read.
+// Tests replace it to observe which reads drop pages.
+var readPageCacheDropper = fadviseDontNeed
+
+// dropReadRange drops the page cache of a range served by a read, if enabled.
+func (l *LocalFS) dropReadRange(
+	f *FileWithChecksum[*os.File], contentOffset int64, contentSize int64,
+) {
+	if !l.dropPageCacheOnRead {
+		return
+	}
+	f.dontNeedContentRange(contentOffset, contentSize)
 }
 
 var _ FileService = new(LocalFS)
@@ -117,7 +146,6 @@ func newLocalFS(
 		name:            name,
 		rootPath:        rootPath,
 		dirFiles:        make(map[string]*os.File),
-		asyncUpdate:     true,
 		perfCounterSets: perfCounterSets,
 		ioMerger:        NewIOMerger(),
 		noChecksum:      noChecksum,
@@ -472,7 +500,7 @@ read_memory_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.memCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.memCache.Update(ctx, vector, true)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -514,7 +542,7 @@ read_disk_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.diskCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.diskCache.Update(ctx, vector, true)
 			metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -700,7 +728,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if entry.Size > 0 && counter.Load() != entry.Size {
 					return moerr.NewUnexpectedEOFNoCtx(path.File)
 				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 
 			} else {
 				var buf []byte
@@ -713,7 +741,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if entry.Size > 0 && n != int64(entry.Size) {
 					return moerr.NewUnexpectedEOFNoCtx(path.File)
 				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 			}
 
 		} else if entry.ReadCloserForRead != nil {
@@ -781,7 +809,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 			if err = dataEntry.setCachedData(ctx, l); err != nil {
 				return err
 			}
-			fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
+			l.dropReadRange(fileWithChecksum, dataEntry.Offset, dataEntry.Size)
 
 			if dataEntry == &entry {
 				vector.Entries[i] = entry
@@ -845,7 +873,7 @@ func (l *LocalFS) handleReadCloserForRead(
 		*entry.ReadCloserForRead = &readCloser{
 			r: r,
 			closeFunc: func() error {
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 				return file.Close()
 			},
 		}
@@ -856,7 +884,7 @@ func (l *LocalFS) handleReadCloserForRead(
 			r: io.TeeReader(r, buf),
 			closeFunc: func() error {
 				defer file.Close()
-				defer fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				defer l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 				var cacheData fscache.Data
 				cacheData, err = entry.ToCacheData(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
 				if err != nil {
@@ -1003,13 +1031,21 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
+	nativePaths := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
+		path, err := parseFilePathAtService(filePath, l.name)
+		if err != nil {
 			return err
 		}
+		nativePaths = append(nativePaths, l.toNativeFilePath(path.File))
+	}
+	errs := make([]error, 0, len(nativePaths))
+	for _, nativePath := range nativePaths {
+		errs = append(errs, deleteLocalFile(&l.RWMutex, l.dirFiles, nativePath))
 	}
 
 	return errors.Join(
+		errors.Join(errs...),
 		func() error {
 			if l.memCache == nil {
 				return nil
@@ -1029,14 +1065,6 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 			return l.remoteCache.DeletePaths(ctx, filePaths)
 		}(),
 	)
-}
-
-func (l *LocalFS) deleteSingle(_ context.Context, filePath string) error {
-	path, err := parseFilePathAtService(filePath, l.name)
-	if err != nil {
-		return err
-	}
-	return deleteLocalFile(&l.RWMutex, l.dirFiles, l.toNativeFilePath(path.File))
 }
 
 func deleteLocalFile(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
@@ -1101,7 +1129,9 @@ func (l *LocalFS) NewReader(ctx context.Context, filePath string) (io.ReadCloser
 	return &readCloser{
 		r: fileWithChecksum,
 		closeFunc: func() error {
-			fadviseDontNeed(file, 0, 0)
+			if l.dropPageCacheOnRead {
+				readPageCacheDropper(file, 0, 0)
+			}
 			return file.Close()
 		},
 	}, nil
@@ -1484,8 +1514,10 @@ func (l *LocalFS) IndexFileCache() *IndexFileCache {
 }
 
 func (l *LocalFS) Close(ctx context.Context) {
-	caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
-	caches.close(ctx)
+	l.closeCaches.Do(func() {
+		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
+		caches.close(ctx)
+	})
 	closeDirFiles(&l.RWMutex, l.dirFiles)
 }
 
@@ -1505,10 +1537,6 @@ func (l *LocalFS) FlushCache(ctx context.Context) {
 	if l.diskCache != nil {
 		l.diskCache.Flush(ctx)
 	}
-}
-
-func (l *LocalFS) SetAsyncUpdate(b bool) {
-	l.asyncUpdate = b
 }
 
 func (l *LocalFS) Cost() *CostAttr {

@@ -46,6 +46,13 @@ func (projection *Projection) OpType() vm.OpType {
 	return vm.Projection
 }
 
+func (projection *Projection) CanPruneInputForRejectAll() bool {
+	return projection.GroupingSetCount == 0 && len(projection.GroupingFlags) == 0 &&
+		projection.ValuesWarningRow == 0 && len(projection.Children) == 1 &&
+		colexec.CanPruneProjectionForRejectAll(projection.ProjectList) &&
+		vm.CanPruneInputForRejectAll(projection.GetChildren(0))
+}
+
 func (projection *Projection) Prepare(proc *process.Process) (err error) {
 	if projection.OpAnalyzer == nil {
 		projection.OpAnalyzer = process.NewAnalyzer(projection.GetIdx(), projection.IsFirst, projection.IsLast, "projection")

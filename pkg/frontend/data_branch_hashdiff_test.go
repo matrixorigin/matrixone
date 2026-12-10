@@ -3891,10 +3891,6 @@ func (d *trackingHashmapDeallocator) Deallocate() {
 	d.allocator.outstanding.Add(-int64(d.size))
 }
 
-func (d *trackingHashmapDeallocator) As(malloc.Trait) bool {
-	return false
-}
-
 func buildHashDiffDataBatch(t *testing.T, mp *mpool.MPool, rows [][]any) *batch.Batch {
 	rowIDs := make([]types.Rowid, len(rows))
 	for i := range rows {
@@ -4026,15 +4022,32 @@ func TestLCAProbeJoinCastType(t *testing.T) {
 func TestAppendLCAProbeValue(t *testing.T) {
 	mp := mpool.MustNewZero()
 
-	t.Run("restores enum code from right join label", func(t *testing.T) {
-		src := vector.NewVec(types.T_varchar.ToType(), mp)
+	t.Run("preserves enum ordinals and null", func(t *testing.T) {
+		src := vector.NewVec(types.T_uint64.ToType(), mp)
 		dst := vector.NewVec(types.T_enum.ToType(), mp)
 		defer src.Free(mp)
 		defer dst.Free(mp)
 
-		require.NoError(t, vector.AppendBytes(src, []byte("blue"), false, mp))
-		require.NoError(t, appendLCAProbeValue(dst, src, 0, "red,blue,green", mp))
-		require.Equal(t, []types.Enum{2}, vector.MustFixedColWithTypeCheck[types.Enum](dst))
+		for _, ordinal := range []uint64{0, 1, 2} {
+			require.NoError(t, vector.AppendFixed(src, ordinal, false, mp))
+		}
+		require.NoError(t, vector.AppendFixed(src, uint64(0), true, mp))
+		for i := range 4 {
+			require.NoError(t, appendLCAProbeValue(dst, src, i, mp))
+		}
+		require.Equal(t, []types.Enum{0, 1, 2, 0}, vector.MustFixedColWithTypeCheck[types.Enum](dst))
+		require.True(t, dst.IsNull(3))
+		require.NoError(t, vector.AppendFixed(src, uint64(types.MaxEnumLen)+1, false, mp))
+		require.ErrorContains(t, appendLCAProbeValue(dst, src, 4, mp), "exceeds uint16")
+	})
+
+	t.Run("rejects enum display text rather than guessing an ordinal", func(t *testing.T) {
+		src := vector.NewVec(types.T_varchar.ToType(), mp)
+		dst := vector.NewVec(types.T_enum.ToType(), mp)
+		defer src.Free(mp)
+		defer dst.Free(mp)
+		require.NoError(t, vector.AppendBytes(src, []byte(""), false, mp))
+		require.ErrorContains(t, appendLCAProbeValue(dst, src, 0, mp), "unexpected LCA probe type conversion")
 	})
 
 	t.Run("rejects unsupported storage conversion", func(t *testing.T) {
@@ -4044,7 +4057,7 @@ func TestAppendLCAProbeValue(t *testing.T) {
 		defer dst.Free(mp)
 
 		require.NoError(t, vector.AppendBytes(src, []byte("2"), false, mp))
-		err := appendLCAProbeValue(dst, src, 0, "", mp)
+		err := appendLCAProbeValue(dst, src, 0, mp)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unexpected LCA probe type conversion")
 	})
@@ -4056,7 +4069,7 @@ func TestAppendLCAProbeValue(t *testing.T) {
 		defer dst.Free(mp)
 
 		require.NoError(t, vector.AppendBytes(src, []byte("2"), false, mp))
-		err := appendLCAProbeValue(dst, src, 0, "", mp)
+		err := appendLCAProbeValue(dst, src, 0, mp)
 		require.ErrorContains(t, err, "unexpected LCA probe type conversion")
 	})
 }
@@ -4927,5 +4940,18 @@ func TestHashDiffOnlineApplyOrdersLCAChunks(t *testing.T) {
 			}
 			require.Equal(t, int32(wantProbes), probes.Load())
 		})
+	}
+}
+
+// TestNormalizeCompareValueRune: a RuneX value compares as the UTF-8 text the
+// vector side reads, whether it arrives decoded or as text.
+func TestNormalizeCompareValueRune(t *testing.T) {
+	typ, _ := types.NewRuneType(2, false, types.CharsetUTF8)
+	r, err := types.ParseRune[types.Rune2]([]byte("中a"), false)
+	require.NoError(t, err)
+	for _, val := range []any{r, []byte("中a"), "中a"} {
+		got, err := normalizeCompareValue(typ, val)
+		require.NoError(t, err)
+		require.Equal(t, []byte("中a"), got)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // Leave room for pool rounding and descriptors in the 64 MiB native window.
@@ -29,10 +30,48 @@ import (
 // published slices under its own byte/count admission.
 const siriusBatchTarget = 32 << 20
 
-func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch, columns []SiriusReadColumn) error {
+// siriusStringOffsetsCapability mirrors SIRIUS_CAP_MO_STRING_OFFSETS: the
+// engine accepts flat string columns as offsets plus contiguous bytes.
+const siriusStringOffsetsCapability uint64 = 32
+
+// siriusVectorStringOffsets mirrors SIRIUS_VECTOR_STRING_OFFSETS: Data holds
+// rows+1 little-endian uint32 offsets into Area, and NULL rows are empty.
+const siriusVectorStringOffsets = 3
+
+// publishSiriusBatch sends bat to input. With stringOffsets, flat string
+// columns use the offsets layout instead of 24-byte varlena descriptors.
+// It is safe for concurrent use when input is.
+func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch, columns []SiriusReadColumn, stringOffsets bool) error {
 	if bat == nil || bat.RowCount() == 0 {
 		return nil
 	}
+	if err := validateSiriusBatch(ctx, bat, columns); err != nil {
+		return err
+	}
+	if _, fits := siriusWholeBatchSize(bat); fits {
+		return publishSiriusSlice(ctx, input, bat, columns, 0, bat.RowCount(), stringOffsets)
+	}
+	for begin := 0; begin < bat.RowCount(); {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		// Inspect borrowed reader bytes only. No outgoing allocation is allowed
+		// until the lease below has reserved native credit.
+		end, err := siriusSliceEnd(bat, columns, begin, siriusBatchTarget)
+		if err != nil {
+			return err
+		}
+		if err := publishSiriusSlice(ctx, input, bat, columns, begin, end, stringOffsets); err != nil {
+			return err
+		}
+		begin = end
+	}
+	return nil
+}
+
+// validateSiriusBatch checks a non-empty reader batch against its binding
+// before any native credit is reserved.
+func validateSiriusBatch(ctx context.Context, bat *batch.Batch, columns []SiriusReadColumn) error {
 	if len(bat.Vecs) != len(columns) || len(columns) == 0 {
 		return moerr.NewInvalidInput(ctx, "Sirius reader batch does not match its binding")
 	}
@@ -57,24 +96,6 @@ func publishSiriusBatch(ctx context.Context, input SiriusInput, bat *batch.Batch
 		if columns[i].Type.NotNullable && v.HasNull() {
 			return moerr.NewInvalidInput(ctx, "NULL in nonnullable Sirius reader column")
 		}
-	}
-	if _, fits := siriusWholeBatchSize(bat); fits {
-		return publishSiriusSlice(ctx, input, bat, columns, 0, bat.RowCount())
-	}
-	for begin := 0; begin < bat.RowCount(); {
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
-		}
-		// Inspect borrowed reader bytes only. No outgoing allocation is allowed
-		// until the lease below has reserved native credit.
-		end, err := siriusSliceEnd(bat, columns, begin, siriusBatchTarget)
-		if err != nil {
-			return err
-		}
-		if err := publishSiriusSlice(ctx, input, bat, columns, begin, end); err != nil {
-			return err
-		}
-		begin = end
 	}
 	return nil
 }
@@ -182,8 +203,14 @@ func siriusWholeBatchSize(bat *batch.Batch) (uint64, bool) {
 	return physical, expanded <= siriusBatchTarget
 }
 
-func siriusSliceBytes(bat *batch.Batch, begin, end int) uint64 {
-	if begin == 0 && end == bat.RowCount() {
+// siriusUsesStringOffsets reports whether v is sent in the offsets layout.
+// Constant strings keep their single varlena descriptor.
+func siriusUsesStringOffsets(v *vector.Vector, stringOffsets bool) bool {
+	return stringOffsets && v.GetType().IsVarlen() && !v.IsConst()
+}
+
+func siriusSliceBytes(bat *batch.Batch, begin, end int, stringOffsets bool) uint64 {
+	if !stringOffsets && begin == 0 && end == bat.RowCount() {
 		if bytes, fits := siriusWholeBatchSize(bat); fits {
 			return bytes
 		}
@@ -197,11 +224,15 @@ func siriusSliceBytes(bat *batch.Batch, begin, end int) uint64 {
 		if v.IsConst() {
 			lo, hi = 0, 1
 		}
-		width, _ := siriusElementSize(v.GetType().Oid)
-		total += uint64((hi - lo) * width)
 		if v.HasNull() {
 			total += uint64((hi - lo + 63) / 64 * 8)
 		}
+		if siriusUsesStringOffsets(v, stringOffsets) {
+			total += uint64(hi-lo+1)*4 + uint64(siriusStringBytes(v, lo, hi))
+			continue
+		}
+		width, _ := siriusElementSize(v.GetType().Oid)
+		total += uint64((hi - lo) * width)
 		if v.GetType().IsVarlen() {
 			for row := lo; row < hi; row++ {
 				if !v.IsNull(uint64(row)) {
@@ -216,8 +247,44 @@ func siriusSliceBytes(bat *batch.Batch, begin, end int) uint64 {
 	return total
 }
 
-func publishSiriusSlice(ctx context.Context, input SiriusInput, bat *batch.Batch, columns []SiriusReadColumn, begin, end int) (err error) {
-	lease, err := input.Acquire(ctx, siriusSliceBytes(bat, begin, end))
+// siriusStringBytes is the total length of the non-NULL values in rows [lo, hi)
+// of a flat string vector. It reads only the varlena headers.
+func siriusStringBytes(v *vector.Vector, lo, hi int) int {
+	values, _ := vector.MustVarlenaRawData(v)
+	size, nulls := 0, v.HasNull()
+	for row := lo; row < hi; row++ {
+		if nulls && v.IsNull(uint64(row)) {
+			continue
+		}
+		if values[row].IsSmall() {
+			size += int(values[row][0])
+		} else {
+			_, n := values[row].OffsetLen()
+			size += int(n)
+		}
+	}
+	return size
+}
+
+// siriusStringOffsets encodes rows [lo, hi) of a flat string vector as rows+1
+// uint32 offsets into one contiguous byte area. NULL rows are empty.
+func siriusStringOffsets(v *vector.Vector, lo, hi int) (offsets, area []byte) {
+	values, source := vector.MustVarlenaRawData(v)
+	n, nulls := hi-lo, v.HasNull()
+	offsets, area = make([]byte, (n+1)*4), make([]byte, siriusStringBytes(v, lo, hi))
+	position := 0
+	for row := lo; row < hi; row++ {
+		binary.LittleEndian.PutUint32(offsets[(row-lo)*4:], uint32(position))
+		if !nulls || !v.IsNull(uint64(row)) {
+			position += copy(area[position:], values[row].GetByteSlice(source))
+		}
+	}
+	binary.LittleEndian.PutUint32(offsets[n*4:], uint32(position))
+	return offsets, area
+}
+
+func publishSiriusSlice(ctx context.Context, input SiriusInput, bat *batch.Batch, columns []SiriusReadColumn, begin, end int, stringOffsets bool) (err error) {
+	lease, err := input.Acquire(ctx, siriusSliceBytes(bat, begin, end, stringOffsets))
 	if err != nil {
 		return err
 	}
@@ -242,6 +309,11 @@ func publishSiriusSlice(ctx context.Context, input SiriusInput, bat *batch.Batch
 					out.Nulls[(row-lo)/8] |= 1 << uint((row-lo)%8)
 				}
 			}
+		}
+		if siriusUsesStringOffsets(v, stringOffsets) {
+			out.Class = siriusVectorStringOffsets
+			out.Data, out.Area = siriusStringOffsets(v, lo, hi)
+			continue
 		}
 		width, _ := siriusElementSize(v.GetType().Oid)
 		if !v.GetType().IsVarlen() || (whole && begin == 0 && end == bat.RowCount()) {

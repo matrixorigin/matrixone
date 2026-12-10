@@ -20,22 +20,74 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 type equalityBoundContext struct {
 	CompilerContext
-	rows  uint64
-	total uint64
-	calls int
-	value string
+	rows             uint64
+	total            uint64
+	calls            int
+	value            string
+	observed         *statsinfo.StatsInfo
+	statsCache       *StatsCache
+	statsCalls       int
+	resolveCalls     int
+	cachedIndex      *plan.TableDef
+	prefixCandidates uint64
+	prefixTotal      uint64
+	prefixCalls      int
+}
+
+func (c *equalityBoundContext) BorrowCachedIndexTable(_ *plan.TableDef, _ string) (*plan.TableDef, *BorrowedTable, bool) {
+	if c.cachedIndex == nil {
+		return nil, nil, false
+	}
+	return c.cachedIndex, &BorrowedTable{}, true
 }
 
 func (c *equalityBoundContext) BoundEqualityRows(_ *plan.TableDef, _ *plan.ColDef, value []byte, _ types.Type) (uint64, uint64) {
 	c.calls++
 	c.value = string(value)
 	return c.rows, c.total
+}
+
+func (c *equalityBoundContext) GetStatsCache() *StatsCache {
+	if c.statsCache == nil {
+		c.statsCache = NewStatsCache()
+	}
+	return c.statsCache
+}
+
+func (c *equalityBoundContext) Stats(obj *plan.ObjectRef, _ *plan.Snapshot) (*statsinfo.StatsInfo, error) {
+	c.statsCalls++
+	if obj != nil && obj.Obj > 0 {
+		c.GetStatsCache().Set(uint64(obj.Obj), c.observed)
+	}
+	return c.observed, nil
+}
+
+func (c *equalityBoundContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName string, snapshot *plan.Snapshot, output *TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	c.resolveCalls++
+	obj, def, err := c.CompilerContext.ResolveIndexTableByRef(ref, tblName, snapshot, output)
+	if output != nil && output.Borrow == nil {
+		output.Borrow = &BorrowedTable{}
+	}
+	return obj, def, err
+}
+
+func (c *equalityBoundContext) ObserveIndexPrefixRows(_ *BorrowedTable, _ []byte, _ types.Type, _ *statsinfo.StatsInfo, _ *int) (uint64, uint64, bool) {
+	c.prefixCalls++
+	if c.prefixTotal == 0 {
+		return 0, 0, false
+	}
+	return c.prefixCandidates, c.prefixTotal, true
+}
+
+func newEqualityObservation(rows uint64, blocks int64) *statsinfo.StatsInfo {
+	return &statsinfo.StatsInfo{TableCnt: float64(rows), BlockNumber: blocks}
 }
 
 func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
@@ -99,4 +151,5 @@ func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
 		require.Equal(t, 0.5, builder.tightenIndexedEquality(node, eq(0), 100000))
 	}
 	require.Equal(t, equalityRowBoundAttempts, ctx.calls)
+	require.Zero(t, ctx.statsCalls, "cheap equality bounds must not fetch stats")
 }

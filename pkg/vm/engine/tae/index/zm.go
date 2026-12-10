@@ -1385,6 +1385,11 @@ func (zm ZM) AnyIn(vec *vector.Vector) bool {
 		return lowerBound < len(col) && types.ArrayCompare[float64](maxVal, col[lowerBound]) >= 0
 
 	default:
+		// Any other fixed type whose bounds are its own: a linear range test
+		// by its type order (a RuneX, ...). Otherwise it may be in.
+		if typ := vec.GetType(); typ.Oid == zm.GetType() && !typ.IsVarlen() && vector.SupportsAny(typ.Oid) {
+			return vector.AnyInRange(vec, zm.GetMinBuf(), zm.GetMaxBuf())
+		}
 		return true
 	}
 }

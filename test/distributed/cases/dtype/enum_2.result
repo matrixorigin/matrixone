@@ -44,13 +44,8 @@ DROP TABLE IF EXISTS ces0010;
 CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT '1'
 );
-desc ces0010;
-Field    Type    Null    Key    Default    Extra    Comment
-CPBPVTYP    enum('T','E')    NO        1
-insert into ces0010 values(default);
-select * from ces0010;
-cpbpvtyp
-T
+-- @regex("Invalid default value", true)
+Invalid default value for 'CPBPVTYP'
 DROP TABLE IF EXISTS ces0010;
 CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT 2

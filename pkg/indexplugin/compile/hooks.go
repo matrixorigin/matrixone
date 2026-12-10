@@ -187,6 +187,9 @@ type Hooks interface {
 	// is then true. initSQL=="" means no rebuild (the clone + CDC catch-up
 	// suffice, e.g. fulltext) and startFromNow is false (the CDC catches the
 	// cloned tables up from their watermark). See Scope.RestoreTable.
+	//
+	// An initSQL that names the table, the index or source columns is an InitSQLTemplate
+	// payload (see ReindexInitSQL), so a rename before it runs changes only its vars.
 	RestoreInitSQL(ctx CompileContext, indexDefs map[string]*plan.IndexDef) (startFromNow bool, initSQL string, err error)
 
 	// AlterCopyInitSQL returns (startFromNow, initSQL) for the CDC of an UNAFFECTED
@@ -197,8 +200,9 @@ type Hooks interface {
 	//
 	// An algorithm whose ISCP consumer rebuilds the whole index from that ts=0 replay
 	// returns (false, ""): RunHnsw mutates and Save()s the usearch model; IVF-FLAT clones
-	// metadata+centroids and CDC-rebuilds entries; classic fulltext is row-based so the
-	// replay re-inserts its rows.
+	// metadata+centroids and CDC-rebuilds entries, and returns the REINDEX below when
+	// it cloned no centroids (#33280); classic fulltext is row-based so the replay
+	// re-inserts its rows.
 	//
 	// An algorithm whose consumer only APPENDS an event tail returns (true, "ALTER …
 	// REINDEX … FORCE_SYNC") instead, run post-commit by the CDC's first iteration to build

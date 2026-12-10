@@ -162,4 +162,40 @@ id
 6
 7
 8
+insert into docs values (10, 'quick brown fox jumps across the valley and over the hill', 'tech', 1);
+alter table docs alter reindex ft fulltext2 force_sync;
+with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id) select count(*) as qualifying, count(distinct score) as distinct_scores, sum(case when id in (1, 6) and score = (select score from exhaustive where id = 1) then 1 else 0 end) as tied from exhaustive;
+qualifying    distinct_scores    tied
+4    3    2
+explain with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id), ranked as (select id, match(body) against('+fox +"quick brown"' in boolean mode) as score from docs where match(body) against('+fox +"quick brown"' in boolean mode) order by score desc, id limit 3) select ranked.id, ranked.score = exhaustive.score as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+-- @regex("Candidate Limit: 3",true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+        ->  Join  𝄀
+              Join Type: LEFT  𝄀
+              Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = exhaustive.id)  𝄀
+              ->  Sort  𝄀
+                    Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC, mo_fulltext_alias_0.__mo_ft_doc_id INTERNAL  𝄀
+                    Limit: 3  𝄀
+                    ->  Fulltext Index Scan on ft  𝄀
+                          Fulltext Index: ft, Candidate Limit: 3  𝄀
+              ->  Project  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (mo_fulltext_alias_0.__mo_ft_doc_id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on ft  𝄀
+                                      Fulltext Index: ft  𝄀
+                          ->  Sort  𝄀
+                                Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+                                ->  Fulltext Index Scan on ft  𝄀
+                                      Fulltext Index: ft
+with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id), ranked as (select id, match(body) against('+fox +"quick brown"' in boolean mode) as score from docs where match(body) against('+fox +"quick brown"' in boolean mode) order by score desc, id limit 3) select ranked.id, ranked.score = exhaustive.score as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+➤ id[-5,64,0]  ¦  same_score[-6,8,0]  𝄀
+1  ¦  1  𝄀
+5  ¦  1  𝄀
+6  ¦  1
 drop database fulltext2_phrase_must;

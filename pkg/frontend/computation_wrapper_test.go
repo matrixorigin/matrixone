@@ -4527,6 +4527,96 @@ func TestPreparedExecutionBindingKeyPreservesIdentity(t *testing.T) {
 	}
 }
 
+func TestSQLSelectLimitChangeExpiresOnlyStaticPreparedSpecialization(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnv(t, 219)
+	t.Cleanup(ses.Close)
+	t.Cleanup(cw.releaseRuntimeCacheRetiredCompiles)
+	ctx := execCtx.reqCtx
+	const variable = plan2.SQLSelectLimitVariable
+	require.NoError(t, ses.SetSessionSysVar(ctx, variable, uint64(3)))
+	preparePlan := prepared.PreparePlan
+	newCompile := func(stmt *PrepareStmt) *compile.Compile {
+		return compile.NewCompile("", "", stmt.Sql, "", "", nil, cw.proc, stmt.PrepareStmt, false, nil, time.Now())
+	}
+	newRuntimePlan := func(sessionLimit bool) *plan.Plan {
+		root := &plan.Node{NodeType: plan.Node_VALUE_SCAN}
+		if !sessionLimit {
+			root.Limit = plan2.MakePlan2Uint64ConstExprWithType(1)
+		}
+		return &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+			StmtType: plan.Query_SELECT, ApplySqlSelectLimit: sessionLimit, Steps: []int32{0}, Nodes: []*plan.Node{root},
+		}}}
+	}
+	entries := []struct {
+		stmt                   *PrepareStmt
+		key                    string
+		sessionLimit, physical bool
+		plan                   *plan.Plan
+		compile                *compile.Compile
+	}{
+		{stmt: prepared, key: "static", sessionLimit: true, physical: true},
+		{stmt: &PrepareStmt{Name: "explicit", Sql: "select 1 limit 1"}, key: "explicit", physical: true},
+		{stmt: &PrepareStmt{Name: "logical", Sql: "select 1"}, key: "logical", sessionLimit: true},
+	}
+	metadata := [][]byte{[]byte("cached column payload")}
+	for i := range entries {
+		entry := &entries[i]
+		if entry.stmt != prepared {
+			require.NoError(t, ses.SetPrepareStmt(ctx, entry.stmt.Name, entry.stmt))
+		}
+		entry.plan = newRuntimePlan(entry.sessionLimit)
+		if entry.physical {
+			entry.compile = newCompile(entry.stmt)
+		}
+		require.Nil(t, entry.stmt.installRuntimeSpecializationCache(entry.key, entry.plan, entry.compile, nil, nil, metadata))
+	}
+	board := cw.proc.GetMessageBoard()
+	require.NotNil(t, board)
+	checkCache := func(expired bool, wantLimit uint64) {
+		t.Helper()
+		value, err := ses.GetSessionSysVar(variable)
+		require.NoError(t, err)
+		require.Equal(t, wantLimit, value)
+		for _, entry := range entries {
+			stmt, err := ses.GetPrepareStmt(ctx, entry.stmt.Name)
+			require.NoError(t, err)
+			require.Same(t, entry.stmt, stmt)
+			key := entry.key
+			if expired && stmt == prepared {
+				key = ""
+			}
+			require.Equal(t, key, stmt.runtimeSpecializationKey, entry.key)
+			require.Same(t, entry.plan, stmt.runtimePlan, entry.key)
+			require.Same(t, entry.compile, stmt.runtimeCompile, entry.key)
+			require.Equal(t, metadata, stmt.runtimeColDefData, entry.key)
+			require.False(t, stmt.needsRebuild || stmt.compileNeedsRebuild, entry.key)
+		}
+		require.Same(t, preparePlan, prepared.PreparePlan)
+		require.Same(t, board, cw.proc.GetMessageBoard(), "SET must not release the shared process state")
+	}
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, variable, int64(3)))
+	checkCache(false, 3)
+	require.Error(t, ses.SetSessionSysVar(ctx, variable, 3.5))
+	checkCache(false, 3)
+	require.NoError(t, ses.SetSessionSysVar(ctx, variable, uint64(4)))
+	checkCache(true, 4)
+	require.Empty(t, cw.runtimeCacheRetiredCompiles, "only normal replacement retires the cached compile")
+
+	replacement := newCompile(prepared)
+	newPlan := newRuntimePlan(true)
+	cw.runtimeCacheTarget, cw.runtimeCacheKey, cw.runtimeCachePlan = prepared, "replacement", newPlan
+	require.True(t, cw.completeRuntimeCacheCandidate(replacement, nil))
+	stmt, err := ses.GetPrepareStmt(ctx, prepared.Name)
+	require.NoError(t, err)
+	require.Same(t, prepared, stmt)
+	require.Equal(t, "replacement", stmt.runtimeSpecializationKey)
+	require.Same(t, newPlan, stmt.runtimePlan)
+	require.Same(t, replacement, stmt.runtimeCompile)
+	require.Len(t, cw.runtimeCacheRetiredCompiles, 1)
+	require.Same(t, entries[0].compile, cw.runtimeCacheRetiredCompiles[0].compile)
+}
+
 func TestRuntimeSpecializationReplacementCommitsOnlyAfterCompileSuccess(t *testing.T) {
 	_, prepareStmt, cw, _ := newPreparedExecuteEnvForSQL(t, 208, "select ?")
 	defer prepareStmt.Close()

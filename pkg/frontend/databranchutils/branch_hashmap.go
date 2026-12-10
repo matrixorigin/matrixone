@@ -1989,6 +1989,11 @@ func encodeDecodedDecimal256(p *types.Packer, v any) error {
 }
 
 func encodeValue(p *types.Packer, vec *vector.Vector, row int) error {
+	if vec.GetType().Oid.IsRune() {
+		// the key of the CHAR(N) / VARCHAR(N) it stands for: its text
+		p.EncodeStringType(types.AppendRawRuneUTF8(nil, vec.GetRawBytesAt(row)))
+		return nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		v := vector.GetFixedAtNoTypeCheck[bool](vec, row)
@@ -2153,6 +2158,12 @@ type memStore struct {
 	tombstones int
 	lruHead    int32
 	lruTail    int32
+
+	// While an iteration callback runs, the key and row it was given are views
+	// of an entry block, and the callback may remove that entry. Blocks freed
+	// meanwhile are released only after the callback returns.
+	deferRelease   bool
+	pendingRelease []*entryBlock
 }
 
 func newMemStore() *memStore {
@@ -2335,11 +2346,30 @@ func (ms *memStore) removeEntry(idx int32) uint64 {
 	entry.inUse = false
 	size := entry.size()
 	if entry.block != nil {
-		entry.block.release()
+		if ms.deferRelease {
+			ms.pendingRelease = append(ms.pendingRelease, entry.block)
+		} else {
+			entry.block.release()
+		}
 	}
 	*entry = memEntry{}
 	ms.freeList = append(ms.freeList, idx)
 	return size
+}
+
+// visit calls fn with the entry's key and row. They stay valid until fn
+// returns, even if fn removes the entry.
+func (ms *memStore) visit(entry *memEntry, fn func(key []byte, row []byte) error) error {
+	ms.deferRelease = true
+	defer func() {
+		ms.deferRelease = false
+		for i, block := range ms.pendingRelease {
+			block.release()
+			ms.pendingRelease[i] = nil
+		}
+		ms.pendingRelease = ms.pendingRelease[:0]
+	}()
+	return fn(entry.keyBytes(), entry.valueBytes())
 }
 
 func (ms *memStore) collect(hash uint64, key []byte, plan *removalPlan, copyValues bool, collectValues bool) ([][]byte, int) {
@@ -3319,9 +3349,9 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error) error 
 	if hs.spill != nil && hs.spill.failed != nil {
 		return hs.spill.failed
 	}
-	if hs.mem != nil {
-		if err := hs.mem.forEach(func(entry *memEntry) error {
-			return fn(entry.keyBytes(), entry.valueBytes())
+	if mem := hs.mem; mem != nil {
+		if err := mem.forEach(func(entry *memEntry) error {
+			return mem.visit(entry, fn)
 		}); err != nil {
 			return err
 		}
