@@ -443,17 +443,10 @@ optional one, when a collector failed or did not report. On several CNs each CN'
 collects what it receives, and the set never leaves its CN. A join that builds a membership is
 never shuffled: it builds its set once, from its whole build side (2026-12-10).
 
-A paged bitmap holds keys in pages of 8192 keys (2026-12-10 decision). A page gets its own
-storage once a hashed count of its keys reaches the entry threshold (16): its keys are then
-16-bit offsets, and a bitmap of the page once they reach the bitmap threshold (512, 1/16 of
-the page: a bitmap is then no larger than the offsets it replaces). Keys of pages below the
-entry threshold stay 8-byte keys. Both thresholds are set when the bitmap is created. Keys are
-added unsorted; the merge first places every key whose page has storage in any set into it,
-gives a page whose keys over all sets reach a threshold its storage without sorting, and only
-then sorts the 8-byte keys left, in buckets on several threads. The set stays within about
-9 bytes per key for any key distribution, every allocation is reserved with memory admission
-before it is made, and the set is never turned into key vectors. At the end the set is a
-cbitmap when its span bitmap is no larger than a sorted key array, else the paged bitmap itself.
+The set is a paged bitmap (`20261210-paged-bitmap.md`): it holds any key distribution within
+about 9 bytes per key, reserves every allocation with memory admission, and is sorted once,
+in the merge. At the end the set is a cbitmap when its span bitmap is no larger than a sorted
+key array, else the paged bitmap itself.
 A left SEMI join that probes only
 for key presence (one equality, the same key type on both sides; the PRE membership join) tests
 probe keys against that exact set: the hash build then builds no hash map, and with a required
@@ -674,12 +667,9 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-09 (#34106 review): a hash build that takes collected membership keys
   (`MembershipGroup`) is the root of a merge scope, which runs single-parallel, so it is never
   duplicated; the operator duplication does not copy the group.
-- 2026-12-10 (#34106): the paged bitmap has 8192-key pages, 16-bit offsets below the bitmap
-  threshold (512) and 8-byte keys below the entry threshold (16), both set at create, instead
-  of 2^16-bit pages that turned into key vectors past 8 bytes per key. A small page costs
-  little for a sparse key and lets clustered keys fill bitmaps; keys are sorted once, in the
-  merge, in buckets on threads (20M-row tables: 10% to 47% faster with sparse or random keys,
-  the same with dense keys). The hash build no longer copies the set into CRoaring or sorted64.
+- 2026-12-10 (#34106): the exact integer set is the paged bitmap of `20261210-paged-bitmap.md`
+  (8192-key pages, thresholds set at create, never turned into key vectors, sorted once in the
+  merge); the hash build no longer copies it into CRoaring or sorted64.
 - 2026-12-10 (#34106): a join that builds a membership is never shuffled. IVF-Flat builds its
   PRE shape before join ordering, and from about 2M build rows a hash shuffle split the build:
   the default mode failed to compile and `pre` failed its runtime-filter topology check.

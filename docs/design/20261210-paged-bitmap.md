@@ -1,0 +1,152 @@
+# Paged bitmap: the exact integer key set of a membership
+
+Owner issue: #34106. Builds on `20261012-filtered-vector-search.md` (the PRE plan shape and
+its membership join).
+
+Status: implemented in #34195 (`cgo/pbitmap.c`, `cgo/pbitmap.h`).
+
+## Problem
+
+The PRE plan of a filtered vector search builds a membership: the set of primary keys of the
+rows that pass the filter. Every index reader tests its candidates against it, and a
+key-only SEMI join tests probe keys against it instead of building a hash table. Its keys are
+integers, its size is not known before the build, and its distribution can be anything:
+
+- **dense** (every key of a range: an auto-increment key under a filter on most rows);
+- **clustered** (runs of keys: recent rows, a key range);
+- **uniform at a low rate** (1% of a large table);
+- **sparse or random** (hashed or snowflake-style keys, or a very selective filter).
+
+The first version held the keys in pages of 2^16 bits and, once the pages would exceed 8 bytes
+per key, turned them into key vectors that were sorted at the end. With several build
+pipelines, a collector that turned sparse on its share made the merge convert and copy every
+collector's keys, and the final sort ran on one thread: 2.7 s for 88M random keys.
+
+## Scope
+
+- The exact set of an integer key, built by the hash build or by parallel collectors
+  (`MembershipCollect`) and merged by the hash build, on one CN.
+- Its reads: membership tests from Go and C/C++ consumers (index readers, the cuVS mask,
+  the key-only SEMI join), the key count and range, and ascending iteration.
+- Not in scope: non-integer keys (a bloom filter), and sets sent between CNs.
+
+## Decisions
+
+- **Pages of 8192 keys** (2026-12-10). A page has one of three forms:
+  - no storage: its keys are **8-byte flat keys**, shared by all such pages;
+  - **16-bit offsets** in a segment of one shared buffer, once a hashed count of its keys
+    reaches the **entry threshold** (default 16);
+  - a **bitmap** of 8192 bits (1 KB), once its keys reach the **bitmap threshold** (default 512,
+    1/16 of the page, where a bitmap is no larger than the offsets it replaces).
+
+  Both thresholds are set when the bitmap is created (0 takes the default; the entry threshold
+  is 2 to 255 and at most the bitmap threshold, which is at most 8192).
+- **Never sparse.** A set never changes into another structure while keys are added; its
+  memory stays within about 9 bytes per key for any distribution (8-byte flat keys and a
+  1-byte counter; offsets 2 bytes; a bitmap at most 2 bytes per key).
+- **Unsorted adds, sorted once.** Keys are added in arrival order. A collector readies its set
+  at the end of its input (`finish`) without sorting its flat keys. The merge sorts only the
+  flat keys left after every page that can take keys has taken them, in buckets on threads.
+- **Thresholds count over all collectors.** A page whose keys are spread over collectors, below
+  the entry threshold in each, gets its storage in the merge when its total reaches it.
+- **One set per build.** A join that builds a membership is never shuffled
+  (`20261012-filtered-vector-search.md`).
+- **Libc only.** `pbitmap.c` depends on no MO code; MO's own glue (OR into a cbitmap, emit to
+  CRoaring or sorted64) lives in `cbitmap.c`.
+
+## Design
+
+### Adding keys
+
+A key whose page has storage goes into it. Another key is appended to the flat buffer and its
+page's counter is incremented; at the entry threshold the page gets a segment. A segment that
+reaches the bitmap threshold becomes a bitmap. Keys of one page that arrive together (a run)
+are added in one step: a run that fills its page past the bitmap threshold goes straight into a
+bitmap, and a shorter one into a segment of the size it needs. Keys of a primary-key scan
+arrive in key order, so most keys of a dense or clustered set never pass through the flat
+buffer or a segment.
+
+### Finishing and merging
+
+`finish` moves a collector's flat keys whose page got storage later into it. `merge_all`:
+
+1. merges every page of every set (bitmap with bitmap, bitmap with segment, segment with
+   segment, a segment reaching the bitmap threshold becoming a bitmap);
+2. places every flat key whose page now has storage into it;
+3. counts the remaining flat keys per page over all sets, and gives each page that reaches a
+   threshold its storage, without sorting;
+4. sorts the flat keys left: runs already in order and not overlapping are concatenated;
+   otherwise the keys are split into buckets by their top bits and the buckets are sorted on
+   threads. A bucket index is kept for lookups.
+
+`finalize` is a merge of one set. A single set skips step 3: its counters already gave storage
+to every page that reached the entry threshold.
+
+### Reads
+
+A finalized set is immutable; any number of readers may test it at once. A test finds the
+key's page: a bitmap tests a bit, a segment binary-searches its sorted offsets, and a key of a
+page without storage is looked up through the bucket index. Iteration and serialization are in
+ascending key order.
+
+### The membership built from it
+
+At the end of the build the set is a cbitmap when the bitmap over its key range is no larger
+than a sorted key array (a dense set), else the paged bitmap itself.
+
+## Invariants
+
+- Every non-NULL key added is in the set exactly once after `finalize`, whatever the order,
+  duplicates or thresholds; `count`, `range`, `keys` and `contains` agree.
+- No key is both a flat key and in a page with storage after a merge.
+- A set never holds more than its byte budget (below).
+- A finalized set is read-only.
+
+## Memory admission
+
+Every call that allocates (`add`, `finish`, `merge_all`, `finalize`) takes a byte budget: it
+makes room for an operation before changing anything, and when the room would exceed the
+budget it stops with `MO_PBITMAP_BUDGET`, the memory it needs, and for `add` the first row not
+added. Repeating the call with that budget completes it. The Go owner (`docfilter.PagedBitmap`)
+reserves each budget with the CN memory admission before the call and releases what the set
+does not hold after it; a refused budget doubles the next step, and a merge reserves its
+sources' bytes upfront, so a call repeats a bounded number of times.
+
+## Performance
+
+Measured on 2M keys (C, best of several runs) and on 20M-row tables with IVF-Flat PRE queries
+(1 and 2 CNs, against the 2^16-bit pages):
+
+| keys | add | merge, 12 collectors | 20M-row query, p50 |
+|---|---|---|---|
+| dense (10% and 50% of ids) | 1.9 and 8.2 ms (old: 1.9 and 9.4) | 0.1 to 0.2 ms | within ±2% |
+| 1% of ids | about 5 ms (offsets, sorted in place) | — | 9% to 15% faster |
+| random 62-bit ids | about 8 ms | bucket sort on threads | 22% to 47% faster |
+
+Lookups: a bitmap about 1.5 ns, a segment about 20 ns, a flat key 25 to 35 ns through the
+bucket index (100 ns over one 2M-key sorted array). 88M random keys sort in about 0.4 s on one
+thread with the bucket sort, against 2.7 s for one in-place radix sort.
+
+## Alternatives rejected
+
+| Alternative | Why not |
+|---|---|
+| 2^16-bit pages that turn into key vectors past 8 bytes per key | A sparse share in one collector converted every collector's set in the merge; the final sort ran on one thread. |
+| A per-page array for every page (CRoaring-like) | One allocation and table entry per lone key: about 88 B per key. |
+| A shared buffer compacted (sorted, dense pages extracted) whenever it fills | Repeated sorts of sparse keys; slower than sorting once. |
+| An 8 KB segment preallocated per page | Same memory as a bitmap per page; no saving for sparse keys. |
+| Each collector sorts its flat keys, the merge interleaves them | Interleaving runs through a heap is serial; slower than splitting into buckets and sorting them on threads, and wasted when a page later gets storage. |
+| 2^16-key pages with a 1/16 bitmap threshold | Clustered keys (runs of a few thousand) stay offsets; 8192-key pages turn them into bitmaps at the same memory. |
+| Copy the set into CRoaring or sorted64 at the end | The paged bitmap is no larger and is faster to test. |
+
+## Validation
+
+- `cgo/test/test_pbitmap.c`: thresholds and their validation, dense, sparse, mixed, duplicated
+  and clustered keys, NULL rows and narrow types, budget stops and resumes (dense and mixed),
+  merges, serialization and its validation; each case checks count, range, keys, lookups and
+  a serialization round trip.
+- `cgo/test/test_pbitmap_comb.c`: the design, checked against a sorted reference on eight key
+  shapes with one and eight collectors, and timed against a sorted64 build.
+- `pkg/common/docfilter/cbitmap_test.go` (`TestPagedBitmap*`, including the reservation bound of
+  a merge), `pkg/sql/colexec/membershipcollect/collect_test.go`,
+  `pkg/sql/colexec/hashbuild/key_batches_test.go`, `pkg/vectorindex/usearchex/search_test.go`.
