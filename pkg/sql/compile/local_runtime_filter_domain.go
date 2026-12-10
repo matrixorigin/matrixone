@@ -119,7 +119,8 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	// the planner preferred no join build, then add the build domains the
 	// remaining budget holds. The scan domain stays bound to the moved target
 	// as its fallback, because the memory available when the query runs can
-	// be less than this budget (runtimefilter.LocalDomainAdmission).
+	// be less than this budget (runtimefilter.LocalDomainAdmission) and the
+	// build domain can end without a filter the target can use.
 	displaced := plan2.LocalDomainDisplaced(q, domains)
 	deferred := make(map[*plan.LocalRuntimeFilterDomain]bool)
 	for _, builds := range displaced {
@@ -175,18 +176,21 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 				split = append(split, prepare(build))
 			}
 			// A shared domain left without a target of its own does not run
-			// beside the build domains, so they may use its budget.
-			var freed uint64
+			// beside the build domains: they run on its reservation, which is
+			// held either way, and add only what they need beyond it.
+			var freed, peak uint64
 			if len(moved) == len(descriptor.Targets) {
 				freed = shared.peak
 			}
 			if !fits(freed, split...) {
 				continue
 			}
-			reserved -= freed
+			for _, a := range split {
+				peak += a.peak
+			}
+			reserved += max(peak, freed) - freed
 			pair := []*runtimefilter.LocalDomain{shared.domain}
 			for k, a := range split {
-				reserved += a.peak
 				a.preferred = true
 				admitted[i] = append(admitted[i], a)
 				fallbacks = append(fallbacks, fallback{shared: shared.domain, build: a.domain, target: moved[k].Targets[0]})

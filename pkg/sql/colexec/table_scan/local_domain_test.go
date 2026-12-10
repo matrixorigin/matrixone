@@ -412,40 +412,97 @@ func BenchmarkLocalDomainMaskConsumer(b *testing.B) {
 	}
 }
 
-// A target bound to a preferred domain and to its fallback probes the
-// fallback only when the preferred domain was refused its memory.
-func TestLocalDomainProbeFallsBackWhenPreferredIsRefused(t *testing.T) {
-	for _, refused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refused=%v", refused), func(t *testing.T) {
-			capacity := uint64(64 << 20)
-			if refused {
-				capacity = 40 << 20
-			}
+// A target bound to a preferred domain and to its fallback is filtered by
+// exactly one of them: the fallback whenever the preferred domain has no
+// filter for it, whether it was refused its memory or its build gave up.
+func TestLocalDomainProbeFallsBackWhenPreferredHasNoFilter(t *testing.T) {
+	const ndv = 1e6
+	keys := func(t *testing.T, proc *process.Process, n int) *vector.Vector {
+		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+		t.Cleanup(func() { vec.Free(proc.Mp()) })
+		for i := range n {
+			require.NoError(t, vector.AppendFixed(vec, int64(i), false, proc.Mp()))
+		}
+		return vec
+	}
+	for _, tc := range []struct {
+		name     string
+		capacity uint64
+		// build feeds the preferred domain's source, if it was admitted.
+		build    func(*testing.T, *process.Process, *runtimefilter.LocalDomainSource)
+		fallback bool
+	}{
+		{name: "the preferred domain filters", capacity: 64 << 20,
+			build: func(t *testing.T, proc *process.Process, source *runtimefilter.LocalDomainSource) {
+				require.NoError(t, source.AddVector(proc.Ctx, keys(t, proc, 100), 100))
+				source.Complete(false)
+			}},
+		{name: "the preferred domain is refused its memory", capacity: 40 << 20, fallback: true},
+		// The build passes too many keys for the target, as a build with many
+		// duplicates does: the shared domain's distinct keys still filter.
+		{name: "the preferred domain gives up as unprofitable", capacity: 64 << 20, fallback: true,
+			build: func(t *testing.T, proc *process.Process, source *runtimefilter.LocalDomainSource) {
+				vec := keys(t, proc, runtimefilter.LocalDomainBatchRows)
+				for range int(ndv*runtimefilter.ScanDomainMaxPass)/runtimefilter.LocalDomainBatchRows + 1 {
+					require.NoError(t, source.AddVector(proc.Ctx, vec, vec.Length()))
+				}
+				source.Complete(false)
+			}},
+		{name: "the preferred domain's source ends early", capacity: 64 << 20, fallback: true,
+			build: func(_ *testing.T, _ *process.Process, source *runtimefilter.LocalDomainSource) {
+				source.Complete(true)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.SetMessageBoard(message.NewMessageBoard())
 			t.Cleanup(proc.Free)
-			g, err := process.MustNewExecutionResourceBudget(capacity, capacity).OpenGeneration(1)
+			g, err := process.MustNewExecutionResourceBudget(tc.capacity, tc.capacity).OpenGeneration(1)
 			require.NoError(t, err)
 			t.Cleanup(g.Close)
 			require.NoError(t, proc.SetExecutionResourceBudgetForTesting(g))
-			shared, _ := runtimefilter.NewLocalDomain(types.T_int64, 20e6, 1, 2, 250e6)
-			build, _ := runtimefilter.NewLocalDomain(types.T_int64, 10e6, 1, 1, 250e6)
+			shared, _ := runtimefilter.NewLocalDomain(types.T_int64, 20e6, 1, 2, ndv)
+			build, _ := runtimefilter.NewLocalDomain(types.T_int64, 10e6, 1, 1, ndv)
 			t.Cleanup(shared.Close)
 			t.Cleanup(build.Close)
 			runtimefilter.NewLocalDomainAdmission([]*runtimefilter.LocalDomain{shared}, []*runtimefilter.LocalDomain{build})
 
 			scan := &TableScan{Attrs: []string{"key"}, Types: []plan.Type{{Id: int32(types.T_int64)}}}
 			scan.LocalDomainProbes = []runtimefilter.LocalDomainBinding{
-				{Domain: shared, Column: "key", ProbeNDV: 250e6, Unless: build},
-				{Domain: build, Column: "key", ProbeNDV: 250e6},
+				{Domain: shared, Column: "key", ProbeNDV: ndv, Unless: build},
+				{Domain: build, Column: "key", ProbeNDV: ndv},
 			}
 			require.NoError(t, scan.prepareLocalDomains(proc))
-			require.Len(t, scan.ctr.domainProbes, 1, "the target is filtered exactly once")
-			if refused {
-				require.Same(t, shared, scan.ctr.domainProbes[0].domain)
+
+			// The shared domain's source runs for its other target either way.
+			sharedSource, err := shared.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			require.NoError(t, sharedSource.AddVector(proc.Ctx, keys(t, proc, 100), 100))
+			sharedSource.Complete(false)
+			buildSource, err := build.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			if tc.build != nil {
+				require.True(t, build.Enabled())
+				tc.build(t, proc, buildSource)
 			} else {
-				require.Same(t, build, scan.ctr.domainProbes[0].domain)
+				require.True(t, build.AdmissionRefused())
+				buildSource.Complete(true)
 			}
+
+			require.NoError(t, scan.waitLocalDomains(proc))
+			var active []*runtimefilter.LocalDomain
+			for _, p := range scan.ctr.domainProbes {
+				if !p.pass {
+					require.NotNil(t, p.bloom)
+					active = append(active, p.domain)
+				}
+			}
+			want := build
+			if tc.fallback {
+				want = shared
+			}
+			require.Equal(t, []*runtimefilter.LocalDomain{want}, active, "the target is filtered exactly once")
+			require.False(t, scan.ctr.domainEmpty)
 		})
 	}
 }

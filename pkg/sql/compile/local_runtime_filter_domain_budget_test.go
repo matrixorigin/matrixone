@@ -52,6 +52,7 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 		split         bool
 		live          uint64 // memory available when the query runs; 0 is ample
 		refused       bool   // the build domain is refused that memory
+		single        bool   // scan 0 is the scan domain's only target
 	}{
 		{name: "split fits", source: 2e6, build: 1.5e6, split: true},
 		// 20M and 15M keys each need a 32 MiB filter: two exceed the 64 MiB
@@ -64,12 +65,21 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 		// The split fits the query cap (32 MiB + 16 MiB), but only 40 MiB is
 		// free when the query runs: the shared domain must get it.
 		{name: "split fits the cap but not the live memory", source: 20e6, build: 10e6, split: true, live: 40 << 20, refused: true},
+		// The review's replacement case: the build domain takes the shared
+		// domain's only target, so the shared domain does not run and the two
+		// 32 MiB filters are never both charged beside the later 16 MiB one.
+		{name: "split takes every target", source: 20e6, build: 15e6, unrelated: 10e6, split: true, single: true,
+			live: runtimefilter.LocalDomainQueryCap},
 		{name: "join build cannot be a source", source: 2e6, build: 1.5e6, edit: func(b *hashbuild.HashBuild) {
 			b.Conditions = append(b.Conditions, b.Conditions[0])
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := localDomainSplitQuery(tc.source, tc.build, tc.unrelated)
+			if tc.single {
+				// Join 4 no longer equates scan 3's key with the source's.
+				q.Nodes[4].OnList = q.Nodes[4].OnList[1:]
+			}
 			q.LocalRuntimeFilterDomains = plan2.LocalRuntimeFilterDomains(q, func(*plan.Node, string) float64 { return 250e6 })
 			require.Len(t, plan2.LocalDomainDisplaced(q, q.LocalRuntimeFilterDomains), 1, "the planner prefers the join build for scan 0")
 
@@ -124,8 +134,13 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 
 			require.Len(t, sourceOp.LocalDomainBuilds, 1)
 			shared := sourceOp.LocalDomainBuilds[0].Domain
-			require.Len(t, factOp.LocalDomainProbes, 1, "scan 3 keeps the scan domain")
-			require.Same(t, shared, factOp.LocalDomainProbes[0].Domain)
+			if tc.single {
+				require.Empty(t, factOp.LocalDomainProbes)
+			} else {
+				require.Len(t, factOp.LocalDomainProbes, 1, "scan 3 keeps the scan domain")
+				require.Same(t, shared, factOp.LocalDomainProbes[0].Domain)
+				require.Nil(t, factOp.LocalDomainProbes[0].Unless)
+			}
 			domains := 1
 			if tc.unrelated != 0 {
 				require.Len(t, laterSourceOp.LocalDomainBuilds, 1, "the later domain keeps its filter")
@@ -150,7 +165,6 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 				require.Nil(t, probeOp.LocalDomainProbes[0].Unless)
 			}
 			require.Len(t, c.localRuntimeDomains, domains)
-			require.Nil(t, factOp.LocalDomainProbes[0].Unless)
 			if !tc.split {
 				return
 			}
@@ -159,8 +173,13 @@ func TestLocalDomainSplitFallsBackToTheSharedDomain(t *testing.T) {
 			require.NoError(t, build.LocalDomain.PrepareProbe(proc))
 			require.Equal(t, tc.refused, build.LocalDomain.AdmissionRefused())
 			require.Equal(t, !tc.refused, build.LocalDomain.Enabled())
-			require.True(t, shared.Enabled(), "scan 3, and scan 0 if the build domain is refused, keep the shared filter")
 			require.False(t, shared.AdmissionRefused())
+			require.LessOrEqual(t, generation.Snapshot().PeakUsed, runtimefilter.LocalDomainQueryCap)
+			if tc.single {
+				require.Equal(t, runtimefilter.LocalDomainReplaced, shared.Snapshot().PassReason)
+				return
+			}
+			require.True(t, shared.Enabled(), "scan 3, and scan 0 if the build domain is refused, keep the shared filter")
 		})
 	}
 

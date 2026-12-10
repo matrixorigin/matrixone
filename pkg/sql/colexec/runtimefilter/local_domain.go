@@ -96,7 +96,8 @@ type LocalDomainBinding struct {
 	Column   string
 	ProbeNDV float64
 	// Unless, on a probe binding, is the domain preferred for this target:
-	// the probe uses Domain only when Unless was refused admission.
+	// the probe uses Domain only when Unless ends without a filter the target
+	// can use, whether it was refused its memory or gave up as PASS.
 	Unless *LocalDomain
 }
 
@@ -152,16 +153,17 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 	if d.admission != nil {
 		d.admission.admit(proc, g)
 	}
-	if err := d.reserve(proc, g); err != nil {
+	if err := d.reserve(proc, g, d.peak); err != nil {
 		return err
 	}
 	d.allocate()
 	return nil
 }
 
-// reserve binds the domain to the execution generation and reserves its peak
-// memory there, once. A refused reservation disables the domain without error.
-func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourceGeneration) error {
+// reserve binds the domain to the execution generation and reserves size
+// bytes there, once: its peak memory, or less when another reservation covers
+// the rest. A refused reservation disables the domain without error.
+func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourceGeneration, size uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed || proc.GetMessageBoard() == nil {
@@ -175,7 +177,7 @@ func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourc
 	}
 	d.generation, d.board = g, proc.GetMessageBoard()
 	var err error
-	d.reservation, err = g.ReserveTransientMemory(d.peak)
+	d.reservation, err = g.ReserveTransientMemory(size)
 	if err != nil {
 		if ClassifyOptionalFallback(err) != OptionalFallbackBudgetAdmission {
 			d.err = err
@@ -210,15 +212,37 @@ func (d *LocalDomain) AdmissionRefused() bool {
 	return d.refused
 }
 
+// reserved reports whether the domain holds its memory and is still to run.
+func (d *LocalDomain) reserved() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reservation != nil && !d.pass && !d.closed
+}
+
 // replace retires a reserved domain whose every target another domain
-// filters, and returns its memory.
+// filters. It keeps its reservation until Close: the replacing domains run
+// on it (localDomainReplacement).
 func (d *LocalDomain) replace() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed {
+		d.disableLocked(LocalDomainReplaced)
+	}
+}
+
+// refuse withdraws a domain no operator has used yet and returns its memory.
+func (d *LocalDomain) refuse() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return
 	}
-	d.disableLocked(LocalDomainReplaced)
+	d.refused = true
+	d.disableLocked(LocalDomainBudgetRefused)
+	if d.bloom != nil {
+		d.bloom.Free()
+		d.bloom = nil
+	}
 	if d.reservation != nil {
 		d.reservation.Release()
 		d.reservation = nil
@@ -233,6 +257,11 @@ func (d *LocalDomain) replace() {
 // domain reserves first, in planner order; a preferred domain gets only what
 // they leave. A target whose preferred domain is refused keeps its baseline
 // domain (LocalDomainBinding.Unless).
+//
+// The reservations held at any moment stay within what the compiler admitted
+// under LocalDomainQueryCap: a preferred domain is reserved beside every
+// baseline domain, except one that replaces a baseline domain, which runs on
+// that domain's reservation.
 type LocalDomainAdmission struct {
 	mu        sync.Mutex
 	done      bool
@@ -241,9 +270,41 @@ type LocalDomainAdmission struct {
 	replaced  []localDomainReplacement
 }
 
+// localDomainReplacement is a baseline domain and the preferred domains that
+// cover every target of it. Only one side runs, so the preferred domains are
+// charged to the reservation shared already holds and reserve only what they
+// need beyond it: reserving them in full first and releasing shared afterwards
+// would hold both sides for a moment, and releasing shared first could lose
+// its memory to another operator if a preferred domain then failed.
 type localDomainReplacement struct {
 	shared *LocalDomain
 	by     []*LocalDomain
+}
+
+// admit replaces shared if every preferred domain gets its memory and its
+// filter; otherwise it withdraws them all and shared runs.
+func (r *localDomainReplacement) admit(proc *process.Process, g *process.ExecutionResourceGeneration) {
+	if !r.shared.reserved() {
+		// Nothing to take over: the preferred domains reserve on their own.
+		return
+	}
+	credit := r.shared.peak
+	covered := true
+	for _, d := range r.by {
+		use := min(credit, d.peak)
+		credit -= use
+		if d.reserve(proc, g, d.peak-use) == nil {
+			d.allocate()
+		}
+		covered = covered && d.Enabled()
+	}
+	if covered {
+		r.shared.replace()
+		return
+	}
+	for _, d := range r.by {
+		d.refuse()
+	}
 }
 
 // NewLocalDomainAdmission joins baseline and preferred domains, none of them
@@ -261,7 +322,7 @@ func NewLocalDomainAdmission(baseline, preferred []*LocalDomain) *LocalDomainAdm
 
 // Replace declares that the preferred domains by cover every target of the
 // baseline domain shared. If all of them are admitted, shared does not run
-// and returns its memory.
+// and they use its reservation.
 func (a *LocalDomainAdmission) Replace(shared *LocalDomain, by ...*LocalDomain) {
 	a.replaced = append(a.replaced, localDomainReplacement{shared: shared, by: by})
 }
@@ -276,21 +337,15 @@ func (a *LocalDomainAdmission) admit(proc *process.Process, g *process.Execution
 	}
 	a.done = true
 	for _, d := range a.baseline {
-		_ = d.reserve(proc, g)
+		_ = d.reserve(proc, g, d.peak)
 	}
-	// A preferred domain must hold its filter before it replaces a baseline.
+	for i := range a.replaced {
+		a.replaced[i].admit(proc, g)
+	}
+	// Reserving again is a no-op for the domains of a replacement.
 	for _, d := range a.preferred {
-		if d.reserve(proc, g) == nil {
+		if d.reserve(proc, g, d.peak) == nil {
 			d.allocate()
-		}
-	}
-	for _, r := range a.replaced {
-		covered := true
-		for _, d := range r.by {
-			covered = covered && d.Enabled()
-		}
-		if covered {
-			r.shared.replace()
 		}
 	}
 	for _, d := range a.baseline {
