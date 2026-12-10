@@ -195,6 +195,10 @@ func (ht *Int64HashMap) InsertBatch(n int, hashes []uint64, keysPtr unsafe.Point
 		Int64BatchHash(keysPtr, &hashes[0], n)
 	}
 
+	if len(ht.cells) > 1 {
+		ht.insertBatchPrefetched(nil, hashes, values, probeGroup)
+		return nil
+	}
 	for i, hash := range hashes {
 		cell := ht.findCell(hash)
 		if cell.Mapped == 0 {
@@ -219,6 +223,10 @@ func (ht *Int64HashMap) InsertBatchWithRing(n int, zValues []int64, hashes []uin
 		Int64BatchHash(keysPtr, &hashes[0], n)
 	}
 
+	if len(ht.cells) > 1 {
+		ht.insertBatchPrefetched(zValues, hashes, values, probeGroup)
+		return nil
+	}
 	for i, hash := range hashes {
 		if zValues[i] == 0 {
 			continue
@@ -232,6 +240,47 @@ func (ht *Int64HashMap) InsertBatchWithRing(n int, zValues []int64, hashes []uin
 		values[i] = cell.Mapped
 	}
 	return nil
+}
+
+// insertBatchPrefetched inserts hashes as InsertBatch does, skipping row i
+// when zValues is not nil and zValues[i] is 0, and sets values[i] to each
+// row's mapping. Like findBatchPrefetched, it prefetches the home cells of
+// the next group of rows before inserting the current group. The table was
+// resized for the whole batch before, so the cells do not move; a row
+// inserted earlier in the batch can take a prefetched cell, which only makes
+// that hint useless.
+func (ht *Int64HashMap) insertBatchPrefetched(zValues []int64, hashes, values []uint64, group int) {
+	var addrs [maxProbeGroup]uintptr
+	cells, bits, mask := ht.cells, ht.blockCellCntBits, ht.cellCntMask
+	blockMask := ht.blockCellCnt() - 1
+	n := len(hashes)
+	ht.prefetchHomeCells(&addrs, hashes[:min(n, group)])
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchHomeCells(&addrs, hashes[end:min(n, end+group)])
+		}
+		for i := start; i < end; i++ {
+			if zValues != nil && zValues[i] == 0 {
+				continue
+			}
+			hash := hashes[i]
+			for idx := hash & mask; ; idx = (idx + 1) & mask {
+				cell := &cells[idx>>bits][idx&blockMask]
+				if cell.Key == hash && cell.Mapped != 0 {
+					values[i] = cell.Mapped
+					break
+				}
+				if cell.Mapped == 0 {
+					ht.elemCnt++
+					cell.Key = hash
+					cell.Mapped = ht.elemCnt
+					values[i] = cell.Mapped
+					break
+				}
+			}
+		}
+	}
 }
 
 // FindPrehashedBatch looks up already hashed keys without mutating or
@@ -422,9 +471,56 @@ func (ht *Int64HashMap) FindBatch(n int, hashes []uint64, keysPtr unsafe.Pointer
 		return
 	}
 
+	ht.findBatchPrefetched(hashes, values, probeGroup)
+}
+
+// probeGroup is how many keys a batch lookup on a multi-segment table
+// prefetches ahead of the keys it probes.
+const probeGroup = 16
+
+// maxProbeGroup bounds probeGroup, and the group sizes tests try.
+const maxProbeGroup = 128
+
+// findBatchPrefetched sets values[i] to the mapping of hashes[i], or 0. A
+// table this large mostly misses the cache, and the probe loop waits for one
+// miss at a time: it branches on each loaded cell. So before probing a group
+// of group keys, it prefetches the home cells of the next group, and those
+// misses overlap the probes. The addresses live in a stack array; nothing is
+// allocated.
+func (ht *Int64HashMap) findBatchPrefetched(hashes, values []uint64, group int) {
+	var addrs [maxProbeGroup]uintptr
+	cells, bits, mask := ht.cells, ht.blockCellCntBits, ht.cellCntMask
+	blockMask := ht.blockCellCnt() - 1
+	n := len(hashes)
+	ht.prefetchHomeCells(&addrs, hashes[:min(n, group)])
+	for start := 0; start < n; start += group {
+		end := min(n, start+group)
+		if end < n {
+			ht.prefetchHomeCells(&addrs, hashes[end:min(n, end+group)])
+		}
+		for i := start; i < end; i++ {
+			hash := hashes[i]
+			for idx := hash & mask; ; idx = (idx + 1) & mask {
+				cell := &cells[idx>>bits][idx&blockMask]
+				if cell.Key == hash || cell.Mapped == 0 {
+					values[i] = cell.Mapped
+					break
+				}
+			}
+		}
+	}
+}
+
+// prefetchHomeCells prefetches the cell each hash starts probing at.
+func (ht *Int64HashMap) prefetchHomeCells(addrs *[maxProbeGroup]uintptr, hashes []uint64) {
+	cells, bits, mask := ht.cells, ht.blockCellCntBits, ht.cellCntMask
+	blockMask := ht.blockCellCnt() - 1
 	for i, hash := range hashes {
-		cell := ht.findCell(hash)
-		values[i] = cell.Mapped
+		idx := hash & mask
+		addrs[i] = uintptr(unsafe.Pointer(&cells[idx>>bits][idx&blockMask]))
+	}
+	if len(hashes) > 0 {
+		prefetchAddrs(&addrs[0], len(hashes))
 	}
 }
 
