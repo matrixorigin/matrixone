@@ -45,6 +45,8 @@ func floatZoneMapUnknown(zm index.ZM) bool {
 }
 
 type FastFilterOp func(*objectio.ObjectStats) (bool, error)
+// LoadOp loads metadata for an object. FilterObjects may invoke it concurrently
+// for different objects; implementations must be concurrency-safe and honor cancellation.
 type LoadOp = func(
 	context.Context, *objectio.ObjectStats, objectio.ObjectMeta, objectio.BloomFilter,
 ) (objectio.ObjectMeta, objectio.BloomFilter, error)
