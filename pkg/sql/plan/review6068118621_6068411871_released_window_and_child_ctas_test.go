@@ -195,10 +195,34 @@ func TestReleasedChildOnlyCtasNestedSourceSelectsOneImmediateChild(t *testing.T)
 		require.Len(t, cols, 1)
 		require.True(t, colNameEqualFold(cols[0], "a"))
 	}
+	// Explicit literal zero is the identity offset, on either owner.
+	for _, tc := range []struct {
+		inner, outer string
+		want         uint64
+	}{
+		{"5 offset 0", "3", 3},
+		{"5", "3 offset 0", 3},
+		{"5 offset 0", "3 offset 0", 3},
+		{"3 offset 0", "5 offset 0", 3},
+		{"5 offset (0)", "0", 0},
+		{"0, 5", "3", 3},
+	} {
+		sql := "create table pg189.offset_zero as (select 7 as a limit " + tc.inner + ") limit " + tc.outer
+		st, err := mysql.ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		source := st.(*tree.CreateTable).AsSource
+		chosen := ReleasedChildOnlyCtasSource(source)
+		require.NotSame(t, source, chosen, sql)
+		count, ok := releasedCtasLiteralLimitCount(chosen.Limit)
+		require.True(t, ok, sql)
+		require.Equal(t, tc.want, count, sql)
+	}
 	for _, sql := range []string{
 		"create table pg189.offset_outer as (select 7 as a limit 5) limit 3 offset 1",
 		"create table pg189.offset_inner as (select 7 as a limit 5 offset 1) limit 3",
 		"create table pg189.param_outer as (select 7 as a limit 5) limit ?",
+		"create table pg189.param_offset as (select 7 as a limit 5) limit 3 offset ?",
+		"create table pg189.expression_offset as (select 7 as a limit 5) limit 3 offset 0+0",
 	} {
 		st, err := mysql.ParseOne(context.Background(), sql, 1)
 		require.NoError(t, err)

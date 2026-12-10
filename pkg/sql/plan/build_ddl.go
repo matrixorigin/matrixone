@@ -1689,9 +1689,10 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 
 // ReleasedChildOnlyCtasSource retains the released immediate-child CTAS
 // compatibility for a parenthesized source with two literal LIMIT counts.
-// With no offsets or other wrapper-owned clauses, their composition is the
-// smaller count. Preserve the child's own clauses and lexical scope, and
-// leave all other wrappers intact for ordinary clause-owner validation.
+// When offsets are absent or literal zero and there are no other
+// wrapper-owned clauses, their composition is the smaller count.
+// Preserve the child's own clauses and lexical scope, and leave all other
+// wrappers intact for ordinary clause-owner validation.
 // Inference, follow-up INSERT and privilege re-planning must all select
 // this boundary exactly once, on their own private source copies.
 func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
@@ -1714,9 +1715,10 @@ func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
 }
 
 // releasedCtasWrapperOwnedLiteralLimits recognizes only the immediate pair
-// of offset-free literal integer caps with no other outer-owned clause.
-// Parameterized or nonliteral counts, offsets, and other wrapper clauses
-// retain the complete source and its ordinary clause-owner validation.
+// of literal integer caps with absent or literal-zero offsets and no other
+// outer-owned clause. Parameterized/nonliteral counts or offsets, nonzero
+// offsets, and other wrapper clauses retain the complete source and its
+// ordinary clause-owner validation.
 func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Select) (uint64, uint64, bool) {
 	if wrapper.IsPerform || wrapper.DeprecatedInto ||
 		wrapper.RewriteOption != nil || wrapper.RankOption != nil ||
@@ -1735,16 +1737,25 @@ func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Sel
 	return outerCount, innerCount, true
 }
 
-// releasedCtasLiteralLimitCount extracts the authored count of a LIMIT
-// clause only when that count is a literal integer with no independently
-// authored offset: transparent grouping parens around the literal are the
-// one allowed wrapping, parameters and every other expression form are
-// rejected, and negative values never qualify as composable counts.
+// releasedCtasLiteralLimitCount extracts a literal integer cap only when
+// its offset is absent or is itself the literal integer zero (equivalent
+// to no offset). All other offsets retain ordinary clause-owner validation.
 func releasedCtasLiteralLimitCount(clause *tree.Limit) (uint64, bool) {
-	if clause == nil || clause.Offset != nil {
+	if clause == nil {
 		return 0, false
 	}
-	count := clause.Count
+	if clause.Offset != nil {
+		offset, ok := releasedCtasNonnegativeLiteralInteger(clause.Offset)
+		if !ok || offset != 0 {
+			return 0, false
+		}
+	}
+	return releasedCtasNonnegativeLiteralInteger(clause.Count)
+}
+
+// Only transparent grouping parens around a nonnegative integer literal
+// qualify. Do not fold expressions or evaluate parameters here.
+func releasedCtasNonnegativeLiteralInteger(count tree.Expr) (uint64, bool) {
 	for {
 		if paren, ok := count.(*tree.ParenExpr); ok {
 			count = paren.Expr

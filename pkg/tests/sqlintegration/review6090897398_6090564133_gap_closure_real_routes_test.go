@@ -116,6 +116,47 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 			}()
 		}
 
+		// Explicit OFFSET 0 is exactly the same cap as an omitted offset.
+		// Drive the review's PREPARE through the real authorization and
+		// INSERT path, not merely column inference on a mock catalog.
+		_, err = conn.ExecContext(ctx, "PREPARE zero_p FROM 'CREATE TABLE ctas_zero AS (SELECT 7 AS a LIMIT 2 OFFSET 0) LIMIT 1'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "EXECUTE zero_p")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE zero_p")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select a from ctas_zero").Scan(&literal))
+		require.Equal(t, 7, literal)
+		for i, limits := range [][2]string{{"5 offset 0", "3"}, {"5", "3 offset 0"}, {"5 offset 0", "3 offset 0"}, {"3 offset 0", "5 offset 0"}} {
+			for _, prepared := range []bool{true, false} {
+				table := fmt.Sprintf("ctas_zero_%d_%t", i, prepared)
+				stmt := fmt.Sprintf("create table %s as (select result as a from generate_series(1,5) g order by a desc limit %s) limit %s", table, limits[0], limits[1])
+				if prepared {
+					_, err = conn.ExecContext(ctx, "prepare zero_rows from '"+stmt+"'")
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, "execute zero_rows")
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, "deallocate prepare zero_rows")
+				} else {
+					_, err = conn.ExecContext(ctx, stmt)
+				}
+				require.NoError(t, err)
+				func() {
+					rows, err := conn.QueryContext(ctx, "select a from "+table+" order by a")
+					require.NoError(t, err)
+					defer rows.Close()
+					var got []int
+					for rows.Next() {
+						var v int
+						require.NoError(t, rows.Scan(&v))
+						got = append(got, v)
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, []int{3, 4, 5}, got, table)
+				}()
+			}
+		}
+
 		// The routed statement root on the outer-parenthesized WITH
 		// equivalent: the authored assignment rides the outer group.
 		_, err = conn.ExecContext(ctx, "(WITH q AS (SELECT 1 AS a UNION ALL SELECT 2 AS a) (SELECT a FROM q LIMIT 2)) ORDER BY a LIMIT 1 OFFSET 1 INTO @pgy")
