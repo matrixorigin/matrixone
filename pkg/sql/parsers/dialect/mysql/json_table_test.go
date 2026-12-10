@@ -258,6 +258,23 @@ func TestJSONTablePolicyWarningsPerStatement(t *testing.T) {
 	require.Equal(t, &tree.JSONTableResponse{Action: "error"}, column.OnError)
 }
 
+func TestJSONTablePolicyWarningsWithParseLimits(t *testing.T) {
+	const reversed = "SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS(n INT PATH '$' ERROR ON ERROR NULL ON EMPTY)) jt"
+	longSQL := reversed + "; SELECT 0" + strings.Repeat(", 0", 128)
+	ctx := WithParseLimits(t.Context(), ParseLimits{Input: len(longSQL), Tokens: 64, Work: 10000})
+
+	stmts, warnings, err := ParseWithSQLModeAndJSONTablePolicyWarnings(ctx, reversed, 1, "")
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	defer stmts[0].Free()
+	require.Equal(t, map[int]uint64{0: 1}, warnings)
+
+	stmts, warnings, err = ParseWithSQLModeAndJSONTablePolicyWarnings(ctx, longSQL, 1, "")
+	require.ErrorIs(t, err, ErrParseLimit)
+	require.Nil(t, stmts)
+	require.Nil(t, warnings)
+}
+
 func TestJSONTableRejectsDuplicatePolicies(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(n INT PATH '$' NULL ON EMPTY ERROR ON EMPTY)) jt`,
