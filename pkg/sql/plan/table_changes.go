@@ -42,7 +42,7 @@ func (builder *QueryBuilder) buildChangeWatermark(
 		"change_watermark",
 		children,
 		exprs,
-		[]*plan.ColDef{varcharChangeColumn("watermark")},
+		changeWatermarkColDefs(),
 	), ctx), nil
 }
 
@@ -170,3 +170,5 @@ func varcharChangeColumn(name string) *plan.ColDef {
 		},
 	}
 }
+
+func changeWatermarkColDefs() []*plan.ColDef { return []*plan.ColDef{varcharChangeColumn("watermark")} }

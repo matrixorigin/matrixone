@@ -72,6 +72,14 @@ func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *Bind
 	if err != nil {
 		return 0, err
 	}
+	node := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{},
+		TableDef:    &TableDef{TableType: "func_table", TblFunc: &planpb.TableFunction{Name: functionName, IsSingle: true}, Cols: viewColumnsColDefs()},
+		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args,
+		ScanSnapshot: DeepCopySnapshot(ctx.snapshot), NotCacheable: derived}
+	return builder.appendNode(node, ctx), nil
+}
+
+func viewColumnsColDefs() []*ColDef {
 	columns := []struct {
 		name string
 		typ  types.T
@@ -89,9 +97,5 @@ func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *Bind
 	for i, c := range columns {
 		defs[i] = &ColDef{Name: c.name, Typ: Type{Id: int32(c.typ)}}
 	}
-	node := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{},
-		TableDef:    &TableDef{TableType: "func_table", TblFunc: &planpb.TableFunction{Name: functionName, IsSingle: true}, Cols: defs},
-		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args,
-		ScanSnapshot: DeepCopySnapshot(ctx.snapshot), NotCacheable: derived}
-	return builder.appendNode(node, ctx), nil
+	return defs
 }

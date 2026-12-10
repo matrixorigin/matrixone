@@ -1490,6 +1490,54 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			}
 		})
 
+		t.Run("parse_jsonl_named_window_ownership", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, source := range []string{
+				"parse_jsonl_data('1') g",
+				"parse_jsonl_data('[1]', 'I') g",
+				`parse_jsonl_data('{"k":1}', '{"format":"object","cols":[{"name":"k","type":"int64"}]}') g`,
+			} {
+				for _, spec := range []string{"partition by b", "order by x.b"} {
+					scalar := "with c as (select 1 as k from " + source + " window w as (" + spec + ")) select max(k) from c"
+					query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+				}
+			}
+			// The source column of a declared schema can own the same name
+			// as ambiguous subject columns. It must not become a carry.
+			const local = "with x as (select 1 as a,2 as b,2 as value union all select 2,1,1), y as (select 1 as id,9 as c,7 as b,7 as value union all select 2,8,6,6), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.id) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			for _, scalar := range []string{
+				"with c as (select 1 as k from parse_jsonl_data('1') g window w as (partition by value)) select max(k) from c",
+				`with c as (select 1 as k from parse_jsonl_data('{"b":1}', '{"format":"object","cols":[{"name":"b","type":"int64"}]}') g window w as (order by b)) select max(k) from c`,
+			} {
+				query(t, fmt.Sprintf(local, scalar), []string{"a"}, [][]int{{2}})
+			}
+		})
+		t.Run("inherited_table_function_star_ownership", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), tv%s as (select %s from %s), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, src := range []struct{ from, column string }{
+				{"json_table('[1,2]', '$[*]' columns(j int path '$')) g", "j"},
+				{"parse_jsonl_data('1') g", "value"},
+			} {
+				for _, spec := range []string{"partition by b", "order by x.b"} {
+					scalar := "with c as (select 1 as k from tv window w as (" + spec + ")) select max(k) from c"
+					query(t, fmt.Sprintf(page, "("+src.column+")", "*", src.from, "x.a", scalar), []string{"a"}, [][]int{{2}})
+					for _, star := range []string{"*", "g.*"} {
+						query(t, fmt.Sprintf(page, "", star, src.from, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+						query(t, fmt.Sprintf(page, "", star, src.from, "x.a", scalar), []string{"a"}, [][]int{{2}})
+					}
+				}
+			}
+			// A star over an unmerged join must preserve the heading
+			// order of the table function and the other leaf.
+			scalar := "with c as (select 1 as k from tv window w as (partition by b)) select max(k) from c"
+			query(t, fmt.Sprintf(page, "", "*", "json_table('[1,2]', '$[*]' columns(j int path '$')) g join (select 1 as v) z on true", "x.a", scalar), []string{"a"}, [][]int{{2}})
+			const local = "with x as (select 1 as a,2 as j union all select 2,1), y as (select 1 as id,9 as c,7 as j union all select 2,8,6), tv as (select * from json_table('[1,2]', '$[*]' columns(j int path '$')) g), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.id) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			for _, key := range []string{"j", "tv.j"} {
+				query(t, fmt.Sprintf(local, "with c as (select 1 as k from tv window w as (partition by "+key+")) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			}
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})

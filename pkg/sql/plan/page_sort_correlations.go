@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -86,6 +87,66 @@ func tableFunctionOutputNames(tf *tree.TableFunction) []string {
 		defs = loadFileChunksColDefs
 	case indexFileChunksFuncName:
 		defs = indexFileChunksColDefs
+	case "parse_jsonl_data", "parse_jsonl_file":
+		opts, err := parseJsonlDeclaredOptions(context.Background(), id, tf.Func.Exprs)
+		if err != nil {
+			return nil
+		}
+		defs, err = buildTVFColDefs(context.Background(), opts)
+		if err != nil {
+			return nil
+		}
+	case "esql_tvf", "sql_tvf":
+		args := tf.Func.Exprs
+		if len(args) == 0 || len(args) > 3 {
+			return nil
+		}
+		if len(args) == 1 {
+			defs = foreignTVFDefaultColDefs()
+		} else if lit, ok := args[1].(*tree.NumVal); ok {
+			if lit.ValType == tree.P_null {
+				defs = foreignTVFDefaultColDefs()
+			} else {
+				opts, err := parseTVFColumnSchema(context.Background(), lit.String())
+				if err != nil {
+					return nil
+				}
+				defs, err = buildTVFColDefs(context.Background(), opts)
+				if err != nil {
+					return nil
+				}
+			}
+		} else {
+			return nil
+		}
+	case "mo_locks":
+		return pageOutputNames(MoLocksColNames)
+	case "mo_configurations":
+		return pageOutputNames(MoConfigColNames)
+	case "mo_transactions":
+		return pageOutputNames(MoTransactionsColNames)
+	case "mo_cache":
+		return pageOutputNames(MoCacheColNames)
+	case "stage_list":
+		defs = stageListColDefs
+	case "desc_file":
+		defs = descFileColDefs
+	case "moplugin_table":
+		defs = pluginColdefs
+	case moChangedTablesName:
+		defs = moChangedTablesColDefs()
+	case "change_watermark":
+		defs = changeWatermarkColDefs()
+	case "mo_index_stats":
+		defs = indexStatsColDefs()
+	case subscriptionTablesFunctionName:
+		defs = subscriptionTablesColDefs
+	case subscriptionColumnsFunctionName:
+		defs = subscriptionColumnsColDefs
+	case ViewColumnsFunctionName, SubscriptionViewColumnsFunctionName:
+		defs = viewColumnsColDefs()
+	case PropertyGraphMetadataFunctionName:
+		defs = propertyGraphMetadataColDefs()
 	case "json_table":
 		if tf.JSONTable == nil {
 			return nil
@@ -111,10 +172,23 @@ func tableFunctionOutputNames(tf *tree.TableFunction) []string {
 	}
 	names := make([]string, 0, len(defs))
 	for _, col := range defs {
-		if col == nil || col.Hidden {
+		if col == nil || col.Hidden || col.Name == "" {
 			return nil
 		}
 		names = append(names, strings.ToLower(col.Name))
+	}
+	return names
+}
+
+// Copy names before prefix renaming; system-view name arrays are shared
+// with their actual binder and must never be modified by the proof.
+func pageOutputNames(source []string) []string {
+	names := make([]string, len(source))
+	for i, name := range source {
+		if name == "" {
+			return nil
+		}
+		names[i] = strings.ToLower(name)
 	}
 	return names
 }

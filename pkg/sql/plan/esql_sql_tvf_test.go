@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -23,6 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -222,6 +225,80 @@ func TestBuildParseJsonlSpecs(t *testing.T) {
 		`select * from parse_jsonl_data('[1]', '{"cols":[{"name":"a","type":"nosuch"}]}') x`,
 	}
 	runTestShouldError(mock, t, errSqls)
+}
+
+// TestPageTableFunctionHeadingContract compares the proof with the actual
+// FUNCTION_SCAN table definition; binding alone is enough and must never
+// open the data path of a file, plugin or foreign query.
+func TestPageTableFunctionHeadingContract(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, source := range []string{
+		"parse_jsonl_data('1') x",
+		"parse_jsonl_data('[1,2]', 'II') x",
+		`parse_jsonl_data('{"b":1}', '{"format":"object","cols":[{"name":"b","type":"int64"}]}') x`,
+		"parse_jsonl_file('fixture.jsonl','I') x",
+		"sql_tvf('select 1') x",
+		"esql_tvf('FROM idx', NULL) x",
+		"sql_tvf('select 1','Is') x",
+		`sql_tvf('select 1','{"cols":[{"name":"b","type":"int64"}]}') x`,
+		"stage_list('stage://s/') x",
+		"desc_file('stage://s/') x",
+		"mo_locks() x",
+		"mo_configurations() x",
+		"mo_transactions() x",
+		"mo_cache() x",
+		"change_watermark() x",
+		"mo_changed_tables(NULL) x",
+		"json_table('[1,2]', '$[*]' columns(j int path '$')) x",
+	} {
+		t.Run(source, func(t *testing.T) {
+			sql := "select * from " + source
+			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
+			require.Len(t, sc.From.Tables, 1)
+			var expected []string
+			require.True(t, walkUnmergedStarSources(sc.From.Tables[0], func(leaf tree.TableExpr) bool {
+				aliased, ok := leaf.(*tree.AliasedTableExpr)
+				require.True(t, ok)
+				tf := pageTableFunctionSource(aliased.Expr)
+				require.NotNil(t, tf)
+				expected = pageTableFunctionAliasNames(tf, aliased.As.Cols)
+				return len(expected) > 0
+			}))
+			p, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			for _, node := range resolveQueryPlan(p).GetQuery().Nodes {
+				if node.NodeType != plan.Node_FUNCTION_SCAN {
+					continue
+				}
+				var actual []string
+				for _, col := range node.TableDef.Cols {
+					if !col.Hidden {
+						actual = append(actual, strings.ToLower(col.Name))
+					}
+				}
+				require.Equal(t, actual, expected)
+				return
+			}
+			t.Fatal("FUNCTION_SCAN missing")
+		})
+	}
+	for _, source := range []string{
+		"parse_jsonl_data('[1]','Z') x",
+		"parse_jsonl_data('[1]', @schema) x",
+		"sql_tvf('select 1', @schema) x",
+	} {
+		stmt, err := mysql.ParseOne(context.Background(), "select * from "+source, 1)
+		require.NoError(t, err)
+		sc := stmt.(*tree.Select).Select.(*tree.SelectClause)
+		require.False(t, walkUnmergedStarSources(sc.From.Tables[0], func(leaf tree.TableExpr) bool {
+			tf := pageTableFunctionSource(leaf.(*tree.AliasedTableExpr).Expr)
+			return len(tableFunctionOutputNames(tf)) > 0
+		}))
+		stmt.Free()
+	}
 }
 
 // TestBuildCreateForeignTable drives the CREATE EXTERNAL TABLE ... ENGINE =
