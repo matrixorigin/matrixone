@@ -1,0 +1,157 @@
+-- @case
+-- @desc: Non-equality scalar aggregates preserve joined outer rows and demand
+-- @label:bvt
+drop database if exists test_correlated_scalar_aggregate_join;
+create database test_correlated_scalar_aggregate_join;
+use test_correlated_scalar_aggregate_join;
+
+create table o (k int);
+create table a (k int);
+create table i (k int, n int, v enum('seven','eight'));
+insert into o values (1),(1),(3),(null);
+insert into a values (1),(1),(3),(null);
+insert into i values (1,1,'seven'),(2,2,'eight'),(3,3,null);
+insert into i values (2,null,null);
+
+-- Two correlated keys, empty aggregate input and duplicate rows from both inputs.
+select o.k, a.k,
+       (select min(i.v) from i where i.k<o.k and i.n<a.k) as min_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select max(i.v) from i where i.k<o.k and i.n<a.k) as max_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select sum(i.n) from i where i.k<o.k and i.n<a.k) as sum_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select avg(i.n) from i where i.k<o.k and i.n<a.k) as avg_value
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+select o.k, a.k,
+       (select count(*) from i where i.k<o.k and i.n<a.k) as row_count
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+-- COUNT of a constant returns zero when no aggregate group exists.
+select o.k, a.k,
+       (select count(1) from i where i.k<o.k and i.n<a.k) as literal_count
+from o join a on true
+where (o.k=1 or o.k=3) and (a.k=1 or a.k=3)
+order by o.k, a.k;
+
+-- No synthetic row may enter an aggregate when there is no inner match.
+select o.k, (select min(1) from i where i.k<o.k) as min_literal
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select sum(coalesce(i.n,0)) from i where i.k<o.k) as sum_coalesce
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select sum(coalesce(i.n,7)) from i where i.k<o.k and i.n is null) as sum_null
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+select o.k, (select count(distinct 1) from i where i.k<o.k) as distinct_count
+from o join a on true where (o.k=1 or o.k=3) and a.k=3 order by o.k;
+
+-- A NULL parameter tuple remains a real domain key and preserves the row.
+select o.k is null as null_outer_key,
+       a.k is null as null_other_key,
+       (select min(i.v) from i where i.k<o.k and i.n<a.k) as min_value
+from o join a on true
+where o.k is null and a.k is null;
+
+-- A null-extended outer binding remains a real outer row for the aggregate.
+insert into o values (4);
+select o.k, a.k,
+       (select count(*) from i where i.k<o.k and i.n<a.k) as row_count
+from o left join a on a.k=o.k
+where o.k=4;
+
+-- A scalar aggregate in WHERE is evaluated before its own predicate can filter rows.
+select o.k, a.k
+from o join a on a.k=o.k
+where o.k<4 and (select count(*) from i where i.k<o.k)>0
+order by o.k, a.k;
+
+-- An identical scalar UNION over an empty aggregate remains one NULL value.
+select count(*)
+from o join a on true
+where o.k=1 and a.k=3 and
+      (select min(i.k) from i where i.k<o.k
+       union
+       select min(i.k) from i where i.k<o.k) is null;
+
+-- The original single-binding path remains covered as a control.
+select o.k,
+       (select min(i.v) from i where i.k<o.k) as min_value
+from o
+where o.k=3
+order by o.k;
+
+-- Unselected correlated aggregate rows do not need a domain result.
+select o.k, a.k,
+       if(a.k=3, (select min(i.v) from i where i.k<o.k) is null, false) as selected_min_is_null
+from o join a on true
+where o.k=1 and (a.k=1 or a.k=3)
+order by a.k;
+
+-- Prepared parameters are evaluated for each execution, not captured in a plan key.
+prepare p from 'select o.k, a.k, (select count(*) from i where i.k<o.k and i.n<?) as row_count from o join a on true where o.k=3 and (a.k=1 or a.k=3) order by a.k';
+set @aggregate_limit=2;
+execute p using @aggregate_limit;
+set @aggregate_limit=3;
+execute p using @aggregate_limit;
+deallocate prepare p;
+
+-- The new aggregate rewrite must not hide cardinality errors from ordinary scalar subqueries.
+select (select i.v from i where i.k<o.k) from o join a on true where o.k=3 and a.k=3;
+
+-- Aggregate overflow must occur only when its conditional branch is selected.
+insert into o values (2);
+create table overflow_i (k int, n decimal(38,0));
+insert into overflow_i values
+  (1,99999999999999999999999999999999999999),
+  (2,99999999999999999999999999999999999999);
+-- COUNT also works when the inner input has no single scan row marker.
+select o.k, (select count(*) from i join overflow_i on i.k=overflow_i.k where i.k<o.k) as n
+from o join a on true where (o.k=1 or o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k, if(o.k=3, 0, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k, if(o.k=2, (select sum(n) from overflow_i where overflow_i.k<o.k), 0) as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+select o.k
+from o join a on true
+where (o.k=2 or o.k=3) and a.k=3
+  and if(o.k=3, true, (select sum(n) from overflow_i where overflow_i.k<o.k)>0)
+order by o.k;
+select o.k, case when o.k=3 then 0 else (select sum(n) from overflow_i where overflow_i.k<o.k) end as v
+from o join a on true where (o.k=2 or o.k=3) and a.k=3 order by o.k;
+create table chosen (v decimal(38,0));
+insert into chosen values (3),(null);
+select o.k, coalesce(chosen.v, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join chosen on true where o.k=3 and chosen.v is not null;
+select o.k, coalesce(chosen.v, (select sum(n) from overflow_i where overflow_i.k<o.k)) as v
+from o join chosen on true where o.k=2 and chosen.v is null;
+-- The selected overflow is still an error.
+select (select sum(n) from overflow_i where overflow_i.k<o.k)
+from o join a on true where o.k=3 and a.k=3;
+select if(o.k=3, (select sum(n) from overflow_i where overflow_i.k<o.k), 0)
+from o join a on true where o.k=3 and a.k=3;
+-- An unproved demand or a LIMIT boundary cannot speculatively run a fallible aggregate.
+select if(o.k+1=4, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
+from o join a on true where o.k=3 and a.k=3;
+select o.k, (select sum(n) from overflow_i where overflow_i.k<o.k)
+from o join a on true where a.k=3 order by o.k limit 1;
+-- A total aggregate remains safe under the same outer LIMIT.
+select o.k, (select min(i.k) from i where i.k<o.k) as v
+from o join a on true where a.k=3 and o.k is not null order by o.k limit 1;
+
+drop database test_correlated_scalar_aggregate_join;
