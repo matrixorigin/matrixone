@@ -263,7 +263,7 @@ func (exec *hllAddExec) SetExtraInformation(partialResult any, groupIndex int) e
 }
 
 func (exec *hllAddExec) Flush() ([]*vector.Vector, error) {
-	return flushMarshaledSketches(&exec.aggExec)
+	return flushHllSketches(&exec.aggExec)
 }
 
 func (exec *hllAddExec) Size() int64 {
@@ -359,7 +359,7 @@ func (exec *hllMergeExec) SetExtraInformation(partialResult any, groupIndex int)
 }
 
 func (exec *hllMergeExec) Flush() ([]*vector.Vector, error) {
-	return flushMarshaledSketches(&exec.aggExec)
+	return flushHllSketches(&exec.aggExec)
 }
 
 func (exec *hllMergeExec) Size() int64 {
@@ -370,7 +370,7 @@ func (exec *hllMergeExec) Free() {
 	exec.aggExec.Free()
 }
 
-func flushMarshaledSketches(exec *aggExec) (_ []*vector.Vector, retErr error) {
+func flushHllSketches(exec *aggExec) (_ []*vector.Vector, retErr error) {
 	vecs := make([]*vector.Vector, len(exec.state))
 	defer func() {
 		if retErr != nil {
@@ -387,11 +387,7 @@ func flushMarshaledSketches(exec *aggExec) (_ []*vector.Vector, retErr error) {
 			return nil, err
 		}
 		for j := 0; j < int(st.length); j++ {
-			var bs []byte
-			var err error
-			if st.mobs[j] != nil {
-				bs, err = st.mobs[j].MarshalBinary()
-			}
+			bs, err := st.mobs[j].(*hllSketch).MarshalBinary()
 			if err != nil {
 				return nil, err
 			}

@@ -322,20 +322,6 @@ var supportedAggInNewFramework = []FuncNew{
 		},
 	},
 
-	{
-		functionId: INDEX_PREFIX_FREQUENCIES,
-		class:      plan.Function_AGG,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(_ []overload, inputs []types.Type) checkResult {
-			return fixedUnaryAggTypeCheck(inputs, []types.T{types.T_varchar, types.T_varbinary})
-		},
-		Overloads: []overload{{
-			isAgg:   true,
-			retType: func([]types.Type) types.Type { return types.T_varbinary.ToType() },
-			aggName: "_index_prefix_frequencies",
-		}},
-	},
-
 	// todo: it's a better way to rewrite `approx_count_distinct` to `approx_count(distinct col)`?. not sure.
 	{
 		functionId: APPROX_COUNT_DISTINCT,

@@ -1034,6 +1034,23 @@ func (ses *Session) IsBackgroundSession() bool {
 	return false
 }
 
+func (ses *Session) cachePlan(sql string, stmts []tree.Statement, plans []*plan.Plan, versions ...int64) {
+	if len(sql) == 0 {
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache == nil {
+		freeStmts(stmts)
+		return
+	}
+	protocolVersion := currentProtocolVersion(ses.proc)
+	if len(versions) > 0 {
+		protocolVersion = versions[0]
+	}
+	ses.planCache.cache(sql, stmts, plans, protocolVersion)
+}
+
 func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 	if len(sql) == 0 {
 		return nil
@@ -1051,24 +1068,23 @@ func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 	return cached
 }
 
+func (ses *Session) isCached(sql string) bool {
+	if len(sql) == 0 {
+		return false
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache == nil {
+		return false
+	}
+	return ses.planCache.isCached(sql)
+}
+
 func (ses *Session) cleanCache() {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	if ses.planCache != nil {
 		ses.planCache.clean()
-	}
-}
-
-func (ses *Session) invalidateForeignKeyDeletePlans() {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	if ses.planCache != nil {
-		ses.planCache.invalidateForeignKeyDeletePlans()
-	}
-	for _, stmt := range ses.prepareStmts {
-		if stmt != nil && deletePlanDependsOnForeignKeyChecks(stmt.PreparePlan.GetDcl().GetPrepare().GetPlan()) {
-			stmt.needsRebuild = true
-		}
 	}
 }
 

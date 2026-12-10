@@ -2685,21 +2685,6 @@ func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, of
 	}
 }
 
-// Skip optional index costing rather than scan a large write workspace.
-func (txn *Transaction) tableMayHaveWrites(tableID uint64, maxEntries int) bool {
-	txn.Lock()
-	defer txn.Unlock()
-	if len(txn.writes) > maxEntries {
-		return true
-	}
-	for _, entry := range txn.writes {
-		if entry.tableId == tableID && entry.bat != nil && !entry.bat.IsEmpty() {
-			return true
-		}
-	}
-	return false
-}
-
 // getCachedTable returns the cached table in this transaction if it exists, nil otherwise.
 // Before it gets the cached table, it checks whether the table is deleted by another
 // transaction by go through the delete tables slice, and advance its cachedIndex.

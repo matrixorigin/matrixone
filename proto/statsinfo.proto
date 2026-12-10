@@ -80,10 +80,3 @@ message StatsInfoKey {
 message StatsInfoKeys {
   repeated StatsInfoKey Keys = 1 [(gogoproto.nullable) = false];
 }
-
-message IndexPrefixStats {
-  uint64 Rows = 1;
-  reserved 2;
-  map<fixed64, uint64> Frequent = 3;
-  uint64 MaxError = 4;
-}

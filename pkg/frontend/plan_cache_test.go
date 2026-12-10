@@ -22,7 +22,6 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/stretchr/testify/require"
@@ -39,177 +38,36 @@ func (s *trackedStatement) GetQueryType() string     { return "" }
 func (s *trackedStatement) StmtKind() tree.StmtKind  { return 0 }
 func (s *trackedStatement) Free()                    { s.freed++ }
 
-func (pc *planCache) isCached(sql string) bool {
-	return pc != nil && pc.cachePool[sql] != nil
-}
-
-func (ses *Session) cacheTestPlan(sql string, stmts []tree.Statement, plans []*plan.Plan) {
-	version := currentProtocolVersion(ses.proc)
-	cws := make([]ComputationWrapper, len(stmts))
-	for i, stmt := range stmts {
-		cws[i] = &TxnComputationWrapper{stmt: stmt, plan: plans[i], protocolVersion: version}
-	}
-	ses.cacheExecutedPlans(sql, cws, version)
-	for _, cw := range cws {
-		cw.Free()
-	}
-}
-
-func testPlanCacheEntry(sql string, stmts []tree.Statement, plans []*plan.Plan) *cachedPlan {
-	entry := &cachedPlan{sql: sql, protocolVersion: currentProtocolVersion(nil), statements: make([]cachedStatement, len(stmts))}
-	for i, stmt := range stmts {
-		entry.statements[i] = cachedStatement{stmt: stmt, plan: plans[i]}
-	}
-	return entry
-}
-
 func Test_BasicGet(t *testing.T) {
 	pc := newPlanCache(5)
 
-	pc.cache(&cachedPlan{sql: "abc"})
+	pc.cache("abc", nil, nil)
 	require.True(t, pc.isCached("abc"))
 	require.Equal(t, pc.get("abc").sql, "abc")
 
-	pc.cache(&cachedPlan{sql: "abcd"})
+	pc.cache("abcd", nil, nil)
 	require.True(t, pc.isCached("abcd"))
 	require.Equal(t, pc.get("abcd").sql, "abcd")
 
 	require.False(t, pc.isCached("abcde"))
 }
 
-func TestSessionForeignKeyChecksInvalidatesParentDeletePlans(t *testing.T) {
-	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
-	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
-	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
-	defer ses.Close()
-
-	deleteNode := func(refChildren ...uint64) *plan.Node {
-		return &plan.Node{
-			NodeType:  pbplan.Node_DELETE,
-			DeleteCtx: &pbplan.DeleteCtx{TableDef: &plan.TableDef{RefChildTbls: refChildren}},
-		}
-	}
-	deleteQuery := func(nodes ...*plan.Node) *plan.Plan {
-		return &plan.Plan{Plan: &pbplan.Plan_Query{Query: &plan.Query{
-			StmtType: pbplan.Query_DELETE,
-			Nodes:    nodes,
-		}}}
-	}
-	parent, plain := deleteQuery(deleteNode(), deleteNode(2)), deleteQuery(deleteNode())
-	input := &UserInput{sql: "delete from plain; delete from parent"}
-	input.genHash()
-	hash := input.getHash()
-	cachedParent, cachedPlain := &trackedStatement{}, &trackedStatement{}
-	ses.cacheTestPlan(hash, []tree.Statement{&trackedStatement{}, cachedParent}, []*plan.Plan{plain, parent})
-	ses.cacheTestPlan("plain", []tree.Statement{cachedPlain}, []*plan.Plan{plain})
-	prepare := func(name string, p *plan.Plan) *PrepareStmt {
-		stmt := &PrepareStmt{Name: name, PreparePlan: &plan.Plan{Plan: &pbplan.Plan_Dcl{Dcl: &pbplan.DataControl{
-			Control: &pbplan.DataControl_Prepare{Prepare: &pbplan.Prepare{Plan: p}},
-		}}}}
-		require.NoError(t, ses.SetPrepareStmt(ctx, name, stmt))
-		return stmt
-	}
-	preparedParent, preparedPlain := prepare("parent", parent), prepare("plain", plain)
-
-	require.NoError(t, ses.SetSessionSysVar(ctx, "FOREIGN_KEY_CHECKS", "ON"))
-	require.Error(t, ses.SetSessionSysVar(ctx, "foreign_key_checks", "invalid"))
-	require.False(t, preparedParent.needsRebuild)
-	execCtx := &ExecCtx{reqCtx: ctx, ses: ses, input: input}
-	wrappers, err := GetComputationWrapper(execCtx, "", "", nil, ses.GetProc(), ses)
-	require.NoError(t, err)
-	require.Len(t, wrappers, 2)
-	require.Same(t, cachedParent, wrappers[1].GetAst())
-
-	require.NoError(t, ses.SetSessionSysVar(ctx, "foreign_key_checks", 0))
-	require.True(t, preparedParent.needsRebuild)
-	require.False(t, preparedPlain.needsRebuild)
-	require.True(t, ses.planCache.isCached(hash), "the request must not republish its borrowed ASTs")
-	require.True(t, ses.planCache.isCached("plain"))
-	for _, wrapper := range wrappers {
-		wrapper.Free()
-	}
-	require.Zero(t, cachedParent.freed)
-	require.Nil(t, ses.getCachedPlan(hash))
-	require.Equal(t, 1, cachedParent.freed)
-	require.Zero(t, cachedPlain.freed)
-}
-
-func TestPlanCacheRefreshRespectsProtocolAndSampleLifetime(t *testing.T) {
-	ses := &Session{planCache: newPlanCache(2)}
-	ast := &trackedStatement{}
-	old, fresh := &plan.Plan{}, &plan.Plan{}
-	cw := &TxnComputationWrapper{stmt: ast, plan: old, protocolVersion: 13, indexStats: []indexPrefixDependency{{}}}
-	cws := []ComputationWrapper{cw}
-	ses.cacheExecutedPlans("point", cws, 13)
-	require.True(t, cw.stmtBorrowed)
-	slot := &ses.planCache.get("point").statements[0]
-	cw.plan = &plan.Plan{Plan: &pbplan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{{NotCacheable: true}}}}}
-	ses.cacheExecutedPlans("point", cws, 13)
-	require.Same(t, old, slot.plan)
-	cw.plan = fresh
-	ses.cacheExecutedPlans("point", cws, 14)
-	require.Same(t, old, slot.plan)
-	ses.cacheExecutedPlans("point", cws, 13)
-	require.Same(t, fresh, slot.plan)
-	cw.Free()
-	require.Zero(t, ast.freed)
-	ses.planCache.clean()
-	require.Equal(t, 1, ast.freed)
-}
-
-func TestSchemaInvalidationRetiresOnlyTheStaleSQL(t *testing.T) {
-	for _, outcome := range []string{"aborted", "executed"} {
-		t.Run(outcome, func(t *testing.T) {
-			ses := &Session{planCache: newPlanCache(2)}
-			old, fresh, unrelated := &trackedStatement{}, &trackedStatement{}, &trackedStatement{}
-			version := currentProtocolVersion(nil)
-			cw := &TxnComputationWrapper{stmt: old, plan: &plan.Plan{}, protocolVersion: version}
-			request := []ComputationWrapper{cw}
-			ses.cacheExecutedPlans("target", request, version)
-			ses.cacheTestPlan("other", []tree.Statement{unrelated}, []*plan.Plan{{}})
-
-			ses.invalidateCachedPlan("target")
-			cw.ResetPlanAndStmt(fresh)
-			require.Zero(t, old.freed, "the executing request can still refer to the old AST")
-			var rebuilt *plan.Plan
-			if outcome == "executed" {
-				rebuilt = &plan.Plan{}
-				cw.plan = rebuilt
-				ses.cacheExecutedPlans("target", request, version)
-			}
-			cw.Free()
-			cached := ses.getCachedPlan("target")
-			if rebuilt == nil {
-				require.Nil(t, cached)
-			} else {
-				require.NotNil(t, cached)
-				require.Same(t, rebuilt, cached.statements[0].plan)
-				require.Zero(t, fresh.freed)
-			}
-			require.Equal(t, 1, old.freed)
-			require.Same(t, unrelated, ses.getCachedPlan("other").statements[0].stmt)
-			ses.cleanCache()
-			require.Equal(t, 1, fresh.freed)
-		})
-	}
-}
-
 func Test_LRU(t *testing.T) {
 	pc := newPlanCache(3)
 
-	pc.cache(&cachedPlan{sql: "1"})
-	pc.cache(&cachedPlan{sql: "2"})
-	pc.cache(&cachedPlan{sql: "3"})
+	pc.cache("1", nil, nil)
+	pc.cache("2", nil, nil)
+	pc.cache("3", nil, nil)
 	require.True(t, pc.isCached("1"))
 	require.True(t, pc.isCached("2"))
 	require.True(t, pc.isCached("3"))
 
-	pc.cache(&cachedPlan{sql: "4"})
+	pc.cache("4", nil, nil)
 	require.True(t, pc.isCached("4"))
 	require.False(t, pc.isCached("1"))
 
 	require.Equal(t, pc.get("2").sql, "2")
-	pc.cache(&cachedPlan{sql: "5"})
+	pc.cache("5", nil, nil)
 	require.True(t, pc.isCached("5"))
 	require.True(t, pc.isCached("4"))
 	require.True(t, pc.isCached("2"))
@@ -223,11 +81,11 @@ func Test_DuplicateKeyReplacesCachedPlan(t *testing.T) {
 	oldPlan := &plan.Plan{}
 	newPlan := &plan.Plan{}
 
-	pc.cache(testPlanCacheEntry("A", []tree.Statement{oldStmt}, []*plan.Plan{oldPlan}))
-	pc.cache(testPlanCacheEntry("A", []tree.Statement{newStmt}, []*plan.Plan{newPlan}))
+	pc.cache("A", []tree.Statement{oldStmt}, []*plan.Plan{oldPlan})
+	pc.cache("A", []tree.Statement{newStmt}, []*plan.Plan{newPlan})
 	invalidStmt := &trackedStatement{}
-	(&Session{planCache: pc}).cacheTestPlan("A", []tree.Statement{invalidStmt}, []*plan.Plan{nil})
-	pc.cache(&cachedPlan{sql: "B"})
+	pc.cache("A", []tree.Statement{invalidStmt}, []*plan.Plan{nil})
+	pc.cache("B", nil, nil)
 
 	require.True(t, pc.isCached("A"))
 	require.True(t, pc.isCached("B"))
@@ -236,8 +94,8 @@ func Test_DuplicateKeyReplacesCachedPlan(t *testing.T) {
 	require.Equal(t, 1, oldStmt.freed)
 	require.Zero(t, newStmt.freed)
 	require.Equal(t, 1, invalidStmt.freed)
-	require.Same(t, newStmt, pc.get("A").statements[0].stmt)
-	require.Same(t, newPlan, pc.get("A").statements[0].plan)
+	require.Same(t, newStmt, pc.get("A").stmts[0])
+	require.Same(t, newPlan, pc.get("A").plans[0])
 
 	pc.clean()
 	require.Equal(t, 1, oldStmt.freed)
@@ -251,10 +109,10 @@ func Test_DuplicateKeyRefreshesLRU(t *testing.T) {
 	b := &trackedStatement{}
 	c := &trackedStatement{}
 
-	pc.cache(testPlanCacheEntry("A", []tree.Statement{firstA}, []*plan.Plan{{}}))
-	pc.cache(testPlanCacheEntry("B", []tree.Statement{b}, []*plan.Plan{{}}))
-	pc.cache(testPlanCacheEntry("A", []tree.Statement{secondA}, []*plan.Plan{{}}))
-	pc.cache(testPlanCacheEntry("C", []tree.Statement{c}, []*plan.Plan{{}}))
+	pc.cache("A", []tree.Statement{firstA}, []*plan.Plan{{}})
+	pc.cache("B", []tree.Statement{b}, []*plan.Plan{{}})
+	pc.cache("A", []tree.Statement{secondA}, []*plan.Plan{{}})
+	pc.cache("C", []tree.Statement{c}, []*plan.Plan{{}})
 
 	require.True(t, pc.isCached("A"))
 	require.False(t, pc.isCached("B"))
@@ -274,10 +132,10 @@ func Test_DuplicateKeyRefreshesLRU(t *testing.T) {
 func Test_CleanCache(t *testing.T) {
 	pc := newPlanCache(3)
 
-	pc.cache(&cachedPlan{sql: "1"})
-	pc.cache(&cachedPlan{sql: "2"})
-	pc.cache(&cachedPlan{sql: "3"})
-	pc.cache(&cachedPlan{sql: "4"})
+	pc.cache("1", nil, nil)
+	pc.cache("2", nil, nil)
+	pc.cache("3", nil, nil)
+	pc.cache("4", nil, nil)
 	require.False(t, pc.isCached("1"))
 	require.True(t, pc.isCached("2"))
 	require.True(t, pc.isCached("3"))
@@ -294,10 +152,10 @@ func Test_CleanCache(t *testing.T) {
 	require.False(t, pc.isCached("3"))
 	require.False(t, pc.isCached("3"))
 
-	pc.cache(&cachedPlan{sql: "1"})
-	pc.cache(&cachedPlan{sql: "2"})
-	pc.cache(&cachedPlan{sql: "3"})
-	pc.cache(&cachedPlan{sql: "4"})
+	pc.cache("1", nil, nil)
+	pc.cache("2", nil, nil)
+	pc.cache("3", nil, nil)
+	pc.cache("4", nil, nil)
 	require.False(t, pc.isCached("1"))
 	require.True(t, pc.isCached("2"))
 	require.True(t, pc.isCached("3"))
@@ -320,7 +178,7 @@ func Test_CleanCacheRemovesEntriesAndFreesStatements(t *testing.T) {
 	}
 
 	for _, entry := range entries {
-		pc.cache(testPlanCacheEntry(entry.sql, []tree.Statement{entry.stmt}, []*plan.Plan{{}}))
+		pc.cache(entry.sql, []tree.Statement{entry.stmt}, []*plan.Plan{{}})
 	}
 
 	lruList := pc.lruList
@@ -340,7 +198,7 @@ func TestSessionReleasePlanCache(t *testing.T) {
 	pc := newPlanCache(2)
 	first := &trackedStatement{}
 	second := &trackedStatement{}
-	pc.cache(testPlanCacheEntry("1", []tree.Statement{first, second}, []*plan.Plan{{}, {}}))
+	pc.cache("1", []tree.Statement{first, second}, []*plan.Plan{{}, {}})
 	lruList := pc.lruList
 
 	ses := &Session{planCache: pc}
@@ -355,12 +213,12 @@ func TestSessionReleasePlanCache(t *testing.T) {
 
 func TestFreeStmtsSkipsNil(t *testing.T) {
 	good := &trackedStatement{}
-	cp := &cachedPlan{statements: []cachedStatement{{}, {stmt: good}, {}}}
+	stmts := []tree.Statement{nil, good, nil}
 
-	cp.freeStmts()
+	freeStmts(stmts)
 
 	require.Equal(t, 1, good.freed)
-	require.Nil(t, cp.statements)
+	require.Nil(t, stmts[1])
 }
 
 func Test_CleanOnEmptyCache(t *testing.T) {
@@ -370,7 +228,7 @@ func Test_CleanOnEmptyCache(t *testing.T) {
 	require.Nil(t, pc.cachePool)
 
 	pc2 := newPlanCache(3)
-	pc2.cache(&cachedPlan{sql: "1"})
+	pc2.cache("1", nil, nil)
 	pc2.clean()
 	require.NotPanics(t, func() { pc2.clean() }) // idempotent
 	require.Nil(t, pc2.lruList)
@@ -381,10 +239,10 @@ func Test_SessionAccessorsWithNilPlanCache(t *testing.T) {
 	ses := &Session{planCache: nil}
 
 	require.NotPanics(t, func() {
-		ses.cacheTestPlan("x", []tree.Statement{&trackedStatement{}}, []*plan.Plan{{}})
+		ses.cachePlan("x", []tree.Statement{&trackedStatement{}}, []*plan.Plan{{}})
 	})
 	require.Nil(t, ses.getCachedPlan("x"))
-	require.False(t, ses.planCache.isCached("x"))
+	require.False(t, ses.isCached("x"))
 	require.NotPanics(t, func() { ses.cleanCache() })
 	require.NotPanics(t, func() { ses.releasePlanCache() })
 }
@@ -395,15 +253,15 @@ func TestSessionSQLModePresenceChangeClearsPlanCache(t *testing.T) {
 
 	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
 	stmt := &trackedStatement{}
-	ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
-	require.True(t, ses.planCache.isCached("cached-sql"))
+	ses.cachePlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
+	require.True(t, ses.isCached("cached-sql"))
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
-	require.True(t, ses.planCache.isCached("cached-sql"))
+	require.True(t, ses.isCached("cached-sql"))
 	require.Zero(t, stmt.freed)
 
 	require.NoError(t, ses.SetSessionSysVar(ctx, "SQL_MODE", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
-	require.False(t, ses.planCache.isCached("cached-sql"))
+	require.False(t, ses.isCached("cached-sql"))
 	require.Equal(t, 1, stmt.freed)
 }
 
@@ -416,11 +274,11 @@ func TestSessionOptimizerHintsChangeKeepsPreparedHandleAndClearsPlanCache(t *tes
 	require.NoError(t, ses.SetPrepareStmt(ctx, "hinted", prepared))
 	require.Equal(t, "applyIndices=1", prepared.optimizerHints)
 	stmt := &trackedStatement{}
-	ses.cacheTestPlan("cached-hint", []tree.Statement{stmt}, []*plan.Plan{{}})
+	ses.cachePlan("cached-hint", []tree.Statement{stmt}, []*plan.Plan{{}})
 	require.NoError(t, ses.SetSessionSysVar(ctx, "optimizer_hints", "applyIndices=1"))
-	require.True(t, ses.planCache.isCached("cached-hint"))
+	require.True(t, ses.isCached("cached-hint"))
 	require.NoError(t, ses.SetSessionSysVar(ctx, "optimizer_hints", ""))
-	require.False(t, ses.planCache.isCached("cached-hint"))
+	require.False(t, ses.isCached("cached-hint"))
 	require.Equal(t, 1, stmt.freed)
 	stillPrepared, err := ses.GetPrepareStmt(ctx, "hinted")
 	require.NoError(t, err)
@@ -448,12 +306,12 @@ func TestSessionProtocolVersionChangeInvalidatesPlanCache(t *testing.T) {
 			rt.SetGlobalVariables(moruntime.MOProtocolVersion, test.from)
 			ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
 			stmt := &trackedStatement{}
-			ses.cacheTestPlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
+			ses.cachePlan("cached-sql", []tree.Statement{stmt}, []*plan.Plan{{}})
 			require.NotNil(t, ses.getCachedPlan("cached-sql"))
 
 			rt.SetGlobalVariables(moruntime.MOProtocolVersion, test.to)
 			require.Nil(t, ses.getCachedPlan("cached-sql"))
-			require.False(t, ses.planCache.isCached("cached-sql"))
+			require.False(t, ses.isCached("cached-sql"))
 			require.Equal(t, 1, stmt.freed)
 		})
 	}

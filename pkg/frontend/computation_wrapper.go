@@ -66,8 +66,9 @@ type TxnComputationWrapper struct {
 	runResult *util2.RunResult
 
 	ifIsExeccute bool
-	// stmtBorrowed identifies ASTs owned by a prepared handle, plan cache, or
-	// ExecStmt caller. The zero value means the wrapper owns the AST.
+	// stmtBorrowed means PrepareStmt or an ExecStmt caller owns the AST; this
+	// wrapper must not return it to the AST pool. The zero value intentionally
+	// means owned so ordinary wrappers preserve their existing lifecycle.
 	stmtBorrowed bool
 	uuid         uuid.UUID
 	//holds values of params in the PREPARE
@@ -98,7 +99,6 @@ type TxnComputationWrapper struct {
 	// protocolVersion is captured when plan is built. The session plan cache
 	// uses it instead of the version observed later when execution completes.
 	protocolVersion int64
-	indexStats      []indexPrefixDependency
 }
 
 func InitTxnComputationWrapper(
@@ -158,7 +158,6 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 }
 
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
-	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.freeStmt()
 	cwft.stmt = stmt
@@ -183,7 +182,6 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
-	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.proc = nil
 	cwft.ses = nil
@@ -301,11 +299,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	defer RecordStatementTxnID(execCtx.reqCtx, cwft.ses)
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
 
-	if cwft.plan != nil && len(cwft.indexStats) != 0 && cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
-		cwft.plan = nil
-	}
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
+		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
 		cwft.plan, err = buildPlanWithPrepareMode(
 			execCtx.reqCtx,
 			cwft.ses,
@@ -798,7 +794,7 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	needRebuild := preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints
 
 	// Rebuild the plan when catalog schema, session temporary-table name
@@ -842,7 +838,6 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.optimizerHints = currentOptimizerHints
-		prepareStmt.needsRebuild = false
 	}
 
 	// Recreate the cached compile only when a plan dependency changed.

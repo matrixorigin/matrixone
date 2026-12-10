@@ -31,7 +31,6 @@ func TestAggregateExecutorIDs(t *testing.T) {
 	}{
 		{"any_value", ANY_VALUE, aggexec.AggIdOfAny},
 		{"approx_count", APPROX_COUNT, aggexec.AggIdOfApproxCount},
-		{"_index_prefix_frequencies", INDEX_PREFIX_FREQUENCIES, aggexec.AggIdOfIndexPrefixFrequencies},
 		{"avg", AVG, aggexec.AggIdOfAvg},
 		{"avg_tw_cache", AVG_TW_CACHE, aggexec.AggIdOfAvgTwCache},
 		{"avg_tw_result", AVG_TW_RESULT, aggexec.AggIdOfAvgTwResult},
@@ -741,8 +740,7 @@ var predefinedFunids = map[int]int{
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE: 599,
-	INDEX_PREFIX_FREQUENCIES:    642,
-	FUNCTION_END_NUMBER:         643,
+	FUNCTION_END_NUMBER:         600,
 }
 
 func Test_funids(t *testing.T) {
