@@ -4369,6 +4369,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	if ses.IsDerivedStmt() {
 		return
 	}
+	execCtx.txnOpt.Close()
 	var autocommit bool
 	var finishMaxExecutionTimer func(error) error
 	//derived stmt shares the same txn with ancestor.
@@ -4405,7 +4406,6 @@ func executeStmtWithWorkspace(ses FeSession,
 	//1. start txn
 	//special BEGIN,COMMIT,ROLLBACK
 	beginStmt := false
-	execCtx.txnOpt.Close()
 	switch execCtx.stmt.(type) {
 	case *tree.BeginTransaction:
 		execCtx.txnOpt.byBegin = true
@@ -4556,6 +4556,7 @@ func executeStmtWithIncrStmt(ses FeSession,
 	if err != nil || hasRecovered {
 		return err
 	}
+	execCtx.txnOpt.statementRollbackReady = true
 	if _, userSession := ses.(*Session); userSession && txnOp.Txn().Isolation == pbtxn.TxnIsolation_RC {
 		execCtx.authorizationMu.Lock()
 		// IncrStatementID has established this execution's RC visibility. An
