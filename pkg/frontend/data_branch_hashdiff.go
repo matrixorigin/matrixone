@@ -2004,7 +2004,7 @@ func findDeleteAndUpdateBat(
 			return nil
 		}
 
-		if err2 = cursor.ForEachBySpillBucket(func(key []byte, row []byte) error {
+		if err2 = cursor.ForEachBySpillBucket(ctx, func(key []byte, row []byte) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2488,7 +2488,7 @@ func diffDataHelper(
 
 		bat = tblStuff.retPool.acquireRetBatch(tblStuff, false)
 
-		if err2 = cursor.ForEach(func(_ []byte, row []byte) error {
+		if err2 = cursor.ForEach(ctx, func(_ []byte, row []byte) error {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2537,7 +2537,7 @@ func forEachDataBranchInsertMatch(
 	spilled bool, probeBytes int, compare func(row, baseRow []byte) error,
 ) error {
 	if !spilled {
-		return cursor.ForEach(func(key, row []byte) error {
+		return cursor.ForEach(ctx, func(key, row []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -2586,7 +2586,7 @@ func forEachDataBranchInsertMatch(
 		buffered = 0
 		return nil
 	}
-	err := cursor.ForEachBySpillBucket(func(key, row []byte) error {
+	err := cursor.ForEachBySpillBucket(ctx, func(key, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2677,7 +2677,7 @@ func (keys dataBranchKeySet) buildSpilledKeyFilter(
 	}()
 	for _, set := range keys {
 		err = set.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-			return cursor.ForEach(func(key, _ []byte) error {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -2722,7 +2722,7 @@ func (keys dataBranchKeySet) visibleStateKeys(
 	var size int
 	for _, set := range keys {
 		err := set.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-			return cursor.ForEach(func(key, _ []byte) error {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -3070,7 +3070,7 @@ func reconcileDataBranchTombstones(
 	inMemory := dataHashmap.CanProbeInMemory() && tombstoneHashmap.CanProbeInMemory()
 	return tombstoneHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
 		if inMemory {
-			return cursor.ForEach(func(key, _ []byte) error {
+			return cursor.ForEach(ctx, func(key, _ []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -3216,7 +3216,7 @@ func reconcileBranchVersionsInBatches(
 		keyBytes = 0
 		return nil
 	}
-	if err := cursor.ForEachBySpillBucket(func(key, _ []byte) error {
+	if err := cursor.ForEachBySpillBucket(ctx, func(key, _ []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
