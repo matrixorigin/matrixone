@@ -1119,6 +1119,7 @@ skipConnCache:
 		}
 		// We have to set connection ID after cn is returned.
 		cn.connID = c.connID
+		cn.login = c.clientInfo.login
 
 		// Set the salt value of cn server.
 		cn.salt = c.mysqlProto.GetSalt()

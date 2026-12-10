@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -55,7 +56,7 @@ type EntryOperation interface {
 	// push is the operator to push the connection entry into the store.
 	push(store *cacheStore, conn *serverConnAuth, postPush func())
 	// pop is the operator to pop the connection entry from the store.
-	pop(store *cacheStore, postPop func()) *serverConnAuth
+	pop(store *cacheStore, login cacheLoginIdentity, postPop func()) *serverConnAuth
 	// peek is the operator to peek the connection entry in the store.
 	peek(store *cacheStore) *serverConnAuth
 }
@@ -75,16 +76,27 @@ func (o *entryOpFIFO) push(store *cacheStore, conn *serverConnAuth, postPush fun
 }
 
 // pop implements the EntryOperation interface.
-func (o *entryOpFIFO) pop(store *cacheStore, postPop func()) *serverConnAuth {
-	if store == nil || len(store.connections) == 0 {
+func (o *entryOpFIFO) pop(store *cacheStore, login cacheLoginIdentity, postPop func()) *serverConnAuth {
+	if store == nil {
 		return nil
 	}
-	sc := store.connections[0]
-	store.connections = store.connections[1:]
-	if postPop != nil {
-		postPop()
+	// Keep the existing per-tenant limit and FIFO order for compatible logins.
+	for i, sc := range store.connections {
+		if sc.login != login {
+			continue
+		}
+		if i == 0 {
+			store.connections[0] = nil
+			store.connections = store.connections[1:]
+		} else {
+			store.connections = slices.Delete(store.connections, i, i+1)
+		}
+		if postPop != nil {
+			postPop()
+		}
+		return sc
 	}
-	return sc
+	return nil
 }
 
 // peek implements the EntryOperation interface.
@@ -133,15 +145,17 @@ func (a *pwdAuthenticator) Authenticate(salt, authResp []byte) bool {
 type serverConnAuth struct {
 	ServerConn
 	Authenticator
+	login     cacheLoginIdentity
 	closeOnce sync.Once
 }
 
 // newServerConnAuth creates a new server connection entry with authenticator.
 func newServerConnAuth(sc ServerConn, auth Authenticator) *serverConnAuth {
-	return &serverConnAuth{
-		ServerConn:    sc,
-		Authenticator: auth,
+	cached := &serverConnAuth{ServerConn: sc, Authenticator: auth}
+	if cn := sc.GetCNServer(); cn != nil {
+		cached.login = cn.login
 	}
+	return cached
 }
 
 func (s *serverConnAuth) close() error {
@@ -450,7 +464,7 @@ func (c *connCache) PopContext(
 			return nil
 		}
 		store := c.mu.cache[key]
-		sc := connOperator[c.opStrategy].pop(store, nil)
+		sc := connOperator[c.opStrategy].pop(store, client.login, nil)
 		c.mu.Unlock()
 		if sc == nil {
 			return nil

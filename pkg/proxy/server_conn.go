@@ -797,6 +797,7 @@ func nextServerConnID() uint32 {
 // CNServer represents the backend CN server, including salt, tenant, uuid and address.
 // When there is a new client connection, a new CNServer will be created.
 type CNServer struct {
+	login cacheLoginIdentity
 	// connID is the backend CN server's connection ID, which is global unique
 	// and is tracked in connManager.
 	connID uint32
