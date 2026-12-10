@@ -43,7 +43,7 @@ type windowDistinctEntry struct {
 // the current sorted partition. The table owns its keys. Numeric aggregates
 // also link duplicate rows in frame order modulo the ring capacity.
 type slidingDistinct struct {
-	appendKey func(dst, raw []byte) []byte
+	keyCodec keycodec.CanonicalValueCodec
 
 	seed     maphash.Seed
 	table    []windowDistinctEntry
@@ -57,22 +57,6 @@ type slidingDistinct struct {
 	value   *vector.Vector
 }
 
-func bindSlidingDistinctKey(typ types.Type) func(dst, raw []byte) []byte {
-	if typ.Oid == types.T_float32 {
-		codec := keycodec.NewFloat32Codec(typ.Scale)
-		return func(dst, raw []byte) []byte {
-			if len(raw) != types.T_float32.TypeLen() {
-				return append(dst, raw...)
-			}
-			key := codec.CanonicalBytes(types.DecodeFixed[float32](raw))
-			return append(dst, key[:]...)
-		}
-	}
-	return func(dst, raw []byte) []byte {
-		return keycodec.AppendCanonicalValue(dst, typ, raw)
-	}
-}
-
 func (s *slidingDistinct) free(proc *process.Process, a *colexec.AnalyticAllocation) {
 	size := s.keyBytes + colexec.AnalyticSliceBytes(s.scratch) +
 		colexec.AnalyticSliceBytes(s.table) + colexec.AnalyticSliceBytes(s.next) +
@@ -83,9 +67,9 @@ func (s *slidingDistinct) free(proc *process.Process, a *colexec.AnalyticAllocat
 }
 
 func (s *slidingDistinct) resetFrame(proc *process.Process, a *colexec.AnalyticAllocation) {
-	appendKey := s.appendKey
+	keyCodec := s.keyCodec
 	s.free(proc, a)
-	s.appendKey = appendKey
+	s.keyCodec = keyCodec
 	s.seed = maphash.MakeSeed()
 }
 
@@ -141,14 +125,14 @@ func (s *slidingDistinct) changeRow(proc *process.Process, a *colexec.AnalyticAl
 	if vec.IsNull(uint64(row)) {
 		return nil
 	}
-	typ, raw := *vec.GetType(), vec.GetRawBytesAt(row)
-	size := keycodec.CanonicalValueSize(typ, raw)
+	raw := vec.GetRawBytesAt(row)
+	size := s.keyCodec.Size(raw)
 	var err error
 	s.scratch, err = colexec.GrowAnalyticSlice(s.scratch, size, proc, a)
 	if err != nil {
 		return err
 	}
-	key := s.appendKey(s.scratch[:0], raw)
+	key := s.keyCodec.Append(s.scratch[:0], raw)
 	if len(key) != size {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -320,8 +304,8 @@ func (ctr *container) processSlidingDistinctRange(idx int, ap *Window, proc *pro
 	vec := ctr.aggVecs[idx].Vec[0]
 	if ctr.runningDistinct == nil {
 		ctr.runningDistinct = &slidingDistinct{
-			appendKey: bindSlidingDistinctKey(*vec.GetType()),
-			seed:      maphash.MakeSeed(),
+			keyCodec: keycodec.BindCanonicalValue(*vec.GetType()),
+			seed:     maphash.MakeSeed(),
 		}
 	}
 	s := ctr.runningDistinct
