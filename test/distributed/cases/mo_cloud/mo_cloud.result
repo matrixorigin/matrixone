@@ -792,8 +792,18 @@ information_schema  ¦  key_column_usage  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  keywords  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  parameters  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  partitions  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_edge_table_components  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_element_tables  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_element_table_key_columns  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_element_table_labels  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_element_table_properties  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_labels  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_label_properties  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_property_data_types  ¦  v  ¦  accountadmin  𝄀
+information_schema  ¦  pg_property_graph_privileges  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  processlist  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  profiling  ¦  r  ¦  accountadmin  𝄀
+information_schema  ¦  property_graphs  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  referential_constraints  ¦  v  ¦  accountadmin  𝄀
 information_schema  ¦  routines  ¦  r  ¦  accountadmin  𝄀
 information_schema  ¦  schema_privileges  ¦  r  ¦  accountadmin  𝄀
@@ -870,7 +880,17 @@ collation_character_set_applicability  ¦  accountadmin  𝄀
 columns  ¦  accountadmin  𝄀
 key_column_usage  ¦  accountadmin  𝄀
 partitions  ¦  accountadmin  𝄀
+pg_edge_table_components  ¦  accountadmin  𝄀
+pg_element_table_key_columns  ¦  accountadmin  𝄀
+pg_element_table_labels  ¦  accountadmin  𝄀
+pg_element_table_properties  ¦  accountadmin  𝄀
+pg_element_tables  ¦  accountadmin  𝄀
+pg_label_properties  ¦  accountadmin  𝄀
+pg_labels  ¦  accountadmin  𝄀
+pg_property_data_types  ¦  accountadmin  𝄀
+pg_property_graph_privileges  ¦  accountadmin  𝄀
 processlist  ¦  accountadmin  𝄀
+property_graphs  ¦  accountadmin  𝄀
 referential_constraints  ¦  accountadmin  𝄀
 schemata  ¦  accountadmin  𝄀
 statistics  ¦  accountadmin  𝄀
