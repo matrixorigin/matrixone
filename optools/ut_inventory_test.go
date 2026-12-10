@@ -114,7 +114,7 @@ func TestRaceInventoryLPTPartition(t *testing.T) {
 	if err := os.WriteFile(inventory, []byte(strings.Join(names, "\n")), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(profile, []byte("example/pkg\tTestA\t100\nexample/pkg\tTestB\t90\nexample/pkg\tTestC\t80\nexample/pkg\tTestD\t70\nexample/pkg\tTestE\t20\nexample/pkg\tTestF\t10\nexample/pkg\tTestG\t10\n"), 0600); err != nil {
+	if err := os.WriteFile(profile, []byte("example/pkg\tTestA\t100\nexample/pkg\tTestB\t90\nexample/pkg\tTestC\t80\nexample/pkg\tTestD\t70\nexample/pkg\tTestE\t20\nexample/pkg\tTestF\t10\nexample/pkg\tTestG\t10"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := exec.Command("bash", "-c", `set -u; source ./ut_tools.bash
@@ -277,8 +277,11 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 	}{
 		{"sql-four", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
 		{"sql-invalid-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-invalid-nonl-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
 		{"sql-overflow-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
 		{"sql-duplicate-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-fifo-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-awkfail-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
 		{"issues-lpt", "github.com/matrixorigin/matrixone/pkg/tests/issues", "8", "4", "cost-lpt", "0 1 2 3 4 5 6 7"},
 		{"sql-two-workers", sqlPackage, "4", "2", "roundrobin", "0 1 2 3"},
 		{"sql-serial", sqlPackage, "4", "1", "contiguous", "0 1 2 3"},
@@ -296,8 +299,11 @@ if [[ "$USE_LPT" == 1 ]]; then
  : > "$CASE_DIR/lpt-profile"
  case "$PROFILE_MODE" in
   invalid) printf '%s\t%s\t%s\n' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
+  invalid-nonl) printf '%s\t%s\t%s' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
   overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
   duplicate) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 1 "$PACKAGE" TestA 2 > "$CASE_DIR/lpt-profile" ;;
+  fifo) rm "$CASE_DIR/lpt-profile"; mkfifo "$CASE_DIR/lpt-profile" ;;
+  awkfail) function awk() { return 2; } ;;
  esac
  export UT_RACE_COST_PROFILE="$CASE_DIR/lpt-profile"
 fi
@@ -346,7 +352,7 @@ esac
 				useLPT = "1"
 			}
 			profileMode := "valid"
-			for _, mode := range []string{"invalid", "overflow", "duplicate"} {
+			for _, mode := range []string{"invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
 				if strings.Contains(tc.name, "-"+mode+"-lpt") {
 					profileMode = mode
 				}

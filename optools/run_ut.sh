@@ -2927,7 +2927,7 @@ function run_race_test_batches_impl(){
             partition_layout=cost-roundrobin
         fi
         fallback_layout=${partition_layout}
-        if [[ -n "${UT_RACE_COST_PROFILE:-}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
+        if [[ -n "${UT_RACE_COST_PROFILE:-}" && -f "${UT_RACE_COST_PROFILE}" && -r "${UT_RACE_COST_PROFILE}" ]]; then
             case "${package}" in
                 github.com/matrixorigin/matrixone/pkg/tests/issues|\
                 github.com/matrixorigin/matrixone/pkg/embed|\

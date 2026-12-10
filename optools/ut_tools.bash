@@ -125,7 +125,7 @@ function partition_race_test_inventory() {
     local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
     local package=${5:-} profile=${6:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
-    local cost found profile_package profile_root profile_cost extra
+    local cost
     local isolated=0
     local -a names=() ranked_names=() costs=() ranked_costs=() group_costs=() group_unknown=()
 
@@ -183,32 +183,37 @@ function partition_race_test_inventory() {
     fi
 
     if [[ "${layout}" == cost-lpt ]]; then
-        # Profile costs are positive integer milliseconds. A zero marks an
-        # unprofiled root, which remains after measured roots in binary order.
-        [[ -n "${package}" && -r "${profile}" ]] || return 2
-        for name in "${names[@]}"; do
-            cost=0
-            found=0
-            while IFS=$'\t' read -r profile_package profile_root profile_cost extra; do
-                case "${profile_package}" in ''|'#'*) continue ;; esac
-                [[ "${profile_package}" == "${package}" && "${profile_root}" == "${name}" ]] || continue
-                [[ "${profile_cost}" =~ ^[1-9][0-9]*$ && ${#profile_cost} -le 10 && -z "${extra}" ]] || return 2
-                (( found == 0 )) || return 2
-                cost=${profile_cost}
-                found=1
-            done < "${profile}"
-            costs+=("${cost}")
-        done
+        # Profile costs are positive milliseconds. An unprofiled root has
+        # cost zero and stays after measured roots in binary order. Read the
+        # profile once so a growing test inventory does not make this quadratic.
+        [[ -n "${package}" && -f "${profile}" && -r "${profile}" ]] || return 2
+        local ranked_rows
+        ranked_rows=$(
+            set -o pipefail
+            printf '%s\n' "${names[@]}" | LC_ALL=C awk -F '\t' -v package="${package}" '
+                FILENAME == "-" { roots[++count] = $0; wanted[$0] = 1; next }
+                $1 == package && ($2 in wanted) {
+                    if (NF != 3 || $3 !~ /^[1-9][0-9]*$/ || length($3) > 10 || ($2 in recorded)) {
+                        failed = 1
+                        exit 2
+                    }
+                    recorded[$2] = $3
+                }
+                END {
+                    if (failed) exit 2
+                    for (i = 1; i <= count; i++) {
+                        name = roots[i]
+                        printf "%s\t%d\t%s\n", (name in recorded) ? recorded[name] : "0", i-1, name
+                    }
+                }
+            ' - "${profile}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
+        ) || return 2
         ranked_names=()
         ranked_costs=()
         while IFS=$'\t' read -r cost index name; do
             ranked_names+=("${name}")
             ranked_costs+=("${cost}")
-        done < <(
-            for (( index=0; index<${#names[@]}; index++ )); do
-                printf '%s\t%s\t%s\n' "${costs[index]}" "${index}" "${names[index]}"
-            done | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2n
-        )
+        done <<< "${ranked_rows}"
         (( ${#ranked_names[@]} == ${#names[@]} )) || return 2
         names=("${ranked_names[@]}")
         costs=("${ranked_costs[@]}")
