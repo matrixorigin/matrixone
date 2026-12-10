@@ -404,9 +404,11 @@ func TestParallelJSONLineReadErrorAtFullParserBlock(t *testing.T) {
 		t.Run(fmt.Sprint(identityFailure), func(t *testing.T) {
 			fs := newTestJSONLineFS(t, input)
 			want := errors.New("read returned data and error at the block boundary")
+			wantOffset := blockSize
 			chunk := blockSize / 2
 			if identityFailure {
 				want = fileservice.ErrObjectChanged
+				wantOffset = 0
 				chunk = blockSize
 			}
 			fs.open = func(_ context.Context, offset int64, b *testJSONLineBody) {
@@ -429,6 +431,7 @@ func TestParallelJSONLineReadErrorAtFullParserBlock(t *testing.T) {
 				require.NotEmpty(t, rows)
 			}
 			require.ErrorIs(t, err, want)
+			require.EqualError(t, err, fmt.Sprintf("read JSONLINE range at byte %d: %v", wantOffset, want))
 		})
 	}
 }

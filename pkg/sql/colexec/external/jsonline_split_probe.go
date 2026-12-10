@@ -16,14 +16,14 @@ package external
 
 import (
 	"context"
-	"errors"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
-var errJSONLineProbeBudget = errors.New("JSONLINE split probe budget exhausted")
+var errJSONLineProbeBudget = moerr.NewInternalErrorNoCtx("JSONLINE split probe budget exhausted")
 
 // probeJSONLineBoundary preserves the physical terminator scanner's state across
 // requests. A budget stop and a genuine EOF both keep the remaining tail intact.

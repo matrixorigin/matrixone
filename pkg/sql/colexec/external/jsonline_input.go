@@ -372,7 +372,20 @@ func jsonLineRangeError(offset int64, err error) error {
 		annotated.SetDetail(position)
 		return &annotated
 	}
-	return fmt.Errorf("read JSONLINE range at byte %d: %w", offset, err)
+	return &jsonLineRangeReadError{offset: offset, cause: err}
+}
+
+type jsonLineRangeReadError struct {
+	offset int64
+	cause  error
+}
+
+func (e *jsonLineRangeReadError) Error() string {
+	return fmt.Sprintf("read JSONLINE range at byte %d: %v", e.offset, e.cause)
+}
+
+func (e *jsonLineRangeReadError) Unwrap() error {
+	return e.cause
 }
 
 func (in *jsonLineInput) Read(dst []byte) (int, error) {
