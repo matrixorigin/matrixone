@@ -1,0 +1,59 @@
+name: Isolated CS Race night capacity snapshot
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/cs-race-night-readonly.yaml]
+permissions:
+  contents: read
+jobs:
+  capacity:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.run_attempt == 1 && github.event.before == '5ba742ba8fbf1a1550e21ec45d6281efadce0496'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 6
+    env:
+      CONFIG_JED: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_JED }}
+      CONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+      CONFIG_MNL2: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MNL2 }}
+      CONFIG_RUH: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_RUH }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 4feeceacbab020a671c1a3f3e528d397c54325d9
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: GET-only four-site snapshot and local-only placement estimate
+        timeout-minutes: 5
+        run: |
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json
+          import os
+          import tempfile
+          import time
+          from pathlib import Path
+          from race_pr_capacity import SITES, snapshot
+          from race_admission import Admission
+
+          configs = {site: os.environ['CONFIG_' + site.upper()] for site in SITES}
+          if any(not value for value in configs.values()):
+              raise SystemExit('missing read-only capacity credentials')
+          live = snapshot(configs)
+          print('RACE_NIGHT_SNAPSHOT ' + json.dumps(live, sort_keys=True), flush=True)
+          with tempfile.TemporaryDirectory() as directory:
+              planner = Admission(str(Path(directory) / 'local-only.sqlite'))
+              plans = []
+              for pr in range(3):
+                  one = []
+                  for kind in ('coverage', 'coverage', 'race'):
+                      result = planner.acquire(kind, live, now=time.time(), coverage_reserve=2)
+                      one.append({k: result.get(k) for k in ('action', 'kind', 'pool', 'reason')})
+                      if result['action'] != 'dispatch':
+                          print('RACE_NIGHT_PLAN ' + json.dumps({'pr': pr + 1, 'steps': one}), flush=True)
+                          raise SystemExit(0)
+                      one[-1]['kind'] = kind
+                  plans.append(one)
+                  print('RACE_NIGHT_PLAN ' + json.dumps({'pr': pr + 1, 'steps': one}), flush=True)
+          PY
