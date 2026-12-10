@@ -160,7 +160,8 @@ type BlockWriter struct {
 	fuseBuilder    xorfilter.BinaryFuseBuilder // reusable builder for BinaryFuse8 filters
 	bfMarshalBuf   bytes.Buffer                // reused across WriteBatch calls for bloom filter serialization
 
-	isTombstone bool
+	isTombstone      bool
+	freshObjectWrite bool
 }
 
 func NewBlockWriter(fs fileservice.FileService, name string) (*BlockWriter, error) {
@@ -345,7 +346,17 @@ func (w *BlockWriter) WriteSubBatch(batch *batch.Batch, dataType objectio.DataMe
 	return w.writer.WriteSubBlock(batch, dataType)
 }
 
+// MarkFreshObjectWrite permits confirmation of the first write to this newly
+// allocated name. The owner must allocate a new name on task retry or restart.
+func (w *BlockWriter) MarkFreshObjectWrite() {
+	w.freshObjectWrite = true
+}
+
 func (w *BlockWriter) Sync(ctx context.Context) ([]objectio.BlockObject, objectio.Extent, error) {
+	if w.freshObjectWrite {
+		ctx = fileservice.WithFreshObjectWrite(ctx, w.nameStr)
+		w.freshObjectWrite = false
+	}
 	if w.objMetaBuilder != nil {
 		if w.isSetPK {
 			w.objMetaBuilder.SetPKNdv(w.pk, w.objMetaBuilder.GetTotalRow())

@@ -813,12 +813,16 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 		name             string
 		confirmed        bool
 		preflightFailure bool
+		cancelPreflight  bool
 	}{
 		{name: "confirmed", confirmed: true},
 		{name: "missing proof triggers EOF guard"},
-		{name: "unconfirmed preflight triggers EOF guard", preflightFailure: true},
+		{name: "preflight failure aborts before upload", preflightFailure: true},
+		{name: "cancelled preflight preserves cancellation", preflightFailure: true, cancelPreflight: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(aliyunEOFContext(t))
+			defer cancel()
 			var object aliyunEOFObject
 			steps := []aliyunEOFStep{
 				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
@@ -826,6 +830,9 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 				}},
 				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
 					if tc.preflightFailure {
+						if tc.cancelPreflight {
+							cancel()
+						}
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
@@ -858,9 +865,9 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 			}, steps...)
 
 			// Dynamic S3 services may have no configured name. Pass the full
-			// inline path so both EOF panic stages exercise its parsed file name.
+			// inline path so both EOF stages exercise its parsed file name.
 			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
-			ctx := WithFreshObjectWrite(aliyunEOFContext(t), "object")
+			ctx = WithFreshObjectWrite(ctx, "object")
 			write := func() error {
 				return fs.Write(ctx, IOVector{
 					FilePath: inlinePath,
@@ -869,6 +876,13 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 			}
 			if tc.confirmed {
 				require.NoError(t, write())
+			} else if tc.cancelPreflight {
+				require.ErrorIs(t, write(), context.Canceled)
+			} else if tc.preflightFailure {
+				err := write()
+				require.ErrorContains(t, err, "existence check for object returned EOF before PUT")
+				require.NotErrorIs(t, err, io.EOF)
+				require.NotContains(t, err.Error(), "canary")
 			} else {
 				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
 			}
