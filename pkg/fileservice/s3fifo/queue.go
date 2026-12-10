@@ -54,6 +54,7 @@ func (q *fifo[K, V]) live(s slot[K, V]) bool {
 // push appends e as the newest member, at order.
 func (q *fifo[K, V]) push(e *entry[K, V], order uint64) {
 	e.queue, e.order = q.id, order
+	e.victimChecks = 0
 	q.buf = append(q.buf, slot[K, V]{e: e, order: order})
 	q.resize(e.size)
 	if len(q.buf)-q.first-q.dead == 1 {
