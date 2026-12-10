@@ -143,6 +143,8 @@ from o join chosen on true where o.k=2 and chosen.v is null;
 -- The selected overflow is still an error.
 select (select sum(n) from overflow_i where overflow_i.k<o.k)
 from o join a on true where o.k=3 and a.k=3;
+select if(o.k=3, (select sum(n) from overflow_i where overflow_i.k<o.k), 0)
+from o join a on true where o.k=3 and a.k=3;
 -- An unproved demand or a LIMIT boundary cannot speculatively run a fallible aggregate.
 select if(o.k+1=4, 0, (select sum(n) from overflow_i where overflow_i.k<o.k))
 from o join a on true where o.k=3 and a.k=3;

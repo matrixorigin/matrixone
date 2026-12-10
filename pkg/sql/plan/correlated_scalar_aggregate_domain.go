@@ -92,7 +92,6 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	if !builder.correlatedSetValueDomainSafe(outerID, columns) {
 		return 0, nil, false, nil
 	}
-	var outerFilters []*plan.Expr
 	innerTotal := builder.correlatedScalarAggregateInputTotal(innerID)
 	joinPredicatesTotal := correlatedScalarDomainPredicatesTotal(joinPreds)
 	total := innerTotal && joinPredicatesTotal && aggregatesTotal
@@ -101,7 +100,9 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAggDomain(
 	if !canEvaluateAllRows && !total {
 		return 0, nil, false, nil
 	}
-	for _, filter := range splitPlanConjunctions(outerCtx.whereFilters) {
+	outerConditions := splitPlanConjunctions(outerCtx.whereFilters)
+	outerFilters := make([]*plan.Expr, 0, len(outerConditions))
+	for _, filter := range outerConditions {
 		// The predicate containing this scalar subquery cannot be copied into
 		// the independent domain plan. Keep safe outer-only conjuncts so they
 		// still reduce the domain before aggregation.
