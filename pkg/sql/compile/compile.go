@@ -1278,7 +1278,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		if err != nil {
 			return nil, err
 		}
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, c.compileProjection(node, ss))
 		return ss, nil
 	case plan.Node_EXTERNAL_SCAN:
@@ -1292,7 +1292,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		if err != nil {
 			return nil, err
 		}
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(nodeCopy, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(nodeCopy, ss)
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(nodeCopy, ss)))
 		return ss, nil
 	case plan.Node_TABLE_SCAN:
@@ -1317,7 +1317,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		if err != nil {
 			return nil, err
 		}
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
@@ -1330,7 +1330,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		distinctRequiresSingleStage := plan2.RequiresSingleStageDistinctAgg(node)
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		if c.canCompileShuffleGroup(node) {
 			ss = c.compileShuffleGroup(node, ss, nodes)
 		} else {
@@ -1345,7 +1345,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, c.compileSample(node, ss))))
 		return ss, nil
 	case plan.Node_WINDOW:
@@ -1355,7 +1355,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, c.compileWin(node, ss))))
 		return ss, nil
 	case plan.Node_TIME_WINDOW:
@@ -1365,7 +1365,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileTimeWin(node, c.compileSort(node, ss))))
 		return ss, nil
 	case plan.Node_FILL:
@@ -1375,7 +1375,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileFill(node, ss)))
 		return ss, nil
 	case plan.Node_JOIN:
@@ -1390,9 +1390,9 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
-		if nodeHasUserLevelLockFunction(node) {
-			left = c.ensureUserLevelLockSideEffectsOnCoordinator(node, left)
-			right = c.ensureUserLevelLockSideEffectsOnCoordinator(node, right)
+		if nodeHasCoordinatorOnlyFunction(node) {
+			left = c.ensureCoordinatorOnlyFunctions(node, left)
+			right = c.ensureCoordinatorOnlyFunctions(node, right)
 		}
 		ss = c.compileSort(node, c.compileJoin(node, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
 		return ss, nil
@@ -1403,7 +1403,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
 		return ss, nil
 	case plan.Node_PARTITION:
@@ -1413,7 +1413,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartition(node, ss)))
 		return ss, nil
 	case plan.Node_UNION:
@@ -1429,7 +1429,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
 		ss = c.compileUnion(node, left, right)
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
 	case plan.Node_MINUS, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
@@ -1445,7 +1445,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
 		ss = c.compileMinusAndIntersect(node, left, right, node.NodeType)
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
 	case plan.Node_UNION_ALL:
@@ -1461,7 +1461,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
 		ss = c.compileUnionAll(node, left, right)
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
 	case plan.Node_DELETE:
@@ -1504,9 +1504,9 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
-		if nodeHasUserLevelLockFunction(node) {
-			left = c.ensureUserLevelLockSideEffectsOnCoordinator(node, left)
-			right = c.ensureUserLevelLockSideEffectsOnCoordinator(node, right)
+		if nodeHasCoordinatorOnlyFunction(node) {
+			left = c.ensureCoordinatorOnlyFunctions(node, left)
+			right = c.ensureCoordinatorOnlyFunctions(node, right)
 		}
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
 		return c.compileFuzzyFilter(node, nodes, left, right)
@@ -1572,7 +1572,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss, err = c.compileLock(node, ss)
 		if err != nil {
 			return nil, err
@@ -1596,7 +1596,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		if err != nil {
 			return nil, err
 		}
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		return ss, nil
 	case plan.Node_SINK_SCAN:
@@ -1605,7 +1605,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		if err != nil {
 			return nil, err
 		}
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileProjection(node, ss)
 		return ss, nil
 	case plan.Node_RECURSIVE_SCAN:
@@ -1634,7 +1634,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
-		left = c.ensureUserLevelLockSideEffectsOnCoordinator(node, left)
+		left = c.ensureCoordinatorOnlyFunctions(node, left)
 		ss = c.compileSort(node, c.compileApply(node, nodes[node.Children[1]], left))
 		return ss, nil
 	case plan.Node_POSTDML:
@@ -1644,7 +1644,7 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compilePostDml(node, ss)
 		return ss, nil
 
@@ -4072,15 +4072,15 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 }
 
 func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Scope) []*Scope {
-	ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
-	hasUserLevelLockFilter := hasUserLevelLockFunction(node.FilterList)
+	hasCoordinatorOnlyFilter := hasCoordinatorOnlyFunction(node.FilterList)
 
 	// Embed ordinary static filters directly into TableScan.
 	// handleRuntimeFilters will set TableScan.RuntimeFilterExprs at execution time (before Prepare).
 	// This keeps TableScan as RootOp so compileProjection can push ProjectList into it.
 	embeddedStaticFilters := false
-	if len(node.FilterList) > 0 && !hasUserLevelLockFilter {
+	if len(node.FilterList) > 0 && !hasCoordinatorOnlyFilter {
 		embeddedStaticFilters = true
 		for i := range ss {
 			if _, ok := ss[i].RootOp.(*table_scan.TableScan); !ok {
@@ -4094,8 +4094,8 @@ func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Sc
 			}
 		}
 	}
-	if hasUserLevelLockFilter ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterProbeList) ||
+	if hasCoordinatorOnlyFilter ||
+		runtimeFilterSpecsHaveCoordinatorOnlyFunction(node.RuntimeFilterProbeList) ||
 		(len(node.FilterList) > 0 && !embeddedStaticFilters) {
 		ss = c.compileRestrict(node, ss)
 	}
@@ -4106,8 +4106,8 @@ func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 	if len(node.FilterList) == 0 && len(node.RuntimeFilterProbeList) == 0 {
 		return ss
 	}
-	if hasUserLevelLockFunction(node.FilterList) || runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterProbeList) {
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+	if hasCoordinatorOnlyFunction(node.FilterList) || runtimeFilterSpecsHaveCoordinatorOnlyFunction(node.RuntimeFilterProbeList) {
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 	}
 	currentFirstFlag := c.anal.isFirst
 	var op *filter.Filter
@@ -4125,8 +4125,8 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 		return ss
 	}
 
-	if hasUserLevelLockFunction(node.ProjectList) {
-		ss = c.ensureUserLevelLockSideEffectsOnCoordinator(node, ss)
+	if hasCoordinatorOnlyFunction(node.ProjectList) {
+		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 	}
 
 	for i := range ss {
@@ -4188,62 +4188,62 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 	return ss
 }
 
-func (c *Compile) ensureUserLevelLockSideEffectsOnCoordinator(node *plan.Node, ss []*Scope) []*Scope {
-	if !nodeHasUserLevelLockFunction(node) || c.userLevelLockSideEffectsRunOnCoordinator(ss) {
+func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
+	if !nodeHasCoordinatorOnlyFunction(node) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
 }
 
-func (c *Compile) userLevelLockSideEffectsRunOnCoordinator(ss []*Scope) bool {
+func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
 	if len(ss) != 1 {
 		return false
 	}
 	return ss[0].NodeInfo.Mcpu == 1 && sameExecutionAddr(ss[0].NodeInfo.Addr, c.addr)
 }
 
-func nodeHasUserLevelLockFunction(node *plan.Node) bool {
+func nodeHasCoordinatorOnlyFunction(node *plan.Node) bool {
 	if node == nil {
 		return false
 	}
-	if hasUserLevelLockFunction(node.ProjectList) ||
-		hasUserLevelLockFunction(node.OnList) ||
-		hasUserLevelLockFunction(node.FilterList) ||
-		hasUserLevelLockFunction(node.GroupBy) ||
-		hasUserLevelLockFunction(node.AggList) ||
-		hasUserLevelLockFunction(node.WinSpecList) ||
-		orderBySpecsHaveUserLevelLockFunction(node.OrderBy) ||
-		exprHasUserLevelLockFunction(node.Limit) ||
-		exprHasUserLevelLockFunction(node.Offset) ||
-		hasUserLevelLockFunction(node.TblFuncExprList) ||
-		hasUserLevelLockFunction(node.BlockFilterList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterProbeList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterBuildList) ||
-		exprHasUserLevelLockFunction(node.Interval) ||
-		exprHasUserLevelLockFunction(node.Sliding) ||
-		exprHasUserLevelLockFunction(node.Timestamp) ||
-		exprHasUserLevelLockFunction(node.WEnd) ||
-		hasUserLevelLockFunction(node.FillVal) ||
-		hasUserLevelLockFunction(node.OnUpdateExprs) {
+	if hasCoordinatorOnlyFunction(node.ProjectList) ||
+		hasCoordinatorOnlyFunction(node.OnList) ||
+		hasCoordinatorOnlyFunction(node.FilterList) ||
+		hasCoordinatorOnlyFunction(node.GroupBy) ||
+		hasCoordinatorOnlyFunction(node.AggList) ||
+		hasCoordinatorOnlyFunction(node.WinSpecList) ||
+		orderBySpecsHaveCoordinatorOnlyFunction(node.OrderBy) ||
+		exprHasCoordinatorOnlyFunction(node.Limit) ||
+		exprHasCoordinatorOnlyFunction(node.Offset) ||
+		hasCoordinatorOnlyFunction(node.TblFuncExprList) ||
+		hasCoordinatorOnlyFunction(node.BlockFilterList) ||
+		runtimeFilterSpecsHaveCoordinatorOnlyFunction(node.RuntimeFilterProbeList) ||
+		runtimeFilterSpecsHaveCoordinatorOnlyFunction(node.RuntimeFilterBuildList) ||
+		exprHasCoordinatorOnlyFunction(node.Interval) ||
+		exprHasCoordinatorOnlyFunction(node.Sliding) ||
+		exprHasCoordinatorOnlyFunction(node.Timestamp) ||
+		exprHasCoordinatorOnlyFunction(node.WEnd) ||
+		hasCoordinatorOnlyFunction(node.FillVal) ||
+		hasCoordinatorOnlyFunction(node.OnUpdateExprs) {
 		return true
 	}
 	if node.IndexReaderParam != nil {
-		return orderBySpecsHaveUserLevelLockFunction(node.IndexReaderParam.OrderBy) ||
-			exprHasUserLevelLockFunction(node.IndexReaderParam.Limit)
+		return orderBySpecsHaveCoordinatorOnlyFunction(node.IndexReaderParam.OrderBy) ||
+			exprHasCoordinatorOnlyFunction(node.IndexReaderParam.Limit)
 	}
 	return false
 }
 
-func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
+func hasCoordinatorOnlyFunction(exprs []*plan.Expr) bool {
 	for _, expr := range exprs {
-		if exprHasUserLevelLockFunction(expr) {
+		if exprHasCoordinatorOnlyFunction(expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
+func exprHasCoordinatorOnlyFunction(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
@@ -4254,55 +4254,57 @@ func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if function.IsUserLevelLockFunctionID(fid) {
+			if fid == function.MO_LOGTAIL_APPLIED_TIME || function.IsUserLevelLockFunctionID(fid) {
 				return true
 			}
 		}
-		return hasUserLevelLockFunction(e.F.Args)
+		return hasCoordinatorOnlyFunction(e.F.Args)
 	case *plan.Expr_List:
 		if e.List == nil {
 			return false
 		}
-		return hasUserLevelLockFunction(e.List.List)
+		return hasCoordinatorOnlyFunction(e.List.List)
 	case *plan.Expr_W:
-		return windowSpecHasUserLevelLockFunction(e.W)
+		return windowSpecHasCoordinatorOnlyFunction(e.W)
+	case *plan.Expr_Sub:
+		return e.Sub != nil && exprHasCoordinatorOnlyFunction(e.Sub.Child)
 	}
 	return false
 }
 
-func windowSpecHasUserLevelLockFunction(spec *plan.WindowSpec) bool {
+func windowSpecHasCoordinatorOnlyFunction(spec *plan.WindowSpec) bool {
 	if spec == nil {
 		return false
 	}
-	if exprHasUserLevelLockFunction(spec.WindowFunc) ||
-		hasUserLevelLockFunction(spec.PartitionBy) ||
-		orderBySpecsHaveUserLevelLockFunction(spec.OrderBy) {
+	if exprHasCoordinatorOnlyFunction(spec.WindowFunc) ||
+		hasCoordinatorOnlyFunction(spec.PartitionBy) ||
+		orderBySpecsHaveCoordinatorOnlyFunction(spec.OrderBy) {
 		return true
 	}
 	frame := spec.Frame
 	return frame != nil &&
-		(frameBoundHasUserLevelLockFunction(frame.Start) ||
-			frameBoundHasUserLevelLockFunction(frame.End))
+		(frameBoundHasCoordinatorOnlyFunction(frame.Start) ||
+			frameBoundHasCoordinatorOnlyFunction(frame.End))
 }
 
-func frameBoundHasUserLevelLockFunction(bound *plan.FrameBound) bool {
-	return bound != nil && exprHasUserLevelLockFunction(bound.Val)
+func frameBoundHasCoordinatorOnlyFunction(bound *plan.FrameBound) bool {
+	return bound != nil && exprHasCoordinatorOnlyFunction(bound.Val)
 }
 
-func orderBySpecsHaveUserLevelLockFunction(specs []*plan.OrderBySpec) bool {
+func orderBySpecsHaveCoordinatorOnlyFunction(specs []*plan.OrderBySpec) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasUserLevelLockFunction(spec.Expr) {
+		if spec != nil && exprHasCoordinatorOnlyFunction(spec.Expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func runtimeFilterSpecsHaveUserLevelLockFunction(specs []*plan.RuntimeFilterSpec) bool {
+func runtimeFilterSpecsHaveCoordinatorOnlyFunction(specs []*plan.RuntimeFilterSpec) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasUserLevelLockFunction(spec.Expr) ||
-				exprHasUserLevelLockFunction(spec.BuildExpr)) {
+			(exprHasCoordinatorOnlyFunction(spec.Expr) ||
+				exprHasCoordinatorOnlyFunction(spec.BuildExpr)) {
 			return true
 		}
 	}
