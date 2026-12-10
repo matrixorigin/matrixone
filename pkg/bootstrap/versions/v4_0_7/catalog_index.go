@@ -28,11 +28,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
-// IndexConflict reports a catalog object that cannot be safely reconciled by
-// automatically creating an index with the expected name.
-type IndexConflict struct{ Message string }
+// CatalogConflict requires operator repair before the upgrade can proceed.
+type CatalogConflict struct{ Message string }
 
-func (e *IndexConflict) Error() string { return e.Message }
+func (e *CatalogConflict) Error() string { return e.Message }
+
+type IndexConflict = CatalogConflict
 
 // checkCatalogIndex validates the relation definition, then verifies that the
 // catalog points at a single existing physical index table. mo_task indexes do

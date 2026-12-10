@@ -212,6 +212,7 @@ var (
     		owner int unsigned,
     		creator int unsigned,
     		comment text,
+			extra json null,
 			primary key (account_id, pub_name),
 			key idx_mo_pubs_database_id (database_id)
 	)`

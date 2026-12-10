@@ -54,11 +54,13 @@ const (
 	// account
 	getAccountIdNamesSql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1"
 	// pub
-	insertIntoMoPubsFormat         = `insert into mo_catalog.mo_pubs (account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, owner, creator, comment) values (%d, '%s', '%s', '%s', %d, %t, '%s', '%s', now(), %d, %d, '%s');`
+	insertIntoMoPubsFormat         = `insert into mo_catalog.mo_pubs (account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, owner, creator, comment%s) values (%d, '%s', '%s', '%s', %d, %t, '%s', '%s', now(), %d, %d, '%s'%s);`
 	getAllPubInfoSql               = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs"
 	getPubInfoSqlOld               = "select account_id, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where account_id = %d"
-	getPubInfoSql                  = "select account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where account_id = %d"
-	updatePubInfoFormat            = `update mo_catalog.mo_pubs set account_list = '%s', comment = '%s', database_name = '%s', database_id = %d, update_time = now(), table_list = '%s' where account_id = %d and pub_name = '%s';`
+	pubInfoColumns                 = "account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment"
+	getPubInfoSql                  = "select " + pubInfoColumns + " from mo_catalog.mo_pubs where account_id = %d"
+	getPubInfoWithExtraSQL         = "select " + pubInfoColumns + ", cast(extra as varchar) from mo_catalog.mo_pubs where account_id = %d"
+	updatePubInfoFormat            = `update mo_catalog.mo_pubs set account_list = '%s', comment = '%s'%s, update_time = now(), table_list = '%s' where account_id = %d and pub_name = '%s';`
 	updatePubInfoAccountListFormat = `update mo_catalog.mo_pubs set account_list = '%s' where account_id = %d and pub_name = '%s';`
 	dropPubFormat                  = `delete from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s';`
 	getDbPubCountFormat            = `select count(1) from mo_catalog.mo_pubs where account_id = %d and database_name = '%s';`
@@ -255,13 +257,13 @@ func publicationCreateValidatesTableScope(cp *tree.CreatePublication) bool {
 
 // createPublication creates a publication, bh should be in a transaction
 func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, sessionLowerCaseTableNames int64) (err error) {
-	return createPublicationWithTableSelection(ctx, bh, cp, len(cp.Table) == 0, sessionLowerCaseTableNames)
+	return createPublicationWithTableSelection(ctx, bh, cp, len(cp.Table) == 0, sessionLowerCaseTableNames, "", nil)
 }
 
 // Public CREATE retains the omitted-TABLE-means-ALL contract. Restore also
 // admits an explicit empty selection left by DROP TABLE, without widening it
 // to ALL or bypassing the usual database/account checks and subscriber updates.
-func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64) (err error) {
+func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec, cp *tree.CreatePublication, allTables bool, sessionLowerCaseTableNames int64, rawExtra string, replaySource *publicationReplaySource) (err error) {
 	var (
 		sql             string
 		dbId            uint64
@@ -344,7 +346,25 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 				}
 			}
 		}
-		if ctx, dbId, _, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs); err != nil {
+		if replaySource == nil {
+			ctx, dbId, _, err = resolvePublicationDatabaseByName(ctx, bh, dbName, targetAccountIDs)
+		} else {
+			owner := replaySource.accountID
+			if accountId != owner && accountId != sysAccountID && (cp.AccountsSet.All || !publicationSourceOwnerAuthorized(accountId, owner, targetAccountIDs)) {
+				return publicationForeignSourceUnauthorizedError(ctx, accountId, owner, dbName)
+			}
+			release, acquireErr := acquirePublicationCatalog(ctx, bh, owner)
+			if acquireErr != nil {
+				return acquireErr
+			}
+			defer release()
+			ctx = defines.AttachAccountId(ctx, owner)
+			dbId, _, err = getDbIdAndType(ctx, bh, dbName)
+			if err == nil && replaySource.unchangedDatabaseID != 0 && dbId != replaySource.unchangedDatabaseID {
+				return moerr.NewInternalErrorf(ctx, "foreign source database '%s' has been replaced", dbName)
+			}
+		}
+		if err != nil {
 			return
 		}
 		if dbType, err = lockPublicationDatabase(ctx, bh, dbName, dbId); err != nil {
@@ -387,8 +407,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
-	sql, err = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, allTables, tablesStr, accountNamesStr, comment, true)
-	if err != nil {
+	if err = inputNameIsInvalid(ctx, pubName, dbName); err != nil {
 		return
 	}
 
@@ -409,6 +428,21 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		}
 	}
 
+	withExtra, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "extra")
+	if err != nil {
+		return err
+	}
+	var extraLiteral string
+	if withExtra {
+		source, err := publicationSourceForWrite(ctx, dbName)
+		if err != nil {
+			return err
+		}
+		if extraLiteral, err = publicationExtraLiteral(ctx, source, rawExtra); err != nil {
+			return err
+		}
+	}
+	sql = getSqlForInsertIntoMoPubs(ctx, accountId, accountName, pubName, dbName, dbId, allTables, tablesStr, accountNamesStr, comment, extraLiteral)
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		if cp.IfNotExists && moerr.IsMoErrCode(err, moerr.ErrDuplicateEntry) {
 			return nil
@@ -612,7 +646,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 
 		if ap.DbName == "" {
 			var databaseAccountID uint32
-			if databaseAccountID, _, err = getDbAccountIdAndTypeById(ctx, bh, dbName, pub.DbId, pub.PubAccountId, pub.SubAccountsStr); err != nil {
+			if databaseAccountID, _, err = getDbAccountIdAndTypeById(ctx, bh, dbName, pub.DbId, pub.PubAccountId, pub.SubAccountsStr, pub.SourceAccountID); err != nil {
 				return err
 			}
 			// The inherited source database keeps its physical owner; the
@@ -706,9 +740,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		}
 	}
 
-	if sql, err = getSqlForUpdatePubInfo(ctx, string(ap.Name), accountNamesStr, comment, dbName, dbId, tablesStr, false); err != nil {
-		return
+	sourceAssignment, err := publicationSourceAssignment(databaseCtx, bh, pub, dbName, dbId)
+	if err != nil {
+		return err
 	}
+	sql = fmt.Sprintf(updatePubInfoFormat, sanitizeSQLInput(accountNamesStr), sanitizeSQLInput(comment), sourceAssignment, sanitizeSQLInput(tablesStr), accountId, sanitizeSQLInput(pubName))
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
 		return
 	}
@@ -1263,6 +1299,36 @@ func extractPubInfosFromExecResultOld(ctx context.Context, erArray []ExecResult)
 }
 
 func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (pubInfos []*pubsub.PubInfo, err error) {
+	return extractPublicationRows(ctx, erArray, false)
+}
+
+func publicationSourceHint(ctx context.Context, row ExecResult, i, col uint64) (*uint32, error) {
+	source, _, err := readPublicationExtra(ctx, row, i, col)
+	return source, err
+}
+
+func readPublicationExtra(ctx context.Context, row ExecResult, i, col uint64) (*uint32, string, error) {
+	absent, err := row.ColumnIsNull(ctx, i, col)
+	if err != nil || absent {
+		return nil, "", err
+	}
+	value, err := row.GetString(ctx, i, col)
+	if err != nil {
+		return nil, "", err
+	}
+	var extra *struct {
+		SourceAccountID *uint32 `json:"source_account_id"`
+	}
+	if err := json.Unmarshal([]byte(value), &extra); err != nil {
+		return nil, "", moerr.NewInternalErrorf(ctx, "invalid mo_pubs.extra: %v", err)
+	}
+	if extra == nil {
+		return nil, "", moerr.NewInternalError(ctx, "expected an object in mo_pubs.extra")
+	}
+	return extra.SourceAccountID, value, nil
+}
+
+func extractPublicationRows(ctx context.Context, erArray []ExecResult, withExtra bool) (pubInfos []*pubsub.PubInfo, err error) {
 	var (
 		accountId       int64
 		accountName     string
@@ -1322,20 +1388,29 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 			if comment, err = result.GetString(ctx, i, 11); err != nil {
 				return
 			}
+			var source *uint32
+			var rawExtra string
+			if withExtra {
+				if source, rawExtra, err = readPublicationExtra(ctx, result, i, 12); err != nil {
+					return
+				}
+			}
 
 			pubInfos = append(pubInfos, &pubsub.PubInfo{
-				PubAccountId:   uint32(accountId),
-				PubAccountName: accountName,
-				PubName:        pubName,
-				DbName:         dbName,
-				DbId:           dbId,
-				TablesStr:      tablesStr,
-				SubAccountsStr: accountNamesStr,
-				CreateTime:     createTime,
-				UpdateTime:     updateTime,
-				Owner:          uint32(owner),
-				Creator:        uint32(creator),
-				Comment:        comment,
+				PubAccountId:    uint32(accountId),
+				PubAccountName:  accountName,
+				SourceAccountID: source,
+				Extra:           rawExtra,
+				PubName:         pubName,
+				DbName:          dbName,
+				DbId:            dbId,
+				TablesStr:       tablesStr,
+				SubAccountsStr:  accountNamesStr,
+				CreateTime:      createTime,
+				UpdateTime:      updateTime,
+				Owner:           uint32(owner),
+				Creator:         uint32(creator),
+				Comment:         comment,
 			})
 		}
 	}
@@ -1348,17 +1423,22 @@ var getPubInfo = func(ctx context.Context, bh BackgroundExec, pubName string) (p
 		return
 	}
 
-	accountNameColExists, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "account_name")
+	withExtra, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "extra")
 	if err != nil {
 		return
 	}
-
-	var sql string
-	if accountNameColExists {
-		sql = fmt.Sprintf(getPubInfoSql, accountId) + fmt.Sprintf(" and pub_name = '%s'", sanitizeSQLInput(pubName))
-	} else {
-		sql = fmt.Sprintf(getPubInfoSqlOld, accountId) + fmt.Sprintf(" and pub_name = '%s'", sanitizeSQLInput(pubName))
+	format := getPubInfoWithExtraSQL
+	if !withExtra {
+		accountNameColExists, err := checkColExists(ctx, bh, "mo_catalog", "mo_pubs", "account_name")
+		if err != nil {
+			return nil, err
+		}
+		format = getPubInfoSql
+		if !accountNameColExists {
+			format = getPubInfoSqlOld
+		}
 	}
+	sql := fmt.Sprintf(format, accountId) + fmt.Sprintf(" and pub_name = '%s'", sanitizeSQLInput(pubName))
 
 	bh.ClearExecResultSet()
 	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
@@ -1371,8 +1451,8 @@ var getPubInfo = func(ctx context.Context, bh BackgroundExec, pubName string) (p
 	}
 
 	var pubInfos []*pubsub.PubInfo
-	if accountNameColExists {
-		if pubInfos, err = extractPubInfosFromExecResult(ctx, erArray); err != nil {
+	if format != getPubInfoSqlOld {
+		if pubInfos, err = extractPublicationRows(ctx, erArray, withExtra); err != nil {
 			return
 		}
 	} else {
@@ -1496,19 +1576,7 @@ func getPubInfosByDbname(ctx context.Context, bh BackgroundExec, dbName string) 
 
 func getAllPubInfosBySnapshotName(ctx context.Context, bh BackgroundExec, snapshotName string, restoreTs int64) (pubInfo []*pubsub.PubInfo, err error) {
 	getLogger("").Info("getAllPubInfosBySnapshotName", zap.String("snapshotName", snapshotName), zap.Int64("restoreTs", restoreTs))
-	sql := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d}", restoreTs)
-
-	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		return
-	}
-
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return
-	}
-
-	return extractPubInfosFromExecResult(ctx, erArray)
+	return historicalPublicationRows(ctx, bh, restoreTs, "")
 }
 
 func extractSubInfosFromExecResultOld(ctx context.Context, erArray []ExecResult) (subInfos []*pubsub.SubInfo, err error) {
@@ -2754,6 +2822,7 @@ func getDbAccountIdAndTypeById(
 	dbId uint64,
 	publisherID uint32,
 	targetAccounts string,
+	sourceHint *uint32,
 ) (accountId uint32, dbType string, err error) {
 	if err = inputNameIsInvalid(ctx, dbName); err != nil {
 		return
@@ -2761,6 +2830,13 @@ func getDbAccountIdAndTypeById(
 
 	sql := fmt.Sprintf(getDbAccountIdAndTypByIdFormat, dbId, sanitizeSQLInput(dbName))
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	if sourceHint != nil {
+		release, err := acquirePublicationCatalog(ctx, bh, *sourceHint)
+		if err != nil {
+			return 0, "", err
+		}
+		defer release()
+	}
 	row, err := publicationCatalogRow(systemCtx, bh, sql)
 	lookupAfterActivation := func(id uint32) (ExecResult, error) {
 		releaseTarget, err := acquirePublicationCatalog(ctx, bh, id)
@@ -2770,13 +2846,13 @@ func getDbAccountIdAndTypeById(
 		defer releaseTarget()
 		return publicationCatalogRow(systemCtx, bh, sql)
 	}
-	if err == nil && row == nil && publisherID != sysAccountID {
+	if sourceHint == nil && err == nil && row == nil && publisherID != sysAccountID {
 		row, err = lookupAfterActivation(publisherID)
 	}
 	// On a lazy CN a foreign source can be cold even when both publisher
 	// and subscriber are active. Only explicit targets are candidate owners;
 	// always recheck the persisted database ID, never just its name.
-	if err == nil && row == nil && targetAccounts != pubsub.AccountAll {
+	if sourceHint == nil && err == nil && row == nil && targetAccounts != pubsub.AccountAll {
 		for _, name := range pubsub.SplitAccounts(targetAccounts) {
 			account, lookupErr := publicationCatalogRow(systemCtx, bh, subscriptionPublisherAccountLookupSQL([]string{name}))
 			if lookupErr != nil {
@@ -2811,6 +2887,9 @@ func getDbAccountIdAndTypeById(
 	}
 	if accountIdValue > uint64(^uint32(0)) {
 		return 0, "", moerr.NewInternalErrorf(ctx, "invalid account id %d for database '%s'", accountIdValue, dbName)
+	}
+	if sourceHint != nil && uint32(accountIdValue) != *sourceHint {
+		return 0, "", moerr.NewInternalErrorf(ctx, "publication source account does not match database '%s'", dbName)
 	}
 	if dbType, err = row.GetString(systemCtx, 0, 1); err != nil {
 		return 0, "", err
@@ -2975,17 +3054,116 @@ func getDropAccounts(
 	return accountMap, nil
 }
 
-func getSqlForUpdatePubInfo(ctx context.Context, pubName string, accountList string, comment string, dbName string, dbId uint64, tablesStr string, checkNameValid bool) (string, error) {
-	accountId, err := defines.GetAccountId(ctx)
+// The database context is the one validated by lockPublicationDatabase, not
+// the publisher principal. DATABASE * has no single physical source account.
+func publicationSourceForWrite(databaseCtx context.Context, dbName string) (*uint32, error) {
+	if dbName == pubsub.TableAll {
+		return nil, nil
+	}
+	id, err := defines.GetAccountId(databaseCtx)
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+func publicationExtraFields(ctx context.Context, raw string) (map[string]json.RawMessage, error) {
+	fields := make(map[string]json.RawMessage)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &fields); err != nil || fields == nil {
+			return nil, moerr.NewInternalError(ctx, "expected an object in mo_pubs.extra")
+		}
+	}
+	return fields, nil
+}
+
+func publicationExtraLiteral(ctx context.Context, source *uint32, raw string) (string, error) {
+	fields, err := publicationExtraFields(ctx, raw)
 	if err != nil {
 		return "", err
 	}
-	if checkNameValid {
-		if err = inputNameIsInvalid(ctx, pubName); err != nil {
+	if source == nil {
+		delete(fields, "source_account_id")
+		if len(fields) == 0 {
+			return "NULL", nil
+		}
+	} else {
+		fields["source_account_id"] = json.RawMessage(strconv.FormatUint(uint64(*source), 10))
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return "", err
+	}
+	return sqlquote.String(string(encoded)), nil
+}
+
+func publicationSourceAssignment(databaseCtx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, dbName string, dbID uint64) (string, error) {
+	source, err := publicationSourceForWrite(databaseCtx, dbName)
+	if err != nil {
+		return "", err
+	}
+	if dbName == pub.DbName && dbID == pub.DbId {
+		// Leave an unchanged binding (including future keys) untouched.
+		if source != nil && pub.SourceAccountID != nil && *source == *pub.SourceAccountID {
+			return "", nil
+		}
+		if source == nil && pub.SourceAccountID == nil {
+			if pub.Extra == "" {
+				return "", nil
+			}
+			fields, err := publicationExtraFields(databaseCtx, pub.Extra)
+			if err != nil {
+				return "", err
+			}
+			if _, present := fields["source_account_id"]; !present && len(fields) > 0 {
+				return "", nil
+			}
+		}
+	}
+	assignment := fmt.Sprintf(", database_name = %s, database_id = %d", sqlquote.String(dbName), dbID)
+	withExtra, err := checkColExists(databaseCtx, bh, "mo_catalog", "mo_pubs", "extra")
+	if err != nil {
+		return "", err
+	}
+	if !withExtra {
+		return assignment, nil
+	}
+	if source != nil {
+		// JSON_SET leaves a non-object such as JSON null unchanged. Never
+		// report a successful rebind without actually storing the hint.
+		if pub.SourceAccountID == nil && pub.Extra != "" {
+			if _, err := publicationExtraFields(databaseCtx, pub.Extra); err != nil {
+				return "", err
+			}
+		}
+		return assignment + fmt.Sprintf(", extra = json_set(coalesce(extra, json_object()), '$.source_account_id', %d)", *source), nil
+	}
+	// JSON_REMOVE isn't available on all peers. Only removing an existing
+	// binding needs a locked read; normal database rebinds use JSON_SET.
+	systemCtx := defines.AttachAccountId(databaseCtx, catalog.System_Account)
+	sql := fmt.Sprintf("select cast(extra as varchar) from mo_catalog.mo_pubs where account_id = %d and pub_name = %s for update", pub.PubAccountId, sqlquote.String(pub.PubName))
+	row, err := publicationCatalogRow(systemCtx, bh, sql)
+	if err != nil {
+		return "", err
+	}
+	if row == nil {
+		return "", moerr.NewTxnNeedRetry(databaseCtx)
+	}
+	isNull, err := row.ColumnIsNull(systemCtx, 0, 0)
+	if err != nil {
+		return "", err
+	}
+	var raw string
+	if !isNull {
+		if raw, err = row.GetString(systemCtx, 0, 0); err != nil {
 			return "", err
 		}
 	}
-	return fmt.Sprintf(updatePubInfoFormat, sanitizeSQLInput(accountList), sanitizeSQLInput(comment), sanitizeSQLInput(dbName), dbId, sanitizeSQLInput(tablesStr), accountId, sanitizeSQLInput(pubName)), nil
+	literal, err := publicationExtraLiteral(databaseCtx, nil, raw)
+	if err != nil {
+		return "", err
+	}
+	return assignment + ", extra = " + literal, nil
 }
 
 func insertMoSubs(ctx context.Context, bh BackgroundExec, subInfo *pubsub.SubInfo) (err error) {
@@ -3233,29 +3411,16 @@ func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscribe
 		Tables:      pubInfo.TablesStr,
 	}
 	if pubInfo.DbId != 0 {
-		// On a lazy CN the subscriber is active, but the publisher may not be.
-		// Prepare its catalog before looking up the persisted physical database
-		// identity. Activation is not proof that the publisher owns that database.
-		var releaseTarget func()
-		if releaseTarget, err = acquireAccountCatalog(ctx, ses, uint32(accId)); err != nil {
-			return nil, err
+		// Legacy rows have no routing hint. Make the publisher visible first.
+		if pubInfo.SourceAccountID == nil {
+			releaseTarget, err := acquireAccountCatalog(ctx, ses, uint32(accId))
+			if err != nil {
+				return nil, err
+			}
+			defer releaseTarget()
 		}
-		defer releaseTarget()
-		// The subscription must resolve its published objects in the account
-		// that physically owns the published database - the same identity
-		// CREATE, ALTER and subscription admission validate. It coincides
-		// with the publisher for ordinary publications; a publication can
-		// also source a database owned by one of its target accounts, and
-		// those relations must resolve against that account at query, SHOW
-		// and clone time too, because every consumer of this metadata
-		// routes relations through it. Legacy publications without a
-		// persisted database identity keep resolving through the publisher.
-		// Foreign sources follow publicationSourceOwnerAuthorized: the sys
-		// account and owner-only target sets resolve through the physical
-		// owner, and any other general-publisher row is rejected with the
-		// stable authorization error instead of silently resolving a
-		// same-named publisher database.
-		sourceAccountID, _, dbErr := getDbAccountIdAndTypeById(newCtx, bh, pubInfo.DbName, pubInfo.DbId, uint32(accId), pubInfo.SubAccountsStr)
+		// A hint selects the catalog to activate, not the database or its grants.
+		sourceAccountID, _, dbErr := getDbAccountIdAndTypeById(newCtx, bh, pubInfo.DbName, pubInfo.DbId, uint32(accId), pubInfo.SubAccountsStr, pubInfo.SourceAccountID)
 		if dbErr != nil {
 			err = dbErr
 			return
@@ -3313,61 +3478,15 @@ func checkSubscriptionValidForCreate(
 		return
 	}
 	tableNames := splitPublicationPersistedTableList(subMeta.Tables)
-	// The publication owner is not necessarily the owner of the published
-	// database: CREATE and ALTER resolve the source database into one of the
-	// target accounts and keep its physical identity in the catalog. Resolve
-	// that identity the same way ALTER does, and validate the table list in
-	// the physical source account - the same catalog those paths validated.
-	// The publication row itself stays readable through its publisher, whose
-	// id the subscription metadata carried before the physical identity was
-	// resolved into it.
-	publisherAccountID, _, accErr := getAccountIdAndStatusByName(
-		defines.AttachAccountId(ctx, catalog.System_Account), bh, pubAccountName)
-	if accErr != nil {
-		err = accErr
-		return
-	}
-	pubInfo, err := getPubInfo(defines.AttachAccountId(ctx, uint32(publisherAccountID)), bh, pubName)
-	if err != nil {
-		return
-	}
-	if pubInfo == nil {
-		err = moerr.NewInternalErrorf(ctx, "publication '%s' is no longer valid", pubName)
-		return
-	}
+	// The common admission check already verified membership, physical
+	// database identity and authority. Validate table scope in that account.
 	sourceAccountID := uint32(subMeta.AccountId)
-	if pubInfo.DbId != 0 {
-		physicalAccountID, _, dbErr := getDbAccountIdAndTypeById(ctx, bh, pubInfo.DbName, pubInfo.DbId, uint32(publisherAccountID), pubInfo.SubAccountsStr)
-		if dbErr != nil {
-			err = dbErr
-			return
-		}
-		// Foreign sources follow publicationSourceOwnerAuthorized even for
-		// rows created before the CREATE-time rule existed: the sys account
-		// and owner-only target sets stay admitted, and a general publisher's
-		// row that would expose the owner's database beyond the owner is
-		// rejected here instead of creating an unusable subscription.
-		authorized := pubsub.PublicationSourceOwnerAuthorized(uint32(publisherAccountID), physicalAccountID, false)
-		if !authorized {
-			ownerOnly, admitErr := publicationTargetsAdmitForeignSource(ctx, bh, pubInfo, physicalAccountID)
-			if admitErr != nil {
-				err = admitErr
-				return
-			}
-			authorized = pubsub.PublicationSourceOwnerAuthorized(uint32(publisherAccountID), physicalAccountID, ownerOnly)
-		}
-		if !authorized {
-			err = publicationForeignSourceUnauthorizedError(ctx, uint32(publisherAccountID), physicalAccountID, pubInfo.DbName)
-			return
-		}
-		sourceAccountID = physicalAccountID
-	}
 	var lowerCaseTableNames int64
 	if lowerCaseTableNames, err = publicationSessionLowerCaseTableNames(ctx, ses); err != nil {
 		return
 	}
 	err = validatePublicationTableScope(
-		defines.AttachAccountId(ctx, sourceAccountID), bh, pubInfo.DbName, tableNames,
+		defines.AttachAccountId(ctx, sourceAccountID), bh, subMeta.DbName, tableNames,
 		[]uint32{subscriberAccountID}, lowerCaseTableNames)
 	return
 }
@@ -3422,9 +3541,9 @@ func resolveSubscriptionSourceAccounts(
 			continue
 		}
 		owner, ok := owners[pubInfo.DbId]
-		if !ok {
+		if !ok || (pubInfo.SourceAccountID != nil && *pubInfo.SourceAccountID != owner) {
 			var dbErr error
-			owner, _, dbErr = getDbAccountIdAndTypeById(ctx, bh, pubInfo.DbName, pubInfo.DbId, publisherAccountID, pubInfo.SubAccountsStr)
+			owner, _, dbErr = getDbAccountIdAndTypeById(ctx, bh, pubInfo.DbName, pubInfo.DbId, publisherAccountID, pubInfo.SubAccountsStr, pubInfo.SourceAccountID)
 			if dbErr != nil {
 				return nil, dbErr
 			}
@@ -3566,14 +3685,12 @@ func dropSubAccountNameInSubAccounts(ctx context.Context, bh BackgroundExec, pub
 	return bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql)
 }
 
-func getSqlForInsertIntoMoPubs(ctx context.Context, accountId uint32, accountName string, pubName, databaseName string, databaseId uint64, allTable bool, tableList, accountList string, comment string, checkNameValid bool) (string, error) {
-	if checkNameValid {
-		if err := inputNameIsInvalid(ctx, pubName, databaseName); err != nil {
-			return "", err
-		}
+func getSqlForInsertIntoMoPubs(ctx context.Context, accountId uint32, accountName string, pubName, databaseName string, databaseId uint64, allTable bool, tableList, accountList, comment, extraLiteral string) string {
+	var extraColumn, extraValue string
+	if extraLiteral != "" {
+		extraColumn, extraValue = ", extra", ", "+extraLiteral
 	}
-
-	return fmt.Sprintf(insertIntoMoPubsFormat, accountId, sanitizeSQLInput(accountName), sanitizeSQLInput(pubName), sanitizeSQLInput(databaseName), databaseId, allTable, sanitizeSQLInput(tableList), sanitizeSQLInput(accountList), defines.GetRoleId(ctx), defines.GetUserId(ctx), sanitizeSQLInput(comment)), nil
+	return fmt.Sprintf(insertIntoMoPubsFormat, extraColumn, accountId, sanitizeSQLInput(accountName), sanitizeSQLInput(pubName), sanitizeSQLInput(databaseName), databaseId, allTable, sanitizeSQLInput(tableList), sanitizeSQLInput(accountList), defines.GetRoleId(ctx), defines.GetUserId(ctx), sanitizeSQLInput(comment), extraValue)
 }
 
 func getSqlForGetDbIdAndType(ctx context.Context, dbName string, checkNameValid bool, accountId uint64) (string, error) {

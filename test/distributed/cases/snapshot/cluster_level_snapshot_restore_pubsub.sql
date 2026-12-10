@@ -18,13 +18,13 @@ create publication publication01 database republication01 account acc01 comment 
 -- @ignore:5,6
 show publications;
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 drop publication publication01;
 drop database republication01;
 restore account sys{snapshot="sp01"};
 
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 use republication01;
 select * from repub01;
 -- @ignore:5,6
@@ -82,7 +82,7 @@ create publication pub02 database repub02 account acc01 comment 'publish before 
 -- @ignore:5,6
 show publications;
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 
 -- @session:id=1&user=acc01:test_account&password=111
 drop database if exists sub01;
@@ -98,7 +98,7 @@ restore account sys{snapshot="sp02"};
 -- @ignore:5,6
 show publications;
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 use repub02;
 select * from pri01;
 select * from aff01;
@@ -164,7 +164,7 @@ show databases;
 -- @session
 drop snapshot sp01;
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 -- @ignore:5,6
 show publications;
 drop publication pub03;
@@ -191,7 +191,7 @@ create snapshot sp02 for cluster;
 drop publication if exists pub04;
 create publication pub04 database db01 account acc01 comment 'create pub04';
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 -- @ignore:5,6
 show publications;
 
@@ -420,7 +420,7 @@ create snapshot sp100 for cluster;
 drop publication if exists pub07;
 create publication pub07 database test01 account acc01 comment 'publish test01';
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 
 drop snapshot if exists sp101;
 create snapshot sp101 for cluster;
@@ -441,7 +441,7 @@ use sub07;
 
 restore account sys{snapshot="sp101"};
 -- @ignore:0,4,8,9
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 
 -- @session:id=1&user=acc01:test_account&password=111
 show databases;

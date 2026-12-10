@@ -211,6 +211,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 		sql := getPubInfoWithPitr(ts, 0, "test")
+		stubLegacyPublicationSchema(bh, ts)
 		// Use a non-empty publication with distinct role/user IDs.  The replay
 		// path must preserve owner (role) and creator (user) when it builds the
 		// INSERT into mo_pubs; an empty result would not exercise that contract.
@@ -271,6 +272,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 		sql := getPubInfoWithPitr(ts, 0, "test")
+		stubLegacyPublicationSchema(bh, ts)
 		mrs := newMrsForSqlForGetPubs([][]interface{}{
 			{int64(0), "sys", "pub01", "test", uint64(0), "test1", "acc01", "", "", uint64(0), uint64(0), ""},
 		})
@@ -313,6 +315,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 		sql := getPubInfoWithPitr(ts, 0, "test")
+		stubLegacyPublicationSchema(bh, ts)
 		mrs := newMrsForSqlForGetPubs([][]interface{}{
 			{int64(0), "sys", "pub01", "test", "uint64(0)", "test1", "acc01", "", "", uint64(0), uint64(0), ""},
 		})
@@ -361,6 +364,7 @@ func Test_createPubByPitrTableScopeModeResolution(t *testing.T) {
 
 	ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 	sql := getPubInfoWithPitr(ts, 0, "test")
+	stubLegacyPublicationSchema(bh, ts)
 	bh.sql2result[sql] = newMrsForSqlForGetPubs([][]interface{}{
 		{int64(0), "sys", "pub01", "test", uint64(0), "test1", "acc01", "", "", uint64(17), uint64(29), ""},
 	})
@@ -374,7 +378,7 @@ func Test_createPubByPitrTableScopeModeResolution(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err,
 		"session variable lower_case_table_names is unavailable")
-	require.Equal(t, []string{sql, historicalTablesSQL}, bh.executedSQLs,
+	require.Equal(t, []string{historicalPubColumnProbe(ts), sql, historicalTablesSQL}, bh.executedSQLs,
 		"missing replay mode must fail before publication or subscriber writes")
 }
 
@@ -404,10 +408,8 @@ func Test_getPubInfoWithPitrLayout(t *testing.T) {
 	bh.sql2result[pitrSQL] = newMrsForSqlForGetPubs([][]interface{}{
 		{int64(0), "sys", "pub01", "db1", uint64(42), "t1, t2", "acc01", "", "", uint64(1), uint64(2), ""},
 	})
-	require.NoError(t, bh.Exec(context.TODO(), pitrSQL))
-	erArray, err := getResultSet(context.TODO(), bh)
-	require.NoError(t, err)
-	pubInfos, err := extractPubInfosFromExecResult(context.TODO(), erArray)
+	stubLegacyPublicationSchema(bh, 123)
+	pubInfos, err := historicalPublicationRows(t.Context(), bh, 123, pitrPublicationFilter(7, "db1"))
 	require.NoError(t, err)
 	require.Len(t, pubInfos, 1)
 	require.Equal(t, uint32(0), pubInfos[0].PubAccountId)

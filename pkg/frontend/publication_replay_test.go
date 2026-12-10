@@ -12,7 +12,9 @@
 package frontend
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -22,6 +24,89 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
+
+func historicalPubColumnProbe(ts int64) string {
+	return fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'extra' limit 2", ts)
+}
+
+func getPubInfoWithPitr(ts int64, accountID uint32, dbName string) string {
+	return getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d}", ts) + pitrPublicationFilter(accountID, dbName)
+}
+
+func stubLegacyPublicationSchema(bh *backgroundExecTest, ts int64) {
+	bh.sql2result[historicalPubColumnProbe(ts)] = newMrsForRestoreStringRows([]string{"attname"}, nil)
+}
+
+func TestHistoricalPublicationReplayPinnedSource(t *testing.T) {
+	const (
+		columns   = "account_id, account_name, pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment, cast(extra as varchar)"
+		allSQL    = "select " + columns + " from mo_catalog.mo_pubs {MO_TS = 42}"
+		sourceSQL = "select a.account_name from mo_catalog.mo_database {MO_TS = 42} db join mo_catalog.mo_account {MO_TS = 42} a on a.account_id = db.account_id where db.account_id = 37 and db.dat_id = 19 and db.datname = 'db1'"
+		raw       = `{"source_account_id":37,"future":{"n":18446744073709551615}}`
+	)
+	fixture := func(t *testing.T) (*backgroundExecTest, context.Context) {
+		bh, ctx, _ := newCreatePublicationIfNotExistsTest(t, false, false)
+		bh.sql2result[historicalPubColumnProbe(42)] = newMrsForRestoreStringRows([]string{"attname"}, [][]interface{}{{"extra"}})
+		rows := newMrsForRestoreStringRows(strings.Split(columns, ", "), [][]interface{}{
+			{int64(0), "sys", "pub1", "db1", uint64(19), "ext", "acc1", "", nil, uint64(0), uint64(0), "", raw},
+		})
+		bh.sql2result[allSQL] = rows
+		bh.sql2result[allSQL+" where account_id = 0 and database_name = 'db1';"] = rows
+		bh.sql2result[sourceSQL] = newMrsForRestoreStringRows([]string{"account_name"}, [][]interface{}{{"acc1"}})
+		accountSQL, err := getSqlForAccountIdAndStatus(ctx, "acc1", true)
+		require.NoError(t, err)
+		bh.sql2result[accountSQL] = newMrsForRestoreStringRows([]string{"account_id", "status"}, [][]interface{}{{int64(1), "open"}})
+		return bh, ctx
+	}
+	t.Run("cluster remaps owner by name and retains opaque fields", func(t *testing.T) {
+		bh, ctx := fixture(t)
+		pubs, err := getAllPubInfosBySnapshotName(ctx, bh, "snap", 42)
+		require.NoError(t, err)
+		require.Len(t, pubs, 1)
+		require.Equal(t, raw, pubs[0].Extra)
+		sourceTables := buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, 37)
+		bh.sql2result[sourceTables] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
+			{"ext", "BASE TABLE", catalog.SystemExternalRel, ""},
+		})
+		bh.sql2result[fmt.Sprintf(getDbIdAndTypFormat, "db1", 1)] = newMrsForRestoreStringRows(
+			[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(9), ""}})
+		bh.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows([]string{"exists"}, [][]interface{}{{1}})
+		want := getSqlForInsertIntoMoPubs(ctx, 0, "sys", "pub1", "db1", 9, false, "", "acc1", "",
+			`'{"future":{"n":18446744073709551615},"source_account_id":1}'`)
+		insert := errors.New("insert reached")
+		bh.sql2err[want] = insert
+		require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pubs[0], 42, nil), insert)
+		require.Contains(t, bh.executedSQLs, sourceTables)
+		require.NotContains(t, bh.executedSQLs, fmt.Sprintf(getDbIdAndTypFormat, "db1", 0))
+		require.Equal(t, "ext", pubs[0].TablesStr)
+	})
+	t.Run("database PITR cannot remap a foreign owner", func(t *testing.T) {
+		bh, ctx := fixture(t)
+		require.ErrorContains(t, createPubByPitr(ctx, "", bh, "pitr", "db1", 0, 42, nil), "cannot rebind foreign source")
+		require.NotContains(t, bh.executedSQLs, allSQL)
+		require.NotContains(t, bh.executedSQLs, getAccountIdNamesSql)
+	})
+	t.Run("hint does not authorize a different database or broader grants", func(t *testing.T) {
+		bh, ctx := fixture(t)
+		pubs, err := getAllPubInfosBySnapshotName(ctx, bh, "snap", 42)
+		require.NoError(t, err)
+		require.Len(t, pubs, 1)
+		pubs[0].SubAccountsStr = pubsub.AccountAll
+		ctx = defines.AttachAccountId(ctx, 5)
+		require.ErrorContains(t, createPublicationFromRestoreInfo(ctx, bh, pubs[0], 42, nil), "cannot publish database")
+		bh.sql2result[sourceSQL] = newMrsEmpty()
+		require.ErrorContains(t, createPublicationFromRestoreInfo(ctx, bh, pubs[0], 42, nil), "cannot identify historical source")
+		require.NotContains(t, bh.executedSQLs, getAccountIdNamesSql)
+	})
+	t.Run("failed historical schema probe is not a legacy snapshot", func(t *testing.T) {
+		bh, ctx := fixture(t)
+		probeErr := errors.New("historical catalog unavailable")
+		bh.sql2err[historicalPubColumnProbe(42)] = probeErr
+		_, err := getAllPubInfosBySnapshotName(ctx, bh, "snap", 42)
+		require.ErrorIs(t, err, probeErr)
+		require.Equal(t, []string{historicalPubColumnProbe(42)}, bh.executedSQLs)
+	})
+}
 
 func TestPublicationStatementForReplayPreservesAuthorization(t *testing.T) {
 	for _, tables := range []string{pubsub.TableAll, "", "review-items,other-items"} {
@@ -104,14 +189,13 @@ func TestCreatePublicationReplayRetainsTableSelection(t *testing.T) {
 			pub := &pubsub.PubInfo{PubName: "pub1", DbName: "db1", TablesStr: tables, SubAccountsStr: pubsub.AccountAll}
 			bh.sql2result[buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: 42}, sysAccountID)] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"},
 				[][]interface{}{{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
-			want, err := getSqlForInsertIntoMoPubs(ctx, sysAccountID, sysAccountName, "pub1", "db1", 7,
-				tables == pubsub.TableAll, tables, pubsub.AccountAll, "", true)
-			require.NoError(t, err)
+			want := getSqlForInsertIntoMoPubs(ctx, sysAccountID, sysAccountName, "pub1", "db1", 7,
+				tables == pubsub.TableAll, tables, pubsub.AccountAll, "", "")
 			insertion := errors.New("publication insertion reached")
 			bh.sql2err[want] = insertion
 			statement := publicationStatementForReplay(pub)
 			t.Cleanup(statement.Free)
-			require.ErrorIs(t, createPublicationWithTableSelection(ctx, bh, statement, tables == pubsub.TableAll, 1), insertion)
+			require.ErrorIs(t, createPublicationWithTableSelection(ctx, bh, statement, tables == pubsub.TableAll, 1, "", nil), insertion)
 			require.Equal(t, want, bh.executedSQLs[len(bh.executedSQLs)-1])
 			for _, sql := range bh.executedSQLs {
 				require.False(t, strings.Contains(sql, "mo_subs"), "failed insertion must not change subscriptions")
@@ -135,7 +219,7 @@ func TestPublicationReplayOmitsOnlyBulkSkippedTables(t *testing.T) {
 				{"t1", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
 				{"ext-t", "BASE TABLE", catalog.SystemExternalRel, ""},
 			})
-			replay, err := publicationInfoForBulkRestore(ctx, bh, pub, 42, nil)
+			replay, err := publicationInfoForBulkRestore(ctx, bh, pub, 42, pub.PubAccountId, nil, nil)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, replay.TablesStr)
 			require.Equal(t, original, *pub)
@@ -151,17 +235,16 @@ func TestPublicationReplayOmitsOnlyBulkSkippedTables(t *testing.T) {
 			statement := publicationStatementForReplay(replay)
 			t.Cleanup(statement.Free)
 			if tc.want == "missing" {
-				require.ErrorContains(t, createPublicationWithTableSelection(ctx, bh, statement, false, 1), "table 'missing' not exists")
+				require.ErrorContains(t, createPublicationWithTableSelection(ctx, bh, statement, false, 1, "", nil), "table 'missing' not exists")
 			} else {
-				want, err := getSqlForInsertIntoMoPubs(ctx, sysAccountID, sysAccountName, "pub1", "db1", 7,
-					tc.want == pubsub.TableAll, tc.want, pubsub.AccountAll, pub.Comment, true)
-				require.NoError(t, err)
+				want := getSqlForInsertIntoMoPubs(ctx, sysAccountID, sysAccountName, "pub1", "db1", 7,
+					tc.want == pubsub.TableAll, tc.want, pubsub.AccountAll, pub.Comment, "")
 				insertion := errors.New("publication insertion reached")
 				bh.sql2err[want] = insertion
 				if tc.want == "" || tc.want == pubsub.TableAll {
 					require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), insertion)
 				} else {
-					require.ErrorIs(t, createPublicationWithTableSelection(ctx, bh, statement, false, 1), insertion)
+					require.ErrorIs(t, createPublicationWithTableSelection(ctx, bh, statement, false, 1, "", nil), insertion)
 				}
 				require.Equal(t, want, bh.executedSQLs[len(bh.executedSQLs)-1])
 			}
@@ -218,7 +301,7 @@ func TestPublicationReplayOmitsOnlyKnownUnservableViews(t *testing.T) {
 					{"v_ok", "VIEW", catalog.SystemViewRel, ""},
 					{"v_other", "VIEW", catalog.SystemViewRel, ""},
 				})
-			replay, err := publicationInfoForBulkRestore(defines.AttachAccountId(t.Context(), sysAccountID), bh, pub, 42, omitted)
+			replay, err := publicationInfoForBulkRestore(defines.AttachAccountId(t.Context(), sysAccountID), bh, pub, 42, pub.PubAccountId, nil, omitted)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, replay.TablesStr)
 			require.Equal(t, original, *pub)

@@ -86,7 +86,69 @@ message ActivateAccountForCatalogResponse {
 
 ### Activation worker
 
-有界 `activationReqChan` + 固定 worker pool，数量来自 `PullWorkerPoolSize`，与普通 pull 共享 token。Phase1（每个 token 并发拉三表）→ Phase2（sender goroutine 串行：补齐 gap、合并、非等待入队）。`targetTS = waterline.Waterline()`，response 进入 FIFO 后才 `completeActivation`。pull 受 session/server cancellation 和 request timeout 约束；失败通知 session error owner，不能只记录日志后让 CN 无限等 response。
+Phase1 与普通订阅共享 `N = PullWorkerPoolSize` 个拉取名额。每个冷激活占一个名额，并行拉三表，拉完即归还。冷激活最多同时执行 `max(1, floor(N/2))` 个：默认 50 个名额中至少 25 个留给普通订阅；没有激活时普通订阅可用全部 50 个。若只配 1 个名额，两者仍共享，不额外增加并发。I/O 有单轮超时，已拉完的历史等入队只受 session/server 取消约束。Phase2 不占上述名额，新历史和重试共享另一个上限 `N`，分两个 FIFO；两边都有任务时交替取，sender 不阻塞。
+
+### 冷激活：异步补拉与正常推送的交接
+
+**目标**：租户 A 的三张目录表即使补拉很慢，也不让其他租户的正常推送、其他 CN 的读屏障排在这次 I/O 后面。只改 TN 内部的激活路径，不新增 RPC，不改普通表订阅和 CN 发布 ready 的条件。激活限并发可减少共享 I/O 竞争，但不能代替移出 sender。
+
+**状态与所有权**：sender 沿用现有的 `(session, accountID, seq)` 校验请求，只维护本次补拉的 `activationWindow.buffer`。本轮切点 `cut` 作为固定参数交给 worker，完成后体现在三张表各自的历史结束水位中，不重复存一份。非 nil 的空 buffer 表示“没有相关变更”，可以完成激活；nil 表示“暂存不完整”，不能完成激活。每次激活最多有一个补拉任务在途，不需要轮次号。worker 不访问 buffer 或 active 状态。
+
+| 时机 | sender 与 worker 如何交接 |
+| --- | --- |
+| Phase1 已拉到 S | sender 在同一轮事件处理中取**已发布**水位 T、设 `cut=T` 并登记空 buffer。worker 拉取 `(S,T]`，与已有历史合并。A 尚未加入正常行推送。 |
+| 补拉期间 | sender 继续正常发布。buffer 非 nil 时，只按发布顺序复制三表中 A 的增量行及必要的共享对象元数据（含 tombstone），不引用原推送 batch。复制前申请 **TN 总暂存字节预算**，不设每租户配额；申请失败就释放本轮全部副本、置 `buffer=nil`，本轮不再复制。不取消 worker，不断开 session。 |
+| worker 返回，buffer 非 nil | sender 校验 session、seq，取当前已发布水位 U。先发 progress，再把「截至 T 的历史 + 暂存的 `(T,U]`」以 `targetTS=U` 放入同一 FIFO，即使暂存为空也用 U。只有成功入队后才让 A 接收 `>U` 的正常行推送；TN 入队不等于 CN 已 ready。 |
+| worker 返回，buffer 为 nil | 归还执行名额，进入重试队尾。再次获调度才取新水位 U，补 `(T,U]`（从 `T.Next()` 起）。每个 session/account 只留一个排队记录；队长已达 worker 数，或连续第 8 次溢出时，立即释放本次历史，下轮从零拉到新切点。 |
+
+#### 冷激活流程图
+
+```mermaid
+flowchart TD
+    A["Phase1 完成：已有一段完整历史"] --> B["sender 取已发布水位作为切点，开启空暂存"]
+    B --> C["worker 把历史补到切点<br/>同时 sender 正常推送，暂存切点后 A 的增量"]
+    C --> D{"worker 返回时，暂存仍完整吗？"}
+    D -->|"完整（空也算）"| E["将历史和暂存增量一起入队"]
+    E --> F["入队成功：A 转为正常推送"]
+    D -->|"不完整"| G["让出 worker，到队尾等待"]
+    G -->|"轮到 A，再取切点"| B
+```
+
+#### 冷激活时序图
+
+以第一轮超限、第二轮完成为例。超限时只丢暂存；下一轮由 worker 返回触发。
+
+```mermaid
+sequenceDiagram
+    participant W as TN worker
+    participant S as TN sender
+    participant Q as CN 的发送 FIFO
+    W-->>S: Phase1 完成，历史截至 80
+    S->>S: 取切点 100，开启空暂存
+    S-->>W: 补 (80,100]
+    S->>Q: 其他已激活租户的增量照常入队
+    S->>S: 预算不足，释放暂存并置 nil
+    W-->>S: 返回截至 100 的历史
+    S->>S: 暂存不完整，A 排到队尾
+    S->>S: 再次轮到 A，取切点 150，换空暂存
+    S-->>W: 保留历史，只补 (100,150]
+    S->>S: 复制 150 之后 A 的增量
+    W-->>S: 返回截至 150 的历史
+    S->>S: 当前水位 160，暂存完整
+    S->>Q: 先入队 progress(160)
+    S->>Q: 再入队激活响应：历史至 150 和暂存 (150,160]
+    S->>S: 入队成功，A 转 active
+```
+
+**暂存增量如何过滤**：在每个 lazy session 现有的三表发布过滤处，从原始 entry 分出“正常发送”和“暂存”两个去向，不能从已过滤的发送结果取数，那里已经没有未激活租户的行。行 entry 有有效账户摘要时直接按账户路由；无摘要时沿用现有分组规则：insert/update 读 `account_id`，delete 从复合主键解出账户。同一 session 的混合 entry 只按行分组一次，不为每个激活请求重扫。三表的 data/tombstone 对象元数据是表级共享的，不按账户行过滤。只有暂存分支需要独立副本，整条命中也不能浅拷贝；无在途暂存或事件不含三表时保持原发布路径。
+
+**Checkpoint 边界**：同表的新历史带 checkpoint 时，沿用新位置并丢掉旧前缀行。flush 事务可能晚于 checkpoint 的覆盖时间，所以首次看到 checkpoint 的 worker 先过 TN 已有的读屏障，再通过与增量相同的 FIFO 交付完成事件。这样对应的对象元数据先发布，CN 对 target 的 apply 等待仍然有效。实时推送的 flush 对象不是 checkpoint，不能据此丢掉暂存行。
+
+**资源与失败**：64 MiB 是 TN 共享暂存软水位，不是堆上限。单条过大直接回源；水位以下允许最后一条跨线。混合批次先按选中行比例估算，再按实际编码计费；窗口被拒即释放其拆分副本，成功则在独立复制后释放。仅 A 复制失败时丢弃 A 本轮暂存，B 照常发送。若正常增量本身无法发送，则立即取消该 session，不能再确认进度；传输清理仍异步。
+
+**CN 回放**：只对响应中相邻、同一分区且不含 checkpoint 的片段合用一次分区状态更新；保持原条目顺序和时间戳，不跨表或 checkpoint 重排，也不改变 ready 条件。
+
+**验收**：卡住 A 的 Phase2，验证放行前同 CN 的 B 仍收到增量、另一 CN 的读屏障仍能完成。分别覆盖空 buffer 直接完成、连续两轮超限后完成、重连后旧结果不发布且预算归还。超限用例断言 Phase1 只执行一次、各轮补拉区间首尾相接；期间执行建表、删表和 flush，使补拉跨过 checkpoint，A ready 后在同一快照与 full CN 对账。并发冷激活下对比正常推送和读屏障 P99、激活耗时及暂存峰值。
 
 ---
 
@@ -155,9 +217,9 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 
 激活只对当前 CN 生效，不广播；换到另一 CN 要重新确认。已 ready 的租户不会重复加载。
 
-**sys 发布其他租户的源库：** `mo_pubs.database_id` 绑定源库，但不记录其实际所属账户。
-当发布改为 `ACCOUNT ALL`（或源账户已不在具名名单里）时，名单不能用于定位冷的源账户。
-在订阅者实际使用的那台 lazy CN 上，先让**源库所属租户**登录并保持会话，或由 sys 执行上述显式激活，再建库或访问订阅；只登录订阅者或 sys 不够。换 CN 或源账户被 TTL 卸载后需要重新激活。full CN 不受此限制。
+**旧发布记录：** 只有尚未记录源账户的发布才可能需要手动激活。例如 sys 发布其他租户的库给
+`ACCOUNT ALL`，旧记录只有库 ID，无法从接收名单定位源租户。这时可在订阅使用的 lazy CN 上
+显式激活源租户，或使用 full CN。新发布和已回填的发布均不需要手动激活。
 
 ## 7. Frontend
 
@@ -178,6 +240,12 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 `SHOW ACCOUNTS` 从 sys catalog 枚举账号，不改变当前 CN 的订阅。lazy CN 仍会列出冷租户，
 但其库数和表数可能不完整。需要准确计数时，先在同一 CN 显式激活目标租户；
 全局盘点应使用 full CN，执行全量 `SHOW ACCOUNTS` 的 StorageUsage 任务也应调度到 full CN。
+
+具体数据库的发布在 `mo_pubs.extra`（可空 JSON 对象）中保存 `source_account_id`。
+它是物理源库所属租户，不是发布租户，也不是订阅名单；`0` 表示 sys，不等于缺失。
+订阅从该 ID 定向激活，再按数据库 ID 和名称核对归属并执行授权检查。
+变更 `ACCOUNT ALL` 等接收范围不改变源库身份。旧记录无此键时沿用旧解析路径；
+`DATABASE *` 不绑定单个源库。
 
 ---
 
@@ -201,7 +269,7 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 
 Resource owners and bounds:
 
-- TN owns at most `PullWorkerPoolSize` pull tokens; request capacity equals the activation worker count and completed phase-1 capacity is 64. Each admitted activation has three catalog pulls, not a goroutine per waiting request. Source/filter batches transfer through phase-1, merger and session response cleanup exactly once, including rejection and shutdown.
+- TN owns at most `PullWorkerPoolSize` phase-1 pull tokens; the activation request queue holds `PullWorkerPoolSize` entries and the completed phase-1 queue holds 64. Each admitted activation has three catalog pulls, not a goroutine per waiting request. Source/filter batches transfer through phase-1, merger and session response cleanup exactly once, including rejection and shutdown.
 - CN deduplicates one in-flight activation per account. Its seq, catching-up state and pending-response waiter publish under one lock, so reset cannot miss a late-registered waiter. Its pending response and DCA belong to that attempt and are released on success, failure or reset; waits observe cancellation and TN collection has a finite timeout. Reconnect retries are capped at four with 500ms/1s/2s/4s backoff. Recent diagnostic history is capped at 128 events.
 - Ready/wanted account identifiers remain until CN restart, and the TN active set until session destruction. Capacity is therefore proportional to distinct accounts served during that lifetime, not just currently connected sessions. Table-definition memory follows the existing catalog GC. This design is not an eviction policy or a guarantee that RSS stays below a fixed value.
 - Replay cost is proportional to selected tenants' metadata plus shared checkpoint I/O. A cold activation can still scan large `mo_columns` history; filtering after pull does not remove TN collection cost. Preserve bounded column-batch replay and validate high-DDL pressure separately from functional UT/BVT.

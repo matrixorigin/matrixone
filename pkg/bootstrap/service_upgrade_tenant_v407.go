@@ -170,8 +170,8 @@ func catalogOperationError(err error, scope, operation string, limit uint64, adj
 	if mpool.IsMPoolCapacityFailure(err) {
 		return wrapUpgradeError(err, "%s %s exceeded engine memory capacity; the upgrade will retry, provision more memory if pressure persists", scope, operation)
 	}
-	var indexConflict *v4_0_7.IndexConflict
-	if errors.As(err, &indexConflict) {
+	var conflict *v4_0_7.CatalogConflict
+	if errors.As(err, &conflict) {
 		return &terminalUpgradeError{wrapUpgradeError(err, "%s %s", scope, operation)}
 	}
 	var resultLimit *executor.ResultLimitError

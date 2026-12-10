@@ -14,13 +14,13 @@ create publication publication01 database republication01 account acc01 comment 
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 publication01    republication01    *    acc01        2025-07-18 22:52:28    null    publish before creating snapshot
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 0    sys    publication01    republication01    319060    1    *    acc01    2025-07-18 22:52:28    null    0    1    publish before creating snapshot
 drop publication publication01;
 drop database republication01;
 restore account sys{snapshot="sp01"};
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 show databases;
 Database
@@ -81,7 +81,7 @@ create publication pub02 database repub02 account acc01 comment 'publish before 
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
 pub02    repub02    *    acc01        2025-07-18 22:52:28    null    publish before creating snapshot
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 0    sys    pub02    repub02    319088    1    *    acc01    2025-07-18 22:52:28    null    0    1    publish before creating snapshot
 drop database if exists sub01;
@@ -115,7 +115,7 @@ empno    ename    job    mgr    hiredate    sal    comm    deptno
 restore account sys{snapshot="sp02"};
 show publications;
 publication    database    tables    sub_account    subscribed_accounts    create_time    update_time    comments
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 show databases;
 Database
@@ -227,7 +227,7 @@ mysql
 system
 system_metrics
 drop snapshot sp01;
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 0    sys    pub03    repub03    319118    1    *    acc01    2025-07-18 22:52:28    null    0    1    create repub03
 show databases;
@@ -259,7 +259,7 @@ drop snapshot if exists sp02;
 create snapshot sp02 for account acc01;
 drop publication if exists pub03;
 create publication pub04 database db01 account acc01 comment 'create pub04';
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 0    sys    pub04    db01    319136    1    *    acc01    2025-07-18 22:52:29    null    0    1    create pub04
 show publications;
@@ -471,7 +471,7 @@ drop snapshot if exists sp100;
 create snapshot sp100 for account;
 drop publication if exists pub07;
 create publication pub07 database test01 account acc01 comment 'publish test01';
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 0    sys    pub07    test01    319282    1    *    acc01    2025-07-18 22:52:30    null    0    1    publish test01
 drop snapshot if exists sp101;
@@ -494,7 +494,7 @@ system_metrics
 use sub07;
 internal error: there is no publication pub07
 restore account sys{snapshot="sp101"};
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 show databases;
 Database
@@ -695,7 +695,7 @@ a    b
 2    1
 3    2
 restore account acc02{snapshot="sp105"} to account acc03;
-select * from mo_catalog.mo_pubs;
+select account_id, account_name, pub_name, database_name, database_id, all_table, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs;
 account_id    account_name    pub_name    database_name    database_id    all_table    table_list    account_list    created_time    update_time    owner    creator    comment
 346    acc01    pub10    test04    319544    1    *    acc02    2025-07-18 22:52:32    null    2    2    publish test03
 show databases;

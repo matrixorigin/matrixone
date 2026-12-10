@@ -1466,8 +1466,13 @@ func (s *service) bootstrap() error {
 	if err := s.bootstrapService.Bootstrap(ctx); err != nil {
 		return handleBootstrapErr(ctx, err)
 	}
-	if !s.cfg.AutomaticUpgrade {
+	// Stopped upgrades scan mo_database across all tenants. A lazy CN can
+	// participate after publication, but cannot prove a cluster-wide backfill.
+	if !s.cfg.AutomaticUpgrade || s.cfg.Engine.CatalogSubscriptionMode == "lazy" {
 		if err := s.bootstrapService.CheckManualUpgradeReadiness(ctx); err != nil {
+			if s.cfg.Engine.CatalogSubscriptionMode == "lazy" {
+				err = errors.Join(moerr.NewInvalidState(ctx, "finish the stopped catalog upgrade on a full catalog CN before starting a lazy CN"), err)
+			}
 			return handleBootstrapErr(ctx, err)
 		}
 	}
