@@ -2603,6 +2603,9 @@ func TestSparseScanFanoutUsesParallelReaders(t *testing.T) {
 	require.Equal(t, int32(16), sparseScanDOP(index.GetQuery().Nodes[0], 64))
 	prepared := makePlan(in(99), large, 1)
 	require.Equal(t, ExecTypeTP, GetExecType(prepared.GetQuery(), false, true))
+	serial := makePlan(in(99), large, 1)
+	serial.GetQuery().MaxDop = 1
+	require.Equal(t, ExecTypeTP, GetExecType(serial.GetQuery(), false, false))
 	narrow := makePlan(rangeUnion(8), large, 6)
 	narrow.GetQuery().Nodes[0].Stats.Rowsize = 16
 	require.Equal(t, ExecTypeAP_ONECN, GetExecType(narrow.GetQuery(), false, false))

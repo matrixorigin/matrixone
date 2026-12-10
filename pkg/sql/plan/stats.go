@@ -3823,7 +3823,8 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 				ret = ExecTypeAP_ONECN
 			}
 		}
-		if !isPrepare && ret == ExecTypeTP && sparseScanPromoteTP(node) {
+		// Preserve TP execution when PREPARE or max_dop=1 cannot use the extra readers.
+		if !isPrepare && qry.GetMaxDop() != 1 && ret == ExecTypeTP && sparseScanPromoteTP(node) {
 			ret = ExecTypeAP_ONECN
 		}
 		// A partitioned index search runs on every CN of an AP plan; any other
