@@ -19,7 +19,6 @@ import (
 	"hash/maphash"
 	"math"
 	"slices"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -57,9 +56,9 @@ type slidingDistinct struct {
 }
 
 func (s *slidingDistinct) free(proc *process.Process, a *colexec.AnalyticAllocation) {
-	size := s.keyBytes + uint64(cap(s.scratch)) +
-		uint64(cap(s.table))*uint64(unsafe.Sizeof(windowDistinctEntry{})) +
-		(uint64(cap(s.next))+uint64(cap(s.members))+uint64(cap(s.reps)))*uint64(unsafe.Sizeof(int(0)))
+	size := s.keyBytes + colexec.AnalyticSliceBytes(s.scratch) +
+		colexec.AnalyticSliceBytes(s.table) + colexec.AnalyticSliceBytes(s.next) +
+		colexec.AnalyticSliceBytes(s.members) + colexec.AnalyticSliceBytes(s.reps)
 	a.FreeVector(proc, s.value)
 	*s = slidingDistinct{}
 	a.ReleaseMetadata(size)
@@ -95,7 +94,7 @@ func (s *slidingDistinct) growTable(proc *process.Process, a *colexec.AnalyticAl
 	}
 	for i, e := range s.table {
 		if err = checkCanceled(proc, i); err != nil {
-			a.ReleaseMetadata(uint64(cap(table)) * uint64(unsafe.Sizeof(windowDistinctEntry{})))
+			a.ReleaseMetadata(colexec.AnalyticSliceBytes(table))
 			return err
 		}
 		if e.count != 0 {
@@ -108,7 +107,7 @@ func (s *slidingDistinct) growTable(proc *process.Process, a *colexec.AnalyticAl
 		e := oldTable[oldSlot]
 		s.members[i] = distinctSlot(table, e.hash, e.key)
 	}
-	a.ReleaseMetadata(uint64(cap(oldTable)) * uint64(unsafe.Sizeof(windowDistinctEntry{})))
+	a.ReleaseMetadata(colexec.AnalyticSliceBytes(oldTable))
 	return nil
 }
 
@@ -224,12 +223,12 @@ func (s *slidingDistinct) growLinks(proc *process.Process, a *colexec.AnalyticAl
 	}
 	for row := left; row < right; row++ {
 		if err = checkCanceled(proc, row-left); err != nil {
-			a.ReleaseMetadata(uint64(cap(next)) * uint64(unsafe.Sizeof(int(0))))
+			a.ReleaseMetadata(colexec.AnalyticSliceBytes(next))
 			return err
 		}
 		next[row%len(next)] = s.next[row%len(s.next)]
 	}
-	old := uint64(cap(s.next)) * uint64(unsafe.Sizeof(int(0)))
+	old := colexec.AnalyticSliceBytes(s.next)
 	s.next = next
 	a.ReleaseMetadata(old)
 	return nil
