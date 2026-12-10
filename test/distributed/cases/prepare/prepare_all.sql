@@ -577,5 +577,58 @@ select @prepared_param;
 deallocate prepare prepared_set_literal;
 deallocate prepare prepared_set_param;
 
+-- @case
+-- @desc:Prepared signatures retain parameters from unused expressions
+-- @label:bvt
+drop table if exists prepared_signature_input;
+drop function if exists signature_first(int,int);
+drop function if exists signature_bad_select();
+drop function if exists signature_bad_expr();
+drop function if exists signature_literal();
+create table prepared_signature_input(k int);
+insert into prepared_signature_input values (3);
+prepare signature_exists from 'select cast(? as signed) as a, exists(select ? from prepared_signature_input where k=?), cast(? as signed) as b';
+set @a=17, @unused=20, @k=3, @b=29;
+execute signature_exists using @a,@unused,@k,@b;
+set @k=99;
+execute signature_exists using @a,@unused,@k,@b;
+alter table prepared_signature_input add column extra int;
+set @k=3;
+execute signature_exists using @a,@unused,@k,@b;
+execute signature_exists using @a;
+deallocate prepare signature_exists;
+
+prepare signature_inline from select cast(? as signed) as a, exists(select ? from prepared_signature_input where k=?);
+execute signature_inline using @a,@unused,@k;
+deallocate prepare signature_inline;
+
+prepare signature_cte from 'with c as (select ? as v) select cast(? as signed) as v';
+execute signature_cte using @unused,@b;
+deallocate prepare signature_cte;
+
+create function signature_first(x int,y int) returns int language sql as '$1';
+prepare signature_udf from 'select signature_first(?,?)';
+execute signature_udf using @a,@unused;
+deallocate prepare signature_udf;
+drop function signature_first(int,int);
+
+-- SQL function bodies are independently parsed; their markers cannot bind
+-- to a parameter in the calling statement, even when their ordinals overlap.
+create function signature_bad_select() returns int language sql as 'select ?';
+prepare signature_bad from 'select cast(? as signed), signature_bad_select()';
+prepare signature_bad from 'select signature_bad_select()';
+create function signature_bad_expr() returns int language sql as '? + 1';
+prepare signature_bad from 'select cast(? as signed), signature_bad_expr()';
+create function signature_literal() returns varchar(1) language sql as '''?''';
+prepare signature_literal_stmt from 'select signature_literal(), cast(? as signed)';
+execute signature_literal_stmt using @a;
+deallocate prepare signature_literal_stmt;
+drop function signature_bad_select();
+drop function signature_bad_expr();
+drop function signature_literal();
+drop table prepared_signature_input;
+select count(*) as remaining_signature_tables from mo_catalog.mo_tables where reldatabase=database() and relname='prepared_signature_input';
+select count(*) as remaining_signature_functions from mo_catalog.mo_user_defined_function where db=database() and name in ('signature_first','signature_bad_select','signature_bad_expr','signature_literal');
+
 # reset
 SET TIME_ZONE = "SYSTEM";

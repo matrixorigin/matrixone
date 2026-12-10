@@ -1,0 +1,112 @@
+drop database if exists correlated_scalar_set_pagination;
+create database correlated_scalar_set_pagination;
+use correlated_scalar_set_pagination;
+create table outer_t(k int);
+create table inner_t(k int, v int);
+insert into outer_t values (0),(2),(3),(4),(NULL);
+insert into inner_t values (1,7),(2,7),(3,8);
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+2  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as second_value from outer_t o where o.k in (2,4) order by o.k limit 1;
+➤ k[4,32,0]  ¦  first_value[4,32,0]  ¦  second_value[4,32,0]  𝄀
+2  ¦  7  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=3 order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=3 limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as second_value from outer_t o where o.k>=3 order by o.k limit 1;
+➤ k[4,32,0]  ¦  first_value[4,32,0]  ¦  second_value[4,32,0]  𝄀
+3  ¦  7  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=4 order by o.k limit 1;
+Subquery returns more than 1 row
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k is null order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+null  ¦  null
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 2;
+Subquery returns more than 1 row
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1 offset 1;
+Subquery returns more than 1 row
+select o.k,case when o.k=4 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+➤ k[4,32,0]  ¦  value[-5,64,0]  𝄀
+3  ¦  7  𝄀
+4  ¦  0
+select o.k,case when o.k=4 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) end as value from outer_t o where o.k>=3 order by o.k limit 2;
+➤ k[4,32,0]  ¦  value[-5,64,0]  𝄀
+3  ¦  7  𝄀
+4  ¦  0
+select o.k,case when o.k=4 then (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) else 0 end as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+Subquery returns more than 1 row
+select o.k,coalesce(99,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k)) as value from outer_t o where o.k in (3,4) order by o.k limit 2;
+➤ k[4,32,0]  ¦  value[-5,64,0]  𝄀
+3  ¦  99  𝄀
+4  ¦  99
+select o.k,(select distinct i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+2  ¦  7
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k limit 1;
+➤ value[4,32,0]  𝄀
+7
+select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k=2 order by o.k limit 1;
+Subquery returns more than 1 row
+select (select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_t o where o.k=0 order by o.k limit 1;
+➤ value[4,32,0]  𝄀
+null
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by o.k+1 limit 1;
+➤ value[4,32,0]  𝄀
+7
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o where o.k in (2,4) order by value limit 1;
+Subquery returns more than 1 row
+select (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k) as value from outer_t o order by o.k limit 0;
+➤ value[4,32,0]
+create table aux_t(k int, ceiling int);
+insert into aux_t values (3,10);
+insert into outer_t values (3);
+select o.k,a.ceiling,(select i.v from inner_t i where i.k<o.k and i.k<a.ceiling union select i.v from inner_t i where i.k<o.k and i.k<a.ceiling and i.k>0) as value from outer_t o left join aux_t a on o.k=a.k where o.k>=2 and o.k<=3 order by o.k limit 3;
+➤ k[4,32,0]  ¦  ceiling[4,32,0]  ¦  value[4,32,0]  𝄀
+2  ¦  null  ¦  null  𝄀
+3  ¦  10  ¦  7  𝄀
+3  ¦  10  ¦  7
+create table outer_order(k int primary key);
+create table inner_order(k int,v int);
+insert into outer_order values (1),(2);
+insert into inner_order select result+100,result from generate_series(1,10000) g;
+insert into inner_order values (2,7);
+analyze table outer_order;
+➤ approx_count_distinct(k)[-5,64,0]  𝄀
+2
+analyze table inner_order;
+➤ approx_count_distinct(k)[-5,64,0]  ¦  approx_count_distinct(v)[-5,64,0]  𝄀
+9982  ¦  9986
+select o.k,(select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k limit 2;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  7
+select (select distinct i.v from inner_order i where i.k=o.k) as value from outer_order o order by o.k desc limit 2;
+➤ value[4,32,0]  𝄀
+7  𝄀
+null
+create table outer_page(k int primary key);
+insert into outer_page values (1),(2),(3),(4);
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+1  ¦  null
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 2;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k desc limit 1 offset 1;
+➤ k[4,32,0]  ¦  value[4,32,0]  𝄀
+3  ¦  7
+select o.k,case when o.k=1 then 0 else (select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) end as value from outer_page o order by o.k limit 1 offset 1;
+➤ k[4,32,0]  ¦  value[-5,64,0]  𝄀
+2  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as first_value,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as second_value from outer_page o order by o.k limit 1 offset 2;
+➤ k[4,32,0]  ¦  first_value[4,32,0]  ¦  second_value[4,32,0]  𝄀
+3  ¦  7  ¦  7
+select o.k,(select i.v from inner_t i where i.k<o.k union select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 3;
+Subquery returns more than 1 row
+select o.k,(select i.v from inner_t i where i.k<o.k union all select i.v from inner_t i where i.k<o.k and i.k>0) as value from outer_page o order by o.k limit 1 offset 1;
+Subquery returns more than 1 row
+drop database correlated_scalar_set_pagination;

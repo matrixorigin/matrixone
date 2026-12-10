@@ -179,6 +179,13 @@ func (b *HavingBinder) BindAggFunc(funcName string, astExpr *tree.FuncExpr, dept
 		return nil, moerr.NewSyntaxErrorf(b.GetContext(), "aggregate function %s calls cannot be nested", funcName)
 	}
 
+	if astExpr.Type == tree.FUNC_TYPE_DISTINCT {
+		switch funcName {
+		case "bit_and", "bit_or", "bit_xor":
+			return nil, moerr.NewNotSupportedf(b.GetContext(), "DISTINCT in %s", funcName)
+		}
+	}
+
 	if err := validateCountArgs(b.GetContext(), funcName, astExpr); err != nil {
 		return nil, err
 	}

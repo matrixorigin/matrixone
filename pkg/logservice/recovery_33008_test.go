@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -29,31 +28,6 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/stretchr/testify/require"
 )
-
-func useRecoveryRPCSocket(t *testing.T, cfg *Config) {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "mo-log-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
-	socket := filepath.Join(dir, "rpc.sock")
-	// Darwin's sockaddr_un has room for 103 pathname bytes. On Linux a
-	// directory descriptor gives the in-process peers a short alias while
-	// keeping the socket in the test's own temp directory.
-	if len(socket) > 103 {
-		handle, err := os.Open(dir)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, handle.Close()) })
-		alias := fmt.Sprintf("/proc/self/fd/%d", handle.Fd())
-		if _, err := os.Stat(alias); err != nil {
-			return // Keep the test's loopback TCP endpoint without procfs.
-		}
-		socket = filepath.Join(alias, "rpc.sock")
-	}
-	addr := "unix://" + socket
-	cfg.LogServicePort = 0
-	cfg.ServiceListenAddress = addr
-	cfg.ServiceAddress = addr
-}
 
 // Run readiness probes synchronously so a failed phase cannot leave a probe
 // running during service cleanup.
@@ -113,7 +87,7 @@ func TestRecoverExistingReplicaWithoutRetiredStore(t *testing.T) {
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
-		useRecoveryRPCSocket(t, &configs[i])
+		useTestRPCSocket(t, &configs[i])
 		// Keep election timeouts above the scheduling delays seen in a race suite.
 		configs[i].RTTMillisecond = 100
 		configs[i].DataDir = t.TempDir()
@@ -353,7 +327,7 @@ func TestRecoverExistingReplicaWithoutRetiredStore(t *testing.T) {
 
 func TestNonVotingStartReopensDisk(t *testing.T) {
 	cfg := getServiceTestConfig()
-	useRecoveryRPCSocket(t, &cfg)
+	useTestRPCSocket(t, &cfg)
 	cfg.DataDir = t.TempDir()
 	cfg.SnapshotExportDir = filepath.Join(cfg.DataDir, "exported-snapshot")
 	cfg.FS = vfs.Default
@@ -402,7 +376,7 @@ func TestNonVotingStartReopensDisk(t *testing.T) {
 
 func TestInitialLogBootstrapReopensBeforeMetadataWasSaved(t *testing.T) {
 	cfg := getServiceTestConfig()
-	useRecoveryRPCSocket(t, &cfg)
+	useTestRPCSocket(t, &cfg)
 	cfg.DataDir = t.TempDir()
 	cfg.SnapshotExportDir = filepath.Join(cfg.DataDir, "exported")
 	cfg.FS = vfs.Default
@@ -549,7 +523,7 @@ func TestInitialHAKeeperOrphanRestoresQuorum(t *testing.T) {
 	var seeds, bootstrap, addresses [3]string
 	for i := range configs {
 		cfg := getServiceTestConfig()
-		useRecoveryRPCSocket(t, &cfg)
+		useTestRPCSocket(t, &cfg)
 		cfg.DataDir = t.TempDir()
 		cfg.SnapshotExportDir = filepath.Join(cfg.DataDir, "exported")
 		cfg.FS = vfs.Default

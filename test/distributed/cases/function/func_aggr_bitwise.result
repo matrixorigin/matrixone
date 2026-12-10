@@ -57,11 +57,14 @@ select bit_and(e) from t1;
 bit_and(e)
 4
 select bit_and(f) from t1;
-invalid argument aggregate function bit_and, bad value [FLOAT]
+bit_and(f)
+4
 select bit_and(g) from t1;
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+bit_and(g)
+5
 select bit_and(h) from t1;
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+bit_and(h)
+12
 select bit_and(i) from t1;
 invalid argument aggregate function bit_and, bad value [DATE]
 select bit_and(k) from t1;
@@ -94,11 +97,14 @@ select bit_or(e) from t1;
 bit_or(e)
 55
 select bit_or(f) from t1;
-invalid argument aggregate function bit_or, bad value [FLOAT]
+bit_or(f)
+54
 select bit_or(g) from t1;
-invalid argument aggregate function bit_or, bad value [DOUBLE]
+bit_or(g)
+511
 select bit_or(h) from t1;
-invalid argument aggregate function bit_or, bad value [DOUBLE]
+bit_or(h)
+127
 select bit_or(i) from t1;
 invalid argument aggregate function bit_or, bad value [DATE]
 select bit_or(k) from t1;
@@ -131,11 +137,14 @@ select bit_xor(e) from t1;
 bit_xor(e)
 51
 select bit_xor(f) from t1;
-invalid argument aggregate function bit_xor, bad value [FLOAT]
+bit_xor(f)
+18
 select bit_xor(g) from t1;
-invalid argument aggregate function bit_xor, bad value [DOUBLE]
+bit_xor(g)
+250
 select bit_xor(h) from t1;
-invalid argument aggregate function bit_xor, bad value [DOUBLE]
+bit_xor(h)
+115
 select bit_xor(i) from t1;
 invalid argument aggregate function bit_xor, bad value [DATE]
 select bit_xor(k) from t1;
@@ -148,17 +157,19 @@ select bit_xor(n) from t1;
 [unknown result because it is related to issue#3373]
 drop table t1;
 select BIT_AND(99999999999999999.99999), BIT_OR(99999999999999999.99999), BIT_XOR(99999999999999999.99999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+BIT_AND(99999999999999999.99999)    BIT_OR(99999999999999999.99999)    BIT_XOR(99999999999999999.99999)
+100000000000000000    100000000000000000    100000000000000000
 select BIT_AND(999999999999999933193939.99999),BIT_OR(999999999999999933193939.99999),BIT_XOR(999999999999999933193939.99999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+Data truncation: data out of range: data type int64, rounded DECIMAL exceeds the unsigned 64-bit range
 select BIT_AND(9999999999999999999999999999999999.9999999999999),BIT_OR(9999999999999999999999999999999999.9999999999999),BIT_XOR(9999999999999999999999999999999999.9999999999999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+Data truncation: data out of range: data type int64, rounded DECIMAL exceeds the unsigned 64-bit range
 select BIT_AND(-99999999999999999.99999),BIT_OR(-99999999999999999.99999),BIT_XOR(-99999999999999999.99999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+BIT_AND(-99999999999999999.99999)    BIT_OR(-99999999999999999.99999)    BIT_XOR(-99999999999999999.99999)
+18346744073709551616    18346744073709551616    18346744073709551616
 select BIT_AND(-999999999999999933193939.99999),BIT_OR(-999999999999999933193939.99999),BIT_XOR(-999999999999999933193939.99999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+Data truncation: data out of range: data type int64, rounded DECIMAL exceeds the unsigned 64-bit range
 select BIT_AND(-9999999999999999999999999999999999.9999999999999),BIT_OR(-9999999999999999999999999999999999.9999999999999),BIT_XOR(-9999999999999999999999999999999999.9999999999999);
-invalid argument aggregate function bit_and, bad value [DOUBLE]
+Data truncation: data out of range: data type int64, rounded DECIMAL exceeds the unsigned 64-bit range
 create table t1(a bigint);
 select BIT_AND(a),BIT_OR(a), BIT_XOR(a) from t1;
 BIT_AND(a)    BIT_OR(a)    BIT_XOR(a)
@@ -228,7 +239,8 @@ SELECT BIT_AND(1)<BIT_AND(2), BIT_AND(1)>BIT_OR(3), BIT_AND(3)>BIT_XOR(5);
 BIT_AND(1) < BIT_AND(2)    BIT_AND(1) > BIT_OR(3)    BIT_AND(3) > BIT_XOR(5)
 1    0    0
 SELECT BIT_AND(1 - 1), BIT_OR(1 - (-1)), BIT_XOR(1 / 0);
-invalid argument aggregate function bit_xor, bad value [DOUBLE]
+BIT_AND(1 - 1)    BIT_OR(1 - (-1))    BIT_XOR(1 / 0)
+0    2    0
 drop table if exists t1;
 create table t1(a varbinary(3));
 insert into t1 values(3), (4), (9), (7), (6);

@@ -52,6 +52,16 @@ type PrepareStmt struct {
 	prepareImpl
 	Name Identifier
 	Stmt Statement
+	// Parameters identifies the markers in the prepared SQL before planning.
+	// A nil value means that the statement was constructed without parser metadata.
+	Parameters *ParameterRange
+}
+
+// ParameterRange identifies a contiguous range of parser-assigned markers.
+// First is one-based; Count may be zero.
+type ParameterRange struct {
+	First int
+	Count int
 }
 
 func (node *PrepareStmt) Format(ctx *FmtCtx) {
