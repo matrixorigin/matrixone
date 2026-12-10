@@ -201,6 +201,63 @@ func TestSingletonLiteralValuesProductPreservesPartitionTopNWithTies(t *testing.
 	}
 }
 
+func TestSingletonLiteralValuesProductPreservesResultColumnMetadata(t *testing.T) {
+	// The rewrite republishes changed nodes from a DeepCopyQuery trial. The
+	// expression copier must keep the bound table/database names on ordinary
+	// columns, otherwise GetResultColumnsFromPlan substitutes the physical
+	// table name for the user alias. The alias deliberately differs from the
+	// physical table name, and the control plan keeps the same projection
+	// without triggering the rewrite, so equal rows alone would not settle
+	// the comparison - only the published column metadata does.
+	target, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		`select z.n_nationkey, s.v from nation z cross join (values row(7)) as s(v)`)
+	require.NoError(t, err)
+
+	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		`select z.n_nationkey, 7 as v from nation z`)
+	require.NoError(t, err)
+
+	for _, node := range reachableLiteralValuesNodes(target.GetQuery()) {
+		require.NotEqual(t, plan.Node_JOIN, node.NodeType, target.GetQuery().String())
+		require.NotEqual(t, plan.Node_VALUE_SCAN, node.NodeType, target.GetQuery().String())
+	}
+
+	targetColumns := GetResultColumnsFromPlan(target)
+	controlColumns := GetResultColumnsFromPlan(control)
+	require.Len(t, targetColumns, len(controlColumns))
+	for idx, column := range targetColumns {
+		require.Equal(t, controlColumns[idx].Name, column.Name)
+		require.Equal(t, controlColumns[idx].TblName, column.TblName, "column %d lost its bound alias", idx)
+		require.Equal(t, controlColumns[idx].DbName, column.DbName, "column %d lost its bound database", idx)
+	}
+	require.Equal(t, "z", targetColumns[0].TblName)
+}
+
+func TestSingletonLiteralValuesProductPublishPreservesUntouchedExpressions(t *testing.T) {
+	builder, _ := singletonLiteralValuesProductTestBuilder()
+	untouched := GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 10, 0)
+	untouched.GetCol().TblName = "z"
+	untouched.GetCol().DbName = "tpch"
+	builder.qry.Nodes[4].ProjectList = append(builder.qry.Nodes[4].ProjectList, untouched)
+
+	root, changed := builder.eliminateSingletonValuesProducts(4)
+	require.True(t, changed)
+	require.Equal(t, int32(4), root)
+
+	published := builder.qry.Nodes[4]
+	require.Len(t, published.ProjectList, 4)
+	// Substituted slots republish the literal payload.
+	for _, idx := range []int{0, 1, 2} {
+		require.Equal(t, int64(7), published.ProjectList[idx].GetLit().GetI64Val())
+		require.Nil(t, published.ProjectList[idx].GetCol())
+	}
+	// The untouched slot keeps the original bound names instead of the
+	// lossy trial copy, so result-column metadata keeps the user alias.
+	require.True(t, proto.Equal(untouched, published.ProjectList[3]))
+	require.Equal(t, "z", published.ProjectList[3].GetCol().GetTblName())
+	require.Equal(t, "tpch", published.ProjectList[3].GetCol().GetDbName())
+}
+
 func TestSingletonLiteralValuesProductRewriteFailsClosed(t *testing.T) {
 	upperJoin := func(joinType plan.Node_JoinType) func(*plan.Query) {
 		return func(query *plan.Query) {

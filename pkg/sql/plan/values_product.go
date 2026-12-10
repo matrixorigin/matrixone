@@ -27,13 +27,14 @@ import (
 // from the complete live DAG. In particular, a positional reference cannot be
 // repaired after the fact by leaving the VALUE_SCAN in place.
 type singletonValuesProductRewrite struct {
-	builder         *QueryBuilder
-	changedNodes    map[int32]struct{}
-	rewritten       map[int32]int32
-	visiting        map[int32]bool
-	eliminatedTag   map[int32]struct{}
-	eliminatedJoins int
-	failed          bool
+	builder             *QueryBuilder
+	changedNodes        map[int32]struct{}
+	rewritten           map[int32]int32
+	visiting            map[int32]bool
+	eliminatedTag       map[int32]struct{}
+	replacedExpressions map[*plan.Expr]struct{}
+	eliminatedJoins     int
+	failed              bool
 }
 
 func (builder *QueryBuilder) eliminateSingletonValuesProducts(rootID int32) (int32, bool) {
@@ -45,11 +46,12 @@ func (builder *QueryBuilder) eliminateSingletonValuesProducts(rootID int32) (int
 	trialBuilder := *builder
 	trialBuilder.qry = trialQuery
 	rewrite := singletonValuesProductRewrite{
-		builder:       &trialBuilder,
-		changedNodes:  make(map[int32]struct{}),
-		rewritten:     make(map[int32]int32),
-		visiting:      make(map[int32]bool),
-		eliminatedTag: make(map[int32]struct{}),
+		builder:             &trialBuilder,
+		changedNodes:        make(map[int32]struct{}),
+		rewritten:           make(map[int32]int32),
+		visiting:            make(map[int32]bool),
+		eliminatedTag:       make(map[int32]struct{}),
+		replacedExpressions: make(map[*plan.Expr]struct{}),
 	}
 	newRoot := rewrite.rewrite(rootID)
 	if rewrite.failed || len(rewrite.eliminatedTag) == 0 {
@@ -76,7 +78,12 @@ func (builder *QueryBuilder) eliminateSingletonValuesProducts(rootID int32) (int
 	}
 
 	// Preserve planner maps keyed by node identity: publish changed payloads
-	// into the original nodes rather than replacing those node pointers.
+	// into the original nodes rather than replacing those node pointers. The
+	// expression copier behind the trial drops the bound table/database names
+	// on ordinary columns, so untouched slots are restored to the original
+	// expressions here; republishing their lossy copies would let
+	// result-column metadata replace the user alias with the physical table
+	// name.
 	for id := range rewrite.changedNodes {
 		if id < 0 || int(id) >= len(builder.qry.Nodes) || int(id) >= len(trialQuery.Nodes) ||
 			builder.qry.Nodes[id] == nil || trialQuery.Nodes[id] == nil {
@@ -84,6 +91,9 @@ func (builder *QueryBuilder) eliminateSingletonValuesProducts(rootID int32) (int
 		}
 	}
 	for id := range rewrite.changedNodes {
+		if !restoreSingletonValuesProductUntouchedExpressions(builder.qry.Nodes[id], trialQuery.Nodes[id], rewrite.replacedExpressions) {
+			return rootID, false
+		}
 		*builder.qry.Nodes[id] = *trialQuery.Nodes[id]
 	}
 	builder.qry.Steps = append(builder.qry.Steps[:0], trialQuery.Steps...)
@@ -345,6 +355,7 @@ func (rewrite *singletonValuesProductRewrite) replaceReferences(literals map[[2]
 		_ = plan.VisitExpressionsInOwner(rewrite.builder.qry.Nodes[id], func(expr *plan.Expr) error {
 			if replaceSingletonValuesProductExpr(expr, literals) {
 				nodeChanged = true
+				rewrite.replacedExpressions[expr] = struct{}{}
 			}
 			return nil
 		})
@@ -354,6 +365,48 @@ func (rewrite *singletonValuesProductRewrite) replaceReferences(literals map[[2]
 		}
 	}
 	return changed
+}
+
+// restoreSingletonValuesProductUntouchedExpressions puts the original
+// expressions back into every trial slot the rewrite did not substitute.
+// The trial tree comes from DeepCopyQuery, whose expression copier drops
+// the bound table/database names on ordinary columns; republishing an
+// untouched slot from that copy would let result-column metadata replace
+// the user alias with the physical table name. Slots whose subtree was
+// substituted keep the trial payload. Both walks traverse isomorphic
+// nodes, so any count or shape divergence fails the rewrite closed
+// instead of restoring by guesswork.
+func restoreSingletonValuesProductUntouchedExpressions(original, trial *plan.Node, replaced map[*plan.Expr]struct{}) bool {
+	if original == nil || trial == nil {
+		return false
+	}
+	var slots []*plan.Expr
+	if err := plan.VisitExpressionsInOwner(original, func(expr *plan.Expr) error {
+		slots = append(slots, expr)
+		return nil
+	}); err != nil {
+		return false
+	}
+	paired := true
+	position := 0
+	_ = plan.VisitExpressionsInOwner(trial, func(expr *plan.Expr) error {
+		if !paired || position >= len(slots) {
+			paired = false
+			return nil
+		}
+		source := slots[position]
+		position++
+		if _, ok := replaced[expr]; ok {
+			return nil
+		}
+		if reflect.TypeOf(expr.Expr) != reflect.TypeOf(source.Expr) {
+			paired = false
+			return nil
+		}
+		*expr = *source
+		return nil
+	})
+	return paired && position == len(slots)
 }
 
 func replaceSingletonValuesProductExpr(expr *plan.Expr, literals map[[2]int32]*plan.Expr) bool {
