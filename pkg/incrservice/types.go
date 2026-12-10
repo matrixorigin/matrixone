@@ -203,7 +203,10 @@ type IncrValueStore interface {
 	GetColumnValue(ctx context.Context, tableID uint64, colName string, txnOp client.TxnOperator) (uint64, uint64, error)
 	// Create add metadata records into catalog.AutoIncrTableName.
 	Create(ctx context.Context, tableID uint64, cols []AutoColumn, txnOp client.TxnOperator) error
-	// Allocate allocate new range for auto-increment column.
+	// Allocate reserves a range [from, to) for an auto-increment column.
+	// A wrapped upper bound includes the final value (to minus the column
+	// step in uint64 arithmetic). A successful result with both bounds equal
+	// to MaxUint64 means the store was already exhausted.
 	Allocate(ctx context.Context, tableID uint64, col string, count int, txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error)
 	// UpdateMinValue update auto column min value to specified value.
 	UpdateMinValue(ctx context.Context, tableID uint64, col string, minValue uint64, txnOp client.TxnOperator) error
