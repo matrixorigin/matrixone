@@ -62,9 +62,34 @@ type mergeTestOutput struct {
 // runMergeTest runs a connector over inputs and returns what its receiver got.
 // failAfter > 0 stops the pipeline after that many Calls and resets it as failed.
 func runMergeTest(t *testing.T, merge bool, inputs []*batch.Batch, failAfter int) (mergeTestOutput, *Connector) {
+	return runMergeTestWith(t, merge, inputs, failAfter, false)
+}
+
+// stopWithLastOperator returns its last batch with ExecStop, as a source may:
+// the pipeline then makes no further Call.
+type stopWithLastOperator struct {
+	*colexec.MockOperator
+	left int
+}
+
+func (op *stopWithLastOperator) Call(proc *process.Process) (vm.CallResult, error) {
+	result, err := op.MockOperator.Call(proc)
+	if op.left--; op.left == 0 {
+		result.Status = vm.ExecStop
+	}
+	return result, err
+}
+
+// runMergeTestWith is runMergeTest; stopWithLast makes the child return its
+// last batch with ExecStop.
+func runMergeTestWith(t *testing.T, merge bool, inputs []*batch.Batch, failAfter int, stopWithLast bool) (mergeTestOutput, *Connector) {
 	proc := testutil.NewProcess(t)
-	child := colexec.NewMockOperator().WithBatchs(inputs)
-	t.Cleanup(func() { child.Free(proc, false, nil) })
+	mock := colexec.NewMockOperator().WithBatchs(inputs)
+	t.Cleanup(func() { mock.Free(proc, false, nil) })
+	var child vm.Operator = mock
+	if stopWithLast {
+		child = &stopWithLastOperator{MockOperator: mock, left: len(inputs)}
+	}
 	reg := process.NewPipelineEdge(len(inputs)+1, 1)
 	conn := NewArgument().WithReg(reg)
 	conn.MergeSmallBatches = merge
@@ -168,4 +193,25 @@ func TestConnectorMergeSmallBatchesFailure(t *testing.T) {
 	require.Empty(t, out.sizes, "nothing reached the batch size")
 	require.Nil(t, conn.ctr.pending)
 	require.False(t, conn.ctr.ended)
+}
+
+// A child that returns its last rows with ExecStop ends the pipeline at once:
+// the rows merged so far, that batch included, are sent before it ends.
+func TestConnectorMergeSmallBatchesStopWithLast(t *testing.T) {
+	for _, rows := range [][]int{{1}, {3, 5}, {3, 0}} {
+		t.Run(fmt.Sprint(rows), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			var inputs []*batch.Batch
+			next, total := 0, 0
+			for _, n := range rows {
+				inputs = append(inputs, mergeTestBatch(t, proc, next, n, false))
+				next += n
+				total += n
+			}
+			out, conn := runMergeTestWith(t, true, inputs, 0, true)
+			require.Equal(t, []int{total}, out.sizes)
+			require.Len(t, out.ints, total)
+			require.Nil(t, conn.ctr.pending)
+		})
+	}
 }

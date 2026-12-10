@@ -117,8 +117,14 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 		result.Batch = batch.EmptyBatch
 		return result, connector.sendPending(proc)
 	}
+	// A child may return its last rows with ExecStop: the pipeline then calls
+	// no more, so the merged rows go out now.
+	last := result.Status == vm.ExecStop
 	if bat.IsEmpty() {
 		result.Batch = batch.EmptyBatch
+		if last {
+			return result, connector.sendPending(proc)
+		}
 		return result, nil
 	}
 	rows := bat.RowCount()
@@ -138,7 +144,7 @@ func (connector *Connector) mergeSmallBatch(proc *process.Process, result vm.Cal
 		return result, err
 	}
 	result.Batch = batch.EmptyBatch
-	if ctr.pending.RowCount() >= mergeRows || ctr.pending.Size() >= mergeBytes {
+	if last || ctr.pending.RowCount() >= mergeRows || ctr.pending.Size() >= mergeBytes {
 		return result, connector.sendPending(proc)
 	}
 	return result, nil
