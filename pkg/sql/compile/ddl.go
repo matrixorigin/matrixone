@@ -537,7 +537,8 @@ func (c *Compile) dropDatabaseRelations(
 	for _, table := range tables {
 		if table == nil || table.Table == "" || table.TableDef == nil ||
 			table.IsView || table.TableDef.ViewSql != nil ||
-			table.TableDef.TableType == catalog.SystemSequenceRel {
+			table.TableDef.TableType == catalog.SystemSequenceRel ||
+			table.TableDef.TableType == catalog.SystemGraphRel {
 			continue
 		}
 		relation := resolvedRelations[table.Table]
@@ -3293,6 +3294,10 @@ func (s *Scope) CreateView(c *Compile) error {
 		)
 		return err
 	}
+	// A property graph is created through this path and has no view metadata.
+	if qry.GetTableDef().GetViewSql() == nil {
+		return nil
+	}
 	if err = c.persistViewDependencies(dbSource, dbName, qry.GetTableDef()); err != nil {
 		return err
 	}
@@ -4905,7 +4910,10 @@ func (s *Scope) dropTableSingleResolved(
 	var isTemp bool
 	var originTableName string
 
-	if dbSource == nil {
+	// A view or a property graph is never temporary. Its drop names the
+	// persistent relation even when the session has a temporary table of the
+	// same name, which must not be dropped in its place.
+	if dbSource == nil && !isView {
 		if session := c.proc.GetSession(); session != nil {
 			if real, ok := session.GetTempTable(dbName, tblName); ok {
 				originTableName = tblName
