@@ -115,13 +115,16 @@ func newMembershipTestFilter(t testing.TB, mp *mpool.MPool, kind string, ids []i
 		require.NoError(t, err)
 		member, err = docfilter.NewCRoaringFilter(data)
 	case "paged":
-		// one 2^16-bit page holding the ids: [npages][page index][page bits]
-		page := make([]byte, 1<<13)
+		// one bitmap page of 8192 keys holding the ids: [npages 1][flat keys 0], then the
+		// page [index 0][kind 2: bitmap] and its bits
+		page := make([]byte, 8192/8)
 		for _, id := range ids {
 			page[id/8] |= 1 << (id % 8)
 		}
 		payload := binary.LittleEndian.AppendUint64(nil, 1)
 		payload = binary.LittleEndian.AppendUint64(payload, 0)
+		payload = binary.LittleEndian.AppendUint64(payload, 0)
+		payload = binary.LittleEndian.AppendUint64(payload, 2)
 		member, err = docfilter.NewCPagedBitmapFilter(append(payload, page...))
 	case "csorted":
 		// A far key that matches no row makes the set sparse.
