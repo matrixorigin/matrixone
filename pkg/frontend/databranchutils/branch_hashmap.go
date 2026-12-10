@@ -122,10 +122,10 @@ type ShardCursor interface {
 	// that have spilled to disk. The callback is invoked per entry with a single
 	// payload row. The provided slices reference internal buffers (or scratch
 	// copies for spilled data) and are only valid inside the callback.
-	ForEach(fn func(key []byte, row []byte) error) error
+	ForEach(ctx context.Context, fn func(key []byte, row []byte) error) error
 	// ForEachBySpillBucket visits the memory and disk rows of each spill bucket
 	// together. Rows for the same key keep their ForEach order.
-	ForEachBySpillBucket(fn func(key []byte, row []byte) error) error
+	ForEachBySpillBucket(ctx context.Context, fn func(key []byte, row []byte) error) error
 	// VisitEncodedRows visits rows matching distinct keys in this shard. For
 	// each key the order is memory before spill, then storage order. The
 	// callback must not retain the row or mutate the shard.
@@ -1294,7 +1294,7 @@ func (bh *branchHashmap) projectInternal(ctx context.Context, keyCols []int, par
 		}()
 
 		copyRow := consume || shard.spill != nil
-		err := shard.iterateUnsafe(func(_, row []byte) error {
+		err := shard.iterateUnsafe(ctx, func(_, row []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -1396,14 +1396,14 @@ func (sc *shardCursor) ShardID() int {
 	return sc.shard.id
 }
 
-func (sc *shardCursor) ForEach(fn func(key []byte, row []byte) error) error {
+func (sc *shardCursor) ForEach(ctx context.Context, fn func(key []byte, row []byte) error) error {
 	if fn == nil || sc == nil || sc.shard == nil {
 		return nil
 	}
-	return sc.shard.iterateUnsafe(fn, false)
+	return sc.shard.iterateUnsafe(ctx, fn, false)
 }
 
-func (sc *shardCursor) ForEachBySpillBucket(fn func(key []byte, row []byte) error) error {
+func (sc *shardCursor) ForEachBySpillBucket(ctx context.Context, fn func(key []byte, row []byte) error) error {
 	if fn == nil || sc == nil || sc.shard == nil {
 		return nil
 	}
@@ -1412,13 +1412,19 @@ func (sc *shardCursor) ForEachBySpillBucket(fn func(key []byte, row []byte) erro
 		return moerr.NewInternalErrorNoCtx("shard iteration context required")
 	}
 	if shard.spill == nil || shard.mem.count == 0 {
-		return shard.iterateUnsafe(fn, false)
+		return shard.iterateUnsafe(ctx, fn, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Keep small probe batches local to a spill bucket even when the
 	// in-memory rows arrived in a different order.
 	memoryByBucket := make([][]int32, shard.spill.bucketCount)
 	for idx := range shard.mem.entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entry := &shard.mem.entries[idx]
 		if entry.inUse {
 			bucket := shard.spill.bucketID(entry.hash)
@@ -1428,18 +1434,21 @@ func (sc *shardCursor) ForEachBySpillBucket(fn func(key []byte, row []byte) erro
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucket, entries := range memoryByBucket {
 		for _, idx := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			entry := &shard.mem.entries[idx]
 			if entry.inUse {
-				if err := fn(entry.keyBytes(), entry.valueBytes()); err != nil {
+				if err := shard.mem.visit(entry, fn); err != nil {
 					return err
 				}
 			}
 		}
-		if err := shard.spill.forEachEntry(uint32(bucket), &scan, fn); err != nil {
+		if err := shard.spill.forEachEntry(ctx, uint32(bucket), &scan, fn); err != nil {
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (sc *shardCursor) VisitEncodedRows(
@@ -3223,8 +3232,8 @@ type spillScanBuffer struct {
 	record     []byte
 }
 
-func (ss *spillStore) forEachEntry(bucketID uint32, scan *spillScanBuffer, fn func(key []byte, value []byte) error) error {
-	return ss.scanBucket(context.Background(), bucketID, scanReasonForEach, scan, func(_ uint64, key []byte, value []byte, _ uint64) (bool, error) {
+func (ss *spillStore) forEachEntry(ctx context.Context, bucketID uint32, scan *spillScanBuffer, fn func(key []byte, value []byte) error) error {
+	return ss.scanBucket(ctx, bucketID, scanReasonForEach, scan, func(_ uint64, key []byte, value []byte, _ uint64) (bool, error) {
 		return false, fn(key, value)
 	})
 }
@@ -3269,6 +3278,9 @@ func (ss *spillStore) collect(bucketID uint32, hash uint64, key []byte, dst *[][
 }
 
 func (ss *spillStore) scanBucket(ctx context.Context, bucketID uint32, reason scanReason, scan *spillScanBuffer, fn func(hash uint64, key []byte, value []byte, rid uint64) (bool, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if ss.failed != nil {
 		return ss.failed
 	}
@@ -3700,7 +3712,7 @@ func (rp *removalPlan) matchesValue(value []byte) bool {
 	return !rp.matchValueSet || bytes.Equal(value, rp.matchValue)
 }
 
-func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consume bool) error {
+func (hs *hashShard) iterateUnsafe(ctx context.Context, fn func(key []byte, row []byte) error, consume bool) error {
 	if fn == nil {
 		return nil
 	}
@@ -3712,6 +3724,9 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consum
 	}
 	if mem := hs.mem; mem != nil {
 		for idx := range mem.entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			entry := &mem.entries[idx]
 			if !entry.inUse {
 				continue
@@ -3726,11 +3741,11 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consum
 		}
 	}
 	if hs.spill == nil {
-		return nil
+		return ctx.Err()
 	}
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucketID := uint32(0); bucketID < hs.spill.bucketCount; bucketID++ {
-		err := hs.spill.scanBucket(context.Background(), bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
+		err := hs.spill.scanBucket(ctx, bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
 			if err := fn(key, row); err != nil {
 				return false, err
 			}
@@ -3745,7 +3760,7 @@ func (hs *hashShard) iterateUnsafe(fn func(key []byte, row []byte) error, consum
 			return err
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (hs *hashShard) itemCount() int64 {
