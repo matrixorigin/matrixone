@@ -1826,7 +1826,7 @@ func showFullTablesWitsTs(
 	}
 	classifyMaterializedViewInfos(ans)
 
-	if err := annotateMaterializedViewStates(ans, dbName, ts, accountId,
+	if err := annotateMaterializedViewStates(ans, dbName, timestamp.Timestamp{PhysicalTime: ts}, accountId,
 		func(query string, indices ...uint64) ([][]string, error) {
 			return getStringColsList(ctx, bh, query, indices...)
 		}); err != nil {

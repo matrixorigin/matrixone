@@ -70,7 +70,7 @@ func LoadMaterializedViewDefinition(ctx context.Context, eng engine.Engine, serv
 	}
 	target, err := resolve(info.DBName, info.TableName)
 	if err != nil {
-		return nil, mvdefinition.Invalid("target is unavailable: %v", err)
+		return nil, mvdefinition.CatalogLookupError(err, "target")
 	}
 	d, err := mvdefinition.FromTable(target)
 	if err != nil {
@@ -103,7 +103,7 @@ func LoadMaterializedViewDefinition(ctx context.Context, eng engine.Engine, serv
 	if d.State != nil {
 		state, err := resolve(d.State.Database, d.State.Name)
 		if err != nil {
-			return nil, mvdefinition.Invalid("auxiliary relation is unavailable: %v", err)
+			return nil, mvdefinition.CatalogLookupError(err, "auxiliary relation")
 		}
 		owner, err := mvdefinition.StateOwner(state)
 		if err != nil {

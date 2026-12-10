@@ -231,7 +231,7 @@ func showFullTablesFromTS(ctx context.Context,
 	}
 	classifyMaterializedViewInfos(ans)
 
-	if err := annotateMaterializedViewStates(ans, dbName, ts, from,
+	if err := annotateMaterializedViewStates(ans, dbName, timestamp.Timestamp{PhysicalTime: ts}, from,
 		func(query string, indices ...uint64) ([][]string, error) {
 			return getStringColsListFromTS(newCtx, bh, query, from, to, indices...)
 		}); err != nil {

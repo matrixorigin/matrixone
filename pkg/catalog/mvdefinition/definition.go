@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -90,6 +91,16 @@ func (e *InvalidDefinition) Error() string {
 }
 func Invalid(format string, args ...any) error {
 	return &InvalidDefinition{Reason: fmt.Sprintf(format, args...)}
+}
+
+// CatalogLookupError distinguishes a missing dependency from a failed lookup.
+// A transaction retry, timeout or unavailable catalog must not permanently
+// retire an otherwise valid materialized-view job.
+func CatalogLookupError(err error, subject string) error {
+	if moerr.IsMoErrCode(err, moerr.ErrBadDB) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+		return Invalid("%s is unavailable: %v", subject, err)
+	}
+	return fmt.Errorf("%s is unavailable: %w", subject, err)
 }
 
 func (d *Definition) Validate(final bool) error {
@@ -250,7 +261,7 @@ func (d *Definition) ValidateSources(resolve func(Source) (*plan.TableDef, error
 	for _, source := range d.Sources {
 		def, err := resolve(source)
 		if err != nil {
-			return Invalid("source %s.%s is unavailable: %v", source.Database, source.Name, err)
+			return CatalogLookupError(err, fmt.Sprintf("source %s.%s", source.Database, source.Name))
 		}
 		if source.Version == nil || def == nil || def.TblId != source.ID || def.DbId != source.DatabaseID || def.Version != *source.Version || def.Name != source.Name || def.DbName != source.Database || def.TableType != "r" || def.IsTemporary {
 			return Invalid("source %s.%s changed; recreate this view", source.Database, source.Name)

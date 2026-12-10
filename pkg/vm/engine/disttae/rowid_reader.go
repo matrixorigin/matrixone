@@ -35,9 +35,8 @@ var _ engine.RowIDReader = (*txnTableDelegate)(nil)
 // ReadRowsByRowID reads the requested source rows at snapshot. The scan is
 // served by disttae's partition-state backed snapshot reader, so committed
 // in-memory rows and persisted blocks use the same historical visibility.
-// The current implementation scans the snapshot and filters rowids in the
-// reader callback; it deliberately keeps the engine boundary independent of
-// the private PartitionState representation.
+// In-memory row versions are read only from blocks named by the requested
+// rowids. Persisted blocks are selected at the historical snapshot.
 func (tbl *txnTableDelegate) ReadRowsByRowID(
 	ctx context.Context,
 	rowids []types.Rowid,
@@ -87,41 +86,53 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 	if err != nil {
 		return nil, err
 	}
-	if err = func() error {
-		iter := pState.NewRowsIter(snapshot, nil, false)
-		defer iter.Close()
-		for iter.Next() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			entry := iter.Entry()
-			if _, ok := wanted[entry.RowID]; !ok || entry.Batch == nil {
-				continue
-			}
-			if _, ok := found[entry.RowID]; ok {
-				continue
-			}
-			vecs := make([]*vector.Vector, len(attrs))
-			for i, attr := range attrs {
-				for j, name := range entry.Batch.Attrs {
-					if strings.EqualFold(name, attr) && j < len(entry.Batch.Vecs) {
-						vecs[i] = entry.Batch.Vecs[j]
-						break
+	seenBlocks := make(map[types.Blockid]struct{}, len(rowids))
+	inMemoryBlocks := make([]types.Blockid, 0, len(rowids))
+	for _, rowid := range rowids {
+		block := rowid.CloneBlockID()
+		if _, exists := seenBlocks[block]; !exists {
+			seenBlocks[block] = struct{}{}
+			inMemoryBlocks = append(inMemoryBlocks, block)
+		}
+	}
+	for i := range inMemoryBlocks {
+		err = func(block *types.Blockid) error {
+			iter := pState.NewRowsIter(snapshot, block, false)
+			defer iter.Close()
+			for iter.Next() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				entry := iter.Entry()
+				if _, ok := wanted[entry.RowID]; !ok || entry.Batch == nil {
+					continue
+				}
+				if _, ok := found[entry.RowID]; ok {
+					continue
+				}
+				vecs := make([]*vector.Vector, len(attrs))
+				for i, attr := range attrs {
+					for j, name := range entry.Batch.Attrs {
+						if strings.EqualFold(name, attr) && j < len(entry.Batch.Vecs) {
+							vecs[i] = entry.Batch.Vecs[j]
+							break
+						}
+					}
+					if vecs[i] == nil {
+						return moerr.NewInternalErrorNoCtxf("historical row is missing column %q", attr)
 					}
 				}
-				if vecs[i] == nil {
-					return moerr.NewInternalErrorNoCtxf("historical row is missing column %q", attr)
+				row, err := copyRowIDReaderRow(vecs, int(entry.Offset), budget)
+				if err != nil {
+					return err
 				}
+				found[entry.RowID] = row
 			}
-			row, err := copyRowIDReaderRow(vecs, int(entry.Offset), budget)
-			if err != nil {
-				return err
-			}
-			found[entry.RowID] = row
+			return nil
+		}(&inMemoryBlocks[i])
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	}(); err != nil {
-		return nil, err
 	}
 
 	if len(found) == len(wanted) {

@@ -239,7 +239,7 @@ func setCurrentRestoreObject(
 }
 
 func TestMaterializedViewRestoreClassification(t *testing.T) {
-	sql := buildTableInfoListSQL("db", "mv", 42, 7)
+	sql := buildTableInfoListSQL("db", "mv", timestamp.Timestamp{PhysicalTime: 42}, 7)
 	require.NotContains(t, sql, "create materialized view")
 
 	mv := &tableInfo{
@@ -341,7 +341,7 @@ func TestAnnotateMaterializedViewStatesRequiresCatalogOwnership(t *testing.T) {
 		{dbName: "db", tblName: "__mo_mv_state_real"},
 		{dbName: "db", tblName: "__mo_mv_state_public"},
 	}
-	err = annotateMaterializedViewStates(infos, "db", 100, 7,
+	err = annotateMaterializedViewStates(infos, "db", timestamp.Timestamp{PhysicalTime: 100}, 7,
 		func(sql string, _ ...uint64) ([][]string, error) {
 			if strings.Contains(sql, "__mo_mv_state_real") {
 				return [][]string{{"42", hex.EncodeToString(constraint)}}, nil

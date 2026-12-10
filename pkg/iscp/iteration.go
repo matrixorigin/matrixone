@@ -213,7 +213,6 @@ func ExecuteIterationWithRuntime(
 	defer packer.Close()
 
 	ctx = context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
-	ctxWithoutTimeout := ctx
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Hour, moerr.CauseISCPIterationTimeout)
 	defer cancel()
 
@@ -425,13 +424,13 @@ func ExecuteIterationWithRuntime(
 	if tableDef.TableType == catalog.SystemTemporaryTable {
 		// The source identity was validated against the scheduled job above.
 		// Tail/snapshot index consumers need the same internal access as InitSQL.
-		ctxWithoutTimeout = defines.AttachTemporaryTableAccess(ctxWithoutTimeout)
+		ctx = defines.AttachTemporaryTableAccess(ctx)
 	}
 
 	if iterCtx.fromTS.IsEmpty() {
 		iterCtx.toTS = types.TimestampToTS(txnOp.SnapshotTS())
 	}
-	collectCtx := collectChangesCtxForJobs(ctxWithoutTimeout, jobSpecs, prevStatus, committedWatermark)
+	collectCtx := collectChangesCtxForJobs(ctx, jobSpecs, prevStatus, committedWatermark)
 	if !iterCtx.fromTS.IsEmpty() {
 		var targetRows int
 		targetRows, err = iterCtx.rowBudget(jobSpecs)
@@ -591,7 +590,7 @@ func ExecuteIterationWithRuntime(
 	}
 
 	runISCPTaskIterationConsumers(
-		ctxWithoutTimeout,
+		ctx,
 		runtime,
 		iterCtx,
 		changeStreams,
@@ -699,7 +698,9 @@ func jobNeedsInitSQL(jobSpec *JobSpec, status *JobStatus) bool {
 // after COPY ALTER's inline index build as well as when a copied index is
 // re-armed at a DDL transaction's pre-commit snapshot (#28847, #30335).
 //
-// An InitSQL-seeded non-index consumer uses the same mode only until its first
+// An MV needs all row versions: a group move followed by a delete in the same
+// range must retain the original group's negative delta.
+// An InitSQL-seeded non-index consumer uses trailing deletes only until its first
 // range is durably applied. Index consumers use it for every range, including
 // generations with no InitSQL; deleting an absent key is semantically
 // idempotent. Append-only index sinks still retain the extra tombstones.
@@ -709,12 +710,25 @@ func collectChangesCtxForJobs(
 	prevStatus []*JobStatus,
 	committedWatermark []types.TS,
 ) context.Context {
+	keepTrailingDeletes := false
+	preserveAllVersions := false
 	for i := range prevStatus {
-		if jobSpecs[i] != nil && prevStatus[i] != nil &&
-			jobSpecs[i].ConsumerInfo.ConsumerType == int8(ConsumerType_IndexSync) ||
-			jobStateMayLagRangeStart(jobSpecs[i], prevStatus[i], committedWatermark[i]) {
-			return engine.WithCollectChangesKeepTrailingDeletes(ctx)
+		if jobSpecs[i] == nil || prevStatus[i] == nil {
+			continue
 		}
+		if jobSpecs[i].ConsumerInfo.ConsumerType == int8(ConsumerType_MaterializedView) {
+			preserveAllVersions = true
+		}
+		if jobSpecs[i].ConsumerInfo.ConsumerType == int8(ConsumerType_IndexSync) ||
+			jobStateMayLagRangeStart(jobSpecs[i], prevStatus[i], committedWatermark[i]) {
+			keepTrailingDeletes = true
+		}
+	}
+	if preserveAllVersions {
+		ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	}
+	if keepTrailingDeletes {
+		ctx = engine.WithCollectChangesKeepTrailingDeletes(ctx)
 	}
 	return ctx
 }

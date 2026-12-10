@@ -168,6 +168,34 @@ func runIterationConsumersWithStatusesForTest(
 	return done, statuses
 }
 
+func TestIterationConsumersStopWaitingOnCancellation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	changes := &iterationChangesHandle{next: func(readCtx context.Context, _ *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+		close(entered)
+		<-readCtx.Done()
+		return nil, nil, engine.ChangesHandle_Tail_done, readCtx.Err()
+	}}
+	done, statuses := runIterationConsumersWithStatusesForTest(ctx, testIterationContext(), changes,
+		[]Consumer{drainingIterationConsumer{}}, ISCPDataType_Tail, mp)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tail read did not begin")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tail read outlived cancellation")
+	}
+	require.Contains(t, statuses[0].ErrorMsg, context.Canceled.Error())
+	require.Zero(t, mp.CurrNB())
+}
+
 func TestRunInitSQLWithRuntimeCancelInFlightInitSQL(t *testing.T) {
 	exec := newRuntimeTestExecutor()
 	iterCtx := testIterationContext("index_idx01")

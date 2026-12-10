@@ -23,6 +23,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -40,12 +41,13 @@ import (
 // remains a routing oracle here; public BVT proves transactional data effects.
 type mvTestCatalog struct {
 	engine.Engine
-	relations  map[string]*materializedViewTestRelation
-	definition *mvdefinition.Definition
-	target     *planpb.TableDef
-	txn        client.TxnOperator
-	sqls       []string
-	failSQL    func(string) error
+	relations   map[string]*materializedViewTestRelation
+	relationErr error
+	definition  *mvdefinition.Definition
+	target      *planpb.TableDef
+	txn         client.TxnOperator
+	sqls        []string
+	failSQL     func(string) error
 }
 type mvTestDatabase struct {
 	engine.Database
@@ -60,7 +62,10 @@ func (d *mvTestDatabase) Relation(_ context.Context, name string, _ any) (engine
 	if rel := d.catalog.relations[d.name+"."+name]; rel != nil {
 		return rel, nil
 	}
-	return nil, errors.New("relation is absent")
+	if d.catalog.relationErr != nil {
+		return nil, d.catalog.relationErr
+	}
+	return nil, moerr.NewNoSuchTableNoCtx(d.name, name)
 }
 func (r *materializedViewTestRelation) GetTableDef(ctx context.Context) *planpb.TableDef {
 	if r.def == nil && r.Relation != nil {
@@ -272,6 +277,14 @@ func TestLoadMaterializedViewDefinitionValidatesCatalogEnvelope(t *testing.T) {
 	delete(missingSource.relations, "db.events")
 	_, err = LoadMaterializedViewDefinition(ctx, &missingSource, "cn", catalog.txn, info, false)
 	require.Error(t, err)
+	transient := moerr.NewTxnNeedRetryNoCtx()
+	missingSource.relationErr = transient
+	_, err = LoadMaterializedViewDefinition(ctx, &missingSource, "cn", catalog.txn, info, false)
+	require.ErrorIs(t, err, transient)
+	require.False(t, isPermanentError(err))
+	missingSource.relationErr = moerr.NewNoSuchTableNoCtx("db", "events")
+	_, err = LoadMaterializedViewDefinition(ctx, &missingSource, "cn", catalog.txn, info, false)
+	require.True(t, isPermanentError(err))
 
 	otherAccount := defines.AttachAccountId(t.Context(), 1)
 	_, err = LoadMaterializedViewDefinition(otherAccount, catalog, "cn", catalog.txn, info, false)

@@ -3080,7 +3080,7 @@ func isMaterializedViewState(tblInfo *tableInfo) bool {
 func annotateMaterializedViewStates(
 	tableInfos []*tableInfo,
 	dbName string,
-	ts int64,
+	ts timestamp.Timestamp,
 	accountID uint32,
 	query func(string, ...uint64) ([][]string, error),
 ) error {
@@ -3107,11 +3107,8 @@ func annotateMaterializedViewStates(
 	return nil
 }
 
-func snapshotSpecForRestore(ts int64) string {
-	if ts <= 0 {
-		return ""
-	}
-	return fmt.Sprintf(" {MO_TS = %d}", ts)
+func snapshotSpecForRestore(ts timestamp.Timestamp) string {
+	return moTimestampSQL(ts)
 }
 
 func materializedViewStateOwnerValid(relID, encodedConstraint string) bool {

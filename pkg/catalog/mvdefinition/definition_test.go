@@ -16,13 +16,34 @@ package mvdefinition
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCatalogLookupErrorRetryability(t *testing.T) {
+	transient := moerr.NewTxnNeedRetryNoCtx()
+	err := CatalogLookupError(transient, "source db.t")
+	require.ErrorIs(t, err, transient)
+	var invalid *InvalidDefinition
+	require.False(t, errors.As(err, &invalid))
+
+	missing := moerr.NewNoSuchTableNoCtx("db", "t")
+	err = CatalogLookupError(missing, "source db.t")
+	require.ErrorAs(t, err, &invalid)
+
+	d, _ := definitionFixture(t)
+	err = d.ValidateSources(func(Source) (*plan.TableDef, error) { return nil, transient })
+	require.ErrorIs(t, err, transient)
+	require.False(t, errors.As(err, &invalid))
+	err = d.ValidateSources(func(Source) (*plan.TableDef, error) { return nil, missing })
+	require.ErrorAs(t, err, &invalid)
+}
 
 func definitionFixture(t *testing.T) (*Definition, *plan.TableDef) {
 	t.Helper()
