@@ -586,16 +586,25 @@ func effectiveGoMaxProcs(availableCPUs, currentMaxProcs int) int {
 // SetGoMaxProcs
 // co-operate with pkg/cnservice/service.handleGoMaxProcs
 func SetGoMaxProcs(n int) (ret int) {
+	ret, keep := setGoMaxProcs(n)
+	logutil.Infof("call runtime.GOMAXPROCS(%d): %d, keep: %d", n, ret, keep)
+	return ret
+}
+
+// setGoMaxProcs applies n to the Go runtime and records the worker budget
+// GoMaxProcs reports. It returns the previous runtime setting and the budget
+// kept. It does not log: package init calls it, and anything printed there
+// would reach every program that links this package, before that program
+// can configure logging.
+func setGoMaxProcs(n int) (ret, keep int) {
 	ret = runtime.GOMAXPROCS(n)
+	keep = n
 	if n < 1 {
 		// fix https://github.com/matrixorigin/MO-Cloud/issues/4486
-		goMaxProcs.Store(int32(ret))
-		logutil.Infof("call runtime.GOMAXPROCS(%d): %d, keep: %d", n, ret, ret)
-	} else {
-		goMaxProcs.Store(int32(n))
-		logutil.Infof("call runtime.GOMAXPROCS(%d): %d, keep: %d", n, ret, n)
+		keep = ret
 	}
-	return ret
+	goMaxProcs.Store(int32(keep))
+	return ret, keep
 }
 
 func runWithContainer(stopper *stopper.Stopper) {
@@ -777,7 +786,7 @@ func refreshQuotaConfig() {
 func init() {
 	pid = os.Getpid()
 	refreshQuotaConfig()
-	SetGoMaxProcs(effectiveGoMaxProcs(
+	setGoMaxProcs(effectiveGoMaxProcs(
 		int(cpuNum.Load()),
 		runtime.GOMAXPROCS(0),
 	))
