@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -170,6 +171,17 @@ func TestCoverage_buildShowIndex(t *testing.T) {
 		"show keys from tpch.nation",
 	}
 	runTestShouldPass(mock, t, sqls, false, false)
+}
+
+func TestShowIndexExpressionResultType(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "show index from tpch.nation")
+	require.NoError(t, err)
+	columns := GetResultColumnsFromPlan(p)
+	require.NotEmpty(t, columns)
+	expression := columns[len(columns)-1]
+	require.Equal(t, "Expression", expression.Name)
+	require.Equal(t, int32(types.T_varchar), expression.Typ.Id)
+	require.False(t, expression.Typ.NotNullable, "ordinary index parts have no expression")
 }
 
 func TestShowKeysUsesMySQLIndexOrder(t *testing.T) {
