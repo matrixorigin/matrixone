@@ -81,9 +81,52 @@ func filterLazyCatalogSubscribeRowsInTail(
 	return filtered, composeCloseCallback(closeCBs...), nil
 }
 
+// Each staged entry borrows its batch until appendCopy materializes the window.
+type catalogTailStaging struct {
+	headerBytes int
+	byWindow    map[*activationWindow]stagedCatalogEntries
+}
+
+type stagedCatalogEntries struct {
+	entries  []api.Entry
+	releases []func()
+}
+
+func (s *catalogTailStaging) release(w *activationWindow) {
+	closeCallbacks(s.byWindow[w].releases...)
+	delete(s.byWindow, w)
+}
+
+func (s *catalogTailStaging) discard(w *activationWindow) {
+	w.discard()
+	s.release(w)
+}
+
+func (s *catalogTailStaging) stage(w *activationWindow, entry api.Entry, release func()) {
+	if w == nil || w.buffer == nil {
+		closeCallbacks(release)
+		return
+	}
+	if !w.reserve(entry, s.headerBytes) {
+		closeCallbacks(release)
+		s.release(w)
+		return
+	}
+	if s.byWindow == nil {
+		s.byWindow = make(map[*activationWindow]stagedCatalogEntries)
+	}
+	pending := s.byWindow[w]
+	pending.entries = append(pending.entries, entry)
+	if release != nil {
+		pending.releases = append(pending.releases, release)
+	}
+	s.byWindow[w] = pending
+}
+
 func filterLazyCatalogPublishRowsInTail(
 	tail logtail.TableLogtail,
 	allowedAccounts *lazyCatalogAllowedAccounts,
+	windows activationWindows,
 ) (logtail.TableLogtail, bool, func(), error) {
 	// This helper is only for the three lazy-load catalog tables. Callers are
 	// expected to keep normal-table publish/subscribe paths out of here.
@@ -91,13 +134,28 @@ func filterLazyCatalogPublishRowsInTail(
 		return tail, false, nil, nil
 	}
 
+	var staged catalogTailStaging
+	if len(windows) != 0 {
+		header := tail
+		header.Commands = nil
+		staged.headerBytes = header.ProtoSize()
+	}
 	var filteredCommands []api.Entry
 	var closeCBs []func()
 	for i := range tail.Commands {
 		entry := tail.Commands[i]
 		rowEntry := entry.EntryType == api.Entry_Insert || entry.EntryType == api.Entry_Update || entry.EntryType == api.Entry_Delete
 		accountID, summarized := catalog.LazyCatalogEntryAccountSummary(entry)
-		if !rowEntry || summarized && allowedAccounts.contains(accountID) {
+		if len(windows) != 0 {
+			if rowEntry && summarized {
+				staged.stage(windows[accountID], entry, nil)
+			} else if entry.EntryType == api.Entry_DataObject || entry.EntryType == api.Entry_TombstoneObject {
+				for _, w := range windows {
+					staged.stage(w, entry, nil)
+				}
+			}
+		}
+		if !rowEntry || summarized && allowedAccounts.contains(accountID) && windows[accountID] == nil {
 			if filteredCommands != nil {
 				filteredCommands = append(filteredCommands, entry)
 			}
@@ -110,8 +168,11 @@ func filterLazyCatalogPublishRowsInTail(
 		if summarized {
 			continue
 		}
-		entries, closeCB, err := splitLazyCatalogPublishEntry(entry, allowedAccounts)
+		entries, closeCB, err := splitLazyCatalogPublishEntry(entry, allowedAccounts, windows, &staged)
 		if err != nil {
+			for w := range staged.byWindow {
+				staged.release(w)
+			}
 			closeCallbacks(closeCB)
 			closeCallbacks(closeCBs...)
 			return logtail.TableLogtail{}, false, nil, err
@@ -120,6 +181,15 @@ func filterLazyCatalogPublishRowsInTail(
 		if closeCB != nil {
 			closeCBs = append(closeCBs, closeCB)
 		}
+	}
+	for w, pending := range staged.byWindow {
+		part := tail
+		part.Commands = pending.entries
+		if err := w.buffer.appendCopy(part); err != nil {
+			// Only this account lost its suffix. Live rows still publish.
+			w.discard()
+		}
+		staged.release(w)
 	}
 	if filteredCommands == nil {
 		return tail, false, nil, nil
@@ -159,6 +229,8 @@ func filterLazyCatalogSubscribeEntry(
 func splitLazyCatalogPublishEntry(
 	entry api.Entry,
 	allowedAccounts *lazyCatalogAllowedAccounts,
+	windows activationWindows,
+	staged *catalogTailStaging,
 ) ([]api.Entry, func(), error) {
 	bat, err := catalog.ViewLazyCatalogEntryBatch(entry)
 	if err != nil {
@@ -191,7 +263,8 @@ func splitLazyCatalogPublishEntry(
 		} else {
 			accountID = accountIDs[row]
 		}
-		if !allowedAccounts.contains(accountID) {
+		w := windows[accountID]
+		if (w == nil && !allowedAccounts.contains(accountID)) || (w != nil && w.buffer == nil) {
 			continue
 		}
 		if _, exists := groups[accountID]; !exists {
@@ -202,13 +275,31 @@ func splitLazyCatalogPublishEntry(
 	entries := make([]api.Entry, 0, len(order))
 	var closeCBs []func()
 	for _, accountID := range order {
+		w := windows[accountID]
+		if w != nil {
+			// A proportional estimate avoids a large Union just to reject it.
+			// Skewed variable-width rows are charged at actual size in stage.
+			estimate := int64(entry.Bat.Len()) * int64(len(groups[accountID])) / int64(bat.RowCount())
+			if !w.buffer.budget.allows(estimate) {
+				staged.discard(w)
+				continue
+			}
+		}
 		filtered, _, closeCB, err := buildFilteredCatalogEntry(entry, bat, groups[accountID])
 		if err != nil {
 			closeCallbacks(closeCB)
+			if w != nil {
+				staged.discard(w)
+				continue
+			}
 			closeCallbacks(closeCBs...)
 			return nil, nil, err
 		}
 		catalog.SetLazyCatalogEntryAccountSummary(&filtered, accountID)
+		if w != nil {
+			staged.stage(w, filtered, closeCB)
+			continue
+		}
 		entries = append(entries, filtered)
 		if closeCB != nil {
 			closeCBs = append(closeCBs, closeCB)

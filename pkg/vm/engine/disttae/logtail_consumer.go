@@ -1026,20 +1026,29 @@ func (c *PushClient) handleActivationResponse(
 	if resp.TargetTs == nil {
 		return moerr.NewInternalError(ctx, "catalog activation response missing target timestamp")
 	}
-	for i := range resp.Tails {
-		tail := resp.Tails[i]
+	for tails := resp.Tails; len(tails) > 0; {
+		tail := &tails[0]
 		if tail.Table == nil || !catalog.IsLazyCatalogTableID(tail.Table.TbId) {
 			return moerr.NewInternalError(ctx, "catalog activation response contains a non-catalog tail")
 		}
-		// Diagnostic: log per-tail entry/row details to detect if TN sends duplicate data
-		totalRows := 0
-		for j := range tail.Commands {
-			if data := tail.Commands[j].Bat.Bytes(); len(data) != 0 {
-				rows, err := batch.EncodedRowCount(data)
-				if err != nil {
-					return err
+		n := activationTailRunLength(tails)
+		run := tails[:n]
+		if tail.CkpLocation != "" {
+			// Checkpoint parsing edits the header. Leave the received response intact.
+			run = []logtail.TableLogtail{*tail}
+		}
+		entries, totalRows := 0, 0
+		for i := range run {
+			entries += len(run[i].Commands)
+			for j := range run[i].Commands {
+				if data := run[i].Commands[j].Bat.Bytes(); len(data) != 0 {
+					rows, err := batch.EncodedRowCount(data)
+					if err != nil {
+						return errors.Join(moerr.NewInternalErrorf(ctx, "catalog activation account %d seq %d tail %d entry %d",
+							resp.AccountId, resp.Seq, len(resp.Tails)-len(tails)+i, j), err)
+					}
+					totalRows += rows
 				}
-				totalRows += rows
 			}
 		}
 		logutil.Info("logtail.consumer.activation.response.tail",
@@ -1047,23 +1056,21 @@ func (c *PushClient) handleActivationResponse(
 			zap.Uint64("seq", resp.Seq),
 			zap.Uint64("table-id", tail.Table.TbId),
 			zap.String("table-name", tail.Table.TbName),
-			zap.Int("entries", len(tail.Commands)),
+			zap.Int("fragments", n),
+			zap.Int("entries", entries),
 			zap.Int("total-rows", totalRows),
 			zap.String("ckp-location", tail.CkpLocation),
 		)
-		applied := timestamp.Timestamp{}
-		if tail.Ts != nil {
-			applied = *tail.Ts
-		}
-		if err := updatePartitionOfPush(ctx, e, &tail, true, receiveAt, false, true, applied); err != nil {
+		if err := updatePartitionOfPush(ctx, e, run, true, receiveAt, false, true, timestamp.Timestamp{}); err != nil {
 			logutil.Error("logtail.consumer.activation.apply.tail.failed",
 				zap.Uint32("account-id", resp.AccountId),
 				zap.Uint64("seq", resp.Seq),
+				zap.Uint64("table-id", tail.Table.TbId),
 				zap.Error(err),
 			)
 			return err
 		}
-
+		tails = tails[n:]
 	}
 
 	if c.lazyCatalog != nil {
@@ -1077,6 +1084,24 @@ func (c *PushClient) handleActivationResponse(
 		}
 	}
 	return nil
+}
+
+// Only adjacent checkpoint-free fragments with the same replay and stats identity
+// can share a partition mutation. A checkpoint always runs on its own.
+func activationTailRunLength(tails []logtail.TableLogtail) int {
+	a := tails[0].Table
+	if tails[0].CkpLocation != "" {
+		return 1
+	}
+	for i := 1; i < len(tails); i++ {
+		b := tails[i].Table
+		if tails[i].CkpLocation != "" || b == nil || a.AccId != b.AccId ||
+			a.DbId != b.DbId || a.TbId != b.TbId || a.PartitionId != b.PartitionId ||
+			a.DbName != b.DbName || a.TbName != b.TbName || a.PrimarySeqnum != b.PrimarySeqnum {
+			return i
+		}
+	}
+	return len(tails)
 }
 
 func (c *PushClient) receiveLogtails(ctx context.Context, e *Engine) {
@@ -3659,7 +3684,7 @@ func (e *Engine) consumeSubscribeResponse(
 	if lt.Ts != nil {
 		applied = *lt.Ts
 	}
-	return updatePartitionOfPush(ctx, e, &lt, lazyLoad, receiveAt, true, false, applied, keys...)
+	return updatePartitionOfPush(ctx, e, []logtail.TableLogtail{lt}, lazyLoad, receiveAt, true, false, applied, keys...)
 }
 
 func (e *Engine) consumeUpdateLogTail(
@@ -3669,14 +3694,14 @@ func (e *Engine) consumeUpdateLogTail(
 	receiveAt time.Time,
 	applied timestamp.Timestamp,
 	keys ...*readutil.ClusterKeyDescriptor) error {
-	return updatePartitionOfPush(ctx, e, &rp, lazyLoad, receiveAt, false, false, applied, keys...)
+	return updatePartitionOfPush(ctx, e, []logtail.TableLogtail{rp}, lazyLoad, receiveAt, false, false, applied, keys...)
 }
 
-// updatePartitionOfPush is the partition update method of log tail push model.
+// Ordinary pushes pass one tail; activation may pass a compatible checkpoint-free run.
 func updatePartitionOfPush(
 	ctx context.Context,
 	e *Engine,
-	tl *logtail.TableLogtail,
+	tails []logtail.TableLogtail,
 	lazyLoad bool,
 	receiveAt time.Time,
 	isSub bool,
@@ -3689,14 +3714,20 @@ func updatePartitionOfPush(
 		v2.LogTailApplyDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	// after consume the logtail, enqueue it to global stats.
+	// Activation stats describe only published runs. Ordinary pushes keep
+	// their existing best-effort stats notification on error.
+	published := false
 	defer func() {
+		if skipCatalogCache && !published {
+			return
+		}
 		t0 := time.Now()
-		e.globalStats.enqueue(tl)
+		e.globalStats.enqueue(tails)
 		v2.LogtailUpdatePartitonEnqueueGlobalStatsDurationHistogram.Observe(time.Since(t0).Seconds())
 	}()
 
 	// get table info by table id
+	tl := &tails[0]
 	dbId, tblId := tl.Table.GetDbId(), tl.Table.GetTbId()
 
 	t0 := time.Now()
@@ -3726,38 +3757,20 @@ func updatePartitionOfPush(
 		ckpEnd   types.TS
 	)
 
-	if lazyLoad {
-		if len(tl.CkpLocation) > 0 {
-			t0 = time.Now()
-			ckpStart, ckpEnd = parseCkpDuration(tl)
-			v2.LogtailUpdatePartitonHandleCheckpointDurationHistogram.Observe(time.Since(t0).Seconds())
-		}
-
+	if tl.CkpLocation != "" {
 		t0 = time.Now()
-		err = consumeLogTail(
-			ctx,
-			partition.TableInfo.PrimarySeqnum,
-			e,
-			state,
-			tl,
-			isSub,
-			skipCatalogCache,
-			keys...,
-		)
-		v2.LogtailUpdatePartitonConsumeLogtailDurationHistogram.Observe(time.Since(t0).Seconds())
-
-	} else {
-		if len(tl.CkpLocation) > 0 {
-			t0 = time.Now()
-			//TODO::
-			ckpStart, ckpEnd = parseCkpDuration(tl)
-			v2.LogtailUpdatePartitonHandleCheckpointDurationHistogram.Observe(time.Since(t0).Seconds())
-		}
-		t0 = time.Now()
-		err = consumeCkpsAndLogTail(ctx, partition.TableInfo.PrimarySeqnum, e, state, tl, dbId, tblId, isSub, skipCatalogCache, keys...)
-		v2.LogtailUpdatePartitonConsumeLogtailDurationHistogram.Observe(time.Since(t0).Seconds())
+		ckpStart, ckpEnd = parseCkpDuration(tl)
+		v2.LogtailUpdatePartitonHandleCheckpointDurationHistogram.Observe(time.Since(t0).Seconds())
 	}
-
+	t0 = time.Now()
+	if !lazyLoad {
+		err = taeLogtail.ConsumeCheckpointEntries(ctx, e.service, tl.CkpLocation, tblId, tl.Table.TbName,
+			dbId, tl.Table.DbName, state.HandleObjectEntry, e.mp, e.fs)
+	}
+	if err == nil {
+		err = consumeLogTails(ctx, partition.TableInfo.PrimarySeqnum, e, state, tails, isSub, skipCatalogCache, keys...)
+	}
+	v2.LogtailUpdatePartitonConsumeLogtailDurationHistogram.Observe(time.Since(t0).Seconds())
 	if err != nil {
 		logutil.Error(
 			"logtail.consumer.update.partition.of.push.error",
@@ -3794,39 +3807,50 @@ func updatePartitionOfPush(
 		}
 	}
 
-	if applied.IsEmpty() && tl.Ts != nil {
-		applied = *tl.Ts
+	if applied.IsEmpty() {
+		for i := range tails {
+			if ts := tails[i].Ts; ts != nil {
+				state.UpdateAppliedTo(types.TimestampToTS(*ts))
+			}
+		}
+	} else {
+		state.UpdateAppliedTo(types.TimestampToTS(applied))
 	}
-	state.UpdateAppliedTo(types.TimestampToTS(applied))
 
 	doneMutate()
+	published = true
 
 	return nil
 }
 
-func consumeLogTail(
+func consumeLogTails(
 	ctx context.Context,
 	primarySeqnum int,
 	engine *Engine,
 	state *logtailreplay.PartitionState,
-	lt *logtail.TableLogtail,
+	tails []logtail.TableLogtail,
 	isSub bool,
 	skipCatalogCache bool,
 	keys ...*readutil.ClusterKeyDescriptor,
 ) error {
-	// return hackConsumeLogtail(ctx, primarySeqnum, engine, state, lt)
-	if lt.Table.DbName == "" {
-		panic(fmt.Sprintf("missing fields %v", lt.Table.String()))
+	table := tails[0].Table
+	if table.DbName == "" {
+		panic(fmt.Sprintf("missing fields %v", table.String()))
 	}
 	t0 := time.Now()
-	for i := 0; i < len(lt.Commands); i++ {
-		if err := consumeEntry(ctx, primarySeqnum,
-			engine, engine.GetLatestCatalogCache(), state, &lt.Commands[i], isSub, skipCatalogCache, keys...); err != nil {
-			return err
+	for i := range tails {
+		if i > 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for j := range tails[i].Commands {
+			if err := consumeEntry(ctx, primarySeqnum,
+				engine, engine.GetLatestCatalogCache(), state, &tails[i].Commands[j], isSub, skipCatalogCache, keys...); err != nil {
+				return err
+			}
 		}
 	}
 
-	if catalog.IsSystemTable(lt.Table.TbId) {
+	if catalog.IsSystemTable(table.TbId) {
 		v2.LogtailUpdatePartitonConsumeLogtailCatalogTableDurationHistogram.Observe(time.Since(t0).Seconds())
 	} else {
 		v2.LogtailUpdatePartitonConsumeLogtailDurationHistogram.Observe(time.Since(t0).Seconds())
@@ -3850,39 +3874,6 @@ func parseCkpDuration(lt *logtail.TableLogtail) (start types.TS, end types.TS) {
 	sub := duration[pos1+1 : pos2]
 	ds := strings.Split(sub, "_")
 	return types.StringToTS(ds[0]), types.StringToTS(ds[1])
-}
-
-func consumeCkpsAndLogTail(
-	ctx context.Context,
-	primarySeqnum int,
-	engine *Engine,
-	state *logtailreplay.PartitionState,
-	lt *logtail.TableLogtail,
-	databaseId uint64,
-	tableId uint64,
-	isSub bool,
-	skipCatalogCache bool,
-	keys ...*readutil.ClusterKeyDescriptor,
-) (err error) {
-	var closeCBs []func()
-	if err = taeLogtail.ConsumeCheckpointEntries(
-		ctx,
-		engine.service,
-		lt.CkpLocation,
-		tableId, lt.Table.TbName,
-		databaseId, lt.Table.DbName,
-		state.HandleObjectEntry,
-		engine.mp, engine.fs); err != nil {
-		return
-	}
-	defer func() {
-		for _, cb := range closeCBs {
-			if cb != nil {
-				cb()
-			}
-		}
-	}()
-	return consumeLogTail(ctx, primarySeqnum, engine, state, lt, isSub, skipCatalogCache, keys...)
 }
 
 func firstReplayClusterKey(keys []*readutil.ClusterKeyDescriptor) *readutil.ClusterKeyDescriptor {

@@ -287,11 +287,12 @@ func TestActivationForcesFilteredProgressBeforeAck(t *testing.T) {
 	to := from.Next()
 	server.publishEvent(t.Context(), event{to: to, logtails: []logtail.TableLogtail{mockLogtail(mockTable(9, 9, 9), to)}})
 	require.True(t, session.beginLazyCatalogActivation(7, 1))
-	phase := &catalogActivationPhase1{activation: catalogActivation{timeout: time.Second, accountID: 7, seq: 1, session: session}}
+	phase := &catalogActivationHistory{activation: catalogActivation{timeout: time.Second, accountID: 7, seq: 1, session: session}}
 	for i, table := range lazyCatalogTableIDs {
 		phase.tails[i] = mockLogtail(table, from)
 	}
-	server.sendActivation(t.Context(), phase)
+	require.True(t, server.beginActivationRound(t.Context(), phase))
+	server.finishActivationRound(t.Context(), *(<-server.event.C).activation)
 	progress := receiveCapturedLogtailResponse(t, transport).GetUpdateResponse()
 	require.NotNil(t, progress)
 	require.Empty(t, progress.LogtailList)
@@ -691,7 +692,7 @@ func TestPullActivationPhase1FiltersRowsBeforeEnqueue(t *testing.T) {
 		}},
 		waterline:          NewWaterliner(),
 		rootCtx:            context.Background(),
-		activationTailChan: make(chan *catalogActivationPhase1, 1),
+		activationTailChan: make(chan *catalogActivationHistory, 1),
 		pullWorkerPool:     make(chan struct{}, 1),
 	}
 	server.waterline.Advance(timestamp.Timestamp{PhysicalTime: 10})
@@ -745,7 +746,7 @@ func TestLogtailServerCloseDrainsCatalogActivation(t *testing.T) {
 		&logtail.ActivateAccountForCatalogRequest{AccountId: 10, Seq: 1}))
 	require.True(t, session.beginLazyCatalogActivation(20, 2))
 	var released atomic.Int32
-	phase := &catalogActivationPhase1{
+	phase := &catalogActivationHistory{
 		activation: catalogActivation{accountID: 20, seq: 2, session: session},
 	}
 	phase.closeCBs[0] = func() { released.Add(1) }

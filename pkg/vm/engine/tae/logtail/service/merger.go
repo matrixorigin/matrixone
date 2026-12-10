@@ -43,10 +43,25 @@ func mergeActivationPhases(first, second LogtailPhase) (logtail.TableLogtail, fu
 	// A single pull to target would return only commands after that checkpoint.
 	// Replaying the old prefix into the already-live partition can resurrect
 	// rows which the normal stream has already flushed.
-	if second.tail.CkpLocation != "" {
+	tail := second.tail
+	if tail.CkpLocation != "" {
 		first.tail.Commands = nil
+	} else {
+		tail.CkpLocation = first.tail.CkpLocation
 	}
-	return newLogtailMerger(&first, &second).Merge()
+	// Each round owns its prefix. Append only the new entries, rather than
+	// copying the entire account history on every staging overflow.
+	keepFirst, keepSecond := len(first.tail.Commands) != 0, len(second.tail.Commands) != 0
+	tail.Commands = append(first.tail.Commands, second.tail.Commands...)
+	if !keepFirst {
+		closeCallbacks(first.closeCB)
+		first.closeCB = nil
+	}
+	if !keepSecond {
+		closeCallbacks(second.closeCB)
+		second.closeCB = nil
+	}
+	return tail, composeCloseCallback(first.closeCB, second.closeCB)
 }
 
 // Merge merges all instances and return one logtail.TableLogtail

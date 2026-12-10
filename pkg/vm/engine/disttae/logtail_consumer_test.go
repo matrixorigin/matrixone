@@ -94,6 +94,108 @@ func TestActivationResponseDoesNotDeliverFailedTail(t *testing.T) {
 	require.False(t, c.CanServeAccount(10, ts))
 }
 
+func TestActivationTailRunBoundaries(t *testing.T) {
+	table := api.TableID{TbId: catalog.MO_COLUMNS_ID}
+	first := logtail.TableLogtail{Table: &table}
+	same := table
+	for name, change := range map[string]func(*api.TableID){
+		"account":        func(b *api.TableID) { b.AccId++ },
+		"database":       func(b *api.TableID) { b.DbId++ },
+		"table":          func(b *api.TableID) { b.TbId++ },
+		"partition":      func(b *api.TableID) { b.PartitionId++ },
+		"database name":  func(b *api.TableID) { b.DbName = "other" },
+		"table name":     func(b *api.TableID) { b.TbName = "other" },
+		"primary seqnum": func(b *api.TableID) { b.PrimarySeqnum++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := table
+			change(&other)
+			tails := []logtail.TableLogtail{first, {Table: &same}, {Table: &other}, first}
+			require.Equal(t, 2, activationTailRunLength(tails))
+		})
+	}
+	require.Equal(t, 1, activationTailRunLength([]logtail.TableLogtail{first, {}}))
+}
+
+func TestActivationResponseFragmentOrderAndOwnership(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	e := newBufferTestEngine(t, mp, nil)
+	c := &e.pClient
+	c.lazyCatalog = newLazyCatalogCNState()
+	c.lazyCatalog.enable()
+	seq, response := c.lazyCatalog.beginCatchingUp(10, nil)
+	table := api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID, DbName: catalog.MO_CATALOG, TbName: catalog.MO_COLUMNS}
+	// Same row/version in each fragment: the last wire value must win,
+	// irrespective of the order of the tail watermarks.
+	rowTS := types.BuildTS(1, 0)
+	entry := func(value int64) api.Entry {
+		bat := &batch.Batch{Vecs: []*vector.Vector{
+			testutil.MakeRowIdVector([]types.Rowid{{1}}, nil, mp),
+			testutil.MakeTSVector([]types.TS{rowTS}, nil, mp),
+			testutil.MakeInt64Vector([]int64{1}, nil, mp),
+			testutil.MakeInt64Vector([]int64{value}, nil, mp),
+		}}
+		defer bat.Clean(mp)
+		encoded, err := batch.MarshalVectors(bat.Vecs)
+		require.NoError(t, err)
+		return api.Entry{TableId: table.TbId, TableName: table.TbName, Bat: api.NewEncodedBatch(encoded)}
+	}
+	hi := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 2}
+	lo := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 1}
+	resp := &logtail.ActivateAccountForCatalogResponse{AccountId: 10, Seq: seq, TargetTs: &hi,
+		Tails: []logtail.TableLogtail{
+			{Table: &table},
+			{Table: &table, Ts: &hi, Commands: []api.Entry{entry(1)}},
+			{Table: &table, Ts: &lo, Commands: []api.Entry{entry(2), entry(3)}},
+		}}
+	require.NoError(t, c.handleActivationResponse(t.Context(), e, resp, time.Now()))
+	for _, tail := range resp.Tails {
+		for _, cmd := range tail.Commands {
+			clear(cmd.Bat.Bytes())
+		}
+	}
+	require.Len(t, response, 1)
+	require.Empty(t, (<-response).Tails)
+	state := e.GetOrCreateLatestPart(t.Context(), 0, table.DbId, table.TbId).Snapshot()
+	require.Equal(t, types.TimestampToTS(hi), state.GetAppliedTo())
+	iter := state.NewRowsIter(rowTS, nil, false)
+	defer iter.Close()
+	require.True(t, iter.Next())
+	require.Equal(t, int64(3), vector.GetFixedAtNoTypeCheck[int64](iter.Entry().Batch.Vecs[3], 0))
+	require.False(t, iter.Next())
+}
+
+func TestActivationResponseFragmentStatsAndError(t *testing.T) {
+	e := &Engine{skipConsume: true, partitions: make(map[[2]uint64]*logtailreplay.Partition),
+		globalStats: &GlobalStats{tailC: make(chan statsLogtail, 8)}}
+	c := &e.pClient
+	c.lazyCatalog = newLazyCatalogCNState()
+	c.lazyCatalog.enable()
+	seq, response := c.lazyCatalog.beginCatchingUp(10, nil)
+	table := api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID, DbName: catalog.MO_CATALOG, TbName: catalog.MO_COLUMNS}
+	cut := timestamp.Timestamp{PhysicalTime: 10}
+	target := cut.Next()
+	entry := mustCatalogColumnInsertEntry(t, []uint32{10})
+	entry.EntryType = api.Entry_DataObject
+	tail := logtail.TableLogtail{Table: &table, Commands: []api.Entry{entry}}
+	const checkpoint = "ckp;[1-0_2-0]"
+	resp := &logtail.ActivateAccountForCatalogResponse{AccountId: 10, Seq: seq, TargetTs: &target,
+		Tails: []logtail.TableLogtail{tail, tail, {Table: &table, Ts: &cut, CkpLocation: checkpoint},
+			{Table: &table, Ts: &target, Commands: tail.Commands},
+			{Table: &table, Commands: []api.Entry{{Bat: api.NewEncodedBatch([]byte{1})}}}}}
+	err := c.handleActivationResponse(t.Context(), e, resp, time.Now())
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Empty(t, response)
+	require.Equal(t, checkpoint, resp.Tails[2].CkpLocation)
+	require.Equal(t, types.TimestampToTS(cut), e.GetOrCreateLatestPart(t.Context(), 0, table.DbId, table.TbId).Snapshot().GetAppliedTo())
+	require.Len(t, e.globalStats.tailC, 2)
+	group := <-e.globalStats.tailC
+	require.Equal(t, 2, group.metaChanges)
+	require.False(t, group.hasCheckpoint)
+	require.True(t, (<-e.globalStats.tailC).hasCheckpoint)
+}
+
 func TestReconnectHandlerConcurrentUpdate(t *testing.T) {
 	var c PushClient
 	var calls atomic.Int64

@@ -15,6 +15,7 @@
 package service
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"slices"
@@ -145,9 +146,12 @@ type LogtailServer struct {
 	// the second phase of collecting logtails.
 	subTailChan chan *LogtailPhase
 
-	// activationTailChan carries phase-1 results for account activation
-	// requests, consumed by logtailSender for serialized phase-2 + response.
-	activationTailChan chan *catalogActivationPhase1
+	// Only Phase-1 producers write this FIFO. Retries cannot steal its capacity.
+	activationTailChan chan *catalogActivationHistory
+	activationRetries  list.List // activationRetry, owned by the sender
+	// Only the sender mutates these windows. Responses may release budget concurrently.
+	activationWindows map[*Session]activationWindows
+	activationBudget  catalogBufferBudget
 	// activationReqChan is a bounded queue feeding a fixed activation worker
 	// pool, so bursts do not turn directly into unbounded parked goroutines.
 	activationReqChan chan catalogActivation
@@ -189,24 +193,24 @@ type catalogActivation struct {
 
 const lazyCatalogTableCount = 3
 
-// catalogActivationPhase1 carries phase-1 pull results for all three catalog
-// tables. It is sent from the pull goroutine to the logtailSender for
-// serialized phase-2 completion.
-type catalogActivationPhase1 struct {
+// catalogActivationHistory carries the pulled prefix of all three catalog
+// tables. Each catch-up worker advances this same history to its fixed cut.
+type catalogActivationHistory struct {
 	activation catalogActivation
 	tails      [lazyCatalogTableCount]logtail.TableLogtail
 	closeCBs   [lazyCatalogTableCount]func()
+	retries    int
 }
 
 // lazyCatalogTableIDs lists the three catalog tables in a fixed order that
-// aligns with the tails/closeCBs arrays in catalogActivationPhase1.
+// aligns with the tails/closeCBs arrays in catalogActivationHistory.
 var lazyCatalogTableIDs = [lazyCatalogTableCount]api.TableID{
 	{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_DATABASE_ID},
 	{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_TABLES_ID},
 	{DbId: catalog.MO_CATALOG_ID, TbId: catalog.MO_COLUMNS_ID},
 }
 
-func (p *catalogActivationPhase1) closeAll() {
+func (p *catalogActivationHistory) closeAll() {
 	for i := range p.closeCBs {
 		if p.closeCBs[i] != nil {
 			p.closeCBs[i]()
@@ -215,10 +219,16 @@ func (p *catalogActivationPhase1) closeAll() {
 	}
 }
 
-func (p *catalogActivationPhase1) takeCloseCB(idx int) func() {
+func (p *catalogActivationHistory) takeCloseCB(idx int) func() {
 	cb := p.closeCBs[idx]
 	p.closeCBs[idx] = nil
 	return cb
+}
+
+func (p *catalogActivationHistory) abort() {
+	p.closeAll()
+	act := p.activation
+	act.session.abortLazyCatalogActivation(act.accountID, act.seq)
 }
 
 func closeCallbacks(callbacks ...func()) {
@@ -300,7 +310,9 @@ func NewLogtailServer(
 		pullWorkerPool:         make(chan struct{}, cfg.PullWorkerPoolSize),
 		readBarrierSlots:       make(chan struct{}, defaultMaxConcurrentReadBarriers),
 		logtailer:              logtailer,
-		activationTailChan:     make(chan *catalogActivationPhase1, 64),
+		activationTailChan:     make(chan *catalogActivationHistory, 64),
+		activationWindows:      make(map[*Session]activationWindows),
+		activationBudget:       catalogBufferBudget{limit: 64 << 20},
 		activationReqChan:      make(chan catalogActivation, activationWorkerCount(cfg)),
 	}
 	s.pendingSessionErrors.items = make(map[*Session]error)
@@ -621,6 +633,9 @@ func (s *LogtailServer) NotifySessionError(
 	if err == nil {
 		return
 	}
+	// Reject later progress and barrier ACKs immediately. Transport teardown
+	// stays asynchronous; it must not block publication to other sessions.
+	session.cancelFunc()
 	select {
 	case <-s.rootCtx.Done():
 		return
@@ -805,15 +820,16 @@ func (s *LogtailServer) pullActivationPhase1(ctx context.Context, act catalogAct
 	pullCtx, cancel := context.WithTimeoutCause(collectCtx, act.timeout, moerr.CauseGetSubLogtailPhase)
 	defer cancel()
 
-	var result catalogActivationPhase1
+	var result catalogActivationHistory
 	result.activation = act
 	var activationErr error
 	enqueued := false
 	defer func() {
 		if !enqueued {
 			result.closeAll()
-			act.session.abortLazyCatalogActivation(act.accountID, act.seq)
-			s.NotifySessionError(act.session, activationErr)
+			if act.session.abortLazyCatalogActivation(act.accountID, act.seq) {
+				s.NotifySessionError(act.session, activationErr)
+			}
 		}
 	}()
 
@@ -823,8 +839,8 @@ func (s *LogtailServer) pullActivationPhase1(ctx context.Context, act catalogAct
 		activationErr = pullCtx.Err()
 		return
 	}
-	defer func() { <-s.pullWorkerPool }()
 	if activationErr = pullCtx.Err(); activationErr != nil {
+		<-s.pullWorkerPool
 		return
 	}
 
@@ -868,6 +884,8 @@ func (s *LogtailServer) pullActivationPhase1(ctx context.Context, act catalogAct
 		}(i, table)
 	}
 	wg.Wait()
+	// A full activation queue must not hold an ordinary subscription pull slot.
+	<-s.pullWorkerPool
 
 	if firstErr != nil {
 		activationErr = firstErr
@@ -879,34 +897,15 @@ func (s *LogtailServer) pullActivationPhase1(ctx context.Context, act catalogAct
 		return
 	}
 
-	for {
-		s.lifecycleMu.RLock()
-		if s.rootCtx.Err() != nil || pullCtx.Err() != nil {
-			activationErr = pullCtx.Err()
-			s.lifecycleMu.RUnlock()
-			return
-		}
-		select {
-		case <-pullCtx.Done():
-			activationErr = pullCtx.Err()
-			s.lifecycleMu.RUnlock()
-			return
-		case s.activationTailChan <- &result:
-			enqueued = true
-			s.lifecycleMu.RUnlock()
-			return
-		default:
-			s.lifecycleMu.RUnlock()
-			s.logger.Warn("activation tail chan full, retrying")
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-pullCtx.Done():
-				timer.Stop()
-				activationErr = pullCtx.Err()
-				return
-			case <-timer.C:
-			}
-		}
+	// The I/O deadline does not apply to handing off a completed history.
+	// Close cancels and joins the workers before draining this channel.
+	cancel()
+	select {
+	case <-s.rootCtx.Done():
+	case <-collectCtx.Done():
+		activationErr = context.Cause(collectCtx)
+	case s.activationTailChan <- &result:
+		enqueued = true
 	}
 }
 
@@ -965,7 +964,18 @@ bootstrap:
 		}
 	}
 
+	ready := make(chan struct{})
+	close(ready)
+	inFlight, preferRetry := 0, false
 	for {
+		admitActivation := s.activationTailChan
+		var admitRetry <-chan struct{}
+		if inFlight >= activationWorkerCount(s.cfg) {
+			admitActivation = nil
+		} else if s.activationRetries.Len() != 0 && (preferRetry || len(admitActivation) == 0) {
+			// Only one lane competes with publication in this select.
+			admitActivation, admitRetry = nil, ready
+		}
 		select {
 		case <-ctx.Done():
 			s.logger.Error("stop subscription handler", zap.Error(ctx.Err()))
@@ -994,19 +1004,29 @@ bootstrap:
 				s.sendSubscription(ctx, tailPhase1, tailPhase2)
 			}
 
-		case actPhase1, ok := <-s.activationTailChan:
+		case actPhase1, ok := <-admitActivation:
 			if !ok {
 				s.logger.Info("activation channel closed")
 				return
 			}
-			s.sendActivation(ctx, actPhase1)
-
+			preferRetry = s.activationRetries.Len() != 0
+			if s.beginActivationRound(ctx, actPhase1) {
+				inFlight++
+			}
+		case <-admitRetry:
+			preferRetry = false
+			if s.beginActivationRound(ctx, s.takeActivationRetry(s.activationRetries.Front())) {
+				inFlight++
+			}
 		case e, ok := <-s.event.C:
 			if !ok {
 				s.logger.Info("publishment channel closed")
 				return
 			}
-			if e.barrier != nil {
+			if e.activation != nil {
+				s.finishActivationRound(ctx, *e.activation)
+				inFlight--
+			} else if e.barrier != nil {
 				s.sendReadBarrier(ctx, *e.barrier)
 			} else {
 				s.publishEvent(ctx, e)
@@ -1044,107 +1064,6 @@ func (s *LogtailServer) sendReadBarrier(ctx context.Context, barrier readBarrier
 		)
 		s.NotifySessionError(barrier.session, err)
 	}
-}
-
-// sendActivation completes phase-2 for each catalog table, filters rows for
-// the target account, builds and sends the ActivateAccountForCatalogResponse,
-// and only then adds the account to activeAccounts.
-func (s *LogtailServer) sendActivation(ctx context.Context, p1 *catalogActivationPhase1) {
-	act := p1.activation
-	collectCtx, cancelCollect := context.WithCancelCause(act.session.sessionCtx)
-	stopCaller := context.AfterFunc(ctx, func() { cancelCollect(ctx.Err()) })
-	defer stopCaller()
-	defer cancelCollect(nil)
-	sendCtx, cancel := context.WithTimeoutCause(collectCtx, act.timeout, moerr.CauseSendSubscription)
-	defer cancel()
-
-	targetTS := s.waterline.Waterline()
-	allowedAccounts := newLazyCatalogAllowedAccounts(act.accountID)
-
-	var responseTails []logtail.TableLogtail
-	allCloseCBs := make([]func(), 0, len(lazyCatalogTableIDs))
-	sent := false
-	var activationErr error
-
-	defer func() {
-		if !sent {
-			p1.closeAll()
-			closeCallbacks(allCloseCBs...)
-			act.session.abortLazyCatalogActivation(act.accountID, act.seq)
-			s.NotifySessionError(act.session, activationErr)
-		}
-	}()
-
-	for i, table := range lazyCatalogTableIDs {
-		phase1Ts := timestamp.Timestamp{}
-		if p1.tails[i].Ts != nil {
-			phase1Ts = *p1.tails[i].Ts
-		}
-
-		phase2Tail, closeCB, err := s.pullTableLogtail(sendCtx, table, phase1Ts, targetTS, allowedAccounts, false)
-		if err != nil {
-			activationErr = err
-			closeCallbacks(closeCB)
-			s.logger.Error("activation phase2 failed",
-				zap.Uint32("account-id", act.accountID),
-				zap.Uint64("seq", act.seq),
-				zap.Error(err),
-			)
-			return
-		}
-		merged, mergedCloseCB := mergeActivationPhases(
-			LogtailPhase{tail: p1.tails[i], closeCB: p1.takeCloseCB(i)},
-			LogtailPhase{tail: phase2Tail, closeCB: closeCB},
-		)
-		allCloseCBs = append(allCloseCBs, mergedCloseCB)
-
-		if !isEmptyLogtail(merged) {
-			responseTails = append(responseTails, merged)
-		}
-	}
-
-	// The stream may have filtered its final event. Order the target through
-	// normal CN apply before the ACK, just as for a read barrier.
-	if err := act.session.TrySendProgressResponse(sendCtx, targetTS); err != nil {
-		activationErr = err
-		return
-	}
-	// Transfer cleanup ownership to the response path.
-	responseCB := composeCloseCallback(allCloseCBs...)
-	allCloseCBs = nil
-
-	resp := logtail.ActivateAccountForCatalogResponse{
-		AccountId: act.accountID,
-		Seq:       act.seq,
-		TargetTs:  &targetTS,
-		Tails:     responseTails,
-	}
-	if err := act.session.SendActivateAccountForCatalogResponse(sendCtx, resp, responseCB); err != nil {
-		activationErr = err
-		// SendResponse.Release already called responseCB for cleanup.
-		s.logger.Error("fail to send activation response",
-			zap.Uint32("account-id", act.accountID),
-			zap.Uint64("seq", act.seq),
-			zap.Error(err),
-		)
-		return
-	}
-	sent = true
-
-	// Only after the response has successfully entered the session's FIFO
-	// sendChan do we promote the account to active for steady-state push.
-	if !act.session.completeLazyCatalogActivation(act.accountID, act.seq) {
-		s.logger.Warn("activation seq superseded, account not promoted",
-			zap.Uint32("account-id", act.accountID),
-			zap.Uint64("seq", act.seq),
-		)
-	}
-
-	s.logger.Info("activation complete",
-		zap.Uint32("account-id", act.accountID),
-		zap.Uint64("seq", act.seq),
-		zap.String("target-ts", targetTS.String()),
-	)
 }
 
 func (s *LogtailServer) getSubLogtailPhase(
@@ -1274,8 +1193,13 @@ func (s *LogtailServer) publishEvent(ctx context.Context, e event) {
 				// catalog tables, no session should even enter the lazy publish helper.
 				var err error
 				var filterCloseCB func()
-				publishWraps, filterCloseCB, err = session.prepareLazyCatalogPublishWrapsFromIndex(wraps, firstLazyCatalogIndex)
+				publishWraps, filterCloseCB, err = session.prepareLazyCatalogPublishWrapsFromIndex(wraps, firstLazyCatalogIndex, s.activationWindows[session])
 				if err != nil {
+					// This event could not be routed. No pending suffix is a
+					// complete cut until the session error owner tears it down.
+					for _, w := range s.activationWindows[session] {
+						w.discard()
+					}
 					err = moerr.AttachCause(ctx, err)
 					closeCB()
 					s.NotifySessionError(session, err)
@@ -1322,7 +1246,7 @@ func (s *LogtailServer) Close() error {
 
 	s.cancelFunc()
 	s.stopper.Stop()
-	// logtailPullWorker owns the Add side and is now stopped, so Wait cannot
+	// The pull dispatcher and logtailSender own Add and are stopped, so Wait cannot
 	// race a new worker. Every admitted phase-1 worker must finish before its
 	// logtailer dependency or queued ownership can be torn down.
 	s.pullWorkers.Wait()
@@ -1372,6 +1296,15 @@ func (s *LogtailServer) drainPhase1Tails() {
 }
 
 func (s *LogtailServer) drainCatalogActivations() {
+	for s.activationRetries.Len() > 0 {
+		s.takeActivationRetry(s.activationRetries.Front()).abort()
+	}
+	for _, windows := range s.activationWindows {
+		for _, window := range windows {
+			window.discard()
+		}
+	}
+	clear(s.activationWindows)
 	for {
 		select {
 		case act := <-s.activationReqChan:
@@ -1400,7 +1333,9 @@ func (s *LogtailServer) Start() error {
 		return err
 	}
 
-	for i := 0; i < activationWorkerCount(s.cfg); i++ {
+	// Each phase-1 activation holds one shared pull slot. Leave at least half
+	// for ordinary subscriptions, except when both must share a single slot.
+	for i := range max(1, cap(s.pullWorkerPool)/2) {
 		name := fmt.Sprintf("activation pull worker %d", i)
 		if err := s.stopper.RunNamedTask(name, s.activationPullWorker); err != nil {
 			s.logger.Error("fail to start activation pull worker", zap.Int("worker", i), zap.Error(err))

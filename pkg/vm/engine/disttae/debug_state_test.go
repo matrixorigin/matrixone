@@ -45,10 +45,10 @@ func TestDebugPartitionsConcurrentLogtailPublication(t *testing.T) {
 	wg.Go(func() {
 		<-start
 		for i := range count {
-			tail := &logtail.TableLogtail{Table: &api.TableID{
+			tail := logtail.TableLogtail{Table: &api.TableID{
 				DbId: 100, TbId: uint64(1000 + i), DbName: "debug_race", TbName: fmt.Sprintf("table_%d", i),
 			}}
-			assert.NoError(t, updatePartitionOfPush(t.Context(), eng, tail, true, time.Now(), true, true, timestamp.Timestamp{}))
+			assert.NoError(t, updatePartitionOfPush(t.Context(), eng, []logtail.TableLogtail{tail}, true, time.Now(), true, true, timestamp.Timestamp{}))
 		}
 	})
 	wg.Go(func() {

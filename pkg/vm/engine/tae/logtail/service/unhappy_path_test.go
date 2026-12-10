@@ -176,7 +176,8 @@ func TestActivationPullCancelsWhenSessionCloses(t *testing.T) {
 				if phase == "phase1" {
 					server.pullActivationPhase1(server.rootCtx, act)
 				} else {
-					server.sendActivation(server.rootCtx, &catalogActivationPhase1{activation: act})
+					server.beginActivationRound(server.rootCtx, &catalogActivationHistory{activation: act})
+					server.finishActivationRound(server.rootCtx, *(<-server.event.C).activation)
 				}
 			}()
 			expectedPulls := 1
@@ -227,7 +228,8 @@ func TestActivationPullFailureNotifiesSession(t *testing.T) {
 				expectedPulls = len(lazyCatalogTableIDs)
 				server.pullActivationPhase1(server.rootCtx, act)
 			} else {
-				server.sendActivation(server.rootCtx, &catalogActivationPhase1{activation: act})
+				server.beginActivationRound(server.rootCtx, &catalogActivationHistory{activation: act})
+				server.finishActivationRound(server.rootCtx, *(<-server.event.C).activation)
 			}
 			require.EqualValues(t, expectedPulls, released.Load())
 			require.Empty(t, server.pullWorkerPool)

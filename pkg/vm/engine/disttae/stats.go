@@ -923,16 +923,19 @@ type statsLogtail struct {
 	metaChanges   int
 }
 
-func newStatsLogtail(tail *logtail.TableLogtail) statsLogtail {
-	// Count meta changes from logtail by checking batch length
+func newStatsLogtail(tails []logtail.TableLogtail) statsLogtail {
 	metaChanges := 0
-	for i := range tail.Commands {
-		if cmd := tail.Commands[i]; cmd.EntryType == api.Entry_DataObject || logtailreplay.IsMetaEntry(tail.Commands[i].TableName) {
-			if rows, err := batch.EncodedRowCount(tail.Commands[i].Bat.Bytes()); err == nil {
-				metaChanges += rows
+	for i := range tails {
+		for j := range tails[i].Commands {
+			cmd := &tails[i].Commands[j]
+			if cmd.EntryType == api.Entry_DataObject || logtailreplay.IsMetaEntry(cmd.TableName) {
+				if rows, err := batch.EncodedRowCount(cmd.Bat.Bytes()); err == nil {
+					metaChanges += rows
+				}
 			}
 		}
 	}
+	tail := &tails[0]
 	return statsLogtail{
 		key: pb.StatsInfoKey{
 			AccId:      tail.Table.AccId,
@@ -946,13 +949,13 @@ func newStatsLogtail(tail *logtail.TableLogtail) statsLogtail {
 	}
 }
 
-func (gs *GlobalStats) enqueue(tail *logtail.TableLogtail) {
+func (gs *GlobalStats) enqueue(tails []logtail.TableLogtail) {
 	if gs.ctx != nil {
 		if cause := context.Cause(gs.ctx); cause != nil {
 			return
 		}
 	}
-	change := newStatsLogtail(tail)
+	change := newStatsLogtail(tails)
 	if !change.hasCheckpoint && change.metaChanges == 0 {
 		return
 	}
