@@ -43,7 +43,7 @@ func (a *strictProbeAttempt) nextRecord() error {
 var errStrictBoundaryUnverified = moerr.NewInternalError(moerr.NoReportContext(), "strict CSV candidate boundary is unverified")
 
 // strictBoundaryPrefix captures only the three bytes used by bom.Clean.
-// offset and target are relative to FileStartOff, not parser.Pos().
+// offset and target count physical bytes from the verifier's stream start.
 type strictBoundaryPrefix struct {
 	io.Reader
 	target int64
@@ -62,10 +62,11 @@ func (r *strictBoundaryPrefix) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// verifyStrictTarget proves exactly target from the execution's initial start.
-// It does not bless any earlier suffix heuristic as a restart anchor.
-// The caller owns open/close and passes only its remaining attempt budget.
-func verifyStrictTarget(param *tree.ExternParam, cfg *csvparser.CSVConfig, r io.Reader, target int64, attempt *strictProbeAttempt) error {
+// verifyStrictTarget proves an exact record end and a safe restart at target.
+// target and framingPrefix are relative to the caller's known restart point.
+// The caller owns the stream. Only framing before the guess, when allowed by
+// framingPrefix, is exempt from the shared probe budget.
+func verifyStrictTarget(param *tree.ExternParam, cfg *csvparser.CSVConfig, r io.Reader, target, framingPrefix int64, attempt *strictProbeAttempt) error {
 	ctx := param.Ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -73,11 +74,15 @@ func verifyStrictTarget(param *tree.ExternParam, cfg *csvparser.CSVConfig, r io.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if target <= 0 || target > math.MaxInt64-3 || target > attempt.remaining {
+	if framingPrefix < 0 || target <= framingPrefix || target > math.MaxInt64-3 || target-framingPrefix > attempt.remaining {
 		return errStrictProbeBudgetExceeded
 	}
-	limited := &strictProbeReader{Reader: r, remaining: attempt.remaining}
-	defer func() { attempt.remaining = limited.remaining }()
+	limit := attempt.remaining + min(framingPrefix, math.MaxInt64-attempt.remaining)
+	limited := &strictProbeReader{Reader: r, remaining: limit}
+	defer func() {
+		// Charge physical reads past the guess, including buffered read-ahead.
+		attempt.remaining -= max(0, limit-limited.remaining-framingPrefix)
+	}()
 	prefix := &strictBoundaryPrefix{Reader: limited, target: target}
 	contextual := boundaryContextReader{ctx: ctx, Reader: prefix}
 	buffer := bufio.NewReaderSize(contextual, strictProbeBufferSize)
@@ -85,14 +90,20 @@ func verifyStrictTarget(param *tree.ExternParam, cfg *csvparser.CSVConfig, r io.
 	if err != nil {
 		return err
 	}
+	scan := parser.ScanRecord
+	if framingPrefix > 0 && parser.SupportsBoundaryScan() {
+		scan = parser.ScanRecordBoundary
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := attempt.nextRecord(); err != nil {
-			return err
+		if parser.Pos() >= framingPrefix {
+			if err := attempt.nextRecord(); err != nil {
+				return err
+			}
 		}
-		err := parser.ScanRecord()
+		err := scan()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}

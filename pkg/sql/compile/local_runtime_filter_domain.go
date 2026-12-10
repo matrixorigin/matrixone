@@ -362,12 +362,19 @@ func bindLocalDomainProbes(descriptor *plan.LocalRuntimeFilterDomain, scans map[
 // domain's type. Every running build of the join must take part, or the domain
 // would never complete: a single compiled build may be copied per worker, but
 // several are counted one each, so none of them may be copied.
+//
+// A join that owns an ON diagnostic reports it once its probe has input, even
+// when no key matches. Its build publishes PASS for the join's own runtime
+// filter for that reason, and a domain must not empty the probe either.
 func joinBuildDomainSources(builds []localDomainBuild, keyType int32) int {
 	if len(builds) == 0 || len(builds) > 1<<16 {
 		return 0
 	}
 	for _, source := range builds {
 		build := source.build
+		if build.JoinDiagnostic != nil {
+			return 0
+		}
 		if !build.NeedHashMap || build.IsDedup || build.LocalDomain != nil || len(build.Conditions) != 1 ||
 			build.Conditions[0].GetCol() == nil || build.Conditions[0].Typ.Id != keyType ||
 			len(builds) > 1 && source.workers != 1 {

@@ -158,24 +158,52 @@ func TestStrictVerifiedBoundaryPropagation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []int64{0, 3 * long, 3 * long, -1}, got)
 		require.Equal(t, []int64{batch, 0, 3*long + batch, 0}, strictBoundaryStarts(fs))
-		require.LessOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes, "short suffix must still be verified")
+		require.GreaterOrEqual(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.Less(t, fs.stages[2].bytes, strictProbeSoftBytes, "short suffix must still be verified")
 		requireStrictRangesEqual(t, p, data, got)
 		t.Logf("ranges=%v opens=%v suffix_reads=%d/%d", got, strictBoundaryStarts(fs), fs.stages[0].bytes, fs.stages[2].bytes)
 	})
-	t.Run("legacy success is not an anchor", func(t *testing.T) {
+	t.Run("short then extended verifies from file start offset", func(t *testing.T) {
 		const batch = 1000 * 1024
+		const header = "ignored\n"
+		const start = int64(len(header))
 		data := strings.Repeat(strings.Repeat("x", 400*1024-1)+"\n", 3)
 		data += strings.Repeat("y", 1536*1024-1) + "\n"
 		data += strings.Repeat("z", 3*batch-len(data)-1) + "\n"
+		data = header + data
 		p, fs := strictBoundaryParam(t, data)
+		p.FileStartOff = start
 		got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(1))
 		require.NoError(t, err)
 		require.Len(t, got, 6)
-		require.Equal(t, []int64{batch, 3*400*1024 + batch, 0}, strictBoundaryStarts(fs))
-		require.LessOrEqual(t, fs.stages[0].bytes, strictProbeSoftBytes)
-		require.Greater(t, fs.stages[1].bytes, strictProbeSoftBytes)
+		require.Equal(t, []int64{start + batch, start, start + 3*400*1024 + batch, start}, strictBoundaryStarts(fs))
+		require.Less(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.GreaterOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes)
 		requireStrictRangesEqual(t, p, data, got)
 		t.Logf("ranges=%v opens=%v", got, strictBoundaryStarts(fs))
+	})
+	t.Run("extended proof preserves the final field's internal BOM", func(t *testing.T) {
+		const batch = 800 * 1024
+		const middleSize = 1130 * 1024
+		first := "\"" + strings.Repeat("a", 500) + "\n" + strings.Repeat("a", 520) + "\"\n"
+		first += strings.Repeat(strings.Repeat("a", 1023)+"\n", 800)
+		middle := strings.Repeat("b", middleSize-1) + "\n"
+		// An extra cut after middle would start the final field on a fresh
+		// parser, which can mistake this second block's BOM for a stream BOM.
+		block := int(csvparser.ReadBlockSize * csvparser.BufferSizeScale)
+		last := strings.Repeat("z", block) + "\ufeff"
+		last += strings.Repeat("z", 3*batch-len(first)-len(middle)-len(last)-1) + "\n"
+		data := first + middle + last
+		p, fs := strictBoundaryParam(t, data)
+		got, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(1))
+		require.NoError(t, err)
+		requireStrictRangesEqual(t, p, data, got)
+		firstEnd := int64(len(first))
+		require.Equal(t, []int64{0, firstEnd, firstEnd, -1}, got)
+		require.Equal(t, []int64{batch, 0, firstEnd + batch, 0}, strictBoundaryStarts(fs))
+		require.Less(t, fs.stages[0].bytes, strictProbeSoftBytes)
+		require.GreaterOrEqual(t, fs.stages[2].bytes, strictProbeSoftBytes)
+		require.Equal(t, 1, fs.stages[3].closes)
 	})
 }
 
@@ -201,6 +229,7 @@ func TestStrictBoundarySoftThreshold(t *testing.T) {
 		wantRanges int
 	}{
 		{name: "below plain", delta: -1, wantRanges: 2},
+		{name: "below BOM", kind: "BOM", delta: -1, wantRanges: 1},
 		{name: "equal plain", wantRanges: 2},
 		{name: "above plain", delta: 1, wantRanges: 2},
 		{name: "equal BOM", kind: "BOM", wantRanges: 1},
@@ -226,11 +255,7 @@ func TestStrictBoundarySoftThreshold(t *testing.T) {
 			t.Logf("suffix_start=%d physical_bytes=%d candidate=%d file_bytes=%d ranges=%v", fs.stages[0].start, fs.stages[0].bytes, firstBytes, len(data), got)
 			requireStrictRangesEqual(t, p, data, got)
 			require.Len(t, got, 2*tc.wantRanges)
-			if suffixBytes < strictProbeSoftBytes {
-				require.Equal(t, []int64{int64(suffixBytes)}, strictBoundaryStarts(fs))
-			} else {
-				require.Equal(t, []int64{int64(suffixBytes), 0}, strictBoundaryStarts(fs))
-			}
+			require.Equal(t, []int64{int64(suffixBytes), 0}, strictBoundaryStarts(fs))
 			for _, stream := range fs.stages {
 				require.Equal(t, 1, stream.closes)
 			}
@@ -286,6 +311,44 @@ func TestStrictBoundaryRestart(t *testing.T) {
 	}
 }
 
+func TestStrictShortCSVBoundaries(t *testing.T) {
+	const multiline = "1,a\n1,a\n1,a\n1,a\n2,\"aaa,999\nmore,xyz\"\n3,c"
+	for _, terminator := range []string{"\n", "||"} {
+		t.Run(fmt.Sprintf("terminator=%q", terminator), func(t *testing.T) {
+			data := strings.ReplaceAll(multiline, "\n", terminator)
+			p, fs := strictBoundaryParam(t, data)
+			p.Tail.Lines = &tree.Lines{TerminatedBy: &tree.Terminated{Value: terminator}}
+			ranges, err := ReadFileOffset(p, 2, int64(len(data)), strictTextCols(2))
+			require.NoError(t, err)
+			require.Equal(t, []int64{0, -1}, ranges)
+			require.Equal(t, []int64{int64(len(data) / 2), 0}, strictBoundaryStarts(fs))
+			requireStrictRangesEqual(t, p, data, ranges)
+			for _, stream := range fs.stages {
+				require.Equal(t, 1, stream.closes)
+			}
+		})
+	}
+
+	t.Run("ordinary ranges after ignored header and BOM", func(t *testing.T) {
+		const header = "ignore this line\n"
+		// Each range has more records than the suffix candidate allowance.
+		data := header + "\xef\xbb\xbf" + strings.Repeat("1,a\n", 3*(strictProbeMaxRecords+1))
+		p, fs := strictBoundaryParam(t, data)
+		p.FileStartOff = int64(len(header))
+		stride := (int64(len(data)) - p.FileStartOff) / 3
+		ranges, err := ReadFileOffset(p, 3, int64(len(data)), strictTextCols(2))
+		require.NoError(t, err)
+		require.Len(t, ranges, 6)
+		require.Equal(t, p.FileStartOff, ranges[0])
+		require.Equal(t, int64(-1), ranges[5])
+		require.Equal(t, []int64{p.FileStartOff + stride, p.FileStartOff, ranges[2] + stride, ranges[2]}, strictBoundaryStarts(fs))
+		requireStrictRangesEqual(t, p, data, ranges)
+		for _, stream := range fs.stages {
+			require.Equal(t, 1, stream.closes)
+		}
+	})
+}
+
 // A lazy stream keeps skip-path budget tests independent of fixture size.
 type repeatingStrictInput struct {
 	pattern string
@@ -312,7 +375,7 @@ func TestStrictAggregateProbeBudget(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int64(4), tail)
 		r2 := &strictCountingReader{Reader: strings.NewReader(data)}
-		err = verifyStrictTarget(p, &cfg, r2, 8, a)
+		err = verifyStrictTarget(p, &cfg, r2, 8, 0, a)
 		require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
 		require.Equal(t, 20, r1.bytes+r2.bytes)
 		require.Zero(t, a.remaining)
@@ -323,22 +386,41 @@ func TestStrictAggregateProbeBudget(t *testing.T) {
 		_, err := getTailSizeStrictAttempt(p, strictTextCols(2), strings.NewReader(data), &cfg, a)
 		require.NoError(t, err)
 		r2 := &strictCountingReader{Reader: strings.NewReader(data)}
-		err = verifyStrictTarget(p, &cfg, r2, 8, a)
+		err = verifyStrictTarget(p, &cfg, r2, 8, 0, a)
 		require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
 		require.Equal(t, 256, a.calls)
 		require.Zero(t, r2.bytes)
 	})
+	t.Run("short proof charges prefetch across the guess", func(t *testing.T) {
+		const framingPrefix = 2 * (strictProbeMaxRecords + 1)
+		const suffix = "x\nxyz"
+		data := strings.Repeat("x\n", framingPrefix/2) + suffix
+		for _, remaining := range []int64{4, 6} {
+			a := &strictProbeAttempt{remaining: remaining, calls: strictProbeMaxRecords - 1}
+			r := &strictCountingReader{Reader: strings.NewReader(data)}
+			err := verifyStrictTarget(p, &cfg, r, framingPrefix+2, framingPrefix, a)
+			if remaining < int64(len(suffix)) {
+				require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, strictProbeMaxRecords, a.calls)
+			}
+			spent := min(remaining, int64(len(suffix)))
+			require.Equal(t, framingPrefix+int(spent), r.bytes)
+			require.Equal(t, remaining-spent, a.remaining)
+		}
+	})
 	t.Run("huge prefix no read", func(t *testing.T) {
 		a := &strictProbeAttempt{remaining: 32}
 		r := &strictCountingReader{Reader: &repeatingStrictInput{pattern: "x\n"}}
-		err := verifyStrictTarget(p, &cfg, r, 33, a)
+		err := verifyStrictTarget(p, &cfg, r, 33, 0, a)
 		require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
 		require.Zero(t, r.bytes)
 	})
 	t.Run("short records finite work", func(t *testing.T) {
 		a := &strictProbeAttempt{remaining: 1 << 20}
 		r := &strictCountingReader{Reader: strings.NewReader(strings.Repeat("x\n", 1000))}
-		err := verifyStrictTarget(p, &cfg, r, 1500, a)
+		err := verifyStrictTarget(p, &cfg, r, 1500, 0, a)
 		require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
 		require.Equal(t, 256, a.calls)
 		require.LessOrEqual(t, r.bytes, 1<<20)
@@ -352,7 +434,7 @@ func TestStrictAggregateProbeBudget(t *testing.T) {
 			own.LinesStartingBy = tc.starting
 			a := &strictProbeAttempt{remaining: 4096}
 			r := &strictCountingReader{Reader: &repeatingStrictInput{pattern: tc.pattern}}
-			err := verifyStrictTarget(p, &own, r, 8, a)
+			err := verifyStrictTarget(p, &own, r, 8, 0, a)
 			require.ErrorIs(t, err, errStrictProbeBudgetExceeded)
 			require.Equal(t, 4096, r.bytes)
 			require.Equal(t, 1, a.calls)
@@ -365,7 +447,7 @@ func TestStrictAggregateProbeBudget(t *testing.T) {
 		own.Ctx = ctx
 		a := &strictProbeAttempt{remaining: 1 << 20}
 		r := &strictCountingReader{Reader: &repeatingStrictInput{pattern: "x\n"}, onRead: cancel}
-		err := verifyStrictTarget(&own, &cfg, r, 900000, a)
+		err := verifyStrictTarget(&own, &cfg, r, 900000, 0, a)
 		require.ErrorIs(t, err, context.Canceled)
 		require.LessOrEqual(t, r.bytes, strictProbeBlockSize*int(csvparser.BufferSizeScale))
 	})
@@ -390,7 +472,7 @@ func TestStrictRestartPrefixReadBudget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &strictProbeAttempt{remaining: target + tc.extra}
 			r := &strictCountingReader{Reader: strings.NewReader(row + tc.prefix)}
-			err := verifyStrictTarget(p, &cfg, r, target, a)
+			err := verifyStrictTarget(p, &cfg, r, target, 0, a)
 			if tc.want == nil {
 				require.NoError(t, err)
 			} else {
@@ -412,7 +494,7 @@ func TestStrictRestartPrefixShortReads(t *testing.T) {
 			t.Run(fmt.Sprintf("chunk=%d BOM=%t", chunk, strings.HasPrefix(prefix, "\xef\xbb\xbf")), func(t *testing.T) {
 				r := &strictBoundaryTestReader{Reader: strings.NewReader("abc\n" + prefix), maxRead: chunk}
 				a := &strictProbeAttempt{remaining: 128}
-				err := verifyStrictTarget(p, &cfg, r, 4, a)
+				err := verifyStrictTarget(p, &cfg, r, 4, 0, a)
 				if strings.HasPrefix(prefix, "\xef\xbb\xbf") {
 					require.ErrorIs(t, err, errStrictBoundaryUnverified)
 				} else {
@@ -488,7 +570,7 @@ func TestStrictTwoStageProbeErrors(t *testing.T) {
 		data += strings.Repeat("z", 3*batch-len(data)-1) + "\n"
 		p, fs := strictBoundaryParam(t, data)
 		fs.configure = func(i int, s *strictBoundaryTestReader) {
-			if i == 2 {
+			if i == 3 {
 				s.readErr = fail
 			}
 		}

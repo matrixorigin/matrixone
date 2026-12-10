@@ -79,7 +79,7 @@ type ProfileAllocator[U Allocator] struct {
 	upstream        U
 	profiler        *Profiler[HeapSampleValues, *HeapSampleValues]
 	fraction        uint32
-	deallocatorPool *ClosureDeallocatorPool[profileDeallocateArgs, *profileDeallocateArgs]
+	deallocatorPool *ClosureDeallocatorPool[profileDeallocateArgs]
 }
 
 func NewProfileAllocator[U Allocator](
@@ -93,7 +93,7 @@ func NewProfileAllocator[U Allocator](
 		fraction: fraction,
 
 		deallocatorPool: NewClosureDeallocatorPool(
-			func(hints Hints, args *profileDeallocateArgs) {
+			func(args *profileDeallocateArgs) {
 				args.values.Bytes.Inuse.Add(-int64(args.size))
 				args.values.Objects.Inuse.Add(-1)
 			},
@@ -104,10 +104,6 @@ func NewProfileAllocator[U Allocator](
 type profileDeallocateArgs struct {
 	values *HeapSampleValues
 	size   uint64
-}
-
-func (profileDeallocateArgs) As(Trait) bool {
-	return false
 }
 
 var _ Allocator = new(ProfileAllocator[Allocator])

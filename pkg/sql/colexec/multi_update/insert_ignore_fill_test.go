@@ -150,7 +150,7 @@ func TestInsertMainTableIgnoreFillsInsteadOfAborting(t *testing.T) {
 
 		err := mainErr(op.insert_main_table(proc, process.NewTempAnalyzer(), 0, input, false))
 		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 		require.Empty(t, *written)
 		op.Free(proc, true, err)
 	}
@@ -329,7 +329,7 @@ func TestInsertMainTableIgnoreDropsNullPkRowsAndWarns(t *testing.T) {
 
 		err := mainErr(op.insert_main_table(proc, process.NewTempAnalyzer(), 0, input, false))
 		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
 		require.Empty(t, *written)
 		op.Free(proc, true, err)
 	}
