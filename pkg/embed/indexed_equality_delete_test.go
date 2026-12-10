@@ -191,11 +191,12 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 							concat('owner-', result), concat('token-', result)
 						from generate_series(1, %d) g`, table, n)
 				}
-				cases := []struct {
+				type preparedCase struct {
 					name, workspace, insert string
 					group                   any
 					want                    int64
-				}{
+				}
+				cases := []preparedCase{
 					{name: "rare", workspace: "workspace", group: "rare", want: 4},
 					{name: "empty", workspace: "workspace", group: "absent"},
 					{name: "null", workspace: "workspace"},
@@ -205,29 +206,31 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 					{name: "65 rows", workspace: "workspace", group: "batch", insert: batch(65), want: 65},
 					{name: "rare after fallback", workspace: "workspace", group: "rare", want: 4},
 				}
+				runPrepared := func(stmt *sql.Stmt, tc preparedCase) {
+					t.Helper()
+					_, err := endpoint.ExecContext(ctx, "begin")
+					require.NoError(t, err, tc.name)
+					defer func() {
+						cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cleanupCancel()
+						_, err := endpoint.ExecContext(cleanupCtx, "rollback")
+						require.NoError(t, err, tc.name)
+					}()
+					if tc.insert != "" {
+						_, err = endpoint.ExecContext(ctx, tc.insert)
+						require.NoError(t, err, tc.name)
+					}
+					result, err := stmt.ExecContext(ctx, tc.group, tc.workspace)
+					require.NoError(t, err, tc.name)
+					affected, err := result.RowsAffected()
+					require.NoError(t, err, tc.name)
+					require.Equal(t, tc.want, affected, tc.name)
+					var count int
+					require.NoError(t, endpoint.QueryRowContext(ctx, "select count(*) from "+table+" where group_key=? and workspace=?", tc.group, tc.workspace).Scan(&count), tc.name)
+					require.Zero(t, count, tc.name)
+				}
 				for _, tc := range cases {
-					t.Run(tc.name, func(t *testing.T) {
-						_, err := endpoint.ExecContext(ctx, "begin")
-						require.NoError(t, err)
-						defer func() {
-							cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
-							defer cleanupCancel()
-							_, err := endpoint.ExecContext(cleanupCtx, "rollback")
-							require.NoError(t, err)
-						}()
-						if tc.insert != "" {
-							_, err = endpoint.ExecContext(ctx, tc.insert)
-							require.NoError(t, err)
-						}
-						result, err := stmt.ExecContext(ctx, tc.group, tc.workspace)
-						require.NoError(t, err)
-						affected, err := result.RowsAffected()
-						require.NoError(t, err)
-						require.Equal(t, tc.want, affected)
-						var count int
-						require.NoError(t, endpoint.QueryRowContext(ctx, "select count(*) from "+table+" where group_key=? and workspace=?", tc.group, tc.workspace).Scan(&count))
-						require.Zero(t, count)
-					})
+					runPrepared(stmt, tc)
 				}
 			}()
 		}

@@ -52,6 +52,7 @@ func (dispatch *Dispatch) readKeyFilterPrefix(proc *process.Process) (vm.CallRes
 	if err != nil {
 		return vm.CallResult{}, err
 	}
+	dispatch.ctr.sp.SetCopyAllocationAccount(selection)
 	rowLimit := int(dispatch.KeyFilterSpecs[0].UpperLimit)
 	for _, spec := range dispatch.KeyFilterSpecs[1:] {
 		rowLimit = min(rowLimit, int(spec.UpperLimit))

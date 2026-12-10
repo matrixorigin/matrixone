@@ -15,10 +15,13 @@
 package dispatch
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -28,6 +31,84 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestKeyFilterPassAccountsForwardedBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   uint64
+		wantErr bool
+	}{
+		{name: "normal", limit: 1 << 20},
+		{name: "capacity exhausted", limit: 32, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			board := message.NewMessageBoard()
+			defer board.CloseAndDrain()
+			proc.SetMessageBoard(board)
+			budget, err := proc.GetHashBuildBudget()
+			require.NoError(t, err)
+			registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+			require.NoError(t, err)
+			account, err := registry.OpenWithController(tc.limit, budget)
+			require.NoError(t, err)
+			defer func() {
+				require.Zero(t, account.Seal().Used)
+				require.Zero(t, budget.Used())
+				_, err := registry.Finalize(account)
+				require.NoError(t, err)
+			}()
+
+			input := batch.NewOffHeapWithSize(1)
+			defer input.Clean(proc.Mp())
+			input.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+			for i := int64(0); i < 65; i++ {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], i, false, proc.Mp()))
+			}
+			input.SetRowCount(65)
+			require.Nil(t, input.Vecs[0].AllocationAccountSelection())
+
+			d := NewArgument()
+			defer d.Release()
+			d.FuncId = SendToAllLocalFunc
+			d.LocalRegs = []*process.WaitRegister{process.NewPipelineEdge(4, 1)}
+			d.KeyFilterSpecs = []*plan.RuntimeFilterSpec{{Tag: 1, UpperLimit: 64}}
+			d.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{input}))
+			require.NoError(t, d.SetAllocationAccount(account))
+			receiver := process.InitPipelineSignalReceiver(proc.Ctx, d.LocalRegs)
+			var callErr error
+			defer func() {
+				d.Reset(proc, callErr != nil, callErr)
+				if !receiver.WaitingEndWithTimeout(2 * time.Second) {
+					t.Error("receiver did not reach the terminal signal")
+				}
+				d.CleanupDeferredSpool()
+				board.CloseAndDrain()
+				if err := d.ClearAllocationAccount(account); err != nil {
+					t.Error(err)
+				}
+			}()
+			require.NoError(t, d.Prepare(proc))
+			_, callErr = d.Call(proc)
+			if tc.wantErr {
+				require.ErrorIs(t, callErr, mpool.ErrAllocationAccountCapacity)
+				return
+			}
+			require.NoError(t, callErr)
+			require.Positive(t, account.Snapshot().Used)
+			require.Equal(t, account.Snapshot().Used, budget.Used())
+			got, err := receiver.GetNextBatch(nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, 65, got.RowCount())
+			filterReceiver := message.NewMessageReceiver([]int32{1}, message.AddrBroadCastOnCurrentCN(), board)
+			msgs, _, err := filterReceiver.ReceiveMessage(false, context.Background())
+			require.NoError(t, err)
+			require.Len(t, msgs, 1)
+			require.EqualValues(t, message.RuntimeFilter_PASS, msgs[0].(message.RuntimeFilterMessage).Typ)
+		})
+	}
+}
 
 func TestKeyFilterPrefix(t *testing.T) {
 	for _, tc := range []struct {
@@ -96,7 +177,9 @@ func TestKeyFilterPrefix(t *testing.T) {
 			require.NoError(t, d.SetAllocationAccount(account))
 			d.OpAnalyzer = process.NewAnalyzer(0, false, false, "key filter")
 			var rows []int64
-			d.ctr = &container{sendFunc: func(bat *batch.Batch, _ *Dispatch, _ *process.Process) (bool, error) {
+			sp := pSpool.InitMyPipelineSpool(proc.Mp(), 1)
+			defer sp.CloseAfterReadersStopped()
+			d.ctr = &container{sp: sp, sendFunc: func(bat *batch.Batch, _ *Dispatch, _ *process.Process) (bool, error) {
 				rows = append(rows, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
 				return false, nil
 			}}
