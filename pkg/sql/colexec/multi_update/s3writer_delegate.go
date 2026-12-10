@@ -118,25 +118,25 @@ type s3WriterDelegate struct {
 	// so pre-allocated vector capacity is reused instead of re-allocated.
 	insertFreeLists []*containers.BatchFreeList
 
-	outputBat          *batch.Batch
-	ownedMP            *mpool.MPool
-	outputMP           *mpool.MPool
-	metadata           [2]*batch.Batch
-	metadataRead       int
+	outputBat             *batch.Batch
+	ownedMP               *mpool.MPool
+	outputMP              *mpool.MPool
+	metadata              [2]*batch.Batch
+	metadataRead          int
 	tailFlushed           bool
 	cleanupUnpublished    bool
 	pendingCleanupObjects []string
 	metadataSpool         *colexec.MetadataSpool
-	metadataWritten    int64
-	metadataSpoolRead  int64
-	metadataPass       int
-	outputLease        *rscthrottler.InputLease
-	outputFrameLimit   int64
-	frameGranted       int64
-	activeWorkspace    *rscthrottler.WorkspaceLease
-	activeMP           *mpool.MPool
-	writeUnit          int64
-	writeCounters      *perfcounter.CounterSet
+	metadataWritten       int64
+	metadataSpoolRead     int64
+	metadataPass          int
+	outputLease           *rscthrottler.InputLease
+	outputFrameLimit      int64
+	frameGranted          int64
+	activeWorkspace       *rscthrottler.WorkspaceLease
+	activeMP              *mpool.MPool
+	writeUnit             int64
+	writeCounters         *perfcounter.CounterSet
 
 	batchSize             uint64
 	flushThreshold        uint64

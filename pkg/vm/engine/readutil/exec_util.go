@@ -228,7 +228,7 @@ func FilterObjects(
 					if e == c {
 						return true
 					}
-				} else if reflect.DeepEqual(e, c) {
+				} else if reflect.DeepEqual(ev.Interface(), cv.Interface()) {
 					return true
 				}
 			}

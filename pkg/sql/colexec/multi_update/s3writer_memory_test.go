@@ -578,9 +578,9 @@ func TestS3WriterLegacyAutoSpillBoundedFramesAndCleanupOwnership(t *testing.T) {
 			require.NoError(t, err)
 		}
 		// Sync main sinker to get one more persisted ObjectStats, then cancel ctx before collectInsertStats.
-		stats, err := w.insertSinkers[0].Sync(proc.Ctx)
+		_, err := w.insertSinkers[0].Sync(proc.Ctx)
 		require.NoError(t, err)
-		stats, err = w.insertSinkers[0].TakeCompletedStats()
+		stats, err := w.insertSinkers[0].TakeCompletedStats()
 		require.NoError(t, err)
 		require.NotEmpty(t, stats)
 
