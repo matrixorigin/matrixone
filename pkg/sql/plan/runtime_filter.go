@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -597,6 +598,20 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		}
 		if isEquiCond(expr, leftTags, rightTags) {
 			args := expr.GetF().Args
+			// IVF joins back through serialized row identities, but storage
+			// prunes the original float PK. Only peel the lossless pair for
+			// this optional filter, never for the authoritative ON predicate.
+			if !deep && node.JoinType == plan.Node_INNER && len(node.OnList) == 1 {
+				left, right := function.SerialFloatColumn(args[0]), function.SerialFloatColumn(args[1])
+				if left != nil && right != nil && makeTypeByPlan2Expr(left) == makeTypeByPlan2Expr(right) {
+					col := right.GetCol()
+					id, ok := builder.tag2NodeID[col.RelPos]
+					if ok && col.ColPos == 0 && builder.qry.Nodes[id].IndexSearchScan != nil {
+						probeExprs, buildExprs = append(probeExprs, left), append(buildExprs, right)
+						continue
+					}
+				}
+			}
 			if !ExprIsZonemappable(builder.GetContext(), args[0]) &&
 				serializedRuntimeFilterComponentCol(args[0]) == nil {
 				return
@@ -730,7 +745,8 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		}
 		sortOrder := sqlutil.GetSortOrder(tableDef, probeCol.ColPos)
 		componentFilter := false
-		pointAdmission := false
+		var pointLimit int32
+		var pointDomain float64
 		// LOCAL_COLOCATED gives up multi-CN scan bandwidth.  In phase 1 only
 		// enable right-SINGLE on the leading PK/cluster key, where exact IN can
 		// prune ranges predictably.  A scattered non-key filter may still scan
@@ -763,14 +779,26 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 				probeCol.Name == tableDef.Pkey.PkeyColName &&
 				buildSize <= float64(GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt))
 			if buildSize/probeNdv >= 0.1 && !boundedDedupPK {
-				if keyBound != 0 || sortOrder != 0 || 1/probeNdv >= 0.1 ||
-					!builder.pointRuntimeFilterCandidate(point, nodeID, node, leftChild, probeExprs[0]) {
+				if keyBound == 0 && sortOrder == 0 {
+					pointLimit = builder.pointRuntimeFilterCandidate(point, nodeID, node, leftChild, probeExprs[0])
+					if pointLimit > 0 {
+						// The probe is its complete physical primary key. A stale
+						// NDV must not hide the known scan cardinality.
+						pointDomain = probeNdv
+						if hasKnownScanCardinality(leftChild.Stats) {
+							pointDomain = max(pointDomain, leftChild.Stats.TableCnt)
+						}
+						if 1/pointDomain >= 0.1 {
+							pointLimit = 0
+						}
+					}
+				}
+				if pointLimit == 0 {
 					if keyBound == 0 {
 						builder.recordDeleteIndexCostRejection(node, leftChild)
 					}
 					return
 				}
-				pointAdmission = true
 			}
 			if sortOrder != 0 {
 				if buildSize/probeNdv >= 0.1*probeNdv/leftChild.Stats.TableCnt {
@@ -802,11 +830,16 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		if sortOrder == 0 && !componentFilter {
 			inLimit = GetInFilterCardLimitOnPK(sid, leftChild.Stats.TableCnt)
 		}
-		if pointAdmission {
+		if pointLimit > 0 {
 			if inLimit < 1 {
 				return
 			}
-			inLimit = 1
+			inLimit = min(inLimit, pointLimit)
+			// Even at the cap, the filter should cover less than ten percent
+			// of the estimated probe domain. Avoid converting huge NDVs to int.
+			if pointDomain < 10*float64(inLimit+1) {
+				inLimit = min(inLimit, int32(math.Ceil(pointDomain/10))-1)
+			}
 		}
 		if keyBound > 0 && keyBound > float64(inLimit) {
 			return
@@ -845,7 +878,7 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		// not feed the existing probe-side RF heuristic into SINGLE stats here;
 		// preserved-side cardinality and cost selection are a separate phase.
 		// A filter expected to PASS reduces nothing.
-		if node.JoinType != plan.Node_SINGLE && !deep && keyBound == 0 && !pointAdmission &&
+		if node.JoinType != plan.Node_SINGLE && !deep && keyBound == 0 && pointLimit == 0 &&
 			!exactRuntimeFilterExpectedToPass(node, buildSpec) {
 			recalcStatsByRuntimeFilter(leftChild, node, builder)
 		}

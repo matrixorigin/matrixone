@@ -493,6 +493,12 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		if s.AsSource != nil {
 			remapDbInSelect(s.AsSource, remap)
 		}
+	case *tree.CreatePropertyGraph:
+		remapTableName(s.Name, remap)
+	case *tree.DropPropertyGraph:
+		remapTableName(s.Name, remap)
+	case *tree.ShowCreatePropertyGraph:
+		remapTableName(s.Name, remap)
 	case *tree.CreateIndex:
 		remapTableName(s.Table, remap)
 	case *tree.AlterTable:

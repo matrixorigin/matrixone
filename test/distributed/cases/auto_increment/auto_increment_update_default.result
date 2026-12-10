@@ -1,0 +1,59 @@
+drop table if exists ai_update_default;
+create table ai_update_default (id int auto_increment primary key, v int);
+insert into ai_update_default (v) values (10);
+update ai_update_default set id = default where id = 1;
+select id, v from ai_update_default;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10
+insert into ai_update_default (v) values (20);
+select id, v from ai_update_default order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10  𝄀
+2  ¦  20
+update ai_update_default set id = default where id = 2;
+Duplicate entry '0' for key 'id'
+select id, v from ai_update_default order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10  𝄀
+2  ¦  20
+insert into ai_update_default values (default, 30);
+select id, v from ai_update_default order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10  𝄀
+2  ¦  20  𝄀
+3  ¦  30
+drop table ai_update_default;
+drop table if exists ai_update_default_sequential;
+create table ai_update_default_sequential (id bigint unsigned auto_increment primary key, v bigint unsigned);
+insert into ai_update_default_sequential (v) values (10);
+update ai_update_default_sequential set id = default, v = id where id = 1;
+select id, v from ai_update_default_sequential;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+0  ¦  0
+drop table ai_update_default_sequential;
+drop table if exists ai_update_default_ignore;
+create table ai_update_default_ignore (id int auto_increment primary key, v int);
+insert into ai_update_default_ignore (v) values (10);
+update ignore ai_update_default_ignore set id = default where id = 1;
+insert into ai_update_default_ignore (v) values (20);
+select id, v from ai_update_default_ignore order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10  𝄀
+2  ¦  20
+update ignore ai_update_default_ignore set id = default where id = 2;
+select id, v from ai_update_default_ignore order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  10  𝄀
+2  ¦  20
+drop table ai_update_default_ignore;
+drop table if exists ai_update_default_join, ai_update_default_source;
+create table ai_update_default_join (id int auto_increment primary key, v int default 7);
+create table ai_update_default_source (id int primary key);
+insert into ai_update_default_join (v) values (10);
+insert into ai_update_default_source values (1);
+update ai_update_default_join t join ai_update_default_source s on t.id = s.id
+set t.id = default, t.v = default;
+select id, v from ai_update_default_join;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+0  ¦  7
+drop table ai_update_default_join, ai_update_default_source;

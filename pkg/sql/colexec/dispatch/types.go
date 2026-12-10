@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -56,8 +57,9 @@ type container struct {
 	// isRemote specify it is a remote receiver or not
 	isRemote bool
 	// prepared specify waiting remote receiver ready or not
-	prepared bool
-	hasData  bool
+	prepared            bool
+	hasData             bool
+	keyFiltersPublished bool
 
 	// for send-to-any function decide send to which reg
 	sendCnt       int
@@ -84,6 +86,7 @@ type Dispatch struct {
 	// have execution dependencies on one another. It is local-only and bypasses
 	// the lock-step pipeline spool fan-out.
 	MaterializedSource *materialized.Source
+	KeyFilterSpecs     []*plan.RuntimeFilterSpec
 
 	// IsSink means this is a Sink Node
 	IsSink bool
@@ -123,10 +126,8 @@ func (dispatch *Dispatch) SetAllocationAccount(
 	return nil
 }
 
-// ActivatesAllocationAccountLifecycle reports that Dispatch only participates
-// in an account already required by an allocation-producing operator.
 func (dispatch *Dispatch) ActivatesAllocationAccountLifecycle() bool {
-	return false
+	return len(dispatch.KeyFilterSpecs) != 0
 }
 
 // dispatchAllocationSiteSpool is the account site of the spool's copied batches.
@@ -245,6 +246,7 @@ func publishTerminalSignalsToLocalRegs(proc *process.Process, localRegs []*proce
 }
 
 func (dispatch *Dispatch) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	dispatch.publishKeyFilterPass(proc)
 	terminalSignal := process.BuildCleanupSignal(pipelineFailed, err)
 	terminalErr := terminalSignal.TerminalErr()
 	if dispatch.MaterializedSource != nil {

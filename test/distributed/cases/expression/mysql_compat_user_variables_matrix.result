@@ -151,7 +151,8 @@ Warning  ¦  1329  ¦  No data - zero rows fetched, selected, or processed
 select @uv_matrix_keep;
 ➤ @uv_matrix_keep[12,65535,0]  𝄀
 old
-select 1 into @uv_matrix_batch_a; select 2 into @uv_matrix_batch_b;
+select 1 into @uv_matrix_batch_a;
+select 2 into @uv_matrix_batch_b;
 select @uv_matrix_batch_a, @uv_matrix_batch_b;
 ➤ @uv_matrix_batch_a[-5,64,0]  ¦  @uv_matrix_batch_b[-5,64,0]  𝄀
 1  ¦  2
