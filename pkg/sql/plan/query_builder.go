@@ -6832,16 +6832,16 @@ func findQualifiedPageStarSource(tables tree.TableExprs, qualifier string) tree.
 	return found
 }
 
-// cteDeclarationOutputNames derives a CTE declaration's authored output
-// names from its AST WITHOUT binding: the explicit ref.ast.Name.Cols wins;
-// otherwise the first-set-arm expression headings follow bare stars
-// through ordered unmerged derived FROM sources and qualified stars
-// through their own effective binding. Anything
-// that cannot be proven from the declaration AST alone returns nil - the
-// caller must not then fall through to a same-name physical relation
-// (the binder binds the CTE for an unqualified reference). No CTE body
-// is planned here; only the lexical declaration AST is read.
-func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
+// cteDeclarationOutputNames derives the authored output names without
+// planning the CTE body. The explicit column list wins; otherwise stars
+// follow their actual bound source in the declaration's lexical scope,
+// including earlier CTEs and snapshot-aware physical catalog columns.
+// An unproved CTE must never fall through to a same-name physical table.
+func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef, useCtx *BindContext) []string {
+	return builder.cteScopedOutputNames(ref, useCtx, make(map[*tree.CTE]bool))
+}
+
+func (builder *QueryBuilder) cteScopedOutputNames(ref *CTERef, useCtx *BindContext, visiting map[*tree.CTE]bool) []string {
 	if ref == nil || ref.ast == nil || ref.ast.Name == nil {
 		return nil
 	}
@@ -6852,8 +6852,28 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 		}
 		return cols
 	}
-	var headings func(stmt tree.SelectStatement) []string
-	leafHeadings := func(leaf tree.TableExpr) []string {
+	if visiting[ref.ast] {
+		return nil
+	}
+	visiting[ref.ast] = true
+	defer delete(visiting, ref.ast)
+	// Same declaration parent, use-site snapshot, per-CTE snapshot override,
+	// and masking owner as bindNoRecursiveCte; no live planner bindings are
+	// installed or mutated. A nil scope is an AST-only proof.
+	var scope *BindContext
+	if useCtx != nil && ref.declarationCtx != nil {
+		scope = NewBindContext(nil, ref.declarationCtx)
+		scope.snapshot = useCtx.snapshot
+		if ref.snapshot != nil {
+			scope.snapshot = ref.snapshot
+		}
+		scope.recordCteInBinding(string(ref.ast.Name.Alias), CteBindState{
+			cte: ref, cteBindType: CteBindTypeNonRecur, recScanNodeId: -1,
+		})
+		scope.cteOwnerChain = &cteOwnerNode{cte: ref, next: scope.cteOwnerChain}
+	}
+	var headings func(tree.SelectStatement, *BindContext) []string
+	leafHeadings := func(leaf tree.TableExpr, scope *BindContext) []string {
 		for leaf != nil {
 			switch t := leaf.(type) {
 			case *tree.AliasedTableExpr:
@@ -6871,32 +6891,52 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 			case *tree.ParenTableExpr:
 				leaf = t.Expr
 			case *tree.Select:
-				return headings(t)
+				return headings(t, scope)
 			case *tree.Subquery:
 				if t.Select != nil {
-					return headings(t.Select)
+					return headings(t.Select, scope)
 				}
 				return nil
+			case *tree.TableName:
+				if scope == nil {
+					return nil
+				}
+				if t.SchemaName == "" {
+					if source := scope.findCTE(string(t.ObjectName)); source != nil {
+						return builder.cteScopedOutputNames(source, scope, visiting)
+					}
+				}
+				return builder.catalogRelationColumns(scope, t)
 			default:
 				return nil
 			}
 		}
 		return nil
 	}
-	headings = func(stmt tree.SelectStatement) []string {
+	headings = func(stmt tree.SelectStatement, scope *BindContext) []string {
 		switch n := stmt.(type) {
 		case *tree.ParenSelect:
 			if n.Select == nil {
 				return nil
 			}
-			return headings(n.Select)
+			return headings(n.Select, scope)
 		case *tree.Select:
 			if n.Select == nil {
 				return nil
 			}
-			return headings(n.Select)
+			if n.With != nil && scope != nil {
+				// Private frame using the normal declaration preprocessing:
+				// a local WITH shadows an outer CTE or physical table, and
+				// local members see only declarations admitted by the binder.
+				nested := NewBindContext(nil, scope)
+				if err := builder.preprocessCte(n, nested); err != nil {
+					return nil
+				}
+				scope = nested
+			}
+			return headings(n.Select, scope)
 		case *tree.UnionClause:
-			return headings(n.Left)
+			return headings(n.Left, scope)
 		case *tree.SelectClause:
 			if n == nil {
 				return nil
@@ -6909,12 +6949,12 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 					}
 					// BindContext.unfoldStar enumerates unmerged join leaves
 					// left-to-right. Prove each AST-derived input completely
-					// before returning any outward headings; a physical or
-					// CTE-named source is not provable in this AST-only path.
+					// before returning any outward headings; named leaves
+					// use the declaration-scoped resolver above.
 					var starHead []string
 					for _, table := range n.From.Tables {
 						if !walkUnmergedStarSources(table, func(leaf tree.TableExpr) bool {
-							names := leafHeadings(leaf)
+							names := leafHeadings(leaf, scope)
 							if len(names) == 0 {
 								return false
 							}
@@ -6941,7 +6981,7 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 				// A qualified star is not the join's bare star. Prove only
 				// the matched input, preserving its authored slot position.
 				if un, ok := n.Exprs[i].Expr.(*tree.UnresolvedName); ok && un.Star && un.NumParts >= 1 && un.CStrParts[0] != nil && n.From != nil {
-					names := leafHeadings(findQualifiedPageStarSource(n.From.Tables, un.ColName()))
+					names := leafHeadings(findQualifiedPageStarSource(n.From.Tables, un.ColName()), scope)
 					if len(names) == 0 {
 						return nil
 					}
@@ -6959,7 +6999,7 @@ func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
 		stmt = ps.Select
 	}
 	if sel, ok := stmt.(*tree.Select); ok {
-		if hs := headings(sel); len(hs) > 0 {
+		if hs := headings(sel, scope); len(hs) > 0 {
 			return hs
 		}
 	}
@@ -7032,6 +7072,7 @@ func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.T
 			catalog.ContainExternalHidenCol(col.Name) ||
 			catalog.IsForeignQueryCol(col.Name, col.ColId) ||
 			catalog.IsKafkaHiddenCol(col.Name, col.ColId) ||
+			catalog.IsExternalErrorCol(col.Name, col.ColId) ||
 			(tenantClusterTable && util.IsClusterTableAttribute(col.Name)) {
 			continue
 		}
@@ -9123,7 +9164,7 @@ func (builder *QueryBuilder) bindCte(
 						declScope.legacyCTEScope = ctx.legacyCTEScope
 					}
 					if ref := declScope.findCTE(string(tn.ObjectName)); ref != nil {
-						return builder.cteDeclarationOutputNames(ref)
+						return builder.cteDeclarationOutputNames(ref, declScope)
 					}
 				}
 			}
@@ -9456,7 +9497,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				// not be confused with a same-name physical relation.
 				if tn.SchemaName == "" {
 					if ref := ctx.findCTE(string(tn.ObjectName)); ref != nil {
-						return builder.cteDeclarationOutputNames(ref)
+						return builder.cteDeclarationOutputNames(ref, ctx)
 					}
 				}
 				return builder.catalogRelationColumns(ctx, tn)

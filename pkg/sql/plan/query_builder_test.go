@@ -9981,7 +9981,89 @@ func TestCTEDeclarationBareStarJoinHeadings(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "with x as ("+tc.body+") select * from x", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(&CTERef{ast: stmt.(*tree.Select).With.CTEs[0]}))
+			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(&CTERef{ast: stmt.(*tree.Select).With.CTEs[0]}, nil))
+		})
+	}
+}
+
+type cteHeadingCatalogProbe struct {
+	CompilerContext
+	database, name string
+	snapshot       *Snapshot
+	calls          int
+	table          *TableDef
+}
+
+func (c *cteHeadingCatalogProbe) Resolve(db, table string, snapshot *Snapshot, borrow *TableResolution) (*ObjectRef, *TableDef, error) {
+	c.calls++
+	c.database, c.name, c.snapshot = db, table, snapshot
+	if table != "paging_physical" {
+		return nil, nil, nil
+	}
+	return &ObjectRef{SchemaName: db, ObjName: table}, c.table, nil
+}
+
+func TestCTEDeclarationStarUsesDeclarationScope(t *testing.T) {
+	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	probe := &cteHeadingCatalogProbe{CompilerContext: mock, table: &plan.TableDef{
+		Name: "paging_physical",
+		Cols: []*plan.ColDef{
+			{Name: "a", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "b", Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: "hidden", Hidden: true, Typ: plan.Type{Id: int32(types.T_int64)}},
+			{Name: catalog.ExternalErrorMessage, ColId: catalog.ExternalErrorMessageColId, Typ: plan.Type{Id: int32(types.T_varchar)}},
+		},
+	}}
+	builder := NewQueryBuilder(plan.Query_SELECT, probe, false, true)
+	declSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 100}}
+	useSnapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 200}}
+	override := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}}
+	cases := []struct {
+		name, sql string
+		want      []string
+		lookups   int
+		db        string
+		override  bool
+	}{
+		{"physical", "with x as (select l.* from paging_physical l join (select 1 as j) r on l.a=r.j) select * from x", []string{"a", "b"}, 1, "declaration_db", false},
+		{"qualified_bypass", "with paging_physical as (select 7 as c), x as (select l.* from explicit_db.paging_physical l) select * from x", []string{"a", "b"}, 1, "explicit_db", false},
+		{"snapshot_override", "with x as (select * from paging_physical) select * from x", []string{"a", "b"}, 1, "declaration_db", true},
+		{"earlier_cte", "with paging_physical as (select 7 as c), x as (select l.* from paging_physical l) select * from x", []string{"c"}, 0, "", false},
+		{"nested_cte", "with paging_physical as (select 7 as c), x as (with paging_physical as (select 9 as d) select * from paging_physical) select * from x", []string{"d"}, 0, "", false},
+		{"later_cte_masked", "with x as (select * from paging_physical), paging_physical as (select 7 as c) select * from x", []string{"a", "b"}, 1, "declaration_db", false},
+		{"unresolved_earlier_cte", "with paging_physical as (select * from unknown_source), x as (select * from paging_physical) select * from x", nil, 1, "declaration_db", false},
+		{"recursive_guard", "with recursive x as (select * from x) select * from x", nil, 0, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decl := NewBindContext(builder, nil)
+			decl.defaultDatabase, decl.snapshot = "declaration_db", declSnapshot
+			use := NewBindContext(builder, nil)
+			use.defaultDatabase, use.snapshot = "caller_db", useSnapshot
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.NoError(t, builder.preprocessCte(stmt.(*tree.Select), decl))
+			ref := decl.findCTE("x")
+			require.NotNil(t, ref)
+			wantSnapshot := useSnapshot
+			if tc.override {
+				ref.snapshot = override
+				wantSnapshot = override
+			}
+			probe.calls = 0
+			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(ref, use))
+			require.Equal(t, tc.lookups, probe.calls)
+			if tc.lookups > 0 {
+				require.Equal(t, tc.db, probe.database)
+				require.Same(t, wantSnapshot, probe.snapshot)
+				if tc.name == "unresolved_earlier_cte" {
+					require.Equal(t, "unknown_source", probe.name)
+				}
+			}
+			require.Equal(t, "caller_db", use.defaultDatabase)
+			require.Same(t, useSnapshot, use.snapshot)
+			require.Same(t, declSnapshot, decl.snapshot)
 		})
 	}
 }
