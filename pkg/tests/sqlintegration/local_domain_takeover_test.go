@@ -63,9 +63,16 @@ func TestLocalDomainSharedFilterTakesOver(t *testing.T) {
 			"create table fact(id bigint primary key, k bigint not null, v int not null)",
 			"create table build(k bigint primary key, w int not null)",
 			"create table shared(k bigint primary key, tag int not null)",
-			// 95% of the fact rows use keys 1..19; the others are spread over
-			// 20,000 keys, so the column has far more keys than either filter.
-			fmt.Sprintf("insert into fact select result, case when result%%20=0 then result div 20 + 100 "+
+			// 95% of the fact rows use keys 1..19; the others use 2,000 keys
+			// that neither filter holds, scattered so that every flushed object
+			// holds most of them. The plan under test needs the planner's
+			// estimate of the column's key count between 400 (below, the shared
+			// filter is not worth running) and about 8,900 (above, the planner
+			// sends the join's 20 keys as an exact IN filter instead). The
+			// estimate depends on how the rows are flushed into objects; with
+			// scattered keys it stays between one object's count and three times
+			// that.
+			fmt.Sprintf("insert into fact select result, case when result%%20=0 then (result div 20 * 7919) %% 2000 + 100 "+
 				"else result%%20 end, result%%7 from generate_series(1,%d) g", factRows),
 			// The join's build holds keys 0..19: it passes every frequent key.
 			"insert into build select result-1, result from generate_series(1,20) g",
