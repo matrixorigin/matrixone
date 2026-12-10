@@ -123,9 +123,10 @@ type s3WriterDelegate struct {
 	outputMP           *mpool.MPool
 	metadata           [2]*batch.Batch
 	metadataRead       int
-	tailFlushed        bool
-	cleanupUnpublished bool
-	metadataSpool      *colexec.MetadataSpool
+	tailFlushed           bool
+	cleanupUnpublished    bool
+	pendingCleanupObjects []string
+	metadataSpool         *colexec.MetadataSpool
 	metadataWritten    int64
 	metadataSpoolRead  int64
 	metadataPass       int
@@ -137,8 +138,12 @@ type s3WriterDelegate struct {
 	writeUnit          int64
 	writeCounters      *perfcounter.CounterSet
 
-	batchSize      uint64
-	flushThreshold uint64
+	batchSize             uint64
+	flushThreshold        uint64
+	insertSinkerThreshold int
+	faultInjected         bool
+
+	reclaimSiblings func(proc *process.Process, analyzer process.Analyzer) error
 
 	buf bytes.Buffer
 
@@ -204,6 +209,7 @@ func newS3Writer(
 	}
 
 	writer.updateCtxs = update.MultiUpdateCtx
+	writer.faultInjected = faultInjected
 
 	threshold := InsertWriteS3Threshold
 	if faultInjected {
@@ -253,6 +259,8 @@ func (writer *s3WriterDelegate) ensureInsertSinkers(proc *process.Process) error
 			if writer.pipelineInsert(proc) {
 				opts = append(opts, ioutil.WithPipelineFlush())
 			}
+		} else if writer.legacyBulkInsert(proc) {
+			opts = append(opts, ioutil.WithFullMemoryThresholdRuns())
 		}
 		if v, ok := proc.Ctx.Value(ioutil.PipelineFlushKey).(bool); ok && v {
 			opts = append(opts, ioutil.WithPipelineFlush())
@@ -260,6 +268,8 @@ func (writer *s3WriterDelegate) ensureInsertSinkers(proc *process.Process) error
 		threshold := -1
 		if writer.pipelineInsert(proc) {
 			threshold = int(unit)
+		} else if writer.insertSinkerThreshold > 0 {
+			threshold = writer.insertSinkerThreshold
 		}
 		writer.insertSinkers[i] = colexec.NewCNS3DataWriter(
 			writer.memoryPool(proc), fs, updateCtx.TableDef, threshold, false,
@@ -270,6 +280,23 @@ func (writer *s3WriterDelegate) ensureInsertSinkers(proc *process.Process) error
 
 func (writer *s3WriterDelegate) pipelineInsert(proc *process.Process) bool {
 	return proc.Base.ImportMemory != nil && writer.action == actionInsert && InsertOnlyOutput(writer.updateCtxs)
+}
+
+func (writer *s3WriterDelegate) legacyBulkInsert(proc *process.Process) bool {
+	if proc.Base.ImportMemory != nil || writer.action != actionInsert || writer.faultInjected || !InsertOnlyOutput(writer.updateCtxs) {
+		return false
+	}
+	if v, ok := proc.Ctx.Value(ioutil.PipelineFlushKey).(bool); ok && v {
+		return false
+	}
+	return true
+}
+
+func (writer *s3WriterDelegate) legacyInsertRunLimit() int64 {
+	if writer.insertSinkerThreshold > 0 {
+		return int64(writer.insertSinkerThreshold)
+	}
+	return int64(colexec.WriteS3Threshold)
 }
 
 func (writer *s3WriterDelegate) insertWriteContext(ctx context.Context) context.Context {
@@ -453,11 +480,22 @@ func batchBitmapBytes(bat *batch.Batch) int64 {
 	return size
 }
 
+func (writer *s3WriterDelegate) insertSpillReserve() int64 {
+	var peak int64
+	for _, s3w := range writer.insertSinkers {
+		if s3w != nil {
+			peak = max(peak, s3w.LegacySpillMemoryPeak(nil))
+		}
+	}
+	return peak
+}
+
 func (writer *s3WriterDelegate) chargedBytes() int64 {
 	size := writer.retainedBytes()
 	for _, future := range writer.deleteFutureBytes {
 		size = addMemoryBytes(size, future)
 	}
+	size = addMemoryBytes(size, writer.insertSpillReserve())
 	return size
 }
 
@@ -497,20 +535,9 @@ func (writer *s3WriterDelegate) reconcileMemory() {
 
 var errBorrowedSpill = moerr.NewInternalErrorNoCtx("use admitted IO workspace")
 
-func (writer *s3WriterDelegate) acquireMemory(proc *process.Process, analyzer process.Analyzer, size int64, recompute func() int64) error {
-	if err := context.Cause(proc.Ctx); err != nil {
-		return err
-	}
-	if size <= 0 {
-		return nil
-	}
-	if _, ok := writer.memController.throttler.Acquire(size); ok {
-		writer.memController.grantedSize += size
-		return nil
-	}
-
-	// Retire actual D owners before retrying. Ready borrowed-upload jobs
-	// already own W; an empty INSERT writer need not join them to retry D.
+func (writer *s3WriterDelegate) flushForReclaim(proc *process.Process, analyzer process.Analyzer) error {
+	writer.beginMemoryMutation()
+	defer writer.endMemoryMutation()
 	if !writer.pipelineInsert(proc) || writer.chargedBytes() > 0 {
 		if err := writer.sortAndSync(proc, analyzer); err != nil {
 			return err
@@ -526,6 +553,26 @@ func (writer *s3WriterDelegate) acquireMemory(proc *process.Process, analyzer pr
 		}
 	}
 	writer.reconcileMemory()
+	return nil
+}
+
+func (writer *s3WriterDelegate) acquireMemory(proc *process.Process, analyzer process.Analyzer, size int64, recompute func() int64) error {
+	if err := context.Cause(proc.Ctx); err != nil {
+		return err
+	}
+	if size <= 0 {
+		return nil
+	}
+	if _, ok := writer.memController.throttler.Acquire(size); ok {
+		writer.memController.grantedSize += size
+		return nil
+	}
+
+	// Retire actual D owners before retrying. Ready borrowed-upload jobs
+	// already own W; an empty INSERT writer need not join them to retry D.
+	if err := writer.flushForReclaim(proc, analyzer); err != nil {
+		return err
+	}
 	if recompute != nil {
 		size = recompute()
 	}
@@ -536,6 +583,16 @@ func (writer *s3WriterDelegate) acquireMemory(proc *process.Process, analyzer pr
 	if _, ok := writer.memController.throttler.Acquire(size); ok {
 		writer.memController.grantedSize += size
 		return nil
+	}
+	if writer.reclaimSiblings != nil {
+		if err := writer.reclaimSiblings(proc, analyzer); err != nil {
+			return err
+		}
+		objectio.ReleaseIdleArenas()
+		if _, ok := writer.memController.throttler.Acquire(size); ok {
+			writer.memController.grantedSize += size
+			return nil
+		}
 	}
 	if proc.Base.ImportMemory != nil {
 		return errBorrowedSpill
@@ -622,18 +679,45 @@ func (writer *s3WriterDelegate) append(proc *process.Process, analyzer process.A
 }
 
 func (writer *s3WriterDelegate) appendAllocation(inBatch *batch.Batch, unit int64) int64 {
+	return writer.appendAllocationWithLegacyBulk(
+		inBatch,
+		unit,
+		writer.action == actionInsert && !writer.faultInjected && InsertOnlyOutput(writer.updateCtxs),
+	)
+}
+
+func (writer *s3WriterDelegate) appendAllocationForProc(proc *process.Process, inBatch *batch.Batch, unit int64) int64 {
+	return writer.appendAllocationWithLegacyBulk(inBatch, unit, writer.legacyBulkInsert(proc))
+}
+
+func (writer *s3WriterDelegate) appendAllocationWithLegacyBulk(inBatch *batch.Batch, unit int64, legacyBulk bool) int64 {
 	var increment int64
+	var futureSpillPeak int64
 	for i, updateCtx := range writer.updateCtxs {
 		if len(updateCtx.InsertCols) > 0 {
 			proj := inBatch.SelectColumns(updateCtx.InsertCols, nil)
 			if i < len(writer.insertSinkers) && writer.insertSinkers[i] != nil {
-				increment += writer.insertSinkers[i].AppendAllocation(proj)
+				increment = addMemoryBytes(increment, writer.insertSinkers[i].AppendAllocation(proj))
+				futureSpillPeak = max(futureSpillPeak, writer.insertSinkers[i].LegacySpillMemoryPeak(proj))
 			} else {
 				var buffers containers.IBatchBuffer
 				if i < len(writer.insertFreeLists) {
 					buffers = writer.insertFreeLists[i]
 				}
-				increment += ioutil.SinkerAppendAllocation(proj, nil, buffers, unit)
+				increment = addMemoryBytes(increment, ioutil.SinkerAppendAllocation(proj, nil, buffers, unit))
+				if legacyBulk {
+					sortIdx := -1
+					if i < len(writer.sortIndexes) {
+						sortIdx = writer.sortIndexes[i]
+					}
+					attrTypes := make([]types.Type, len(proj.Vecs))
+					for col, vec := range proj.Vecs {
+						attrTypes[col] = *vec.GetType()
+					}
+					futureSpillPeak = max(futureSpillPeak, ioutil.LegacySpillMemoryPeakForSchema(
+						attrTypes, sortIdx, 0, unit, writer.legacyInsertRunLimit(), proj,
+					))
+				}
 			}
 			// Constraint filtering clones a projection only when nulls exist.
 			// Reserve the complete new capacity before that clone is made.
@@ -650,7 +734,7 @@ func (writer *s3WriterDelegate) appendAllocation(inBatch *batch.Batch, unit int6
 			if clone {
 				for _, j := range updateCtx.InsertCols {
 					tmp := vector.NewOffHeapVecWithType(*inBatch.Vecs[j].GetType())
-					increment += tmp.AppendWindowAllocation(inBatch.Vecs[j], 0, inBatch.RowCount())
+					increment = addMemoryBytes(increment, tmp.AppendWindowAllocation(inBatch.Vecs[j], 0, inBatch.RowCount()))
 				}
 			}
 		}
@@ -662,6 +746,9 @@ func (writer *s3WriterDelegate) appendAllocation(inBatch *batch.Batch, unit int6
 			increment = addMemoryBytes(increment, writer.deleteAppendAllocation(i, inBatch, updateCtx.DeleteCols))
 			increment = addMemoryBytes(increment, deletePreparationBytes(inBatch, 0, inBatch.RowCount(), updateCtx.DeleteCols))
 		}
+	}
+	if currentSpill := writer.insertSpillReserve(); futureSpillPeak > currentSpill {
+		increment = addMemoryBytes(increment, futureSpillPeak-currentSpill)
 	}
 	return increment
 }
@@ -688,12 +775,14 @@ func (writer *s3WriterDelegate) appendWindow(
 		if err = writer.sortAndSync(proc, analyzer); err != nil {
 			return err
 		}
-		if err = writer.submitInsertSinkers(proc, analyzer); err != nil {
-			return err
-		}
-		if !writer.pipelineInsert(proc) {
-			if err = writer.closeInsertSinkers(writer.memoryPool(proc)); err != nil {
+		if !writer.legacyBulkInsert(proc) {
+			if err = writer.submitInsertSinkers(proc, analyzer); err != nil {
 				return err
+			}
+			if !writer.pipelineInsert(proc) {
+				if err = writer.closeInsertSinkers(writer.memoryPool(proc)); err != nil {
+					return err
+				}
 			}
 		}
 		if err = writer.collectMetadata(proc, false); err != nil {
@@ -701,7 +790,7 @@ func (writer *s3WriterDelegate) appendWindow(
 		}
 		writer.reconcileMemory()
 	}
-	recompute := func() int64 { return writer.appendAllocation(inBatch, unit) }
+	recompute := func() int64 { return writer.appendAllocationForProc(proc, inBatch, unit) }
 	increment := recompute()
 
 	direct := false
@@ -878,6 +967,11 @@ func (writer *s3WriterDelegate) appendWindow(
 			return
 		}
 	}
+	if proc.Base.ImportMemory == nil {
+		if err = writer.harvestCompletedInsertStats(proc); err != nil {
+			return
+		}
+	}
 
 	// Accumulate delete columns in per-table BatchSets (2 cols only).
 	for i, updateCtx := range writer.updateCtxs {
@@ -922,11 +1016,13 @@ func (writer *s3WriterDelegate) appendWindow(
 		if err = writer.sortAndSync(proc, analyzer); err != nil {
 			return err
 		}
-		if err = writer.flushInsertSinkers(proc, analyzer); err != nil {
-			return err
-		}
-		if err = writer.closeInsertSinkers(mp); err != nil {
-			return err
+		if !writer.legacyBulkInsert(proc) {
+			if err = writer.flushInsertSinkers(proc, analyzer); err != nil {
+				return err
+			}
+			if err = writer.closeInsertSinkers(mp); err != nil {
+				return err
+			}
 		}
 		return writer.collectMetadata(proc, false)
 	}
@@ -1362,7 +1458,10 @@ func (writer *s3WriterDelegate) flushInsertSinkersMode(proc *process.Process, an
 			continue
 		}
 		stats, syncErr := process.MeasureFilesystemWait(analyzer, func() ([]objectio.ObjectStats, error) {
-			return s3w.Sync(writeCtx)
+			if _, err := s3w.Sync(writeCtx); err != nil {
+				return nil, err
+			}
+			return s3w.TakeCompletedStats()
 		})
 		if syncErr != nil {
 			return syncErr
@@ -1370,16 +1469,9 @@ func (writer *s3WriterDelegate) flushInsertSinkersMode(proc *process.Process, an
 		if len(stats) == 0 {
 			continue
 		}
-		blockInfoBat, fillErr := s3w.SyncAndFillBlockInfoBat(writeCtx)
-		if fillErr != nil {
-			return fillErr
-		}
-		rowCount := 0
-		for _, st := range stats {
-			rowCount += int(st.Rows())
-		}
-		if err = writer.fillInsertBlockInfo(proc, i, blockInfoBat, rowCount); err != nil {
-			return
+		writer.cleanupUnpublished = true
+		if err = writer.collectInsertStats(proc, i, stats); err != nil {
+			return err
 		}
 	}
 	if wait {
@@ -1399,12 +1491,46 @@ func (writer *s3WriterDelegate) flushInsertSinkersMode(proc *process.Process, an
 	return nil
 }
 
+func (writer *s3WriterDelegate) harvestCompletedInsertStats(proc *process.Process) error {
+	for i, s3w := range writer.insertSinkers {
+		if s3w == nil {
+			continue
+		}
+		stats, err := s3w.TakeCompletedStats()
+		if err != nil {
+			return err
+		}
+		if len(stats) == 0 {
+			continue
+		}
+		writer.cleanupUnpublished = true
+		if err := writer.collectInsertStats(proc, i, stats); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (writer *s3WriterDelegate) collectInsertStats(proc *process.Process, idx int, stats []objectio.ObjectStats) error {
 	if len(stats) == 0 {
 		return nil
 	}
+	cleanupRemaining := func(start int, cause error) error {
+		if !writer.cleanupUnpublished || start >= len(stats) {
+			return cause
+		}
+		cleanupCtx, cancel := pendingObjectCleanupContext(proc)
+		defer cancel()
+		if delErr := writer.deleteUnpublishedStats(proc, cleanupCtx, stats[start:]); delErr != nil {
+			for j := start; j < len(stats); j++ {
+				writer.pendingCleanupObjects = append(writer.pendingCleanupObjects, stats[j].ObjectName().String())
+			}
+			return errors.Join(cause, delErr)
+		}
+		return cause
+	}
 	if err := writer.ensureOutputSlot(proc); err != nil {
-		return err
+		return cleanupRemaining(0, err)
 	}
 	mp := writer.metadataPool()
 	metadata := colexec.AllocCNS3ResultBat(false)
@@ -1412,7 +1538,7 @@ func (writer *s3WriterDelegate) collectInsertStats(proc *process.Process, idx in
 	for i := range stats {
 		bound := int64(stats[i].BlkCnt())*int64(objectio.BlockInfoSize+24) + int64(objectio.ObjectStatsLen) + 4096
 		if err := writer.checkMetadataFrameSize(bound); err != nil {
-			return err
+			return cleanupRemaining(i, err)
 		}
 		var growth int64
 		for col, count := range []int{int(stats[i].BlkCnt()), 1} {
@@ -1422,20 +1548,20 @@ func (writer *s3WriterDelegate) collectInsertStats(proc *process.Process, idx in
 		if err := writer.reserveMetadata(proc, growth, 0); err != nil {
 			var capacity *rscthrottler.WorkingSetCapacityError
 			if !writer.memoryMetadata(proc) || !errors.As(err, &capacity) {
-				return err
+				return cleanupRemaining(i, err)
 			}
 			if err := writer.spillMemoryMetadata(proc); err != nil {
-				return err
+				return cleanupRemaining(i, err)
 			}
 			if err := writer.reserveMetadata(proc, growth, 0); err != nil {
-				return err
+				return cleanupRemaining(i, err)
 			}
 		}
 		if err := colexec.ExpandObjectStatsToBatch(mp, false, metadata, true, stats[i]); err != nil {
-			return err
+			return cleanupRemaining(i, err)
 		}
 		if err := writer.appendMetadata(proc, actionInsert, idx, uint64(stats[i].Rows()), "", metadata); err != nil {
-			return err
+			return cleanupRemaining(i, err)
 		}
 		metadata.CleanOnlyData()
 	}
@@ -1647,6 +1773,15 @@ func (writer *s3WriterDelegate) cleanMetadata() {
 	writer.writeCounters = nil
 }
 
+func (writer *s3WriterDelegate) hasActiveInsertSinkers() bool {
+	for _, s3w := range writer.insertSinkers {
+		if s3w != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (writer *s3WriterDelegate) reset(proc *process.Process) (err error) {
 	writer.beginMemoryMutation()
 	defer writer.endMemoryMutation()
@@ -1654,9 +1789,13 @@ func (writer *s3WriterDelegate) reset(proc *process.Process) (err error) {
 
 	writer.cleanDeleteBatches(writer.memoryPool(proc))
 
+	if writer.cleanupUnpublished || len(writer.pendingCleanupObjects) > 0 || writer.hasActiveInsertSinkers() {
+		err = writer.cleanupPendingObjects(proc, nil)
+	}
+
 	// A new execution must not inherit private buffers with released grants.
 	// Normal append calls still share persistent sinkers within an execution.
-	err = writer.closeInsertSinkers(writer.memoryPool(proc))
+	err = errors.Join(err, writer.closeInsertSinkers(writer.memoryPool(proc)))
 
 	for i, bat := range writer.insertBlockInfo {
 		if bat != nil {
@@ -1708,7 +1847,7 @@ func (writer *s3WriterDelegate) freeWithCleanupContext(proc *process.Process, cl
 	writer.cleanDeleteBatches(writer.memoryPool(proc))
 	mp := writer.memoryPool(proc)
 
-	if writer.cleanupUnpublished {
+	if writer.cleanupUnpublished || len(writer.pendingCleanupObjects) > 0 || writer.hasActiveInsertSinkers() {
 		err = writer.cleanupPendingObjects(proc, cleanupCtx)
 	}
 	err = errors.Join(err, writer.closeInsertSinkers(mp))

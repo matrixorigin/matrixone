@@ -106,6 +106,16 @@ func WithByteBoundedRuns() SinkerOption {
 	}
 }
 
+// WithFullMemoryThresholdRuns allows a non-workspace, non-pipeline byte-bounded
+// sinker to stage up to memorySizeThreshold even when bufferBytes is smaller.
+// Callers opting in must pre-budget the spill merge/upload peak via
+// LegacySpillMemoryPeak before staging past bufferBytes.
+func WithFullMemoryThresholdRuns() SinkerOption {
+	return func(sinker *Sinker) {
+		sinker.config.fullMemoryThresholdRuns = true
+	}
+}
+
 // WithUnpublishedRunCleanup enables cleanup of unpublished bounded-run objects
 // on failure, reset, or close. The file-sinker factory must write into the supplied file
 // service and return stats naming those same objects.
@@ -431,14 +441,15 @@ type Sinker struct {
 		sortKeyIdx int
 	}
 	config struct {
-		allMergeSorted   bool
-		dedupAll         bool
-		tailSizeCap      int
-		offHeap          bool
-		byteBoundedRuns  bool
-		cleanupFailedRun bool
-		bufferBytes      int64
-		preExtendBuffer  bool
+		allMergeSorted          bool
+		dedupAll                bool
+		tailSizeCap             int
+		offHeap                 bool
+		byteBoundedRuns         bool
+		fullMemoryThresholdRuns bool
+		cleanupFailedRun        bool
+		bufferBytes             int64
+		preExtendBuffer         bool
 	}
 	fSinker struct {
 		executor FileSinker
@@ -860,6 +871,9 @@ func (sinker *Sinker) runSizeLimit() int {
 	if !sinker.config.byteBoundedRuns || sinker.config.allMergeSorted || sinker.config.dedupAll {
 		return 0
 	}
+	if sinker.config.fullMemoryThresholdRuns && sinker.workspace == nil && !sinker.pipe.enabled {
+		return sinker.staged.memorySizeThreshold
+	}
 	// Byte-sized merge buffers may be partial blocks. Keep each bounded run
 	// within one such buffer so only its final persisted block can be partial.
 	return min(sinker.staged.memorySizeThreshold, int(min(sinker.config.bufferBytes, int64(math.MaxInt))))
@@ -1224,8 +1238,15 @@ func (sinker *Sinker) trySpillMergeSortStreaming(
 	mp := sinker.mp
 	var buffer *batch.Batch
 	var err error
+	temporaryBuffer := sinker.workspace != nil ||
+		(sinker.config.fullMemoryThresholdRuns && sinker.stagedMaterializedBytes() > sinker.config.bufferBytes)
 	if sinker.workspace != nil {
 		mp = sinker.ioMP
+	}
+	if temporaryBuffer {
+		// Release the merge output buffer immediately after spill so an
+		// expanded wide-row buffer is never retained in a shared free list
+		// where it could consume another sinker's pre-reserved spill headroom.
 		buffer = batch.NewWithSchema(sinker.config.offHeap, sinker.schema.attrs, sinker.schema.attrTypes)
 		ownedBuffer := buffer
 		defer ownedBuffer.Clean(mp)
@@ -1238,7 +1259,7 @@ func (sinker *Sinker) trySpillMergeSortStreaming(
 	// The streaming callback reuses this buffer; retain one cleanup owner
 	// even when the file writer panics while processing it.
 	defer func() {
-		if sinker.workspace == nil {
+		if !temporaryBuffer {
 			sinker.putBackBuffer(buffer)
 		}
 	}()
@@ -1906,6 +1927,39 @@ func (sinker *Sinker) TakeStagedBatches() []*batch.Batch {
 // bound when byte-bounded runs are enabled.
 func (sinker *Sinker) StagedSize() int {
 	return sinker.staged.inMemorySize
+}
+
+// TakeAllPersistedNamesForAbort cancels and drains any in-flight pipeline
+// uploads, then extracts and clears every persisted object name still owned
+// by this sinker so the caller's cleanup owner can delete them and retain
+// any transient delete failures for retry.
+func (sinker *Sinker) TakeAllPersistedNamesForAbort() []string {
+	if sinker.pipe.result != nil {
+		sinker.pipe.result.cancel()
+		_ = sinker.drainPipeline()
+	}
+	total := len(sinker.result.persisted) + len(sinker.staged.persisted)
+	if sinker.pipe.result != nil {
+		total += len(sinker.pipe.result.persisted)
+	}
+	if total == 0 {
+		return nil
+	}
+	names := make([]string, 0, total)
+	appendStats := func(stats []objectio.ObjectStats) {
+		for i := range stats {
+			names = append(names, stats[i].ObjectName().String())
+		}
+	}
+	appendStats(sinker.result.persisted)
+	appendStats(sinker.staged.persisted)
+	if sinker.pipe.result != nil {
+		appendStats(sinker.pipe.result.persisted)
+		sinker.pipe.result.persisted = nil
+	}
+	sinker.result.persisted = nil
+	sinker.staged.persisted = nil
+	return names
 }
 
 // CleanupPersisted retires uploads and removes results of an aborted owner.

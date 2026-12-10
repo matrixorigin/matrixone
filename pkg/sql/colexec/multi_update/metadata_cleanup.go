@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -34,6 +35,22 @@ const metadataObjectNamesFlag byte = 1 << 7
 
 func pendingObjectCleanupContext(proc *process.Process) (context.Context, context.CancelFunc) {
 	return context.WithTimeoutCause(context.WithoutCancel(proc.Ctx), time.Minute, moerr.CauseCleanUpUselessFiles)
+}
+
+func (writer *s3WriterDelegate) deleteUnpublishedStats(proc *process.Process, ctx context.Context, stats []objectio.ObjectStats) error {
+	if len(stats) == 0 {
+		return nil
+	}
+	fs, err := colexec.GetSharedFSFromProc(proc)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(stats))
+	for i := range stats {
+		names = append(names, stats[i].ObjectName().String())
+	}
+	_, err = ioutil.DeleteUnpublishedObjects(ctx, fs, names...)
+	return err
 }
 
 func (writer *s3WriterDelegate) metadataObjectNames(offset, size int64) (int64, uint64, error) {
@@ -52,7 +69,8 @@ func (writer *s3WriterDelegate) metadataObjectNames(offset, size int64) (int64, 
 }
 
 func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx context.Context) error {
-	if writer.metadataPass == 1 && writer.metadataSpoolRead == writer.metadataWritten {
+	if len(writer.pendingCleanupObjects) == 0 && !writer.hasActiveInsertSinkers() &&
+		writer.metadataPass == 1 && writer.metadataSpoolRead == writer.metadataWritten {
 		return nil // A drained writer has handed every object to its consumer.
 	}
 	if ctx == nil {
@@ -61,6 +79,7 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 		defer cancel()
 	}
 	var first error
+	var failedNames []string
 	record := func(err error) {
 		if first == nil {
 			first = err
@@ -71,7 +90,17 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 		if err == nil {
 			err = fs.Delete(ctx, name)
 		}
-		record(err)
+		if err != nil {
+			failedNames = append(failedNames, name)
+			record(err)
+		}
+	}
+	if len(writer.pendingCleanupObjects) > 0 {
+		prev := writer.pendingCleanupObjects
+		writer.pendingCleanupObjects = nil
+		for _, name := range prev {
+			remove(name)
+		}
 	}
 	removeStats := func(vec *vector.Vector) {
 		for i := range vec.Length() {
@@ -84,11 +113,16 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 			remove(stats.ObjectName().String())
 		}
 	}
-	// A failed Sync may still own successful earlier uploads. These have not
-	// reached block-info/metadata; their existing sinker remains their owner.
+	// Stop and drain any in-flight uploads, then transfer every persisted object
+	// name from insertSinkers into remove() before Close() so transient Delete
+	// failures are retained in pendingCleanupObjects even before first harvest
+	// or after an async pipeline error.
 	for i, sinker := range writer.insertSinkers {
 		if sinker != nil {
-			record(sinker.Discard(ctx))
+			for _, name := range sinker.TakeAllPersistedNamesForAbort() {
+				remove(name)
+			}
+			record(sinker.Close())
 			writer.insertSinkers[i] = nil
 		}
 	}
@@ -134,6 +168,9 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 			}
 		}
 		pos += 9 + int64(n)
+	}
+	if len(failedNames) > 0 {
+		writer.pendingCleanupObjects = append(writer.pendingCleanupObjects, failedNames...)
 	}
 	return first
 }

@@ -376,13 +376,17 @@ func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process) {
 			cancel()
 		}
 	}()
+	var retry []*s3WriterDelegate
 	free := func(w *s3WriterDelegate) {
-		if cleanupCtx == nil && w.cleanupUnpublished &&
-			!(w.metadataPass == 1 && w.metadataSpoolRead == w.metadataWritten) {
+		if cleanupCtx == nil && (w.cleanupUnpublished || len(w.pendingCleanupObjects) > 0 || w.hasActiveInsertSinkers()) &&
+			!(len(w.pendingCleanupObjects) == 0 && !w.hasActiveInsertSinkers() && w.metadataPass == 1 && w.metadataSpoolRead == w.metadataWritten) {
 			cleanupCtx, cancel = pendingObjectCleanupContext(proc)
 		}
 		if err := w.freeWithCleanupContext(proc, cleanupCtx); err != nil {
 			logutil.Warnf("partition writer cleanup failed: %v", err)
+			if len(w.pendingCleanupObjects) > 0 {
+				retry = append(retry, w)
+			}
 		}
 	}
 	for id, w := range op.writers {
@@ -392,7 +396,7 @@ func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process) {
 	for _, w := range op.freeWriters {
 		free(w)
 	}
-	op.freeWriters = nil
+	op.freeWriters = retry
 }
 
 func (op *PartitionMultiUpdate) GetOperatorBase() *vm.OperatorBase {
@@ -443,6 +447,23 @@ func (op *PartitionMultiUpdate) getPartitionIndex(
 	panic("BUG")
 }
 
+func (op *PartitionMultiUpdate) reclaimSiblingWriters(
+	proc *process.Process,
+	analyzer process.Analyzer,
+	current *s3WriterDelegate,
+) error {
+	for _, sibling := range op.writers {
+		if sibling == current || sibling.chargedBytes() == 0 {
+			continue
+		}
+		sibling.cleanupUnpublished = true
+		if err := sibling.flushForReclaim(proc, analyzer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (op *PartitionMultiUpdate) getS3Writer(
 	sid string,
 	id uint64,
@@ -453,6 +474,9 @@ func (op *PartitionMultiUpdate) getS3Writer(
 		w, err = newS3Writer(sid, op.raw)
 		if err != nil {
 			return nil, err
+		}
+		w.reclaimSiblings = func(proc *process.Process, analyzer process.Analyzer) error {
+			return op.reclaimSiblingWriters(proc, analyzer, w)
 		}
 		op.writers[id] = w
 	}
