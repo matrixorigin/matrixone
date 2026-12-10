@@ -224,11 +224,14 @@ func admitInfoSchemaFromEpoch(
 	}
 	if res.visible {
 		if res.relID != 0 {
-			relID, found, relErr := resolveCandidateLocalRelationID(catalogCtx, ses, database, name, candidateID, snapshot)
+			relID, logicalID, found, relErr := resolveCandidateLocalIdentity(catalogCtx, ses, database, name, candidateID, snapshot, res.relID)
 			if relErr != nil {
 				return ViewAdmissionDenied, relErr
 			}
 			if found && relID != 0 && relID != res.relID {
+				if res.logicalID != 0 && logicalID != 0 && logicalID == res.logicalID {
+					return ViewAdmissionAdmitted, nil
+				}
 				if !isOwnUncommittedCandidate(ses, snapshot, relID) {
 					return ViewAdmissionInvisible, nil
 				}
@@ -260,25 +263,32 @@ func admitInfoSchemaFromEpoch(
 	return ViewAdmissionInvisible, nil
 }
 
-func resolveCandidateLocalRelationID(
+func resolveCandidateLocalIdentity(
 	catalogCtx context.Context,
 	ses *Session,
 	database, name string,
 	candidateID uint64,
 	snapshot *plan.Snapshot,
-) (uint64, bool, error) {
+	expectedPhysicalID uint64,
+) (uint64, uint64, bool, error) {
 	if err := catalogCtx.Err(); err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
-	if candidateID != 0 {
-		return candidateID, true, nil
+	if candidateID != 0 && candidateID == expectedPhysicalID {
+		return candidateID, 0, true, nil
 	}
 	if ses == nil || database == "" || name == "" || ses.GetTxnHandler() == nil {
-		return 0, false, nil
+		if candidateID != 0 {
+			return candidateID, 0, true, nil
+		}
+		return 0, 0, false, nil
 	}
 	userTxn := ses.GetTxnHandler().GetTxn()
 	if userTxn == nil {
-		return 0, false, nil
+		if candidateID != 0 {
+			return candidateID, 0, true, nil
+		}
+		return 0, 0, false, nil
 	}
 	txnOp := userTxn
 	if snapshot != nil && snapshot.TS != nil {
@@ -286,31 +296,57 @@ func resolveCandidateLocalRelationID(
 	}
 	pu := getPu(ses.GetService())
 	if pu == nil || pu.StorageEngine == nil {
-		return 0, false, nil
+		if candidateID != 0 {
+			return candidateID, 0, true, nil
+		}
+		return 0, 0, false, nil
 	}
 	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, txnOp)
 	if dbErr != nil {
 		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
 			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
-			return 0, false, nil
+			if candidateID != 0 {
+				return candidateID, 0, true, nil
+			}
+			return 0, 0, false, nil
 		}
-		return 0, false, dbErr
+		return 0, 0, false, dbErr
 	}
 	if dbMeta == nil || dbMeta.IsSubscription(catalogCtx) {
-		return 0, false, nil
+		if candidateID != 0 {
+			return candidateID, 0, true, nil
+		}
+		return 0, 0, false, nil
 	}
 	rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
 	if relErr != nil {
 		if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
 			moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
-			return 0, false, nil
+			if candidateID != 0 {
+				return candidateID, 0, true, nil
+			}
+			return 0, 0, false, nil
 		}
-		return 0, false, relErr
+		return 0, 0, false, relErr
 	}
 	if rel == nil {
-		return 0, false, nil
+		if candidateID != 0 {
+			return candidateID, 0, true, nil
+		}
+		return 0, 0, false, nil
 	}
-	return rel.GetTableID(catalogCtx), true, nil
+	relID := rel.GetTableID(catalogCtx)
+	var logicalID uint64
+	if def := rel.GetTableDef(catalogCtx); def != nil {
+		logicalID = def.GetLogicalId()
+	}
+	if candidateID != 0 {
+		if relID != candidateID {
+			return candidateID, 0, true, nil
+		}
+		return candidateID, logicalID, true, nil
+	}
+	return relID, logicalID, true, nil
 }
 
 func isOwnUncommittedCandidate(ses *Session, snapshot *plan.Snapshot, relID uint64) bool {
@@ -335,7 +371,7 @@ func admitUncommittedLocalRelation(
 	candidateID uint64,
 	snapshot *plan.Snapshot,
 ) (bool, error) {
-	relID, found, err := resolveCandidateLocalRelationID(catalogCtx, ses, database, name, candidateID, snapshot)
+	relID, _, found, err := resolveCandidateLocalIdentity(catalogCtx, ses, database, name, candidateID, snapshot, 0)
 	if err != nil {
 		return false, err
 	}

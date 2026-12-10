@@ -975,16 +975,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	// default restore to src account
-	restoreAccount, toAccountId, accountRecreated, err := getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
+	restoreAccount, toAccountId, accountRecreated, sourceViewMode, err := getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
 	if err != nil {
 		return stats, err
-	}
-	var sourceViewMode ViewMetadataMode
-	if accountRecreated {
-		sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshot.ts, string(stmt.AccountName))
-		if err != nil {
-			return stats, err
-		}
 	}
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = invalidateAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
@@ -1372,7 +1365,7 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	return nil
 }
 
-func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot, snapshot snapshotRecord) (fromAccountId uint32, toAccountId uint32, accountRecreated bool, err error) {
+func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot, snapshot snapshotRecord) (fromAccountId uint32, toAccountId uint32, accountRecreated bool, sourceViewMode ViewMetadataMode, err error) {
 	srcAccount := string(stmt.AccountName)
 	toAccount := string(stmt.ToAccountName)
 
@@ -1409,7 +1402,13 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 							return
 						}
 
-						rntErr = createDroppedAccount(ctx, ses, bh, snapshot.snapshotName, *accountRecord)
+						sourceViewMode, rntErr = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshot.ts, srcAccount)
+						if rntErr != nil {
+							err = rntErr
+							return
+						}
+
+						rntErr = createDroppedAccountWithViewMode(ctx, ses, bh, snapshot.snapshotName, *accountRecord, sourceViewMode)
 						if rntErr != nil {
 							err = rntErr
 							return
@@ -1421,7 +1420,7 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 							return
 						}
 
-						return fromAccountId, toAccountId, true, nil
+						return fromAccountId, toAccountId, true, sourceViewMode, nil
 					}
 					return
 				}
@@ -3925,6 +3924,10 @@ func prepareViewMetadataMutation(
 }
 
 func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord) (err error) {
+	return createDroppedAccountWithViewMode(ctx, ses, bh, snapshotName, account, ViewMetadataModeUnset)
+}
+
+func createDroppedAccountWithViewMode(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord, sourceViewMode ViewMetadataMode) (err error) {
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to re-create dropped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
 
 	createAccountSql := makeCreateAccountSqlByAccountRecord(account)
@@ -3941,10 +3944,11 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	ca := ast[0].(*tree.CreateAccount)
 	stmt :=
 		&createAccount{
-			IfNotExists:  ca.IfNotExists,
-			IdentTyp:     ca.AuthOption.IdentifiedType.Typ,
-			StatusOption: ca.StatusOption,
-			Comment:      ca.Comment,
+			IfNotExists:      ca.IfNotExists,
+			IdentTyp:         ca.AuthOption.IdentifiedType.Typ,
+			StatusOption:     ca.StatusOption,
+			Comment:          ca.Comment,
+			ViewMetadataMode: sourceViewMode,
 		}
 	b := strParamBinder{
 		ctx:    ctx,

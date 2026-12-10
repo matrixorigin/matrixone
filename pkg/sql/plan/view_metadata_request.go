@@ -25,6 +25,38 @@ import (
 
 type viewMetadataRequestKey struct{}
 
+type ViewMetadataCandidate struct {
+	Database string
+	Name     string
+}
+
+type ViewMetadataPrefetcher func(context.Context, []ViewMetadataCandidate) error
+
+type viewMetadataPrefetcherKey struct{}
+
+// WithViewMetadataPrefetcher attaches a statement-scoped candidate prefetcher
+// so bulk INFORMATION_SCHEMA.COLUMNS scans batch authorization lookups across
+// the actual input batch independently of candidate order.
+func WithViewMetadataPrefetcher(ctx context.Context, fn ViewMetadataPrefetcher) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, viewMetadataPrefetcherKey{}, fn)
+}
+
+// PrefetchViewMetadataAdmission pre-warms authorization admission for a batch
+// of candidates using the statement-scoped prefetcher, if present.
+func PrefetchViewMetadataAdmission(ctx context.Context, candidates []ViewMetadataCandidate) error {
+	if ctx == nil || len(candidates) <= 1 {
+		return nil
+	}
+	fn, _ := ctx.Value(viewMetadataPrefetcherKey{}).(ViewMetadataPrefetcher)
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, candidates)
+}
+
 // ViewMetadataRequest is the opt-in owner shared by a statement's SHOW and
 // relational metadata consumers. The caller must keep it alive through operator
 // cleanup, release every result, and then Close it. It is neither a session cache

@@ -76,12 +76,16 @@ func TestAdmitViewSurfaceQueryShowAndInfoSchema(t *testing.T) {
 			}
 			if strings.Contains(sql, "__mo_visible_tables") {
 				mrs := &MysqlResultSet{}
-				col := &MysqlColumn{}
-				col.SetName("relname")
-				col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-				mrs.AddColumn(col)
+				colID := &MysqlColumn{}
+				colID.SetName("rel_id")
+				colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				colLogicalID := &MysqlColumn{}
+				colLogicalID.SetName("rel_logical_id")
+				colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				mrs.AddColumn(colID)
+				mrs.AddColumn(colLogicalID)
 				if allowShow.Load() {
-					mrs.AddRow([]any{"v1"})
+					mrs.AddRow([]any{uint64(101), uint64(1010)})
 				}
 				return mrs, nil
 			}
@@ -490,6 +494,9 @@ type stubTxnOperator struct {
 }
 
 func (*stubTxnOperator) SetFootPrints(int, bool) {}
+func (op *stubTxnOperator) CloneSnapshotOp(timestamp.Timestamp) client.TxnOperator {
+	return op
+}
 func (op *stubTxnOperator) GetWorkspace() client.Workspace {
 	return op.ws
 }
@@ -573,10 +580,14 @@ func (d *stubLocalViewDatabase) Relation(ctx context.Context, name string, proc 
 
 type stubLocalViewRelation struct {
 	engine.Relation
-	tableID uint64
+	tableID   uint64
+	logicalID uint64
 }
 
 func (r *stubLocalViewRelation) GetTableID(context.Context) uint64 { return r.tableID }
+func (r *stubLocalViewRelation) GetTableDef(context.Context) *plan.TableDef {
+	return &plan.TableDef{TblId: r.tableID, LogicalId: r.logicalID}
+}
 
 func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	ses, _, cleanup := setupViewModeEpochSession(t, 12)
@@ -715,16 +726,24 @@ func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *test
 		backgroundExecTest: bh,
 		onQuery: func(sql string) (*MysqlResultSet, error) {
 			if strings.Contains(sql, "__mo_visible_tables") {
-				if strings.Contains(sql, "AND relname = 'V1'") {
+				if strings.Contains(sql, "AND relname = 'V1'") || strings.Contains(sql, "AND relname = 'v_0000'") {
 					mrs := &MysqlResultSet{}
-					col := &MysqlColumn{}
-					col.SetName("rel_id")
-					col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-					mrs.AddColumn(col)
-					mrs.AddRow([]any{uint64(101)})
+					colID := &MysqlColumn{}
+					colID.SetName("rel_id")
+					colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					colLogicalID := &MysqlColumn{}
+					colLogicalID.SetName("rel_logical_id")
+					colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					mrs.AddColumn(colID)
+					mrs.AddColumn(colLogicalID)
+					if strings.Contains(sql, "AND relname = 'v_0000'") {
+						mrs.AddRow([]any{uint64(6000), uint64(6000)})
+					} else {
+						mrs.AddRow([]any{uint64(101), uint64(1010)})
+					}
 					return mrs, nil
 				}
-				if strings.Contains(sql, "AND relname >= ") {
+				if strings.Contains(sql, "AND relname IN (") {
 					windowQueries.Add(1)
 					mrs := &MysqlResultSet{}
 					colName := &MysqlColumn{}
@@ -733,11 +752,15 @@ func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *test
 					colID := &MysqlColumn{}
 					colID.SetName("rel_id")
 					colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					colLogicalID := &MysqlColumn{}
+					colLogicalID.SetName("rel_logical_id")
+					colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 					mrs.AddColumn(colName)
 					mrs.AddColumn(colID)
-					mrs.AddRow([]any{"w1", uint64(5001)})
-					mrs.AddRow([]any{"w2", uint64(5002)})
-					mrs.AddRow([]any{"w3", uint64(5003)})
+					mrs.AddColumn(colLogicalID)
+					mrs.AddRow([]any{"w3", uint64(5003), uint64(5003)})
+					mrs.AddRow([]any{"w1", uint64(5001), uint64(5001)})
+					mrs.AddRow([]any{"w2", uint64(5002), uint64(5002)})
 					return mrs, nil
 				}
 				if strings.Contains(sql, "reldatabase = 'bigdb'") {
@@ -748,11 +771,24 @@ func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *test
 					colID := &MysqlColumn{}
 					colID.SetName("rel_id")
 					colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					colLogicalID := &MysqlColumn{}
+					colLogicalID.SetName("rel_logical_id")
+					colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 					mrs.AddColumn(colName)
 					mrs.AddColumn(colID)
+					mrs.AddColumn(colLogicalID)
 					for i := 0; i <= viewMetadataEpochAdmissionMaxTables; i++ {
-						mrs.AddRow([]any{fmt.Sprintf("v_%04d", i), uint64(6000 + i)})
+						mrs.AddRow([]any{fmt.Sprintf("v_%04d", i), uint64(6000 + i), uint64(6000 + i)})
 					}
+					return mrs, nil
+				}
+				if strings.Contains(sql, "reldatabase = 'baddecode'") {
+					mrs := &MysqlResultSet{}
+					colID := &MysqlColumn{}
+					colID.SetName("rel_id")
+					colID.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+					mrs.AddColumn(colID)
+					mrs.AddRow([]any{"not-a-uint64"})
 					return mrs, nil
 				}
 				mrs := &MysqlResultSet{}
@@ -762,10 +798,14 @@ func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *test
 				colID := &MysqlColumn{}
 				colID.SetName("rel_id")
 				colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				colLogicalID := &MysqlColumn{}
+				colLogicalID.SetName("rel_logical_id")
+				colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
 				mrs.AddColumn(colName)
 				mrs.AddColumn(colID)
-				mrs.AddRow([]any{"V1", uint64(101)})
-				mrs.AddRow([]any{"v1", uint64(102)})
+				mrs.AddColumn(colLogicalID)
+				mrs.AddRow([]any{"V1", uint64(101), uint64(1010)})
+				mrs.AddRow([]any{"v1", uint64(102), uint64(1020)})
 				return mrs, nil
 			}
 			return newSingleInt64ResultSet(0, false), nil
@@ -787,25 +827,39 @@ func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *test
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
 
-	// 2. Historical/mismatched candidate ID (999 != 101) without own-DDL creation evidence is invisible.
+	// 2. Historical/mismatched candidate ID (999 != 101) without matching logical_id or own-DDL creation evidence is invisible.
 	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "V1", 999, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionInvisible, out)
 
-	// 3. Large schema (>4096 views) batches subsequent candidates into a sliding window instead of one txn per view.
+	// 3. Large schema (>4096 views) prefetches unordered actual candidates via IN (...) batching.
 	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "v_0000", 6000, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	// Trigger batchTooLarge on 2nd distinct target.
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w3", 5003, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	require.NoError(t, epoch.prefetchInfoSchemaCandidates(ctx, ses, []plan2.ViewMetadataCandidate{
+		{Database: "bigdb", Name: "w2"},
+		{Database: "bigdb", Name: "w1"},
+		{Database: "bigdb", Name: "w_absent"},
+	}, currentProtocolVersion(ses.GetProc())))
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w2", 5002, nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
 	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w1", 5001, nil)
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
-	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w2", 5002, nil)
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w_absent", 5099, nil)
 	require.NoError(t, err)
-	require.Equal(t, ViewAdmissionAdmitted, out)
-	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w3", 5003, nil)
-	require.NoError(t, err)
-	require.Equal(t, ViewAdmissionAdmitted, out)
-	require.Equal(t, int32(1), windowQueries.Load())
+	require.Equal(t, ViewAdmissionInvisible, out)
+	require.Equal(t, int32(2), windowQueries.Load())
+
+	// 4. Identity decoding errors propagate instead of falling back to unverified identity.
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "baddecode", "v_err", 0, nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, out)
 }
 
 func TestBuildPlanWithViewMetadataSwitchInstallsShowRequestForPreparedShowColumns(t *testing.T) {
@@ -838,4 +892,62 @@ func TestBuildPlanWithViewMetadataSwitchInstallsShowRequestForPreparedShowColumn
 		})
 	require.NoError(t, err)
 	require.True(t, sawRequest)
+}
+
+func TestAdmitViewSurfaceAllowsLogicalIdentityAcrossAlterReplacement(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			return &stubLocalViewDatabase{
+				relFn: func(_ context.Context, _ string, _ any) (engine.Relation, error) {
+					return &stubLocalViewRelation{tableID: 101, logicalID: 7777}, nil
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "__mo_visible_tables") {
+				mrs := &MysqlResultSet{}
+				colID := &MysqlColumn{}
+				colID.SetName("rel_id")
+				colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				colLogicalID := &MysqlColumn{}
+				colLogicalID.SetName("rel_logical_id")
+				colLogicalID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				mrs.AddColumn(colID)
+				mrs.AddColumn(colLogicalID)
+				mrs.AddRow([]any{uint64(202), uint64(7777)})
+				return mrs, nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	out, err := AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v_altered", 101, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
 }

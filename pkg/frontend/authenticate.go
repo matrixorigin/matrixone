@@ -11543,13 +11543,14 @@ func checkDatabaseExistsOrNotWithLock(
 }
 
 type createAccount struct {
-	IfNotExists  bool
-	Name         string
-	AdminName    string
-	IdentTyp     tree.AccountIdentifiedOption
-	IdentStr     string
-	StatusOption tree.AccountStatus
-	Comment      tree.AccountComment
+	IfNotExists      bool
+	Name             string
+	AdminName        string
+	IdentTyp         tree.AccountIdentifiedOption
+	IdentStr         string
+	StatusOption     tree.AccountStatus
+	Comment          tree.AccountComment
+	ViewMetadataMode ViewMetadataMode
 }
 
 // InitGeneralTenant initializes the application level tenant
@@ -11720,6 +11721,11 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 		}
 		if rtnErr = inheritViewMetadataRevalidation(ctx, bh, ses, newTenant.GetTenantID()); rtnErr != nil {
 			return rtnErr
+		}
+		if !exists && ca.ViewMetadataMode == ViewMetadataModeDerived {
+			if rtnErr = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(newTenant.GetTenantID()), ca.ViewMetadataMode, true); rtnErr != nil {
+				return rtnErr
+			}
 		}
 
 		return rtnErr

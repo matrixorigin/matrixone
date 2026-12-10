@@ -106,6 +106,14 @@ func (cwft *TxnComputationWrapper) ensureViewMetadataRequest(ctx context.Context
 	if tcc == nil {
 		return ctx, nil
 	}
+	if surface == ViewAdmissionSurfaceInfoSchema {
+		if epoch := authorizationEpochFor(ctx, ses); epoch != nil {
+			protocol := currentProtocolVersion(ses.GetProc())
+			ctx = plan.WithViewMetadataPrefetcher(ctx, func(prefetchCtx context.Context, candidates []plan.ViewMetadataCandidate) error {
+				return epoch.prefetchInfoSchemaCandidates(plan.ViewSchemaCatalogContext(prefetchCtx), ses, candidates, protocol)
+			})
+		}
+	}
 	req := tcc.NewViewMetadataRequest(ctx, tcc.NewViewMetadataAuthorizer(surface))
 	cwft.viewMetadataReq = req
 	if cwft.proc != nil {
