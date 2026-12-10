@@ -185,6 +185,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 	}

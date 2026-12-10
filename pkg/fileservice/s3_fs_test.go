@@ -49,6 +49,21 @@ import (
 	"go.uber.org/zap"
 )
 
+func TestS3FSCacheInitFailureRetiresMemoryCache(t *testing.T) {
+	dir := t.TempDir()
+	notDir := path.Join(dir, "not-a-directory")
+	require.NoError(t, os.WriteFile(notDir, nil, 0600))
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := NewS3FS(t.Context(), ObjectStorageArguments{Name: t.Name(), Endpoint: "disk", Bucket: dir},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: &notDir}, nil, false, false)
+	require.Error(t, err)
+	require.Nil(t, fs)
+	allMemoryCaches.Range(func(_, name any) bool {
+		assert.NotEqual(t, t.Name(), name, "a failed constructor must retire its registered cache")
+		return true
+	})
+}
+
 type objectStorageReadRange struct {
 	key string
 	min *int64
