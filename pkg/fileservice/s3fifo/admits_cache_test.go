@@ -132,6 +132,44 @@ func TestAdmitsRechecksVictimAfterConcurrentPromotion(t *testing.T) {
 	require.LessOrEqual(t, c.sketch.estimate(hashInt(candidate)), c.sketch.estimate(old.hash))
 }
 
+func TestMainEpochOddEvenSkipsRMWDuringEvictionBursts(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(500)
+	defer func() {
+		c.EvictTo(context.Background(), 0)
+		require.Zero(t, misuse.Load())
+	}()
+
+	// Pure insertion/eviction bursts without Admits leave mainEpoch at 0 (even).
+	for key := 1; key <= 30; key++ {
+		v := newValue(key, &misuse)
+		c.Set(key, v, 100)
+		v.Release()
+	}
+	require.Zero(t, c.mainEpoch.Load(), "mutations without Admits must not bump mainEpoch")
+
+	// Admits establishes an odd epoch and caches the victim.
+	_ = c.Admits(999, 100)
+	oddEpoch := c.mainEpoch.Load()
+	require.Equal(t, uint64(1), oddEpoch&1)
+	require.NotNil(t, c.cachedVictim.Load())
+
+	// Window-only rejections must not invalidate mainEpoch.
+	for key := 31; key <= 40; key++ {
+		v := newValue(key, &misuse)
+		c.Set(key, v, 100)
+		v.Release()
+	}
+	require.Equal(t, oddEpoch, c.mainEpoch.Load(), "window-only evictions must leave mainEpoch unchanged")
+
+	// Evicting all main entries flips odd -> even exactly once, and subsequent
+	// main mutations in the burst do not bump mainEpoch again.
+	c.EvictTo(context.Background(), 0)
+	evenEpoch := c.mainEpoch.Load()
+	require.Equal(t, oddEpoch+1, evenEpoch, "burst of main mutations after invalidation must only flip odd->even once")
+	require.Zero(t, evenEpoch&1)
+}
+
 func TestAdmitsInvalidatedByDeleteReplaceCapacityShrinkAndAging(t *testing.T) {
 	var misuse atomic.Int32
 	var capVal atomic.Int64

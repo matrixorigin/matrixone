@@ -48,9 +48,18 @@ func (q *fifo[K, V]) init(id queueID, total *atomic.Int64, epoch *atomic.Uint64)
 	q.head.Store(noOrder)
 }
 
+// bumpEpoch invalidates any active Admits snapshot on main queues.
+// Even epochs mean no Admits snapshot or cachedVictim is active, so bursts of
+// mutations without Admits (such as eviction-heavy workloads) pay only a shared
+// atomic read instead of a contended atomic RMW on every push/pop/forget.
 func (q *fifo[K, V]) bumpEpoch() {
-	if q.epoch != nil {
-		q.epoch.Add(1)
+	if q.epoch == nil {
+		return
+	}
+	for e := q.epoch.Load(); e&1 != 0; e = q.epoch.Load() {
+		if q.epoch.CompareAndSwap(e, e+1) {
+			return
+		}
 	}
 }
 

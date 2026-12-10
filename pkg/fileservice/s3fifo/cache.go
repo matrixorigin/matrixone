@@ -160,8 +160,11 @@ type Cache[K comparable, V Value] struct {
 	order   atomic.Uint64
 	_       cpu.CacheLinePad
 	// cachedVictim and mainEpoch allow Admits to avoid taking evictor on every
-	// full-cache miss when main's victim has not changed.
+	// full-cache miss when main's victim has not changed. Odd mainEpoch values
+	// denote an active Admits snapshot or published cachedVictim; even values
+	// mean idle/invalidated so main-queue mutations skip atomic RMWs.
 	cachedVictim atomic.Pointer[cachedVictim[K, V]]
+	_            cpu.CacheLinePad
 	mainEpoch    atomic.Uint64
 	_            cpu.CacheLinePad
 	// evictor is held by the goroutine evicting.
@@ -340,7 +343,7 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 		}
 	}
 	c.evictor.Lock()
-	v, found := c.mainVictim(capacity)
+	v, found := c.mainVictim(capacity, true)
 	// Delete and Replace do not hold evictor, so a concurrent removal of v.e
 	// may land between the mainEpoch check and Store, leaving cachedVictim
 	// pointing at a removed entry struct until the next slow-path Admits.
@@ -751,7 +754,7 @@ func (c *Cache[K, V]) drainWindow(capacity int64, removed []removal[K, V]) (_ []
 			moved = true
 			continue
 		} else if !room {
-			v, found := c.mainVictim(capacity)
+			v, found := c.mainVictim(capacity, false)
 			if r, ok := c.compete(ps, head, v, found); ok {
 				removed = append(removed, r)
 				moved = true
@@ -819,13 +822,13 @@ func (c *Cache[K, V]) evictOne(capacity, need int64) (removal[K, V], bool) {
 			return removal[K, V]{}, false
 		}
 		if wps != nil && (mainEmpty || c.windowBytes.Load()+need > c.windowLimit(capacity)) {
-			v, found := c.mainVictim(capacity)
+			v, found := c.mainVictim(capacity, false)
 			if r, ok := c.compete(wps, whead, v, found); ok {
 				return r, true
 			}
 			continue
 		}
-		if v, found := c.mainVictim(capacity); found {
+		if v, found := c.mainVictim(capacity, false); found {
 			if r, ok := c.evictVictim(v); ok {
 				return r, true
 			}
@@ -867,16 +870,36 @@ func (c *Cache[K, V]) evictVictim(v victim[K, V]) (removal[K, V], bool) {
 	return c.evictLocked(v.ps, v.e), true
 }
 
+// nextAdmitsEpoch advances mainEpoch to a fresh odd version so Admits can
+// detect any concurrent main-queue mutation during mainVictim. The caller holds
+// evictor, so only one Admits slow path produces odd versions at a time.
+func (c *Cache[K, V]) nextAdmitsEpoch() uint64 {
+	for {
+		e := c.mainEpoch.Load()
+		next := e + 1
+		if next&1 == 0 {
+			next = e + 2
+		}
+		if c.mainEpoch.CompareAndSwap(e, next) {
+			return next
+		}
+	}
+}
+
 // mainVictim finds main's next victim, in place: probation's oldest value not read since it
 // entered, moving read ones to protected; with probation empty, protected's oldest value not
 // read since it was last passed over, sending read ones around again with one read fewer. On
 // the way it keeps protected within its share, sending its oldest unread values back to
 // probation. found is false when main is empty. The caller holds the evictor.
-func (c *Cache[K, V]) mainVictim(capacity int64) (v victim[K, V], found bool) {
+func (c *Cache[K, V]) mainVictim(capacity int64, trackEpoch bool) (v victim[K, V], found bool) {
 	for {
-		// Capture the version before inspecting any queue. Replace can requeue
-		// a probation entry while we are examining a protected entry.
-		epoch := c.mainEpoch.Load()
+		// Capture a fresh odd version before inspecting any queue when Admits
+		// wants to cache the victim. Replace can requeue a probation entry
+		// while we are examining a protected entry.
+		var epoch uint64
+		if trackEpoch {
+			epoch = c.nextAdmitsEpoch()
+		}
 		if c.protectedBytes.Load() > c.protectedLimit(capacity) {
 			if ps, head := c.oldest(inProtected); ps != nil {
 				c.examine(ps, inProtected, head, true)
