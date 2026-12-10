@@ -55,6 +55,11 @@ import (
 )
 
 func getViewSecurityTypeFromContext(ctx CompilerContext) string {
+	if provider, ok := ctx.(interface{ GetRestoreViewSecurityType() string }); ok {
+		if securityType := provider.GetRestoreViewSecurityType(); securityType != "" {
+			return securityType
+		}
+	}
 	securityType := ""
 	val, err := ctx.ResolveVariable("view_security_type", true, false)
 	if err == nil {

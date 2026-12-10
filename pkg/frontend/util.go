@@ -1834,6 +1834,7 @@ type UserInput struct {
 	stmt             tree.Statement
 	parserSQLMode    string
 	useParserSQLMode bool
+	restoreView      *restoreViewCreationSettings
 	rewritePolicy    *rewritePolicySnapshot
 	// rewritePolicyMaterialized means sql already carries the frozen policy as
 	// a leading hint. Nested ANALYZE queries use it to enable hint decoding

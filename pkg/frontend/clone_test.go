@@ -599,12 +599,12 @@ func Test_rewriteCloneViewInfos(t *testing.T) {
 func TestCloneViewCreationDatabase(t *testing.T) {
 	const sourceDB, targetDB, viewName = "pub_db", "clone_db", "v"
 	for _, tt := range []struct {
-		name, createSQL, viewDef, wantSQL, wantSourceDatabase, wantCloneDatabase, wantMode string
+		name, createSQL, viewDef, wantSQL, wantSourceDatabase, wantCloneDatabase, wantMode, wantSecurity string
 	}{
 		{
 			name:               "unqualified view uses cloned source",
 			createSQL:          "create view v as select id from t",
-			viewDef:            `{"DefaultDatabase":"pub_db","sql_mode":"","future_field":{"version":2}}`,
+			viewDef:            `{"Stmt":"create view v as select id from t","DefaultDatabase":"pub_db","sql_mode":"","future_field":{"version":2}}`,
 			wantSQL:            "create view v as select id from t",
 			wantSourceDatabase: sourceDB,
 			wantCloneDatabase:  targetDB,
@@ -613,16 +613,17 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 		{
 			name:               "ANSI_QUOTES and external default survive qualified rewrite",
 			createSQL:          `create view pub_db.v as select "id" from t`,
-			viewDef:            `{"DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES"}`,
+			viewDef:            `{"Stmt":"create view pub_db.v as select \"id\" from t","DefaultDatabase":"external_db","sql_mode":"ANSI_QUOTES","security_type":"INVOKER"}`,
 			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
 			wantSourceDatabase: "external_db",
 			wantCloneDatabase:  "external_db",
 			wantMode:           "ANSI_QUOTES",
+			wantSecurity:       viewSecurityInvoker,
 		},
 		{
 			name:               "PIPES_AS_CONCAT survives qualified rewrite",
 			createSQL:          "create view pub_db.v as select 'a'||'b' as c",
-			viewDef:            `{"DefaultDatabase":"pub_db","sql_mode":"PIPES_AS_CONCAT"}`,
+			viewDef:            `{"Stmt":"create view pub_db.v as select 'a'||'b' as c","DefaultDatabase":"pub_db","sql_mode":"PIPES_AS_CONCAT"}`,
 			wantSQL:            "create view `clone_db`.`v` as select concat('a', 'b') as `c`;",
 			wantSourceDatabase: sourceDB,
 			wantCloneDatabase:  targetDB,
@@ -631,7 +632,7 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 		{
 			name:               "case-distinct default remains external",
 			createSQL:          "create view pub_db.v as select id from t",
-			viewDef:            `{"DefaultDatabase":"PUB_DB"}`,
+			viewDef:            `{"Stmt":"create view pub_db.v as select id from t","DefaultDatabase":"PUB_DB"}`,
 			wantSQL:            "create view `clone_db`.`v` as select `id` from `t`;",
 			wantSourceDatabase: "PUB_DB",
 			wantCloneDatabase:  "PUB_DB",
@@ -656,7 +657,13 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			source := &tableInfo{dbName: sourceDB, tblName: viewName, typ: view, createSql: tt.createSQL, viewDef: tt.viewDef}
+			source := &tableInfo{dbName: sourceDB, tblName: viewName, typ: view, viewDef: tt.viewDef}
+			if tt.viewDef != "" {
+				require.NoError(t, source.loadViewCreation(t.Context()))
+				require.Equal(t, tt.createSQL, source.createSql)
+			} else {
+				source.createSql = tt.createSQL
+			}
 			original := *source
 			sourceKey, targetKey := genKey(sourceDB, viewName), genKey(targetDB, viewName)
 			views, order, err := rewriteCloneViewInfos(map[string]*tableInfo{sourceKey: source}, []string{sourceKey}, sourceDB, targetDB, 0)
@@ -665,17 +672,18 @@ func TestCloneViewCreationDatabase(t *testing.T) {
 			require.Contains(t, views, targetKey)
 			cloned := views[targetKey]
 			require.Equal(t, original, *source)
-			require.Equal(t, tt.viewDef, cloned.viewDef)
-
-			actualDefault, _, err := viewCreationSettingsForRestore(source)
-			require.NoError(t, err)
-			require.Equal(t, tt.wantSourceDatabase, actualDefault)
+			require.Equal(t, tt.wantSourceDatabase, source.viewCreationSettings().defaultDatabase)
 
 			bh := &restoreViewDatabaseTestExec{backgroundExecTest: &backgroundExecTest{}, compiler: InitTxnCompilerContext(targetDB)}
 			bh.init()
 			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, cloned))
 			require.Equal(t, tt.wantCloneDatabase, bh.actual)
 			require.Equal(t, tt.wantMode, bh.parserSQLMode)
+			wantSecurity := tt.wantSecurity
+			if wantSecurity == "" {
+				wantSecurity = viewSecurityDefiner
+			}
+			require.Equal(t, wantSecurity, bh.security)
 			require.Equal(t, []string{tt.wantSQL}, bh.executedSQLs)
 			require.Equal(t, targetDB, bh.compiler.GetDatabase())
 		})

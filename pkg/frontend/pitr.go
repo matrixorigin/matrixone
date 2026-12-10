@@ -1641,6 +1641,7 @@ func getTableInfoWithPitr(
 	}
 
 	return fillTableCreateSQLsForRestore(
+		ctx,
 		sid,
 		pitrName,
 		tableInfos,

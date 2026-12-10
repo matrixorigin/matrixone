@@ -175,6 +175,7 @@ func getTableInfosFromTS(ctx context.Context,
 		return tableInfos, nil
 	}
 	return fillTableCreateSQLsForRestore(
+		ctx,
 		sid,
 		fmt.Sprintf("%d:%d", from, ts),
 		tableInfos,

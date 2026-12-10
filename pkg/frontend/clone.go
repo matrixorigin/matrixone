@@ -1276,16 +1276,13 @@ func rewriteCloneViewInfos(
 		} else if dbName == srcDBName {
 			key = genKey(dstDBName, tblName)
 		}
-		defaultDatabase, parserSQLMode, err := viewCreationSettingsForRestore(info)
-		if err != nil {
-			return nil, nil, err
-		}
+		settings := info.viewCreationSettings()
 		createSQL, err := rewriteCloneCreateSQL(
 			info.createSql,
 			srcDBName,
 			dstDBName,
 			lowerCaseTableNames,
-			parserSQLMode,
+			settings.parserSQLMode,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -1296,9 +1293,10 @@ func rewriteCloneViewInfos(
 		clonedInfo.createSql = createSQL
 		// Stored defaults and the resolved source are catalog names. Match
 		// exactly so that a separate case-sensitive database stays external.
-		if defaultDatabase == srcDBName {
-			clonedInfo.viewDefaultDatabaseOverride = dstDBName
+		if settings.defaultDatabase == srcDBName {
+			settings.defaultDatabase = dstDBName
 		}
+		clonedInfo.viewCreation = &settings
 		rewrittenViewMap[key] = &clonedInfo
 	}
 

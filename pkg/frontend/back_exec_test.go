@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqlcompile "github.com/matrixorigin/matrixone/pkg/sql/compile"
@@ -35,6 +36,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func TestBackExecRejectsNonViewRestoreStatements(t *testing.T) {
+	back := &backExec{backSes: &backSession{}}
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	settings := &restoreViewCreationSettings{securityType: viewSecurityInvoker}
+	ctx = context.WithValue(ctx, restoreViewCreationKey{}, settings)
+	require.ErrorContains(t, back.ExecWithSQLMode(ctx, "select 1", ""), "expected a stored CREATE VIEW statement")
+	require.ErrorContains(t, back.ExecWithSQLMode(ctx, "create view v as select 1; select 2", ""), "one statement at one time")
+}
 
 func TestBackSessionProcedureScope(t *testing.T) {
 	back := &backSession{}

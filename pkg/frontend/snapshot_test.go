@@ -561,6 +561,87 @@ func newMrsForRestoreStringRows(colNames []string, rows [][]interface{}) *MysqlR
 	return mrs
 }
 
+func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
+	const (
+		dbName    = "test_db"
+		ts        = int64(100)
+		accountID = uint32(7)
+		viewSQL   = `create view historical_v as select 'x\y' as c`
+		tableSQL  = "create table base_t (id int)"
+	)
+	for _, tt := range []struct {
+		name string
+		load func(context.Context, BackgroundExec) ([]*tableInfo, error)
+	}{
+		{"snapshot", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
+			return getTableInfos(ctx, "", bh, snapshot, dbName, "")
+		}},
+		{"timestamp", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			return getTableInfosFromTS(ctx, "", bh, dbName, "", ts, accountID, accountID+1)
+		}},
+		{"pitr", func(ctx context.Context, bh BackgroundExec) ([]*tableInfo, error) {
+			return getTableInfoWithPitr(ctx, "", bh, "test_pitr", ts, dbName, "")
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), accountID)
+			bh := &backgroundExecTest{}
+			bh.init()
+			sqlMode := "NO_BACKSLASH_ESCAPES"
+			metadata, err := json.Marshal(plan.ViewData{Stmt: viewSQL, SQLMode: &sqlMode, SecurityType: "INVOKER"})
+			require.NoError(t, err)
+			listSQL := buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, accountID)
+			bh.sql2result[listSQL] = newMrsForRestoreStringRows(
+				[]string{"relname", "table_type", "relkind", "viewdef"},
+				[][]interface{}{
+					{"base_t", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
+					{"historical_v", "VIEW", catalog.SystemViewRel, string(metadata)},
+					{"stale_t", "BASE TABLE", catalog.SystemOrdinaryRel, ""},
+				},
+			)
+			baseShow := fmt.Sprintf("show create table `%s`.`base_t` {MO_TS = %d}", dbName, ts)
+			staleShow := fmt.Sprintf("show create table `%s`.`stale_t` {MO_TS = %d}", dbName, ts)
+			bh.sql2result[baseShow] = newMrsForRestoreStringRows([]string{"Table", "Create Table"}, [][]interface{}{{"base_t", tableSQL}})
+			bh.sql2result[staleShow] = newMrsForRestoreStringRows([]string{"Table", "Create Table"}, nil)
+
+			infos, err := tt.load(ctx, bh)
+			require.NoError(t, err)
+			require.Equal(t, []string{listSQL, baseShow, staleShow}, bh.executedSQLs)
+			require.Len(t, infos, 2)
+			require.Equal(t, tableSQL, infos[0].createSql)
+			require.Equal(t, viewSQL, infos[1].createSql)
+			require.Equal(t, restoreViewCreationSettings{
+				defaultDatabase: dbName, parserSQLMode: sqlMode, securityType: viewSecurityInvoker,
+			}, infos[1].viewCreationSettings())
+		})
+	}
+}
+
+func TestHistoricalViewInventoryRejectsInvalidDefinitions(t *testing.T) {
+	for _, tt := range []struct {
+		name, def, wantError string
+	}{
+		{"missing metadata", "", "missing stored CREATE VIEW statement"},
+		{"malformed metadata", "{", "invalid stored definition"},
+		{"null metadata", "null", "missing stored CREATE VIEW statement"},
+		{"missing statement", `{"DefaultDatabase":"d"}`, "missing stored CREATE VIEW statement"},
+		{"blank statement", `{"Stmt":"  "}`, "missing stored CREATE VIEW statement"},
+		{"unknown security type", `{"Stmt":"create view v as select 1","security_type":"UNKNOWN"}`, "invalid stored security type"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &tableInfo{dbName: "d", tblName: "v", typ: view, viewDef: tt.def}
+			infos, err := fillTableCreateSQLsForRestore(t.Context(), "", "test", []*tableInfo{info}, func(*tableInfo) (string, error) {
+				t.Fatal("invalid view metadata must never fall back to SHOW CREATE TABLE")
+				return "", nil
+			})
+			require.ErrorContains(t, err, tt.wantError)
+			require.ErrorContains(t, err, "d.v")
+			require.Empty(t, infos)
+		})
+	}
+}
+
 func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) {
 	pipesAsConcat := "PIPES_AS_CONCAT"
 	ansiQuotes := "ANSI_QUOTES"
@@ -609,10 +690,9 @@ func TestViewRestoreUsesPersistedParserSQLModeWithoutRewritingSQL(t *testing.T) 
 			viewDef, err := json.Marshal(plan.ViewData{Stmt: test.create, SQLMode: test.sqlMode})
 			require.NoError(t, err)
 
-			tblInfo := &tableInfo{viewDef: string(viewDef), createSql: test.create}
-			_, parserSQLMode, err := viewCreationSettingsForRestore(tblInfo)
-			require.NoError(t, err)
-			require.Equal(t, test.wantMode, parserSQLMode)
+			tblInfo := &tableInfo{viewDef: string(viewDef)}
+			require.NoError(t, tblInfo.loadViewCreation(t.Context()))
+			require.Equal(t, test.wantMode, tblInfo.viewCreationSettings().parserSQLMode)
 
 			stmts, _, err := parseViewCreateSQLForRestore(context.Background(), tblInfo, 1)
 			require.NoError(t, err)
@@ -642,39 +722,52 @@ type restoreViewDatabaseTestExec struct {
 	*backgroundExecTest
 	compiler *TxnCompilerContext
 	actual   string
+	security string
 }
 
 func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, sqlMode string) error {
-	b.compiler.SetExecCtx(&ExecCtx{reqCtx: ctx})
+	settings, _ := ctx.Value(restoreViewCreationKey{}).(*restoreViewCreationSettings)
+	b.compiler.SetExecCtx(&ExecCtx{input: &UserInput{restoreView: settings}})
+	defer b.compiler.SetExecCtx(nil)
 	b.actual = b.compiler.DefaultDatabase()
+	b.security = b.compiler.GetRestoreViewSecurityType()
 	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
 }
 
 func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 	for _, tt := range []struct {
-		name, createSQL, viewDef, wantDatabase string
+		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType string
 	}{
 		{
-			name:         "qualified target with another historical default",
-			createSQL:    "create view target.v as select id from source",
-			viewDef:      `{"DefaultDatabase":"alias_r"}`,
-			wantDatabase: "alias_r",
+			name:             "qualified target with another historical default",
+			createSQL:        "create view target.v as select id from source",
+			defaultDatabase:  "alias_r",
+			securityType:     viewSecurityInvoker,
+			wantDatabase:     "alias_r",
+			wantSecurityType: viewSecurityInvoker,
 		},
 		{
-			name:         "unqualified target",
-			createSQL:    "create view v as select id from source",
-			viewDef:      `{"DefaultDatabase":"target"}`,
-			wantDatabase: "target",
+			name:             "unqualified target",
+			createSQL:        "create view v as select id from source",
+			defaultDatabase:  "target",
+			securityType:     viewSecurityDefiner,
+			wantDatabase:     "target",
+			wantSecurityType: viewSecurityDefiner,
 		},
 		{
-			name:         "legacy encoding omits default",
-			createSQL:    "create view v as select id from source",
-			viewDef:      `{"Stmt":"create view v as select id from source"}`,
-			wantDatabase: "target",
+			name:             "legacy encoding omits default",
+			createSQL:        "create view v as select id from source",
+			wantDatabase:     "target",
+			wantSecurityType: viewSecurityDefiner,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			view := &tableInfo{dbName: "target", tblName: "v", createSql: tt.createSQL, viewDef: tt.viewDef}
+			definition, err := json.Marshal(plan.ViewData{
+				Stmt: tt.createSQL, DefaultDatabase: tt.defaultDatabase, SecurityType: tt.securityType,
+			})
+			require.NoError(t, err)
+			view := &tableInfo{dbName: "target", tblName: "v", viewDef: string(definition)}
+			require.NoError(t, view.loadViewCreation(t.Context()))
 			stmts, parserDatabase, err := parseViewCreateSQLForRestore(t.Context(), view, 0)
 			require.NoError(t, err)
 			defer freeStatements(stmts)
@@ -684,8 +777,10 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			bh.init()
 			require.NoError(t, executeViewCreateSQLForRestore(t.Context(), bh, view))
 			require.Equal(t, tt.wantDatabase, bh.actual)
+			require.Equal(t, tt.wantSecurityType, bh.security)
 			require.Equal(t, []string{tt.createSQL}, bh.executedSQLs)
 			require.Equal(t, "target", bh.compiler.GetDatabase())
+			require.Empty(t, bh.compiler.GetRestoreViewSecurityType())
 		})
 	}
 }

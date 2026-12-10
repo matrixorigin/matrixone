@@ -217,6 +217,18 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 	if len(statements) > 1 {
 		return moerr.NewInternalErrorf(ctx, "Exec() can run one statement at one time. but get '%d' statements now, sql = %s", len(statements), sql)
 	}
+	restoreView, _ := ctx.Value(restoreViewCreationKey{}).(*restoreViewCreationSettings)
+	if restoreView != nil {
+		if len(statements) == 0 {
+			return moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
+		}
+		if _, ok := statements[0].(*tree.CreateView); !ok {
+			return moerr.NewInternalError(ctx, "expected a stored CREATE VIEW statement")
+		}
+		// Move the settings to this statement's input so nested background
+		// statements cannot inherit them from the request context.
+		ctx = context.WithValue(ctx, restoreViewCreationKey{}, (*restoreViewCreationSettings)(nil))
+	}
 	// uncomment this to enable backExec export data to CSV file.
 	//
 	//if st, ok := statements[0].(*tree.Select); ok && st != nil && st.Ep != nil {
@@ -262,6 +274,7 @@ func (back *backExec) exec(ctx context.Context, sql string, sqlMode string, useS
 		stmt:             statement,
 		parserSQLMode:    sqlMode,
 		useParserSQLMode: useSQLMode,
+		restoreView:      restoreView,
 		isRestore:        isRestore,
 	}
 	execCtx := ExecCtx{

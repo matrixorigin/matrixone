@@ -250,6 +250,51 @@ func TestBuildViewPersistsSessionSQLMode(t *testing.T) {
 	require.Equal(t, ctx.sqlMode, *viewData.SQLMode)
 }
 
+type viewSecurityMockCompilerContext struct {
+	*MockCompilerContext
+	sessionSecurityType string
+	restoreSecurityType string
+}
+
+func (c *viewSecurityMockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {
+	if varName == "view_security_type" {
+		return c.sessionSecurityType, nil
+	}
+	return c.MockCompilerContext.ResolveVariable(varName, isSystemVar, isGlobalVar)
+}
+
+func (c *viewSecurityMockCompilerContext) GetRestoreViewSecurityType() string {
+	return c.restoreSecurityType
+}
+
+func TestBuildViewUsesStatementSecurityTypeForRestore(t *testing.T) {
+	for _, tt := range []struct {
+		name, sessionType, restoreType, wantType string
+	}{
+		{"stored invoker", "DEFINER", "INVOKER", "INVOKER"},
+		{"stored definer", "INVOKER", "DEFINER", "DEFINER"},
+		{"ordinary session invoker", "INVOKER", "", "INVOKER"},
+		{"ordinary default", "", "", "DEFINER"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := &viewSecurityMockCompilerContext{
+				MockCompilerContext: NewMockCompilerContext(true),
+				sessionSecurityType: tt.sessionType,
+				restoreSecurityType: tt.restoreType,
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "create view v_security as select 1 as c", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			var viewData ViewData
+			require.NoError(t, json.Unmarshal([]byte(p.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()), &viewData))
+			require.Equal(t, tt.wantType, viewData.SecurityType)
+		})
+	}
+}
+
 func TestPerformRejectsNestedSelectIntoOutfile(t *testing.T) {
 	tests := []string{
 		"perform select 1 into outfile 'direct.csv'",

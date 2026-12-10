@@ -194,13 +194,12 @@ type tableInfo struct {
 	tblName                string
 	typ                    tableType
 	relKind                string
-	viewDef                string
+	viewDef                string // Raw catalog value, consumed when loading the view's CREATE SQL.
 	batchCloneIndexCatalog bool
 	parallelClone          bool
 	createSql              string
 
-	// Set on a cloned copy when its saved default resolves to the source database.
-	viewDefaultDatabaseOverride string
+	viewCreation *restoreViewCreationSettings
 }
 
 type accountRecord struct {
@@ -2238,6 +2237,7 @@ func getTableInfos(
 	}
 
 	return fillTableCreateSQLsForRestore(
+		ctx,
 		sid,
 		fmt.Sprint(snapshot),
 		tableInfos,
@@ -2248,6 +2248,7 @@ func getTableInfos(
 }
 
 func fillTableCreateSQLsForRestore(
+	ctx context.Context,
 	sid string,
 	restoreSource string,
 	tableInfos []*tableInfo,
@@ -2255,6 +2256,14 @@ func fillTableCreateSQLsForRestore(
 ) ([]*tableInfo, error) {
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
+		if tblInfo.typ == view {
+			if err := tblInfo.loadViewCreation(ctx); err != nil {
+				return nil, err
+			}
+			restorable = append(restorable, tblInfo)
+			continue
+		}
+
 		createSQL, err := getCreateSQL(tblInfo)
 		if err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
@@ -2278,15 +2287,63 @@ func fillTableCreateSQLsForRestore(
 
 const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
 
-type restoreViewDefaultDatabaseKey struct{}
+type restoreViewCreationKey struct{}
+
+type restoreViewCreationSettings struct {
+	defaultDatabase string
+	parserSQLMode   string
+	securityType    string
+}
+
+func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
+	if tblInfo.viewCreation != nil {
+		return *tblInfo.viewCreation
+	}
+	return restoreViewCreationSettings{
+		defaultDatabase: tblInfo.dbName,
+		parserSQLMode:   legacyViewParserSQLModeForRestore,
+		securityType:    viewSecurityDefiner,
+	}
+}
+
+func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
+	var data plan.ViewData
+	if tblInfo.viewDef != "" {
+		if err := json.Unmarshal([]byte(tblInfo.viewDef), &data); err != nil {
+			return moerr.NewInternalErrorf(ctx, "invalid stored definition for view %s.%s: %v", tblInfo.dbName, tblInfo.tblName, err)
+		}
+	}
+	if strings.TrimSpace(data.Stmt) == "" {
+		return moerr.NewInternalErrorf(ctx, "missing stored CREATE VIEW statement for %s.%s", tblInfo.dbName, tblInfo.tblName)
+	}
+
+	settings := tblInfo.viewCreationSettings()
+	if data.DefaultDatabase != "" {
+		settings.defaultDatabase = data.DefaultDatabase
+	}
+	if data.SQLMode != nil {
+		settings.parserSQLMode = *data.SQLMode
+	}
+	if data.SecurityType != "" {
+		switch securityType := strings.ToUpper(strings.TrimSpace(data.SecurityType)); securityType {
+		case viewSecurityDefiner, viewSecurityInvoker:
+			settings.securityType = securityType
+		default:
+			return moerr.NewInternalErrorf(ctx, "invalid stored security type %q for view %s.%s", data.SecurityType, tblInfo.dbName, tblInfo.tblName)
+		}
+	}
+	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
+	// a SQL string literal, which can consume escapes before we reparse it.
+	tblInfo.createSql = data.Stmt
+	tblInfo.viewCreation = &settings
+	tblInfo.viewDef = ""
+	return nil
+}
 
 func parseViewCreateSQLForRestore(ctx context.Context, tblInfo *tableInfo, lowerCaseTableNames int64) ([]tree.Statement, string, error) {
-	defaultDatabase, parserSQLMode, err := viewCreationSettingsForRestore(tblInfo)
-	if err != nil {
-		return nil, "", err
-	}
-	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, tblInfo.createSql, lowerCaseTableNames, parserSQLMode)
-	return stmts, defaultDatabase, err
+	settings := tblInfo.viewCreationSettings()
+	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, tblInfo.createSql, lowerCaseTableNames, settings.parserSQLMode)
+	return stmts, settings.defaultDatabase, err
 }
 
 func executeViewCreateSQLForRestore(ctx context.Context, bh BackgroundExec, tblInfo *tableInfo) error {
@@ -2294,40 +2351,17 @@ func executeViewCreateSQLForRestore(ctx context.Context, bh BackgroundExec, tblI
 	if err != nil {
 		return err
 	}
-	defaultDatabase, parserSQLMode, err := viewCreationSettingsForRestore(tblInfo)
-	if err != nil {
-		return err
+	settings := tblInfo.viewCreationSettings()
+	if settings.defaultDatabase == tblInfo.dbName {
+		settings.defaultDatabase = ""
 	}
-	if defaultDatabase != tblInfo.dbName {
-		// Preserve the binding environment without issuing USE. The saved
-		// default may be unavailable and unused by this qualified view.
-		ctx = context.WithValue(ctx, restoreViewDefaultDatabaseKey{}, defaultDatabase)
-	}
+	// Preserve the historical binding environment without issuing USE. The
+	// stored default may be unavailable and unused by this qualified view.
+	ctx = context.WithValue(ctx, restoreViewCreationKey{}, &settings)
 	if state := queryPublicationRestoreState(ctx); state != nil && len(state.subscriptionAliases) != 0 {
 		ctx = context.WithValue(ctx, queryPublicationRestoreViewKey{}, true)
 	}
-	return bh.ExecWithSQLMode(ctx, tblInfo.createSql, parserSQLMode)
-}
-
-func viewCreationSettingsForRestore(tblInfo *tableInfo) (defaultDatabase, parserSQLMode string, err error) {
-	defaultDatabase = tblInfo.dbName
-	parserSQLMode = legacyViewParserSQLModeForRestore
-	if tblInfo.viewDef != "" {
-		var data plan.ViewData
-		if err = json.Unmarshal([]byte(tblInfo.viewDef), &data); err != nil {
-			return "", "", err
-		}
-		if data.DefaultDatabase != "" {
-			defaultDatabase = data.DefaultDatabase
-		}
-		if data.SQLMode != nil {
-			parserSQLMode = *data.SQLMode
-		}
-	}
-	if tblInfo.viewDefaultDatabaseOverride != "" {
-		defaultDatabase = tblInfo.viewDefaultDatabaseOverride
-	}
-	return defaultDatabase, parserSQLMode, nil
+	return bh.ExecWithSQLMode(ctx, tblInfo.createSql, settings.parserSQLMode)
 }
 
 func getCreateDatabaseSql(ctx context.Context,

@@ -210,8 +210,8 @@ func (tcc *TxnCompilerContext) DefaultDatabase() string {
 	db := tcc.dbName
 	execCtx := tcc.execCtx
 	tcc.mu.Unlock()
-	if execCtx != nil && execCtx.reqCtx != nil {
-		if restoreDatabase, ok := execCtx.reqCtx.Value(restoreViewDefaultDatabaseKey{}).(string); ok {
+	if execCtx != nil && execCtx.input != nil && execCtx.input.restoreView != nil {
+		if restoreDatabase := execCtx.input.restoreView.defaultDatabase; restoreDatabase != "" {
 			return restoreDatabase
 		}
 	}
@@ -257,6 +257,18 @@ func (tcc *TxnCompilerContext) GetRootSQLMode() (string, bool) {
 		return "", false
 	}
 	return execCtx.input.parserSQLMode, true
+}
+
+// GetRestoreViewSecurityType reports the security type saved for this restore
+// statement. An empty result leaves ordinary CREATE VIEW session semantics in place.
+func (tcc *TxnCompilerContext) GetRestoreViewSecurityType() string {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return ""
+	}
+	return execCtx.input.restoreView.securityType
 }
 
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
