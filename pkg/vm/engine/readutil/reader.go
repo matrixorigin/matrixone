@@ -223,18 +223,23 @@ func (r *EmptyReader) Read(
 	return true, nil
 }
 
-func prepareGatherStats(ctx context.Context) (context.Context, int64, int64) {
-	ctx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
-	return ctx, objectio.BlkReadStats.CounterSet.FileService.Cache.Read.Load(),
-		objectio.BlkReadStats.CounterSet.FileService.Cache.Hit.Load()
+func cacheReads(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Read.Load() }
+
+func cacheHits(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Hit.Load() }
+
+// blockCacheCounts returns running cache read and hit counts, whose change
+// across one block read is that read's. While the reader's batch is bound
+// they are its own pending counts, which are not flushed between Bind and
+// the next Bind. Otherwise they are the shared block-read set's, which other
+// readers advance too.
+func (r *reader) blockCacheCounts() (int64, int64) {
+	if r.counters.Bound() {
+		return r.counters.Pending(cacheReads), r.counters.Pending(cacheHits)
+	}
+	return cacheReads(objectio.BlkReadStats.CounterSet), cacheHits(objectio.BlkReadStats.CounterSet)
 }
 
-func gatherStats(lastNumRead, lastNumHit int64) {
-	numRead := objectio.BlkReadStats.CounterSet.FileService.Cache.Read.Load()
-	numHit := objectio.BlkReadStats.CounterSet.FileService.Cache.Hit.Load()
-
-	curNumRead := numRead - lastNumRead
-	curNumHit := numHit - lastNumHit
+func gatherStats(curNumRead, curNumHit int64) {
 
 	if curNumRead > curNumHit {
 		objectio.BlkReadStats.BlkCacheHitStats.Record(0, 1)
@@ -291,6 +296,11 @@ type reader struct {
 	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
+
+	// counters defers the shared counter updates of block reads, which
+	// every core would otherwise contend on for each read; see
+	// perfcounter.Batch. Close flushes it.
+	counters perfcounter.Batch
 }
 
 type mergeReader struct {
@@ -590,6 +600,7 @@ func NewReader(
 }
 
 func (r *reader) Close() error {
+	r.counters.Close()
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
@@ -916,9 +927,12 @@ func (r *reader) read(
 	if filter.Valid {
 		// try to store the blkReadStats CounterSet into ctx, so that
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
-		statsCtx, numRead, numHit = prepareGatherStats(ctx)
+		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
-	statsCtx = objectio.WithColumnReadSpec(statsCtx, r.readSpec)
+	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	if filter.Valid {
+		numRead, numHit = r.blockCacheCounts()
+	}
 
 	policy := fileservice.GetFileServicePolicy(ctx)
 
@@ -995,7 +1009,8 @@ func (r *reader) read(
 
 	if filter.Valid {
 		// we collect mem cache hit related statistics info for blk read here
-		gatherStats(numRead, numHit)
+		read, hit := r.blockCacheCounts()
+		gatherStats(read-numRead, hit-numHit)
 	}
 
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {

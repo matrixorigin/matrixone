@@ -158,6 +158,17 @@ func TestReadOneBlockScopedDecodePosition(t *testing.T) {
 			}
 		})
 	}
+	t.Run("in-flight first physical array only", func(t *testing.T) {
+		fs := &scopedDescriptorFS{}
+		cols := []uint16{3, 1, 0, 2}
+		typs := []types.Type{types.T_array_float32.ToType(), types.T_int64.ToType(), types.T_array_float32.ToType(), types.T_array_float64.ToType()}
+		v, err := ReadOneBlock(t.Context(), &meta, "columns", 0, cols, typs, mp, fs, 0, ShareInFlightArray)
+		require.NoError(t, err)
+		defer v.Release()
+		require.Equal(t, 1, fs.marked)
+		require.True(t, v.Entries[2].DecodeSharing.InFlightOnly)
+		require.Equal(t, "objectio-validated-column-v1", v.Entries[2].DecodeSharing.Codec)
+	})
 	for _, pos := range []int{-1, 1, 2} {
 		t.Run(fmt.Sprintf("invalid %d", pos), func(t *testing.T) {
 			v, err := ReadOneBlockWithScopedDecode(t.Context(), nil, "", 0, []uint16{0, 1}, []types.Type{types.T_array_float32.ToType()}, mp, nil, 0, pos)
