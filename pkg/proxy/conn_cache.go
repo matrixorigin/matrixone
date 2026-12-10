@@ -16,7 +16,7 @@ package proxy
 
 import (
 	"context"
-	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -54,8 +54,8 @@ const (
 type EntryOperation interface {
 	// push is the operator to push the connection entry into the store.
 	push(store *cacheStore, conn *serverConnAuth, postPush func())
-	// pop is the operator to pop the connection entry from the store.
-	pop(store *cacheStore, postPop func()) *serverConnAuth
+	// pop removes the first matching entry. A nil match accepts any entry.
+	pop(store *cacheStore, match func(*serverConnAuth) bool, postPop func()) *serverConnAuth
 	// peek is the operator to peek the connection entry in the store.
 	peek(store *cacheStore) *serverConnAuth
 }
@@ -75,16 +75,26 @@ func (o *entryOpFIFO) push(store *cacheStore, conn *serverConnAuth, postPush fun
 }
 
 // pop implements the EntryOperation interface.
-func (o *entryOpFIFO) pop(store *cacheStore, postPop func()) *serverConnAuth {
-	if store == nil || len(store.connections) == 0 {
+func (o *entryOpFIFO) pop(store *cacheStore, match func(*serverConnAuth) bool, postPop func()) *serverConnAuth {
+	if store == nil {
 		return nil
 	}
-	sc := store.connections[0]
-	store.connections = store.connections[1:]
-	if postPop != nil {
-		postPop()
+	for i, sc := range store.connections {
+		if match != nil && !match(sc) {
+			continue
+		}
+		if i == 0 {
+			store.connections[0] = nil
+			store.connections = store.connections[1:]
+		} else {
+			store.connections = slices.Delete(store.connections, i, i+1)
+		}
+		if postPop != nil {
+			postPop()
+		}
+		return sc
 	}
-	return sc
+	return nil
 }
 
 // peek implements the EntryOperation interface.
@@ -150,14 +160,6 @@ func (s *serverConnAuth) close() error {
 		err = s.ServerConn.Close()
 	})
 	return err
-}
-
-func (s *serverConnAuth) ExecStmtContext(
-	ctx context.Context,
-	stmt internalStmt,
-	resp chan<- []byte,
-) (bool, error) {
-	return execStmtWithContext(ctx, s.ServerConn, stmt, resp)
 }
 
 // cacheStore is the storage which stores the cached connections.
@@ -437,39 +439,77 @@ func (c *connCache) PopContext(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var healthyMismatches map[*serverConnAuth]bool
 	for {
 		if operationContextCause(ctx) != nil {
 			return nil
 		}
-		// Reserve one available connection by removing it from the store. Keep
-		// it in allConns until it is handed to the caller so Close can terminate
-		// an in-flight SET CONNECTION ID that is blocked in backend I/O.
+		// Reserve the first candidate for checkout or eviction. Pause at a new
+		// mismatch so its CN can be checked outside the cache lock.
 		c.mu.Lock()
 		if c.mu.closed {
 			c.mu.Unlock()
 			return nil
 		}
+		op := connOperator[c.opStrategy]
 		store := c.mu.cache[key]
-		sc := connOperator[c.opStrategy].pop(store, nil)
+		var mismatch *serverConnAuth
+		sc := op.pop(store, func(candidate *serverConnAuth) bool {
+			if mismatch != nil {
+				return false
+			}
+			if time.Since(candidate.CreateTime()) >= c.connTimeout ||
+				!skipCacheCheckout(candidate.ServerConn, client.capability) {
+				return true
+			}
+			if c.canReuseCN != nil && !healthyMismatches[candidate] {
+				mismatch = candidate
+			}
+			return false
+		}, nil)
 		c.mu.Unlock()
+
+		if mismatch != nil {
+			if c.canReuseCN(mismatch.GetCNServer(), client) {
+				if healthyMismatches == nil {
+					healthyMismatches = make(map[*serverConnAuth]bool)
+				}
+				healthyMismatches[mismatch] = true
+				continue
+			}
+			// Claim the exact cache entry. A concurrent checkout may already
+			// have taken it, and a later Push publishes a different entry.
+			c.mu.Lock()
+			sc = op.pop(c.mu.cache[key], func(entry *serverConnAuth) bool {
+				return entry == mismatch
+			}, nil)
+			c.mu.Unlock()
+			if sc == nil {
+				continue
+			}
+		}
 		if sc == nil {
 			return nil
 		}
-
-		// Push is initiated by the originating tunnel's event handler. The cache
-		// entry can therefore become visible before that old handler and its pipes
-		// have finished cleanup. Never issue SET CONNECTION ID or authentication
-		// against the backend until the old generation has released it.
-		if err := waitServerConnCacheReuseReady(ctx, sc.ServerConn); err != nil {
+		if time.Since(sc.CreateTime()) >= c.connTimeout {
 			c.closeCachedConnection(sc)
-			return nil
+			continue
+		}
+
+		// An ineligible mismatch is already claimed for eviction. Only a checkout
+		// candidate needs to wait for the origin before issuing protocol commands.
+		if mismatch == nil {
+			if err := waitServerConnCacheReuseReady(ctx, sc.ServerConn); err != nil {
+				c.closeCachedConnection(sc)
+				continue
+			}
 		}
 
 		// Before using a cached connection for a fresh login, ensure its CN is
 		// still eligible under the current login's route and health policy. This
 		// avoids executing SET CONNECTION ID against a CN that a fresh Route()
 		// would reject.
-		if c.canReuseCN != nil && !c.canReuseCN(sc.GetCNServer(), client) {
+		if mismatch != nil || (c.canReuseCN != nil && !c.canReuseCN(sc.GetCNServer(), client)) {
 			cnUUID := ""
 			if cn := sc.GetCNServer(); cn != nil {
 				cnUUID = cn.uuid
@@ -482,83 +522,85 @@ func (c *connCache) PopContext(
 			continue
 		}
 
-		// Check if the connection is expired.
-		if time.Since(sc.CreateTime()) < c.connTimeout {
-			ok, err := execStmtWithContext(ctx, sc, internalStmt{
-				cmdType: cmdQuery,
-				s:       fmt.Sprintf(setConnectionIDSQL, connID),
-			}, nil)
-			if err != nil || !ok {
-				if operationContextCause(ctx) != nil {
-					c.logger.Debug("set conn id canceled",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				} else {
-					c.logger.Error("failed to set conn id",
-						zap.Uint32("conn ID", sc.ConnID()),
-						zap.Error(err),
-					)
-				}
-				c.closeCachedConnection(sc)
-				continue
-			}
-			// SET CONNECTION ID is the final protocol read before this cached
-			// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
-			// for that read, so do not return a connection with a stale absolute
-			// deadline that can terminate active traffic later.
-			if err := clearServerConnReadDeadline(sc); err != nil {
-				c.logger.Error("failed to clear cached backend read deadline",
+		// The entry could have expired while waiting for its origin to release it.
+		if time.Since(sc.CreateTime()) >= c.connTimeout {
+			c.closeCachedConnection(sc)
+			continue
+		}
+		payload, err := checkoutCachedConnection(ctx, sc.ServerConn, connID)
+		if err != nil {
+			if operationContextCause(ctx) != nil {
+				c.logger.Debug("set conn id canceled",
 					zap.Uint32("conn ID", sc.ConnID()),
 					zap.Error(err),
 				)
-				c.closeCachedConnection(sc)
-				continue
-			}
-
-			// Before use the connection, we have to check the authentication.
-			if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
-				c.logger.Error("authenticate failed",
-					zap.String("hash key", string(key)),
-					zap.Uint32("conn ID", connID),
+			} else {
+				c.logger.Error("failed to set conn id",
+					zap.Uint32("conn ID", sc.ConnID()),
+					zap.Error(err),
 				)
-				// Preserve the existing behavior of keeping the connection reusable
-				// after an authentication mismatch. A concurrent Push may have filled
-				// the freed tenant slot; in that case discard this connection instead
-				// of exceeding the configured bound.
-				c.mu.Lock()
-				if c.mu.closed {
-					c.mu.Unlock()
-					return nil
-				}
-				store = c.mu.cache[key]
-				if store == nil {
-					store = newCacheStore()
-					c.mu.cache[key] = store
-				}
-				if len(store.connections) < c.maxNumPerTenant {
-					connOperator[c.opStrategy].push(store, sc, nil)
-					c.mu.Unlock()
-					return nil
-				}
-				c.mu.Unlock()
-				c.closeCachedConnection(sc)
-				return nil
 			}
+			c.closeCachedConnection(sc)
+			continue
+		}
+		if payload == nil {
+			c.closeCachedConnection(sc)
+			continue
+		}
+		// SET CONNECTION ID is the final protocol read before this cached
+		// backend is handed to a new tunnel. IOSession re-arms SessionTimeout
+		// for that read, so do not return a connection with a stale absolute
+		// deadline that can terminate active traffic later.
+		if err := clearServerConnReadDeadline(sc); err != nil {
+			c.logger.Error("failed to clear cached backend read deadline",
+				zap.Uint32("conn ID", sc.ConnID()),
+				zap.Error(err),
+			)
+			c.closeCachedConnection(sc)
+			continue
+		}
 
-			// Transfer ownership to the caller. If Close linearized first, it
-			// already owns and closes this in-flight connection, so do not return it.
+		// Before use the connection, we have to check the authentication.
+		if sc.Authenticator != nil && !sc.Authenticate(salt, authResp) {
+			c.logger.Error("authenticate failed",
+				zap.String("hash key", string(key)),
+				zap.Uint32("conn ID", connID),
+			)
+			// Preserve the existing behavior of keeping the connection reusable
+			// after an authentication mismatch. A concurrent Push may have filled
+			// the freed tenant slot; in that case discard this connection instead
+			// of exceeding the configured bound.
 			c.mu.Lock()
 			if c.mu.closed {
 				c.mu.Unlock()
 				return nil
 			}
-			delete(c.mu.allConns, sc.ServerConn)
+			store = c.mu.cache[key]
+			if store == nil {
+				store = newCacheStore()
+				c.mu.cache[key] = store
+			}
+			if len(store.connections) < c.maxNumPerTenant {
+				connOperator[c.opStrategy].push(store, sc, nil)
+				c.mu.Unlock()
+				return nil
+			}
 			c.mu.Unlock()
-			return sc.ServerConn
-		} else {
 			c.closeCachedConnection(sc)
+			return nil
 		}
+
+		// Transfer ownership to the caller. If Close linearized first, it
+		// already owns and closes this in-flight connection, so do not return it.
+		c.mu.Lock()
+		if c.mu.closed {
+			c.mu.Unlock()
+			return nil
+		}
+		delete(c.mu.allConns, sc.ServerConn)
+		c.mu.Unlock()
+		sc.SetConnResponse(payload)
+		return sc.ServerConn
 	}
 }
 

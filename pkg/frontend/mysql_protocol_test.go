@@ -5988,3 +5988,51 @@ func Test_readTime_advancesPastMicroseconds(t *testing.T) {
 		})
 	})
 }
+
+func TestAuthenticateMissingSessionState(t *testing.T) {
+	t.Run("missing session", func(t *testing.T) {
+		proto := &MysqlProtocolImpl{}
+		require.ErrorContains(t, proto.Authenticate(t.Context()), "missing session")
+	})
+	t.Run("missing transaction handler", func(t *testing.T) {
+		proto := &MysqlProtocolImpl{ses: &Session{}}
+		require.ErrorContains(t, proto.Authenticate(t.Context()), "missing transaction handler")
+	})
+}
+
+func TestAuthenticateErrorUsesSessionAfterProtocolClose(t *testing.T) {
+	transport := &testConn{}
+	proto := NewMysqlClientProtocol("", 0, &Conn{conn: transport, sequenceId: 2}, 0,
+		&config.FrontendParameters{SkipCheckUser: true})
+	const username = "tenant:"
+	proto.SetUserName(username)
+
+	// Close after authentication fails and before Authenticate sends the ERR.
+	core, _ := observer.New(zapcore.ErrorLevel)
+	logger := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.HasPrefix(entry.Message, "authenticate user failed") {
+			proto.Close()
+		}
+		return nil
+	}))
+	ses := &Session{
+		feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}},
+		timestampMap:  make(map[TS]time.Time),
+		errInfo:       &errInfo{},
+		logger:        molog.GetServiceLogger(logger, metadata.ServiceType_CN, "test"),
+		logLevel:      zapcore.ErrorLevel,
+	}
+	ses.loggerOnce.Do(func() {})
+	t.Cleanup(ses.resetDiagnostics)
+	proto.SetSession(ses)
+
+	err := proto.Authenticate(t.Context())
+	require.ErrorContains(t, err, "invalid user name")
+	require.Nil(t, proto.GetSession())
+	code, state, message := RewriteError(err, username)
+	records := ses.diagnosticsSnapshot().records
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Error", Code: code, Message: message}}, records)
+	payload := append([]byte{defines.ErrHeader, byte(code), byte(code >> 8), '#'}, state...)
+	payload = append(payload, message...)
+	require.Equal(t, append([]byte{byte(len(payload)), 0, 0, 2}, payload...), transport.data)
+}

@@ -109,6 +109,13 @@ func (s *mockServerConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, 
 	}
 	return true, nil
 }
+func (s *mockServerConn) checkout(context.Context, uint32) ([]byte, error) {
+	if s.returnErr != nil {
+		return nil, s.returnErr
+	}
+	return makeOKPacket(8)[frontend.PacketHeaderLength:], nil
+}
+
 func (s *mockServerConn) GetCNServer() *CNServer   { return s.cn }
 func (s *mockServerConn) SetConnResponse(_ []byte) {}
 func (s *mockServerConn) GetConnResponse() []byte  { return nil }
