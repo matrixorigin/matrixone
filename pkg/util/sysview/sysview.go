@@ -65,6 +65,7 @@ var (
 		InformationSchemaCollationsDDL,
 		InformationSchemaCollationsData,
 		InformationSchemaCollationCharacterSetApplicabilityDDL,
+		InformationSchemaColumnStatisticsDDL,
 		InformationSchemaTableConstraintsDDL,
 		InformationSchemaEventsDDL,
 		InformationSchemaFilesDDL,

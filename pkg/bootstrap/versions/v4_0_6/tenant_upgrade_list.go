@@ -31,7 +31,8 @@ var tenantUpgEntries = []versions.UpgradeEntry{
 	populateInformationSchemaCharacterSets(),
 	upgradeColumnCharsetView(),
 	populateInformationSchemaCollations(),
-	upgradeInformationSchemaCollationCharacterSetApplicability(),
+	informationSchemaView("COLLATION_CHARACTER_SET_APPLICABILITY", sysview.InformationSchemaCollationCharacterSetApplicabilityDDL),
+	informationSchemaView("COLUMN_STATISTICS", sysview.InformationSchemaColumnStatisticsDDL),
 }
 
 func upgradeColumnCharsetView() versions.UpgradeEntry {
@@ -137,21 +138,17 @@ func informationSchemaCollationsCheckSQL() string {
 	return fmt.Sprintf("SELECT 1 FROM information_schema.COLLATIONS WHERE (SELECT COUNT(*) FROM information_schema.COLLATIONS) = %d AND %s LIMIT 1", len(sysview.SupportedCollationDefinitions), strings.Join(checks, " AND "))
 }
 
-func upgradeInformationSchemaCollationCharacterSetApplicability() versions.UpgradeEntry {
+func informationSchemaView(name, ddl string) versions.UpgradeEntry {
 	return versions.UpgradeEntry{
 		Schema:    sysview.InformationDBConst,
-		TableName: "COLLATION_CHARACTER_SET_APPLICABILITY",
+		TableName: name,
 		UpgType:   versions.CREATE_VIEW,
-		UpgSql:    sysview.InformationSchemaCollationCharacterSetApplicabilityDDL,
+		UpgSql:    ddl,
+		PreSql:    fmt.Sprintf("DROP VIEW IF EXISTS %s.%s;", sysview.InformationDBConst, name),
 		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
-			exists, viewDef, err := versions.CheckViewDefinition(txn, accountID,
-				sysview.InformationDBConst, "collation_character_set_applicability")
-			if err != nil {
-				return false, err
-			}
-			return exists && viewDef == sysview.InformationSchemaCollationCharacterSetApplicabilityDDL, nil
+			exists, definition, err := versions.CheckViewDefinition(txn, accountID,
+				sysview.InformationDBConst, strings.ToLower(name))
+			return exists && definition == ddl, err
 		},
-		PreSql: fmt.Sprintf("DROP VIEW IF EXISTS %s.COLLATION_CHARACTER_SET_APPLICABILITY;",
-			sysview.InformationDBConst),
 	}
 }

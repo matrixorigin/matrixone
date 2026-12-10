@@ -546,6 +546,12 @@ var (
 		"SELECT COLLATION_NAME, CHARACTER_SET_NAME " +
 		"FROM information_schema.COLLATIONS"
 
+	// MatrixOne does not collect MySQL ANALYZE TABLE histograms. Exporters
+	// enumerate this view to decide which histogram definitions to emit.
+	InformationSchemaColumnStatisticsDDL = "CREATE VIEW information_schema.COLUMN_STATISTICS AS " +
+		"SELECT CAST(NULL AS CHAR(64)) AS SCHEMA_NAME, CAST(NULL AS CHAR(64)) AS TABLE_NAME, " +
+		"CAST(NULL AS CHAR(64)) AS COLUMN_NAME, CAST(NULL AS JSON) AS HISTOGRAM WHERE FALSE"
+
 	InformationSchemaTableConstraintsDDL = fmt.Sprintf("CREATE VIEW information_schema.TABLE_CONSTRAINTS AS SELECT "+
 		"'def' AS CONSTRAINT_CATALOG, "+
 		"tbl.reldatabase AS CONSTRAINT_SCHEMA, "+
