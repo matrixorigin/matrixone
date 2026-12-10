@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"strings"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -212,6 +213,13 @@ func (c *clientConn) handleHandshakeRespBefore(ctx context.Context, deadline tim
 		// Parse tenant information from the final login request.
 		if err := c.clientInfo.parse(c.mysqlProto.GetUserName()); err != nil {
 			return err
+		}
+		principal, _, _ := strings.Cut(c.mysqlProto.GetUserName(), "?")
+		c.clientInfo.login = cacheLoginIdentity{
+			principal:   principal,
+			originIP:    c.clientInfo.originIP.String(),
+			capability:  c.mysqlProto.GetCapability(),
+			collationID: c.mysqlProto.GetCollationID(),
 		}
 		li := &c.clientInfo.labelInfo
 		c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)

@@ -403,6 +403,17 @@ func (t *tunnel) finishTrackedResponseLocked(status uint16) {
 	t.requestBoundary.prepareMetadataRemaining = 0
 }
 
+// A pre-4.1 option acknowledgement has no status. Preserve the previous
+// transaction state; other response types retain their existing handling.
+func (t *tunnel) statuslessOptionReply(msg []byte) bool {
+	if t == nil || mysqlPacketPayloadLength(msg) != 1 || !isEOFPacket(msg) {
+		return false
+	}
+	t.requestBoundary.Lock()
+	defer t.requestBoundary.Unlock()
+	return t.requestBoundary.inFlight && t.requestBoundary.command == frontend.COM_SET_OPTION
+}
+
 func (t *tunnel) trackServerResponse(msg []byte) {
 	if t == nil {
 		return
@@ -476,8 +487,10 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		t.finishTrackedResponseLocked(0)
 		return
 	}
-	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_STMT_FETCH {
-		if status, ok := legacyEOFPacketStatus(msg); ok {
+	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_STMT_FETCH || s.command == frontend.COM_SET_OPTION {
+		if s.command == frontend.COM_SET_OPTION && mysqlPacketPayloadLength(msg) == 1 && isEOFPacket(msg) {
+			t.finishTrackedResponseLocked(0)
+		} else if status, ok := legacyEOFPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status)
 		} else if status, ok := eofOKPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status)
@@ -1103,7 +1116,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 			}
 
 			inTxn, ok := checkTxnStatus(tempBuf, mustOK)
-			if ok {
+			if ok && !p.tun.statuslessOptionReply(tempBuf) {
 				p.mu.inTxn = inTxn
 			}
 			p.tun.trackServerResponse(tempBuf)

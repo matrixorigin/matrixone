@@ -234,7 +234,8 @@ type MysqlProtocolImpl struct {
 	ctx context.Context
 
 	//joint capability shared by the server and the client
-	capability uint32
+	capability           uint32
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -537,6 +538,12 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	mp.m.Lock()
 	defer mp.m.Unlock()
 	return mp.capability
+}
+
+func (mp *MysqlProtocolImpl) GetCollationID() int {
+	mp.m.Lock()
+	defer mp.m.Unlock()
+	return mp.collationID
 }
 
 func (mp *MysqlProtocolImpl) SetCapability(cap uint32) {
@@ -1598,6 +1605,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 

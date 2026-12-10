@@ -6208,7 +6208,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			proto.SetCapability(tt.capability)
+			initial := tt.capability
+			if tt.option == 0 {
+				initial &^= CLIENT_MULTI_STATEMENTS
+			}
+			proto.SetCapability(initial)
 			proto.SetSequenceID(0)
 			rawConn.data = nil
 
@@ -6218,9 +6222,11 @@ func TestExecRequestSetOptionResponseHonorsDeprecateEOF(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, EoFResponse, resp.GetCategory())
-			if tt.option == 1 {
-				require.Zero(t, proto.GetCapability()&CLIENT_MULTI_STATEMENTS)
+			expected := initial &^ CLIENT_MULTI_STATEMENTS
+			if tt.option == 0 {
+				expected |= CLIENT_MULTI_STATEMENTS
 			}
+			require.Equal(t, expected, proto.GetCapability())
 			require.NoError(t, proto.SendResponse(context.Background(), resp))
 
 			packets := splitProtocolPackets(t, rawConn.data)

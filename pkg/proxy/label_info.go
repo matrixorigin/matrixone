@@ -36,8 +36,17 @@ type labelInfo struct {
 	Labels map[string]string
 }
 
+// The physical CN connection retains these login settings across cache reuse.
+type cacheLoginIdentity struct {
+	principal   string // full tenant, username and requested role, without routing labels
+	originIP    string
+	capability  uint32
+	collationID int
+}
+
 // clientInfo contains the information of client, e.g. Tenant of the client
 type clientInfo struct {
+	login cacheLoginIdentity
 	// labelInfo contains tenant and labels of the client
 	labelInfo
 	// username of the client, unique under each tenant

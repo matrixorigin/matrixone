@@ -54,10 +54,10 @@ func TestEntryOperation(t *testing.T) {
 		sc1 := newMockServerConn(nil)
 		co.push(nilStore, newServerConnAuth(sc1, newMockGoodAuthenticator()), func() {})
 		assert.Nil(t, co.peek(nilStore))
-		assert.Nil(t, co.pop(nilStore, func() {}))
+		assert.Nil(t, co.pop(nilStore, cacheLoginIdentity{}, func() {}))
 
 		assert.Nil(t, co.peek(store))
-		assert.Nil(t, co.pop(store, func() {}))
+		assert.Nil(t, co.pop(store, cacheLoginIdentity{}, func() {}))
 
 		total := 10
 		for i := 0; i < total; i++ {
@@ -72,7 +72,7 @@ func TestEntryOperation(t *testing.T) {
 		}
 
 		for i := 0; i < total; i++ {
-			assert.NotNil(t, co.pop(store, func() {}))
+			assert.NotNil(t, co.pop(store, cacheLoginIdentity{}, func() {}))
 			assert.Equal(t, total-1-i, store.count())
 		}
 	}
