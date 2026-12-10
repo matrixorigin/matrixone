@@ -5085,7 +5085,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			cw.Free()
 		}
 	}()
-	if ses.GetCmd() == COM_QUERY && len(cws) > 1 {
+	if len(cws) > 1 && ses.GetCmd() == COM_QUERY {
 		if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
 			return err
 		}
