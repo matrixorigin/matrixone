@@ -131,7 +131,7 @@ SELECT STATEMENT_DIGEST('SELECT -0x10') = STATEMENT_DIGEST('SELECT 1'), STATEMEN
 1  ¦  1
 SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @@max_digest_length');
 ➤ STATEMENT_DIGEST_TEXT(SELECT @u, @@max_digest_length)[-1,16383,0]  𝄀
-SELECT @`u` , @@`max_digest_length`
+SELECT @? , @@`max_digest_length`
 SET @digest_sql = 'SELECT FROM';
 SELECT STATEMENT_DIGEST(@digest_sql);
 Could not parse argument to digest function.
@@ -139,3 +139,24 @@ SELECT STATEMENT_DIGEST_TEXT(@digest_sql);
 Could not parse argument to digest function.
 SELECT STATEMENT_DIGEST(CONCAT('SELECT ', 'FROM'));
 Could not parse argument to digest function.
+SELECT STATEMENT_DIGEST_TEXT('SELECT _utf8mb4 ''hi'', _utf8mb4 x''61'', _binary ''hi''');
+➤ STATEMENT_DIGEST_TEXT(SELECT _utf8mb4 'hi', _utf8mb4 x'61', _binary 'hi')[-1,16383,0]  𝄀
+SELECT (_charset) ? , (_charset) ? , (_charset) ?
+SELECT STATEMENT_DIGEST('SELECT _utf8mb4 ''hi''') = STATEMENT_DIGEST('SELECT ''hi''');
+➤ STATEMENT_DIGEST(SELECT _utf8mb4 'hi') = STATEMENT_DIGEST(SELECT 'hi')[-6,8,0]  𝄀
+0
+SELECT STATEMENT_DIGEST_TEXT('SELECT @u, @`u`, @@max_digest_length');
+➤ STATEMENT_DIGEST_TEXT(SELECT @u, @`u`, @@max_digest_length)[-1,16383,0]  𝄀
+SELECT @? , @`u` , @@`max_digest_length`
+SELECT STATEMENT_DIGEST('SELECT @u') = STATEMENT_DIGEST('SELECT @v');
+➤ STATEMENT_DIGEST(SELECT @u) = STATEMENT_DIGEST(SELECT @v)[-6,8,0]  𝄀
+1
+SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t');
+➤ STATEMENT_DIGEST_TEXT(SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t)[-1,16383,0]  𝄀
+SELECT /*+ QB_NAME ( `qb` ) NO_RANGE_OPTIMIZATION ( `t`@`qb` ) */ `a` FROM `t`
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2))[-1,16383,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT ? , `b` INT DEFAULT ? )
+SELECT STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT -1)') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT 1)');
+➤ STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT -1)) = STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT 1))[-6,8,0]  𝄀
+1

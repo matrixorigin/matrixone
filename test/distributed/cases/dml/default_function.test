@@ -158,3 +158,12 @@ ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLA
 SHOW CREATE TABLE t_def_inplace;
 SELECT id, a, b, g FROM t_def_inplace;
 DROP TABLE t_def_inplace;
+
+# Generated column using DEFAULT(col) inside LIKE ... ESCAPE rebinds after ALTER COLUMN SET DEFAULT
+CREATE TABLE t_def_like_escape (id INT PRIMARY KEY, a VARCHAR(20), e VARCHAR(4) DEFAULT '!', g BOOLEAN GENERATED ALWAYS AS (a LIKE '!_%' ESCAPE DEFAULT(e)) STORED);
+INSERT INTO t_def_like_escape (id, a) VALUES (1, '_x'), (2, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+ALTER TABLE t_def_like_escape ALTER COLUMN e SET DEFAULT '#';
+INSERT INTO t_def_like_escape (id, a) VALUES (3, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+DROP TABLE t_def_like_escape;

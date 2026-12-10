@@ -181,3 +181,17 @@ SELECT id, a, b, g FROM t_def_inplace;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  𝄀
 1  ¦  5  ¦  10  ¦  6
 DROP TABLE t_def_inplace;
+CREATE TABLE t_def_like_escape (id INT PRIMARY KEY, a VARCHAR(20), e VARCHAR(4) DEFAULT '!', g BOOLEAN GENERATED ALWAYS AS (a LIKE '!_%' ESCAPE DEFAULT(e)) STORED);
+INSERT INTO t_def_like_escape (id, a) VALUES (1, '_x'), (2, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+➤ id[4,32,0]  ¦  g[-7,1,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0
+ALTER TABLE t_def_like_escape ALTER COLUMN e SET DEFAULT '#';
+INSERT INTO t_def_like_escape (id, a) VALUES (3, '#_x');
+SELECT id, g FROM t_def_like_escape ORDER BY id;
+➤ id[4,32,0]  ¦  g[-7,1,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  0  𝄀
+3  ¦  0
+DROP TABLE t_def_like_escape;

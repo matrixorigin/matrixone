@@ -2398,7 +2398,7 @@ func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
 	case *tree.UnaryExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)
 	case *tree.ComparisonExpr:
-		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol) || astFindDefaultFunc(e.Escape, targetCol)
 	case *tree.AndExpr:
 		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
 	case *tree.OrExpr:
@@ -2431,6 +2431,19 @@ func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
 		return astFindDefaultFunc(e.Expr, targetCol)
 	case *tree.CollateExpr:
 		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.SerialExtractExpr:
+		return astFindDefaultFunc(e.SerialExpr, targetCol) || astFindDefaultFunc(e.IndexExpr, targetCol)
+	case *tree.IntervalExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.FullTextMatchExpr:
+		return astFindDefaultFunc(e.Pattern, targetCol)
+	case *tree.ExprList:
+		for _, item := range e.Exprs {
+			if astFindDefaultFunc(item, targetCol) {
+				return true
+			}
+		}
+		return false
 	case *tree.FuncExpr:
 		for _, arg := range e.Exprs {
 			if astFindDefaultFunc(arg, targetCol) {

@@ -99,7 +99,7 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "hex bit charset introducer and quoted question mark",
 			sql:      "SELECT 0x1a2b, X'ff', 0b101, B'10', _utf8mb4 'hi', '?'",
 			maxLen:   1024,
-			wantText: "SELECT ?, ...",
+			wantText: "SELECT ?, ... , (_charset) ?, ...",
 		},
 		{
 			name:     "in list collapsed when multiple literals",
@@ -203,7 +203,67 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "variables and operators",
 			sql:      "SELECT @u, @@max_digest_length, a <=> b, a != b, a <> b, a << 1, a >> 1",
 			maxLen:   1024,
-			wantText: "SELECT @`u` , @@`max_digest_length` , `a` <=> `b` , `a` != `b` , `a` != `b` , `a` << ? , `a` >> ?",
+			wantText: "SELECT @? , @@`max_digest_length` , `a` <=> `b` , `a` != `b` , `a` != `b` , `a` << ? , `a` >> ?",
+		},
+		{
+			name:     "quoted user variable keeps ident",
+			sql:      "SELECT @`u`, @u",
+			maxLen:   1024,
+			wantText: "SELECT @`u` , @?",
+		},
+		{
+			name:     "charset introducers retained as (_charset)",
+			sql:      "SELECT _utf8mb4 'hi', _utf8mb4 x'61', _binary 'hi', _binary x'61'",
+			maxLen:   1024,
+			wantText: "SELECT (_charset) ? , (_charset) ? , (_charset) ? , (_charset) ?",
+		},
+		{
+			name:     "qualified _utf8mb4 after dot stays identifier",
+			sql:      "SELECT t._utf8mb4 'rank' FROM src t",
+			maxLen:   1024,
+			wantText: "SELECT `t` . `_utf8mb4` ? FROM `src` `t`",
+		},
+		{
+			name:     "hint query block qualifier preserved",
+			sql:      "SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t",
+			maxLen:   1024,
+			wantText: "SELECT /*+ QB_NAME ( `qb` ) NO_RANGE_OPTIMIZATION ( `t`@`qb` ) */ `a` FROM `t`",
+		},
+		{
+			name:     "hint standalone query block reference preserved",
+			sql:      "SELECT /*+ BKA(@qb) */ a FROM t",
+			maxLen:   1024,
+			wantText: "SELECT /*+ BKA ( @`qb` ) */ `a` FROM `t`",
+		},
+		{
+			name:     "unary sign reduced after DEFAULT keyword",
+			sql:      "CREATE TABLE t (a INT DEFAULT -1, b INT DEFAULT +2)",
+			maxLen:   1024,
+			wantText: "CREATE TABLE `t` ( `a` INT DEFAULT ? , `b` INT DEFAULT ? )",
+		},
+		{
+			name:     "alter table set default unary sign reduced",
+			sql:      "ALTER TABLE t ALTER COLUMN a SET DEFAULT -1",
+			maxLen:   1024,
+			wantText: "ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT ?",
+		},
+		{
+			name:     "quoted default column keeps binary minus",
+			sql:      "SELECT `default` - 1 FROM t",
+			maxLen:   1024,
+			wantText: "SELECT `default` - ? FROM `t`",
+		},
+		{
+			name:     "hint keyword-named table and multiple query block qualifiers",
+			sql:      "SELECT /*+ QB_NAME(data) NO_RANGE_OPTIMIZATION(status@qb) BKA(t1@qb1, t2@qb2) */ a FROM t",
+			maxLen:   1024,
+			wantText: "SELECT /*+ QB_NAME ( `data` ) NO_RANGE_OPTIMIZATION ( `status`@`qb` ) BKA ( `t1`@`qb1` , `t2`@`qb2` ) */ `a` FROM `t`",
+		},
+		{
+			name:     "hint backticked ident@qb and spaced ident @qb",
+			sql:      "SELECT /*+ NO_RANGE_OPTIMIZATION(`t`@qb) NO_RANGE_OPTIMIZATION(t @qb) */ a FROM t",
+			maxLen:   1024,
+			wantText: "SELECT /*+ NO_RANGE_OPTIMIZATION ( `t`@`qb` ) NO_RANGE_OPTIMIZATION ( `t` @`qb` ) */ `a` FROM `t`",
 		},
 		{
 			name:     "max_digest_length zero returns null",
@@ -456,4 +516,47 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	customStorage.recordCustomText(customTok, "::")
 	customStorage.addToken(customTok)
 	require.Equal(t, "::", customStorage.renderText())
+
+	// Charset introducer produces distinct hash from plain string literal.
+	hCharset, _, err := ComputeStatementDigest(ctx, "SELECT _utf8mb4 'hi'", "", 1024)
+	require.NoError(t, err)
+	hPlainStr, _, err := ComputeStatementDigest(ctx, "SELECT 'hi'", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hCharset, hPlainStr)
+	hBinaryIntro, _, err := ComputeStatementDigest(ctx, "SELECT _binary 'hi'", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hCharset, hBinaryIntro)
+
+	// Unquoted user variables normalize to @? and share hash; backtick-quoted retains ident.
+	hUserU, _, err := ComputeStatementDigest(ctx, "SELECT @u", "", 1024)
+	require.NoError(t, err)
+	hUserV, _, err := ComputeStatementDigest(ctx, "SELECT @v", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hUserU, hUserV)
+	hUserQuoted, _, err := ComputeStatementDigest(ctx, "SELECT @`u`", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hUserU, hUserQuoted)
+
+	// Optimizer hint t@qb emits mysqlDigestTokIdentAt (1107) for t and preserves qb ident.
+	hintStorage, _, err := prepareDigestStorage(ctx, "SELECT /*+ QB_NAME(qb) NO_RANGE_OPTIMIZATION(t@qb) */ a FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT /*+ QB_NAME ( `qb` ) NO_RANGE_OPTIMIZATION ( `t`@`qb` ) */ `a` FROM `t`", hintStorage.renderText())
+	foundIdentAt := false
+	for _, off := range hintStorage.offsets {
+		if off+2 <= len(hintStorage.data) && uint16(hintStorage.data[off])|uint16(hintStorage.data[off+1])<<8 == mysqlDigestTokIdentAt {
+			foundIdentAt = true
+			break
+		}
+	}
+	require.True(t, foundIdentAt)
+
+	// Unary sign after DEFAULT keyword reduces like positive literal and shares hash.
+	hDefNeg, _, err := ComputeStatementDigest(ctx, "CREATE TABLE t (a INT DEFAULT -1)", "", 1024)
+	require.NoError(t, err)
+	hDefPos, _, err := ComputeStatementDigest(ctx, "CREATE TABLE t (a INT DEFAULT +1)", "", 1024)
+	require.NoError(t, err)
+	hDefLit, _, err := ComputeStatementDigest(ctx, "CREATE TABLE t (a INT DEFAULT 1)", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hDefLit, hDefNeg)
+	require.Equal(t, hDefLit, hDefPos)
 }

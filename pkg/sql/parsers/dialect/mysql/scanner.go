@@ -56,11 +56,13 @@ type Scanner struct {
 	buf                  string
 	executableCommentEnd int
 
-	strBuilder             bytes.Buffer
-	parseControl           *parseControl
-	aliasFollowerLookahead bool
-	soundsPhraseLookahead  bool
-	identifierAfterDot     bool
+	strBuilder                bytes.Buffer
+	parseControl              *parseControl
+	aliasFollowerLookahead    bool
+	soundsPhraseLookahead     bool
+	identifierAfterDot        bool
+	preserveCharsetIntroducer bool
+	lastAtQuoted              bool
 }
 
 func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
@@ -80,6 +82,8 @@ func (s *Scanner) reset(clearLargeOnly bool, oversized bool) {
 	s.aliasFollowerLookahead = false
 	s.soundsPhraseLookahead = false
 	s.identifierAfterDot = false
+	s.preserveCharsetIntroducer = false
+	s.lastAtQuoted = false
 
 	if clearLargeOnly {
 		if oversized {
@@ -166,6 +170,7 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		msc := s.MysqlSpecialComment
 		tok, val := msc.scan(comments)
 		if tok != 0 {
+			s.lastAtQuoted = msc.lastAtQuoted
 			return tok, val
 		}
 		s.MysqlSpecialComment = nil
@@ -179,6 +184,7 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 	}
 	switch ch := s.cur(); {
 	case ch == '@':
+		s.lastAtQuoted = false
 		tokenID := AT_ID
 		s.inc()
 		s.skipBlank()
@@ -193,6 +199,7 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 		var tID int
 		var tBytes string
 		if s.cur() == '`' {
+			s.lastAtQuoted = true
 			s.inc()
 			tID, tBytes = s.scanLiteralIdentifier()
 		} else if s.cur() == eofChar {
@@ -243,6 +250,12 @@ func (s *Scanner) scanToken(comments bool) (int, string) {
 			// introducer-shaped literal follows, preserving the token stream
 			// qualified names had before introducer consumption (issue #22157).
 			if !s.identifierAfterDot && s.isCharsetIntroducer() {
+				if s.preserveCharsetIntroducer {
+					const introducerLen = len("_utf8mb4")
+					val := s.buf[s.Pos : s.Pos+introducerLen]
+					s.incN(introducerLen)
+					return UNDERSCORE_BINARY, val
+				}
 				s.incN(8)
 				s.skipBlank()
 				if s.cur() == '\'' {

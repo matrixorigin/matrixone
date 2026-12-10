@@ -54,6 +54,7 @@ const (
 	mysqlTokSHIFT_LEFT              uint16 = 759
 	mysqlTokSHIFT_RIGHT             uint16 = 760
 	mysqlTokTRUE_SYM                uint16 = 844
+	mysqlTokUNDERSCORE_CHARSET      uint16 = 852
 	mysqlTokVALUES                  uint16 = 875
 	mysqlTokVALUE_SYM               uint16 = 876
 	mysqlTokWITH_ROLLUP             uint16 = 894

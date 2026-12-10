@@ -48,6 +48,7 @@ func init() {
 		mysqlTokJSON_SEPARATOR:          "->",
 		mysqlTokJSON_UNQUOTED_SEPARATOR: "->>",
 		mysqlTokTRUE_SYM:                "TRUE",
+		mysqlTokUNDERSCORE_CHARSET:      "(_charset)",
 		mysqlTokVALUES:                  "VALUES",
 		mysqlTokVALUE_SYM:               "VALUE",
 		357:                             "CURRENT_DATE",
@@ -77,6 +78,8 @@ type digestToken struct {
 	text      string
 	rawText   string
 	hintTokID uint16
+	quoted    bool
+	isIdentAt bool
 }
 
 type digestStorage struct {
@@ -276,6 +279,9 @@ func (s *digestStorage) renderText() string {
 			ident := string(s.data[pos : pos+identLen])
 			pos += identLen
 			writePart(quoteDigestIdent(ident))
+			if tokID == mysqlDigestTokIdentAt {
+				noSpaceBeforeNext = true
+			}
 			continue
 		}
 		if tokID == mysqlDigestTokHintCommentOpen {
@@ -323,6 +329,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 
 	flags := ParseSQLModeFlags(sqlMode)
 	scanner := NewScannerWithSQLMode(dialect.MYSQL, sql, flags)
+	scanner.preserveCharsetIntroducer = true
 	defer PutScanner(scanner)
 
 	rawTokens := make([]digestToken, 0, 32)
@@ -351,7 +358,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 			}
 			continue
 		}
-		rawTokens = append(rawTokens, digestToken{id: tok, text: val})
+		rawTokens = append(rawTokens, digestToken{id: tok, text: val, quoted: tok == AT_ID && scanner.lastAtQuoted})
 		prevNonCommentTok = tok
 	}
 
@@ -372,7 +379,7 @@ func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDi
 		return nil, true, nil
 	}
 
-	norm := normalizeDigestTokens(rawTokens, flags)
+	norm := normalizeDigestTokens(rawTokens, flags, false)
 	storage := buildDigestStorage(norm, flags, maxDigestLength)
 	return storage, false, nil
 }
@@ -436,7 +443,11 @@ func appendNormalizedDigestToken(s *digestStorage, tok digestToken) {
 	case VALUE_ARG:
 		s.addToken(mysqlDigestTokGenericValue)
 	case ID:
-		s.addIdent(mysqlDigestTokIdent, tok.rawText)
+		if tok.isIdentAt {
+			s.addIdent(mysqlDigestTokIdentAt, tok.rawText)
+		} else {
+			s.addIdent(mysqlDigestTokIdent, tok.rawText)
+		}
 	case AT_AT_ID:
 		s.addToken(uint16('@'))
 		if !s.full {
@@ -473,6 +484,7 @@ func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken 
 	defer PutScanner(scanner)
 
 	raw := make([]digestToken, 0, 8)
+	followedByAt := make([]bool, 0, 8)
 	prevTok := 0
 	for {
 		var tok int
@@ -488,8 +500,10 @@ func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken 
 		if tok == COMMENT {
 			continue
 		}
+		nextIsAt := scanner.cur() == '@'
 		if tok == ID && isHintSuffixedNumericLiteral(val) {
 			raw = append(raw, digestToken{id: INTEGRAL, text: val})
+			followedByAt = append(followedByAt, nextIsAt)
 			prevTok = INTEGRAL
 			continue
 		}
@@ -497,14 +511,31 @@ func scanAndNormalizeHintTokens(inner string, flags SQLModeFlags) []digestToken 
 			upper := strings.ToUpper(val)
 			if hintID, ok := mysqlDigestHintTokens[upper]; ok {
 				raw = append(raw, digestToken{id: tok, text: upper, hintTokID: hintID})
+				followedByAt = append(followedByAt, nextIsAt)
 				prevTok = tok
 				continue
 			}
 		}
-		raw = append(raw, digestToken{id: tok, text: val})
+		switch tok {
+		case STRING, INTEGRAL, FLOAT, HEXNUM, BIT_LITERAL, VALUE_ARG, LIST_ARG, AT_ID, AT_AT_ID, ID, QUOTE_ID:
+		default:
+			if tok >= 256 && val != "" {
+				tok = ID
+			}
+		}
+		raw = append(raw, digestToken{id: tok, text: val, quoted: tok == AT_ID && scanner.lastAtQuoted})
+		followedByAt = append(followedByAt, nextIsAt)
 		prevTok = tok
 	}
-	return normalizeDigestTokens(raw, flags)
+	for i := 1; i < len(raw); i++ {
+		if raw[i].id == AT_ID && raw[i].text != "" && followedByAt[i-1] {
+			prev := &raw[i-1]
+			if (prev.id == ID || prev.id == QUOTE_ID) && prev.hintTokID == 0 {
+				prev.isIdentAt = true
+			}
+		}
+	}
+	return normalizeDigestTokens(raw, flags, true)
 }
 
 func mapDigestTokenID(tok digestToken) uint16 {
@@ -549,6 +580,8 @@ func mapDigestTokenID(tok digestToken) uint16 {
 		return mysqlTokSET_VAR
 	case '!':
 		return mysqlTokNOT2
+	case UNDERSCORE_BINARY:
+		return mysqlTokUNDERSCORE_CHARSET
 	}
 
 	if tok.text != "" {
@@ -578,7 +611,7 @@ func isUnarySignPrefixToken(tok int) bool {
 		SELECT, WHERE, HAVING, ON, SET, VALUES, VALUE,
 		CASE, WHEN, THEN, ELSE, IN, BETWEEN, LIKE, REGEXP,
 		IS, LIMIT, OFFSET, ORDER, BY, GROUP, DISTINCT, ALL, ANY, SOME, EXISTS,
-		DIV, MOD, INTERVAL:
+		DIV, MOD, INTERVAL, DEFAULT:
 		return true
 	default:
 		return false
@@ -616,7 +649,7 @@ func isDDLExprParenPrefix(tok int) bool {
 	}
 }
 
-func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken {
+func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags, inHint bool) []digestToken {
 	out := make([]digestToken, 0, len(raw))
 	prevPrevLogicTok := 0
 	prevLogicTok := 0
@@ -684,12 +717,16 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			out = append(out, digestToken{id: FALSE, text: "FALSE"})
 
 		case ID, QUOTE_ID:
-			out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+			out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text, isIdentAt: tok.isIdentAt})
 
 		case AT_ID:
 			out = append(out, digestToken{id: '@', text: "@"})
 			if tok.text != "" {
-				out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+				if inHint || tok.quoted {
+					out = append(out, digestToken{id: ID, text: quoteDigestIdent(tok.text), rawText: tok.text})
+				} else {
+					out = append(out, digestToken{id: VALUE_ARG, text: "?"})
+				}
 			}
 
 		case AT_AT_ID:

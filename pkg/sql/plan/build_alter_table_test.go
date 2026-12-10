@@ -2873,3 +2873,39 @@ func TestSchemaEvolutionCopyClearsFeature(t *testing.T) {
 	require.False(t, features.IsSchemaEvolved(copied.FeatureFlag))
 	require.True(t, features.IsSchemaEvolved(table.FeatureFlag))
 }
+
+func TestAstFindDefaultFuncLikeEscape(t *testing.T) {
+	stmts, err := mysql.Parse(t.Context(), "SELECT a LIKE 'x%' ESCAPE DEFAULT(e)", 1)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	sel, ok := stmts[0].(*tree.Select)
+	require.True(t, ok)
+	sc, ok := sel.Select.(*tree.SelectClause)
+	require.True(t, ok)
+	require.Len(t, sc.Exprs, 1)
+
+	expr := sc.Exprs[0].Expr
+	require.True(t, astFindDefaultFunc(expr, "e"))
+	require.True(t, astFindDefaultFunc(expr, "E"))
+	require.True(t, astFindDefaultFunc(expr, ""))
+	require.False(t, astFindDefaultFunc(expr, "a"))
+
+	defStmts, err := mysql.Parse(t.Context(), "SELECT DEFAULT(a)", 1)
+	require.NoError(t, err)
+	defA := defStmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+	serialExpr := &tree.SerialExtractExpr{SerialExpr: defA}
+	require.True(t, astFindDefaultFunc(serialExpr, "a"))
+	require.False(t, astFindDefaultFunc(serialExpr, "b"))
+	serialIdxExpr := &tree.SerialExtractExpr{IndexExpr: defA}
+	require.True(t, astFindDefaultFunc(serialIdxExpr, "a"))
+
+	intervalExpr := &tree.IntervalExpr{Expr: defA}
+	require.True(t, astFindDefaultFunc(intervalExpr, "a"))
+
+	matchExpr := &tree.FullTextMatchExpr{Pattern: defA}
+	require.True(t, astFindDefaultFunc(matchExpr, "a"))
+
+	exprList := &tree.ExprList{Exprs: tree.Exprs{defA}}
+	require.True(t, astFindDefaultFunc(exprList, "a"))
+	require.False(t, astFindDefaultFunc(exprList, "b"))
+}
