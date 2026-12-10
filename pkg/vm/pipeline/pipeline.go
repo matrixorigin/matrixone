@@ -81,6 +81,13 @@ func (p *Pipeline) Run(proc *process.Process) (end bool, err error) {
 	return true, err
 }
 
+// RunWithPanicRecovery returns a pipeline worker failure to the parent that
+// owns its lifetime and ordered result.
+func RunWithPanicRecovery(ctx context.Context, work func() error) (err error) {
+	defer catchPanic(ctx, &err)
+	return work()
+}
+
 func catchPanic(ctx context.Context, errPtr *error) {
 	if e := recover(); e != nil {
 		*errPtr = moerr.ConvertPanicError(ctx, e)

@@ -25,6 +25,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func primeCachedVictim(c *Cache[int, *value], key int, size int64) {
+	for range staleVictimChecks {
+		c.Admits(key, size)
+	}
+}
+
+func TestAdmitsSaturatedTieAtStaleThreshold(t *testing.T) {
+	const capacity, size = 4 << 10, 3 << 10
+	const resident, challenger = 1, 2
+	c := newIntCache(capacity, hashInt)
+	for _, key := range []int{resident, challenger} {
+		for range sketchMaxFrequency {
+			_, _, hit, err := c.Get(key, nil)
+			require.NoError(t, err)
+			require.False(t, hit)
+		}
+		require.Equal(t, sketchMaxFrequency, c.sketch.estimate(hashInt(key)))
+	}
+	c.Set(resident, intValue(resident), size)
+
+	for range staleVictimChecks - 1 {
+		require.False(t, c.Admits(challenger, size))
+		require.Nil(t, c.cachedVictim.Load())
+	}
+	require.True(t, c.Admits(challenger, size))
+	require.NotNil(t, c.cachedVictim.Load())
+	require.True(t, c.Admits(challenger, size))
+}
+
 func TestAdmitsFastPathSkipsEvictorLockWhenVictimUnchanged(t *testing.T) {
 	var misuse atomic.Int32
 	const size = 100
@@ -41,8 +70,8 @@ func TestAdmitsFastPathSkipsEvictorLockWhenVictimUnchanged(t *testing.T) {
 		v.Release()
 	}
 
-	// Prime the cached main victim once.
-	_ = c.Admits(999, size)
+	// Inspect the victim until the cache can publish it.
+	primeCachedVictim(c, 999, size)
 	cv := c.cachedVictim.Load()
 	require.NotNil(t, cv)
 	victimKey := cv.e.key
@@ -70,7 +99,7 @@ func TestAdmitsFastPathSkipsEvictorLockWhenVictimUnchanged(t *testing.T) {
 	require.True(t, ok)
 	got.Release()
 
-	_ = c.Admits(999, size)
+	primeCachedVictim(c, 999, size)
 	cv2 := c.cachedVictim.Load()
 	require.NotNil(t, cv2)
 	require.NotEqual(t, victimKey, cv2.e.key, "hit victim must be promoted and replaced by next victim")
@@ -104,7 +133,7 @@ func TestAdmitsRechecksVictimAfterConcurrentPromotion(t *testing.T) {
 		c.Set(key, v, size)
 		v.Release()
 	}
-	require.False(t, c.Admits(candidate, size))
+	primeCachedVictim(c, candidate, size)
 	old := c.cachedVictim.Load()
 	require.NotNil(t, old)
 	c.sketch.increment(hashInt(candidate), noReset)
@@ -123,7 +152,7 @@ func TestAdmitsRechecksVictimAfterConcurrentPromotion(t *testing.T) {
 	require.True(t, hit)
 	got.Release()
 	c.sketch.increment(old.hash, noReset)
-	c.Admits(candidate+1, size)
+	primeCachedVictim(c, candidate+1, size)
 	next := c.cachedVictim.Load()
 	require.NotNil(t, next)
 	require.NotEqual(t, old.e, next.e)
@@ -149,7 +178,7 @@ func TestMainEpochOddEvenSkipsRMWDuringEvictionBursts(t *testing.T) {
 	require.Zero(t, c.mainEpoch.Load(), "mutations without Admits must not bump mainEpoch")
 
 	// Admits establishes an odd epoch and caches the victim.
-	_ = c.Admits(999, 100)
+	primeCachedVictim(c, 999, 100)
 	oddEpoch := c.mainEpoch.Load()
 	require.Equal(t, uint64(1), oddEpoch&1)
 	require.NotNil(t, c.cachedVictim.Load())
@@ -192,7 +221,7 @@ func TestAdmitsInvalidatedByDeleteReplaceCapacityShrinkAndAging(t *testing.T) {
 	}
 
 	// 1. Delete invalidates cachedVictim and clears pointer to deleted entry.
-	_ = c.Admits(900, size)
+	primeCachedVictim(c, 900, size)
 	cv := c.cachedVictim.Load()
 	require.NotNil(t, cv)
 	delKey := cv.e.key
@@ -203,7 +232,7 @@ func TestAdmitsInvalidatedByDeleteReplaceCapacityShrinkAndAging(t *testing.T) {
 	vFill := newValue(100, &misuse)
 	c.Set(100, vFill, size)
 	vFill.Release()
-	_ = c.Admits(900, size)
+	primeCachedVictim(c, 900, size)
 	cv = c.cachedVictim.Load()
 	require.NotNil(t, cv)
 	repKey := cv.e.key
@@ -213,7 +242,7 @@ func TestAdmitsInvalidatedByDeleteReplaceCapacityShrinkAndAging(t *testing.T) {
 	require.Nil(t, c.cachedVictim.Load())
 
 	// 2. Sketch aging is reflected live even when cachedVictim stays valid.
-	_ = c.Admits(901, size)
+	primeCachedVictim(c, 901, size)
 	cv = c.cachedVictim.Load()
 	require.NotNil(t, cv)
 	// Raise victim's sketch frequency to 4 via direct sketch increments (not touching entry.freq).

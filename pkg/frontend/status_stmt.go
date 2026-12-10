@@ -242,7 +242,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 				return
 			}
 
-		case *tree.DropIndex, *tree.DropView, *tree.DropSequence,
+		case *tree.DropIndex, *tree.DropView, *tree.DropPropertyGraph, *tree.DropSequence,
 			*tree.CreateUser, *tree.DropUser, *tree.AlterUser, *tree.RenameUser,
 			*tree.CreateRole, *tree.DropRole,
 			*tree.Revoke, *tree.Grant,

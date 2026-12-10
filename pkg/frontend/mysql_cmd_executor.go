@@ -5262,6 +5262,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 	if err := checkFrontendIndexTarget(reqCtx, ses, stmt); err != nil {
 		return stats, err
 	}
+	if err := bindPropertyGraphGrant(reqCtx, ses, stmt); err != nil {
+		return stats, err
+	}
 	if getPu(ses.GetService()).SV.SkipCheckPrivilege {
 		return stats, nil
 	}
@@ -6634,6 +6637,18 @@ func cleanupRetiredTempTablesAfterTxn(ses FeSession, execCtx *ExecCtx) {
 	}
 }
 
+// checkMultiStatementQuery applies the wire option before any statement in a
+// text request executes. Internal and derived SQL have their own entry points.
+func checkMultiStatementQuery(ses *Session, execCtx *ExecCtx, input *UserInput) error {
+	if !isTopLevelClientStatement(ses, execCtx, input) || ses.GetIsInternal() ||
+		ses.GetResponser().GetU32(CAPABILITY)&CLIENT_MULTI_STATEMENTS != 0 {
+		return nil
+	}
+	resetDiagnosticsForStatement(ses, execCtx, input, nil)
+	ses.sentRows.Store(0)
+	return moerr.NewParseError(execCtx.reqCtx, "multiple statements are disabled for this connection")
+}
+
 func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error) {
 	requestCtx := execCtx.reqCtx
 	epoch := authorizationEpochFor(requestCtx, ses)
@@ -6805,6 +6820,10 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if stageErr != nil {
 			err = stageErr
 		} else if staged {
+			// The first wrapper cannot tell whether the request has more statements.
+			if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+				return err
+			}
 			stagedSQLMode = true
 			stagedRemaining = remaining
 			executionInput = newSQLStatementInput(input, first)
@@ -6867,6 +6886,24 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		return recordParseError(input, err)
 	}
 
+	Cached := false
+	defer func() {
+		execCtx.stmt = nil
+		execCtx.cw = nil
+		execCtx.cws = nil
+		execCtx.runner = nil
+		if !Cached {
+			for i := 0; i < len(cws); i++ {
+				cws[i].Free()
+			}
+		}
+	}()
+
+	if ses.GetCmd() == COM_QUERY && len(cws) > 1 {
+		if err := checkMultiStatementQuery(ses, execCtx, input); err != nil {
+			return err
+		}
+	}
 	singleStatement := len(cws) == 1 && !stagedSQLMode
 	if ses.GetCmd() == COM_STMT_PREPARE && !singleStatement {
 		if len(cws) > 0 {
@@ -6884,18 +6921,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	canCache := !stagedSQLMode && input.canUsePlanCache() &&
 		!containsJSONMergeCall(input.getSql()) &&
 		reusablePlanGenerationSupported(proc)
-	Cached := false
-	defer func() {
-		execCtx.stmt = nil
-		execCtx.cw = nil
-		execCtx.cws = nil
-		execCtx.runner = nil
-		if !Cached {
-			for i := 0; i < len(cws); i++ {
-				cws[i].Free()
-			}
-		}
-	}()
 	var sqlRecord []string
 	if !stagedSQLMode {
 		sqlRecord, err = input.sqlForRecord(execCtx.reqCtx, sessionSQLModeForParser(ses), len(cws))
@@ -7830,7 +7855,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 		status := ses.GetTxnHandler().GetServerStatus()
 		if ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)&CLIENT_DEPRECATE_EOF == 0 {
-			return NewResponse(EoFResponse, 0, 0, 0, status, int(COM_SET_OPTION), nil), nil
+			return NewResponse(EoFResponse, 0, 0, 0, extendStatus(status), int(COM_SET_OPTION), nil), nil
 		}
 		return NewGeneralOkResponse(COM_SET_OPTION, status), nil
 
@@ -8587,21 +8612,17 @@ func handleSetOption(ses *Session, execCtx *ExecCtx, data []byte) (err error) {
 	if len(data) < 2 {
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data length")
 	}
-	cap := ses.GetResponser().MysqlRrWr().GetU32(CAPABILITY)
+	protocol := ses.GetResponser().MysqlRrWr()
+	capability := protocol.GetU32(CAPABILITY)
 	switch binary.LittleEndian.Uint16(data[:2]) {
 	case 0:
-		// MO do not support CLIENT_MULTI_STATEMENTS in prepare, so do nothing here(Like MySQL)
-		// cap |= CLIENT_MULTI_STATEMENTS
-		// GetSession().GetMysqlProtocol().SetCapability(cap)
-
+		capability |= CLIENT_MULTI_STATEMENTS
 	case 1:
-		cap &^= CLIENT_MULTI_STATEMENTS
-		ses.GetResponser().MysqlRrWr().SetU32(CAPABILITY, cap)
-
+		capability &^= CLIENT_MULTI_STATEMENTS
 	default:
 		return moerr.NewInternalError(execCtx.reqCtx, "invalid cmd_set_option data")
 	}
-
+	protocol.SetU32(CAPABILITY, capability)
 	return nil
 }
 
