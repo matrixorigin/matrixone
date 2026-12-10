@@ -49,6 +49,11 @@ func (dispatch *Dispatch) Prepare(proc *process.Process) error {
 	ctr.localRegsCnt = len(dispatch.LocalRegs)
 	ctr.remoteRegsCnt = len(dispatch.RemoteRegs)
 	ctr.aliveRegCnt = ctr.localRegsCnt + ctr.remoteRegsCnt
+	if len(dispatch.KeyFilterSpecs) != 0 && (dispatch.FuncId != SendToAllLocalFunc ||
+		len(dispatch.LocalRegs) != 1 || ctr.remoteRegsCnt != 0 || dispatch.RecSink ||
+		dispatch.RecCTE || dispatch.MaterializedSource != nil) {
+		return moerr.NewInternalError(proc.Ctx, "key-filter dispatch requires a local non-recursive sink with one reader")
+	}
 	if dispatch.MaterializedSource != nil {
 		if dispatch.FuncId != SendToAllLocalFunc || ctr.remoteRegsCnt != 0 {
 			return moerr.NewInternalError(proc.Ctx, "materialized dispatch must be local send-to-all")
@@ -138,7 +143,13 @@ func printShuffleResult(dispatch *Dispatch) {
 func (dispatch *Dispatch) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := dispatch.OpAnalyzer
 
-	result, err := vm.ChildrenCall(dispatch.GetChildren(0), proc, analyzer)
+	var result vm.CallResult
+	var err error
+	if len(dispatch.KeyFilterSpecs) != 0 && !dispatch.ctr.keyFiltersPublished {
+		result, err = dispatch.readKeyFilterPrefix(proc)
+	} else {
+		result, err = vm.ChildrenCall(dispatch.GetChildren(0), proc, analyzer)
+	}
 	if err != nil {
 		return result, err
 	}
