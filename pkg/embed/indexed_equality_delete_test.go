@@ -148,6 +148,7 @@ func TestIndexedEqualityPrunesDeleteMaintenance(t *testing.T) {
 		require.NoError(t, err)
 		tx, err := conn.BeginTx(ctx, nil)
 		require.NoError(t, err)
+		defer tx.Rollback()
 		indexed := " where owner_key=md5('case-6249') and token_key=md5('token-49997')"
 		indexedPlan := checkDelete(tx, indexed, 1)
 		require.Contains(t, indexedPlan, "Join Type: INDEX")
