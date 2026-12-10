@@ -49,33 +49,48 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 		}
 		// Keep representation and surface exhaustive. The three binary dimensions
 		// use a strength-2 orthogonal array: every pair of indexed, rollback and
-		// profile values occurs once for each representation and surface.
+		// profile values occurs once for each representation and surface. Writer CN
+		// is assigned independently of the rollback outcome.
 		coverage := []struct {
 			indexed    bool
 			rollback   bool
 			seed       int64
 			forceSpill bool
+			writerCN   int
 		}{
-			{indexed: false, rollback: false, seed: 19},
-			{indexed: false, rollback: true, seed: 71, forceSpill: true},
-			{indexed: true, rollback: false, seed: 71, forceSpill: true},
-			{indexed: true, rollback: true, seed: 19},
+			{indexed: false, rollback: false, seed: 19, writerCN: 0},
+			{indexed: false, rollback: true, seed: 71, forceSpill: true, writerCN: 0},
+			{indexed: true, rollback: false, seed: 71, forceSpill: true, writerCN: 1},
+			{indexed: true, rollback: true, seed: 19, writerCN: 1},
 		}
-		serial := 0
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
 			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
 				for _, tc := range coverage {
 					name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
-					writerCN := serial % len(services)
-					serial++
 					t.Run(name, func(t *testing.T) {
-						testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
+						testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
 							representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
 							seed: tc.seed, forceSpill: tc.forceSpill,
 						})
 					})
 				}
 			}
+		}
+		// Ordinary rollback must also cover indexed per-mutation spills on both
+		// table/database scopes and both writer CNs.
+		for _, tc := range []struct {
+			surface  string
+			writerCN int
+		}{
+			{surface: "table_clone", writerCN: 0},
+			{surface: "database_branch", writerCN: 1},
+		} {
+			t.Run("indexed_spill_rollback/"+tc.surface, func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
+					representation: "unflushed_delete", surface: tc.surface,
+					indexed: true, rollback: true, seed: 71, forceSpill: true,
+				})
+			})
 		}
 		// Failure after final spill must roll back metadata, ordinary DML and
 		// every logical clone together, including their secondary indexes.
