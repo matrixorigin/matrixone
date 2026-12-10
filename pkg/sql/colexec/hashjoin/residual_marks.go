@@ -15,6 +15,7 @@
 package hashjoin
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -128,10 +129,18 @@ func (ctr *container) flushResidualPairs(hashJoin *HashJoin, proc *process.Proce
 	if err != nil {
 		return err
 	}
+	// Mark through a fixed stack array, one AddMany per full array.
+	var marks [hashmap.UnitLimit]uint64
+	m := 0
 	if vec.IsConst() {
-		if !vec.IsConstNull() && vector.MustFixedColWithTypeCheck[bool](vec)[0] {
-			for _, sel := range r.sels {
-				ctr.rightRowsMatched.Add(uint64(sel))
+		if vec.IsConstNull() || !vector.MustFixedColWithTypeCheck[bool](vec)[0] {
+			n = 0
+		}
+		for _, sel := range r.sels[:n] {
+			marks[m] = uint64(sel)
+			if m++; m == len(marks) {
+				ctr.rightRowsMatched.AddMany(marks[:])
+				m = 0
 			}
 		}
 	} else {
@@ -139,11 +148,17 @@ func (ctr *container) flushResidualPairs(hashJoin *HashJoin, proc *process.Proce
 		nulls := vec.GetNulls()
 		hasNull := !nulls.IsEmpty()
 		for i, sel := range r.sels {
-			if vals[i] && (!hasNull || !nulls.Contains(uint64(i))) {
-				ctr.rightRowsMatched.Add(uint64(sel))
+			if !vals[i] || hasNull && nulls.Contains(uint64(i)) {
+				continue
+			}
+			marks[m] = uint64(sel)
+			if m++; m == len(marks) {
+				ctr.rightRowsMatched.AddMany(marks[:])
+				m = 0
 			}
 		}
 	}
+	ctr.rightRowsMatched.AddMany(marks[:m])
 	r.leftRows, r.sels = r.leftRows[:0], r.sels[:0]
 	return nil
 }

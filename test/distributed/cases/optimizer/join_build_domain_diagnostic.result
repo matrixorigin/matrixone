@@ -1,0 +1,32 @@
+drop database if exists join_domain_diagnostic_bvt;
+create database join_domain_diagnostic_bvt;
+use join_domain_diagnostic_bvt;
+set @join_domain_diagnostic_saved_mode=@@session.sql_mode;
+create table b (k int primary key, v time);
+create table a (id int primary key, k int, v time);
+insert into b select result, '00:00:02' from generate_series(1, 500000) g;
+insert into a select result, 10000000 + result, '00:00:01' from generate_series(1, 5000000) g;
+analyze table a(id, k, v) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+join_domain_diagnostic_bvt.a  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  5000000  ¦  1  ¦  5000000  ¦  614  ¦  440000000  ¦  OK  ¦  q=1/1
+analyze table b(k, v) fullscan;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+join_domain_diagnostic_bvt.b  ¦  FULLSCAN  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  500000  ¦  1  ¦  500000  ¦  73  ¦  30000000  ¦  OK  ¦  q=1/1
+set sql_mode = '';
+select count(*) from a join b on a.k = b.k and a.v > time('900:00:00');
+➤ count(*)[-5,64,0]  𝄀
+0
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+1
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1292  ¦  Truncated incorrect time value: '900:00:00'
+select count(*) from a join b on a.k = b.k;
+➤ count(*)[-5,64,0]  𝄀
+0
+show count(*) warnings;
+➤ @@session.warning_count[-5,0,0]  𝄀
+0
+set sql_mode = @join_domain_diagnostic_saved_mode;
+drop database join_domain_diagnostic_bvt;

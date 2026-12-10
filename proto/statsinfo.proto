@@ -53,6 +53,8 @@ message ShuffleRange {
   // Row-weighted block/object key span in sampled objects for point-backfill
   // costing. Zero (also on older producers) supplies no evidence.
   double BlockSpanRatio = 16;
+  // String histogram boundaries are big-endian, zero-padded eight-byte prefixes.
+  repeated fixed64 StringResult = 17;
 }
 
 // Optional row-distribution statistics collected by manual ANALYZE. Values are

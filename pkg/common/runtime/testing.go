@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -58,11 +59,43 @@ type TestingContext struct {
 // LoadDataTestConfig lets an embedded SQL test cross the parallel reader
 // admission and local worker thresholds with a small file. It applies only to
 // one service and exact path.
-// OnRanges observes a private copy of actual split offsets after planning.
+// OnRanges observes actual split offsets. Strict JSONLINE reports them when
+// its source finishes successfully. Other readers report them during planning.
 type LoadDataTestConfig struct {
 	Filepath string
 	MinSize  int64
 	OnRanges func(readers int, offsets []int64)
+
+	JSONLineRangeSize int64
+	OnJSONLinePlan    func(LoadJSONLinePlan)
+	OnJSONLineRead    func(context.Context, LoadJSONLineRead)
+	OnJSONLineConvert func(context.Context, LoadJSONLineConvert)
+	OnJSONLineFinish  func(LoadJSONLineResult)
+}
+
+type LoadJSONLinePlan struct {
+	Candidates, Readers int
+	Coordinator         string
+	Start, BoundSize    int64
+}
+
+type LoadJSONLineRead struct {
+	Sequence, Worker, Offset, Size int64
+	Begin                          bool
+}
+
+type LoadJSONLineConvert struct {
+	Sequence, Segment, Worker, Rows int
+	Bytes                           uint64
+	Begin                           bool
+}
+
+type LoadJSONLineResult struct {
+	Candidates, Planned, Admitted, RawReaders, ConvertWorkers int
+	Start, Size, LastPublished                                int64
+	Cuts                                                      []int64
+	Reasons                                                   []string
+	Err                                                       error
 }
 
 // SetLoadDataTestConfig returns the previous configuration for scoped restore.

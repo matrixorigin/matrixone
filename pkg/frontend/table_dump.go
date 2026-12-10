@@ -667,10 +667,10 @@ func collectTableDumpAutoIncrementStateWithExec(
 	ref tableDumpRelationRef,
 	cols []incrservice.AutoColumn,
 ) ([]tableDumpAutoIncr, error) {
-	offsets := make(map[string]uint64, len(cols))
+	offsets := make(map[int64]uint64, len(cols))
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, fmt.Sprintf(
-		"select col_name, offset from mo_catalog.mo_increment_columns where table_id = %d",
+		"select col_index, offset from mo_catalog.mo_increment_columns where table_id = %d",
 		ref.relation.GetTableID(ctx),
 	)); err != nil {
 		return nil, err
@@ -681,7 +681,7 @@ func collectTableDumpAutoIncrementStateWithExec(
 	}
 	for _, result := range results {
 		for row := uint64(0); row < result.GetRowCount(); row++ {
-			name, err := result.GetString(ctx, row, 0)
+			index, err := result.GetInt64(ctx, row, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -689,7 +689,7 @@ func collectTableDumpAutoIncrementStateWithExec(
 			if err != nil {
 				return nil, err
 			}
-			offsets[strings.ToLower(name)] = offset
+			offsets[index] = offset
 		}
 	}
 
@@ -697,6 +697,10 @@ func collectTableDumpAutoIncrementStateWithExec(
 	for _, col := range cols {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		offset, ok := offsets[int64(col.ColIndex)]
+		if !ok {
+			return nil, moerr.NewInternalErrorf(ctx, "missing AUTO_INCREMENT allocator for column %q at index %d", col.ColName, col.ColIndex)
 		}
 		column := sqlquote.Ident(col.ColName)
 		table := sqlquote.QualifiedIdent(dbName, ref.SourceTable)
@@ -724,7 +728,7 @@ func collectTableDumpAutoIncrementStateWithExec(
 		}
 		state = append(state, tableDumpAutoIncr{
 			Column:        col.ColName,
-			HighWatermark: max(offsets[strings.ToLower(col.ColName)], maxValue),
+			HighWatermark: max(offset, maxValue),
 		})
 	}
 	return state, nil

@@ -1033,6 +1033,37 @@ func TestLoopJoinConditionEvaluationWindowsOnlyOversizedBuildBatches(t *testing.
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
+func TestLoopJoinConstantConditionAcrossBuildRows(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		joinType  plan.Node_JoinType
+		condition *plan.Literal
+		rows      int
+		markNull  bool
+	}{
+		{"inner true", plan.Node_INNER, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}, 3, false},
+		{"mark null", plan.Node_MARK, &plan.Literal{Isnull: true}, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			join, proc, _ := newLoopJoinCancellationFixture(t, tc.joinType, [][]int32{{1, 2, 3}})
+			join.NonEqCond = &plan.Expr{
+				Typ:  plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_Lit{Lit: tc.condition},
+			}
+			require.NoError(t, join.Prepare(proc))
+			result, err := join.Call(proc)
+			require.NoError(t, err)
+			require.NotNil(t, result.Batch)
+			require.Equal(t, tc.rows, result.Batch.RowCount())
+			if tc.markNull {
+				require.True(t, result.Batch.Vecs[1].IsNull(0))
+			} else {
+				require.Equal(t, []int32{1, 2, 3}, vector.MustFixedColNoTypeCheck[int32](result.Batch.Vecs[1])[:tc.rows])
+			}
+		})
+	}
+}
+
 func TestLoopJoinConditionWindowAccountsForWideNullableBatches(t *testing.T) {
 	mp := mpool.MustNewZero()
 	const columns = 128

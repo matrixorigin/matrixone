@@ -122,9 +122,10 @@ func TestSelectReaderFilterMaskMatchesApply(t *testing.T) {
 
 // One scan filters a sequence of blocks of different sizes through a chain
 // whose later predicates read the refilled survivor batch. Every block keeps
-// exactly the rows where all predicates hold, the survivors keep no data
-// once a block's chain returns, and Free returns everything, to the process
-// pool or to the statement's account.
+// exactly the rows where all predicates hold, the survivors come from the
+// scan's output allocation, so they are charged to the statement's account
+// when one is bound, and Free returns everything, to the process pool or to
+// the statement's account.
 func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 	intType := types.T_int32.ToType()
 	for _, accounted := range []bool{false, true} {
@@ -173,11 +174,10 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 				bat.SetRowCount(rows)
 				res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
 				require.NoError(t, err)
-				for pos, vec := range scan.ctr.selection.survivorVecs {
-					if vec != nil {
-						require.Zero(t, vec.Allocated(), "rows=%d: survivor %d keeps no data past the chain", rows, pos)
-					}
+				if survivors := scan.ctr.selection.survivorMP; survivors != nil {
+					require.Same(t, scan.gatherMP(proc), survivors, "rows=%d: survivors come from the output allocation", rows)
 				}
+				require.Zero(t, scan.ctr.selection.survivors.RowCount(), "rows=%d: the survivor batch is cleared past the chain", rows)
 				var got []int64
 				if res.All {
 					for i := 0; i < rows; i++ {
@@ -201,12 +201,12 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 }
 
 // The reader materializes a block's output through the scan's allocation
-// after the filter callback returns. A statement limit that admits the
-// chain's survivors and, separately, an output filling the rest of the
-// account admits both in turn: the survivors are not charged once the chain
-// returns. A first block every predicate keeps sizes the filter executors'
-// results, which the scan keeps across blocks, without gathering survivors;
-// the output fills what is left after it.
+// after the filter callback returns. The chain's survivors are charged to the
+// same account and kept for the next block only while that leaves the account
+// at least as many free bytes as they hold; otherwise they are given back, so
+// that an output filling what the chain found free is still admitted. A first
+// block every predicate keeps sizes the filter executors' results, which the
+// scan keeps across blocks, without gathering survivors.
 func TestSelectReaderFilterAdmitsOutputAfterTheChain(t *testing.T) {
 	intType := types.T_int32.ToType()
 	proc := testutil.NewProc(t)
@@ -248,16 +248,53 @@ func TestSelectReaderFilterAdmitsOutputAfterTheChain(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.All)
 	used := account.Snapshot().Used
+	survivorBytes := func() uint64 {
+		held := uint64(0)
+		for _, vec := range scan.ctr.selection.survivorVecs {
+			if vec != nil {
+				held += uint64(vec.Allocated())
+			}
+		}
+		return held
+	}
 
+	// With room to spare, the survivors are kept and charged, and leave the
+	// output at least as much room as they hold.
 	for block := 0; block < 3; block++ {
 		res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
 		require.NoError(t, err)
 		require.False(t, res.All)
 		require.NotZero(t, res.Count(rows))
-		output, err := allocation.Alloc(int(limit-used), true)
+		held := survivorBytes()
+		require.NotZero(t, held, "block %d: the survivors are kept for the next block", block)
+		snapshot := account.Snapshot()
+		require.GreaterOrEqual(t, snapshot.Used, used+held, "block %d: the survivors are charged", block)
+		require.GreaterOrEqual(t, snapshot.Limit-snapshot.Used, held, "block %d", block)
+		output, err := allocation.Alloc(int(snapshot.Limit-snapshot.Used), true)
 		require.NoError(t, err, "block %d: the output is admitted after the chain", block)
 		allocation.Free(output)
 	}
+	held := survivorBytes()
+	scan.ctr.selection.releaseSurvivorData()
+	require.Equal(t, used, account.Snapshot().Used, "released survivors leave the account")
+
+	// With less room than twice what the survivors take, keeping them would
+	// leave the output less than they hold: they are given back when the
+	// chain returns, and the output gets everything the chain found free.
+	filler, err := allocation.Alloc(int(limit-used-held*3/2), true)
+	require.NoError(t, err)
+	before := account.Snapshot().Used
+	for block := 0; block < 3; block++ {
+		res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+		require.NoError(t, err)
+		require.False(t, res.All)
+		require.Zero(t, survivorBytes(), "block %d: a tight budget does not keep the survivors", block)
+		require.Equal(t, before, account.Snapshot().Used, "block %d", block)
+		output, err := allocation.Alloc(int(limit-before), true)
+		require.NoError(t, err, "block %d: the output is admitted after the chain", block)
+		allocation.Free(output)
+	}
+	allocation.Free(filler)
 
 	bat.Clean(allocation)
 	kept.Clean(allocation)
