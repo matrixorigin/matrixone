@@ -6691,21 +6691,84 @@ func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
 	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
 	defer mysqlparser.PutScanner(scanner)
+	// Each parenthesis frame distinguishes a literal-only operand from a
+	// compound expression. AS and comma introduce a cast target only in
+	// their owning CAST/CONVERT frame, not in ordinary projections.
+	const (
+		empty = iota
+		radix
+		other
+	)
+	type frame struct {
+		kind    int
+		content int
+	}
+	var stack []frame
+	note := func(content int) {
+		if len(stack) == 0 {
+			return
+		}
+		f := &stack[len(stack)-1]
+		if f.content == empty {
+			f.content = content
+		} else {
+			f.content = other
+		}
+	}
 	previousToken := 0
 	operand, target := false, false
 	for {
+		last := previousToken
 		token, _ := scanSQLToken(scanner, &previousToken)
 		switch token {
 		case 0:
-			return false
+			return len(stack) != 0
 		case mysqlparser.LEX_ERROR:
 			return true
 		}
 		if target && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
 			return true
 		}
-		target = operand && (token == mysqlparser.AS || token == ',' || token == mysqlparser.TYPECAST)
-		operand = token == mysqlparser.HEXNUM || token == mysqlparser.BIT_LITERAL || (operand && token == ')')
+		target = false
+		switch token {
+		case '(':
+			stack = append(stack, frame{kind: last})
+			operand = false
+		case ')':
+			if len(stack) == 0 {
+				return true // unknown syntax
+			}
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			operand = f.content == radix && f.kind != mysqlparser.CAST && f.kind != mysqlparser.CONVERT && f.kind != mysqlparser.ID
+			if operand {
+				note(radix)
+			} else {
+				note(other)
+			}
+		case mysqlparser.HEXNUM, mysqlparser.BIT_LITERAL:
+			operand = last != mysqlparser.UNDERSCORE_BINARY
+			if operand {
+				note(radix)
+			} else {
+				note(other)
+			}
+		case mysqlparser.AS, ',':
+			if len(stack) > 0 {
+				f := stack[len(stack)-1]
+				target = f.content == radix && ((token == mysqlparser.AS && f.kind == mysqlparser.CAST) ||
+					(token == ',' && f.kind == mysqlparser.CONVERT))
+			}
+			note(other)
+			operand = false
+		case mysqlparser.TYPECAST:
+			target = operand
+			note(other)
+			operand = false
+		default:
+			note(other)
+			operand = false
+		}
 	}
 }
 

@@ -294,3 +294,50 @@ func TestIcebergMergeGuardedPayloadStampPlannerOwned(t *testing.T) {
 	require.Equal(t, 1, stampedDependentCount(usingValue),
 		"the clause VALUE payload receives exactly the one plan-owned stamp")
 }
+
+func TestIcebergMergeStatementSharedCTEWireOwnership(t *testing.T) {
+	const sql = "with flags as (select rand() as v) merge into gold_orders t using dim_orders s on t.id=s.id " +
+		"when matched and exists(select 1 from flags where v<0.5) then update set d=s.d"
+	q, err := buildStampProbe(t, sql)
+	require.NoError(t, err)
+	require.NoError(t, q.ValidateCorrelation())
+	var shared []int32
+	for step := range q.Steps {
+		if q.IsStatementSharedCTEStep(int32(step)) {
+			shared = append(shared, int32(step))
+		}
+	}
+	require.Len(t, shared, 1)
+	step := shared[0]
+	copy := plan2.DeepCopyPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: q}}).GetQuery()
+	require.True(t, copy.IsStatementSharedCTEStep(step))
+	wire, err := proto.Marshal(copy)
+	require.NoError(t, err)
+	decoded := new(plan.Query)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.True(t, decoded.IsStatementSharedCTEStep(step))
+	require.NoError(t, decoded.ValidateCorrelation())
+	guarded := 0
+	for _, node := range decoded.Nodes {
+		for _, ex := range node.ProjectList {
+			_ = plan.VisitExprTree(ex, func(e *plan.Expr) error {
+				if call := e.GetDependent(); call != nil && call.GuardedMergeWhen {
+					require.Equal(t, plan.SubqueryRef_EXISTS, call.Reducer)
+					require.False(t, call.GuardedMergePayload)
+					guarded++
+				}
+				return nil
+			})
+		}
+	}
+	require.Equal(t, 1, guarded)
+	// Without the explicit ownership marker, the existing cross-region
+	// source guard must reject the descriptor rather than duplicate state.
+	decoded.Nodes[decoded.Steps[step]].StatementSharedCte = false
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "cross-region source")
+	decoded.Nodes[decoded.Steps[step]].StatementSharedCte = true
+	// A shared producer cannot depend on an invocation or itself.
+	sink := decoded.Nodes[decoded.Steps[step]]
+	sink.SourceStep = append(sink.SourceStep, step)
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "shared CTE source closure")
+}

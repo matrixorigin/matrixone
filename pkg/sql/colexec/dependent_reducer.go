@@ -300,6 +300,28 @@ func (r *DependentReducer) DetachTuple() uint64 {
 	return cost
 }
 
+// ExistenceResultCost returns the fixed control charge for a finalized
+// capture-free Boolean reducer result. Like the scalar tuple, it can move to
+// an execution owner only after that owner reserves its capacity.
+func (r *DependentReducer) ExistenceResultCost() uint64 {
+	if r == nil || r.closed || !r.finished || r.result == nil || r.comparison != nil ||
+		(r.kind != plan.SubqueryRef_EXISTS && r.kind != plan.SubqueryRef_NOT_EXISTS) {
+		return 0
+	}
+	return uint64(unsafe.Sizeof(batch.Batch{})) + uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil)))
+}
+
+func (r *DependentReducer) DetachExistenceResult() uint64 {
+	cost := r.ExistenceResultCost()
+	if cost == 0 {
+		return 0
+	}
+	r.budget.ReleaseAllocationCapacity(cost)
+	r.charged -= cost
+	r.result = nil
+	return cost
+}
+
 func (r *DependentReducer) Close() {
 	if r == nil || r.closed {
 		return

@@ -85,11 +85,10 @@ type Template struct {
 	mainRoots   []int32
 	query       *plan.Query
 	regions     []regionTemplate
-	// scalarShareEligible is IMMUTABLE per-occurrence metadata built once at
-	// Compile: only a guarded MERGE clause-payload call (StageId mark) whose
-	// capture-free SCALAR program subtree passes the conservative audit -
-	// no nested dependent calls, no volatile/real-time overloads, same-type
-	// casts only - may be memoized per Execution.
+	// scalarShareEligible is immutable per-occurrence metadata built at
+	// Compile. A planner-stamped, capture-free scalar payload or Boolean
+	// WHEN call must pass its own conservative audit before the final
+	// result may be memoized within one Execution.
 	scalarShareEligible map[uint32]bool
 }
 
@@ -124,8 +123,9 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 					} else {
 						uses[call.ProgramId] |= 2
 					}
-					if captureFreeScalarCall(call) && guardedOccurrences[call.OccurrenceId] &&
-						auditShareEligibleProgram(query, call.ProgramId) {
+					if guardedOccurrences[call.OccurrenceId] &&
+						((captureFreeScalarCall(call) && call.GuardedMergePayload && auditShareEligibleProgram(query, call.ProgramId)) ||
+							(captureFreeExistsCall(call) && call.GuardedMergeWhen && auditShareEligibleProgram(query, call.ProgramId, true))) {
 						scalarShareEligible[call.OccurrenceId] = true
 					}
 				}
@@ -145,6 +145,7 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 		}
 	}
 	t.mainRoots = append(t.mainRoots, query.Steps[query.MainOutputStep()])
+	sharedReaders := make(map[int32]int)
 	for i := range t.regions {
 		r := &t.regions[i]
 		if i == 0 {
@@ -162,6 +163,11 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 		pending := []int32{r.root}
 		if i == 0 {
 			pending = append(pending, t.mainRoots...)
+			for step, root := range query.Steps {
+				if query.IsStatementSharedCTEStep(int32(step)) {
+					pending = append(pending, root)
+				}
+			}
 		}
 		virtualID := int32(-1)
 		for len(pending) > 0 {
@@ -220,8 +226,13 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 				}
 			case plan.Node_SINK_SCAN, plan.Node_RECURSIVE_SCAN:
 				for _, step := range n.SourceStep {
-					nt.readerIDs = append(nt.readerIDs, r.sourceReaders[step])
-					r.sourceReaders[step]++
+					if query.IsStatementSharedCTEStep(step) {
+						nt.readerIDs = append(nt.readerIDs, sharedReaders[step])
+						sharedReaders[step]++
+					} else {
+						nt.readerIDs = append(nt.readerIDs, r.sourceReaders[step])
+						r.sourceReaders[step]++
+					}
 				}
 			case plan.Node_RECURSIVE_CTE:
 			case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_ASSERT, plan.Node_SINK:
@@ -307,9 +318,15 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 			r.nodes = append(r.nodes, nt)
 			pending = append(pending, n.Children...)
 			for _, step := range n.SourceStep {
+				if i != 0 && query.IsStatementSharedCTEStep(step) {
+					continue
+				}
 				pending = append(pending, query.Steps[step])
 			}
 		}
+	}
+	for step, readers := range sharedReaders {
+		t.regions[0].sourceReaders[step] = readers
 	}
 	return t, nil
 }
@@ -350,12 +367,12 @@ type Execution struct {
 	analysisOwner process.Analyzer
 
 	// scalarShares memoizes the finalized result of an eligible capture-free
-	// scalar occurrence's FIRST winning row so later winning rows of the SAME
+	// guarded scalar or Boolean occurrence's FIRST demanded row so later winning rows of the SAME
 	// occurrence inside THIS Execution reuse it instead of opening and
 	// re-evaluating the inner relation. The owner is this per-statement
 	// Execution - never the reusable Template - so no value crosses a
 	// statement, snapshot or execution boundary. Eligibility requires the
-	// precise guarded-MERGE-payload StageId mark, the plan's own capture-free
+	// precise guarded-MERGE membership stamp, the plan's own capture-free
 	// provenance and the template's immutable per-occurrence audit; a fresh
 	// Execution starts empty and close releases every donated batch and its
 	// carried budget exactly once.
@@ -367,7 +384,7 @@ type Execution struct {
 	scalarShareBudget  *process.ExecutionResourceGeneration
 }
 
-// sharedScalarInvocation serves a memoized capture-free scalar result without
+// sharedScalarInvocation serves a memoized capture-free guarded result without
 // opening the inner relation: stepping is immediately done, the result is the
 // Execution-owned batch, and Close is a no-op because the cache's lifetime is
 // the Execution's own close.
@@ -459,7 +476,7 @@ func (e *Execution) close(cause error) error {
 	}
 	err := e.main.close(cause)
 	e.main = nil
-	// Release every memoized capture-free scalar batch exactly once through
+	// Release every memoized capture-free guarded batch exactly once through
 	// the allocation its reducer charged: the FIRST winning row donated its
 	// finalized reducer tuple here (see shareScalarResult), and later winning
 	// rows merely read the cached pointer.
@@ -496,13 +513,21 @@ func (e *Execution) shareScalarResult(occurrence uint32, inv *invocation) {
 		return
 	}
 	cost := inv.reducer.TupleCost()
+	existence := inv.reducer.ExistenceResultCost()
+	if existence != 0 {
+		cost = existence
+	}
 	if cost == 0 {
 		return
 	}
 	if err := budget.AcquireAllocationCapacity(cost); err != nil {
 		return
 	}
-	inv.reducer.DetachTuple()
+	if existence != 0 {
+		inv.reducer.DetachExistenceResult()
+	} else {
+		inv.reducer.DetachTuple()
+	}
 	e.scalarShareCharged += cost
 	e.scalarShareBudget = budget
 	// The donation keeps inv.result itself unchanged: the FIRST winning row
@@ -526,25 +551,27 @@ func captureFreeScalarCall(call *plan.DependentExpr) bool {
 		len(call.Lhs) == 0
 }
 
-// sharedScalarCallReady is the FULL gate: the precise guarded-MERGE-payload
-// membership mark (StageId, set at the planner's flatten admission seam) AND
-// the plan-level capture-free provenance AND this template's immutable
-// per-occurrence audit result. Everything else - correlated, comparison,
-// multi-row, WHEN/USING scopes, volatile or warning-capable or unknown
-// nested-program subtrees - keeps its original per-row evaluation.
+func captureFreeExistsCall(call *plan.DependentExpr) bool {
+	return (call.Reducer == plan.SubqueryRef_EXISTS || call.Reducer == plan.SubqueryRef_NOT_EXISTS) &&
+		call.Comparison == nil && len(call.Inputs) == 0 && len(call.Lhs) == 0
+}
+
+// sharedScalarCallReady requires the planner-owned guarded-MERGE stamp,
+// capture-free provenance and the immutable per-occurrence audit. Correlated,
+// comparison-driven, volatile, warning-capable and unknown programs keep
+// their original per-row evaluation.
 func sharedScalarCallReady(t *Template, call *plan.DependentExpr) bool {
-	return captureFreeScalarCall(call) &&
+	return (captureFreeScalarCall(call) || captureFreeExistsCall(call)) &&
 		t.scalarShareEligible[call.OccurrenceId]
 }
 
-// guardedPayloadOccurrences walks the FINAL plan graph for the specialized
-// MERGE clause-payload guards: the rewrite wraps every guarded payload slot as
+// icebergMergeGuardedPayloadOccurrences walks the FINAL plan graph for the
+// specialized MERGE winner/payload guards: the rewrite wraps every guarded payload slot as
 // if(= (winnerRef, lit(ordinal)), <payload expr>, same-typed NULL literal).
 // This wrapper is plan-owned final-graph data - it survives deep copy and the
 // correlation stage directory remap because it depends on no StageId index -
-// and it is produced only for guarded MERGE clause payloads: WHEN slots,
-// derived USING subqueries and ordinary SQL never appear inside such a guard,
-// even when their calls' shapes look capture-free.
+// and it is produced only by the MERGE winner/payload rewrite. Derived
+// USING subqueries and ordinary SQL are not stamped.
 func icebergMergeGuardedPayloadOccurrences(query *plan.Query) map[uint32]bool {
 	occurrences := make(map[uint32]bool)
 	if query.StmtType != plan.Query_MERGE || query.Correlation == nil || len(query.Steps) == 0 {
@@ -554,19 +581,14 @@ func icebergMergeGuardedPayloadOccurrences(query *plan.Query) map[uint32]bool {
 	if writer == nil || writer.ExtraOptions != icebergapi.DMLMergePlanExtraOptions {
 		return occurrences
 	}
-	// The planner-authored membership: the specialized Iceberg MERGE rewrite
-	// (rowSelectIcebergMergeClauseValues) stamps GuardedMergePayload on
-	// exactly the capture-free SCALAR calls its winner guards coordinate.
-	// The correlation finalization only reassigns OccurrenceId/StageId, so
-	// the stamp rides each call through copy/remap/serialization; the
-	// statement/writer validation above is belt-and-braces for the owning
-	// writer. Ordinary CASE/IF lookalikes, MERGE WHEN conditions, derived
-	// USING subqueries and every unstamped or older-plan call simply keep
-	// per-row semantics.
+	// The MERGE rewrite stamps capture-free scalar payloads and Boolean
+	// WHEN calls separately. Finalization only reassigns OccurrenceId/
+	// StageId; both stamps survive copy/remap/serialization. Unstamped old
+	// plans and ordinary CASE/IF or USING lookalikes stay per-row.
 	for _, n := range query.Nodes {
 		for _, e := range n.ProjectList {
 			_ = plan.VisitExprTree(e, func(e *plan.Expr) error {
-				if call := e.GetDependent(); call != nil && call.GuardedMergePayload {
+				if call := e.GetDependent(); call != nil && (call.GuardedMergePayload || call.GuardedMergeWhen) {
 					occurrences[call.OccurrenceId] = true
 				}
 				return nil
@@ -591,7 +613,8 @@ func isStoredDecimalType(id int32) bool {
 	return id == int32(types.T_decimal64) || id == int32(types.T_decimal128)
 }
 
-func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
+func auditShareEligibleProgram(query *plan.Query, programID uint32, existence ...bool) bool {
+	exists := len(existence) > 0 && existence[0]
 	if programID == 0 || int(programID) > len(query.Correlation.Programs) {
 		return false
 	}
@@ -605,6 +628,38 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
 		return a != nil && b != nil && a.Id == b.Id &&
 			a.Width == b.Width && a.Scale == b.Scale &&
 			a.NumericAttributes == b.NumericAttributes
+	}
+	isInteger := func(typ plan.Type) bool {
+		switch types.T(typ.Id) {
+		case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
+			return true
+		}
+		return false
+	}
+	positiveLiteral := func(e *plan.Expr) bool {
+		if e == nil || e.GetLit() == nil || e.GetLit().Isnull || e.GetLit().Src != nil {
+			return false
+		}
+		switch lit := e.GetLit().Value.(type) {
+		case *plan.Literal_I8Val:
+			return lit.I8Val > 0
+		case *plan.Literal_I16Val:
+			return lit.I16Val > 0
+		case *plan.Literal_I32Val:
+			return lit.I32Val > 0
+		case *plan.Literal_I64Val:
+			return lit.I64Val > 0
+		case *plan.Literal_U8Val:
+			return lit.U8Val > 0
+		case *plan.Literal_U16Val:
+			return lit.U16Val > 0
+		case *plan.Literal_U32Val:
+			return lit.U32Val > 0
+		case *plan.Literal_U64Val:
+			return lit.U64Val > 0
+		}
+		return false
 	}
 	// The POSITIVE typed class covering every per-invocation evaluation the
 	// region performs. Admitted operations are deterministic, warning-free
@@ -645,7 +700,8 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
 		}
 		fn := e.GetF()
 		if fn == nil || fn.Func == nil {
-			return e.GetCol() != nil || e.GetLit() != nil
+			lit := e.GetLit()
+			return e.GetCol() != nil || (lit != nil && (!exists || lit.Src == nil))
 		}
 		if _, ok := function.GetFunctionByIdWithoutError(fn.Func.Obj); !ok {
 			return false
@@ -671,11 +727,32 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
 				return false
 			}
 			for _, a := range fn.Args {
-				if a == nil || (a.GetCol() == nil && a.GetLit() == nil) {
+				if a == nil {
+					return false
+				}
+				if exists && isInteger(a.Typ) {
+					if !auditExpr(a) {
+						return false
+					}
+					continue
+				}
+				if a.GetCol() == nil && (a.GetLit() == nil || (exists && a.GetLit().Src != nil)) {
 					return false
 				}
 			}
 			return tsame(&fn.Args[0].Typ, &fn.Args[1].Typ)
+		case function.MOD:
+			// Integer remainder with a positive, literal divisor cannot
+			// emit divide-by-zero warnings or overflow. Other overloads,
+			// dynamic/zero divisors, and noninteger conversions stay lazy
+			// per row rather than changing their diagnostics.
+			if !exists || len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+				return false
+			}
+			return isInteger(e.Typ) && isInteger(fn.Args[0].Typ) &&
+				types.T(fn.Args[0].Typ.Id) == types.T(fn.Args[1].Typ.Id) &&
+				types.T(fn.Args[0].Typ.Id) == types.T(e.Typ.Id) &&
+				positiveLiteral(fn.Args[1]) && auditExpr(fn.Args[0])
 		case function.AND, function.OR, function.NOT:
 			// The boolean combinators of the same machinery; every operand
 			// must itself be an admitted member.
@@ -694,6 +771,16 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
 			}
 			return isStoredDecimalType(e.Typ.Id) && auditExpr(fn.Args[0])
 		case function.CAST:
+			// The integer MOD predicate can receive a planner-inserted
+			// widening cast (INT -> BIGINT). Only exact same-sign integer
+			// widening without a restricted target domain is total.
+			if exists && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1] != nil &&
+				isInteger(e.Typ) && isInteger(fn.Args[0].Typ) && e.Typ.NumericAttributes == 0 &&
+				fn.Args[1].GetT() != nil && tsame(&fn.Args[1].Typ, &e.Typ) {
+				src, dst := types.T(fn.Args[0].Typ.Id), types.T(e.Typ.Id)
+				return src.IsSignedInt() == dst.IsSignedInt() && src.FixedLength() <= dst.FixedLength() &&
+					auditExpr(fn.Args[0])
+			}
 			// The plan's CAST carries its typed TargetType descriptor as
 			// further arguments; ONLY the value argument participates in the
 			// value audit and ONLY the descriptor markers parse as channel
@@ -744,6 +831,8 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32) bool {
 		switch n.NodeType {
 		case plan.Node_PROJECT, plan.Node_TABLE_SCAN, plan.Node_AGG:
 			return true
+		case plan.Node_FILTER, plan.Node_VALUE_SCAN:
+			return exists
 		}
 		return false
 	}
@@ -853,7 +942,7 @@ type invocation struct {
 	done    bool
 	result  *batch.Batch
 	// shareExecution/shareOccurrence are set only for the eligible
-	// capture-free scalar class so the FIRST winning row donates its
+	// capture-free guarded class so the FIRST demanded row donates its
 	// finalized result; they are nil for every ineligible invocation.
 	shareExecution  *Execution
 	shareOccurrence uint32

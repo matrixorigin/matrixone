@@ -659,7 +659,11 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				return 0, nil, err
 			}
 		}
-		bound, err := builder.bindDependentSubquery(subquery)
+		var statementOwner *BindContext
+		if mergeClause {
+			statementOwner = ctx.queryBlockOwner
+		}
+		bound, err := builder.bindDependentSubquery(subquery, statementOwner)
 		if err == nil && rootZeroDependent {
 			if bound.GetDependent() == nil {
 				return 0, nil, moerr.NewInternalError(builder.GetContext(), "missing root-zero dependent program")

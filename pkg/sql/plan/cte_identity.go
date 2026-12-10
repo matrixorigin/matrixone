@@ -246,7 +246,7 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 // A dependent invocation owns its own sources. It cannot capture a statement's
 // unstable materialized value or carry that value through fresh recursive rounds.
 // Validate before dependent binding substitutes any correlated expression.
-func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
+func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *BindContext) error {
 	if len(builder.semanticCTESinks) == 0 {
 		return nil
 	}
@@ -274,6 +274,16 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32) error {
 				}
 			}
 			if !local {
+				// A guarded MERGE clause may read a nonrecursive CTE owned
+				// by the statement itself. Keep its once-run producer in
+				// region zero; dependent calls read independent cursors on
+				// that producer instead of rebinding or re-evaluating it.
+				if statementOwner != nil && round == nil && !bound.output.isCorrelated &&
+					ref.declarationCtx != nil && ref.declarationCtx.queryBlockOwner == statementOwner &&
+					builder.qry.StatementSharedCTEClosure(id) {
+					node.StatementSharedCte = true
+					return nil
+				}
 				return moerr.NewNYI(builder.GetContext(), "shared CTE capture across dependent invocations")
 			}
 			if round != nil {

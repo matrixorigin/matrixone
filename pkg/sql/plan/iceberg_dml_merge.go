@@ -1088,6 +1088,16 @@ func rowSelectIcebergMergeClauseValues(ctx CompilerContext, query *planpb.Query,
 		}
 		wExpr = branch
 	}
+	// The winner, not an arbitrary IF shape, owns the demand for these
+	// WHEN subqueries. Keep their membership distinct from payload scalars.
+	_ = planpb.VisitExprTree(wExpr, func(e *planpb.Expr) error {
+		if call := e.GetDependent(); call != nil &&
+			(call.Reducer == planpb.SubqueryRef_EXISTS || call.Reducer == planpb.SubqueryRef_NOT_EXISTS) &&
+			call.Comparison == nil && len(call.Inputs) == 0 && len(call.Lhs) == 0 {
+			call.GuardedMergeWhen = true
+		}
+		return nil
+	})
 	// The distinct winner producer: a PROJECT step between the join and the
 	// merge select, passing the entire join row through positionally and
 	// publishing W as one appended slot, so every upper reference keeps its
