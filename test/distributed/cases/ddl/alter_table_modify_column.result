@@ -705,9 +705,9 @@ null  ¦  ahu323ew32  𝄀
 23789178942u1uj3ridjfh2d28u49u4ueji32jf2f32ef32894rjk32nv432f432f  ¦  367283r343  𝄀
 32jhbfchjecmwd%^&^(*&)UJHFRE%^T&YUHIJKNM  ¦  null
 alter table char04 modify col1 varchar(100) not null;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 alter table char04 modify col2 char(10) not null;
-constraint violation: Column 'col2' cannot be null
+Column 'col2' cannot be null
 show create table char04;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 char04  ¦  CREATE TABLE `char04` (
@@ -1260,7 +1260,7 @@ create table null01(col1 int default null, col2 binary(10));
 insert into null01 values (1, '32143');
 insert into null01 values (null, '3e');
 alter table null01 modify col1 int not null;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 show create table null01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 null01  ¦  CREATE TABLE `null01` (
@@ -1288,7 +1288,7 @@ null02  ¦  CREATE TABLE `null02` (
   `col2` varbinary(100) DEFAULT NULL
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into null02 values (null, '1');
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 insert into null02 values (342, 'aesd');
 select * from null02;
 ➤ col1[4,32,0]  ¦  col2[12,300,0]  𝄀

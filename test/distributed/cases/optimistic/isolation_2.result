@@ -87,7 +87,7 @@ a    b    c
 2    aaaa    2020-09-08 00:00:00
 start transaction ;
 insert into dis_table_02 values (5,null,'1345-09-23');
-constraint violation: Column 'b' cannot be null
+Column 'b' cannot be null
 select * from dis_table_02;
 a    b    c
 1    aaaa    2020-09-08 00:00:00
@@ -244,7 +244,7 @@ vvv    2000-09-08 00:00:00
 aaaa    2222-07-12 00:00:00
 ccc    null
 prepare stmt2 from "update dis_table_02 set a=null";
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 execute stmt2;
 invalid state prepared statement 'stmt2' does not exist
 commit;
@@ -453,7 +453,7 @@ a    b
 start transaction ;
 use isolation_2;
 update dis_table_04 set b=(select 'ccccool' from dis_table_01 limit 1)  where a=879;
-constraint violation: Column 'b' cannot be null
+Column 'b' cannot be null
 select * from dis_table_04 ;
 a    b    c
 6666    kkkk    2010-11-25 00:00:00

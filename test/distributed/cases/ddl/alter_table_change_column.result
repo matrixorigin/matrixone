@@ -1017,9 +1017,9 @@ null    ahu323ew32
 23789178942u1uj3ridjfh2d28u49u4ueji32jf2f32ef32894rjk32nv432f432f    367283r343
 32jhbfchjecmwd%^&^(*&)UJHFRE%^T&YUHIJKNM    null
 alter table char04 change col1 col1New varchar(100) not null;
-constraint violation: Column 'col1New' cannot be null
+Column 'col1New' cannot be null
 alter table char04 change col2 col2New char(10) not null;
-constraint violation: Column 'col2New' cannot be null
+Column 'col2New' cannot be null
 show create table char04;
 Table    Create Table
 char04    CREATE TABLE `char04` (\n  `col1` varchar(200) DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -1546,7 +1546,7 @@ create table null01(col1 int default null, col2 binary(10));
 insert into null01 values (1, '32143');
 insert into null01 values (null, '3e');
 alter table null01 change col1 col1hwjefewv int not null;
-constraint violation: Column 'col1hwjefewv' cannot be null
+Column 'col1hwjefewv' cannot be null
 show create table null01;
 Table    Create Table
 null01    CREATE TABLE `null01` (\n  `col1` int DEFAULT NULL,\n  `col2` binary(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -1568,7 +1568,7 @@ show create table null02;
 Table    Create Table
 null02    CREATE TABLE `null02` (\n  `col1New` int NOT NULL,\n  `col2` varbinary(100) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into null02 values (null, '1');
-constraint violation: Column 'col1New' cannot be null
+Column 'col1New' cannot be null
 insert into null02 values (342, 'aesd');
 select * from null02;
 col1new    col2
@@ -1754,7 +1754,7 @@ show create table cast04;
 Table    Create Table
 cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table cast04 change col3 col3njwkeyhuijre double, change col4 ewh3ui2ou3i2f4 float not null;
-constraint violation: Column 'ewh3ui2ou3i2f4' cannot be null
+Column 'ewh3ui2ou3i2f4' cannot be null
 show create table cast04;
 Table    Create Table
 cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin

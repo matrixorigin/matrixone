@@ -235,7 +235,7 @@ col7 int unsigned,
 col8 bigint unsigned
 );
 load data infile{'filepath'='$resources/load_data/integer_numbers_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t8;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 drop table jsonline_t8;
 create table jsonline_t8(
 col1 tinyint default 10,
@@ -260,7 +260,7 @@ col7 int unsigned,
 col8 bigint unsigned
 );
 load data infile{'filepath'='$resources/load_data/integer_numbers_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t8;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 drop table jsonline_t8;
 create table jsonline_gzip(col1 char(225),col2 varchar(225),col3 text,col4 varchar(225));
 load data infile{'filepath'='$resources/load_data/char_varchar_1_array.json.gz','format'='jsonline','compression'='gzip','jsondata'='array'}into table jsonline_gzip;

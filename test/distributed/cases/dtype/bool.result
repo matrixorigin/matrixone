@@ -216,7 +216,7 @@ select * from bool_metadata order by id;
 2  ¦  0  ¦  1  ¦  0  𝄀
 3  ¦  null  ¦  1  ¦  0
 insert into bool_metadata(id,enabled) values (4,null);
-constraint violation: Column 'enabled' cannot be null
+Column 'enabled' cannot be null
 select count(*) from bool_metadata;
 ➤ count(*)[-5,64,0]  𝄀
 3

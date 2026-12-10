@@ -124,7 +124,7 @@ insert into time_03(t1,t2,t3) values (30,"24:59:09.932823","oooppppp");
 Duplicate entry ('\(\d{2}\,\d{2}\:\d{2}:\d{2}\)'|'\w{20}') for key '(.*)'
 insert into time_03(t1,t2,t3) values (31,"24:59:09.932823","postttttt");
 insert into time_03(t1,t2,t3) values (32,NULL,"vinda");
-constraint violation: Column 't2' cannot be null
+Column 't2' cannot be null
 insert into time_03(t1,t2,t3) values (40,"37","gloooooooge");
 select distinct t2 from time_03;
 ➤ t2[92,64,0]  𝄀
