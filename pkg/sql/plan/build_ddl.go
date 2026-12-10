@@ -1687,76 +1687,59 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 	return nil
 }
 
-// ReleasedChildOnlyCtasSource positions the merge-base CTAS source: a wrapper
-// owning no WITH selects the immediate parenthesized child only, so the
-// child's own clauses (LIMIT/ORDER BY/time window) are owned by that child
-// and are not duplicate-checked against the wrapper's (PREPARE p FROM
-// 'CREATE TABLE t AS (SELECT 7 AS a LIMIT 1) LIMIT 1' stays accepted). A
-// wrapper carrying an enclosing WITH keeps the complete source so the
-// declared CTE's lexical scope stays visible to the projection. Every
-// consumer that re-binds or re-renders the CTAS source - inference, the
-// follow-up INSERT and the frontend privilege re-plan - starts from this
-// same boundary. The wrapper is selected away only under the unavoidable
-// compatibility exception of releasedCtasWrapperOwnedIdempotentLiteralLimit:
-// a semantically redundant outer literal integer LIMIT count (one at least
-// the child's own count, the equal-count form included). Every other
-// wrapper - fresh ordering, pagination with offsets, time windows, locks,
-// export targets, parameterized or non-literal counts, or any authored
-// narrower count - keeps the complete source, so those authored clauses
-// stay effective in the executed INSERT copy, stay covered by the privilege
-// re-plan of the same effective source, and keep their ordinary duplicate-
-// owner validation rather than a rendered-text elision.
+// ReleasedChildOnlyCtasSource retains the released immediate-child CTAS
+// compatibility for a parenthesized source with two literal LIMIT counts.
+// With no offsets or other wrapper-owned clauses, their composition is the
+// smaller count. Preserve the child's own clauses and lexical scope, and
+// leave all other wrappers intact for ordinary clause-owner validation.
+// Inference, follow-up INSERT and privilege re-planning must all select
+// this boundary exactly once, on their own private source copies.
 func ReleasedChildOnlyCtasSource(stmt *tree.Select) *tree.Select {
 	if stmt == nil {
 		return nil
 	}
-	if sel, ok := stmt.Select.(*tree.ParenSelect); ok && sel.Select != nil && stmt.With == nil &&
-		releasedCtasWrapperOwnedIdempotentLiteralLimit(stmt, sel.Select) {
-		return sel.Select
+	if sel, ok := stmt.Select.(*tree.ParenSelect); ok && sel.Select != nil && stmt.With == nil {
+		if outerCount, innerCount, ok := releasedCtasWrapperOwnedLiteralLimits(stmt, sel.Select); ok {
+			if outerCount >= innerCount {
+				return sel.Select
+			}
+			// Keep the tighter count without mutating either authored owner.
+			composed := *sel.Select
+			limit := *stmt.Limit
+			composed.Limit = &limit
+			return &composed
+		}
 	}
 	return stmt
 }
 
-// releasedCtasWrapperOwnedIdempotentLiteralLimit guards the one unavoidable
-// compatibility exception: the wrapper and its immediate parenthesized child
-// each own a literal integer LIMIT count, with no offset authored on either
-// side and no other outer-owned clause, and the outer count is at least the
-// child's own count - the prior equal-count form included. `(X LIMIT n)
-// LIMIT m` with m >= n is then semantically redundant (the child already
-// caps the result at or below the outer count), so the shared selection may
-// select the child for inference, the follow-up INSERT and the privilege
-// re-plan without accepting a genuinely duplicate owner, silently choosing
-// between authored limits, or dropping an authored narrower count. Every
-// other form - offsets,
-// parameters, ordering, windows, locks, exports, narrower or non-literal
-// counts or any further wrapper-owned clause - keeps the complete wrapper
-// and its ordinary duplicate-owner validation.
-func releasedCtasWrapperOwnedIdempotentLiteralLimit(wrapper *tree.Select, child *tree.Select) bool {
+// releasedCtasWrapperOwnedLiteralLimits recognizes only the immediate pair
+// of offset-free literal integer caps with no other outer-owned clause.
+// Parameterized or nonliteral counts, offsets, and other wrapper clauses
+// retain the complete source and its ordinary clause-owner validation.
+func releasedCtasWrapperOwnedLiteralLimits(wrapper *tree.Select, child *tree.Select) (uint64, uint64, bool) {
 	if wrapper.IsPerform || wrapper.DeprecatedInto ||
 		wrapper.RewriteOption != nil || wrapper.RankOption != nil ||
 		wrapper.Ep != nil || len(wrapper.IntoVars) > 0 || wrapper.SelectLockInfo != nil ||
 		len(wrapper.OrderBy) > 0 || wrapper.TimeWindow != nil {
-		return false
-	}
-	if wrapper.Limit == nil || child.Limit == nil {
-		return false
+		return 0, 0, false
 	}
 	outerCount, ok := releasedCtasLiteralLimitCount(wrapper.Limit)
 	if !ok {
-		return false
+		return 0, 0, false
 	}
-	innerCount, innerOk := releasedCtasLiteralLimitCount(child.Limit)
-	if !innerOk {
-		return false
+	innerCount, ok := releasedCtasLiteralLimitCount(child.Limit)
+	if !ok {
+		return 0, 0, false
 	}
-	return outerCount >= innerCount
+	return outerCount, innerCount, true
 }
 
 // releasedCtasLiteralLimitCount extracts the authored count of a LIMIT
 // clause only when that count is a literal integer with no independently
 // authored offset: transparent grouping parens around the literal are the
 // one allowed wrapping, parameters and every other expression form are
-// rejected, and negative values never qualify as idempotent counts.
+// rejected, and negative values never qualify as composable counts.
 func releasedCtasLiteralLimitCount(clause *tree.Limit) (uint64, bool) {
 	if clause == nil || clause.Offset != nil {
 		return 0, false
@@ -3340,12 +3323,10 @@ func buildCreateTable(
 		// Binding qualifies and rewrites SELECT nodes in place. Keep the caller's
 		// source intact for admission retries and prepared execution, while using
 		// the same private source for inferred columns and the follow-up INSERT.
-		// The merge-base child-only boundary is selected exactly once here: a
-		// no-WITH wrapper positions its immediate parenthesized child on this
-		// private source, so inference and the follow-up INSERT render that
-		// child instead of re-binding both clause owners of the wrapper. The
-		// frontend privilege re-plan selects the same boundary on its own copy,
-		// and genAsSelectCols must not peel again.
+		// Select the CTAS compatibility boundary exactly once, composing
+		// eligible literal caps on the immediate child. Inference and the
+		// follow-up INSERT use the same effective source, as does the frontend
+		// privilege re-plan on its own copy. genAsSelectCols must not peel again.
 		private := *stmt
 		private.AsSource = ReleasedChildOnlyCtasSource(DeepCopySelect(stmt.AsSource))
 		stmt = &private

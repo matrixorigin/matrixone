@@ -124,6 +124,13 @@ func visitPageScalarFreeNames(
 								return false
 							}
 							child = v.Left
+						case *tree.TableName:
+							// A value-only FROM placeholder introduces no local
+							// columns or qualifier, even under an alias.
+							if isPlaceholderTableName(string(v.SchemaName), string(v.ObjectName)) {
+								return true
+							}
+							child = nil
 						default:
 							child = nil
 						}
@@ -140,6 +147,9 @@ func visitPageScalarFreeNames(
 						names = append(names, string(col))
 					}
 				case *tree.TableName:
+					if isPlaceholderTableName(string(tbl.SchemaName), string(tbl.ObjectName)) {
+						return true
+					}
 					qualifier = string(tbl.ObjectName)
 				default:
 					return false

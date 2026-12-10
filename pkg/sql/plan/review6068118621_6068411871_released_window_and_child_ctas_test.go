@@ -162,8 +162,8 @@ func TestReleasedChildOnlyCtasNestedSourceSelectsOneImmediateChild(t *testing.T)
 	// literal count - one at least as large as the child's own authored
 	// count, the prior equal-count form included - composes through the same
 	// shared child-only boundary, because the child's LIMIT already caps the
-	// result at or below the outer count. An authored narrower outer count
-	// stays on the genuine duplicate-owner rejection.
+	// result at or below the outer count. Review 6274212402 also requires
+	// accepting the narrower outer count while retaining its tighter cap.
 	redundantStmt, rerr := mysql.ParseOne(context.Background(),
 		"create table pg189.nested_redundant as (select 7 as a limit 1) limit 2", 1)
 	require.NoErrorf(t, rerr, "the redundant outer-count shape parses")
@@ -176,7 +176,33 @@ func TestReleasedChildOnlyCtasNestedSourceSelectsOneImmediateChild(t *testing.T)
 		"create table pg189.nested_narrow as (select 7 as a limit 5) limit 3", 1)
 	require.NoErrorf(t, nerr, "the narrower outer-count shape parses")
 	narrowCt := narrowStmt.(*tree.CreateTable)
-	_, _, _, narrowErr := genAsSelectCols(ctx, ctx.GetContext(), ReleasedChildOnlyCtasSource(narrowCt.AsSource), false, nil)
-	require.ErrorContainsf(t, narrowErr, "multiple LIMIT clauses not allowed",
-		"an authored narrower outer count keeps the genuine duplicate-owner rejection")
+	selected := ReleasedChildOnlyCtasSource(narrowCt.AsSource)
+	inner := narrowCt.AsSource.Select.(*tree.ParenSelect).Select
+	require.NotSame(t, inner, selected)
+	count, ok := releasedCtasLiteralLimitCount(selected.Limit)
+	require.True(t, ok)
+	require.Equal(t, uint64(3), count)
+	count, ok = releasedCtasLiteralLimitCount(inner.Limit)
+	require.True(t, ok)
+	require.Equal(t, uint64(5), count, "the original child is unchanged")
+	count, ok = releasedCtasLiteralLimitCount(narrowCt.AsSource.Limit)
+	require.True(t, ok)
+	require.Equal(t, uint64(3), count, "the original wrapper is unchanged")
+	for _, prepared := range []bool{false, true} {
+		cols, _, _, err := genAsSelectCols(ctx, ctx.GetContext(),
+			ReleasedChildOnlyCtasSource(DeepCopySelect(narrowCt.AsSource)), prepared, nil)
+		require.NoError(t, err)
+		require.Len(t, cols, 1)
+		require.True(t, colNameEqualFold(cols[0], "a"))
+	}
+	for _, sql := range []string{
+		"create table pg189.offset_outer as (select 7 as a limit 5) limit 3 offset 1",
+		"create table pg189.offset_inner as (select 7 as a limit 5 offset 1) limit 3",
+		"create table pg189.param_outer as (select 7 as a limit 5) limit ?",
+	} {
+		st, err := mysql.ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		source := st.(*tree.CreateTable).AsSource
+		require.Same(t, source, ReleasedChildOnlyCtasSource(source), sql)
+	}
 }

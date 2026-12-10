@@ -10489,9 +10489,9 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 
 	// Rebuild source-select plan and reuse normal table-scan privilege extraction,
 	// instead of manually parsing AST table references. The rebuilt plan uses
-	// the same merge-base child-only CTAS source boundary the plan build binds:
-	// a no-WITH wrapper's own clauses add no referenced object, and binding the
-	// full wrapper would duplicate-check the child's clauses against them.
+	// the same CTAS compatibility boundary as the plan build, including the
+	// composition of eligible literal caps on the immediate child. Other
+	// wrappers retain their authored clauses and referenced objects.
 	compilerContext := ses.GetTxnCompileCtx()
 	originalContext := compilerContext.GetContext()
 	planningContext := originalContext

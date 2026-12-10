@@ -1404,6 +1404,18 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 		t.Run("correlated_sort_scalar", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})
+		t.Run("correlated_scalar_without_from", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(select %s) limit 2) limit 1) select a from q"
+			// Exact review and explicit projection control. Only a remains
+			// visible, but the correlated b determines the selected row.
+			query(t, fmt.Sprintf(page, "x.a,x.b", "b"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "b"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "x.b"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "b from dual"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "b from dual d"), []string{"a"}, [][]int{{2}})
+			// A nested scalar with no FROM inherits the same outer binding.
+			query(t, fmt.Sprintf(page, "x.a", "(select b)"), []string{"a"}, [][]int{{2}})
+		})
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})

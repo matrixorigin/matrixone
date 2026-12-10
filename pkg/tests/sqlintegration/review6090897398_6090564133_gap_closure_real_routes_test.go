@@ -30,10 +30,9 @@ import (
 )
 
 // Reviews 6090897398 (inline 4721617684) and 6090564133 gap closure on the
-// real native routes: the semantically redundant outer literal count composes
-// through the actual PREPARE/EXECUTE route and persists the child's row; the
-// authored narrower count keeps its genuine duplicate-owner rejection with
-// no destination; the routed statement root - including the outer-
+// real native routes: outer literal counts compose through actual
+// PREPARE/EXECUTE and direct CTAS, including the tighter outer cap;
+// the routed statement root - including the outer-
 // parenthesized WITH equivalent - keeps its authored assignment; public
 // ordinary EXPLAIN composes the valid two-page WITH export into plan rows and
 // leaves the target absent while the executed same SQL performs it; and the
@@ -78,21 +77,44 @@ func TestReview6090GapClosureRealRoutesRoundtrip(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE redundant_p")
 		require.NoError(t, err)
 
-		// Authoritative narrower control at the same route: the genuine
-		// duplicate-owner rejection stays and no destination appears.
-		_, err = conn.ExecContext(ctx, "PREPARE narrow_p FROM 'CREATE TABLE ctas_narrow AS (SELECT 7 AS a LIMIT 5) LIMIT 3'")
-		require.ErrorContainsf(t, err, "multiple LIMIT",
-			"an authored narrower count keeps the duplicate-owner rejection at the prepared route")
-		nrows, nerr := conn.QueryContext(ctx, "SELECT count(*) FROM mo_catalog.mo_tables WHERE relname = 'ctas_narrow'")
-		require.NoError(t, nerr)
-		func() {
-			defer nrows.Close()
-			var ncnt int
-			require.True(t, nrows.Next())
-			require.NoError(t, nrows.Scan(&ncnt))
-			require.Zerof(t, ncnt, "the rejected prepare leaves no destination table")
-			require.NoError(t, nrows.Err())
-		}()
+		// The released PREPARE route accepted the outer-narrower literal
+		// shape. The selected source must preserve the effective cap for
+		// inference, authorization and the actual INSERT.
+		_, err = conn.ExecContext(ctx, "PREPARE narrow_p FROM 'CREATE TABLE ctas_page AS (SELECT 7 AS a LIMIT 2) LIMIT 1'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "EXECUTE narrow_p")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE narrow_p")
+		require.NoError(t, err)
+		var literal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select a from ctas_page").Scan(&literal))
+		require.Equal(t, 7, literal)
+		// A cardinality-discriminating witness ensures we did not merely
+		// restore admission by silently discarding the narrower count.
+		const narrowSQL = "CREATE TABLE %s AS (SELECT result AS a FROM generate_series(1,5) g ORDER BY a DESC LIMIT 5) LIMIT 3"
+		_, err = conn.ExecContext(ctx, "PREPARE narrow_rows FROM '"+fmt.Sprintf(narrowSQL, "ctas_narrow")+"'")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "EXECUTE narrow_rows")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "DEALLOCATE PREPARE narrow_rows")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, fmt.Sprintf(narrowSQL, "ctas_narrow_direct"))
+		require.NoError(t, err)
+		for _, table := range []string{"ctas_narrow", "ctas_narrow_direct"} {
+			func() {
+				rows, err := conn.QueryContext(ctx, "select a from "+table+" order by a")
+				require.NoError(t, err)
+				defer rows.Close()
+				var got []int
+				for rows.Next() {
+					var n int
+					require.NoError(t, rows.Scan(&n))
+					got = append(got, n)
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, []int{3, 4, 5}, got, table)
+			}()
+		}
 
 		// The routed statement root on the outer-parenthesized WITH
 		// equivalent: the authored assignment rides the outer group.
