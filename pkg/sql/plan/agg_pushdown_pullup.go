@@ -15,49 +15,259 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// some restrictions for agg pushdown to make it easier to acheive
-// will remove some restrictions in the future
-func shouldAggPushDown(agg, join, leftChild, rightChild *plan.Node, builder *QueryBuilder) bool {
-	if leftChild.NodeType != plan.Node_TABLE_SCAN || rightChild.NodeType != plan.Node_TABLE_SCAN {
+func sumPushdownInput(expr *plan.Expr) *plan.Expr {
+	if expr == nil {
+		return nil
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" ||
+		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.Args) != 1 || fn.Args[0] == nil {
+		return nil
+	}
+	return fn.Args[0]
+}
+
+// sumPushdownSafe admits only sums whose accumulator can contain every value
+// from one table scan, including groups discarded by the join. Do not use
+// declared DECIMAL precision as a bound: updates can store values outside it.
+func sumPushdownSafe(expr *plan.Expr) bool {
+	input := sumPushdownInput(expr)
+	if input == nil {
 		return false
+	}
+	arg := makeTypeByPlan2Type(input.Typ)
+	switch arg.Oid { // typeswitch:partial SUM pushdown only admits proven bounded exact inputs.
+	case types.T_int64:
+	case types.T_decimal64:
+		if arg.Width <= 0 || arg.Width > 18 {
+			return false
+		}
+	default:
+		return false
+	}
+	result := makeTypeByPlan2Type(expr.Typ)
+	return aggexec.SumReturnType([]types.Type{arg}).Eq(result) &&
+		aggexec.SumReturnType([]types.Type{result}).Eq(result)
+}
+
+// A signed 256-bit accumulator can hold the exact sum of a 128-bit input
+// over the product of two uint64-sized scans. Inputs already stored as 256-bit
+// values, approximate numbers and DISTINCT require different semantics.
+func sumPushdownExact(expr *plan.Expr) bool {
+	input := sumPushdownInput(expr)
+	if input == nil {
+		return false
+	}
+	arg := makeTypeByPlan2Type(input.Typ)
+	switch arg.Oid { // typeswitch:partial only physically bounded exact inputs are admitted.
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_year,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64, types.T_bit:
+	case types.T_decimal64:
+		if arg.Width <= 0 || arg.Width > 18 || arg.Scale < 0 || arg.Scale > arg.Width {
+			return false
+		}
+	case types.T_decimal128:
+		if arg.Width <= 0 || arg.Width > 38 || arg.Scale < 0 || arg.Scale > arg.Width {
+			return false
+		}
+	default:
+		return false
+	}
+	return aggexec.SumReturnType([]types.Type{arg}).Eq(makeTypeByPlan2Type(expr.Typ))
+}
+
+// Only ordinary, unpartitioned tables have the single-column PK domain proof
+// used below. Special relations and snapshots retain the conservative plan.
+func sumPushdownPrimaryKeyBits(scan *plan.Node) (int, bool) {
+	if scan == nil || scan.NodeType != plan.Node_TABLE_SCAN || scan.TableDef == nil || scan.ObjRef == nil {
+		return 0, false
+	}
+	table := scan.TableDef
+	if table.TableType != catalog.SystemOrdinaryRel || table.IsTemporary || table.IsDynamic ||
+		table.Partition != nil || table.FeatureFlag&(features.Partitioned|features.Partition) != 0 ||
+		scan.ObjRef.PubInfo != nil || scan.ObjRef.SubscriptionName != "" ||
+		scan.ScanSnapshot.GetTS() != nil || scan.ObjRef.Snapshot.GetTS() != nil ||
+		scan.ObjRef.Obj <= 0 || uint64(scan.ObjRef.Obj) != table.TblId ||
+		table.Pkey == nil || len(table.Pkey.Names) != 1 {
+		return 0, false
+	}
+	pos, ok := table.Name2ColIndex[table.Pkey.Names[0]]
+	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil ||
+		table.Cols[pos].Name != table.Pkey.Names[0] {
+		return 0, false
+	}
+	typ := types.T(table.Cols[pos].Typ.Id)
+	if !isSupportedIntegralType(typ) {
+		return 0, false
+	}
+	return integralBitSize(typ), true
+}
+
+func sumPushdownJoinColumns(join, left, right *plan.Node) (*plan.ColRef, *plan.ColRef) {
+	if len(join.OnList) != 1 || len(left.BindingTags) != 1 || len(right.BindingTags) != 1 ||
+		len(join.FilterList) != 0 || len(join.BlockFilterList) != 0 || len(join.ProjectList) != 0 ||
+		join.Limit != nil || join.Offset != nil || join.RankOption != nil || len(join.OrderBy) != 0 ||
+		right.TableDef == nil {
+		return nil, nil
+	}
+	cond := join.OnList[0].GetF()
+	if cond == nil || cond.Func == nil || cond.Func.ObjName != "=" || len(cond.Args) != 2 ||
+		cond.Args[0] == nil || cond.Args[1] == nil {
+		return nil, nil
+	}
+	a, b := cond.Args[0].Typ, cond.Args[1].Typ
+	// Grouping must not merge keys that the original join distinguishes.
+	// Reuse the raw equality contract, excluding special and collated domains
+	// whose comparison may carry semantics outside the physical vector type.
+	if types.T(a.Id) == types.T_enum || types.T(b.Id) == types.T_enum ||
+		isEnumOrSetPlanType(&a) || isEnumOrSetPlanType(&b) ||
+		(types.T(a.Id).IsMySQLString() && (a.EnumEncoding != 0 || b.EnumEncoding != 0)) ||
+		!keycodec.SupportsExactRawRuntimeFilterPair(makeTypeByPlan2Type(a), makeTypeByPlan2Type(b)) {
+		return nil, nil
+	}
+	leftCol, rightCol := getJoinCondCol(join.OnList[0], left.BindingTags[0], right.BindingTags[0])
+	if leftCol == nil || leftCol.Col == nil || rightCol == nil || rightCol.Col == nil {
+		return nil, nil
+	}
+	return leftCol.Col, rightCol.Col
+}
+
+// The narrow accumulator is safe for at most 2^64 joined rows. The other
+// key is unique, or both primary-key domains prove this bound.
+func sumPushdownJoinBounded(source, other *plan.Node, otherKey *plan.ColRef) bool {
+	otherBits, ok := sumPushdownPrimaryKeyBits(other)
+	if !ok {
+		return false
+	}
+	key := other.TableDef.Name2ColIndex[other.TableDef.Pkey.Names[0]]
+	if key == otherKey.ColPos {
+		return true
+	}
+	sourceBits, ok := sumPushdownPrimaryKeyBits(source)
+	return ok && sourceBits+otherBits <= 64
+}
+
+type sumPushdownMode uint8
+
+const (
+	sumPushdownNone sumPushdownMode = iota
+	sumPushdownBounded
+	sumPushdownWideGrouped
+)
+
+// Grouping is a cost choice, never part of the arithmetic safety proof.
+// The second result indicates whether statistics support a cost decision.
+func sumGroupingWorthwhile(builder *QueryBuilder, source, other *plan.Node, sourceKey, otherKey *plan.ColRef) (bool, bool) {
+	if source.Stats == nil || other.Stats == nil || IsDefaultStats(source.Stats) || IsDefaultStats(other.Stats) {
+		return false, false
+	}
+	sourceRows, otherRows := source.Stats.Outcnt, other.Stats.Outcnt
+	sourceNDV, otherNDV := builder.getColNdv(sourceKey), builder.getColNdv(otherKey)
+	if !finitePositive(sourceRows) || !finitePositive(otherRows) ||
+		!finitePositive(sourceNDV) || !finitePositive(otherNDV) {
+		return false, false
+	}
+	if sourceNDV > sourceRows {
+		sourceNDV = sourceRows
+	}
+	// A range estimate is advisory: stale statistics can only change the
+	// selected cost, not the result or the safety of either plan.
+	sourceStats, otherStats := builder.getStatsInfoByCol(sourceKey), builder.getStatsInfoByCol(otherKey)
+	otherTotal := otherRows
+	if sourceStats != nil && otherStats != nil && sourceStats.GetStats() != nil && otherStats.GetStats() != nil {
+		a, b := sourceStats.GetStats(), otherStats.GetStats()
+		if finitePositive(b.TableCnt) && b.TableCnt > otherTotal {
+			otherTotal = b.TableCnt
+		}
+		amin, aok := a.MinValMap[sourceKey.Name]
+		amax, amaxOK := a.MaxValMap[sourceKey.Name]
+		bmin, bok := b.MinValMap[otherKey.Name]
+		bmax, bmaxOK := b.MaxValMap[otherKey.Name]
+		// Equal endpoints may be the uninitialized-zone-map sentinel.
+		if aok && amaxOK && bok && bmaxOK && amin < amax && bmin < bmax && (amax < bmin || bmax < amin) {
+			return false, true
+		}
+	}
+	// Mean fanout can miss hot keys, even when NDV is close to row count.
+	// NDV itself is estimated and can be capped at 99% of the row count.
+	// Allow for that uncertainty when estimating a possible hot key; this
+	// affects cost only, and input and output work still bound the decision.
+	fanout := otherTotal - min(otherNDV, otherTotal*0.99) + 1
+	if fanout < 1 {
+		fanout = 1
+	}
+	if fanout > otherRows {
+		fanout = otherRows
+	}
+	before := sourceRows * fanout
+	after := sourceRows + sourceNDV*fanout
+	if !finitePositive(before) || !finitePositive(after) {
+		return false, false
+	}
+	return before > 2*after, true
+}
+
+func chooseSumPushdown(agg, join, leftChild, rightChild *plan.Node, builder *QueryBuilder) (sumPushdownMode, int) {
+	if leftChild.NodeType != plan.Node_TABLE_SCAN || rightChild.NodeType != plan.Node_TABLE_SCAN {
+		return sumPushdownNone, 0
 	}
 	if len(agg.GroupBy) != 0 {
-		return false
+		return sumPushdownNone, 0
 	}
 	if len(agg.AggList) != 1 {
-		return false
+		return sumPushdownNone, 0
 	}
-	aggFunc, ok := agg.AggList[0].Expr.(*plan.Expr_F)
-	if !ok {
-		return false
+	input := sumPushdownInput(agg.AggList[0])
+	if input == nil {
+		return sumPushdownNone, 0
 	}
-	if aggFunc.F.Func.ObjName != "sum" {
-		return false
+	colAgg := input.GetCol()
+	if colAgg == nil || len(leftChild.BindingTags) != 1 || len(rightChild.BindingTags) != 1 {
+		return sumPushdownNone, 0
 	}
-	colAgg, ok := aggFunc.F.Args[0].Expr.(*plan.Expr_Col)
-	if !ok {
-		return false
+	source, other, side := leftChild, rightChild, 0
+	if colAgg.RelPos == rightChild.BindingTags[0] {
+		source, other, side = rightChild, leftChild, 1
+	} else if colAgg.RelPos != leftChild.BindingTags[0] {
+		return sumPushdownNone, 0
 	}
-	leftChildTag := leftChild.BindingTags[0]
-	if colAgg.Col.RelPos != leftChildTag {
-		return false
+	joinKey, otherKey := sumPushdownJoinColumns(join, source, other)
+	if joinKey == nil {
+		return sumPushdownNone, 0
 	}
-
-	if len(join.OnList) != 1 || !builder.IsEquiJoin(join) {
-		return false
+	if sumPushdownSafe(agg.AggList[0]) && sumPushdownJoinBounded(source, other, otherKey) {
+		if worthwhile, known := sumGroupingWorthwhile(builder, source, other, joinKey, otherKey); known && !worthwhile {
+			return sumPushdownNone, side
+		}
+		ndv := builder.getColNdv(joinKey)
+		if ndv >= 0 && ndv <= join.Stats.Outcnt {
+			return sumPushdownBounded, side
+		}
+		return sumPushdownNone, side
 	}
-	colGroupBy, ok := filterTag(join.OnList[0], leftChildTag).Expr.(*plan.Expr_Col)
-	if !ok {
-		return false
+	if !sumPushdownExact(agg.AggList[0]) || len(agg.BindingTags) != 2 ||
+		len(agg.FilterList) != 0 || len(agg.ProjectList) != 0 || len(agg.GroupingFlag) != 0 {
+		return sumPushdownNone, side
 	}
-	ndv := builder.getColNdv(colGroupBy.Col)
-	if ndv < 0 || ndv > join.Stats.Outcnt {
-		return false
+	worthwhile, known := sumGroupingWorthwhile(builder, source, other, joinKey, otherKey)
+	if !known {
+		// With incomplete stats, use the source NDV and estimated join size.
+		ndv := builder.getColNdv(joinKey)
+		worthwhile = join.Stats != nil && ndv >= 0 && ndv <= join.Stats.Outcnt
 	}
-	return true
+	if worthwhile {
+		return sumPushdownWideGrouped, side
+	}
+	return sumPushdownNone, side
 }
 
 func replaceCol(expr *plan.Expr, oldRelPos, oldColPos, newRelPos, newColPos int32) {
@@ -95,27 +305,22 @@ func filterTag(expr *Expr, tag int32) *Expr {
 	return nil
 }
 
-func applyAggPushdown(agg, join, leftChild *plan.Node, builder *QueryBuilder) {
-	leftChildTag := leftChild.BindingTags[0]
+func applyAggPushdown(agg, join, source *plan.Node, side int, builder *QueryBuilder) {
+	leftChildTag := source.BindingTags[0]
 	newAggList := DeepCopyExprList(agg.AggList)
 
-	for i, aggExpr := range agg.AggList {
-		if funExpr, ok := aggExpr.Expr.(*plan.Expr_F); ok {
-			if len(funExpr.F.Args) == 1 && funExpr.F.Args[0].Typ.Id != aggExpr.Typ.Id {
-				//rebind if needed:
-				// case:  select sum(decimal_64_col) from t1 left join t2 on t1.col = t2.col where t2.col > 10;
-				// if result of sum(decimal_64_col) is decimal128, we need to rebind the input of origin agg expr to decimal128
-				funExpr.F.Args[0].Typ = aggExpr.Typ
-				var err error
-				agg.AggList[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), funExpr.F.Func.ObjName, funExpr.F.Args)
-				if err != nil {
-					panic("rebind agg expr failed") //should not happen
-				}
-			}
-		}
+	// Rebind against the actual partial result, including width and scale.
+	// A failed speculative rewrite leaves the original plan untouched.
+	original := agg.AggList[0]
+	arg := DeepCopyExpr(original.GetF().Args[0])
+	arg.Typ = original.Typ
+	rebound, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "sum", []*plan.Expr{arg})
+	if err != nil || rebound == nil || !makeTypeByPlan2Type(rebound.Typ).Eq(makeTypeByPlan2Type(original.Typ)) {
+		return
 	}
+	rebound.Typ = original.Typ
+	agg.AggList[0] = rebound
 
-	//newGroupBy := DeepCopyExprList(agg.GroupBy)
 	newGroupBy := []*plan.Expr{DeepCopyExpr(filterTag(join.OnList[0], leftChildTag))}
 
 	newGroupTag := builder.genNewBindTag()
@@ -123,7 +328,7 @@ func applyAggPushdown(agg, join, leftChild *plan.Node, builder *QueryBuilder) {
 	newNodeID := builder.appendNode(
 		&plan.Node{
 			NodeType:    plan.Node_AGG,
-			Children:    []int32{leftChild.NodeId},
+			Children:    []int32{source.NodeId},
 			GroupBy:     newGroupBy,
 			AggList:     newAggList,
 			BindingTags: []int32{newGroupTag, newAggTag},
@@ -132,7 +337,7 @@ func applyAggPushdown(agg, join, leftChild *plan.Node, builder *QueryBuilder) {
 		builder.ctxByNode[join.NodeId])
 
 	//set child pointer
-	join.Children[0] = newNodeID
+	join.Children[side] = newNodeID
 
 	//replace relpos for exprs in join and agg node
 	colGroupBy, _ := filterTag(join.OnList[0], leftChildTag).Expr.(*plan.Expr_Col)
@@ -140,6 +345,86 @@ func applyAggPushdown(agg, join, leftChild *plan.Node, builder *QueryBuilder) {
 
 	colAgg, _ := filterTag(agg.AggList[0], leftChildTag).Expr.(*plan.Expr_Col)
 	replaceCol(agg.AggList[0], leftChildTag, colAgg.Col.ColPos, newAggTag, 0)
+}
+
+// applyExactSumPushdown uses the existing SUM and CAST operators with a wide
+// intermediate, and narrows only the final result to the original type.
+func applyExactSumPushdown(agg, join, source *plan.Node, side int, builder *QueryBuilder) int32 {
+	original := agg.AggList[0]
+	input := DeepCopyExpr(sumPushdownInput(original))
+	wideType := Type{Id: int32(types.T_decimal256), Width: 65}
+	if types.T(input.Typ.Id).IsDecimal() {
+		wideType.Scale = input.Typ.Scale
+	}
+	var err error
+	// YEAR can be widened to an integer, but has no direct DECIMAL cast.
+	if types.T(input.Typ.Id) == types.T_year {
+		input, err = appendCastBeforeExpr(builder.GetContext(), input, makeSimplePlan2Type(types.T_int64))
+		if err != nil {
+			return agg.NodeId
+		}
+	}
+	var target Type
+	switch types.T(input.Typ.Id) { // typeswitch:partial choose a safe partial accumulator.
+	case types.T_int8, types.T_int16, types.T_int32:
+		target = makeSimplePlan2Type(types.T_int64)
+	case types.T_uint8, types.T_uint16, types.T_uint32:
+		target = makeSimplePlan2Type(types.T_uint64)
+	case types.T_uint64, types.T_bit, types.T_decimal128:
+		target = wideType
+	}
+	if target.Id != 0 {
+		input, err = appendCastBeforeExpr(builder.GetContext(), input, target)
+		if err != nil {
+			return agg.NodeId
+		}
+	}
+	partial, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "sum", []*plan.Expr{input})
+	if err != nil {
+		return agg.NodeId
+	}
+	groupTag, partialTag := builder.genNewBindTag(), builder.genNewBindTag()
+	input = GetColExpr(partial.Typ, partialTag, 0)
+	if types.T(input.Typ.Id) != types.T_decimal256 {
+		input, err = appendCastBeforeExpr(builder.GetContext(), input, wideType)
+		if err != nil {
+			return agg.NodeId
+		}
+	}
+	combined, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "sum", []*plan.Expr{input})
+	if err != nil {
+		return agg.NodeId
+	}
+	wideTag := builder.genNewBindTag()
+	wideRef := GetColExpr(combined.Typ, wideTag, 0)
+	var final *plan.Expr
+	if types.T(original.Typ.Id) == types.T_decimal128 {
+		final, err = appendCastBeforeExprWithOverload(builder.GetContext(), wideRef, original.Typ, function.ExactDecimalCastOverload)
+	} else {
+		final, err = appendCastBeforeExpr(builder.GetContext(), wideRef, original.Typ)
+	}
+	if err != nil {
+		return agg.NodeId
+	}
+
+	leftTag := source.BindingTags[0]
+	joinCol, _ := sumPushdownJoinColumns(join, source, builder.qry.Nodes[join.Children[1-side]])
+	group := DeepCopyExpr(filterTag(join.OnList[0], leftTag))
+	partialID := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{source.NodeId},
+		GroupBy: []*plan.Expr{group}, AggList: []*plan.Expr{partial},
+		BindingTags: []int32{groupTag, partialTag}, SpillMem: builder.aggSpillMem,
+	}, builder.ctxByNode[join.NodeId])
+	join.Children[side] = partialID
+	replaceCol(join.OnList[0], leftTag, joinCol.ColPos, groupTag, 0)
+
+	originalTag := agg.BindingTags[1]
+	agg.BindingTags[1] = wideTag
+	agg.AggList[0] = combined
+	return builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{agg.NodeId},
+		BindingTags: []int32{originalTag}, ProjectList: []*plan.Expr{final},
+	}, builder.ctxByNode[agg.NodeId])
 }
 
 // agg pushdown only support node->(filter)->inner join->agg for now
@@ -168,11 +453,14 @@ func (builder *QueryBuilder) aggPushDown(nodeID int32) int32 {
 	leftChild := builder.qry.Nodes[join.Children[0]]
 	rightChild := builder.qry.Nodes[join.Children[1]]
 
-	if !shouldAggPushDown(node, join, leftChild, rightChild, builder) {
+	mode, side := chooseSumPushdown(node, join, leftChild, rightChild, builder)
+	if mode == sumPushdownNone {
 		return nodeID
 	}
-
-	applyAggPushdown(node, join, leftChild, builder)
+	if mode == sumPushdownWideGrouped {
+		return applyExactSumPushdown(node, join, builder.qry.Nodes[join.Children[side]], side, builder)
+	}
+	applyAggPushdown(node, join, builder.qry.Nodes[join.Children[side]], side, builder)
 	return nodeID
 }
 
