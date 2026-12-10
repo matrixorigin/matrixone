@@ -199,14 +199,28 @@ type viewPointAdmissionResult struct {
 
 type viewDatabaseAdmissionEntry struct {
 	mu                 sync.Mutex
+	hasFirstTarget     bool
 	firstTarget        string
 	firstResult        viewPointAdmissionResult
 	batchLoaded        bool
 	batchTooLarge      bool
 	visibleTables      map[string]uint64
+	windowLoaded       bool
+	windowToEnd        bool
+	windowStart        string
+	windowEnd          string
+	windowTables       map[string]uint64
+	subLoaded          bool
 	subAllowed         bool
 	subConfirmedAbsent bool
 	subMeta            *plan.SubscriptionMeta
+}
+
+func viewAdmissionNameKey(ses *Session, name string) string {
+	if ses != nil && parserLowerCaseTableNames(ses) == 0 {
+		return name
+	}
+	return strings.ToLower(name)
 }
 
 func authTxnFromBackgroundExec(ses *Session, bh BackgroundExec) TxnOperator {
@@ -226,7 +240,7 @@ func (e *authorizationEpoch) checkInfoSchemaCandidate(
 	table string,
 	protocol int64,
 ) (viewPointAdmissionResult, error) {
-	key := strings.ToLower(database)
+	key := viewAdmissionNameKey(ses, database)
 	e.mu.Lock()
 	if e.viewAdmissionByDB == nil {
 		e.viewAdmissionByDB = make(map[string]*viewDatabaseAdmissionEntry)
@@ -238,15 +252,16 @@ func (e *authorizationEpoch) checkInfoSchemaCandidate(
 	}
 	e.mu.Unlock()
 
-	targetKey := strings.ToLower(table)
+	targetKey := viewAdmissionNameKey(ses, table)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	if entry.firstTarget == "" {
+	if !entry.hasFirstTarget {
 		res, err := loadPointInfoSchemaAdmission(ctx, ses, database, table, protocol)
 		if err != nil {
 			return viewPointAdmissionResult{}, err
 		}
+		entry.hasFirstTarget = true
 		entry.firstTarget = targetKey
 		entry.firstResult = res
 		return res, nil
@@ -255,14 +270,14 @@ func (e *authorizationEpoch) checkInfoSchemaCandidate(
 		return entry.firstResult, nil
 	}
 	if entry.batchTooLarge {
-		return loadPointInfoSchemaAdmission(ctx, ses, database, table, protocol)
+		return entry.checkLargeSchemaWindow(ctx, ses, database, table, targetKey, protocol)
 	}
 	if !entry.batchLoaded {
 		if err := entry.loadBatch(ctx, ses, database, protocol); err != nil {
 			return viewPointAdmissionResult{}, err
 		}
 		if entry.batchTooLarge {
-			return loadPointInfoSchemaAdmission(ctx, ses, database, table, protocol)
+			return entry.checkLargeSchemaWindow(ctx, ses, database, table, targetKey, protocol)
 		}
 	}
 	relID, visible := entry.visibleTables[targetKey]
@@ -346,7 +361,7 @@ func loadPointInfoSchemaAdmission(
 func (entry *viewDatabaseAdmissionEntry) loadBatch(ctx context.Context, ses *Session, database string, protocol int64) (retErr error) {
 	dbLiteral := escapeSQLString(database)
 	localSQL := sysview.MetadataVisibilityCTE(protocol) +
-		fmt.Sprintf("SELECT relname, rel_id FROM __mo_visible_tables WHERE reldatabase = %s LIMIT %d", dbLiteral, viewMetadataEpochAdmissionMaxTables+1)
+		fmt.Sprintf("SELECT relname, rel_id FROM __mo_visible_tables WHERE reldatabase = %s AND relkind = '%s' LIMIT %d", dbLiteral, catalog.SystemViewRel, viewMetadataEpochAdmissionMaxTables+1)
 	subSQL := sysview.SubscriptionMetadataVisibilitySQL(dbLiteral, protocol) +
 		fmt.Sprintf(" WHERE EXISTS (SELECT 1 FROM mo_catalog.mo_database d WHERE d.account_id = current_account_id() AND d.datname = %s AND d.dat_type = '%s') LIMIT 1", dbLiteral, catalog.SystemDBTypeSubscription)
 
@@ -393,10 +408,28 @@ func (entry *viewDatabaseAdmissionEntry) loadBatch(ctx context.Context, ses *Ses
 					relID = id
 				}
 			}
-			visible[strings.ToLower(name)] = relID
+			visible[viewAdmissionNameKey(ses, name)] = relID
 		}
 	}
 
+	if err := entry.loadSubscriptionStateInTxn(ctx, ses, bh, database, subSQL); err != nil {
+		return err
+	}
+	entry.visibleTables = visible
+	entry.batchLoaded = true
+	return nil
+}
+
+func (entry *viewDatabaseAdmissionEntry) loadSubscriptionStateInTxn(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	database string,
+	subSQL string,
+) error {
+	if entry.subLoaded {
+		return nil
+	}
 	bh.ClearExecResultSet()
 	if execErr := bh.Exec(ctx, subSQL); execErr != nil {
 		return execErr
@@ -417,8 +450,118 @@ func (entry *viewDatabaseAdmissionEntry) loadBatch(ctx context.Context, ses *Ses
 			entry.subConfirmedAbsent = absent
 		}
 	}
-	entry.visibleTables = visible
-	entry.batchLoaded = true
+	entry.subLoaded = true
+	return nil
+}
+
+func (entry *viewDatabaseAdmissionEntry) checkLargeSchemaWindow(
+	ctx context.Context,
+	ses *Session,
+	database string,
+	table string,
+	targetKey string,
+	protocol int64,
+) (viewPointAdmissionResult, error) {
+	if entry.windowLoaded {
+		if relID, visible := entry.windowTables[targetKey]; visible {
+			return viewPointAdmissionResult{
+				visible:            true,
+				relID:              relID,
+				subAllowed:         entry.subAllowed,
+				subConfirmedAbsent: entry.subConfirmedAbsent,
+				subMeta:            entry.subMeta,
+			}, nil
+		}
+		caseSensitive := ses != nil && parserLowerCaseTableNames(ses) == 0
+		if caseSensitive && table >= entry.windowStart && (entry.windowToEnd || table <= entry.windowEnd) {
+			return viewPointAdmissionResult{
+				visible:            false,
+				subAllowed:         entry.subAllowed,
+				subConfirmedAbsent: entry.subConfirmedAbsent,
+				subMeta:            entry.subMeta,
+			}, nil
+		}
+	}
+	if err := entry.loadLargeSchemaWindow(ctx, ses, database, table, protocol); err != nil {
+		return viewPointAdmissionResult{}, err
+	}
+	relID, visible := entry.windowTables[targetKey]
+	return viewPointAdmissionResult{
+		visible:            visible,
+		relID:              relID,
+		subAllowed:         entry.subAllowed,
+		subConfirmedAbsent: entry.subConfirmedAbsent,
+		subMeta:            entry.subMeta,
+	}, nil
+}
+
+func (entry *viewDatabaseAdmissionEntry) loadLargeSchemaWindow(
+	ctx context.Context,
+	ses *Session,
+	database string,
+	startTable string,
+	protocol int64,
+) (retErr error) {
+	dbLiteral := escapeSQLString(database)
+	startLiteral := escapeSQLString(startTable)
+	localSQL := sysview.MetadataVisibilityCTE(protocol) +
+		fmt.Sprintf("SELECT relname, rel_id FROM __mo_visible_tables WHERE reldatabase = %s AND relkind = '%s' AND relname >= %s ORDER BY relname LIMIT %d",
+			dbLiteral, catalog.SystemViewRel, startLiteral, viewMetadataEpochAdmissionMaxTables)
+	subSQL := sysview.SubscriptionMetadataVisibilitySQL(dbLiteral, protocol) +
+		fmt.Sprintf(" WHERE EXISTS (SELECT 1 FROM mo_catalog.mo_database d WHERE d.account_id = current_account_id() AND d.datname = %s AND d.dat_type = '%s') LIMIT 1", dbLiteral, catalog.SystemDBTypeSubscription)
+
+	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
+	if optErr != nil {
+		return optErr
+	}
+	bh := ses.GetBackgroundExec(ctx, readOption)
+	defer bh.Close()
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		return err
+	}
+	defer func() { retErr = finishTxn(ctx, bh, retErr) }()
+
+	bh.ClearExecResultSet()
+	if execErr := bh.Exec(ctx, localSQL); execErr != nil {
+		return execErr
+	}
+	results, resErr := getResultSet(ctx, bh)
+	if resErr != nil {
+		return resErr
+	}
+	window := make(map[string]uint64)
+	var totalRows uint64
+	lastRawName := startTable
+	for _, er := range results {
+		if er == nil {
+			continue
+		}
+		rows := er.GetRowCount()
+		totalRows += rows
+		for i := uint64(0); i < rows; i++ {
+			name, nameErr := er.GetString(ctx, i, 0)
+			if nameErr != nil {
+				return nameErr
+			}
+			lastRawName = name
+			var relID uint64
+			if er.GetColumnCount() > 1 {
+				if id, idErr := er.GetUint64(ctx, i, 1); idErr == nil {
+					relID = id
+				}
+			}
+			window[viewAdmissionNameKey(ses, name)] = relID
+		}
+	}
+
+	if err := entry.loadSubscriptionStateInTxn(ctx, ses, bh, database, subSQL); err != nil {
+		return err
+	}
+	entry.windowTables = window
+	entry.windowStart = startTable
+	entry.windowEnd = lastRawName
+	entry.windowToEnd = totalRows < viewMetadataEpochAdmissionMaxTables
+	entry.windowLoaded = true
 	return nil
 }
 

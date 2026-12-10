@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -691,4 +692,150 @@ func TestAdmitViewSurfaceShowAllowsUncommittedViewInUserTxn(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoDB))
 	require.Equal(t, ViewAdmissionDenied, out)
+}
+
+func TestAdmitViewSurfaceCaseSensitiveAndCandidateMismatchAndLargeWindow(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+	ses.gSysVars.Set("lower_case_table_names", int64(0))
+	ses.sesSysVars.Set("lower_case_table_names", int64(0))
+
+	var windowQueries atomic.Int32
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "__mo_visible_tables") {
+				if strings.Contains(sql, "AND relname = 'V1'") {
+					mrs := &MysqlResultSet{}
+					col := &MysqlColumn{}
+					col.SetName("rel_id")
+					col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					mrs.AddColumn(col)
+					mrs.AddRow([]any{uint64(101)})
+					return mrs, nil
+				}
+				if strings.Contains(sql, "AND relname >= ") {
+					windowQueries.Add(1)
+					mrs := &MysqlResultSet{}
+					colName := &MysqlColumn{}
+					colName.SetName("relname")
+					colName.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+					colID := &MysqlColumn{}
+					colID.SetName("rel_id")
+					colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					mrs.AddColumn(colName)
+					mrs.AddColumn(colID)
+					mrs.AddRow([]any{"w1", uint64(5001)})
+					mrs.AddRow([]any{"w2", uint64(5002)})
+					mrs.AddRow([]any{"w3", uint64(5003)})
+					return mrs, nil
+				}
+				if strings.Contains(sql, "reldatabase = 'bigdb'") {
+					mrs := &MysqlResultSet{}
+					colName := &MysqlColumn{}
+					colName.SetName("relname")
+					colName.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+					colID := &MysqlColumn{}
+					colID.SetName("rel_id")
+					colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+					mrs.AddColumn(colName)
+					mrs.AddColumn(colID)
+					for i := 0; i <= viewMetadataEpochAdmissionMaxTables; i++ {
+						mrs.AddRow([]any{fmt.Sprintf("v_%04d", i), uint64(6000 + i)})
+					}
+					return mrs, nil
+				}
+				mrs := &MysqlResultSet{}
+				colName := &MysqlColumn{}
+				colName.SetName("relname")
+				colName.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				colID := &MysqlColumn{}
+				colID.SetName("rel_id")
+				colID.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				mrs.AddColumn(colName)
+				mrs.AddColumn(colID)
+				mrs.AddRow([]any{"V1", uint64(101)})
+				mrs.AddRow([]any{"v1", uint64(102)})
+				return mrs, nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	// 1. lower_case_table_names=0 preserves distinct identities for V1 (101) and v1 (102).
+	out, err := AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "V1", 101, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", 102, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+
+	// 2. Historical/mismatched candidate ID (999 != 101) without own-DDL creation evidence is invisible.
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "V1", 999, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionInvisible, out)
+
+	// 3. Large schema (>4096 views) batches subsequent candidates into a sliding window instead of one txn per view.
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "v_0000", 6000, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w1", 5001, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w2", 5002, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	out, err = AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "bigdb", "w3", 5003, nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, out)
+	require.Equal(t, int32(1), windowQueries.Load())
+}
+
+func TestBuildPlanWithViewMetadataSwitchInstallsShowRequestForPreparedShowColumns(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.SetAccountId(12)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "t1", TenantID: 12})
+	ctx := defines.AttachAccountId(t.Context(), 12)
+	ctx, epoch := beginAuthorizationEpoch(ctx, ses, nil)
+	defer epoch.end()
+	epoch.mu.Lock()
+	epoch.viewModeSet = true
+	epoch.viewMode = ViewMetadataModeDerived
+	epoch.mu.Unlock()
+	ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
+
+	prepShow := &tree.PrepareStmt{
+		Name: "p_desc",
+		Stmt: &tree.ShowColumns{
+			Table: &tree.UnresolvedObjectName{NumParts: 2, Parts: [3]string{"v1", "app", ""}},
+		},
+	}
+	var sawRequest bool
+	_, err := buildPlanWithViewMetadataSwitch(ctx, ses, ses.GetTxnCompileCtx(), prepShow,
+		func(buildCtx context.Context, _ FeSession, buildCompiler plan2.CompilerContext, _ tree.Statement) (*plan2.Plan, error) {
+			sawRequest = plan2.HasViewMetadataRequest(buildCtx) && plan2.HasViewMetadataRequest(buildCompiler.GetContext())
+			return &plan2.Plan{}, nil
+		})
+	require.NoError(t, err)
+	require.True(t, sawRequest)
 }

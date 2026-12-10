@@ -189,7 +189,7 @@ func (s *viewColumnsState) startDerived(tf *TableFunction, proc *process.Process
 	name := tf.ctr.argVecs[1].GetStringAt(nthRow)
 	ids := vector.GenerateFunctionFixedTypeParameter[uint64](tf.ctr.argVecs[2])
 	id, _ := ids.GetValue(uint64(nthRow))
-	result, invalid, err := plan.DescribeViewMetadataCandidate(proc.Ctx, database, name, tf.ScanSnapshot)
+	result, invalid, err := plan.DescribeViewMetadataCandidateWithID(proc.Ctx, database, name, id, tf.ScanSnapshot)
 	if err != nil {
 		if cause := proc.Ctx.Err(); cause != nil {
 			return cause

@@ -1079,6 +1079,24 @@ func buildPlanWithViewMetadataSwitch(
 	stmt tree.Statement,
 	buildFn func(context.Context, FeSession, plan2.CompilerContext, tree.Statement) (*plan2.Plan, error),
 ) (*plan2.Plan, error) {
+	if isShowColumnsStatement(stmt) {
+		if txnCC, ok := tcc.(*TxnCompilerContext); ok && txnCC != nil {
+			if session, ok := ses.(*Session); ok && !session.IsBackgroundSession() {
+				mode, modeErr := statementViewMetadataMode(ctx, session)
+				if modeErr != nil {
+					return nil, modeErr
+				}
+				if mode == ViewMetadataModeDerived {
+					metaReq := txnCC.NewViewMetadataRequest(ctx, txnCC.NewViewMetadataAuthorizer(ViewAdmissionSurfaceShow))
+					defer metaReq.Close()
+					prevTccCtx := txnCC.GetContext()
+					txnCC.SetContext(metaReq.Context())
+					defer txnCC.SetContext(prevTccCtx)
+					return buildFn(metaReq.Context(), ses, tcc, stmt)
+				}
+			}
+		}
+	}
 	built, err := buildFn(ctx, ses, tcc, stmt)
 	if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
 		if txnCC, ok := tcc.(*TxnCompilerContext); ok && txnCC != nil {

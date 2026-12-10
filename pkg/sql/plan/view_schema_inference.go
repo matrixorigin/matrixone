@@ -77,7 +77,7 @@ func (s *viewSchemaDerivation) authorizeRoot(database, name string, snapshot *Sn
 	if s.rootAuthorizationErr == nil {
 		// Authorization can execute catalog SQL; do not expose our private
 		// planning marker to that independent trusted query.
-		s.rootAuthorizationErr = s.request.binding.Authorize(s.request.workCtx, database, name, snapshot)
+		s.rootAuthorizationErr = s.request.binding.Authorize(WithViewSchemaCandidateID(s.request.workCtx, s.request.candidateID), database, name, snapshot)
 	}
 	return s.rootAuthorizationErr
 }

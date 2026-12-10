@@ -100,6 +100,13 @@ func DescribeViewMetadata(ctx context.Context, database, name string, snapshot *
 // errors that a bulk scan may skip. Authorization, root lookup and provider
 // failures remain fatal, even if they use a missing-object error code.
 func DescribeViewMetadataCandidate(ctx context.Context, database, name string, snapshot *Snapshot) (*ViewSchemaResult, bool, error) {
+	return DescribeViewMetadataCandidateWithID(ctx, database, name, 0, snapshot)
+}
+
+// DescribeViewMetadataCandidateWithID describes a View candidate whose scanned
+// relation ID is already known, ensuring authorization compares against that
+// exact candidate identity.
+func DescribeViewMetadataCandidateWithID(ctx context.Context, database, name string, candidateID uint64, snapshot *Snapshot) (*ViewSchemaResult, bool, error) {
 	r := viewMetadataRequest(ctx)
 	if r == nil {
 		return nil, false, moerr.NewNotSupported(ctx, "derived View metadata requires its statement request")
@@ -129,7 +136,7 @@ func DescribeViewMetadataCandidate(ctx context.Context, database, name string, s
 	// must not cancel its sibling's later binding when its process is freed.
 	stop := context.AfterFunc(ctx, func() { r.cancel(context.Cause(ctx)) })
 	defer stop()
-	result, err := r.schema.describe(database, name, snapshot)
+	result, err := r.schema.describeCandidate(database, name, candidateID, snapshot)
 	if cause := context.Cause(ctx); cause != nil {
 		result.Release()
 		return nil, false, cause

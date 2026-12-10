@@ -81,6 +81,8 @@ func isShowColumnsStatement(stmt tree.Statement) bool {
 	switch s := stmt.(type) {
 	case *tree.ShowColumns:
 		return true
+	case *tree.PrepareStmt:
+		return isShowColumnsStatement(s.Stmt)
 	case *tree.ExplainStmt:
 		return isShowColumnsStatement(s.Statement)
 	case *tree.ExplainAnalyze:

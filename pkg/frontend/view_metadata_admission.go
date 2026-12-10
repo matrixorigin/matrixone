@@ -52,7 +52,7 @@ func (tcc *TxnCompilerContext) NewViewMetadataAuthorizer(surface ViewAdmissionSu
 		if !ok || ses == nil {
 			return moerr.NewInternalError(ctx, "missing session for view admission")
 		}
-		outcome, err := AdmitViewSurface(ctx, ses, surface, database, name, snapshot)
+		outcome, err := AdmitViewSurfaceWithCandidate(ctx, ses, surface, database, name, plan.ViewSchemaCandidateID(ctx), snapshot)
 		if err != nil {
 			return err
 		}
@@ -75,6 +75,19 @@ func AdmitViewSurface(
 	ses *Session,
 	surface ViewAdmissionSurface,
 	database, name string,
+	snapshot *plan.Snapshot,
+) (ViewAdmissionOutcome, error) {
+	return AdmitViewSurfaceWithCandidate(ctx, ses, surface, database, name, 0, snapshot)
+}
+
+// AdmitViewSurfaceWithCandidate enforces T/A separation while comparing
+// authorization against the exact candidate relation ID when supplied.
+func AdmitViewSurfaceWithCandidate(
+	ctx context.Context,
+	ses *Session,
+	surface ViewAdmissionSurface,
+	database, name string,
+	candidateID uint64,
 	snapshot *plan.Snapshot,
 ) (ViewAdmissionOutcome, error) {
 	if ses == nil {
@@ -139,7 +152,7 @@ func AdmitViewSurface(
 			return ViewAdmissionDenied, err
 		}
 		if !allowed {
-			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name, candidateID, snapshot)
 			if uncommittedErr != nil {
 				return ViewAdmissionDenied, uncommittedErr
 			}
@@ -165,7 +178,7 @@ func AdmitViewSurface(
 			return ViewAdmissionAdmitted, nil
 		}
 		if epoch := authorizationEpochFor(ctx, ses); epoch != nil {
-			return admitInfoSchemaFromEpoch(catalogCtx, ses, epoch, database, name)
+			return admitInfoSchemaFromEpoch(catalogCtx, ses, epoch, database, name, candidateID, snapshot)
 		}
 		stmt := showColumnsAdmissionStmt(database, name)
 		allowed, _, err := authenticateShowMetadata(catalogCtx, ses, stmt)
@@ -173,7 +186,7 @@ func AdmitViewSurface(
 			return ViewAdmissionDenied, err
 		}
 		if !allowed {
-			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+			uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name, candidateID, snapshot)
 			if uncommittedErr != nil {
 				return ViewAdmissionDenied, uncommittedErr
 			}
@@ -202,6 +215,8 @@ func admitInfoSchemaFromEpoch(
 	epoch *authorizationEpoch,
 	database string,
 	name string,
+	candidateID uint64,
+	snapshot *plan.Snapshot,
 ) (ViewAdmissionOutcome, error) {
 	res, err := epoch.checkInfoSchemaCandidate(catalogCtx, ses, database, name, currentProtocolVersion(ses.GetProc()))
 	if err != nil {
@@ -209,11 +224,14 @@ func admitInfoSchemaFromEpoch(
 	}
 	if res.visible {
 		if res.relID != 0 {
-			relID, found, relErr := resolveUserTxnLocalRelationID(catalogCtx, ses, database, name)
+			relID, found, relErr := resolveCandidateLocalRelationID(catalogCtx, ses, database, name, candidateID, snapshot)
 			if relErr != nil {
 				return ViewAdmissionDenied, relErr
 			}
 			if found && relID != 0 && relID != res.relID {
+				if !isOwnUncommittedCandidate(ses, snapshot, relID) {
+					return ViewAdmissionInvisible, nil
+				}
 				uncommittedAllowed, uncommittedErr := verifyUncommittedLocalRelationInAuthSnapshot(catalogCtx, ses, database, name, relID)
 				if uncommittedErr != nil {
 					return ViewAdmissionDenied, uncommittedErr
@@ -232,7 +250,7 @@ func admitInfoSchemaFromEpoch(
 		}
 		return ViewAdmissionAdmitted, nil
 	}
-	uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name)
+	uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name, candidateID, snapshot)
 	if uncommittedErr != nil {
 		return ViewAdmissionDenied, uncommittedErr
 	}
@@ -242,9 +260,18 @@ func admitInfoSchemaFromEpoch(
 	return ViewAdmissionInvisible, nil
 }
 
-func resolveUserTxnLocalRelationID(catalogCtx context.Context, ses *Session, database, name string) (uint64, bool, error) {
+func resolveCandidateLocalRelationID(
+	catalogCtx context.Context,
+	ses *Session,
+	database, name string,
+	candidateID uint64,
+	snapshot *plan.Snapshot,
+) (uint64, bool, error) {
 	if err := catalogCtx.Err(); err != nil {
 		return 0, false, err
+	}
+	if candidateID != 0 {
+		return candidateID, true, nil
 	}
 	if ses == nil || database == "" || name == "" || ses.GetTxnHandler() == nil {
 		return 0, false, nil
@@ -253,11 +280,15 @@ func resolveUserTxnLocalRelationID(catalogCtx context.Context, ses *Session, dat
 	if userTxn == nil {
 		return 0, false, nil
 	}
+	txnOp := userTxn
+	if snapshot != nil && snapshot.TS != nil {
+		txnOp = userTxn.CloneSnapshotOp(*snapshot.TS)
+	}
 	pu := getPu(ses.GetService())
 	if pu == nil || pu.StorageEngine == nil {
 		return 0, false, nil
 	}
-	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, userTxn)
+	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, txnOp)
 	if dbErr != nil {
 		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
 			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
@@ -282,20 +313,36 @@ func resolveUserTxnLocalRelationID(catalogCtx context.Context, ses *Session, dat
 	return rel.GetTableID(catalogCtx), true, nil
 }
 
-func admitUncommittedLocalRelation(catalogCtx context.Context, ses *Session, database, name string) (bool, error) {
-	relID, found, err := resolveUserTxnLocalRelationID(catalogCtx, ses, database, name)
+func isOwnUncommittedCandidate(ses *Session, snapshot *plan.Snapshot, relID uint64) bool {
+	if snapshot != nil && snapshot.TS != nil {
+		return false
+	}
+	if ses == nil || relID == 0 || ses.GetTxnHandler() == nil {
+		return false
+	}
+	userTxn := ses.GetTxnHandler().GetTxn()
+	if userTxn == nil {
+		return false
+	}
+	ws, ok := userTxn.GetWorkspace().(client.TableCreationView)
+	return ok && ws.IsTableCreatedInTxn(relID)
+}
+
+func admitUncommittedLocalRelation(
+	catalogCtx context.Context,
+	ses *Session,
+	database, name string,
+	candidateID uint64,
+	snapshot *plan.Snapshot,
+) (bool, error) {
+	relID, found, err := resolveCandidateLocalRelationID(catalogCtx, ses, database, name, candidateID, snapshot)
 	if err != nil {
 		return false, err
 	}
 	if !found || relID == 0 {
 		return false, nil
 	}
-	userTxn := ses.GetTxnHandler().GetTxn()
-	if userTxn == nil {
-		return false, nil
-	}
-	ws, ok := userTxn.GetWorkspace().(client.TableCreationView)
-	if !ok || !ws.IsTableCreatedInTxn(relID) {
+	if !isOwnUncommittedCandidate(ses, snapshot, relID) {
 		return false, nil
 	}
 	return verifyUncommittedLocalRelationInAuthSnapshot(catalogCtx, ses, database, name, relID)

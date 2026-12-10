@@ -974,26 +974,17 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
-	accountRecreated := false
-	var sourceViewMode ViewMetadataMode
-	if stmt.Level == tree.RESTORELEVELACCOUNT &&
-		snapshot.level == tree.RESTORELEVELACCOUNT.String() &&
-		len(stmt.ToAccountName) == 0 &&
-		ses.GetTenantInfo().IsSysTenant() &&
-		string(stmt.AccountName) != sysAccountName {
-		if _, existErr := getAccountId(ctx, bh, string(stmt.AccountName)); existErr != nil {
-			accountRecreated = true
-			sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshot.ts, string(stmt.AccountName))
-			if err != nil {
-				return stats, err
-			}
-		}
-	}
-
 	// default restore to src account
-	restoreAccount, toAccountId, err = getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
+	restoreAccount, toAccountId, accountRecreated, err := getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
 	if err != nil {
 		return stats, err
+	}
+	var sourceViewMode ViewMetadataMode
+	if accountRecreated {
+		sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshot.ts, string(stmt.AccountName))
+		if err != nil {
+			return stats, err
+		}
 	}
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = invalidateAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
@@ -1381,7 +1372,7 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	return nil
 }
 
-func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot, snapshot snapshotRecord) (fromAccountId uint32, toAccountId uint32, err error) {
+func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh BackgroundExec, stmt *tree.RestoreSnapShot, snapshot snapshotRecord) (fromAccountId uint32, toAccountId uint32, accountRecreated bool, err error) {
 	srcAccount := string(stmt.AccountName)
 	toAccount := string(stmt.ToAccountName)
 
@@ -1406,25 +1397,31 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 
 					toAccountId, err = getAccountId(ctx, bh, srcAccount)
 					if err != nil {
+						if !strings.Contains(err.Error(), "no such account") {
+							return
+						}
 						// create new account
 						var accountRecord *accountRecord
 						var rntErr error
 						accountRecord, rntErr = getAccountRecordByTs(ctx, ses, bh, snapshot.snapshotName, snapshot.ts, srcAccount)
 						if rntErr != nil {
+							err = rntErr
 							return
 						}
 
 						rntErr = createDroppedAccount(ctx, ses, bh, snapshot.snapshotName, *accountRecord)
 						if rntErr != nil {
+							err = rntErr
 							return
 						}
 
 						toAccountId, rntErr = getAccountId(ctx, bh, accountRecord.accountName)
 						if rntErr != nil {
+							err = rntErr
 							return
 						}
 
-						return fromAccountId, toAccountId, nil
+						return fromAccountId, toAccountId, true, nil
 					}
 					return
 				}
