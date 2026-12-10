@@ -291,4 +291,11 @@ func TestResolveDigestSettingsFallback(t *testing.T) {
 		mode, _ = resolveDigestSettings(bgProc)
 		require.Equal(t, "", mode)
 	})
+
+	t.Run("literal provenance context helper", func(t *testing.T) {
+		require.False(t, IsStatementDigestLiteralArg(nil))
+		require.False(t, IsStatementDigestLiteralArg(context.Background()))
+		require.True(t, IsStatementDigestLiteralArg(WithStatementDigestLiteralArg(nil, true)))
+		require.False(t, IsStatementDigestLiteralArg(WithStatementDigestLiteralArg(context.Background(), false)))
+	})
 }

@@ -1840,8 +1840,11 @@ func ResolveAlterTableAlgorithm(
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_COPY
 	functionalCopy := false
+	hasTableCharsetOrCollateOption := false
 	for _, spec := range validAlterSpecs {
 		switch spec.(type) {
+		case *tree.TableOptionCharset, *tree.TableOptionCollate:
+			hasTableCharsetOrCollateOption = true
 		case *tree.AlterTableModifyColumnClause, *tree.AlterTableChangeColumnClause, *tree.AlterTableRenameColumnClause:
 			// Even an in-place source widening changes the functional key's
 			// inferred type. Rebind and rebuild it together with the base rows.
@@ -1917,27 +1920,25 @@ Loop:
 			algorithm = plan.AlterTable_COPY
 		case *tree.AlterTableModifyColumnClause:
 			algorithm = plan.AlterTable_COPY
-			if !columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.NewColumn.Name.ColName()) {
-				var ok bool
-				ok, err = isInplaceModifyColumn(ctx, option, tableDef)
-				if err != nil {
-					return
-				}
-				if ok {
-					algorithm = plan.AlterTable_INPLACE
-				}
+			var ok bool
+			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
+			if err != nil {
+				return
+			}
+			if ok && (!columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.NewColumn.Name.ColName()) ||
+				(!hasTableCharsetOrCollateOption && alterColumnPreservesDefaultSemantics(ctx, option.NewColumn.Name.ColName(), option.NewColumn, tableDef))) {
+				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableChangeColumnClause:
 			algorithm = plan.AlterTable_COPY
-			if !columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.OldColumnName.ColName()) {
-				var ok bool
-				ok, err = isInplaceChangeColumn(ctx, option, tableDef)
-				if err != nil {
-					return
-				}
-				if ok {
-					algorithm = plan.AlterTable_INPLACE
-				}
+			var ok bool
+			ok, err = isInplaceChangeColumn(ctx, option, tableDef)
+			if err != nil {
+				return
+			}
+			if ok && (!columnChangeAffectsGeneratedDefaultFunc(ctx, tableDef, option.OldColumnName.ColName()) ||
+				(!hasTableCharsetOrCollateOption && alterColumnPreservesDefaultSemantics(ctx, option.OldColumnName.ColName(), option.NewColumn, tableDef))) {
+				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableRenameColumnClause:
 			requiresRebuild, err := renameColumnRequiresPluginIndexRebuild(tableDef, option.OldColumnName.ColName())
@@ -2334,6 +2335,119 @@ func columnChangeAffectsGeneratedDefaultFunc(ctx context.Context, tableDef *Tabl
 		}
 	}
 	return false
+}
+
+// alterColumnPreservesDefaultSemantics returns true only when a MODIFY/CHANGE
+// COLUMN on a column referenced by DEFAULT(col) is strictly a metadata-only
+// change (e.g. COMMENT) that preserves column name, non-generated status, exact
+// type/width/charset/collation/enum/nullability/on-update/auto-incr, and
+// equivalent DEFAULT definition.
+func alterColumnPreservesDefaultSemantics(
+	ctx context.Context,
+	oldColName string,
+	newColumn *tree.ColumnTableDef,
+	tableDef *TableDef,
+) bool {
+	if tableDef == nil || newColumn == nil || oldColName == "" {
+		return false
+	}
+	if !strings.EqualFold(oldColName, newColumn.Name.ColName()) {
+		return false
+	}
+	oCol := FindColumn(tableDef.Cols, oldColName)
+	if oCol == nil || oCol.GeneratedCol != nil {
+		return false
+	}
+
+	nTy, err := getColumnTypeFromAst(ctx, newColumn, tableDef.DefaultCharset, nil)
+	if err != nil {
+		return false
+	}
+	oTy := oCol.Typ
+	if oTy.Id != nTy.Id ||
+		oTy.Width != nTy.Width ||
+		oTy.Scale != nTy.Scale ||
+		oTy.Enumvalues != nTy.Enumvalues ||
+		oTy.EnumCollation != nTy.EnumCollation ||
+		oTy.AutoIncr != nTy.AutoIncr ||
+		oTy.Charset != nTy.Charset ||
+		oTy.CollationVersion != nTy.CollationVersion ||
+		oTy.GetNumericAttributes() != nTy.GetNumericAttributes() {
+		return false
+	}
+
+	nNullAbility := true
+	hasNullAttr := false
+	var nDefaultAttr *tree.AttributeDefault
+	nOnUpdate := ""
+	hasOnUpdateAttr := false
+	for _, attr := range newColumn.Attributes {
+		switch a := attr.(type) {
+		case *tree.AttributeNull:
+			if hasNullAttr {
+				return false
+			}
+			nNullAbility = a.Is
+			hasNullAttr = true
+		case *tree.AttributeDefault:
+			if nDefaultAttr != nil {
+				return false
+			}
+			nDefaultAttr = a
+		case *tree.AttributeOnUpdate:
+			if hasOnUpdateAttr {
+				return false
+			}
+			nOnUpdate = tree.String(a.Expr, dialect.MYSQL)
+			hasOnUpdateAttr = true
+		}
+	}
+
+	oNullAbility := !oCol.Typ.NotNullable && (oCol.Default == nil || oCol.Default.NullAbility)
+	if oNullAbility != nNullAbility {
+		return false
+	}
+
+	oOnUpdate := ""
+	if oCol.OnUpdate != nil {
+		oOnUpdate = oCol.OnUpdate.OriginString
+	}
+	if oOnUpdate != nOnUpdate {
+		return false
+	}
+
+	oHasDefault := oCol.Default != nil && (oCol.Default.OriginString != "" || oCol.Default.Expr != nil)
+	if !oHasDefault {
+		return nDefaultAttr == nil
+	}
+	if nDefaultAttr == nil {
+		return false
+	}
+	return defaultAstExprEquals(ctx, oCol.Default.OriginString, nDefaultAttr.Expr)
+}
+
+func defaultAstExprEquals(ctx context.Context, oOrigin string, nAstExpr tree.Expr) bool {
+	if oOrigin == "" || nAstExpr == nil {
+		return false
+	}
+	nStr := tree.String(nAstExpr, dialect.MYSQL)
+	if oOrigin == nStr {
+		return true
+	}
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "SELECT "+oOrigin, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return false
+	}
+	sc, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(sc.Exprs) != 1 {
+		return false
+	}
+	return tree.String(sc.Exprs[0].Expr, dialect.MYSQL) == nStr
 }
 
 func generatedColReferencesDefaultOf(ctx context.Context, origin string, colName string) bool {

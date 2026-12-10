@@ -151,10 +151,14 @@ INSERT INTO t_def_bitcast (id) VALUES (2);
 SELECT id, g FROM t_def_bitcast ORDER BY id;
 DROP TABLE t_def_bitcast;
 
-# Unrelated metadata-only MODIFY COLUMN remains eligible for INPLACE
+# Unrelated and semantics-preserving metadata-only MODIFY COLUMN remain eligible for INPLACE
 CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
 INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
 ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE;
+--error 20103
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 9;
 SHOW CREATE TABLE t_def_inplace;
 SELECT id, a, b, g FROM t_def_inplace;
 DROP TABLE t_def_inplace;

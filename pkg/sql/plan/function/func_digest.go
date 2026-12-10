@@ -159,6 +159,28 @@ func evalStatementDigest(
 
 const statementDigestUndisclosedOverloadOffset = 3
 
+type statementDigestLiteralArgContextKey struct{}
+
+// WithStatementDigestLiteralArg records whether the AST argument to
+// STATEMENT_DIGEST(_TEXT) originated from a plain literal rather than a
+// variable, parameter, column reference, or expression.
+func WithStatementDigestLiteralArg(ctx context.Context, isLiteral bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, statementDigestLiteralArgContextKey{}, isLiteral)
+}
+
+// IsStatementDigestLiteralArg reports whether ctx explicitly carries a true
+// literal-argument provenance marker from AST function binding.
+func IsStatementDigestLiteralArg(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	isLiteral, _ := ctx.Value(statementDigestLiteralArgContextKey{}).(bool)
+	return isLiteral
+}
+
 // IsStatementDigestUndisclosedOverload reports whether overload is a planner-only
 // variant whose input did not originate from a literal and must not disclose
 // parser error details.

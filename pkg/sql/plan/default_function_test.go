@@ -569,5 +569,137 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		colFn := extractDigestFunc(colDigestPlan)
 		_, colOv := function.DecodeOverloadID(colFn.GetFunc().GetObj())
 		require.True(t, function.IsStatementDigestUndisclosedOverload(colOv))
+
+		// Parenthesized literal retains literal provenance; CAST and PREPARE markers stay undisclosed.
+		parenLitPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(('SELECT FROM'))")
+		require.NoError(t, err)
+		parenLitFn := extractDigestFunc(parenLitPlan)
+		_, parenLitOv := function.DecodeOverloadID(parenLitFn.GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(parenLitOv))
+
+		castDigestPlan, err := buildSingleStmt(mock, t, "SELECT STATEMENT_DIGEST(CAST('SELECT FROM' AS CHAR))")
+		require.NoError(t, err)
+		castFn := extractDigestFunc(castDigestPlan)
+		_, castOv := function.DecodeOverloadID(castFn.GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(castOv))
+
+		prepDigestPlan, err := buildSingleStmt(mock, t, "PREPARE p_digest FROM 'SELECT STATEMENT_DIGEST(?)'")
+		require.NoError(t, err)
+		prepExecPlan := resolveQueryPlan(prepDigestPlan).GetQuery()
+		require.NotNil(t, prepExecPlan)
+		prepProj := prepExecPlan.GetNodes()[len(prepExecPlan.GetNodes())-1].GetProjectList()
+		require.NotEmpty(t, prepProj)
+		_, prepOv := function.DecodeOverloadID(prepProj[0].GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(prepOv))
+
+		// Synthetic BindFuncExprImplByPlanExpr without AST literal provenance must select undisclosed.
+		litArg := makePlan2StringConstExprWithType("SELECT FROM")
+		synthBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "statement_digest", []*planpb.Expr{litArg})
+		require.NoError(t, err)
+		_, synthOv := function.DecodeOverloadID(synthBound.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(synthOv))
+
+		// rebindFuncExprImplByPlanExpr preserves undisclosed, keeps public only for literal args,
+		// and conservatively selects undisclosed when originalBoundExpr is nil without AST marker.
+		rebindFromUndisclosed, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), synthBound.GetF(), "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, synthBound, false)
+		require.NoError(t, err)
+		_, rebindUndisclosedOv := function.DecodeOverloadID(rebindFromUndisclosed.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindUndisclosedOv))
+
+		publicBoundExpr := &planpb.Expr{
+			Typ:  litDigestPlan.GetQuery().GetNodes()[len(litDigestPlan.GetQuery().GetNodes())-1].GetProjectList()[0].Typ,
+			Expr: &planpb.Expr_F{F: litFn},
+		}
+		rebindFromPublicLit, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, publicBoundExpr, false)
+		require.NoError(t, err)
+		_, rebindPublicLitOv := function.DecodeOverloadID(rebindFromPublicLit.GetF().GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(rebindPublicLitOv))
+
+		colArg := &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Col{
+				Col: &planpb.ColRef{RelPos: 0, ColPos: 0},
+			},
+		}
+		rebindFromPublicCol, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{colArg}, nil, publicBoundExpr, false)
+		require.NoError(t, err)
+		_, rebindPublicColOv := function.DecodeOverloadID(rebindFromPublicCol.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindPublicColOv))
+
+		rebindNilOrig, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		require.NoError(t, err)
+		_, rebindNilOrigOv := function.DecodeOverloadID(rebindNilOrig.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNilOrigOv))
+
+		rebindNilOrigWithMarker, err := rebindFuncExprImplByPlanExpr(
+			function.WithStatementDigestLiteralArg(mock.ctxt.GetContext(), true),
+			litFn, "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nil, false)
+		require.NoError(t, err)
+		_, rebindMarkerOv := function.DecodeOverloadID(rebindNilOrigWithMarker.GetF().GetFunc().GetObj())
+		require.False(t, function.IsStatementDigestUndisclosedOverload(rebindMarkerOv))
+
+		// Metadata-only ALTER on a column referenced by DEFAULT(col) must allow INPLACE
+		// when type/width/nullability/DEFAULT semantics are strictly preserved, and require COPY otherwise.
+		modRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		chgRefMetadataPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t CHANGE COLUMN a a INT DEFAULT 5 COMMENT 'note2', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, chgRefMetadataPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+
+		// Omitting explicit DEFAULT or changing nullability must require COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT NOT NULL DEFAULT 5, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Widening VARCHAR on a DEFAULT(col)-referenced column must require COPY, while pure COMMENT allows INPLACE.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_varchar_t (a VARCHAR(10) DEFAULT 'hi', g VARCHAR(20) GENERATED ALWAYS AS (CONCAT(DEFAULT(a), '!')) STORED)")
+		modVarcharMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modVarcharMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t MODIFY COLUMN a VARCHAR(20) DEFAULT 'hi', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Column without explicit DEFAULT: pure COMMENT allows INPLACE, adding DEFAULT requires COPY.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_nodef_t (a INT, g INT GENERATED ALWAYS AS (COALESCE(DEFAULT(a), 0)) STORED)")
+		modNoDefMetaPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT COMMENT 'c', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modNoDefMetaPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_nodef_t MODIFY COLUMN a INT DEFAULT 1, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Normalized equivalent DEFAULT expression (e.g. CURRENT_TIMESTAMP vs CURRENT_TIMESTAMP())
+		// allows INPLACE, while changing ON UPDATE requires COPY.
+		registerDefaultFuncTestTable(t, mock, "CREATE TABLE gen_exprdef_t (ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, g TIMESTAMP GENERATED ALWAYS AS (DEFAULT(ts)) STORED)")
+		modNormDefPlan, err := buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP COMMENT 'ok', ALGORITHM=INPLACE")
+		require.NoError(t, err)
+		require.Equal(t, planpb.AlterTable_INPLACE, modNormDefPlan.GetDdl().GetAlterTable().GetAlgorithmType())
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT 'drop on update', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Duplicate ON UPDATE / DEFAULT attributes must fail closed to COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_exprdef_t MODIFY COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, ALGORITHM=INPLACE")
+		require.Error(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_inplace_t MODIFY COLUMN a INT DEFAULT 9 DEFAULT 5, ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Same-statement DEFAULT CHARSET / COLLATE change + MODIFY COLUMN must fail closed to COPY.
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE gen_varchar_t DEFAULT CHARSET=latin1, MODIFY COLUMN a VARCHAR(10) DEFAULT 'hi' COMMENT 'c', ALGORITHM=INPLACE")
+		require.Error(t, err)
+
+		// Rebinding with a non-digest originalBoundExpr must fail closed to undisclosed even for literal args.
+		nonDigestBound, err := BindFuncExprImplByPlanExpr(mock.ctxt.GetContext(), "concat", []*planpb.Expr{DeepCopyExpr(litArg)})
+		require.NoError(t, err)
+		rebindFromNonDigest, err := rebindFuncExprImplByPlanExpr(
+			mock.ctxt.GetContext(), nonDigestBound.GetF(), "statement_digest", []*planpb.Expr{DeepCopyExpr(litArg)}, nil, nonDigestBound, false)
+		require.NoError(t, err)
+		_, rebindNonDigestOv := function.DecodeOverloadID(rebindFromNonDigest.GetF().GetFunc().GetObj())
+		require.True(t, function.IsStatementDigestUndisclosedOverload(rebindNonDigestOv))
 	})
 }

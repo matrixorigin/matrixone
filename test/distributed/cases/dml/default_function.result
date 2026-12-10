@@ -168,18 +168,22 @@ DROP TABLE t_def_bitcast;
 CREATE TABLE t_def_inplace (id INT PRIMARY KEY, a INT DEFAULT 5, b INT, g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED);
 INSERT INTO t_def_inplace (id, b) VALUES (1, 10);
 ALTER TABLE t_def_inplace MODIFY COLUMN b INT COMMENT 'updated', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 5 COMMENT 'note', ALGORITHM=INPLACE;
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT COMMENT 'dropped default', ALGORITHM=INPLACE;
+invalid input: ALGORITHM=INPLACE is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
+ALTER TABLE t_def_inplace MODIFY COLUMN a INT DEFAULT 9;
 SHOW CREATE TABLE t_def_inplace;
 ➤ Table[12,13,0]  ¦  Create Table[12,194,0]  𝄀
 t_def_inplace  ¦  CREATE TABLE `t_def_inplace` (
   `id` int NOT NULL,
-  `a` int DEFAULT 5,
+  `a` int DEFAULT 9,
   `b` int DEFAULT NULL COMMENT 'updated',
   `g` int GENERATED ALWAYS AS ((default(a) + 1)) STORED,
   PRIMARY KEY (`id`)
 )
 SELECT id, a, b, g FROM t_def_inplace;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  g[4,32,0]  𝄀
-1  ¦  5  ¦  10  ¦  6
+1  ¦  5  ¦  10  ¦  10
 DROP TABLE t_def_inplace;
 CREATE TABLE t_def_like_escape (id INT PRIMARY KEY, a VARCHAR(20), e VARCHAR(4) DEFAULT '!', g BOOLEAN GENERATED ALWAYS AS (a LIKE '!_%' ESCAPE DEFAULT(e)) STORED);
 INSERT INTO t_def_like_escape (id, a) VALUES (1, '_x'), (2, '#_x');
