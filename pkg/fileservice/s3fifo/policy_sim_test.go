@@ -601,6 +601,55 @@ func TestPolicyMovesToNewWorkingSet(t *testing.T) {
 	require.Greater(t, r["wtinylfu"].byteHit(), 0.99)
 }
 
+// Once the old hot set stops being read, a fitting new set must be able to
+// displace it even if both sets have saturated their frequency counters.
+func TestPolicyMovesPastSaturatedVictim(t *testing.T) {
+	cache := newSimCache(t, 4<<10, true)
+	t.Cleanup(cache.close)
+	old := simAccess{key: 1, size: 3 << 10}
+	fresh := simAccess{key: 2, size: 3 << 10}
+	require.False(t, cache.access(old, 0))
+	for range sketchMaxFrequency {
+		require.True(t, cache.access(old, 0))
+	}
+	challenge := func() {
+		t.Helper()
+		for range staleVictimChecks - 1 {
+			require.False(t, cache.access(fresh, 0))
+		}
+	}
+	challenge()
+	// Reading the incumbent gives it another CLOCK chance.
+	require.True(t, cache.access(old, 0))
+	challenge()
+	// Replacing it starts at a fresh queue position, too.
+	replacement := newValue(int(old.key), &cache.misuse)
+	replaced := cache.c.Replace(int(old.key), replacement, old.size)
+	replacement.Release()
+	require.True(t, replaced)
+	challenge()
+	require.False(t, cache.access(simAccess{key: 3, size: old.size}, 0))
+	require.True(t, cache.c.Contains(int(old.key)), "a cold key cannot displace even a stale resident")
+	require.False(t, cache.access(fresh, 0))
+	require.True(t, cache.access(fresh, 0), "the equally hot key can now displace the stale resident")
+}
+
+// A repeated scan can saturate every counter before the regular aging sample.
+// Its equally hot blocks should keep close to half of the reads cached, with few replacements.
+func TestPolicySaturatedScanChurn(t *testing.T) {
+	const slots, size = 120, 4096
+	const keys = 2 * slots
+	cache := newSimCache(t, slots*size, true)
+	t.Cleanup(cache.close)
+	trace := make([]simAccess, (32+24)*keys)
+	for i := range trace {
+		trace[i] = simAccess{key: uint64(i % keys), size: size}
+	}
+	result := simulate(cache, trace, 32*keys)
+	require.Greater(t, result.byteHit(), 0.45)
+	require.Less(t, result.insertedBytes, result.reqBytes/50, "fewer than 2% of scanned bytes reinserted")
+}
+
 // A loop over four times the cache of values of varied sizes, as column chunks are: the cache
 // keeps a quarter of the bytes. Evicting a value larger than the one coming in leaves the cache
 // below its capacity; a newcomer let into that gap without being judged would take a
