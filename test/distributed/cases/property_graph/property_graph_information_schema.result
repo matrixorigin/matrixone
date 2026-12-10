@@ -1,0 +1,104 @@
+drop database if exists pgq_views;
+create database pgq_views;
+use pgq_views;
+create table member (id int primary key, name varchar(8), age int);
+create table dept (org int, id int, name varchar(8), primary key (org, id));
+create table assign (id int primary key, member_id int, org int, dept_id int, since date);
+create property graph staffing vertex tables (
+member as member key (id) label person properties (name, age) label named properties (name),
+dept as dept key (org, id) label named properties (name))
+edge tables (assign as works_in key (id)
+source key (member_id) references member (id)
+destination key (org, dept_id) references dept (org, id)
+label assigned properties (since));
+select * from information_schema.property_graphs where property_graph_schema = 'pgq_views';
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  STATUS[12,7,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  VALID
+select * from information_schema.pg_element_tables where property_graph_schema = 'pgq_views' order by element_table_alias;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  ELEMENT_TABLE_ALIAS[12,64,0]  ¦  ELEMENT_TABLE_KIND[12,6,0]  ¦  TABLE_CATALOG[12,512,0]  ¦  TABLE_SCHEMA[12,64,0]  ¦  TABLE_NAME[12,64,0]  ¦  ELEMENT_TABLE_DEFINITION[12,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  dept  ¦  VERTEX  ¦  def  ¦  pgq_views  ¦  dept  ¦  null  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  VERTEX  ¦  def  ¦  pgq_views  ¦  member  ¦  null  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  EDGE  ¦  def  ¦  pgq_views  ¦  assign  ¦  null
+select * from information_schema.pg_element_table_key_columns where property_graph_schema = 'pgq_views' order by element_table_alias, ordinal_position;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  ELEMENT_TABLE_ALIAS[12,64,0]  ¦  COLUMN_NAME[12,64,0]  ¦  ORDINAL_POSITION[-5,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  dept  ¦  org  ¦  1  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  dept  ¦  id  ¦  2  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  id  ¦  1  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  id  ¦  1
+select * from information_schema.pg_edge_table_components where property_graph_schema = 'pgq_views' order by edge_end, ordinal_position;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  EDGE_TABLE_ALIAS[12,64,0]  ¦  VERTEX_TABLE_ALIAS[12,64,0]  ¦  EDGE_END[12,11,0]  ¦  EDGE_TABLE_COLUMN_NAME[12,64,0]  ¦  VERTEX_TABLE_COLUMN_NAME[12,64,0]  ¦  ORDINAL_POSITION[-5,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  dept  ¦  DESTINATION  ¦  org  ¦  org  ¦  1  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  dept  ¦  DESTINATION  ¦  dept_id  ¦  id  ¦  2  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  member  ¦  SOURCE  ¦  member_id  ¦  id  ¦  1
+select * from information_schema.pg_element_table_labels where property_graph_schema = 'pgq_views' order by element_table_alias, label_name;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  ELEMENT_TABLE_ALIAS[12,64,0]  ¦  LABEL_NAME[12,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  dept  ¦  named  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  named  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  person  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  assigned
+select * from information_schema.pg_labels where property_graph_schema = 'pgq_views' order by label_name;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  LABEL_NAME[12,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  assigned  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  named  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  person
+select * from information_schema.pg_element_table_properties where property_graph_schema = 'pgq_views' order by element_table_alias, property_name;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  ELEMENT_TABLE_ALIAS[12,64,0]  ¦  PROPERTY_NAME[12,64,0]  ¦  PROPERTY_EXPRESSION[12,256,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  dept  ¦  name  ¦  `name`  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  age  ¦  `age`  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  member  ¦  name  ¦  `name`  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  works_in  ¦  since  ¦  `since`
+select * from information_schema.pg_label_properties where property_graph_schema = 'pgq_views' order by label_name, property_name;
+➤ PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  LABEL_NAME[12,64,0]  ¦  PROPERTY_NAME[12,64,0]  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  assigned  ¦  since  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  named  ¦  name  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  person  ¦  age  𝄀
+def  ¦  pgq_views  ¦  staffing  ¦  person  ¦  name
+select property_graph_name, property_name, data_type, character_maximum_length, numeric_precision, numeric_scale, datetime_precision, dtd_identifier
+from information_schema.pg_property_data_types where property_graph_schema = 'pgq_views' order by property_name;
+➤ property_graph_name[12,64,0]  ¦  property_name[12,64,0]  ¦  data_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  ¦  numeric_precision[-5,64,0]  ¦  numeric_scale[-5,64,0]  ¦  datetime_precision[-5,64,0]  ¦  dtd_identifier[12,64,0]  𝄀
+staffing  ¦  age  ¦  int  ¦  null  ¦  10  ¦  0  ¦  null  ¦  age  𝄀
+staffing  ¦  name  ¦  varchar  ¦  8  ¦  null  ¦  null  ¦  null  ¦  name  𝄀
+staffing  ¦  since  ¦  date  ¦  null  ¦  null  ¦  null  ¦  null  ¦  since
+select * from information_schema.pg_property_graph_privileges where property_graph_schema = 'pgq_views';
+➤ GRANTOR[12,292,0]  ¦  GRANTEE[12,292,0]  ¦  PROPERTY_GRAPH_CATALOG[12,512,0]  ¦  PROPERTY_GRAPH_SCHEMA[12,64,0]  ¦  PROPERTY_GRAPH_NAME[12,64,0]  ¦  PRIVILEGE_TYPE[12,64,0]  ¦  IS_GRANTABLE[12,3,0]
+alter table member modify column age bigint;
+select property_name, data_type from information_schema.pg_property_data_types where property_graph_schema = 'pgq_views' order by property_name;
+➤ property_name[12,64,0]  ¦  data_type[12,65535,0]  𝄀
+age  ¦  bigint  𝄀
+name  ¦  varchar  𝄀
+since  ¦  date
+drop table assign;
+select property_graph_name, status from information_schema.property_graphs where property_graph_schema = 'pgq_views';
+➤ property_graph_name[12,64,0]  ¦  status[12,7,0]  𝄀
+staffing  ¦  INVALID
+select element_table_alias, element_table_kind, table_name from information_schema.pg_element_tables where property_graph_schema = 'pgq_views' order by element_table_alias;
+➤ element_table_alias[12,64,0]  ¦  element_table_kind[12,6,0]  ¦  table_name[12,64,0]  𝄀
+dept  ¦  VERTEX  ¦  dept  𝄀
+member  ¦  VERTEX  ¦  member  𝄀
+works_in  ¦  EDGE  ¦  assign
+select property_name, data_type from information_schema.pg_property_data_types where property_graph_schema = 'pgq_views' order by property_name;
+➤ property_name[12,64,0]  ¦  data_type[12,65535,0]  𝄀
+age  ¦  bigint  𝄀
+name  ¦  varchar  𝄀
+since  ¦  null
+select * from mo_property_graph_metadata('pgq_views', 'create property graph g vertex tables (member as m key (id) label l no properties)') m;
+not supported: mo_property_graph_metadata is private to information_schema metadata views
+create view leak as select * from mo_property_graph_metadata('pgq_views', 'x') m;
+not supported: mo_property_graph_metadata is private to information_schema metadata views
+drop database if exists pgq_views_is_clone;
+create database pgq_views_is_clone clone information_schema;
+select relname from mo_catalog.mo_tables where reldatabase = 'pgq_views_is_clone' and (relname like 'pg\_%' or relname = 'property_graphs') order by relname;
+➤ relname[12,5000,0]  𝄀
+pg_property_graph_privileges
+select count(*) from mo_catalog.mo_tables where reldatabase = 'information_schema' and relkind = 'v' and (relname like 'pg\_%' or relname = 'property_graphs');
+➤ count(*)[-5,64,0]  𝄀
+10
+drop database pgq_views_is_clone;
+drop property graph staffing;
+select count(*) from information_schema.property_graphs where property_graph_schema = 'pgq_views';
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from information_schema.pg_element_tables where property_graph_schema = 'pgq_views';
+➤ count(*)[-5,64,0]  𝄀
+0
+drop database pgq_views;

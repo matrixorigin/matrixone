@@ -40,6 +40,12 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 		// authorization. A table version alone cannot validate these inputs.
 		// Use the AST because a WHERE filter can produce a SELECT plan.
 		return false
+	case *tree.CreatePropertyGraph, *tree.DropPropertyGraph:
+		// The plan holds what binding found: whether the declaration fits its
+		// element tables, and whether a persistent graph of the name exists.
+		// Another session can change either without changing anything the
+		// plan depends on, so EXECUTE binds the statement again.
+		return false
 	default:
 		return planReuse(false, p, preparedLogicalPlan).reusable
 	}

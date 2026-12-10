@@ -5511,6 +5511,11 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 	if err != nil {
 		return err
 	}
+	if database, graph := propertyGraphLevelDatabase(ses, *rp.Level); graph {
+		if err = requireLockedPropertyGraph(ctx, bh, database, rp.Level.TabName, objId); err != nil {
+			return err
+		}
+	}
 
 	// step 3: delete the granted privilege
 	for _, privType = range checkedPrivilegeTypes {
@@ -6030,6 +6035,11 @@ func checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx context.Context, ses 
 		}
 		if err = checkLockedGrantRelation(ctx, bh, dbName, pl.TabName, objID); err != nil {
 			return 0, 0, err
+		}
+		if _, graph := propertyGraphLevelDatabase(ses, pl); graph {
+			if err = requireLockedPropertyGraph(ctx, bh, dbName, pl.TabName, objID); err != nil {
+				return 0, 0, err
+			}
 		}
 	}
 	if err == nil || ot != tree.OBJECT_TYPE_TABLE || !isMissingPrivilegeObjectError(err) ||
@@ -6986,6 +6996,18 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		canExecInRestricted = true
+	case *tree.ShowPropertyGraphs:
+		// Listing and showing a graph need SHOW TABLES on the database the
+		// statement names, which need not be the current one.
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		dbName = st.DBName
+		canExecInRestricted = true
+	case *tree.ShowCreatePropertyGraph:
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		dbName = string(st.Name.SchemaName)
+		canExecInRestricted = true
 	case *tree.CreateTable:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateTable, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
@@ -6997,6 +7019,19 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 			clusterTableOperation = clusterTableCreate
 		}
 		dbName = string(st.Table.SchemaName)
+	case *tree.CreatePropertyGraph:
+		// A graph is created and dropped under the privileges of a view.
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNameDatabaseName(st.Name)
+		dbName = string(st.Name.SchemaName)
+	case *tree.DropPropertyGraph:
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeDropView, PrivilegeTypeDropObject, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		writeDatabaseAndTableDirectly = true
+		appendWriteTableNameDatabaseName(st.Name)
+		dbName = string(st.Name.SchemaName)
 	case *tree.CreateView:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeCreateView, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)

@@ -879,8 +879,10 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 		t.finishTrackedResponseLocked(0, true)
 		return
 	}
-	if s.command == frontend.COM_FIELD_LIST {
-		if status, ok := legacyEOFPacketStatus(msg); ok {
+	if s.command == frontend.COM_FIELD_LIST || s.command == frontend.COM_SET_OPTION {
+		if s.command == frontend.COM_SET_OPTION && isStatuslessEOF(msg) {
+			t.finishTrackedResponseLocked(0, true)
+		} else if status, ok := legacyEOFPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status, true)
 		} else if status, ok := eofOKPacketStatus(msg); ok {
 			t.finishTrackedResponseLocked(status, true)
@@ -898,8 +900,8 @@ func (t *tunnel) trackServerResponse(msg []byte) {
 	s.phase = responsePhaseResult
 }
 
-// FETCH binary rows can also resemble OK packets to the independent
-// transaction-status parser. Only a FETCH terminator supplies server status.
+// A short EOF for COM_SET_OPTION has no transaction status. For FETCH,
+// only an EOF terminator supplies status, since binary rows can resemble OK.
 func (t *tunnel) responseMayCarryTxnStatus(msg []byte) bool {
 	if t == nil {
 		return true
@@ -910,7 +912,13 @@ func (t *tunnel) responseMayCarryTxnStatus(msg []byte) bool {
 	if s.responseContinuation || mysqlPacketPayloadLength(msg) == int(frontend.MaxPayloadSize) {
 		return false
 	}
-	if !s.inFlight || s.command != frontend.COM_STMT_FETCH {
+	if !s.inFlight {
+		return true
+	}
+	if s.command == frontend.COM_SET_OPTION {
+		return !isStatuslessEOF(msg)
+	}
+	if s.command != frontend.COM_STMT_FETCH {
 		return true
 	}
 	if _, ok := legacyEOFPacketStatus(msg); ok {
@@ -918,6 +926,10 @@ func (t *tunnel) responseMayCarryTxnStatus(msg []byte) bool {
 	}
 	_, ok := eofOKPacketStatus(msg)
 	return ok
+}
+
+func isStatuslessEOF(msg []byte) bool {
+	return mysqlPacketPayloadLength(msg) == 1 && isEOFPacket(msg)
 }
 
 func wrapPipeSendError(name string, err error) error {

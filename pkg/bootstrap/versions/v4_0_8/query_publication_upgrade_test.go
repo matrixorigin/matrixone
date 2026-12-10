@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package v4_0_8
+package v4_0_8_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -26,6 +29,15 @@ import (
 )
 
 func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_8.Handler.HandleClusterUpgrade)
+}
+
+func TestV409ReconcilesQueryPublicationAndMetricCatalog(t *testing.T) {
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_9.Handler.HandleClusterUpgrade)
+}
+
+func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(context.Context, executor.TxnExecutor) error) {
+	t.Helper()
 	const addScope = "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"
 	const addDefinition = "alter table mo_catalog.mo_pubs add column query_definition mediumtext default null"
 	const widenDefinition = "alter table mo_catalog.mo_pubs modify column query_definition mediumtext default null"
@@ -58,7 +70,9 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 		{name: "main 4.0.7/53", changes: []string{addScope, addDefinition}},
 		{name: "QUERY preview 4.0.7/55", scope: scope, def: text, changes: []string{widenDefinition}},
 		{name: "main 4.0.7/55", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
+		{name: "main 4.0.7/65", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
 		{name: "QUERY 4.0.8/1", scope: scope, def: mediumText},
+		{name: "QUERY 4.0.8/2", scope: scope, def: mediumText, receipt: receiptRow, progress: progressRow},
 		{name: "receipt table already installed", scope: scope, def: mediumText, receipt: receiptRow},
 		{name: "progress table already installed", scope: scope, def: mediumText, progress: progressRow},
 		{name: "scope column already installed", scope: scope, changes: []string{addDefinition}},
@@ -137,7 +151,7 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 				changes = append(changes, sql)
 				return executor.Result{}, nil
 			}, nil)
-			err := Handler.HandleClusterUpgrade(t.Context(), txn)
+			err := upgrade(t.Context(), txn)
 			if test.ddlFails != "" {
 				require.ErrorIs(t, err, ddlErr)
 				require.Empty(t, changes)
@@ -154,7 +168,7 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 				}
 				failDDL = ""
 				metricAttempts = nil
-				err = Handler.HandleClusterUpgrade(t.Context(), txn)
+				err = upgrade(t.Context(), txn)
 			}
 			if test.wrongCol != "" {
 				if test.readErr != nil {
@@ -173,7 +187,7 @@ func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
 			require.Equal(t, wantMetrics, metricTables)
 			changes = nil
 			metricAttempts = nil
-			require.NoError(t, Handler.HandleClusterUpgrade(t.Context(), txn))
+			require.NoError(t, upgrade(t.Context(), txn))
 			require.Empty(t, changes)
 			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
 			require.Equal(t, wantMetrics, metricTables)

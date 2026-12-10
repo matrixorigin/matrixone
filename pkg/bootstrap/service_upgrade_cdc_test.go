@@ -120,6 +120,7 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 	runtime.RunTest("", func(runtime.Runtime) {
 		source := v4_0_6.Handler.Metadata()
 		var routes []string
+		cdcChecked := false
 		exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
 			switch {
 			case strings.HasPrefix(sql, "SELECT reldatabase, relname, account_id FROM mo_catalog.mo_tables"):
@@ -127,10 +128,15 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 			case sql == versions.LatestVersionSQL:
 				return recoveryVersionResult(t, versions.Version{Version: source.Version, VersionOffset: source.VersionOffset, State: versions.StateReady}), nil
 			case strings.Contains(sql, "from mo_catalog.mo_cdc_task"):
+				cdcChecked = true
+				return executor.Result{}, nil
+			case strings.HasPrefix(sql, "insert into mo_version"):
+				require.True(t, cdcChecked, "CDC admission precedes the final version insert")
 				return executor.Result{}, nil
 			case strings.Contains(sql, "select version from mo_version"):
 				return newBootstrapStringResult(source.Version), nil
 			case strings.HasPrefix(sql, "insert into mo_upgrade"):
+				require.True(t, cdcChecked, "CDC admission precedes route writes")
 				routes = append(routes, sql)
 				return executor.Result{}, nil
 			default:
@@ -140,10 +146,26 @@ func TestLegacyCDCAdmissionEmptyCatalogAdmitsSourceOnward(t *testing.T) {
 		s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, func(s *service) { s.initUpgrade() })
 		t.Cleanup(s.stopper.Stop)
 		require.NoError(t, s.doCheckUpgrade(t.Context()))
-		require.Len(t, routes, 2)
-		final := s.getFinalVersionHandle().Metadata()
-		require.Contains(t, routes[0], fmt.Sprintf("'%s', '4.0.7', '%s',", source.Version, final.Version))
-		require.Contains(t, routes[1], fmt.Sprintf("'4.0.7', '%s', '%s',", final.Version, final.Version))
+		require.Len(t, routes, 3)
+		for i, hop := range []struct {
+			from, to string
+			tenant   int32
+		}{
+			{source.Version, "4.0.7", versions.Yes},
+			{"4.0.7", "4.0.8", versions.No},
+			{"4.0.8", "4.0.9", versions.Yes},
+		} {
+			require.Equal(t, versions.GetVersionUpgradeSQL(versions.VersionUpgrade{
+				FromVersion:        hop.from,
+				ToVersion:          hop.to,
+				FinalVersion:       "4.0.9",
+				FinalVersionOffset: 1,
+				State:              versions.StateCreated,
+				UpgradeOrder:       int32(i),
+				UpgradeCluster:     versions.Yes,
+				UpgradeTenant:      hop.tenant,
+			}), routes[i])
+		}
 	})
 }
 

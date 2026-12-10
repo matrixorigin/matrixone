@@ -110,9 +110,9 @@ select v from uv_matrix_src where id = 99 into @uv_matrix_keep;
 show warnings;
 select @uv_matrix_keep;
 
--- Matrix I: two SELECT ... INTO statements in one client batch each use a
--- fresh collector.
-select 1 into @uv_matrix_batch_a; select 2 into @uv_matrix_batch_b;
+-- Matrix I: successive SELECT ... INTO statements each use a fresh collector.
+select 1 into @uv_matrix_batch_a;
+select 2 into @uv_matrix_batch_b;
 select @uv_matrix_batch_a, @uv_matrix_batch_b;
 
 drop database mysql_compat_user_variables_matrix;

@@ -23,6 +23,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -248,8 +249,9 @@ func TestAutoIDCacheExplicitSpanAndConcurrentDemand(t *testing.T) {
 func TestAutoIDCacheColdServicesAndProbe(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+		const colIndex = 2
 		store := &autoIDCacheStore{IncrValueStore: NewMemStore()}
-		require.NoError(t, store.Create(ctx, 42, []AutoColumn{{TableID: 42, ColName: "id", Step: 1, CacheSize: 1}}, nil))
+		require.NoError(t, store.Create(ctx, 42, []AutoColumn{{TableID: 42, ColName: "id", ColIndex: colIndex, Step: 1, CacheSize: 1}}, nil))
 		first := NewIncrService("", store, Config{EnableAutoIDCache: true}).(*service)
 		second := NewIncrService("", store, Config{EnableAutoIDCache: true}).(*service)
 		defer first.Close()
@@ -259,31 +261,35 @@ func TestAutoIDCacheColdServicesAndProbe(t *testing.T) {
 		defer op.Rollback(ctx)
 		op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: 50})
 		for _, s := range []*service{first, second} {
-			value, err := s.CurrentValue(ctx, 42, "id")
+			value, err := s.CurrentValue(ctx, 42, colIndex)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), value)
-			probe, err := s.GetLastAllocateTS(ctx, 42, 0, op, "id")
+			probe, err := s.GetLastAllocateTS(ctx, 42, 0, op, colIndex)
 			require.NoError(t, err)
 			require.Equal(t, op.SnapshotTS(), probe)
-			_, err = s.GetLastAllocateTS(ctx, 42, 0, nil, "id")
+			_, err = s.GetLastAllocateTS(ctx, 42, 0, nil, colIndex)
 			require.ErrorContains(t, err, "transaction snapshot")
 		}
+		_, err = second.CurrentValue(ctx, 42, 0)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+		_, err = second.GetLastAllocateTS(ctx, 42, 0, op, 0)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 		require.Empty(t, store.requests())
 		mp := mpool.MustNewZero()
 		for i, s := range []*service{first, second, first} {
 			v := vector.NewVec(types.T_uint64.ToType(), mp)
 			require.NoError(t, vector.AppendFixed(v, uint64(0), true, mp))
-			id, err := s.InsertValues(ctx, 42, 0, op, []*vector.Vector{v}, 1, 999999)
+			id, err := s.InsertValues(ctx, 42, 0, op, []*vector.Vector{nil, nil, v}, 1, 999999)
 			v.Free(mp)
 			require.NoError(t, err)
 			require.Equal(t, uint64(i+1), id)
-			value, err := second.CurrentValue(ctx, 42, "id")
+			value, err := second.CurrentValue(ctx, 42, colIndex)
 			require.NoError(t, err)
 			require.Equal(t, uint64(i+2), value)
 		}
 		require.Equal(t, []int{1, 1, 1}, store.requests())
 		require.NoError(t, second.Reload(ctx, 42))
-		value, err := second.CurrentValue(ctx, 42, "id")
+		value, err := second.CurrentValue(ctx, 42, colIndex)
 		require.NoError(t, err)
 		require.Equal(t, uint64(4), value)
 		require.Equal(t, []int{1, 1, 1}, store.requests())
@@ -294,11 +300,11 @@ func TestAutoIDCacheColdServicesAndProbe(t *testing.T) {
 		v := vector.NewVec(types.T_uint8.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(v, uint8(0), true, mp))
 		require.NoError(t, vector.AppendFixed(v, uint8(0), true, mp))
-		_, err = second.InsertValues(ctx, 42, 0, op, []*vector.Vector{v}, 2, 0)
+		_, err = second.InsertValues(ctx, 42, 0, op, []*vector.Vector{nil, nil, v}, 2, 0)
 		v.Free(mp)
 		require.Error(t, err)
 		op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: 150})
-		probe, err := second.GetLastAllocateTS(ctx, 42, 0, op, "id")
+		probe, err := second.GetLastAllocateTS(ctx, 42, 0, op, colIndex)
 		require.NoError(t, err)
 		require.Equal(t, timestamp.Timestamp{PhysicalTime: 100}, probe)
 		require.Zero(t, mp.CurrNB())
@@ -312,7 +318,7 @@ func TestAutoIDCacheCurrentValueOverflow(t *testing.T) {
 		require.NoError(t, store.Create(ctx, 42, []AutoColumn{{ColName: "id", Offset: math.MaxUint64, Step: 1, CacheSize: 1}}, nil))
 		s := NewIncrService("", store, Config{EnableAutoIDCache: true})
 		defer s.Close()
-		_, err := s.CurrentValue(ctx, 42, "id")
+		_, err := s.CurrentValue(ctx, 42, 0)
 		require.Error(t, err)
 	})
 }

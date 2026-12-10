@@ -443,6 +443,40 @@ func Test_Allocate(t *testing.T) {
 	)
 }
 
+func TestSQLStoreAllocateAtExhaustedOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset uint64
+		step   uint64
+	}{
+		{"unit_step", math.MaxUint64, 1},
+		{"unaligned_limit", math.MaxUint64 - 2, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 12)
+			commitTS := timestamp.Timestamp{PhysicalTime: 20}
+			txnOp := &testTxnOperator{commitTS: commitTS}
+			mp := mpool.MustNewZero()
+			exec := executor.NewMemExecutor2(func(sql string) (executor.Result, error) {
+				require.True(t, strings.HasPrefix(sql, "select offset, step from mo_increment_columns"))
+				res := executor.NewMemResult([]types.Type{types.T_uint64.ToType(), types.T_uint64.ToType()}, mp)
+				res.NewBatchWithRowCount(1)
+				executor.AppendFixedRows(res, 0, []uint64{tc.offset})
+				executor.AppendFixedRows(res, 1, []uint64{tc.step})
+				return res.GetResult(), nil
+			}, txnOp)
+			store := &sqlStore{exec: exec}
+
+			from, to, allocatedAt, err := store.Allocate(ctx, 10, "id", 1, nil)
+			require.NoError(t, err)
+			require.Equal(t, uint64(math.MaxUint64), from)
+			require.Equal(t, from, to)
+			require.Equal(t, commitTS, allocatedAt)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
 // TestAllocateWithEmptyCommitTS verifies that when CommitTS is empty (e.g., during CREATE TABLE),
 // the Allocate function falls back to using SnapshotTS for lastAllocateAt.
 // This fix prevents PrimaryKeysMayBeUpserted from scanning an excessively large time range.
@@ -673,14 +707,13 @@ func Test_Allocate_Retry_When_AffectedRows_Invalid(t *testing.T) {
 	require.Equal(t, int32(2), updateCnt.Load())
 }
 
-func newForceSetOffsetResult(colName string, offset uint64) executor.Result {
+func newForceSetOffsetResult(offset uint64) executor.Result {
 	memRes := executor.NewMemResult(
-		[]types.Type{types.New(types.T_varchar, 64, 0), types.New(types.T_uint64, 64, 0)},
+		[]types.Type{types.T_uint64.ToType()},
 		mpool.MustNewZero(),
 	)
 	memRes.NewBatchWithRowCount(1)
-	executor.AppendStringRows(memRes, 0, []string{colName})
-	executor.AppendFixedRows(memRes, 1, []uint64{offset})
+	executor.AppendFixedRows(memRes, 0, []uint64{offset})
 	return memRes.GetResult()
 }
 
@@ -693,8 +726,8 @@ func TestSQLStoreSetOffset(t *testing.T) {
 	sqlExecutor := executor.NewMemExecutor2(
 		func(sql string) (executor.Result, error) {
 			executedSQLs = append(executedSQLs, sql)
-			if strings.HasPrefix(sql, "select col_name, offset from mo_increment_columns") {
-				return newForceSetOffsetResult("old_col", math.MaxUint64), nil
+			if strings.HasPrefix(sql, "select offset from mo_increment_columns") {
+				return newForceSetOffsetResult(math.MaxUint64), nil
 			}
 			return executor.Result{AffectedRows: 1}, nil
 		},
@@ -713,9 +746,9 @@ func TestSQLStoreSetOffset(t *testing.T) {
 	require.Contains(t, executedSQLs[0], "table_id = 10")
 	require.Contains(t, executedSQLs[0], "col_name = 'auto_col'")
 	require.Contains(t, executedSQLs[1], "update mo_increment_columns set offset = 100")
-	require.Contains(t, executedSQLs[2], "select col_name, offset from mo_increment_columns")
+	require.Contains(t, executedSQLs[2], "select offset from mo_increment_columns")
 	require.Contains(t, executedSQLs[2], "col_index = 3")
-	require.Contains(t, executedSQLs[3], "update mo_increment_columns set col_name = 'renamed_col', offset = 18446744073709551615")
+	require.Contains(t, executedSQLs[3], "update mo_increment_columns set offset = 18446744073709551615")
 	require.Contains(t, executedSQLs[3], "table_id = 10")
 	require.Contains(t, executedSQLs[3], "col_index = 3")
 }
@@ -728,8 +761,8 @@ func TestSQLStoreSetOffsetEscapesColumnNameLiteral(t *testing.T) {
 	sqlExecutor := executor.NewMemExecutor2(
 		func(sql string) (executor.Result, error) {
 			executedSQLs = append(executedSQLs, sql)
-			if strings.HasPrefix(sql, "select col_name, offset from mo_increment_columns") {
-				return newForceSetOffsetResult("old_col", 100), nil
+			if strings.HasPrefix(sql, "select offset from mo_increment_columns") {
+				return newForceSetOffsetResult(100), nil
 			}
 			return executor.Result{AffectedRows: 1}, nil
 		},
@@ -748,7 +781,7 @@ func TestSQLStoreSetOffsetEscapesColumnNameLiteral(t *testing.T) {
 	require.Contains(t, executedSQLs[1], `col_name = 'auto''col\\x'`)
 	require.Contains(t, executedSQLs[2], "col_index = 7")
 	require.Contains(t, executedSQLs[3], "col_index = 7")
-	require.Contains(t, executedSQLs[3], `col_name = 'new''col\\x'`)
+	require.NotContains(t, executedSQLs[3], "col_name")
 }
 
 func TestSQLStoreForceSetOffsetRejectsMissingColumn(t *testing.T) {
@@ -769,19 +802,17 @@ func TestSQLStoreForceSetOffsetValidatesZeroAffectedRows(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 12)
 	for _, tc := range []struct {
 		name          string
-		currentName   string
 		currentOffset uint64
 		wantErr       bool
 	}{
-		{name: "unchanged row", currentName: "auto_col", currentOffset: 101},
-		{name: "stale name", currentName: "old_col", currentOffset: 101, wantErr: true},
-		{name: "lost update", currentName: "auto_col", currentOffset: 100, wantErr: true},
+		{name: "unchanged row", currentOffset: 101},
+		{name: "lost update", currentOffset: 100, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sqlExecutor := executor.NewMemExecutor2(
 				func(sql string) (executor.Result, error) {
-					if strings.HasPrefix(sql, "select col_name, offset from mo_increment_columns") {
-						return newForceSetOffsetResult(tc.currentName, tc.currentOffset), nil
+					if strings.HasPrefix(sql, "select offset from mo_increment_columns") {
+						return newForceSetOffsetResult(tc.currentOffset), nil
 					}
 					return executor.Result{AffectedRows: 0}, nil
 				},

@@ -140,6 +140,7 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		entry             string
+		table             string
 		unavailable       bool
 		status            pubsub.SubStatus
 		alias             string
@@ -168,6 +169,8 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 		{name: "QUERY replaced by unauthorized TABLE by named snapshot", entry: "snapshot", alias: snapshotDB, targets: "other", currentTables: true, skip: true},
 		{name: "QUERY replaced by unauthorized TABLE by PITR", entry: "pitr", alias: snapshotDB, targets: "other", currentTables: true, skip: true},
 		{name: "QUERY replaced by authorized TABLE", alias: snapshotDB, targets: "subscriber", currentTables: true, system: true},
+		{name: "QUERY replaced by authorized TABLE by PITR", entry: "pitr", alias: snapshotDB, targets: "subscriber", currentTables: true},
+		{name: "PITR rejects table restore in a subscription database", entry: "pitr", table: "t", alias: snapshotDB, targets: "subscriber", wantError: "can't restore to table for sub db"},
 		{name: "QUERY replaced by authorized TABLE with authorization revoked at CREATE", alias: snapshotDB, targets: "subscriber", currentTables: true, system: true, revokeOnDDL: true, wantError: "is not allowed to subscribe"},
 		{name: "inactive historical QUERY replaced by authorized TABLE", alias: snapshotDB, targets: "subscriber", currentTables: true, status: pubsub.SubStatusNotAuthorized, skip: true},
 		{name: "unavailable historical alias", unavailable: true, alias: snapshotDB, targets: "subscriber"},
@@ -184,6 +187,7 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 		{name: "active alias revoked for timestamp", entry: "timestamp", unavailable: true, alias: snapshotDB, targets: "other", skip: true},
 		{name: "active alias revoked for PITR", entry: "pitr", alias: snapshotDB, targets: "other", skip: true},
 		{name: "CREATE rechecks authorization", unavailable: true, alias: snapshotDB, targets: "subscriber", system: true, revokeOnDDL: true, wantError: "is not allowed to subscribe"},
+		{name: "CREATE rechecks authorization by PITR", entry: "pitr", unavailable: true, alias: snapshotDB, targets: "subscriber", revokeOnDDL: true, wantError: "is not allowed to subscribe"},
 		{name: "invalid query scope", unavailable: true, alias: snapshotDB, targets: "subscriber", conflict: true, wantError: "publication export is unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,7 +329,9 @@ func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 			case "timestamp":
 				err = restoreDatabaseFromTS(sourceCtx, "", bh, snapshotDB, 42, sourceID, targetID, nil, nil, false, nil)
 			case "pitr":
-				err = restoreToDatabaseOrTableWithPitr(sourceCtx, "", bh, "pitr", 42, snapshotDB, "", nil, nil, sourceID, nil)
+				var recreated bool
+				recreated, err = restoreToDatabaseOrTableWithPitr(sourceCtx, "", bh, "pitr", 42, snapshotDB, tc.table, nil, nil, sourceID, nil)
+				require.Equal(t, !tc.skip && tc.wantError == "", recreated)
 			default:
 				err = restoreToSubDb(ctx, "", bh, "cluster_snapshot", record)
 			}
