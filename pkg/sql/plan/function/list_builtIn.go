@@ -11390,6 +11390,29 @@ var supportedControlBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `mo_logtail_applied_time`
+	{
+		functionId: MO_LOGTAIL_APPLIED_TIME,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			{
+				overloadId:      0,
+				args:            []types.T{},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return moLogtailAppliedTime
+				},
+			},
+		},
+	},
+
 	// function `mo_ctl`
 	{
 		functionId: MO_CTL,
