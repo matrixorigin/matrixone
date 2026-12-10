@@ -257,6 +257,11 @@ func TestJoinBuildLocalDomainCompaction(t *testing.T) {
 func tpchSF100Plan(t *testing.T, name string) *planpb.Query {
 	sql, err := os.ReadFile("tpch/" + name + ".sql")
 	require.NoError(t, err)
+	return tpchSF100PlanSQL(t, string(sql))
+}
+
+// tpchSF100PlanSQL plans a query against the TPC-H tables at SF100 sizes.
+func tpchSF100PlanSQL(t *testing.T, sql string) *planpb.Query {
 	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
 	cache := NewStatsCache()
 	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
@@ -284,7 +289,7 @@ func tpchSF100Plan(t *testing.T, name string) *planpb.Query {
 		cache.Set(table.TblId, stats)
 	}
 	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
-	stmts, err := mysql.Parse(ctx.GetContext(), string(sql), 1)
+	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
 	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
@@ -314,4 +319,77 @@ func TestJoinBuildLocalDomainQ21(t *testing.T) {
 	}
 	require.True(t, found[planpb.Node_SEMI.String()], "the EXISTS join filters l2")
 	require.True(t, found[planpb.Node_ANTI.String()], "the NOT EXISTS join filters l3")
+}
+
+// asSinkProducerStep makes q's only step the first of two: its root feeds a
+// SINK, and the second step reads the stored rows through a SINK_SCAN.
+func asSinkProducerStep(q *planpb.Query) {
+	root := q.Steps[0]
+	sink := int32(len(q.Nodes))
+	q.Nodes = append(q.Nodes,
+		&planpb.Node{NodeId: sink, NodeType: planpb.Node_SINK, Children: []int32{root}},
+		&planpb.Node{NodeId: sink + 1, NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0}},
+		&planpb.Node{NodeId: sink + 2, NodeType: planpb.Node_PROJECT, Children: []int32{sink + 1}})
+	q.Steps = []int32{sink, sink + 2}
+}
+
+// Each step's tree is proved on its own. A step that stores its rows keeps
+// the domains of the joins below its SINK; a join reading another step's rows
+// gets none, as no filter may wait across steps.
+func TestLocalRuntimeFilterDomainsPerStep(t *testing.T) {
+	ndv := func(*planpb.Node, string) float64 { return 100000 }
+	single := LocalRuntimeFilterDomains(joinDomainTestQuery(planpb.Node_INNER, false), ndv)
+	require.Len(t, single, 1)
+
+	t.Run("producer step", func(t *testing.T) {
+		q := joinDomainTestQuery(planpb.Node_INNER, false)
+		asSinkProducerStep(q)
+		before := proto.Clone(q).(*planpb.Query)
+		domains := LocalRuntimeFilterDomains(q, ndv)
+		require.True(t, proto.Equal(before, q), "analysis changes nothing")
+		require.Len(t, domains, 1)
+		require.True(t, proto.Equal(single[0], domains[0]), "same domain as the single-step plan")
+		require.Equal(t, domains, ValidLocalRuntimeFilterDomains(withDomains(q, domains)))
+	})
+	t.Run("both steps", func(t *testing.T) {
+		q := joinDomainTestQuery(planpb.Node_INNER, false)
+		asSinkProducerStep(q)
+		// The consumer step joins two scans of its own: nodes 6, 7 and 8.
+		second := joinDomainTestQuery(planpb.Node_INNER, false)
+		base := int32(len(q.Nodes))
+		for _, n := range second.Nodes {
+			n.NodeId += base
+			for i := range n.Children {
+				n.Children[i] += base
+			}
+		}
+		q.Nodes = append(q.Nodes, second.Nodes...)
+		q.Steps[1] = base + 2
+		domains := LocalRuntimeFilterDomains(q, ndv)
+		require.Len(t, domains, 2)
+		require.Equal(t, []int32{2, base + 2}, []int32{domains[0].SourceScanNodeId, domains[1].SourceScanNodeId})
+		require.Equal(t, []int32{0, base}, []int32{domains[0].Targets[0].ScanNodeId, domains[1].Targets[0].ScanNodeId})
+	})
+	t.Run("join reads another step", func(t *testing.T) {
+		q := joinDomainTestQuery(planpb.Node_INNER, false)
+		// Step 0 stores dim; the join builds from the stored rows.
+		q.Nodes = append(q.Nodes,
+			&planpb.Node{NodeId: 3, NodeType: planpb.Node_SINK, Children: []int32{1}},
+			&planpb.Node{NodeId: 4, NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0},
+				ProjectList: q.Nodes[1].ProjectList, Stats: q.Nodes[1].Stats})
+		q.Nodes[2].Children[1] = 4
+		q.Steps = []int32{3, 2}
+		require.Empty(t, LocalRuntimeFilterDomains(q, ndv))
+	})
+	t.Run("recursive sink", func(t *testing.T) {
+		q := joinDomainTestQuery(planpb.Node_INNER, false)
+		asSinkProducerStep(q)
+		q.Nodes[q.Steps[0]].RecursiveSink = true
+		require.Empty(t, LocalRuntimeFilterDomains(q, ndv))
+	})
+}
+
+func withDomains(q *planpb.Query, domains []*planpb.LocalRuntimeFilterDomain) *planpb.Query {
+	q.LocalRuntimeFilterDomains = domains
+	return q
 }

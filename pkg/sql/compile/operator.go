@@ -505,6 +505,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 	case vm.Connector:
 		op := connector.NewArgument()
 		op.Reg = sourceOp.(*connector.Connector).Reg
+		op.MergeSmallBatches = sourceOp.(*connector.Connector).MergeSmallBatches
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:

@@ -1,0 +1,315 @@
+drop database if exists correlated_aggregate_input;
+create database correlated_aggregate_input;
+use correlated_aggregate_input;
+create table d (k int primary key, brand varchar(10), size int);
+create table dup (k int, brand varchar(10));
+create table f (id int primary key, k int, q int, v int, mode varchar(10));
+insert into d select result, concat('B', result % 64), result % 7 from generate_series(1, 1024) g;
+insert into dup select k, brand from d union all select k, brand from d;
+insert into f select result, case when result % 97 = 0 then null else result % 1100 + 1 end, result % 47, result % 997, case when result % 3 = 0 then 'AIR' else 'RAIL' end from generate_series(1, 65536) g;
+analyze table d;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+correlated_aggregate_input.d  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  3  ¦  1024  ¦  1  ¦  1024  ¦  1  ¦  106496  ¦  OK  ¦  q=1/1
+analyze table dup;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+correlated_aggregate_input.dup  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  2  ¦  2048  ¦  1  ¦  2048  ¦  1  ¦  155648  ¦  OK  ¦  q=1/1
+analyze table f;
+➤ table_name[12,0,0]  ¦  mode[12,0,0]  ¦  coverage[12,0,0]  ¦  columns_analyzed[-5,0,0]  ¦  population_rows[-5,0,0]  ¦  population_exact[-6,0,0]  ¦  sample_rows[-5,0,0]  ¦  sample_blocks[-5,0,0]  ¦  sample_bytes[-5,0,0]  ¦  status[12,0,0]  ¦  message[12,0,0]  𝄀
+correlated_aggregate_input.f  ¦  AUTO  ¦  SNAPSHOT_VISIBLE_V1  ¦  5  ¦  65536  ¦  1  ¦  65536  ¦  9  ¦  10485760  ¦  OK  ¦  q=1/1
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+-- @regex("Sink Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (f.k = d.k)  𝄀
+              ->  Table Scan on correlated_aggregate_input.f  𝄀
+              ->  Table Scan on correlated_aggregate_input.d  𝄀
+                    Filter Cond: (d.brand = 'B0')  𝄀
+                    Block Filter Cond: (d.brand = 'B0')  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0]), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(#[0,0] AS DECIMAL128(38, 0)) < (0.8 * avg(f.q)))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (#[0,0] = f.k)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: #[0,0]  𝄀
+                          Aggregate Functions: avg(#[0,1])  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+182919  ¦  380
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
+-- @regex("Sink Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (f.k = d.k)  𝄀
+              ->  Table Scan on correlated_aggregate_input.f  𝄀
+                    Filter Cond: (f.mode = 'AIR')  𝄀
+                    Block Filter Cond: (f.mode = 'AIR')  𝄀
+              ->  Table Scan on correlated_aggregate_input.d  𝄀
+                    Filter Cond: (d.brand = 'B0')  𝄀
+                    Block Filter Cond: (d.brand = 'B0')  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0]), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(#[0,0] AS DECIMAL128(38, 0)) < (0.8 * avg(f.q)))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (#[0,0] = f.k)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: #[0,0]  𝄀
+                          Aggregate Functions: avg(#[0,1])  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+61429  ¦  126
+explain select size, count(*), sum(v) from f, d where f.k = d.k and brand = 'B0' and v * 5 > (select sum(v) / count(*) from f where d.k = f.k) group by size order by size;
+-- @regex("Sink Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (f.k = d.k)  𝄀
+              ->  Table Scan on correlated_aggregate_input.f  𝄀
+              ->  Table Scan on correlated_aggregate_input.d  𝄀
+                    Filter Cond: (d.brand = 'B0')  𝄀
+                    Block Filter Cond: (d.brand = 'B0')  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: d.size INTERNAL  𝄀
+        ->  Aggregate  𝄀
+              Group Key: #[0,1]  𝄀
+              Aggregate Functions: starcount(1), sum(#[0,0])  𝄀
+              ->  Filter  𝄀
+                    Filter Cond: (cast((cast(#[0,0] AS BIGINT) * 5) AS DECIMAL128(38, 0)) > (sum(f.v) / cast(CASE WHEN (count(*) IS NULL) THEN 0 ELSE count(*) END AS DECIMAL128(38, 0))))  𝄀
+                    ->  Join  𝄀
+                          Join Type: LEFT  𝄀
+                          Join Cond: (#[0,0] = f.k)  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0  𝄀
+                          ->  Aggregate  𝄀
+                                Group Key: #[0,0]  𝄀
+                                Aggregate Functions: sum(#[0,1]), starcount(1)  𝄀
+                                ->  Sink Scan  𝄀
+                                      DataSource: Plan 0
+select size, count(*), sum(v) from f, d where f.k = d.k and brand = 'B0' and v * 5 > (select sum(v) / count(*) from f where d.k = f.k) group by size order by size;
+➤ size[4,32,0]  ¦  count(*)[-5,64,0]  ¦  sum(v)[3,32,0]  𝄀
+0  ¦  106  ¦  59286  𝄀
+1  ¦  158  ¦  88526  𝄀
+2  ¦  158  ¦  86816  𝄀
+3  ¦  106  ¦  57491  𝄀
+4  ¦  106  ¦  57020  𝄀
+5  ¦  107  ¦  57548  𝄀
+6  ¦  107  ¦  58071
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select avg(q) * size / 4 from f where f.k = d.k);
+-- @regex("Sink Scan", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (f.k = d.k)  𝄀
+              ->  Table Scan on correlated_aggregate_input.f  𝄀
+              ->  Table Scan on correlated_aggregate_input.d  𝄀
+                    Filter Cond: (d.brand = 'B0')  𝄀
+                    Block Filter Cond: (d.brand = 'B0')  𝄀
+Plan 1:  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(#[0,0]), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(#[0,0] AS DECIMAL128(38, 0)) < ((avg(f.q) * cast(#[0,2] AS DECIMAL128(10, 0))) / 4))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (#[0,0] = f.k)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: #[0,0]  𝄀
+                          Aggregate Functions: avg(#[0,1])  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select avg(q) * size / 4 from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+158097  ¦  335
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+-- @regex("Sink Scan", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(f.v), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(f.q AS DECIMAL128(38, 0)) < (0.8 * avg(f.q)))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (d.k = f.k)  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (f.k = d.k)  𝄀
+                          ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                Filter Cond: (f.mode = 'AIR')  𝄀
+                                Block Filter Cond: (f.mode = 'AIR')  𝄀
+                          ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                Filter Cond: (d.brand = 'B0')  𝄀
+                                Block Filter Cond: (d.brand = 'B0')  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: f.k  𝄀
+                          Aggregate Functions: avg(f.q)  𝄀
+                          ->  Join  𝄀
+                                Join Type: SEMI   hashOnPK  𝄀
+                                Join Cond: (f.k = d.k)  𝄀
+                                ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                      Filter Cond: (d.brand = 'B0')  𝄀
+                                      Block Filter Cond: (d.brand = 'B0')
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+58637  ¦  124
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
+-- @regex("Sink Scan", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(f.v), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(f.q AS DECIMAL128(38, 0)) < (0.8 * avg(f.q)))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (d.k = f.k)  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER   hashOnPK  𝄀
+                          Join Cond: (f.k = d.k)  𝄀
+                          ->  Table Scan on correlated_aggregate_input.f  𝄀
+                          ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                Filter Cond: (d.brand = 'B0')  𝄀
+                                Block Filter Cond: (d.brand = 'B0')  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: f.k  𝄀
+                          Aggregate Functions: avg(f.q)  𝄀
+                          ->  Join  𝄀
+                                Join Type: SEMI   hashOnPK  𝄀
+                                Join Cond: (f.k = d.k)  𝄀
+                                ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                      Filter Cond: (f.mode = 'AIR')  𝄀
+                                      Block Filter Cond: (f.mode = 'AIR')  𝄀
+                                ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                      Filter Cond: (d.brand = 'B0')  𝄀
+                                      Block Filter Cond: (d.brand = 'B0')
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+186721  ¦  382
+explain select sum(v), count(*) from f, dup where dup.k = f.k and brand = 'B0' and q * 30 < (select sum(q) from f where f.k = dup.k);
+-- @regex("Sink Scan", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(f.v), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast((cast(f.q AS BIGINT) * 30) AS DECIMAL128(38, 0)) < sum(f.q))  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (dup.k = f.k)  𝄀
+                    ->  Join  𝄀
+                          Join Type: INNER  𝄀
+                          Join Cond: (f.k = dup.k)  𝄀
+                          ->  Table Scan on correlated_aggregate_input.f  𝄀
+                          ->  Table Scan on correlated_aggregate_input.dup  𝄀
+                                Filter Cond: (dup.brand = 'B0')  𝄀
+                                Block Filter Cond: (dup.brand = 'B0')  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: f.k  𝄀
+                          Aggregate Functions: sum(f.q)  𝄀
+                          ->  Join  𝄀
+                                Join Type: SEMI  𝄀
+                                Join Cond: (f.k = dup.k)  𝄀
+                                ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                ->  Table Scan on correlated_aggregate_input.dup  𝄀
+                                      Filter Cond: (dup.brand = 'B0')  𝄀
+                                      Block Filter Cond: (dup.brand = 'B0')
+select sum(v), count(*) from f, dup where dup.k = f.k and brand = 'B0' and q * 30 < (select sum(q) from f where f.k = dup.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+915322  ¦  1840
+explain select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and size > q % 7 and q < (select 0.8 * avg(q) from f where f.k = d.k);
+-- @regex("Sink Scan", false)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Aggregate  𝄀
+        Aggregate Functions: sum(f.v), starcount(1)  𝄀
+        ->  Filter  𝄀
+              Filter Cond: (cast(f.q AS DECIMAL128(38, 0)) < (0.8 * avg(f.q)))
+              -- HINT: Cast expression may prevent index usage  𝄀
+              ->  Join  𝄀
+                    Join Type: LEFT  𝄀
+                    Join Cond: (d.k = f.k)  𝄀
+                    ->  Filter  𝄀
+                          Filter Cond: (cast(d.size AS BIGINT) > (cast(f.q AS BIGINT) % 7))
+              -- HINT: Cast expression may prevent index usage  𝄀
+                          ->  Join  𝄀
+                                Join Type: INNER   hashOnPK  𝄀
+                                Join Cond: (f.k = d.k)  𝄀
+                                ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                      Filter Cond: (d.brand = 'B0')  𝄀
+                                      Block Filter Cond: (d.brand = 'B0')  𝄀
+                    ->  Aggregate  𝄀
+                          Group Key: f.k  𝄀
+                          Aggregate Functions: avg(f.q)  𝄀
+                          ->  Join  𝄀
+                                Join Type: SEMI   hashOnPK  𝄀
+                                Join Cond: (f.k = d.k)  𝄀
+                                ->  Table Scan on correlated_aggregate_input.f  𝄀
+                                ->  Table Scan on correlated_aggregate_input.d  𝄀
+                                      Filter Cond: (d.brand = 'B0')  𝄀
+                                      Block Filter Cond: (d.brand = 'B0')
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and size > q % 7 and q < (select 0.8 * avg(q) from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+74104  ¦  167
+set optimizer_hints = 'sharedComputation=1';
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select 0.8 * avg(q) from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+182919  ¦  380
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and mode = 'AIR' and q < (select 0.8 * avg(q) from f where f.k = d.k and mode = 'AIR');
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+61429  ¦  126
+select size, count(*), sum(v) from f, d where f.k = d.k and brand = 'B0' and v * 5 > (select sum(v) / count(*) from f where d.k = f.k) group by size order by size;
+➤ size[4,32,0]  ¦  count(*)[-5,64,0]  ¦  sum(v)[3,32,0]  𝄀
+0  ¦  106  ¦  59286  𝄀
+1  ¦  158  ¦  88526  𝄀
+2  ¦  158  ¦  86816  𝄀
+3  ¦  106  ¦  57491  𝄀
+4  ¦  106  ¦  57020  𝄀
+5  ¦  107  ¦  57548  𝄀
+6  ¦  107  ¦  58071
+select sum(v), count(*) from f, d where d.k = f.k and brand = 'B0' and q < (select avg(q) * size / 4 from f where f.k = d.k);
+➤ sum(v)[3,32,0]  ¦  count(*)[-5,64,0]  𝄀
+158097  ¦  335
+set optimizer_hints = '';
+drop database correlated_aggregate_input;

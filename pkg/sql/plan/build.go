@@ -155,6 +155,7 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 	// service-level rollback hint before entering either rewrite.
 	builder.parseOptimizeHints()
 	if !builder.sharedComputationDisabled() {
+		rootId = builder.shareCorrelatedAggregateInputs(rootId)
 		rootId = builder.reuseMultiReferenceCTEs(rootId)
 		rootId = builder.sharePendingGroupingSetInputs(rootId)
 	}
