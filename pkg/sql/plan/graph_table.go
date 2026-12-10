@@ -299,7 +299,8 @@ func (builder *QueryBuilder) graphEdgeUsesVertexRow(ctx *BindContext, database s
 			return false, nil
 		}
 	}
-	_, def, err := builder.compCtx.Resolve(database, vertex.table, ctx.snapshot, nil)
+	// The graph was bound to the persistent table of this name.
+	_, def, err := resolvePersistentRelation(builder.compCtx, database, vertex.table, ctx.snapshot)
 	if err != nil {
 		return false, err
 	}

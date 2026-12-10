@@ -89,10 +89,16 @@ func isStoredGraphDeclaration(ctx context.Context) bool {
 // DROP and SHOW, pass for an existing graph under IF NOT EXISTS, and make a
 // graph's status depend on the session that asks.
 //
-// The name is resolved as any table reference is, so that a view over a
-// GRAPH_TABLE records the graph and its tables among its dependencies, and
-// only a temporary table found that way is looked past.
+// A context that binds a View's metadata records every relation it resolves
+// as a dependency of the View. It is asked for the persistent relation
+// directly: resolving the name first would record a temporary table of the
+// session that the View never reads. Elsewhere the name is resolved as any
+// table reference is, and only a temporary table found that way is looked
+// past.
 func resolvePersistentRelation(ctx CompilerContext, database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	if resolver, ok := ctx.(persistentRelationResolver); ok {
+		return resolver.ResolvePersistentRelation(database, name, snapshot)
+	}
 	obj, def, err := ctx.Resolve(database, name, snapshot, nil)
 	if err != nil || def == nil || !def.IsTemporary {
 		return obj, def, err

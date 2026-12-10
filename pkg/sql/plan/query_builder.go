@@ -14399,6 +14399,8 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		var obj *ObjectRef
 		var tableDef *TableDef
 		var borrow *BorrowedTable
+		_, generated := builder.graphScans[tbl]
+		persistent, viewBinding := builder.compCtx.(persistentRelationResolver)
 		if ctx.publishedViewSource != nil {
 			if tbl.AtTsExpr != nil {
 				return 0, "", moerr.NewNotSupported(builder.GetContext(), "time travel in a table-level published View")
@@ -14409,6 +14411,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err == nil && tbl.IcebergRef != nil && tableDef != nil && tableDef.TableType != catalog.SystemExternalRel {
 				return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
 			}
+		} else if generated && viewBinding {
+			// A View's metadata context records every relation it resolves.
+			// Ask it for the persistent table the graph was bound to, so a
+			// temporary table of the session with that name is not recorded.
+			obj, tableDef, err = persistent.ResolvePersistentRelation(catalogDatabase, table, snapshot)
 		} else if parent != nil {
 			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
 		} else if resolver := builder.borrowingCompiler(); resolver != nil {
@@ -14418,7 +14425,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else {
 			obj, tableDef, err = resolveIndexMaintenanceSource(builder.compCtx, tbl, catalogDatabase, table, snapshot, nil)
 		}
-		if _, generated := builder.graphScans[tbl]; generated && err == nil && tableDef != nil && tableDef.IsTemporary {
+		if generated && !viewBinding && err == nil && tableDef != nil && tableDef.IsTemporary {
 			// The graph was bound to the persistent table of this name.
 			borrow = nil
 			obj, tableDef, err = resolveWithoutTemporaryTable(builder.compCtx, catalogDatabase, table, snapshot)

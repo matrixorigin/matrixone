@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -148,6 +149,94 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, "select * from managers_shadowed"))
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
 		require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+	})
+}
+
+// A view over GRAPH_TABLE is bound again whenever it is read, like any view,
+// so it follows its graph: dropped, recreated over another table with other
+// column types, made INVALID and fitting again. The view's stored definition
+// names the graph and the base tables the graph reads as its dependencies,
+// also when temporary tables of the session have their names.
+func TestGraphTableViewFollowsTheGraph(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database = "pgq_query_view_follow"
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
+		pgExec(t, ctx, conn, "create database "+database, "use "+database, pgEmployeeTable,
+			"create table mentor (id bigint primary key, name varchar(64), manager_id bigint)",
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)",
+			"insert into mentor values (1, 'Dana', null), (2, 'Kim', 1)",
+			pgOrgGraph, "create view managers as "+pgManagers)
+		reads := func(view string, rows ...string) {
+			t.Helper()
+			require.Equal(t, rows, pgRows(t, ctx, conn, "select * from "+view))
+			require.Equal(t, rows, pgRows(t, ctx, conn, "select * from "+database+"."+view))
+		}
+		columns := func(typ string) {
+			t.Helper()
+			require.Equal(t, []string{"name|" + typ, "manager_name|" + typ}, pgRows(t, ctx, conn,
+				"select column_name, column_type from information_schema.columns where table_schema = '"+database+
+					"' and table_name = 'managers' order by ordinal_position"))
+		}
+		fails := func(want string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, "select * from managers")
+			require.ErrorContains(t, err, want)
+		}
+		dependencies := func(view string) []string {
+			t.Helper()
+			stored := pgRows(t, ctx, conn, "select viewdef from mo_catalog.mo_tables where reldatabase = '"+database+"' and relname = '"+view+"'")
+			require.Len(t, stored, 1, view)
+			var definition struct {
+				Dependencies []struct {
+					Database string `json:"database_name"`
+					Relation string `json:"relation_name"`
+					Kind     string `json:"relation_kind"`
+				} `json:"dependencies"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(stored[0]), &definition), stored[0])
+			out := make([]string, 0, len(definition.Dependencies))
+			for _, dependency := range definition.Dependencies {
+				require.Equal(t, database, dependency.Database, dependency.Relation)
+				out = append(out, dependency.Relation+"|"+dependency.Kind)
+			}
+			return out
+		}
+
+		require.ElementsMatch(t, []string{"org_graph|g", "employee|r"}, dependencies("managers"))
+		reads("managers", "Alice|Robin")
+		columns("varchar(32)")
+
+		pgExec(t, ctx, conn, "drop property graph org_graph")
+		fails("unknown property graph " + database + ".org_graph")
+		// The same name over a table with wider names.
+		pgExec(t, ctx, conn, strings.ReplaceAll(pgOrgGraph, "employee", "mentor"))
+		reads("managers", "Kim|Dana")
+		columns("varchar(64)")
+
+		pgExec(t, ctx, conn, "alter table mentor rename column name to full_name")
+		fails("property graph " + database + ".org_graph is invalid")
+		pgExec(t, ctx, conn, "alter table mentor rename column full_name to name")
+		reads("managers", "Kim|Dana")
+
+		// Temporary tables named like the graph and its table do not stand in
+		// for them: not in the view's rows, not in its dependencies, and not in
+		// the plan, where the edge still shares its source vertex's scan.
+		operators := planOperators(pgRows(t, ctx, conn, "explain "+pgManagers))
+		require.Equal(t, 2, operators["Table Scan"])
+		pgExec(t, ctx, conn, "create temporary table org_graph (id int)",
+			"create temporary table mentor (id bigint primary key, name varchar(64), manager_id bigint)",
+			"insert into mentor values (7, 'Temp', null), (8, 'Shadow', 7)",
+			"create view managers_shadowed as "+pgManagers)
+		reads("managers_shadowed", "Kim|Dana")
+		require.Equal(t, operators, planOperators(pgRows(t, ctx, conn, "explain "+pgManagers)))
+		pgExec(t, ctx, conn, "drop table org_graph", "drop table mentor")
+		require.ElementsMatch(t, []string{"org_graph|g", "mentor|r"}, dependencies("managers_shadowed"))
+		reads("managers_shadowed", "Kim|Dana")
 	})
 }
 
