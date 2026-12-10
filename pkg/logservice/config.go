@@ -69,6 +69,9 @@ var (
 
 // Config defines the Configurations supported by the Log Service.
 type Config struct {
+	// EnableFaultInjection permits the internal fault-injection RPC in binaries
+	// built with mo_nightly_fault_injection. It defaults to false.
+	EnableFaultInjection bool `toml:"enable-fault-injection"`
 	// CatalogMetadataMaintenance requires the controlled stop of all legacy
 	// HAKeeper executors before enabling; its durable latch cannot be unset.
 	CatalogMetadataMaintenance bool `toml:"catalog-metadata-maintenance"`

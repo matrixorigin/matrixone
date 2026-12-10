@@ -126,6 +126,12 @@ type ReadOneBlockOption uint8
 // all decoded views have been consumed. Only scalar/owned results may escape.
 const ShareScopedDecodedColumn ReadOneBlockOption = 1
 
+// ShareInFlightArray coalesces overlapping conversions of one array column.
+// Each reader owns its cache data reference, including any separately pinned view.
+const ShareInFlightArray ReadOneBlockOption = 2
+
+const firstPhysicalArray = -2
+
 func ReadOneBlock(
 	ctx context.Context,
 	meta *ObjectDataMeta,
@@ -141,6 +147,8 @@ func ReadOneBlock(
 	sharedPosition := -1
 	if len(seqnums) == 1 && len(typs) == 1 && slices.Contains(options, ShareScopedDecodedColumn) {
 		sharedPosition = 0
+	} else if len(seqnums) == len(typs) && slices.Contains(options, ShareInFlightArray) {
+		sharedPosition = firstPhysicalArray
 	}
 	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, columnCacheConstructorFactory, policy,
 		sharedPosition, nil)
@@ -247,11 +255,13 @@ func readOneBlockWithMeta(
 		}
 		if i == sharedPosition && selectedEntry != nil {
 			entry = *selectedEntry
-		} else if i == sharedPosition && typs[i].Oid.IsArrayRelate() {
+		} else if (i == sharedPosition || sharedPosition == firstPhysicalArray) && typs[i].Oid.IsArrayRelate() {
 			entry.DecodeSharing = fileservice.DecodeSharing{
-				Codec:      "objectio-validated-column-v1",
-				Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
+				InFlightOnly: sharedPosition == firstPhysicalArray,
+				Codec:        "objectio-validated-column-v1",
+				Parameters:   [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
 			}
+			sharedPosition = -1
 		}
 		ioVec.Entries = append(ioVec.Entries, entry)
 	}

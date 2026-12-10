@@ -44,7 +44,11 @@ where table_id=(select rel_id from mo_catalog.mo_tables
 where relname='t' and reldatabase='cagra_sync')
 and name='ix' and algo_table_type='cagra_index');
 set @q = concat('select distinct tag from `', @stbl, '` order by tag');
-prepare s from @q; execute s; deallocate prepare s;
+prepare s from @q;
+execute s;
+➤ tag[-5,64,0]  𝄀
+0
+deallocate prepare s;
 select id from t order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1;
 ➤ id[-5,64,0]  𝄀
 1
