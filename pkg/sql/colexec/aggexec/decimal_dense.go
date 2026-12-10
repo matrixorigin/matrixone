@@ -56,11 +56,10 @@ func (exec *sumDecimal64FastExec) batchFillDense(offset int, groups []uint64, ve
 		}
 		counts[g]++
 	}
-	sums := chunkArr[types.Decimal128](exec.state[0].vecs[0])
-	cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
 	for _, g := range touched[:n] {
-		sums[g] = sums[g].Add128Unchecked(localSums[g])
-		cnts[g] += counts[g]
+		if err := exec.addDecimal64Sum(0, uint64(g), localSums[g], counts[g]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -108,28 +107,15 @@ func (exec *sumAvgDecExec[A, S]) batchFillDense(offset int, groups []uint64, vec
 		}
 		counts[g]++
 	}
-	sums := chunkArr[S](exec.state[0].vecs[0])
-	sumVec := exec.state[0].vecs[0]
-	if exec.isSum {
-		for _, g := range touched[:n] {
-			if sumVec.IsNull(uint64(g)) {
-				sumVec.UnsetNull(uint64(g))
-				sums[g] = localSums[g]
-			} else {
-				var err error
-				if sums[g], err = decimalStateAdd(sums[g], localSums[g]); err != nil {
-					return err
-				}
-			}
+	for _, g := range touched[:n] {
+		var err error
+		if exec.isSum {
+			err = exec.addSum(0, uint64(g), localSums[g])
+		} else {
+			err = exec.addAvg(0, uint64(g), localSums[g], counts[g])
 		}
-	} else {
-		cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
-		for _, g := range touched[:n] {
-			var err error
-			if sums[g], err = decimalStateAdd(sums[g], localSums[g]); err != nil {
-				return err
-			}
-			cnts[g] += counts[g]
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -173,12 +159,6 @@ func (exec *sumAvgDecExec[A, S]) batchFillNarrowCounted(offset int, groups []uin
 // foldNarrow adds each group's total in d to its state, with the same
 // checked add the general loop uses for its local sums.
 func (exec *sumAvgDecExec[A, S]) foldNarrow(d *narrowDense) error {
-	sumVec := exec.state[0].vecs[0]
-	sums := chunkArr[S](sumVec)
-	var cnts []int64
-	if !exec.isSum {
-		cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
-	}
 	for g := 1; g <= int(exec.state[0].length); g++ {
 		lo, hi, count := d.total(g)
 		if count == 0 {
@@ -186,17 +166,14 @@ func (exec *sumAvgDecExec[A, S]) foldNarrow(d *narrowDense) error {
 		}
 		y := uint64(g - 1)
 		total := decimalStateFromArg[types.Decimal128, S](types.Decimal128{B0_63: lo, B64_127: hi}, 0)
-		if exec.isSum && sumVec.IsNull(y) {
-			sumVec.UnsetNull(y)
-			sums[y] = total
-			continue
-		}
 		var err error
-		if sums[y], err = decimalStateAdd(sums[y], total); err != nil {
-			return err
+		if exec.isSum {
+			err = exec.addSum(0, y, total)
+		} else {
+			err = exec.addAvg(0, y, total, count)
 		}
-		if cnts != nil {
-			cnts[y] += count
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -273,28 +250,20 @@ func (exec *sumAvgDecExec[A, S]) batchFillDense192(offset int, groups []uint64, 
 
 // addDenseSums192 adds each group's sum over the call to the state, once.
 func (exec *sumAvgDecExec[A, S]) addDenseSums192(local []denseSum192) error {
-	sumVec := exec.state[0].vecs[0]
-	sums := chunkArr[types.Decimal256](sumVec)
-	var cnts []int64
-	if !exec.isSum {
-		cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
-	}
 	for g := range local {
 		s := &local[g]
 		if s.count == 0 {
 			continue
 		}
-		if exec.isSum && sumVec.IsNull(uint64(g)) {
-			sumVec.UnsetNull(uint64(g))
-			sums[g] = s.decimal256()
-			continue
-		}
+		total := any(s.decimal256()).(S)
 		var err error
-		if sums[g], err = sums[g].Add256(s.decimal256()); err != nil {
-			return err
+		if exec.isSum {
+			err = exec.addSum(0, uint64(g), total)
+		} else {
+			err = exec.addAvg(0, uint64(g), total, s.count)
 		}
-		if cnts != nil {
-			cnts[g] += s.count
+		if err != nil {
+			return err
 		}
 	}
 	return nil
