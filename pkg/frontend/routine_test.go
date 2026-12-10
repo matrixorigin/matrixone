@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	util "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -3024,6 +3025,35 @@ func TestMigrateConnectionFromRejectsForeignConns(t *testing.T) {
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 }
 
+func TestMigrateConnectionFromAllowsPolicyIndependentLegacyPrepare(t *testing.T) {
+	for _, sql := range []string{
+		"select 1",
+		"select 'cast(0x41 as decimal(6,4))'",
+		"select 0x41",
+		"select cast(0x41 as char)",
+		"select cast(1 as decimal(6,4)), 0x41",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			t.Cleanup(ses.Close)
+			st := &PrepareStmt{Name: "historical", Sql: sql, rewritePolicyCaptured: true, legacyRadixBinding: true}
+			require.NoError(t, ses.SetPrepareStmt(t.Context(), st.Name, st))
+			rt := &Routine{mc: newMigrateController()}
+			rt.setSession(ses)
+			resp := &query.MigrateConnFromResponse{}
+			require.NoError(t, rt.migrateConnectionFrom(resp))
+			require.Len(t, resp.PrepareStmts, 1)
+			require.Equal(t, st.Name, resp.PrepareStmts[0].Name)
+			require.Equal(t, sql, resp.PrepareStmts[0].SQL)
+			retained, err := ses.getPrepareStmtAllowInvalidated(t.Context(), st.Name)
+			require.NoError(t, err)
+			require.Same(t, st, retained)
+			require.True(t, ses.RemovePrepareStmt(st.Name))
+		})
+	}
+}
+
 func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
@@ -3044,4 +3074,26 @@ func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
 	require.NoError(t, rt.migrateConnectionFrom(resp))
 	require.Len(t, resp.PrepareStmts, 1)
 	require.Equal(t, current.Name, resp.PrepareStmts[0].Name)
+}
+
+func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		sql      string
+		affected bool
+	}{
+		{"select 1", false},
+		{"select 0x41", false},
+		{"select cast(x'41' as char)", false},
+		{"select cast(1 as decimal(6,4)), 0x41", false},
+		{"select 'cast(0x41 as decimal(6,4))'", false},
+		{"select cast(0x41 as decimal(6,4))", true},
+		{"select cast((x'41') as numeric(6,4))", true},
+		{"select convert(b'1000001', decimal(6,4))", true},
+		{"select (0x41)::decimal(6,4)", true},
+		{"select cast(/*comment*/0x41 as decimal(6,4))", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			require.Equal(t, tc.affected, sqlplan.SQLMayReplayDifferentRadixCast(tc.sql, ""))
+		})
+	}
 }

@@ -6680,6 +6680,35 @@ func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 	}
 }
 
+// SQLMayReplayDifferentRadixCast is the narrow migration guard for retained
+// historical SQL. Only a syntax-owned HEX/BIT operand of a decimal CAST is
+// interpreted differently by the new binder. Cover CAST, CONVERT and native
+// :: syntax, including a parenthesized literal. A lexical error is unknown,
+// so retain the source handle instead of guessing its replay semantics.
+//
+// This intentionally does not classify quoted strings, comments, a standalone
+// radix value, or a cast of an ordinary value as a historical radix cast.
+func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	operand, target := false, false
+	for {
+		token, _ := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0:
+			return false
+		case mysqlparser.LEX_ERROR:
+			return true
+		}
+		if target && (token == mysqlparser.DECIMAL || token == mysqlparser.NUMERIC) {
+			return true
+		}
+		target = operand && (token == mysqlparser.AS || token == ',' || token == mysqlparser.TYPECAST)
+		operand = token == mysqlparser.HEXNUM || token == mysqlparser.BIT_LITERAL || (operand && token == ')')
+	}
+}
+
 // scanSQLToken keeps secondary SQL scans consistent with qualified identifiers.
 func scanSQLToken(scanner *mysqlparser.Scanner, previousToken *int) (int, string) {
 	var token int
