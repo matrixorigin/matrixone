@@ -145,6 +145,17 @@ func TestAutoCreateDeadlineRejectsLateSuccessfulBackend(t *testing.T) {
 		return len(client.mu.backends["remote-lock-service"]) == 1
 	}, time.Second, time.Millisecond)
 
+	require.Eventually(t, func() bool {
+		return observedLogs.FilterMessage("slow backend factory completed").Len() == 1
+	}, time.Second, time.Millisecond)
+	completion := observedLogs.FilterMessage("slow backend factory completed").All()[0].ContextMap()
+	require.Equal(t, logFields["create_id"], completion["create_id"])
+	require.Equal(t, "complete", completion["create_stage"])
+	require.Equal(t, true, completion["factory_success"])
+	// The synthetic factory does not dial: the diagnostic must not invent a
+	// network attempt just because the overall creation budget expired.
+	require.EqualValues(t, 0, completion["connect_attempts"])
+
 	postCreateCtx, cancelPostCreate := context.WithTimeout(
 		context.Background(),
 		time.Second,

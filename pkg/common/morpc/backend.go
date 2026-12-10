@@ -165,28 +165,29 @@ func WithDisconnectAfterRead(n int) BackendOption {
 }
 
 type remoteBackend struct {
-	remote          string
-	metrics         *metrics
-	logger          *zap.Logger
-	logID           uint64      // stable id for log fields, set in adjust(); avoids per-backend zap Logger clone
-	logFieldsCache  []zap.Field // cached for logFields(), set once in adjust() to avoid alloc per log call
-	rateLimitLogger *logutil.RateLimitedLogger
-	codec           Codec
-	conn            goetty.IOSession
-	writeC          chan *Future
-	waitWriteC      chan struct{}
-	stopWriteC      chan struct{}
-	resetConnC      chan error
-	stopper         *stopper.Stopper
-	readStopper     *stopper.Stopper
-	closeOnce       sync.Once
-	closeDone       chan struct{}
-	ctx             context.Context
-	cancel          context.CancelFunc
-	cancelOnce      sync.Once
-	pingTimer       *time.Timer
-	lastPingTime    time.Time
-	livenessEpoch   time.Time
+	createDiagnostics *backendCreateDiagnostics
+	remote            string
+	metrics           *metrics
+	logger            *zap.Logger
+	logID             uint64      // stable id for log fields, set in adjust(); avoids per-backend zap Logger clone
+	logFieldsCache    []zap.Field // cached for logFields(), set once in adjust() to avoid alloc per log call
+	rateLimitLogger   *logutil.RateLimitedLogger
+	codec             Codec
+	conn              goetty.IOSession
+	writeC            chan *Future
+	waitWriteC        chan struct{}
+	stopWriteC        chan struct{}
+	resetConnC        chan error
+	stopper           *stopper.Stopper
+	readStopper       *stopper.Stopper
+	closeOnce         sync.Once
+	closeDone         chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	cancelOnce        sync.Once
+	pingTimer         *time.Timer
+	lastPingTime      time.Time
+	livenessEpoch     time.Time
 
 	options struct {
 		hasPayloadResponse  bool
@@ -288,12 +289,15 @@ func NewRemoteBackend(
 		rb.logger.Error("connect to remote failed", rb.logFields()...)
 		return nil, err
 	}
+	rb.createDiagnostics.enter(createReadLoop)
 	rb.activeReadLoop(false)
 
+	rb.createDiagnostics.enter(createWriteLoop)
 	if err := rb.stopper.RunTask(rb.writeLoop); err != nil {
 		return nil, err
 	}
 
+	rb.createDiagnostics.enter(createFinalize)
 	rb.active()
 	return rb, nil
 }
@@ -1150,14 +1154,17 @@ func (rb *remoteBackend) resetConn() error {
 		}
 
 		rb.logger.Debug("start connect to remote", rb.logFields()...)
+		rb.createDiagnostics.enter(createCloseConnection)
 		rb.closeConn(false)
 		rb.metrics.connectCounter.Inc()
+		rb.createDiagnostics.enter(createConnect)
 		err := rb.conn.Connect(rb.remote, rb.options.connectTimeout)
 		if err == nil {
 			rb.logger.Debug("connect to remote succeed", rb.logFields()...)
 			// Transport-progress evidence belongs to one physical connection.
 			// Never carry a stalled old-generation latch onto a fresh socket.
 			rb.resetDataProgress()
+			rb.createDiagnostics.enter(createReadLoop)
 			rb.activeReadLoop(false)
 			return nil
 		}
@@ -1179,6 +1186,7 @@ func (rb *remoteBackend) resetConn() error {
 			rb.metrics.observeBackendError(rb.remote, "connect", err)
 			return err
 		}
+		rb.createDiagnostics.enter(createRetryBackoff)
 		duration := time.Duration(0)
 		for {
 			time.Sleep(sleep)

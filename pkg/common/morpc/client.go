@@ -1403,8 +1403,19 @@ func (c *client) createBackendForClaimedState(
 	defer c.backendCreate.Done()
 
 	// Create backend using factory with metrics (same as doCreate) without holding the lock.
-	b, err := c.doCreate(backend)
-	state.markCompleted(time.Now())
+	b, err := c.doCreate(backend, withBackendCreateDiagnostics(state.diagnostics))
+	finishedAt := time.Now()
+	state.markCompleted(finishedAt)
+	// Also preserve late success: a timeout snapshot alone cannot tell whether
+	// socket creation eventually succeeded. Only slow factories emit this log.
+	defer func() {
+		// Publish/wake waiters and release c.mu before any logging I/O.
+		if state.timeoutObserved.Load() || finishedAt.Sub(state.startedAt) >= time.Second {
+			fields := append([]zap.Field{zap.String("client", c.name), zap.Bool("factory_success", err == nil)}, state.diagnostics.fields(finishedAt)...)
+			c.autoCreateTimeoutLogger.WarnWithConfig("backend-create-slow-completion", "slow backend factory completed",
+				logutil.RateLimitConfig{Interval: time.Minute, BurstCount: 1}, fields...)
+		}
+	}()
 
 	// Re-acquire lock to add to pool, validating limits again.
 	c.mu.Lock()
@@ -1478,10 +1489,11 @@ type backendGeneration struct {
 }
 
 type backendCreateState struct {
-	generation *backendGeneration
-	queuedAt   time.Time
-	started    chan struct{}
-	startedAt  time.Time
+	diagnostics *backendCreateDiagnostics
+	generation  *backendGeneration
+	queuedAt    time.Time
+	started     chan struct{}
+	startedAt   time.Time
 	// completedAt is published immediately after factory.Create returns, before
 	// pool-publication bookkeeping. A waiter whose timer and done signal become
 	// ready together can therefore classify the result by event time rather
@@ -1504,10 +1516,11 @@ type backendCreateState struct {
 
 func newBackendCreateState(generation *backendGeneration) *backendCreateState {
 	return &backendCreateState{
-		generation: generation,
-		queuedAt:   time.Now(),
-		started:    make(chan struct{}),
-		done:       make(chan struct{}),
+		diagnostics: newBackendCreateDiagnostics(time.Now()),
+		generation:  generation,
+		queuedAt:    time.Now(),
+		started:     make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -1520,6 +1533,7 @@ func (s *backendCreateState) markStarted() {
 		return
 	default:
 		s.startedAt = time.Now()
+		s.diagnostics.enterAt(createInitialize, s.startedAt)
 		close(s.started)
 	}
 }
@@ -1536,6 +1550,7 @@ func (s *backendCreateState) startTime() (time.Time, bool) {
 func (s *backendCreateState) markCompleted(at time.Time) {
 	completedAt := at
 	s.completedAt.Store(&completedAt)
+	s.diagnostics.enterAt(createComplete, at)
 }
 
 func (s *backendCreateState) completionTime() (time.Time, bool) {
@@ -1880,8 +1895,9 @@ func (c *client) createBackendLocked(backend string) (Backend, error) {
 	return b, nil
 }
 
-func (c *client) doCreate(backend string) (Backend, error) {
-	b, err := c.factory.Create(backend, WithBackendMetrics(c.metrics))
+func (c *client) doCreate(backend string, options ...BackendOption) (Backend, error) {
+	options = append(options, WithBackendMetrics(c.metrics))
+	b, err := c.factory.Create(backend, options...)
 	if err != nil {
 		c.logger.Error("create backend failed",
 			zap.String("backend", backend),
@@ -2392,6 +2408,11 @@ func (c *client) autoCreateTimeoutError(
 		}
 		c.metrics.autoCreateTimeoutEventCounter.Inc()
 	}
+	fields := []zap.Field{zap.String("client", c.name), zap.String("backend", backend),
+		zap.String("scope", scope), zap.Duration("waited", waited), zap.Duration("timeout", timeout)}
+	if state != nil {
+		fields = append(fields, state.diagnostics.fields(time.Now())...)
+	}
 	c.autoCreateTimeoutLogger.WarnWithConfig(
 		"backend-auto-create-timeout",
 		"auto-create backend timed out",
@@ -2399,11 +2420,7 @@ func (c *client) autoCreateTimeoutError(
 			Interval:   time.Minute,
 			BurstCount: 1,
 		},
-		zap.String("client", c.name),
-		zap.String("backend", backend),
-		zap.String("scope", scope),
-		zap.Duration("waited", waited),
-		zap.Duration("timeout", timeout))
+		fields...)
 	return ErrBackendCreateTimeout
 }
 
