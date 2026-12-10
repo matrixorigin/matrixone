@@ -46,6 +46,14 @@ func joinDomainTestQuery(joinType planpb.Node_JoinType, right bool) *planpb.Quer
 		Nodes: []*planpb.Node{scan(0, 100000), scan(1, 1000), join}}
 }
 
+// setJoinDomainTestINFilter gives the join an exact IN filter limited to limit
+// keys, built under buildTag, and its probe scan a filter probed under probeTag.
+func setJoinDomainTestINFilter(q *planpb.Query, buildTag, probeTag, limit int32) {
+	typ := planpb.Type{Id: int32(types.T_int64)}
+	q.Nodes[2].RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: buildTag, UpperLimit: limit, Expr: GetColExpr(typ, -1, 0)}}
+	q.Nodes[0].RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: probeTag, Expr: GetColExpr(typ, 0, 0)}}
+}
+
 func joinDomainTestNotEqual(typ planpb.Type, leftPos, rightPos int32) *planpb.Expr {
 	return &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
@@ -103,6 +111,29 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 			// A valid exact filter of this join: only the domain rule refuses it.
 			q.Nodes[2].RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 1, Expr: GetColExpr(typ, -1, 0)}}
 			q.Nodes[0].RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 1, Expr: GetColExpr(typ, 0, 0)}}
+		}},
+		// The build is estimated at 1000 keys. An exact IN filter limited below
+		// that publishes PASS at runtime and filters nothing, so it does not stand
+		// in the way; one the build is expected to fit still does.
+		{name: "exact IN filter expected to pass", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 1, 999)
+		}},
+		{name: "semi join with exact IN filter expected to pass", joinType: planpb.Node_SEMI, admitted: true, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 1, 999)
+		}},
+		{name: "exact IN filter expected to fit", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 1, 1000)
+		}},
+		{name: "membership filter is not an IN filter", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 1, 999)
+			q.Nodes[2].RuntimeFilterBuildList[0].UseMembershipFilter = true
+		}},
+		{name: "scalar filter is not an IN filter", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 1, 999)
+			q.Nodes[2].RuntimeFilterBuildList[0].ScalarPredicate = true
+		}},
+		{name: "probe filtered by another join", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			setJoinDomainTestINFilter(q, 1, 2, 999)
 		}},
 		{name: "probe is not a scan", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			filter := &planpb.Node{NodeId: 3, NodeType: planpb.Node_FILTER, Children: []int32{0},

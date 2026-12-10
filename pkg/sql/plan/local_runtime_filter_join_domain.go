@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -71,7 +73,12 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 		return nil
 	}
 	probe := q.Nodes[n.Children[0]]
-	if !joinBuildDomainProbe(probe) {
+	// The planner's build-key estimate sizes the filter before the build runs.
+	rows := n.Stats.HashmapStats.HashmapSize
+	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
+		rows = build.Stats.Outcnt
+	}
+	if !joinBuildDomainProbe(n, probe, rows) {
 		return nil
 	}
 
@@ -109,11 +116,6 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 	}
 	name := probe.TableDef.Cols[scanCol.ColPos].Name
 
-	// The planner's build-key estimate sizes the filter before the build runs.
-	rows := n.Stats.HashmapStats.HashmapSize
-	if build := q.Nodes[n.Children[1]]; rows <= 0 && build.Stats != nil {
-		rows = build.Stats.Outcnt
-	}
 	if !(rows > 0 && rows < 1_000_000_001) || rows > probe.Stats.Outcnt*.3 {
 		return nil
 	}
@@ -151,15 +153,36 @@ func joinBuildDomainNode(node *planpb.Node) bool {
 
 // joinBuildDomainProbe admits a scan whose rows may be rejected before its own
 // predicates and projections run: neither can raise an error that the
-// rejection would hide.
-func joinBuildDomainProbe(probe *planpb.Node) bool {
+// rejection would hide. The scan must not already be filtered by a runtime
+// filter, except by join's own exact IN filters that the planner expects to
+// fail open: see inFiltersExpectedToPass.
+func joinBuildDomainProbe(join, probe *planpb.Node, buildKeys float64) bool {
 	if probe.NodeType != planpb.Node_TABLE_SCAN || probe.TableDef == nil || probe.Stats == nil || probe.Stats.Outcnt <= 0 ||
-		probe.Limit != nil || probe.Offset != nil || len(probe.RuntimeFilterProbeList) != 0 ||
+		probe.Limit != nil || probe.Offset != nil || !inFiltersExpectedToPass(join, probe, buildKeys) ||
 		!LocalDomainPredicatesAreTotal(probe.FilterList) || !LocalDomainPredicatesAreTotal(probe.BlockFilterList) {
 		return false
 	}
 	for _, projected := range probe.ProjectList {
 		if projected == nil || projected.GetCol() == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// inFiltersExpectedToPass reports whether every runtime filter on probe is an
+// exact IN filter from join whose build the planner expects to hold more keys
+// than the filter's limit. HashBuild then publishes PASS for it and the scan
+// is not filtered at all, so the join-build domain is the only filter that
+// can reject its rows. Should the estimate be high and the IN filter be sent
+// after all, the scan applies both, which is still exact.
+func inFiltersExpectedToPass(join, probe *planpb.Node, buildKeys float64) bool {
+	for _, probeSpec := range probe.RuntimeFilterProbeList {
+		if !slices.ContainsFunc(join.RuntimeFilterBuildList, func(buildSpec *planpb.RuntimeFilterSpec) bool {
+			return buildSpec != nil && probeSpec != nil && buildSpec.Tag == probeSpec.Tag &&
+				!buildSpec.UseMembershipFilter && !buildSpec.ScalarPredicate &&
+				buildSpec.UpperLimit > 0 && buildKeys > float64(buildSpec.UpperLimit)
+		}) {
 			return false
 		}
 	}
