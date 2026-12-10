@@ -35,18 +35,52 @@ func visitPageScalarFreeNames(
 	type scope struct {
 		cols, quals map[string]struct{}
 	}
-	var scan func(tree.SelectStatement, []*tree.With, []scope, tree.OrderBy)
-	scanExpr := func(expr tree.Expr, withs []*tree.With, frames []scope) {
+	type declaration struct {
+		withs  []*tree.With
+		frames []scope
+	}
+	// Only definitions authored inside this scalar belong to the order
+	// expression being cloned and rewritten. An enclosing WITH is visible
+	// for output lookup but its authored body is not a scalar dependency.
+	declarations := make(map[*tree.CTE]declaration)
+	scanned := make(map[*tree.CTE]bool)
+	var scan func(tree.SelectStatement, []*tree.With, []scope, tree.OrderBy, bool)
+	scanDefinition := func(table *tree.TableName, withs []*tree.With) {
+		if table.SchemaName != "" {
+			return
+		}
+		for _, w := range withs {
+			if w == nil {
+				continue
+			}
+			for _, cte := range w.CTEs {
+				if cte == nil || cte.Name == nil || cte.Name.Alias != table.ObjectName {
+					continue
+				}
+				// Stop at the first visible definition even when its
+				// body belongs to an enclosing (nonrewritable) scope.
+				decl, local := declarations[cte]
+				if local && !scanned[cte] {
+					scanned[cte] = true // recursive feedback and repeated readers
+					if body, ok := cte.Stmt.(tree.SelectStatement); ok {
+						scan(body, decl.withs, decl.frames, nil, true)
+					}
+				}
+				return
+			}
+		}
+	}
+	scanExpr := func(expr tree.Expr, withs []*tree.With, frames []scope, collect bool) {
 		if expr == nil {
 			return
 		}
 		walkGroupingSetOrderByExpr(expr, func(e tree.Expr) bool {
 			switch n := e.(type) {
 			case *tree.Subquery:
-				scan(n.Select, withs, frames, nil)
+				scan(n.Select, withs, frames, nil, collect)
 				return false
 			case *tree.UnresolvedName:
-				if n.Star || n.NumParts < 1 || n.NumParts > 2 || n.CStrParts[0] == nil {
+				if !collect || n.Star || n.NumParts < 1 || n.NumParts > 2 || n.CStrParts[0] == nil {
 					return true
 				}
 				for _, frame := range frames {
@@ -66,29 +100,48 @@ func visitPageScalarFreeNames(
 		})
 	}
 
-	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, orders tree.OrderBy) {
+	scan = func(stmt tree.SelectStatement, withs []*tree.With, frames []scope, orders tree.OrderBy, collect bool) {
 		switch sel := stmt.(type) {
 		case *tree.Select:
 			if sel.With != nil {
+				// A lazy definition binds at its declaration site, not
+				// inside the FROM of whichever consumer first reads it.
+				// Later siblings are not visible; recursive definitions
+				// additionally see their own name. Keep the outer frames.
+				for i, cte := range sel.With.CTEs {
+					if cte == nil {
+						continue
+					}
+					visible := i
+					if sel.With.IsRecursive {
+						visible++
+					}
+					prefix := *sel.With
+					prefix.CTEs = prefix.CTEs[:visible]
+					declarations[cte] = declaration{
+						withs:  append([]*tree.With{&prefix}, withs...),
+						frames: frames,
+					}
+				}
 				withs = append([]*tree.With{sel.With}, withs...)
 			}
 			// A suffix on a parenthesized or set expression owns a different
 			// scope from its enclosed SELECT. Do not infer input ownership
 			// for such suffixes from the inner arm's local FROM.
 			if _, direct := sel.Select.(*tree.SelectClause); direct {
-				scan(sel.Select, withs, frames, sel.OrderBy)
+				scan(sel.Select, withs, frames, sel.OrderBy, collect)
 			} else {
-				scan(sel.Select, withs, frames, nil)
+				scan(sel.Select, withs, frames, nil, collect)
 			}
 		case *tree.ParenSelect:
 			if sel.Select != nil {
-				scan(sel.Select, withs, frames, nil)
+				scan(sel.Select, withs, frames, nil, collect)
 			}
 		case *tree.UnionClause:
 			// Each arm has its own local scope. The union-level ORDER owns
 			// the set output, not either arm's input.
-			scan(sel.Left, withs, frames, nil)
-			scan(sel.Right, withs, frames, nil)
+			scan(sel.Left, withs, frames, nil, collect)
+			scan(sel.Right, withs, frames, nil, collect)
 		case *tree.SelectClause:
 			local := scope{cols: map[string]struct{}{}, quals: map[string]struct{}{}}
 			var joinExprs []tree.Expr
@@ -173,6 +226,34 @@ func visitPageScalarFreeNames(
 				return true
 			}
 			if sel.From != nil {
+				// Dependency lookup is independent of the consumer's
+				// output-name proof. A declared CTE has its own lexical
+				// scope even when the consumer uses an unprovable relation.
+				// Follow every FROM leaf before collecting local names.
+				var dependencies func(tree.TableExpr)
+				dependencies = func(te tree.TableExpr) {
+					switch tbl := te.(type) {
+					case *tree.TableName:
+						if !isPlaceholderTableName(string(tbl.SchemaName), string(tbl.ObjectName)) {
+							scanDefinition(tbl, withs)
+						}
+					case *tree.AliasedTableExpr:
+						dependencies(tbl.Expr)
+					case *tree.ParenTableExpr:
+						dependencies(tbl.Expr)
+					case *tree.JoinTableExpr:
+						dependencies(tbl.Left)
+						dependencies(tbl.Right)
+					case *tree.Select:
+						// Look through a derived consumer for declarations
+						// without widening the existing direct derived-table
+						// correlation proof.
+						scan(tbl, withs, frames, nil, false)
+					}
+				}
+				for _, te := range sel.From.Tables {
+					dependencies(te)
+				}
 				for _, te := range sel.From.Tables {
 					if !source(te) {
 						return
@@ -181,13 +262,13 @@ func visitPageScalarFreeNames(
 			}
 			inner := append([]scope{local}, frames...)
 			for _, ex := range sel.Exprs {
-				scanExpr(ex.Expr, withs, inner)
+				scanExpr(ex.Expr, withs, inner, collect)
 			}
 			for _, ex := range joinExprs {
-				scanExpr(ex, withs, inner)
+				scanExpr(ex, withs, inner, collect)
 			}
 			if sel.Where != nil {
-				scanExpr(sel.Where.Expr, withs, inner)
+				scanExpr(sel.Where.Expr, withs, inner, collect)
 			}
 			// Alias-bearing contexts can name a projected output. Shield
 			// those spellings too, instead of treating them as correlations.
@@ -201,22 +282,22 @@ func visitPageScalarFreeNames(
 			if sel.GroupBy != nil {
 				for _, list := range sel.GroupBy.GroupByExprsList {
 					for _, ex := range list {
-						scanExpr(ex, withs, inner)
+						scanExpr(ex, withs, inner, collect)
 					}
 				}
 				for _, ex := range sel.GroupBy.GroupingSet {
-					scanExpr(ex, withs, inner)
+					scanExpr(ex, withs, inner, collect)
 				}
 			}
 			if sel.Having != nil {
-				scanExpr(sel.Having.Expr, withs, inner)
+				scanExpr(sel.Having.Expr, withs, inner, collect)
 			}
 			for _, order := range orders {
 				if order != nil {
-					scanExpr(order.Expr, withs, inner)
+					scanExpr(order.Expr, withs, inner, collect)
 				}
 			}
 		}
 	}
-	scan(stmt, orderScopes, nil, nil)
+	scan(stmt, orderScopes, nil, nil, true)
 }

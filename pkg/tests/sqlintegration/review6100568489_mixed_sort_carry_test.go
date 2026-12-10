@@ -1416,6 +1416,28 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			// A nested scalar with no FROM inherits the same outer binding.
 			query(t, fmt.Sprintf(page, "x.a", "(select b)"), []string{"a"}, [][]int{{2}})
 		})
+		t.Run("correlated_scalar_nested_cte", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s) limit 2) limit 1) select a from q"
+			const exact = "with c as (select b as k from nation) select max(k) from c"
+			query(t, fmt.Sprintf(page, "x.a,x.b", exact), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", exact), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select x.b as k from nation) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select b as k from nation), d as (select k from c) select max(k) from d"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select b as k from nation), nation as (select 9 as b) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select b as k from nation) select max(k) from (select k from c) d"), []string{"a"}, [][]int{{2}})
+			// A local same-name column belongs to its declaration body,
+			// while a same-name heading of a consumer is not visible there.
+			query(t, fmt.Sprintf(page, "x.a", "with c as (select b as k from nation) select max(k) from c join (select 9 as b) l"), []string{"a"}, [][]int{{2}})
+			// A lazy unused declaration (including an invalid column) must
+			// not force binding or an otherwise unnecessary carry.
+			query(t, fmt.Sprintf(strings.Replace(page, "limit 2", ", a limit 2", 1), "x.a", "with unused as (select no_such_column), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{1}})
+			// The subject itself has ambiguous b. Neither a lazy unused
+			// definition mentioning b nor a locally-owned b is a carry.
+			const local = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), y as (select 1 as j,9 as c,7 as b union all select 2,8,6), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.j) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			query(t, fmt.Sprintf(local, "with local_b as (select 1 as b), c as (select b as k from local_b) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(local, "with unused as (select b from nation), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{2}})
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})
