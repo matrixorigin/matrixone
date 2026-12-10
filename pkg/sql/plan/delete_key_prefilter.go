@@ -38,7 +38,7 @@ type deleteLookupFilter struct {
 func (builder *QueryBuilder) prefilterDeleteIndexes() {
 	q := builder.qry
 	if q.StmtType != plan.Query_DELETE || len(q.Steps) != 1 ||
-		len(q.BackgroundQueries) != 0 || builder.isPrepareStatement ||
+		len(q.BackgroundQueries) != 0 ||
 		builder.optimizerHints != nil && builder.optimizerHints.runtimeFilter != 0 {
 		return
 	}
@@ -84,7 +84,7 @@ func (builder *QueryBuilder) prefilterDeleteIndexes() {
 	}
 	// Runtime-filter messages are coordinator-local. Keep the existing
 	// placement and do not add a dependency to a distributed scan.
-	if GetExecType(q, false, false) == ExecTypeAP_MULTICN {
+	if GetExecType(q, false, builder.isPrepareStatement) == ExecTypeAP_MULTICN {
 		return
 	}
 	var filters []deleteLookupFilter
