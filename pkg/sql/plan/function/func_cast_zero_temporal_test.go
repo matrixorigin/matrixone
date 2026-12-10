@@ -887,6 +887,73 @@ func TestUnixTimestampSavedAndNewOverloadRanges(t *testing.T) {
 	}
 }
 
+func TestUnixTimestampReleasedStringNullSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	for _, tc := range []struct {
+		name   string
+		fn     executeLogicOfOverload
+		values []string
+		want   []int64
+		nulls  []bool
+	}{
+		{
+			name:   "released",
+			fn:     builtInUnixTimestampVarcharToInt64Legacy,
+			values: []string{"1969-12-31 23:59:59", "1969-12-31 23:59:59.999999", "1970-01-01 00:00:00", "1970-01-01 00:00:01", "not-a-date"},
+			want:   []int64{0, 0, 0, 1, 0},
+			nulls:  []bool{true, false, false, false, true},
+		},
+		{
+			name:   "new",
+			fn:     builtInUnixTimestampVarcharToInt64,
+			values: []string{"1969-12-31 23:59:59", "1969-12-31 23:59:59.999999", "1970-01-01 00:00:00", "1970-01-01 00:00:01", "not-a-date"},
+			want:   []int64{0, 0, 0, 1, 0},
+			nulls:  []bool{false, false, false, false, false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caseUnderTest := NewFunctionTestCase(proc,
+				[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nil)},
+				NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, tc.nulls), tc.fn)
+			ok, info := caseUnderTest.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func TestUnixTimestampReleasedTypedAndDecimalNullSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	beforeEpoch, err := types.ParseTimestamp(time.UTC, "1969-12-31 23:59:59", 6)
+	require.NoError(t, err)
+	beforeEpochFraction, err := types.ParseTimestamp(time.UTC, "1969-12-31 23:59:59.999999", 6)
+	require.NoError(t, err)
+	epoch, err := types.ParseTimestamp(time.UTC, "1970-01-01 00:00:00", 6)
+	require.NoError(t, err)
+	afterEpoch, err := types.ParseTimestamp(time.UTC, "1970-01-01 00:00:01", 6)
+	require.NoError(t, err)
+
+	typed := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_timestamp.ToType(),
+			[]types.Timestamp{beforeEpoch, beforeEpochFraction, epoch, afterEpoch}, nil)},
+		NewFunctionTestResult(types.T_int64.ToType(), false,
+			[]int64{0, 0, 0, 1}, []bool{true, false, false, false}),
+		builtInUnixTimestampLegacy)
+	ok, info := typed.RunAndFree()
+	require.True(t, ok, info)
+
+	decimal := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(),
+			[]string{"1970-01-01 00:00:00", "1970-01-01 00:00:00.000001", "not-a-date"}, nil)},
+		NewFunctionTestResult(types.New(types.T_decimal128, 38, 6), false,
+			[]types.Decimal128{{}, mustDecimal128(t, "0.000001", 38, 6), {}},
+			[]bool{true, false, true}),
+		builtInUnixTimestampVarcharToDecimal128Legacy)
+	ok, info = decimal.RunAndFree()
+	require.True(t, ok, info)
+}
+
 func TestUnixTimestampTypedTimestampPreservesFraction(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC

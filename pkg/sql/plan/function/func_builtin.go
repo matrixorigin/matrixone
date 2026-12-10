@@ -3181,7 +3181,30 @@ func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionRes
 }
 
 func builtInUnixTimestampLegacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if len(parameters) != 0 && result.GetResultVector().GetType().Oid == types.T_int64 {
+		return executeUnixTimestampReleasedInt64(parameters, result, length)
+	}
 	return executeUnixTimestamp(parameters, result, proc, length, legacyUnixTimestampBounds())
+}
+
+// Saved integer TIMESTAMP overloads use the v4.2.9 NULL and second rounding
+// behavior. In particular, Timestamp.Unix truncates a fractional negative
+// second toward zero, while a whole negative second returns NULL.
+func executeUnixTimestampReleasedInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, length int) error {
+	p1 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := p1.GetValue(i)
+		seconds := value.Unix()
+		if null || value == types.ZeroTimestamp || seconds < 0 {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+		} else if err := rs.Append(seconds, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func executeUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
@@ -3322,7 +3345,27 @@ func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 }
 
 func builtInUnixTimestampVarcharToInt64Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return executeUnixTimestampVarcharToInt64(parameters, result, proc, length, legacyUnixTimestampBounds())
+	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[int64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := p1.GetStrValue(i)
+		if null {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(value))
+		seconds := timestamp.Unix()
+		if invalid || timestamp == types.ZeroTimestamp || seconds < 0 {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+		} else if err := rs.Append(seconds, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func executeUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {
@@ -3349,7 +3392,8 @@ func executeUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 					return err
 				}
 				continue
-			} else if !inRange {
+			}
+			if !inRange {
 				if err := rs.Append(0, false); err != nil {
 					return err
 				}
@@ -3408,7 +3452,37 @@ func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 }
 
 func builtInUnixTimestampVarcharToDecimal128Legacy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return executeUnixTimestampVarcharToDecimal128(parameters, result, proc, length, legacyUnixTimestampBounds())
+	p1 := vector.GenerateFunctionStrParameter(parameters[0])
+	rs := vector.MustFunctionResult[types.Decimal128](result)
+	var zero types.Decimal128
+	for i := uint64(0); i < uint64(length); i++ {
+		value, null := p1.GetStrValue(i)
+		if null {
+			if err := rs.Append(zero, true); err != nil {
+				return err
+			}
+			continue
+		}
+		timestamp, invalid := parseTimestampForUnix(proc.GetSessionInfo().TimeZone, string(value))
+		if invalid || timestamp == types.ZeroTimestamp {
+			if err := rs.Append(zero, true); err != nil {
+				return err
+			}
+			continue
+		}
+		unix, err := timestamp.UnixToDecimal128()
+		if err != nil {
+			return err
+		}
+		if unix.Compare(zero) <= 0 {
+			if err := rs.Append(zero, true); err != nil {
+				return err
+			}
+		} else if err := rs.Append(unix, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func executeUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, bounds unixTimestampBounds) error {

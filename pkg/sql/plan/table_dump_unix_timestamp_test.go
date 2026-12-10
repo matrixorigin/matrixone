@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -27,6 +28,91 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
+
+// The fixture was marshaled from TableDef produced by v4.2.9 BuildPlan for:
+// CREATE TABLE released_default (
+//
+//	negative BIGINT DEFAULT (UNIX_TIMESTAMP('1969-12-31 23:59:59')),
+//	positive BIGINT DEFAULT (UNIX_TIMESTAMP('1970-01-01 00:00:01')));
+//
+// It exercises saved function IDs without rewriting a current-version plan.
+func TestReleasedUnixTimestampDefaultAfterUpgrade(t *testing.T) {
+	data, err := os.ReadFile("testdata/v429_unix_timestamp_default.pb")
+	require.NoError(t, err)
+	var table planpb.TableDef
+	require.NoError(t, proto.Unmarshal(data, &table))
+	require.Equal(t, "released_default", table.Name)
+	require.GreaterOrEqual(t, len(table.Cols), 2)
+
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	compiler := NewMockCompilerContext(true, proc)
+	compiler.tables[table.Name] = &table
+	compiler.objects[table.Name] = &planpb.ObjectRef{SchemaName: "tpch", ObjName: table.Name, Obj: int64(table.TblId)}
+	stmt, err := mysql.ParseOne(t.Context(), "insert into tpch.released_default values ()", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	insert, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, planpb.Query_INSERT, insert.GetQuery().StmtType)
+	var insertDefaults []*planpb.Expr
+	for _, node := range insert.GetQuery().Nodes {
+		if node.NodeType != planpb.Node_VALUE_SCAN || node.RowsetData == nil {
+			continue
+		}
+		for _, col := range node.RowsetData.Cols {
+			for _, row := range col.Data {
+				insertDefaults = append(insertDefaults, row.Expr)
+				found := false
+				require.NoError(t, planpb.VisitExprTree(row.Expr, func(expr *planpb.Expr) error {
+					if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
+						id, overload := function.DecodeOverloadID(fn.Func.Obj)
+						require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
+						require.Equal(t, int32(2), overload)
+						found = true
+					}
+					return nil
+				}))
+				require.True(t, found, "omitted column must use the saved overload")
+			}
+		}
+	}
+	require.Len(t, insertDefaults, 2, "omitted columns must populate the values scan")
+
+	for i, tc := range []struct {
+		name   string
+		isNull bool
+		value  int64
+	}{
+		{"negative", true, 0},
+		{"positive", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := table.Cols[i]
+			require.Equal(t, tc.name, col.Name)
+			found := false
+			require.NoError(t, planpb.VisitExprTree(col.Default.Expr, func(expr *planpb.Expr) error {
+				if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
+					id, overload := function.DecodeOverloadID(fn.Func.Obj)
+					require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
+					require.Equal(t, int32(2), overload)
+					found = true
+				}
+				return nil
+			}))
+			require.True(t, found)
+			executor, err := colexec.NewExpressionExecutor(proc, insertDefaults[i])
+			require.NoError(t, err)
+			defer executor.Free()
+			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.isNull, result.IsNull(0))
+			if !tc.isNull {
+				require.Equal(t, tc.value, vector.GetFixedAtNoTypeCheck[int64](result, 0))
+			}
+		})
+	}
+}
 
 func TestPersistedUnixTimestampDefaultRetainsReleasedOverload(t *testing.T) {
 	proc := newPlanTestProcess(t)
