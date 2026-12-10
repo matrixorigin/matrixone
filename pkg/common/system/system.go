@@ -17,6 +17,7 @@ package system
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -721,15 +722,6 @@ func shouldRefreshQuotaConfig() bool {
 	return now-last >= int64(quotaRefreshDebounceSeconds)*int64(time.Second)
 }
 
-func hostMemoryTotal() (uint64, bool) {
-	mem, err := hostMemoryStats()
-	if err != nil {
-		logutil.Errorf("failed to get host memory stats: %v", err)
-		return 0, false
-	}
-	return mem.Total, true
-}
-
 func effectiveContainerMemoryTotal(limit int64, hostTotal uint64) uint64 {
 	if normalized := normalizeCgroupLimit(limit); normalized > 0 {
 		return normalized
@@ -737,14 +729,62 @@ func effectiveContainerMemoryTotal(limit int64, hostTotal uint64) uint64 {
 	return NormalizeMemoryCapacity(hostTotal)
 }
 
+// quotaSources are where refreshQuotaConfigFrom reads the CPU and memory
+// quota.
+type quotaSources struct {
+	inContainer bool
+	cpuStats    func(pid int) (cgroup.CPUSubsystem, error)
+	memLimit    func(pid int) (int64, error)
+	hostMemory  func() (gosigar.Mem, error)
+}
+
+func nodeQuotaSources() quotaSources {
+	return quotaSources{
+		inContainer: InContainer(),
+		cpuStats:    cgroup.GetCPUStats,
+		memLimit:    cgroup.GetMemLimit,
+		hostMemory:  hostMemoryStats,
+	}
+}
+
+// quotaReport receives a quota source that could not be read; the quota
+// then falls back to the host value or keeps its previous value.
+type quotaReport func(source string, err error)
+
+func logQuotaReport(source string, err error) {
+	logutil.Errorf("failed to get %s: %v", source, err)
+}
+
+// stderrQuotaReport reports to w during package initialization, before any
+// program that links this package can configure logging: the default logger
+// writes to stdout, which belongs to that program.
+func stderrQuotaReport(w io.Writer) quotaReport {
+	return func(source string, err error) {
+		fmt.Fprintf(w, "matrixone: failed to get %s: %v\n", source, err)
+	}
+}
+
 // refreshQuotaConfig get CPU/Mem config from dev. If run in container, get it from the cgroup config.
-// Tips: Currently, the callings are serial in two places: 1) init; 2) runWatchCgroupConfig
+// Tips: Currently, the callings are serial in two places: 1) init, which reports to stderr;
+// 2) runWatchCgroupConfig, which runs after logging is configured and logs.
 func refreshQuotaConfig() {
+	refreshQuotaConfigFrom(nodeQuotaSources(), logQuotaReport)
+}
+
+func refreshQuotaConfigFrom(src quotaSources, report quotaReport) {
 	lastQuotaRefreshTime.Store(time.Now().UnixNano())
-	if InContainer() {
-		cpu, err := cgroup.GetCPUStats(pid)
+	hostMemoryTotal := func() (uint64, bool) {
+		mem, err := src.hostMemory()
 		if err != nil {
-			logutil.Errorf("failed to get cgroup cpu stats: %v", err)
+			report("host memory stats", err)
+			return 0, false
+		}
+		return mem.Total, true
+	}
+	if src.inContainer {
+		cpu, err := src.cpuStats(pid)
+		if err != nil {
+			report("cgroup cpu stats", err)
 		} else {
 			if cpu.CFS.PeriodMicros != 0 && cpu.CFS.QuotaMicros != 0 {
 				cpuNum.Store(int32(cpu.CFS.QuotaMicros / cpu.CFS.PeriodMicros))
@@ -752,9 +792,9 @@ func refreshQuotaConfig() {
 				cpuNum.Store(int32(runtime.NumCPU()))
 			}
 		}
-		limit, err := cgroup.GetMemLimit(pid)
+		limit, err := src.memLimit(pid)
 		if err != nil {
-			logutil.Errorf("failed to get cgroup mem limit: %v", err)
+			report("cgroup mem limit", err)
 			if total, ok := hostMemoryTotal(); ok {
 				if normalized := NormalizeMemoryCapacity(total); normalized > 0 {
 					memoryTotal.Store(normalized)
@@ -785,7 +825,7 @@ func refreshQuotaConfig() {
 
 func init() {
 	pid = os.Getpid()
-	refreshQuotaConfig()
+	refreshQuotaConfigFrom(nodeQuotaSources(), stderrQuotaReport(os.Stderr))
 	setGoMaxProcs(effectiveGoMaxProcs(
 		int(cpuNum.Load()),
 		runtime.GOMAXPROCS(0),
