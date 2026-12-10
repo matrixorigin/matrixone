@@ -780,6 +780,65 @@ func TestInsertExpressionDefaultReadsMaterializedVolatileDependency(t *testing.T
 		"b's row expression must read the appended a input, not inline rand()")
 }
 
+func TestNormalizeUpdateAssignmentDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		typ        types.T
+		autoIncr   bool
+		defaultVal *planpb.Default
+		rowImage   map[int32]*planpb.Expr
+		ignore     bool
+		want       any
+		wantErr    string
+	}{
+		{name: "signed auto increment without default metadata", typ: types.T_int32, autoIncr: true, want: int32(0)},
+		{name: "unsigned auto increment under ignore", typ: types.T_uint64, autoIncr: true, defaultVal: &planpb.Default{}, ignore: true, want: uint64(0)},
+		{name: "ordinary column default", typ: types.T_int32, defaultVal: &planpb.Default{Expr: expressionDefaultInt(7)}, want: int32(7)},
+		{
+			name:    "ordinary not null column without a default",
+			typ:     types.T_int32,
+			wantErr: "invalid default value for column 'id'",
+		},
+		{
+			name:       "ordinary column default with a circular row reference",
+			typ:        types.T_int64,
+			defaultVal: &planpb.Default{Expr: expressionDefaultCol(0, 0)},
+			rowImage:   map[int32]*planpb.Expr{0: expressionDefaultCol(0, 0)},
+			wantErr:    "default expression has a circular dependency at column position 0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, proc), false, true)
+			binder := NewProjectionBinder(builder, NewBindContext(builder, nil), nil)
+			rhs, err := binder.BindExpr(&tree.DefaultVal{}, 0, true)
+			require.NoError(t, err)
+
+			col := &ColDef{
+				Name:    "id",
+				Typ:     planpb.Type{Id: int32(tc.typ), NotNullable: true, AutoIncr: tc.autoIncr},
+				Default: tc.defaultVal,
+			}
+			table := &TableDef{Name: "update_default", Cols: []*ColDef{col}}
+			expr, err := builder.normalizeUpdateAssignment(rhs, col, table, tc.rowImage, tc.ignore, true)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, expr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int32(tc.typ), expr.Typ.Id)
+
+			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{batch.EmptyForConstFoldBatch})
+			require.NoError(t, err)
+			t.Cleanup(free)
+			require.Equal(t, tc.typ, result.GetType().Oid)
+			require.False(t, result.IsNull(0))
+			require.Equal(t, tc.want, vector.GetAny(result, 0, false))
+		})
+	}
+}
+
 func TestSequentialUpdateDefaultReadsCurrentRowImage(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	nodeCtx := NewBindContext(builder, nil)

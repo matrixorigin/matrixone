@@ -28,12 +28,12 @@ import (
 // an unmatched probe row. The build keys exist only after the join's build
 // input is complete, which is what a scan can wait for: the build subtree never
 // depends on its own join's probe side.
-func joinBuildLocalDomains(q *planpb.Query, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
-	if q == nil || q.StmtType != planpb.Query_SELECT || len(q.Steps) != 1 || q.Correlation != nil ||
+func joinBuildLocalDomains(q *planpb.Query, root int32, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
+	if q == nil || q.StmtType != planpb.Query_SELECT || q.Correlation != nil ||
 		len(q.Params) != 0 || len(q.BackgroundQueries) != 0 || len(q.SelectLockReferences) != 0 {
 		return nil
 	}
-	tree := newRuntimeFilterTree(q, q.Steps[0], joinBuildDomainNode)
+	tree := newRuntimeFilterTree(q, runtimeFilterTreeRoot(q, root), joinBuildDomainNode)
 	if tree == nil {
 		return nil
 	}
@@ -71,7 +71,7 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 		return nil
 	}
 	probe := q.Nodes[n.Children[0]]
-	if !joinBuildDomainProbe(probe) {
+	if !joinBuildDomainProbe(probe, n) {
 		return nil
 	}
 
@@ -131,15 +131,16 @@ func joinBuildLocalDomain(q *planpb.Query, id int32, ndv func(*planpb.Node, stri
 
 // joinBuildDomainNode admits the plan nodes a join-build domain may sit among.
 // It is the deep runtime filter's rule, which also requires an unshared tree,
-// ordinary scans and no correlated expressions, except that any LEFT, SEMI or
-// ANTI join may appear as well: a domain's wait depends on the tree shape, not
-// on the other joins' semantics.
+// ordinary scans and no correlated expressions, except that any LEFT, RIGHT,
+// SEMI or ANTI join may appear as well: a domain's wait depends on the tree
+// shape, not on the other joins' semantics. Which joins may be a domain's
+// source is decided by joinBuildLocalDomain.
 func joinBuildDomainNode(node *planpb.Node) bool {
 	if node.NodeType != planpb.Node_JOIN {
 		return deepRuntimeFilterOrdinaryNode(node)
 	}
 	switch node.JoinType {
-	case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_SEMI, planpb.Node_ANTI:
+	case planpb.Node_INNER, planpb.Node_LEFT, planpb.Node_RIGHT, planpb.Node_SEMI, planpb.Node_ANTI:
 	default:
 		return false
 	}
@@ -150,12 +151,27 @@ func joinBuildDomainNode(node *planpb.Node) bool {
 
 // joinBuildDomainProbe admits a scan whose rows may be rejected before its own
 // predicates and projections run: neither can raise an error that the
-// rejection would hide.
-func joinBuildDomainProbe(probe *planpb.Node) bool {
+// rejection would hide. The scan may carry only runtime filters of this join
+// that the planner expects to PASS; a filter expected to filter is left alone.
+func joinBuildDomainProbe(probe, join *planpb.Node) bool {
 	if probe.NodeType != planpb.Node_TABLE_SCAN || probe.TableDef == nil || probe.Stats == nil || probe.Stats.Outcnt <= 0 ||
-		probe.Limit != nil || probe.Offset != nil || len(probe.RuntimeFilterProbeList) != 0 ||
+		probe.Limit != nil || probe.Offset != nil ||
 		!LocalDomainPredicatesAreTotal(probe.FilterList) || !LocalDomainPredicatesAreTotal(probe.BlockFilterList) {
 		return false
+	}
+	for _, spec := range probe.RuntimeFilterProbeList {
+		if spec == nil {
+			return false
+		}
+		var build *planpb.RuntimeFilterSpec
+		for _, b := range join.RuntimeFilterBuildList {
+			if b != nil && b.Tag == spec.Tag {
+				build = b
+			}
+		}
+		if !exactRuntimeFilterExpectedToPass(join, build) {
+			return false
+		}
 	}
 	for _, projected := range probe.ProjectList {
 		if projected == nil || projected.GetCol() == nil {

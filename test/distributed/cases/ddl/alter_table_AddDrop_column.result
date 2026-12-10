@@ -44,7 +44,7 @@ insert into add01 values(1,3,'nihao','hei','hu','jj',2,'varchar',1);
 insert into add01 values(2,3,'nihao',null,'hu','jj',2,'varchar',1);
 Duplicate entry '3' for key 'col1'
 insert into add01 values(3,4,'nihao','hi','hu','jj',2,'varchar',null);
-constraint violation: Column 'col8' cannot be null
+Column 'col8' cannot be null
 show create table add01;
 Table    Create Table
 add01    CREATE TABLE `add01` (\n  `col9` int NOT NULL,\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` varchar(30) NOT NULL,\n  `col2_3` varchar(20) DEFAULT NULL,\n  `col3` varchar(20) NOT NULL,\n  `col4` varchar(4) NOT NULL,\n  `col5` int NOT NULL,\n  `col7` varchar(30) NOT NULL,\n  `col8` int NOT NULL,\n  PRIMARY KEY (`col1`)\n)
@@ -59,7 +59,7 @@ create table add02(col1 int,col2 binary);
 insert into add02 values(1,'f');
 insert into add02 values(2,'4');
 alter table add02 add column col3 datetime primary key;
-constraint violation: Column 'col3' cannot be null
+Column 'col3' cannot be null
 show create table add02;
 Table    Create Table
 add02    CREATE TABLE `add02` (\n  `col1` int DEFAULT NULL,\n  `col2` binary(1) DEFAULT NULL\n)

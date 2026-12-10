@@ -2503,6 +2503,96 @@ func TestGetExecType_NonVectorTable_NotForcedByRowsize(t *testing.T) {
 	}
 }
 
+func TestSparseScanFanoutUsesParallelReaders(t *testing.T) {
+	col := func() *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
+	}
+	fn := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: name}, Args: args,
+		}}}
+	}
+	lit := func() *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{}}}
+	}
+	in := func(n int32) *planpb.Expr {
+		return fn("in", col(), &planpb.Expr{Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: n}}})
+	}
+	rangeArm := func() *planpb.Expr {
+		return fn("and", fn(">", col(), lit()), fn("<", col(), lit()))
+	}
+	mixedRangeArm := func() *planpb.Expr {
+		other := &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}}
+		return fn("and", fn(">", col(), lit()), fn("<", other, lit()))
+	}
+	otherRangeArm := func() *planpb.Expr {
+		other := &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}}
+		return fn("and", fn(">", other, lit()), fn("<", other, lit()))
+	}
+	rangeUnion := func(n int) *planpb.Expr {
+		arms := make([]*planpb.Expr, n)
+		for i := range arms {
+			arms[i] = rangeArm()
+		}
+		return fn("or", arms...)
+	}
+	makePlan := func(filter *planpb.Expr, rows float64, blocks int32) *planpb.Plan {
+		return &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{
+			Steps: []int32{0}, Nodes: []*planpb.Node{{
+				NodeId: 0, NodeType: planpb.Node_TABLE_SCAN,
+				Stats:           &planpb.Stats{BlockNum: blocks, Cost: 100, Outcnt: 100, Rowsize: 464, TableCnt: rows},
+				BlockFilterList: []*planpb.Expr{filter},
+			}},
+		}}}
+	}
+	large := float64(blockThresholdForTpQuery*objectio.BlockMaxRows + 1)
+	for _, tc := range []struct {
+		name   string
+		filter *planpb.Expr
+		rows   float64
+		blocks int32
+		kind   ExecType
+		dop    int32
+	}{
+		{"many points", in(99), large, 1, ExecTypeAP_ONECN, 16},
+		{"threshold points", in(8), large, 1, ExecTypeAP_ONECN, 8},
+		{"bounded range union", rangeUnion(10), large, 6, ExecTypeAP_ONECN, 6},
+		{"colocated range union", rangeUnion(10), large, 1, ExecTypeTP, 1},
+		{"three estimated blocks", rangeUnion(8), large, 3, ExecTypeTP, 1},
+		{"few points", in(7), large, 1, ExecTypeTP, 1},
+		{"small table", in(99), 1000, 1, ExecTypeTP, 1},
+		{"mixed OR", fn("or", in(99), &planpb.Expr{}), large, 6, ExecTypeTP, 1},
+		{"mixed-column ranges", fn("or", mixedRangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm()), large, 6, ExecTypeTP, 1},
+		{"cross-column OR", fn("or", rangeArm(), rangeArm(), rangeArm(), rangeArm(), otherRangeArm(), otherRangeArm(), otherRangeArm(), otherRangeArm()), large, 6, ExecTypeTP, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := makePlan(tc.filter, tc.rows, tc.blocks)
+			kind := GetExecType(p.GetQuery(), false, false)
+			require.Equal(t, tc.kind, kind)
+			CalcQueryDOP(p, 64, 1, kind)
+			require.Equal(t, tc.dop, p.GetQuery().Nodes[0].Stats.Dop)
+		})
+	}
+	index := makePlan(fn("or", rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm(), rangeArm()), large, 1)
+	require.Equal(t, int32(4), sparseScanDOP(index.GetQuery().Nodes[0], 64))
+	largeUnion := make([]*planpb.Expr, 40)
+	for i := range largeUnion {
+		largeUnion[i] = rangeArm()
+	}
+	index = makePlan(fn("or", largeUnion...), large, 1)
+	require.Equal(t, int32(16), sparseScanDOP(index.GetQuery().Nodes[0], 64))
+	prepared := makePlan(in(99), large, 1)
+	require.Equal(t, ExecTypeTP, GetExecType(prepared.GetQuery(), false, true))
+	serial := makePlan(in(99), large, 1)
+	serial.GetQuery().MaxDop = 1
+	require.Equal(t, ExecTypeTP, GetExecType(serial.GetQuery(), false, false))
+	narrow := makePlan(rangeUnion(8), large, 6)
+	narrow.GetQuery().Nodes[0].Stats.Rowsize = 16
+	require.Equal(t, ExecTypeAP_ONECN, GetExecType(narrow.GetQuery(), false, false))
+	CalcQueryDOP(narrow, 64, 1, ExecTypeAP_ONECN)
+	require.Equal(t, int32(4), narrow.GetQuery().Nodes[0].Stats.Dop)
+}
+
 func TestGetExecType_IndexSearchScanUsesMultiCN(t *testing.T) {
 	query := &planpb.Query{
 		Steps: []int32{0},

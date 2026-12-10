@@ -243,6 +243,8 @@ type MysqlProtocolImpl struct {
 
 	//joint capability shared by the server and the client
 	capability uint32
+	// The Proxy cache and migration handshake use the original bit.
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -577,6 +579,11 @@ func (mp *MysqlProtocolImpl) GetCapability() uint32 {
 	return mp.capability
 }
 
+// HasBufferedReadData reports whether unread bytes remain in the protocol read buffer.
+func (mp *MysqlProtocolImpl) HasBufferedReadData() bool {
+	return mp != nil && mp.tcpConn != nil && mp.tcpConn.HasBufferedReadData()
+}
+
 // GetCollationID returns the negotiated client collation. The value is part
 // of the immutable protocol shape of a cached backend connection.
 func (mp *MysqlProtocolImpl) GetCollationID() int {
@@ -884,7 +891,8 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	}
 	paramTypes := dcPrepare.Prepare.ParamTypes
 	numParams := len(paramTypes)
-	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
+	ses := mp.GetSession()
+	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(ses))
 	directIntegerLengths := directIntegerResultLengths(stmt.PrepareStmt, columns)
 	numColumns := len(columns)
 	switch stmt.PrepareStmt.(type) {
@@ -907,7 +915,7 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	// filter [00]
 	data = append(data, 0)
 	// warning count
-	data = append(data, 0, 0) // TODO support warning count
+	data = mp.io.AppendUint16(data, ses.warningCount())
 	if err := mp.appendPacket(data); err != nil {
 		return err
 	}
@@ -1824,6 +1832,7 @@ func (mp *MysqlProtocolImpl) authenticateUser(ctx context.Context, authResponse 
 	if err = mp.applyNegotiatedSessionCharset(ctx); err != nil {
 		return err
 	}
+	ses.SetDatabaseName(normalizeSystemDatabaseName(mp.GetDatabaseName()))
 	return nil
 }
 
@@ -1887,11 +1896,19 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 
 func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 	ses := mp.GetSession()
+	if ses == nil {
+		return moerr.NewInternalError(ctx, "cannot authenticate without a session")
+	}
+	txnHandler := ses.GetTxnHandler()
+	if txnHandler == nil {
+		return moerr.NewInternalError(ctx, "cannot authenticate without a transaction handler")
+	}
 	ses.timestampMap[TSAuthenticateStart] = time.Now()
 	defer func() {
 		ses.timestampMap[TSAuthenticateEnd] = time.Now()
@@ -1915,7 +1932,7 @@ func (mp *MysqlProtocolImpl) Authenticate(ctx context.Context) error {
 
 	ses.Debugf(ctx, "handle handshake end")
 	ses.timestampMap[TSSendOKPacketStart] = time.Now()
-	err := mp.sendOKPacket(0, 0, mp.responseStatus(0), 0, "")
+	err := mp.WriteOK(0, 0, txnHandler.GetServerStatus(), 0, "")
 	ses.timestampMap[TSSendOKPacketEnd] = time.Now()
 	v2.SendOKPacketDurationHistogram.Observe(ses.timestampMap[TSSendOKPacketEnd].Sub(ses.timestampMap[TSSendOKPacketStart]).Seconds())
 	ses.Debugf(ctx, "handle handshake response ok")

@@ -23,7 +23,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -215,6 +217,89 @@ func TestNonStrictMultilineRangesFitWorkers(t *testing.T) {
 			require.Equal(t, 3, workers)
 			require.Equal(t, []int64{start, start + int64(len(data)-len("2,x\n")), start + int64(len(data)-len("2,x\n")), -1}, got,
 				"two intact ranges must be assigned exactly once across three workers")
+		})
+	}
+}
+
+func TestStrictJSONLineLoadSourcePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		typ            types.T
+		writeSize      float64
+		localCPU       int
+		maxDop         int64
+		wantReaders    int
+		wantCandidates int
+		wantWriters    int
+	}{
+		{"remote capacity stays remote", types.T_int64, 3, 2, 3, 2, 4, 2},
+		{"single writer retains readers", types.T_int64, 1, 8, 2, 2, 4, 1},
+		{"time remains on coordinator", types.T_time, 1, 8, 2, 2, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr, c.ncpu = "coord:6001", tc.localCPU
+			c.execType = plan2.ExecTypeAP_MULTICN
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}, {Addr: "remote:6001", Mcpu: 4}}
+			q := &plan.Query{MaxDop: tc.maxDop, LoadTag: true}
+			c.anal = &AnalyzeModule{qry: q, isFirst: true}
+			c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: q}}
+			n := &plan.Node{
+				Stats: &plan.Stats{Cost: float64(colexec.WriteS3Threshold) * tc.writeSize, Rowsize: 1},
+				TableDef: &plan.TableDef{Cols: []*plan.ColDef{
+					{Name: "v", Typ: plan.Type{Id: int32(tc.typ)}},
+				}},
+				ExternScan: &plan.ExternScan{Type: int32(plan.ExternType_LOAD), TbColToDataCol: map[string]int32{"v": 0}},
+			}
+			param := csvLoadFanoutParam(tree.NOCOMPRESS)
+			param.Format, param.JsonData = tree.JSONLINE, tree.OBJECT
+			param.Strict, param.Parallel, param.ParallelLoadRequested = true, true, true
+			param.FileStartOff = 17
+			// A planning content read would fail on this absent path.
+			path := filepath.Join(t.TempDir(), "absent.jsonl")
+			param.Filepath = path
+			scopes, err := c.compileExternScanParallelReadWrite(n, param, []string{path},
+				[]int64{int64(colexec.WriteS3Threshold) * 4}, false)
+			require.NoError(t, err)
+			for _, scope := range scopes {
+				t.Cleanup(scope.release)
+			}
+			require.Len(t, scopes, tc.wantWriters)
+			source := scopes[0]
+			if tc.wantWriters > 1 {
+				require.Len(t, scopes[0].PreScopes, 1)
+				for i, writer := range scopes {
+					require.IsType(t, &merge.Merge{}, writer.RootOp)
+					require.Equal(t, c.addr, writer.NodeInfo.Addr)
+					if i > 0 {
+						require.Empty(t, writer.PreScopes)
+					}
+				}
+				source = scopes[0].PreScopes[0]
+			}
+			require.Equal(t, Merge, source.Magic)
+			require.Equal(t, c.addr, source.NodeInfo.Addr)
+			require.Equal(t, 1, source.NodeInfo.Mcpu)
+			require.False(t, source.IsLoad, "the TP fallback cannot clone the source by Idx")
+			require.Empty(t, source.PreScopes)
+			require.True(t, source.Proc.Base.LoadTag)
+			root := source.RootOp
+			if tc.wantWriters > 1 {
+				send := root.(*dispatch.Dispatch)
+				require.Equal(t, dispatch.SendToAnyLocalFunc, send.FuncId)
+				require.Len(t, send.LocalRegs, tc.wantWriters)
+				require.Empty(t, send.RemoteRegs)
+				root = send.GetChildren(0)
+			}
+			es := root.(*external.External).Es
+			require.Equal(t, tc.wantReaders, es.JSONLineReaders)
+			require.Equal(t, tc.wantCandidates, es.JSONLineCandidates)
+			require.Equal(t, []int64{17, -1}, es.FileOffsetTotal[0].Offset)
+			require.Equal(t, n.TableDef.Cols[0].Typ, es.Cols[0].Typ)
+			require.True(t, es.Extern.Parallel)
+			require.True(t, es.LoadEmptyNumericAsZero)
+			require.False(t, es.ParallelLoad)
+			require.False(t, es.StrictSqlMode)
 		})
 	}
 }

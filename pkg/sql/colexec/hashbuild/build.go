@@ -608,6 +608,7 @@ func (hashBuild *HashBuild) build(
 		}
 		needUniqueVec := false
 		ctr.hashmapBuilder.uniqueKeySlots = nil
+		ctr.hashmapBuilder.floatFilterSource = nil
 		if !hashBuild.IsShuffle && hashBuild.RuntimeFilterSpec != nil &&
 			(hashBuild.JoinDiagnostic == nil || hashBuild.RuntimeFilterSpec.MustApply) {
 			// Membership-filter consumers own a separate typed-key contract.
@@ -626,6 +627,9 @@ func (hashBuild *HashBuild) build(
 				encoding, ok := hashBuild.declaredRuntimeFilterEncoding(proc)
 				needUniqueVec = ok &&
 					encoding != keycodec.ExactRuntimeFilterUnsupported
+				if needUniqueVec {
+					ctr.hashmapBuilder.floatFilterSource = hashBuild.physicalFloatFilterSource()
+				}
 			}
 		}
 		if needUniqueVec {
@@ -658,6 +662,7 @@ func (hashBuild *HashBuild) build(
 			runtimeFilterLimit,
 			proc,
 		)
+		ctr.hashmapBuilder.floatFilterSource = nil
 		collectionFallback, _ :=
 			ctr.hashmapBuilder.runtimeFilterFallbackState()
 		if err != nil && ctr.hashmapBuilder.runtimeFilterKeysRequired {
@@ -876,6 +881,29 @@ func runtimeFilterCollectionSlotMask(
 	return mask, true
 }
 
+// The IVF row fetch hashes SERIAL(pk), but a finite candidate page can
+// still prune base-table blocks with native floating-point keys.
+func (hashBuild *HashBuild) physicalFloatFilterSource() *plan.Expr {
+	spec := hashBuild.RuntimeFilterSpec
+	if spec == nil || spec.MustApply || spec.UseMembershipFilter || len(hashBuild.Conditions) != 1 ||
+		spec.KeyEncoding != plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_FLOAT_ZERO_CLOSED_V1 {
+		return nil
+	}
+	expr := runtimefilter.BuildKeyExpr(spec)
+	if expr.GetCol() == nil || expr.GetCol().ColPos != 0 {
+		return nil
+	}
+	source := planfunction.SerialFloatColumn(hashBuild.Conditions[0])
+	if source == nil || source.GetCol().ColPos < 0 {
+		return nil
+	}
+	typ, ok := planExprType(source)
+	if !ok || runtimefilter.ExactKeyEncoding(spec, typ) != keycodec.ExactRuntimeFilterFloatZeroClosed {
+		return nil
+	}
+	return source
+}
+
 // declaredRuntimeFilterEncoding validates the plan contract against the
 // HashBuild condition slots which will materialize it. It is used before map
 // construction so an invalid/stale plan cannot retain unique-key vectors just
@@ -889,6 +917,9 @@ func (hashBuild *HashBuild) declaredRuntimeFilterEncoding(
 		return keycodec.ExactRuntimeFilterUnsupported, false
 	}
 	if buildExpr.GetCol() != nil {
+		if hashBuild.physicalFloatFilterSource() != nil {
+			return keycodec.ExactRuntimeFilterFloatZeroClosed, true
+		}
 		slot := int(buildExpr.GetCol().ColPos)
 		if slot < 0 || slot >= len(hashBuild.Conditions) {
 			return keycodec.ExactRuntimeFilterUnsupported, false

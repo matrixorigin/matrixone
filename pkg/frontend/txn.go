@@ -826,7 +826,7 @@ func requiresPessimisticObjectLifecycleTxn(
 		// check in TxnHandler.Create rejects an active non-pessimistic txn.
 		return !st.Temporary && ses != nil && ses.GetTxnHandler().InActiveTxn()
 	case *tree.TruncateTable, *tree.CreatePitr, *tree.DropPitr, *tree.AlterPitr,
-		*tree.AlterDatabase, *tree.DropDatabase, *tree.DropView, *tree.DropSequence, *tree.AlterView,
+		*tree.AlterDatabase, *tree.DropDatabase, *tree.DropView, *tree.DropPropertyGraph, *tree.DropSequence, *tree.AlterView,
 		*tree.AlterSequence, *tree.DataBranchDeleteTable, *tree.DataBranchDeleteDatabase,
 		*tree.DataBranchDiff, *tree.DataBranchMerge, *tree.DataBranchPick:
 		return true
@@ -1558,11 +1558,27 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 		clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 	} else if old && !on { //on -> off
-		clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
-		clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
-		setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
+		th.setAutocommitOffUnsafe()
 	}
 	return nil
+}
+
+// initAutocommit applies the inherited mode to a fresh session, before it can
+// start a client transaction.
+func (th *TxnHandler) initAutocommit(on bool) {
+	if on {
+		th.setAutocommitOn()
+		return
+	}
+	th.mu.Lock()
+	defer th.mu.Unlock()
+	th.setAutocommitOffUnsafe()
+}
+
+func (th *TxnHandler) setAutocommitOffUnsafe() {
+	clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
+	clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+	setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 }
 
 func (th *TxnHandler) setAutocommitOn() {

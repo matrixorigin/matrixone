@@ -15,6 +15,7 @@
 package hashbuild
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -106,7 +108,14 @@ func (a *countingMembershipAdmission) Release(bytes int64) int64 {
 // runtime filter of spec; it returns the message.
 func buildMembershipFilter(t *testing.T, typ types.Type, vec func(*mpool.MPool) *vector.Vector, spec *plan.RuntimeFilterSpec, admission docfilter.MemoryAdmission, buildErr bool) (buildTestCase, message.RuntimeFilterMessage) {
 	t.Helper()
-	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+	return buildMembershipFilterOn(t, typ, newExpr(0, typ), vec, spec, admission, buildErr)
+}
+
+// buildMembershipFilterOn is buildMembershipFilter with the build condition cond over the
+// input column of type typ.
+func buildMembershipFilterOn(t *testing.T, typ types.Type, cond *plan.Expr, vec func(*mpool.MPool) *vector.Vector, spec *plan.RuntimeFilterSpec, admission docfilter.MemoryAdmission, buildErr bool) (buildTestCase, message.RuntimeFilterMessage) {
+	t.Helper()
+	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{cond})
 	rt := moruntime.ServiceRuntime(tc.proc.GetService())
 	saved, exists := rt.GetGlobalVariables(moruntime.CNMemoryThrottler)
 	if admission != nil {
@@ -123,7 +132,7 @@ func buildMembershipFilter(t *testing.T, typ types.Type, vec func(*mpool.MPool) 
 		tc.proc.Free()
 		require.Zero(t, tc.proc.Mp().CurrNB())
 	})
-	spec.Expr = newExpr(0, typ)
+	spec.Expr = newExpr(0, types.T(cond.Typ.Id).ToType())
 	spec.UseMembershipFilter = true
 	tc.arg.RuntimeFilterSpec = spec
 	require.NoError(t, tc.arg.Prepare(tc.proc))
@@ -431,9 +440,9 @@ func TestUniqueKeyAppendRollbackAcrossChunks(t *testing.T) {
 			require.NoError(t, vector.AppendBytes(right, []byte("a variable-width runtime key value"), row == 8191, proc.Mp()))
 		}
 		hb.curVecs = []*vector.Vector{left, right}
-		require.NoError(t, hb.appendUniqueKeys(proc, 0, 8191, nil))
+		require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 0, 8191, nil))
 		control.calls, control.failAt = 0, failAt
-		err = hb.appendUniqueKeys(proc, 8191, 5, nil)
+		err = hb.appendUniqueKeys(proc, hb.curVecs, 8191, 5, nil)
 		if failAt == 0 {
 			require.NoError(t, err)
 			require.Equal(t, 8196, hb.uniqueKeys.count())
@@ -474,14 +483,14 @@ func TestUniqueKeyRollbackInvariantDiscardsCollection(t *testing.T) {
 	t.Cleanup(func() { input.Free(proc.Mp()) })
 	require.NoError(t, vector.AppendFixedList(input, make([]int64, 8193), nil, proc.Mp()))
 	hb.curVecs = []*vector.Vector{input, input}
-	require.NoError(t, hb.appendUniqueKeys(proc, 0, 8191, nil))
+	require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 0, 8191, nil))
 	control.calls, control.failAt = 0, 1
 	control.onFailure = func() {
 		// Keep the backing owned but invalidate a captured logical checkpoint.
 		// Use the real account rejection boundary, not a production test hook.
 		hb.uniqueKeys.first.vecs[0].SetLength(0)
 	}
-	err = hb.appendUniqueKeys(proc, 8191, 2, nil)
+	err = hb.appendUniqueKeys(proc, hb.curVecs, 8191, 2, nil)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountInvariant)
 	require.False(t, mpool.IsRetryableAllocationCapacity(err))
@@ -515,7 +524,7 @@ func TestUniqueKeyBatchesAligned(t *testing.T) {
 				}
 				hb.curVecs = []*vector.Vector{left, nil, right}
 				hb.uniqueKeySlots = []bool{true, false, true}
-				require.NoError(t, hb.appendUniqueKeys(proc, 0, rows, sels))
+				require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 0, rows, sels))
 				require.Equal(t, rows, hb.uniqueKeys.count())
 				next := 0
 				require.NoError(t, hb.uniqueKeys.visit(func(vecs []*vector.Vector) error {
@@ -586,7 +595,7 @@ func TestUniqueKeyByteBoundedCollection(t *testing.T) {
 				sels = []int64{4, 3, 2, 1, 0}
 			}
 			// Admit exactly two varlen descriptors and payloads per chunk.
-			require.NoError(t, hb.appendUniqueKeysWithin(proc, 0, 5, sels, 4096+2*(24+100)))
+			require.NoError(t, hb.appendUniqueKeysWithin(proc, hb.curVecs, 0, 5, sels, 4096+2*(24+100)))
 			require.Len(t, hb.uniqueKeys.rest, 2)
 			require.Equal(t, 5, hb.uniqueKeys.count())
 			next := 0
@@ -721,5 +730,46 @@ func TestHashBuildMembershipFloatKeysHoldBothZeros(t *testing.T) {
 			require.True(t, msg.Filter.Test(types.EncodeFixed(k)), "+0 and -0 are one hash key but two byte strings")
 		}
 		msg.Destroy()
+	}
+}
+
+func TestHashBuildMembershipSerialFloatKeysAreExactBits(t *testing.T) {
+	negativeZero := math.Copysign(0, -1)
+	nanA, nanB, nanC := math.Float64frombits(0x7ff8000000000001), math.Float64frombits(0x7ff8000000000002), math.Float64frombits(0x7ff8000000000003)
+	for _, typ := range []types.Type{types.T_float64.ToType(), types.T_float32.ToType()} {
+		t.Run(typ.String(), func(t *testing.T) {
+			values := func(fs ...float64) func(*mpool.MPool) *vector.Vector {
+				return func(mp *mpool.MPool) *vector.Vector {
+					v := vector.NewVec(typ, mp)
+					for _, f := range fs {
+						var err error
+						if typ.Oid == types.T_float32 {
+							f32 := float32(f)
+							if math.IsNaN(f) {
+								f32 = math.Float32frombits(0x7fc00000 | uint32(math.Float64bits(f)&0xff))
+							}
+							err = vector.AppendFixed(v, f32, false, mp)
+						} else {
+							err = vector.AppendFixed(v, f, false, mp)
+						}
+						require.NoError(t, err)
+					}
+					return v
+				}
+			}
+			cond, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), "serial", []*plan.Expr{newExpr(0, typ)})
+			require.NoError(t, err)
+			tc, msg := buildMembershipFilterOn(t, typ, cond, values(0, nanA, nanB, 2.5, nanA), &plan.RuntimeFilterSpec{Tag: 193, MustApply: true}, nil, false)
+			require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
+			require.EqualValues(t, 4, msg.Card)
+			require.True(t, msg.Filter.Exact())
+			_, err = docfilter.CExactMembershipOf(msg.Filter)
+			require.NoError(t, err)
+			probe := values(0, negativeZero, nanA, nanB, nanC, 2.5, 7)(tc.proc.Mp())
+			defer probe.Free(tc.proc.Mp())
+			require.Equal(t, []uint8{1, 0, 1, 1, 0, 1, 0}, msg.Filter.TestVector(probe, nil),
+				"each NaN payload and each zero is its own key")
+			msg.Destroy()
+		})
 	}
 }

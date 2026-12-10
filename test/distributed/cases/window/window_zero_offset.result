@@ -1,0 +1,84 @@
+drop database if exists window_zero_offset;
+create database window_zero_offset;
+use window_zero_offset;
+create table nav(k bigint null, d bigint null);
+select x from (select lag(k,0) over (partition by d order by k) x from nav) w order by x;
+➤ x[-5,64,0]
+insert into nav values (null,2), (null,3);
+select x from (select lag(k,0) over (partition by d order by k) x from nav) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+null
+truncate table nav;
+insert into nav values (null,2), (3,2), (-2,2), (-2,3), (7,3);
+select x from (select lag(k,0) over (partition by d order by k) x from nav) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3  𝄀
+7
+select x from (select lead(k,0) over nav_order x from nav window nav_order as (partition by d order by k desc)) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3  𝄀
+7
+select x from (select lag(k,0) over (order by k) x from nav) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3  𝄀
+7
+select x from (select lag(k,0) over () x from (select cast(42 as signed) k, cast(7 as signed) d) s) w order by x;
+➤ x[-5,64,0]  𝄀
+42
+prepare nav_window from 'select x from (select lag(k,?) over (order by k) x from nav) w order by x';
+set @nav_offset = 0;
+execute nav_window using @nav_offset;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3  𝄀
+7
+set @nav_offset = 1;
+execute nav_window using @nav_offset;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3
+set @nav_offset = 2;
+execute nav_window using @nav_offset;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+null  𝄀
+null  𝄀
+-2  𝄀
+-2
+set @nav_offset = 0;
+execute nav_window using @nav_offset;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+-2  𝄀
+3  𝄀
+7
+deallocate prepare nav_window;
+create table nav_unique(k bigint null unique, d bigint null);
+insert into nav_unique values (3,2), (null,3), (-2,2);
+select x from (select lag(k,0) over (partition by d order by k) x from nav_unique) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+3
+select x from (select lead(k,0) over nav_order x from nav_unique window nav_order as (order by k desc)) w order by x;
+➤ x[-5,64,0]  𝄀
+null  𝄀
+-2  𝄀
+3
+drop database window_zero_offset;

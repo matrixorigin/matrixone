@@ -891,6 +891,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	//   no pre-filter: JOIN(scanNode, vectorScan)
 	//   pre-filter:    JOIN(scanNode, SEMI(vectorScan, secondScan))
 	var joinRootID int32
+	// These joins fetch a stored row, not a SQL-equal float. NaNs have
+	// distinct identities even though they never match an ordinary SQL join.
+	oid := types.T(ivfCtx.pkType.Id)
+	// typeswitch:partial the IVF physical-key codec supports only FLOAT and DOUBLE.
+	serializePK := oid == types.T_float32 || oid == types.T_float64
 
 	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(decisionFilters) > 0)
 	scanNode.FilterList = remainingFilters
@@ -906,6 +911,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			idxColMap:       idxColMap,
 			pkPos:           ivfCtx.pkPos,
 			pkType:          ivfCtx.pkType,
+			serializePK:     serializePK,
 			tableFuncTag:    tableFuncTag,
 			tableFuncNodeID: tableFuncNodeID,
 			candidateNodeID: candidateNodeID,
@@ -945,27 +951,18 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// The join reads only the candidate rows of the base table.
 		readColumnRanges(scanNode)
 
-		// JOIN( table, ivf )
-		wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: outerPkExpr.GetCol().RelPos,
-						ColPos: outerPkExpr.GetCol().ColPos, // tbl.pk
-					},
-				},
-			},
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 0, // tf.pkid
-					},
-				},
-			},
-		})
+		outerKey, err := builder.vectorPKIdentity(outerPkExpr, serializePK)
+		if err != nil {
+			return nodeID, err
+		}
+		candidateKey, err := builder.vectorPKIdentity(GetColExpr(ivfCtx.pkType, tableFuncTag, 0), serializePK)
+		if err != nil {
+			return nodeID, err
+		}
+		wherePkEqPk, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{outerKey, candidateKey})
+		if err != nil {
+			return nodeID, err
+		}
 
 		joinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,

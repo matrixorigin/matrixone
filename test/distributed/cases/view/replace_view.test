@@ -118,7 +118,8 @@ create or replace view history_v as select * from history_v {timestamp = 9223372
 select * from history_v;
 create or replace view history_v as select * from history_v {MO_TS = '9223372036854775807-0'};
 select * from history_v;
-create or replace view history_v as select * from history_v {as of timestamp '2262-04-11 23:47:16'};
+-- Near the timestamp maximum, yet in range read in any time zone from UTC-12 to UTC+14.
+create or replace view history_v as select * from history_v {as of timestamp '2262-04-11 00:00:00'};
 select * from history_v;
 
 drop view history_v;

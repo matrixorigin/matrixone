@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/membershipcollect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -553,6 +554,9 @@ func (hashBuild *HashBuild) handleMembershipRuntimeFilter(proc *process.Process,
 // membershipFromUniqueKeys builds the membership filter of the collected unique keys.
 func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec *plan.RuntimeFilterSpec, admission docfilter.MemoryAdmission) (docfilter.MembershipFilter, error) {
 	hb := &hashBuild.ctr.hashmapBuilder
+	if src := planfunction.SerialFloatColumn(hashBuild.Conditions[0]); src != nil {
+		return hashBuild.serialFloatMembership(proc, types.T(src.Typ.Id), admission)
+	}
 	typ := *hb.uniqueKeys.first.vecs[0].GetType()
 	keys, err := hb.marshalMembershipKeys(proc)
 	if err != nil {
@@ -580,6 +584,52 @@ func (hashBuild *HashBuild) membershipFromUniqueKeys(proc *process.Process, spec
 			return nil
 		}, keys.Rows()+uint64(zeros.Length()), admission)
 	}
+}
+
+// serialFloatMembership builds the exact membership of the SERIAL(FLOAT) or SERIAL(DOUBLE)
+// unique keys from their IEEE bits as uint32 or uint64 keys. A probe of the FLOAT or DOUBLE
+// column tests the same bits.
+func (hashBuild *HashBuild) serialFloatMembership(proc *process.Process, oid types.T, admission docfilter.MemoryAdmission) (docfilter.MembershipFilter, error) {
+	hb := &hashBuild.ctr.hashmapBuilder
+	bitsType := types.T_uint64.ToType()
+	if oid == types.T_float32 {
+		bitsType = types.T_uint32.ToType()
+	}
+	bits := vector.NewVec(bitsType, proc.Mp())
+	defer bits.Free(proc.Mp())
+	if err := bits.PreExtend(hb.uniqueKeys.count(), proc.Mp()); err != nil {
+		return nil, err
+	}
+	if err := hb.uniqueKeys.visit(func(vecs []*vector.Vector) error {
+		v := vecs[0]
+		for i := 0; i < v.Length(); i++ {
+			if v.IsNull(uint64(i)) {
+				continue
+			}
+			key := v.GetBytesAt(i)
+			var err error
+			if oid == types.T_float32 {
+				b, ok := types.UnpackSingleFloat32Bits(key)
+				if !ok {
+					return moerr.NewInvalidInputNoCtx("membership key is not a serialized FLOAT")
+				}
+				err = vector.AppendFixed(bits, b, false, proc.Mp())
+			} else {
+				b, ok := types.UnpackSingleFloat64Bits(key)
+				if !ok {
+					return moerr.NewInvalidInputNoCtx("membership key is not a serialized DOUBLE")
+				}
+				err = vector.AppendFixed(bits, b, false, proc.Mp())
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return docfilter.NewForCVectors(proc.Ctx, []*vector.Vector{bits}, uint64(bits.Length()), admission)
 }
 
 // floatZeros returns +0 and -0 of a float key type (float32, float64, bf16, float16, float8,

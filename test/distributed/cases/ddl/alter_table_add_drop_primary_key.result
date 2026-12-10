@@ -231,7 +231,7 @@ Field    Type    Null    Key    Default    Extra    Comment
 col1    int    NO    PRI    null        
 col2    char(1)    NO    PRI    null        
 insert into pri10 (col1, col2) values (1, null);
-constraint violation: Column 'col2' cannot be null
+Column 'col2' cannot be null
 insert into pri10 values (-2, 'p');
 insert into pri10 (col1, col2) values (1, 'a');
 Duplicate entry ('\(1\,a\)'|'\d\w\d{12}') for key '(.*)'

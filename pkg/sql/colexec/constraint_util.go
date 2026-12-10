@@ -73,7 +73,7 @@ func BatchDataNotNullCheck(vecs []*vector.Vector, attrs []string, tableDef *plan
 		}
 		nsp := vecs[j].GetNulls()
 		if tableDef.Cols[j].Default != nil && !tableDef.Cols[j].Default.NullAbility && nsp.Any() {
-			return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", attrs[j]))
+			return moerr.NewBadNullError(ctx, attrs[j])
 		}
 	}
 	return nil
@@ -271,8 +271,7 @@ func (f *IgnoreFill) Fill(
 			return nil, err
 		}
 		if !ok {
-			return nil, moerr.NewConstraintViolation(proc.Ctx,
-				fmt.Sprintf("Column '%s' cannot be null", attr))
+			return nil, moerr.NewBadNullError(proc.Ctx, attr)
 		}
 		for range adjusted {
 			warnings.Add(moerr.ER_BAD_NULL_ERROR,
