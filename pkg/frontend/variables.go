@@ -3234,7 +3234,7 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("sql_auto_is_null"),
-		Default:           int64(1),
+		Default:           int64(0),
 	},
 	"sql_big_selects": {
 		Name:              "sql_big_selects",
