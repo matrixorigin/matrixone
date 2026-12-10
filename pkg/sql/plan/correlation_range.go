@@ -29,6 +29,9 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		return false
 	}
 	type shape struct{ predicate, aggregate, pagination bool }
+	// Most scalar subqueries do not need pagination provenance. Collect the
+	// relevant nodes in the existing walk and resolve references only afterwards.
+	var orderedPagination, dynamicPagination []*plan.Node
 	seen := make(map[int32]shape)
 	var visit func(int32) shape
 	visit = func(id int32) shape {
@@ -63,13 +66,125 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 			_, equality := correlatedPaginationPartitionKeys(predicates)
 			s.predicate = s.predicate || !equality
 		}
-		if s.predicate && (n.Limit != nil || n.Offset != nil || n.RankOption != nil) {
+		hasPagination := n.Limit != nil || n.Offset != nil
+		if s.predicate && (hasPagination || n.RankOption != nil) {
 			s.pagination = true
+		}
+		if hasPagination && n.RankOption == nil {
+			dynamic := false
+			if n.Limit != nil {
+				_, literal := getLiteralUint64(n.Limit)
+				dynamic = !literal
+			}
+			if n.Offset != nil {
+				_, literal := getLiteralUint64(n.Offset)
+				dynamic = dynamic || !literal
+			}
+			if dynamic {
+				dynamicPagination = append(dynamicPagination, n)
+			}
+			if len(n.OrderBy) != 0 {
+				orderedPagination = append(orderedPagination, n)
+			}
 		}
 		seen[id] = s
 		return s
 	}
 	s := visit(sub.NodeId)
+	if len(dynamicPagination) != 0 || len(orderedPagination) != 0 {
+		// Binding tags are unique within a query. Cache resolved projections,
+		// but not misses: a tag absent from one input may exist in another.
+		resolved := make(map[[2]int32]bool)
+		resolving := make(map[[2]int32]bool)
+		cycles := 0
+		var hasOuterRef func(*plan.Expr, []int32) bool
+		hasOuterRef = func(root *plan.Expr, inputs []int32) bool {
+			found := false
+			_ = plan.VisitExprTree(root, func(expr *plan.Expr) error {
+				if expr.GetCorr() != nil {
+					found = true
+					return nil
+				}
+				col := expr.GetCol()
+				if col == nil {
+					return nil
+				}
+				for _, binding := range ctx.bindings {
+					if col.RelPos == binding.tag {
+						found = true
+						return nil
+					}
+				}
+				key := [2]int32{col.RelPos, col.ColPos}
+				if outer, ok := resolved[key]; ok {
+					found = found || outer
+					return nil
+				}
+				if resolving[key] {
+					cycles++
+					return nil
+				}
+				projected, children, ok := builder.findProjectedExpr(inputs, col)
+				if !ok {
+					return nil
+				}
+				before := cycles
+				resolving[key] = true
+				outer := hasOuterRef(projected, children)
+				delete(resolving, key)
+				// A negative result through a cycle is not a complete proof.
+				if outer || cycles == before {
+					resolved[key] = outer
+				}
+				found = found || outer
+				return nil
+			})
+			return found
+		}
+		for _, pagination := range dynamicPagination {
+			boundarySeen := make(map[int32]bool)
+			var boundaryHasOuterRef func(int32) bool
+			boundaryHasOuterRef = func(id int32) bool {
+				if boundarySeen[id] {
+					return false
+				}
+				boundarySeen[id] = true
+				n := builder.qry.Nodes[id]
+				hasOuter := false
+				_ = plan.VisitExpressionsInOwner(n, func(expr *plan.Expr) error {
+					if hasOuterRef(expr, n.Children) {
+						hasOuter = true
+					}
+					return nil
+				})
+				if hasOuter {
+					return true
+				}
+				for _, child := range n.Children {
+					if boundaryHasOuterRef(child) {
+						return true
+					}
+				}
+				for _, step := range n.SourceStep {
+					if step >= 0 && int(step) < len(builder.qry.Steps) &&
+						boundaryHasOuterRef(builder.qry.Steps[step]) {
+						return true
+					}
+				}
+				return false
+			}
+			if boundaryHasOuterRef(pagination.NodeId) {
+				return true
+			}
+		}
+		for _, n := range orderedPagination {
+			for _, order := range n.OrderBy {
+				if order != nil && hasOuterRef(order.Expr, []int32{sub.NodeId}) {
+					return true
+				}
+			}
+		}
+	}
 	if s.pagination && !s.aggregate {
 		// Projection-owned correlation has its own normalization, including
 		// MARK joins and bounded per-outer-row pagination. Preserve that

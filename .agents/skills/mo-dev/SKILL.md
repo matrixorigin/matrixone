@@ -7,6 +7,16 @@ Compatibility: designed for Codex CLI and compatible agents on supported
 MatrixOne development platforms. Use the Go version in `go.mod`. CGo work also
 requires the repository-supported compiler and matching native artifacts.
 
+## Python SDK server contract
+
+For `clients/python` work, use the contract in `clients/python/docs/design/release-quality.md`:
+official MatrixOne 4.2.9 and later releases are the supported baseline. Report the
+actual server version; branch on it only for a demonstrated API difference. Older
+and development servers remain connectable and use the same baseline behavior,
+with native errors preserved. Do not add old-version compatibility profiles or
+silent fallbacks. Validate public behavior and failure paths against real release
+servers; offline tests or skipped online jobs do not certify compatibility.
+
 ## Outcome and core workflow
 
 Produce the smallest general change that restores or introduces an explicit
@@ -104,6 +114,12 @@ Read a reference when its trigger applies:
    Account for allocations, copies, scans, synchronization, goroutines, I/O,
    logs, and metric cardinality; benchmark/profile only when cost can be
    material.
+   On a machine with cores of different speeds (big.LITTLE, P/E cores; find
+   them with `lscpu -e=CPU,MAXMHZ`), run every benchmark and profile on the
+   fastest set of cores only: pin the binary with `taskset -c <fast set>`, set
+   the thread count explicitly for engines that ignore the affinity mask
+   (DuckDB), put clients and load generators on the slow cores, give every
+   engine compared the same set, and report the set used.
 6. Fix the contract shared by the reproducer and equivalent real inputs.
    Challenge any new branch keyed to the example's SQL, plan shape, data size
    or timing. Use the discriminating checks in the shared evidence reference.

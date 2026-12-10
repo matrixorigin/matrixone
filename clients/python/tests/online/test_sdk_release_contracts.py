@@ -9,6 +9,7 @@ import pymysql
 from matrixone import with_snapshot
 
 import pytest
+from tests.release_contracts import native_execute
 import sqlalchemy as sa
 from sqlalchemy.orm import declarative_base
 
@@ -27,6 +28,25 @@ def rows(result):
     return result.rows if hasattr(result, 'rows') else result.fetchall()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('table_name', ['vecf4', 'vecf8'])
+@pytest.mark.parametrize('route', ['sync', 'async', 'sqlalchemy'])
+async def test_scalar_table_with_vector_like_name(client, async_client, table_name, route):
+    executor = async_client if route == 'async' else client
+    try:
+        if route == 'sqlalchemy':
+            table = sa.Table(table_name, sa.MetaData(), sa.Column('id', sa.Integer, primary_key=True))
+            with client.get_sqlalchemy_engine().begin() as connection:
+                connection.execute(sa.schema.CreateTable(table))
+        else:
+            await resolve(executor.execute(f'CREATE TABLE {table_name}(id INT PRIMARY KEY)'))
+        await resolve(executor.execute(f'INSERT INTO {table_name} VALUES(7)'))
+        result = await resolve(executor.execute(f'SELECT id FROM {table_name}'))
+        assert rows(result) == [(7,)]
+    finally:
+        await resolve(executor.execute(f'DROP TABLE IF EXISTS {table_name}'))
+
+
 @pytest.fixture
 def historical_join(client, server):
     a_name, b_name = name('release_a_'), name('release_b_')
@@ -37,7 +57,9 @@ def historical_join(client, server):
         client.execute(f'CREATE TABLE {b_name}(ref INT)')
         client.execute(f'INSERT INTO {a_name} VALUES(1),(2),(3)')
         client.execute(f'INSERT INTO {b_name} VALUES(1)')
-        snapshot_base = name('release_sp_')
+        # Snapshot names are stored lowercase; keep a real marker-like name in
+        # the same fixture that already tests percent characters and caching.
+        snapshot_base = name('release_sp_') + '__[postcompile_minimum]'
         for ref in (1, 2):
             client.execute(f'UPDATE {b_name} SET ref={ref}')
             # Collapsing %% to % would select the other existing snapshot.
@@ -143,9 +165,7 @@ async def test_stage_comment_native_outcome_is_preserved(client, async_client, k
         try:
             await resolve(c.execute(f"CREATE STAGE {native} URL='file:///tmp/data' COMMENT='O''Reilly'"))
         except QueryError as error:
-            # These releases reserialize the accepted comment into catalog SQL.
-            assert error.errno in (1064, 1105)
-            assert 'syntax error' in str(error).lower()
+            assert error.errno in (1064, 1105) and 'syntax error' in str(error).lower()
             with pytest.raises(QueryError) as raised:
                 await resolve(c.stage.create(sdk, 'file:///tmp/data', comment="O'Reilly"))
             assert raised.value.errno == error.errno
@@ -549,17 +569,21 @@ async def test_clone_snapshot_convenience_single_connection_pool(client, server,
         client.execute('DROP TABLE ' + source)
 
 
-def test_fulltext_reserved_and_atomic_column_names(client):
+@pytest.mark.parametrize('first_column', ['order', 'fulltext1', 'body'])
+def test_fulltext_reserved_and_atomic_column_names(client, first_column, record_property):
     from matrixone.sqlalchemy_ext import boolean_match
 
     table = name('quoted_fulltext_')
     client.execute('SET experimental_fulltext_index=1')
-    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, `order` TEXT, `fulltext2` TEXT)')
+    second_column = 'title' if first_column == 'body' else 'fulltext2'
+    quoted = f'`{first_column}`, `{second_column}`'
+    client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, `{first_column}` TEXT, `{second_column}` TEXT)')
     try:
         client.execute(f"INSERT INTO {table} VALUES(1,'alpha','alpha'),(2,'beta','beta')")
-        client.execute(f'CREATE FULLTEXT INDEX ft ON {table}(`order`,`fulltext2`)')
-        columns = [sa.Column('order'), sa.Column('fulltext2')]
-        quoted = '`order`, `fulltext2`'
+        ddl = f'CREATE FULLTEXT INDEX ft ON {table}({quoted})'
+        client.execute(ddl)
+        record_property('matrixone.feature.fulltext_' + first_column + '_column', 'supported')
+        columns = [sa.Column(first_column), sa.Column(second_column)]
         expected = client.execute(
             f"SELECT id FROM {table} WHERE MATCH({quoted}) AGAINST('+alpha' IN BOOLEAN MODE)"
         ).rows
@@ -586,6 +610,13 @@ def test_fulltext_reserved_and_atomic_column_names(client):
         ]
         for sql in sqls:
             assert [row[0] for row in client.execute(sql).rows] == [1]
+        # OFFSET without a user LIMIT must remain portable to released grammar.
+        for sql in (
+            FulltextQueryBuilder().must('alpha').as_sql(table, columns, offset=1),
+            FulltextSearchBuilder(None).table(table).columns(columns).query('alpha').offset(1).explain(),
+            IndexSearch(table, columns).search('+alpha').set_mode('boolean mode').offset(1).build_sql(),
+        ):
+            assert client.execute(sql).rows == []
         mapped = sa.Table(table, sa.MetaData(), sa.Column('id'), *(sa.Column(column.name) for column in columns))
         statement = select(mapped.c.id).where(
             boolean_match(*[mapped.c[column.name] for column in columns]).must('alpha')
@@ -599,6 +630,26 @@ def test_fulltext_reserved_and_atomic_column_names(client):
 
     finally:
         client.execute('DROP TABLE IF EXISTS ' + table)
+
+
+@pytest.mark.parametrize('compiled', [False, True])
+def test_scalar_table_names_matching_block_vector_types(client, server, compiled):
+    # The server fixture owns a fresh database; leave same-named tables elsewhere untouched.
+    name = 'vecf8' if compiled else 'vecf4'
+    schema = server['database']
+    try:
+        if compiled:
+            table = sa.Table(
+                name, sa.MetaData(), sa.Column('id', sa.Integer, primary_key=True), schema=schema, quote=False
+            )
+            with client.get_sqlalchemy_engine().begin() as conn:
+                conn.execute(sa.schema.CreateTable(table))
+        else:
+            client.execute(f'CREATE TABLE {name}(id INT PRIMARY KEY)')
+        client.execute(f'INSERT INTO {schema}.{name} VALUES (7)')
+        assert native_execute(client, f'SELECT id FROM {schema}.{name}') == ((7,),)
+    finally:
+        client.execute(f'DROP TABLE IF EXISTS {schema}.{name}')
 
 
 @pytest.mark.parametrize('kind', ['ivfflat', 'hnsw'])

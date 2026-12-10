@@ -861,6 +861,30 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			// an absent filter and scan the index unrestricted.
 			return []any{}, []float64{}, nil
 		}
+		if auto := rt.FilterSelection; auto != nil && !auto.Decided && sqlproc != nil && sqlproc.RelationScanner != nil &&
+			len(rt.PushdownFilters) > 0 && !sqlproc.IvfHasMembershipFilter {
+			auto.Decided = true
+			selection, selected, selectErr := idx.selectEntries(sqlproc, tblcfg, idx.Version, rt.PushdownFilters)
+			if selectErr != nil {
+				return nil, nil, selectErr
+			}
+			if selected {
+				auto.Selection = selection
+				auto.Counted = true
+				auto.Count = selection.count
+				if selection.count == 0 {
+					searchAllLists(cursor)
+					return []any{}, []float64{}, nil
+				}
+			}
+		}
+		var selection *entrySelection
+		if rt.FilterSelection != nil {
+			selection, _ = rt.FilterSelection.Selection.(*entrySelection)
+		}
+		exact := directExactMembership ||
+			(rt.ExactAllLists || rt.FilterSelection != nil && rt.FilterSelection.Exact) &&
+				sqlproc != nil && sqlproc.RelationScanner != nil
 		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
 			if err = idx.getBloomFilter(sqlproc); err != nil {
 				return nil, nil, err
@@ -869,9 +893,12 @@ func (idx *IvfflatSearchIndex[T]) Search(
 
 		var sql string
 		var res executor.Result
-		if sqlproc != nil && sqlproc.RelationScanner != nil {
+		if selection != nil {
+			res, err = idx.searchSelection(sqlproc, idxcfg, tblcfg, query, selection, rt.FilterSelection,
+				cursor, exact, includeCols, roundLimit)
+		} else if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
-			if directExactMembership {
+			if exact {
 				scanCentroidIDs = nil
 				searchAllLists(cursor)
 			}
@@ -885,7 +912,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 				includeCols,
 				rt.PushdownFilters,
 				roundLimit,
-				directExactMembership,
+				exact,
 			)
 		} else if sqlproc != nil && sqlproc.ExactPkFilter != "" {
 			sql, err = idx.buildExactSearchSQL(

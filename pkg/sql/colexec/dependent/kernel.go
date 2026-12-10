@@ -162,8 +162,13 @@ func openKernel(proc *process.Process, factory KernelFactory, children int, acco
 	vm.ConfigureSelectionEdges(k.root)
 	return k, nil
 }
-func (k *nativeKernel) read() (*batch.Batch, int, vm.Continuation, error) {
+
+// read runs the kernel inside node's step; node takes over the waits that the
+// kernel's operators record (see nativeWait).
+func (k *nativeKernel) read(node process.Analyzer) (*batch.Batch, int, vm.Continuation, error) {
+	wait := startNativeWait(node, k.operators...)
 	result, err := vm.Exec(k.root, k.proc)
+	wait.stop(k.operators...)
 	if err != nil {
 		return nil, -1, nil, err
 	}

@@ -86,10 +86,9 @@ func formatJSONTableColumns(ctx *FmtCtx, columns []*JSONTableColumn) {
 			formatJSONTableColumns(ctx, column.Children)
 			continue
 		}
-		name := Identifier(column.Name)
 		nameCtx := *ctx
 		nameCtx.quoteIdentifier = true
-		name.Format(&nameCtx)
+		nameCtx.WriteIdentifier(Identifier(column.Name))
 		if column.Kind == "ordinality" {
 			ctx.WriteString(" for ordinality")
 			continue

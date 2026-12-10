@@ -40,26 +40,34 @@ type lifecycleDatabaseName struct {
 	mode      lock.LockMode
 }
 
+type lifecycleSnapshotGate uint8
+
+const (
+	lifecycleSnapshotShared lifecycleSnapshotGate = iota
+	lifecycleSnapshotExclusive
+	lifecycleSnapshotWriterFair
+)
+
 // admitBroadTableLifecycleRC enters the broad gate before COPY ALTER or
 // TRUNCATE takes table locks. Re-resolve after the applied frontier: the
 // relation read before admission cannot establish its current identity.
 func (c *Compile) admitBroadTableLifecycleRC(
 	database, table string, expectedID uint64, privatePreparationLockTables ...uint64,
 ) (engine.Database, engine.Relation, error) {
-	return c.admitTableLifecycleRC(database, table, expectedID, true, privatePreparationLockTables...)
+	return c.admitTableLifecycleRC(database, table, expectedID, lifecycleSnapshotExclusive, privatePreparationLockTables...)
 }
 
 func (c *Compile) admitTableLifecycleRC(
-	database, table string, expectedID uint64, exclusive bool, privatePreparationLockTables ...uint64,
+	database, table string, expectedID uint64, snapshotGate lifecycleSnapshotGate, privatePreparationLockTables ...uint64,
 ) (engine.Database, engine.Relation, error) {
 	ctx := c.proc.Ctx
 	accountID, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = c.admitLifecycleRC(
+	if err = c.admitLifecycleRCWithSnapshotGate(
 		[]lifecycleDatabaseName{{accountID: accountID, name: database, mode: lock.LockMode_Shared}},
-		exclusive, privatePreparationLockTables...,
+		snapshotGate, privatePreparationLockTables...,
 	); err != nil {
 		return nil, nil, err
 	}
@@ -88,6 +96,16 @@ func (c *Compile) admitTableLifecycleRC(
 // All locks remain owned by the caller's transaction until its terminal path.
 func (c *Compile) admitLifecycleRC(
 	names []lifecycleDatabaseName, exclusiveSnapshotGate bool, allowedRetainedLockTables ...uint64,
+) error {
+	gate := lifecycleSnapshotShared
+	if exclusiveSnapshotGate {
+		gate = lifecycleSnapshotExclusive
+	}
+	return c.admitLifecycleRCWithSnapshotGate(names, gate, allowedRetainedLockTables...)
+}
+
+func (c *Compile) admitLifecycleRCWithSnapshotGate(
+	names []lifecycleDatabaseName, snapshotGate lifecycleSnapshotGate, allowedRetainedLockTables ...uint64,
 ) error {
 	ctx := c.proc.Ctx
 	txnOp := c.proc.GetTxnOperator()
@@ -140,11 +158,17 @@ func (c *Compile) admitLifecycleRC(
 		return err
 	}
 	gateMode := lock.LockMode_Shared
-	if exclusiveSnapshotGate {
+	gateCtx := systemCtx
+	switch snapshotGate {
+	case lifecycleSnapshotExclusive:
 		gateMode = lock.LockMode_Exclusive
+	case lifecycleSnapshotWriterFair:
+		// Give a queued Snapshot or PITR publisher the next turn at G.
+		// The retained-lock policy still determines whether COPY can wait.
+		gateCtx = defines.AttachLockWriterFair(systemCtx)
 	}
 
-	_, err = lockop.LockRowsForAdmissionWithContext(systemCtx, c.e, c.proc,
+	_, err = lockop.LockRowsForAdmissionWithContext(gateCtx, c.e, c.proc,
 		registry.GetTableID(systemCtx), registryKeys, 0, *registryKeys.Vecs[0].GetType(),
 		gateMode, catalog.System_Account, waitPolicy...)
 	registryKeys.Vecs[0].Free(c.proc.Mp())
@@ -154,7 +178,7 @@ func (c *Compile) admitLifecycleRC(
 
 	if len(names) > 0 {
 		databasePolicy := waitPolicy
-		if exclusiveSnapshotGate {
+		if snapshotGate == lifecycleSnapshotExclusive {
 			databasePolicy = []lock.WaitPolicy{lock.WaitPolicy_FastFail}
 		}
 		dbRel, err := systemDB.Relation(systemCtx, catalog.MO_DATABASE, nil)
@@ -361,7 +385,7 @@ func scalarReplacementShape(ctx context.Context, rel engine.Relation) (bool, err
 
 // These nonlocking reads overlay the caller's workspace. G/D/K/T ownership and
 // the applied frontier make the final negative result authoritative.
-func (c *Compile) scalarReplacementProtected(database, table string, physicalID, logicalID uint64) (bool, error) {
+func (c *Compile) scalarReplacementProtected(database, table string, databaseID, physicalID, logicalID uint64) (bool, error) {
 	accountID, err := defines.GetAccountId(c.proc.Ctx)
 	if err != nil {
 		return false, err
@@ -370,33 +394,31 @@ func (c *Compile) scalarReplacementProtected(database, table string, physicalID,
 	if err != nil {
 		return false, err
 	}
-	dbName, tableName := sqlquote.String(database), sqlquote.String(table)
-	fkSQL := fmt.Sprintf("select 1 from mo_catalog.mo_foreign_keys where (db_name=%s and table_name=%s) or (refer_db_name=%s and refer_table_name=%s) limit 1", dbName, tableName, dbName, tableName)
-	fk, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-		return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-	}, []string{fkSQL})
+	fk, err := c.replacementHasCatalogForeignKeys(accountID, database, table)
 	if err != nil || fk {
 		return fk, err
 	}
-	// User snapshots are owned by the actor catalog. SYS also contains
-	// cross-account history and the reserved branch protection snapshots.
-	if accountID != catalog.System_Account {
-		protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-			return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, table, physicalID, false, logicalID)})
-		if err != nil || protected {
-			return protected, err
-		}
+	query := func(owner uint32, sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, int32(owner), executor.StatementOption{}.WithDisableLog())
 	}
-	sqls := []string{
+	protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
+		return query(catalog.System_Account, sql)
+	}, []string{
 		alterDataBranchParticipationSQL(physicalID),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, table, physicalID, false, logicalID),
-		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, table, physicalID, false, logicalID),
 		fmt.Sprintf("select 1 from mo_catalog.mo_snapshots where kind='branch' and sname in (%s,%s) limit 1", sqlquote.String(fmt.Sprintf("__mo_branch_%d", physicalID)), sqlquote.String(fmt.Sprintf("__mo_branch_%d", logicalID))),
+	})
+	if err != nil || protected {
+		return protected, err
 	}
+	return alterCopyHistoricalSourceExists(query, accountID, accountName, databaseID, physicalID, logicalID, false)
+}
+
+func (c *Compile) replacementHasCatalogForeignKeys(accountID uint32, database, table string) (bool, error) {
+	dbName, tableName := sqlquote.String(database), sqlquote.String(table)
+	fkSQL := fmt.Sprintf("select 1 from mo_catalog.mo_foreign_keys where (db_name=%s and table_name=%s) or (refer_db_name=%s and refer_table_name=%s) limit 1", dbName, tableName, dbName, tableName)
 	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-		return c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
-	}, sqls)
+		return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
+	}, []string{fkSQL})
 }
 
 func (c *Compile) retryBroadReplacement() error {
@@ -424,8 +446,10 @@ func (c *Compile) admitScalarReplacementRC(database, table string, original engi
 		return nil, nil, nil, err
 	}
 	id := original.GetTableID(ctx)
-	logicalID := plan2.SnapshotTableID(original.GetTableDef(ctx))
-	protected, err := c.scalarReplacementProtected(database, table, id, logicalID)
+	definition := original.GetTableDef(ctx)
+	databaseID := definition.GetDbId()
+	logicalID := plan2.SnapshotTableID(definition)
+	protected, err := c.scalarReplacementProtected(database, table, databaseID, id, logicalID)
 	if err != nil || protected {
 		return nil, nil, nil, err
 	}
@@ -498,7 +522,7 @@ func (c *Compile) admitScalarReplacementRC(database, table string, original engi
 	if !eligible || rel.GetTableID(ctx) != id || rel.GetDBID(ctx) != original.GetDBID(ctx) || plan2.SnapshotTableID(rel.GetTableDef(ctx)) != logicalID {
 		return nil, nil, nil, c.retryBroadReplacement()
 	}
-	protected, err = c.scalarReplacementProtected(database, table, id, logicalID)
+	protected, err = c.scalarReplacementProtected(database, table, databaseID, id, logicalID)
 	if err != nil {
 		return nil, nil, nil, err
 	}

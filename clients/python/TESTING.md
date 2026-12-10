@@ -25,9 +25,10 @@ checks exclude Arrow; analytics requires its separate optional dependency and
 supported Python version. Installing the core SDK must not require PyArrow.
 
 Server contracts are explicitly configured; an offline green run does not prove
-server compatibility. Release qualification selects an exact MatrixOne 4.1.x or 4.2.x patch, or a built
-current-source server. Use full contracts on 4.1.0, 4.1.6, 4.2.0 and 4.2.6,
-and core contracts on every intermediate stable patch. Set these variables for an isolated disposable target:
+server compatibility. Qualify official MatrixOne 4.2.9 and later releases using
+an exact release identity, and test a built current-source server separately.
+Run full contracts for each release being qualified; keep results and identity
+as evidence. Set these variables for an isolated disposable target:
 
 - `MO_HOST`, `MO_PORT`, `MO_USER`, `MO_PASSWORD`.
 - `MO_SDK_EXPECT_VERSION`: the exact selected release, or the source server banner.
@@ -39,8 +40,8 @@ and core contracts on every intermediate stable patch. Set these variables for a
   restore it afterwards, but concurrent sessions could observe the temporary setting.
 
 ```sh
-python scripts/run_contracts.py --server 4.1.0 --suite full --output release-contracts
-python scripts/run_contracts.py --server 4.2.3 --suite core --output core-contracts
+python scripts/run_contracts.py --server 4.2.9 --suite full --output release-contracts
+python scripts/run_contracts.py --server 4.2.9 --suite core --output core-contracts
 python scripts/run_contracts.py --server current-source --output source-contracts
 ```
 

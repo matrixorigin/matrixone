@@ -227,6 +227,24 @@ func TestBuiltInInternalCharMetadataUsesEncodedWidth(t *testing.T) {
 	}
 }
 
+func TestBuiltInInternalCharacterSetEnumDomain(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	encoded := make([]string, 0, 4)
+	for _, identity := range []uint32{types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI, types.EnumCollationUTF8MB4UnicodeCI, 0} {
+		typ := types.NewWithCharset(types.T_enum, 0, 0, uint8(identity))
+		require.NoError(t, typ.SetEnumEncoding(types.EnumEncodingFramed))
+		data, err := typ.Marshal()
+		require.NoError(t, err)
+		encoded = append(encoded, string(data))
+	}
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil)},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 3, 5, 0}, []bool{false, false, false, true}),
+		builtInInternalCharacterSet)
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
+}
+
 func TestBuiltInInternalNumericPrecisionUsesMySQLDigits(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	typesToEncode := []types.Type{

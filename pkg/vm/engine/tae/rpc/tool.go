@@ -332,6 +332,13 @@ func (c *moObjStatArg) Run() (err error) {
 	if c.ctx != nil {
 		c.fs = c.ctx.db.Runtime.Fs
 	}
+	if c.fs == nil {
+		defer func() {
+			if c.fs != nil {
+				c.fs.Close(ctx)
+			}
+		}()
+	}
 
 	if err = c.InitReader(ctx, c.name); err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to init reader %v", err))
@@ -690,6 +697,13 @@ func (c *objGetArg) Run() (err error) {
 	if c.ctx != nil {
 		c.fs = c.ctx.db.Runtime.Fs
 	}
+	if c.fs == nil {
+		defer func() {
+			if c.fs != nil {
+				c.fs.Close(ctx)
+			}
+		}()
+	}
 
 	if err = c.InitReader(ctx, c.name); err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to init reader: %v", err))
@@ -799,8 +813,14 @@ func (c *objGetArg) GetData(ctx context.Context) (res string, err error) {
 	defer v.Release()
 	cols := make([]ColumnJson, 0, len(v.Entries))
 	for i, entry := range v.Entries {
-		obj, _ := objectio.Decode(entry.CachedData.Bytes())
+		obj, decodeErr := objectio.DecodeCached(entry.CachedData, m)
+		if decodeErr != nil {
+			err = decodeErr
+			return
+		}
 		vec := obj.(*vector.Vector)
+		// A DICT column is charged to m.
+		defer vec.Free(m)
 		if len(c.rows) != 0 {
 			var left, right int
 			left = c.rows[0]
@@ -1272,6 +1292,7 @@ func (c *storageCkpStatArg) runOffline() (err error) {
 	if err = c.initOfflineFS(context.Background()); err != nil {
 		return
 	}
+	defer c.fs.Close(context.Background())
 	var entries []*checkpoint.CheckpointEntry
 	if ioutil.IsMetadataName(c.name) {
 		if entries, err = c.getEntriesFromMeta(context.Background()); err != nil {
@@ -1361,6 +1382,7 @@ func (c *storageCkpListArg) runOffline() (err error) {
 	if err = c.initOfflineFS(ctx); err != nil {
 		return
 	}
+	defer c.fs.Close(ctx)
 	var entries []*checkpoint.CheckpointEntry
 	if ioutil.IsMetadataName(c.name) {
 		if entries, err = c.getEntriesFromMeta(ctx); err != nil {

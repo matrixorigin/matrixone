@@ -129,6 +129,61 @@ func TestCheckIndexFilterRejectsSignedZeroFloatColumns(t *testing.T) {
 	require.NotNil(t, col)
 }
 
+func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	table := mock.ctxt.tables["single_idx_t"]
+	index := table.Indexes[0]
+	index.Unique = true
+	index.IndexName = "uk_val"
+
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
+	queryPlan, err := runOneStmt(mock, t, sql)
+	require.NoError(t, err)
+	indexScan := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, indexScan, "the ten narrow ranges must drive the unique index")
+	require.Equal(t, "uk_val", indexScan.IndexScanInfo.IndexName)
+	require.Len(t, indexScan.FilterList, 1)
+	require.Equal(t, "or", indexScan.FilterList[0].GetF().Func.ObjName)
+	var countRanges func(*planpb.Expr) int
+	countRanges = func(expr *planpb.Expr) int {
+		fn := expr.GetF()
+		require.NotNil(t, fn)
+		if fn.Func.ObjName == "in_range" {
+			return 1
+		}
+		require.Equal(t, "or", fn.Func.ObjName)
+		count := 0
+		for _, arm := range fn.Args {
+			count += countRanges(arm)
+		}
+		return count
+	}
+	require.Equal(t, 10, countRanges(indexScan.FilterList[0]))
+	var originalResidual bool
+	for _, node := range queryPlan.GetQuery().Nodes {
+		if node.NodeType != planpb.Node_TABLE_SCAN || node.IndexScanInfo.IsIndexScan || node.TableDef == nil || node.TableDef.Name != "single_idx_t" {
+			continue
+		}
+		require.Len(t, node.FilterList, 1, "index candidates must not become executable base filters")
+		fn := node.FilterList[0].GetF()
+		originalResidual = fn != nil && fn.Func.ObjName == "or" && len(fn.Args) > 0 &&
+			fn.Args[0].GetF() != nil && fn.Args[0].GetF().Func.ObjName == "and"
+	}
+	require.True(t, originalResidual, "the original SQL comparisons must remain exact residuals")
+
+	mixedPlan, err := runOneStmt(mock, t,
+		"select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
+	require.NoError(t, err)
+	require.Empty(t, findFirstIndexScanName(mixedPlan),
+		"an OR arm on a different column cannot be served by the val index")
+}
+
 func TestIndexHintNonExecutingConsumers(t *testing.T) {
 	for _, prefix := range []string{"explain ", "create view v as ", "create table ctas as "} {
 		t.Run(prefix, func(t *testing.T) {
@@ -3266,6 +3321,175 @@ func makeJoinHintTestTableDef() *planpb.TableDef {
 				TableExist:     true,
 			},
 		},
+	}
+}
+
+func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		value            int32
+		reverse          bool
+		residual         bool
+		cacheStats       bool
+		missingRelation  bool
+		partitioned      bool
+		historical       bool
+		prefixCandidates uint64
+		prefixTotal      uint64
+		wantCandidates   uint64
+		wantTotal        uint64
+		wantOK           bool
+		wantPrefixCalls  int
+		wantResolveCalls int
+		wantCheaper      bool
+	}{
+		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
+		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1},
+		{name: "stats cache miss does not fetch", value: 500},
+		{name: "relation cache miss does not resolve", value: 500, missingRelation: true},
+		{name: "partitioned relation declines before resolver", value: 500, partitioned: true, wantOK: false},
+		{name: "historical snapshot declines before resolver", value: 500, historical: true, wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			addIndexHintChoiceTableForTest(mock)
+			ctx := &equalityBoundContext{
+				CompilerContext: mock.CurrentContext(), rows: 100000, total: 100000,
+				observed: newEqualityObservation(100000, 13), prefixCandidates: tc.prefixCandidates, prefixTotal: tc.prefixTotal,
+			}
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+			objRef, tableDef, err := builder.compCtx.Resolve("tpch", "index_hint_t", nil, nil)
+			require.NoError(t, err)
+			tag := builder.genNewBindTag()
+			typ := planpb.Type{Id: int32(types.T_int32)}
+			column := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 1, Name: tableDef.Cols[1].Name}}}
+			literal := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: tc.value}}}}
+			args := []*planpb.Expr{column, literal}
+			if tc.reverse {
+				args[0], args[1] = args[1], args[0]
+			}
+			eq := &planpb.Expr{Selectivity: 0.5, Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: args}}}
+			node := &planpb.Node{
+				NodeType: planpb.Node_TABLE_SCAN, ObjRef: objRef, TableDef: tableDef,
+				BindingTags: []int32{tag}, FilterList: []*planpb.Expr{eq},
+				Stats: &planpb.Stats{TableCnt: 100000, Outcnt: 50000, Selectivity: 0.5, Cost: 100000},
+			}
+			scanSnapshot := (*planpb.Snapshot)(nil)
+			if tc.partitioned {
+				node.TableDef.Partition = &planpb.Partition{}
+			}
+			if tc.historical {
+				scanSnapshot = &planpb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+				node.ScanSnapshot = scanSnapshot
+			}
+			if tc.residual {
+				residualColumn := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 2, Name: tableDef.Cols[2].Name}}}
+				residualLiteral := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 1}}}}
+				residualExpr := &planpb.Expr{Selectivity: 0.1, Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: []*planpb.Expr{residualColumn, residualLiteral}}}}
+				node.FilterList = append(node.FilterList, residualExpr)
+				node.Stats.Selectivity = 0.05
+				node.Stats.Outcnt = 5000
+			}
+			var idxDef *planpb.IndexDef
+			for _, idx := range tableDef.Indexes {
+				if len(idx.Parts) > 0 && idx.Parts[0] == tableDef.Cols[1].Name {
+					idxDef = idx
+					break
+				}
+			}
+			require.NotNil(t, idxDef)
+			_, ctx.cachedIndex, err = builder.compCtx.ResolveIndexTableByRef(objRef, idxDef.IndexTableName, nil, nil)
+			require.NoError(t, err)
+			if tc.missingRelation {
+				ctx.cachedIndex = nil
+			}
+			if tc.cacheStats {
+				for _, idx := range tableDef.Indexes {
+					_, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(objRef, idx.IndexTableName, nil, nil)
+					require.NoError(t, err)
+					require.NotNil(t, idxTableDef)
+					ctx.GetStatsCache().Set(idxTableDef.TblId, newEqualityObservation(100000, 13))
+				}
+			}
+			colRefCnt := map[[2]int32]int{{tag, 1}: 1}
+			if tc.residual {
+				colRefCnt[[2]int32{tag, 2}] = 1
+			}
+			costCtx := builder.newEncodedRegularIndexCostContext(node, colRefCnt)
+			require.NotNil(t, costCtx)
+			require.True(t, costCtx.valid)
+			require.Nil(t, costCtx.matchPointBackfill(idxDef, false), "the legacy wide-estimate gate must remain unchanged")
+			require.Equal(t, []int32{0}, costCtx.matchDeferredPrefixBackfill(idxDef), "the deferred matcher must retain the rejected leading equality")
+			candidate := regularIndexAccessCandidate{shape: encodedRegularIndexCostBackfill, filterType: EqualIndexCondition, filterIdx: []int32{0}}
+			beforeNodes := len(builder.qry.Nodes)
+			beforeStats := *node.Stats
+			beforeFilters := DeepCopyExprList(node.FilterList)
+			beforeTag := builder.nextBindTag
+			ctx.resolveCalls = 0
+			candidates, total, ok := builder.deferredIndexedEqualityRows(node, idxDef, []int32{0}, scanSnapshot)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantCandidates, candidates)
+			require.Equal(t, tc.wantTotal, total)
+			require.Equal(t, tc.wantPrefixCalls, ctx.prefixCalls)
+			require.Equal(t, tc.wantResolveCalls, ctx.resolveCalls)
+			require.Equal(t, beforeNodes, len(builder.qry.Nodes), "candidate evaluation must not publish into the original plan")
+			require.Equal(t, beforeStats, *node.Stats)
+			require.Equal(t, beforeFilters, node.FilterList)
+			require.Equal(t, beforeTag, builder.nextBindTag)
+			require.Zero(t, ctx.statsCalls, "cache-only observation must not fetch stats")
+			if !ok {
+				return
+			}
+			work, cheaper := deferredPrefixCandidateWork(node, costCtx, candidate, idxDef, candidates, total)
+			require.Equal(t, tc.wantCheaper, cheaper)
+			if cheaper {
+				require.Less(t, work, costCtx.baseWork)
+			}
+			require.Equal(t, beforeStats, *node.Stats)
+			require.Equal(t, beforeFilters, node.FilterList)
+		})
+	}
+}
+
+type sampledJoinResolverErrorContext struct {
+	CompilerContext
+	err error
+}
+
+func (c *sampledJoinResolverErrorContext) ResolveIndexTableByRef(*planpb.ObjectRef, string, *planpb.Snapshot, *TableResolution) (*planpb.ObjectRef, *planpb.TableDef, error) {
+	return nil, nil, c.err
+}
+
+func TestSampledIndexJoinResolutionErrorsPreserveControl(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantPanic bool
+	}{
+		{name: "ordinary error falls back", err: fmt.Errorf("ordinary resolver failure")},
+		{name: "cancellation remains fatal", err: context.Canceled, wantPanic: true},
+		{name: "deadline remains fatal", err: context.DeadlineExceeded, wantPanic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			ctx := &sampledJoinResolverErrorContext{CompilerContext: mock.CurrentContext(), err: tc.err}
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+			node := &planpb.Node{NodeId: 7, ObjRef: &planpb.ObjectRef{}, TableDef: &planpb.TableDef{Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id"}}}
+			idxDef := &planpb.IndexDef{IndexTableName: "idx", Parts: []string{"a"}}
+			call := func() (int32, int32) {
+				return builder.applyIndexJoinWithFallback(idxDef, node, EqualIndexCondition, []int32{0}, nil, true)
+			}
+			if tc.wantPanic {
+				require.PanicsWithValue(t, tc.err, func() { call() })
+				return
+			}
+			retID, idxNodeID := call()
+			require.Equal(t, node.NodeId, retID)
+			require.Equal(t, int32(-1), idxNodeID)
+		})
 	}
 }
 

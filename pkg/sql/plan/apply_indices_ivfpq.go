@@ -153,7 +153,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfpqWithColRefCnt(nodeID i
 		branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
 			return builder.applyIndicesForSortUsingIvfpqWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
 		}
-		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, ivfpqCtx.partPos, ivfpqCtx.origFuncName, ivfpqCtx.vecLitArg) &&
+		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, vecCtx.scanNode.BindingTags[0], ivfpqCtx.partPos, ivfpqCtx.origFuncName, ivfpqCtx.vecLitArg) &&
 			!builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
 		return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
 	}

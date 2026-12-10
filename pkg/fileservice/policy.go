@@ -30,12 +30,19 @@ const (
 	// whole-object preloads while the disk cache evicts the whole-object files of
 	// the reader's table before most of their bytes are read.
 	NarrowRead
-	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
-	MemoryCacheNoEvict
-	// ReplayDataForDiskCache permits a synchronous Write to reread Data entries
-	// for its disk cache. The caller and forwarding wrappers must keep Entries,
-	// their Data slices, and backing owners valid and unchanged until Write
-	// returns. ReaderForWrite remains a one-shot stream.
+	// ColumnPrefetch marks a read whose prefetches download only the columns it reads,
+	// and which reads exactly its entries, not prefetch ranges around them. It skips
+	// full-file preloads.
+	ColumnPrefetch
+	// ExactRead marks a read that reads exactly its entries, not prefetch ranges around
+	// them.
+	ExactRead
+	// IndexFileObject marks a read of an object the index-file cache may hold whole.
+	IndexFileObject
+	// ReplayDataForDiskCache marks a Write whose caller keeps Entries and their Data
+	// valid and unchanged until Write returns. S3FS rereads Data entries held in memory
+	// for its disk cache whether or not it is set; ReaderForWrite remains a one-shot
+	// stream.
 	ReplayDataForDiskCache
 )
 
@@ -46,6 +53,9 @@ const (
 	SkipMemoryCache = SkipMemoryCacheReads | SkipMemoryCacheWrites
 	SkipRemoteCache = SkipRemoteCacheReads | SkipRemoteCacheWrites
 	SkipAllCache    = SkipDiskCache | SkipMemoryCache | SkipRemoteCache
+	// ExactColumnsRead is the policy of a read of a few columns of an object: it reads
+	// exactly their entries and never downloads the whole object.
+	ExactColumnsRead = SkipFullFilePreloads | ExactRead
 )
 
 func (c Policy) Any(policies ...Policy) bool {
@@ -57,13 +67,25 @@ func (c Policy) Any(policies ...Policy) bool {
 	return false
 }
 
+// SkipsFullFilePreloads reports whether a read under c skips full-file preloads: under
+// SkipFullFilePreloads or ColumnPrefetch.
+func (c Policy) SkipsFullFilePreloads() bool {
+	return c.Any(SkipFullFilePreloads, ColumnPrefetch)
+}
+
 func (c Policy) CacheIOEntry() bool {
 	// cache IOEntry if not caching full file
-	return c.Any(SkipFullFilePreloads)
+	return c.SkipsFullFilePreloads()
 }
 
 func (c Policy) CacheFullFile() bool {
-	return !c.Any(SkipFullFilePreloads)
+	return !c.SkipsFullFilePreloads()
+}
+
+// wholeRead reports whether a read under c may read its whole object to cache it: an
+// exact read reads only its entries.
+func (c Policy) wholeRead() bool {
+	return c.CacheFullFile() && !c.Any(ExactRead)
 }
 
 type contextKeyPolicy struct{}

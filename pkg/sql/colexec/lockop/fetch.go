@@ -98,6 +98,9 @@ func getFetchRowsFunc(t types.Type) FetchLockRowsFunc {
 	case types.T_enum:
 		return fetchEnumRows
 	default:
+		if t.Oid.IsRune() {
+			return fetchRuneRows
+		}
 		return nil
 	}
 }
@@ -814,6 +817,75 @@ func fetchVarlenaRows(
 			continue
 		}
 		rows = append(rows, fn(data[idx].GetByteSlice(area)))
+	}
+	return len(rows) > 0, rows, lock.Granularity_Row
+}
+
+// fetchRuneRows locks RuneX keys by their UTF-8 text, the key of the
+// CHAR / VARCHAR they stand for. Raw RuneX order is that text's byte order,
+// so the bounds of a range lock are the raw minimum and maximum.
+func fetchRuneRows(
+	vec *vector.Vector,
+	parker *types.Packer,
+	tp types.Type,
+	max int,
+	lockTable bool,
+	filter RowsFilter,
+	filterCols []int32) (bool, [][]byte, lock.Granularity) {
+	fn := func(raw []byte) []byte {
+		parker.Reset()
+		if raw == nil {
+			parker.EncodeStringTypeMax()
+		} else {
+			parker.EncodeRawRune(raw)
+		}
+		return parker.Bytes()
+	}
+	if lockTable {
+		return true, [][]byte{fn([]byte{}), fn(nil)}, lock.Granularity_Range
+	}
+
+	n := vec.Length()
+	if n == 1 {
+		if vec.GetNulls().Contains(0) || filter != nil && !filter(0, filterCols) {
+			return false, nil, lock.Granularity_Row
+		}
+		return true, [][]byte{fn(vec.GetRawBytesAt(0))}, lock.Granularity_Row
+	}
+	if n > max {
+		compare := types.RawComparator(tp.Oid)
+		var min, max []byte
+		for i := 0; i < n; i++ {
+			if vec.GetNulls().Contains(uint64(i)) || filter != nil && !filter(i, filterCols) {
+				continue
+			}
+			v := vec.GetRawBytesAt(i)
+			if min == nil {
+				min, max = v, v
+				continue
+			}
+			if compare(v, min, 0, 0) < 0 {
+				min = v
+			}
+			if compare(v, max, 0, 0) > 0 {
+				max = v
+			}
+		}
+		if min == nil {
+			return false, nil, lock.Granularity_Row
+		}
+		rows := [][]byte{fn(min), fn(max)}
+		if bytes.Equal(rows[0], rows[1]) {
+			return true, rows[:1], lock.Granularity_Row
+		}
+		return true, rows, lock.Granularity_Range
+	}
+	rows := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		if vec.GetNulls().Contains(uint64(i)) || filter != nil && !filter(i, filterCols) {
+			continue
+		}
+		rows = append(rows, fn(vec.GetRawBytesAt(i)))
 	}
 	return len(rows) > 0, rows, lock.Granularity_Row
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"time"
 	"unsafe"
 )
 
@@ -117,7 +118,20 @@ func (s *recursiveCursor) task() (*recursivePull, error) {
 	}
 	return &recursivePull{state: s, charged: size}, nil
 }
+
+// Step runs the recursive CTE node's MergeCTE kernel, so it is timed as that
+// node's work.
 func (t *recursivePull) Step(ctx context.Context) (vm.ContinuationStep, error) {
+	c := t.state.parent
+	if a := c.analyzer(); a != nil {
+		defer c.region.execution.analysisOwner.ChildrenCallStop(time.Now())
+		a.Start()
+		defer a.Stop()
+	}
+	return t.step(ctx)
+}
+
+func (t *recursivePull) step(ctx context.Context) (vm.ContinuationStep, error) {
 	s := t.state
 	r := s.parent.region
 	n := s.parent.template.node
@@ -125,7 +139,7 @@ func (t *recursivePull) Step(ctx context.Context) (vm.ContinuationStep, error) {
 		if err := context.Cause(ctx); err != nil {
 			return vm.ContinuationStep{}, err
 		}
-		b, need, task, err := s.kernel.read()
+		b, need, task, err := s.kernel.read(s.parent.analyzer())
 		if err != nil {
 			return vm.ContinuationStep{}, err
 		}
@@ -209,6 +223,8 @@ func (t *recursivePull) Accept(child vm.Continuation) error {
 		s.member++
 		return s.kernel.supply(1, &s.marker)
 	}
+	// The node's input is every anchor and member batch MergeCTE receives.
+	s.parent.recordInput(p.result)
 	return s.kernel.supply(s.pending, p.result)
 }
 func (t *recursivePull) Close(error) error {

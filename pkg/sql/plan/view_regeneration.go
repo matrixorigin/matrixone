@@ -15,7 +15,9 @@
 package plan
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -64,10 +66,14 @@ func ReplaceRegeneratedViewDependencies(
 
 type viewRegenerationContext struct {
 	CompilerContext
-	defaultDatabase      string
-	rootSQL              string
-	lowerCaseTableNames  int64
-	powerNullOnNonFinite bool
+	defaultDatabase                 string
+	rootSQL                         string
+	parserSQLMode                   string
+	lowerCaseTableNames             int64
+	powerNullOnNonFinite            bool
+	publishedViewSource             PublishedViewSource
+	publishedViewSubscription       *SubscriptionMeta
+	publishedViewInPublisherCatalog bool
 }
 
 // Use the error-returning catalog lookup rather than DatabaseExists: the
@@ -140,6 +146,32 @@ func (c *viewRegenerationContext) ResolveViewDependencyAccount(
 // catalog context. It shares output inference with CREATE/ALTER VIEW, but does
 // not assemble, stabilize, or patch a replacement catalog definition.
 func DescribeViewColumns(ctx CompilerContext, persistedViewData string) ([]*planpb.ColDef, error) {
+	return describePersistedViewColumns(ctx, persistedViewData, nil, nil)
+}
+
+// ResolveSubscriptionViewCandidate admits a metadata row through the same
+// name lookup as a query root. A publisher ID alone cannot identify the alias
+// or publication (a subscriber can have several for the same relation).
+func ResolveSubscriptionViewCandidate(ctx CompilerContext, database, name string, publisherID uint32, relationID uint64) (*ObjectRef, *TableDef, error) {
+	obj, def, err := ctx.Resolve(database, name, ctx.GetSnapshot(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if obj == nil || obj.SubscriptionName != database || obj.ObjName != name ||
+		obj.PubInfo == nil || uint32(obj.PubInfo.TenantId) != publisherID || uint64(obj.Obj) != relationID ||
+		def == nil || def.TableType != catalog.SystemViewRel || def.ViewSql == nil {
+		return nil, nil, ErrViewSchemaChanged
+	}
+	return obj, def, nil
+}
+
+// DescribeResolvedViewColumns binds an admitted View using its actual catalog
+// identity. The caller owns the isolated compiler and its snapshot.
+func DescribeResolvedViewColumns(ctx CompilerContext, obj *ObjectRef, def *TableDef) ([]*ColDef, error) {
+	return describePersistedViewColumns(ctx, def.ViewSql.View, obj, def)
+}
+
+func describePersistedViewColumns(ctx CompilerContext, persistedViewData string, obj *ObjectRef, def *TableDef) ([]*planpb.ColDef, error) {
 	if len(persistedViewData) > 16<<20 {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "View definition exceeds metadata binding budget")
 	}
@@ -151,6 +183,17 @@ func DescribeViewColumns(ctx CompilerContext, persistedViewData string) ([]*plan
 		return nil, err
 	}
 	defer parsed.free()
+	if obj.GetPubInfo() != nil {
+		if err := parsed.bindPublishedRoot(obj, def, ctx.GetSnapshot()); err != nil {
+			return nil, err
+		}
+		if parsed.ctx.publishedViewSource == nil {
+			// Preserve database-wide SHOW's legacy publisher binding. Scoped
+			// binding must instead retain the subscriber for system relations.
+			parsed.ctx.publishedViewInPublisherCatalog = true
+			ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), uint32(obj.PubInfo.TenantId)))
+		}
+	}
 	inferred, err := inferViewColumns(
 		parsed.ctx, parsed.selectStmt, parsed.columnNames, parsed.database, parsed.name, false)
 	if err != nil {
@@ -170,6 +213,23 @@ type parsedViewDefinition struct {
 	database    string
 	name        string
 	checkOption string
+}
+
+func (p *parsedViewDefinition) bindPublishedRoot(obj *ObjectRef, def *TableDef, snapshot *Snapshot) error {
+	ctx := p.ctx
+	sub, source, err := BindPublishedView(ctx, obj, def, snapshot, ctx.lowerCaseTableNames, nil)
+	if err != nil {
+		return err
+	}
+	ctx.SetQueryingSubscription(sub)
+	ctx.publishedViewSubscription = sub
+	if source != nil {
+		ctx.publishedViewSource = source
+		if ctx.defaultDatabase == "" {
+			ctx.defaultDatabase = sub.DbName
+		}
+	}
+	return nil
 }
 
 func (p *parsedViewDefinition) free() {
@@ -246,6 +306,7 @@ func parsePersistedViewDefinition(
 		CompilerContext:      ctx,
 		defaultDatabase:      viewData.DefaultDatabase,
 		rootSQL:              viewData.Stmt,
+		parserSQLMode:        parserSQLMode,
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 	}

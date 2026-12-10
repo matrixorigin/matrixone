@@ -68,4 +68,13 @@ select id from t_ft_nouk where match(body) against('foo') order by id;
 ➤ id[4,32,0]  𝄀
 2
 drop table if exists t_ft_nouk;
+create table t_ft_async(id int primary key, body varchar(200), payload int, fulltext ft_body(body) async);
+insert into t_ft_async values (1, 'original', 10), (2, 'untouched', 20);
+replace into t_ft_async values (1, 'replaced', 11), (4, 'new', 44);
+select id, body, payload from t_ft_async order by id;
+➤ id[4,32,0]  ¦  body[12,200,0]  ¦  payload[4,32,0]  𝄀
+1  ¦  replaced  ¦  11  𝄀
+2  ¦  untouched  ¦  20  𝄀
+4  ¦  new  ¦  44
+drop table if exists t_ft_async;
 drop database if exists replace_irregular;

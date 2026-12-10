@@ -736,9 +736,10 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		}
 
 		// Seal before cancellation: a late terminal RPC must not leak diagnostics.
-		warnings.discard()
+		canRetry := c.canRetry(err) && !(executionMayHaveStarted && planMayReplayPython(runC.pn))
+		warnings.sealFailure(canRetry)
 		c.fatalLog(retryTimes, err)
-		if !c.canRetry(err) || (executionMayHaveStarted && planMayReplayPython(runC.pn)) {
+		if !canRetry {
 			// runOnce may return after a local or coordinator branch fails while a
 			// remote branch is still unwinding. Quiesce every producer before the
 			// attempt-owned sink releases its file and reservations; a generation
@@ -1383,7 +1384,7 @@ func (c *Compile) handleQueryPlanAnalyze(runC *Compile, stats *statistic.StatsIn
 	}
 
 	c.fillPlanNodeAnalyzeInfo(stats)
-
+	runC.anal.applyFusedBackfillOutputs(c.anal.qry.Nodes)
 }
 
 func (c *Compile) refreshExplainPhyPlanBuffer(runC *Compile, queryResult *util2.RunResult, option *ExplainOption) {

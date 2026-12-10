@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 func ParseIntToEnum(input int64) (Enum, error) {
@@ -28,41 +27,6 @@ func ParseIntToEnum(input int64) (Enum, error) {
 		return Enum(0), moerr.NewInvalidInputNoCtxf("invalid enum value %d", input)
 	}
 	return Enum(input), nil
-}
-
-// ParseEnum return item index with item name or value.
-func ParseEnum(enumStr string, name string) (Enum, error) {
-	return ParseEnumWithContext(defaultParseContext, enumStr, name)
-}
-
-// ParseEnumWithContext parses with the caller's error reporting context.
-func ParseEnumWithContext(ctx context.Context, enumStr string, name string) (Enum, error) {
-	value, truncated, err := parseEnumAssignmentWithContext(ctx, enumStr, name)
-	if err != nil {
-		return 0, err
-	}
-	if truncated {
-		return 0, moerr.NewInternalErrorf(parseErrorContext(ctx), "convert to MySQL enum failed: item %s is not in enum %v", name, strings.Split(enumStr, ","))
-	}
-	return value, nil
-}
-
-// ParseEnumAssignment separates recoverable value truncation from invalid
-// metadata. The caller owns SQL-mode policy and diagnostics.
-func ParseEnumAssignment(enumStr, name string) (Enum, bool, error) {
-	return parseEnumAssignmentWithContext(defaultParseContext, enumStr, name)
-}
-
-func parseEnumAssignmentWithContext(ctx context.Context, enumStr, name string) (Enum, bool, error) {
-	elems := strings.Split(enumStr, ",")
-	enumName, err := parseEnumNameWithContext(ctx, elems, name)
-	if err != nil {
-		return 0, false, err
-	}
-	if enumName != 0 {
-		return enumName, false, nil
-	}
-	return parseEnumNumericTextWithContext(ctx, name, len(elems))
 }
 
 func validateEnumMemberCount(count int) error {
@@ -137,82 +101,6 @@ func parseEnumSetDecimal(input string) (uint64, bool) {
 		number = -number
 	}
 	return number, true
-}
-
-// ParseEnumName return item index with item name.
-func ParseEnumName(enumStr string, name string) (Enum, error) {
-	elems := strings.Split(enumStr, ",")
-	return parseEnumName(elems, name)
-}
-func parseEnumName(elems []string, name string) (Enum, error) {
-	return parseEnumNameWithContext(defaultParseContext, elems, name)
-}
-
-func parseEnumNameWithContext(ctx context.Context, elems []string, name string) (Enum, error) {
-	if err := validateEnumMemberCountWithContext(ctx, len(elems)); err != nil {
-		return 0, err
-	}
-	// Raw labels keep precedence so a released definition that stores padded
-	// labels such as ENUM(' ','red','') still resolves '' to its own member.
-	// Trailing spaces are then insignificant: first on the value, matching the
-	// released fallback, and finally on both sides for padded stored labels.
-	for i, n := range elems {
-		if strings.EqualFold(n, name) {
-			return Enum(i + 1), nil
-		}
-	}
-	trimmed := strings.TrimRight(name, " ")
-	if trimmed != name {
-		for i, n := range elems {
-			if strings.EqualFold(n, trimmed) {
-				return Enum(i + 1), nil
-			}
-		}
-	}
-	for i, n := range elems {
-		if strings.EqualFold(strings.TrimRight(n, " "), trimmed) {
-			return Enum(i + 1), nil
-		}
-	}
-	return 0, nil
-}
-
-// NormalizeEnumValues applies MySQL's CREATE-time ENUM member rules: trailing
-// spaces are removed, and members that are then equal under the same
-// case-insensitive equivalence used for assignment (strings.EqualFold) are
-// rejected as duplicates.
-func NormalizeEnumValues(ctx context.Context, values []string) ([]string, error) {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		trimmed := strings.TrimRight(value, " ")
-		key := util.EqualFoldKey(trimmed)
-		if _, ok := seen[key]; ok {
-			return nil, moerr.NewInvalidInputf(parseErrorContext(ctx), "duplicate enum member %q", value)
-		}
-		seen[key] = struct{}{}
-		result = append(result, trimmed)
-	}
-	return result, nil
-}
-
-// ParseEnumValue return item index with special number.
-func ParseEnumValue(enumStr string, number uint16) (Enum, error) {
-	count := strings.Count(enumStr, ",") + 1
-	if number == 0 || number > uint16(count) {
-		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", number, count)
-	}
-
-	return Enum(number), nil
-}
-
-// ParseEnumIndex return item value with index.
-func ParseEnumIndex(enumStr string, index Enum) (string, error) {
-	elems := strings.Split(enumStr, ",")
-	if index == 0 || index > Enum(len(elems)) {
-		return "", moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", index, len(elems))
-	}
-	return elems[index-1], nil
 }
 
 func (e Enum) String() string {

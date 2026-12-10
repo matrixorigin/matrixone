@@ -259,7 +259,7 @@ func (exec *minMaxExecFixed[T]) Flush() ([]*vector.Vector, error) {
 	// transfer vector to result
 	vecs := make([]*vector.Vector, len(exec.state))
 	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
+		vecs[i] = resultRows(exec.state[i].vecs[0])
 		exec.state[i].vecs[0] = nil
 		exec.state[i].length = 0
 		exec.state[i].capacity = 0
@@ -471,7 +471,7 @@ func (exec *minMaxExecBytes) Flush() ([]*vector.Vector, error) {
 	// transfer vector to result
 	vecs := make([]*vector.Vector, len(exec.state))
 	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
+		vecs[i] = resultRows(exec.state[i].vecs[0])
 		exec.state[i].vecs[0] = nil
 		exec.state[i].length = 0
 		exec.state[i].capacity = 0
@@ -518,6 +518,9 @@ func makeMinMaxExecWithLegacyText(
 	param types.Type,
 	legacyTextComparator bool,
 ) AggFuncExec {
+	if param.Oid.IsRune() {
+		return newRuneMinMaxExec(mp, aggID, isMin, param, legacyTextComparator)
+	}
 	switch param.Oid {
 	case types.T_bool:
 		return newBoolMinMaxExec(mp, aggID, isMin, param)
@@ -564,14 +567,12 @@ func makeMinMaxExecWithLegacyText(
 	case types.T_enum:
 		return newGenericMinMaxExec[types.Enum](mp, aggID, isMin, param)
 	case types.T_char, types.T_varchar, types.T_text:
-		if legacyTextComparator || param.Charset == types.CharsetBinary ||
-			param.Charset == types.CharsetLegacy {
+		switch textMinMaxOrder(param, legacyTextComparator) {
+		case textOrderBytes:
 			return newStrMinMaxExec(mp, aggID, isMin, param)
-		}
-		if types.IsUnicodeCollation(param.Charset) {
+		case textOrderUnicode:
 			return newUnicodeMinMaxExec(mp, aggID, isMin, param)
-		}
-		if param.Charset == types.CharsetUTF8MB4Bin {
+		case textOrderUTF8mb4Bin:
 			return newUTF8mb4BinMinMaxExec(mp, aggID, isMin, param)
 		}
 		return newTextMinMaxExec(mp, aggID, isMin, param)
@@ -701,6 +702,44 @@ func compareJSONBytes(x, y []byte) int {
 	left := bytejson.ByteJson{Type: bytejson.TpCode(x[0]), Data: x[1:]}
 	right := bytejson.ByteJson{Type: bytejson.TpCode(y[0]), Data: y[1:]}
 	return bytejson.CompareByteJsonTrusted(left, right)
+}
+
+// textOrder is the order MIN / MAX use for text of a collation.
+type textOrder uint8
+
+const (
+	textOrderBytes textOrder = iota
+	textOrderUnicode
+	textOrderUTF8mb4Bin
+	textOrderGeneralCI
+)
+
+// textMinMaxOrder returns the order of MIN / MAX of text of type param.
+func textMinMaxOrder(param types.Type, legacyTextComparator bool) textOrder {
+	switch {
+	case legacyTextComparator || param.Charset == types.CharsetBinary ||
+		param.Charset == types.CharsetLegacy:
+		return textOrderBytes
+	case types.IsUnicodeCollation(param.Charset):
+		return textOrderUnicode
+	case param.Charset == types.CharsetUTF8MB4Bin:
+		return textOrderUTF8mb4Bin
+	}
+	return textOrderGeneralCI
+}
+
+// textOrderCompare returns the ascending comparison of text of type param in
+// order o.
+func textOrderCompare(o textOrder, param types.Type) func(x, y []byte) int {
+	switch o {
+	case textOrderUnicode:
+		return func(x, y []byte) int { return types.CompareStringValues(param, x, y) }
+	case textOrderUTF8mb4Bin:
+		return compareUTF8mb4Bin
+	case textOrderGeneralCI:
+		return collation.CompareGeneralCI
+	}
+	return bytes.Compare
 }
 
 func newTextMinMaxExec(mp *mpool.MPool, aggID int64, isMin bool, param types.Type) AggFuncExec {

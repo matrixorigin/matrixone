@@ -105,12 +105,15 @@ func TestPhysicalAdmissionFailuresAndTeardown(t *testing.T) {
 	limited, err := NewMPool("physical-admission-pool-limit", 1<<20, NoFixed)
 	require.NoError(t, err)
 	defer DeleteMPool(limited)
-	_, err = limited.AllocAdmitted(2<<20, func(n uint64) (func(), error) {
+	checkStats := checkUnchangedOffHeapStats(t, limited)
+	extra, err := limited.AllocAdmitted(2<<20, func(n uint64) (func(), error) {
 		live += int(n)
 		return func() { live -= int(n) }, nil
 	})
-	require.Error(t, err)
+	defer limited.Free(extra)
+	require.True(t, IsMPoolCapacityFailure(err), "%v", err)
 	require.Zero(t, live)
+	checkStats()
 }
 
 func TestPhysicalAdmissionBufferAndPinTransfer(t *testing.T) {

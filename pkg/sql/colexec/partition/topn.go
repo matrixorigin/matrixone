@@ -155,7 +155,7 @@ func (partition *Partition) prepareTopN(proc *process.Process) (err error) {
 	ctr.isStrHash = keyWidth > 8 || group.HasVariableLengthKey(partitionExprs)
 	if err = ctr.hash.BuildHashTable(
 		proc.Ctx, proc.Mp(), false, ctr.isStrHash, ctr.keyNullable,
-		1024, nil, nil,
+		1024, false, nil, nil,
 	); err != nil {
 		return err
 	}

@@ -9,6 +9,16 @@ metadata:
 
 Compatibility: designed for Codex CLI and compatible agents. Requires a git working tree with a diff vs the base branch and the unhappy-path-audit skill (for Q1-Q3 depth).
 
+## Python SDK server contract
+
+For `clients/python` work, use the contract in `clients/python/docs/design/release-quality.md`:
+official MatrixOne 4.2.9 and later releases are the supported baseline. Report the
+actual server version; branch on it only for a demonstrated API difference. Older
+and development servers remain connectable and use the same baseline behavior,
+with native errors preserved. Do not add old-version compatibility profiles or
+silent fallbacks. Validate public behavior and failure paths against real release
+servers; offline tests or skipped online jobs do not certify compatibility.
+
 ## Developer authority and blocker calibration
 
 These rules apply to Codex, Claude, and every other compatible reviewing agent.

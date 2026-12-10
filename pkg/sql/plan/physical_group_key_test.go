@@ -61,6 +61,17 @@ func TestCompactPhysicalGroupKeys(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCompactPhysicalGroupKeysSharesEquivalentKey(t *testing.T) {
+	display := GetColExpr(types.T_varchar.ToType().PlanType(), 1, 0)
+	ordinal := GetColExpr(types.T_enum.ToType().PlanType(), 1, 1)
+	groups, keys, err := CompactPhysicalGroupKeys(
+		[]*pb.Expr{display, ordinal}, []*pb.Expr{DeepCopyExpr(ordinal), DeepCopyExpr(ordinal)},
+	)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []int32{1}, keys)
+}
+
 // Display labels are the only ignored root-column fields. Distinct identity,
 // prepared binding, and future protobuf metadata must retain their own slot.
 func TestPhysicalGroupKeyIdentityBoundaries(t *testing.T) {

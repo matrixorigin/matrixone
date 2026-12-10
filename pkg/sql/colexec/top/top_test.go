@@ -1113,7 +1113,7 @@ func TestTopSpillBatchCancellationBeforeWrite(t *testing.T) {
 	// The entry check passes. Cancellation is then observed after
 	// sizing and file admission but before the first streamed byte.
 	proc.Ctx = newCancelOnDoneCheckContext(baseCtx, 2)
-	_, err := arg.ctr.spillBatch(src, proc, analyzer)
+	_, err := arg.ctr.spillBatch(src, 0, proc, analyzer)
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, arg.ctr.spillFile)
 	info, statErr := arg.ctr.spillFile.Stat()
@@ -1130,6 +1130,7 @@ func TestTopSpillBatchRejectsShortWrite(t *testing.T) {
 	src := newBatch([]types.Type{types.T_int64.ToType()}, proc, 1)
 	_, err := arg.ctr.spillBatch(
 		src,
+		0,
 		proc,
 		process.NewAnalyzer(0, false, false, "top-short-write"),
 	)
@@ -1161,7 +1162,7 @@ func TestTopSpillBatchCancellationAfterWrite(t *testing.T) {
 	// Entry and pre-write checks pass. The post-encode boundary observes
 	// cancellation before a row reference or heap state is published.
 	proc.Ctx = newCancelOnDoneCheckContext(baseCtx, 3)
-	_, err := arg.ctr.spillBatch(src, proc, analyzer)
+	_, err := arg.ctr.spillBatch(src, 0, proc, analyzer)
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, arg.ctr.spillFile)
 	require.Positive(t, arg.ctr.spillOffset)
@@ -1185,7 +1186,7 @@ func TestTopSpillEvalCancellationCheckpoints(t *testing.T) {
 			arg.ctr.n = 1
 			analyzer := process.NewAnalyzer(0, false, false, "top-cancel-eval")
 			src := newBatch([]types.Type{types.T_int64.ToType()}, proc, 1)
-			record, err := arg.ctr.spillBatch(src, proc, analyzer)
+			record, err := arg.ctr.spillBatch(src, 0, proc, analyzer)
 			require.NoError(t, err)
 			arg.ctr.sels = []int64{0}
 			arg.ctr.rowRefs = []rowRef{{

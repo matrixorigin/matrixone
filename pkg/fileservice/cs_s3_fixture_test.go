@@ -16,11 +16,13 @@ package fileservice
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"runtime"
 	"strings"
@@ -32,6 +34,54 @@ import (
 )
 
 var ciTestS3PrefixPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*(/[a-zA-Z0-9][a-zA-Z0-9._-]*)+$`)
+
+// TestCITestS3RunPrefixCleanup is a separate-process fallback for a timed-out
+// live S3 test. The ordinary test's t.Cleanup does not run after the Go test
+// process panics on its global timeout. Run this case explicitly after that
+// process exits, with the exact run/attempt prefix and the same fixture secret.
+func TestCITestS3RunPrefixCleanup(t *testing.T) {
+	if os.Getenv("MO_CI_S3_CLEANUP_ONLY") != "1" {
+		t.Skip("post-commit cleanup is explicitly selected by the CI driver")
+	}
+	root := os.Getenv("MO_CI_S3_PREFIX")
+	runID, attempt := os.Getenv("GITHUB_RUN_ID"), os.Getenv("GITHUB_RUN_ATTEMPT")
+	positiveDecimal := regexp.MustCompile(`^[1-9][0-9]*$`)
+	if !positiveDecimal.MatchString(runID) || !positiveDecimal.MatchString(attempt) {
+		t.Fatal("invalid post-commit S3 run identity")
+	}
+	expected := "ci-ut/" + runID + "-" + attempt + "/postcommit"
+	slot := os.Getenv("S3_POST_COMMIT_CANARY_SLOT")
+	if slot != "" {
+		if !regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`).MatchString(slot) {
+			t.Fatal("invalid post-commit S3 canary slot")
+		}
+		expected += "/" + slot
+	}
+	if root != expected || !validCITestS3Prefix(root) {
+		t.Fatal("refusing to clean a prefix not owned by this CI run")
+	}
+	parts, err := csv.NewReader(strings.NewReader(os.Getenv("TEST_S3FS_CS"))).Read()
+	if err != nil {
+		t.Fatal("invalid post-commit S3 fixture")
+	}
+	var args ObjectStorageArguments
+	if err := args.SetFromString(parts); err != nil || args.Name != "cs" || !args.IsMinio ||
+		args.KeyID == "" || args.KeySecret == "" || args.Bucket == "" {
+		t.Fatal("invalid post-commit S3 fixture")
+	}
+	args.NoDefaultCredentials = true
+	args.KeyPrefix = root
+	args.NoBucketValidation = true
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	sdk, err := NewMinioSDK(ctx, args, nil)
+	if err != nil {
+		t.Fatal(ciTestS3Error("initialize cleanup fixture", err))
+	}
+	if err := cleanupCITestPrefix(ctx, sdk.client, args.Bucket, root+"/"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func validCITestS3Prefix(prefix string) bool {
 	return ciTestS3PrefixPattern.MatchString(prefix)

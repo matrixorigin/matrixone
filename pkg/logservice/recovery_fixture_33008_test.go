@@ -33,6 +33,15 @@ func (l *store) isSkippedZombie(shardID, replicaID uint64) bool {
 
 // waitForRecovery runs each probe synchronously so a timeout cannot leave a
 // callback using a service after test cleanup has started.
+// raftAttemptTimeout bounds one attempt of a probe that needs a Raft quorum
+// round trip: a proposal, or a linearizable read such as a membership query.
+// Dragonboat counts the deadline in ticks of RTTMillisecond (100ms in these
+// tests), and a loaded runner delivers ticks in bursts. A few hundred
+// milliseconds can then expire before the leader has written, replicated and
+// applied an entry that does commit, on every attempt. A probe that fails
+// fast, such as a proposal dropped for want of a leader, still retries at once.
+const raftAttemptTimeout = 2 * time.Second
+
 func waitForRecovery(t *testing.T, ctx context.Context, what string, timeout, attemptTimeout time.Duration, probe func(context.Context) bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, timeout)

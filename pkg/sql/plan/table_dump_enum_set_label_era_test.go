@@ -75,7 +75,7 @@ func tableDumpLabelEraCheckExpr(t *testing.T, def *planpb.TableDef) *planpb.Expr
 // bound-expression format, and v1 recovery must restore the raw-era binding
 // deterministically instead of rejecting the manifest.
 func TestTableDumpEnumSetLabelEraVerificationAndRecovery(t *testing.T) {
-	const schema = "create table t(e enum('a','b'), g varchar(20) generated always as (cast(e as char)) stored, check (e='b'))"
+	const schema = "create table t(e enum('a','b'), g varchar(20) generated always as (cast(e as char)) stored, check (concat(e,'')='b'))"
 	proc := newPlanTestProcess(t)
 	compiler := NewMockCompilerContext(false, proc)
 	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
@@ -422,7 +422,7 @@ func TestBareSameDeclarationEnumSetTargetKeepsStoredBitmap(t *testing.T) {
 		{parenSet, moSetCastIndexToValueFun, true},
 		{diffSet, moSetCastIndexToValueFun, false},
 		{sameEnum, moEnumCastIndexToValueFun, true},
-		{diffEnum, moEnumCastIndexToValueFun, false},
+		{diffEnum, moEnumCastValueToIndexFun, false},
 	} {
 		proc := newPlanTestProcess(t)
 		compiler := NewMockCompilerContext(false, proc)

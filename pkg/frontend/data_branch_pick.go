@@ -691,6 +691,9 @@ func materializeCompositeValuesUnified(
 }
 
 func formatPickKeyVectorValueAsString(ses *Session, vec *vector.Vector, rowIdx int) (string, error) {
+	if vec.GetType().Oid.IsRune() {
+		return string(types.AppendRawRuneUTF8(nil, vec.GetRawBytesAt(rowIdx))), nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		if vector.GetFixedAtNoTypeCheck[bool](vec, rowIdx) {
@@ -1572,6 +1575,13 @@ func appendBinaryKeyBytesToVec(vec *vector.Vector, raw []byte, pkType types.Type
 }
 
 func appendNumericStringToVec(vec *vector.Vector, s string, pkType types.Type, tz *time.Location, mp *mpool.MPool) error {
+	if pkType.Oid.IsRune() {
+		appendText, err := vector.TextAppender(pkType, types.TextParseOptions{Loc: tz})
+		if err != nil {
+			return err
+		}
+		return appendText(vec, s, mp)
+	}
 	switch pkType.Oid {
 	case types.T_bool:
 		v, err := types.ParseBool(s)

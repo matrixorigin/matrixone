@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -26,7 +27,38 @@ import (
 
 // IOMerger merges multiple I/O requests to single one
 type IOMerger struct {
-	flying sync.Map // IOMergeKey -> chan struct{}
+	flying sync.Map // IOMergeKey -> *ioGeneration
+}
+
+// ioGeneration is one merge of a key: waiters wait for done to close.
+type ioGeneration struct {
+	done chan struct{}
+	// callerCode counts the caller code (decoders, writers, caches) the leader is running.
+	callerCode atomic.Int32
+}
+
+type mergeLeaderKey struct{}
+
+// withMergeLeader returns ctx carrying g, the generation its read leads.
+func withMergeLeader(ctx context.Context, g *ioGeneration) context.Context {
+	return context.WithValue(ctx, mergeLeaderKey{}, g)
+}
+
+// runCallerCode runs f, caller code of the read of ctx. While f runs, a read of the key
+// that read leads does not wait for it and reads without merging.
+func runCallerCode(ctx context.Context, f func()) {
+	g, _ := ctx.Value(mergeLeaderKey{}).(*ioGeneration)
+	g.runCallerCode(f)
+}
+
+func (g *ioGeneration) runCallerCode(f func()) {
+	if g == nil {
+		f()
+		return
+	}
+	g.callerCode.Add(1)
+	defer g.callerCode.Add(-1)
+	f()
 }
 
 type IOMergeKey struct {
@@ -122,15 +154,23 @@ func waitForIOGeneration(
 }
 
 func (i *IOMerger) merge(key IOMergeKey) (func(), chan struct{}) {
+	done, wait, _ := i.lead(key)
+	return done, wait
+}
+
+// lead returns done and the generation when the caller leads a merge of key, or the
+// channel to wait for when another read leads it. A generation whose leader runs caller
+// code is not waited for: the caller gets a done that does nothing and no generation.
+func (i *IOMerger) lead(key IOMergeKey) (func(), chan struct{}, *ioGeneration) {
 	if v, ok := i.flying.Load(key); ok {
-		return nil, v.(chan struct{})
+		return i.joined(v.(*ioGeneration))
 	}
 
 	// try initiate
-	generation := make(chan struct{})
+	generation := &ioGeneration{done: make(chan struct{})}
 	v, loaded := i.flying.LoadOrStore(key, generation)
 	if loaded {
-		return nil, v.(chan struct{})
+		return i.joined(v.(*ioGeneration))
 	}
 
 	// initiated
@@ -138,9 +178,16 @@ func (i *IOMerger) merge(key IOMergeKey) (func(), chan struct{}) {
 	t0 := time.Now()
 	return func() {
 		i.flying.Delete(key)
-		close(generation)
+		close(generation.done)
 		metric.IOMergerDurationInitiate.Observe(time.Since(t0).Seconds())
-	}, nil
+	}, nil, generation
+}
+
+func (i *IOMerger) joined(g *ioGeneration) (func(), chan struct{}, *ioGeneration) {
+	if g.callerCode.Load() > 0 {
+		return func() {}, nil, nil
+	}
+	return nil, g.done, nil
 }
 
 // Merge preserves the original callback API for callers that only need one

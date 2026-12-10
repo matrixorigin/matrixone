@@ -5,6 +5,9 @@ No credentials are written. Explicit server jobs fail on skips or wrong identity
 pytest's green status alone cannot certify an unconfigured integration target.
 """
 
+# Release qualification follows the common 4.2.9 baseline. Source builds are
+# tested separately; neither version numbers nor skips establish support.
+
 import argparse
 import hashlib
 import importlib.metadata
@@ -15,6 +18,8 @@ from pathlib import Path
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+
+RELEASE_ID = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-hotfix-[0-9]{8})?'
 
 FULL_SELECTION = [
     'tests/online/test_sdk_quality_contracts.py',
@@ -30,6 +35,7 @@ CORE_SELECTION = [
     'tests/online/test_sdk_quality_contracts.py::test_capabilities_are_observations',
     'tests/online/test_sdk_quality_contracts.py::test_decimal_binding_preserves_exact_mutation_scope',
     'tests/online/test_sdk_search_contracts.py::test_vector_metric_filters_and_live_schema',
+    'tests/online/test_sdk_release_contracts.py::test_scalar_table_with_vector_like_name',
     'tests/online/test_sdk_release_contracts.py::test_cached_snapshot_select_public_owners',
     'tests/online/test_sdk_release_contracts.py::test_external_cache_warmed_before_adoption',
     'tests/online/test_sdk_release_contracts.py::test_admin_name_and_password_roundtrip',
@@ -44,19 +50,25 @@ CORE_SELECTION = [
 
 
 def release_target(value):
-    if value == 'current-source' or re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', value):
+    if value == 'current-source' or re.fullmatch(RELEASE_ID, value):
         return value
-    raise argparse.ArgumentTypeError('Expected an exact release (for example 4.1.6) or current-source')
+    raise argparse.ArgumentTypeError('Expected an exact release (for example 4.2.9) or current-source')
 
 
 def validate_server_identity(version, revision, expected_version, expected_revision=None):
     """Compare actual release identities exactly; source banners need a revision."""
-    if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', expected_version):
-        match = re.search(r'(?:^|-)MatrixOne-v([0-9]+\.[0-9]+\.[0-9]+)(?:$|[-+])', version)
+    if re.fullmatch(RELEASE_ID, expected_version):
+        match = re.search(r'(?:^|-)MatrixOne-v(' + RELEASE_ID + r')(?:$|[+])', version)
         if match is None or match[1] != expected_version:
             raise ValueError('Observed MatrixOne release differs from the selected target')
-    elif not expected_revision or expected_version not in version:
-        raise ValueError('Source identity requires the expected banner and git revision')
+    else:
+        expected_banner = expected_version
+        if 'MatrixOne-' not in expected_version:
+            expected_banner = '8.0.30-MatrixOne-' + (
+                expected_version if expected_version.startswith('v') else 'v' + expected_version
+            )
+        if not expected_revision or version != expected_banner:
+            raise ValueError('Source identity requires the expected banner and git revision')
     if expected_revision and not revision.startswith(expected_revision):
         raise ValueError('Observed MatrixOne git revision differs from the selected target')
 

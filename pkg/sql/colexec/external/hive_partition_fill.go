@@ -213,9 +213,16 @@ func fillConstantVectorWithPool(
 		}
 		return vector.SetConstFixed(vec, v, rowCount, mp)
 	case typ == types.T_enum:
-		v, err := types.ParseEnum(col.Typ.Enumvalues, strVal)
+		lookup, err := newEnumInputLookup(col.Typ)
 		if err != nil {
 			return wrapErr(err)
+		}
+		v, truncated, err := lookup.Assign(strVal)
+		if err != nil {
+			return wrapErr(err)
+		}
+		if truncated {
+			return wrapErr(moerr.NewInvalidInputf(proc.Ctx, "invalid enum value %q", strVal))
 		}
 		return vector.SetConstFixed(vec, v, rowCount, mp)
 	case typ.IsArrayRelate() || typ.IsBlockScaledArray():

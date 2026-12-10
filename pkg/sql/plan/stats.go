@@ -269,6 +269,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Rows in the objects sampled for column statistics
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -418,9 +419,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				histogram := info.ShuffleRanges[i]
+				histogram.Eval()
+				// A late start or missing zone map can leave sampled rows
+				// unrepresented. Keep the legacy estimate in that case.
+				if histogram.IsStrType && histogram.Sz != info.SampledRowCount {
+					histogram.StringResult = nil
+				}
+				histogram.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = histogram
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -1344,6 +1351,40 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
+// Short varlen values are commonly cheaper to fetch with the predicate
+// columns in one I/O. For bounded values, use the logical payload of a full
+// object block instead of a field-width-only cutoff. A 96-byte value in the
+// standard 8192-row block represents 768 KiB, which is large enough to avoid
+// eagerly copying the whole output column for a selective filter. Unbounded
+// payload types are always candidates.
+const lateMaterializationMinVarlenBlockBytes = 768 << 10
+
+// IsLateMaterializationCandidate reports whether a column can benefit from selected-row reads.
+func IsLateMaterializationCandidate(typ plan.Type) bool {
+	switch types.T(typ.Id) {
+	case types.T_text,
+		types.T_blob,
+		types.T_json,
+		types.T_datalink,
+		types.T_geometry,
+		types.T_geometry32,
+		types.T_array_float32,
+		types.T_array_float64,
+		types.T_array_bf16,
+		types.T_array_float16,
+		types.T_array_int8,
+		types.T_array_uint8,
+		types.T_array_float8,
+		types.T_array_float4:
+		return true
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		return typ.Width > 0 &&
+			int64(typ.Width)*int64(objectio.BlockMaxRows) >= lateMaterializationMinVarlenBlockBytes
+	default:
+		return false
+	}
+}
+
 // estimateScanFilterBlockSelectivity returns the scan estimate and the
 // original estimate used to decide whether to retain the pruning predicate.
 // The caller has checked zonemap support for the entire tree.
@@ -1719,6 +1760,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 			if outcnt > incnt {
 				outcnt = math.Min(incnt, outcnt*math.Pow(childStats.Selectivity, 0.8))
 			}
+			outcnt = builder.capSingleBindingGroupingSets(node, outcnt)
 			node.Stats.Outcnt = outcnt
 			node.Stats.Cost = incnt + outcnt
 			node.Stats.HashmapStats.HashmapSize = outcnt
@@ -2960,6 +3002,7 @@ func fixedTypeRetainedBytes(oid types.T) (float64, bool) {
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
 		types.T_uuid, types.T_enum,
 		types.T_TS, types.T_Rowid, types.T_Blockid:
@@ -3726,6 +3769,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

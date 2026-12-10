@@ -4040,6 +4040,13 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 		if err != nil {
 			return -1, err
 		}
+		var pkMembers types.EnumMembers
+		if types.T(typeOriginPk.Id) == types.T_enum {
+			pkMembers, err = types.DecodeEnumMembers(typeOriginPk.Enumvalues, typeOriginPk.GetEnumEncoding())
+			if err != nil {
+				return -1, err
+			}
+		}
 		cfg, err := json.Marshal(vectorindex.IndexTableConfig{
 			DbName:        idxRefs[0].SchemaName,
 			MetadataTable: indexTableDefs[0].Name,
@@ -4047,7 +4054,7 @@ func appendPreInsertSkVectorPlan(builder *QueryBuilder, bindCtx *BindContext, ta
 			MaxBadRecords: limit,
 			PKey:          tableDef.Cols[posOriginPk].Name,
 			PKeyType:      typeOriginPk.Id,
-			PKeyEnum:      typeOriginPk.Enumvalues,
+			PKeyEnum:      pkMembers,
 			KeyPartType:   typeOriginVecColumn.Id,
 		})
 		if err != nil {
@@ -5174,19 +5181,28 @@ func reduceSinkSinkScanNodes(qry *Query) {
 	pointToNodeMap := make(map[int32][]*sinkScanMeta)
 	for _, sinkNodeId := range sinkNodeIds {
 		meta := sinks[sinkNodeId]
-		if len(meta.scans) == 1 &&
+		sink := qry.Nodes[sinkNodeId]
+		if sink.NodeType == plan.Node_SINK && len(sink.Children) == 1 && len(meta.scans) == 1 &&
 			// A frozen main output is an execution root, not an interchangeable
 			// materialization slot. Preserve it when folding late DML sinks.
 			(qry.Correlation == nil || int32(meta.step) != qry.MainOutputStep()) &&
 			// Replacing all of a multi-input parent's children with the sink input
 			// would drop its other branches (for example, the tokenizer side of an
 			// APPLY). This direct fold is valid only for a unary consumer.
-			len(qry.Nodes[meta.scans[0].preNodeId].Children) == 1 &&
+			meta.scans[0].preNodeId >= 0 && len(qry.Nodes[meta.scans[0].preNodeId].Children) == 1 &&
 			!meta.scans[0].preNodeIsUnion && !meta.scans[0].recursive {
-			// one sink to one sinkScan
-			sinkNode := qry.Nodes[sinkNodeId]
-			sinkScanPreNode := qry.Nodes[meta.scans[0].preNodeId]
-			sinkScanPreNode.Children = sinkNode.Children
+			inputID := sink.Children[0]
+			scanMeta := meta.scans[0]
+			scan := qry.Nodes[scanMeta.nodeId]
+			// The SINK sends its child's batch. The scan applies the executable
+			// projection, which may skip columns that the producer still emits.
+			if sinkScanIsPassThrough(scan, qry.Nodes[inputID]) {
+				qry.Nodes[scanMeta.preNodeId].Children[0] = inputID
+			} else {
+				scan.NodeType = plan.Node_PROJECT
+				scan.Children = []int32{inputID}
+				scan.SourceStep = nil
+			}
 			delete(stepMaps, meta.step)
 		} else {
 			pointToNodeMap[sinkNodeId] = append(pointToNodeMap[sinkNodeId], meta.scans...)
@@ -5217,6 +5233,31 @@ func reduceSinkSinkScanNodes(qry *Query) {
 		}
 		qry.Steps = newSteps
 	}
+}
+
+func sinkScanIsPassThrough(scan, input *Node) bool {
+	if len(scan.OrderBy) != 0 || scan.Limit != nil || scan.Offset != nil {
+		return false
+	}
+	if len(scan.ProjectList) == 0 {
+		return true
+	}
+	if len(scan.ProjectList) != len(input.ProjectList) {
+		return false
+	}
+	for i, expr := range scan.ProjectList {
+		col := expr.GetCol()
+		if col == nil || col.RelPos != 0 || col.ColPos != int32(i) {
+			return false
+		}
+		// Evaluating a column reference can retype a constant NULL vector.
+		src := input.ProjectList[i].Typ
+		if expr.Typ.Id != src.Id || expr.Typ.Width != src.Width || expr.Typ.Scale != src.Scale ||
+			expr.Typ.Charset != src.Charset || expr.Typ.CollationVersion != src.CollationVersion {
+			return false
+		}
+	}
+	return true
 }
 
 func collectSinkAndSinkScanMeta(
@@ -5250,8 +5291,8 @@ func collectSinkAndSinkScanMeta(
 				nodeId:         nodeId,
 				sourceIdx:      sourceIdx,
 				preNodeId:      preNodeId,
-				preNodeIsUnion: qry.Nodes[preNodeId].NodeType == plan.Node_UNION,
-				recursive:      len(node.SourceStep) > 1 || node.NodeType == plan.Node_RECURSIVE_CTE,
+				preNodeIsUnion: preNodeId >= 0 && qry.Nodes[preNodeId].NodeType == plan.Node_UNION,
+				recursive:      len(node.SourceStep) > 1 || node.NodeType != plan.Node_SINK_SCAN,
 			}
 			sinks[sinkNodeId].scans = append(sinks[sinkNodeId].scans, meta)
 		}

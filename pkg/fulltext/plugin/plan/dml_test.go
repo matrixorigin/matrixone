@@ -52,6 +52,17 @@ func TestDMLMaintenanceNoOpColumns(t *testing.T) {
 		require.Equal(t, []string{"id", "body", "summary"}, columns)
 	})
 
+	charPrimaryKeyTable := *tableDef
+	charPrimaryKeyTable.Pkey = &planpb.PrimaryKeyDef{PkeyColName: "headline", Names: []string{"headline"}}
+	t.Run("char primary key participates as document ID", func(t *testing.T) {
+		columns, supported, err := Hooks{}.DMLMaintenanceNoOpColumns(&charPrimaryKeyTable, &planpb.IndexDef{
+			Parts: []string{"body"},
+		})
+		require.NoError(t, err)
+		require.True(t, supported)
+		require.Equal(t, []string{"headline", "body"}, columns)
+	})
+
 	for _, tc := range []struct {
 		name     string
 		tableDef *planpb.TableDef

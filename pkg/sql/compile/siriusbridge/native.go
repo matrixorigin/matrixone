@@ -125,7 +125,7 @@ func (d *engine) stop() error {
 func (d *engine) close(ctx context.Context) error {
 	var e C.sirius_error
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		code := C.sirius_engine_close(&d.handle, millis(ctx), &e)
@@ -165,7 +165,7 @@ func (a *arena) column(c Column) C.sirius_column {
 func (d *engine) prepare(ctx context.Context, req Request) (result queryDriver, resultErr error) {
 	if !req.Deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, req.Deadline, moerr.NewInternalErrorNoCtx("Sirius preparation deadline exceeded"))
+		ctx, cancel = context.WithDeadlineCause(ctx, req.Deadline, moerr.CauseSiriusPreparationDeadline)
 		defer cancel()
 	}
 	var q *nativeQuery
@@ -184,7 +184,7 @@ func (d *engine) prepare(ctx context.Context, req Request) (result queryDriver, 
 	if !req.Deadline.IsZero() {
 		ms := time.Until(req.Deadline).Milliseconds()
 		if ms <= 0 {
-			return nil, context.DeadlineExceeded
+			return nil, errors.Join(context.DeadlineExceeded, moerr.CauseSiriusPreparationDeadline)
 		}
 		if ms > int64(^uint32(0)) {
 			ms = int64(^uint32(0))
@@ -239,7 +239,7 @@ func (d *engine) prepare(ctx context.Context, req Request) (result queryDriver, 
 	memory.free()
 	memory = nil
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return q, err
 		}
 		code := C.sirius_query_prepare(q.handle, millis(ctx), &e)
@@ -299,7 +299,7 @@ func (q *nativeQuery) close(ctx context.Context) error {
 		delete(q.inputs, id)
 	}
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		// query_wait can return TIMEOUT as either a wait or an execution

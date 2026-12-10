@@ -350,7 +350,7 @@ select cid, pid, val from t_odku_fk_child where cid = 1;
 1  ¦  1  ¦  100
 insert into t_odku_fk_child values (1, 999, 102)
 on duplicate key update val = if(values(val) = 102, null, values(val));
-constraint violation: Column 'val' cannot be null
+Column 'val' cannot be null
 select cid, pid, val from t_odku_fk_child where cid = 1;
 ➤ cid[4,32,0]  ¦  pid[4,32,0]  ¦  val[4,32,0]  𝄀
 1  ¦  1  ¦  100
@@ -832,7 +832,7 @@ insert into t_odku_action_not_null values (1, 10, 1), (1, 10, 2)
 on duplicate key update
 v = if(values(selector) = 1, null, 20),
 selector = values(selector);
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 select id, v, selector from t_odku_action_not_null;
 ➤ id[4,32,0]  ¦  v[4,32,0]  ¦  selector[4,32,0]  𝄀
 1  ¦  10  ¦  0

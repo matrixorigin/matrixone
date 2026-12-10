@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/catalog/mvdefinition"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
@@ -699,6 +701,101 @@ func renameSrcTable(
 		result.Close()
 	}
 	return
+}
+
+// RenamePendingInitSQL applies r to the vars of the InitSQL template of each job of the
+// table that has not run its InitSQL yet. An InitSQL that is not a template is unchanged.
+func RenamePendingInitSQL(
+	ctx context.Context,
+	cnUUID string,
+	txn client.TxnOperator,
+	tableID uint64,
+	r compileplugin.InitSQLRename,
+) error {
+	return runInCallerTxn(ctx, func() error {
+		return renamePendingInitSQL(ctx, cnUUID, txn, tableID, r)
+	})
+}
+
+func renamePendingInitSQL(
+	ctx context.Context,
+	cnUUID string,
+	txn client.TxnOperator,
+	tableID uint64,
+	r compileplugin.InitSQLRename,
+) (err error) {
+	tenantID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	ctxWithSysAccount := context.WithValue(ctx, defines.TenantIDKey{}, catalog.System_Account)
+	selectJobSQL := fmt.Sprintf("SELECT job_name, job_id, job_spec, job_status FROM mo_catalog.mo_iscp_log "+
+		"WHERE account_id = %d AND table_id = %d AND drop_at IS NULL", tenantID, tableID)
+	result, err := ExecWithResult(ctxWithSysAccount, selectJobSQL, cnUUID, txn)
+	if err != nil {
+		return err
+	}
+	defer result.Close()
+	var jobNames, jobSpecs []string
+	var jobIDs []uint64
+	result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		ids := vector.MustFixedColWithTypeCheck[uint64](cols[1])
+		for i := 0; i < rows; i++ {
+			var spec *JobSpec
+			if spec, err = UnmarshalJobSpec([]byte(cols[2].GetStringAt(i))); err != nil {
+				return false
+			}
+			var status *JobStatus
+			if status, err = UnmarshalJobStatus([]byte(cols[3].GetStringAt(i))); err != nil {
+				return false
+			}
+			if !jobNeedsInitSQL(spec, status) {
+				continue
+			}
+			var oldSQL []byte
+			if oldSQL, err = base64.StdEncoding.DecodeString(spec.ConsumerInfo.InitSQL); err != nil {
+				return false
+			}
+			var t *compileplugin.InitSQLTemplate
+			var ok bool
+			if t, ok, err = compileplugin.DecodeInitSQLTemplate(string(oldSQL)); err != nil {
+				return false
+			}
+			if !ok || !t.Rename(r) {
+				continue
+			}
+			var initSQL string
+			if initSQL, err = t.Encode(); err != nil {
+				return false
+			}
+			spec.ConsumerInfo.InitSQL = base64.StdEncoding.EncodeToString([]byte(initSQL))
+			var specStr string
+			if specStr, err = MarshalJobSpec(spec); err != nil {
+				return false
+			}
+			jobNames = append(jobNames, cols[0].GetStringAt(i))
+			jobIDs = append(jobIDs, ids[i])
+			jobSpecs = append(jobSpecs, specStr)
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	for i := range jobNames {
+		sql := cdc.CDCSQLBuilder.ISCPLogUpdateJobSpecSQL(tenantID, tableID, jobNames[i], jobIDs[i], jobSpecs[i])
+		res, err := ExecWithResult(ctxWithSysAccount, sql, cnUUID, txn)
+		if err != nil {
+			return err
+		}
+		res.Close()
+	}
+	logutil.Info("ISCP-Task rename pending init sql",
+		zap.Uint32("tenantID", tenantID),
+		zap.Uint64("tableID", tableID),
+		zap.Strings("jobNames", jobNames),
+	)
+	return nil
 }
 
 func UpdateJobSpec(

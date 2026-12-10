@@ -8,6 +8,7 @@ oracle for file aggregates, not the execution backend of this SDK feature.
 """
 
 import os
+from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,7 +16,16 @@ from types import SimpleNamespace
 import pytest
 
 from matrixone import Client
-from matrixone.analytics import AnalyticsManager, _identifier, _protocol_schema, _rows_to_batch, _sql_type, _validate_schema, _wire_schema
+from matrixone.analytics import (
+    AnalyticsManager,
+    _identifier,
+    _protocol_schema,
+    _rows_to_batch,
+    _sql_type,
+    _validate_schema,
+    _wire_schema,
+)
+from matrixone.exceptions import QueryError
 
 pa = pytest.importorskip("pyarrow", minversion="18.0.0")
 pq = pytest.importorskip("pyarrow.parquet")
@@ -89,6 +99,32 @@ def _query(analytics, sql, **kwargs):
         return result.to_arrow()
 
 
+def test_native_arrow_load_outcome_preserves_table_and_pool(analytics, tmp_path, record_property):
+    import uuid
+
+    table = 'arrow_qualification_' + uuid.uuid4().hex[:12]
+    data = pa.table({'id': [1, 2]})
+    capability = analytics.client.get_capabilities()['arrow_load']
+    try:
+        if capability.state == 'unsupported':
+            native = (
+                "EXPLAIN LOAD DATA INFILE {'filepath'='/__sdk_arrow_native_control.arrow',"
+                "'format'='arrow'} INTO TABLE mo_catalog.mo_database"
+            )
+            with pytest.raises(QueryError) as native_error:
+                analytics.client.execute(native)
+            assert native_error.value.errno == 20300
+            record_property('matrixone.feature.native_arrow_upload', 'native-rejected:20300;upload=parquet')
+        else:
+            record_property('matrixone.feature.native_arrow_upload', 'supported')
+        assert analytics.upload_arrow(table, data, tmp_path) == 2
+        assert _query(analytics, 'SELECT id FROM ' + table + ' ORDER BY id').equals(data)
+        assert not list(tmp_path.glob('mo_py_arrow_*'))
+        assert analytics.engine.pool.checkedout() == 0
+    finally:
+        analytics.client.execute('DROP TABLE IF EXISTS ' + table)
+
+
 @pytest.mark.parametrize(
     "dtype,sql",
     [
@@ -121,27 +157,70 @@ def test_schema_and_identifiers():
     assert wire.types == [pa.decimal128(19, 2), pa.timestamp("us", "UTC")]
 
 
-def test_wide_median_decimal_protocol_to_arrow():
+@pytest.mark.parametrize("length,expected", [(40, pa.decimal128(38, 1)), (41, pa.decimal256(39, 1))])
+def test_wide_median_decimal_protocol_to_arrow(length, expected):
     from pymysql.constants import FIELD_TYPE as ft
 
-    field = SimpleNamespace(type_code=ft.NEWDECIMAL, length=41, scale=1,
-                            flags=0, name="median", charsetnr=63)
+    field = SimpleNamespace(type_code=ft.NEWDECIMAL, length=length, scale=1, flags=0, name="median", charsetnr=63)
     cursor = SimpleNamespace(_result=SimpleNamespace(fields=[field]))
     schema = _protocol_schema(cursor)
-    assert schema.field("median").type == pa.decimal256(39, 1)
+    assert schema.field("median").type == expected
     batch = _rows_to_batch([(Decimal("1.5"),)], schema, schema)
     assert batch.column(0).to_pylist() == [Decimal("1.5")]
 
 
 def test_wide_median_arrow_query(analytics):
-    with analytics.query(
+    from pymysql.constants import FIELD_TYPE, FLAG
+
+    sql = (
         "SELECT MEDIAN(v) AS m FROM ("
         "SELECT CAST(1 AS DECIMAL(38,0)) AS v UNION ALL "
         "SELECT CAST(2 AS DECIMAL(38,0)) AS v) values_to_median"
-    ) as result:
+    )
+    # Check against a native cursor on the same deployment. Releases may report
+    # different valid result precisions; the SDK must preserve the wire schema.
+    with closing(analytics.client.get_sqlalchemy_engine().raw_connection()) as connection:
+        with closing(connection.cursor()) as cursor:
+            cursor.execute(sql)
+            assert cursor.fetchall() == ((Decimal("1.5"),),)
+            field = cursor._result.fields[0]
+            assert field.type_code in (FIELD_TYPE.DECIMAL, FIELD_TYPE.NEWDECIMAL)
+            precision = field.length - (0 if field.flags & FLAG.UNSIGNED else 1) - (1 if field.scale else 0)
+            expected_type = (pa.decimal128 if precision <= 38 else pa.decimal256)(precision, field.scale)
+    with analytics.query(sql) as result:
         table = result.to_arrow()
-    assert table.schema.field("m").type == pa.decimal256(39, 1)
+    assert table.schema.field("m").type == expected_type
     assert table.column("m").to_pylist() == [Decimal("1.5")]
+
+
+def test_wide_median_overflow_preserves_native_outcome(analytics):
+    import pymysql
+
+    sql = (
+        "SELECT MEDIAN(v) FROM ("
+        "SELECT CAST('99999999999999999999999999999999999998' AS DECIMAL(38,0)) AS v UNION ALL "
+        "SELECT CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)) AS v) values_to_median"
+    )
+    native_error = None
+    with closing(analytics.client.get_sqlalchemy_engine().raw_connection()) as connection:
+        with closing(connection.cursor()) as cursor:
+            try:
+                cursor.execute(sql)
+                native = cursor.fetchall()
+            except pymysql.MySQLError as error:
+                native_error = error
+
+    if native_error is not None:
+        assert native_error.args[0] == 20301 and "Decimal128 Add overflow" in str(native_error)
+        with pytest.raises(pymysql.MySQLError) as sdk_error:
+            with analytics.query(sql) as result:
+                result.to_arrow()
+        assert sdk_error.value.args == native_error.args
+        return
+    with analytics.query(sql) as result:
+        table = result.to_arrow()
+    assert table.column(0).to_pylist() == [native[0][0]]
+    assert native[0][0] == Decimal("99999999999999999999999999999999999998.5")
 
 
 def test_disconnected_and_invalid_inputs(tmp_path):
@@ -327,8 +406,12 @@ def test_upload_failures_atomic_and_cleanup(analytics, tmp_path):
 
 def test_early_close_and_bound_batch(analytics, tmp_path):
     data = pa.table({"id": range(20000), "text": ["x" * 50] * 20000})
+    path = tmp_path / 'stream.parquet'
+    pq.write_table(data, path)
     try:
-        analytics.upload_arrow("analytics_stream", data, tmp_path)
+        analytics.client.execute('CREATE TABLE analytics_stream(id BIGINT, text VARCHAR(50))')
+        with analytics.read_parquet(path) as relation:
+            assert relation.import_into('analytics_stream') == 20000
         with analytics.query("SELECT * FROM analytics_stream", batch_size=127) as stream:
             assert next(stream).num_rows == 127
         assert analytics.engine.pool.checkedout() == 0
@@ -343,7 +426,8 @@ def test_early_close_and_bound_batch(analytics, tmp_path):
         analytics.client.execute("DROP TABLE IF EXISTS analytics_stream")
 
 
-def test_file_import_and_timezone_pool_isolation(analytics, tmp_path):
+@pytest.mark.parametrize('write_format', ['arrow', 'file'])
+def test_file_import_and_timezone_pool_isolation(analytics, tmp_path, write_format):
     pq.write_table(pa.table({"id": [1, 2]}), tmp_path / "a.parquet")
     try:
         analytics.client.execute("CREATE TABLE analytics_import(id BIGINT)")
@@ -354,7 +438,14 @@ def test_file_import_and_timezone_pool_isolation(analytics, tmp_path):
             conn.exec_driver_sql("SET time_zone = '+08:00'")
             old_mode = conn.exec_driver_sql("SELECT @@sql_mode").scalar()
             old_pk_check = conn.exec_driver_sql("SELECT @@mo_pk_check_by_dn").scalar()
-        analytics.upload_arrow("analytics_tz", pa.table({"id": [1]}), tmp_path)
+        if write_format == 'arrow':
+            analytics.upload_arrow("analytics_tz", pa.table({"id": [1]}), tmp_path)
+        else:
+            analytics.client.execute('CREATE TABLE analytics_tz(id BIGINT)')
+            pq.write_table(pa.table({'id': [1]}), tmp_path / 'timezone.parquet')
+            with analytics.read_parquet(tmp_path / 'timezone.parquet') as relation:
+                assert relation.import_into('analytics_tz') == 1
+        assert _query(analytics, 'SELECT id FROM analytics_tz').to_pylist() == [{'id': 1}]
         with analytics.engine.begin() as conn:
             assert conn.exec_driver_sql("SELECT @@time_zone").scalar() == "+08:00"
         _query(analytics, "SELECT 1 AS n")
@@ -403,10 +494,17 @@ def test_dictionary_and_timezone_normalization(analytics, tmp_path):
 
 
 def test_protocol_time_duration_and_boolean(analytics):
-    table = _query(analytics, "SELECT CAST('-25:00:00' AS TIME) AS span, CAST(1 AS BOOL) AS ok")
-    # This CAST expression is advertised as TINYINT by the MySQL protocol.
-    assert table.schema.types == [pa.duration("us"), pa.int8()]
-    assert table.to_pylist() == [{"span": timedelta(hours=-25), "ok": 1}]
+    from pymysql.constants import FIELD_TYPE
+
+    with analytics.query("SELECT CAST('-25:00:00' AS TIME) AS span, CAST(1 AS BOOL) AS ok") as stream:
+        # Releases advertise BOOL as TINYINT(1); source builds can advertise a
+        # wider TINYINT. Check against the native wire metadata, not row values.
+        wire = stream._cursor._result.fields[1]
+        assert wire.type_code == FIELD_TYPE.TINY and wire.length > 0
+        expected = pa.bool_() if wire.length == 1 else pa.int8()
+        table = stream.to_arrow()
+    assert table.schema.types == [pa.duration("us"), expected]
+    assert table.to_pylist() == [{"span": timedelta(hours=-25), "ok": True if pa.types.is_boolean(expected) else 1}]
     explicit = _query(analytics, "SELECT CAST(1 AS BOOL) AS ok", schema=pa.schema([("ok", pa.bool_())]))
     assert explicit.to_pylist() == [{"ok": True}]
     with pytest.raises(ValueError, match="clock day"):

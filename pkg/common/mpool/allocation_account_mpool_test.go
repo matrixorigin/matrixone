@@ -402,12 +402,15 @@ func TestMPoolAccountedRollback(t *testing.T) {
 			testAllocationSite,
 		)
 		require.NoError(t, err)
-		_, err = mp.AllocAccounted(
+		defer func() { mp.Free(first) }()
+		checkStats := checkUnchangedOffHeapStats(t, mp)
+		extra, err := mp.AllocAccounted(
 			allocationSize,
 			account,
 			testAllocationOwner,
 			testAllocationSite,
 		)
+		defer mp.Free(extra)
 		require.Error(t, err)
 		require.True(t, IsMPoolCapacityFailure(err))
 		require.Equal(t, AllocationFailureCapacity, AllocationFailureReasonOf(err))
@@ -415,8 +418,10 @@ func TestMPoolAccountedRollback(t *testing.T) {
 		require.Equal(t, uint64(allocationSize), account.Snapshot().Used)
 		require.Equal(t, uint64(1), registry.LiveAllocationMetadata())
 		require.Equal(t, uint64(2), registry.PeakAllocationMetadata())
+		checkStats()
 
 		mp.Free(first)
+		first = nil
 		require.Zero(t, account.Snapshot().Used)
 		require.Zero(t, registry.LiveAllocationMetadata())
 		finalizeTestAllocationAccount(t, registry, account)
@@ -434,12 +439,14 @@ func TestMPoolAccountedRollback(t *testing.T) {
 			globalCap.Store(oldGlobalCap)
 		})
 
-		_, err := mp.AllocAccounted(
+		checkStats := checkUnchangedOffHeapStats(t, mp)
+		extra, err := mp.AllocAccounted(
 			64,
 			account,
 			testAllocationOwner,
 			testAllocationSite,
 		)
+		defer mp.Free(extra)
 		require.Error(t, err)
 		require.True(t, IsMPoolCapacityFailure(err))
 		require.Equal(t, AllocationFailureCapacity, AllocationFailureReasonOf(err))
@@ -448,6 +455,7 @@ func TestMPoolAccountedRollback(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 		require.Zero(t, account.Snapshot().Used)
 		require.Zero(t, registry.LiveAllocationMetadata())
+		checkStats()
 		finalizeTestAllocationAccount(t, registry, account)
 	})
 

@@ -1034,7 +1034,7 @@ func bindWindowSpec(
 			// column crossing a query boundary uses its planner provenance.
 			if isEnumOrSetDisplayValueExpr(expr) {
 				fn := expr.GetF()
-				if len(fn.Args) == 2 && isEnumOrSetPlanType(&fn.Args[1].Typ) {
+				if validMySQLSpecialDisplayCall(fn) {
 					expr = fn.Args[1]
 				}
 			} else if storageType := ctx.mysqlSpecialOrderTypeForExpr(expr); storageType != nil {
@@ -1508,6 +1508,9 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 		Expr: &plan.Expr_W{W: w},
 	})
 	ctx.windowByAst[astStr] = colPos
+	if ctx.builder != nil {
+		ctx.builder.rememberLiteralZeroValueWindow(astExpr, ws, ctx.windows[colPos])
+	}
 
 	return buildWindowColRefExpr(ctx, w.WindowFunc.Typ, colPos), nil
 }

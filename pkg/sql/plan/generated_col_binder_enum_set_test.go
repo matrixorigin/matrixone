@@ -119,7 +119,7 @@ func TestGeneratedColBinderDisplayWrappingForCheckAndGeneratedColumns(t *testing
 	enumT := planpb.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}
 	setT := planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
 
-	expr := bindGeneratedColExprForTest(t, proc, []string{"e"}, []planpb.Type{enumT}, "select e = 'a'", true)
+	expr := bindGeneratedColExprForTest(t, proc, []string{"e"}, []planpb.Type{enumT}, "select concat(e, '') = 'a'", true)
 	fns := generatedColEnumSetFnsForTest(expr, moEnumCastIndexToValueFun)
 	require.Len(t, fns, 1, "exactly one display wrapper around the ENUM reference")
 	require.Equal(t, enumT.Enumvalues, fns[0].Args[0].GetLit().GetSval())
@@ -226,7 +226,7 @@ func TestVolatileGateScopesDisplayConversionExemption(t *testing.T) {
 	names := []string{"e", "s"}
 	colTypes := []planpb.Type{enumT, setT}
 
-	wrappedEnum := bindGeneratedColExprForTest(t, proc, names, colTypes, "select e = 'a'", true)
+	wrappedEnum := bindGeneratedColExprForTest(t, proc, names, colTypes, "select e", true)
 	require.NoError(t, checkSchemaExprForVolatileFunc(proc.Ctx, wrappedEnum, true),
 		"CHECK/generated-column mode accepts the binder's own wrapper")
 	require.ErrorContains(t, checkExprForVolatileFunc(proc.Ctx, wrappedEnum),

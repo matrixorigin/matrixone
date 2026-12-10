@@ -394,9 +394,9 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 		if builder.dependentRelations[id] {
 			return true
 		}
-		// Legacy pull-up only extracts filter predicates. Moving an ON predicate
-		// above its join would also lose null-extended rows for an outer join.
-		if n.NodeType == plan.Node_JOIN {
+		// Legacy pull-up only extracts filter predicates. Correlated ON
+		// predicates on JOIN and APPLY must stay at the row matching boundary.
+		if n.NodeType == plan.Node_JOIN || n.NodeType == plan.Node_APPLY {
 			for _, cond := range n.OnList {
 				if hasCorrCol(cond) {
 					return true

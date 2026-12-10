@@ -15,11 +15,14 @@
 package function
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -313,4 +316,100 @@ func TestLikeAnchoredSegmentsAgainstRegexp(t *testing.T) {
 		}
 	}
 	visit("", 5)
+}
+
+// The single-pass folds must produce the collation's definition: the
+// general_ci weight stream of collation.AppendGeneralCIFold and ILIKE's
+// rune-wise ilikeFoldRune, appended after whatever dst already holds. The
+// values cross the eight-byte word boundary with a non-ASCII or invalid
+// byte at every position.
+func TestLikeCaseFoldsMatchDefinitions(t *testing.T) {
+	ilikeDefinition := func(value []byte) []byte {
+		var folded []byte
+		for len(value) > 0 {
+			r, size := utf8.DecodeRune(value)
+			if r == utf8.RuneError && size == 1 {
+				folded = append(folded, value[0])
+			} else {
+				folded = utf8.AppendRune(folded, ilikeFoldRune(r))
+			}
+			value = value[size:]
+		}
+		return folded
+	}
+	var values [][]byte
+	for b := 0; b < 256; b++ {
+		values = append(values, []byte{byte(b)})
+	}
+	ascii := "@AZ[`az{\x7f0 Mixed Case Words!"
+	for _, inserted := range []string{"", "é", "ß", "K", "\xff", "中", "🙂"} {
+		for n := 0; n <= 19; n++ {
+			base := strings.Repeat(ascii, 2)[:n]
+			for at := 0; at <= n; at++ {
+				values = append(values, []byte(base[:at]+inserted+base[at:]))
+				if inserted == "" {
+					break
+				}
+			}
+		}
+	}
+	for _, value := range values {
+		general := appendGeneralCILikeFold(nil, value)
+		require.Equal(t, string(collation.AppendGeneralCIFold(nil, value)), string(general), "general_ci %q", value)
+		ilike := appendILikeFold(nil, value)
+		require.Equal(t, string(ilikeDefinition(value)), string(ilike), "ILIKE %q", value)
+		if !bytes.ContainsFunc(value, func(r rune) bool { return r >= utf8.RuneSelf }) {
+			require.Equal(t, string(bytes.ToUpper(value)), string(general), "ASCII general_ci %q", value)
+			require.Equal(t, string(bytes.ToLower(value)), string(ilike), "ASCII ILIKE %q", value)
+		}
+		dst := make([]byte, 2, 64)
+		copy(dst, "#$")
+		require.Equal(t, "#$"+string(general), string(appendGeneralCILikeFold(dst, value)))
+		require.Equal(t, "#$"+string(ilike), string(appendILikeFold(dst[:2:2], value)))
+	}
+}
+
+// Every constant-pattern fast path folds a batch's rows into one reused
+// buffer. A batch mixing long and short rows, cases and non-ASCII weights
+// must answer exactly as the per-row regexp matcher, for every rule. The
+// short first row would overwrite a folded pattern sharing that buffer.
+func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
+	proc := newLikeTestProcess(t)
+	op := newOpBuiltInRegexp()
+	values := []string{
+		"xy", "carefully final deposits detect SPECIAL slyly Requests", "", "s", "S",
+		"special", "SPECIAL requests", "Spécial requêsts", "requests special",
+		"xspecial", "specialx", "Special_Requests", "ſpecial", "\xffspecial",
+		strings.Repeat("Special Requests ", 8), "special requests",
+	}
+	generalCI := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8)
+	for _, pattern := range []string{
+		"", "%", "_", "s", "special", "_pecial", "%requests", "special_",
+		"special%", "%special%", "%special_", "_pecial%", "%special%requests%",
+		"special%requests", "%SPÉCIAL%",
+	} {
+		for _, tc := range []struct {
+			name string
+			fold likeFoldMode
+			fn   func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
+		}{
+			{"LIKE general_ci", likeFoldGeneralCI, op.likeFn},
+			{"ILIKE", likeFoldILike, op.iLikeFn},
+		} {
+			want := make([]bool, len(values))
+			for row, value := range values {
+				var err error
+				want[row], err = op.regMap.regularMatchForLikeOpWithEscape(
+					[]byte(pattern), []byte(value), DefaultEscapeChar, true, tc.fold)
+				require.NoError(t, err)
+			}
+			tcc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(generalCI, values, nil),
+				NewFunctionTestConstInput(generalCI, []string{pattern}, nil),
+			}, NewFunctionTestResult(types.T_bool.ToType(), false, want, nil), tc.fn)
+			ok, info := tcc.Run()
+			tcc.Free()
+			require.True(t, ok, "%s %q: %s", tc.name, pattern, info)
+		}
+	}
 }

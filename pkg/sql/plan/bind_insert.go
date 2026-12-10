@@ -346,6 +346,54 @@ func irregularIndexGroupKey(indexdef *plan.IndexDef) string {
 	return strings.ToLower(indexdef.IndexAlgo + "\x00" + indexdef.IndexTableName)
 }
 
+// bindStoredValueEquality compares the old and final row images using the
+// identity that the irregular-index leaf builder observes. SQL <=> applies the
+// expression collation, so it can incorrectly treat case-only or trailing-space
+// changes as equal even though a tokenizer receives different bytes. Convert
+// the hook-supported text families (including CHAR document IDs) to a binary
+// family that can hold the full value before binding <=>. Binary and non-string
+// inputs retain their existing typed
+// comparison. The hook is responsible for rejecting types whose stored
+// representation cannot be proven this way.
+func bindStoredValueEquality(ctx context.Context, oldCol, newCol *plan.Expr) (*plan.Expr, error) {
+	return bindStoredValueEqualityWithCaster(ctx, oldCol, newCol, appendComparisonCastBeforeExpr)
+}
+
+func bindStoredValueEqualityWithCaster(
+	ctx context.Context,
+	oldCol, newCol *plan.Expr,
+	cast func(context.Context, *plan.Expr, Type) (*plan.Expr, error),
+) (*plan.Expr, error) {
+	if oldCol == nil || newCol == nil {
+		return nil, moerr.NewInternalErrorNoCtx("irregular index stored-value comparison received nil expression")
+	}
+
+	oldType := types.T(oldCol.Typ.Id)
+	newType := types.T(newCol.Typ.Id)
+	if oldType == types.T_char || oldType == types.T_varchar || oldType == types.T_text ||
+		newType == types.T_char || newType == types.T_varchar || newType == types.T_text {
+		// CTAS may infer a VARCHAR wider than VARBINARY's limit. A packed
+		// primary key is declared at that limit but can store more bytes.
+		// Compare both cases as BLOB so valid stored values are accepted.
+		binaryType := types.T_varbinary.ToType()
+		if oldType == types.T_text || newType == types.T_text ||
+			(oldType == types.T_varchar && oldCol.Typ.Width >= types.MaxVarBinaryLen) ||
+			(newType == types.T_varchar && newCol.Typ.Width >= types.MaxVarBinaryLen) {
+			binaryType = types.T_blob.ToType()
+		}
+		var err error
+		oldCol, err = cast(ctx, oldCol, makePlan2Type(&binaryType))
+		if err != nil {
+			return nil, err
+		}
+		newCol, err = cast(ctx, newCol, makePlan2Type(&binaryType))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "<=>", []*plan.Expr{oldCol, newCol})
+}
+
 type irregularIndexValueChangeFilter struct {
 	groupKey string
 	columns  []string
@@ -561,21 +609,16 @@ func (builder *QueryBuilder) appendODKUActionNotNullAssertions(
 		colType := col.Typ
 		// The action stream can temporarily contain NULL even though the target
 		// schema is NOT NULL. Do not let expression folding use the destination
-		// declaration to reduce isnotnull(action_value) to a constant true.
+		// declaration to prove the assertion unnecessary.
 		colType.NotNullable = false
 		colExpr := &plan.Expr{
 			Typ:  colType,
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colIdx}},
 		}
-		isNotNull, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "isnotnull", []*plan.Expr{colExpr})
-		if err != nil {
-			return 0, err
-		}
 		assertion, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "_check_constraint_assert", []*plan.Expr{
-				isNotNull,
-				makePlan2StringConstExprWithType(fmt.Sprintf("Column '%s' cannot be null", col.Name)),
+			builder.GetContext(), "_not_null_assert", []*plan.Expr{
+				colExpr,
+				makePlan2StringConstExprWithType(col.Name),
 			})
 		if err != nil {
 			return 0, err
@@ -1933,6 +1976,16 @@ func implicitFilledChildDefaultExpr(ctx context.Context, typ plan.Type) (*plan.E
 	}
 	fallback := func() (*plan.Expr, implicitFillMode) {
 		return nil, implicitFillRejected
+	}
+	if types.T(typ.Id).IsRune() {
+		// A RuneX column stores the implicit default of the CHAR / VARCHAR
+		// it declares, '', packed by the same assignment cast an INSERT of
+		// '' uses, so the checked value and the stored fill agree.
+		cast, err := makePlan2AssignmentCastExpr(ctx, makePlan2StringConstExprWithType(""), typ)
+		if err != nil {
+			return nil, implicitFillUnmirrored
+		}
+		return result(cast)
 	}
 	switch types.T(typ.Id) {
 	case types.T_bool:
@@ -4161,6 +4214,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[part]].Typ
 			}
 
+			builder.markDedupTargetScan(scanNodeID)
 			dedupJoinNode := &plan.Node{
 				NodeType:          plan.Node_JOIN,
 				Children:          []int32{scanNodeID, lastNodeID},
@@ -4518,6 +4572,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				dedupColName = idxDef.IndexName
 			}
 
+			builder.markDedupTargetScan(idxTableNodeID)
 			lastNodeID = builder.appendNode(&plan.Node{
 				NodeType:          plan.Node_JOIN,
 				Children:          []int32{idxTableNodeID, lastNodeID},
@@ -4641,8 +4696,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						ColPos: newColPos,
 					}},
 				}
-				equal, bindErr := BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "<=>", []*plan.Expr{oldCol, newCol})
+				equal, bindErr := bindStoredValueEquality(
+					builder.GetContext(), oldCol, newCol)
 				if bindErr != nil {
 					return 0, bindErr
 				}
@@ -5272,6 +5327,13 @@ func buildODKUPKIdentityGuard(builder *QueryBuilder, oldPrimaryKey, candidate *p
 	})
 	if err != nil {
 		return nil, err
+	}
+	if guard.Typ.Id != oldPrimaryKey.Typ.Id {
+		// IF computes a RuneX key as the string it stands for; the guard
+		// returns the key at its own type.
+		if guard, err = appendCastBeforeExpr(builder.GetContext(), guard, oldPrimaryKey.Typ); err != nil {
+			return nil, err
+		}
 	}
 	// A successful assert can only return true; false or NULL comparisons fail
 	// before the IF can select its NULL branch. The old value is a primary key,

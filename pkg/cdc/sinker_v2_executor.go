@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/matrixorigin/mysql"
 	"go.uber.org/zap"
 )
@@ -307,6 +308,46 @@ func (e *Executor) ExecSQL(
 	sqlBuf []byte,
 	needRetry bool,
 ) error {
+	return e.execSQL(ctx, ar, sqlBuf, needRetry, nil)
+}
+
+// enumZeroNeedsDonor reads the mode on the same session that will execute the
+// batch. The ordinary CDC path already has a transaction; standalone callers
+// borrow a connection until the batch has finished.
+func (e *Executor) enumZeroNeedsDonor(ctx context.Context, borrowed **sql.Conn) (bool, error) {
+	var query interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	}
+	switch {
+	case e.tx != nil:
+		query = e.tx
+	case e.targetLockConn != nil:
+		query = e.targetLockConn
+	default:
+		if err := e.ensureConnection(ctx); err != nil {
+			return false, err
+		}
+		conn, err := e.conn.Conn(ctx)
+		if err != nil {
+			return false, err
+		}
+		*borrowed = conn
+		query = conn
+	}
+	var mode string
+	if err := query.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&mode); err != nil {
+		return false, err
+	}
+	return process.IsStrictMode(mode), nil
+}
+
+func (e *Executor) execSQL(
+	ctx context.Context,
+	ar *ActiveRoutine,
+	sqlBuf []byte,
+	needRetry bool,
+	borrowed *sql.Conn,
+) error {
 	if len(sqlBuf) <= v2SQLBufReserved {
 		return moerr.NewInternalError(ctx, "SQL buffer too short")
 	}
@@ -330,6 +371,8 @@ func (e *Executor) ExecSQL(
 		var err error
 		if e.tx != nil {
 			_, err = e.tx.ExecContext(ctx, v2FakeSql, reuseQueryArg)
+		} else if borrowed != nil {
+			_, err = borrowed.ExecContext(ctx, v2FakeSql, reuseQueryArg)
 		} else if e.targetLockConn != nil {
 			_, err = e.targetLockConn.ExecContext(ctx, v2FakeSql, reuseQueryArg)
 		} else {

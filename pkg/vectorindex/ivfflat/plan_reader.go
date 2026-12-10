@@ -557,6 +557,19 @@ func searchPlanReader[T types.RealNumbers](
 		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
+	var selection *vectorindex.IvfFilterSelection
+	if r.opts.Select && !r.req.HasMembershipFilter && len(r.req.PreFilters) > 0 &&
+		(r.generation == nil || r.generation.parallelism == 1) {
+		selection = &vectorindex.IvfFilterSelection{
+			ExtendLists:     r.opts.ExtendLists,
+			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
+			DecideExact:     r.opts.DecideExact,
+			ExactRows:       uint64(max(r.opts.ExactRows, 0)),
+			ExactBlocks:     max(r.opts.ExactBlocks, 0),
+			MaxLists:        iterativeListCap(r.req, stats),
+		}
+		defer selection.Release()
+	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
 	r.includeNulls = make(map[string][]bool, len(r.spec.IncludedColumns))
 	for _, name := range r.spec.IncludedColumns {
@@ -577,6 +590,7 @@ func searchPlanReader[T types.RealNumbers](
 			SearchRoundLimit:        uint(round.ITopK),
 			SearchCursor:            cursor,
 			IvfRoutePrepared:        r.generation != nil,
+			FilterSelection:         selection,
 		}
 		keys, distances, err := cache.Cache.Search(sqlproc, key, algo, query, rt)
 		if err != nil {
@@ -586,7 +600,10 @@ func searchPlanReader[T types.RealNumbers](
 		if !ok {
 			return moerr.NewInternalErrorNoCtx("ivfflat keys are not []any")
 		}
-		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice))
+		if selection != nil && selection.Counted {
+			stats.Members = selection.Count
+		}
+		r.recordSearchRoundDiagnostic(cursor, firstRoundLimit, limit, len(keySlice), selection)
 		r.keys = append(r.keys, keySlice...)
 		r.distances = append(r.distances, distances...)
 		for _, name := range r.spec.IncludedColumns {
@@ -611,10 +628,10 @@ func searchPlanReader[T types.RealNumbers](
 }
 
 // widensMembership reports whether the membership search of r widens: a membership
-// filter on the only reader of the search, neither one partition of it nor one of the
+// filter on the only reader of the search or of its CN's partition, not one of several
 // local readers of a generation.
 func (r *planReader) widensMembership() bool {
-	if !r.req.HasMembershipFilter || r.req.Identity.PartitionCount > 1 {
+	if !r.req.HasMembershipFilter {
 		return false
 	}
 	return r.generation == nil || r.generation.parallelism == 1
@@ -639,6 +656,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 	configuredRoundLimit uint,
 	resultLimit uint,
 	outputRows int,
+	selection *vectorindex.IvfFilterSelection,
 ) {
 	if r == nil || !r.recordExplainDiagnostics || cursor == nil ||
 		cursor.Round == 0 || cursor.CurrentBucketCount == 0 {
@@ -658,16 +676,26 @@ func (r *planReader) recordSearchRoundDiagnostic(
 		}
 		rows = generation.outputRows.Load()
 	}
+	diagnostic := vectorindex.IvfSearchRoundDiagnostic{
+		Round:        uint64(cursor.Round),
+		BucketOffset: uint64(cursor.NextBucketOffset),
+		BucketCount:  uint64(cursor.CurrentBucketCount),
+		RowLimit:     uint64(rowLimit),
+		OutputRows:   rows,
+		Exhausted:    cursor.Exhausted,
+		Partitioned:  r.req.Identity.PartitionCount > 1,
+	}
+	if selection != nil && selection.DecideExact && selection.Counted && cursor.Round == 1 {
+		diagnostic.AutoCounted = true
+		diagnostic.AutoCount = selection.Count
+		if selection.Exact {
+			diagnostic.AutoExact = 1
+		} else {
+			diagnostic.AutoIndex = 1
+		}
+	}
 	r.explainDiagnostics = append(r.explainDiagnostics,
-		vectorindex.EncodeIvfSearchRoundDiagnostic(vectorindex.IvfSearchRoundDiagnostic{
-			Round:        uint64(cursor.Round),
-			BucketOffset: uint64(cursor.NextBucketOffset),
-			BucketCount:  uint64(cursor.CurrentBucketCount),
-			RowLimit:     uint64(rowLimit),
-			OutputRows:   rows,
-			Exhausted:    cursor.Exhausted,
-			Partitioned:  r.req.Identity.PartitionCount > 1,
-		}))
+		vectorindex.EncodeIvfSearchRoundDiagnostic(diagnostic))
 }
 
 // advancePlanCursor moves cursor past the lists it probed to the next lists, or marks
@@ -746,14 +774,14 @@ type relationScanner struct {
 
 var _ sqlexec.RelationScanExecutor = (*relationScanner)(nil)
 
-func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
-	res = executor.NewResult(s.proc.Mp())
-	if req.FilterHint.BF != nil {
-		defer req.FilterHint.BF.Free()
-	}
+// openRelation opens table of schema in the scan's transaction, with policy added to the
+// read policy of the scan's context.
+func (s *relationScanner) openRelation(policy fileservice.Policy, schema, table string) (
+	context.Context, client.TxnOperator, engine.Relation, *plan.TableDef, error,
+) {
 	ctx := s.proc.Ctx
-	if req.ReadPolicy != 0 {
-		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|req.ReadPolicy)
+	if policy != 0 {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|policy)
 	}
 	if s.accountID != nil {
 		ctx = defines.AttachAccountId(ctx, *s.accountID)
@@ -769,20 +797,34 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 		}
 		txn = s.snapshotTxn
 	}
-	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, req.Schema, txn)
+	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, schema, txn)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
-	rel, err := db.Relation(ctx, req.Table, s.proc)
+	rel, err := db.Relation(ctx, table, s.proc)
 	if err != nil {
-		return res, err
+		return nil, nil, nil, nil, err
 	}
 	rel = engine.NewRelationHandle(rel)
-	tableDef := rel.GetTableDef(ctx)
+	return ctx, txn, rel, rel.GetTableDef(ctx), nil
+}
+
+func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res executor.Result, err error) {
+	res = executor.NewResult(s.proc.Mp())
+	if req.FilterHint.BF != nil {
+		defer req.FilterHint.BF.Free()
+	}
+	ctx, _, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
+	if err != nil {
+		return res, err
+	}
 	if tableDef == nil {
 		return res, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
 	}
 	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
+	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
+	}
 	var statsStart time.Time
 	if s.executionStats != nil {
 		statsStart = time.Now()
@@ -821,6 +863,9 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 	selectedBlocks := 0
 	if relData != nil {
 		selectedBlocks = relData.DataCnt()
+	}
+	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries && relData != nil {
+		defer releaseIndexObjects(holdIndexObjects(s.proc.GetFileService(), indexObjectNames(relData)))
 	}
 	readers, err := rel.BuildReaders(
 		ctx,
@@ -1311,4 +1356,44 @@ func makeRelationScanBatch(tableDef *plan.TableDef, columns []string, mp *mpool.
 		bat.Vecs[i] = vector.NewVec(types.New(types.T(colType.Id), colType.Width, colType.Scale), mp)
 	}
 	return bat, nil
+}
+
+// indexObjectNames returns the objects of the persisted blocks of relData, each once.
+func indexObjectNames(relData engine.RelData) []string {
+	var objects []string
+	seen := make(map[string]struct{})
+	for i := 0; i < relData.DataCnt(); i++ {
+		blk := relData.GetBlockInfo(i)
+		if blk.IsMemBlk() {
+			continue
+		}
+		name := blk.MetaLocation().Name().String()
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			objects = append(objects, name)
+		}
+	}
+	return objects
+}
+
+// holdIndexObjects holds the objects the index-file cache of fs holds, so the scan reads
+// them from there. A read of another downloads it whole into the cache.
+func holdIndexObjects(fs fileservice.FileService, objects []string) []*fileservice.IndexFileHold {
+	cache, _ := fileservice.IndexObjectCache(fs)
+	if cache == nil || len(objects) == 0 {
+		return nil
+	}
+	holds := make([]*fileservice.IndexFileHold, 0, len(objects))
+	for _, object := range objects {
+		if hold := cache.HoldCached(fileservice.IndexObjectEntry(object)); hold != nil {
+			holds = append(holds, hold)
+		}
+	}
+	return holds
+}
+
+func releaseIndexObjects(holds []*fileservice.IndexFileHold) {
+	for _, hold := range holds {
+		hold.Release()
+	}
 }

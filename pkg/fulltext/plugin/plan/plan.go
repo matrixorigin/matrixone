@@ -40,10 +40,9 @@ type Hooks struct{}
 
 // DMLMaintenanceNoOpColumns declares when an old fulltext posting set is
 // provably identical to the final one. FULLTEXT input includes the row
-// identity/doc_id as well as the indexed values. VARCHAR and TEXT preserve the
-// bytes that determine tokenization. CHAR, JSON, and DATALINK stay conservative
-// because SQL NULL-safe equality is not a proof of identical tokenizer input for
-// them.
+// identity/doc_id as well as the indexed values. The planner compares CHAR
+// document IDs and VARCHAR/TEXT proof values by stored bytes. Indexed parts
+// outside VARCHAR/TEXT, including CHAR, JSON, and DATALINK, remain conservative.
 func (Hooks) DMLMaintenanceNoOpColumns(
 	tableDef *plan.TableDef,
 	indexDef *plan.IndexDef,

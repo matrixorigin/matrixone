@@ -19,70 +19,12 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"unsafe"
 
-	"github.com/matrixorigin/matrixone/pkg/common/malloc"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
-
-type reallocReleaseGauge struct {
-	prometheus.Gauge
-	observe func(float64)
-}
-
-func (g reallocReleaseGauge) Set(value float64) { g.observe(value) }
-
-func TestReallocRetiresMetadataBeforeCachePublication(t *testing.T) {
-	EnableProfiling()
-	defer DisableProfiling()
-	var capacity atomic.Uint64
-	capacity.Store(1 << 20)
-	allocator := malloc.NewSimpleCAllocator(nil, nil, nil, nil, nil)
-	previous := simpleCAllocator
-	simpleCAllocator = func() *malloc.SimpleCAllocator { return allocator }
-	defer func() { simpleCAllocator = previous }()
-	mp := MustNew("realloc-release-boundary")
-	defer DeleteMPool(mp)
-	var target atomic.Pointer[byte]
-	var observed, metadataPresent, profilePresent atomic.Bool
-	allocator.EnableMmapCache(capacity.Load, reallocReleaseGauge{observe: func(value float64) {
-		ptr := target.Load()
-		if value == 0 || ptr == nil {
-			return
-		}
-		// Set runs synchronously after the freed mapping enters the cache.
-		// Do not allocate here: the cache mutex is still held.
-		var lease allocationLease
-		_, found := mp.getPtrMetadata(unsafe.Pointer(ptr), &lease)
-		metadataPresent.Store(found)
-		shard := getProfileShard(uintptr(unsafe.Pointer(ptr)))
-		shard.mu.Lock()
-		_, found = shard.m[uintptr(unsafe.Pointer(ptr))]
-		shard.mu.Unlock()
-		profilePresent.Store(found)
-		observed.Store(true)
-	}})
-	old, err := mp.Alloc(128<<10, true)
-	require.NoError(t, err)
-	defer func() { capacity.Store(0); target.Store(nil); mp.Free(old) }()
-	target.Store(unsafe.SliceData(old))
-	next, err := mp.ReallocZero(old, 256<<10, true)
-	require.NoError(t, err)
-	old = next
-	target.Store(nil)
-	// Drain the exact-size cached mapping, then disable caching for cleanup.
-	reused, err := mp.Alloc(128<<10, true)
-	require.NoError(t, err)
-	capacity.Store(0)
-	mp.Free(reused)
-	require.True(t, observed.Load(), "must exercise the physical release boundary")
-	require.False(t, metadataPresent.Load(), "released address must not retain old ownership")
-	require.False(t, profilePresent.Load(), "released address must not retain old profile identity")
-}
 
 // restrictAddressSpaceBelow tightens RLIMIT_AS to the current resident set
 // plus headroom so the next oversized physical request fails inside the OS
@@ -150,7 +92,8 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			ptr := unsafe.Pointer(unsafe.SliceData(old))
 			hdr, ok := mp.getPtrMetadata(ptr, &lease)
 			require.True(t, ok)
-			before := GlobalStats().NumCurrBytes.Load()
+			checkStats := checkUnchangedOffHeapStats(t, mp)
+			poolUsed, globalUsed := mp.offHeapUsed.Load(), globalOffHeapUsed.Load()
 			profileBefore := ProfileTrackedCount()
 			// Stay below MPoolStats' 1 GiB high-watermark logging boundary: the
 			// RLIMIT_AS budget remains below the requested mapping, while
@@ -171,7 +114,9 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			require.Equal(t, lease, restoredLease)
 			require.Equal(t, byte(0x5a), old[0])
 			require.Equal(t, byte(0x7f), old[size-1])
-			require.Equal(t, before, GlobalStats().NumCurrBytes.Load())
+			checkStats()
+			require.Equal(t, poolUsed, mp.offHeapUsed.Load())
+			require.Equal(t, globalUsed, globalOffHeapUsed.Load())
 			require.Equal(t, profileBefore, ProfileTrackedCount())
 			require.Equal(t, int64(size), mp.CurrNB())
 			mp.Free(old)

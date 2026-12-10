@@ -47,23 +47,10 @@ type ivfIndexContext struct {
 	nProbe          int64
 	totalLists      int64
 	pushdownEnabled bool
-
-	// Auto mode support.
-	isAutoMode bool // Whether in auto mode
 }
 
-// shouldUseForceMode determines if force mode (full table scan) should be used
-// based on table size and LIMIT value.
-//
-// Rule: Use force mode when table_rows < LIMIT × 2
-//
-// Rationale:
-//   - For very small datasets, index overhead (metadata reading, distance calculation)
-//     exceeds the benefit of using an index
-//   - Full table scan is faster and guarantees 100% recall
-//   - Does not rely on filter selectivity estimation (which may be inaccurate)
-//
-// Returns true if force mode should be used, false otherwise.
+// shouldUseForceMode reports whether the table's rows, or the rows estimated to pass its
+// filters (TableCnt × Selectivity), are fewer than LIMIT × 2.
 func (builder *QueryBuilder) shouldUseForceMode(vecCtx *vectorSortContext) bool {
 	scanNode := vecCtx.scanNode
 	stats := scanNode.Stats
@@ -125,7 +112,8 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 	vecCtx *vectorSortContext,
 	enableVectorPrefilterByDefault bool,
 	enableVectorAutoModeByDefault bool,
-) (mode string, isAutoMode bool, shouldDisableIndex bool) {
+	includeColumns []string,
+) (mode string, isAutoMode bool, shouldDisableIndex bool, err error) {
 
 	// 1. Parse user-specified mode
 	var userMode string
@@ -135,31 +123,30 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 
 	// 2. Handle force mode: disable vector index
 	if userMode == "force" {
-		return "force", false, true
+		return "force", false, true, nil
 	}
 
-	// 3. Handle auto mode
+	// 3. Handle auto mode: the filter and its selectivity select one search.
 	if userMode == "auto" || (userMode == "" && enableVectorAutoModeByDefault) {
-		isAutoMode = true
-
-		// Check if this is a very small dataset.
-		if builder.shouldUseForceMode(vecCtx) {
-			logutil.Debugf("Auto mode: small dataset, selected 'force'")
-			return "force", isAutoMode, true
+		auto, err := builder.ivfAutoSearchMode(vecCtx, includeColumns)
+		switch {
+		case err != nil:
+			return "", true, false, err
+		case auto == "force":
+			return "force", true, true, nil
+		case auto == "iterative":
+			return "pre", true, false, nil
+		default:
+			return "post", true, false, nil
 		}
-
-		// Default to post mode for normal cases
-		logutil.Debugf("Auto mode: normal case, selected 'post'")
-		mode = "post"
-		return mode, isAutoMode, false
 	}
 
 	// 4. Handle explicitly specified pre/post mode
 	if userMode == "pre" || ivfIterativeMode(userMode) {
-		return "pre", false, false
+		return "pre", false, false, nil
 	}
 	if userMode == "post" {
-		return userMode, false, false
+		return userMode, false, false, nil
 	}
 
 	// 5. No mode specified: use default behavior
@@ -169,27 +156,92 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 		mode = "post"
 	}
 
-	return mode, false, false
+	return mode, false, false, nil
 }
 
-func (builder *QueryBuilder) calculateAdaptiveNprobe(baseNprobe int64, stats *plan.Stats, totalLists int64) int64 {
-	// 1. If no statistics or invalid selectivity, keep as is
-	if stats == nil || stats.Selectivity <= 0 || stats.Selectivity >= 1 {
-		return baseNprobe
+// ivfAutoSearchMode returns the search an auto query runs: iterative when the scan has no
+// filter but `v IS NOT NULL` and distance ranges the index search applies (its first round
+// is post's, and further rounds run only while the page is short), and when its filters
+// read only INCLUDE columns and the primary key; otherwise force when shouldUseForceMode
+// holds, and iterative otherwise.
+func (builder *QueryBuilder) ivfAutoSearchMode(vecCtx *vectorSortContext, includeColumns []string) (string, error) {
+	if !builder.ivfAutoHasFilter(vecCtx) {
+		return "iterative", nil
 	}
+	if builder.ivfAutoCovered(vecCtx, includeColumns) {
+		return "iterative", nil
+	}
+	if builder.shouldUseForceMode(vecCtx) {
+		return "force", nil
+	}
+	return "iterative", nil
+}
 
-	// 2. Calculate compensation factor (square root smoothing)
-	// Square root is used to prevent nprobe from growing too fast and causing excessive overhead
-	compensation := math.Sqrt(1.0 / stats.Selectivity)
+// ivfAutoHasFilter reports whether the scan of vecCtx has a filter other than
+// `v IS NOT NULL` and the distance ranges on the sort's distance function, which the index
+// search applies.
+func (builder *QueryBuilder) ivfAutoHasFilter(vecCtx *vectorSortContext) bool {
+	return len(builder.ivfAutoFilters(vecCtx)) > 0
+}
 
-	// 3. Calculate adaptive nprobe
-	adaptiveNprobe := int64(math.Ceil(float64(baseNprobe) * compensation))
+// ivfAutoCovered reports whether the scan of vecCtx has filters other than `v IS NOT NULL`
+// and distance ranges, all of which read only INCLUDE columns and the primary key, so the
+// index search evaluates them.
+func (builder *QueryBuilder) ivfAutoCovered(vecCtx *vectorSortContext, includeColumns []string) bool {
+	rest := builder.ivfAutoFilters(vecCtx)
+	if len(rest) == 0 {
+		return false
+	}
+	_, remaining := splitFiltersByVectorIndexCoverage(rest, vecCtx.scanNode, includeColumns, vectorSortColumnPos(vecCtx))
+	return len(remaining) == 0
+}
 
-	// 4. Boundary handling: not less than base value, not more than total lists
-	adaptiveNprobe = max(adaptiveNprobe, baseNprobe)
-	adaptiveNprobe = min(adaptiveNprobe, totalLists)
+// ivfAutoFilters returns the filters of the scan of vecCtx but `v IS NOT NULL` and the
+// distance ranges on the sort's distance function, which the index search applies.
+func (builder *QueryBuilder) ivfAutoFilters(vecCtx *vectorSortContext) []*plan.Expr {
+	scan := vecCtx.scanNode
+	if len(scan.FilterList) == 0 || len(scan.BindingTags) == 0 {
+		return nil
+	}
+	partPos := vectorSortColumnPos(vecCtx)
+	filters := scan.FilterList
+	if partPos >= 0 && vecCtx.distFnExpr != nil {
+		var vecLitArg *plan.Expr
+		var found bool
+		if vecCtx.vecArgExpr != nil {
+			_, vecLitArg, found = builder.getArgsFromDistFnForJoin(vecCtx.distFnExpr, partPos, scan.BindingTags[0])
+		} else {
+			_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(scan))
+		}
+		if found {
+			filters, _ = builder.getDistRangeFromFilters(DeepCopyExprList(filters), partPos,
+				vecCtx.distFnExpr.Func.ObjName, vecLitArg, scan.BindingTags[0])
+		}
+	}
+	rest, _ := splitVectorNotNull(filters, scan.BindingTags[0], partPos)
+	return rest
+}
 
-	return adaptiveNprobe
+// ivfAutoRequested reports whether vecCtx runs auto: mode=auto, or no mode while
+// enable_vector_auto_mode_by_default is on.
+func (builder *QueryBuilder) ivfAutoRequested(vecCtx *vectorSortContext) bool {
+	switch vectorRankMode(vecCtx) {
+	case "auto":
+		return true
+	case "":
+		return builder.sessionFlag("enable_vector_auto_mode_by_default")
+	}
+	return false
+}
+
+// sessionFlag reports whether the boolean session variable name is on.
+func (builder *QueryBuilder) sessionFlag(name string) bool {
+	val, err := builder.compCtx.ResolveVariable(name, true, false)
+	if err != nil || val == nil {
+		return false
+	}
+	v, ok := val.(int8)
+	return ok && v == 1
 }
 
 func buildIvfSearchColDefs(includeColumns []string, originalTableDef *plan.TableDef) []*plan.ColDef {
@@ -277,6 +329,9 @@ func collectRequiredColumns(
 	}
 
 	for _, expr := range scanNode.FilterList {
+		if isNotNullOnColumn(expr, scanTag, partPos) {
+			continue
+		}
 		collectScanColumnsFromExpr(DeepCopyExpr(expr), scanTag, partPos, origFuncName, vecLitArg, scanNode.TableDef, required)
 	}
 
@@ -301,32 +356,6 @@ func collectProjectedColumns(
 		collectScanColumnsFromExpr(resolved, scanTag, partPos, origFuncName, vecLitArg, scanNode.TableDef, projected)
 	}
 	return projected
-}
-
-// removeIvfCandidateImpliedNotNullFilter removes only a direct IS NOT NULL
-// predicate on the indexed vector column. A synchronous IVF scan never emits
-// a candidate for a NULL vector, so candidate membership already proves this
-// predicate. More complex expressions remain residual filters.
-func removeIvfCandidateImpliedNotNullFilter(
-	filters []*plan.Expr,
-	scanTag, partPos int32,
-) (remaining, removed []*plan.Expr) {
-	remaining = make([]*plan.Expr, 0, len(filters))
-	for _, filter := range filters {
-		if filter == nil {
-			remaining = append(remaining, filter)
-			continue
-		}
-		fn := filter.GetF()
-		if fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(fn.Func.ObjName == "isnotnull" || fn.Func.ObjName == "is_not_null") &&
-			exprIsCol(fn.Args[0], scanTag, partPos) {
-			removed = append(removed, filter)
-			continue
-		}
-		remaining = append(remaining, filter)
-	}
-	return remaining, removed
 }
 
 func collectScanColumnsFromExpr(expr *plan.Expr, scanTag, partPos int32, origFuncName string, vecLitArg *plan.Expr, tableDef *plan.TableDef, out map[string]struct{}) {
@@ -432,26 +461,23 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 
 	// Check if vector pre-filter pushdown should be enabled by default
 	// This session variable changes the default vector search behavior
-	var enableVectorPrefilterByDefault bool
-	if val, err := builder.compCtx.ResolveVariable("enable_vector_prefilter_by_default", true, false); err == nil && val != nil {
-		if v, ok := val.(int8); ok && v == 1 {
-			enableVectorPrefilterByDefault = true
-		}
-	}
-
-	var enableVectorAutoModeByDefault bool
-	if val, err := builder.compCtx.ResolveVariable("enable_vector_auto_mode_by_default", true, false); err == nil && val != nil {
-		if v, ok := val.(int8); ok && v == 1 {
-			enableVectorAutoModeByDefault = true
-		}
-	}
+	enableVectorPrefilterByDefault := builder.sessionFlag("enable_vector_prefilter_by_default")
+	enableVectorAutoModeByDefault := builder.sessionFlag("enable_vector_auto_mode_by_default")
 
 	// Resolve vector search mode
-	mode, isAutoMode, shouldDisableIndex := builder.resolveVectorSearchMode(
+	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
+	if err != nil {
+		return nil, err
+	}
+	mode, isAutoMode, shouldDisableIndex, err := builder.resolveVectorSearchMode(
 		vecCtx,
 		enableVectorPrefilterByDefault,
 		enableVectorAutoModeByDefault,
+		includeColumns,
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	// An AUTO decision that selects the exact path is terminal for this region.
 	// Persist FORCE so the legacy statement-output retry owner cannot retry the
@@ -461,11 +487,6 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 			builder.forceAdaptiveVectorRegion(vecCtx)
 		}
 		return nil, nil
-	}
-
-	// Log auto mode activation
-	if isAutoMode {
-		logutil.Debugf("Vector search auto mode enabled, initial strategy: %s", mode)
 	}
 
 	metaDef := multiTableIndex.IndexDefs[catalog.SystemSI_IVFFLAT_TblType_Metadata]
@@ -537,22 +558,6 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		nProbe = int64(vecCtx.rankOption.Nprobe)
 	}
 
-	// Dynamically amplify nprobe for auto mode, from the BY RANK nprobe when given,
-	// else from probe_limit.
-	// Only applied if mode is "post" (pushdown disabled) and totalLists is available.
-	if isAutoMode && mode == "post" && totalLists > 0 {
-		oldNProbe := nProbe
-		nProbe = builder.calculateAdaptiveNprobe(
-			nProbe,
-			vecCtx.scanNode.Stats,
-			totalLists,
-		)
-		if nProbe != oldNProbe {
-			logutil.Debugf("Auto mode: adjusted nprobe from %d to %d (selectivity: %.4f)",
-				oldNProbe, nProbe, vecCtx.scanNode.Stats.Selectivity)
-		}
-	}
-
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 	partType := vecCtx.scanNode.TableDef.Cols[partPos].Typ
@@ -577,57 +582,55 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		nProbe:          nProbe,
 		totalLists:      totalLists,
 		pushdownEnabled: (mode == "pre"),
-
-		// Auto mode fields.
-		isAutoMode: isAutoMode,
 	}, nil
 }
 
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
-	return builder.applyIndicesForSortUsingIvfflatWithContext(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, nil)
-}
-
-func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
-	nodeID int32,
-	vecCtx *vectorSortContext,
-	multiTableIndex *MultiTableIndex,
-	colRefCnt map[[2]int32]int,
-	idxColMap map[[2]int32]*plan.Expr,
-	prepared *ivfIndexContext,
-) (int32, error) {
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
 		return nodeID, nil
 	}
 
 	ctx := builder.ctxByNode[nodeID]
 	projNode := vecCtx.projNode
-	sortNode := vecCtx.sortNode
 	scanNode := vecCtx.scanNode
 	childNode := vecCtx.childNode
 	orderExpr := vecCtx.orderExpr
 	limit := vecCtx.limit
 
-	// AUTO regions that already select an exact scan must stop advertising AUTO
-	// to the legacy statement-output retry owner. Replay-unsafe expressions must
-	// likewise execute exactly once; discarded candidate batches cannot roll back
-	// sequence allocations or other volatile evaluation.
-	if vectorRankMode(vecCtx) == "auto" &&
-		(builder.shouldUseForceMode(vecCtx) || !builder.adaptiveVectorReplaySafe(nodeID)) {
-		builder.forceAdaptiveVectorRegion(vecCtx)
-		return nodeID, nil
-	}
-
-	ivfCtx := prepared
-	if ivfCtx == nil {
-		var err error
-		ivfCtx, err = builder.prepareIvfIndexContext(vecCtx, multiTableIndex)
-		if err != nil || ivfCtx == nil {
+	// An auto query runs one search, selected here from its filter and selectivity.
+	autoQuery := builder.ivfAutoRequested(vecCtx)
+	autoDecideExact := false
+	if autoQuery {
+		autoIncludeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
+		if err != nil {
 			return nodeID, err
 		}
+		auto, err := builder.ivfAutoSearchMode(vecCtx, autoIncludeColumns)
+		if err != nil {
+			return nodeID, err
+		}
+		autoDecideExact = auto == "iterative" && builder.ivfAutoCovered(vecCtx, autoIncludeColumns)
+		switch auto {
+		case "force":
+			builder.forceAdaptiveVectorRegion(vecCtx)
+			return nodeID, nil
+		case "iterative":
+			builder.setVectorRankMode(vecCtx, "iterative")
+		}
+		// post, for a query without a filter, keeps the auto mode;
+		// prepareIvfIndexContext resolves it to the post search.
+	}
+
+	ivfCtx, err := builder.prepareIvfIndexContext(vecCtx, multiTableIndex)
+	if err != nil || ivfCtx == nil {
+		return nodeID, err
 	}
 	// A sequence or volatile filter cannot run in both PRE scans: leave the query
 	// to the exact sort.
 	if (ivfCtx.pushdownEnabled || vecCtx.hasMembership) && !builder.vectorPreFilterReplaySafe(vecCtx) {
+		if autoQuery {
+			builder.forceAdaptiveVectorRegion(vecCtx)
+		}
 		return nodeID, nil
 	}
 	// The vector scan truncates its candidate stream before any residual
@@ -650,33 +653,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			remaining, scanNode.BindingTags[0], ivfCtx.partPos,
 			ivfCtx.origFuncName, ivfCtx.vecLitArg,
 		) {
-			if ivfCtx.isAutoMode && prepared == nil {
+			if autoQuery {
 				builder.forceAdaptiveVectorRegion(vecCtx)
 			}
 			return nodeID, nil
-		}
-	}
-	if ivfCtx.isAutoMode && prepared == nil {
-		return builder.buildAdaptiveIvfTop(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx)
-	}
-
-	// Persist the inferred auto mode back to the plan nodes so downstream
-	// adaptive-vector-search checks see the same mode consistently.
-	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
-		if vecCtx.rankOption == nil {
-			vecCtx.rankOption = &plan.RankOption{}
-		}
-		vecCtx.rankOption.Mode = "auto"
-
-		// Sync back to nodes
-		if sortNode.RankOption == nil {
-			sortNode.RankOption = vecCtx.rankOption
-		}
-		if scanNode.RankOption == nil {
-			scanNode.RankOption = vecCtx.rankOption
-		}
-		if projNode != nil && projNode.RankOption == nil {
-			projNode.RankOption = vecCtx.rankOption
 		}
 	}
 
@@ -694,29 +674,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	if err != nil {
 		return 0, err
 	}
-	// An explicit POST query normally keeps its approximate, single-round
-	// behavior. When its predicate is covered by an INCLUDE column, however,
-	// an empty first-round page is ambiguous: the matching row may be in a
-	// later centroid. Build a subtree-local exact fallback for that narrow
-	// case. The prepared context prevents the POST candidate from recursively
-	// rebuilding the fallback while it is being materialized.
-	coveredFilters, _ := splitFiltersByVectorIndexCoverage(
-		newFilterList, scanNode, includeColumns, ivfCtx.partPos)
-	if prepared == nil && len(includeColumns) > 0 && vecCtx.rankOption != nil &&
-		vecCtx.rankOption.Mode == "post" && len(coveredFilters) > 0 &&
-		hasVectorIndexIncludedColumnFilter(coveredFilters, scanNode, includeColumns) &&
-		builder.adaptiveVectorTopSupported(nodeID, vecCtx, true) {
-		return builder.buildAdaptiveIvfTopWithPolicy(
-			nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, ivfCtx, true)
-	}
 	includeAwareColumns := includeColumns
-	// The local POST candidate is annotated as explicit POST to prevent nested
-	// adaptive construction, but it still owns the AUTO resolution semantics.
-	// Preserve AUTO's include-aware index-only eligibility from the prepared
-	// context. A user-written explicit POST keeps its historical behavior; every
-	// other mode evaluates filters on INCLUDE columns in the index search.
-	preserveAutoInclude := prepared != nil && ivfCtx.isAutoMode
-	if vecCtx.rankOption != nil && !preserveAutoInclude {
+	// Explicit POST evaluates filters on INCLUDE columns after the index search; every
+	// other mode evaluates them in it.
+	if vecCtx.rankOption != nil {
 		switch vecCtx.rankOption.Mode {
 		case "", "pre", "iterative", "auto":
 		default:
@@ -750,9 +711,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		return nodeID, err
 	}
 	usePreFilter := ivfCtx.pushdownEnabled
-	if !asyncIndex && !usePreFilter {
+	if !asyncIndex {
 		var removedFilters []*plan.Expr
-		remainingFilters, removedFilters = removeIvfCandidateImpliedNotNullFilter(
+		remainingFilters, removedFilters = splitVectorNotNull(
 			remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 		// colRefCnt was computed before index rewrites. Keep it consistent with
 		// FilterList so the remapper can prune the wide vector column.
@@ -765,8 +726,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			}
 		}
 	}
+	// An async index keeps the vector IS NOT NULL filter on the joined scan, where a
+	// vector set to NULL after the index snapshot is dropped; it decides no plan shape.
+	decisionFilters, _ := splitVectorNotNull(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 	canIndexOnly := !vecCtx.hasMembership && boundaryProj != nil &&
-		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
+		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(decisionFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
 		for _, col := range includeAwareColumns {
@@ -783,23 +747,44 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// Both post mode and membership pre mode can discard vector candidates
 	// after the bounded index search. Give either path the same tapered
 	// candidate budget while preserving the semantic outer LIMIT.
-	postFilterOverFetch := len(remainingFilters) > 0
+	postFilterOverFetch := len(decisionFilters) > 0
 
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
 	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
 	bucketExpandStep := uint64(0)
-	if iterative && !vecCtx.hasMembership && len(remainingFilters) == 0 {
+	if iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
-	algoOptions, err := ivfflatplan.EncodeScanOptions(ivfflatplan.ScanOptions{
+	scanOptions := ivfflatplan.ScanOptions{
 		InitialProbeCount: uint32(ivfCtx.nProbe),
 		BucketExpandStep:  uint32(bucketExpandStep),
 		Iterative:         iterative,
 		ThreadsSearch:     ivfCtx.nThread,
-	})
+	}
+	// pre and iterative searches whose filters all run in the index search select the
+	// entries that pass them once; iterative rounds extend their lists to the row limit.
+	if ivfCtx.pushdownEnabled && !vecCtx.hasMembership && len(decisionFilters) == 0 && len(typedPreFilters) > 0 {
+		scanOptions.Select = true
+		scanOptions.ExtendLists = iterative
+		scanOptions.DecideExact = autoDecideExact
+		if autoDecideExact {
+			if scanOptions.ExactRows, err = builder.resolveInt64Variable("vector_auto_exact_rows", 10000); err != nil {
+				return nodeID, err
+			}
+			if scanOptions.ExactBlocks, err = builder.resolveInt64Variable("vector_auto_exact_blocks", 0); err != nil {
+				return nodeID, err
+			}
+		}
+		if iterative {
+			if scanOptions.CandidateFactor, err = builder.resolveInt64Variable("ivf_candidate_factor", 4); err != nil {
+				return nodeID, err
+			}
+		}
+	}
+	algoOptions, err := ivfflatplan.EncodeScanOptions(scanOptions)
 	if err != nil {
 		return 0, err
 	}
@@ -904,7 +889,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	//   pre-filter:    JOIN(scanNode, SEMI(vectorScan, secondScan))
 	var joinRootID int32
 
-	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
+	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(decisionFilters) > 0)
 	scanNode.FilterList = remainingFilters
 
 	if canIndexOnly {
@@ -939,7 +924,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		if !asyncIndex {
 			// Only predicates implied by synchronous IVF candidates may be removed.
 			preInput.trimProducerFilters = func(filters []*plan.Expr, tag int32) []*plan.Expr {
-				trimmed, _ := removeIvfCandidateImpliedNotNullFilter(filters, tag, ivfCtx.partPos)
+				trimmed, _ := splitVectorNotNull(filters, tag, ivfCtx.partPos)
 				return trimmed
 			}
 		}
@@ -947,9 +932,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		if err != nil || !ok {
 			return nodeID, err
 		}
-		// The join reads only the candidate rows of the base table; the filter scan
-		// copied from it reads the whole table.
-		scanNode.NarrowScan = true
 		joinRootID = preJoinID
 	} else {
 		outerScanNodeID := scanNode.NodeId
@@ -958,7 +940,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			return nodeID, nil
 		}
 		// The join reads only the candidate rows of the base table.
-		scanNode.NarrowScan = true
+		readColumnRanges(scanNode)
 
 		// JOIN( table, ivf )
 		wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
@@ -1069,6 +1051,11 @@ func vectorRankMode(vecCtx *vectorSortContext) string {
 }
 
 func (builder *QueryBuilder) forceAdaptiveVectorRegion(vecCtx *vectorSortContext) {
+	builder.setVectorRankMode(vecCtx, "force")
+}
+
+// setVectorRankMode sets the rank mode of vecCtx and of its project, sort and scan nodes.
+func (builder *QueryBuilder) setVectorRankMode(vecCtx *vectorSortContext, mode string) {
 	if vecCtx == nil {
 		return
 	}
@@ -1076,52 +1063,13 @@ func (builder *QueryBuilder) forceAdaptiveVectorRegion(vecCtx *vectorSortContext
 	if option == nil {
 		option = &plan.RankOption{}
 	}
-	option.Mode = "force"
+	option.Mode = mode
 	vecCtx.rankOption = option
 	for _, node := range []*plan.Node{vecCtx.projNode, vecCtx.sortNode, vecCtx.scanNode} {
 		if node != nil {
 			node.RankOption = DeepCopyRankOption(option)
 		}
 	}
-}
-
-func (builder *QueryBuilder) buildAdaptiveIvfTop(
-	nodeID int32,
-	vecCtx *vectorSortContext,
-	multiTableIndex *MultiTableIndex,
-	colRefCnt map[[2]int32]int,
-	idxColMap map[[2]int32]*plan.Expr,
-	autoCtx *ivfIndexContext,
-) (int32, error) {
-	return builder.buildAdaptiveIvfTopWithPolicy(
-		nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, autoCtx, false)
-}
-
-// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. Both AUTO
-// index branches keep the resolved probe budget after rewriting their rank modes.
-func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
-	nodeID int32,
-	vecCtx *vectorSortContext,
-	multiTableIndex *MultiTableIndex,
-	colRefCnt map[[2]int32]int,
-	idxColMap map[[2]int32]*plan.Expr,
-	autoCtx *ivfIndexContext,
-	fallbackOnEmpty bool,
-) (int32, error) {
-	return builder.buildAdaptiveVectorTop(nodeID, vecCtx, idxColMap, adaptiveVectorBranches{
-		post: func(root int32, postCtx *vectorSortContext, postMap map[[2]int32]*plan.Expr) (int32, error) {
-			return builder.applyIndicesForSortUsingIvfflatWithContext(
-				root, postCtx, multiTableIndex, colRefCnt, postMap, autoCtx)
-		},
-		pre: func(root int32, preCtx *vectorSortContext, preMap map[[2]int32]*plan.Expr) (int32, error) {
-			prepared, err := builder.prepareIvfIndexContext(preCtx, multiTableIndex)
-			if err != nil || prepared == nil {
-				return root, err
-			}
-			prepared.nProbe = autoCtx.nProbe
-			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
-		},
-	}, fallbackOnEmpty)
 }
 
 func rebindIvfPreFilters(filters []*plan.Expr, scanNode *plan.Node, includeColumns []string) []*plan.Expr {

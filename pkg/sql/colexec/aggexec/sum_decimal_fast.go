@@ -218,12 +218,63 @@ func (exec *sumDecimal64FastExec) BatchFill(offset int, groups []uint64, vectors
 	if vectors[0].IsConst() && vectors[0].IsConstNull() {
 		return nil
 	}
+	if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], nil); done {
+		return err
+	}
 	// Keep the original general-path frame unchanged. Small admitted states
 	// can use their dense group IDs as direct local accumulator indices.
 	if len(exec.state) == 1 && exec.state[0].length > 0 && exec.state[0].length <= 256 {
 		return exec.batchFillDenseGroups(offset, groups, vectors)
 	}
 	return exec.batchFill(offset, groups, vectors)
+}
+
+// BatchFillCounted is BatchFill taking the rows of each group from counts
+// on its narrow path.
+func (exec *sumDecimal64FastExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
+	if !exec.IsDistinct() && !vectors[0].IsConstNull() {
+		if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], counts); done {
+			return err
+		}
+	}
+	return exec.BatchFill(offset, groups, vectors)
+}
+
+// batchFillNarrow sums the call in int64 (narrowDense) and adds each group's
+// total to its Decimal128 state once. It returns false, before changing any
+// state, when the call does not qualify or a sum overflows int64; the caller
+// then takes its general path, which adds the same totals.
+func (exec *sumDecimal64FastExec) batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	return exec.batchFillNarrowCounted(offset, groups, vec, nil)
+}
+
+// batchFillNarrowCounted is batchFillNarrow taking each group's row count
+// from counts when it is not nil.
+func (exec *sumDecimal64FastExec) batchFillNarrowCounted(offset int, groups []uint64, vec *vector.Vector, counts *[RowCountSlots]int64) (bool, error) {
+	if !narrowDenseApplies(exec.state, vec.HasNull()) {
+		return false, nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
+	var d narrowDense
+	if !d.fillDecimal64(groups, vals, offset, -min(1, len(vals)-1), counts) {
+		return false, nil
+	}
+	return true, exec.foldNarrow(&d)
+}
+
+// foldNarrow adds each group's total in d to its state.
+func (exec *sumDecimal64FastExec) foldNarrow(d *narrowDense) error {
+	sums := chunkArr[types.Decimal128](exec.state[0].vecs[0])
+	cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
+	for g := 1; g <= int(exec.state[0].length); g++ {
+		lo, hi, count := d.total(g)
+		if count == 0 {
+			continue
+		}
+		sums[g-1] = sums[g-1].Add128Unchecked(types.Decimal128{B0_63: lo, B64_127: hi})
+		cnts[g-1] += count
+	}
+	return nil
 }
 
 func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
@@ -689,8 +740,49 @@ func (exec *sumDecimal128FastExec) BatchFill(offset int, groups []uint64, vector
 	if exec.IsDistinct() {
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
-
+	if done, err := exec.batchFillNarrow(offset, groups, vectors[0]); done {
+		return err
+	}
 	return exec.batchFill(offset, groups, vectors)
+}
+
+// batchFillNarrow is sumDecimal64FastExec.batchFillNarrow for Decimal128
+// arguments whose values fit int64. It adds each group's total with the
+// overflow check batchFill applies to its local sums.
+func (exec *sumDecimal128FastExec) batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	if vec.IsConstNull() || !narrowDenseApplies(exec.state, vec.HasNull()) {
+		return false, nil
+	}
+	vals := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
+	var d narrowDense
+	if !d.addDecimal128(groups, vals, offset, -min(1, len(vals)-1)) {
+		return false, nil
+	}
+	return true, exec.foldNarrow(&d)
+}
+
+// foldNarrow adds each group's total in d to its state, with the overflow
+// check batchFill applies to its local sums.
+func (exec *sumDecimal128FastExec) foldNarrow(d *narrowDense) error {
+	sums := chunkArr[types.Decimal128](exec.state[0].vecs[0])
+	cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
+	for g := 1; g <= int(exec.state[0].length); g++ {
+		lo, hi, count := d.total(g)
+		if count == 0 {
+			continue
+		}
+		total := types.Decimal128{B0_63: lo, B64_127: hi}
+		if exec.overflowCheck {
+			var err error
+			if sums[g-1], err = sums[g-1].Add128(total); err != nil {
+				return err
+			}
+		} else {
+			sums[g-1] = sums[g-1].Add128Unchecked(total)
+		}
+		cnts[g-1] += count
+	}
+	return nil
 }
 
 func (exec *sumDecimal128FastExec) batchFill(offset int, groups []uint64, vectors []*vector.Vector) error {

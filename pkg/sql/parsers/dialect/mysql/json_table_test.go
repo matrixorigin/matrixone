@@ -176,6 +176,63 @@ func TestJSONTableFormatRoundTripSQLModes(t *testing.T) {
 	}
 }
 
+func TestJSONTableFormatQuotedColumnNames(t *testing.T) {
+	const sql = "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS(`a-b` INT PATH '$', " +
+		"`row``num` FOR ORDINALITY, NESTED PATH '$' COLUMNS(`select` INT EXISTS PATH '$'))) jt"
+	stmt, err := ParseOneWithSQLMode(t.Context(), sql, 1, "")
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	for _, opts := range [][]tree.FmtCtxOption{
+		{tree.WithViewDefinition()},
+		{tree.WithQuoteIdentifier(), tree.WithModeIndependentStringLiterals()},
+	} {
+		formatted := tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+		reparsed, err := ParseOneWithSQLMode(t.Context(), formatted, 1, "")
+		require.NoError(t, err, "reparse %q", formatted)
+		columns := jsonTableSpec(t, reparsed).Columns
+		require.Equal(t, "a-b", columns[0].Name)
+		require.Equal(t, "row`num", columns[1].Name)
+		require.Equal(t, "select", columns[2].Children[0].Name)
+		reparsed.Free()
+	}
+}
+
+func TestJSONTableViewDefinitionAcrossSQLModes(t *testing.T) {
+	const noBackslashEscapes = "NO_BACKSLASH_ESCAPES,ANSI_QUOTES"
+	const sql = `SELECT * FROM JSON_TABLE('{"a\\b":{"a\\b":[1]}}', '$."a\\b"'
+		COLUMNS(NESTED PATH '$."a\\b"[*]' COLUMNS(
+			v VARCHAR(20) PATH '$."a\\b"' DEFAULT '"a\\b"' ON EMPTY DEFAULT '"c\\d"' ON ERROR))) jt`
+
+	for _, tc := range []struct{ createMode, replayMode, sql string }{
+		{"", noBackslashEscapes, strings.ReplaceAll(sql, `\`, `\\`)},
+		{noBackslashEscapes, "", sql},
+	} {
+		t.Run("create="+tc.createMode+"/replay="+tc.replayMode, func(t *testing.T) {
+			stmt, err := ParseOneWithSQLMode(t.Context(), tc.sql, 1, tc.createMode)
+			require.NoError(t, err)
+			defer stmt.Free()
+			opts := []tree.FmtCtxOption{tree.WithViewDefinition()}
+			if tc.createMode == noBackslashEscapes {
+				opts = append(opts, tree.WithNoBackslashEscape())
+			}
+			formatted := tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
+			replayed, err := ParseOneWithSQLMode(t.Context(), formatted, 1, tc.replayMode)
+			require.NoError(t, err, "reparse %q", formatted)
+			defer replayed.Free()
+
+			spec := jsonTableSpec(t, replayed)
+			require.Equal(t, `$."a\\b"`, spec.Path)
+			nested := spec.Columns[0]
+			require.Equal(t, `$."a\\b"[*]`, nested.Path)
+			column := nested.Children[0]
+			require.Equal(t, `$."a\\b"`, column.Path)
+			require.Equal(t, `"a\\b"`, column.OnEmpty.Default)
+			require.Equal(t, `"c\\d"`, column.OnError.Default)
+		})
+	}
+}
+
 func TestJSONTableRejectsDuplicatePolicies(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(n INT PATH '$' NULL ON EMPTY ERROR ON EMPTY)) jt`,

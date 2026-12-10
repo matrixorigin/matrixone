@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -186,18 +187,60 @@ func TestMP(t *testing.T) {
 }
 
 func TestMPoolFailedAllocationDoesNotAdvanceResourcePeak(t *testing.T) {
-	mp, err := NewMPool("failed-allocation-peak", 1<<20, NoFixed)
+	const poolCap = 1 << 20
+	mp, err := NewMPool("failed-allocation-peak", poolCap, NoFixed)
 	require.NoError(t, err)
 	defer DeleteMPool(mp)
 
-	_, err = mp.Alloc(2<<20, true)
-	require.Error(t, err)
+	checkStats := checkUnchangedOffHeapStats(t, mp)
+	rejected, err := mp.Alloc(poolCap+1, true)
+	defer mp.Free(rejected)
+	require.True(t, IsMPoolCapacityFailure(err), "%v", err)
 	summary, flags := mp.ResourceSnapshot()
 	require.Zero(t, flags)
 	require.Zero(t, summary.AllocatedBytes)
 	require.Zero(t, summary.FreedBytes)
 	require.Zero(t, summary.PeakLiveBytes)
 	require.Zero(t, summary.LiveBytesAtSeal)
+	checkStats()
+
+	buf, err := mp.Alloc(poolCap, true)
+	require.NoError(t, err)
+	defer func() { mp.Free(buf) }()
+	require.Equal(t, int64(poolCap), mp.Stats().HighWaterMark.Load())
+
+	checkStats = checkUnchangedOffHeapStats(t, mp)
+	extra, err := mp.Alloc(1, true)
+	defer mp.Free(extra)
+	require.True(t, IsMPoolCapacityFailure(err), "%v", err)
+	checkStats()
+
+	mp.Free(buf)
+	buf, err = mp.Alloc(poolCap, true)
+	require.NoError(t, err)
+}
+
+// checkUnchangedOffHeapStats compares plain values after all participating
+// operations finish. These tests do not run alongside other global writers.
+func checkUnchangedOffHeapStats(t *testing.T, mp *MPool) func() {
+	t.Helper()
+	snapshot := func(stats *MPoolStats) [7]int64 {
+		return [...]int64{
+			stats.NumAlloc.Load(),
+			stats.NumAllocBytes.Load(),
+			stats.NumFree.Load(),
+			stats.NumFreeBytes.Load(),
+			stats.NumCurrBytes.Load(),
+			stats.HighWaterMark.Load(),
+			stats.NumCrossPoolFree.Load(),
+		}
+	}
+	poolBefore, globalBefore := snapshot(mp.Stats()), snapshot(GlobalStats())
+	return func() {
+		t.Helper()
+		assert.Equal(t, poolBefore, snapshot(mp.Stats()), "pool off-heap statistics")
+		assert.Equal(t, globalBefore, snapshot(GlobalStats()), "global off-heap statistics")
+	}
 }
 
 func TestMPoolResourcePeakEpochKeepsRetainedBaseline(t *testing.T) {
@@ -504,18 +547,24 @@ func TestReallocZeroHonorsPoolCapBeforeMutation(t *testing.T) {
 		require.NoError(t, err)
 		defer DeleteMPool(mp)
 
-		old, err := mp.Alloc(oldSize, true)
+		buf, err := mp.Alloc(oldSize, true)
 		require.NoError(t, err)
-		for i := range old {
-			old[i] = 0x5a
+		defer func() { mp.Free(buf) }()
+		for i := range buf {
+			buf[i] = 0x5a
 		}
 
-		resized, err := mp.ReallocZero(old, poolCap-oldSize, true)
+		resized, err := mp.ReallocZero(buf, poolCap-oldSize, true)
 		require.NoError(t, err)
+		buf = resized
 		require.Equal(t, int64(poolCap-oldSize), mp.CurrNB())
+		require.Equal(t, int64(poolCap), mp.Stats().HighWaterMark.Load())
+		summary, _ := mp.ResourceSnapshot()
+		require.Equal(t, uint64(poolCap-oldSize), summary.PeakLiveBytes)
 		require.Equal(t, byte(0x5a), resized[oldSize-1])
 		require.Zero(t, resized[oldSize])
-		mp.Free(resized)
+		mp.Free(buf)
+		buf = nil
 		require.Zero(t, mp.CurrNB())
 	})
 
@@ -526,15 +575,20 @@ func TestReallocZeroHonorsPoolCapBeforeMutation(t *testing.T) {
 
 		old, err := mp.Alloc(oldSize, true)
 		require.NoError(t, err)
+		defer func() { mp.Free(old) }()
 		old[0] = 0x5a
-		before := mp.CurrNB()
+		checkStats := checkUnchangedOffHeapStats(t, mp)
 
 		resized, err := mp.ReallocZero(old, poolCap-oldSize+1, true)
-		require.Error(t, err)
+		if err == nil {
+			old = resized
+		}
+		require.True(t, IsMPoolCapacityFailure(err), "%v", err)
 		require.Nil(t, resized)
-		require.Equal(t, before, mp.CurrNB())
 		require.Equal(t, byte(0x5a), old[0])
+		checkStats()
 		mp.Free(old)
+		old = nil
 		require.Zero(t, mp.CurrNB())
 	})
 }
@@ -607,17 +661,28 @@ func TestCrossPoolFreeOnHeap(t *testing.T) {
 func TestMPoolTeardownTracksPhysicalLifetime(t *testing.T) {
 	t.Run("normal-pool-late-free", func(t *testing.T) {
 		owner := MustNew("teardown-normal-owner")
+		defer func() { DeleteMPool(owner) }()
 		other := MustNew("teardown-normal-other")
 		defer DeleteMPool(other)
 
 		globalBefore := GlobalStats().NumCurrBytes.Load()
+		oldGlobalCap := globalCap.Swap(globalBefore + 64)
+		t.Cleanup(func() { globalCap.Store(oldGlobalCap) })
 		buffer, err := owner.Alloc(64, true)
 		require.NoError(t, err)
+		defer func() { other.Free(buffer) }()
 		DeleteMPool(owner)
+		owner = nil
 		require.Equal(t, globalBefore+64, GlobalStats().NumCurrBytes.Load())
 
+		extra, err := other.Alloc(1, true)
+		defer other.Free(extra)
+		require.True(t, IsMPoolCapacityFailure(err), "%v", err)
 		other.Free(buffer)
+		buffer = nil
 		require.Equal(t, globalBefore, GlobalStats().NumCurrBytes.Load())
+		buffer, err = other.Alloc(64, true)
+		require.NoError(t, err)
 	})
 
 	t.Run("normal-pool-late-onheap-free", func(t *testing.T) {
@@ -637,12 +702,21 @@ func TestMPoolTeardownTracksPhysicalLifetime(t *testing.T) {
 
 	t.Run("no-lock-pool-owns-teardown", func(t *testing.T) {
 		mp := MustNewNoLock("teardown-no-lock-owner")
+		defer func() { DeleteMPool(mp) }()
 		globalBefore := GlobalStats().NumCurrBytes.Load()
+		oldGlobalCap := globalCap.Swap(globalBefore + 64)
+		t.Cleanup(func() { globalCap.Store(oldGlobalCap) })
 		_, err := mp.Alloc(64, true)
 		require.NoError(t, err)
 
 		DeleteMPool(mp)
+		mp = nil
 		require.Equal(t, globalBefore, GlobalStats().NumCurrBytes.Load())
+		next := MustNewNoLock("teardown-no-lock-reuse")
+		defer DeleteMPool(next)
+		buffer, err := next.Alloc(64, true)
+		require.NoError(t, err)
+		defer next.Free(buffer)
 	})
 
 	t.Run("no-lock-pool-owns-onheap-teardown", func(t *testing.T) {

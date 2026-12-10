@@ -123,6 +123,7 @@ func StringConversionKindForType(typ T) (StringConversionKind, bool) {
 		T_json, T_date, T_time, T_datetime, T_timestamp,
 		T_binary, T_varbinary, T_blob, T_enum,
 		T_geometry, T_geometry32, T_uuid,
+		T_rune1, T_rune2, T_rune3, T_rune4,
 		T_array_float32, T_array_float64, T_array_bf16,
 		T_array_float16, T_array_int8, T_array_uint8, T_array_float8, T_array_float4:
 		return StringConversionString, true

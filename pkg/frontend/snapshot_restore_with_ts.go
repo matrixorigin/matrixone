@@ -184,7 +184,7 @@ func getTableInfosFromTS(ctx context.Context,
 			if isSequence(tblInfo) {
 				return getCreateSequenceSQL(
 					newCtx,
-					ts,
+					timestamp.Timestamp{PhysicalTime: ts},
 					tblInfo.dbName,
 					tblInfo.tblName,
 					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
@@ -210,7 +210,7 @@ func showFullTablesFromTS(ctx context.Context,
 	to uint32) ([]*tableInfo, error) {
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to show full table `%s.%s`", from, ts, dbName, tblName))
 	newCtx := defines.AttachAccountId(ctx, from)
-	sql := buildTableInfoListSQL(dbName, tblName, ts, from)
+	sql := buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: ts}, from)
 
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] show full table `%s.%s` sql: %s", from, ts, dbName, tblName, sql))
 	// cols: table name, table type, relkind, view definition
@@ -615,7 +615,7 @@ func getCreateDatabaseSqlFromTS(ctx context.Context,
 	if err != nil {
 		return logicalRestoreDatabaseDefinition{}, err
 	}
-	definition.defaults, err = readDatabaseDefaultsForRestore(newCtx, bh, dbName, from, ts)
+	definition.defaults, err = readDatabaseDefaultsForRestore(newCtx, bh, dbName, from, timestamp.Timestamp{PhysicalTime: ts})
 	return definition, err
 }
 
@@ -665,7 +665,7 @@ func recreateTableFromTS(
 			tblInfo.tblName,
 			tblInfo.dbName,
 			tblInfo.tblName,
-			snapshotTs,
+			timestamp.Timestamp{PhysicalTime: snapshotTs},
 			restoreAccount,
 			toAccountId,
 		)

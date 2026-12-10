@@ -19,6 +19,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,6 +51,9 @@ const (
 // retains the target type for field preprocessing; only its physical column
 // references are text.
 func loadTimeInputType(format string, typ plan.Type) plan.Type {
+	if types.T(typ.Id).IsRune() {
+		return runeLoadInputType(typ)
+	}
 	if typ.Id == int32(types.T_time) && format != tree.PARQUET && format != tree.ARROW {
 		return makeGeneratedPlan2Type(types.T_varchar, 0, 0, false)
 	}
@@ -57,6 +61,31 @@ func loadTimeInputType(format string, typ plan.Type) plan.Type {
 		return makeGeneratedPlan2Type(types.T_varchar, 0, 0, false)
 	}
 	return typ
+}
+
+// runeLoadInputType is the type LOAD reads a RuneX column as: the CHAR(N) /
+// VARCHAR(N) it stands for (docs/design/20261204-rune-types.md), so every text
+// rule of the scan (whitespace, strict width, truncation) applies to it as it
+// does to that column type, and the assignment projection packs the text.
+func runeLoadInputType(typ plan.Type) plan.Type {
+	str := makeTypeByPlan2Type(typ).RuneStringType()
+	typ.Id, typ.Width, typ.Scale = int32(str.Oid), str.Width, str.Scale
+	return typ
+}
+
+// loadScanTableDef is def as the LOAD scan sees it: with RuneX columns read
+// as text (runeLoadInputType). It returns def itself when it has none.
+func loadScanTableDef(def *TableDef) *TableDef {
+	if !slices.ContainsFunc(def.Cols, func(col *ColDef) bool { return types.T(col.Typ.Id).IsRune() }) {
+		return def
+	}
+	def = DeepCopyTableDef(def, true)
+	for _, col := range def.Cols {
+		if types.T(col.Typ.Id).IsRune() {
+			col.Typ = runeLoadInputType(col.Typ)
+		}
+	}
+	return def
 }
 
 func getNormalExternalProject(stmt *tree.Load, ctx CompilerContext, tableDef *TableDef, tblName string) ([]*Expr, map[string]int32, map[string]int32, *TableDef, error) {
@@ -146,6 +175,7 @@ func IgnoredLines(param *tree.ExternParam, ctx CompilerContext) (offset int64, e
 	if err != nil {
 		return 0, err
 	}
+	defer CloseETLWithType(param, param.Filepath, fs)
 	var r io.ReadCloser
 	vec := fileservice.IOVector{
 		FilePath: readPath,
@@ -475,6 +505,7 @@ func readExternalFirstLineSize(param *tree.ExternParam, inputSize int64, offset 
 	if err != nil {
 		return 0
 	}
+	defer CloseETLWithType(param, param.Filepath, fs)
 	var r io.ReadCloser
 	vec := fileservice.IOVector{
 		FilePath: readPath,
@@ -653,6 +684,7 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 		tableDef, &tbColToDataCol, &externalProject,
 	)
 
+	tableDef = loadScanTableDef(tableDef)
 	if err := checkNullMap(stmt, tableDef.Cols, ctx); err != nil {
 		return nil, err
 	}
@@ -719,14 +751,11 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 	if stmt.Param.Parallel && noCompress && stmt.Param.Format != tree.PARQUET && stmt.Param.Format != tree.ARROW {
 		projectNode.ProjectList = makeCastExpr(stmt, fileName, originTableDef, projectNode, colToIndex)
 	}
-	// Enforce payload, TIME, MEDIUMINT and attributed DECIMAL assignment
+	// Enforce payload, TIME, MEDIUMINT, attributed DECIMAL and RuneX assignment
 	// limits before defaults read assigned values, including parallel CSV
 	// staging and the FK fallback.
 	for i, col := range originTableDef.Cols {
-		if _, supplied := colToIndex[col.Name]; !supplied ||
-			(col.Typ.Id != int32(types.T_blob) && col.Typ.Id != int32(types.T_text) &&
-				col.Typ.Id != int32(types.T_time) && !isMediumIntPlanType(col.Typ) &&
-				!isAttributedDecimalPlanType(col.Typ)) {
+		if _, supplied := colToIndex[col.Name]; !supplied || !loadNeedsAssignmentCast(col.Typ) {
 			continue
 		}
 		projectNode.ProjectList[i], err = builder.forceAssignmentCastExpr(projectNode.ProjectList[i], col.Typ, loadAssignmentIgnore(stmt), col.Name)

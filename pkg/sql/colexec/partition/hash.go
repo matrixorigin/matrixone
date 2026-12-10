@@ -100,7 +100,7 @@ func (partition *Partition) prepareHash(proc *process.Process) (err error) {
 	}
 	return ctr.hash.BuildHashTable(
 		proc.Ctx, proc.Mp(), false, ctr.isStrHash, ctr.keyNullable,
-		1024, nil, nil,
+		1024, false, nil, nil,
 	)
 }
 

@@ -66,10 +66,47 @@ func (m *IntHashMap) NewTransactionalIterator() TransactionalIterator {
 // SetRejectNaN makes FLOAT NaN keys non-matching, as required by SQL join
 // equality. It must be selected before inserting the first row.
 func (m *IntHashMap) SetRejectNaN() error {
-	if m == nil || m.rows != 0 {
+	if m == nil || m.rows != 0 || m.direct != nil {
 		return mpool.ErrAllocationAccountInvalid
 	}
 	m.rejectNaN = true
+	return nil
+}
+
+// EnableDirectIndex makes the map index keys directly, without hashing (see
+// hashtable.Int64DirectMap), until they grow too sparse for that and move to
+// the hash table. Both forms give the same values and FillGroupHashes. It must
+// be selected before inserting the first row, and only without NULL keys: a
+// NULL marker shifts every encoded value by a byte, 256 slots apart.
+func (m *IntHashMap) EnableDirectIndex() error {
+	if m == nil || m.hashMap == nil || m.rows != 0 || m.hasNull ||
+		m.rejectNaN || m.direct != nil {
+		return mpool.ErrAllocationAccountInvalid
+	}
+	direct, err := hashtable.NewInt64DirectMap(m.hashMap)
+	if err != nil {
+		return err
+	}
+	m.direct = direct
+	return nil
+}
+
+// DirectIndexed reports whether the keys are still in the direct index.
+func (m *IntHashMap) DirectIndexed() bool {
+	return m != nil && m.direct != nil
+}
+
+// leaveDirectIndex moves the keys to the hash table, with room for additional
+// more. On error the map is unchanged.
+func (m *IntHashMap) leaveDirectIndex(additional uint64) error {
+	if m.direct == nil {
+		return nil
+	}
+	if err := m.direct.TransferTo(m.hashMap, additional); err != nil {
+		return err
+	}
+	m.direct.Free()
+	m.direct = nil
 	return nil
 }
 
@@ -78,10 +115,19 @@ func (m *IntHashMap) HasNull() bool {
 }
 
 func (m *IntHashMap) Free() {
+	if m.direct != nil {
+		m.direct.Free()
+		m.direct = nil
+	}
 	m.hashMap.Free()
 }
 
+// PreAlloc admits hash growth. The direct index allocates its pages when a
+// plan commits, because the pages depend on the keys.
 func (m *IntHashMap) PreAlloc(n uint64) error {
+	if m.direct != nil {
+		return nil
+	}
 	return m.hashMap.ResizeWithPlan(m.hashMap.PlanResize(n))
 }
 
@@ -106,10 +152,16 @@ func (m *IntHashMap) Size() int64 {
 	if m.hashMap == nil {
 		return 0
 	}
+	if m.direct != nil {
+		return m.hashMap.Size() + m.direct.Size()
+	}
 	return m.hashMap.Size()
 }
 
 func (m *IntHashMap) Cardinality() uint64 {
+	if m.direct != nil {
+		return m.direct.Cardinality()
+	}
 	return m.hashMap.Cardinality()
 }
 
@@ -600,6 +652,10 @@ func (m *IntHashMap) UnmarshalBinary(data []byte, mp *mpool.MPool) error {
 
 func (m *IntHashMap) WriteTo(w io.Writer) (int64, error) {
 	var n int64
+	// The payload format is the hash table's.
+	if err := m.leaveDirectIndex(0); err != nil {
+		return 0, err
+	}
 
 	// Historical payloads used 0/1 for hasNull. Bit one extends that byte with
 	// the join-only NaN admission contract while keeping old payloads readable.
@@ -658,6 +714,10 @@ func (m *IntHashMap) UnmarshalFrom(r io.Reader, mp *mpool.MPool) (int64, error) 
 	m.rows = types.DecodeUint64(rowsData)
 
 	// Deserialize the underlying Int64HashMap
+	if m.direct != nil {
+		m.direct.Free()
+		m.direct = nil
+	}
 	m.hashMap = &hashtable.Int64HashMap{}
 	subn, err := m.hashMap.UnmarshalFrom(r, mp)
 	if err != nil {
@@ -669,5 +729,8 @@ func (m *IntHashMap) UnmarshalFrom(r io.Reader, mp *mpool.MPool) (int64, error) 
 }
 
 func (m *IntHashMap) FillGroupHashes(dst []uint64) []uint64 {
+	if m.direct != nil {
+		return m.direct.FillGroupHashes(dst)
+	}
 	return m.hashMap.FillGroupHashes(dst)
 }

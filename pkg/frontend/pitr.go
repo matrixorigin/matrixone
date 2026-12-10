@@ -1705,7 +1705,7 @@ func reCreateTableWithPitr(
 			tblInfo.tblName,
 			tblInfo.dbName,
 			tblInfo.tblName,
-			ts,
+			timestamp.Timestamp{PhysicalTime: ts},
 			accountID,
 			accountID,
 		)
@@ -1778,7 +1778,7 @@ func getTableInfoWithPitr(
 			if isSequence(tblInfo) {
 				return getCreateSequenceSQL(
 					ctx,
-					ts,
+					timestamp.Timestamp{PhysicalTime: ts},
 					tblInfo.dbName,
 					tblInfo.tblName,
 					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
@@ -1806,7 +1806,7 @@ func showFullTablesWitsTs(
 	if err != nil {
 		return nil, err
 	}
-	sql := buildTableInfoListSQL(dbName, tblName, ts, accountId)
+	sql := buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: ts}, accountId)
 	getLogger(sid).Info(fmt.Sprintf("[%s] show full table `%s.%s` sql: %s ", pitrName, dbName, tblName, sql))
 	// cols: table name, table type, relkind, view definition
 	colsList, err := getStringColsList(ctx, bh, sql, 0, 1, 2, 3)
@@ -2665,7 +2665,7 @@ func getCreateDatabaseSqlInPitr(ctx context.Context,
 	if err != nil {
 		return logicalRestoreDatabaseDefinition{}, err
 	}
-	definition.defaults, err = readDatabaseDefaultsForRestore(ctx, bh, dbName, accountId, ts)
+	definition.defaults, err = readDatabaseDefaultsForRestore(ctx, bh, dbName, accountId, timestamp.Timestamp{PhysicalTime: ts})
 	return definition, err
 }
 

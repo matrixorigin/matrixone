@@ -1,0 +1,159 @@
+drop database if exists clone_source_txn;
+drop database if exists clone_source_txn_copy;
+drop database if exists clone_source_txn_branch;
+drop database if exists clone_source_txn_new;
+drop database if exists clone_source_txn_new_copy;
+drop database if exists clone_source_txn_new_branch;
+create database clone_source_txn;
+use clone_source_txn;
+set session transaction_isolation='READ-COMMITTED';
+create table src(id int primary key, v int, key idx_v(v));
+insert into src values (1,100),(2,200),(3,300);
+begin;
+update src set v=111 where id=1;
+delete from src where id=2;
+insert into src values (4,400);
+create table table_copy clone src;
+data branch create table table_branch from src;
+create database clone_source_txn_copy clone clone_source_txn;
+data branch create database clone_source_txn_branch from clone_source_txn;
+select id,v from src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from table_copy order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from table_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from clone_source_txn_copy.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from clone_source_txn_branch.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from table_copy force index(idx_v) where v between 0 and 500 order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+update table_copy set v=333 where id=3;
+select id,v from src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from table_copy order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  333  𝄀
+4  ¦  400
+commit;
+select id,v from src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from table_copy order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  333  𝄀
+4  ¦  400
+select id,v from table_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from clone_source_txn_copy.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select id,v from clone_source_txn_branch.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+drop database clone_source_txn_copy;
+drop database clone_source_txn_branch;
+set autocommit=0;
+update src set v=444 where id=4;
+create table autocommit_copy clone src;
+data branch create table autocommit_branch from src;
+select id,v from autocommit_copy order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  444
+select id,v from autocommit_branch order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  444
+create database clone_source_txn_copy clone clone_source_txn;
+data branch create database clone_source_txn_branch from clone_source_txn;
+select id,v from clone_source_txn_copy.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  444
+select id,v from clone_source_txn_branch.src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  444
+rollback;
+set autocommit=1;
+select id,v from src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select relname from mo_catalog.mo_tables where reldatabase='clone_source_txn' and relname in ('autocommit_copy','autocommit_branch') order by relname;
+➤ relname[12,5000,0]
+select datname from mo_catalog.mo_database where datname in ('clone_source_txn_copy','clone_source_txn_branch') order by datname;
+➤ datname[12,5000,0]
+begin;
+create database clone_source_txn_new;
+create table clone_source_txn_new.t(id int primary key, v int);
+insert into clone_source_txn_new.t values (7,70);
+create database clone_source_txn_new_copy clone clone_source_txn_new;
+data branch create database clone_source_txn_new_branch from clone_source_txn_new;
+select id,v from clone_source_txn_new_copy.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  70
+select id,v from clone_source_txn_new_branch.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  70
+rollback;
+select datname from mo_catalog.mo_database where datname in ('clone_source_txn_new','clone_source_txn_new_copy','clone_source_txn_new_branch') order by datname;
+➤ datname[12,5000,0]
+set @flush_result = (select mo_ctl('dn','flush','clone_source_txn.src'));
+begin;
+update src set v=555 where id=1;
+create table rollback_copy clone src;
+select id,v from rollback_copy order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  555  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+rollback;
+select id,v from src order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  111  𝄀
+3  ¦  300  𝄀
+4  ¦  400
+select relname from mo_catalog.mo_tables where reldatabase='clone_source_txn' and relname='rollback_copy';
+➤ relname[12,5000,0]
+set session transaction_isolation=default;
+drop database clone_source_txn;

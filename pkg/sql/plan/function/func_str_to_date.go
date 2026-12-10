@@ -74,6 +74,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Date](result)
 
 	time := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -85,7 +86,7 @@ func builtInStrToDate(parameters []*vector.Vector, result vector.FunctionResultW
 			time.ResetTime()
 
 			input := functionUtil.QuickBytesToStr(v1)
-			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2))
+			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2), parseCtx)
 			if success && types.ValidDate(int32(time.year), time.month, time.day) {
 				value := types.DateFromCalendar(int32(time.year), time.month, time.day)
 				if truncated {
@@ -115,6 +116,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 	rs := vector.MustFunctionResult[types.Datetime](result)
 
 	time := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -126,7 +128,7 @@ func builtInStrToDatetime(parameters []*vector.Vector, result vector.FunctionRes
 			time.ResetTime()
 
 			input := functionUtil.QuickBytesToStr(v1)
-			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2))
+			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2), parseCtx)
 			if success {
 				if types.ValidDatetime(int32(time.year), time.month, time.day) && types.ValidTimeInDay(time.hour, time.minute, time.second) {
 					value := types.DatetimeFromClock(int32(time.year), time.month, time.day, time.hour, time.minute, time.second, time.microsecond)
@@ -158,6 +160,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	time := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v1, null1 := p1.GetStrValue(i)
 		v2, null2 := p2.GetStrValue(i)
@@ -169,7 +172,7 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 			time.ResetTime()
 
 			input := functionUtil.QuickBytesToStr(v1)
-			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2))
+			success, truncated := coreStrToDate(proc.Ctx, time, input, functionUtil.QuickBytesToStr(v2), parseCtx)
 			if success {
 				hours := uint64(time.day)*24 + uint64(time.hour)
 				if types.ValidTime(hours, uint64(time.minute), uint64(time.second)) {
@@ -197,8 +200,9 @@ func builtInStrToTime(parameters []*vector.Vector, result vector.FunctionResultW
 	return nil
 }
 
-func coreStrToDate(cctx context.Context, t *GeneralTime, date string, format string) (bool, bool) {
-	ctx := make(map[string]int)
+func coreStrToDate(cctx context.Context, t *GeneralTime, date string, format string, ctx map[string]int) (bool, bool) {
+	// A failed parse can leave partially matched directives in the row context.
+	clear(ctx)
 	success, truncated := strToDate2(cctx, t, date, format, ctx)
 	if !success {
 		return false, false

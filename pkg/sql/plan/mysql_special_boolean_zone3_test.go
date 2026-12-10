@@ -21,44 +21,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// D10 complete-domain zones for boolean truth (review repair, finding 2):
-// storage-carried references stay exact for every declaration (zone 1),
-// cross-block reconstruction over an injective declaration stays exact
-// (zone 2), and every ambiguous declaration - an ENUM with an empty label or
-// duplicated label, a SET with an empty member - fails closed with the typed
-// error instead of silently re-parsing a display label that displays exactly
-// like the zero sentinel (the probe-2 counterexample: the valid ordinal-1
-// '' row would otherwise evaluate FALSE).
-
-// TestCrossBlockTruthRecoveryFailsClosedOnAmbiguousDeclarations covers every
-// boolean consumer read across a grouped or re-materialized query boundary:
-// the ambiguous declaration cannot decide truth from display text, so the
-// derived/DISTINCT boundary rejects with the typed error.
-func TestCrossBlockTruthRecoveryFailsClosedOnAmbiguousDeclarations(t *testing.T) {
-	for _, sql := range []string{
+// Ambiguous display labels require retained storage identity for truth.
+func TestCrossBlockTruthRecoveryOnAmbiguousDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		sql         string
+		unsupported bool
+	}{
 		// ENUM('','a'): the empty label displays exactly like the ordinal-0
 		// sentinel, so the group's '' output row is ambiguous cross-block.
-		"select if(v, 1, 0) from (select e as v from enum_empty_label_t group by e) d",
-		"select case when v then 1 else 0 end from (select e as v from enum_empty_label_t group by e) d",
-		"select v and 1 from (select e as v from enum_empty_label_t group by e) d",
-		"select not v from (select e as v from enum_empty_label_t group by e) d",
-		"select v is true from (select e as v from enum_empty_label_t group by e) d",
-		"select if(v, 1, 0) from (select distinct e as v from enum_empty_label_t) d",
-		"select if(v, 1, 0) from (select distinct s as v from set_empty_member_t) d",
+		{"select if(v, 1, 0) from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select case when v then 1 else 0 end from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select v and 1 from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select not v from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select v is true from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select if(v, 1, 0) from (select distinct e as v from enum_empty_label_t) d", false},
+		{"select if(v, 1, 0) from (select distinct s as v from set_empty_member_t) d", true},
 		// SET('','a'): an empty member collides with the zero bitmask.
-		"select if(v, 1, 0) from (select s as v from set_empty_member_t group by s) d",
-		"select v and 1 from (select s as v from set_empty_member_t group by s) d",
-		"select case when v then 1 else 0 end from (select s as v from set_empty_member_t group by s) d",
-		// Duplicated labels order-recover but cannot numerically decode any
-		// stored member uniquely, so the whole declaration stays zone 3.
-		"select if(v, 1, 0) from (select e as v from enum_duplicate_t group by e) d",
-		"select if(v, 1, 0) from (select e as v from enum_equal_fold_t group by e) d",
+		{"select if(v, 1, 0) from (select s as v from set_empty_member_t group by s) d", true},
+		{"select v and 1 from (select s as v from set_empty_member_t group by s) d", true},
+		{"select case when v then 1 else 0 end from (select s as v from set_empty_member_t group by s) d", true},
+		// ENUM retains the group ordinal even with duplicate display labels.
+		{"select if(v, 1, 0) from (select e as v from enum_duplicate_t group by e) d", false},
+		{"select if(v, 1, 0) from (select e as v from enum_equal_fold_t group by e) d", false},
 	} {
-		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.Error(t, err, sql,
-				"an ambiguous declaration must fail closed over a display-decoding boundary")
-			require.ErrorContains(t, err, "cannot recover the stored value")
+		t.Run(tc.sql, func(t *testing.T) {
+			_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
+			if tc.unsupported {
+				require.ErrorContains(t, err, "cannot recover the stored value")
+			} else {
+				require.NoError(t, err, tc.sql)
+			}
 		})
 	}
 }
@@ -334,23 +326,24 @@ func requireBoolCastConsumesStorage(t *testing.T, p *Plan, sql string, enumish b
 	}
 }
 
-// TestCrossBlockExplicitBoolCastFailsClosed extends the zone-3 fail-closure
-// to the explicit CAST consumer: a display-decoding boundary cannot resolve
-// truth for an ambiguous declaration, so the cast fails with the same typed
-// recoverability error instead of deciding truth from label text.
-func TestCrossBlockExplicitBoolCastFailsClosed(t *testing.T) {
-	for _, sql := range []string{
-		"select cast(v as bool) from (select e as v from enum_empty_label_t group by e) d",
-		"select cast(v as bool) from (select distinct e as v from enum_empty_label_t) d",
-		"select cast(v as bool) from (select e as v from enum_duplicate_t group by e) d",
-		"select cast(v as bool) from (select s as v from set_empty_member_t group by s) d",
-		"select cast(v as bool) from (select distinct s as v from set_empty_member_t) d",
+func TestCrossBlockExplicitBoolCastOnAmbiguousDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		sql         string
+		unsupported bool
+	}{
+		{"select cast(v as bool) from (select e as v from enum_empty_label_t group by e) d", false},
+		{"select cast(v as bool) from (select distinct e as v from enum_empty_label_t) d", false},
+		{"select cast(v as bool) from (select e as v from enum_duplicate_t group by e) d", false},
+		{"select cast(v as bool) from (select s as v from set_empty_member_t group by s) d", true},
+		{"select cast(v as bool) from (select distinct s as v from set_empty_member_t) d", true},
 	} {
-		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.Error(t, err, sql,
-				"an ambiguous declaration must fail closed for the explicit BOOL cast too")
-			require.ErrorContains(t, err, "cannot recover the stored value")
+		t.Run(tc.sql, func(t *testing.T) {
+			_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, tc.sql)
+			if tc.unsupported {
+				require.ErrorContains(t, err, "cannot recover the stored value")
+			} else {
+				require.NoError(t, err, tc.sql)
+			}
 		})
 	}
 }
@@ -409,16 +402,11 @@ func TestNumericSetInListRecoversStorageAcrossBoundaries(t *testing.T) {
 		require.ErrorContains(t, err, "cannot recover the stored value",
 			"the same ambiguous boundary must keep failing closed for boolean truth")
 	})
-	t.Run("empty-label ENUM keeps the display-decode policy", func(t *testing.T) {
+	t.Run("empty-label ENUM retains its ordinal", func(t *testing.T) {
 		sql := "select v in (1) from (select distinct e as v from enum_empty_label_t) d"
 		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
 		require.NoError(t, err, sql)
-		operands := collectInListComparisonOperands(p)
-		require.NotEmpty(t, operands, sql)
-		for _, operand := range operands {
-			require.NotEqual(t, int32(types.T_uint64), operand.Typ.Id, sql,
-				"the ENUM arm keeps its reversible-only policy: the display operand keeps the ordinary mixed comparison")
-		}
+		require.Nil(t, findPlanFunctionExpr(p, moEnumCastValueToIndexFun))
 	})
 }
 

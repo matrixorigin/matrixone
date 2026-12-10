@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -152,20 +151,15 @@ func describeViewForMetadata(
 			return nil, nil, false, err
 		}
 		defer cleanup()
-		if sub := ctx.GetQueryingSubscription(); sub != nil {
-			child.SetContext(defines.AttachAccountId(child.GetContext(), accountID))
-			child.SetQueryingSubscription(sub)
-		}
+		child.SetQueryingSubscription(nil)
 		ctx = child
-	} else if ctx.GetQueryingSubscription() != nil {
+	} else if obj.GetPubInfo() != nil {
 		return nil, nil, false, moerr.NewNotSupported(ctx.GetContext(), "subscription View description requires an isolated binding context")
 	}
 	dependencies := &viewDescriptionDependencyContext{CompilerContext: ctx}
-	if ctx.GetQueryingSubscription() != nil {
-		dependencies.publisherBinding = true
-		dependencies.publisherAccountID = accountID
-	}
-	cols, err := DescribeViewColumns(dependencies, def.ViewSql.View)
+	dependencies.publisherBinding = obj.GetPubInfo() != nil
+	dependencies.publisherAccountID = accountID
+	cols, err := DescribeResolvedViewColumns(dependencies, obj, def)
 	if err != nil {
 		return nil, nil, false, err
 	}

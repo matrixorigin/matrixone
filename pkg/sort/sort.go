@@ -577,8 +577,13 @@ func sortByVector(
 		}
 	default:
 		// Any other type. A string without a collation has one order, its
-		// bytes, for SQL and for storage.
-		compare, err := vector.NewSQLCompare(*vec.GetType(), desc, nullsLast)
+		// bytes, for SQL and for storage. A RuneX of a case-insensitive
+		// collation orders by it in SQL, and stores by its bytes.
+		newCompare := vector.NewSQLIdentityCompare
+		if sqlOrder {
+			newCompare = vector.NewSQLCompare
+		}
+		compare, err := newCompare(*vec.GetType(), desc, nullsLast)
 		if err != nil {
 			panic(err)
 		}

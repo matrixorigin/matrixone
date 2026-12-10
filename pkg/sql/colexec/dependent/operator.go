@@ -16,6 +16,7 @@ package dependent
 
 import (
 	"bytes"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -33,9 +34,14 @@ type Operator struct {
 	execution   *Execution
 	terminalErr error
 	done        bool
+	// nodes holds one analyzer per plan node, indexed by node id. Executions
+	// record into them; they outlive each execution, which retires before the
+	// statement's analysis is collected.
+	nodes []vm.AnalyzedNode
 }
 
 var _ vm.Operator = (*Operator)(nil)
+var _ vm.PrivateAnalysis = (*Operator)(nil)
 
 func (o *Operator) String(b *bytes.Buffer)            { b.WriteString("dependent") }
 func (o *Operator) OpType() vm.OpType                 { return vm.Dependent }
@@ -91,9 +97,43 @@ func (o *Operator) Prepare(proc *process.Process) error {
 	}
 	o.done = false
 	o.affectedRows = 0
+	o.prepareNodeAnalysis()
 	o.execution, err = o.Template.NewExecution(proc, o.allocation, o.account)
-	return err
+	if err != nil {
+		return err
+	}
+	o.execution.analysis, o.execution.analysisOwner = o.nodes, o.OpAnalyzer
+	return nil
 }
+
+func (o *Operator) prepareNodeAnalysis() {
+	nodes := o.Template.query.Nodes
+	if len(o.nodes) == len(nodes) {
+		for _, n := range o.nodes {
+			n.Analyzer.Reset()
+		}
+		return
+	}
+	o.nodes = make([]vm.AnalyzedNode, len(nodes))
+	for i := range o.nodes {
+		// This operator returns the root node's batches and reports their rows.
+		last := i != o.Idx || !o.IsLast
+		o.nodes[i] = vm.AnalyzedNode{Idx: i, IsFirst: true, IsLast: last,
+			Analyzer: process.NewAnalyzer(i, true, last, "dependent node")}
+	}
+}
+
+// AnalyzedNodes returns the statistics of every plan node this operator ran.
+func (o *Operator) AnalyzedNodes() []vm.AnalyzedNode {
+	var ran []vm.AnalyzedNode
+	for _, n := range o.nodes {
+		if n.Analyzer.GetOpStats().CallNum > 0 {
+			ran = append(ran, n)
+		}
+	}
+	return ran
+}
+
 func (o *Operator) Call(proc *process.Process) (vm.CallResult, error) {
 	if o.done {
 		return vm.CancelResult, o.terminalErr

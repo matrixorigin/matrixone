@@ -17,6 +17,72 @@ def positive_timeout(value, name):
     return value
 
 
+def resolve_auto_commit(value, inherited):
+    """Resolve an explicit connection override without losing ``False``."""
+    resolved = inherited if value is None else value
+    if not isinstance(resolved, bool):
+        raise TypeError('auto_commit must be a boolean')
+    return resolved
+
+
+def _driver_connection(connection):
+    """Resolve the DBAPI connection behind a SQLAlchemy sync or adapted connection."""
+    fairy = connection.connection
+    return getattr(fairy, 'dbapi_connection', None) or getattr(fairy, 'connection', fairy)
+
+
+def _suspend_autocommit(connection):
+    """Enter SQLAlchemy's transaction with driver autocommit suspended.
+
+    MatrixOne rejects administrative statements such as ``CREATE STAGE`` inside
+    an explicit transaction, so emitting ``BEGIN`` would break them. Disabling
+    driver autocommit reproduces the non-autocommit session that
+    ``Client.execute`` already expects, and keeps ``commit``/``rollback``
+    effective. The requested mode is restored when the connection is reused.
+    """
+    if connection.get_execution_options().get('isolation_level') == 'AUTOCOMMIT':
+        return
+    driver = _driver_connection(connection)
+    setter = getattr(driver, 'autocommit', None)
+    if callable(setter):
+        setter(False)
+    else:
+        connection.exec_driver_sql('SET autocommit = 0')
+
+
+def _restore_autocommit(dbapi_connection, *args):
+    # SQLAlchemy 2.x supplies a reset state; 1.4 only supplies the pool record.
+    reset_state = args[1] if len(args) > 1 else None
+    if getattr(reset_state, 'terminate_only', False):
+        return
+    setter = getattr(dbapi_connection, 'autocommit', None)
+    if not callable(setter):
+        return
+    # Reset listeners precede the pool's rollback. Enabling autocommit first
+    # would commit a transaction abandoned through raw_connection(). Failures
+    # must reach the pool so it discards the unusable physical connection.
+    if not getattr(reset_state, 'transaction_was_reset', False):
+        dbapi_connection.rollback()
+    setter(True)
+
+
+def _checkout_autocommit(dbapi_connection, connection_record, connection_proxy):
+    # SQLAlchemy's isolation finalizer runs after reset and can disable
+    # autocommit again. Restore the requested baseline before publishing a lease.
+    setter = getattr(dbapi_connection, 'autocommit', None)
+    if callable(setter):
+        setter(True)
+
+
+def preserve_transactions_with_autocommit(engine):
+    """Keep SQLAlchemy transaction boundaries effective on autocommit DBAPI connections."""
+    from sqlalchemy import event
+
+    event.listen(engine, 'begin', _suspend_autocommit)
+    event.listen(engine, 'reset', _restore_autocommit)
+    event.listen(engine, 'checkout', _checkout_autocommit)
+
+
 def redact_error(error, password):
     message = str(error)
     if not password:
@@ -71,8 +137,14 @@ class TLSRequiredConnection(pymysql.connections.Connection):
     def _request_authentication(self):
         if not self.server_capabilities & CLIENT.SSL:
             raise pymysql.err.OperationalError(2026, 'TLS is required but the server does not advertise TLS')
+        if not self.ssl:
+            raise pymysql.err.OperationalError(2026, 'TLS is required but TLS negotiation was disabled')
         return super()._request_authentication()
 
 
-def connect_required_tls(dialect, record, args, params):
-    return TLSRequiredConnection(*args, **params)
+def connect_tls(dialect, record, args, params, *, required=False):
+    if params.get('ssl_disabled'):
+        if required:
+            raise pymysql.err.OperationalError(2026, 'TLS is required but TLS negotiation was disabled')
+        return dialect.connect(*args, **params)
+    return (TLSRequiredConnection if required else pymysql.connections.Connection)(*args, **params)

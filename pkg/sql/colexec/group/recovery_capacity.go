@@ -23,6 +23,12 @@ import (
 const (
 	groupSpillHashBytes  = uint64(8)
 	groupSpillRowIDBytes = uint64(8)
+
+	// groupRecoverySlackStep is the recovery slack a floor raise may admit
+	// beside the exact floor. The floor moves with every chunk that adds
+	// groups; with slack, a raise takes the full admission path once per
+	// 8192 new groups instead of once per chunk.
+	groupRecoverySlackStep = uint64(64 << 10)
 )
 
 func groupRecoveryAdd(left, right uint64) (uint64, error) {
@@ -64,10 +70,11 @@ func (ctr *container) ensureRecoveryCapacity(
 	if err != nil {
 		return err
 	}
-	// The floor is charged to the shared hard budget, which nothing reclaims
-	// before rejecting another allocation, so it reserves exactly what spill
-	// needs and no slack.
-	if err = ctr.recoveryCapacity.EnsureCapacity(target); err != nil {
+	// The floor is exactly what spill needs. Raising it in steps lets most
+	// raises draw on recovery slack instead of taking the admission path; the
+	// budget reclaims that slack before it rejects any other allocation.
+	err = ctr.recoveryCapacity.EnsureCapacityInSteps(target, groupRecoverySlackStep)
+	if err != nil {
 		if analyzer != nil {
 			analyzer.GetOpStats().AddExtraStat(
 				"GroupSpillRecoveryReserveRejects", 1)

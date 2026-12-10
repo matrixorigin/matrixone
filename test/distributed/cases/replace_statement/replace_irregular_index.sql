@@ -71,4 +71,12 @@ select id from t_ft_nouk where match(body) against('hello') order by id;
 select id from t_ft_nouk where match(body) against('foo') order by id;
 drop table if exists t_ft_nouk;
 
+-- An async fulltext index adds no inline maintenance consumers. REPLACE still
+-- needs the projected new row and the matched old row's identity.
+create table t_ft_async(id int primary key, body varchar(200), payload int, fulltext ft_body(body) async);
+insert into t_ft_async values (1, 'original', 10), (2, 'untouched', 20);
+replace into t_ft_async values (1, 'replaced', 11), (4, 'new', 44);
+select id, body, payload from t_ft_async order by id;
+drop table if exists t_ft_async;
+
 drop database if exists replace_irregular;

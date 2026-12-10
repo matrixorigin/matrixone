@@ -1,5 +1,8 @@
 # Python SDK quality: related API and lifecycle corrections
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 Revision 3 — 2026-10-26. Accepted design supplement to
 [sdk-quality-contracts.md](sdk-quality-contracts.md). Owner: Python SDK.
 Implementation: the same `codex/python-sdk-quality-20261026` PR; URL added when

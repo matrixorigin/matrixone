@@ -171,7 +171,7 @@ type IndexTableConfig struct {
 	DataSize           int64    `json:"datasize"`
 	Nprobe             uint     `json:"nprobe"`
 	PKeyType           int32    `json:"pktype"`
-	PKeyEnum           string   `json:"pkenum,omitempty"`
+	PKeyEnum           []string `json:"pkenum,omitempty"`
 	KeyPartType        int32    `json:"parttype"`
 	KeyPartWidth       int32    `json:"partwidth,omitempty"`
 	KmeansTrainPercent float64  `json:"kmeans_train_percent"`
@@ -316,6 +316,38 @@ type IndexConfig struct {
 	CuvsIvfpq     CuvsIvfpqIndexConfig
 }
 
+// IvfFilterSelection asks an IVF-Flat search to select the entries that pass its
+// pushed-down filters once, before the first round, and to search that selection in every
+// round. With ExtendLists, each round's lists are extended until they hold
+// CandidateFactor × the round's row limit passing entries. With DecideExact, the first
+// round searches every list exactly when at most ExactRows entries pass, or when that
+// reads no more blocks than its lists, or than ExactBlocks.
+type IvfFilterSelection struct {
+	ExtendLists     bool
+	CandidateFactor uint64
+	DecideExact     bool
+	ExactRows       uint64
+	ExactBlocks     int64
+	// MaxLists bounds the lists the rounds probe in total; 0 for no bound.
+	MaxLists uint64
+	// Decided is set once the first round counted; Counted is false when the filters
+	// could not be counted, and the search runs its rounds.
+	Decided bool
+	Counted bool
+	Count   uint64
+	Exact   bool
+	// Selection is the entries that pass the filters, which every round searches.
+	Selection interface{ Close() }
+}
+
+// Release closes the selection.
+func (a *IvfFilterSelection) Release() {
+	if a != nil && a.Selection != nil {
+		a.Selection.Close()
+		a.Selection = nil
+	}
+}
+
 type RuntimeConfig struct {
 	Limit             uint
 	Probe             uint
@@ -332,10 +364,19 @@ type RuntimeConfig struct {
 	// ExactThreshold, when non-zero, is the largest MembershipCount an HNSW search scans
 	// instead of traversing the graph.
 	ExactThreshold uint64
-	Iterative      bool
-	ResultLimit    uint
-	MaxLimit       uint
-	MaxProbe       uint
+	// ExactAllLists, on an IVF-Flat search that reads its entries through a relation
+	// scanner, reads every list of the index version in one round with the pushed-down
+	// filters: an exact search over the entries that pass them.
+	ExactAllLists bool
+	// FilterSelection, when non-nil on an IVF-Flat search, makes the first round select
+	// the entries that pass the pushed-down filters and decide between an exact search over
+	// them and the rounds of the index search. The search records the count and the
+	// decision in it, so later rounds of the same search see them.
+	FilterSelection *IvfFilterSelection
+	Iterative       bool
+	ResultLimit     uint
+	MaxLimit        uint
+	MaxProbe        uint
 
 	// FilterJSON is a JSON predicate array forwarded verbatim to CGo
 	// (gpu_<idx>_search_with_filter). Empty → unfiltered search path.

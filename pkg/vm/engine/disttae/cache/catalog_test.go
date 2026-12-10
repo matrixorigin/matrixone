@@ -129,6 +129,21 @@ func TestProjectColumnsOwnsExpressions(t *testing.T) {
 	require.Equal(t, "generated", second[0].GeneratedCol.OriginString)
 }
 
+func TestProjectColumnsPreservesEnumDomain(t *testing.T) {
+	typ := types.T_enum.ToType()
+	typ.Charset = uint8(types.EnumCollationUTF8Bin)
+	require.NoError(t, typ.SetEnumEncoding(types.EnumEncodingFramed))
+	defs := []engine.TableDef{&engine.AttributeDef{Attr: engine.Attribute{
+		Name: "E", Type: typ, EnumVlaues: "2#3:a,b1:c", Default: &plan.Default{NullAbility: true},
+	}}}
+	cols, _, _ := projectColumns("t", defs)
+	require.Len(t, cols, 1)
+	require.Equal(t, int32(types.T_enum), cols[0].Typ.Id)
+	require.Equal(t, "2#3:a,b1:c", cols[0].Typ.Enumvalues)
+	require.Equal(t, types.EnumEncodingFramed, cols[0].Typ.GetEnumEncoding())
+	require.Equal(t, types.EnumCollationUTF8Bin, cols[0].Typ.EnumCollation)
+}
+
 func TestCopyTableItemPreservesProjectionMetadata(t *testing.T) {
 	src := &TableItem{Id: 3, DatabaseName: "db", CatalogVersion: 7, LogicalId: 9}
 	dst := &TableItem{}

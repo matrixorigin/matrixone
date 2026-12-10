@@ -27,6 +27,7 @@ import (
 
 const (
 	mysqlTypeVarchar = 15
+	mysqlTypeBit     = 16
 	mysqlTypeBlob    = 252
 	mysqlTypeString  = 254
 )
@@ -43,19 +44,116 @@ func FromBinary(
 	oid types.T,
 	payload []byte,
 ) (bytejson.ByteJson, error) {
-	fieldType := uint8(0)
-	switch oid {
-	case types.T_binary:
-		fieldType = mysqlTypeString
-	case types.T_varbinary:
-		fieldType = mysqlTypeVarchar
-	case types.T_blob:
-		fieldType = mysqlTypeBlob
-	default:
+	fieldType, ok := mysqlOpaqueFieldType(oid)
+	if !ok {
 		return bytejson.ByteJson{}, moerr.NewInvalidInputf(
 			ctx, "unsupported binary type for JSON conversion: %s", oid.String())
 	}
 	return bytejson.NewMySQLOpaque(protocolVersion, fieldType, payload)
+}
+
+func mysqlOpaqueFieldType(oid types.T) (uint8, bool) {
+	switch oid {
+	case types.T_binary:
+		return mysqlTypeString, true
+	case types.T_varbinary:
+		return mysqlTypeVarchar, true
+	case types.T_blob:
+		return mysqlTypeBlob, true
+	default:
+		return 0, false
+	}
+}
+
+// IsOpaqueAggregateType reports whether a JSON aggregate encodes this SQL type
+// as a tagged opaque value.
+func IsOpaqueAggregateType(oid types.T) bool {
+	_, binaryType := mysqlOpaqueFieldType(oid)
+	return binaryType || oid == types.T_bit
+}
+
+// OpaqueValueEncoder holds the size and append operations bound to one vector.
+// The caller passes physical row indexes (zero for a constant vector).
+type OpaqueValueEncoder struct {
+	Size   func(row int) (int, error)
+	Append func(dst []byte, row int) ([]byte, error)
+}
+
+// NewOpaqueValueEncoder selects the subtype, BIT width, and null handling once.
+// It returns false for types outside the aggregate opaque family.
+func NewOpaqueValueEncoder(ctx context.Context, v *vector.Vector) (OpaqueValueEncoder, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	typ := v.GetType()
+	fieldType, binaryType := mysqlOpaqueFieldType(typ.Oid)
+	if !binaryType && typ.Oid != types.T_bit {
+		return OpaqueValueEncoder{}, false
+	}
+
+	nullSize := func(int) (int, error) { return 2, nil }
+	nullAppend := func(dst []byte, _ int) ([]byte, error) {
+		return append(dst, bytejson.TpCodeLiteral, bytejson.LiteralNull), nil
+	}
+	if v.IsConstNull() {
+		return OpaqueValueEncoder{Size: nullSize, Append: nullAppend}, true
+	}
+
+	var encoder OpaqueValueEncoder
+	if binaryType {
+		values, area := vector.MustVarlenaRawData(v)
+		codec := bytejson.NewMySQLOpaqueEncoder(fieldType)
+		encoder.Size = func(row int) (int, error) {
+			return codec.Size(len(values[row].GetByteSlice(area)))
+		}
+		encoder.Append = func(dst []byte, row int) ([]byte, error) {
+			return codec.Append(dst, values[row].GetByteSlice(area))
+		}
+	} else {
+		byteLen, err := bitPayloadLen(typ.Width, ctx)
+		if err != nil {
+			encoder = opaqueValueEncoderError(err)
+		} else {
+			width := max(typ.Width, 1)
+			mask := ^uint64(0) >> uint(64-width)
+			values := vector.MustFixedColNoTypeCheck[uint64](v)
+			codec := bytejson.NewMySQLOpaqueEncoder(mysqlTypeBit)
+			size, err := codec.Size(byteLen)
+			encoder.Size = func(int) (int, error) { return size, err }
+			encoder.Append = func(dst []byte, row int) ([]byte, error) {
+				var raw [8]byte
+				binary.BigEndian.PutUint64(raw[:], values[row]&mask)
+				return codec.Append(dst, raw[8-byteLen:])
+			}
+		}
+	}
+
+	if !v.IsConst() && v.HasNull() {
+		nulls := v.GetNulls()
+		return OpaqueValueEncoder{
+			Size: func(row int) (int, error) {
+				if nulls.Contains(uint64(row)) {
+					return nullSize(row)
+				}
+				return encoder.Size(row)
+			},
+			Append: func(dst []byte, row int) ([]byte, error) {
+				if nulls.Contains(uint64(row)) {
+					return nullAppend(dst, row)
+				}
+				return encoder.Append(dst, row)
+			},
+		}, true
+	}
+	return encoder, true
+}
+
+func opaqueValueEncoderError(err error) OpaqueValueEncoder {
+	// Report errors only for selected non-NULL rows.
+	return OpaqueValueEncoder{
+		Size:   func(int) (int, error) { return 0, err },
+		Append: func(dst []byte, _ int) ([]byte, error) { return dst, err },
+	}
 }
 
 // FromVector converts one resolved SQL value to the scalar representation used
@@ -213,17 +311,35 @@ func typed(tp bytejson.TpCode, value string) bytejson.ByteJson {
 }
 
 func bit(value uint64, width int32, protocolVersion int64, ctx context.Context) (bytejson.ByteJson, error) {
+	raw, byteLen, err := bitPayload(value, width, ctx)
+	if err != nil {
+		return bytejson.ByteJson{}, err
+	}
+	return bytejson.NewMySQLOpaque(protocolVersion, mysqlTypeBit, raw[8-byteLen:])
+}
+
+func bitPayloadLen(width int32, ctx context.Context) (int, error) {
 	if width <= 0 {
 		width = 1
 	}
 	if width > 64 {
-		return bytejson.ByteJson{}, moerr.NewInvalidInputf(ctx, "cannot cast BIT(%d) to json", width)
+		return 0, moerr.NewInvalidInputf(ctx, "cannot cast BIT(%d) to json", width)
+	}
+	return int((width + 7) / 8), nil
+}
+
+func bitPayload(value uint64, width int32, ctx context.Context) ([8]byte, int, error) {
+	byteLen, err := bitPayloadLen(width, ctx)
+	if err != nil {
+		return [8]byte{}, 0, err
+	}
+	if width <= 0 {
+		width = 1
 	}
 	if width < 64 {
-		value &= uint64(1)<<width - 1
+		value &= uint64(1)<<uint(width) - 1
 	}
-	byteLen := int((width + 7) / 8)
 	var raw [8]byte
 	binary.BigEndian.PutUint64(raw[:], value)
-	return bytejson.NewMySQLOpaque(protocolVersion, 16, raw[8-byteLen:])
+	return raw, byteLen, nil
 }

@@ -1,0 +1,248 @@
+SET experimental_ivfpq_index = 1;
+drop database if exists ivfpq_async_rename;
+create database ivfpq_async_rename;
+use ivfpq_async_rename;
+select enable_fault_injection();
+➤ enable_fault_injection()[-6,8,0]  𝄀
+1
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+➤ add_fault_point(fj/cdc/executor, :::, echo, 0, processInitSQLNewTxn)[-6,8,0]  𝄀
+1
+create table t1 (id bigint primary key, v vecf32(8));
+insert into t1 select result, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)) from generate_series(1,200) g;
+create index ix1 using ivfpq on t1 (v) op_type 'vector_l2_ops' lists=2 m=2 bits_per_code=8 ASYNC;
+alter table t1 add column x int default 0;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't1';
+➤ vars[-1,2147483647,0]  𝄀
+{"db": "ivfpq_async_rename", "index": "ix1", "table": "t1"}
+select disable_fault_injection();
+➤ disable_fault_injection()[-6,8,0]  𝄀
+1
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't1';
+➤ job[-1,16383,0]  𝄀
+t1 1
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't1' and reldatabase = 'ivfpq_async_rename') and name = 'ix1' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+insert into t1(id, v, x) values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 7);
+explain select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix1 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t1.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t1  𝄀
+                    Runtime Filter Probe: t1.id  𝄀
+              ->  Vector Index Scan on ix1 [l2_distance]  𝄀
+                    Vector Index: ix1, Metric: l2_distance, Candidate Limit: 1
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t1 order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1000
+select abs(id - 77) <= 5 as near from t1 order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+select enable_fault_injection();
+➤ enable_fault_injection()[-6,8,0]  𝄀
+1
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+➤ add_fault_point(fj/cdc/executor, :::, echo, 0, processInitSQLNewTxn)[-6,8,0]  𝄀
+1
+create table t2 (id bigint primary key, v vecf32(8));
+insert into t2 select result, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)) from generate_series(1,200) g;
+create index ix2 using ivfpq on t2 (v) op_type 'vector_l2_ops' lists=2 m=2 bits_per_code=8 ASYNC;
+rename table t2 to t2_new;
+alter table t2_new rename column v to v2;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't2_new';
+➤ vars[-1,2147483647,0]  𝄀
+{"column_lists": {"include": []}, "columns": {"part": "v2", "pk": "id"}, "db": "ivfpq_async_rename", "index": "ix2", "table": "t2_new"}
+select disable_fault_injection();
+➤ disable_fault_injection()[-6,8,0]  𝄀
+1
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't2_new';
+➤ job[-1,16383,0]  𝄀
+t2_new 1
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't2_new' and reldatabase = 'ivfpq_async_rename') and name = 'ix2' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+insert into t2_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
+explain select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix2 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t2_new.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t2_new  𝄀
+                    Runtime Filter Probe: t2_new.id  𝄀
+              ->  Vector Index Scan on ix2 [l2_distance]  𝄀
+                    Vector Index: ix2, Metric: l2_distance, Candidate Limit: 1
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t2_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1000
+select abs(id - 77) <= 5 as near from t2_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+create table t3 (id bigint primary key, v vecf32(8));
+insert into t3 select result, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)) from generate_series(1,200) g;
+create index ix3 using ivfpq on t3 (v) op_type 'vector_l2_ops' lists=2 m=2 bits_per_code=8 ASYNC;
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't3';
+➤ job[-1,16383,0]  𝄀
+t3 1
+select enable_fault_injection();
+➤ enable_fault_injection()[-6,8,0]  𝄀
+1
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+➤ add_fault_point(fj/cdc/executor, :::, echo, 0, processInitSQLNewTxn)[-6,8,0]  𝄀
+1
+create table t3_ctl clone t3;
+create table t3_ren clone t3;
+alter table t3_ren rename to t3_new;
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) in ('t3_ctl', 't3_new') order by job;
+➤ job[-1,16383,0]  𝄀
+t3_ctl {"db": "ivfpq_async_rename", "index": "ix3", "table": "t3_ctl"}  𝄀
+t3_new {"db": "ivfpq_async_rename", "index": "ix3", "table": "t3_new"}
+select disable_fault_injection();
+➤ disable_fault_injection()[-6,8,0]  𝄀
+1
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) in ('t3_ctl', 't3_new') order by job;
+➤ job[-1,16383,0]  𝄀
+t3_ctl 1  𝄀
+t3_new 1
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't3_new' and reldatabase = 'ivfpq_async_rename') and name = 'ix3' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+insert into t3_ctl values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
+insert into t3_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]');
+explain select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix3 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t3_new.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t3_new  𝄀
+                    Runtime Filter Probe: t3_new.id  𝄀
+              ->  Vector Index Scan on ix3 [l2_distance]  𝄀
+                    Vector Index: ix3, Metric: l2_distance, Candidate Limit: 1
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t3_new order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1000
+select abs(id - 77) <= 5 as near from t3_new order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+explain select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix3 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t3_ctl.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t3_ctl  𝄀
+                    Runtime Filter Probe: t3_ctl.id  𝄀
+              ->  Vector Index Scan on ix3 [l2_distance]  𝄀
+                    Vector Index: ix3, Metric: l2_distance, Candidate Limit: 1
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ id[-5,64,0]  𝄀
+1000
+select id from t3_ctl order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1000
+select enable_fault_injection();
+➤ enable_fault_injection()[-6,8,0]  𝄀
+1
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+➤ add_fault_point(fj/cdc/executor, :::, echo, 0, processInitSQLNewTxn)[-6,8,0]  𝄀
+1
+create table t4 (id bigint primary key, v vecf32(8), c int);
+insert into t4 select result, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)), result % 2 from generate_series(1,200) g;
+create index ix4 using ivfpq on t4 (v) op_type 'vector_l2_ops' lists=2 m=2 bits_per_code=8 INCLUDE (c) ASYNC;
+alter table t4 rename column id to pk2;
+alter table t4 rename column v to v2;
+alter table t4 rename column c to c2;
+alter table t4 rename to t4_new;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't4_new';
+➤ vars[-1,2147483647,0]  𝄀
+{"column_lists": {"include": ["c2"]}, "columns": {"part": "v2", "pk": "pk2"}, "db": "ivfpq_async_rename", "index": "ix4", "table": "t4_new"}
+select disable_fault_injection();
+➤ disable_fault_injection()[-6,8,0]  𝄀
+1
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'ivfpq_async_rename' and json_unquote(json_extract(job_spec, '$.TableName')) = 't4_new';
+➤ job[-1,16383,0]  𝄀
+t4_new 1
+set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 't4_new' and reldatabase = 'ivfpq_async_rename') and name = 'ix4' and algo_table_type = 'ivfpq_index');
+set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
+prepare s from @q;
+execute s;
+➤ has_base[-6,8,0]  𝄀
+1
+deallocate prepare s;
+insert into t4_new values (1000, '[1000,1000,1000,1000,1000,1000,1000,1000]', 1);
+explain select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+-- @regex("Vector Index Scan on ix4 ", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 1  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (t4_new.pk2 = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on ivfpq_async_rename.t4_new  𝄀
+                    Runtime Filter Probe: t4_new.pk2  𝄀
+              ->  Vector Index Scan on ix4 [l2_distance]  𝄀
+                    Vector Index: ix4, Metric: l2_distance, Candidate Limit: 1
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=post';
+➤ pk2[-5,64,0]  𝄀
+1000
+select pk2 from t4_new order by l2_distance(v2, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 1 by rank with option 'mode=force';
+➤ pk2[-5,64,0]  𝄀
+1000
+select abs(pk2 - 77) <= 5 as near from t4_new order by l2_distance(v2, '[77,77,77,77,77,77,77,77]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+select pk2 % 2 = 0 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 0 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+select pk2 % 2 = 1 and abs(pk2 - 76) <= 6 as near from t4_new where c2 = 1 order by l2_distance(v2, '[76.4,76.4,76.4,76.4,76.4,76.4,76.4,76.4]') limit 1;
+➤ near[-6,8,0]  𝄀
+1
+drop database ivfpq_async_rename;

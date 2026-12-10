@@ -69,6 +69,8 @@ const (
 	tableDumpMaxBlocks                = 1_000_000
 	tableDumpMaxAutoIncr              = tableDumpMaxRelations * 16
 	tableDumpMaxChecks                = 16_384
+	// MySQL's column limit bounds the RuneX columns a table can declare.
+	tableDumpMaxRuneColumns = 4_096
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -88,6 +90,13 @@ type tableDumpManifest struct {
 	IndexVisibilityRecorded bool                           `json:"index_visibility_recorded,omitempty"`
 	MetadataOnly            bool                           `json:"metadata_only"`
 	Relations               []tableDumpRelation            `json:"relations"`
+
+	// RuneColumns names the columns the source stores as RuneX, so LOAD can
+	// recreate a table that mixes RuneX and legacy CHAR / VARCHAR columns
+	// (one created with map_short_char_type off, then altered with it on).
+	// Absent from archives written before RuneX and from tables without
+	// RuneX columns.
+	RuneColumns []string `json:"rune_columns,omitempty"`
 }
 
 type tableDumpRelation struct {
@@ -147,7 +156,7 @@ func openTableDumpFS(
 		if err != nil {
 			return nil, nil, err
 		}
-		return fileservice.SubPath(etlFS, root), func() { etlFS.Close(ctx) }, nil
+		return fileservice.SubPath(etlFS, root), func() { fileservice.CloseOwnedETL(ctx, decoded, etlFS) }, nil
 	}
 	// This branch always opens a local directory. Filename spelling must not
 	// reclassify its provider through the generic ETL service-path parser.
@@ -372,7 +381,30 @@ func tableSchemaHashWithOptions(
 	} else if tableDumpHasLegacyTextMetadata(def) {
 		normalizeTableDumpLegacyTextMetadata(def)
 	}
-	return tableSchemaFingerprint(def, format)
+	hash, err := tableSchemaFingerprint(def, format)
+	if err != nil {
+		return "", err
+	}
+	return withRuneStorageFingerprint(hash, def), nil
+}
+
+// withRuneStorageFingerprint adds to a schema hash which columns are stored
+// as RuneX. The fingerprints above see a RuneX column as the CHAR / VARCHAR
+// it declares, but the dumped objects hold its stored type, so a restore must
+// recreate exactly that storage. A table without RuneX columns keeps the hash
+// it always had.
+func withRuneStorageFingerprint(hash string, def *plan.TableDef) string {
+	var b strings.Builder
+	for _, col := range def.Cols {
+		if types.T(col.Typ.Id).IsRune() {
+			fmt.Fprintf(&b, "\x00%s:%d", col.Name, col.Typ.Id)
+		}
+	}
+	if b.Len() == 0 {
+		return hash
+	}
+	sum := sha256.Sum256([]byte(hash + "\x00rune-storage" + b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func tableSchemaFingerprint(def *plan.TableDef, format tableDumpSchemaFormat) (string, error) {
@@ -455,13 +487,10 @@ func normalizeTableDumpIndexSchema(def *plan.TableDef) {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
-			if col.Typ.Charset == uint32(types.CharsetLegacy) {
-				cloned := *col
-				cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-				def.Cols[i] = &cloned
-			}
+		if isTableDumpTextType(col.Typ) && col.Typ.Charset == uint32(types.CharsetLegacy) {
+			cloned := *col
+			cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+			def.Cols[i] = &cloned
 		}
 	}
 }
@@ -548,8 +577,7 @@ func tableDumpHasLegacyTextMetadata(def *plan.TableDef) bool {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isTableDumpTextType(col.Typ) {
 			hasText = true
 			if col.Typ.Charset == uint32(types.CharsetLegacy) {
 				return true
@@ -567,13 +595,10 @@ func normalizeTableDumpLegacyTextMetadata(def *plan.TableDef) {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
-			if col.Typ.Charset == uint32(types.CharsetLegacy) {
-				cloned := *col
-				cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-				def.Cols[i] = &cloned
-			}
+		if isTableDumpTextType(col.Typ) && col.Typ.Charset == uint32(types.CharsetLegacy) {
+			cloned := *col
+			cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+			def.Cols[i] = &cloned
 		}
 	}
 }
@@ -975,6 +1000,9 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.ExpressionHash)
 		case "index_visibility_recorded":
 			err = decoder.Decode(&manifest.IndexVisibilityRecorded)
+		case "rune_columns":
+			var count int
+			manifest.RuneColumns, err = decodeTableDumpArray[string](decoder, "rune_columns", &count, tableDumpMaxRuneColumns)
 		case "metadata_only":
 			err = decoder.Decode(&manifest.MetadataOnly)
 		case "relations":
@@ -1369,6 +1397,7 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		Version: tableDumpFormatVersion, SourceDatabase: dbName, SourceTable: tableName,
 		CreateSQL: manifestCreateSQL, CheckOrdinals: ordinals, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
 		IndexVisibilityRecorded: len(def.Indexes) != 0,
+		RuneColumns:             sqlplan.RuneColumnNames(def),
 		Relations:               make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
@@ -2141,10 +2170,10 @@ func tableDumpReleasedV1Emission(def *plan.TableDef) (string, bool) {
 }
 
 // tableDumpReleasedV1TypeText renders the proven column type strings of the
-// released v1 emission: int32 integers, sized varchar members, ENUM
-// declarations carrying their member lists, and SET declarations (stored as
-// unsigned-64 bitmap containers with the full member list). Types outside
-// the proven family refuse rather than guessing the released transcription.
+// released v1 emission: int32 integers, sized varchar members, and SET
+// declarations (stored as unsigned-64 bitmap containers with the full member
+// list). Types outside the proven family refuse rather than guessing the
+// released transcription.
 func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 	switch types.T(typ.Id) {
 	case types.T_int32:
@@ -2162,8 +2191,6 @@ func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 			return "", false
 		}
 		return fmt.Sprintf("varchar(%d)", typ.Width), true
-	case types.T_enum:
-		return tableDumpReleasedV1MemberListType("enum", typ)
 	case types.T_uint64:
 		return tableDumpReleasedV1MemberListType("set", typ)
 	default:
@@ -2977,6 +3004,39 @@ func createTableDumpTarget(
 	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
 ) (string, error) {
 	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
+	// The archive's objects are copied as they are, so the target stores
+	// every column as the source did. The CREATE TABLE text declares short
+	// CHAR / VARCHAR columns but not whether the source stored them as RuneX
+	// (the session's map_short_char_type when each was declared, so one table
+	// can mix both). The manifest names the RuneX columns; the schema
+	// fingerprint, which covers them, proves the recreated layout.
+	if len(manifest.RuneColumns) != 0 {
+		mode, ok, err := createTableDumpTargetWithStorage(
+			sqlplan.WithShortCharColumnStorage(ctx, manifest.RuneColumns), ses, manifest, dbName, tableName, verifiedRelease)
+		if err != nil || ok {
+			return mode, err
+		}
+		return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+	}
+	// No RuneX column is recorded: an archive written before RuneX, or a
+	// table without RuneX columns. Every eligible column is then legacy; the
+	// all-RuneX attempt is kept for archives written before RuneColumns.
+	for _, runes := range [2]bool{true, false} {
+		mode, ok, err := createTableDumpTargetWithStorage(
+			sqlplan.WithShortCharStorage(ctx, runes), ses, manifest, dbName, tableName, verifiedRelease)
+		if err != nil || ok {
+			return mode, err
+		}
+	}
+	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+}
+
+// createTableDumpTargetWithStorage is createTableDumpTarget for the short
+// CHAR / VARCHAR storage fixed in ctx. ok is false when no definition
+// matches the schema fingerprint.
+func createTableDumpTargetWithStorage(
+	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
+) (string, bool, error) {
 	lower := parserLowerCaseTableNames(ses)
 	parent := ses.GetTxnCompileCtx()
 	proc := parent.GetProcess().NewViewBindingProcess(ctx)
@@ -2989,7 +3049,7 @@ func createTableDumpTarget(
 	proc.SetResolveVariableFunc(compiler.ResolveVariable)
 	for _, mode := range sqlplan.TableDumpParserModesForOrigin(manifest.CreateSQL) {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", false, err
 		}
 		node, err := mysql.ParseOneWithSQLMode(ctx, manifest.CreateSQL, lower, mode)
 		if err != nil {
@@ -2999,7 +3059,7 @@ func createTableDumpTarget(
 		valid := ok && sqlplan.IsTableDumpTargetDefinition(create)
 		node.Free()
 		if !valid {
-			return "", moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
+			return "", false, moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
 		}
 		sql := tableDumpTargetSQL(manifest.CreateSQL, mode, dbName, tableName)
 		if sql == "" {
@@ -3034,24 +3094,27 @@ func createTableDumpTarget(
 			}
 		}
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if match.hash == "" && !verifiedRelease && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
 			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(&compiler, def)
 			if recoverErr == nil {
 				match.hash, err = tableDumpRecoveredBindingMainHash(ctx, recovered, manifest)
 				if err != nil {
-					return "", err
+					return "", false, err
 				}
 			}
 		}
 		if match.hash != "" {
 			exec := ses.GetShareTxnBackgroundExec(ctx, false)
 			defer exec.Close()
-			return mode, exec.ExecWithSQLMode(ctx, sql, mode)
+			if err := exec.ExecWithSQLMode(ctx, sql, mode); err != nil {
+				return "", false, err
+			}
+			return mode, true, nil
 		}
 	}
-	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+	return "", false, nil
 }
 
 // A pre-reconciliation writer could use the visibility recorded on the index

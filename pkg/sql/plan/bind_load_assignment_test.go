@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -321,6 +322,35 @@ func TestTextLoadTimeScanTypes(t *testing.T) {
 	}
 }
 
+// TestLoadRuneInputType: LOAD reads a RuneX column, in every format, as the
+// CHAR(N) / VARCHAR(N) it stands for, and its scan table definition says so
+// without changing the target's.
+func TestLoadRuneInputType(t *testing.T) {
+	for x := int32(1); x <= types.MaxRuneLen; x++ {
+		for _, varchar := range []bool{false, true} {
+			rt, _ := types.NewRuneType(x, varchar, types.CharsetUTF8)
+			typ := rt.PlanType()
+			typ.NotNullable = true
+			want := rt.RuneStringType().PlanType()
+			want.NotNullable = true
+			for _, format := range []string{tree.CSV, tree.JSONLINE, tree.PARQUET, tree.ARROW} {
+				require.Equal(t, want, loadTimeInputType(format, typ))
+			}
+			def := &TableDef{Cols: []*ColDef{
+				{Name: "a", Typ: typ},
+				{Name: "b", Typ: planpb.Type{Id: int32(types.T_int32)}},
+			}}
+			scan := loadScanTableDef(def)
+			require.NotSame(t, def, scan)
+			require.Equal(t, want, scan.Cols[0].Typ)
+			require.Equal(t, def.Cols[1].Typ, scan.Cols[1].Typ)
+			require.Equal(t, typ, def.Cols[0].Typ, "the target keeps its type")
+		}
+	}
+	def := &TableDef{Cols: []*ColDef{{Name: "b", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 3}}}}
+	require.Same(t, def, loadScanTableDef(def))
+}
+
 // Exercise the actual expression executor: metadata alone cannot prove that
 // decoded TIME is assignable, and parallel staging must retain the raw text.
 func TestLoadTimeAssignmentExecution(t *testing.T) {
@@ -380,5 +410,56 @@ func TestLoadTimeAssignmentExecution(t *testing.T) {
 				require.Equal(t, []uint16{moerr.ER_WARN_DATA_OUT_OF_RANGE}, sink.codes)
 			}
 		})
+	}
+}
+
+// TestLoadRuneAssignmentExecution: the text LOAD reads for a RuneX column,
+// typed as its CHAR(N) / VARCHAR(N) or staged as varchar by parallel LOAD,
+// is packed by the assignment projection.
+func TestLoadRuneAssignmentExecution(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		for _, varchar := range []bool{false, true} {
+			t.Run(fmt.Sprintf("staged=%v/varchar=%v", staged, varchar), func(t *testing.T) {
+				builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+				proc := builder.compCtx.GetProcess()
+				proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "STRICT_TRANS_TABLES", nil })
+				rt, _ := types.NewRuneType(2, varchar, types.CharsetUTF8)
+				typ := rt.PlanType()
+				table := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "v", Typ: typ}}}
+				inputType := loadTimeInputType(tree.CSV, typ)
+				expr := &planpb.Expr{Typ: inputType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
+				inputVecType := rt.RuneStringType()
+				if staged {
+					expr = makeCastExpr(&tree.Load{Param: &tree.ExternParam{}}, "rows.csv", loadScanTableDef(table),
+						&planpb.Node{ProjectList: []*planpb.Expr{expr}}, map[string]int32{"v": 0})[0]
+					inputVecType = types.T_varchar.ToType()
+				}
+				exprs := map[string]*planpb.Expr{"v": expr}
+				require.NoError(t, builder.applyLoadAssignmentCasts(table, exprs, false))
+				require.Equal(t, typ.Id, exprs["v"].Typ.Id)
+				executor, err := colexec.NewExpressionExecutor(proc, exprs["v"])
+				require.NoError(t, err)
+				defer executor.Free()
+				input := batch.NewWithSize(1)
+				input.Vecs[0] = vector.NewVec(inputVecType, proc.Mp())
+				defer input.Clean(proc.Mp())
+				texts := []string{"中é", "a ", ""}
+				for _, s := range texts {
+					require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(s), false, proc.Mp()))
+				}
+				require.NoError(t, vector.AppendBytes(input.Vecs[0], nil, true, proc.Mp()))
+				input.SetRowCount(len(texts) + 1)
+				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.Equal(t, types.T(typ.Id), result.GetType().Oid)
+				for i, s := range texts {
+					if !varchar {
+						s = strings.TrimRight(s, " ")
+					}
+					require.Equal(t, s, types.ValueText(rt, vector.GetAny(result, i, false)))
+				}
+				require.True(t, result.IsNull(uint64(len(texts))))
+			})
+		}
 	}
 }

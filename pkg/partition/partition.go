@@ -426,7 +426,16 @@ func PartitionForOrder(sels []int64, diffs []bool, partitions []int64, vec *vect
 	case types.T_char, types.T_varchar, types.T_text, types.T_blob:
 		return bytesOrderPartition(sels, diffs, partitions, vec)
 	default:
-		return Partition(sels, diffs, partitions, vec)
+		// Any other type: peers are the rows its SQL order ties (a RuneX of a
+		// case-insensitive collation folds case).
+		if vec.IsConst() || !vector.SupportsSQLCompare(vec.GetType().Oid) {
+			return Partition(sels, diffs, partitions, vec)
+		}
+		compare, err := vector.NewSQLCompare(*vec.GetType(), false, false)
+		if err != nil {
+			panic(err)
+		}
+		return comparePartition(sels, diffs, partitions, vec, compare)
 	}
 }
 

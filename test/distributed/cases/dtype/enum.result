@@ -81,7 +81,7 @@ drop table if exists enum03;
 create table enum03 (col1 enum('ejwuijfew', 'ewrwrewretr', 'werwre') not null);
 insert into enum03 values ('ejwuijfew');
 insert into enum03 values (null);
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 select * from enum03;
 ➤ col1[12,-1,0]  𝄀
 ejwuijfew
@@ -342,7 +342,8 @@ select id from insert01 where status in (1, 4) order by id;
 4
 select id from insert01 where status in ('Pending', 4) order by id;
 ➤ id[4,32,0]  𝄀
-1
+1  𝄀
+4
 delete from insert01 where status=3;
 update insert01 set status='Pending' where status=2;
 select * from insert01;
@@ -353,10 +354,11 @@ select * from insert01;
 select * from insert01 where status=4;
 ➤ id[4,32,0]  ¦  order_number[12,-1,0]  ¦  status[12,-1,0]  𝄀
 4  ¦  444  ¦  Cancelled
-select * from insert01 where status in ('Pending',4);
+select * from insert01 where status in ('Pending',4) order by id;
 ➤ id[4,32,0]  ¦  order_number[12,-1,0]  ¦  status[12,-1,0]  𝄀
 1  ¦  111  ¦  Pending  𝄀
-2  ¦  222  ¦  Pending
+2  ¦  222  ¦  Pending  𝄀
+4  ¦  444  ¦  Cancelled
 drop table insert01;
 drop table if exists mysql_compat_special_numeric_context;
 create table mysql_compat_special_numeric_context (
@@ -435,14 +437,8 @@ T
 drop table default01;
 drop table if exists default02;
 create table default02 (`col1` enum('T', 'E') not null default '1');
-desc default02;
-➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
-col1  ¦  enum('T','E')  ¦  NO  ¦    ¦  1  ¦    ¦  
-insert into default02 values(default);
-select * from default02;
-➤ col1[12,-1,0]  𝄀
-T
-drop table default02;
+-- @regex("Invalid default value", true)
+Invalid default value for 'col1'
 drop table if exists default03;
 create table default03 (`col1` enum('T', 'E') not null default 1);
 desc default03;
@@ -465,14 +461,8 @@ E
 drop table default04;
 drop table if exists default05;
 create table default05 (`col1` enum('T', 'E') not null default '2');
-desc default05;
-➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
-col1  ¦  enum('T','E')  ¦  NO  ¦    ¦  2  ¦    ¦  
-insert into default05 values(default);
-select * from default05;
-➤ col1[12,-1,0]  𝄀
-E
-drop table default05;
+-- @regex("Invalid default value", true)
+Invalid default value for 'col1'
 drop table if exists enum04;
 create table enum04(col1 int,col2 enum('38921384','abc','','MOMOMO','矩阵起源'));
 insert into enum04 values(1,'38921384');

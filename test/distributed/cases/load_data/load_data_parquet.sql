@@ -69,6 +69,17 @@ create table t7(id int, name varchar(100), scores json, address json, metadata j
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table t7;
 select * from t7;
 
+-- Optional LIST is rejected at schema mapping for NOT NULL vector targets.
+create table pq_optional_list(id int, col_vec_f32 vecf32(3));
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+drop table pq_optional_list;
+create table pq_optional_list(id int primary key, col_vec_f32 vecf32(3) not null);
+insert into pq_optional_list values(-1, '[7,8,9]');
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+drop table pq_optional_list;
+
 -- Nested text follows CHAR/VARCHAR widths before entering target-typed vectors.
 create table pq_nested_char(id int, address char(4));
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table pq_nested_char;
@@ -251,6 +262,19 @@ truncate pq_stats_check;
 load data infile {'filepath'='$resources/parquet/with_stats.parquet', 'format'='parquet'} into table pq_stats_check;
 select * from pq_stats_check;
 select 'no_stats' as source, count(*), MIN(id), MAX(score) from pq_stats_check;
+
+-- Issue 32229: optional footer statistics must not change the loaded values.
+drop table if exists pq_coalesced_bool;
+create table pq_coalesced_bool(a int primary key, s varchar(6000));
+load data infile {'filepath'='$resources/parquet/coalesced_bool_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool;
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+truncate table pq_coalesced_bool;
+load data infile {'filepath'='$resources/parquet/coalesced_bool_no_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool;
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+truncate table pq_coalesced_bool;
+load data infile {'filepath'='$resources/parquet/coalesced_bool_statistics.parquet', 'format'='parquet'} into table pq_coalesced_bool parallel 'false';
+select a, length(s), s = case a when 1 then 'a' else repeat('z', 5000) end from pq_coalesced_bool order by a;
+drop table pq_coalesced_bool;
 
 -- empty file
 -- parquet file column number equal to table column number, and column name is not same

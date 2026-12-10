@@ -20,46 +20,16 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// Short varlen values are commonly cheaper to fetch with the predicate
-// columns in one I/O. For bounded values, use the logical payload of a full
-// object block instead of a field-width-only cutoff. A 96-byte value in the
-// standard 8192-row block represents 768 KiB, which is large enough to avoid
-// eagerly copying the whole output column for a selective filter. Unbounded
-// payload types are always candidates.
-const lateMaterializationMinVarlenBlockBytes = 768 << 10
-
-// IsLateMaterializationCandidate reports whether a column can benefit from selected-row reads.
+// IsLateMaterializationCandidate shares the scan's type policy with its cost model.
 func IsLateMaterializationCandidate(typ plan.Type) bool {
-	switch types.T(typ.Id) {
-	case types.T_text,
-		types.T_blob,
-		types.T_json,
-		types.T_datalink,
-		types.T_geometry,
-		types.T_geometry32,
-		types.T_array_float32,
-		types.T_array_float64,
-		types.T_array_bf16,
-		types.T_array_float16,
-		types.T_array_int8,
-		types.T_array_uint8,
-		types.T_array_float8,
-		types.T_array_float4:
-		return true
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
-		return typ.Width > 0 &&
-			int64(typ.Width)*int64(objectio.BlockMaxRows) >= lateMaterializationMinVarlenBlockBytes
-	default:
-		return false
-	}
+	return sqlplan.IsLateMaterializationCandidate(typ)
 }
 
 // CollectFilterColumnPositions records the input columns needed to evaluate a filter.

@@ -149,12 +149,21 @@ func (b *ExecutionResourceBudget) memoryHeadroomRefreshNeededLocked() bool {
 // cached OS sample by all charged bytes not backed before that sample. Freed
 // backing loses its credit even if a new allocation replaces it. b.mu must be held.
 func (b *ExecutionResourceBudget) physicalGrowthHeadroomLocked() (available uint64, measured bool, unbacked uint64) {
+	if b == nil {
+		return 0, false, 0
+	}
+	return b.physicalGrowthHeadroomForLocked(b.aggregateUsed)
+}
+
+// physicalGrowthHeadroomForLocked is physicalGrowthHeadroomLocked with charged
+// standing for the CN's charged bytes. b.mu must be held.
+func (b *ExecutionResourceBudget) physicalGrowthHeadroomForLocked(charged uint64) (available uint64, measured bool, unbacked uint64) {
 	if b == nil || !b.memoryHeadroomMeasured {
 		return 0, false, 0
 	}
 	remaining := b.memoryHeadroomBytes
 	committed := b.memoryHeadroomBacking.RetainedCapacity()
-	unbacked = b.aggregateUsed - min(b.aggregateUsed, committed)
+	unbacked = charged - min(charged, committed)
 	if unbacked >= remaining {
 		return 0, true, unbacked
 	}
@@ -223,15 +232,18 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	b.memoryGrowthReportedBytes += current
 	p.reported = current
 
-	queryParticipantBytes := min(g.used, g.memoryGrowthReportedBytes)
-	queryFixed := g.used - queryParticipantBytes
+	// Recovery slack yields to any admission that needs its bytes, so the
+	// pools below do not count it.
+	queryUsed, cnUsed := g.committedLocked(), b.committedLocked()
+	queryParticipantBytes := min(queryUsed, g.memoryGrowthReportedBytes)
+	queryFixed := queryUsed - queryParticipantBytes
 	queryPool := uint64(0)
 	if queryFixed < g.cap {
 		queryPool = g.cap - queryFixed
 	}
 
-	cnParticipantBytes := min(b.aggregateUsed, b.memoryGrowthReportedBytes)
-	cnFixed := b.aggregateUsed - cnParticipantBytes
+	cnParticipantBytes := min(cnUsed, b.memoryGrowthReportedBytes)
+	cnFixed := cnUsed - cnParticipantBytes
 	cnPool := uint64(0)
 	if cnFixed < b.aggregateCap {
 		cnPool = b.aggregateCap - cnFixed
@@ -242,7 +254,7 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	}
 	cnLimit := cnPool / b.memoryGrowthParticipants
 	limit := min(queryLimit, cnLimit)
-	if growthHeadroom, measured, _ := b.physicalGrowthHeadroomLocked(); measured {
+	if growthHeadroom, measured, _ := b.physicalGrowthHeadroomForLocked(cnUsed); measured {
 		physicalShare := growthHeadroom / b.memoryGrowthParticipants
 		physicalLimit := current
 		if physicalShare > ^uint64(0)-physicalLimit {

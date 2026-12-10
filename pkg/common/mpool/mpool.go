@@ -518,14 +518,16 @@ type MPool struct {
 }
 
 type poolCore struct {
-	id       int64      // mpool generated, used to look up the MPool
-	tag      string     // user supplied, for debug/inspect
-	cap      int64      // pool capacity
-	stats    MPoolStats // stats
-	resource resourceMemoryStats
-	epoch    atomic.Pointer[ResourcePeakEpoch]
-	details  atomic.Pointer[mpoolDetails]
-	onHeap   *onHeapOwnership
+	id    int64      // mpool generated, used to look up the MPool
+	tag   string     // user supplied, for debug/inspect
+	cap   int64      // pool capacity
+	stats MPoolStats // stats
+	// offHeapUsed includes both in-flight reservations and live allocations.
+	offHeapUsed atomic.Int64
+	resource    resourceMemoryStats
+	epoch       atomic.Pointer[ResourcePeakEpoch]
+	details     atomic.Pointer[mpoolDetails]
+	onHeap      *onHeapOwnership
 
 	noLock bool
 	ptrs   map[unsafe.Pointer]memHdr
@@ -770,6 +772,7 @@ func (mp *MPool) destroy() {
 			nfree := mp.stats.NumAlloc.Load() - mp.stats.NumFree.Load()
 			mp.stats.RecordManyFrees(mp.tag, nfree, liveBytes)
 			globalStats.RecordManyFrees(mp.tag, nfree, liveBytes)
+			mp.releaseOffHeapCapacity(liveBytes)
 			mp.resource.recordFree(liveBytes)
 		}
 		if onHeapBytes != 0 {
@@ -994,6 +997,7 @@ func DeleteMPool(mp *MPool) {
 
 var nextPool int64
 var globalCap atomic.Int64
+var globalOffHeapUsed atomic.Int64
 var globalStats MPoolStats
 var globalOnHeapStats OnHeapOwnershipStats
 var globalPools sync.Map
@@ -1062,6 +1066,50 @@ func GlobalCap() int64 {
 		return PB
 	}
 	return n
+}
+
+// tryReserveOffHeap admits a validated, positive size without overflowing the
+// counter. A limit below the current usage rejects further reservations.
+func tryReserveOffHeap(used *atomic.Int64, limit, size int64) bool {
+	for {
+		current := used.Load()
+		if current > limit || size > limit-current {
+			return false
+		}
+		if used.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
+}
+
+func (mp *MPool) reserveOffHeapCapacity(size int64, reallocating bool) error {
+	if !tryReserveOffHeap(&globalOffHeapUsed, GlobalCap(), size) {
+		if reallocating {
+			return moerr.NewMPoolCapacityNoCtxf("global cap exceeded while reallocating %d bytes", size)
+		}
+		return moerr.NewMPoolCapacityNoCtxf("global cap exceeded while allocating %d bytes", size)
+	}
+	if !tryReserveOffHeap(&mp.offHeapUsed, mp.Cap(), size) {
+		globalOffHeapUsed.Add(-size)
+		if reallocating {
+			return moerr.NewMPoolCapacityNoCtxf("mpool out of space, realloc %d bytes, cap %d", size, mp.cap)
+		}
+		return moerr.NewMPoolCapacityNoCtxf("mpool out of space, alloc %d bytes, cap %d", size, mp.cap)
+	}
+	return nil
+}
+
+// Release after freeing the backing and removing any published live bytes,
+// so newly admitted allocations cannot push the public counters over capacity.
+func (mp *MPool) releaseOffHeapCapacity(size int64) {
+	mp.offHeapUsed.Add(-size)
+	globalOffHeapUsed.Add(-size)
+}
+
+// Publish a successful allocation while its capacity is still reserved.
+func (mp *MPool) recordOffHeapAlloc(size int64) {
+	globalStats.RecordAlloc("global", size)
+	mp.stats.RecordAlloc(mp.tag, size)
 }
 
 var CapLimit = math.MaxInt32 // 2GB - 1
@@ -1214,23 +1262,12 @@ func (mp *MPool) alloc(
 	hdr.SetGuard()
 
 	if offHeap {
-		gcurr := globalStats.RecordAlloc("global", sz)
-		if gcurr > GlobalCap() {
-			globalStats.RecordFree("global", sz)
-			return nil, moerr.NewMPoolCapacityNoCtxf(
-				"global cap exceeded while allocating %d bytes", sz)
-		}
-		mycurr := mp.stats.RecordAlloc(mp.tag, sz)
-		if mycurr > mp.Cap() {
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
-			return nil, moerr.NewMPoolCapacityNoCtxf(
-				"mpool out of space, alloc %d bytes, cap %d", sz, mp.cap)
+		if err = mp.reserveOffHeapCapacity(sz, false); err != nil {
+			return nil, err
 		}
 		bs, err = simpleCAllocator().Allocate(uint64(sz))
 		if err != nil {
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
+			mp.releaseOffHeapCapacity(sz)
 			return nil, moerr.NewMPoolCapacityNoCtxf(
 				"physical allocator rejected %d bytes: %v", sz, err)
 		}
@@ -1242,8 +1279,7 @@ func (mp *MPool) alloc(
 	if err = mp.recordPtrHdr(ptr, hdr); err != nil {
 		if offHeap {
 			simpleCAllocator().Deallocate(bs, uint64(sz))
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
+			mp.releaseOffHeapCapacity(sz)
 		}
 		return nil, err
 	}
@@ -1253,6 +1289,7 @@ func (mp *MPool) alloc(
 			details.recordOnHeapAlloc(detailk, sz)
 		}
 	} else {
+		mp.recordOffHeapAlloc(sz)
 		mp.recordResourcePeak(mp.resource.recordAlloc(sz))
 		if details := mp.details.Load(); details != nil {
 			details.recordAlloc(detailk, sz)
@@ -1280,8 +1317,7 @@ func (mp *MPool) allocAccounted(
 	var err error
 	accountHeld := false
 	metadataHeld := false
-	globalHeld := false
-	poolHeld := false
+	capacityHeld := false
 	physicalHeld := false
 	backingCommitted := false
 	published := false
@@ -1295,11 +1331,8 @@ func (mp *MPool) allocAccounted(
 		if backingCommitted {
 			request.account.registry.releaseCommittedCapacity(uint64(sz))
 		}
-		if poolHeld {
-			mp.stats.RecordFree(mp.tag, sz)
-		}
-		if globalHeld {
-			globalStats.RecordFree("global", sz)
+		if capacityHeld {
+			mp.releaseOffHeapCapacity(sz)
 		}
 		if metadataHeld {
 			request.account.registry.releaseMetadata()
@@ -1334,18 +1367,10 @@ func (mp *MPool) allocAccounted(
 	hdr.SetGuard()
 	lease := newAccountAllocationLease(request.account, request.owner, request.site, ProfilingEnabled(), request.capacityClass)
 
-	gcurr := globalStats.RecordAlloc("global", sz)
-	globalHeld = true
-	if gcurr > GlobalCap() {
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"global cap exceeded while allocating %d bytes", sz)
+	if err = mp.reserveOffHeapCapacity(sz, false); err != nil {
+		return nil, err
 	}
-	mycurr := mp.stats.RecordAlloc(mp.tag, sz)
-	poolHeld = true
-	if mycurr > mp.Cap() {
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"mpool out of space, alloc %d bytes, cap %d", sz, mp.cap)
-	}
+	capacityHeld = true
 	bs, err = simpleCAllocator().Allocate(uint64(sz))
 	if err != nil {
 		return nil, moerr.NewMPoolCapacityNoCtxf(
@@ -1364,6 +1389,7 @@ func (mp *MPool) allocAccounted(
 		return nil, err
 	}
 	published = true
+	mp.recordOffHeapAlloc(sz)
 	mp.recordResourcePeak(mp.resource.recordAlloc(sz))
 	if details := mp.details.Load(); details != nil {
 		details.recordAlloc(detailk, sz)
@@ -1433,6 +1459,7 @@ func (mp *MPool) freePtr(detailk string, ptr unsafe.Pointer) {
 				}
 				globalStats.RecordFree("global", sz)
 				simpleCAllocator().Deallocate(unsafe.Slice((*byte)(ptr), sz), uint64(sz))
+				globalOffHeapUsed.Add(-sz)
 				if hdr.isAdmitted() {
 					lease.admitted().release()
 				} else if hdr.isAccounted() {
@@ -1491,6 +1518,7 @@ func (mp *MPool) freePtrInternal(
 	}
 
 	simpleCAllocator().Deallocate(unsafe.Slice((*byte)(ptr), sz), uint64(sz))
+	mp.releaseOffHeapCapacity(sz)
 	if hdr.isAdmitted() {
 		lease.admitted().release()
 	} else if hdr.isAccounted() {
@@ -1709,16 +1737,8 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 	// C realloc may allocate the replacement before releasing the old block.
 	// Admit the complete temporary peak before entering the allocator, then
 	// retain the new-size charge and release only the old-size charge on success.
-	if globalStats.RecordAlloc("global", int64(sz)) > GlobalCap() {
-		globalStats.RecordFree("global", int64(sz))
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"global cap exceeded while reallocating %d bytes", sz)
-	}
-	if mp.stats.RecordAlloc(mp.tag, int64(sz)) > mp.Cap() {
-		mp.stats.RecordFree(mp.tag, int64(sz))
-		globalStats.RecordFree("global", int64(sz))
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"mpool out of space, realloc %d bytes, cap %d", sz, mp.cap)
+	if err := mp.reserveOffHeapCapacity(int64(sz), true); err != nil {
+		return nil, err
 	}
 
 	// Retire address-keyed state before realloc can release the address to
@@ -1739,8 +1759,7 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 		if restoreErr := mp.recordPtrHdr(oldptr, hdr); restoreErr != nil {
 			panic(restoreErr)
 		}
-		mp.stats.RecordFree(mp.tag, int64(sz))
-		globalStats.RecordFree("global", int64(sz))
+		mp.releaseOffHeapCapacity(int64(sz))
 		return nil, moerr.NewMPoolCapacityNoCtxf(
 			"physical allocator rejected realloc to %d bytes: %v", sz, err)
 	}
@@ -1755,8 +1774,10 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 		panic(err)
 	}
 	profileRecordRealloc(3, oldProfile, uintptr(newptr), int64(oldSize), int64(sz))
+	mp.recordOffHeapAlloc(int64(sz))
 	globalStats.RecordFree("global", int64(oldSize))
 	mp.stats.RecordFree(mp.tag, int64(oldSize))
+	mp.releaseOffHeapCapacity(int64(oldSize))
 	mp.resource.recordFree(int64(oldSize))
 	mp.recordResourcePeak(mp.resource.recordAlloc(int64(sz)))
 	return newbs, nil
@@ -1914,34 +1935,13 @@ func MPoolControl(tag string, cmd string) string {
 }
 
 var simpleCAllocator = sync.OnceValue(func() *malloc.SimpleCAllocator {
-	const (
-		libcTrimMinFreedBytes = 64 << 20
-		libcTrimCooldown      = time.Second
-	)
-	sca := malloc.NewSimpleCAllocator(
+	return malloc.NewSimpleCAllocator(
 		v2.MallocCounter.WithLabelValues("mpool-allocate"),
 		v2.MallocGauge.WithLabelValues("mpool-inuse"),
 		v2.MallocCounter.WithLabelValues("mpool-allocate-objects"),
 		v2.MallocGauge.WithLabelValues("mpool-inuse-objects"),
 		v2.OffHeapInuseGauge.WithLabelValues("mpool"),
 	)
-	sca.EnableMmapCache(
-		func() uint64 {
-			// Cached mappings are reclaimable and short-lived, but keep their
-			// virtual address space bounded relative to the configured memory
-			// limit. One GiB covers the large hash-table working set without
-			// allowing libc-style unbounded arena retention.
-			return uint64(min(GlobalCap()/4, GB))
-		},
-		v2.OffHeapInuseGauge.WithLabelValues("mpool-cache"),
-	)
-	sca.EnableLibcTrim(
-		libcTrimMinFreedBytes,
-		libcTrimCooldown,
-		v2.CAllocatorTrimCounter.WithLabelValues("released"),
-		v2.CAllocatorTrimCounter.WithLabelValues("noop"),
-	)
-	return sca
 })
 
 func init() {
@@ -2161,19 +2161,12 @@ func (mp *MPool) allocAdmittedWithDetailK(detailk string, size int64, admit Phys
 			release()
 		}
 	}()
-	if globalStats.RecordAlloc("global", size) > GlobalCap() {
-		globalStats.RecordFree("global", size)
-		return nil, moerr.NewMPoolCapacityNoCtxf("global cap exceeded while allocating %d bytes", size)
-	}
-	if mp.stats.RecordAlloc(mp.tag, size) > mp.Cap() {
-		mp.stats.RecordFree(mp.tag, size)
-		globalStats.RecordFree("global", size)
-		return nil, moerr.NewMPoolCapacityNoCtxf("mpool out of space, alloc %d bytes, cap %d", size, mp.cap)
+	if err = mp.reserveOffHeapCapacity(size, false); err != nil {
+		return nil, err
 	}
 	backing, err := simpleCAllocator().Allocate(uint64(size))
 	if err != nil {
-		mp.stats.RecordFree(mp.tag, size)
-		globalStats.RecordFree("global", size)
+		mp.releaseOffHeapCapacity(size)
 		return nil, moerr.NewMPoolCapacityNoCtxf("physical allocator rejected %d bytes: %v", size, err)
 	}
 	hdr := memHdr{poolId: mp.id, allocSz: int32(size), kind: memKindAdmittedOffHeap}
@@ -2182,11 +2175,11 @@ func (mp *MPool) allocAdmittedWithDetailK(detailk string, size int64, admit Phys
 	lease := &physicalAdmissionLease{admit: admit, release: release}
 	if err = mp.recordAccountedPtrMetadata(ptr, hdr, allocationLease{source: unsafe.Pointer(lease)}); err != nil {
 		simpleCAllocator().Deallocate(backing, uint64(size))
-		mp.stats.RecordFree(mp.tag, size)
-		globalStats.RecordFree("global", size)
+		mp.releaseOffHeapCapacity(size)
 		return nil, err
 	}
 	published = true
+	mp.recordOffHeapAlloc(size)
 	mp.recordResourcePeak(mp.resource.recordAlloc(size))
 	if details := mp.details.Load(); details != nil {
 		details.recordAlloc(detailk, size)

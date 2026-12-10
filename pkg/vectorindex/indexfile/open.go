@@ -235,6 +235,23 @@ func rebuildCached(ctx context.Context, env *Env, rel engine.Relation, ref *Ref,
 		}
 		return nil, err
 	}
+	// Keep a read-only handle for the uncached fallback, then close the writer before
+	// the cache measures the file's allocated blocks.
+	reader, err := os.Open(tmp.Name())
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = tmp.Close()
+			return nil, ctxErr
+		}
+		return &File{f: tmp, size: ref.Size}, nil
+	}
+	if err := tmp.Close(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = reader.Close()
+			return nil, ctxErr
+		}
+		return &File{f: reader, size: ref.Size}, nil
+	}
 	written, err := env.Cache.Put(ctx, name, []fileservice.IndexCacheFile{
 		{Name: dataFile, Path: tmp.Name()},
 		{Name: manifestFile, Open: func(context.Context) (io.ReadCloser, error) {
@@ -242,19 +259,19 @@ func rebuildCached(ctx context.Context, env *Env, rel engine.Relation, ref *Ref,
 		}},
 	})
 	if err != nil {
-		_ = tmp.Close()
+		_ = reader.Close()
 		return nil, err
 	}
 	if written {
 		verified.add(env.Cache.Path() + "\x00" + name)
 	}
 	if f, err := openCached(ctx, env.Cache, name, ref, env.Cache.CheckOnStartup()); f != nil || err != nil {
-		_ = tmp.Close()
+		_ = reader.Close()
 		return f, err
 	}
 	// Not cached (cache write failed or the entry was evicted at once): serve the
-	// rebuilt file, which stays readable through tmp after remove.
-	return &File{f: tmp, size: ref.Size}, nil
+	// rebuilt file, which stays readable through reader after remove.
+	return &File{f: reader, size: ref.Size}, nil
 }
 
 // rebuildTemp rebuilds the file into a private temp file removed on close.

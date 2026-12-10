@@ -243,12 +243,7 @@ func TestEnumSmallintUnsignedPlanCoercion(t *testing.T) {
 	})
 
 	t.Run("enum to enum different member sets and orders keep label comparison", func(t *testing.T) {
-		// The planner binds ENUM/ENUM comparisons in the VARCHAR label
-		// domain: attempt-1 RED evidence (overlay baseline) showed both
-		// operands bound as T_varchar, not raw T_enum sentinels. The
-		// preservation contract is that these comparisons stay in the
-		// string domain with no uint16-domain casts, for a different
-		// member set and for the same members in a different order.
+		// Different domains compare collated labels, never the raw ordinals.
 		for _, members := range []string{"x,y", "c,b,a"} {
 			ctx := enumNumericMockContext(t, enumType,
 				planpb.Type{Id: int32(types.T_enum), Enumvalues: members})
@@ -260,10 +255,12 @@ func TestEnumSmallintUnsignedPlanCoercion(t *testing.T) {
 			f := expr.GetF()
 			require.NotNil(t, f, "%s", members)
 			require.Len(t, f.Args, 2, "%s", members)
-			require.Equal(t, int32(types.T_varchar), f.Args[0].Typ.Id,
-				"%s left operand stays in the label domain", members)
-			require.Equal(t, int32(types.T_varchar), f.Args[1].Typ.Id,
-				"%s right operand stays in the label domain", members)
+			for _, arg := range f.Args {
+				key := arg.GetF()
+				require.NotNil(t, key, members)
+				require.Equal(t, "_enum_general_ci_key", key.Func.ObjName)
+				require.Equal(t, int32(types.T_varchar), key.Args[0].Typ.Id)
+			}
 			require.Equal(t, 0, countCastsToUint16(expr),
 				"ENUM/ENUM comparison must not be forced into the numeric domain (%s)", members)
 		}

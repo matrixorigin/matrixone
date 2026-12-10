@@ -225,6 +225,74 @@ func compPkCol(colName string, pkName string) bool {
 	return colName == pkName
 }
 
+// normalizeSortKeyDecimalBounds converts scalar constants to the column's
+// persisted scale. A round trip proves that no SQL value was rounded,
+// truncated or overflowed. Otherwise the caller must use residual SQL
+// evaluation instead of risking false-negative sort-key pruning.
+func normalizeSortKeyDecimalBounds(columnType types.Type, valueExprs []*plan.Expr, values [][]byte) ([][]byte, bool) {
+	if !columnType.Oid.IsDecimal() {
+		return values, true
+	}
+	if len(valueExprs) != len(values) {
+		return nil, false
+	}
+	normalized := make([][]byte, len(values))
+	copy(normalized, values)
+	for i, valueExpr := range valueExprs {
+		if valueExpr == nil || types.T(valueExpr.Typ.Id) != columnType.Oid {
+			return nil, false
+		}
+		if values[i] == nil {
+			continue
+		}
+		if len(values[i]) != columnType.Oid.FixedLength() {
+			return nil, false
+		}
+		delta := columnType.Scale - valueExpr.Typ.Scale
+		if delta == 0 {
+			continue
+		}
+		switch columnType.Oid {
+		case types.T_decimal64:
+			value := types.DecodeDecimal64(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal64(&scaled)
+		case types.T_decimal128:
+			value := types.DecodeDecimal128(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal128(&scaled)
+		case types.T_decimal256:
+			value := types.DecodeDecimal256(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal256(&scaled)
+		default:
+			return nil, false
+		}
+	}
+	return normalized, true
+}
+
 func evalValue(
 	expr *plan.Expr,
 	exprImpl *plan.Expr_F,
@@ -286,13 +354,43 @@ func evalValue(
 		}
 	})
 
+	columnType := types.New(types.T(tblDef.Cols[colPos].Typ.Id), tblDef.Cols[colPos].Typ.Width, tblDef.Cols[colPos].Typ.Scale)
 	if isVec {
-		return true, types.T(tblDef.Cols[colPos].Typ.Id), [][]byte{val}
+		if columnType.Oid.IsDecimal() {
+			// MakeInExpr labels the argument with the column type, while the
+			// serialized vector carries its own type and scale. Inspect only the
+			// decoded metadata; filter construction owns NULL removal and sorting.
+			vec, err := decodePKInVector(val)
+			if err != nil {
+				return false, 0, nil
+			}
+			defer vec.Free(nil)
+			if vec.GetType().Oid != columnType.Oid || vec.GetType().Scale != columnType.Scale {
+				return false, 0, nil
+			}
+		}
+		return true, columnType.Oid, [][]byte{val}
 	}
-	if mixedTemporalColumnAndValues(types.T(tblDef.Cols[colPos].Typ.Id), valExprs) {
+	if mixedTemporalColumnAndValues(columnType.Oid, valExprs) {
 		return false, 0, nil
 	}
-	return true, types.T(tblDef.Cols[colPos].Typ.Id), vals
+	if columnType.Oid.IsDecimal() {
+		boundCount := len(vals)
+		if exprImpl.F.Func.ObjName == "in_range" || exprImpl.F.Func.ObjName == "prefix_in_range" {
+			// The third argument is the open/closed range marker, not a decimal
+			// bound. Keep it out of type and scale validation.
+			boundCount = 2
+		}
+		if len(valExprs) < boundCount || len(vals) < boundCount {
+			return false, 0, nil
+		}
+		normalized, normalizedOK := normalizeSortKeyDecimalBounds(columnType, valExprs[:boundCount], vals[:boundCount])
+		if !normalizedOK {
+			return false, 0, nil
+		}
+		copy(vals[:boundCount], normalized)
+	}
+	return true, columnType.Oid, vals
 }
 
 // A BasePKFilter compares persisted primary-key bytes directly. DATETIME and

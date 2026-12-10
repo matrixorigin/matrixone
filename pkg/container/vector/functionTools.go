@@ -67,6 +67,11 @@ func GenerateFunctionFixedTypeParameter[T types.FixedSizeTExceptStrType](v *Vect
 		}
 	}
 
+	if v.class >= DICT && dictParameterUsable[T](t) {
+		checkType[T](v)
+		return newFunctionParameterDict[T](v)
+	}
+
 	// Special handling for type conversions to decimal128
 	var cols []T
 	var convertedType types.Type
@@ -188,6 +193,15 @@ func ReuseFunctionFixedTypeParameter[T types.FixedSizeTExceptStrType](v *Vector,
 		r.sourceVector = v
 		return true
 	}
+	if v.class >= DICT {
+		r, ok := f.(*FunctionParameterDict[T])
+		if !ok || !dictParameterUsable[T](v.GetType()) {
+			return false
+		}
+		checkType[T](v)
+		r.reset(v)
+		return true
+	}
 	if v.IsConst() {
 		r, ok := f.(*FunctionParameterScalar[T])
 		if !ok {
@@ -226,6 +240,9 @@ func GenerateFunctionStrParameter(v *Vector) FunctionParameterWrapper[types.Varl
 			typ:          *t,
 			sourceVector: v,
 		}
+	}
+	if v.class >= DICT {
+		return newFunctionParameterDict[types.Varlena](v)
 	}
 	var cols []types.Varlena
 	ToSliceNoTypeCheck(v, &cols)
@@ -282,6 +299,14 @@ func ReuseFunctionStrParameter(v *Vector, f FunctionParameterWrapper[types.Varle
 			return false
 		}
 		r.sourceVector = v
+		return true
+	}
+	if v.class >= DICT {
+		r, ok := f.(*FunctionParameterDict[types.Varlena])
+		if !ok {
+			return false
+		}
+		r.reset(v)
 		return true
 	}
 	var cols []types.Varlena
@@ -779,6 +804,42 @@ func (fr *FunctionResult[T]) AppendBytes(val []byte, isnull bool) error {
 	return nil
 }
 
+// TryAppendInlineBytes materializes ordinary text expression values, not the
+// source column's provenance. It never publishes an external area offset.
+// If any row needs scalar handling, leave the destination untouched.
+func (fr *FunctionResult[T]) TryAppendInlineBytes(src *Vector, n, maxBytes int) (bool, error) {
+	dst := fr.vec
+	if !fr.isVarlena || n < 2 || maxBytes < 0 || !src.typ.Eq(dst.typ) ||
+		(dst.typ.Oid != types.T_char && dst.typ.Oid != types.T_varchar && dst.typ.Oid != types.T_text) ||
+		types.IsUnicodeCollation(dst.typ.Charset) ||
+		src.IsConst() || src.length != n || len(src.area) != 0 ||
+		dst.length != 0 || dst.IsConst() || dst.IsReadOnly() || dst == src || dst.dataAliases(src) {
+		return false, nil
+	}
+	values := MustFixedColNoTypeCheck[types.Varlena](src)
+	limit := min(maxBytes, types.VarlenaInlineSize)
+	for i := range values {
+		if int(values[i][0]) > limit {
+			return false, nil
+		}
+	}
+	if err := extendWithBitmaps(dst, n, fr.mp, src.nsp.Any()); err != nil {
+		return true, err
+	}
+	out := toSliceOfLengthNoTypeCheck[types.Varlena](dst, n)
+	copy(out, values)
+	src.nsp.Foreach(func(row uint64) bool {
+		if row >= uint64(n) {
+			return false
+		}
+		out[row] = types.Varlena{}
+		dst.nsp.Add(row)
+		return true
+	})
+	dst.setLengthAfterExtend(n)
+	return true, nil
+}
+
 // AppendMultiBytes appends cnt logical rows backed by one materialized varlena
 // payload. Non-inline descriptors intentionally share the same area range.
 func (fr *FunctionResult[T]) AppendMultiBytes(val []byte, isnull bool, cnt int) error {
@@ -908,4 +969,105 @@ func NewFunctionResultWrapper(typ types.Type, mp *mpool.MPool) FunctionResultWra
 		panic(fmt.Sprintf("unexpected type %s for function result", typ))
 	}
 	return ops.newResult(typ, mp)
+}
+
+var _ FunctionParameterWrapper[int64] = &FunctionParameterDict[int64]{}
+var _ FunctionParameterWrapper[types.Varlena] = &FunctionParameterDict[types.Varlena]{}
+
+// FunctionParameterDict wraps a DICT vector: values are read through its
+// dictionary, and only UnSafeGetAllValue flattens the vector.
+type FunctionParameterDict[T types.FixedSizeT] struct {
+	typ          types.Type
+	sourceVector *Vector
+	codes        []uint8
+	entries      []T
+	area         []byte
+	hasNull      bool
+	// flat holds the values once UnSafeGetAllValue has flattened the
+	// vector: an owned vector's codes are gone then.
+	flat    []T
+	flatNsp *nulls.Nulls
+}
+
+// dictParameterUsable reports whether a T parameter of type t reads a DICT
+// vector as is; the Decimal128 conversions read the column as a slice.
+func dictParameterUsable[T types.FixedSizeT](t *types.Type) bool {
+	var anyT T
+	if _, ok := any(anyT).(types.Decimal128); ok {
+		// typeswitch:partial mirrors the Decimal128 conversions in GenerateFunctionFixedTypeParameter, which read only decimal64, float64 and float32
+		return t.Oid != types.T_decimal64 && t.Oid != types.T_float64 && t.Oid != types.T_float32
+	}
+	return true
+}
+
+func (p *FunctionParameterDict[T]) reset(v *Vector) {
+	p.typ = *v.GetType()
+	p.sourceVector = v
+	p.codes = v.data[:v.length]
+	p.area = v.area
+	p.hasNull = !v.nsp.IsEmpty()
+	p.flat, p.flatNsp = nil, nil
+	if ndv := dictNdv(v.area); ndv > 0 {
+		p.entries = viewAs[T](v.area[dictHeaderSize:], ndv)
+	} else {
+		p.entries = nil
+	}
+}
+
+func newFunctionParameterDict[T types.FixedSizeT](v *Vector) *FunctionParameterDict[T] {
+	p := &FunctionParameterDict[T]{}
+	p.reset(v)
+	return p
+}
+
+func (p *FunctionParameterDict[T]) GetType() types.Type {
+	return p.typ
+}
+
+func (p *FunctionParameterDict[T]) GetSourceVector() *Vector {
+	return p.sourceVector
+}
+
+func (p *FunctionParameterDict[T]) GetValue(idx uint64) (value T, isNull bool) {
+	if p.flat != nil {
+		if p.flatNsp.Contains(idx) {
+			return value, true
+		}
+		return p.flat[idx], false
+	}
+	c := p.codes[idx]
+	if c == DictNullCode {
+		return value, true
+	}
+	return p.entries[c], false
+}
+
+func (p *FunctionParameterDict[T]) GetStrValue(idx uint64) ([]byte, bool) {
+	if p.flat != nil {
+		if p.flatNsp.Contains(idx) {
+			return nil, true
+		}
+		return asVarlena(&p.flat[idx]).GetByteSlice(p.area), false
+	}
+	c := p.codes[idx]
+	if c == DictNullCode {
+		return nil, true
+	}
+	return asVarlena(&p.entries[c]).GetByteSlice(p.area), false
+}
+
+// UnSafeGetAllValue flattens the source vector: the values must be a slice.
+func (p *FunctionParameterDict[T]) UnSafeGetAllValue() []T {
+	if p.flat == nil {
+		v := p.sourceVector
+		p.flat = MustFixedColNoTypeCheck[T](v)
+		p.flatNsp = &v.nsp
+		p.area = v.area
+		p.codes, p.entries = nil, nil
+	}
+	return p.flat
+}
+
+func (p *FunctionParameterDict[T]) WithAnyNullValue() bool {
+	return p.hasNull
 }

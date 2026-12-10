@@ -463,6 +463,7 @@ type QueryBuilder struct {
 	// grouping keys. Each alias keeps its original column identity through
 	// final column pruning without changing the executable plan format.
 	scalarReaggAliases             map[int32][]scalarReaggAlias
+	rangeScalarDedupCandidates     []int32
 	headingProvenanceByNode        map[int32]headingProvenanceMap
 	validationPrivilegeCarriers    []*plan.Node
 	validationPrivilegeCarrierKeys map[string]struct{}
@@ -506,6 +507,7 @@ type QueryBuilder struct {
 	// SELECT window expressions. Internal ROW_NUMBER windows used by correlated
 	// LIMIT and DML deduplication must stay on their dedicated paths.
 	userWindowNodes          map[int32]struct{}
+	literalZeroValueWindows  map[*plan.Expr]struct{}
 	internalTopNWindows      map[int32]struct{}
 	partitionTopNWindowNodes map[int32]struct{}
 	// distinctKeyLocalPreAggs marks the first (group keys, DISTINCT key)
@@ -1219,7 +1221,11 @@ type BindContext struct {
 	//view in binding or already bound
 	boundViews map[[2]string]*tree.CreateView
 	// viewPath contains immutable per-view binding contexts, in authorization order.
-	viewPath []*plan.ViewStep
+	viewPath                  []*plan.ViewStep
+	publishedViewSource       PublishedViewSource
+	publishedViewSubscription *SubscriptionMeta
+	// Default SHOW may already be binding in the publisher catalog.
+	publishedViewInPublisherCatalog bool
 
 	// lower is sys var lower_case_table_names
 	lower int64

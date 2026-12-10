@@ -189,7 +189,10 @@ func (s *service) UpgradeOneTenant(ctx context.Context, tenantID int32) error {
 							// tenants already at 4.0.7.
 							continue
 						}
-						if err := v.HandleTenantUpgrade(ctx, tenantID, txn); err != nil {
+						start := time.Now()
+						err := v.HandleTenantUpgrade(ctx, tenantID, txn)
+						logTenantUpgradeVersion(txn, tenantID, v.Metadata().Version, start, err)
+						if err != nil {
 							return err
 						}
 						if err := versions.UpgradeTenantVersion(tenantID, v.Metadata().Version, txn); err != nil {

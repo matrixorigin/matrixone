@@ -31,6 +31,42 @@ import (
 	"golang.org/x/exp/rand"
 )
 
+func TestInlineTextResult(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	typ := types.New(types.T_char, 6, 0)
+	src := NewVec(typ, mp)
+	t.Cleanup(func() { src.Free(mp) })
+	for i, value := range []string{"a ", "", "你"} {
+		require.NoError(t, AppendBytes(src, []byte(value), i == 1, mp))
+	}
+	r := MustFunctionResult[types.Varlena](NewFunctionResultWrapper(typ, mp))
+	t.Cleanup(r.Free)
+	require.NoError(t, r.PreExtendAndReset(src.Length()))
+	ok, err := r.TryAppendInlineBytes(src, src.Length(), 2)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, r.GetResultVector().Length())
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 6)
+	require.NoError(t, err)
+	require.True(t, ok)
+	src.GetBytesAt(0)[0] = 'z'
+	out := r.GetResultVector()
+	require.Equal(t, "a ", string(out.GetBytesAt(0)))
+	require.True(t, out.IsNull(1))
+	require.Equal(t, "你", string(out.GetBytesAt(2)))
+
+	// A byte width bound alone does not establish Unicode collation validity.
+	typ = types.NewWithCharset(types.T_char, 6, 0, types.CharsetUTF8MB4UnicodeCI)
+	src.SetType(typ)
+	out.SetType(typ)
+	require.NoError(t, r.PreExtendAndReset(src.Length()))
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 6)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, out.Length())
+}
+
 func TestAppendCheckpointRollback(t *testing.T) {
 	mp := mpool.MustNewZero()
 	vec := NewVec(types.T_varchar.ToType(), mp)
@@ -3594,4 +3630,60 @@ func TestCopyNullChargesAccount(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		}
 	}
+}
+
+func TestUnmarshalBinarySplit(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, vec := range []*Vector{
+		func() *Vector {
+			v := NewVec(types.T_int64.ToType(), mp)
+			for i := 0; i < 1000; i++ {
+				require.NoError(t, AppendFixed(v, int64(i), i%10 == 0, mp))
+			}
+			return v
+		}(),
+		func() *Vector {
+			v := NewVec(types.T_varchar.ToType(), mp)
+			for i := 0; i < 1000; i++ {
+				require.NoError(t, AppendBytes(v, []byte(fmt.Sprintf("a value longer than twenty-three bytes %d", i)), false, mp))
+			}
+			return v
+		}(),
+	} {
+		wire, err := vec.MarshalBinary()
+		require.NoError(t, err)
+		start, end, err := BinaryDataSection(wire)
+		require.NoError(t, err)
+		require.Equal(t, vec.Length()*vec.GetType().TypeSize(), end-start)
+		head, data, tail := wire[:start], wire[start:end], wire[end:]
+
+		var want, got, trusted Vector
+		require.NoError(t, want.UnmarshalBinary(wire))
+		require.NoError(t, got.UnmarshalBinarySplit(head, data, tail))
+		require.NoError(t, trusted.UnmarshalBinarySplitTrusted(head, data, tail))
+		for _, v := range []*Vector{&got, &trusted} {
+			require.Equal(t, want.Length(), v.Length())
+			require.Equal(t, *want.GetType(), *v.GetType())
+			for i := 0; i < want.Length(); i++ {
+				require.Equal(t, want.IsNull(uint64(i)), v.IsNull(uint64(i)))
+				require.Equal(t, want.GetRawBytesAt(i), v.GetRawBytesAt(i))
+			}
+		}
+		require.Same(t, &data[0], &got.GetData()[0])
+
+		pooled := NewVec(types.T_any.ToType(), mp)
+		require.NoError(t, pooled.UnmarshalBinarySplit(head, data, tail))
+		require.NotSame(t, &data[0], &pooled.GetData()[0])
+		require.Equal(t, want.Length(), pooled.Length())
+		pooled.Free(mp)
+
+		var bad Vector
+		require.Error(t, bad.UnmarshalBinarySplit(head, data[:len(data)-1], tail))
+		require.Error(t, bad.UnmarshalBinarySplit(head[:len(head)-1], data, tail))
+		require.Error(t, bad.UnmarshalBinarySplit(head, data, append(append([]byte(nil), tail...), 0)))
+		require.Error(t, bad.UnmarshalBinarySplit(head, data, tail[:len(tail)-1]))
+		vec.Free(mp)
+	}
+	_, _, err := BinaryDataSection([]byte{1, 2, 3})
+	require.Error(t, err)
 }

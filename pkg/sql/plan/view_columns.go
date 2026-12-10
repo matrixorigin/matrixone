@@ -26,6 +26,7 @@ import (
 const (
 	ViewColumnsFunctionName             = "mo_view_columns"
 	SubscriptionViewColumnsFunctionName = "mo_subscription_view_columns"
+	SubscriptionViewCandidateArgs       = 4
 )
 
 func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *BindContext, exprs []*Expr, children []int32) (int32, error) {
@@ -36,7 +37,12 @@ func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *Bind
 	}
 	wantArgs := 1
 	if functionName == SubscriptionViewColumnsFunctionName {
+		// Keep the stored two-argument template bindable when it is created.
+		// Execution of COLUMNS supplies a resolved subscription candidate.
 		wantArgs = 2
+		if len(exprs) == SubscriptionViewCandidateArgs {
+			wantArgs = SubscriptionViewCandidateArgs
+		}
 	}
 	derived := HasViewMetadataRequest(builder.GetContext())
 	if derived {
@@ -47,15 +53,17 @@ func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *Bind
 	}
 	args := make([]*Expr, wantArgs)
 	var err error
-	if derived {
+	if derived || wantArgs == SubscriptionViewCandidateArgs {
 		for i := 0; i < 2; i++ {
 			args[i], err = forceCastExpr(builder.GetContext(), exprs[i], Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen})
 			if err != nil {
 				return 0, err
 			}
 		}
-	} else if wantArgs == 2 {
-		args[0], err = forceCastExpr(builder.GetContext(), exprs[0], Type{Id: int32(types.T_uint32)})
+	}
+	if wantArgs == 2 || wantArgs == SubscriptionViewCandidateArgs {
+		publisher := wantArgs - 2
+		args[publisher], err = forceCastExpr(builder.GetContext(), exprs[publisher], Type{Id: int32(types.T_uint32)})
 		if err != nil {
 			return 0, err
 		}

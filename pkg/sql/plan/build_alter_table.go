@@ -161,7 +161,7 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	for _, col := range tableDef.Cols {
-		if col.Typ.AutoIncr && !col.Hidden {
+		if col != nil && col.Typ.AutoIncr && !col.Hidden {
 			return true
 		}
 	}
@@ -653,6 +653,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 
 	if err := validateAlterColumnCount(ctx, tableDef, copyTableDef); err != nil {
+		return nil, err
+	}
+	var allowedAutoIncrementTails map[string]struct{}
+	if originalTails := autoIncrementTailColumns(tableDef); len(originalTails) > 0 {
+		allowedAutoIncrementTails = make(map[string]struct{}, len(originalTails))
+		for name, source := range alterTableCtx.alterColMap {
+			if _, allowed := originalTails[source.sexprStr]; source.sexprType == exprColumnName && allowed {
+				allowedAutoIncrementTails[name] = struct{}{}
+			}
+		}
+	}
+	allowedAutoIncrementTails = allowLegacyCatalogAutoIncrement(cctx, schemaName, tableName, allowedAutoIncrementTails)
+	if err := validateAutoIncrementKeys(ctx, copyTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
 
@@ -1597,7 +1610,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &effectiveTableDef)
+	algorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef)
 	if err != nil {
 		return nil, err
 	}
@@ -2099,6 +2112,7 @@ func storageAgnosticType(
 	if oTy.Id != nTy.Id ||
 		oTy.Scale != nTy.Scale ||
 		oTy.Enumvalues != nTy.Enumvalues ||
+		oTy.EnumCollation != nTy.EnumCollation ||
 		oTy.AutoIncr != nTy.AutoIncr ||
 		oTy.Charset != nTy.Charset ||
 		oTy.CollationVersion != nTy.CollationVersion ||
@@ -2191,6 +2205,7 @@ func buildNotNullColumnVal(col *ColDef) string {
 		defaultValue = "0"
 	} else if col.Typ.Id == int32(types.T_varchar) ||
 		col.Typ.Id == int32(types.T_char) ||
+		types.T(col.Typ.Id).IsRune() ||
 		col.Typ.Id == int32(types.T_text) ||
 		col.Typ.Id == int32(types.T_datalink) ||
 		col.Typ.Id == int32(types.T_binary) ||
@@ -2208,8 +2223,8 @@ func buildNotNullColumnVal(col *ColDef) string {
 		//defaultValue = "null"
 		defaultValue = "'{}'"
 	} else if isEnumPlanType(&col.Typ) {
-		enumvalues := strings.Split(col.Typ.Enumvalues, ",")
-		defaultValue = "'" + formatStrInSingleQuotes(enumvalues[0]) + "'"
+		// The implicit ENUM value is the first member, regardless of its bytes.
+		defaultValue = "1"
 	} else if types.T(col.Typ.Id).IsArray() {
 		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
 		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to

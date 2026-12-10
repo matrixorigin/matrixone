@@ -1329,7 +1329,7 @@ func TestRunUsesInjectableReadinessAndRecoveryDependencies(t *testing.T) {
 
 func TestRunReportsDependencyFailureBranches(t *testing.T) {
 	baseOptions := func(reportDir string, connectURL string) runOptions {
-		return runOptions{composeProject: "fixture", connectURL: connectURL, reportDir: reportDir, phaseTimeout: 20 * time.Millisecond}
+		return runOptions{composeProject: "fixture", connectURL: connectURL, reportDir: reportDir, phaseTimeout: 2 * time.Second}
 	}
 	newDatabase := func(t *testing.T) *sql.DB {
 		t.Helper()
@@ -1401,7 +1401,9 @@ func TestRunReportsDependencyFailureBranches(t *testing.T) {
 		dependencies := defaultRunDependencies()
 		dependencies.openDatabase = func(string) (*sql.DB, error) { return db, nil }
 		report := &runReport{Phases: []phase{}}
-		err := run(t.Context(), baseOptions(t.TempDir(), server.URL), report, dependencies)
+		opts := baseOptions(t.TempDir(), server.URL)
+		opts.phaseTimeout = 20 * time.Millisecond
+		err := run(t.Context(), opts, report, dependencies)
 		if err == nil || !strings.Contains(err.Error(), "wait for Kafka Connect") {
 			t.Fatalf("run error = %v, want Connect readiness failure", err)
 		}

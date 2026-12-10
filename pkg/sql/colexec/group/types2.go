@@ -94,6 +94,10 @@ type Group struct {
 	ctr      container
 	NeedEval bool
 	SpillMem int64
+	// Optional, planner-proved key-only membership for a raw final group.
+	MembershipThreshold int64
+	MembershipKeyIndex  int
+	membership          *membershipWitness
 
 	// group-by column.
 	GroupBy      []*plan.Expr
@@ -290,6 +294,15 @@ type container struct {
 	groupByEvaluate colexec.ExprEvalVector
 	// m, n of `select agg1(m, n), agg2(m, n)`.
 	aggArgEvaluate []colexec.ExprEvalVector
+	// aggArgShared holds the subexpressions the aggregate arguments share;
+	// it lives and is reset with aggArgEvaluate.
+	aggArgShared *colexec.SharedSubexpressions
+	// aggArgInt64[i], when not nil, is aggregate i's argument for the
+	// current batch as int64 (aggexec.Int64DecimalFiller), in place of
+	// aggArgEvaluate[i].Vec[0], which is then nil.
+	aggArgInt64 [][]int64
+	// rowCounts is the scratch of Group.rowCounts.
+	rowCounts [aggexec.RowCountSlots]int64
 
 	// group by columns
 	groupByTypes   []types.Type
@@ -314,8 +327,11 @@ type container struct {
 	groupConcatSourceRowsUntrusted bool
 
 	// aggs, which holds the intermediate state of agg functions.
-	aggList               []aggexec.GroupAggFuncExec
+	aggList []aggexec.GroupAggFuncExec
+	// aggExprs is the aggregates the operator runs, aggPlan.Run: the query's
+	// aggregates, or what they are computed from (aggexec.GroupAggregates).
 	aggExprs              []aggexec.AggFuncExecExpression
+	aggPlan               aggexec.GroupAggregates
 	warningRetentionLimit int
 	warningRetentionSet   bool
 	groupConcatWarnings   aggexec.GroupConcatWarningAccumulator
@@ -859,6 +875,8 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 		ctr.aggArgEvaluate[i].Free()
 	}
 	ctr.aggArgEvaluate = nil
+	ctr.aggArgShared = nil
+	ctr.aggArgInt64 = nil
 
 	ctr.freeGroupByBatches()
 	ctr.freeGroupingRollups()
@@ -869,6 +887,7 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.freeAggList()
 	ctr.groupConcatWarnings.Reset()
 	ctr.aggExprs = nil
+	ctr.aggPlan = aggexec.GroupAggregates{}
 	ctr.freeSpillReloadStaging()
 	ctr.freeSpillBkts()
 	if ctr.distinctSpill != nil {
@@ -940,6 +959,8 @@ func (ctr *container) resetSpillState(retainInput bool) {
 		for i := range ctr.aggArgEvaluate {
 			ctr.aggArgEvaluate[i].ResetForNextQuery()
 		}
+		ctr.aggArgShared.ResetForNextQuery()
+		clear(ctr.aggArgInt64)
 		// Grouping-set sentinel vectors are owned outside the expression
 		// executors. Release them before recovery reload borrows capacity.
 		ctr.freeGroupingRollups()
@@ -989,7 +1010,11 @@ func (ctr *container) hashKeyVectors(vs []*vector.Vector) []*vector.Vector {
 	return ctr.hashKeyVecs
 }
 
-func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.Batch) (err error) {
+// evaluateGroupByAndAggArgs evaluates the group-by keys and aggregate
+// arguments on bat. With int64Args, an aggregate that prefers its argument as
+// int64 gets it so when the argument's executor can deliver it
+// (aggArgInt64); callers that pass it fill aggregates with batchFillAgg.
+func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.Batch, int64Args bool) (err error) {
 	input := []*batch.Batch{bat}
 
 	group.ctr.freeGroupingRollups()
@@ -1003,7 +1028,25 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	}
 
 	// agg args.
+	group.ctr.aggArgShared.NewBatch()
+	if len(group.ctr.aggArgInt64) != len(group.ctr.aggArgEvaluate) {
+		group.ctr.aggArgInt64 = make([][]int64, len(group.ctr.aggArgEvaluate))
+	}
 	for i := range group.ctr.aggArgEvaluate {
+		group.ctr.aggArgInt64[i] = nil
+		if source := group.ctr.aggPlan.ArgumentSource(i); source != i {
+			copy(group.ctr.aggArgEvaluate[i].Vec, group.ctr.aggArgEvaluate[source].Vec)
+			continue
+		}
+		if int64Args {
+			var taken bool
+			if taken, err = group.evaluateAggArgInt64(proc, input, i); err != nil {
+				return err
+			}
+			if taken {
+				continue
+			}
+		}
 		for j := range group.ctr.aggArgEvaluate[i].Vec {
 			if group.ctr.aggArgEvaluate[i].Vec[j], err =
 				group.ctr.aggArgEvaluate[i].Executor[j].Eval(proc, input, nil); err != nil {
@@ -1031,6 +1074,79 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	return nil
 }
 
+// evaluateAggArgInt64 evaluates aggregate i's argument as int64 when the
+// aggregate prefers it and the argument's executor can deliver it.
+func (group *Group) evaluateAggArgInt64(proc *process.Process, input []*batch.Batch, i int) (bool, error) {
+	arg := &group.ctr.aggArgEvaluate[i]
+	if len(arg.Executor) != 1 || i >= len(group.ctr.aggList) {
+		return false, nil
+	}
+	filler, ok := group.ctr.aggList[i].(aggexec.Int64DecimalFiller)
+	if !ok || !filler.PrefersInt64Input() {
+		return false, nil
+	}
+	// An aggregate that uses this one's evaluation of the arguments reads
+	// its vectors, which an int64 argument leaves nil.
+	for j := i + 1; j < len(group.ctr.aggArgEvaluate); j++ {
+		if group.ctr.aggPlan.ArgumentSource(j) == i {
+			return false, nil
+		}
+	}
+	source, ok := arg.Executor[0].(colexec.NarrowDecimalEvaluator)
+	if !ok {
+		return false, nil
+	}
+	vals, ok, err := source.EvalNarrow(proc, input)
+	if err != nil || !ok || len(vals) != input[0].RowCount() {
+		return false, err
+	}
+	arg.Vec[0] = nil
+	group.ctr.aggArgInt64[i] = vals
+	return true, nil
+}
+
+// batchFillAgg fills aggregate j from the current batch's arguments.
+// batchFillAgg fills aggregate j. counts, from rowCounts, is the number of
+// rows of each group in groups, or nil.
+func (group *Group) batchFillAgg(j int, offset int, groups []uint64, counts *[aggexec.RowCountSlots]int64) error {
+	agg := group.ctr.aggList[j]
+	if group.takesInt64Arg(j) {
+		return agg.(aggexec.Int64DecimalFiller).BatchFillInt64(offset, groups, group.ctr.aggArgInt64[j], counts)
+	}
+	if counts != nil {
+		if filler, ok := agg.(aggexec.RowCountFiller); ok {
+			return filler.BatchFillCounted(offset, groups, group.ctr.aggArgEvaluate[j].Vec, counts)
+		}
+	}
+	return agg.BatchFill(offset, groups, group.ctr.aggArgEvaluate[j].Vec)
+}
+
+func (group *Group) takesInt64Arg(j int) bool {
+	return j < len(group.ctr.aggArgInt64) && group.ctr.aggArgInt64[j] != nil
+}
+
+// rowCounts counts the rows of each group in groups once, for all the
+// aggregates that take counts instead of counting them themselves. ngroups
+// is the number of groups the aggregates hold. It returns nil when the
+// aggregates would not use counts (too many groups), when fewer than two of
+// them take counts (one counting for itself costs the same), or when a group
+// id is too large to count.
+func (group *Group) rowCounts(groups []uint64, ngroups int) *[aggexec.RowCountSlots]int64 {
+	if ngroups > aggexec.RowCountGroups {
+		return nil
+	}
+	takers := 0
+	for j, agg := range group.ctr.aggList {
+		if aggexec.TakesRowCounts(agg) || group.takesInt64Arg(j) {
+			takers++
+		}
+	}
+	if takers < 2 || !aggexec.CountGroupRows(&group.ctr.rowCounts, groups) {
+		return nil
+	}
+	return &group.ctr.rowCounts
+}
+
 func (group *Group) AnyDistinctAgg() bool {
 	for _, agg := range group.Aggs {
 		if agg.IsDistinct() {
@@ -1048,6 +1164,7 @@ func (group *Group) ExecProjection(proc *process.Process, input *batch.Batch) (*
 }
 
 func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())
@@ -1058,6 +1175,7 @@ func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) 
 }
 
 func (group *Group) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())

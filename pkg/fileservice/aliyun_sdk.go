@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -47,6 +46,8 @@ type AliyunSDK struct {
 	copyCredentialDomain objectStorageCopyCredentialDomain
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int
+	// credentialsProvider is the credentials provider of the client, nil when none.
+	credentialsProvider oss.CredentialsProvider
 }
 
 var _ objectStorageCopier = new(AliyunSDK)
@@ -87,37 +88,11 @@ func NewAliyunSDK(
 		return nil, err
 	}
 
-	opts := []oss.ClientOption{
-		oss.HTTPClient(newHTTPClient(args)),
-		oss.Timeout(
-			int64(connectTimeout/time.Second),
-			int64(readWriteTimeout/time.Second),
-		),
-		oss.MaxConns(
-			maxIdleConns,
-			maxIdleConnsPerHost,
-			maxConnsPerHost,
-		),
-	}
-	if args.Region != "" {
-		opts = append(opts, oss.Region(args.Region))
-	}
-	if args.SecurityToken != "" {
-		opts = append(opts, oss.SecurityToken(args.SecurityToken))
-	}
 	credentialsProvider, err := args.credentialProviderForAliyunSDK(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if credentialsProvider != nil {
-		opts = append(opts, oss.SetCredentialsProvider(credentialsProvider))
-	}
-
-	client, err := oss.New(
-		args.Endpoint,
-		"", "",
-		opts...,
-	)
+	client, err := newAliyunClient(args, credentialsProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +122,54 @@ func NewAliyunSDK(
 		copyCredentialDomain: newObjectStorageCopyCredentialDomain(
 			args.KeyID, args.KeySecret, args.SecurityToken, args.RoleARN, args.ExternalID,
 		),
-		perfCounterSets: perfCounterSets,
+		perfCounterSets:     perfCounterSets,
+		credentialsProvider: credentialsProvider,
+	}, nil
+}
+
+// newAliyunClient returns the client of args with credentialsProvider, when not nil.
+func newAliyunClient(args ObjectStorageArguments, credentialsProvider oss.CredentialsProvider) (*oss.Client, error) {
+	opts := []oss.ClientOption{
+		oss.HTTPClient(newHTTPClient(args)),
+		oss.Timeout(
+			int64(connectTimeout/time.Second),
+			int64(readWriteTimeout/time.Second),
+		),
+		oss.MaxConns(args.connsPerHost(), args.connsPerHost(), args.connsPerHost()),
+	}
+	if args.Region != "" {
+		opts = append(opts, oss.Region(args.Region))
+	}
+	if args.SecurityToken != "" {
+		opts = append(opts, oss.SecurityToken(args.SecurityToken))
+	}
+	if credentialsProvider != nil {
+		opts = append(opts, oss.SetCredentialsProvider(credentialsProvider))
+	}
+	return oss.New(args.Endpoint, "", "", opts...)
+}
+
+var _ objectStorageWithStreams = new(AliyunSDK)
+
+func (a *AliyunSDK) streamStorage(args ObjectStorageArguments) (_ ObjectStorage, err error) {
+	defer catch(&err)
+	args.Endpoint = a.endpoint
+	client, err := newAliyunClient(args, a.credentialsProvider)
+	if err != nil {
+		return nil, err
+	}
+	bucket, err := client.Bucket(a.bucket.BucketName)
+	if err != nil {
+		return nil, err
+	}
+	return &AliyunSDK{
+		name:                 a.name,
+		endpoint:             a.endpoint,
+		bucket:               bucket,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		credentialsProvider:  a.credentialsProvider,
 	}, nil
 }
 
@@ -321,38 +343,74 @@ func (a *AliyunSDK) Write(
 ) {
 	defer wrapSizeMismatchErr(&err)
 
-	if sizeHint != nil && *sizeHint < smallObjectThreshold {
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return err
-		}
-		_, err = DoWithRetryContext(ctx, "write", func() (int, error) {
-			return 0, a.putObject(
-				ctx,
-				key,
-				bytes.NewReader(data),
-				sizeHint,
-				expire,
-			)
-		}, maxRetryAttemps, IsRetryableError)
-		if err != nil {
-			return err
-		}
-
-	} else {
-		err = a.putObject(
+	body, size, err := bodyOf(r)
+	if err != nil {
+		return err
+	}
+	if sizeHint == nil {
+		sizeHint = &size
+	}
+	_, err = DoWithRetryContext(ctx, "write", func() (int, error) {
+		return 0, a.putObject(
 			ctx,
 			key,
-			r,
+			io.NewSectionReader(body, 0, size),
 			sizeHint,
 			expire,
 		)
-		if err != nil {
-			return err
-		}
+	}, maxRetryAttemps, IsRetryableError)
+	if err != nil {
+		return err
 	}
 
 	return
+}
+
+var _ multipartStorage = new(AliyunSDK)
+
+func (a *AliyunSDK) multipart(key, uploadID string) oss.InitiateMultipartUploadResult {
+	return oss.InitiateMultipartUploadResult{Bucket: a.bucket.BucketName, Key: key, UploadID: uploadID}
+}
+
+func (a *AliyunSDK) createMultipart(ctx context.Context, key string, expire *time.Time) (string, error) {
+	opts := []oss.Option{oss.WithContext(ctx)}
+	if expire != nil {
+		opts = append(opts, oss.Expires(*expire))
+	}
+	result, err := DoWithRetryContext(ctx, "create multipart upload", func() (oss.InitiateMultipartUploadResult, error) {
+		return a.bucket.InitiateMultipartUpload(key, opts...)
+	}, maxRetryAttemps, IsRetryableError)
+	return result.UploadID, err
+}
+
+func (a *AliyunSDK) uploadPart(ctx context.Context, key, uploadID string, num int32, body io.ReaderAt, size int64) (string, error) {
+	part, err := DoWithRetryContext(ctx, "upload part", func() (oss.UploadPart, error) {
+		recordS3PutRequest(ctx, a.perfCounterSets...)
+		return a.bucket.UploadPart(a.multipart(key, uploadID), io.NewSectionReader(body, 0, size), size, int(num), oss.WithContext(ctx))
+	}, maxRetryAttemps, IsRetryableError)
+	if err != nil {
+		return "", err
+	}
+	recordS3AcceptedBytes(ctx, size, a.perfCounterSets...)
+	return part.ETag, nil
+}
+
+func (a *AliyunSDK) completeMultipart(ctx context.Context, key, uploadID string, parts []multipartPart) error {
+	completed := make([]oss.UploadPart, len(parts))
+	for i, p := range parts {
+		completed[i] = oss.UploadPart{PartNumber: int(p.num), ETag: p.etag}
+	}
+	_, err := DoWithRetryContext(ctx, "complete multipart upload", func() (oss.CompleteMultipartUploadResult, error) {
+		return a.bucket.CompleteMultipartUpload(a.multipart(key, uploadID), completed, oss.WithContext(ctx))
+	}, maxRetryAttemps, IsRetryableError)
+	return err
+}
+
+func (a *AliyunSDK) abortMultipart(ctx context.Context, key, uploadID string) error {
+	_, err := DoWithRetryContext(ctx, "abort multipart upload", func() (bool, error) {
+		return true, a.bucket.AbortMultipartUpload(a.multipart(key, uploadID), oss.WithContext(ctx))
+	}, maxRetryAttemps, IsRetryableError)
+	return err
 }
 
 func (a *AliyunSDK) Read(
@@ -521,12 +579,23 @@ func (a *AliyunSDK) getObject(
 	if min == nil {
 		min = ptrTo[int64](0)
 	}
+	retry := &bodyRetry{ctx: ctx}
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			var header http.Header
+			reqCtx, cancel := context.WithCancel(ctx)
 			opts := []oss.Option{
-				oss.WithContext(ctx),
+				oss.WithContext(reqCtx),
+				oss.GetResponseHeader(&header),
 			}
 			opts = append(opts, extraOptions...)
+			if etag != "" {
+				opts = append(opts, oss.IfMatch(etag))
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("%d-%d", offset, *max-1)
@@ -551,14 +620,18 @@ func (a *AliyunSDK) getObject(
 				IsRetryableError,
 			)
 			if err != nil {
+				cancel()
+				if etag != "" {
+					return nil, mapAliyunConditionalReadError(err)
+				}
 				return nil, err
 			}
+			retry.read(header.Get("ETag"))
+			noteObjectSize(ctx, responseObjectSize(header.Get("Content-Range"), headerContentLength(header), offset, max == nil))
 			return &readCloser{
 				r: r,
 				closeFunc: func() error {
-					// drain
-					io.Copy(io.Discard, r)
-					return r.Close()
+					return drainAndClose(r, r, cancel)
 				},
 			}, nil
 		},

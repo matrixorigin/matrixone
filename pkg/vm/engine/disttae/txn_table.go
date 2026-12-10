@@ -1829,21 +1829,10 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 				name := strings.ToLower(attr.Attr.Name)
 				name2index[name] = i
 				cols = append(cols, &plan.ColDef{
-					ColId:      attr.Attr.ID,
-					Name:       name,
-					OriginName: attr.Attr.Name,
-					Typ: plan.Type{
-						Id:                int32(attr.Attr.Type.Oid),
-						Width:             attr.Attr.Type.Width,
-						Scale:             attr.Attr.Type.Scale,
-						AutoIncr:          attr.Attr.AutoIncrement,
-						Table:             tbl.tableName,
-						NotNullable:       attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-						Enumvalues:        attr.Attr.EnumVlaues,
-						Charset:           uint32(attr.Attr.Type.Charset),
-						CollationVersion:  uint32(attr.Attr.Type.CollationVersion),
-						NumericAttributes: uint32(attr.Attr.NumericAttributes),
-					},
+					ColId:        attr.Attr.ID,
+					Name:         name,
+					OriginName:   attr.Attr.Name,
+					Typ:          attr.Attr.PlanType(tbl.tableName),
 					Primary:      attr.Attr.Primary,
 					Default:      privateAttr.Default,
 					OnUpdate:     privateAttr.OnUpdate,
@@ -1975,6 +1964,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.AutoIdCache = tbl.extraInfo.AutoIdCache
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
+			tbl.tableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 			tbl.tableDef.CollationVersion = tbl.extraInfo.CollationVersion
 			tbl.tableDef.KeyFormat = tbl.extraInfo.KeyFormat
 		}
@@ -2208,6 +2198,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
 	oldChecks := api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
 	oldDefaultCharset := tbl.extraInfo.DefaultCharset
+	oldEnumUnsupportedDefault := plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 	oldCollationVersion := tbl.extraInfo.CollationVersion
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
@@ -2231,6 +2222,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			case api.AlterKind_ReplaceDef:
 				tbl.extraInfo.Checks = oldChecks
 				tbl.extraInfo.DefaultCharset = oldDefaultCharset
+				tbl.extraInfo.EnumUnsupportedDefault = oldEnumUnsupportedDefault
 				tbl.extraInfo.CollationVersion = oldCollationVersion
 			case api.AlterKind_RenameColumn:
 				// RenameColumn takes effect in form of ReplaceDef
@@ -2349,6 +2341,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// factory in baseDefs. CHECKs already follow the ordered requests above;
 		// publishing the replacement again would discard composed renames.
 		tbl.extraInfo.DefaultCharset = replacementExtra.DefaultCharset
+		tbl.extraInfo.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(replacementExtra.EnumUnsupportedDefault)
 		tbl.extraInfo.CollationVersion = replacementExtra.CollationVersion
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
@@ -3077,15 +3070,7 @@ func (tbl *txnTable) buildLocalDataSource(
 			txnOffset = tbl.getTxn().GetSnapshotWriteOffset()
 		}
 
-		forceBuildRemoteDS := false
-		if force, tbls := engine.GetForceBuildRemoteDS(); force {
-			for _, t := range tbls {
-				if t == tbl.tableId {
-					forceBuildRemoteDS = true
-				}
-			}
-		}
-		if skipReadMem && forceBuildRemoteDS {
+		if skipReadMem && tbl.forceBuildRemoteDS() {
 			source, err = buildRemoteDS(ctx, tbl, txnOffset, relData)
 		} else {
 			source, err = NewLocalDataSource(
@@ -3106,6 +3091,33 @@ func (tbl *txnTable) buildLocalDataSource(
 	}
 
 	return source, err
+}
+
+func (tbl *txnTable) forceBuildRemoteDS() bool {
+	if force, tbls := engine.GetForceBuildRemoteDS(); force {
+		for _, t := range tbls {
+			if t == tbl.tableId {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// newScanSharedBlocks returns the block queues the readers of an unordered
+// scan share, or nil when they keep their static shards alone: one reader, an
+// ordered scan (each reader sorts its own blocks), or the remote data source
+// test mode.
+func (tbl *txnTable) newScanSharedBlocks(relData engine.RelData, readers int, orderBy bool) *sharedBlocks {
+	if readers < 2 || orderBy || tbl.forceBuildRemoteDS() {
+		return nil
+	}
+	switch relData.GetType() {
+	case engine.RelDataObjList, engine.RelDataBlockList:
+	default:
+		return nil
+	}
+	return newSharedBlocks(readers)
 }
 
 // BuildReaders BuildReader creates a new list of Readers to read data from the table.
@@ -3164,6 +3176,7 @@ func (tbl *txnTable) BuildReaders(
 
 	def := tbl.GetTableDef(ctx)
 	shards := relData.Split(newNum)
+	shared := tbl.newScanSharedBlocks(relData, newNum, orderBy)
 
 	preparedHint, mainFilter, owned, err := prepareMembershipFilter(
 		filterHint,
@@ -3184,6 +3197,9 @@ func (tbl *txnTable) BuildReaders(
 			hint.BF = readerFilter
 		}
 		ds, err := tbl.buildLocalDataSource(ctx, txnOffset, shards[i], tombstonePolicy, engine.GeneralLocalDataSource)
+		if lds, ok := ds.(*LocalDisttaeDataSource); ok && shared != nil {
+			shared.attach(i, lds)
+		}
 		if err != nil {
 			if readerFilter != nil {
 				readerFilter.Free()
@@ -3200,7 +3216,6 @@ func (tbl *txnTable) BuildReaders(
 			tbl.db.op.SnapshotTS(),
 			expr,
 			ds,
-			readutil.GetThresholdForReader(newNum),
 			hint,
 		)
 		if err != nil {
@@ -3720,7 +3735,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				from,
 				to,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 		} else {
 			var release func()
@@ -3732,7 +3747,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				blk.MetaLocation(),
 				&cacheBat,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 			if err == nil {
 				matched, usable, err = searchAndCheckCommitTS(

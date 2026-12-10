@@ -1,0 +1,160 @@
+drop database if exists update_key_order;
+create database update_key_order;
+use update_key_order;
+create table pk_t(id int primary key, v int);
+insert into pk_t values (1,100),(2,200);
+update pk_t set id=id+1,v=v+1 order by id;
+Duplicate entry '2' for key 'id'
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  200
+update pk_t set id=id+1,v=v+1 order by id limit 2;
+Duplicate entry '2' for key 'id'
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  200
+update pk_t set id=3-id,v=v+1;
+Duplicate entry '2' for key 'id'
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  200
+update pk_t set id=3-id,v=v+1 order by id limit 2;
+Duplicate entry '2' for key 'id'
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  200
+update pk_t set id=2,v=v+1 where id=1;
+Duplicate entry '2' for key 'id'
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  200
+update pk_t set id=id+1,v=v+1 order by id desc;
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  101  𝄀
+3  ¦  201
+update pk_t set id=id+10,v=v+1 order by id;
+select * from pk_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+12  ¦  102  𝄀
+13  ¦  202
+create table uk_t(id int primary key,u int unique,v int);
+insert into uk_t values (1,10,0),(2,20,0),(3,null,0);
+update uk_t set u=case id when 1 then 20 else 30 end,v=v+1 order by id limit 2;
+Duplicate entry '20' for key 'u'
+select * from uk_t order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+2  ¦  20  ¦  0  𝄀
+3  ¦  null  ¦  0
+update uk_t set u=case id when 1 then 20 else 10 end,v=v+1 where id<3 order by id;
+Duplicate entry '20' for key 'u'
+select * from uk_t order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  0  𝄀
+2  ¦  20  ¦  0  𝄀
+3  ¦  null  ¦  0
+update uk_t set u=case id when 1 then 30 when 2 then 10 else null end,v=v+1 order by id;
+select * from uk_t order by id;
+➤ id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  30  ¦  1  𝄀
+2  ¦  10  ¦  1  𝄀
+3  ¦  null  ¦  1
+create table uk_default_t(id int primary key,u int unique default 7);
+insert into uk_default_t values (1,20);
+update uk_default_t set u=default where id=1;
+select * from uk_default_t;
+➤ id[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  7
+update uk_default_t set u=20 where id=1;
+update uk_default_t set u=default where id=1 limit 1;
+select * from uk_default_t;
+➤ id[4,32,0]  ¦  u[4,32,0]  𝄀
+1  ¦  7
+create table generated_t(id int primary key,v int,g int generated always as (v+1) stored,unique key (g));
+insert into generated_t(id,v) values (1,10),(2,20);
+update generated_t set v=case id when 1 then 20 else 30 end order by id limit 2;
+Duplicate entry '21' for key 'g'
+select * from generated_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  10  ¦  11  𝄀
+2  ¦  20  ¦  21
+update generated_t set v=case id when 1 then 20 else 30 end order by id desc;
+select * from generated_t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  20  ¦  21  𝄀
+2  ¦  30  ¦  31
+create table self_cascade_t(id int primary key, parent_id int, payload int, foreign key(parent_id) references self_cascade_t(id) on update cascade);
+insert into self_cascade_t values (1,null,100);
+insert into self_cascade_t values (2,1,200);
+update self_cascade_t set id=id+1,payload=payload+1 order by id asc;
+Duplicate entry '2' for key 'id'
+select * from self_cascade_t order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  payload[4,32,0]  𝄀
+1  ¦  null  ¦  100  𝄀
+2  ¦  1  ¦  200
+update self_cascade_t set id=id+1,payload=payload+1 order by id desc;
+select * from self_cascade_t order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  payload[4,32,0]  𝄀
+2  ¦  null  ¦  101  𝄀
+3  ¦  2  ¦  201
+create table self_cascade_uk_t(id int primary key, parent_id int, slot int, unique key parent_slot(parent_id,slot), foreign key(parent_id) references self_cascade_uk_t(id) on update cascade);
+insert into self_cascade_uk_t values (10,null,7),(20,null,7);
+insert into self_cascade_uk_t values (1,10,7),(2,20,7);
+update self_cascade_uk_t set id=case when id>=10 then id+10 else id end order by case id when 20 then 1 when 10 then 2 else id+2 end;
+Duplicate entry '(20,7)' for key '(parent_id,slot)'
+select * from self_cascade_uk_t order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  slot[4,32,0]  𝄀
+1  ¦  10  ¦  7  𝄀
+2  ¦  20  ¦  7  𝄀
+10  ¦  null  ¦  7  𝄀
+20  ¦  null  ¦  7
+update self_cascade_uk_t set id=case when id>=10 then id+10 else id end order by id desc;
+select * from self_cascade_uk_t order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  slot[4,32,0]  𝄀
+1  ¦  20  ¦  7  𝄀
+2  ¦  30  ¦  7  𝄀
+20  ¦  null  ¦  7  𝄀
+30  ¦  null  ¦  7
+insert into self_cascade_uk_t values (3,30,7);
+Duplicate entry '(30,7)' for key '(parent_id,slot)'
+insert into self_cascade_uk_t values (10,null,7);
+insert into self_cascade_uk_t values (3,10,7);
+select * from self_cascade_uk_t order by id;
+➤ id[4,32,0]  ¦  parent_id[4,32,0]  ¦  slot[4,32,0]  𝄀
+1  ¦  20  ¦  7  𝄀
+2  ¦  30  ¦  7  𝄀
+3  ¦  10  ¦  7  𝄀
+10  ¦  null  ¦  7  𝄀
+20  ¦  null  ¦  7  𝄀
+30  ¦  null  ¦  7
+create table composite_t(a int,b int,v int,primary key(a,b));
+insert into composite_t values (1,1,10),(1,2,20);
+update composite_t set b=b+1,v=v+1 order by b;
+Duplicate entry '(1,2)' for key '(a,b)'
+select * from composite_t order by a,b;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  10  𝄀
+1  ¦  2  ¦  20
+update composite_t set b=b+1,v=v+1 order by b desc;
+select * from composite_t order by a,b;
+➤ a[4,32,0]  ¦  b[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  2  ¦  11  𝄀
+1  ¦  3  ¦  21
+create table batch_t(id int primary key,v int);
+insert into batch_t select result,result from generate_series(1,9000) g;
+update batch_t set id=id+1,v=v+1 order by id;
+Duplicate entry '[0-9]+' for key 'id'
+select count(*) as n,min(id) as first_id,max(id) as last_id,sum(id<>v) as changed_payload from batch_t;
+➤ n[-5,64,0]  ¦  first_id[4,32,0]  ¦  last_id[4,32,0]  ¦  changed_payload[-5,64,0]  𝄀
+9000  ¦  1  ¦  9000  ¦  0
+update batch_t set id=id+1,v=v+1 order by id desc;
+select count(*) as n,min(id) as first_id,max(id) as last_id,sum(id<>v) as changed_payload from batch_t;
+➤ n[-5,64,0]  ¦  first_id[4,32,0]  ¦  last_id[4,32,0]  ¦  changed_payload[-5,64,0]  𝄀
+9000  ¦  2  ¦  9001  ¦  0
+drop database update_key_order;

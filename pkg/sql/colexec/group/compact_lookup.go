@@ -40,7 +40,13 @@ func compactGroupExpressions(exprs []*plan.Expr) bool {
 		return false
 	}
 	for _, expr := range exprs {
-		if expr == nil || types.T(expr.Typ.Id) != types.T_char || expr.Typ.Width != 1 || expr.Typ.Charset > 255 || types.IsUnicodeCollation(uint8(expr.Typ.Charset)) {
+		if expr == nil {
+			return false
+		}
+		if types.T(expr.Typ.Id) == types.T_rune1 {
+			continue
+		}
+		if types.T(expr.Typ.Id) != types.T_char || expr.Typ.Width != 1 || expr.Typ.Charset > 255 || types.IsUnicodeCollation(uint8(expr.Typ.Charset)) {
 			return false
 		}
 	}
@@ -56,7 +62,8 @@ func compactGroupColumns(vecs []*vector.Vector, start, count int) bool {
 			return false
 		}
 		typ := vec.GetType()
-		if typ.Oid != types.T_char || typ.Width != 1 || types.IsUnicodeCollation(typ.Charset) ||
+		charKey := typ.Oid == types.T_char && typ.Width == 1 && !types.IsUnicodeCollation(typ.Charset)
+		if !(charKey || typ.Oid == types.T_rune1) ||
 			vec.IsConst() || vec.HasNull() ||
 			start > vec.Length() || count > vec.Length()-start {
 			return false
@@ -109,25 +116,13 @@ func (ctr *container) previewCompactGroups(vecs []*vector.Vector, start, count i
 	if (len(lookup.ids) == compactCharDomain) != (len(vecs) == 1) {
 		return groupInsertPreview{}, false, nil
 	}
-	if len(vecs) == 2 && count > 1 {
+	if len(vecs) == 2 && count > 1 && vecs[0].GetType().Oid == types.T_char && vecs[1].GetType().Oid == types.T_char {
 		return lookup.previewFlatTuple(vecs, start, count)
 	}
 	clear(lookup.codes[:count])
 	for col, vec := range vecs {
-		vals, _ := vector.MustVarlenaRawData(vec)
-		for i := 0; i < count; i++ {
-			value := &vals[start+i]
-			// CHAR(1) normally has an inline payload. Other representations retain
-			// the generic encoder's validation and canonicalization.
-			code, ok := compactInlineCharCode(value)
-			if !ok {
-				return groupInsertPreview{}, false, nil
-			}
-			if col == 0 {
-				lookup.codes[i] = code
-			} else {
-				lookup.codes[i] = lookup.codes[i]*compactCharDomain + code
-			}
+		if !compactColumnCodes(vec, start, lookup.codes[:count], col == 0) {
+			return groupInsertPreview{}, false, nil
 		}
 	}
 	lookup.eligible = true
@@ -171,6 +166,45 @@ func (lookup *compactGroupLookup) previewFlatTuple(vecs []*vector.Vector, start,
 		return groupInsertPreview{}, false, nil
 	}
 	return groupInsertPreview{values: lookup.values[:count], inserted: lookup.inserted[:count], existingOnly: true}, true, nil
+}
+
+// compactColumnCodes sets codes (first column) or appends to them (second
+// column) the compact codes of the rows of vec from start. It returns false
+// when a row has no compact code.
+func compactColumnCodes(vec *vector.Vector, start int, codes []uint32, first bool) bool {
+	if vec.GetType().Oid == types.T_rune1 {
+		// A Rune1 holds one slot: its code point, or RuneFill (-1) for the
+		// empty string. Adding one codes them as compactInlineCharCode
+		// codes a CHAR(1): '' 0, code point c c + 1.
+		vals := vector.MustFixedColNoTypeCheck[types.Rune1](vec)[start : start+len(codes)]
+		for i := range vals {
+			code := uint32(vals[i][0] + 1)
+			if code >= compactCharDomain-1 {
+				return false
+			}
+			if first {
+				codes[i] = code
+			} else {
+				codes[i] = codes[i]*compactCharDomain + code
+			}
+		}
+		return true
+	}
+	vals, _ := vector.MustVarlenaRawData(vec)
+	for i := range codes {
+		// CHAR(1) normally has an inline payload. Other representations retain
+		// the generic encoder's validation and canonicalization.
+		code, ok := compactInlineCharCode(&vals[start+i])
+		if !ok {
+			return false
+		}
+		if first {
+			codes[i] = code
+		} else {
+			codes[i] = codes[i]*compactCharDomain + code
+		}
+	}
+	return true
 }
 
 func compactInlineCharCode(value *types.Varlena) (uint32, bool) {

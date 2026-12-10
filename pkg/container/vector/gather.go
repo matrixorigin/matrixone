@@ -27,6 +27,12 @@ import (
 // gatherRows is the one row-list gather of the vector package, behind Union;
 // ShrinkByRows uses its value loop in place.
 func gatherRows(v, w *Vector, sels []int64, mp *mpool.MPool) error {
+	if ok, err := v.dictSource(w); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		return v.appendDictRowSet(w, len(sels), dictRows{sels: sels}, mp)
+	}
 	if len(sels) == 0 {
 		return nil
 	}
@@ -334,6 +340,57 @@ func (v *Vector) PermuteWithScratch(rows []int64, mp *mpool.MPool, scratch *[]by
 	}
 	gatherFixedBytes(buf, v.data[:need], width, rows)
 	copy(v.data[:need], buf)
+	v.sorted = v.sorted && slices.IsSorted(rows)
+	return nil
+}
+
+// PermutationScratch is private to one ordering. Unlike heap scratch it is
+// charged to the vector's pool and can be used with operator view pools.
+type PermutationScratch struct {
+	mp  *mpool.MPool
+	buf []byte
+}
+
+func (s *PermutationScratch) Free() {
+	if s != nil && s.mp != nil {
+		s.mp.Free(s.buf)
+		*s = PermutationScratch{}
+	}
+}
+
+func (s *PermutationScratch) Permute(v *Vector, rows []int64, mp *mpool.MPool) error {
+	const maxBytes = 64 << 10
+	if s == nil {
+		return v.Permute(rows, mp)
+	}
+	width := v.typ.TypeSize()
+	if !mp.IsView() || !v.typ.IsFixedLen() || width <= 0 || v.IsConst() || v.nsp.Any() ||
+		len(rows) == 0 || len(rows) != v.length || len(rows) > maxBytes/width || cap(v.data) > maxBytes {
+		s.Free()
+		return v.Permute(rows, mp)
+	}
+	if err := v.checkMP(mp); err != nil {
+		return err
+	}
+	if isIdentity(rows, v.length) {
+		return nil
+	}
+	size := len(rows) * width
+	normal, _ := mpool.GrowCapacity(0, int64(size))
+	if int64(cap(v.data)) > normal {
+		s.Free()
+		return v.Permute(rows, mp)
+	}
+	if s.mp != mp || cap(s.buf) < size {
+		s.Free()
+		buf, err := v.alloc(mp, size)
+		if err != nil {
+			return err
+		}
+		s.buf, s.mp = buf, mp
+	}
+	gatherFixedBytes(s.buf[:size], v.data[:size], width, rows)
+	copy(v.data[:size], s.buf[:size])
 	v.sorted = v.sorted && slices.IsSorted(rows)
 	return nil
 }

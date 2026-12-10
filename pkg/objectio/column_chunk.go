@@ -274,7 +274,7 @@ func decodeChunkedColumn(
 	if err = dst.MarshalBinaryWithBuffer(&encoded); err != nil {
 		return nil, err
 	}
-	return allocator.CopyToCacheData(ctx, encoded.Bytes()), nil
+	return toColumnCacheData(ctx, encoded.Bytes(), allocator), nil
 }
 
 func chunkedColumnHeaderReadSize(prefix []byte, extentLength uint32) (int, error) {

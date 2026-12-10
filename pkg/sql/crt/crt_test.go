@@ -21,13 +21,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/pierrec/lz4/v4"
 	"github.com/smartystreets/goconvey/convey"
@@ -311,6 +318,76 @@ func TestCSVParserRejectsTruncatedCompressedLoad(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Closing the reader of an S3 load source closes the file service made for it, which
+// leaves no connection open.
+func TestGetIOReadCloserClosesOwnedFileService(t *testing.T) {
+	var open atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "abc")
+		}
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Add(-1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	proc := testutil.NewProcess(t)
+	param := &tree.ExternParam{}
+	param.ScanType = tree.S3
+	param.S3Param = &tree.S3Parameter{
+		Endpoint: server.URL, Region: "us-east-1", APIKey: "id", APISecret: "secret", Bucket: "bucket",
+	}
+	r, err := GetIOReadCloser(proc, param, "/a.csv", nil, math.MaxInt64)
+	require.NoError(t, err)
+	data, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(data))
+	require.Equal(t, int64(1), open.Load())
+
+	require.NoError(t, r.Close())
+	require.Eventually(t, func() bool { return open.Load() == 0 }, time.Second, time.Millisecond,
+		"the file service of the reader leaves its connection open")
+}
+
+// TestGetIOReadCloserLocalFile reads a local file through the ETL file service
+// GetIOReadCloser opens for it: the reader returns the file's bytes, an empty range returns
+// no reader, and a missing file fails.
+func TestGetIOReadCloserLocalFile(t *testing.T) {
+	proc := testutil.NewProc(t)
+	proc.Base.SessionInfo.Account = "sys"
+	proc.Base.SessionInfo.Role = "moadmin"
+	path := t.TempDir() + "/data.csv"
+	require.NoError(t, os.WriteFile(path, []byte("1,a\n2,b\n"), 0o644))
+	newParam := func() *tree.ExternParam {
+		return &tree.ExternParam{ExParamConst: tree.ExParamConst{ScanType: tree.INFILE, Filepath: path}}
+	}
+
+	r, err := GetIOReadCloser(proc, newParam(), path, nil, math.MaxInt64)
+	require.NoError(t, err)
+	require.NotNil(t, r)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, "1,a\n2,b\n", string(got))
+	require.NoError(t, r.Close())
+
+	r, err = GetIOReadCloser(proc, newParam(), path, nil, 0)
+	require.NoError(t, err)
+	require.Nil(t, r)
+
+	missing := path + ".missing"
+	_, err = GetIOReadCloser(proc, &tree.ExternParam{ExParamConst: tree.ExParamConst{ScanType: tree.INFILE, Filepath: missing}}, missing, nil, math.MaxInt64)
+	require.Error(t, err)
 }
 
 // A planning/diagnostic path can reach LOCAL without frontend accepting an

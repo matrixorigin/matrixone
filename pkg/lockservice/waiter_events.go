@@ -173,6 +173,7 @@ type waiterEvents struct {
 	remoteLockTimeout time.Duration
 	unlock            func(ctx context.Context, txnID []byte, commitTS timestamp.Timestamp, mutations ...pb.ExtraMutation) error
 	stopper           *stopper.Stopper
+	orphanStopper     *stopper.Stopper
 
 	// checkC wakes the handle loop to run check() at a waiter's
 	// lockWaitTimeout boundary. checkPending coalesces concurrent timer
@@ -207,18 +208,27 @@ func newWaiterEvents(
 		checkOrphanC:      make(chan checkOrphan, 64),
 		checkC:            make(chan struct{}, 1),
 		stopper:           stopper.NewStopper("waiter-events", stopper.WithLogger(logger.RawLogger())),
+		orphanStopper:     stopper.NewStopper("waiter-orphans", stopper.WithLogger(logger.RawLogger())),
 	}
 }
 
 func (mw *waiterEvents) start() {
+	// Keep the former concurrency limit for orphan probes without letting a
+	// slow probe or cleanup consume a worker that completes Lock callbacks.
 	for i := 0; i < mw.workers; i++ {
 		if err := mw.stopper.RunTask(mw.handle); err != nil {
+			panic(err)
+		}
+		if err := mw.orphanStopper.RunTask(mw.handleOrphans); err != nil {
 			panic(err)
 		}
 	}
 }
 
 func (mw *waiterEvents) close() {
+	// Orphan cleanup may wait for an accepted Lock callback. Join cleanup
+	// while both notification queues and their workers are still available.
+	mw.orphanStopper.Stop()
 	// Seal event admission before stopping workers. Every notification accepted
 	// before this close remains in the channel or on the ready list. Workers
 	// drain those contexts to their normal terminal callback instead of leaving
@@ -229,6 +239,10 @@ func (mw *waiterEvents) close() {
 	// worker select after admission is sealed. The Close owner is the final
 	// drain owner for either case.
 	mw.drainEvents()
+	// The notification workers have stopped producing advisory snapshots.
+	for len(mw.checkOrphanC) > 0 {
+		<-mw.checkOrphanC
+	}
 	mw.mu.Lock()
 	for _, w := range mw.mu.blockedWaiters {
 		w.close("waiterEvents close", mw.logger)
@@ -359,7 +373,7 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 			// close seals eventC before canceling the worker context, so this
 			// finite drain terminates. Keeping the normal loop fair is
 			// important: a continuously non-empty event queue must not starve
-			// timeout, orphan, or deadlock checks.
+			// timeout or deadlock checks.
 			mw.drainEvents()
 			return
 		case c, ok := <-mw.eventC:
@@ -371,8 +385,6 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 			if c := mw.popReady(); c != nil {
 				mw.handleEvent(c)
 			}
-		case v := <-mw.checkOrphanC:
-			mw.checkOrphan(v)
 		case <-mw.checkC:
 			mw.checkPending.Store(false)
 			// Precise timer fired for at least one waiter's lockWaitTimeout.
@@ -382,6 +394,18 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 		case <-timer.C:
 			mw.check(timeout)
 			timer.Reset(timeout)
+		}
+	}
+}
+
+// Keep orphan maintenance independent of the workers that complete Lock calls.
+func (mw *waiterEvents) handleOrphans(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case v := <-mw.checkOrphanC:
+			mw.checkOrphan(v)
 		}
 	}
 }

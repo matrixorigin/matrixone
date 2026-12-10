@@ -271,8 +271,10 @@ func (m *MemoryFS) Read(ctx context.Context, vector *IOVector) (err error) {
 			}
 		}
 
-		if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-			return err
+		if !entry.streams() {
+			if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
+				return err
+			}
 		}
 
 		vector.Entries[i] = entry

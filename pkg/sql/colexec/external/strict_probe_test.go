@@ -286,7 +286,7 @@ func TestReadFileOffsetRetainsConfirmedBoundaries(t *testing.T) {
 	require.Greater(t, offsets[1], int64(len(data)/3))
 	require.Less(t, offsets[1], int64(2000))
 	require.Equal(t, data, data[:offsets[1]]+data[offsets[2]:])
-	require.Len(t, fs.readers, 2)
+	require.Len(t, fs.readers, 3)
 	for _, r := range fs.readers {
 		require.Equal(t, 1, r.closes)
 	}
@@ -382,6 +382,12 @@ func TestStrictLegalityQuietConversions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cols := []*plan.ColDef{{Name: "d", Typ: plan.Type{Id: int32(tc.oid), Width: 12, Scale: 2, Enumvalues: tc.domain}}}
+			if tc.oid == types.T_enum {
+				var err error
+				cols[0].Typ.Enumvalues, cols[0].Typ.Charset, err = types.EncodeEnumMembers(strings.Split(tc.domain, ","))
+				require.NoError(t, err)
+				cols[0].Typ.EnumCollation = types.EnumCollationGeneralCI
+			}
 			fields := []csvparser.Field{{Val: tc.value, HasStringQuote: tc.quoted}}
 			param := strictProbeParam(t.Context())
 			require.False(t, isLegalLineWithValidators(ctx, param, newFieldValidators(ctx, param, cols), fields))

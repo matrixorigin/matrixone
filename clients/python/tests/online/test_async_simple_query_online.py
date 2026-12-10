@@ -337,13 +337,10 @@ class TestAsyncSimpleQueryOnline:
         """Test search with ordering and pagination using async client."""
         client, test_db = async_client_setup
 
+        score = boolean_match("title", "content").encourage("development").label("score")
         results = await (
-            client.query(
-                AsyncArticle.id,
-                AsyncArticle.title,
-                AsyncArticle.content,
-                boolean_match("title", "content").encourage("development").label("score"),
-            )
+            client.query(AsyncArticle.id, AsyncArticle.title, AsyncArticle.content, score)
+            .order_by(score.desc())
             .limit(3)
             .execute()
         )
@@ -354,7 +351,7 @@ class TestAsyncSimpleQueryOnline:
 
         if len(rows) > 1:
             # Verify results are ordered by score (descending)
-            score_index = len(rows) - 1
+            score_index = len(rows[0]) - 1
             scores = [row[score_index] for row in rows]
             assert scores == sorted(scores, reverse=True), "Results should be ordered by score DESC"
 

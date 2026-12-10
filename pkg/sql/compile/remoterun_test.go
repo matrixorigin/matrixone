@@ -1103,7 +1103,7 @@ func TestExternalScanIcebergRuntimeRoundtrip(t *testing.T) {
 		&external.ExternalParam{
 			ExParamConst: external.ExParamConst{
 				FileList:                    []string{"s3://warehouse/sales/orders/data-0001.parquet"},
-				FileSize:                    []int64{2048},
+				FileSize:                    []int64{4096},
 				FileOffsetTotal:             []*pipeline.FileOffset{{Offset: []int64{0, -1}}},
 				IcebergDataTasks:            dataTasks,
 				IcebergDeleteTasks:          deleteTasks,
@@ -1137,6 +1137,7 @@ func TestExternalScanIcebergRuntimeRoundtrip(t *testing.T) {
 
 	_, pipeInstr, err := convertToPipelineInstruction(op, proc, ctx, 1)
 	require.NoError(t, err)
+	require.Equal(t, []int64{4096}, pipeInstr.ExternalScan.FileSize)
 	require.Equal(t, dataTasks, pipeInstr.ExternalScan.IcebergDataTasks)
 	require.Equal(t, deleteTasks, pipeInstr.ExternalScan.IcebergDeleteTasks)
 	require.Equal(t, columns, pipeInstr.ExternalScan.IcebergColumns)
@@ -1161,9 +1162,14 @@ func TestExternalScanIcebergRuntimeRoundtrip(t *testing.T) {
 	require.True(t, pipeInstr.ExternalScan.IcebergDataTasks[0].HasResidualFilter)
 	require.Equal(t, "filter_digest:abcdef0123456789", pipeInstr.ExternalScan.IcebergDataTasks[0].ResidualFilterHash)
 
-	restored, err := convertToVmOperator(pipeInstr, ctx, nil)
+	wireBytes, err := pipeInstr.Marshal()
+	require.NoError(t, err)
+	var wireInstr pipeline.Instruction
+	require.NoError(t, wireInstr.Unmarshal(wireBytes))
+	restored, err := convertToVmOperator(&wireInstr, ctx, nil)
 	require.NoError(t, err)
 	restoredExternal := restored.(*external.External)
+	require.Equal(t, []int64{4096}, restoredExternal.Es.FileSize)
 	require.Equal(t, dataTasks, restoredExternal.Es.IcebergDataTasks)
 	require.Equal(t, deleteTasks, restoredExternal.Es.IcebergDeleteTasks)
 	require.Equal(t, columns, restoredExternal.Es.IcebergColumns)

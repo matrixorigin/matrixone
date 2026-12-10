@@ -16,15 +16,18 @@ package objectio
 
 import (
 	"context"
+	"math/bits"
 	"slices"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
 // ExactScanOp contains only total, same-type comparisons; NULL never passes WHERE.
@@ -76,6 +79,35 @@ type ExactScanStats struct {
 	InputBytes int64
 	OutputRows int
 	FilterTime time.Duration
+	// Published reports that the destinations hold the block's physical
+	// rows (ExactScanOutput.Publish). Selection then marks the kept ones, or
+	// is nil when every row is kept. It is a read-only view of the state's
+	// scratch, valid until the state is next used.
+	Published bool
+	Selection *bitmap.Bitmap
+}
+
+// ExactScanOutput tells MaterializeExactScan what its caller reads. Nil
+// materializes every column's kept rows.
+type ExactScanOutput struct {
+	// Skip marks the columns the caller does not read once the filter has
+	// run here (Applied): they are left empty.
+	Skip []bool
+	// Publish lets the result keep the block's physical rows when the kept
+	// rows are dense (batch.KeepSelection) or are every row, instead of being
+	// compacted. Each column Borrow allows then references the cache, pinned
+	// by Pins; the others are copied whole.
+	Publish bool
+	Pins    *CachePins
+	Borrow  []bool
+}
+
+func (o *ExactScanOutput) skips(i int) bool {
+	return o != nil && i < len(o.Skip) && o.Skip[i]
+}
+
+func (o *ExactScanOutput) borrows(i int) bool {
+	return o != nil && o.Pins != nil && i < len(o.Borrow) && o.Borrow[i]
 }
 
 // ExactScanState is owned by one sequential reader/filter execution. Bound views
@@ -83,9 +115,10 @@ type ExactScanStats struct {
 type ExactScanState struct {
 	filter *ExactScanFilter
 	views  []vector.Vector
-	rows   []int64
-	// input holds the storage selection's rows, the predicates' first input.
-	input []int64
+	// sel holds the kept rows as a bitmap encoding (bitmap.MarshalHeaderSize
+	// bytes of header, then one word per 64 rows); kept views it read-only.
+	sel  []uint64
+	kept bitmap.Bitmap
 }
 
 func NewExactScanState(filter *ExactScanFilter) *ExactScanState {
@@ -99,8 +132,8 @@ func (s *ExactScanState) Close() {
 		return
 	}
 	s.clearViews()
-	s.rows = nil
-	s.input = nil
+	s.kept.Free()
+	s.sel = nil
 	s.views = nil
 }
 func (s *ExactScanState) clearViews() {
@@ -114,10 +147,12 @@ func (s *ExactScanState) clearViews() {
 // vectors never escape this package. An unsupported representation is copied
 // with the original selection and Applied=false for the generic evaluator.
 // selection is the storage selection (nil: every row). The predicates narrow
-// it as a row list, their working form; it enters that list once, here.
+// it as a bitmap over the block's rows. Kept rows are compacted into the
+// destinations, or, when out allows it and they are dense, published with
+// the block's physical rows (stats.Published).
 func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	typs []types.Type, destinations []*vector.Vector, selection *bitmap.Bitmap,
-	state *ExactScanState, mp *mpool.MPool) (stats ExactScanStats, err error) {
+	state *ExactScanState, out *ExactScanOutput, mp *mpool.MPool) (stats ExactScanStats, err error) {
 	if state == nil || state.filter == nil || mp == nil || len(entries) == 0 || len(entries) != len(typs) || len(entries) != len(destinations) {
 		return stats, moerr.NewInvalidInputNoCtx("invalid exact scan materialization request")
 	}
@@ -148,17 +183,10 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			return stats, moerr.NewInvalidInputNoCtx("exact scan column lengths differ")
 		}
 	}
-	var inputRows []int64
 	if selection != nil {
 		if last := selection.Len(); last > int64(n) && selection.CountRange(uint64(n), uint64(last)) > 0 {
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan input selection")
 		}
-		// A non-nil empty list: an empty selection is not "every row".
-		inputRows = bitmap.AppendRows(selection, state.input[:0])
-		if inputRows == nil {
-			inputRows = []int64{}
-		}
-		state.input = inputRows
 	}
 	for _, p := range state.filter.predicates {
 		if p.Column >= len(typs) || typs[p.Column].Oid != p.Type.Oid || typs[p.Column].Scale != p.Type.Scale {
@@ -166,55 +194,62 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 			break
 		}
 	}
-	if n > int(BlockMaxRows) || len(inputRows) > int(BlockMaxRows) {
+	if n > int(BlockMaxRows) {
 		eligible = false
 	}
 	stats.InputRows = n
-	if inputRows != nil {
-		stats.InputRows = len(inputRows)
+	if selection != nil {
+		stats.InputRows = selection.Count()
 	}
 	for _, typ := range typs {
 		stats.InputBytes += int64(typ.TypeSize()) * int64(stats.InputRows)
 	}
-	rows := inputRows
+	// kept is nil when every row is kept.
+	kept, count := selection, stats.InputRows
 	if eligible {
-		if need := max(n, len(inputRows)); cap(state.rows) < need {
-			state.rows = make([]int64, 0, need)
-		}
-		start := time.Now()
-		stats.Applied = true
-		for _, p := range state.filter.predicates {
-			if err = ctx.Err(); err != nil {
-				stats.FilterTime = time.Since(start)
-				return stats, err
-			}
-			if rows != nil && len(rows) == 0 {
-				break
-			}
-			if n == 0 {
-				break
-			}
-			allBefore := rows == nil
-			rows = state.selectRows(p, rows, n)
-			if allBefore && len(rows) == n {
-				rows = nil
-			}
-		}
-		stats.FilterTime = time.Since(start)
-		stats.Applied = true
-	}
-	stats.OutputRows = n
-	if rows != nil {
-		stats.OutputRows = len(rows)
-	}
-	for i := range destinations {
 		if err = ctx.Err(); err != nil {
 			return stats, err
 		}
-		if rows == nil {
-			err = destinations[i].UnionBatch(&state.views[i], 0, n, nil, mp)
-		} else {
-			err = destinations[i].Union(&state.views[i], rows, mp)
+		start := time.Now()
+		kept, count = state.selectRows(selection, n)
+		stats.FilterTime = time.Since(start)
+		stats.Applied = true
+	}
+	if kept != nil && count == n {
+		kept = nil
+	}
+	stats.OutputRows = count
+
+	if stats.Applied && out != nil && out.Publish && count > 0 && (kept == nil || batch.KeepSelection(count, n)) {
+		for i := range destinations {
+			if out.skips(i) {
+				continue
+			}
+			if err = ctx.Err(); err != nil {
+				return stats, err
+			}
+			if err = publishExactColumn(destinations[i], &state.views[i], entries[i].CachedData, n, out, i, mp); err != nil {
+				return stats, err
+			}
+		}
+		stats.Published = true
+		stats.Selection = kept
+		return stats, nil
+	}
+	for i := range destinations {
+		if stats.Applied && out.skips(i) {
+			continue
+		}
+		if err = ctx.Err(); err != nil {
+			return stats, err
+		}
+		dm := exactDestinationMP(destinations[i], mp)
+		switch {
+		case count == 0:
+		case kept == nil:
+			err = destinations[i].UnionBatch(&state.views[i], 0, n, nil, dm)
+		default:
+			err = destinations[i].UnionByMask(&state.views[i], kept, dm)
 		}
 		if err != nil {
 			return stats, err
@@ -223,42 +258,115 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	return stats, nil
 }
 
-func (s *ExactScanState) selectRows(p ExactScanPredicate, rows []int64, n int) []int64 {
-	v := &s.views[p.Column]
-	switch p.Type.Oid {
-	case types.T_int8:
-		return selectExactOrdered[int8, int8](s, v, p, rows, n)
-	case types.T_int16:
-		return selectExactOrdered[int16, int16](s, v, p, rows, n)
-	case types.T_int32:
-		return selectExactOrdered[int32, int32](s, v, p, rows, n)
-	case types.T_date:
-		return selectExactOrdered[types.Date, int32](s, v, p, rows, n)
-	case types.T_int64:
-		return selectExactOrdered[int64, int64](s, v, p, rows, n)
-	case types.T_decimal64:
-		// Keep the physical slice typed Decimal64; compare its signed coefficients.
-		return selectExactOrdered[types.Decimal64, int64](s, v, p, rows, n)
-	case types.T_uint8:
-		return selectExactOrdered[uint8, uint8](s, v, p, rows, n)
-	case types.T_uint16:
-		return selectExactOrdered[uint16, uint16](s, v, p, rows, n)
-	case types.T_uint32:
-		return selectExactOrdered[uint32, uint32](s, v, p, rows, n)
-	case types.T_uint64:
-		return selectExactOrdered[uint64, uint64](s, v, p, rows, n)
+// publishExactColumn fills dst with all n rows of the column: a reference to
+// the cache when out allows it, else a copy.
+func publishExactColumn(dst, view *vector.Vector, data fscache.Data, n int, out *ExactScanOutput, i int, mp *mpool.MPool) error {
+	dm := exactDestinationMP(dst, mp)
+	if out.borrows(i) {
+		if dst.Length() == 0 && dst.Allocated() != 0 {
+			// Storage kept from an earlier block would make the borrow
+			// decline; a reference needs none of it.
+			typ := *dst.GetType()
+			dst.Free(dm)
+			dst.InitVec(typ, dm)
+		}
+		borrowed, err := TryBorrowCachedVector(dst, data, dm, out.Pins)
+		if err != nil || borrowed {
+			return err
+		}
 	}
-	panic(moerr.NewInternalErrorNoCtx("unadmitted exact scan type"))
+	return dst.UnionBatch(view, 0, n, nil, dm)
+}
+
+// exactDestinationMP returns the pool a copy into vec must use: vec's own. An
+// empty read-only vec, a column borrowed for an earlier block, first becomes
+// an owned vector of mp.
+func exactDestinationMP(vec *vector.Vector, mp *mpool.MPool) *mpool.MPool {
+	if vec.IsReadOnly() && vec.Length() == 0 {
+		typ := *vec.GetType()
+		vec.Free(nil)
+		vec.InitVec(typ, mp)
+	}
+	if own := vec.MPool(); own != nil {
+		return own
+	}
+	return mp
+}
+
+// selectRows evaluates every predicate over the block's n rows, starting from
+// selection (nil: every row), into the state's bitmap. It returns the kept
+// rows, a read-only view valid until the state is next used, and their count.
+func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
+	const header = bitmap.MarshalHeaderSize / 8
+	nw := (n + 63) / 64
+	if cap(s.sel) < header+nw {
+		s.sel = make([]uint64, header+nw)
+	}
+	buf := s.sel[:header+nw]
+	words := buf[header:]
+	if selection != nil {
+		for i := range words {
+			words[i] = selection.Word(i)
+		}
+	} else {
+		for i := range words {
+			words[i] = ^uint64(0)
+		}
+		if tail := n % 64; tail != 0 {
+			words[nw-1] = 1<<uint(tail) - 1
+		}
+	}
+	for _, p := range s.filter.predicates {
+		v := &s.views[p.Column]
+		switch p.Type.Oid {
+		case types.T_int8:
+			andExactOrdered[int8, int8](v, p, words, n)
+		case types.T_int16:
+			andExactOrdered[int16, int16](v, p, words, n)
+		case types.T_int32:
+			andExactOrdered[int32, int32](v, p, words, n)
+		case types.T_date:
+			andExactOrdered[types.Date, int32](v, p, words, n)
+		case types.T_int64:
+			andExactOrdered[int64, int64](v, p, words, n)
+		case types.T_decimal64:
+			// Keep the physical slice typed Decimal64; compare its signed coefficients.
+			andExactOrdered[types.Decimal64, int64](v, p, words, n)
+		case types.T_uint8:
+			andExactOrdered[uint8, uint8](v, p, words, n)
+		case types.T_uint16:
+			andExactOrdered[uint16, uint16](v, p, words, n)
+		case types.T_uint32:
+			andExactOrdered[uint32, uint32](v, p, words, n)
+		case types.T_uint64:
+			andExactOrdered[uint64, uint64](v, p, words, n)
+		default:
+			panic(moerr.NewInternalErrorNoCtx("unadmitted exact scan type"))
+		}
+	}
+	count := 0
+	for _, w := range words {
+		count += bits.OnesCount64(w)
+	}
+	buf[0], buf[1], buf[2] = uint64(count), uint64(n), uint64(nw*8)
+	s.kept.UnmarshalNoCopy(types.EncodeSlice(buf))
+	return &s.kept, count
 }
 
 type exactOrdered interface {
 	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }
 
-func selectExactOrdered[T, C exactOrdered](s *ExactScanState, v *vector.Vector, p ExactScanPredicate, rows []int64, n int) []int64 {
-	out := s.rows[:0]
+// andExactOrdered clears in words, the kept rows of the block's n rows, every
+// row where v fails p. NULL never passes.
+func andExactOrdered[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
 	if v.IsConstNull() {
-		return out
+		clear(words)
+		return
+	}
+	if v.IsDict() {
+		andExactDict[T, C](v, p, words, n)
+		return
 	}
 	values := vector.MustFixedColNoTypeCheck[T](v)
 	bound := C(p.Value)
@@ -279,97 +387,258 @@ func selectExactOrdered[T, C exactOrdered](s *ExactScanState, v *vector.Vector, 
 		case ExactScanGE:
 			keep = value >= bound
 		}
-		if keep {
-			return rows
+		if !keep {
+			clear(words)
 		}
-		return out
+		return
 	}
-	count := n
-	if rows != nil {
-		count = len(rows)
-	}
-	nulls := v.GetNulls()
-	hasNulls := !nulls.IsEmpty()
+	values = values[:n]
 	switch p.Op {
 	case ExactScanEQ:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) == bound {
-				out = append(out, int64(row))
-			}
-		}
+		andExactEQ[T, C](values, bound, words)
 	case ExactScanNE:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) != bound {
-				out = append(out, int64(row))
-			}
-		}
+		andExactNE[T, C](values, bound, words)
 	case ExactScanLT:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) < bound {
-				out = append(out, int64(row))
-			}
-		}
+		andExactLT[T, C](values, bound, words)
 	case ExactScanLE:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) <= bound {
-				out = append(out, int64(row))
-			}
-		}
+		andExactLE[T, C](values, bound, words)
 	case ExactScanGT:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) > bound {
-				out = append(out, int64(row))
-			}
-		}
+		andExactGT[T, C](values, bound, words)
 	case ExactScanGE:
-		for i := 0; i < count; i++ {
-			row := i
-			if rows != nil {
-				row = int(rows[i])
-			}
-			if hasNulls && nulls.Contains(uint64(row)) {
-				continue
-			}
-			if C(values[row]) >= bound {
-				out = append(out, int64(row))
-			}
+		andExactGE[T, C](values, bound, words)
+	}
+	if nulls := v.GetNulls(); !nulls.IsEmpty() {
+		nb := nulls.GetBitmap()
+		for i := range words {
+			words[i] &^= nb.Word(i)
 		}
 	}
-	s.rows = out
-	return out
+}
+
+// andExactDict is andExactOrdered for a DICT vector: p is tested once per
+// dictionary entry, and each row looks its code up. The NULL code never
+// passes.
+func andExactDict[T, C exactOrdered](v *vector.Vector, p ExactScanPredicate, words []uint64, n int) {
+	var dict vector.Vector
+	v.DictEntries(&dict)
+	values := vector.MustFixedColNoTypeCheck[T](&dict)
+	bound := C(p.Value)
+	var pass [256]bool
+	for c, value := range values {
+		pass[c] = exactCompare(C(value), bound, p.Op)
+	}
+	codes := v.DictCodes()[:n]
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		rows := codes[w*64 : min(w*64+64, n)]
+		var keep uint64
+		for b, code := range rows {
+			keep |= b2u(pass[code]) << uint(b)
+		}
+		words[w] = word & keep
+	}
+}
+
+func exactCompare[C exactOrdered](value, bound C, op ExactScanOp) bool {
+	switch op {
+	case ExactScanEQ:
+		return value == bound
+	case ExactScanNE:
+		return value != bound
+	case ExactScanLT:
+		return value < bound
+	case ExactScanLE:
+		return value <= bound
+	case ExactScanGT:
+		return value > bound
+	case ExactScanGE:
+		return value >= bound
+	}
+	return false
+}
+
+// The comparison kernels AND each word of results into words, skipping a
+// word that already keeps nothing. A word that keeps few rows tests only
+// those rows, so a later predicate of a conjunction costs what survives the
+// earlier ones; a fuller word tests all 64 rows without branches.
+
+// exactSparseBits is the most kept rows a word may have to be tested row by
+// row rather than all at once.
+const exactSparseBits = 16
+
+func b2u(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func andExactEQ[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) == bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) == bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) == bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
+}
+
+func andExactNE[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) != bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) != bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) != bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
+}
+
+func andExactLT[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) < bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) < bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) < bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
+}
+
+func andExactLE[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) <= bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) <= bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) <= bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
+}
+
+func andExactGT[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) > bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) > bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) > bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
+}
+
+func andExactGE[T, C exactOrdered](values []T, bound C, words []uint64) {
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		base := w * 64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				word &^= b2u(!(C(values[base+i]) >= bound)) << uint(i)
+			}
+			words[w] = word
+			continue
+		}
+		var m uint64
+		if base+64 <= len(values) {
+			for i, v := range (*[64]T)(values[base : base+64]) {
+				m |= b2u(C(v) >= bound) << (uint(i) & 63)
+			}
+		} else {
+			for i, v := range values[base:] {
+				m |= b2u(C(v) >= bound) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & m
+	}
 }

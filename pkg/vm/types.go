@@ -276,6 +276,18 @@ type Operator interface {
 	ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error)
 }
 
+// RejectAllInputPruner reports whether a parent that rejects every row may
+// return an empty result without calling this operator subtree. Prepare, Reset,
+// and Free still run normally; unknown operators must retain legacy behavior.
+type RejectAllInputPruner interface {
+	CanPruneInputForRejectAll() bool
+}
+
+func CanPruneInputForRejectAll(op Operator) bool {
+	pruner, ok := op.(RejectAllInputPruner)
+	return ok && pruner.CanPruneInputForRejectAll()
+}
+
 type OperatorBase struct {
 	OperatorInfo
 	OpAnalyzer process.Analyzer
@@ -492,6 +504,22 @@ func (info OperatorInfo) GetAddress() message.MessageAddress {
 
 type ModificationArgument interface {
 	GetAffectedRows() uint64
+}
+
+// AnalyzedNode is the statistics of one plan node that an operator executes
+// itself, outside its Children.
+type AnalyzedNode struct {
+	Idx      int // plan node index
+	IsFirst  bool
+	IsLast   bool
+	Analyzer process.Analyzer
+}
+
+// PrivateAnalysis is implemented by an operator that executes plan nodes
+// outside its Children. EXPLAIN ANALYZE publishes their statistics as if those
+// nodes were the operator's children.
+type PrivateAnalysis interface {
+	AnalyzedNodes() []AnalyzedNode
 }
 
 // doHandleAllOp function uses post traversal to recursively process nodes in the operand tree.

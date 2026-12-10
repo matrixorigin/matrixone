@@ -25,6 +25,26 @@ import (
 )
 
 func TestISCPTimeoutCausesDoNotReportOnContextCreation(t *testing.T) {
+	requireTimeoutCausesDoNotReport(t, []error{
+		CauseISCPIterationTimeout,
+		CauseISCPFlushJobStatusTimeout,
+		CauseISCPFlushPermanentErrorMessageTimeout,
+		CauseISCPTransactionFinishTimeout,
+		CauseISCPGetTaskRunnerTimeout,
+	})
+}
+
+func TestSiriusTimeoutCausesDoNotReportOnContextCreation(t *testing.T) {
+	requireTimeoutCausesDoNotReport(t, []error{
+		CauseSiriusExecutionCleanup,
+		CauseSiriusQueryDeadline,
+		CauseSiriusPreparationDeadline,
+		CauseSiriusPreparationCleanup,
+	})
+}
+
+func requireTimeoutCausesDoNotReport(t *testing.T, causes []error) {
+	t.Helper()
 	previousReporter := errutil.GetReportErrorFunc()
 	var reports atomic.Int32
 	errutil.SetErrorReporter(func(context.Context, error, int) {
@@ -38,13 +58,6 @@ func TestISCPTimeoutCausesDoNotReportOnContextCreation(t *testing.T) {
 	require.Equal(t, int32(1), reports.Load())
 	reports.Store(0)
 
-	causes := []error{
-		CauseISCPIterationTimeout,
-		CauseISCPFlushJobStatusTimeout,
-		CauseISCPFlushPermanentErrorMessageTimeout,
-		CauseISCPTransactionFinishTimeout,
-		CauseISCPGetTaskRunnerTimeout,
-	}
 	for _, cause := range causes {
 		ctx, cancel := context.WithTimeoutCause(context.Background(), time.Hour, cause)
 		t.Cleanup(cancel)

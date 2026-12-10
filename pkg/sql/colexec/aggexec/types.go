@@ -179,6 +179,19 @@ type AggFuncExec interface {
 	Free()
 }
 
+// BindWindowFill prepares the row fill before evaluating window frames.
+// Use the returned function only while the executor and its input vectors are unchanged.
+func BindWindowFill(exec AggFuncExec, vectors []*vector.Vector) (func(group, row int) error, error) {
+	if binder, ok := exec.(interface {
+		bindRowFill([]*vector.Vector) (func(group, row int) error, error)
+	}); ok {
+		return binder.bindRowFill(vectors)
+	}
+	return func(group, row int) error {
+		return exec.Fill(group, row, vectors)
+	}, nil
+}
+
 // sourcePreservingMerger is implemented only by aggregate executors whose
 // Merge method leaves the source group unchanged. Merge normally permits
 // ownership transfer because distributed aggregation consumes partial states;
@@ -448,9 +461,19 @@ func makeGroupAgg(
 	extraInformation any,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
-	exec, err := makeAgg(
-		mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
-		legacyDecimalSumState, legacyDecimalSumResult, param...)
+	var exec AggFuncExec
+	var err error
+	// A group operator's SUM keeps no count.
+	switch {
+	case !legacyDecimalSumState && !legacyDecimalSumResult && groupSum128(aggID, isDistinct, param):
+		exec = newGroupSum128Exec(mg, aggID, param[0])
+	case groupSum64(aggID, isDistinct, param):
+		exec = newGroupSum64Exec(mg, aggID, param[0])
+	default:
+		exec, err = makeAgg(
+			mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
+			legacyDecimalSumState, legacyDecimalSumResult, param...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +592,7 @@ func makeSpecialAggExec(
 			mp, true, id, isDistinct, params[0], legacyDecimalSumState, legacyDecimalSumResult), true, nil
 	case AggIdOfAvg:
 		return makeSumAvgExec(mp, false, id, isDistinct, params[0]), true, nil
-	case AggIdOfCountColumn:
+	case AggIdOfCountColumn, AggIdOfCountNullRows:
 		return makeCount(mp, false, id, isDistinct, params), true, nil
 	case AggIdOfCountStar:
 		return makeCount(mp, true, id, isDistinct, params), true, nil

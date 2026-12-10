@@ -724,14 +724,23 @@ func (itr *intHashMapIterator) Find(start, count int, vecs []*vector.Vector) ([]
 	hasNonMatching := markNonMatchingNaNs(
 		vecs, start, count, itr.zValues[:count], itr.nonMatching,
 	)
-	copy(itr.hashes[:count], zeroUint64[:count])
-	itr.mp.hashMap.FindBatch(count, itr.hashes[:count], unsafe.Pointer(&itr.keys[0]), itr.values[:count])
+	itr.findEncodedKeys(count)
 	if hasNonMatching {
 		finishNonMatchingKeys(
 			vecs, start, itr.values[:count], itr.zValues[:count], itr.nonMatching,
 		)
 	}
 	return itr.values[:count], itr.zValues[:count], nil
+}
+
+// findEncodedKeys probes the nonempty prefix prepared by the caller.
+func (itr *intHashMapIterator) findEncodedKeys(count int) {
+	if itr.mp.direct != nil {
+		itr.mp.direct.FindBatch(itr.keys[:count], itr.values[:count])
+		return
+	}
+	clear(itr.hashes[:count])
+	itr.mp.hashMap.FindBatch(count, itr.hashes[:count], unsafe.Pointer(&itr.keys[0]), itr.values[:count])
 }
 
 func (itr *transactionalIntIterator) Find(
@@ -794,6 +803,21 @@ func (itr *transactionalIntIterator) PreviewInsert(
 	hasNonMatching := markNonMatchingNaNs(
 		vecs, start, count, itr.zValues[:count], itr.nonMatching)
 	useRing := !itr.mp.hasNull || itr.mp.rejectNaN
+	if itr.mp.direct != nil {
+		// The direct index excludes rejectNaN, so no key is non-matching.
+		newGroups, err := itr.mp.direct.PlanInsertBatch(
+			groupCount, itr.zValues[:count], itr.keys[:count],
+			itr.values[:count], plan.inserted[:count], useRing)
+		if err != nil {
+			return err
+		}
+		// Commit needs the keys; the iterator's copy is cleared on return.
+		copy(plan.slots[:count], itr.keys[:count])
+		plan.count, plan.newGroups, plan.base = count, newGroups, groupCount
+		plan.epoch, plan.complete, plan.direct = itr.epoch, true, true
+		plan.intOwner, plan.ready = itr, true
+		return nil
+	}
 	newGroups, version, complete, err := itr.mp.hashMap.PlanInsertBatch(
 		count, groupCount, itr.zValues[:count], itr.hashes[:count],
 		unsafe.Pointer(&itr.keys[0]), itr.values[:count],
@@ -891,6 +915,15 @@ func (itr *transactionalIntIterator) CommitPreview(
 	if itr.mp.rows != plan.base {
 		return nil, nil, mpool.ErrAllocationAccountInvariant
 	}
+	if plan.direct {
+		published, err := itr.commitDirect(plan)
+		if err != nil {
+			return nil, nil, err
+		}
+		if published {
+			return itr.values[:count], itr.zValues[:count], nil
+		}
+	}
 	// A duplicate-only unit has nothing to publish. Preview already produced
 	// the final group mapping, so avoid a second hash-table pass while still
 	// rejecting a plan invalidated by an independently mutated owner.
@@ -947,6 +980,38 @@ func (itr *transactionalIntIterator) CommitPreview(
 	return itr.values[:count], itr.zValues[:count], nil
 }
 
+// commitDirect publishes a direct-index plan. When the keys have outgrown the
+// index it moves them to the hash table instead, and returns false so that
+// the caller's hash path publishes the plan there with the same values.
+func (itr *transactionalIntIterator) commitDirect(plan *InsertPlan) (bool, error) {
+	direct, count := itr.mp.direct, plan.count
+	if direct == nil {
+		return false, mpool.ErrAllocationAccountInvariant
+	}
+	if plan.newGroups == 0 {
+		return true, nil
+	}
+	published, err := direct.CommitInsertBatch(
+		plan.base, plan.slots[:count], itr.values[:count], plan.inserted[:count])
+	if err != nil && !mpool.IsRetryableAllocationCapacity(err) {
+		return false, err
+	}
+	if published {
+		itr.mp.rows = plan.base + plan.newGroups
+		return true, nil
+	}
+	// Too sparse, or no memory for new pages: a hash table may still fit.
+	if moveErr := itr.mp.leaveDirectIndex(plan.newGroups); moveErr != nil {
+		if err != nil {
+			return false, err
+		}
+		return false, moveErr
+	}
+	hashtable.Int64BatchHash(unsafe.Pointer(&plan.slots[0]), &itr.hashes[0], count)
+	plan.direct, plan.complete = false, false
+	return false, nil
+}
+
 func (itr *intHashMapIterator) DetectDup(vecs []*vector.Vector, row int) (bool, error) {
 	if itr == nil || itr.mp == nil {
 		return false, mpool.ErrAllocationAccountInvalid
@@ -978,6 +1043,10 @@ func (itr *intHashMapIterator) Insert(start, count int, vecs []*vector.Vector) (
 	itr.ensureCapacity(count)
 	if count == 0 {
 		return itr.values, itr.zValues, nil
+	}
+	// Only planned inserts use the direct index.
+	if err = itr.mp.leaveDirectIndex(uint64(count)); err != nil {
+		return nil, nil, err
 	}
 
 	// Find leaves encoded scratch populated. Initialize every insertion,

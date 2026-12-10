@@ -20,7 +20,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -45,7 +47,6 @@ func TestLocalDomainCompleteAndIndependentFanout(t *testing.T) {
 	d, peak := NewLocalDomain(types.T_int64, 1000, 2, 8, 1000000)
 	require.NotNil(t, d)
 	t.Cleanup(d.Close)
-	d.seed = 1
 	require.NoError(t, d.PrepareProbe(proc))
 	keys := testutil.MakeInt64Vector([]int64{1, 10001}, nil, proc.Mp())
 	t.Cleanup(func() { keys.Free(proc.Mp()) })
@@ -202,6 +203,43 @@ func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {
 	require.Equal(t, 1, snapshot.Finished)
 }
 
+func TestLocalDomainFitsFilterToObservedKeys(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	// Estimated 1M keys; 1000 arrive, from two sources.
+	d, peak := NewLocalDomain(types.T_int64, 1_000_000, 2, 1, 1e9)
+	require.NotNil(t, d)
+	t.Cleanup(d.Close)
+	direct, ok := bloomfilter.NewBlockedFilter(1000)
+	require.True(t, ok)
+	t.Cleanup(direct.Free)
+
+	values := make([]int64, 1000)
+	for i := range values {
+		values[i] = int64(i) * 7919
+	}
+	var keys [2]*vector.Vector
+	for id := range keys {
+		keys[id] = testutil.MakeInt64Vector(values[id*500:(id+1)*500], nil, proc.Mp())
+		t.Cleanup(func() { keys[id].Free(proc.Mp()) })
+		source, err := d.Begin(proc, id, 2)
+		require.NoError(t, err)
+		require.NoError(t, source.AddVector(proc.Ctx, keys[id], 500))
+		source.Complete(false)
+	}
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	snapshot := d.Snapshot()
+	require.Equal(t, direct.Bytes(), snapshot.FilterBytes, "the published filter fits the 1000 keys, not the estimate")
+	require.Equal(t, peak, snapshot.PeakBytes)
+	require.Equal(t, peak, g.Snapshot().Used, "the reservation still covers the allocation made before the build")
+	for _, vec := range keys {
+		mask := make([]uint8, vec.Length())
+		require.True(t, bloom.TestFixedVectorInto(vec, mask))
+		require.NotContains(t, mask, uint8(0), "no key is lost when the filter shrinks")
+	}
+}
+
 func TestLocalDomainUnprofitableSourcePassesEarly(t *testing.T) {
 	proc, _ := localDomainTestProcess(t, 16<<20)
 	d, _ := NewLocalDomain(types.T_int64, 20, 2, 2, 100)
@@ -223,4 +261,35 @@ func TestLocalDomainUnprofitableSourcePassesEarly(t *testing.T) {
 	require.NoError(t, second.AddVector(proc.Ctx, keys, 10), "normal source execution continues")
 	source.Complete(false)
 	second.Complete(false)
+}
+
+// A join-build domain may pass a larger share of the probe keys: 10 keys of
+// 50 stay profitable under a 0.5 bound (not under the default 0.1), and the
+// bound still turns the domain into PASS once reached.
+func TestLocalDomainMaxPass(t *testing.T) {
+	proc, _ := localDomainTestProcess(t, 16<<20)
+	keys := testutil.MakeInt64Vector([]int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, nil, proc.Mp())
+	t.Cleanup(func() { keys.Free(proc.Mp()) })
+
+	d, _ := NewLocalDomain(types.T_int64, 20, 1, 1, 50)
+	t.Cleanup(d.Close)
+	d.SetMaxPass(.5)
+	source, err := d.Begin(proc, 0, 1)
+	require.NoError(t, err)
+	require.NoError(t, source.AddVector(proc.Ctx, keys, 10))
+	source.Complete(false)
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.NotNil(t, bloom, "20% of the probe NDV is under the 0.5 bound")
+	require.False(t, empty)
+	require.True(t, d.ProbeEligible(50))
+	require.False(t, d.ProbeEligible(20), "10 keys over an NDV of 20 reach the bound")
+
+	d2, _ := NewLocalDomain(types.T_int64, 20, 1, 1, 50)
+	t.Cleanup(d2.Close)
+	source2, err := d2.Begin(proc, 0, 1)
+	require.NoError(t, err)
+	require.NoError(t, source2.AddVector(proc.Ctx, keys, 10))
+	source2.Complete(false)
+	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
 }

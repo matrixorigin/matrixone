@@ -2051,13 +2051,18 @@ loop_stmt:
             Body: $2,
         }
     }
-|   ident ':' LOOP stmt_list_return END LOOP ident
+|   ident ':' LOOP stmt_list_return END LOOP loop_end_label_opt
     {
         $$ = &tree.LoopStmt{
             Name: tree.Identifier($1.Compare()),
             Body: $4,
         }
     }
+
+// The opening label supplies the loop name. The closing label is optional.
+loop_end_label_opt:
+    /* empty */
+|   ident
 
 if_stmt:
     IF expression THEN stmt_list_return elseif_clause_list_opt else_clause_opt2 END IF
@@ -15139,13 +15144,37 @@ time_stamp_unit:
 |    QUARTER
 |    YEAR
 |    SQL_TSI_SECOND
+    {
+        $$ = "second"
+    }
 |    SQL_TSI_MINUTE
+    {
+        $$ = "minute"
+    }
 |    SQL_TSI_HOUR
+    {
+        $$ = "hour"
+    }
 |    SQL_TSI_DAY
+    {
+        $$ = "day"
+    }
 |    SQL_TSI_WEEK
+    {
+        $$ = "week"
+    }
 |    SQL_TSI_MONTH
+    {
+        $$ = "month"
+    }
 |    SQL_TSI_QUARTER
+    {
+        $$ = "quarter"
+    }
 |    SQL_TSI_YEAR
+    {
+        $$ = "year"
+    }
 
 get_format_type:
     DATE

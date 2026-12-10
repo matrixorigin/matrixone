@@ -1,5 +1,8 @@
 # SDK follow-up contracts: boolean OR and mapped file availability
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 Revision 2 — 2026-10-26. Design supplement for PR #31262, issues #31259/#31260
 and the failing SDK workflow contract. Actual designer/reviewer:
 `gpt-6.1-sol` with `xhigh` reasoning, session `/root/sdk_quality_design`.

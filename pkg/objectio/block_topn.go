@@ -174,15 +174,19 @@ func readBlockBySearchAndTopN(
 	fromCache = len(filterRead.Entries) > 0
 	var filterBat batch.Batch
 	filterBat.InitVectors(len(filterColumns))
-	defer filterBat.FreeColumns(nil)
+	// A DICT filter column is bound against mp (see chargeCachedDict).
+	defer filterBat.FreeColumns(mp)
 	filterVectors := filterBat.Vecs
 	for i := range filterColumns {
 		fromCache = fromCache && filterRead.Entries[i].WasFromCache()
 		if scopedMembership {
 			err = bindCachedVectorForScope(filterVectors[i], filterRead.Entries[i].CachedData)
+			if err == nil {
+				err = chargeCachedDict(filterVectors[i], mp)
+			}
 		} else {
 			// Arbitrary callbacks retain the independent-snapshot boundary.
-			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData)
+			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData, mp)
 		}
 		if err != nil {
 			return nil, nil, false, err
@@ -346,7 +350,8 @@ func (r *BlockTopNRead) readSources(ctx context.Context, meta *ObjectDataMeta, b
 		return err
 	}
 	data := r.encodedBytes()
-	if data == nil && !isValidatedVectorCacheData(r.block.Entries[r.position].CachedData) {
+	if data == nil && !isSplitColumn(r.block.Entries[r.position].CachedData) &&
+		!isValidatedVectorCacheData(r.block.Entries[r.position].CachedData) {
 		// FileService decorators may hide the concrete scoped result. Preserve
 		// correctness through an owned snapshot instead of requiring them to
 		// implement an ObjectIO-private marker. Ordinary decoded data stays on

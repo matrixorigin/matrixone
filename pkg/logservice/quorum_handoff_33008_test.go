@@ -90,14 +90,14 @@ func TestDeliveredExistingHAKeeperStartRestoresQuorum(t *testing.T) {
 	}
 	a, b, c := services[0], services[1], services[2]
 	var initial *dragonboat.Membership
-	waitForRecovery(t, ctx, "initial two-voter membership", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "initial two-voter membership", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		var err error
 		initial, err = a.store.nh.SyncGetShardMembership(attempt, 0)
 		return err == nil && maps.Equal(initial.Nodes, map[uint64]string{1: members[1], 2: members[2]})
 	})
 	require.NoError(t, a.store.nh.SyncRequestAddReplica(ctx, 0, 3, c.ID(), initial.ConfigChangeID))
 	require.NoError(t, c.store.startHAKeeperReplica(3, nil, true))
-	waitForRecovery(t, ctx, "three-voter membership", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "three-voter membership", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		membership, err := a.store.nh.SyncGetShardMembership(attempt, 0)
 		return err == nil && maps.Equal(membership.Nodes, members)
 	})
@@ -157,7 +157,7 @@ func TestDeliveredExistingHAKeeperStartRestoresQuorum(t *testing.T) {
 	// Exercise the real heartbeat path, including its health check between
 	// receipt and command handling, with quorum lost at the handoff.
 	c.heartbeat(ctx)
-	waitForRecovery(t, ctx, "recovered three-voter membership", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "recovered three-voter membership", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		membership, err := c.store.nh.SyncGetShardMembership(attempt, 0)
 		return err == nil && maps.Equal(membership.Nodes, members)
 	})

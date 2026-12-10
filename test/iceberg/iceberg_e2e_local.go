@@ -194,6 +194,7 @@ func run() (runErr error) {
 		runner.accessLifecycleCase,
 		runner.concurrentCreateMappingAndDropCase,
 		runner.appendReadAndTimeTravelCase,
+		runner.partialColumnInsertCase,
 		runner.parquetCodecCase,
 		runner.emptyStringReadCase,
 		runner.partitionFilterCase,
@@ -1150,6 +1151,44 @@ func (r *caseRunner) appendReadAndTimeTravelCase(ctx context.Context) caseResult
 	return passedCase("ICE-CI-E2E-020", "append-read-time-travel", sqls, expected, actual, details)
 }
 
+// partialColumnInsertCase covers omitted nullable columns in issue #30458.
+func (r *caseRunner) partialColumnInsertCase(ctx context.Context) caseResult {
+	const id, name = "ICE-CI-E2E-029", "partial-column-insert"
+	table := fmt.Sprintf("%s.%s", ident(r.cfg.Database), ident("ins4"))
+	selectSQL := fmt.Sprintf("SELECT id, hidden_key, bucket, amount FROM %s ORDER BY id", table)
+	sqls := []string{
+		fmt.Sprintf(`CREATE EXTERNAL TABLE %s (
+  id BIGINT, hidden_key BIGINT, bucket INT, amount BIGINT
+) ENGINE = ICEBERG WITH ('catalog'=%s,'namespace'=%s,'table'='ins4','ref'='main','read_mode'='merge_on_read','write_mode'='merge_on_read')`,
+			table, sqlString(r.cfg.Catalog), sqlString(r.cfg.Namespace)),
+		fmt.Sprintf("INSERT INTO %s (amount, id, hidden_key, bucket) VALUES (42, 1, 2, 1)", table),
+		fmt.Sprintf("INSERT INTO %s (amount, id) VALUES (43, 2)", table),
+		fmt.Sprintf("INSERT INTO %s (hidden_key, id) VALUES (9, 3)", table),
+		fmt.Sprintf("INSERT INTO %s (id, hidden_key, bucket, amount) VALUES (4, 5, 0, 44)", table),
+		selectSQL,
+	}
+	expected := []string{"1\t2\t1\t42", "2\tNULL\tNULL\t43", "3\t9\tNULL\tNULL", "4\t5\t0\t44"}
+
+	conn, err := r.db.Conn(ctx)
+	if err != nil {
+		return failedCase(id, name, nil, expected, nil, err.Error())
+	}
+	defer conn.Close()
+	for i, stmt := range sqls[:len(sqls)-1] {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return failedCase(id, name, sqls[:i+1], expected, nil, err.Error())
+		}
+	}
+	actual, err := queryLines(ctx, conn, selectSQL)
+	if err != nil {
+		return failedCase(id, name, sqls, expected, actual, err.Error())
+	}
+	if !sameLines(expected, actual) {
+		return failedCase(id, name, sqls, expected, actual, "partial column insert readback mismatch")
+	}
+	return passedCase(id, name, sqls, expected, actual, nil)
+}
+
 // parquetCodecCase writes isolated tables for the independent footer/reader check.
 func (r *caseRunner) parquetCodecCase(ctx context.Context) caseResult {
 	var sqls, actual []string
@@ -1470,6 +1509,12 @@ func e2eTableSpecs(namespace string) []e2eTableSpec {
 	yearPartitioned := api.PartitionSpec{SpecID: 0, Fields: []api.PartitionField{
 		{SourceID: 2, FieldID: 1000, Name: "obs_year", Transform: "year"},
 	}}
+	partialInsertSchema := api.Schema{SchemaID: 0, Fields: []api.SchemaField{
+		{ID: 1, Name: "id", Required: true, Type: api.IcebergType{Kind: api.TypeLong}},
+		{ID: 2, Name: "hidden_key", Type: api.IcebergType{Kind: api.TypeLong}},
+		{ID: 3, Name: "bucket", Type: api.IcebergType{Kind: api.TypeInt}},
+		{ID: 4, Name: "amount", Type: api.IcebergType{Kind: api.TypeLong}},
+	}}
 	return []e2eTableSpec{
 		{name: "append_orders", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "partition_orders", schema: orderSchema, partitionSpec: partitioned},
@@ -1478,6 +1523,7 @@ func e2eTableSpecs(namespace string) []e2eTableSpec {
 		{name: "codec_default", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "codec_zstd", codec: "zstd", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "codec_uncompressed", codec: "uncompressed", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
+		{name: "ins4", schema: partialInsertSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 	}
 }
 
@@ -1805,7 +1851,11 @@ func waitForDB(ctx context.Context, db *sql.DB) error {
 	return fmt.Errorf("MO health check timed out: %w", last)
 }
 
-func queryLines(ctx context.Context, db *sql.DB, stmt string) ([]string, error) {
+type queryContext interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func queryLines(ctx context.Context, db queryContext, stmt string) ([]string, error) {
 	rows, err := db.QueryContext(ctx, stmt)
 	if err != nil {
 		return nil, err

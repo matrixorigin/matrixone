@@ -93,6 +93,11 @@ func Write(ctx context.Context, env *Env, ref Ref, src io.Reader, runSQL func(sq
 			return 0, "", err
 		}
 		name := entryName(rel.GetTableID(ctx), &ref)
+		// Drop the writable handle before the cache measures allocated blocks.
+		// The chunks have already been written; a local close failure only skips caching.
+		if err := stage.closeFile(); err != nil {
+			return size, sum, nil
+		}
 		written, err := env.Cache.Put(ctx, name, []fileservice.IndexCacheFile{
 			{Name: dataFile, Path: tmp.Name()},
 			{Name: manifestFile, Open: func(context.Context) (io.ReadCloser, error) {
@@ -173,8 +178,17 @@ func (w *stagingWriter) toPrivate() error {
 	return nil
 }
 
+func (w *stagingWriter) closeFile() error {
+	if w.f == nil {
+		return nil
+	}
+	f := w.f
+	w.f = nil
+	return f.Close()
+}
+
 func (w *stagingWriter) close() {
-	_ = w.f.Close()
+	_ = w.closeFile()
 	w.remove()
 }
 

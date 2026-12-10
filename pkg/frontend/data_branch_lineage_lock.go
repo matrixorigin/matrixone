@@ -172,12 +172,8 @@ func admitFeatureLimitedLineageOwnerMutation(
 // getDataBranchComponentExecutor owns C/G through the same transaction as the
 // nested clone/drop. Explicit fixed-SI and optimistic owners are rejected before
 // any catalog lock or mutation; no terminal S-to-X registry upgrade is needed.
-func getDataBranchComponentExecutor(ctx context.Context, ses *Session, useTxnHandler bool) (BackgroundExec, *lifecycleRCAdmission, func(error) error, error) {
-	factory := getBackExecutor
-	if useTxnHandler {
-		factory = getBackExecutorWithTxnHandler
-	}
-	bh, finish, err := factory(ctx, ses, &BackgroundExecOption{
+func getDataBranchComponentExecutor(ctx context.Context, ses *Session) (BackgroundExec, *lifecycleRCAdmission, func(error) error, error) {
+	bh, finish, err := getBackExecutor(ctx, ses, &BackgroundExecOption{
 		forcePessimisticRC: true, cloneSnapshotUsesBackgroundTxn: true,
 	})
 	if err != nil {

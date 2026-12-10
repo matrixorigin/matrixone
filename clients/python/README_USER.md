@@ -230,8 +230,7 @@ client.disconnect()
 Install `pip install 'matrixone-python-sdk[analytics]'`. These synchronous APIs
 reuse native external tables and Arrow IPC LOAD. Arrow LOAD must be supported
 and enabled on the connected server; the SDK does not infer capability from a
-version number. The local implementation was tested on an October 2026 source
-build, not the published 4.2.5 binary.
+version number. Release support requires validation on the exact server release.
 
 ```python
 # Files must be visible to both Python (schema inference) and MatrixOne (scan).
@@ -737,7 +736,17 @@ if client.check_version_compatibility('3.0.0', '>='):
 
 ## MatrixOne Version Support
 
-The SDK automatically detects MatrixOne backend versions and handles compatibility:
+The SDK targets official MatrixOne 4.2.9 and later releases using one common
+behavior baseline. Older and development servers remain connectable, but are not
+release-qualified; unsupported operations preserve the server error. The actual
+server version is for diagnostics and narrowly justified API differences, not a
+feature guarantee. See [the compatibility contract](docs/design/release-quality.md).
+
+The official 4.2.9 server rejects `VECF4` and `VECF8` SQL columns, even though
+the SDK can encode those cell formats. End-to-end support remains tracked in
+[#33838](https://github.com/matrixorigin/matrixone/issues/33838).
+
+Version parsing recognizes these formats:
 
 - **Development Version**: `8.0.30-MatrixOne-v` → `999.0.0` (highest priority)
 - **Release Version**: `8.0.30-MatrixOne-v3.0.0` → `3.0.0`
@@ -746,7 +755,7 @@ The SDK automatically detects MatrixOne backend versions and handles compatibili
 ```python
 # Check if running development version
 if client.is_development_version():
-    print("Running development version - all features available")
+    print("Running a development build; qualify the capabilities you use")
 else:
     print(f"Running release version: {client.get_backend_version()}")
 ```

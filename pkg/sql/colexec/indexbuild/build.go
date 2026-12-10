@@ -40,6 +40,27 @@ func (indexBuild *IndexBuild) OpType() vm.OpType {
 	return vm.IndexBuild
 }
 
+// SkipHotPrefix arms the current local execution before reader construction.
+// Skipping an optional build must publish PASS, not look like an empty scan.
+func (indexBuild *IndexBuild) SkipHotPrefix() bool {
+	return indexBuild.skipOptionalBuild("IndexBuildHotPrefixSkips")
+}
+
+func (indexBuild *IndexBuild) SkipForSessionLimit() bool {
+	return indexBuild.skipOptionalBuild("IndexBuildSessionLimitSkips")
+}
+
+func (indexBuild *IndexBuild) skipOptionalBuild(stat string) bool {
+	spec := indexBuild.RuntimeFilterSpec
+	if spec == nil || spec.MustApply || spec.UseMembershipFilter {
+		return false
+	}
+	indexBuild.skipStat = stat
+	// Child preparation may fail before Prepare opens the new terminal gate.
+	indexBuild.ctr.runtimeFilterDone = false
+	return true
+}
+
 func (indexBuild *IndexBuild) Prepare(proc *process.Process) (err error) {
 	if indexBuild.OpAnalyzer == nil {
 		indexBuild.OpAnalyzer = process.NewAnalyzer(indexBuild.GetIdx(), indexBuild.IsFirst, indexBuild.IsLast, "index build")
@@ -53,6 +74,9 @@ func (indexBuild *IndexBuild) Prepare(proc *process.Process) (err error) {
 	// idempotent.
 	ctr.runtimeFilterDone = false
 	ctr.runtimeFilterUsable = false
+	if indexBuild.skipStat != "" {
+		return nil
+	}
 	if spec := indexBuild.RuntimeFilterSpec; spec != nil {
 		buildExpr := runtimefilter.BuildKeyExpr(spec)
 		if buildExpr == nil || buildExpr.GetCol() == nil ||
@@ -97,6 +121,12 @@ func (indexBuild *IndexBuild) Call(proc *process.Process) (vm.CallResult, error)
 	for {
 		switch ctr.state {
 		case ReceiveBatch:
+			if indexBuild.skipStat != "" {
+				analyzer.GetOpStats().AddExtraStat(indexBuild.skipStat, 1)
+				ctr.sendRuntimeFilterPass(indexBuild.RuntimeFilterSpec, proc)
+				ctr.state = End
+				continue
+			}
 			if err := ctr.build(indexBuild, proc, analyzer); err != nil {
 				indexBuild.finalizeBuildFailure(proc)
 				return result, err

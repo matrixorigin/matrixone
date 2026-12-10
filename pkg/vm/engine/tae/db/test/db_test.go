@@ -15451,6 +15451,7 @@ func Test_RWDB3(t *testing.T) {
 	bat := testutils.MockSchemaBatch(schema, 5)
 	pkv := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(pkv)
+	lastWriterValue := int64(-1) // Written by the writer; read only after wg.Wait.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -15463,65 +15464,97 @@ func Test_RWDB3(t *testing.T) {
 		for i := 0; i < 100; i++ {
 			updateV := int64(i)
 			txn, rel := wTae.GetRelation()
-			err := rel.UpdateByFilter(context.Background(), filter, 3, updateV, false)
-			assert.NoError(t, err)
-			assert.NoError(t, txn.Commit(ctx))
+			updateErr := rel.UpdateByFilter(context.Background(), filter, 3, updateV, false)
+			assert.NoError(t, updateErr)
+			commitErr := txn.Commit(ctx)
+			assert.NoError(t, commitErr)
+			if updateErr == nil && commitErr == nil {
+				lastWriterValue = updateV
+			}
 		}
 	}()
 
-	// maxLSN := wTae.DB.Wal.GetLSNWatermark()
+	// Keep replay polling concurrent with the writer, but never turn an expired
+	// poll into an early final-value assertion. Cleanup always joins the writer.
+	defer func() {
+		wg.Wait()
+		rTae1.Close()
+		rTae2.Close()
+	}()
 
-	checkName := func(tae *testutil.TestEngine) {
-		testutils.WaitExpect(
-			4000,
-			func() bool {
-				txn, err := tae.StartTxn(nil)
-				assert.NoError(t, err)
-				db, err := txn.GetDatabase("db")
-				if err != nil {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				rel, err := db.GetRelationByName(schema.Name)
-				if err != nil {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				rows := testutil.GetColumnRowsByScan(t, rel, 3, true)
-				if rows == 0 {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				assert.Equal(t, 5, rows)
-
-				found := false
-				currentVal := int64(0)
-				testutil.ForEachObject(t, rel, func(obj handle.Object) error {
-					var view *batch.BatchWithDeletes
-					err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, engine.DefaultAllocator)
-					if err != nil {
-						return err
-					}
-					defer view.Close()
-					pks := vector.MustFixedColNoTypeCheck[int32](view.Vecs[0])
-					vals := vector.MustFixedColNoTypeCheck[int64](view.Vecs[1])
-					for i, pk := range pks {
-						if pk == pkv && !view.Deletes.Contains(uint64(i)) {
-							if found {
-								return moerr.NewInternalErrorNoCtx("found more than one value")
-							}
-							found = true
-							currentVal = vals[i]
-							return nil
-						}
-					}
-					return nil
-				})
-				assert.NoError(t, err)
+	checkName := func(reader string, tae *testutil.TestEngine) {
+		type replayObservation struct {
+			found bool
+			value int64
+		}
+		observeValue := func() replayObservation {
+			txn, err := tae.StartTxn(nil)
+			assert.NoError(t, err)
+			db, err := txn.GetDatabase("db")
+			if err != nil {
 				assert.NoError(t, txn.Commit(ctx))
-				return currentVal == 99
-			},
-		)
+				return replayObservation{}
+			}
+			rel, err := db.GetRelationByName(schema.Name)
+			if err != nil {
+				assert.NoError(t, txn.Commit(ctx))
+				return replayObservation{}
+			}
+			rows := testutil.GetColumnRowsByScan(t, rel, 3, true)
+			if rows == 0 {
+				assert.NoError(t, txn.Commit(ctx))
+				return replayObservation{}
+			}
+			assert.Equal(t, 5, rows)
+
+			result := replayObservation{}
+			testutil.ForEachObject(t, rel, func(obj handle.Object) error {
+				var view *batch.BatchWithDeletes
+				err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, engine.DefaultAllocator)
+				if err != nil {
+					return err
+				}
+				defer view.Close()
+				pks := vector.MustFixedColNoTypeCheck[int32](view.Vecs[0])
+				vals := vector.MustFixedColNoTypeCheck[int64](view.Vecs[1])
+				for i, pk := range pks {
+					if pk == pkv && !view.Deletes.Contains(uint64(i)) {
+						if result.found {
+							return moerr.NewInternalErrorNoCtx("found more than one value")
+						}
+						result.found = true
+						result.value = vals[i]
+						return nil
+					}
+				}
+				return nil
+			})
+			assert.NoError(t, err)
+			assert.NoError(t, txn.Commit(ctx))
+			return result
+		}
+
+		waitForValue := func(timeout time.Duration) replayObservation {
+			deadline := time.Now().Add(timeout)
+			for {
+				observed := observeValue()
+				if observed.found && observed.value == 99 {
+					return observed
+				}
+				if !time.Now().Before(deadline) {
+					return observed
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		// Observe replay concurrently with the writer, then give replay a
+		// bounded final catch-up interval after the writer has completed.
+		waitForValue(4 * time.Second)
+		wg.Wait()
+		observed := waitForValue(4 * time.Second)
+		require.Equal(t, replayObservation{found: true, value: 99}, observed,
+			"%s replay did not expose 99 after writer completed; writer last committed value=%d",
+			reader, lastWriterValue)
 
 		tae.BindSchema(schema)
 		txn, rel := tae.GetRelation()
@@ -15535,12 +15568,8 @@ func Test_RWDB3(t *testing.T) {
 		assert.NoError(t, txn.Commit(ctx))
 	}
 
-	checkName(rTae1)
-	checkName(rTae2)
-	wg.Wait()
-
-	rTae1.Close()
-	rTae2.Close()
+	checkName("rTae1", rTae1)
+	checkName("rTae2", rTae2)
 }
 
 func Test_RWDB4(t *testing.T) {

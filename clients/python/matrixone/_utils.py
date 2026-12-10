@@ -24,7 +24,7 @@ def get_table_name(table: Union[str, Type], *, quoted=False) -> str:
     if isinstance(table, str):
         return sql_object_name(table, qualified=True) if quoted else table
     if SQLALCHEMY_AVAILABLE:
-        mapped_table = getattr(table, '__table__', None)
+        mapped_table = table if isinstance(table, Table) else getattr(table, '__table__', None)
         if isinstance(mapped_table, Table):
             if quoted:
                 name = sql_identifier(mapped_table.name)
@@ -125,6 +125,27 @@ def _read_word(sql: str, pos: int) -> tuple:
     while end < n and (sql[end].isalnum() or sql[end] in "_$"):
         end += 1
     return sql[pos:end], end
+
+
+def reject_unscoped_transaction(sql):
+    """Reject transaction control on pooled Client calls, which cannot own a transaction."""
+    from sqlalchemy.sql.elements import TextClause
+
+    if isinstance(sql, TextClause):
+        sql = sql.text
+    if not isinstance(sql, str):
+        return
+    pos = _skip_space_and_comments(sql, 0)
+    first, pos = _read_word(sql, pos)
+    pos = _skip_space_and_comments(sql, pos)
+    second, _ = _read_word(sql, pos)
+    first, second = first.lower(), second.lower()
+    if (
+        first in ('begin', 'commit', 'rollback', 'savepoint')
+        or (first == 'start' and second == 'transaction')
+        or (first == 'release' and second == 'savepoint')
+    ):
+        raise ValueError('Transaction control requires client.session(); Client.execute uses pooled connections')
 
 
 def is_non_transactional_statement(sql: Optional[str]) -> bool:

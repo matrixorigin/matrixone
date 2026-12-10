@@ -45,31 +45,35 @@ func newTestPreloadUsage() (*preloadUsage, *fakeClock) {
 // evict maps the i-th whole-object file of group to it, caches it, reads served
 // bytes from it and evicts it.
 func evict(p *preloadUsage, group uint64, i int, served, size int64) {
-	path := fmt.Sprintf("/cache/00%d/full%d-%d.mofscache", i%10, group, i)
-	p.narrowRead(path, group, roomFor)
-	p.cached(path)
+	key := fmt.Sprintf("/cache/00%d/obj%d-%d.mofscache", i%10, group, i)
+	path := fmt.Sprintf("/cache/00%d/0-%dobj%d-%d.mofscache", i%10, size, group, i)
+	p.narrowRead(key, group, roomFor)
+	p.cached(path, key)
 	p.read(path, served)
 	p.removed(path, size)
 }
 
-func TestPreloadUsageGroupThrashesAfterMinSamples(t *testing.T) {
-	p, _ := newTestPreloadUsage()
-	for i := 0; i < preloadUsageMinSamples-1; i++ {
-		evict(p, 1, i, 0, 100)
-		require.False(t, p.narrowRead("/cache/x", 1, roomFor), "fewer than %d evictions", preloadUsageMinSamples)
+// A group whose evicted files were not read thrashes after preloadUsageMinSamples
+// evictions; one whose files were partly read, after preloadUsageMoreSamples.
+func TestPreloadUsageGroupThrashesAfterSamples(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		served  int64
+		samples int
+	}{
+		{"unread", 0, preloadUsageMinSamples},
+		{"partly read", 20, preloadUsageMoreSamples},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, _ := newTestPreloadUsage()
+			for i := 0; i < c.samples-1; i++ {
+				evict(p, 1, i, c.served, 100)
+				require.False(t, p.narrowRead("/cache/x", 1, roomFor), "%d evictions", i+1)
+			}
+			evict(p, 1, c.samples, c.served, 100)
+			require.True(t, p.narrowRead("/cache/x", 1, roomFor))
+		})
 	}
-	evict(p, 1, preloadUsageMinSamples, 0, 100)
-	require.True(t, p.narrowRead("/cache/x", 1, roomFor))
-}
-
-func TestPreloadUsagePartlyUsedGroupNeedsMoreSamples(t *testing.T) {
-	p, _ := newTestPreloadUsage()
-	for i := 0; i < preloadUsageMoreSamples-1; i++ {
-		evict(p, 1, i, 20, 100)
-		require.False(t, p.narrowRead("/cache/x", 1, roomFor), "a share of 0.2 over %d evictions", i+1)
-	}
-	evict(p, 1, preloadUsageMoreSamples, 20, 100)
-	require.True(t, p.narrowRead("/cache/x", 1, roomFor))
 }
 
 func TestPreloadUsageGroupsAreSeparate(t *testing.T) {
@@ -83,14 +87,34 @@ func TestPreloadUsageGroupsAreSeparate(t *testing.T) {
 	require.False(t, p.narrowRead("/cache/z", 3, roomFor), "a group with no evictions")
 }
 
-func TestPreloadUsageIgnoresFilesOfNoNarrowRead(t *testing.T) {
-	p, _ := newTestPreloadUsage()
-	for i := 0; i < 20; i++ {
-		path := fmt.Sprintf("/cache/001/full%d.mofscache", i)
-		p.cached(path)
-		p.removed(path, 100)
+// A group thrashes only after the groups read less than it that are evicting, and the
+// evictions of the others before it thrashed no longer count. A group read less that
+// stopped evicting does not hold back another.
+func TestPreloadUsageLeastReadGroupThrashesFirst(t *testing.T) {
+	p, clock := newTestPreloadUsage()
+	for i := 0; i < preloadUsageMinSamples-1; i++ {
+		evict(p, 1, i, 0, 100) // the base table
 	}
-	require.Empty(t, p.groups, "scans do not map their files to a group")
+	for i := 0; i < 2*preloadUsageMoreSamples; i++ {
+		evict(p, 2, i, 30, 100) // the entries table
+	}
+	require.False(t, p.narrowRead("/cache/y", 2, roomFor), "the base table is read less and evicting")
+	evict(p, 1, preloadUsageMinSamples, 0, 100)
+	require.True(t, p.narrowRead("/cache/x", 1, roomFor))
+	for i := 0; i < preloadUsageMoreSamples-1; i++ {
+		evict(p, 2, 100+i, 30, 100)
+	}
+	require.False(t, p.narrowRead("/cache/y", 2, roomFor), "its evictions start again")
+	evict(p, 2, 200, 30, 100)
+	require.True(t, p.narrowRead("/cache/y", 2, roomFor))
+
+	p, clock = newTestPreloadUsage()
+	evict(p, 1, 0, 0, 100)
+	clock.t = clock.t.Add(preloadQuietPeriod + time.Second)
+	for i := 0; i < preloadUsageMoreSamples; i++ {
+		evict(p, 2, i, 30, 100)
+	}
+	require.True(t, p.narrowRead("/cache/y", 2, roomFor), "the idle base table does not hold it back")
 }
 
 func TestPreloadUsageShareIsCappedAtOne(t *testing.T) {
@@ -127,12 +151,24 @@ func TestPreloadUsageTurnsOffAfterItsQuietPeriod(t *testing.T) {
 	require.True(t, p.narrowRead("/cache/x", 1, roomFor))
 	require.True(t, p.narrowRead("/cache/y", 2, roomFor))
 	// Group 2's files keep being evicted, from other files and range files of the
-	// cache too; group 1's stop.
+	// cache too; group 1's stop, and an explicit delete of one of its files is not
+	// an eviction.
 	for i := 0; i <= int(preloadQuietPeriod/time.Second); i++ {
 		clock.t = clock.t.Add(time.Second)
+		if i == int(preloadQuietPeriod/time.Second)/2 {
+			samples := p.groups[1].samples
+			path := "/cache/001/full-deleted.mofscache"
+			p.narrowRead(path, 1, roomFor)
+			p.cached(path, path)
+			p.deleted(path)
+			p.removed(path, 100)
+			require.Equal(t, samples, p.groups[1].samples)
+			require.Empty(t, p.deleting)
+			require.Empty(t, p.served)
+		}
 		evict(p, 2, 100+i, 0, 100)
-		p.cached("/cache/001/fullscan.mofscache")
-		p.removed("/cache/001/fullscan.mofscache", 100)
+		p.cached("/cache/001/0-100scan.mofscache", "/cache/001/scan.mofscache")
+		p.removed("/cache/001/0-100scan.mofscache", 100)
 		p.removed(fmt.Sprintf("/cache/001/%d-10obj.mofscache", i), 10)
 	}
 	require.False(t, p.narrowRead("/cache/x", 1, roomFor), "group 1 fits once its own files stop being evicted")
@@ -185,30 +221,6 @@ func TestPreloadUsageQuietPeriodDoublesWhenThrashingResumes(t *testing.T) {
 	clock.t = clock.t.Add(2 * preloadQuietPeriodMax)
 	thrash()
 	require.Equal(t, preloadQuietPeriod, p.groups[1].quiet)
-}
-
-func TestPreloadUsageExplicitDeleteIsNotEviction(t *testing.T) {
-	p, clock := newTestPreloadUsage()
-	for i := 0; i < 10; i++ {
-		evict(p, 1, i, 0, 100)
-	}
-	require.True(t, p.narrowRead("/cache/x", 1, roomFor))
-	samples := p.groups[1].samples
-
-	clock.t = clock.t.Add(preloadQuietPeriod / 2)
-	path := "/cache/001/full-deleted.mofscache"
-	p.narrowRead(path, 1, roomFor)
-	p.cached(path)
-	p.deleted(path)
-	p.removed(path, 100)
-	require.Equal(t, samples, p.groups[1].samples)
-	require.Empty(t, p.deleting)
-	require.Empty(t, p.served)
-
-	// The delete did not extend the quiet period.
-	clock.t = clock.t.Add(preloadQuietPeriod/2 + time.Second)
-	require.Equal(t, preloadQuietPeriod, p.groups[1].quiet)
-	require.False(t, p.narrowRead("/cache/x", 1, roomFor))
 }
 
 func pendingPreloadSample(t *testing.T, p *preloadUsage, group uint64, path string) (*objectDownload, func()) {
@@ -352,21 +364,6 @@ func TestPreloadUsageGroupsAreBounded(t *testing.T) {
 	require.True(t, p.narrowRead("/cache/x", 1, roomFor), "a thrashing group is kept")
 }
 
-func TestPreloadUsageIgnoresEntryFiles(t *testing.T) {
-	p, _ := newTestPreloadUsage()
-	p.cached("/cache/001/foo.mofscache")
-	require.Empty(t, p.served)
-}
-
-func TestPreloadUsageNilIsSafe(t *testing.T) {
-	var p *preloadUsage
-	p.cached("/cache/001/full.mofscache")
-	p.read("/cache/001/full.mofscache", 1)
-	p.deleted("/cache/001/full.mofscache")
-	p.removed("/cache/001/full.mofscache", 1)
-	require.False(t, p.narrowRead("/cache/001/full.mofscache", 1, roomFor))
-}
-
 type skippedFS struct {
 	FileService
 	group uint64
@@ -414,7 +411,7 @@ func TestDiskCacheReportsGroupThrashing(t *testing.T) {
 	for i := 0; i < 40 && !cache.preloads.narrowRead("probe", 1, roomFor); i++ {
 		func() {
 			name := fmt.Sprintf("obj%d", i)
-			cache.preloads.narrowRead(cache.pathForFile(name), 1, roomFor)
+			cache.preloads.narrowRead(cache.objectKey(name), 1, roomFor)
 			require.NoError(t, cache.SetFile(ctx, name, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(content)), nil
 			}))
@@ -482,7 +479,7 @@ func TestS3FSWholeObjectPreloadSkippedByGroup(t *testing.T) {
 	s.diskCache = cache
 
 	require.False(t, s.WholeObjectPreloadSkipped("s3:foo", 1))
-	require.Equal(t, uint64(1), cache.preloads.objects[cache.pathForFile("foo")], "the object is mapped to its group")
+	require.Equal(t, uint64(1), cache.preloads.objects[cache.objectKey("foo")], "the object is mapped to its group")
 	cache.preloads.mu.Lock()
 	cache.preloads.groups[1] = &groupUsage{thrashing: true, lastEvict: cache.preloads.now(), quiet: preloadQuietPeriod}
 	cache.preloads.mu.Unlock()
@@ -504,4 +501,13 @@ func TestS3FSWholeObjectPreloadSkippedByGroup(t *testing.T) {
 	require.Equal(t, Policy(NarrowRead), read(WithPreloadGroup(ctx, 2), NarrowRead))
 	require.Equal(t, Policy(NarrowRead), read(ctx, NarrowRead), "a read of no group")
 	require.Equal(t, Policy(0), read(thrashing, 0), "a scan")
+}
+
+func TestPreloadUsageNilIsSafe(t *testing.T) {
+	var p *preloadUsage
+	p.cached("/cache/001/0-1obj.mofscache", "/cache/001/obj.mofscache")
+	p.read("/cache/001/0-1obj.mofscache", 1)
+	p.deleted("/cache/001/0-1obj.mofscache")
+	p.removed("/cache/001/0-1obj.mofscache", 1)
+	require.False(t, p.narrowRead("/cache/001/obj.mofscache", 1, roomFor))
 }

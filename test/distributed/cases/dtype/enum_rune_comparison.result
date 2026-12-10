@@ -1,0 +1,75 @@
+set @saved_map_short_char_type = @@session.map_short_char_type;
+set session map_short_char_type = on;
+drop database if exists enum_rune_comparison;
+create database enum_rune_comparison;
+use enum_rune_comparison;
+create table t (
+id int primary key,
+e enum('a','b') collate utf8mb4_general_ci,
+s varchar(1) collate utf8mb4_general_ci,
+c char(1) collate utf8mb4_general_ci,
+b varchar(1) collate utf8mb4_bin
+);
+insert into t values (1,'a','A','A','A'),(2,'b','b','b','b'),(3,null,'A','A','A'),(4,'a',null,null,null),(5,null,null,null,null);
+select id,e=s as eq_left,s=e as eq_right,e=c as eq_char,e<>s as ne,
+e<=>s as nullsafe,e in(s) as in_text,e not in(s) as not_in_text,
+e in(s,2) as in_mixed,s in(e,'z') as reverse_in,
+e=b as eq_binary,e<s as lt,e<=s as le
+from t order by id;
+➤ id[4,32,0]  ¦  eq_left[-6,8,0]  ¦  eq_right[-6,8,0]  ¦  eq_char[-6,8,0]  ¦  ne[-6,8,0]  ¦  nullsafe[-6,8,0]  ¦  in_text[-6,8,0]  ¦  not_in_text[-6,8,0]  ¦  in_mixed[-6,8,0]  ¦  reverse_in[-6,8,0]  ¦  eq_binary[-6,8,0]  ¦  lt[-6,8,0]  ¦  le[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  0  ¦  1  ¦  1  ¦  0  ¦  1  ¦  1  ¦  0  ¦  0  ¦  1  𝄀
+2  ¦  1  ¦  1  ¦  1  ¦  0  ¦  1  ¦  1  ¦  0  ¦  1  ¦  1  ¦  1  ¦  0  ¦  1  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  0  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  ¦  0  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  1  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id from t where e=s order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select l.id as enum_id,r.id as text_id from t l join t r on l.e=r.s order by l.id,r.id;
+➤ enum_id[4,32,0]  ¦  text_id[4,32,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  3  𝄀
+2  ¦  2  𝄀
+4  ¦  1  𝄀
+4  ¦  3
+prepare enum_rune_stmt from 'select id from t where e=s and id=?';
+set @enum_rune_id=1;
+execute enum_rune_stmt using @enum_rune_id;
+➤ id[4,32,0]  𝄀
+1
+deallocate prepare enum_rune_stmt;
+update t set e=s where id=1;
+select id,e,e+0 from t where id=1;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1
+create table t2 (id int primary key,e enum('a','b') collate utf8mb4_general_ci);
+insert into t2 select id,s from t;
+select id,e,e+0 from t2 order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  b  ¦  2  𝄀
+3  ¦  a  ¦  1  𝄀
+4  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null
+create table u (
+id int primary key,
+e enum('é','a') collate utf8mb4_unicode_ci,
+s varchar(1) collate utf8mb4_general_ci
+);
+insert into u values (1,'é','e'),(2,'a','A'),(3,null,'a');
+select id,e=s from u order by id;
+-- @regex("Illegal mix of collations", true)
+Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_general_ci,IMPLICIT) for operation '='
+select id,e=(s collate utf8mb4_unicode_ci) as explicit_unicode from u order by id;
+➤ id[4,32,0]  ¦  explicit_unicode[-6,8,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  null
+select id,(e collate utf8mb4_general_ci)=s as explicit_general from u order by id;
+➤ id[4,32,0]  ¦  explicit_general[-6,8,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  null
+drop database enum_rune_comparison;
+set session map_short_char_type = @saved_map_short_char_type;

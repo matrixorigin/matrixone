@@ -171,6 +171,12 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 		return int64(20), nil
 	case "hnsw_prefilter_exact_threshold":
 		return int64(5000), nil
+	case "ivf_candidate_factor":
+		return int64(4), nil
+	case "vector_auto_exact_rows":
+		return int64(10000), nil
+	case "vector_auto_exact_blocks":
+		return int64(0), nil
 	case "div_precision_increment":
 		if isSystemVar {
 			return int64(function.DefaultDivPrecisionIncrement), nil
@@ -476,6 +482,19 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 			{"f_id", types.T_int32, false, 0, 0},
 			{"f", types.T_float64, false, 0, 0},
 			{"g", types.T_float32, false, 0, 0},
+			rowIDColumn,
+		},
+		pks: []int{0},
+	}
+	// RuneX fixture (docs/design/20261204-rune-types.md): columns no DDL
+	// produces yet. Scale is the declared kind, 0 = CHAR, 1 = VARCHAR.
+	tpchSchema["runes"] = &Schema{
+		cols: []col{
+			{"r_id", types.T_int32, false, 0, 0},
+			{"c1", types.T_rune1, true, 1, types.RuneKindChar},
+			{"v1", types.T_rune1, true, 1, types.RuneKindVarchar},
+			{"c3", types.T_rune3, true, 3, types.RuneKindChar},
+			{"s", types.T_varchar, true, 10, 0},
 			rowIDColumn,
 		},
 		pks: []int{0},

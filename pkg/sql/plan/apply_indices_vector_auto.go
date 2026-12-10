@@ -74,9 +74,8 @@ func (builder *QueryBuilder) adaptiveVectorReplaySafe(root int32) bool {
 	return safe(root)
 }
 
-func (builder *QueryBuilder) adaptiveVectorTopSupported(nodeID int32, vecCtx *vectorSortContext, allowMultiColumn bool) bool {
-	return vecCtx != nil && vecCtx.projNode != nil && len(vecCtx.projNode.ProjectList) > 0 &&
-		(allowMultiColumn || len(vecCtx.projNode.ProjectList) == 1) &&
+func (builder *QueryBuilder) adaptiveVectorTopSupported(nodeID int32, vecCtx *vectorSortContext) bool {
+	return vecCtx != nil && vecCtx.projNode != nil && len(vecCtx.projNode.ProjectList) == 1 &&
 		!vecCtx.hasMembership && vecCtx.providerNodeID < 0 &&
 		builder.adaptiveVectorReplaySafe(nodeID)
 }
@@ -90,26 +89,24 @@ type adaptiveVectorBranches struct {
 }
 
 // buildAdaptiveVectorTop replaces the vector top-k region at nodeID with ADAPTIVE_TOP
-// over its post, pre and force copies; fallbackOnEmpty builds [post, force] where a
-// non-empty post page wins. Without branches.pre it builds [post, force] where a full
-// post page wins.
+// over its post, pre and force copies. Without branches.pre it builds [post, force]
+// where a full post page wins.
 func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	nodeID int32,
 	vecCtx *vectorSortContext,
 	idxColMap map[[2]int32]*plan.Expr,
 	branches adaptiveVectorBranches,
-	fallbackOnEmpty bool,
 ) (int32, error) {
 	ctx := builder.ctxByNode[nodeID]
 	// Replay requires an explicit positional output boundary and no external
 	// membership/provider dependency. A SORT alone has no output schema before
 	// remapping; copying its empty ProjectList cannot define candidate layouts.
 	// Keep unsupported regions intact and exact, before cloning or rewriting tags.
-	if !builder.adaptiveVectorTopSupported(nodeID, vecCtx, fallbackOnEmpty) {
+	if !builder.adaptiveVectorTopSupported(nodeID, vecCtx) {
 		builder.forceAdaptiveVectorRegion(vecCtx)
 		return nodeID, nil
 	}
-	withPre := !fallbackOnEmpty && branches.pre != nil
+	withPre := branches.pre != nil
 	var preRoot int32
 	if withPre {
 		preRoot = builder.copyNode(ctx, nodeID)
@@ -164,10 +161,12 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		if preCtx == nil {
 			return nodeID, moerr.NewInternalErrorNoCtx("cannot rebuild adaptive PRE vector context")
 		}
-		preRoot, err = branches.pre(preRoot, preCtx, make(map[[2]int32]*plan.Expr))
+		preMap := make(map[[2]int32]*plan.Expr)
+		preRoot, err = branches.pre(preRoot, preCtx, preMap)
 		if err != nil {
 			return nodeID, err
 		}
+		builder.replaceColumnsInSubtree(preRoot, preMap)
 	}
 	for key, expr := range postMap {
 		idxColMap[key] = expr
@@ -179,13 +178,12 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 	}
 	postNode := builder.qry.Nodes[postRoot]
 	adaptive := &plan.Node{
-		NodeType:                   plan.Node_ADAPTIVE_TOP,
-		Children:                   []int32{postRoot, forceRoot},
-		Limit:                      DeepCopyExpr(resultLimit),
-		ProjectList:                DeepCopyExprList(postNode.ProjectList),
-		BindingTags:                append([]int32(nil), postNode.BindingTags...),
-		Stats:                      DeepCopyStats(postNode.Stats),
-		AdaptiveTopFallbackOnEmpty: fallbackOnEmpty,
+		NodeType:    plan.Node_ADAPTIVE_TOP,
+		Children:    []int32{postRoot, forceRoot},
+		Limit:       DeepCopyExpr(resultLimit),
+		ProjectList: DeepCopyExprList(postNode.ProjectList),
+		BindingTags: append([]int32(nil), postNode.BindingTags...),
+		Stats:       DeepCopyStats(postNode.Stats),
 	}
 	if withPre {
 		adaptive.Children = []int32{postRoot, preRoot, forceRoot}
@@ -197,6 +195,27 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		}
 	}
 	return builder.appendNode(adaptive, ctx), nil
+}
+
+// replaceColumnsInSubtree applies m to every node of the subtree rooted at root.
+func (builder *QueryBuilder) replaceColumnsInSubtree(root int32, m map[[2]int32]*plan.Expr) {
+	if len(m) == 0 {
+		return
+	}
+	visited := make(map[int32]struct{})
+	var walk func(int32)
+	walk = func(id int32) {
+		if _, ok := visited[id]; ok || id < 0 || int(id) >= len(builder.qry.Nodes) {
+			return
+		}
+		visited[id] = struct{}{}
+		node := builder.qry.Nodes[id]
+		for _, child := range node.Children {
+			walk(child)
+		}
+		replaceColumnsForNode(node, m)
+	}
+	walk(root)
 }
 
 // buildAdaptiveModeTop builds mode=auto for an algorithm whose plan rewrite is branch:
@@ -218,5 +237,5 @@ func (builder *QueryBuilder) buildAdaptiveModeTop(
 	if withPre {
 		branches.pre = branch
 	}
-	return builder.buildAdaptiveVectorTop(nodeID, vecCtx, idxColMap, branches, false)
+	return builder.buildAdaptiveVectorTop(nodeID, vecCtx, idxColMap, branches)
 }

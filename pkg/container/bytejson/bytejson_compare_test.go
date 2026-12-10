@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -359,6 +360,18 @@ func TestCompareByteJsonLegacyBlobLargePayloadAllocations(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs, "legacy blob compare should not allocate decoded payload buffers")
+}
+
+func mysqlOpaqueText(fieldType uint8, payload []byte) string {
+	encodedLen := base64.StdEncoding.EncodedLen(len(payload))
+	buf := make([]byte, 0, len(mysqlOpaquePrefix)+3+1+encodedLen)
+	buf = append(buf, mysqlOpaquePrefix...)
+	buf = strconv.AppendUint(buf, uint64(fieldType), 10)
+	buf = append(buf, ':')
+	start := len(buf)
+	buf = append(buf, make([]byte, encodedLen)...)
+	base64.StdEncoding.Encode(buf[start:], payload)
+	return string(buf)
 }
 
 func TestCompareByteJsonMySQLOpaqueLargePayloadAllocations(t *testing.T) {

@@ -41,9 +41,10 @@ func TestBranchComponentRejectsUnsafeOwnerBeforeCatalogAccess(t *testing.T) {
 			owner.EXPECT().Txn().Return(meta).AnyTimes()
 			ses.proc.Base.TxnOperator = owner
 			ses.GetTxnHandler().SetShareTxn(owner)
+			ses.GetTxnHandler().SetOptionBits(OPTION_BEGIN)
 			// No Engine, lock service, rollback, or commit expectation: this is the
 			// real share-txn background constructor and must fail before touching them.
-			bh, admission, finish, err := getDataBranchComponentExecutor(defines.AttachAccountId(t.Context(), 0), ses, false)
+			bh, admission, finish, err := getDataBranchComponentExecutor(defines.AttachAccountId(t.Context(), 0), ses)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 			require.Nil(t, bh)
 			require.Nil(t, admission)

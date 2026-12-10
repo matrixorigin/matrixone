@@ -10727,6 +10727,7 @@ func Test_StatementClassify(t *testing.T) {
 	}
 
 	args := []arg{
+		{&tree.EmptyStmt{}, true},
 		{&tree.ShowCreateTable{}, true},
 		{&tree.ShowCreateView{}, true},
 		{&tree.ShowCreateDatabase{}, true},
@@ -10767,7 +10768,7 @@ func Test_StatementClassify(t *testing.T) {
 	for _, a := range args {
 		ret, err := statementCanBeExecutedInUncommittedTransaction(context.TODO(), ses, a.stmt)
 		assert.Nil(t, err)
-		assert.Equal(t, ret, a.want)
+		assert.Equal(t, a.want, ret, "%T", a.stmt)
 	}
 }
 

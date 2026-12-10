@@ -777,7 +777,20 @@ if client.check_version_compatibility('3.0.0', '>='):
 
 ## MatrixOne Version Support
 
-The SDK automatically detects MatrixOne backend versions and handles compatibility:
+The SDK uses MatrixOne 4.2.9 as its common behavior baseline and targets official
+4.2.9 and later releases. The actual connected server version is available for
+diagnostics; only APIs with a demonstrated server-version difference should
+branch on it. Older and development servers remain connectable and use the same
+baseline behavior, but are not covered by the release compatibility promise.
+Unsupported operations retain the server error. See the
+[server compatibility contract](docs/design/release-quality.md).
+
+The official 4.2.9 server rejects `VECF4` and `VECF8` SQL columns, even though
+the SDK can encode those cell formats. End-to-end support remains tracked in
+[#33838](https://github.com/matrixorigin/matrixone/issues/33838).
+
+Version parsing recognizes these formats; a parsed version alone does not prove
+feature availability:
 
 - **Development Version**: `8.0.30-MatrixOne-v` → `999.0.0` (highest priority)
 - **Release Version**: `8.0.30-MatrixOne-v3.0.0` → `3.0.0`
@@ -786,7 +799,7 @@ The SDK automatically detects MatrixOne backend versions and handles compatibili
 ```python
 # Check if running development version
 if client.is_development_version():
-    print("Running development version - all features available")
+    print("Running a development build; qualify the capabilities you use")
 else:
     print(f"Running release version: {client.get_backend_version()}")
 ```

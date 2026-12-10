@@ -204,6 +204,9 @@ func (g *generateSeriesArg) start(tf *TableFunction, proc *process.Process, nthR
 		if err = initStartAndEndNumNoTypeCheck(&g.i64State, proc, startVec, endVec, stepVec, nthRow); err != nil {
 			return err
 		}
+		if stepVec == nil && startVec != nil {
+			g.i64State.capUnitStepSeries(tf.Limit.GetLit().GetU64Val())
+		}
 
 	case types.T_datetime:
 		g.dtState.scale = resTyp.Scale
@@ -225,6 +228,23 @@ func (g *generateSeriesArg) start(tf *TableFunction, proc *process.Process, nthR
 	}
 
 	return nil
+}
+
+// capUnitStepSeries shortens the validated two-argument range once per start.
+// Using an endpoint keeps the bound cumulative across all generated batches.
+func (g *genNumState[T]) capUnitStepSeries(limit uint64) {
+	if limit == 0 {
+		return
+	}
+	lastIndex := limit - 1
+	// Unsigned distances can represent the full signed endpoint range. Only
+	// reconstruct an endpoint when the index is inside the original range.
+	if g.step > 0 && lastIndex < uint64(g.end)-uint64(g.start) {
+		g.end = T(uint64(g.start) + lastIndex)
+	}
+	if g.step < 0 && lastIndex < uint64(g.start)-uint64(g.end) {
+		g.end = T(uint64(g.start) - lastIndex)
+	}
 }
 
 func buildNextNumBatch[T int32 | int64](g *genNumState[int64], rbat *batch.Batch, maxSz int, proc *process.Process) {

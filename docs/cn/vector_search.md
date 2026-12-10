@@ -19,15 +19,24 @@ BY RANK WITH OPTION 'mode=auto';
 | `pre` | 将可提前执行的过滤条件用于索引搜索或主键成员过滤 | 通常改善过滤检索，但有限探测仍可能遗漏近邻 |
 | `include` | 将索引覆盖的过滤条件下推到索引读取；无剩余过滤条件时可逐轮扩大探测范围 | 有未覆盖的过滤条件时转为 PRE 成员过滤；仍不保证精确召回 |
 | `auto` | 根据统计信息选择精确扫描，或在结果不足时依次尝试 POST、PRE、FORCE | 补足结果行数；满页的近似结果不保证精确召回 |
-| `force` | 对符合条件的原表数据计算距离并排序 | 用于需要精确结果的查询，也可作为召回率比较基准 |
+| `force` | 对符合条件且向量非 NULL 的原表数据计算距离并排序 | 用于需要精确结果的查询，也可作为召回率比较基准 |
 
 `include` 的过滤覆盖列包括索引的 INCLUDE 列和单列主键，复合主键不自动覆盖。
 只有查询所需列均被覆盖、没有剩余过滤条件且规划边界可确定等条件满足时，才可能
 只读索引而不回原表。读取实现背景见 [INCLUDE Top-K RFC](../rfcs/20260904_ivfflat_filtered_include_topk.md)，
 多轮探测与未覆盖条件示例见 [`vector_ivfflat_include_rounds.sql`](../../test/distributed/cases/vector/vector_ivfflat_include_rounds.sql)。
 
-显式 `mode=post` 若含可由 INCLUDE 列覆盖的过滤条件，且查询形状支持安全重放，
-首轮结果为空时会在该 Top-K 子树内回退到精确扫描；非空但不足 `LIMIT` 的页保留 POST 结果。
+显式 `mode=post` 只做一次索引搜索，不扩大搜索，也不回退到精确扫描：结果为空或不足 `LIMIT`
+的页按原样返回。需要补足 `LIMIT` 时使用 `mode=auto`，需要精确结果时使用 `mode=force`。
+
+IVFFLAT 的 `mode=auto` 只执行一种搜索：无过滤条件时 `post`；过滤条件只涉及 INCLUDE 列和主键时
+用 `iterative`，运行时先选出通过过滤的索引条目；通过过滤的条目不超过 `vector_auto_exact_rows`（默认 10000），或精确搜索读取的数据块不多于第一轮所选列表的数据块（或不多于 `vector_auto_exact_blocks`，默认 0）时，
+一次扫描全部列表做精确搜索，否则按索引轮次搜索，每轮列表扩展到通过过滤的条目达到
+`ivf_candidate_factor`（默认 4）倍本轮行数上限；其他过滤条件用 `iterative`，表行数或估算通过过滤的行数少于 `LIMIT × 2`
+时精确扫描（`force`）。有过滤条件时 `auto` 不使用 `post`。
+过滤条件只涉及 INCLUDE 列和主键时，`pre` 和 `iterative` 也先一次性选出通过过滤的索引条目再搜索；
+`pre` 只搜索 `nprobe` 个列表一次，`iterative` 每轮扩展列表直到其中通过过滤的条目达到本轮行数上限。
+`enable_vector_auto_mode_by_default` 默认开启，未指定 `BY RANK` 的 IVFFLAT 查询即按 `auto` 执行。
 
 AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `LIMIT` 的页。
 不适合安全重放的查询形状会直接使用精确路径。没有 `OFFSET` 时，若只有
@@ -37,6 +46,19 @@ AUTO 的回退在对应的 Top-K 子查询内进行，也处理非空但不足 `
 AUTO 可以接受已满页的近似候选，因此“返回 5 行”和“找到了真正最近的 5 行”
 是不同的保证。需要精确召回时使用 `mode=force`。回退到精确扫描可能增加耗时；
 AUTO 不是固定成本的检索策略，也不会把执行错误当作结果不足而继续回退。
+
+向量为 NULL 的行不是近邻候选：
+- 带 `BY RANK` 的查询，无论模式、排序方向、是否有索引，也无论是否含连接、
+  `UNION`、`GROUP BY` 或窗口函数，都不返回第一个排序键所用距离函数的向量参数为 NULL 的行；
+  窗口函数只在向量非 NULL 的行上计算。
+- 不带 `BY RANK` 时，若第一个排序键是升序的距离函数、查询带 `LIMIT`，且该列上有
+  度量与距离函数匹配的向量索引，同样不返回 NULL 向量行，无论最终执行的是索引还是
+  精确扫描。
+- 不带 `BY RANK` 且没有可用的向量索引（如 `DESC`、度量不匹配、列上无索引、无 `LIMIT`）
+  时，按普通 SQL 排序处理，NULL 向量行照常参与排序。
+
+AUTO 返回 `min(LIMIT, m)` 行时，`m` 只计算向量非 NULL 的符合条件行；`OFFSET` 跳过的
+也只是这些行，因此各模式下分页结果一致，相邻两页拼接等于一个更大的页。
 
 以上 AUTO 说明针对 IVFFLAT，不能据此推断其他索引算法支持相同模式。
 省略 `mode` 时还会受到 `enable_vector_auto_mode_by_default` 和
@@ -106,7 +128,7 @@ SELECT id FROM t ORDER BY l2_distance(v, '[0,0]') LIMIT 5
 BY RANK WITH OPTION 'mode=force';
 ```
 
-`mode=force` 不使用索引，对原表每一行按当前向量计算距离并排序，耗时与表的行数和
+`mode=force` 不使用索引，对原表每一个向量非 NULL 的行按当前向量计算距离并排序，耗时与表的行数和
 维度成正比，大表上代价很高。
 
 ## IVFPQ 的构建能力要求

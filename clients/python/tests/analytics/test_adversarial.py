@@ -21,6 +21,7 @@ import pytest
 from sqlalchemy import event
 
 from matrixone import Client
+from matrixone.exceptions import QueryError
 from matrixone.analytics import _identifier
 
 pa = pytest.importorskip("pyarrow", minversion="18.0.0")
@@ -114,7 +115,7 @@ def test_decimal_extremes(trial, precision, scale):
 
 
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()], ids=str)
-def test_float_special_values(trial, dtype):
+def test_float_special_values(trial, dtype, record_property):
     values = [0.0, -0.0, 1.5, -1.5, math.inf, -math.inf, math.nan, None]
     data = pa.table({"v": pa.array(values, type=dtype)})
     name = trial.table()
@@ -482,7 +483,7 @@ def test_repeated_partial_result_no_fd_leak(trial, i):
 
     before = fds()
     for _ in range(20):
-        with trial.analytics.query("SELECT 1 AS n UNION ALL SELECT 2 AS n", batch_size=1) as stream:
+        with trial.analytics.query("SELECT 1 AS n UNION ALL SELECT 2 AS n ORDER BY n", batch_size=1) as stream:
             assert next(stream)["n"].to_pylist() == [1]
     assert fds() <= before + 2
     assert trial.client._engine.pool.checkedout() == 0

@@ -10253,6 +10253,20 @@ func TestDdl(t *testing.T) {
 	runTestShouldError(mock, t, sqls)
 }
 
+func TestCreateTableMultiplePrimaryKeyError(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, sql := range []string{
+		"create table t1 (a int primary key, b int primary key)",
+		"create table t2 (a int primary key, primary key (a))",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, sql)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrMultiplePriKey), "actual error: %v", err)
+		})
+	}
+}
+
 func TestShow(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	// should pass

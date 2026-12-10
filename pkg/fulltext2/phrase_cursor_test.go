@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -26,9 +25,9 @@ import (
 )
 
 // TestPhraseCursorMatchesFallback proves the block-cursor phrase intersection
-// (matchPhraseCursor) returns EXACTLY what the materialize fallback returns, across many
+// (matchPhrase) returns EXACTLY what the materialize fallback returns, across many
 // blocks (> BlockSize docs, so the cursor crosses block boundaries, skips non-overlapping
-// blocks, and decodes positions per block) — on both a build-side and a serialized/loaded
+// blocks, and decodes positions on demand) — on both a build-side and a serialized/loaded
 // segment. The fallback is the trusted oracle; any divergence is a cursor bug.
 func TestPhraseCursorMatchesFallback(t *testing.T) {
 	phrases := []string{
@@ -83,7 +82,7 @@ func TestPhraseCursorMatchesFallback(t *testing.T) {
 				if len(slots) < 2 {
 					continue // cursor path is multi-slot only
 				}
-				cur := sg.matchPhraseCursor(slots)
+				cur := sg.matchPhrase(slots)
 				fb := sg.matchPhraseFallback(slots)
 				require.ElementsMatch(t, key(fb), key(cur), "query %q (ord:tf must match the oracle)", q)
 			}
@@ -238,7 +237,7 @@ func TestPhraseCursorBlockBoundaryParityAndScores(t *testing.T) {
 				{name: "loaded", seg: loaded},
 			} {
 				t.Run(variant.name, func(t *testing.T) {
-					cursor := variant.seg.matchPhraseCursor(slots)
+					cursor := variant.seg.matchPhrase(slots)
 					fallback := variant.seg.matchPhraseFallback(slots)
 					fallbackKeys := hitKey(fallback)
 					cursorKeys := hitKey(cursor)
@@ -271,69 +270,72 @@ func TestPhraseCursorBlockBoundaryParityAndScores(t *testing.T) {
 
 // TestPhraseCursorDefersPositionsAcrossBlocks proves that advancing a cursor
 // across blocks keeps the positional payload compressed until a matching
-// document actually needs verification, and that a decoded block is reused
-// until the cursor enters another position block.
+// document needs verification, and that repeated access reuses that document.
 func TestPhraseCursorDefersPositionsAcrossBlocks(t *testing.T) {
 	const nDocs = 3 * BlockSize
-	docs := make([]Doc, nDocs)
-	for i := range docs {
-		prefix := strings.Repeat("pad ", i%5)
-		docs[i] = Doc{int64(i), []byte(prefix + "alpha beta")}
+	pks, docLen := make([]any, nDocs), make([]int32, nDocs)
+	p := &termPostings{docIDs: make([]int64, nDocs), tfs: make([]uint8, nDocs), positions: make([][]int32, nDocs)}
+	for i := range pks {
+		pks[i], docLen[i], p.docIDs[i], p.tfs[i] = int64(i), 2, int64(i), 1
+		p.positions[i] = []int32{int32(i)}
 	}
-	build, err := BuildSegmentFromDocsParser("lazy-boundary", int32(types.T_int64), docs, ParserDefault)
+	p.positions[BlockSize/2] = nil // encoded zero position count
+	build := buildSegment(int32(types.T_int64), pks, docLen, map[string]*termPostings{"alpha": p})
+	loaded := roundtrip(t, build)
+	loaded.positions = bytes.Clone(loaded.positions)
+	off, ok, err := loaded.dict.get("alpha")
 	require.NoError(t, err)
-	blob, err := build.Serialize()
-	require.NoError(t, err)
-	loaded, err := Deserialize("lazy-boundary-loaded", bytes.NewReader(blob))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = loaded.dict.Close() })
+	require.True(t, ok)
+	compressed, ok := loaded.decodeTermEntry(int(off))
+	require.True(t, ok)
+	compressed.docIDs, compressed.tfs = p.docIDs, p.tfs
+	withCompressedPostings := *build
+	withCompressedPostings.terms = map[string]*termPostings{"alpha": compressed}
 
 	for _, variant := range []struct {
 		name string
 		seg  *Segment
 	}{
 		{name: "build", seg: build},
+		{name: "build compressed", seg: &withCompressedPostings},
 		{name: "loaded", seg: loaded},
 	} {
 		t.Run(variant.name, func(t *testing.T) {
-			if variant.seg.dict != nil {
-				// Never write into a shared or mmap-backed position section.
-				variant.seg.positions = append([]byte(nil), variant.seg.positions...)
-			}
 			c := variant.seg.newPhraseCursor("alpha")
 			require.NotNil(t, c)
 			defer releasePhraseCursors([]*phraseCursor{c})
-
 			require.Equal(t, int64(0), c.doc())
-			require.Equal(t, 0, c.curDocBlk)
 			require.Equal(t, -1, c.curPosBlk)
-
-			c.skipTo(int64(BlockSize))
-			require.Equal(t, int64(BlockSize), c.doc())
-			require.Equal(t, 1, c.curDocBlk)
-			require.Equal(t, -1, c.curPosBlk, "skipTo across a block must not decode positions")
-			first := append([]int32(nil), c.positions()...)
-			require.Equal(t, 1, c.curPosBlk)
-			require.NotEmpty(t, first, "the controlled source mutation must change a real position list")
-			// Corrupt the source for the current block after the first
-			// decode. A second positions() call must still return the
-			// cached data; if it decodes again, this becomes empty.
-			if c.tp != nil {
-				c.tp.positions[BlockSize] = nil
+			first := c.positions()
+			require.Equal(t, []int32{0}, first)
+			if variant.seg == build {
+				require.Same(t, &p.positions[0][0], &first[0], "flat positions are borrowed")
 			} else {
-				require.NotEmpty(t, c.loaded.block.positions)
-				c.loaded.block.positions[0] = 0
+				require.Equal(t, 1, c.nextPosSlot)
+				require.Equal(t, c.posBlock[2:], c.posData, "trailing slots are unread")
+				block := c.posBlock
+				block[0] = 0
+				t.Cleanup(func() { block[0] = 1 })
 			}
-			require.Equal(t, first, c.positions(), "repeated positions must reuse the decoded block")
-
-			c.skipTo(int64(2 * BlockSize))
-			require.Equal(t, int64(2*BlockSize), c.doc())
-			require.Equal(t, 2, c.curDocBlk)
-			require.Equal(t, 1, c.curPosBlk, "doc-only advancement must retain the prior position block")
-			second := append([]int32(nil), c.positions()...)
-			require.NotEmpty(t, second)
-			require.NotEqual(t, first, second, "different blocks must carry different source positions")
-			require.Equal(t, 2, c.curPosBlk)
+			require.Equal(t, []int32{0}, c.positions(), "same document must reuse its positions")
+			if variant.seg != build {
+				c.posBlock[0] = 1
+			}
+			for _, ord := range []int{BlockSize / 2, BlockSize - 1, 2*BlockSize - 1, 2 * BlockSize, 2*BlockSize + 1} {
+				prevBlock := c.curPosBlk
+				c.skipTo(int64(ord))
+				require.Equal(t, int64(ord), c.doc())
+				require.Equal(t, prevBlock, c.curPosBlk, "doc-only advancement leaves positions untouched")
+				require.ElementsMatch(t, p.positions[ord], c.positions())
+				if variant.seg != build {
+					require.Equal(t, ord/BlockSize, c.curPosBlk)
+					require.Equal(t, ord%BlockSize+1, c.nextPosSlot)
+				}
+			}
+			c.idx-- // defensive rewind within the current position block
+			require.Equal(t, p.positions[c.idx], c.positions())
+			slots := []phraseSlot{{term: "alpha"}}
+			require.Equal(t, build.SearchPhrase(slots, BM25, nDocs), variant.seg.SearchPhrase(slots, BM25, nDocs))
 		})
 	}
 }
