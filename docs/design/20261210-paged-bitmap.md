@@ -157,6 +157,31 @@ The paged bitmap is never above 8 bytes per key. Between the entry and bitmap th
 holds about twice its serialized size: segments are rounded up to their size class and the
 shared segment buffer to a power of two.
 
+Speed of the same key sets (best of 3, one thread): build is the adds in batches of 8192
+rows and `finalize` (CRoaring: `add_many` and `run_optimize`; sorted64: adds and its
+sort; bitmap: setting bits over the key range); lookup is per key over 1M keys, half
+present and half uniform over the key range, tested in batches of 8192 (CRoaring: one
+`contains` per key):
+
+| keys | build ms: paged bitmap | CRoaring | sorted64 | flat bitmap | lookup ns: paged bitmap | CRoaring | sorted64 | flat bitmap |
+|---|---|---|---|---|---|---|---|---|
+| dense 100% | 1.35 | 7.74 | 4.05 | 3.99 | 2.2 | 7.4 | 64.2 | 0.7 |
+| dense 50% | 1.61 | 8.01 | 4.05 | 3.85 | 2.3 | 5.8 | 62.6 | 0.7 |
+| dense 10% | 1.86 | 10.08 | 3.97 | 3.19 | 2.9 | 10.4 | 63.9 | 1.0 |
+| uniform 1% | 4.03 | 10.04 | 4.08 | 1.42 | 22.9 | 45.1 | 65.7 | 3.2 |
+| uniform 0.1% | 24.73 | 15.98 | 4.03 | 6.53 | 31.8 | 30.6 | 65.6 | 4.6 |
+| runs of 1000 | 1.67 | 9.59 | 3.91 | 3.90 | 7.2 | 29.7 | 60.1 | 2.3 |
+| runs of 100 | 3.34 | 9.97 | 3.96 | 3.85 | 26.4 | 47.1 | 61.1 | 2.4 |
+| runs of 10 | 3.33 | 9.69 | 3.92 | 3.80 | 22.5 | 72.3 | 62.2 | 2.1 |
+| 2 keys per page | 16.91 | 24.13 | 3.91 | 16.53 | 30.2 | 27.4 | 63.5 | 4.7 |
+| random 62-bit | 15.62 | 481.63 | 47.73 | — | 31.0 | 116.5 | 63.8 | — |
+
+sorted64 sorts keys that arrive in order cheaply; with random keys it takes 47.7 ms. The
+paged bitmap's slowest builds are pages of a few keys each (uniform 0.1%, 2 keys per page):
+short runs of a page below the entry threshold are added key by key with a page lookup and a
+counter each, and `finalize` copies the 2M flat keys although they arrive in order (about
+6 to 10 ms).
+
 ## Alternatives rejected
 
 | Alternative | Why not |
