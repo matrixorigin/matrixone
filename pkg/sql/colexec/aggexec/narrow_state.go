@@ -161,6 +161,7 @@ func widenSums(dst, src *vector.Vector, mp *mpool.MPool) error {
 	}
 	dst.SetLength(n)
 	from := vector.MustFixedColNoTypeCheck[int64](src)[:n]
+	// typeswitch:partial decimal SUM/AVG states are decimal128 or decimal256 (sumAvgDecimalState); a decimal64 input sums in decimal128
 	switch dst.GetType().Oid {
 	case types.T_decimal128:
 		to := vector.MustFixedColNoTypeCheck[types.Decimal128](dst)[:n]
