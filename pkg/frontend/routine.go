@@ -566,7 +566,6 @@ func (rt *Routine) changeUserWithContext(ctx context.Context, data []byte) error
 	if err = protocol.authenticateUser(operationCtx, change.authResponse); err != nil {
 		return err
 	}
-	newSession.SetDatabaseName(change.database)
 	allowedPacketSize, err := newSession.GetSessionSysVar("max_allowed_packet")
 	if err != nil {
 		return err
@@ -1109,7 +1108,6 @@ func (rt *Routine) refreshSessionAuthWithContext(
 		return err
 	}
 	authString := append([]byte(nil), protocol.GetAuthString()...)
-	newSession.SetDatabaseName(req.Database)
 	allowedPacketSize, err := newSession.GetSessionSysVar("max_allowed_packet")
 	if err != nil {
 		return err

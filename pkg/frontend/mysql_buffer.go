@@ -140,6 +140,11 @@ func (block *MemBlock) AvailableDataLen() int {
 	return block.writeIndex - block.readIndex
 }
 
+// HasBufferedReadData reports whether unread bytes remain in the read buffer.
+func (c *Conn) HasBufferedReadData() bool {
+	return c != nil && c.fixBuf.AvailableDataLen() > 0
+}
+
 /*
 AvailableData return the slice of data[readIndex : writeIndex]
 */
