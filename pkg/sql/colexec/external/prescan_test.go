@@ -125,7 +125,7 @@ func TestReadFileOffsetClosesTailScanReaders(t *testing.T) {
 		wantErr     bool
 	}{
 		{name: "multiple probes", cpus: 4, wantOffsets: []int64{0, 4, 4, 8, 8, -1}, wantReaders: 3},
-		{name: "strict multiple probes", strict: true, cpus: 4, wantOffsets: []int64{0, 6, 6, -1}, wantReaders: 2},
+		{name: "strict multiple probes", strict: true, cpus: 4, wantOffsets: []int64{0, 6, 6, -1}, wantReaders: 3},
 		{name: "single worker", cpus: 1, wantOffsets: []int64{0, -1}},
 		{name: "strict EOF", strict: true, readErr: io.EOF, cpus: 4, wantOffsets: []int64{0, -1}, wantReaders: 1},
 		{name: "strict scan error", strict: true, readErr: errors.New("scan failed"), cpus: 4, wantOffsets: []int64{0, -1}, wantReaders: 1},

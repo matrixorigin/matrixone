@@ -431,7 +431,8 @@ func (h *ParquetHandler) findColumnIgnoreCase(ctx context.Context, name string) 
 }
 
 func (h *ParquetHandler) prepare(param *ExternalParam) error {
-	h.timeAssignment = param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
+	isLoad := param.Extern != nil && param.Extern.ExternType == int32(plan.ExternType_LOAD)
+	h.timeAssignment = isLoad
 	if h.rowGroup == nil && h.file != nil {
 		if len(h.rowGroups) == 0 {
 			h.rowGroups = h.file.RowGroups()
@@ -564,6 +565,9 @@ func (h *ParquetHandler) prepare(param *ExternalParam) error {
 				dt += " NULL"
 			}
 			return moerr.NewNYIf(param.Ctx, "load %s to %s", st, dt)
+		}
+		if isLoad {
+			fn.loadTargetColumn = attr.ColName
 		}
 		h.cols[colIdx] = physicalCol
 		fn.pool = h.outputMP
@@ -2801,6 +2805,13 @@ func (nc *nullCheckInfo) isNull(index int) bool {
 	return nc.levels[index] != nc.maxDefinitionLevel
 }
 
+func (mp *columnMapper) nullViolation(ctx context.Context) error {
+	if mp.loadTargetColumn != "" {
+		return moerr.NewBadNullError(ctx, mp.loadTargetColumn)
+	}
+	return moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column")
+}
+
 // prepareNullCheck prepares null check information outside of the loop.
 // It traverses DefinitionLevels to compute actual non-null count, not trusting NumNulls().
 func prepareNullCheck(ctx context.Context, mp *columnMapper, page parquet.Page) (nullCheckInfo, error) {
@@ -2848,8 +2859,7 @@ func prepareNullCheck(ctx context.Context, mp *columnMapper, page parquet.Page) 
 
 	// Page has NULLs - check if destination allows them
 	if !mp.dstNull {
-		return nullCheckInfo{}, moerr.NewConstraintViolationf(ctx,
-			"cannot load NULL value into NOT NULL column")
+		return nullCheckInfo{}, mp.nullViolation(ctx)
 	}
 
 	levels := page.DefinitionLevels()
@@ -3696,7 +3706,7 @@ func processParquetValuesToFixed[T any](
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendFixed(vec, zeroVal, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3747,7 +3757,7 @@ func processParquetValuesToBytes(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendBytes(vec, nil, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3802,7 +3812,7 @@ func processParquetValuesToStagingBytes(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendBytes(vec, nil, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)
@@ -3936,7 +3946,7 @@ func processParquetValuesToJson(
 		}
 		if parquetValueIsNull(nc, i) {
 			if !mp.dstNull {
-				return rollback(moerr.NewConstraintViolationf(ctx, "cannot load NULL value into NOT NULL column"))
+				return rollback(mp.nullViolation(ctx))
 			}
 			if err := vector.AppendByteJson(vec, bytejson.ByteJson{}, true, mp.outputPool(proc)); err != nil {
 				return rollback(err)

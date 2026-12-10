@@ -381,6 +381,8 @@ func TestPreparedAnalyzeOverMySQLProtocol(t *testing.T) {
 		userStmt, err := userConn.PrepareContext(ctx, "analyze table t(a)")
 		require.NoError(t, err)
 		defer userStmt.Close()
+		querySingle(userStmt, expectedAnalyzeRow{
+			tableName: "prepared_analyze_test.t", columnsAnalyzed: 1, populationRows: 3})
 		exec("revoke select on table prepared_analyze_test.t from prepared_analyze_role")
 		func() {
 			unauthorizedRows, queryErr := userStmt.QueryContext(ctx)
@@ -390,7 +392,9 @@ func TestPreparedAnalyzeOverMySQLProtocol(t *testing.T) {
 				}()
 				require.NoError(t, unauthorizedRows.Err())
 			}
-			require.Error(t, queryErr)
+			require.ErrorContains(t, queryErr, "privilege")
 		}()
+		_, err = userConn.ExecContext(ctx, "analyze table t(a)")
+		require.ErrorContains(t, err, "privilege")
 	})
 }

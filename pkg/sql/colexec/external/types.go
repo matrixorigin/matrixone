@@ -582,6 +582,7 @@ type ParquetHandler struct {
 }
 
 type columnMapper struct {
+	loadTargetColumn   string // Set for LOAD DATA to preserve the target column in bad-null diagnostics.
 	srcNull, dstNull   bool
 	maxDefinitionLevel byte
 	maxRepetitionLevel byte

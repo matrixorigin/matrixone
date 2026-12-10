@@ -233,7 +233,8 @@ func TestMatchesModel(t *testing.T) {
 		r := rand.New(rand.NewSource(capacity + 7))
 		for i := 0; i < 20000; i++ {
 			k := r.Intn(400)
-			switch op := r.Intn(20); {
+			op := r.Intn(20)
+			switch {
 			case op < 7:
 				if v, _, ok, _ := c.Get(k, nil); ok {
 					v.Release()
@@ -265,8 +266,15 @@ func TestMatchesModel(t *testing.T) {
 			require.Equal(t, bytesOf(m.protected), c.protectedBytes.Load(), "capacity %d, op %d", capacity, i)
 			require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
 
+			// Get cannot change resident membership. Keep the complete set
+			// verification for mutations only; all other invariants above still
+			// run after every operation.
+			if op < 7 {
+				continue
+			}
+
 			// This test is sequential. Check the complete resident set after
-			// each operation without locking for every absent key.
+			// each mutation without locking for every absent key.
 			residents := 0
 			for shard := range c.index {
 				for key, entry := range c.index[shard].index {

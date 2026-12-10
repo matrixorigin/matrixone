@@ -1,11 +1,29 @@
 drop database if exists test;
 create database test;
 use test;
+create table t_error_codes (id int primary key, event varchar(20) not null, v int, constraint ck_v check (v > 0));
+insert into t_error_codes values (1, 'original', 1);
+insert into t_error_codes values (2, null, 1);
+Column 'event' cannot be null
+update t_error_codes set event = null where id = 1;
+Column 'event' cannot be null
+update t_error_codes set event = (select cast(null as char)) where id = 1;
+Column 'event' cannot be null
+insert into t_error_codes values (1, 'valid', 2), (1, 'valid', 3) on duplicate key update event = if(values(v) = 2, null, values(event));
+Column 'event' cannot be null
+insert into t_error_codes values (2, 'invalid', 0);
+constraint violation: Check constraint 'ck_v' is violated
+insert into t_error_codes values (3, 'check unknown', null);
+select id, event, v from t_error_codes order by id;
+id    event    v
+1    original    1
+3    check unknown    null
+drop table t_error_codes;
 create table t1(a int not null, b int);
 create table t2(a int, b int);
 create table t3(a int, b int);
 insert into t1 values (null, 0);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 insert into t2 values (null, null);
 insert into t3 values (0, 0);
 insert into t1 select * from t3;
@@ -13,7 +31,7 @@ select * from t1;
 a    b
 0    0
 insert into t1 select * from t2;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select * from t1;
 a    b
 0    0
@@ -26,7 +44,7 @@ insert into t values (1, null);
 insert into t values (2, null);
 insert into t values (3, null);
 update t set a=null;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 drop table if exists t1;
 create table t1 (a int primary key, b int, c int, unique key(b,c));
 INSERT INTO t1 SELECT result,result,null FROM generate_series(1,1000000) g;
