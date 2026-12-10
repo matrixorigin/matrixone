@@ -6135,7 +6135,7 @@ func TestExecRequestProtocolCommandRowCount(t *testing.T) {
 	setRowCount(ses, ses.GetProc(), 7)
 	resp, err = ExecRequest(ses, ec, &Request{cmd: COM_SET_OPTION, data: []byte{0, 0}})
 	require.NoError(t, err)
-	require.Equal(t, OkResponse, resp.category)
+	require.Equal(t, EoFResponse, resp.category)
 	require.Equal(t, int64(-1), ses.GetLastAffectedRows())
 	require.Equal(t, int64(-1), ses.GetProc().GetAffectedRows())
 
