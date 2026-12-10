@@ -11322,6 +11322,26 @@ func TestExecRequestRewriteFailureMarksRowCountFailed(t *testing.T) {
 	}
 }
 
+func TestJSONTablePrepareWarningUsesClientDiagnostics(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	ses.beginWarningDiagnostics()
+	const sql = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
+
+	execCtx := &ExecCtx{reqCtx: context.Background(), input: &UserInput{}, ses: &backSession{}}
+	_, stmt, _, err := parsePreparedStatement(execCtx, ses, sql)
+	require.NoError(t, err)
+	stmt.Free()
+	require.Zero(t, ses.warningCount())
+
+	execCtx.ses = ses
+	_, stmt, _, err = parsePreparedStatement(execCtx, ses, sql)
+	require.NoError(t, err)
+	stmt.Free()
+	require.Equal(t, uint16(1), ses.warningCount())
+	require.Equal(t, []uint16{moerr.ER_WARN_DEPRECATED_SYNTAX}, ses.diagnosticsSnapshot().codes)
+}
+
 func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
 	ctrl := gomock.NewController(t)
@@ -11349,12 +11369,20 @@ func TestExecRequestStmtPrepareAcceptsExplainAndSetVariable(t *testing.T) {
 	execCtx := newTestExecCtx(ctx, ctrl)
 	execCtx.ses = ses
 
-	resp, err := ExecRequest(ses, execCtx, &Request{
+	const reversedJSONTable = "select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt"
+	resp, err := ExecRequest(ses, execCtx, &Request{cmd: COM_STMT_PREPARE, data: []byte(reversedJSONTable)})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	require.Equal(t, uint16(1), ses.warningCount())
+	require.Equal(t, []uint16{moerr.ER_WARN_DEPRECATED_SYNTAX}, ses.diagnosticsSnapshot().codes)
+
+	resp, err = ExecRequest(ses, execCtx, &Request{
 		cmd:  COM_STMT_PREPARE,
 		data: []byte("explain analyze select 1"),
 	})
 	require.NoError(t, err)
 	require.Nil(t, resp)
+	require.Zero(t, ses.warningCount())
 	stmtName := getPrepareStmtName(ses.GetLastStmtId())
 	prepared, err := ses.GetPrepareStmt(ctx, stmtName)
 	require.NoError(t, err)
