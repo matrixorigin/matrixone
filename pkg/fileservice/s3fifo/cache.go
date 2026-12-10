@@ -21,9 +21,9 @@
 // new value enters the window, a FIFO of a hundredth of the capacity; main holds the rest. The
 // window's overflow moves to main while main is within its share; once main is full, the
 // window's oldest value competes with main's victim, and the one the frequency sketch has seen
-// less often leaves; a tie keeps main's. Eviction that makes room for a value about to be set,
-// as EvictTo does for a reservation, holds the same competition whenever the incoming bytes
-// would push the window over its share: the window's oldest value is the one they displace.
+// less often leaves. A saturated tie can displace a resident that CLOCK repeatedly finds
+// unread. Eviction to make room for a reservation holds the same competition whenever the
+// incoming bytes would push the window over its share, displacing its oldest value.
 // Main is probation and protected, a FIFO each, protected holding up to
 // eight tenths of main: a probation value read since it entered moves to protected, a
 // protected value read since it was last passed over goes around once more with one read
@@ -31,14 +31,13 @@
 // value not read since it entered, or protected's when probation is empty.
 //
 // Frequency-based admission is what keeps a loop of scans larger than the cache from
-// flushing it: the values of a loop are all seen as often, and newcomers do not displace them.
+// flushing it: when values are seen equally often, few newcomers displace residents.
 // A cache that only orders by recency, as S3-FIFO and LRU do, misses every read of such a
 // loop. Admits applies the same test before a missed value is put into cache memory at all:
-// once the cache is full, a value seen no more often than main's victim would enter the window
-// only to lose, so MemCache decodes it outside the cache. policy_sim_test.go compares the
-// cache, driven as MemCache drives it, with S3-FIFO with and without the reader cutoffs it
-// replaced, LRU and Belady's optimum, on TPC-H and on workloads built after the problems the
-// cutoffs answered, and replays recorded MemCache traces.
+// on a full cache, MemCache decodes a value outside the cache if it would lose to main's
+// victim. policy_sim_test.go compares the cache, driven as MemCache drives it, with S3-FIFO
+// with and without the reader cutoffs it replaced, LRU and Belady's optimum. It exercises
+// TPC-H and the workloads behind the cutoffs, and replays recorded MemCache traces.
 //
 // Keys are found through IndexShards index shards. The queues are split over PolicyShards
 // policy shards. Every push into a queue is ordered over all shards, and eviction takes from
@@ -171,7 +170,10 @@ type entry[K comparable, V Value] struct {
 	// left the cache; order is its place in that queue over all shards. Guarded by the policy
 	// shard lock.
 	queue queueID
-	order uint64
+	// victimChecks counts inspections at this queue position without a CLOCK second chance.
+	// Guarded by the policy shard lock.
+	victimChecks uint8
+	order        uint64
 	// removed is set once the entry has left the cache. Guarded by the policy shard lock.
 	removed bool
 	// prevInGroup and nextInGroup link the entries of a group in its index shard. Guarded by
@@ -300,14 +302,15 @@ func (c *Cache[K, V]) get(key K, admit func(size int64) (release func(), err err
 
 // Admits reports whether a value of size bytes for key, which is not cached, is worth putting
 // into cache memory: while the cache, whose Used counts the bytes reserved for values about to
-// be set, has room for it within main's share, always; once it is full, only if the sketch has
-// seen key more often than main's victim, the value it would displace. The window's share does
+// be set, has room for it within main's share, always; once it is full, only if the key wins
+// admission against main's victim, the value it would displace. The window's share does
 // not count as room: main is kept to its own share, so a full cache can sit up to the window's
 // share below its capacity, and a newcomer let into that gap unjudged would take a resident's
 // place. A value it does not admit would enter the window and then lose to main's victim, an
 // allocation and an eviction for nothing; on a scan larger than the cache, that is nearly every
-// read. A tie is not admitted, so that a loop larger than the cache leaves the values it found
-// cached. Admits counts no lookup in the sketch: Get has.
+// read. Ties normally keep the resident, so a loop larger than the cache retains a stable
+// fraction of its values. A repeatedly inspected, unread victim yields on a saturated tie.
+// Admits counts no lookup in the sketch: Get has.
 func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	capacity := c.capacity()
 	if c.used.Load()+size <= c.mainLimit(capacity) {
@@ -316,7 +319,7 @@ func (c *Cache[K, V]) Admits(key K, size int64) bool {
 	c.evictor.Lock()
 	v, found := c.mainVictim(capacity)
 	c.evictor.Unlock()
-	return !found || c.sketch.estimate(c.opts.Hash(key)) > c.sketch.estimate(v.e.hash)
+	return !found || c.sketch.admits(c.opts.Hash(key), v.e.hash, v.stale)
 }
 
 // Contains reports whether key is cached.
@@ -757,14 +760,15 @@ type victim[K comparable, V Value] struct {
 	ps    *policyShard[K, V]
 	e     *entry[K, V]
 	queue queueID
+	stale bool
 	order uint64
 }
 
 // evictOne evicts one value to free need bytes. When need more bytes in the window would take it
 // over its share, or main is empty, the window's oldest value competes with main's victim: the
 // one the sketch has seen more often stays, the window's value moving to probation, and the
-// other is evicted; a tie keeps main's. Otherwise main's victim is evicted. A value that moved
-// meanwhile is looked for again.
+// other is evicted. Ties use the same rule as Admits. Otherwise main's victim is evicted.
+// A value that moved meanwhile is looked for again.
 func (c *Cache[K, V]) evictOne(capacity, need int64) (removal[K, V], bool) {
 	for {
 		wps, whead := c.oldest(inWindow)
@@ -796,7 +800,7 @@ func (c *Cache[K, V]) compete(wps *policyShard[K, V], whead uint64, v victim[K, 
 		return removal[K, V]{}, false
 	}
 	cand := wps.window.front()
-	if !found || c.sketch.estimate(cand.hash) > c.sketch.estimate(v.e.hash) {
+	if !found || c.sketch.admits(cand.hash, v.e.hash, v.stale) {
 		wps.window.pop()
 		cand.freq.Store(0)
 		wps.probation.push(cand, c.order.Add(1))
@@ -875,7 +879,13 @@ func (c *Cache[K, V]) examine(ps *policyShard[K, V], q queueID, head uint64, dem
 		queue.pop()
 		ps.probation.push(e, c.order.Add(1))
 	default:
-		return victim[K, V]{ps: ps, e: e, queue: q, order: e.order}, true
+		if e.victimChecks < staleVictimChecks {
+			e.victimChecks++
+		}
+		return victim[K, V]{
+			ps: ps, e: e, queue: q, order: e.order,
+			stale: e.victimChecks == staleVictimChecks,
+		}, true
 	}
 	return v, false
 }

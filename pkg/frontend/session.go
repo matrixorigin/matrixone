@@ -514,9 +514,15 @@ func (ses *Session) initSystemVariablesFromGlobal(ctx context.Context, sv *Syste
 		return moerr.NewInternalError(ctx, "global system variables are not initialized")
 	}
 	sessionVars := sv.Clone()
-	// A fresh session generation must initialize runtime state as well as the
-	// values visible through @@session. time_zone is the only registered
-	// variable whose setter owns additional Session state.
+	// Derive runtime state from the same snapshot that is exposed by @@session.
+	initialAutocommit := sessionVars.Get("autocommit")
+	if initialAutocommit == nil {
+		initialAutocommit = gSysVarsDefs["autocommit"].Default
+	}
+	autocommit, err := valueIsBoolTrue(initialAutocommit)
+	if err != nil {
+		return err
+	}
 	if value := sessionVars.Get("time_zone"); value != nil {
 		if _, ok := value.(string); !ok {
 			return moerr.NewInternalErrorf(ctx, "invalid time_zone value %T", value)
@@ -565,6 +571,7 @@ func (ses *Session) initSystemVariablesFromGlobal(ctx context.Context, sv *Syste
 		}
 	}
 	if txnHandler != nil {
+		txnHandler.initAutocommit(autocommit)
 		txnHandler.setSessionTxnIsolation(transactionIsolation)
 	}
 	return
@@ -3531,6 +3538,28 @@ func isAuthenticationRequestRejected(err error) bool {
 	return moerr.IsMoErrCode(err, moerr.ErrBadDB)
 }
 
+// selectLoginDatabase uses the current authentication transaction and applies
+// the same identifier folding and subscription checks as foreground USE.
+func (ses *Session) selectLoginDatabase(ctx context.Context, db string, bh BackgroundExec) error {
+	back, ok := bh.(*backExec)
+	if !ok {
+		return moerr.NewInternalError(ctx, "login database selection requires a catalog executor")
+	}
+	txn := back.getTxn()
+	if txn == nil {
+		return moerr.NewInternalError(ctx, "login database selection requires a catalog transaction")
+	}
+	ses.timestampMap[TSCheckDbNameStart] = time.Now()
+	db = normalizeSystemDatabaseName(tree.NewCStr(db, parserLowerCaseTableNames(ses)).Compare())
+	if err := validateDatabaseSelection(ctx, ses, db, txn, bh); err != nil {
+		return err
+	}
+	ses.SetDatabaseName(db)
+	ses.timestampMap[TSCheckDbNameEnd] = time.Now()
+	v2.CheckDbNameDurationHistogram.Observe(ses.timestampMap[TSCheckDbNameEnd].Sub(ses.timestampMap[TSCheckDbNameStart]).Seconds())
+	return nil
+}
+
 // AuthenticateUser Verify the user's password, and if the login information contains the database name, verify if the database exists
 func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbName string, authResponse []byte, salt []byte, checkPassword func(pwd []byte, salt []byte, auth []byte) bool) ([]byte, error) {
 	var (
@@ -3584,7 +3613,32 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		if len(ses.requestLabel) == 0 {
 			ses.requestLabel = db_holder.GetLabelSelector()
 		}
-		return GetPassWord(HashPassWordWithByte(pwdBytes))
+		psw, err = GetPassWord(HashPassWordWithByte(pwdBytes))
+		if err != nil || ses.isInternal || dbName == "" {
+			return psw, err
+		}
+		if !checkPassword(psw, salt, authResponse) {
+			return nil, markAuthenticationRejected(moerr.NewInternalError(ctx, "check password failed"))
+		}
+
+		specialCtx := defines.AttachAccount(ctx, specialAccount.GetTenantID(), specialAccount.GetUserID(), specialAccount.GetDefaultRoleID())
+		bh := ses.GetBackgroundExec(specialCtx, &BackgroundExecOption{
+			fromRealUser:               true,
+			cancelTxnCreateWithRequest: true,
+		})
+		// The read-only probe belongs to this background executor, which rolls
+		// back its transaction on close even when database selection fails.
+		defer bh.Close()
+		if err = bh.Exec(specialCtx, "begin;"); err != nil {
+			return nil, err
+		}
+		if err = ses.InitSystemVariables(specialCtx, bh); err != nil {
+			return nil, err
+		}
+		if err = ses.selectLoginDatabase(specialCtx, dbName, bh); err != nil {
+			return nil, err
+		}
+		return psw, nil
 	}
 
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
@@ -3907,16 +3961,11 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, markAuthenticationRejected(moerr.NewInternalError(tenantCtx, "check password failed"))
 	}
 
-	// If the login information contains the database name, verify if the database exists
 	if dbName != "" {
-		ses.timestampMap[TSCheckDbNameStart] = time.Now()
-		_, err = executeSQLInBackgroundSession(tenantCtx, bh, "use `"+dbName+"`")
-		if err != nil {
+		dbCtx := defines.AttachAccount(tenantCtx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+		if err = ses.selectLoginDatabase(dbCtx, dbName, bh); err != nil {
 			return nil, err
 		}
-		ses.Debug(tenantCtx, "check database name succeeded")
-		ses.timestampMap[TSCheckDbNameEnd] = time.Now()
-		v2.CheckDbNameDurationHistogram.Observe(ses.timestampMap[TSCheckDbNameEnd].Sub(ses.timestampMap[TSCheckDbNameStart]).Seconds())
 	}
 	//------------------------------------------------------------------------------------------------------------------
 	// record the id :routine pair in RoutineManager

@@ -147,7 +147,7 @@ func TestJSONLineVecBlockExactText(t *testing.T) {
 			r := &CsvReader{}
 			obj, err := r.transJson2Lines(proc.Ctx, `{"v":`+text+`}`, attrs, cols, tree.OBJECT)
 			require.NoError(t, err)
-			arr, err := r.transJsonArray2Lines(proc.Ctx, `[`+text+`]`, attrs, cols)
+			arr, err := r.transJson2Lines(proc.Ctx, `[`+text+`]`, attrs, cols, tree.ARRAY)
 			require.NoError(t, err)
 			for _, line := range [][]csvparser.Field{obj, arr} {
 				got, err := types.StringToBlockScaled(f, line[0].Val)
@@ -165,7 +165,7 @@ func TestJSONLineVecBlockExactText(t *testing.T) {
 			cols1 := []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(oid), Width: 1}}}
 			obj, err = r.transJson2Lines(proc.Ctx, `{"v":`+nz+`}`, attrs, cols1, tree.OBJECT)
 			require.NoError(t, err)
-			arr, err = r.transJsonArray2Lines(proc.Ctx, `[`+nz+`]`, attrs, cols1)
+			arr, err = r.transJson2Lines(proc.Ctx, `[`+nz+`]`, attrs, cols1, tree.ARRAY)
 			require.NoError(t, err)
 			for _, line := range [][]csvparser.Field{obj, arr} {
 				require.Equal(t, nz, line[0].Val)

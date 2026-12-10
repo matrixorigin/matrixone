@@ -32,7 +32,9 @@ select 'us' as t, id, name, region from customers_us order by id;
 select 'other' as t, id, name, region from customers_other order by id;
 
 -- INSERT ALL: a row matching several WHENs goes to all of them
-delete from customers_eu; delete from customers_us; delete from customers_other;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
 insert all
   when score >= 20 then into customers_us (id, name, region) values (id, name, region)
   when score >= 40 then into customers_eu (id, name, region) values (id, name, region)
@@ -43,7 +45,9 @@ select 'eu' as t, id from customers_eu order by id;
 select 'other' as t, id from customers_other order by id;
 
 -- INSERT FIRST: only the first matching WHEN; ELSE for rows matching none
-delete from customers_eu; delete from customers_us; delete from customers_other;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
 insert first
   when score >= 20 then into customers_us (id, name, region) values (id, name, region)
   when score >= 40 then into customers_eu (id, name, region) values (id, name, region)
@@ -54,7 +58,10 @@ select 'eu' as t, id from customers_eu order by id;
 select 'other' as t, id from customers_other order by id;
 
 -- several INTO clauses under one WHEN, expressions in VALUES, WITH clause, ORDER BY / LIMIT in source
-delete from customers_eu; delete from customers_us; delete from customers_other; delete from audit_log;
+delete from customers_eu;
+delete from customers_us;
+delete from customers_other;
+delete from audit_log;
 with src as (select id, name, region, score from customers where region is not null)
 insert first
   when score < 25 then into customers_us (id, name, region) values (id, upper(name), region)
