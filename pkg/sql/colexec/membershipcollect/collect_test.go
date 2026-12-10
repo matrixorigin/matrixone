@@ -174,3 +174,29 @@ func TestMembershipCollectKeyTypeMismatch(t *testing.T) {
 }
 
 var _ docfilter.MembershipFilter = (*docfilter.CPagedBitmapFilter)(nil)
+
+// A collector that turns sparse within a batch keeps each key of that batch once, in
+// the order added.
+func TestKeyCollectorSparseStopKeepsRowsOnce(t *testing.T) {
+	mp := mpool.MustNewZero()
+	keys := make([]int64, 1000)
+	for i := range keys {
+		keys[i] = int64(i) << 20
+	}
+	c := collect(t, mp, keys)
+	defer c.Free()
+	require.Nil(t, c.pages)
+	rows := 0
+	var got []uint64
+	for _, v := range c.keys {
+		rows += v.Length()
+		for i := 0; i < v.Length(); i++ {
+			got = append(got, uint64(vector.GetFixedAtNoTypeCheck[int64](v, i)))
+		}
+	}
+	require.Equal(t, len(keys), rows)
+	for i, k := range got {
+		require.EqualValues(t, keys[i], k)
+	}
+	requireMembers(t, c, keys)
+}

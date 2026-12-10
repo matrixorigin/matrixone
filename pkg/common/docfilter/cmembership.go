@@ -361,13 +361,17 @@ func (f *CSorted64Filter) TestVector(v *vector.Vector, cb func(bool, bool, int))
 	if f == nil || f.ptr == nil {
 		return nil
 	}
-	length := v.Length()
-	res := make([]uint8, length)
-	if length == 0 {
+	return f.testVectorInto(v, make([]uint8, v.Length()), cb)
+}
+
+func (f *CSorted64Filter) testVectorInto(v *vector.Vector, res []uint8, cb func(bool, bool, int)) []uint8 {
+	if len(res) == 0 {
 		return res
 	}
 	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
+	if data == nil {
+		clear(res)
+	} else {
 		C.mo_sorted64_test_fixed(unsafe.Pointer(f.ptr), data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
 	}
 	finalizeVecResults(v, res, cb)
@@ -447,8 +451,31 @@ func NewPagedBitmap(admission MemoryAdmission) (*PagedBitmap, error) {
 	return &PagedBitmap{ptr: ptr, admission: admission}, nil
 }
 
+type vectorIntoTester interface {
+	testVectorInto(v *vector.Vector, res []uint8, cb func(bool, bool, int)) []uint8
+}
+
+// TestVectorInto returns f.TestVector(v, nil); an exact C membership writes it into
+// buf when buf holds the rows.
+func TestVectorInto(f MembershipFilter, v *vector.Vector, buf []uint8) []uint8 {
+	t, ok := f.(vectorIntoTester)
+	if !ok || !f.Valid() {
+		return f.TestVector(v, nil)
+	}
+	n := v.Length()
+	if cap(buf) < n {
+		buf = make([]uint8, n)
+	}
+	return t.testVectorInto(v, buf[:n], nil)
+}
+
+// pagedBitmapAddStepPages is the page budget of an add's first try; each try that
+// runs out of pages doubles it.
+const pagedBitmapAddStepPages = 8
+
 // Add adds the non-NULL keys of an integer vector. It reports sparse, keeping the
-// keys added before, when the pages would exceed 8 bytes per key added.
+// keys added before, when the pages would exceed 8 bytes per key added. Each try
+// reserves, with admission, a page budget, up to the sparse limit.
 func (p *PagedBitmap) Add(v *vector.Vector) (sparse bool, err error) {
 	if !SupportsBitset(*v.GetType()) {
 		return false, moerr.NewInvalidInputNoCtx("paged bitmap: needs integer keys")
@@ -457,19 +484,37 @@ func (p *PagedBitmap) Add(v *vector.Vector) (sparse bool, err error) {
 	// The sparse limit bounds the pages by 8 bytes per key added, at least
 	// MO_PBITMAP_MIN_BYTES.
 	bound := max(8*(int64(C.mo_pbitmap_added(p.ptr))+int64(nitem)), int64(C.MO_PBITMAP_MIN_BYTES))
-	if err := p.reserve(bound - p.reserved); err != nil {
-		return false, err
+	step := int64(pagedBitmapAddStepPages) * pagedBitmapPageBytes
+	next := C.size_t(0)
+	for ; ; next = C.mo_pbitmap_next(p.ptr) {
+		budget := min(bound, p.pageBytes()+step)
+		if err := p.reserve(budget - p.reserved); err != nil {
+			p.settle()
+			return false, err
+		}
+		status := C.mo_pbitmap_add_fixed_from(p.ptr, data, length, width, nitem, nulls, nullLen,
+			next, C.uint64_t(budget/pagedBitmapPageBytes))
+		p.settle()
+		switch status {
+		case C.MO_CBITMAP_OK:
+			return false, nil
+		case C.MO_PBITMAP_SPARSE:
+			return true, nil
+		case C.MO_PBITMAP_BUDGET:
+			if budget == bound {
+				return true, nil
+			}
+			step *= 2
+		default:
+			return false, moerr.NewInternalErrorNoCtxf("paged bitmap: add failed with status %d", int(status))
+		}
 	}
-	status := C.mo_pbitmap_add_fixed(p.ptr, data, length, width, nitem, nulls, nullLen)
-	p.settle()
-	switch status {
-	case C.MO_CBITMAP_OK:
-		return false, nil
-	case C.MO_PBITMAP_SPARSE:
-		return true, nil
-	default:
-		return false, moerr.NewInternalErrorNoCtxf("paged bitmap: add failed with status %d", int(status))
-	}
+}
+
+// StopRow is the first row of the vector of the last Add that it did not add; after a
+// sparse stop the rows from it on are not in the pages.
+func (p *PagedBitmap) StopRow() int {
+	return int(C.mo_pbitmap_next(p.ptr))
 }
 
 func (p *PagedBitmap) reserve(bytes int64) error {
@@ -700,13 +745,17 @@ func (f *CPagedBitmapFilter) TestVector(v *vector.Vector, cb func(bool, bool, in
 	if f == nil || f.ptr == nil {
 		return nil
 	}
-	length := v.Length()
-	res := make([]uint8, length)
-	if length == 0 {
+	return f.testVectorInto(v, make([]uint8, v.Length()), cb)
+}
+
+func (f *CPagedBitmapFilter) testVectorInto(v *vector.Vector, res []uint8, cb func(bool, bool, int)) []uint8 {
+	if len(res) == 0 {
 		return res
 	}
 	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
+	if data == nil {
+		clear(res)
+	} else {
 		C.mo_pbitmap_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
 	}
 	finalizeVecResults(v, res, cb)

@@ -16,6 +16,7 @@ package docfilter
 
 import (
 	"context"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -411,4 +412,171 @@ func TestPagedBitmapReservesBeforeAllocating(t *testing.T) {
 		released += b
 	}
 	require.Equal(t, acquired, released)
+}
+
+type peakMemoryAdmission struct{ curr, peak int64 }
+
+func (a *peakMemoryAdmission) Acquire(bytes int64) (int64, bool) {
+	a.curr += bytes
+	a.peak = max(a.peak, a.curr)
+	return a.curr, true
+}
+
+func (a *peakMemoryAdmission) Release(bytes int64) int64 {
+	a.curr -= bytes
+	return a.curr
+}
+
+// An add reserves a page budget beyond the pages it holds, not 8 bytes per key added,
+// and adds every key of a batch that needs more pages than one budget.
+func TestPagedBitmapAddReservesPageBudget(t *testing.T) {
+	mp := mpool.MustNewZero()
+	budget := int64(pagedBitmapAddStepPages) * pagedBitmapPageBytes
+
+	dense := &peakMemoryAdmission{}
+	p, err := NewPagedBitmap(dense)
+	require.NoError(t, err)
+	const batches, rows = 256, 8192
+	for b := 0; b < batches; b++ {
+		values := make([]int64, rows)
+		for i := range values {
+			values[i] = int64(b*rows + i)
+		}
+		v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+		sparse, err := p.Add(v)
+		v.Free(mp)
+		require.NoError(t, err)
+		require.False(t, sparse)
+	}
+	require.EqualValues(t, batches*rows, p.Count())
+	require.LessOrEqual(t, dense.peak, p.pageBytes()+budget)
+	p.Free()
+	require.Zero(t, dense.curr)
+
+	// 100 pages in one batch take several budgets; NULL rows on either side of a
+	// budget stop are not added.
+	spread := &peakMemoryAdmission{}
+	q, err := NewPagedBitmap(spread)
+	require.NoError(t, err)
+	values := make([]int64, 300)
+	nulls := map[int]bool{0: true, 17: true, 150: true, 299: true}
+	for i := range values {
+		values[i] = int64(i%100)<<16 + int64(i)
+		if nulls[i] {
+			values[i] = 1<<40 + int64(i)
+		}
+	}
+	v := buildIntVec(t, mp, types.T_int64.ToType(), values, nulls)
+	defer v.Free(mp)
+	sparse, err := q.Add(v)
+	require.NoError(t, err)
+	require.False(t, sparse)
+	require.Equal(t, 100*pagedBitmapPageBytes, q.pageBytes())
+	require.EqualValues(t, len(values)-len(nulls), q.Count())
+	require.Equal(t, q.pageBytes(), q.reserved)
+	f := q.membership()
+	defer f.Free()
+	for i, k := range values {
+		require.Equal(t, !nulls[i], f.Test(types.EncodeFixed(k)), i)
+	}
+}
+
+// sorted64 payloads are the ascending distinct keys, built from one vector or from
+// chunks.
+func TestSorted64SortsDistinctKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewPCG(7, 11))
+	for _, tc := range []struct {
+		name string
+		n    int
+		key  func() int64
+	}{
+		{"random", 100000, func() int64 { return int64(rng.Uint64()) }},
+		{"duplicates", 50000, func() int64 { return int64(rng.IntN(3000)) << 44 }},
+		{"few", 63, func() int64 { return int64(rng.Uint64()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([]int64, tc.n)
+			want := map[uint64]bool{}
+			for i := range values {
+				values[i] = tc.key()
+				want[uint64(values[i])] = true
+			}
+			expect := slices.Sorted(maps.Keys(want))
+			half := len(values) / 2
+			first := buildIntVec(t, mp, types.T_int64.ToType(), values[:half], nil)
+			defer first.Free(mp)
+			second := buildIntVec(t, mp, types.T_int64.ToType(), values[half:], nil)
+			defer second.Free(mp)
+			whole := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+			defer whole.Free(mp)
+			one, err := NewForC(whole, nil)
+			require.NoError(t, err)
+			defer one.Free()
+			chunks, err := newForCChunks(func(fn func(*vector.Vector) error) error {
+				if err := fn(first); err != nil {
+					return err
+				}
+				return fn(second)
+			}, uint64(len(values)), 0, nil)
+			require.NoError(t, err)
+			defer chunks.Free()
+			for _, f := range []MembershipFilter{one, chunks} {
+				require.IsType(t, &CSorted64Filter{}, f)
+				data, err := f.(*CSorted64Filter).taggedBytes()
+				require.NoError(t, err)
+				got := make([]uint64, (len(data)-9)/8)
+				for i := range got {
+					got[i] = types.DecodeFixed[uint64](data[9+8*i : 17+8*i])
+				}
+				require.Equal(t, expect, got)
+			}
+		})
+	}
+}
+
+// TestVectorInto writes an exact C membership's result into the buffer, with every
+// stale byte overwritten, and returns what TestVector returns.
+func TestTestVectorIntoReusesBuffer(t *testing.T) {
+	mp := mpool.MustNewZero()
+	keys := make([]int64, 2000)
+	for i := range keys {
+		keys[i] = int64(i) * 3
+	}
+	kv := buildIntVec(t, mp, types.T_int64.ToType(), keys, nil)
+	defer kv.Free(mp)
+	cbm, err := NewForC(kv, nil)
+	require.NoError(t, err)
+	defer cbm.Free()
+	sparse := buildIntVec(t, mp, types.T_int64.ToType(), []int64{1, 1 << 40, 1 << 50, 3}, nil)
+	defer sparse.Free(mp)
+	sorted, err := NewForC(sparse, nil)
+	require.NoError(t, err)
+	defer sorted.Free()
+	roaring, err := NewCRoaringFilter(must(BuildCRoaringBytes(kv)))
+	require.NoError(t, err)
+	defer roaring.Free()
+	p, err := NewPagedBitmap(nil)
+	require.NoError(t, err)
+	_, err = p.Add(kv)
+	require.NoError(t, err)
+	paged := p.membership()
+	p.Free()
+	defer paged.Free()
+
+	probe := make([]int64, 100)
+	for i := range probe {
+		probe[i] = int64(i)
+	}
+	probe[1] = 1 << 40
+	pv := buildIntVec(t, mp, types.T_int64.ToType(), probe, map[int]bool{3: true, 99: true})
+	defer pv.Free(mp)
+	for _, f := range []MembershipFilter{cbm, sorted, roaring, paged} {
+		buf := slices.Repeat([]uint8{1}, 128)
+		got := TestVectorInto(f, pv, buf)
+		require.Equal(t, f.TestVector(pv, nil), got)
+		require.Same(t, &buf[0], &got[0])
+		require.Len(t, got, len(probe))
+		require.Len(t, TestVectorInto(f, pv, nil), len(probe))
+	}
 }

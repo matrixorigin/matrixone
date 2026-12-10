@@ -124,6 +124,15 @@ int mo_pbitmap_create(void **out);
 void mo_pbitmap_free(void *pb);
 int mo_pbitmap_add_fixed(void *pb, const void *key, size_t len, size_t elemsz,
                          size_t nitem, const void *nullmap, size_t nullmaplen);
+// mo_pbitmap_add_fixed_from adds rows start..nitem-1 like mo_pbitmap_add_fixed, with at
+// most max_pages pages (0: no limit). It returns MO_PBITMAP_BUDGET, keeping the keys
+// added before it, when a new page would exceed max_pages; mo_pbitmap_next is then the
+// first row not added (nitem when every row was added).
+#define MO_PBITMAP_BUDGET 5
+int mo_pbitmap_add_fixed_from(void *pb, const void *key, size_t len, size_t elemsz,
+                              size_t nitem, const void *nullmap, size_t nullmaplen,
+                              size_t start, uint64_t max_pages);
+size_t mo_pbitmap_next(const void *pb);
 // Number of pages, and the smallest and largest key added (false when none).
 uint64_t mo_pbitmap_pages(const void *pb);
 // Number of non-NULL keys added, duplicates included.

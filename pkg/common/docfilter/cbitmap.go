@@ -366,13 +366,17 @@ func (f *CbitmapFilter) TestVector(v *vector.Vector, cb func(bool, bool, int)) [
 	if f == nil || f.ptr == nil {
 		return nil
 	}
-	length := v.Length()
-	res := make([]uint8, length)
-	if length == 0 {
+	return f.testVectorInto(v, make([]uint8, v.Length()), cb)
+}
+
+func (f *CbitmapFilter) testVectorInto(v *vector.Vector, res []uint8, cb func(bool, bool, int)) []uint8 {
+	if len(res) == 0 {
 		return res
 	}
 	data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-	if data != nil {
+	if data == nil {
+		clear(res)
+	} else {
 		C.mo_cbitmap_test_fixed(f.ptr, data, dataLen, elemsz, nitem, nullPtr, nullLen, unsafe.Pointer(&res[0]))
 	}
 	finalizeVecResults(v, res, cb)

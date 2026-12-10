@@ -1900,7 +1900,7 @@ func (ctr *container) finalize(hashJoin *HashJoin, proc *process.Process, result
 // its first chunk.
 func (ctr *container) findMembers(membership docfilter.MembershipFilter, n int) ([]uint64, []int64) {
 	if ctr.lastIdx == 0 {
-		ctr.memberHits = membership.TestVector(ctr.eqCondVecs[0], nil)
+		ctr.memberHits = docfilter.TestVectorInto(membership, ctr.eqCondVecs[0], ctr.memberHits)
 	}
 	if cap(ctr.memberVs) < n {
 		ctr.memberVs, ctr.memberZvs = make([]uint64, n), make([]int64, n)

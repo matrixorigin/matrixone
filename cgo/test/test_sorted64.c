@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include "../sorted64.h"
 
 #define CHECK(cond, msg) if (!(cond)) { printf("Error: %s\n", msg); exit(1); }
@@ -54,7 +55,60 @@ void test_build_skips_truncated_item() {
     mo_sorted64_free(p);
 }
 
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+// check_sorted builds from n keys and compares the payload with qsort plus dedup.
+static void check_sorted(uint64_t *k, size_t n, const char *msg) {
+    uint64_t *p = mo_sorted64_build_fixed(k, n * 8, 8, n, NULL, 0);
+    uint64_t *c = mo_sorted64_create(n);
+    CHECK(p != NULL && c != NULL, msg);
+    CHECK(mo_sorted64_add_fixed(c, n, k, n * 8, 8, n, NULL, 0), msg);
+    mo_sorted64_finalize(c);
+    uint64_t *want = malloc((n + 1) * 8);
+    memcpy(want, k, n * 8);
+    qsort(want, n, 8, cmp_u64);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (u == 0 || want[u - 1] != want[i]) want[u++] = want[i];
+    }
+    CHECK(p[0] == u && c[0] == u, msg);
+    CHECK(memcmp(p + 1, want, u * 8) == 0 && memcmp(c + 1, want, u * 8) == 0, msg);
+    free(want);
+    mo_sorted64_free(p);
+    mo_sorted64_free(c);
+}
+
+// The radix sort orders keys that differ in any byte, share bytes, repeat, or are few.
+void test_build_sorts_any_keys() {
+    printf("Testing build sort over key shapes...\n");
+    size_t n = 200000;
+    uint64_t *k = malloc(n * 8);
+    uint64_t x = 88172645463325252ULL;
+    for (size_t i = 0; i < n; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        k[i] = x;
+    }
+    check_sorted(k, n, "random");
+    for (size_t i = 0; i < n; i++) k[i] = (k[i] % 3000) << 44;
+    check_sorted(k, n, "repeated high bytes");
+    for (size_t i = 0; i < n; i++) k[i] = (1ULL << 50) | (k[i] >> 44 & 255);
+    check_sorted(k, n, "low byte only");
+    for (size_t i = 0; i < n; i++) k[i] = 42;
+    check_sorted(k, n, "one key");
+    for (size_t i = 0; i < n; i++) k[i] = n - i;
+    check_sorted(k, n, "descending");
+    for (size_t m = 0; m < 130; m++) {
+        for (size_t i = 0; i < m; i++) k[i] = (m * 7919 + i * 104729) % 97;
+        check_sorted(k, m, "small");
+    }
+    free(k);
+}
+
 int main() {
+    test_build_sorts_any_keys();
     test_build_sorts_and_dedups();
     test_build_rejects_elemsz();
     test_build_skips_truncated_item();

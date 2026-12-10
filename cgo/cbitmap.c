@@ -366,6 +366,8 @@ typedef struct {
   uint64_t added;       // non-NULL keys added
   uint64_t lo, hi;      // smallest and largest key added
   mo_pb_page_t *last;   // page of the previous key
+  uint64_t max_pages;   // page budget of the current add, 0 for none
+  size_t next;          // first row the last add did not add
 } mo_pbitmap_t;
 
 static inline size_t mo_pb_hash(uint64_t idx, size_t cap) {
@@ -437,6 +439,10 @@ static uint64_t *mo_pb_page(mo_pbitmap_t *b, uint64_t idx, int *status) {
     *status = MO_PBITMAP_SPARSE;
     return NULL;
   }
+  if (b->max_pages && b->npages + 1 > b->max_pages) {
+    *status = MO_PBITMAP_BUDGET;
+    return NULL;
+  }
   return mo_pb_new_page(b, idx, status);
 }
 
@@ -459,15 +465,17 @@ void mo_pbitmap_free(void *pb) {
 
 // MO_PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T to b. Bits of the
 // same word are or-ed in a register and stored once per run of keys in that word; the
-// page is looked up only when it changes. Keys added before a sparse stop stay added.
+// page is looked up only when it changes. Keys added before a sparse or budget stop stay
+// added, and *next is the row of the stop.
 #define MO_PB_DEFINE_ADD(T, NAME)                                               \
   static int NAME(mo_pbitmap_t *b, const unsigned char *data, size_t nitem,     \
-                  uint64_t *nulls) {                                            \
+                  uint64_t *nulls, size_t start) {                              \
     uint64_t *words = NULL, page = UINT64_MAX, acc = 0;                         \
     uint64_t lo = b->lo, hi = b->hi, added = 0;                                 \
     size_t word = 0;                                                            \
     int status = MO_CBITMAP_OK;                                                 \
-    for (size_t i = 0; i < nitem; i++) {                                        \
+    size_t i = start;                                                           \
+    for (; i < nitem; i++) {                                                    \
       if (nulls && bitmap_test(nulls, i)) continue;                             \
       T x;                                                                      \
       memcpy(&x, data + i * sizeof(T), sizeof(T));                              \
@@ -495,6 +503,7 @@ void mo_pbitmap_free(void *pb) {
     b->added += added;                                                          \
     b->lo = lo;                                                                 \
     b->hi = hi;                                                                 \
+    b->next = i;                                                                \
     return status;                                                              \
   }
 
@@ -503,22 +512,40 @@ MO_PB_DEFINE_ADD(uint16_t, mo_pb_add_u16)
 MO_PB_DEFINE_ADD(uint32_t, mo_pb_add_u32)
 MO_PB_DEFINE_ADD(uint64_t, mo_pb_add_u64)
 
-int mo_pbitmap_add_fixed(void *pb, const void *key, size_t len, size_t elemsz,
-                         size_t nitem, const void *nullmap, size_t nullmaplen) {
+int mo_pbitmap_add_fixed_from(void *pb, const void *key, size_t len, size_t elemsz,
+                              size_t nitem, const void *nullmap, size_t nullmaplen,
+                              size_t start, uint64_t max_pages) {
   if (!pb || (elemsz != 1 && elemsz != 2 && elemsz != 4 && elemsz != 8) ||
-      nitem > len / elemsz || (nitem && !key) ||
+      nitem > len / elemsz || (nitem && !key) || start > nitem ||
       (nullmap && nitem && (nitem - 1) / 8 >= nullmaplen)) return MO_CBITMAP_INVALID_INPUT;
+  mo_pbitmap_t *b = pb;
   uint64_t *nulls = (uint64_t *)nullmap;
+  int status;
+  b->max_pages = max_pages;
   switch (elemsz) {
   case 1:
-    return mo_pb_add_u8(pb, key, nitem, nulls);
+    status = mo_pb_add_u8(b, key, nitem, nulls, start);
+    break;
   case 2:
-    return mo_pb_add_u16(pb, key, nitem, nulls);
+    status = mo_pb_add_u16(b, key, nitem, nulls, start);
+    break;
   case 4:
-    return mo_pb_add_u32(pb, key, nitem, nulls);
+    status = mo_pb_add_u32(b, key, nitem, nulls, start);
+    break;
   default:
-    return mo_pb_add_u64(pb, key, nitem, nulls);
+    status = mo_pb_add_u64(b, key, nitem, nulls, start);
   }
+  b->max_pages = 0;
+  return status;
+}
+
+int mo_pbitmap_add_fixed(void *pb, const void *key, size_t len, size_t elemsz,
+                         size_t nitem, const void *nullmap, size_t nullmaplen) {
+  return mo_pbitmap_add_fixed_from(pb, key, len, elemsz, nitem, nullmap, nullmaplen, 0, 0);
+}
+
+size_t mo_pbitmap_next(const void *pb) {
+  return pb ? ((const mo_pbitmap_t *)pb)->next : 0;
 }
 
 uint64_t mo_pbitmap_pages(const void *pb) {

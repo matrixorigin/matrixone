@@ -16,6 +16,7 @@
 #include "bitmap.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static inline uint64_t mo_sorted64_decode_le(const uint8_t *p, size_t len) {
   uint64_t value = 0;
@@ -65,9 +66,59 @@ void mo_sorted64_test_fixed(const void *filter, const void *key, size_t len,
   }
 }
 
-static int mo_sorted64_cmp(const void *a, const void *b) {
-  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return (x > y) - (x < y);
+// mo_sorted64_radix sorts a[0..n) in place: a most-significant-byte radix sort from the
+// byte at shift down, insertion sort below 64 values.
+static void mo_sorted64_radix(uint64_t *a, size_t n, int shift) {
+  if (n < 64) {
+    for (size_t i = 1; i < n; i++) {
+      uint64_t v = a[i];
+      size_t j = i;
+      for (; j > 0 && a[j - 1] > v; j--) a[j] = a[j - 1];
+      a[j] = v;
+    }
+    return;
+  }
+  size_t count[256];
+  for (;;) {
+    memset(count, 0, sizeof(count));
+    for (size_t i = 0; i < n; i++) count[(a[i] >> shift) & 255]++;
+    if (count[(a[0] >> shift) & 255] != n) break;
+    if (shift == 0) return;
+    shift -= 8;
+  }
+  size_t next[256], end[256], at = 0;
+  for (int d = 0; d < 256; d++) {
+    next[d] = at;
+    at += count[d];
+    end[d] = at;
+  }
+  for (int d = 0; d < 256; d++) {
+    while (next[d] < end[d]) {
+      uint64_t v = a[next[d]];
+      int vd = (int)((v >> shift) & 255);
+      while (vd != d) {
+        uint64_t t = a[next[vd]];
+        a[next[vd]++] = v;
+        v = t;
+        vd = (int)((v >> shift) & 255);
+      }
+      a[next[d]++] = v;
+    }
+  }
+  if (shift == 0) return;
+  for (int d = 0; d < 256; d++) {
+    if (count[d] > 1) mo_sorted64_radix(a + end[d] - count[d], count[d], shift - 8);
+  }
+}
+
+// mo_sorted64_sort sorts a[0..n) in place; keys already in order are left as they are.
+static void mo_sorted64_sort(uint64_t *a, size_t n) {
+  for (size_t i = 1; i < n; i++) {
+    if (a[i - 1] > a[i]) {
+      mo_sorted64_radix(a, n, 56);
+      return;
+    }
+  }
 }
 
 uint64_t *mo_sorted64_create(size_t capacity) {
@@ -98,7 +149,7 @@ void mo_sorted64_finalize(uint64_t *payload) {
   if (!payload) return;
   uint64_t *values = payload + 1;
   size_t count = payload[0], unique = 0;
-  qsort(values, count, sizeof(uint64_t), mo_sorted64_cmp);
+  mo_sorted64_sort(values, count);
   for (size_t i = 0; i < count; i++) {
     if (unique == 0 || values[unique - 1] != values[i]) values[unique++] = values[i];
   }
@@ -120,7 +171,7 @@ uint64_t *mo_sorted64_build_fixed(const void *key, size_t len, size_t elemsz,
     if (offset + elemsz > len || (nullmap && bitmap_test((uint64_t *)nullmap, i))) continue;
     values[n++] = mo_sorted64_decode_le(data + offset, elemsz);
   }
-  qsort(values, n, sizeof(uint64_t), mo_sorted64_cmp);
+  mo_sorted64_sort(values, n);
   size_t unique = 0;
   for (size_t i = 0; i < n; i++) {
     if (unique == 0 || values[unique - 1] != values[i]) values[unique++] = values[i];

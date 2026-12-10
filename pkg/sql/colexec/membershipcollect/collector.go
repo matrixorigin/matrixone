@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -31,6 +32,9 @@ type KeyCollector struct {
 	mp    *mpool.MPool
 	pages *docfilter.PagedBitmap
 	keys  []*vector.Vector
+	// union appends a vector of type unionOid to the last key vector.
+	unionOid types.T
+	union    func(v, w *vector.Vector) error
 }
 
 // NewKeyCollector returns an empty collector whose pages are reserved with admission
@@ -45,16 +49,18 @@ func NewKeyCollector(mp *mpool.MPool, admission docfilter.MemoryAdmission) (*Key
 
 // Add adds the non-NULL keys of an integer vector.
 func (c *KeyCollector) Add(src *vector.Vector) error {
+	from := 0
 	if c.pages != nil {
 		sparse, err := c.pages.Add(src)
 		if err != nil || !sparse {
 			return err
 		}
+		from = c.pages.StopRow()
 		if err := c.pagesToKeys(); err != nil {
 			return err
 		}
 	}
-	return c.appendKeys(src)
+	return c.appendKeys(src, from)
 }
 
 // pagesToKeys moves the keys of the pages into key vectors.
@@ -66,16 +72,25 @@ func (c *KeyCollector) pagesToKeys() error {
 		return err
 	}
 	defer free()
-	return c.appendKeys(keys)
+	return c.appendKeys(keys, 0)
 }
 
-func (c *KeyCollector) appendKeys(src *vector.Vector) error {
+// appendKeys appends the rows of src from row from on.
+func (c *KeyCollector) appendKeys(src *vector.Vector, from int) error {
+	rows := src.Length() - from
 	n := len(c.keys)
-	if n == 0 || c.keys[n-1].Length()+src.Length() > keyChunkRows ||
+	if n == 0 || c.keys[n-1].Length()+rows > keyChunkRows ||
 		c.keys[n-1].GetType().Oid != src.GetType().Oid {
 		c.keys = append(c.keys, vector.NewVec(*src.GetType(), c.mp))
 	}
-	return vector.GetUnionAllFunction(*src.GetType(), c.mp)(c.keys[len(c.keys)-1], src)
+	last := c.keys[len(c.keys)-1]
+	if from > 0 {
+		return last.UnionBatch(src, int64(from), rows, nil, c.mp)
+	}
+	if c.union == nil || c.unionOid != src.GetType().Oid {
+		c.union, c.unionOid = vector.GetUnionAllFunction(*src.GetType(), c.mp), src.GetType().Oid
+	}
+	return c.union(last, src)
 }
 
 // Merge adds the keys of others to c and frees them: their pages are ORed into c's
@@ -109,7 +124,7 @@ func (c *KeyCollector) Merge(others []*KeyCollector) error {
 	}
 	for _, o := range others {
 		for _, v := range o.keys {
-			if err := c.appendKeys(v); err != nil {
+			if err := c.appendKeys(v, 0); err != nil {
 				return err
 			}
 		}
