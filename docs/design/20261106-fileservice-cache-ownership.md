@@ -181,9 +181,11 @@ choice of which table switches is unchanged.
 
 ## Compatibility, rollout and operations
 
-- Full-object disk-cache files retain their layout and are indexed as least recently
-  used on startup. Range files use a new layout: old range-cache files are removed at
-  startup and the ranges are fetched again on demand.
+- On this hotfix, FileService opens a private, versioned subdirectory of
+  `disk-path`. On first upgrade, both full-object and range caches start cold;
+  legacy files are not used or removed by the hotfix. Allow space for those
+  files and one discarded generation during warm-up, or provision a fresh
+  disposable cache directory for each upgraded service.
 - New configuration: `disk-download-max-extra-wait` in `[fileservice.cache]`, default
   200 ms, the budget the previous fixed wait for a downloading object used. Larger
   values make fewer object-storage requests and slower reads; 0 the fastest reads.
@@ -192,13 +194,17 @@ choice of which table switches is unchanged.
   a timed-out or declined wait; `mo_fs_disk_cache_download_declined_bytes_total` counts
   the bytes those range reads fetch again.
 - Upgrade is by full shutdown; no mixed-version behavior is involved.
-- On this hotfix, a failed cache invalidation fences the affected disk-cache
-  paths in the running process. If too many distinct failures remain unresolved,
-  that instance bypasses the entire disk cache. Do not restart or downgrade
-  onto a cache directory with unresolved invalidations: stop the service and
-  point it at a fresh **disposable cache** directory. Do not remove the
-  authoritative object store or a live cache. Retrying cache invalidation is
-  not an instruction to delete an authoritative object that has been recreated.
+- On this hotfix, a failed invalidation fences the affected cache paths in
+  process. Restart reuses warm files only after a drained close without source
+  invalidations, and durably consumes that proof before enabling cache reads.
+  Otherwise it isolates the old files before serving reads. Cleanup runs in the
+  background; there is only one discard slot, and a non-isolatable unverified
+  generation causes that start to bypass disk cache. This also conservatively
+  drops warm files after successful invalidating mutations. Each FileService
+  needs an exclusive cache directory on a mount that supports file locks,
+  atomic directory rename and directory sync. Use a fresh **disposable cache**
+  directory on downgrade to an older binary without these guards. Do not
+  remove the authoritative object store or a live cache.
 - For authoritative LocalFS/LocalETLFS data, create-only writes require native
   atomic rename without replacement. Before upgrade, test create, duplicate
   rejection and read-back on a disposable path on the actual mount. Mounts

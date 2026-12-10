@@ -33,6 +33,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -48,6 +49,8 @@ type DiskCache struct {
 	cancelDownloads      context.CancelFunc
 
 	path               string
+	generation         *diskCacheGeneration
+	closed             atomic.Bool
 	cacheDataAllocator CacheDataAllocator
 	perfCounterSets    []*perfcounter.CounterSet
 
@@ -57,6 +60,8 @@ type DiskCache struct {
 		readGenerations    map[string]diskCachePathReadGeneration
 		nextReadGeneration uint64
 		retired            map[string]*byte // failed unlinks and failed range-directory listings
+		sourceMutated      bool
+		sourceMutations    int
 	}
 	retiredPaths atomic.Int32 // count, or -1 to bypass this cache generation on overflow
 
@@ -110,6 +115,8 @@ type openedDiskCacheFile struct {
 	generation uint64
 }
 
+// NewDiskCache opens a caller-owned scratch directory. FileServices use
+// newFileServiceDiskCache to enforce safe reuse across service restarts.
 func NewDiskCache(
 	ctx context.Context,
 	path string,
@@ -120,7 +127,7 @@ func NewDiskCache(
 	name string,
 ) (ret *DiskCache, err error) {
 	return newDiskCacheWithDownloadWait(ctx, path, capacity, perfCounterSets, asyncLoad,
-		cacheDataAllocator, name, DefaultDiskDownloadMaxExtraWait)
+		cacheDataAllocator, name, DefaultDiskDownloadMaxExtraWait, nil)
 }
 
 func newDiskCacheWithDownloadWait(
@@ -132,6 +139,7 @@ func newDiskCacheWithDownloadWait(
 	cacheDataAllocator CacheDataAllocator,
 	name string,
 	maxExtraWait time.Duration,
+	generation *diskCacheGeneration,
 ) (ret *DiskCache, err error) {
 	err = os.MkdirAll(path, 0755)
 	if err != nil {
@@ -162,6 +170,7 @@ func newDiskCacheWithDownloadWait(
 			rangeCost: rangeReadCostModel{latency: 0.02, bytesPerS: 100 << 20},
 		},
 		path:               path,
+		generation:         generation,
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
@@ -224,6 +233,9 @@ func newDiskCacheWithDownloadWait(
 			close(ret.load.done)
 		}()
 		ret.loadCache(loadCtx)
+		if generation != nil {
+			generation.removeDiscarded()
+		}
 	}
 
 	if asyncLoad {
@@ -370,7 +382,7 @@ func (d *DiskCache) read(
 	if vector.Policy.Any(SkipDiskCacheReads) {
 		return false, nil
 	}
-	if d.retiredPaths.Load() < 0 {
+	if d.closed.Load() || d.retiredPaths.Load() < 0 {
 		return false, ctx.Err()
 	}
 
@@ -440,6 +452,13 @@ func (d *DiskCache) read(
 		diskFile, err := os.Open(diskPath)
 		LogEvent(ctx, str_disk_cache_file_open_end)
 		if err != nil {
+			return openedDiskCacheFile{}, false, nil
+		}
+		// Close can seal and release this generation between acquiring the
+		// reader token and opening the pathname. Never use the fd from a
+		// path that may now belong to a new generation.
+		if d.closed.Load() {
+			_ = diskFile.Close()
 			return openedDiskCacheFile{}, false, nil
 		}
 		opened = openedDiskCacheFile{
@@ -648,7 +667,7 @@ func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, ve
 		return err
 	}
 
-	if vector.Policy.Any(SkipDiskCacheWrites) || !version.Current() || d.retiredPaths.Load() < 0 {
+	if vector.Policy.Any(SkipDiskCacheWrites) || !version.Current() || d.closed.Load() || d.retiredPaths.Load() < 0 {
 		return nil
 	}
 
@@ -1065,7 +1084,6 @@ const maxRetiredDiskCachePaths = 1024
 // A failed unlink leaves readable bytes under their old name, even if they are
 // not indexed. Keep only unresolved failures, never a history of deleted keys.
 // Once the bound is exceeded, bypass this optional cache for its lifetime.
-// Before restarting after unresolved failures, discard the affected cache root.
 func (d *DiskCache) retirePath(path string, cause error) error {
 	d.updatingPaths.L.Lock()
 	justDisabled := d.retiredPaths.Load() >= 0
@@ -1080,7 +1098,7 @@ func (d *DiskCache) retirePath(path string, cause error) error {
 			d.retiredPaths.Store(int32(len(q)))
 			d.updatingPaths.Broadcast()
 			d.updatingPaths.L.Unlock()
-			return fmt.Errorf("disk cache path %q retired; retry invalidation or use an empty cache directory on restart: %w", path, cause)
+			return errors.Join(moerr.NewInternalErrorNoCtxf("disk cache path %q retired", path), cause)
 		}
 		d.retiredPaths.Store(-1)
 		d.updatingPaths.retired = nil
@@ -1088,15 +1106,15 @@ func (d *DiskCache) retirePath(path string, cause error) error {
 	}
 	d.updatingPaths.L.Unlock()
 	if justDisabled {
-		logutil.Error("disk cache disabled after too many failed invalidations; restart with an empty cache directory",
+		logutil.Error("disk cache disabled after too many failed invalidations",
 			zap.String("cache-path", d.path), zap.Error(cause))
 	}
-	return fmt.Errorf("disk cache %q disabled after too many failed invalidations; use an empty cache directory on restart: %w", d.path, cause)
+	return errors.Join(moerr.NewInternalErrorNoCtxf("disk cache %q disabled after too many failed invalidations", d.path), cause)
 }
 
 func (d *DiskCache) pathRetiredLocked(path string) bool {
 	q := d.updatingPaths.retired
-	return d.retiredPaths.Load() < 0 || len(q) != 0 && (q[path] != nil || q[filepath.Dir(path)] != nil)
+	return d.closed.Load() || d.retiredPaths.Load() < 0 || len(q) != 0 && (q[path] != nil || q[filepath.Dir(path)] != nil)
 }
 
 func (d *DiskCache) clearRetiredPathLocked(path string) {
@@ -1107,6 +1125,9 @@ func (d *DiskCache) clearRetiredPathLocked(path string) {
 }
 
 func (d *DiskCache) pathRetired(path string) bool {
+	if d.closed.Load() {
+		return true
+	}
 	switch d.retiredPaths.Load() {
 	case 0:
 		return false
@@ -1323,6 +1344,10 @@ func (d *DiskCache) tryStartUpdateWithCleanup(
 // so eviction cannot be lost between observing and releasing a generation.
 func (d *DiskCache) startEviction(path string) (done func() error, ok bool) {
 	d.updatingPaths.L.Lock()
+	if d.closed.Load() {
+		d.updatingPaths.L.Unlock()
+		return nil, false
+	}
 	d.invalidatePathReadsLocked(path)
 	if update := d.updatingPaths.m[path]; update != nil {
 		update.evictionPending = true
@@ -1465,6 +1490,11 @@ func (d *DiskCache) DeletePaths(
 	if err != nil {
 		return err
 	}
+	finish, err := d.beginSourceMutation()
+	if err != nil {
+		return err
+	}
+	defer finish()
 	return d.deletePathsAfterStorage(ctx, canonical)
 }
 
@@ -1556,6 +1586,24 @@ func fileSize(info fs.FileInfo) int64 {
 }
 
 func (d *DiskCache) Close(ctx context.Context) {
+	if g := d.generation; g != nil {
+		g.closeOnce.Do(func() {
+			d.updatingPaths.L.Lock()
+			d.closed.Store(true)
+			d.updatingPaths.Broadcast()
+			d.updatingPaths.L.Unlock()
+			go d.finishGeneration()
+		})
+		select {
+		case <-g.done:
+		case <-ctx.Done():
+		}
+		return
+	}
+	d.drain(ctx)
+}
+
+func (d *DiskCache) drain(ctx context.Context) {
 	d.cancelDownloads()
 	// A canceled ctx means terminal draining is incomplete. Callers must not
 	// reuse the cache directory for a new DiskCache generation until a later

@@ -4096,7 +4096,7 @@ func TestS3FSPrefetchBoundsStagedFullFiles(t *testing.T) {
 		require.NoError(t, fs.PrefetchFile(ctx, key))
 	}
 
-	files, err := os.ReadDir(dir)
+	files, err := os.ReadDir(fs.diskCache.path)
 	require.NoError(t, err)
 	var staged int64
 	for _, f := range files {

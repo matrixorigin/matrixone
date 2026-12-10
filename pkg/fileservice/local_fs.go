@@ -291,26 +291,20 @@ func (l *LocalFS) initCaches(ctx context.Context, config CacheConfig) error {
 		*config.DiskCapacity > DisableCacheCapacity &&
 		config.DiskPath != nil {
 		var err error
-		l.diskCache, err = NewDiskCache(
-			ctx,
-			*config.DiskPath,
-			fscache.ConstCapacity(int64(*config.DiskCapacity)),
-			l.perfCounterSets,
-			true,
-			nil,
-			l.name,
-		)
+		l.diskCache, err = newFileServiceDiskCache(ctx, config, l.perfCounterSets, l.name)
 		if err != nil {
 			return err
 		}
-		if l.memCache != nil {
+		if l.diskCache != nil && l.memCache != nil {
 			l.diskCache.cacheDataAllocator = l.memCache
 			l.diskCache.reads = &l.memCache.reads
 		}
-		logutil.Info("fileservice: disk cache initialized",
-			zap.Any("fs-name", l.name),
-			zap.Any("config", config),
-		)
+		if l.diskCache != nil {
+			logutil.Info("fileservice: disk cache initialized",
+				zap.Any("fs-name", l.name),
+				zap.Any("config", config),
+			)
+		}
 	}
 
 	return nil
@@ -413,6 +407,13 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
+	if replace {
+		finish, err := l.diskCache.beginSourceMutation()
+		if err != nil {
+			return 0, err
+		}
+		defer finish()
+	}
 	published, err = publishLocalFile(f.Name(), nativePath, path.File, replace)
 	if !published {
 		return 0, err
@@ -909,8 +910,12 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
+	finish, err := l.diskCache.beginSourceMutation()
+	if err != nil {
+		return err
+	}
+	defer finish()
 	var attempted int
-	var err error
 	for _, filePath := range filePaths {
 		var path Path
 		path, err = ParsePathAtService(filePath, l.name)
@@ -1061,6 +1066,11 @@ func (l *LocalFSMutator) mutate(ctx context.Context, baseOffset int64, entries .
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	finish, err := l.fs.diskCache.beginSourceMutation()
+	if err != nil {
+		return err
+	}
+	defer finish()
 	var mayHaveWritten bool
 	if l.fs.diskCache != nil || l.fs.memCache != nil {
 		defer func() {
