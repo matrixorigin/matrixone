@@ -70,7 +70,7 @@ def snapshot():
             raise RuntimeError('coverage_slots_unavailable_' + site['site'])
         nodes.append(dict(site=site['site'], node='mo-standard-0', verified=True,
                           cpu_m=row['free_cpu_m_after_pending'], memory_gib=row['free_mem_gib_after_pending'],
-                          pods=row['free_pods_after_pending'], race_pool_free=int(site.get('race_valid') is True),
+                          pods=row['free_pods_after_pending'], race_pool_free=site.get('race_pool_free', 0),
                           coverage_pool_free=slots, coverage_disk_slots=slots,
                           race_disk_free_gib=site['nodefs_gib'], coverage_cpu_m=row['coverage_cpu_m'],
                           coverage_memory_gib=row['coverage_memory_gib']))
