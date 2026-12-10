@@ -164,6 +164,29 @@ func TestPartitionTopOneRunsIndependentOracle(t *testing.T) {
 	for _, layout := range []string{"single", "grouped", "interleaved", "unique"} {
 		for _, pattern := range []string{"increasing", "decreasing", "random"} {
 			for _, count := range []int{255, 256, 257, 773} {
+				rows := make([]topOneRunRow, count)
+				for i := range rows {
+					group := 1
+					switch layout {
+					case "grouped":
+						group = i/257 + 1
+					case "interleaved":
+						group = i%3 + 1
+					case "unique":
+						group = i + 1
+					}
+					score := i / 2 // adjacent equal keys carry different payloads
+					switch pattern {
+					case "decreasing":
+						score = (count - i) / 2
+					case "random":
+						score = ((i*7919 + 17) % 101) / 2
+					}
+					rows[i] = topOneRunRow{group: int32(group), score: int64(score), id: int64(i)}
+				}
+				// Split changes only input batching. Share the immutable input and
+				// its independent oracle across both execution paths.
+				want := topOneRunOracle(rows, true, true)
 				for _, split := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/n%d/split%t", layout, pattern, count, split), func(t *testing.T) {
 						proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
@@ -174,26 +197,6 @@ func TestPartitionTopOneRunsIndependentOracle(t *testing.T) {
 						arg := topOneRunArgument(true, true)
 						t.Cleanup(func() { arg.Free(proc, false, nil) })
 						arg.AppendChild(child)
-						rows := make([]topOneRunRow, count)
-						for i := range rows {
-							group := 1
-							switch layout {
-							case "grouped":
-								group = i/257 + 1
-							case "interleaved":
-								group = i%3 + 1
-							case "unique":
-								group = i + 1
-							}
-							score := i / 2 // adjacent equal keys carry different payloads
-							switch pattern {
-							case "decreasing":
-								score = (count - i) / 2
-							case "random":
-								score = ((i*7919 + 17) % 101) / 2
-							}
-							rows[i] = topOneRunRow{group: int32(group), score: int64(score), id: int64(i)}
-						}
 						for start := 0; start < count; {
 							end := count
 							if split {
@@ -203,7 +206,7 @@ func TestPartitionTopOneRunsIndependentOracle(t *testing.T) {
 							start = end
 						}
 						require.NoError(t, arg.Prepare(proc))
-						require.Equal(t, topOneRunOracle(rows, true, true), topOneRunCollect(t, arg, proc))
+						require.Equal(t, want, topOneRunCollect(t, arg, proc))
 					})
 				}
 			}
