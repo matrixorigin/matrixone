@@ -24,6 +24,8 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
+	sm "github.com/lni/dragonboat/v4/statemachine"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -34,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -402,6 +405,88 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			}
 			require.Equal(t, test.wantCalls, calls)
 			require.Equal(t, test.wantReleases, releases)
+		})
+	}
+}
+
+func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
+	const local, retired = "cn-gc-local", "cn-retired"
+	tracked := logpb.CNDeletionSessionEvidence{Generation: 1, State: logpb.CNSQLSessionTracked}
+	drained := logpb.CNDeletionSessionEvidence{Generation: 1, State: logpb.CNSQLSessionDrained}
+	drainedNext := logpb.CNDeletionSessionEvidence{Generation: 2, State: logpb.CNSQLSessionDrained}
+	for _, test := range []struct {
+		name      string
+		deletions []logpb.CNDeletionSessionEvidence
+		wantDrop  bool
+	}{
+		{"normal retirement", []logpb.CNDeletionSessionEvidence{drained}, true},
+		{"same generation drains after returning", []logpb.CNDeletionSessionEvidence{tracked, drained}, true},
+		{"later tracked deletion revokes drain", []logpb.CNDeletionSessionEvidence{drained, tracked}, false},
+		{"different generation cannot cover earlier deletion", []logpb.CNDeletionSessionEvidence{tracked, drainedNext}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rsm := hakeeper.NewStateMachine(0, 1)
+			t.Cleanup(func() { assert.NoError(t, rsm.Close()) })
+			var index uint64
+			apply := func(cmd []byte) {
+				index++
+				_, err := rsm.Update(sm.Entry{Index: index, Cmd: cmd})
+				require.NoError(t, err)
+			}
+			heartbeat := func(id string, generation uint64, drained bool) {
+				hb := logpb.CNStoreHeartbeat{
+					UUID: id, QueryAddress: id + "-query", ViewMetadataAdmissionSupported: true,
+					ViewMetadataAdmissionGeneration: generation, ViewMetadataIngressReady: !drained,
+					SQLSessionsDrained: drained,
+				}
+				data, err := hb.Marshal()
+				require.NoError(t, err)
+				apply(hakeeper.GetCNStoreHeartbeatCmd(data))
+			}
+			heartbeat(local, 3, false)
+			// Deletion is a checker transition. A heartbeat after it can recreate
+			// the registration of the same still-running generation.
+			for i, deletion := range test.deletions {
+				heartbeat(retired, deletion.Generation, false)
+				if deletion.State == logpb.CNSQLSessionDrained {
+					heartbeat(retired, deletion.Generation, true)
+				}
+				apply(hakeeper.GetDeleteCNStoreCmd(logpb.DeleteCNStore{
+					StoreID: retired, DownTime: int64(i+1) * int64(time.Hour),
+				}))
+			}
+
+			state, err := rsm.Lookup(&hakeeper.StateQuery{})
+			require.NoError(t, err)
+			require.NotContains(t, state.(*logpb.CheckerState).CNState.Stores, retired)
+			details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
+			require.NoError(t, err)
+			deletions := details.(*logpb.ClusterDetails).DeletedStores
+			require.Len(t, deletions, len(test.deletions))
+			for i, deletion := range deletions {
+				require.Equal(t, retired, deletion.UUID)
+				require.Equal(t, &test.deletions[i], deletion.CNDeletionSessionEvidence)
+			}
+
+			physical := defines.GenTempTableName(uuid.New(), "db", "candidate")
+			exec := &stubExecutor{query: func() executor.Result {
+				return buildResult([]string{"db"}, []string{physical})
+			}}
+			rm := newTempGCRoutineManager(t, local, exec)
+			rm.pu.HAKeeperClient = tempGCKeeper{
+				state: func(context.Context) (logpb.CheckerState, error) { return *state.(*logpb.CheckerState), nil },
+				details: func(context.Context) (logpb.ClusterDetails, error) {
+					return *details.(*logpb.ClusterDetails), nil
+				},
+			}
+			err = rm.cleanOrphanTempTables()
+			if test.wantDrop {
+				assert.NoError(t, err)
+				assert.Equal(t, []string{"drop table if exists `db`.`" + physical + "`"}, exec.drops)
+			} else {
+				assert.Error(t, err)
+				assert.Empty(t, exec.drops)
+			}
 		})
 	}
 }
