@@ -1014,7 +1014,7 @@ func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 
 	require.NoError(t, targetDataHashmap.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
 		return cursor.ForEach(t.Context(), func(key []byte, _ []byte) error {
-			ret, err := baseDataHashmap.PopByEncodedKey(key, false)
+			ret, err := baseDataHashmap.PopByEncodedKey(t.Context(), key, false)
 			require.NoError(t, err)
 			require.True(t, ret.Exists)
 			require.Len(t, ret.Rows, 1)
@@ -1022,7 +1022,7 @@ func TestBuildHashmapForTableProjectsBaseRowsBeforeKeying(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, baseTuple, 4)
 
-			ret, err = histDataHashmap.PopByEncodedKey(key, false)
+			ret, err = histDataHashmap.PopByEncodedKey(t.Context(), key, false)
 			require.NoError(t, err)
 			require.True(t, ret.Exists, "historical target-layout rows keep their key")
 			require.Len(t, ret.Rows, 1)
@@ -1193,7 +1193,7 @@ func (h *closeTrackingBranchHashmap) GetByVectors(_ []*vector.Vector) ([]databra
 	return nil, nil
 }
 
-func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ []byte) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) GetByEncodedKey(_ context.Context, _ []byte) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
 
@@ -1211,7 +1211,7 @@ func (h *closeTrackingBranchHashmap) PopByVectorsStream(_ context.Context, _ []*
 	return 0, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedKey(_ []byte, _ bool) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedKey(_ context.Context, _ []byte, _ bool) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
 
@@ -1221,15 +1221,15 @@ func (h *closeTrackingBranchHashmap) PopByEncodedKeysStream(
 	return nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedKeyValue(_ []byte, _ []byte, _ bool) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedKeyValue(_ context.Context, _ []byte, _ []byte, _ bool) (int, error) {
 	return 0, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedFullValue(_ []byte, _ bool) (databranchutils.GetResult, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedFullValue(_ context.Context, _ []byte, _ bool) (databranchutils.GetResult, error) {
 	return databranchutils.GetResult{}, nil
 }
 
-func (h *closeTrackingBranchHashmap) PopByEncodedFullValueExact(_ []byte, _ bool) (int, error) {
+func (h *closeTrackingBranchHashmap) PopByEncodedFullValueExact(_ context.Context, _ []byte, _ bool) (int, error) {
 	return 0, nil
 }
 

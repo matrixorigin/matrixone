@@ -2376,7 +2376,7 @@ func findDeleteAndUpdateBat(
 				for i := 0; i < tombBat.RowCount(); i++ {
 					keyBytes := tombBat.Vecs[2].GetBytesAt(i)
 					var dataRet databranchutils.GetResult
-					if dataRet, err2 = dataHashmap.GetByEncodedKey(keyBytes); err2 != nil {
+					if dataRet, err2 = dataHashmap.GetByEncodedKey(ctx, keyBytes); err2 != nil {
 						return err2
 					}
 					if !dataRet.Exists {
@@ -2402,7 +2402,7 @@ func findDeleteAndUpdateBat(
 					if matchedRow == nil {
 						continue
 					}
-					if _, err2 = dataHashmap.PopByEncodedKeyValue(keyBytes, matchedRow, false); err2 != nil {
+					if _, err2 = dataHashmap.PopByEncodedKeyValue(ctx, keyBytes, matchedRow, false); err2 != nil {
 						return err2
 					}
 				}
@@ -2797,7 +2797,7 @@ func diffDataHelper(
 					if baseRow != nil {
 						break
 					}
-					match, err := updates.PopByEncodedKey(key, false)
+					match, err := updates.PopByEncodedKey(ctx, key, false)
 					if err != nil {
 						return err
 					}
@@ -3048,7 +3048,7 @@ func forEachDataBranchInsertMatch(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			result, err := base.PopByEncodedKey(key, false)
+			result, err := base.PopByEncodedKey(ctx, key, false)
 			if err != nil {
 				return err
 			}
@@ -3596,11 +3596,11 @@ func reconcileDataBranchTombstones(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				cutoff, count, err := collapseBranchTombstones(cursor, tombstoneHashmap, key)
+				cutoff, count, err := collapseBranchTombstones(ctx, cursor, tombstoneHashmap, key)
 				if err != nil || count == 0 {
 					return err
 				}
-				rows, err := dataHashmap.GetByEncodedKey(key)
+				rows, err := dataHashmap.GetByEncodedKey(ctx, key)
 				if err != nil {
 					return err
 				}
@@ -3611,7 +3611,7 @@ func reconcileDataBranchTombstones(
 						return err
 					}
 					if ts.LT(&cutoff) {
-						n, err := dataHashmap.PopByEncodedKeyValue(key, row, false)
+						n, err := dataHashmap.PopByEncodedKeyValue(ctx, key, row, false)
 						if err != nil {
 							return err
 						}
@@ -3619,7 +3619,7 @@ func reconcileDataBranchTombstones(
 					}
 				}
 				if removed >= count && !keepDestinationDelete {
-					_, err = cursor.PopByEncodedKey(key, true)
+					_, err = cursor.PopByEncodedKey(ctx, key, true)
 				}
 				return err
 			})
@@ -3632,9 +3632,9 @@ func reconcileDataBranchTombstones(
 // insert consumes one tombstone, so that count is needed to distinguish a
 // change to an ancestor row from an intermediate update to a new row.
 func collapseBranchTombstones(
-	cursor databranchutils.ShardCursor, tombstoneHashmap databranchutils.BranchHashmap, key []byte,
+	ctx context.Context, cursor databranchutils.ShardCursor, tombstoneHashmap databranchutils.BranchHashmap, key []byte,
 ) (types.TS, int, error) {
-	versions, err := cursor.GetByEncodedKey(key)
+	versions, err := cursor.GetByEncodedKey(ctx, key)
 	if err != nil {
 		return types.TS{}, 0, err
 	}
@@ -3651,7 +3651,7 @@ func collapseBranchTombstones(
 	}
 	for idx, row := range versions.Rows {
 		if idx != latest {
-			if _, err = cursor.PopByEncodedKeyValue(key, row, false); err != nil {
+			if _, err = cursor.PopByEncodedKeyValue(ctx, key, row, false); err != nil {
 				return types.TS{}, 0, err
 			}
 		}
