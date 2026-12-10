@@ -36,6 +36,12 @@ type MySQLParser struct {
 	// parser  yyParserImpl
 }
 
+// JSONTablePolicyWarnings returns counts by statement index from the last
+// successful parse. Statements without deprecated clause order have no entry.
+func (p *MySQLParser) JSONTablePolicyWarnings() map[int]uint64 {
+	return p.lexer.jsonTablePolicyWarnings
+}
+
 // MayHaveMultipleStatements is a conservative lexical preflight, not a syntax
 // validator or statement splitter. Strings, identifiers and comments follow the
 // same scanner and SQL mode as parsing. Compound statements and lexical errors
@@ -202,15 +208,24 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 	return ParseWithSQLMode(ctx, sql, lower, "")
 }
 
-func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) (statements []tree.Statement, err error) {
+func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, error) {
+	statements, _, err := ParseWithSQLModeAndJSONTablePolicyWarnings(ctx, sql, lower, sqlMode)
+	return statements, err
+}
+
+// ParseWithSQLModeAndJSONTablePolicyWarnings returns syntax warning counts by
+// statement index for callers using a parser local to this call.
+func ParseWithSQLModeAndJSONTablePolicyWarnings(ctx context.Context, sql string, lower int64, sqlMode string) (
+	statements []tree.Statement, warnings map[int]uint64, err error,
+) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
 	defer PutScanner(lexer.scanner)
 	if limits, ok := ctx.Value(parseLimitsKey{}).(ParseLimits); ok {
 		if cause := context.Cause(ctx); cause != nil {
-			return nil, cause
+			return nil, nil, cause
 		}
 		if len(sql) > limits.Input {
-			return nil, ErrParseLimit
+			return nil, nil, ErrParseLimit
 		}
 		control := &parseControl{ctx: ctx, limits: limits}
 		lexer.scanner.parseControl = control
@@ -223,7 +238,7 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 				for _, statement := range lexer.stmts {
 					statement.Free()
 				}
-				statements, err = nil, abort.err
+				statements, warnings, err = nil, nil, abort.err
 			}
 		}()
 	}
@@ -232,13 +247,13 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 		for _, s := range lexer.stmts {
 			s.Free()
 		}
-		return nil, lexer.scanner.LastError
+		return nil, nil, lexer.scanner.LastError
 	}
 	if err := validateSelectIntoStatements(lexer); err != nil {
 		for _, s := range lexer.stmts {
 			s.Free()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if len(lexer.stmts) == 0 {
 		/**
@@ -250,9 +265,9 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 		but, the mysql server responds ok to the client.
 		so, we return an EmptyStmt that does nothing beside responding ok.
 		*/
-		return []tree.Statement{&tree.EmptyStmt{}}, nil
+		return []tree.Statement{&tree.EmptyStmt{}}, nil, nil
 	}
-	return lexer.stmts, nil
+	return lexer.stmts, lexer.jsonTablePolicyWarnings, nil
 }
 
 func ParseOne(ctx context.Context, sql string, lower int64) (tree.Statement, error) {
@@ -366,6 +381,8 @@ type Lexer struct {
 	whereInComment        map[int]bool
 	beforeLookahead       int
 	beforeInComment       bool
+
+	jsonTablePolicyWarnings map[int]uint64
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -397,6 +414,7 @@ func NewLexerWithSQLMode(dialectType dialect.DialectType, sql string, lower int6
 func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.scanner = s
 	l.stmts = nil
+	l.jsonTablePolicyWarnings = nil
 	l.paramIndex = 0
 	l.lower = lower
 	l.lastToken = 0
@@ -785,6 +803,13 @@ func (l *Lexer) AppendStmt(stmt tree.Statement) {
 
 func (l *Lexer) AppendTopLevelSemicolon(end int) {
 	l.topLevelSemicolonEnds = append(l.topLevelSemicolonEnds, end)
+}
+
+func (l *Lexer) recordJSONTablePolicyWarning() {
+	if l.jsonTablePolicyWarnings == nil {
+		l.jsonTablePolicyWarnings = make(map[int]uint64)
+	}
+	l.jsonTablePolicyWarnings[len(l.stmts)]++
 }
 
 func SplitSqlByStatement(ctx context.Context, sql string, lower int64) ([]string, error) {

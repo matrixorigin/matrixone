@@ -68,9 +68,7 @@ type JSONTableColumn struct {
 	Children []*JSONTableColumn
 	// Charset is nil when omitted; an explicitly empty name still needs validation.
 	Charset *string
-	// ReversePolicies requires a parse/prepare-phase diagnostic, not a runtime
-	// warning. Retain it so a core-only binder can fail closed until that owner
-	// is implemented rather than silently canonicalizing deprecated syntax.
+	// ReversePolicies records the source order for syntax diagnostics.
 	ReversePolicies bool
 }
 

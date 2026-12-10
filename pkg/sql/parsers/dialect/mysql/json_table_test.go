@@ -233,6 +233,31 @@ func TestJSONTableViewDefinitionAcrossSQLModes(t *testing.T) {
 	}
 }
 
+func TestJSONTablePolicyWarningsPerStatement(t *testing.T) {
+	const reversed = "SELECT jt.n FROM JSON_TABLE('[]', '$[*]' COLUMNS(`n` INT PATH '$' ERROR ON ERROR DEFAULT '7' ON EMPTY, NESTED PATH '$' COLUMNS(v INT PATH '$' NULL ON ERROR NULL ON EMPTY))) jt"
+	ctx := context.Background()
+	var p MySQLParser
+
+	stmts, err := p.ParseWithSQLMode(ctx, "SELECT 1; "+reversed+"; SELECT 2", 1, "")
+	require.NoError(t, err)
+	for _, stmt := range stmts {
+		defer stmt.Free()
+	}
+	require.Len(t, stmts, 3)
+	require.Equal(t, map[int]uint64{1: 2}, p.JSONTablePolicyWarnings())
+
+	formatted := tree.String(stmts[1], dialect.MYSQL)
+	require.Contains(t, formatted, "`n`")
+	canonical, err := p.ParseWithSQLMode(ctx, formatted, 1, "")
+	require.NoError(t, err)
+	require.Len(t, canonical, 1)
+	defer canonical[0].Free()
+	require.Empty(t, p.JSONTablePolicyWarnings())
+	column := jsonTableSpec(t, canonical[0]).Columns[0]
+	require.Equal(t, &tree.JSONTableResponse{Action: "default", Default: "7"}, column.OnEmpty)
+	require.Equal(t, &tree.JSONTableResponse{Action: "error"}, column.OnError)
+}
+
 func TestJSONTableRejectsDuplicatePolicies(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(n INT PATH '$' NULL ON EMPTY ERROR ON EMPTY)) jt`,

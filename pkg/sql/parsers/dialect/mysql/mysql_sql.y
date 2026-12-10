@@ -8694,7 +8694,7 @@ json_table_policies:
 |   json_table_response ON JSON_TABLE_EMPTY json_table_on_error
     { $$ = &tree.JSONTableColumn{OnEmpty: $1, OnError: $4} }
 |   json_table_response ON JSON_TABLE_ERROR json_table_on_empty
-    { $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil} }
+    { $$ = &tree.JSONTableColumn{OnEmpty: $4, OnError: $1, ReversePolicies: $4 != nil}; if $4 != nil { yylex.(*Lexer).recordJSONTablePolicyWarning() } }
 
 json_table_on_empty:
     { $$ = nil }

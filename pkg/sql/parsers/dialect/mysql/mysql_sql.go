@@ -26697,6 +26697,9 @@ yydefault:
 //line mysql_sql.y:8697
 		{
 			yyLOCAL = &tree.JSONTableColumn{OnEmpty: yyDollar[4].jsonTableResponseUnion(), OnError: yyDollar[1].jsonTableResponseUnion(), ReversePolicies: yyDollar[4].jsonTableResponseUnion() != nil}
+			if yyDollar[4].jsonTableResponseUnion() != nil {
+				yylex.(*Lexer).recordJSONTablePolicyWarning()
+			}
 		}
 		yyVAL.union = yyLOCAL
 	case 1244:
