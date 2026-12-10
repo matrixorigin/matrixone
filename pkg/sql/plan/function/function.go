@@ -132,23 +132,19 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 }
 
 func GetFunctionIsZonemappableById(ctx context.Context, overloadID int64) (bool, error) {
-	fid, oIndex := DecodeOverloadID(overloadID)
-	if int(fid) >= len(allSupportedFunctions) || int(fid) != allSupportedFunctions[fid].functionId {
-		return false, moerr.NewInvalidInput(ctx, "function overload id not found")
+	overload, err := GetFunctionById(ctx, overloadID)
+	if err != nil || overload.volatile {
+		return false, err
 	}
-	f := allSupportedFunctions[fid]
-	if f.Overloads[oIndex].volatile {
-		return false, nil
-	}
-	return f.testFlag(plan.Function_ZONEMAPPABLE), nil
+	fid, _ := DecodeOverloadID(overloadID)
+	return allSupportedFunctions[fid].testFlag(plan.Function_ZONEMAPPABLE), nil
 }
 
 func GetFunctionById(ctx context.Context, overloadID int64) (f overload, err error) {
-	fid, oIndex := DecodeOverloadID(overloadID)
-	if fid < 0 || int(fid) >= len(allSupportedFunctions) || int(fid) != allSupportedFunctions[fid].functionId {
-		return overload{}, moerr.NewInvalidInput(ctx, "function overload id not found")
+	if f, ok := GetFunctionByIdWithoutError(overloadID); ok {
+		return f, nil
 	}
-	return allSupportedFunctions[fid].Overloads[oIndex], nil
+	return overload{}, moerr.NewInvalidInput(ctx, "function overload id not found")
 }
 
 func GetLayoutById(ctx context.Context, overloadID int64) (FuncExplainLayout, error) {
@@ -165,7 +161,9 @@ func GetFunctionByIdWithoutError(overloadID int64) (f overload, exists bool) {
 		oIndex < 0 || int(oIndex) >= len(allSupportedFunctions[fid].Overloads) {
 		return overload{}, false
 	}
-	return allSupportedFunctions[fid].Overloads[oIndex], true
+	f = allSupportedFunctions[fid].Overloads[oIndex]
+	// An unregistered slot can reserve an overload ID used by another branch.
+	return f, f.retType != nil
 }
 
 func GetFunctionByName(ctx context.Context, name string, args []types.Type) (r FuncGetResult, err error) {
@@ -221,13 +219,13 @@ func GetFunctionByNameWithOverload(
 	if err != nil {
 		return r, err
 	}
-	f := allSupportedFunctions[r.fid]
-	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
+	ov, ok := GetFunctionByIdWithoutError(encodeOverloadID(r.fid, overloadID))
+	if !ok {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
 	}
 	r.overloadId = overloadID
-	r.retType = f.Overloads[overloadID].retType(args)
-	r.cannotRunInParallel = f.Overloads[overloadID].cannotParallel
+	r.retType = ov.retType(args)
+	r.cannotRunInParallel = ov.cannotParallel
 	return r, nil
 }
 

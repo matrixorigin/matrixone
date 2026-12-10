@@ -17,6 +17,7 @@ package plan
 import (
 	"bytes"
 	"math"
+	"slices"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -73,6 +74,7 @@ type subqueryFlattenScope struct {
 	generation          uint64
 	lastSubqueryNodeID  int32
 	hasLastSubqueryNode bool
+	where               bool
 }
 
 // A lowered correlated set owns its input nodes. Its total and repeatable
@@ -148,6 +150,108 @@ func (builder *QueryBuilder) flattenSubqueriesWithDemand(nodeID int32, expr *pla
 func (builder *QueryBuilder) flattenFilterSubqueries(nodeID int32, expr *plan.Expr, ctx *BindContext) (int32, *plan.Expr, error) {
 	scope := &subqueryFlattenScope{}
 	return builder.flattenSubqueriesWithContext(nodeID, expr, ctx, true, false, false, nil, scope)
+}
+
+func (builder *QueryBuilder) flattenWhereSubqueries(nodeID int32, expr *plan.Expr, ctx *BindContext) (int32, *plan.Expr, error) {
+	scope := &subqueryFlattenScope{where: true}
+	return builder.flattenSubqueriesWithContext(nodeID, expr, ctx, true, false, false, nil, scope)
+}
+
+func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if sub := expr.GetSub(); sub != nil {
+		if sub.Typ == plan.SubqueryRef_SCALAR && sub.NodeId >= 0 && int(sub.NodeId) < len(builder.ctxByNode) &&
+			builder.ctxByNode[sub.NodeId] != nil && builder.ctxByNode[sub.NodeId].isCorrelated &&
+			builder.subtreeContainsSet(sub.NodeId) {
+			return true
+		}
+		return builder.hasCorrelatedScalarSetSubquery(sub.Child)
+	}
+	for _, child := range scalarExprChildren(expr) {
+		if builder.hasCorrelatedScalarSetSubquery(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// A scalar aggregate can fail even when its input expressions are total, so
+// preserve the enclosing branch's demand before decorrelating it.
+func (builder *QueryBuilder) hasCorrelatedScalarAggregateSubquery(expr *plan.Expr) bool {
+	found := false
+	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
+		sub := node.GetSub()
+		if sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && sub.NodeId >= 0 &&
+			int(sub.NodeId) < len(builder.ctxByNode) {
+			ctx := builder.ctxByNode[sub.NodeId]
+			found = found || ctx != nil && ctx.isCorrelated && len(ctx.aggregates) > 0
+		}
+		return nil
+	})
+	return found
+}
+
+func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
+	ctx *BindContext,
+	nodeID int32,
+	resultLen int,
+	hasHaving bool,
+	notCacheable bool,
+	orderBys []*plan.OrderBySpec,
+	limit, offset *Expr,
+	rankOption *plan.RankOption,
+) ([]*plan.OrderBySpec, bool) {
+	if ctx == nil || nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) ||
+		builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || notCacheable ||
+		ctx.isDistinct || ctx.normalizeGroupingSetDistinct || len(ctx.groups) != 0 ||
+		len(ctx.aggregates) != 0 || len(ctx.windows) != 0 ||
+		len(ctx.times) != 0 || ctx.sampleFunc.hasSampleFunc || hasHaving || rankOption != nil ||
+		(limit == nil && offset == nil) || resultLen < 0 || resultLen > len(ctx.projects) {
+		return nil, false
+	}
+
+	found := false
+	for _, project := range ctx.projects {
+		if builder.hasCorrelatedScalarSetSubquery(project) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false
+	}
+	inputTags := builder.collectBindingTags(builder.qry.Nodes[nodeID])
+	preProjectionOrderBys := make([]*plan.OrderBySpec, len(orderBys))
+	usedProjects := make([]bool, len(ctx.projects))
+	for i, orderBy := range orderBys {
+		if orderBy == nil || orderBy.Expr == nil {
+			return nil, false
+		}
+		expr := orderBy.Expr
+		if col := expr.GetCol(); col != nil && col.RelPos == ctx.projectTag {
+			if col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) {
+				return nil, false
+			}
+			if int(col.ColPos) < resultLen && ctx.projects[col.ColPos].GetCol() == nil {
+				return nil, false
+			}
+			usedProjects[col.ColPos] = true
+			expr = ctx.projects[col.ColPos]
+		}
+		if hasSubquery(expr) || !containsOnlyTags(expr, inputTags) || exprMayChangeWhenRepeated(expr) {
+			return nil, false
+		}
+		preProjectionOrderBys[i] = DeepCopyOrderBySpec(orderBy)
+		preProjectionOrderBys[i].Expr = DeepCopyExpr(expr)
+	}
+	for i := resultLen; i < len(ctx.projects); i++ {
+		if !usedProjects[i] {
+			return nil, false
+		}
+	}
+	return preProjectionOrderBys, true
 }
 
 // selectiveSubqueryDemand describes the rows on which a conditional argument
@@ -235,7 +339,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE)
 			childSelective := selective || conditional
 			childDemand := demand
-			if conditional && allowDemand && builder.hasCorrelatedSet && arg != nil && hasSubquery(arg) {
+			if conditional && arg != nil && hasSubquery(arg) &&
+				(allowDemand && (builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) ||
+					(allowDemand || scope != nil && scope.where) && builder.hasCorrelatedScalarAggregateSubquery(arg)) {
 				if selective && demand == nil {
 					childDemand = nil
 				} else {
@@ -286,13 +392,15 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		// share. Other shapes are claimed but not reused.
 		ownsSet := ref.Typ != plan.SubqueryRef_SCALAR &&
 			builder.ctxByNode[ref.NodeId].isCorrelated && builder.subtreeContainsSet(ref.NodeId)
+		allowDeepGate := scope != nil && scope.where && !selective &&
+			(ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS)
 		canReuseSet := false
-		var unionProof *correlatedUnionExistenceProof
+		var existenceProof *correlatedExistenceProof
 		if ownsSet && (!selective || demand != nil || !builder.hasCorrelatedSet) {
-			inputs, preferMark, commonKeys, hasUnion := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, true)
+			inputs, preferMark, commonKeys := builder.correlatedExistenceInputs(ref.NodeId, plan.SubqueryRef_EXISTS, true, allowDeepGate)
 			canReuseSet = len(inputs) > 0 && ref.Child == nil
-			if canReuseSet && hasUnion && (ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS) {
-				unionProof = &correlatedUnionExistenceProof{inputs, preferMark, commonKeys}
+			if canReuseSet && (ref.Typ == plan.SubqueryRef_EXISTS || ref.Typ == plan.SubqueryRef_NOT_EXISTS) {
+				existenceProof = &correlatedExistenceProof{inputs, preferMark, commonKeys}
 			}
 			if len(inputs) > 0 && ref.Child != nil && !hasCorrCol(ref.Child) &&
 				repeatableUnionExpr(ref.Child) && paginationExpressionSafeWithLiteralCasts(ref.Child, true) {
@@ -306,7 +414,8 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			}
 		}
 		unmaskedSet := false
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, demand, &unmaskedSet, unionProof)
+		canEvaluateAllRows := allowDemand || scope != nil && scope.where
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
 		if err == nil && ownsSet {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -557,9 +666,11 @@ func (builder *QueryBuilder) flattenSubquery(
 	ctx *BindContext,
 	nullResultRejected bool,
 	selective bool,
+	allowDeepGate bool,
+	canEvaluateAllRows bool,
 	demand *plan.Expr,
 	unmaskedSet *bool,
-	unionProof *correlatedUnionExistenceProof,
+	existenceProof *correlatedExistenceProof,
 ) (int32, *plan.Expr, error) {
 	if subquery.Child != nil && hasSubquery(subquery.Child) {
 		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
@@ -717,12 +828,14 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 	}
 	var preds []*plan.Expr
+	var singleDistinctKey *Expr
 	partitionedSet := false
 	commonSetInput := false
 	guardedPartition := false
 	totalExistence := false
 	strictSetKeys := len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
-	if builder.hasCorrelatedSet && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
+	scalarDistinct := subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isDistinct
+	if (builder.hasCorrelatedSet || scalarDistinct) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
 		if root, result, ok, decomposeErr := builder.flattenCorrelatedUnionMembership(nodeID, subID, subquery, subCtx, ctx); ok || decomposeErr != nil {
 			if ok && decomposeErr == nil {
 				*unmaskedSet = true
@@ -731,31 +844,54 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 		var existenceInputs []int32
 		var preferMark, commonKeys bool
-		if unionProof != nil {
+		if existenceProof != nil {
 			// The proof admits no pagination, scalar projection, or other node
 			// that can be rewritten before this point, so its inputs remain valid.
-			existenceInputs, preferMark, commonKeys = unionProof.inputs, unionProof.preferMark, unionProof.commonKeys
+			existenceInputs, preferMark, commonKeys = existenceProof.inputs, existenceProof.preferMark, existenceProof.commonKeys
 		} else {
-			existenceInputs, preferMark, commonKeys = builder.correlatedUnionExistenceInputs(subID, subquery.Typ)
+			existenceInputs, preferMark, commonKeys = builder.correlatedUnionExistenceInputs(subID, subquery.Typ, allowDeepGate)
 		}
 		totalExistence = len(existenceInputs) > 0
 		if preferMark {
-			root, result, err := builder.flattenCorrelatedUnionExists(nodeID, existenceInputs, subquery.Typ, ctx)
+			root, result, err := builder.flattenCorrelatedSetExists(nodeID, existenceInputs, subquery.Typ, ctx)
 			if err == nil {
 				*unmaskedSet = true
 			}
 			return root, result, err
 		}
+		var probe scalarDistinctProbeInput
+		if !strictSetKeys && (!selective || demand != nil) && subquery.Typ == plan.SubqueryRef_SCALAR &&
+			!subCtx.hasSingleRow && scalarMatch == nil && builder.qry.StmtType == plan.Query_SELECT && !builder.isForUpdate {
+			probe = builder.scalarDistinctProbe(subID)
+		}
+		pagedInput := probe.project != nil && builder.subtreeContains(nodeID, func(node *plan.Node) bool {
+			return node.Limit != nil || node.Offset != nil
+		})
+		if probe.project != nil && (pagedInput || builder.distinctProbeNeedsActualInput(nodeID, ctx)) {
+			singleDistinctKey, err = builder.appendScalarDistinctProbeKey(probe)
+			if err != nil {
+				return 0, nil, err
+			}
+			probe = scalarDistinctProbeInput{}
+		}
 		var identity *plan.Expr
-		subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedSet(nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys)
-		if err != nil {
-			return 0, nil, err
+		if singleDistinctKey == nil {
+			subID, identity, guardedPartition, commonSetInput, err = builder.partitionCorrelatedSet(nodeID, subID, subquery.Typ, ctx, selective && !totalExistence, demand, strictSetKeys)
+			if err != nil {
+				return 0, nil, err
+			}
+			if identity == nil && !commonSetInput && probe.project != nil {
+				singleDistinctKey, err = builder.appendScalarDistinctProbeKey(probe)
+				if err != nil {
+					return 0, nil, err
+				}
+			}
 		}
 		if identity != nil {
 			preds = []*plan.Expr{identity}
 			partitionedSet = true
 		} else if totalExistence && !commonKeys {
-			root, result, err := builder.flattenCorrelatedUnionExists(nodeID, existenceInputs, subquery.Typ, ctx)
+			root, result, err := builder.flattenCorrelatedSetExists(nodeID, existenceInputs, subquery.Typ, ctx)
 			if err == nil {
 				*unmaskedSet = true
 			}
@@ -796,17 +932,33 @@ func (builder *QueryBuilder) flattenSubquery(
 		if mayDiscardScalarRow {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate with row-discarding pagination")
 		}
-		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx)
+		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, selective, canEvaluateAllRows, demand)
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
 	if guardedPartition {
+		joinPreds = append(joinPreds, DeepCopyExpr(demand))
+	} else if selective && demand != nil && subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isCorrelated &&
+		!hasCorrCol(demand) && containsOnlyTags(demand, builder.collectBindingTags(builder.qry.Nodes[nodeID])) &&
+		paginationExpressionSafeWithLiteralCasts(demand, true) {
+		// A failed domain proof does not make a safe control-flow predicate
+		// unsafe as a scalar join condition. Rows that do not demand this value
+		// receive the ordinary empty-scalar NULL result.
 		joinPreds = append(joinPreds, DeepCopyExpr(demand))
 	}
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
 		builder.pushdownScalarAggregateKeys(subID, joinPreds, ctx)
 	}
 
+	gateResult := false
+	if allowDeepGate && len(filterPreds) > 0 {
+		gateResult = builder.totalExistenceInput(subID)
+		for _, list := range [][]*Expr{filterPreds, joinPreds} {
+			for _, pred := range list {
+				gateResult = gateResult && correlatedSetExpressionSafe(pred)
+			}
+		}
+	}
 	if len(filterPreds) > 0 {
 		deepScalarAggregate := subquery.Typ == plan.SubqueryRef_SCALAR &&
 			subCtx.hasSingleRow && len(subCtx.groups) == 0 && len(subCtx.aggregates) > 0 &&
@@ -821,7 +973,13 @@ func (builder *QueryBuilder) flattenSubquery(
 		// turned its inner columns into grouping keys, and LEFT JOIN preserves
 		// those keys so the enclosing subquery can pull them up again.
 		if !deepScalarAggregate && builder.hasInnerColumnInDeepCorrelatedFilters(subID, filterPreds) {
-			return 0, nil, moerr.NewNYIf(builder.GetContext(), "deep correlated predicate containing inner columns cannot be pulled above mark join")
+			lifted := false
+			if gateResult {
+				nodeID, subID, filterPreds, joinPreds, lifted = builder.liftIndependentExistenceMarks(nodeID, subID, filterPreds, joinPreds, ctx)
+			}
+			if !lifted {
+				return 0, nil, moerr.NewNYIf(builder.GetContext(), "deep correlated predicate containing inner columns cannot be pulled above mark join")
+			}
 		}
 	}
 
@@ -887,11 +1045,12 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 
 		nodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_JOIN,
-			Children: []int32{nodeID, subID},
-			JoinType: joinType,
-			OnList:   joinPreds,
-			SpillMem: builder.joinSpillMem,
+			NodeType:              plan.Node_JOIN,
+			Children:              []int32{nodeID, subID},
+			JoinType:              joinType,
+			OnList:                joinPreds,
+			SingleJoinDistinctKey: singleDistinctKey,
+			SpillMem:              builder.joinSpillMem,
 		}, ctx)
 
 		if len(filterPreds) > 0 {
@@ -976,33 +1135,21 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 		return nodeID, retExpr, nil
 
-	case plan.SubqueryRef_EXISTS:
-		// Uncorrelated subquery
+	case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS:
 		if len(joinPreds) == 0 {
 			joinPreds = append(joinPreds, constTrue)
 		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, nil, false, ctx)
+		negated := subquery.Typ == plan.SubqueryRef_NOT_EXISTS
+		var mark *plan.Expr
+		nodeID, mark, err = builder.insertMarkJoin(nodeID, subID, joinPreds, nil, negated && !gateResult, ctx)
 		if err != nil {
 			return 0, nil, err
 		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
-
-	case plan.SubqueryRef_NOT_EXISTS:
-		// Uncorrelated subquery
-		if len(joinPreds) == 0 {
-			joinPreds = append(joinPreds, constTrue)
+		if gateResult {
+			result, err := builder.applyExistenceGates(mark, filterPreds, negated)
+			return nodeID, result, err
 		}
-
-		var markExpr *plan.Expr
-		nodeID, markExpr, err = builder.insertMarkJoin(nodeID, subID, joinPreds, nil, true, ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		nodeID = builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx)
-		return nodeID, markExpr, nil
+		return builder.appendDeepCorrelatedFilters(nodeID, filterPreds, ctx), mark, nil
 
 	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
 		op := "="
@@ -2371,6 +2518,7 @@ func containsCorrelatedNonEqComparison(expr *plan.Expr) bool {
 // producing the correct result.
 func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	nodeID, subID int32, subCtx *BindContext, preds []*plan.Expr, ctx *BindContext,
+	selective, canEvaluateAllRows bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
 	// Find the AGG node in the subquery plan
 	aggNode := builder.findAggNodeBelow(subID)
@@ -2445,29 +2593,32 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	// Reuse the outer binding tag as the AGG's group tag so that existing
 	// column references to the outer table remain valid after the AGG.
 	//
-	// Restrictions (avoid known correctness traps):
-	//  1. Exactly one outer binding.  Multiple bindings would force us to
-	//     pick a single tag for the AGG, dropping access to the others.
-	//  2. The single binding must have at least one hidden column (Row_ID).
+	// The direct rewrite needs a binding-local row identity. When that is not
+	// available, use the correlated value domain, which preserves the original
+	// outer relation and rejoins one aggregate result per parameter tuple.
+	// The single-binding fast path needs at least one hidden column (Row_ID).
 	//     Without a unique row identifier in GROUP BY, duplicate outer rows
 	//     would be merged by the AGG, producing wrong results.  Base table
 	//     scans always carry Row_ID; derived tables (FROM (...) sub) do not.
-	if len(ctx.bindings) != 1 {
-		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery referencing multiple outer tables will be supported in future version")
-	}
-	outerBinding := ctx.bindings[0]
 	hasHiddenCol := false
-	for _, hidden := range outerBinding.colIsHidden {
-		if hidden {
-			hasHiddenCol = true
-			break
+	if len(ctx.bindings) == 1 {
+		for _, hidden := range ctx.bindings[0].colIsHidden {
+			if hidden {
+				hasHiddenCol = true
+				break
+			}
 		}
 	}
 	if !hasHiddenCol {
+		if root, expr, handled, err := builder.flattenScalarSubqueryWithNonEqAggDomain(
+			nodeID, subID, innerID, aggNode, subCtx, ctx, joinPreds, selective, canEvaluateAllRows, demand,
+		); handled || err != nil {
+			return root, expr, err
+		}
 		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery on derived tables will be supported in future version")
+			"non-equality scalar aggregate shape cannot be safely decorrelated")
 	}
+	outerBinding := ctx.bindings[0]
 	outerGroupBy := make([]*plan.Expr, 0, len(outerBinding.cols))
 	for i := range outerBinding.cols {
 		outerGroupBy = append(outerGroupBy, &plan.Expr{
@@ -2660,6 +2811,26 @@ func replaceGroupTagRefs(expr *plan.Expr, groupTag int32, groupBy []*plan.Expr) 
 	return expr
 }
 
+// A filter accepts only TRUE. Separate total correlated conjunctions so
+// pull-up leaves the local terms at their original binding boundary.
+func splitTotalCorrelatedConjunctions(predicates []*Expr) []*Expr {
+	var split []*Expr
+	for i, pred := range predicates {
+		if pred.GetF().GetFunc().GetObjName() == "and" && hasCorrCol(pred) && correlatedSetExpressionSafe(pred) {
+			if split == nil {
+				split = slices.Clone(predicates[:i])
+			}
+			split = append(split, splitPlanConjunction(pred)...)
+		} else if split != nil {
+			split = append(split, pred)
+		}
+	}
+	if split == nil {
+		return predicates
+	}
+	return split
+}
+
 func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	nodeID int32, ctx *BindContext, subqueryType plan.SubqueryRef_Type, isSubqueryRoot, safeUngrouped, demandUnmet bool, pagination *postJoinPagination, byteKeyBoundary, preserveBoundary int32,
 ) (int32, []*plan.Expr, error) {
@@ -2779,7 +2950,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 
 	case plan.Node_FILTER:
 		var newFilterList []*plan.Expr
-		for _, cond := range node.FilterList {
+		for _, cond := range splitTotalCorrelatedConjunctions(node.FilterList) {
 			if hasCorrCol(cond) {
 				preds = append(preds, cond)
 			} else {

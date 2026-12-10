@@ -1441,6 +1441,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		if node.SingleJoinDistinctKey != nil {
+			increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
+		}
 		if node.DedupJoinCtx != nil {
 			for _, col := range node.DedupJoinCtx.OldColList {
 				colRefCnt[[2]int32{col.RelPos, col.ColPos}]++
@@ -1504,6 +1507,17 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			!markJoinSupportsShuffle(node, builder, nil, nil, true) {
 			node.Stats.HashmapStats.Shuffle = false
 			node.Stats.HashmapStats.ShuffleColIdx = -1
+		}
+
+		if key := node.SingleJoinDistinctKey; key != nil {
+			remapInfo.tip = "SingleJoinDistinctKey"
+			increaseRefCnt(key, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(key, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+			if col := key.GetCol(); col == nil || col.RelPos != 1 {
+				return nil, moerr.NewInternalError(builder.GetContext(), "scalar DISTINCT key is not a build column")
+			}
 		}
 
 		remapInfo.tip = "DedupJoinCtx"
@@ -5097,41 +5111,67 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
-	// append PROJECT node
-	if ctx.normalizeGroupingSetDistinct {
-		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
-	} else {
-		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
-	}
-	if err != nil {
-		return
-	}
-
-	// append DISTINCT node
 	resultSourceTag := ctx.projectTag
-	if ctx.isDistinct {
-		nodeID = builder.appendDistinctNode(ctx, nodeID)
+	preProjectionOrderBys, deferScalarProjection := builder.canDeferCorrelatedScalarSetProjection(
+		ctx, nodeID, resultLen, len(boundHavingList) != 0, notCacheable, boundOrderBys,
+		boundCountExpr, boundOffsetExpr, rankOption,
+	)
+	if deferScalarProjection {
+		// ORDER BY is proven to use only the current input. Select the output
+		// rows first, then evaluate scalar-set projections for those rows.
+		// Keep pagination on its own node even without ORDER BY. The domain
+		// builder may need the complete input below this boundary.
+		nodeID = builder.appendSortNode(ctx, nodeID, preProjectionOrderBys)
+		if boundCountExpr != nil || boundOffsetExpr != nil {
+			node := builder.qry.Nodes[nodeID]
+			node.Limit = boundCountExpr
+			node.Offset = boundOffsetExpr
+		}
+		nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, true)
+		if err == nil && len(boundOrderBys) > 0 {
+			// Flattening the scalar creates joins that may reorder the selected
+			// rows. Restore the user-visible order after those joins.
+			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
+		}
+	} else {
+		// append PROJECT node
+		if ctx.normalizeGroupingSetDistinct {
+			nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable, allowDemand)
+		} else {
+			nodeID, err = builder.appendProjectionNode(ctx, nodeID, notCacheable, allowDemand)
+		}
+		if err != nil {
+			return
+		}
+
+		// append DISTINCT node
+		if ctx.isDistinct {
+			nodeID = builder.appendDistinctNode(ctx, nodeID)
+			if len(boundOrderBys) > 0 {
+				if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
+					return
+				}
+			}
+		}
+
+		// append SORT node (include limit, offset)
 		if len(boundOrderBys) > 0 {
-			if nodeID, resultSourceTag, err = builder.appendDistinctOrderProjectionNode(ctx, nodeID, boundOrderBys); err != nil {
-				return
+			nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
+		}
+
+		// attach limit/offset to last node
+		if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
+			node := builder.qry.Nodes[nodeID]
+
+			node.Limit = boundCountExpr
+			node.Offset = boundOffsetExpr
+			if rankOption != nil {
+				node.RankOption = rankOption
 			}
 		}
 	}
-
-	// append SORT node (include limit, offset)
-	if len(boundOrderBys) > 0 {
-		nodeID = builder.appendSortNode(ctx, nodeID, boundOrderBys)
-	}
-
-	// attach limit/offset to last node
-	if boundCountExpr != nil || boundOffsetExpr != nil || rankOption != nil {
-		node := builder.qry.Nodes[nodeID]
-
-		node.Limit = boundCountExpr
-		node.Offset = boundOffsetExpr
-		if rankOption != nil {
-			node.RankOption = rankOption
-		}
+	if err != nil {
+		return
 	}
 
 	// append result PROJECT node
@@ -7003,7 +7043,7 @@ func (builder *QueryBuilder) bindWhere(
 	ctx.whereFilters = whereList
 	var expr *plan.Expr
 	for _, cond := range whereList {
-		if nodeID, expr, err = builder.flattenFilterSubqueries(nodeID, cond, ctx); err != nil {
+		if nodeID, expr, err = builder.flattenWhereSubqueries(nodeID, cond, ctx); err != nil {
 			return
 		}
 		boundFilterList = append(boundFilterList, expr)
