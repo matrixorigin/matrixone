@@ -344,6 +344,95 @@ func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
 		project.Typ.SameCollation(column.Typ)
 }
 
+// Filtering both bags before subtraction preserves multiplicities when the
+// predicate is constant within each physical equality class. An integer key
+// copied unchanged into the physical tuple supplies that proof independently
+// of other keys that normalize their visible values.
+func (builder *QueryBuilder) canPushKeyedMinusAllFilters(node *plan.Node, filters []*plan.Expr) bool {
+	if node.NodeType != plan.Node_MINUS_ALL || len(filters) == 0 || len(node.Children) != 2 ||
+		len(node.BindingTags) != 1 || len(node.PhysicalEqualityKeyList) != len(node.ProjectList) {
+		return false
+	}
+	left, right := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
+	for _, filter := range filters {
+		// Move the conjunction together. Leaving an unproven conjunct above
+		// MINUS ALL could suppress its evaluation on surviving rows.
+		fn := filter.GetF()
+		if fn.GetFunc() == nil || len(fn.Args) != 2 || filter.PreparedNumeric != nil ||
+			filter.Typ.Id != int32(types.T_bool) || builder.filterPushdownBarrier(filter) {
+			return false
+		}
+		id, overload := function.DecodeOverloadID(fn.Func.Obj)
+		if overload != 0 || !comparisonEvaluationIsTotal(id, fn.Args[0].Typ, fn.Args[1].Typ) ||
+			!minusAllIntegerOperand(node, left, right, fn.Args[0]) ||
+			!minusAllIntegerOperand(node, left, right, fn.Args[1]) {
+			return false
+		}
+	}
+	return left != right && builder.plainMinusAllFilterArm(left) && builder.plainMinusAllFilterArm(right)
+}
+
+// A filtered-out row must have no branch projection diagnostics. Only
+// admit direct reads from an ordinary scan: even a deterministic CAST can
+// error or warn for particular values, depending on its target and overload.
+func (builder *QueryBuilder) plainMinusAllFilterArm(project *plan.Node) bool {
+	if project.NodeType != plan.Node_PROJECT || len(project.Children) != 1 ||
+		len(project.BindingTags) != 1 || !plainUnboundedInputNode(project) ||
+		!builder.isPlainOrdinaryScan(project.Children[0], builder.ctxByNode[project.NodeId]) {
+		return false
+	}
+	scan := builder.qry.Nodes[project.Children[0]]
+	for _, expr := range project.ProjectList {
+		if !existsLocalColumn(expr, scan.BindingTags[0]) {
+			return false
+		}
+	}
+	return SetMembershipNodeEvaluationIsTotal(project)
+}
+
+func minusAllIntegerOperand(set, left, right *plan.Node, operand *plan.Expr) bool {
+	if operand == nil || operand.PreparedNumeric != nil || !types.T(operand.Typ.Id).IsInteger() {
+		return false
+	}
+	if fn := operand.GetF(); fn != nil {
+		// Binding may widen an integer column or narrow a known integer
+		// literal to the column domain. Both casts must be lossless.
+		if fn.Func == nil || fn.GetSyntaxExplicitCast() || len(fn.Args) != 2 ||
+			fn.Args[1].GetT() == nil || isMediumIntPlanType(operand.Typ) {
+			return false
+		}
+		id, overload := function.DecodeOverloadID(fn.Func.Obj)
+		if id != function.CAST || (overload != 0 && overload != 2) {
+			return false
+		}
+		source := fn.Args[0]
+		return (integerDomainFits(types.T(source.Typ.Id), types.T(operand.Typ.Id)) ||
+			integerLiteralFitsAssignmentTarget(source, operand.Typ)) &&
+			minusAllIntegerOperand(set, left, right, source)
+	}
+	if lit := operand.GetLit(); lit != nil {
+		return lit.Src == nil
+	}
+	col := operand.GetCol()
+	if col == nil || col.RelPos != set.BindingTags[0] || col.ColPos < 0 ||
+		int(col.ColPos) >= len(set.ProjectList) || int(col.ColPos) >= len(left.ProjectList) ||
+		int(col.ColPos) >= len(right.ProjectList) {
+		return false
+	}
+	output := set.ProjectList[col.ColPos]
+	key := set.PhysicalEqualityKeyList[col.ColPos]
+	if output.GetCol() == nil || key.GetCol() == nil ||
+		key.GetCol().RelPos != output.GetCol().RelPos || key.GetCol().ColPos != output.GetCol().ColPos {
+		return false
+	}
+	for _, expr := range []*plan.Expr{output, key, left.ProjectList[col.ColPos], right.ProjectList[col.ColPos]} {
+		if expr.GetCol() == nil || expr.PreparedNumeric != nil || !isSameColumnType(expr.Typ, operand.Typ) {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeScalarReaggFilterRefs(expr *plan.Expr, groupTag int32, aliases map[[2]int32]int32) {
 	if expr == nil {
 		return
@@ -1032,9 +1121,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		// Physical equality keys can identify distinct visible values (for
 		// example PAD SPACE 'a' and 'a '). An outer byte-sensitive predicate
 		// must not change which rows match, cancel or survive deduplication.
-		// Until equivalence-preservation is proven, keep such predicates above
-		// the set operation, while still optimizing each branch's own filters.
-		if node.NodeType != plan.Node_UNION_ALL && len(node.PhysicalEqualityKeyList) > 0 {
+		// Only bypass this barrier for proven integer predicates on MINUS ALL.
+		if node.NodeType != plan.Node_UNION_ALL && len(node.PhysicalEqualityKeyList) > 0 &&
+			!builder.canPushKeyedMinusAllFilters(node, filters) {
 			cantPushdown = append(cantPushdown, filters...)
 			filters = nil
 		}

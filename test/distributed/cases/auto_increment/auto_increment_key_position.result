@@ -29,10 +29,10 @@ select seq, grp from ai_key_ordinary order by seq;
 2  ¦  2
 show index from ai_key_ordinary;
 ➤ Table[12,15,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,64,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,256,0]  ¦  Collation[12,1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[-5,64,0]  ¦  Packed[12,4,0]  ¦  Null[12,3,0]  ¦  Index_type[12,11,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,2048,0]  ¦  Index_params[12,2048,0]  ¦  Visible[12,3,0]  ¦  Expression[12,65535,0]  𝄀
-ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  1  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  grp  𝄀
-ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  2  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  seq  𝄀
-ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  1  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  seq  𝄀
-ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  2  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  grp
+ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  1  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  2  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  1  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  2  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null
 create table ai_key_multi (grp int primary key, first_id int auto_increment, second_id int auto_increment);
 insert into ai_key_multi(grp) values (1), (2);
 create index seq_tail on ai_key_multi(grp, first_id);
