@@ -29,9 +29,9 @@ extern "C" {
 // thresholds set at create:
 //   - the entry threshold: a page gets an entry once a hashed counter of its keys reaches
 //     it; before that its keys are 8-byte keys in a flat buffer;
-//   - the bitmap threshold: a page with an entry holds its keys as 16-bit offsets in a
+//   - the sparse ratio: a page with an entry holds its keys as 16-bit offsets in a
 //     segment of one shared buffer, and becomes a bitmap of 2^MO_PBITMAP_PAGE_BITS bits
-//     when it reaches it.
+//     once it holds 1/sparse_ratio of the page's keys.
 //   - mo_pbitmap_finish moves the flat keys of pages that got an entry into them and
 //     sorts the segments; it does not sort the flat buffer.
 //   - mo_pbitmap_merge_all merges finished bitmaps: pages first, then flat keys of a
@@ -40,20 +40,20 @@ extern "C" {
 //   - mo_pbitmap_finalize is mo_pbitmap_merge_all of one bitmap. The read functions need
 //     a finalized bitmap and are then safe from concurrent readers.
 #define MO_PBITMAP_PAGE_BITS 13
-// Default bitmap threshold (1/16 of a page: a bitmap is no larger than its keys' offsets
-// past it) and entry threshold.
-#define MO_PBITMAP_DENSE_KEYS 512
-#define MO_PBITMAP_PROMOTE_KEYS 16
+// Default sparse ratio (a page is a bitmap from 1/16 of its keys, where a bitmap is no
+// larger than its keys' offsets) and entry threshold.
+#define MO_PBITMAP_SPARSE_RATIO 16
+#define MO_PBITMAP_ENTRY_KEYS 16
 #define MO_PBITMAP_OK 0
 #define MO_PBITMAP_OOM 2
 #define MO_PBITMAP_INVALID_INPUT 3
 // Returned when an allocation would exceed the byte budget of the call.
 #define MO_PBITMAP_BUDGET 5
 
-// Creates an empty bitmap with a bitmap threshold of dense_keys and an entry threshold of
-// promote_keys keys per page; 0 takes the default. 2 <= promote_keys <= 255 and
-// promote_keys <= dense_keys <= 2^MO_PBITMAP_PAGE_BITS.
-int mo_pbitmap_create(void **out, uint32_t dense_keys, uint32_t promote_keys);
+// Creates an empty bitmap in which a page is a bitmap from 1/sparse_ratio of its
+// 2^MO_PBITMAP_PAGE_BITS keys and gets an entry at entry_keys keys; 0 takes the default.
+// 2 <= entry_keys <= 255 and entry_keys <= 2^MO_PBITMAP_PAGE_BITS / sparse_ratio.
+int mo_pbitmap_create(void **out, uint32_t sparse_ratio, uint32_t entry_keys);
 void mo_pbitmap_free(void *pb);
 // Adds the non-NULL keys of a fixed-width little-endian unsigned column (1, 2, 4 or 8
 // bytes, zero-extended; nullmap bit i set for a NULL row) and finalizes, with no budget.

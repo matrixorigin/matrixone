@@ -324,7 +324,7 @@ static void mo_pb_sort_segs(mo_pbitmap_t *b) {
 #define MO_PB_RUN_NOT_TAKEN (-1)
 
 // mo_pb_add_run adds a run of n offsets o of page idx, which is not a bitmap and gets
-// fewer than its bitmap threshold of them, in one step: into its segment, grown once to the class it
+// fewer than its sparse ratio of them, in one step: into its segment, grown once to the class it
 // needs, or into a new segment when there are at least the entry threshold. sorted tells o is
 // ascending. A run it does not take is left to the add loop. Room is made before
 // anything is changed.
@@ -373,7 +373,7 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
 
 // MO_PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T. Without NULLs,
 // a run of keys of one page is added in one pass: straight into a bitmap when the page
-// is one or the run fills it to the bitmap threshold, else as offsets into a segment
+// is one or the run fills it to the sparse ratio, else as offsets into a segment
 // (mo_pb_add_run); other keys one by one:
 // a key of a page with an entry goes into it, another into the flat buffer until its
 // page's counter reaches the entry threshold, when the page gets an entry.
@@ -398,7 +398,7 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
         looked = (uint64_t)nx >> BITS == idx ? i : i + 1;                               \
       }                                                                                 \
       if (!nulls && i >= looked) {                                                      \
-        /* a run that fills its page to the bitmap threshold goes into a bitmap */    \
+        /* a run that fills its page to the sparse ratio goes into a bitmap */    \
         p = mo_pb_find(b, idx);                                                         \
         cur = idx;                                                                      \
         const bool was_bitmap = p && p->kind == BITMAP;                                 \
@@ -413,7 +413,7 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
         uint64_t rlo = k, rhi = k;                                                      \
         if (to_bitmap) {                                                                \
           /* a page that is not a bitmap gets the run's bits through scratch once       \
-             the run brings it to the bitmap threshold */                               \
+             the run brings it to the sparse ratio */                               \
           uint64_t *w = was_bitmap ? mo_pb_bm(b, p->off) : scratch;                     \
           uint64_t acc = 1ULL << (k & 63);                                              \
           size_t word = (size_t)((k & MASK) >> 6), wlo = word, whi = word;              \
@@ -525,15 +525,15 @@ MO_PB_DEFINE_ADD(uint16_t, mo_pb_add_u16)
 MO_PB_DEFINE_ADD(uint32_t, mo_pb_add_u32)
 MO_PB_DEFINE_ADD(uint64_t, mo_pb_add_u64)
 
-int mo_pbitmap_create(void **out, uint32_t dense_keys, uint32_t promote_keys) {
-  if (!dense_keys) dense_keys = MO_PBITMAP_DENSE_KEYS;
-  if (!promote_keys) promote_keys = MO_PBITMAP_PROMOTE_KEYS;
-  if (!out || promote_keys < 2 || promote_keys > UINT8_MAX || dense_keys < promote_keys || dense_keys > SPAN)
-    return MO_PBITMAP_INVALID_INPUT;
+int mo_pbitmap_create(void **out, uint32_t sparse_ratio, uint32_t entry_keys) {
+  if (!sparse_ratio) sparse_ratio = MO_PBITMAP_SPARSE_RATIO;
+  if (!entry_keys) entry_keys = MO_PBITMAP_ENTRY_KEYS;
+  const uint32_t dense_keys = sparse_ratio <= SPAN ? SPAN / sparse_ratio : 0;
+  if (!out || entry_keys < 2 || entry_keys > UINT8_MAX || dense_keys < entry_keys) return MO_PBITMAP_INVALID_INPUT;
   mo_pbitmap_t *b = calloc(1, sizeof(mo_pbitmap_t));
   if (!b) return MO_PBITMAP_OOM;
   b->dense = dense_keys;
-  b->promote = promote_keys;
+  b->promote = entry_keys;
   for (int c = 0; c < NCLS; c++) b->freel[c] = NONE;
   b->lo = UINT64_MAX;
   b->readable = true;
@@ -700,7 +700,7 @@ static int mo_pb_merge_page(mo_pbitmap_t *d, const mo_pbitmap_t *src, const mo_p
 }
 
 // mo_pb_promote moves the flat keys of owner into a page of d: an existing page, or a
-// new segment (a bitmap from the bitmap threshold) for a page whose keys counted over all
+// new segment (a bitmap from the sparse ratio) for a page whose keys counted over all
 // runs reach the entry threshold, without sorting; cnt counts the keys of each page, hashed into nc counters.
 static int mo_pb_promote(mo_pbitmap_t *d, mo_pbitmap_t *owner, const uint16_t *cnt, size_t nc) {
   size_t m = 0;

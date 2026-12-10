@@ -432,7 +432,7 @@ const pagedBitmapPageBytes = int64(1) << (C.MO_PBITMAP_PAGE_BITS - 3)
 
 // PagedBitmap collects integer keys without knowing their range (cgo/pbitmap.h): a page
 // of 2^MO_PBITMAP_PAGE_BITS keys holds 16-bit offsets, or a bitmap from
-// MO_PBITMAP_DENSE_KEYS keys, and pages with few keys keep them as 8-byte keys. Each call that allocates
+// 1/MO_PBITMAP_SPARSE_RATIO of their keys, and pages with few keys keep them as 8-byte keys. Each call that allocates
 // reserves, with admission, a budget beyond the memory held, and keeps only what it
 // holds after, until Free.
 type PagedBitmap struct {

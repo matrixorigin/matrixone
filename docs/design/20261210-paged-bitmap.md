@@ -36,12 +36,14 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
   - no storage: its keys are **8-byte flat keys**, shared by all such pages;
   - **16-bit offsets** in a segment of one shared buffer, once a hashed count of its keys
     reaches the **entry threshold** (default 16);
-  - a **bitmap** of 8192 bits (1 KB), once its keys reach the **bitmap threshold** (default 512,
-    1/16 of the page, where a bitmap is no larger than the offsets it replaces).
+  - a **bitmap** of 8192 bits (1 KB), once its keys reach the **sparse ratio** of the page
+    (default 1/16, 512 keys, where a bitmap is no larger than the offsets it replaces); a page
+    below it is sparse.
 
-  Both thresholds are set when the bitmap is created (0 takes the default; the entry threshold
-  is 2 to 255 and at most the bitmap threshold, which is at most 8192).
-- **Never sparse.** A set never changes into another structure while keys are added; its
+  Both are set when the bitmap is created, the sparse ratio as a denominator so that it keeps
+  its meaning for another page size (0 takes the default; the entry threshold is 2 to 255 and
+  at most the page's keys divided by the sparse ratio).
+- **One structure.** A set never changes into another structure while keys are added; its
   memory stays within about 9 bytes per key for any distribution (8-byte flat keys and a
   1-byte counter; offsets 2 bytes; a bitmap at most 2 bytes per key).
 - **Unsorted adds, sorted once.** Keys are added in arrival order. A collector readies its set
@@ -65,8 +67,8 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
 
 A key whose page has storage goes into it. Another key is appended to the flat buffer and its
 page's counter is incremented; at the entry threshold the page gets a segment. A segment that
-reaches the bitmap threshold becomes a bitmap. Keys of one page that arrive together (a run)
-are added in one step: a run that brings its page to the bitmap threshold goes into a bitmap,
+reaches the sparse ratio becomes a bitmap. Keys of one page that arrive together (a run)
+are added in one step: a run that brings its page to the sparse ratio goes into a bitmap,
 and a shorter one into a segment of the size it needs. A run is collected in a scratch bitmap
 first and given to the page only once its distinct keys reach the threshold, so pages
 revisited between runs or runs of repeated keys do not make bitmaps of a few keys. Keys of a primary-key scan
@@ -78,7 +80,7 @@ buffer or a segment.
 `finish` moves a collector's flat keys whose page got storage later into it. `merge_all`:
 
 1. merges every page of every set (bitmap with bitmap, bitmap with segment, segment with
-   segment, a segment reaching the bitmap threshold becoming a bitmap);
+   segment, a segment reaching the sparse ratio becoming a bitmap);
 2. places every flat key whose page now has storage into it;
 3. counts the remaining flat keys per page over all sets, and gives each page that reaches a
    threshold its storage, without sorting;
@@ -153,7 +155,7 @@ after `finalize`, against CRoaring roaring64 (live `malloc` bytes, before and af
 | 2 keys per page | 8.2B | 8.02 | 5.20 | 5.13 | 8 | 512 | 8.00 | 2.50 |
 | random 62-bit | 4.6e18 | 8.02 | 93 | 81 | 8 | — | 8.00 | 22 |
 
-The paged bitmap is never above 8 bytes per key. Between the entry and bitmap thresholds it
+The paged bitmap is never above 8 bytes per key. Between the entry threshold and the sparse ratio it
 holds about twice its serialized size: segments are rounded up to their size class and the
 shared segment buffer to a power of two.
 
@@ -191,7 +193,7 @@ counter each, and `finalize` copies the 2M flat keys although they arrive in ord
 | A shared buffer compacted (sorted, dense pages extracted) whenever it fills | Repeated sorts of sparse keys; slower than sorting once. |
 | An 8 KB segment preallocated per page | Same memory as a bitmap per page; no saving for sparse keys. |
 | Each collector sorts its flat keys, the merge interleaves them | Interleaving runs through a heap is serial; slower than splitting into buckets and sorting them on threads, and wasted when a page later gets storage. |
-| 2^16-key pages with a 1/16 bitmap threshold | Clustered keys (runs of a few thousand) stay offsets; 8192-key pages turn them into bitmaps at the same memory. |
+| 2^16-key pages with a 1/16 sparse ratio | Clustered keys (runs of a few thousand) stay offsets; 8192-key pages turn them into bitmaps at the same memory. |
 | Copy the set into CRoaring or sorted64 at the end | The paged bitmap is no larger and is faster to test. |
 
 ## Validation

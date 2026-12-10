@@ -239,16 +239,21 @@ void test_deserialize_rejects(void) {
     mo_pbitmap_free(pb);
 }
 
-// The thresholds set at create decide a page's form: a bitmap from dense_keys keys, a
-// segment from promote_keys keys, flat keys below; invalid thresholds are rejected, and
-// a segment above the default bitmap threshold survives serialization.
+// The thresholds set at create decide a page's form: a bitmap from 1/sparse_ratio of its
+// keys, a segment from entry_keys keys, flat keys below; invalid thresholds are rejected,
+// and a segment above the default sparse ratio survives serialization.
 void test_thresholds(void) {
     printf("Testing thresholds...\n");
     void *pb = NULL;
-    CHECK(mo_pbitmap_create(&pb, 1, 0) == MO_PBITMAP_INVALID_INPUT, "dense below promote");
-    CHECK(mo_pbitmap_create(&pb, 0, 1) == MO_PBITMAP_INVALID_INPUT, "promote 1");
-    CHECK(mo_pbitmap_create(&pb, 0, 256) == MO_PBITMAP_INVALID_INPUT, "promote 256");
-    CHECK(mo_pbitmap_create(&pb, (1u << MO_PBITMAP_PAGE_BITS) + 1, 0) == MO_PBITMAP_INVALID_INPUT, "dense above a page");
+    const uint32_t span = 1u << MO_PBITMAP_PAGE_BITS;
+    CHECK(mo_pbitmap_create(&pb, span / 8, 0) == MO_PBITMAP_INVALID_INPUT, "bitmap below the entry threshold");
+    CHECK(mo_pbitmap_create(&pb, 0, 1) == MO_PBITMAP_INVALID_INPUT, "entry 1");
+    CHECK(mo_pbitmap_create(&pb, 0, 256) == MO_PBITMAP_INVALID_INPUT, "entry 256");
+    CHECK(mo_pbitmap_create(&pb, span + 1, 2) == MO_PBITMAP_INVALID_INPUT, "ratio above a page");
+    CHECK(mo_pbitmap_create(&pb, span / 2, 2) == MO_PBITMAP_OK, "a bitmap from 2 keys");
+    mo_pbitmap_free(pb);
+    CHECK(mo_pbitmap_create(&pb, 1, 0) == MO_PBITMAP_OK, "a bitmap from a full page");
+    mo_pbitmap_free(pb);
     CHECK(mo_pbitmap_create(NULL, 0, 0) == MO_PBITMAP_INVALID_INPUT, "no out");
     const uint64_t page = 1ULL << MO_PBITMAP_PAGE_BITS;
     uint64_t k[200], want[200];
@@ -257,7 +262,7 @@ void test_thresholds(void) {
     for (int i = 0; i < 10; i++) k[n++] = 9 * page + (uint64_t)i * 5;   // segment page
     for (int i = 0; i < 2; i++) k[n++] = 20 * page + (uint64_t)i;       // flat keys
     for (int mode = 0; mode < 2; mode++) {  // in order, then one key per batch
-        CHECK(mo_pbitmap_create(&pb, 64, 4) == MO_PBITMAP_OK, "create");
+        CHECK(mo_pbitmap_create(&pb, span / 64, 4) == MO_PBITMAP_OK, "create");
         if (mode == 0) {
             CHECK(mo_pbitmap_add_fixed(pb, k, n * 8, 8, n, NULL, 0) == MO_PBITMAP_OK, "add");
         } else {
@@ -275,7 +280,7 @@ void test_thresholds(void) {
     }
     uint64_t big[1000];
     for (int i = 0; i < 1000; i++) big[i] = 5 * page + (uint64_t)i * 3;
-    CHECK(mo_pbitmap_create(&pb, 2048, 0) == MO_PBITMAP_OK, "create");
+    CHECK(mo_pbitmap_create(&pb, span / 2048, 0) == MO_PBITMAP_OK, "create");
     CHECK(mo_pbitmap_add_fixed(pb, big, sizeof(big), 8, 1000, NULL, 0) == MO_PBITMAP_OK, "add");
     CHECK(mo_pbitmap_pages(pb) == 1 && mo_pbitmap_serialized_size(pb) == 16 + 16 + 2000, "a 1000-key segment");
     check(pb, big, 1000, "large segment");
