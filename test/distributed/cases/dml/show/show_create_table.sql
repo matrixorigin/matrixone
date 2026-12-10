@@ -53,7 +53,7 @@ INSERT INTO t1 (a, b, d) VALUES (3, 35, 'Dolor Sit');
 
 alter table t1 modify c bigint not null default 100;
 
--- ERROR 3819 (HY000): constraint violation: Column 'c' cannot be null
+-- ERROR 1048 (23000): Column 'c' cannot be null
 INSERT INTO t1 (a, b, d, c) VALUES (4, 45, 'Lorem Ipsum', null);
 
 desc t1;
@@ -82,7 +82,7 @@ show create table t2;
 
 INSERT INTO t2 (a, b, d, c) VALUES (4, 45, 'Lorem Ipsum', null);
 
--- ERROR 3819 (HY000): constraint violation: Column 'c' cannot be null
+-- ERROR 1048 (23000): Column 'c' cannot be null
 alter table t2 modify c bigint not null default 200;
 desc t2;
 show create table t2;
@@ -103,7 +103,7 @@ alter table t3 add column e enum('Y', 'N') not null default 'Y';
 desc t3;
 show create table t3;
 
---ERROR 3819 (HY000): constraint violation: Column 'e' cannot be null
+--ERROR 1048 (23000): Column 'e' cannot be null
 INSERT INTO t3 (id, i, j, t, e) VALUES (4, NULL, 50, 'Example text 4', null);
 select * from t3 order by id;
 

@@ -1,6 +1,16 @@
 drop database if exists test;
 create database test;
 use test;
+create table t_error_codes (id int primary key, event varchar(20) not null, v int, constraint ck_v check (v > 0));
+insert into t_error_codes values (1, 'original', 1);
+insert into t_error_codes values (2, null, 1);
+update t_error_codes set event = null where id = 1;
+update t_error_codes set event = (select cast(null as char)) where id = 1;
+insert into t_error_codes values (1, 'valid', 2), (1, 'valid', 3) on duplicate key update event = if(values(v) = 2, null, values(event));
+insert into t_error_codes values (2, 'invalid', 0);
+insert into t_error_codes values (3, 'check unknown', null);
+select id, event, v from t_error_codes order by id;
+drop table t_error_codes;
 create table t1(a int not null, b int);
 create table t2(a int, b int);
 create table t3(a int, b int);

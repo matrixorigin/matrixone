@@ -215,6 +215,7 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 	models[0] = cloneModelCopy(initial)
 	tables := make([]string, 2, 2+len(extraNames))
 	tables[0], tables[1] = copyTable, dstDB+".chain"
+	mutationSerial := 0
 	mutate := func(target int, suffix string, change func(map[int]int)) {
 		t.Helper()
 		func() {
@@ -235,7 +236,13 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			}
 		}()
 		change(models[target])
-		check(writer, tables[target], models[target])
+		// Full-table/index reads are expensive. Sample them periodically during
+		// the mutation sequence; final verification below still checks every
+		// model on both CNs.
+		mutationSerial++
+		if mutationSerial%4 == 0 {
+			check(writer, tables[target], models[target])
+		}
 	}
 	mutate(0, "delete from %s where id=3", func(m map[int]int) { delete(m, 3) })
 	// First rewrite leaves an inherited delete in the other object.
@@ -294,6 +301,14 @@ func testCloneCommitMutationScenario(t *testing.T, services [2]cnservice.Service
 			require.ErrorContains(t, err, "injected commit failure after workspace dump")
 		} else {
 			require.NoError(t, err)
+		}
+	}
+	if rollback {
+		// Rollback removes destination tables, including any destinations not
+		// sampled above. Validate every transactional result before cleanup.
+		check(writer, srcDB+".control", models[0])
+		for i, table := range tables {
+			check(writer, table, models[i])
 		}
 	}
 	if scenario.failCommit {

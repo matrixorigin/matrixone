@@ -493,17 +493,21 @@ func tpchTrace(scale, turns int, cutoffShare float64) (trace []simAccess, workin
 }
 
 // simPolicies are the policies compared on a trace.
-func simPolicies(t testing.TB, capacity int64, trace []simAccess) ([]string, []simPolicy, func()) {
+func simPolicies(t testing.TB, capacity int64, trace []simAccess, includeOPT ...bool) ([]string, []simPolicy, func()) {
 	cache := newSimCache(t, capacity, true)
 	nodoor := newSimCache(t, capacity, false)
-	return []string{"wtinylfu", "wtinylfu-nodoor", "s3fifo", "s3fifo+skip", "s3fifo+fill", "lru", "opt"},
-		[]simPolicy{cache, nodoor, newSimS3FIFO(capacity, noCutoff), newSimS3FIFO(capacity, cutoffSkip),
-			newSimS3FIFO(capacity, cutoffFill), newSimLRU(capacity), newSimOPT(capacity, trace)},
-		func() { cache.close(); nodoor.close() }
+	names := []string{"wtinylfu", "wtinylfu-nodoor", "s3fifo", "s3fifo+skip", "s3fifo+fill", "lru"}
+	policies := []simPolicy{cache, nodoor, newSimS3FIFO(capacity, noCutoff), newSimS3FIFO(capacity, cutoffSkip),
+		newSimS3FIFO(capacity, cutoffFill), newSimLRU(capacity)}
+	if len(includeOPT) == 0 || includeOPT[0] {
+		names = append(names, "opt")
+		policies = append(policies, newSimOPT(capacity, trace))
+	}
+	return names, policies, func() { cache.close(); nodoor.close() }
 }
 
-func compare(t testing.TB, label string, capacity int64, trace []simAccess, from int) map[string]simResult {
-	names, policies, done := simPolicies(t, capacity, trace)
+func compare(t testing.TB, label string, capacity int64, trace []simAccess, from int, includeOPT ...bool) map[string]simResult {
+	names, policies, done := simPolicies(t, capacity, trace, includeOPT...)
 	defer done()
 	results := map[string]simResult{}
 	for i, p := range policies {
@@ -524,7 +528,8 @@ func TestPolicyTPCH(t *testing.T) {
 	from := len(trace) / 3
 	for _, share := range []float64{0.05, 0.15, 0.3, 0.6, 1.1} {
 		capacity := int64(float64(workingSet) * share)
-		r := compare(t, fmt.Sprintf("cache=%3.0f%%", 100*share), capacity, trace, from)
+		// These assertions do not consume OPT; skip its construction and full-trace simulation.
+		r := compare(t, fmt.Sprintf("cache=%3.0f%%", 100*share), capacity, trace, from, false)
 		ours := r["wtinylfu"]
 		for _, other := range []string{"s3fifo", "s3fifo+skip", "s3fifo+fill", "lru"} {
 			assert.GreaterOrEqual(t, ours.byteHit(), r[other].byteHit(), "share %v, %s", share, other)

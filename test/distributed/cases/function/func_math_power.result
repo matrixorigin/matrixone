@@ -223,15 +223,15 @@ id    p is null    x is null    c is null
 5    1    1    1
 CREATE TABLE math_null_required(v DOUBLE NOT NULL);
 INSERT INTO math_null_required SELECT POWER(0,-1);
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 INSERT INTO math_null_required SELECT POWER(-2,0.5);
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 INSERT INTO math_null_required SELECT EXP(710);
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 INSERT INTO math_null_required SELECT COT(0);
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 INSERT INTO math_null_required SELECT POWER(b,e) FROM math_null_src;
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 SELECT COUNT(*) FROM math_null_required;
 COUNT(*)
 0

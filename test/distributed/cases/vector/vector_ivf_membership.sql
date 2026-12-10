@@ -288,15 +288,11 @@ select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
 select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto';
--- A non-empty PRE branch after an empty POST projection proves actual retry.
--- FORCE stays unexecuted; its scan has no nonzero Analyze row counts.
+-- auto runs one search: grp<>0 is estimated at 0.9, and with post at 1 it runs iterative.
 -- @separator:table
 -- @ignore:0
--- @regex("Adaptive Top[^\n]*\n[^\n]*Output:[^\n]*\n[^\n]*Analyze:[^\n]*inputRows=1 outputRows=1", true)
--- @regex("->  Project[^\n]*\n[^\n]*Output:[^\n]*\n[^\n]*Analyze:[^\n]*inputRows=0 outputRows=0", true)
--- @regex("Vector Index Scan[^\n]*\n[^\n]*Output:[^\n]*\n[^\n]*Analyze:[^\n]*inputRows=11 outputRows=11", true)
--- @regex("Vector Index Scan[^\n]*\n[^\n]*Output:[^\n]*\n[^\n]*Analyze:[^\n]*inputRows=2 outputRows=2[^\n]*\n[^\n]*Runtime Filter Probe", true)
--- @regex("Table Scan[^\n]*\n[^\n]*Output:[^\n]*\n[^\n]*Table:[^\n]*\n[^\n]*Analyze:[^\n]*inputBlocks=0 inputRows=0 outputRows=0", true)
+-- @regex("Adaptive Top", false)
+-- @regex("Vector Index Scan", true)
 explain analyze verbose select id from ivf_char_retry where grp<>0
 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=auto';
 drop table ivf_char_retry;

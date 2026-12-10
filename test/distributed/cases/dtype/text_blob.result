@@ -208,7 +208,7 @@ create table blob_02(b1 blob,b2 int,primary key(b1,b2));
 not supported: BLOB column 'b1' cannot be in index
 create table blob_02(b1 blob not null,b2 int);
 insert into blob_02 values (null,40);
-constraint violation: Column 'b1' cannot be null
+Column 'b1' cannot be null
 insert into blob_02 values ('12345',43);
 insert into blob_02 values ('tennis','0934');
 select * from blob_02;

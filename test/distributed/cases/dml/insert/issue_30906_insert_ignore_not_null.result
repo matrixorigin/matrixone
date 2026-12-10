@@ -32,7 +32,7 @@ select * from ig_issue order by u;
 11  ¦  0  𝄀
 12  ¦  12
 insert into ig_issue(u, nn) values(40, null);
-constraint violation: Column 'nn' cannot be null
+Column 'nn' cannot be null
 select * from ig_issue order by u;
 ➤ u[4,32,0]  ¦  nn[4,32,0]  𝄀
 0  ¦  0  𝄀
@@ -165,7 +165,7 @@ select * from ig_pk order by id, nn;
 1  ¦  10  ¦  100  𝄀
 2  ¦  0  ¦  300
 insert into ig_pk values(null, 1, 1);
-constraint violation: Column 'id' cannot be null
+Column 'id' cannot be null
 select * from ig_pk order by id, nn;
 ➤ id[4,32,0]  ¦  nn[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10  ¦  100  𝄀
@@ -245,14 +245,14 @@ drop table fk_uuid_par;
 drop table fk_par;
 create table ig_geo(id int, g geometry not null);
 insert ignore into ig_geo values (1, null);
-constraint violation: Column 'g' cannot be null
+Column 'g' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'g' cannot be null
+Error  ¦  1048  ¦  Column 'g' cannot be null
 select id, st_astext(g) from ig_geo;
 ➤ id[4,32,0]  ¦  st_astext(g)[12,65535,0]
 insert into ig_geo values (2, null);
-constraint violation: Column 'g' cannot be null
+Column 'g' cannot be null
 select count(*) as geo_rows from ig_geo;
 ➤ geo_rows[-5,64,0]  𝄀
 0
@@ -389,9 +389,9 @@ select id, a from r6_f1k order by id, a;
 create table r6_f2u(id int primary key, a int not null check(a > 0), src int);
 insert into r6_f2u values (1, 7, null);
 update ignore r6_f2u set a = src;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 update r6_f2u set a = src;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select id, a, src from r6_f2u order by id;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  src[4,32,0]  𝄀
 1  ¦  7  ¦  null
@@ -402,7 +402,7 @@ select id, a, src from r6_f2u order by id;
 create table r6_f2g(id int primary key, a int not null, g int generated always as (a + 1) stored, src int);
 insert into r6_f2g(id, a, src) values (1, 7, null);
 update ignore r6_f2g set a = src;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 select id, a, g, src from r6_f2g order by id;
 ➤ id[4,32,0]  ¦  a[4,32,0]  ¦  g[4,32,0]  ¦  src[4,32,0]  𝄀
 1  ¦  7  ¦  8  ¦  null
@@ -496,10 +496,10 @@ f1b  ¦  10  ¦  10  𝄀
 f1b  ¦  12  ¦  12
 create table r7_f1s(a int not null, b int);
 insert into r7_f1s(a, b) select x, x from r7_src;
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'a' cannot be null
+Error  ¦  1048  ¦  Column 'a' cannot be null
 select 'f1s' as mark, a, b from r7_f1s order by a, b;
 ➤ mark[12,3,0]  ¦  a[4,32,0]  ¦  b[4,32,0]
 create table r7_f2_pp(id int primary key, a int, b int);
@@ -529,7 +529,7 @@ r8_t_valid  ¦  0  ¦  0  ¦  1  𝄀
 r8_t_valid  ¦  5  ¦  5  ¦  6
 create table r8_ts(a int not null, g int not null generated always as (nullif(a,0)) stored, h int generated always as (g+1) stored);
 insert into r8_ts(a) values(null);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 create table r8_d(a int not null, b int default (a+1));
 insert ignore into r8_d(a) values(null);
 show warnings;
@@ -553,7 +553,7 @@ select 'r8_dnn' as mark, a, b from r8_dnn;
 r8_dnn  ¦  0  ¦  1
 create table r8_ds(a int not null, b int default (a+1));
 insert into r8_ds(a) values(null);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 create table r8_fwd(b int default (a+1), a int not null, c int);
 insert ignore into r8_fwd(a) values(null);
 show warnings;
@@ -580,10 +580,10 @@ select 'r9_pkv' as mark, id, a, g from r9_pkv;
 ➤ mark[12,6,0]  ¦  id[4,32,0]  ¦  a[4,32,0]  ¦  g[4,32,0]  𝄀
 r9_pkv  ¦  1  ¦  5  ¦  6
 insert into r9_pk(a) values(null);
-constraint violation: Column 'g' cannot be null
+Column 'g' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'g' cannot be null
+Error  ¦  1048  ¦  Column 'g' cannot be null
 select 'r9_pk_strict' as mark, id, a, g from r9_pk;
 ➤ mark[12,12,0]  ¦  id[4,32,0]  ¦  a[4,32,0]  ¦  g[4,32,0]
 create table r9_t(a int, g int not null generated always as (a+1) stored, check (g>0));
@@ -601,10 +601,10 @@ select 'r9_t_valid' as mark, a, g from r9_t;
 ➤ mark[12,10,0]  ¦  a[4,32,0]  ¦  g[4,32,0]  𝄀
 r9_t_valid  ¦  5  ¦  6
 insert into r9_t(a) values(null);
-constraint violation: Column 'g' cannot be null
+Column 'g' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'g' cannot be null
+Error  ¦  1048  ¦  Column 'g' cannot be null
 select 'r9_t_strict' as mark, a, g from r9_t order by a;
 ➤ mark[12,11,0]  ¦  a[4,32,0]  ¦  g[4,32,0]  𝄀
 r9_t_strict  ¦  5  ¦  6
@@ -669,10 +669,10 @@ r9_d_valid  ¦  0  ¦  0  𝄀
 r9_d_valid  ¦  5  ¦  6
 create table r9_ds(a int not null, b int default (a+1));
 insert into r9_ds(a,b) values(null, default);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'a' cannot be null
+Error  ¦  1048  ¦  Column 'a' cannot be null
 select 'r9_ds' as mark, a, b from r9_ds;
 ➤ mark[12,5,0]  ¦  a[4,32,0]  ¦  b[4,32,0]
 create table r9_dnn(a int not null, b int not null default (a+1));
@@ -707,10 +707,10 @@ r9_ad_empty  ¦  7  ¦  8  𝄀
 r9_ad_empty  ¦  7  ¦  8
 create table r10_dl(a int, d datalink not null);
 insert ignore into r10_dl values (1, null);
-constraint violation: Column 'd' cannot be null
+Column 'd' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'd' cannot be null
+Error  ¦  1048  ¦  Column 'd' cannot be null
 select 'r10_dl_null' as mark, a from r10_dl;
 ➤ mark[12,11,0]  ¦  a[4,32,0]
 insert ignore into r10_dl values (2, 'file://$resources/load_data/time_date_1.csv');
@@ -720,15 +720,15 @@ select 'r10_dl_valid' as mark, a, d = cast('file://$resources/load_data/time_dat
 ➤ mark[12,12,0]  ¦  a[4,32,0]  ¦  d_eq[-6,8,0]  𝄀
 r10_dl_valid  ¦  2  ¦  1
 insert ignore into r10_dl values (3, null), (4, 'file://$resources/load_data/time_date_1.csv');
-constraint violation: Column 'd' cannot be null
+Column 'd' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'd' cannot be null
+Error  ¦  1048  ¦  Column 'd' cannot be null
 select 'r10_dl_mixed' as mark, a from r10_dl;
 ➤ mark[12,12,0]  ¦  a[4,32,0]  𝄀
 r10_dl_mixed  ¦  2
 insert into r10_dl values (5, null);
-constraint violation: Column 'd' cannot be null
+Column 'd' cannot be null
 select 'r10_dl_strict' as mark, a from r10_dl;
 ➤ mark[12,13,0]  ¦  a[4,32,0]  𝄀
 r10_dl_strict  ¦  2
@@ -768,10 +768,10 @@ r10_lcl_sfk  ¦  3  ¦  2  ¦  4  ¦  5  ¦  null
 drop table r10_lcl_sfk;
 create table r10_lds_sfk(id int primary key auto_increment, a int not null, b int default (a+1), pid int, constraint sfk_lds foreign key (pid) references r10_lds_sfk(id));
 load data inline format='csv', data='1\n\\N\n2' into table r10_lds_sfk fields terminated by ',' (a);
-constraint violation: Column 'a' cannot be null
+Column 'a' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'a' cannot be null
+Error  ¦  1048  ¦  Column 'a' cannot be null
 select 'r10_lds_sfk' as mark, id, a, b, pid from r10_lds_sfk order by a;
 ➤ mark[12,11,0]  ¦  id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  ¦  pid[4,32,0]
 drop table r10_lds_sfk;
@@ -828,10 +828,10 @@ r14_nulld  ¦  2  ¦  null
 drop table r14_nulld;
 create table r14_strictd(id int primary key, u bigint not null default (abs(null)), unique key uks_r14(u));
 insert into r14_strictd(id) values (1);
-constraint violation: Column 'u' cannot be null
+Column 'u' cannot be null
 show warnings;
 ➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
-Error  ¦  3819  ¦  constraint violation: Column 'u' cannot be null
+Error  ¦  1048  ¦  Column 'u' cannot be null
 select 'r14_strictd' as mark, id from r14_strictd;
 ➤ mark[12,11,0]  ¦  id[4,32,0]
 drop table r14_strictd;

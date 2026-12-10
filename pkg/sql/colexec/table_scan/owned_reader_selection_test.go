@@ -51,6 +51,9 @@ func (r *ownedSelectionTestReader) ReadWithFilter(_ context.Context, _ []string,
 	}
 	require.Equal(r.t, []int{0, 1}, early)
 	require.Equal(r.t, r.expectedSelect, filter.Select != nil)
+	// As blockio.BlockDataReadWithFilter: an Apply-only request must leave
+	// late columns; only an exact program or a selection takes every column.
+	require.True(r.t, filter.Exact != nil || filter.Select != nil, "Apply-only request schedules every column")
 	r.uses = append([]engine.ReaderColumnUse(nil), filter.ColumnUses...)
 	source := batch.NewWithSize(2)
 	defer source.Clean(mp)
@@ -177,7 +180,7 @@ func TestOwnedOutputReaderSelectionEntry(t *testing.T) {
 				passes = 2
 			}
 			for pass := 0; pass < passes; pass++ {
-				reader := &ownedSelectionTestReader{t: t, expectedSelect: shape != "pad-char", applyOnly: shape == "apply-only"}
+				reader := &ownedSelectionTestReader{t: t, expectedSelect: true, applyOnly: shape == "apply-only"}
 				scan.Reader = reader
 				if shape == "unsupported-reader" {
 					scan.Reader = &eagerSelectionTestReader{Reader: reader}
@@ -185,7 +188,9 @@ func TestOwnedOutputReaderSelectionEntry(t *testing.T) {
 				require.NoError(t, scan.Prepare(proc))
 				result, err := vm.Exec(scan, proc)
 				require.NoError(t, err)
-				if shape == "missing-account" || shape == "unsupported-reader" || shape == "summary" {
+				// PAD_CHAR_TO_FULL_LENGTH pads before filtering, so it has no
+				// selection callback and must read eagerly (#34138).
+				if shape == "missing-account" || shape == "unsupported-reader" || shape == "summary" || shape == "pad-char" {
 					require.Nil(t, result.Batch)
 					require.True(t, reader.eagerRead)
 					require.Zero(t, reader.reads)
@@ -196,7 +201,7 @@ func TestOwnedOutputReaderSelectionEntry(t *testing.T) {
 					// The scan is the root here, so it publishes compacted rows and
 					// the reader copies the columns it outputs.
 					require.Equal(t, []engine.ReaderColumnUse{engine.ReaderColumnOwned, engine.ReaderColumnUnused}, reader.uses)
-					require.Equal(t, shape != "pad-char" && !reader.applyOnly, reader.selectCalls > 0)
+					require.Equal(t, !reader.applyOnly, reader.selectCalls > 0)
 					result, err = vm.Exec(scan, proc)
 					require.NoError(t, err)
 					require.Nil(t, result.Batch)

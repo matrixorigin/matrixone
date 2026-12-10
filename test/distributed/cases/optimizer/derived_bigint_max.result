@@ -1,0 +1,68 @@
+drop database if exists derived_bigint_max;
+create database derived_bigint_max;
+use derived_bigint_max;
+create table t_8192(k bigint not null primary key, v bigint not null, d bigint);
+create table t_16384(k bigint not null primary key, v bigint not null, d bigint);
+insert into t_8192 select g.result, g.result, case when g.result%11=0 then null else g.result%257 end from generate_series(1,8192) g;
+explain select max(m) as result from (select max(v) as m from t_8192 where k%2=0 group by d) q;
+-- @regex("Group Key:", false)
+-- @regex("Aggregate Functions: max", true)
+-- @regex("Filter Cond:", true)
+➤ TP QUERY PLAN[12,-1,0]
+select max(m) as result from (select max(v) as m from t_8192 where k%2=0 group by d) q;
+➤ result[-5,64,0]  𝄀
+8192
+select max(v) as result from t_8192 where k%2=0;
+➤ result[-5,64,0]  𝄀
+8192
+insert into t_16384 select g.result, g.result, case when g.result%11=0 then null else g.result%257 end from generate_series(1,16384) g;
+explain select max(m) as result from (select max(v) as m from t_16384 where k%2=0 group by d) q;
+-- @regex("Group Key:", false)
+-- @regex("Aggregate Functions: max", true)
+-- @regex("Filter Cond:", true)
+➤ TP QUERY PLAN[12,-1,0]
+select max(m) as result from (select max(v) as m from t_16384 where k%2=0 group by d) q;
+➤ result[-5,64,0]  𝄀
+16384
+select max(v) as result from t_16384 where k%2=0;
+➤ result[-5,64,0]  𝄀
+16384
+create table t_edge(k bigint not null primary key, v bigint, d bigint);
+select max(m) as result from (select max(v) as m from t_edge group by d) q;
+➤ result[-5,64,0]  𝄀
+null
+insert into t_edge values (2,null,null),(4,null,-3);
+select max(m) as result from (select max(v) as m from t_edge group by d) q;
+➤ result[-5,64,0]  𝄀
+null
+insert into t_edge values (6,-9,null),(8,-4,null),(10,-4,null),(12,-6,-3),(13,-1,-3);
+select max(m) as result from (select max(v) as m from t_edge group by d) q;
+➤ result[-5,64,0]  𝄀
+-1
+prepare max_by_parity from 'select max(m) as result from (select max(v) as m from t_edge where k%2=? group by d) q';
+set @max_parity=0;
+execute max_by_parity using @max_parity;
+➤ result[-5,64,0]  𝄀
+-4
+set @max_parity=1;
+execute max_by_parity using @max_parity;
+➤ result[-5,64,0]  𝄀
+-1
+set @max_parity=2;
+execute max_by_parity using @max_parity;
+➤ result[-5,64,0]  𝄀
+null
+deallocate prepare max_by_parity;
+explain select max(m) as result from (select max(v) as m from t_edge group by d having max(v)<-2) q;
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]
+select max(m) as result from (select max(v) as m from t_edge group by d having max(v)<-2) q;
+➤ result[-5,64,0]  𝄀
+-4
+explain select max(m) as result from (select min(v) as m from t_edge group by d) q;
+-- @regex("Group Key:", true)
+➤ TP QUERY PLAN[12,-1,0]
+select max(m) as result from (select min(v) as m from t_edge group by d) q;
+➤ result[-5,64,0]  𝄀
+-6
+drop database derived_bigint_max;
