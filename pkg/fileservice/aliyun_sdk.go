@@ -259,12 +259,14 @@ func (a *AliyunSDK) Exists(
 		return false, err
 	}
 
-	_, err := a.statObject(
-		ctx,
-		key,
-		isRetryableAliyunNonEOF,
-	)
-	if errors.Is(err, io.EOF) && ctx.Err() == nil && isFreshAliyunKey(ctx, key) {
+	fresh := isFreshAliyunKey(ctx, key)
+	retry := IsRetryableError
+	if fresh {
+		// Let the bounded probe below handle EOF for a fresh output.
+		retry = isRetryableAliyunNonEOF
+	}
+	_, err := a.statObject(ctx, key, retry)
+	if fresh && errors.Is(err, io.EOF) && ctx.Err() == nil {
 		// No PUT has started. Only a definitive existence result supersedes
 		// the original EOF; a failed probe must not change the caller's policy.
 		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)

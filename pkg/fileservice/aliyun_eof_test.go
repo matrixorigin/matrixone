@@ -658,24 +658,27 @@ func TestAliyunEOFStreamingWrite(t *testing.T) {
 
 func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		exists bool
+		name        string
+		status      int
+		exists      bool
+		ordinaryKey bool
+		wrapEOF     bool
 	}{
 		{name: "present", status: http.StatusOK, exists: true},
 		{name: "absent", status: http.StatusNotFound},
-		{name: "wrapped EOF stays bounded"},
+		{name: "wrapped EOF stays bounded", wrapEOF: true},
+		{name: "ordinary key retries a connection reset wrapping EOF", status: http.StatusNotFound, ordinaryKey: true, wrapEOF: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			headCount := 0
 			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
 				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
 					headCount++
-					if _, bounded := r.Context().Deadline(); headCount == 2 && !bounded {
+					if _, bounded := r.Context().Deadline(); headCount == 2 && !tc.ordinaryKey && !bounded {
 						t.Error("the extra HEAD lacks a deadline")
 					}
 					resp, err := next.RoundTrip(r)
-					if tc.status == 0 && errors.Is(err, io.EOF) {
+					if tc.wrapEOF && errors.Is(err, io.EOF) {
 						err = fmt.Errorf("connection reset by peer: %w", err)
 					}
 					return resp, err
@@ -696,7 +699,11 @@ func TestAliyunEOFExistsRetriesHEADOnce(t *testing.T) {
 				}},
 			)
 
-			exists, err := sdk.Exists(aliyunEOFOwnedContext(t.Context()), aliyunEOFKey)
+			ctx := t.Context()
+			if !tc.ordinaryKey {
+				ctx = aliyunEOFOwnedContext(ctx)
+			}
+			exists, err := sdk.Exists(ctx, aliyunEOFKey)
 			require.Equal(t, tc.exists, exists)
 			if tc.status == 0 {
 				require.ErrorIs(t, err, io.EOF)
