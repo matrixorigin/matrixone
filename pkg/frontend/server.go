@@ -369,28 +369,28 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 	}
 	state, err := keeper.GetClusterState(ctx)
 	if err != nil {
-		return fmt.Errorf("temporary table GC registrations: %w", err)
+		return errors.Join(err, moerr.NewInternalError(ctx, "temporary table GC: read HAKeeper registrations"))
 	}
 	// Routing and ClusterDetails can hide registered CNs that still have SQL
 	// sessions. Use the raw registrations and supplement them with deletions.
 	stores := state.CNState.Stores
 	if _, ok := stores[rm.service]; !ok {
-		return fmt.Errorf("temporary table GC: local CN %q is missing from HAKeeper", rm.service)
+		return moerr.NewInvalidStatef(ctx, "temporary table GC: local CN %q is missing from HAKeeper", rm.service)
 	}
 	endpoints := make(map[string]string, len(stores))
 	for id, store := range stores {
 		if id == "" || store.QueryAddress == "" {
-			return fmt.Errorf("temporary table GC: incomplete registration for CN %q", id)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: incomplete registration for CN %q", id)
 		}
 		if other, exists := endpoints[store.QueryAddress]; exists {
-			return fmt.Errorf("temporary table GC: CNs %q and %q share a query address", other, id)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: CNs %q and %q share a query address", other, id)
 		}
 		endpoints[store.QueryAddress] = id
 	}
 
 	details, err := keeper.GetClusterDetails(ctx)
 	if err != nil {
-		return fmt.Errorf("temporary table GC cluster details: %w", err)
+		return errors.Join(err, moerr.NewInternalError(ctx, "temporary table GC: read HAKeeper cluster details"))
 	}
 	// ClusterDetails preserves the HAKeeper Raft application order. Walk it
 	// backward so a drain can cover earlier Tracked deletions of the same CN instance.
@@ -409,7 +409,7 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 		if evidence == nil {
 			// Legacy tombstones only identify the registration by UUID.
 			if !live {
-				return fmt.Errorf("temporary table GC: deleted CN %q has not re-registered", deleted.UUID)
+				return moerr.NewInvalidStatef(ctx, "temporary table GC: deleted CN %q has not re-registered", deleted.UUID)
 			}
 			continue
 		}
@@ -426,7 +426,7 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 				}
 			}
 		}
-		return fmt.Errorf("temporary table GC: deleted CN %q lacks complete SQL session evidence", deleted.UUID)
+		return moerr.NewInvalidStatef(ctx, "temporary table GC: deleted CN %q lacks complete SQL session evidence", deleted.UUID)
 	}
 	visible := make(map[string]struct{}, len(details.CNStores))
 	for _, store := range details.CNStores {
@@ -434,7 +434,7 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 		if _, duplicate := visible[store.UUID]; duplicate || !ok ||
 			registered.QueryAddress != store.QueryAddress || registered.UpTime != store.UpTime ||
 			registered.ViewMetadataAdmissionGeneration != store.ViewMetadataAdmissionGeneration {
-			return fmt.Errorf("temporary table GC: inconsistent registration for CN %q", store.UUID)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: inconsistent registration for CN %q", store.UUID)
 		}
 		visible[store.UUID] = struct{}{}
 	}
@@ -442,7 +442,7 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 		if _, ok := visible[id]; !ok &&
 			!(details.ViewMetadataAdmission != nil && !store.ViewMetadataAdmissionReady &&
 				store.ViewMetadataAdmissionGeneration == 0) {
-			return fmt.Errorf("temporary table GC: CN %q is missing from cluster details", id)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: CN %q is missing from cluster details", id)
 		}
 	}
 
@@ -483,18 +483,18 @@ func excludePeerTempTableOwners(
 		defer qc.Release(resp)
 	}
 	if err != nil {
-		return fmt.Errorf("temporary table GC sessions on CN %q: %w", cnID, err)
+		return errors.Join(err, moerr.NewInternalErrorf(ctx, "temporary table GC: read sessions on CN %q", cnID))
 	}
 	if resp == nil || resp.CmdMethod != querypb.CmdMethod_ShowProcessList || resp.ShowProcessListResponse == nil {
-		return fmt.Errorf("temporary table GC: incomplete session inventory from CN %q", cnID)
+		return moerr.NewInvalidStatef(ctx, "temporary table GC: incomplete session inventory from CN %q", cnID)
 	}
 	for _, session := range resp.ShowProcessListResponse.Sessions {
 		if session == nil || (session.NodeID != "" && session.NodeID != cnID) {
-			return fmt.Errorf("temporary table GC: invalid session inventory from CN %q", cnID)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: invalid session inventory from CN %q", cnID)
 		}
 		id, err := uuid.Parse(session.SessionID)
 		if err != nil || id == uuid.Nil {
-			return fmt.Errorf("temporary table GC: invalid session ID from CN %q", cnID)
+			return moerr.NewInvalidStatef(ctx, "temporary table GC: invalid session ID from CN %q", cnID)
 		}
 		delete(unowned, id)
 	}

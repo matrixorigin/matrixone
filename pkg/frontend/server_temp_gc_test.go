@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -288,12 +289,13 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 		deleted      []logpb.DeletedStore
 		peerResponse func(context.CancelFunc) (*querypb.Response, error)
 		wantError    string
+		wantCause    error
 		wantCalls    int
 		wantReleases int
 		ownerOnPeer  bool
 	}{
 		{name: "valid empty inventories", wantCalls: 2, wantReleases: 2},
-		{name: "last peer failed", wantError: transportErr.Error(), wantCalls: 2, wantReleases: 1,
+		{name: "last peer failed", wantError: "read sessions on CN", wantCause: transportErr, wantCalls: 2, wantReleases: 1,
 			peerResponse: func(context.CancelFunc) (*querypb.Response, error) { return nil, transportErr }},
 		{name: "last peer missing payload", wantError: "incomplete session inventory", wantCalls: 2, wantReleases: 2,
 			peerResponse: func(context.CancelFunc) (*querypb.Response, error) {
@@ -305,7 +307,7 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 				resp.ShowProcessListResponse.Sessions = []*status.Session{{}}
 				return resp, nil
 			}},
-		{name: "canceled after last reply", wantError: context.Canceled.Error(), wantCalls: 2, wantReleases: 2,
+		{name: "canceled after last reply", wantError: context.Canceled.Error(), wantCause: context.Canceled, wantCalls: 2, wantReleases: 2,
 			peerResponse: func(cancel context.CancelFunc) (*querypb.Response, error) {
 				cancel()
 				return empty(), nil
@@ -328,7 +330,7 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			deleted: []logpb.DeletedStore{drained}},
 		{name: "drained CN is now a live owner", ownerOnPeer: true, wantCalls: 2, wantReleases: 2,
 			deleted: []logpb.DeletedStore{deletion(peer, peerGeneration, logpb.CNSQLSessionDrained)}},
-		{name: "drained tombstone does not replace failed live RPC", wantError: transportErr.Error(), wantCalls: 2, wantReleases: 1,
+		{name: "drained tombstone does not replace failed live RPC", wantError: "read sessions on CN", wantCause: transportErr, wantCalls: 2, wantReleases: 1,
 			deleted:      []logpb.DeletedStore{deletion(peer, 1, logpb.CNSQLSessionDrained)},
 			peerResponse: func(context.CancelFunc) (*querypb.Response, error) { return nil, transportErr }},
 		{name: "unknown deletion precedes drained", wantError: incomplete,
@@ -403,6 +405,12 @@ func TestCleanOrphanTempTablesRequiresCompleteOwners(t *testing.T) {
 			err := rm.cleanOrphanTempTables()
 			if test.wantError != "" {
 				require.ErrorContains(t, err, test.wantError)
+				if test.wantCause != nil {
+					require.ErrorIs(t, err, test.wantCause)
+					require.ErrorContains(t, err, test.wantCause.Error())
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+				}
 				require.Empty(t, exec.drops)
 			} else {
 				require.NoError(t, err)
