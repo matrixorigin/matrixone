@@ -103,14 +103,14 @@ func (p *localDomainProof) output(nodeID, pos int32, depth int) (localDomainColu
 	return column, ok && column.typ == e.Typ.Id
 }
 
-func newLocalDomainProof(q *planpb.Query) *localDomainProof {
-	if q == nil || len(q.Steps) != 1 || len(q.SelectLockReferences) != 0 {
+func newLocalDomainProof(q *planpb.Query, root int32) *localDomainProof {
+	if q == nil || len(q.SelectLockReferences) != 0 {
 		return nil
 	}
 	if !slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool { return n != nil && n.NodeType == planpb.Node_JOIN }) {
 		return nil
 	}
-	tree := newDeepRuntimeFilterTree(q, q.Steps[0])
+	tree := newDeepRuntimeFilterTree(q, root)
 	if tree == nil {
 		return nil
 	}
@@ -261,7 +261,19 @@ func LocalRuntimeFilterDomains(q *planpb.Query, ndv func(*planpb.Node, string) f
 // are a superset of those planned with statistics: compilation uses it to
 // revalidate semantic eligibility.
 func localRuntimeFilterDomainCandidates(q *planpb.Query, ndv func(*planpb.Node, string) float64) (scans, builds []*planpb.LocalRuntimeFilterDomain) {
-	p := newLocalDomainProof(q)
+	if q == nil {
+		return nil, nil
+	}
+	// Each step's tree is proved on its own; see runtimeFilterTreeRoot.
+	for _, step := range q.Steps {
+		scans = append(scans, scanLocalDomainsInStep(q, step, ndv)...)
+		builds = append(builds, joinBuildLocalDomains(q, step, ndv)...)
+	}
+	return scans, builds
+}
+
+func scanLocalDomainsInStep(q *planpb.Query, root int32, ndv func(*planpb.Node, string) float64) []*planpb.LocalRuntimeFilterDomain {
+	p := newLocalDomainProof(q, root)
 	classes := make(map[localDomainColumn][]localDomainColumn)
 	if p != nil {
 		for col := range p.parents {
@@ -326,7 +338,7 @@ func localRuntimeFilterDomainCandidates(q *planpb.Query, ndv func(*planpb.Node, 
 			domains = append(domains, domain)
 		}
 	}
-	return domains, joinBuildLocalDomains(q, ndv)
+	return domains
 }
 
 // selectLocalRuntimeFilterDomains chooses among the candidates by estimated
@@ -536,7 +548,7 @@ func remapLocalRuntimeFilterDomains(q *planpb.Query, oldNodes []*planpb.Node) {
 // observes their literals and final node ids without evaluating expressions or
 // altering join order. Direct BuildPlan keeps its earlier conservative hints.
 func deriveFoldedLocalDomains(q *planpb.Query, ctx CompilerContext) []*planpb.LocalRuntimeFilterDomain {
-	if ctx == nil || q == nil || q.Correlation != nil || len(q.Steps) != 1 {
+	if ctx == nil || q == nil || q.Correlation != nil {
 		return nil
 	}
 	if !slices.ContainsFunc(q.Nodes, func(n *planpb.Node) bool { return n != nil && n.NodeType == planpb.Node_JOIN }) {
