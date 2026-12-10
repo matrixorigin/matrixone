@@ -79,11 +79,14 @@ They compile `fault_inject_default.go`; `FAULT_INJECT` remains rejected. The
 nightly lane must build a **separate immutable test image** from the exact
 MatrixOne revision with `BUILD_TAGS=mo_nightly_fault_injection`, publish it
 under a test-only image name or digest, and record the tag and digest in its
-evidence. Release promotion must consume only the ordinary image; it must not
-copy, retag, or promote the test image. The lane must refuse an image without
-proof of the test build tag and must run on an ephemeral private network with
-no external LogStore RPC ingress. Cleanup must remove the cluster and fault
-state even after assertion failure.
+evidence. The lane must check the embedded Go build information with
+`go version -m` for `mo_nightly_fault_injection` and compare the image's source
+revision with the requested MatrixOne commit before starting any LogStore.
+Release promotion must consume only the ordinary image; it must not copy,
+retag, or promote the test image. The lane must refuse an image without that
+build-tag proof and must run on an ephemeral private network with no external
+LogStore RPC ingress. Cleanup must remove the cluster and fault state even
+after assertion failure.
 
 The current draft of `mo-nightly-regression#1994` still uses the ordinary
 `build-image` output for the LogService lane. That does **not** satisfy this
