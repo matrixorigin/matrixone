@@ -887,6 +887,8 @@ message ClusterDetails {
   repeated ProxyStore ProxyStores = 4 [(gogoproto.nullable) = false];
   repeated DeletedStore DeletedStores = 5 [(gogoproto.nullable) = false];
   ViewMetadataAdmission ViewMetadataAdmission = 6;
+  // A deleted generation is neither inventoried by a current CN nor known to have drained.
+  bool CNDeletionSessionsUnresolved = 7;
 }
 
 // ClusterInfo provides a global view of all shards in the cluster. It
@@ -974,6 +976,11 @@ message CNDeletionSessionEvidence {
   // The state applies to this generation in the slot at deletion time.
   uint64 Generation = 1;
   CNSQLSessionState State = 2;
+}
+
+message CNDeletionSessionOwner {
+  string UUID = 1;
+  uint64 Generation = 2;
 }
 
 message DeletedStore {
@@ -1077,6 +1084,10 @@ message HAKeeperRSMState {
   // A nonzero term identifies the committed LogStore expiry policy.
   uint64 LogStoreTimeoutPolicyTerm = 47;
   uint64 LogStoreTimeoutPolicyTicks = 48;
+  // Outstanding deletions are independent of the seven-day display history.
+  repeated CNDeletionSessionOwner CNDeletionSessionOwners = 49 [(gogoproto.nullable) = false];
+  // Ownership cannot be reconstructed after losing an unidentifiable or excess generation.
+  bool CNDeletionSessionsUnknown = 50;
 }
 
 // CatalogMetadataBarrierPhase is the durable catalog metadata lifecycle phase.

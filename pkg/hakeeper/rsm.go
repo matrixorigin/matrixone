@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1766,6 +1767,9 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 		if downTime <= 0 || (store.DownTime > 0 &&
 			(store.DownTime > downTime || downTime-store.DownTime <= int64(deletedTimeout))) {
 			kept = append(kept, store)
+		} else if store.StoreType == "CN" && store.CNDeletionSessionEvidence == nil {
+			// Legacy records lack a generation that could ever prove retirement.
+			s.markCNDeletionSessionsUnknown()
 		}
 	}
 	s.state.DeletedStores = kept
@@ -1774,6 +1778,7 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 	delete(s.state.ViewMetadataAdmissionCNTargetTicks, uuid)
 	if store, ok := s.state.CNState.Stores[uuid]; ok {
 		delete(s.state.CNState.Stores, uuid)
+		s.recordCNDeletionSessions(uuid, store)
 		var addr string
 		addrItems := strings.Split(store.SQLAddress, ":")
 		if len(addrItems) > 1 {
@@ -1792,6 +1797,59 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 		})
 	}
 	return sm.Result{}
+}
+
+// Bound the replicated safety state even when deleted CNs never return.
+const maxCNDeletionSessionOwners = 1024
+
+func (s *stateMachine) recordCNDeletionSessions(uuid string, store pb.CNStoreInfo) {
+	if s.state.CNDeletionSessionsUnknown {
+		return
+	}
+	generation := store.ViewMetadataAdmissionGeneration
+	if uuid == "" || generation == 0 ||
+		(store.SQLSessionState != pb.CNSQLSessionTracked && store.SQLSessionState != pb.CNSQLSessionDrained) {
+		s.markCNDeletionSessionsUnknown()
+		return
+	}
+	owners := s.state.CNDeletionSessionOwners
+	index := slices.IndexFunc(owners, func(owner pb.CNDeletionSessionOwner) bool {
+		return owner.UUID == uuid && owner.Generation == generation
+	})
+	if store.SQLSessionState == pb.CNSQLSessionDrained {
+		if index >= 0 {
+			s.state.CNDeletionSessionOwners = slices.Delete(owners, index, index+1)
+		}
+		return
+	}
+	if index >= 0 {
+		return
+	}
+	if len(owners) >= maxCNDeletionSessionOwners {
+		s.markCNDeletionSessionsUnknown()
+		return
+	}
+	s.state.CNDeletionSessionOwners = append(owners, pb.CNDeletionSessionOwner{
+		UUID: uuid, Generation: generation,
+	})
+}
+
+func (s *stateMachine) markCNDeletionSessionsUnknown() {
+	s.state.CNDeletionSessionsUnknown = true
+	s.state.CNDeletionSessionOwners = nil
+}
+
+func (s *stateMachine) cnDeletionSessionsUnresolved() bool {
+	if s.state.CNDeletionSessionsUnknown {
+		return true
+	}
+	for _, owner := range s.state.CNDeletionSessionOwners {
+		store, registered := s.state.CNState.Stores[owner.UUID]
+		if !registered || owner.Generation == 0 || owner.Generation != store.ViewMetadataAdmissionGeneration {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *stateMachine) handleDeleteProxyCmd(uuid string) sm.Result {
@@ -2183,10 +2241,11 @@ func (s *stateMachine) handleScheduleCommandQuery(uuid string) *pb.CommandBatch 
 func (s *stateMachine) handleClusterDetailsQuery(cfg Config) *pb.ClusterDetails {
 	cfg.Fill()
 	cd := &pb.ClusterDetails{
-		CNStores:    make([]pb.CNStore, 0, len(s.state.CNState.Stores)),
-		TNStores:    make([]pb.TNStore, 0, len(s.state.TNState.Stores)),
-		LogStores:   make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
-		ProxyStores: make([]pb.ProxyStore, 0, len(s.state.ProxyState.Stores)),
+		CNStores:                     make([]pb.CNStore, 0, len(s.state.CNState.Stores)),
+		TNStores:                     make([]pb.TNStore, 0, len(s.state.TNState.Stores)),
+		LogStores:                    make([]pb.LogStore, 0, len(s.state.LogState.Stores)),
+		ProxyStores:                  make([]pb.ProxyStore, 0, len(s.state.ProxyState.Stores)),
+		CNDeletionSessionsUnresolved: s.cnDeletionSessionsUnresolved(),
 	}
 	if s.viewMetadataAdmissionActive() {
 		cd.ViewMetadataAdmission = &pb.ViewMetadataAdmission{

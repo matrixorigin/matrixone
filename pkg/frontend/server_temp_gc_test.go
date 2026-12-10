@@ -432,14 +432,19 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 	drained := logpb.CNDeletionSessionEvidence{Generation: 1, State: logpb.CNSQLSessionDrained}
 	drainedNext := logpb.CNDeletionSessionEvidence{Generation: 2, State: logpb.CNSQLSessionDrained}
 	for _, test := range []struct {
-		name      string
-		deletions []logpb.CNDeletionSessionEvidence
-		wantDrop  bool
+		name        string
+		deletions   []logpb.CNDeletionSessionEvidence
+		expireAfter int
+		wantDrop    bool
 	}{
-		{"normal retirement", []logpb.CNDeletionSessionEvidence{drained}, true},
-		{"same generation drains after returning", []logpb.CNDeletionSessionEvidence{tracked, drained}, true},
-		{"later tracked deletion revokes drain", []logpb.CNDeletionSessionEvidence{drained, tracked}, false},
-		{"different generation cannot cover earlier deletion", []logpb.CNDeletionSessionEvidence{tracked, drainedNext}, false},
+		{name: "normal retirement", deletions: []logpb.CNDeletionSessionEvidence{drained}, wantDrop: true},
+		{name: "same generation drains after returning", deletions: []logpb.CNDeletionSessionEvidence{tracked, drained}, wantDrop: true},
+		{name: "later tracked deletion revokes drain", deletions: []logpb.CNDeletionSessionEvidence{drained, tracked}},
+		{name: "different generation cannot cover earlier deletion", deletions: []logpb.CNDeletionSessionEvidence{tracked, drainedNext}},
+		{name: "unresolved deletion outlives history", deletions: []logpb.CNDeletionSessionEvidence{tracked}, expireAfter: 1},
+		{name: "drained deletion can expire", deletions: []logpb.CNDeletionSessionEvidence{drained}, expireAfter: 1, wantDrop: true},
+		{name: "same generation drains after history expiry", deletions: []logpb.CNDeletionSessionEvidence{tracked, drained}, expireAfter: 1, wantDrop: true},
+		{name: "different generation drains after history expiry", deletions: []logpb.CNDeletionSessionEvidence{tracked, drainedNext}, expireAfter: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rsm := hakeeper.NewStateMachine(0, 1)
@@ -463,14 +468,22 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 			heartbeat(local, 3, false)
 			// Deletion is a checker transition. A heartbeat after it can recreate
 			// the registration of the same still-running generation.
+			deletedAt := time.Hour
 			for i, deletion := range test.deletions {
 				heartbeat(retired, deletion.Generation, false)
 				if deletion.State == logpb.CNSQLSessionDrained {
 					heartbeat(retired, deletion.Generation, true)
 				}
 				apply(hakeeper.GetDeleteCNStoreCmd(logpb.DeleteCNStore{
-					StoreID: retired, DownTime: int64(i+1) * int64(time.Hour),
+					StoreID: retired, DownTime: int64(deletedAt),
 				}))
+				if i+1 == test.expireAfter {
+					deletedAt += 8 * 24 * time.Hour
+					apply(hakeeper.GetDeleteCNStoreCmd(logpb.DeleteCNStore{
+						StoreID: "absent-cn", DownTime: int64(deletedAt),
+					}))
+				}
+				deletedAt += time.Hour
 			}
 
 			state, err := rsm.Lookup(&hakeeper.StateQuery{})
@@ -479,10 +492,11 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 			details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
 			require.NoError(t, err)
 			deletions := details.(*logpb.ClusterDetails).DeletedStores
-			require.Len(t, deletions, len(test.deletions))
+			wantDeletions := test.deletions[test.expireAfter:]
+			require.Len(t, deletions, len(wantDeletions))
 			for i, deletion := range deletions {
 				require.Equal(t, retired, deletion.UUID)
-				require.Equal(t, &test.deletions[i], deletion.CNDeletionSessionEvidence)
+				require.Equal(t, &wantDeletions[i], deletion.CNDeletionSessionEvidence)
 			}
 
 			physical := defines.GenTempTableName(uuid.New(), "db", "candidate")

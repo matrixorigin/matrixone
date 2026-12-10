@@ -392,6 +392,9 @@ func (rm *RoutineManager) excludeLiveTempTableOwners(ctx context.Context, unowne
 	if err != nil {
 		return errors.Join(err, moerr.NewInternalError(ctx, "temporary table GC: read HAKeeper cluster details"))
 	}
+	if details.CNDeletionSessionsUnresolved {
+		return moerr.NewInvalidState(ctx, "temporary table GC: deleted CN sessions are unresolved")
+	}
 	// ClusterDetails preserves the HAKeeper Raft application order. Walk it
 	// backward so a drain can cover earlier Tracked deletions of the same CN instance.
 	type cnInstance struct {

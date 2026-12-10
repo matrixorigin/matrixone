@@ -17,7 +17,9 @@ package hakeeper
 import (
 	"bytes"
 	"encoding/hex"
+	"strconv"
 	"testing"
+	"time"
 
 	sm "github.com/lni/dragonboat/v4/statemachine"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -146,6 +148,58 @@ func TestCNDeletionSessionEvidenceSnapshot(t *testing.T) {
 		require.Equal(t, hb.UUID, deleted[1].UUID)
 		require.Equal(t, &pb.CNDeletionSessionEvidence{Generation: 5, State: pb.CNSQLSessionUnresolved},
 			deleted[1].CNDeletionSessionEvidence)
+	})
+}
+
+func TestCNDeletionSessionEvidenceOutlivesHistory(t *testing.T) {
+	const id = "retired"
+	const day = int64(24 * time.Hour)
+	rsm := NewStateMachine(0, 1).(*stateMachine)
+	heartbeat := pb.CNStoreHeartbeat{
+		UUID: id, ViewMetadataAdmissionSupported: true, ViewMetadataAdmissionGeneration: 4,
+	}
+	applyCNDeletionHeartbeat(t, rsm, heartbeat)
+	rsm.handleDeleteCNCmd(id, day)
+	rsm.handleDeleteCNCmd("absent-cn", 8*day)
+	require.Len(t, projectedCNDeletions(t, rsm), 1, "history includes the exact seven-day boundary")
+	rsm.handleDeleteCNCmd("absent-cn", 8*day+1)
+	require.Empty(t, projectedCNDeletions(t, rsm))
+
+	rsm = recoverCNDeletionSnapshot(t, rsm)
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+	applyCNDeletionHeartbeat(t, rsm, heartbeat)
+	require.False(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved,
+		"the same generation can contribute a live session inventory")
+	heartbeat.SQLSessionsDrained = true
+	applyCNDeletionHeartbeat(t, rsm, heartbeat)
+	rsm.handleDeleteCNCmd(id, 9*day)
+	require.Empty(t, rsm.state.CNDeletionSessionOwners)
+	require.False(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+}
+
+func TestCNDeletionSessionEvidenceFailsClosedWithoutIdentity(t *testing.T) {
+	t.Run("legacy expiry survives snapshot", func(t *testing.T) {
+		rsm := NewStateMachine(0, 1).(*stateMachine)
+		rsm.state.DeletedStores = []pb.DeletedStore{{UUID: "legacy", StoreType: "CN", DownTime: 1}}
+		rsm.handleDeleteCNCmd("absent-cn", int64(8*24*time.Hour))
+		require.Empty(t, projectedCNDeletions(t, rsm))
+		rsm = recoverCNDeletionSnapshot(t, rsm)
+		require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+	})
+
+	t.Run("duplicates fit but overflow cannot forget an owner", func(t *testing.T) {
+		rsm := NewStateMachine(0, 1).(*stateMachine)
+		tracked := pb.CNStoreInfo{ViewMetadataAdmissionGeneration: 1, SQLSessionState: pb.CNSQLSessionTracked}
+		for i := 0; i < maxCNDeletionSessionOwners; i++ {
+			rsm.recordCNDeletionSessions(strconv.Itoa(i), tracked)
+		}
+		rsm.recordCNDeletionSessions("0", tracked)
+		require.False(t, rsm.state.CNDeletionSessionsUnknown)
+		require.Len(t, rsm.state.CNDeletionSessionOwners, maxCNDeletionSessionOwners)
+		rsm.recordCNDeletionSessions("overflow", tracked)
+		require.Empty(t, rsm.state.CNDeletionSessionOwners)
+		rsm = recoverCNDeletionSnapshot(t, rsm)
+		require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
 	})
 }
 
