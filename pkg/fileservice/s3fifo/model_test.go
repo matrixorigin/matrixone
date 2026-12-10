@@ -33,9 +33,10 @@ type model struct {
 }
 
 type modelObject struct {
-	key  int
-	size int64
-	freq int
+	key          int
+	size         int64
+	freq         int
+	victimChecks int
 }
 
 func newModel(capacity int64) *model {
@@ -56,12 +57,20 @@ func (m *model) used() int64 {
 func (m *model) windowLimit() int64    { return m.capacity / windowShare }
 func (m *model) protectedLimit() int64 { return (m.capacity - m.windowLimit()) / 10 * 8 }
 
-func (m *model) estimate(o *modelObject) int { return m.sketch.estimate(hashInt(o.key)) }
+func (m *model) admits(candidate, resident *modelObject) bool {
+	c := m.sketch.estimate(hashInt(candidate.key))
+	r := m.sketch.estimate(hashInt(resident.key))
+	if c == sketchMaxFrequency && r == sketchMaxFrequency {
+		return resident.victimChecks >= staleVictimChecks
+	}
+	return c > r
+}
 
 func (m *model) get(key int) {
 	m.sketch.increment(hashInt(key), sketchSampleFactor*int64(len(m.objects)))
 	if o := m.objects[key]; o != nil {
 		o.freq = min(o.freq+1, maxFreq)
+		o.victimChecks = 0
 	}
 }
 
@@ -114,12 +123,12 @@ func (m *model) evictTo(target int64) {
 	}
 }
 
-// compete makes the window's oldest object compete with main's victim: the one seen less often
-// leaves, a tie keeping main's. It reports whether an object was evicted.
+// compete makes the window's oldest object compete with main's victim. It reports whether
+// an object was evicted.
 func (m *model) compete() bool {
 	v, q := m.mainVictim()
 	cand := popFront(&m.window)
-	if v == nil || m.estimate(cand) > m.estimate(v) {
+	if v == nil || m.admits(cand, v) {
 		cand.freq = 0
 		m.probation = append(m.probation, cand)
 		if v == nil {
@@ -138,6 +147,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 	for {
 		if bytesOf(m.protected) > m.protectedLimit() && len(m.protected) > 0 {
 			o := popFront(&m.protected)
+			o.victimChecks = 0
 			if o.freq > 0 {
 				o.freq--
 				m.protected = append(m.protected, o)
@@ -154,6 +164,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 				m.protected = append(m.protected, o)
 				continue
 			}
+			o.victimChecks++
 			return o, &m.probation
 		}
 		if len(m.protected) > 0 {
@@ -164,6 +175,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 				m.protected = append(m.protected, o)
 				continue
 			}
+			o.victimChecks++
 			return o, &m.protected
 		}
 		return nil, nil
