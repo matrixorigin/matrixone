@@ -100,6 +100,7 @@ use information_schema;
 show tables;
 Tables_in_information_schema
 character_sets
+collation_character_set_applicability
 collations
 column_privileges
 columns
