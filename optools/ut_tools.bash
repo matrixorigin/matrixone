@@ -122,8 +122,9 @@ function install_go_ut_analysis() {
 # Callers own shard_patterns, shard_counts and test_count in their local scope.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
-    local inventory=$1 groups=$2 layout=$3
+    local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
+    local isolated=0
     local -a names=() ranked_names=()
 
     shard_patterns=()
@@ -147,6 +148,14 @@ function partition_race_test_inventory() {
     if [[ -n "${duplicates}" ]]; then
         echo "duplicate runnable test names: ${duplicates}" >&2
         return 2
+    fi
+    for name in "${names[@]}"; do
+        if [[ -n "${isolated_root}" && "${name}" == "${isolated_root}" ]]; then isolated=1; fi
+    done
+    if (( isolated == 1 )); then
+        # Reserve one existing process generation for a measured long root.
+        # Never split its subtests or enlarge the caller's process/CPU budget.
+        (( groups > 1 )) && [[ "${layout}" == roundrobin ]] || return 2
     fi
 
     if [[ "${layout}" == cost-roundrobin ]]; then
@@ -177,7 +186,15 @@ function partition_race_test_inventory() {
         shard_counts[group]=0
     done
     for name in "${names[@]}"; do
-        group=$(( index % groups ))
+        if (( isolated == 1 )); then
+            if [[ "${name}" == "${isolated_root}" ]]; then
+                group=0
+            else
+                group=$(( 1 + index % (groups - 1) ))
+            fi
+        else
+            group=$(( index % groups ))
+        fi
         if [[ "${layout}" == contiguous ]]; then group=$(( index / width )); fi
         # Names are literal roots, not caller-supplied regular expressions.
         escaped=${name//\\/\\\\}
@@ -187,7 +204,9 @@ function partition_race_test_inventory() {
         if (( shard_counts[group] > 0 )); then shard_patterns[group]+=$'\n'; fi
         shard_patterns[group]+="${escaped}"
         shard_counts[group]=$(( shard_counts[group] + 1 ))
-        index=$((index + 1))
+        if (( isolated == 0 )) || [[ "${name}" != "${isolated_root}" ]]; then
+            index=$((index + 1))
+        fi
     done
     for (( group=0; group<groups; group++ )); do
         # Go's regexp compiler factors adjacent common prefixes. Sort within
