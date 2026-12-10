@@ -1635,7 +1635,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 				`prepare test_stmt from 'select 1'`)
 			require.NoError(t, err)
 			execCtx.sqlOfStmt = outerSQL
-			rewritten, stmt, remap, err := prepareStringStatement(execCtx, ses, tt.sql, sessionSQLModeForParser(ses))
+			rewritten, stmt, remap, _, err := prepareStringStatement(execCtx, ses, tt.sql, sessionSQLModeForParser(ses))
 			require.NoError(t, err)
 			require.NotNil(t, stmt)
 			defer stmt.Free()
@@ -1653,7 +1653,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 
 	t.Run("inner inline works without outer policy", func(t *testing.T) {
 		execCtx.sqlOfStmt = `prepare inline_only from 'select 1'`
-		_, stmt, remap, err := prepareStringStatement(execCtx, ses,
+		_, stmt, remap, _, err := prepareStringStatement(execCtx, ses,
 			`/*+ {"remapdb":{"src":"inline_only_db"}} */ select * from src.t`, sessionSQLModeForParser(ses))
 		require.NoError(t, err)
 		defer stmt.Free()
@@ -1669,7 +1669,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 			`{"remapdb":{"src":"new_db"}}`))
 		execCtx.sqlOfStmt = outerSQL
 
-		_, stmt, remap, err := prepareStringStatement(execCtx, ses, "select * from src.t", sessionSQLModeForParser(ses))
+		_, stmt, remap, _, err := prepareStringStatement(execCtx, ses, "select * from src.t", sessionSQLModeForParser(ses))
 		require.NoError(t, err)
 		defer stmt.Free()
 		require.Equal(t, "session_db", remap["src"])
@@ -1694,7 +1694,7 @@ func TestPrepareStringStatementCombinesSQLModeAndRemapPolicy(t *testing.T) {
 	require.NoError(t, err)
 	execCtx.sqlOfStmt = outerSQL
 
-	_, stmt, remap, err := prepareStringStatement(execCtx, ses,
+	_, stmt, remap, _, err := prepareStringStatement(execCtx, ses,
 		`select "c" from src.t`, sessionSQLModeForParser(ses))
 	require.NoError(t, err)
 	require.NotNil(t, stmt)
@@ -4039,7 +4039,7 @@ func TestPreparedSetExpressionRetryKeepsGlobalParserOrdinal(t *testing.T) {
 	clause.Exprs = clause.Exprs[1:]
 
 	retryPlan, err := buildPlanForCompileRetry(
-		ctx, nil, plan.NewEmptyCompilerContext(), stmt, true)
+		ctx, nil, plan.NewEmptyCompilerContext(), stmt, true, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int32{1}, queryParamPositions(retryPlan.GetQuery()))
 	require.Equal(t, 2, secondParam.Offset)

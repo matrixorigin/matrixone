@@ -69,6 +69,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 	var preparePlan *Plan
 	var preparedStmt tree.Statement
 	var transientQuery *Query
+	var parameters *tree.ParameterRange
 	var err error
 	var stmtName string
 
@@ -76,6 +77,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 	case *tree.PrepareStmt:
 		stmtName = string(pstmt.Name)
 		preparedStmt = pstmt.Stmt
+		parameters = pstmt.Parameters
 		preparePlan, transientQuery, err = getPreparePlan(ctx, pstmt.Stmt)
 		if err != nil {
 			return nil, err
@@ -94,7 +96,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 				sqlMode = mysql.SessionSQLModeForParser(modeStr)
 			}
 		}
-		stmts, err := mysql.ParseWithSQLMode(ctx.GetContext(), pstmt.Sql, v.(int64), sqlMode)
+		stmts, paramCount, err := mysql.ParseWithSQLModeAndParamCount(ctx.GetContext(), pstmt.Sql, v.(int64), sqlMode)
 		if err != nil {
 			return nil, err
 		}
@@ -108,6 +110,7 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		}
 		stmtName = string(pstmt.Name)
 		preparedStmt = stmts[0]
+		parameters = &tree.ParameterRange{First: 1, Count: paramCount}
 		preparePlan, transientQuery, err = getPreparePlan(ctx, stmts[0])
 		if err != nil {
 			return nil, err
@@ -115,18 +118,18 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		preparePlan.IsPrepare = true
 	}
 
-	return finishPreparePlan(ctx, stmtName, preparedStmt, preparePlan, transientQuery, nil)
+	return finishPreparePlan(ctx, stmtName, preparedStmt, preparePlan, transientQuery, nil, parameters)
 }
 
 // FinishPublishedViewPrepare builds metadata without publicly resolving any
 // protected view. The caller owns the binding pair and must rebuild at EXECUTE.
 func FinishPublishedViewPrepare(ctx CompilerContext, stmt *tree.PrepareStmt, bound *PublishedViewBindingPlan) (*Plan, error) {
 	bound.Plan.IsPrepare = true
-	return finishPreparePlan(ctx, string(stmt.Name), stmt.Stmt, bound.Plan, nil, bound.Requirements)
+	return finishPreparePlan(ctx, string(stmt.Name), stmt.Stmt, bound.Plan, nil, bound.Requirements, stmt.Parameters)
 }
 
-func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement) (*Plan, error) {
-	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery)
+func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, parameters *tree.ParameterRange) (*Plan, error) {
+	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, parameters)
 	if err != nil {
 		return nil, err
 	}

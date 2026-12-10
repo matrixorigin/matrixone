@@ -127,13 +127,20 @@ func Parse(ctx context.Context, sql string, lower int64) ([]tree.Statement, erro
 }
 
 func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, error) {
+	stmts, _, err := ParseWithSQLModeAndParamCount(ctx, sql, lower, sqlMode)
+	return stmts, err
+}
+
+// ParseWithSQLModeAndParamCount also returns the number of parameter markers
+// assigned by the parser. Callers preparing SQL require exactly one statement.
+func ParseWithSQLModeAndParamCount(ctx context.Context, sql string, lower int64, sqlMode string) ([]tree.Statement, int, error) {
 	lexer := NewLexerWithSQLMode(dialect.MYSQL, sql, lower, ParseSQLModeFlags(sqlMode))
 	defer PutScanner(lexer.scanner)
 	if yyParse(lexer) != 0 {
 		for _, s := range lexer.stmts {
 			s.Free()
 		}
-		return nil, lexer.scanner.LastError
+		return nil, 0, lexer.scanner.LastError
 	}
 	if len(lexer.stmts) == 0 {
 		/**
@@ -145,9 +152,9 @@ func ParseWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode stri
 		but, the mysql server responds ok to the client.
 		so, we return an EmptyStmt that does nothing beside responding ok.
 		*/
-		return []tree.Statement{&tree.EmptyStmt{}}, nil
+		return []tree.Statement{&tree.EmptyStmt{}}, 0, nil
 	}
-	return lexer.stmts, nil
+	return lexer.stmts, lexer.paramIndex, nil
 }
 
 func ParseOne(ctx context.Context, sql string, lower int64) (tree.Statement, error) {
@@ -190,6 +197,7 @@ type Lexer struct {
 	scanner               *Scanner
 	stmts                 []tree.Statement
 	paramIndex            int
+	statementParamStart   int
 	lower                 int64
 	lastToken             int
 	previousToken         int
@@ -233,6 +241,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.scanner = s
 	l.stmts = nil
 	l.paramIndex = 0
+	l.statementParamStart = 0
 	l.lower = lower
 	l.lastToken = 0
 	l.previousToken = 0
@@ -420,6 +429,13 @@ func (l *Lexer) setCTEEffects(name string, effects selectEffects) {
 }
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
+	if prepared, ok := stmt.(*tree.PrepareStmt); ok {
+		prepared.Parameters = &tree.ParameterRange{
+			First: l.statementParamStart + 1,
+			Count: l.paramIndex - l.statementParamStart,
+		}
+	}
+	l.statementParamStart = l.paramIndex
 	if len(l.effects) != 0 {
 		query := stmt
 		if prepared, ok := query.(*tree.PrepareStmt); ok {
