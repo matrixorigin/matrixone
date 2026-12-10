@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -87,6 +88,74 @@ type abiInfo struct {
 	offFlags     int32
 	offDataCap   int32
 	runtimes     uint64
+}
+
+// A C call goes through runtime.cgocall exactly as a cgo call does. The
+// trampoline (call_amd64.s, call_arm64.s) runs on the system stack, loads the
+// arguments from a frame on the caller's stack, calls the function and stores
+// its result. cgocall is declared noescape, so the frame stays on the stack
+// and a call allocates nothing; function pointers are resolved before the
+// call (Load, Lookup, init), so a call does no lookup either.
+//
+// Go pointers ride in the frame's pointer slots: the GC keeps what they point
+// at alive, and a stack move before the call updates them. The stack does not
+// move while C runs. Integers ride in the integer slots and are never taken
+// for pointers.
+
+//go:linkname runtime_cgocall runtime.cgocall
+//go:noescape
+func runtime_cgocall(fn uintptr, frame unsafe.Pointer) int32
+
+// trampolineABI0 is the trampoline's address, set by the assembly; it is 0 on
+// an architecture without one.
+var trampolineABI0 uintptr
+
+const maxCArgs = 6
+
+// cFrame is what the trampoline reads; its offsets are in the assembly.
+type cFrame struct {
+	fn uintptr
+	i  [maxCArgs]uintptr
+	p  [maxCArgs]unsafe.Pointer
+	r  uintptr
+}
+
+// Arg is one integer-class argument of a C call: a pointer or an integer.
+type Arg struct {
+	p unsafe.Pointer
+	i uintptr
+}
+
+// Ptr passes p. C may read and write what p points at for the length of the
+// call, but must not keep p or follow Go pointers stored there.
+func Ptr[T any](p *T) Arg { return Arg{p: unsafe.Pointer(p)} }
+
+// Int passes an integer, or a C pointer held as uintptr.
+func Int[T ~int | ~int32 | ~int64 | ~uint | ~uint32 | ~uint64 | ~uintptr](v T) Arg {
+	return Arg{i: uintptr(v)}
+}
+
+// callC calls the C function fn with up to six integer-class arguments and
+// returns its integer-class result.
+func callC(fn uintptr, args ...Arg) uintptr {
+	if trampolineABI0 == 0 {
+		panic("xcall: no C call trampoline for " + runtime.GOARCH)
+	}
+	if fn == 0 || len(args) > maxCArgs {
+		panic("xcall: bad C call")
+	}
+	f := cFrame{fn: fn}
+	for k, a := range args {
+		f.i[k], f.p[k] = a.i, a.p
+	}
+	runtime_cgocall(trampolineABI0, unsafe.Pointer(&f))
+	return f.r
+}
+
+// cFrameLayout returns the frame offsets the assembly assumes.
+func cFrameLayout() (i, p, r uintptr) {
+	var f cFrame
+	return unsafe.Offsetof(f.i), unsafe.Offsetof(f.p), unsafe.Offsetof(f.r)
 }
 
 func sliceData[T any](s []T) unsafe.Pointer {
@@ -222,14 +291,20 @@ func LibName() string {
 }
 
 var sdk struct {
-	mu       sync.RWMutex
-	loaded   bool
-	err      error // why the SDK is not loaded
+	mu     sync.Mutex // serializes Load and Lookup's misses
+	loaded atomic.Pointer[sdkFuncs]
+	err    error // why the SDK is not loaded; guarded by mu
+}
+
+// sdkFuncs is a loaded SDK: published once, then only read, without a lock.
+type sdkFuncs struct {
 	handle   uintptr
 	freeVec  uintptr
 	strError uintptr
 	runtimes uint64
-	funcs    map[string]uintptr
+	// funcs holds the XCall_* symbols resolved so far. It is never written
+	// once published; Lookup publishes a copy with the new symbol.
+	funcs map[string]uintptr
 }
 
 // LoadAtStartup loads the SDK named by cfg. A failure is logged, not
@@ -272,7 +347,7 @@ func loadAtStartup(cfg Config) {
 func setLoadError(err error) {
 	sdk.mu.Lock()
 	defer sdk.mu.Unlock()
-	if !sdk.loaded {
+	if sdk.loaded.Load() == nil {
 		sdk.err = err
 	}
 }
@@ -282,7 +357,7 @@ func setLoadError(err error) {
 func Load(path string) (err error) {
 	sdk.mu.Lock()
 	defer sdk.mu.Unlock()
-	if sdk.loaded {
+	if sdk.loaded.Load() != nil {
 		return nil
 	}
 	defer func() {
@@ -312,24 +387,22 @@ func Load(path string) (err error) {
 		return err
 	}
 	var info abiInfo
-	if rc, _, _ := purego.SyscallN(abi, uintptr(unsafe.Pointer(&info))); int32(rc) != 0 {
+	if rc := int32(callC(abi, Ptr(&info))); rc != 0 {
 		return moerr.NewInternalErrorNoCtxf("xcall: XCall_AbiInfo failed with %d", int32(rc))
 	}
 	if err := checkABI(&info); err != nil {
 		return moerr.NewInternalErrorNoCtxf("xcall: %s: %v", path, err)
 	}
-	if sdk.freeVec, err = sym("XCall_FreeVec"); err != nil {
+	f := &sdkFuncs{handle: h, runtimes: info.runtimes, funcs: map[string]uintptr{}}
+	if f.freeVec, err = sym("XCall_FreeVec"); err != nil {
 		return err
 	}
-	if sdk.strError, err = sym("XCall_StrError"); err != nil {
+	if f.strError, err = sym("XCall_StrError"); err != nil {
 		return err
 	}
 	ok = true
-	sdk.handle = h
-	sdk.runtimes = info.runtimes
-	sdk.funcs = make(map[string]uintptr)
-	sdk.loaded = true
 	sdk.err = nil
+	sdk.loaded.Store(f)
 	return nil
 }
 
@@ -356,18 +429,18 @@ func checkABI(info *abiInfo) error {
 
 // Loaded reports whether the SDK is loaded.
 func Loaded() bool {
-	sdk.mu.RLock()
-	defer sdk.mu.RUnlock()
-	return sdk.loaded
+	return sdk.loaded.Load() != nil
 }
 
 // Runtimes reports the RuntimeXxx bits the loaded SDK was built with.
 func Runtimes() uint64 {
-	sdk.mu.RLock()
-	defer sdk.mu.RUnlock()
-	return sdk.runtimes
+	if f := sdk.loaded.Load(); f != nil {
+		return f.runtimes
+	}
+	return 0
 }
 
+// notLoaded is the error for a missing SDK; the caller holds sdk.mu.
 func notLoaded() error {
 	if sdk.err != nil {
 		return moerr.NewInternalErrorNoCtxf("xcall sdk not loaded: %v", sdk.err)
@@ -392,27 +465,35 @@ func Lookup(name, rt string) (Func, error) {
 	default:
 		return Func{}, moerr.NewInvalidInputNoCtxf("unsupported xcall runtime %q", rt)
 	}
-	sdk.mu.RLock()
-	if !sdk.loaded {
-		defer sdk.mu.RUnlock()
+	f := sdk.loaded.Load()
+	if f == nil {
+		sdk.mu.Lock()
+		defer sdk.mu.Unlock()
 		return Func{}, notLoaded()
 	}
-	fn, ok := sdk.funcs[sym]
-	sdk.mu.RUnlock()
-	if ok {
+	if fn, ok := f.funcs[sym]; ok {
 		return Func{fn: fn, name: sym}, nil
 	}
 
+	// a miss: resolve under the lock and publish a copy with the symbol
 	sdk.mu.Lock()
 	defer sdk.mu.Unlock()
-	if fn, ok = sdk.funcs[sym]; !ok {
-		var err error
-		if fn, err = purego.Dlsym(sdk.handle, sym); err != nil {
-			return Func{}, moerr.NewInternalErrorNoCtxf(
-				"xcall function %s is not available for runtime %s", name, runtimeName(rt))
-		}
-		sdk.funcs[sym] = fn
+	f = sdk.loaded.Load()
+	if fn, ok := f.funcs[sym]; ok {
+		return Func{fn: fn, name: sym}, nil
 	}
+	fn, err := purego.Dlsym(f.handle, sym)
+	if err != nil {
+		return Func{}, moerr.NewInternalErrorNoCtxf(
+			"xcall function %s is not available for runtime %s", name, runtimeName(rt))
+	}
+	next := *f
+	next.funcs = make(map[string]uintptr, len(f.funcs)+1)
+	for k, v := range f.funcs {
+		next.funcs[k] = v
+	}
+	next.funcs[sym] = fn
+	sdk.loaded.Store(&next)
 	return Func{fn: fn, name: sym}, nil
 }
 
@@ -428,16 +509,14 @@ func (f Func) Name() string { return f.name }
 
 // Call runs f over in and out.
 func (f Func) Call(in, out []Vector) error {
-	var pin, pout unsafe.Pointer
+	var pin, pout *Vector
 	if len(in) > 0 {
-		pin = unsafe.Pointer(&in[0])
+		pin = &in[0]
 	}
 	if len(out) > 0 {
-		pout = unsafe.Pointer(&out[0])
+		pout = &out[0]
 	}
-	r, _, _ := purego.SyscallN(f.fn, uintptr(pin), uintptr(len(in)), uintptr(pout), uintptr(len(out)))
-	runtime.KeepAlive(in)
-	runtime.KeepAlive(out)
+	r := callC(f.fn, Ptr(pin), Int(len(in)), Ptr(pout), Int(len(out)))
 	if rc := int32(r); rc != 0 {
 		return moerr.NewInternalErrorNoCtxf("xcall %s failed (%d): %s", f.name, rc, strError(rc))
 	}
@@ -445,10 +524,7 @@ func (f Func) Call(in, out []Vector) error {
 }
 
 func strError(rc int32) string {
-	sdk.mu.RLock()
-	fn := sdk.strError
-	sdk.mu.RUnlock()
-	r, _, _ := purego.SyscallN(fn, uintptr(rc))
+	r := callC(sdk.loaded.Load().strError, Int(rc))
 	if r == 0 {
 		return ""
 	}
@@ -476,11 +552,7 @@ func FreeVecs(vs []Vector) {
 	if !held {
 		return
 	}
-	sdk.mu.RLock()
-	fn := sdk.freeVec
-	sdk.mu.RUnlock()
-	purego.SyscallN(fn, uintptr(unsafe.Pointer(&vs[0])), uintptr(len(vs)))
-	runtime.KeepAlive(vs)
+	callC(sdk.loaded.Load().freeVec, Ptr(&vs[0]), Int(len(vs)))
 }
 
 // SourceTreeSDKPath is where make leaves the SDK in the source tree this

@@ -199,7 +199,7 @@ instead of corrupting memory in a query.
 A function is found by symbol: `XCall_<name>`, for example `XCall_l2distance_f32`. A kernel
 for another runtime has a suffix: `XCall_l2distance_f32_cuda`. Go builds the symbol from the
 builtin and the session's `cl_runtime` (`C`, the default, or `CUDA`), looks it up with
-`purego.Dlsym` once and caches it per process. A missing symbol is an error at first use:
+`purego.Dlsym` once and caches it per process (a lock-free read after the first lookup). A missing symbol is an error at first use:
 "xcall function l2distance_f32 is not available for runtime CUDA". Any other runtime is
 "unsupported xcall runtime".
 
@@ -234,8 +234,43 @@ func (x *Vector) AreaBytes() []byte
 func (x *Vector) IsNull(i int) bool
 ```
 
-`Func.Call` goes through `purego.SyscallN`, which enters C through `runtime.cgocall`, so a
-running kernel releases its P as a cgo call does.
+#### How a call reaches C
+
+purego is used only to open libraries and resolve symbols (`Dlopen`, `Dlsym`). Calls do not
+go through `purego.SyscallN`. Each `SyscallN` call:
+
+- allocates on the Go heap, because it is `//go:uintptrescapes` and variadic;
+- copies its arguments into two 32-word arrays and a 75-word block taken from a
+  `sync.Pool`;
+- measured 131-140 ns for a malloc+free pair, against 63 ns through cgo.
+
+Instead the bridge does what cgo does:
+
+- `callC` builds a small frame on the caller's stack: the function, six integer slots, six
+  pointer slots and the result.
+- It passes the frame to `runtime.cgocall`, which it declares `//go:noescape`.
+- A trampoline (`call_amd64.s`, `call_arm64.s`) on the system stack loads each argument
+  register from its integer or pointer slot, calls the function and stores the result.
+
+Go pointers travel in typed pointer slots. The GC therefore keeps what they point at
+alive, and a stack move before the call updates them. Integers never pass for pointers.
+
+The result:
+
+- A call allocates nothing.
+- It costs what cgo does: 65 ns per malloc+free pair (cgo: 63), 9.2 ns on 24 threads
+  (cgo: 8.6).
+- A running kernel releases its P, as a cgo call does.
+
+No lookup or lock happens per call:
+
+- The SDK's own functions (`XCall_AbiInfo`, `XCall_FreeVec`, `XCall_StrError`) are resolved
+  at `Load` and published once through an atomic pointer.
+- A `Func` carries its function pointer.
+- `Lookup` reads a copy-on-write symbol map without a lock.
+- The darwin libSystem functions are resolved in `init`.
+
+The allocator stays on cgo.
 
 `vector.NativeView` (`pkg/container/vector`) replaces `FillRawPtrLen`. It returns a vector's
 class, `data`, `area`, null words and flags without flattening; for a shifted read-only

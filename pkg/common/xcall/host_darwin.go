@@ -12,12 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 package xcall
 
 import (
-	"sync"
-
 	"github.com/ebitengine/purego"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -43,48 +40,55 @@ type vmStatistics struct {
 	_             [hostVMInfoCount - 3]uint32
 }
 
+// mach holds the libSystem functions HostVMPages calls, resolved once at init.
 var mach struct {
-	once               sync.Once
 	err                error
-	machHostSelf       func() uint32
-	machTaskSelf       func() uint32
-	machPortDeallocate func(task, name uint32) int32
-	hostStatistics     func(host uint32, flavor int32, info *vmStatistics, count *uint32) int32
-	hostPageSize       func(host uint32, size *uint64) int32
+	machHostSelf       uintptr
+	machTaskSelf       uintptr
+	machPortDeallocate uintptr
+	hostStatistics     uintptr
+	hostPageSize       uintptr
 }
 
-func loadMach() error {
-	mach.once.Do(func() {
-		h, err := purego.Dlopen(libSystemPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
-		if err != nil {
-			mach.err = moerr.NewInternalErrorNoCtxf("xcall: dlopen %s: %v", libSystemPath, err)
+func init() {
+	h, err := purego.Dlopen(libSystemPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	if err != nil {
+		mach.err = moerr.NewInternalErrorNoCtxf("xcall: dlopen %s: %v", libSystemPath, err)
+		return
+	}
+	for _, s := range []struct {
+		fn   *uintptr
+		name string
+	}{
+		{&mach.machHostSelf, "mach_host_self"},
+		{&mach.machTaskSelf, "mach_task_self"},
+		{&mach.machPortDeallocate, "mach_port_deallocate"},
+		{&mach.hostStatistics, "host_statistics"},
+		{&mach.hostPageSize, "host_page_size"},
+	} {
+		if *s.fn, err = purego.Dlsym(h, s.name); err != nil {
+			mach.err = moerr.NewInternalErrorNoCtxf("xcall: %s: %v", s.name, err)
 			return
 		}
-		purego.RegisterLibFunc(&mach.machHostSelf, h, "mach_host_self")
-		purego.RegisterLibFunc(&mach.machTaskSelf, h, "mach_task_self")
-		purego.RegisterLibFunc(&mach.machPortDeallocate, h, "mach_port_deallocate")
-		purego.RegisterLibFunc(&mach.hostStatistics, h, "host_statistics")
-		purego.RegisterLibFunc(&mach.hostPageSize, h, "host_page_size")
-	})
-	return mach.err
+	}
 }
 
 // HostVMPages returns the host's free and inactive page counts and the
 // kernel page size they are counted in (host_page_size, which is the kernel's
 // even where the process's own page size differs, as under Rosetta).
 func HostVMPages() (free, inactive, pageSize uint64, err error) {
-	if err = loadMach(); err != nil {
-		return
+	if mach.err != nil {
+		return 0, 0, 0, mach.err
 	}
-	host := mach.machHostSelf()
-	defer mach.machPortDeallocate(mach.machTaskSelf(), host)
+	host := uint32(callC(mach.machHostSelf))
+	defer callC(mach.machPortDeallocate, Int(uint32(callC(mach.machTaskSelf))), Int(host))
 	var stats vmStatistics
 	count := uint32(hostVMInfoCount)
-	if rc := mach.hostStatistics(host, hostVMInfo, &stats, &count); rc != kernSuccess {
+	if rc := int32(callC(mach.hostStatistics, Int(host), Int(hostVMInfo), Ptr(&stats), Ptr(&count))); rc != kernSuccess {
 		return 0, 0, 0, moerr.NewInternalErrorNoCtxf("host_statistics error=%d", rc)
 	}
 	var size uint64
-	if rc := mach.hostPageSize(host, &size); rc != kernSuccess {
+	if rc := int32(callC(mach.hostPageSize, Int(host), Ptr(&size))); rc != kernSuccess {
 		return 0, 0, 0, moerr.NewInternalErrorNoCtxf("host_page_size error=%d", rc)
 	}
 	return uint64(stats.FreeCount), uint64(stats.InactiveCount), size, nil
