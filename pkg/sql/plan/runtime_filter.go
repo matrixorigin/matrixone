@@ -858,11 +858,30 @@ func (builder *QueryBuilder) generateNodeRuntimeFilterInTree(nodeID int32, keyBo
 		// SINGLE output cardinality belongs to its semantic preserved side.  Do
 		// not feed the existing probe-side RF heuristic into SINGLE stats here;
 		// preserved-side cardinality and cost selection are a separate phase.
-		if node.JoinType != plan.Node_SINGLE && !deep && keyBound == 0 && !pointAdmission {
+		// A filter expected to PASS reduces nothing.
+		if node.JoinType != plan.Node_SINGLE && !deep && keyBound == 0 && !pointAdmission &&
+			!exactRuntimeFilterExpectedToPass(node, buildSpec) {
 			recalcStatsByRuntimeFilter(leftChild, node, builder)
 		}
 		return
 	}
+}
+
+// exactRuntimeFilterExpectedToPass reports whether the planner expects a join's
+// exact IN filter on an ordinary probe column to publish PASS, which HashBuild
+// does once the build holds more distinct keys than the filter's limit.
+// HashmapSize counts build rows; they are keys only in a build keyed by its
+// complete primary key (HashOnPK). A build with duplicate keys may fit the
+// limit in keys, and a point filter (limit 1) is its own admission.
+//
+// The filter stays planned: HashBuild still publishes IN when the actual keys
+// fit, and only then. It does not keep its scan from the join's build domain,
+// which filters once the IN would PASS (TPC-H Q17 builds 20,031 part keys
+// against 10,000 for lineitem.l_partkey).
+func exactRuntimeFilterExpectedToPass(join *plan.Node, build *plan.RuntimeFilterSpec) bool {
+	return build != nil && build.NotOnPk && build.UpperLimit > 1 && join.Stats != nil &&
+		join.Stats.HashmapStats != nil && join.Stats.HashmapStats.HashOnPK &&
+		join.Stats.HashmapStats.HashmapSize > float64(build.UpperLimit)
 }
 
 // finalizeFuzzyRuntimeFilter makes build-side selection, delivery, and

@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -73,6 +74,16 @@ func TestJoinBuildDomainSources(t *testing.T) {
 			b := joinDomainTestBuild(1)
 			b.build.NeedHashMap = false
 			return []localDomainBuild{b}
+		}},
+		{name: "join that owns an ON diagnostic", builds: func() []localDomainBuild {
+			b := joinDomainTestBuild(18)
+			b.build.JoinDiagnostic = new(colexec.DeferredJoinDiagnostic)
+			return []localDomainBuild{b}
+		}},
+		{name: "one bucket build of a join that owns an ON diagnostic", builds: func() []localDomainBuild {
+			b := joinDomainTestBuild(1)
+			b.build.JoinDiagnostic = new(colexec.DeferredJoinDiagnostic)
+			return []localDomainBuild{joinDomainTestBuild(1), b}
 		}},
 		{name: "already a source", builds: func() []localDomainBuild {
 			b := joinDomainTestBuild(1)

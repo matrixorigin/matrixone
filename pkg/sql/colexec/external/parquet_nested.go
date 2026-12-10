@@ -483,6 +483,10 @@ func (h *ParquetHandler) processLeafValue(
 	proc *process.Process,
 	mapper ...*columnMapper,
 ) error {
+	var columnMapping *columnMapper
+	if len(mapper) != 0 {
+		columnMapping = mapper[0]
+	}
 	colIndex := col.Index()
 	var value parquet.Value
 	found := false
@@ -495,21 +499,21 @@ func (h *ParquetHandler) processLeafValue(
 	}
 
 	if !found {
-		return appendNull(vec, def, proc, h.outputPool(proc))
+		return appendNull(vec, def, columnMapping, proc, h.outputPool(proc))
 	}
 	isNull, err := validateParquetLeafValue(proc.Ctx, col, value)
 	if err != nil {
 		return err
 	}
 	if isNull {
-		return appendNull(vec, def, proc, h.outputPool(proc))
+		return appendNull(vec, def, columnMapping, proc, h.outputPool(proc))
 	}
 
 	if !canAppendParquetRowLeafDirectly(types.T(def.Typ.Id), col.Type()) {
-		if len(mapper) == 0 || mapper[0] == nil || mapper[0].mapper == nil {
+		if columnMapping == nil || columnMapping.mapper == nil {
 			return moerr.NewNYIf(proc.Ctx, "row mode convert to %s", types.T(def.Typ.Id).String())
 		}
-		return mapParquetRowLeafWithPageMapper(value, col, mapper[0], vec, proc)
+		return mapParquetRowLeafWithPageMapper(value, col, columnMapping, vec, proc)
 	}
 	return appendLeafValue(value, col, vec, def, proc, h.outputPool(proc))
 }
@@ -592,8 +596,11 @@ func validateParquetLeafValue(ctx context.Context, col *parquet.Column, value pa
 }
 
 // appendNull appends a NULL value to vector
-func appendNull(vec *vector.Vector, def *plan.ColDef, proc *process.Process, pool *mpool.MPool) error {
+func appendNull(vec *vector.Vector, def *plan.ColDef, mapper *columnMapper, proc *process.Process, pool *mpool.MPool) error {
 	if def.NotNull {
+		if mapper != nil && mapper.loadTargetColumn != "" {
+			return mapper.nullViolation(proc.Ctx)
+		}
 		return moerr.NewConstraintViolation(proc.Ctx, "NULL value not allowed")
 	}
 	return vector.AppendAny(vec, nil, true, pool)
@@ -736,7 +743,7 @@ func (h *ParquetHandler) processNestedValue(
 		return mapper.listValuesMapper(mapper, colValues, 1, proc, vec)
 	}
 	if isNestedColumnNull(colValues, col) {
-		return appendNull(vec, def, proc, h.outputPool(proc))
+		return appendNull(vec, def, mapper, proc, h.outputPool(proc))
 	}
 
 	nested, err := reconstructNestedValue(proc.Ctx, col, colValues)

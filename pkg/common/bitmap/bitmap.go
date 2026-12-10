@@ -585,9 +585,23 @@ func (n *Bitmap) AddMany(rows []uint64) {
 	// @ invariant forall j int :: {&rows[j]} 0 <= j && j < len(rows) ==> 0 <= rows[j] && rows[j] < uint64(n.Len())
 	// @ invariant forall r int :: {n.Has(r)} n.Has(r) == (old(n.Has(r)) || InRowsU(seq(rows), k, r))
 	// @ decreases len(rows) - k
-	for k := 0; k < len(rows); k++ {
-		n.Add(rows[k])
+	// One write check for all rows, and the popcount kept in a register.
+	// (The Gobra proof of this body has not been redone.) No rows change
+	// nothing, as before, even on a read-only bitmap.
+	if len(rows) == 0 {
+		return
 	}
+	n.mustWrite()
+	data, popCount := n.data, n.popCount
+	for k := 0; k < len(rows); k++ {
+		row := rows[k]
+		w, mask := row/64, uint64(1)<<(row%64)
+		if data[w]&mask == 0 {
+			popCount++
+		}
+		data[w] |= mask
+	}
+	n.popCount = popCount
 }
 
 // Remove clears row; rows at or beyond Len are ignored.

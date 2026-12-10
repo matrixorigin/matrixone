@@ -360,7 +360,6 @@ func (c *DashboardCreator) initFSReadWriteDurationRow() dashboard.Option {
 			[]string{
 				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="read-vector-cache"`),
 				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="update-vector-cache"`),
-				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="read-memory-cache"`),
 				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="update-memory-cache"`),
 				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="read-disk-cache"`),
 				c.getMetricWithFilter(`mo_fs_read_write_duration_bucket`, `type="update-disk-cache"`),
@@ -379,7 +378,6 @@ func (c *DashboardCreator) initFSReadWriteDurationRow() dashboard.Option {
 			[]string{
 				"read-vector-cache",
 				"update-vector-cache",
-				"read-memory-cache",
 				"update-memory-cache",
 				"read-disk-cache",
 				"update-disk-cache",

@@ -267,7 +267,7 @@ func explainIvfExecutionDiagnostics(
 		summary.Merge(diagnostic)
 	}
 	buffer.PushNewLine(fmt.Sprintf(
-		"Vector Index Execution: search_count=%d readers=%d metadata_blocks=%d metadata_rows=%d metadata_time_ns=%d centroid_blocks=%d centroid_rows=%d centroid_time_ns=%d entry_blocks_selected=%d entry_blocks_read=%d entry_output_rows=%d entry_time_ns=%d storage_filter_rows=%d:%d vector_rows_scored=%d vector_chunks=%d vector_chunk_cache_hits=%d vector_compressed_bytes=%d vector_decoded_bytes=%d block_topk_rows=%d output_rows=%d",
+		"Vector Index Execution: search_count=%d readers=%d metadata_blocks=%d metadata_rows=%d metadata_time_ns=%d centroid_blocks=%d centroid_rows=%d centroid_time_ns=%d entry_blocks_selected=%d entry_blocks_read=%d entry_output_rows=%d entry_time_ns=%d storage_filter_rows=%d:%d vector_rows_scored=%d vector_chunks=%d vector_chunk_cache_hits=%d vector_compressed_bytes=%d vector_decoded_bytes=%d block_topk_rows=%d output_rows=%d selection_filter_time_ns=%d selection_rows=%d selection_list_time_ns=%d selection_list_rows=%d selection_search_time_ns=%d",
 		summary.SearchCount,
 		summary.ReaderCount,
 		summary.MetadataBlocks,
@@ -289,6 +289,11 @@ func explainIvfExecutionDiagnostics(
 		summary.VectorDecodedBytes,
 		summary.TopKOutputRows,
 		summary.OutputRows,
+		summary.SelectionFilterTimeNS,
+		summary.SelectionRows,
+		summary.SelectionListTimeNS,
+		summary.SelectionListRows,
+		summary.SelectionSearchTimeNS,
 	), false, 0)
 }
 
@@ -322,6 +327,35 @@ func explainIvfSearchDiagnostics(
 		}
 	}
 	buffer.PushNewLine(summarizeIvfSearchDiagnostics(rounds), false, 0)
+	if line, ok := summarizeIvfAutoDecisions(rounds); ok {
+		buffer.PushNewLine(line, false, 0)
+	}
+}
+
+// summarizeIvfAutoDecisions sums the counted rows of every search's auto decision and
+// reports the decision, or the number of searches that took each decision when they differ.
+func summarizeIvfAutoDecisions(rounds []vectorindex.IvfSearchRoundDiagnostic) (string, bool) {
+	var counted, exact, index uint64
+	for _, round := range rounds {
+		if !round.AutoCounted {
+			continue
+		}
+		counted += round.AutoCount
+		exact += round.AutoExact
+		index += round.AutoIndex
+	}
+	var decision string
+	switch {
+	case exact == 0 && index == 0:
+		return "", false
+	case index == 0:
+		decision = "exact"
+	case exact == 0:
+		decision = "index"
+	default:
+		decision = fmt.Sprintf("exact:%d,index:%d", exact, index)
+	}
+	return fmt.Sprintf("Vector Index Auto Decision: counted_rows=%d decision=%s", counted, decision), true
 }
 
 func formatIvfSearchRound(round vectorindex.IvfSearchRoundDiagnostic) string {

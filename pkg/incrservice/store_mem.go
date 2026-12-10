@@ -178,9 +178,9 @@ func (s *memStore) Allocate(
 	}
 
 	curr := c.Offset
-	next := getNext(curr, count, int(c.Step))
+	next := getNext(curr, count, c.Step)
 	c.Offset = next
-	from, to := getNextRange(curr, next, int(c.Step))
+	from, to := getNextRange(curr, next, c.Step)
 	time.Sleep(time.Millisecond * 10)
 	return from, to, timestamp.Timestamp{}, nil
 }
@@ -251,9 +251,8 @@ func (s *memStore) SetOffset(
 	return moerr.NewInternalErrorf(ctx, "incrservice: column %s not found for table %d in memStore", colName, tableID)
 }
 
-// ForceSetOffset sets the offset and current name of an auto-increment column
-// to any value, bypassing the monotonic guard. Only called from service.SetOffset
-// during ALTER TABLE AUTO_INCREMENT, which holds an exclusive DDL lock.
+// ForceSetOffset resets the allocator row at colIndex while preserving its
+// storage name. The caller holds the exclusive DDL lock.
 func (s *memStore) ForceSetOffset(
 	ctx context.Context,
 	tableID uint64,
@@ -278,12 +277,11 @@ func (s *memStore) ForceSetOffset(
 	}
 	for i := range cols {
 		if cols[i].ColIndex == colIndex {
-			cols[i].ColName = colName
 			cols[i].Offset = offset
 			return nil
 		}
 	}
-	return moerr.NewInternalErrorf(ctx, "incrservice: column index %d not found for table %d in memStore", colIndex, tableID)
+	return moerr.NewInternalErrorf(ctx, "incrservice: column %q at index %d not found for table %d in memStore", colName, colIndex, tableID)
 }
 
 func (s *memStore) Delete(
@@ -299,16 +297,23 @@ func (s *memStore) Close() {
 
 }
 
-func getNext(curr uint64, count, step int) uint64 {
-	n := uint64(count * step)
-	diff := math.MaxUint64 - curr
-	if diff <= n {
-		return math.MaxUint64
+func getNext(curr uint64, count int, step uint64) uint64 {
+	if step == 0 || count <= 0 {
+		return curr
 	}
-	return curr + n
+	// Bound the count before multiplying and keep the durable offset on its
+	// original step, even when the final value is below MaxUint64.
+	countInRange := (math.MaxUint64 - curr) / step
+	return curr + min(uint64(count), countInRange)*step
 }
 
-// [from, to)
-func getNextRange(curr uint64, next uint64, step int) (uint64, uint64) {
-	return curr + uint64(step), next + uint64(step)
+// getNextRange encodes the reservation (curr, next] as [from, to).
+func getNextRange(curr uint64, next uint64, step uint64) (uint64, uint64) {
+	if curr == math.MaxUint64 || step > math.MaxUint64-curr {
+		return math.MaxUint64, math.MaxUint64
+	}
+	if next == curr {
+		return 0, 0
+	}
+	return curr + step, next + step
 }

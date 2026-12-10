@@ -173,21 +173,21 @@ func (c *lazyPrivateTableCache) insertAutoValues(ctx context.Context, tableID ui
 	defer cache.release()
 	return cache.insertAutoValues(ctx, tableID, vecs, rows, estimate)
 }
-func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, col string, store IncrValueStore) (uint64, error) {
+func (c *lazyPrivateTableCache) currentValue(ctx context.Context, tableID uint64, colIndex int, store IncrValueStore) (uint64, error) {
 	cache, err := c.load(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer cache.release()
-	return cache.currentValue(ctx, tableID, col, store)
+	return cache.currentValue(ctx, tableID, colIndex, store)
 }
-func (c *lazyPrivateTableCache) getLastAllocateTS(ctx context.Context, colName string) (timestamp.Timestamp, error) {
+func (c *lazyPrivateTableCache) getLastAllocateTS(ctx context.Context, colIndex int) (timestamp.Timestamp, error) {
 	cache, err := c.load(ctx)
 	if err != nil {
 		return timestamp.Timestamp{}, err
 	}
 	defer cache.release()
-	return cache.getLastAllocateTS(ctx, colName)
+	return cache.getLastAllocateTS(ctx, colIndex)
 }
 func (c *lazyPrivateTableCache) adjust(ctx context.Context, cols []AutoColumn) error {
 	cache, err := c.load(ctx)

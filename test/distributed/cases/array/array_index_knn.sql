@@ -70,7 +70,7 @@ insert into t2 values(9, "[113,113,113,0]", "9", 9);
 select a, b from t2 order by l2_distance(b, "[111,111,111,0]") limit 3;
 
 create index idx2 using ivfflat on t2(b) lists=3 op_type "vector_l2_ops";
-select b from t2 order by l2_distance(b, "[111,111,111,0]") limit 4; -- speed path (should output only 3 rows)
+select b from t2 order by l2_distance(b, "[111,111,111,0]") limit 4; -- speed path
 select a, b from t2 order by l2_distance(b, "[111,111,111,0]") limit 4; -- slow path
 
 insert into t2 values(10, "[114,114,114,0]", "10", 10);

@@ -16,10 +16,15 @@ package proxy
 
 import (
 	"context"
+	"crypto/ed25519"
+	cryptorand "crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/big"
 	"math/rand"
 	"net"
 	"strings"
@@ -28,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fagongzi/goetty/v2"
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -1205,7 +1211,14 @@ func (r *preparedCacheTestRouter) Connect(
 	if !rebindServerConnTunnel(r.sc, tun) {
 		return nil, nil, errPipeClosed
 	}
-	return r.sc, makeOKPacket(8), nil
+	return r.sc, cacheTestLoginOK(frontend.SERVER_STATUS_AUTOCOMMIT), nil
+}
+
+func cacheTestLoginOK(status uint16) []byte {
+	packet := makeOKPacket(8)
+	status |= frontend.SERVER_STATUS_NO_GOOD_INDEX_USED | frontend.SERVER_QUERY_WAS_SLOW
+	binary.LittleEndian.PutUint16(packet[mysqlHeadLen+3:], status)
+	return packet
 }
 
 func makeLegalStmtExecutePacket(statementID, value uint32) []byte {
@@ -1232,6 +1245,295 @@ func makePayloadPacket(sequence byte, payload ...byte) []byte {
 	packet[3] = sequence
 	copy(packet[mysqlHeadLen:], payload)
 	return packet
+}
+
+func TestConnCacheDiscardsInvalidControlReply(t *testing.T) {
+	wrongSequence := cacheTestLoginOK(0)
+	wrongSequence[3] = 2
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{"wrong sequence", wrongSequence},
+		{"trailing frame", append(cacheTestLoginOK(0), makePayloadPacket(2, 0, 0, 0, 0, 0, 0, 0)...)},
+		{"malformed OK", makePayloadPacket(1, 0, 1, 0, 0, 0, 0, 0)},
+		{"short OK", makePayloadPacket(1, 0, 0, 0)},
+		{"more results", cacheTestLoginOK(frontend.SERVER_MORE_RESULTS_EXISTS)},
+		{"ERR", makePayloadPacket(1, 0xff, 0x51, 0x04, '#', 'H', 'Y', '0', '0', '0')},
+		{"EOF packet", makePayloadPacket(1, 0xfe, 0, 0, 0, 0)},
+		{"truncated payload", cacheTestLoginOK(0)[:mysqlHeadLen+1]},
+		{"transport EOF", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cache := newConnCache(ctx, "", runtime.DefaultRuntime().Logger(),
+				withResetSessionFunc(nil),
+				withCanReuseCN(func(*CNServer, clientInfo) bool { return true }),
+				withRefreshSessionAuthFunc(func(context.Context, ServerConn, clientInfo, []byte, []byte) ([]byte, error) {
+					return nil, nil
+				})).(*connCache)
+			defer cache.Close()
+			sc, backend, cleanup := newPipeServerConnForCacheTest(t)
+			defer cleanup()
+			const key = "invalid-control"
+			identity := cacheReuseIdentity{capability: frontend.CLIENT_PROTOCOL_41}
+			require.True(t, cache.PushWithIdentity(key, sc, identity))
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, backend.SetDeadline(deadline))
+			backendDone := make(chan error, 1)
+			go func() {
+				defer close(backendDone)
+				packet, err := readProxyTestPacket(backend)
+				if err == nil && string(packet) != string(makeSimplePacket("/* cloud_nonuser */ SET CONNECTION ID TO 102")) {
+					err = fmt.Errorf("unexpected control query: %q", packet)
+				}
+				if err == nil && len(tc.reply) != 0 {
+					err = writeAll(backend, tc.reply)
+				}
+				if len(tc.reply) < mysqlHeadLen+2 {
+					_ = backend.Close()
+				} else if err == nil {
+					var extra [1]byte
+					_, err = backend.Read(extra[:])
+					if err == io.EOF {
+						err = nil
+					} else if err == nil {
+						err = fmt.Errorf("discarded backend received additional traffic")
+					}
+				}
+				backendDone <- err
+			}()
+			defer func() {
+				_ = sc.Close()
+				_ = backend.Close()
+				<-backendDone
+			}()
+			got, err := cache.PopContextWithIdentityError(ctx, key, 102, nil, nil, clientInfo{}, identity)
+			require.NoError(t, err)
+			require.Nil(t, got)
+			require.Zero(t, cache.Count())
+			require.Empty(t, sc.GetConnResponse())
+			// The peer observes closure before test cleanup for complete replies.
+			require.NoError(t, <-backendDone)
+			require.ErrorIs(t, sc.RawConn().SetDeadline(deadline), io.ErrClosedPipe)
+		})
+	}
+}
+
+func cacheTestTLSConfigs(t *testing.T) (*tls.Config, *tls.Config) {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(cryptorand.Reader)
+	require.NoError(t, err)
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		DNSNames:     []string{"proxy.test"},
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, template, template, publicKey, privateKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}}},
+		&tls.Config{ServerName: "proxy.test", RootCAs: roots}
+}
+
+func TestConnCacheLoginUsesRefreshedWireStatus(t *testing.T) {
+	tlsServer, tlsClient := cacheTestTLSConfigs(t)
+	const user, database = "tenant-a:dump", "login_db"
+	for _, tc := range []struct {
+		name           string
+		tls            bool
+		authSwitch     bool
+		withoutReauth  bool
+		wrapMemoryConn bool
+		okSequence     byte
+		status         uint16
+	}{
+		{"plaintext", false, false, false, false, 2, 0},
+		{"plaintext auth switch", false, true, false, false, 4, frontend.SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+		{"TLS", true, false, false, false, 3, 0},
+		{"TLS auth switch", true, true, false, false, 5, frontend.SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+		{"wrapped migrated conn", false, false, false, true, 2, 0},
+		{"standalone without reauth", false, false, true, false, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			capability := uint32(frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION |
+				frontend.CLIENT_PLUGIN_AUTH | frontend.CLIENT_CONNECT_WITH_DB)
+			if tc.tls {
+				capability |= frontend.CLIENT_SSL
+			}
+			var refreshCalls atomic.Int64
+			cacheOpts := []connCacheOption{
+				withResetSessionFunc(nil),
+				withCanReuseCN(func(*CNServer, clientInfo) bool { return true }),
+			}
+			if tc.withoutReauth {
+				cacheOpts = append(cacheOpts, withAuthConstructor(nil))
+			} else {
+				cacheOpts = append(cacheOpts, withRefreshSessionAuthFunc(func(_ context.Context, _ ServerConn, client clientInfo, _, auth []byte) ([]byte, error) {
+					refreshCalls.Add(1)
+					if client.userInput != user || client.database != database || string(auth) != "response" {
+						return nil, fmt.Errorf("unexpected login parameters on refresh")
+					}
+					return nil, nil
+				}))
+			}
+			cache := newConnCache(ctx, "", runtime.DefaultRuntime().Logger(), cacheOpts...).(*connCache)
+			defer cache.Close()
+			sc, backend, cleanup := newPipeServerConnForCacheTest(t)
+			defer cleanup()
+			var cachedConn ServerConn = sc
+			if tc.wrapMemoryConn {
+				cachedConn = &protocolMemoryServerConn{ServerConn: sc}
+			}
+			router := &preparedCacheTestRouter{sc: cachedConn}
+
+			local, remote := net.Pipe()
+			defer local.Close()
+			defer remote.Close()
+			session := goetty.NewIOSession(goetty.WithSessionConn(1, local),
+				goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec())))
+			defer session.Close()
+			allocator := frontend.NewLeakCheckAllocator()
+			cc, err := newClientConn(ctx, &Config{}, runtime.DefaultRuntime().Logger(), newCounterSet(),
+				session, nil, nil, router, nil, nil, nil, cache, withClientConnAllocator(allocator))
+			require.NoError(t, err)
+			client := cc.(*clientConn)
+			defer func() {
+				_ = client.Close()
+				require.True(t, allocator.CheckBalance())
+			}()
+			client.connID = 102
+			if tc.tls {
+				client.tlsConfig = tlsServer
+				client.tlsConnectTimeout = 5 * time.Second
+				client.mysqlProto.SetCapability(client.mysqlProto.GetCapability() | frontend.CLIENT_SSL)
+			}
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, remote.SetDeadline(deadline))
+			require.NoError(t, backend.SetDeadline(deadline))
+
+			info := newLabelInfo("tenant-a", nil)
+			key, err := info.getHash()
+			require.NoError(t, err)
+			identity := cacheReuseIdentity{tenant: "tenant-a", username: "dump",
+				originIP: client.clientInfo.originIP.String(), capability: capability, collationID: 45}
+			require.True(t, cache.PushWithIdentity(key, cachedConn, identity))
+			// The stale backend OK must never be exposed to the client.
+			cachedConn.SetConnResponse(cacheTestLoginOK(frontend.SERVER_STATUS_AUTOCOMMIT)[mysqlHeadLen:])
+
+			backendDone := make(chan error, 1)
+			go func() {
+				defer close(backendDone)
+				packet, err := readProxyTestPacket(backend)
+				if err == nil && string(packet) != string(makeSimplePacket("/* cloud_nonuser */ SET CONNECTION ID TO 102")) {
+					err = fmt.Errorf("unexpected control query: %q", packet)
+				}
+				if err == nil {
+					err = writeAll(backend, cacheTestLoginOK(tc.status))
+				}
+				if err == nil && tc.withoutReauth {
+					var usePacket []byte
+					usePacket, err = readProxyTestPacket(backend)
+					if err == nil && string(usePacket) != string(makeSimplePacket("use `login_db`")) {
+						err = fmt.Errorf("unexpected legacy USE query: %q", usePacket)
+					}
+					if err == nil {
+						err = writeAll(backend, cacheTestLoginOK(tc.status))
+					}
+				}
+				backendDone <- err
+			}()
+			defer func() {
+				_ = backend.Close()
+				<-backendDone
+			}()
+
+			type loginResult struct {
+				server ServerConn
+				err    error
+			}
+			loginDone := make(chan loginResult, 1)
+			go func() {
+				defer close(loginDone)
+				server, err := client.BuildConnWithServer(ctx, transferSource{})
+				loginDone <- loginResult{server, err}
+			}()
+			defer func() {
+				_ = remote.Close()
+				<-loginDone
+			}()
+
+			handshake, err := readProxyTestPacket(remote)
+			require.NoError(t, err)
+			require.Zero(t, handshake[3])
+			transport := remote
+			loginSequence := byte(1)
+			if tc.tls {
+				require.NoError(t, writeAll(remote, makeClientSSLRequest(loginSequence, capability)))
+				secured := tls.Client(remote, tlsClient)
+				require.NoError(t, secured.HandshakeContext(ctx))
+				transport = secured
+				loginSequence++
+			}
+			payload := make([]byte, protocol41SSLRequestPayloadSize)
+			binary.LittleEndian.PutUint32(payload, capability)
+			payload[8] = 45
+			payload = append(payload, user...)
+			payload = append(payload, 0)
+			if tc.authSwitch {
+				payload = append(payload, 0)
+			} else {
+				payload = append(payload, byte(len("response")))
+				payload = append(payload, "response"...)
+			}
+			payload = append(payload, database...)
+			payload = append(payload, 0)
+			plugin := frontend.AuthNativePassword
+			if tc.authSwitch {
+				plugin = "caching_sha2_password"
+			}
+			payload = append(payload, plugin...)
+			payload = append(payload, 0)
+			require.NoError(t, writeAll(transport, makePayloadPacket(loginSequence, payload...)))
+			if tc.authSwitch {
+				packet, err := readProxyTestPacket(transport)
+				require.NoError(t, err)
+				require.Equal(t, loginSequence+1, packet[3])
+				switchPayload := append([]byte{0xfe}, frontend.AuthNativePassword...)
+				switchPayload = append(switchPayload, 0)
+				switchPayload = append(switchPayload, client.GetSalt()...)
+				switchPayload = append(switchPayload, 0)
+				require.Equal(t, switchPayload, packet[mysqlHeadLen:])
+				require.NoError(t, writeAll(transport, makePayloadPacket(loginSequence+2, []byte("response")...)))
+			}
+			got, err := readProxyTestPacket(transport)
+			require.NoError(t, err)
+			want := cacheTestLoginOK(tc.status)
+			want[3] = tc.okSequence
+			require.Equal(t, want, got)
+			result := <-loginDone
+			require.NoError(t, result.err)
+			require.Same(t, cachedConn, result.server)
+			require.NoError(t, <-backendDone)
+			if tc.withoutReauth {
+				require.Zero(t, refreshCalls.Load())
+				require.False(t, serverConnCacheReauthenticated(result.server))
+			} else {
+				require.EqualValues(t, 1, refreshCalls.Load())
+				require.True(t, serverConnCacheReauthenticated(result.server))
+			}
+			require.Zero(t, router.connectCount)
+			require.Zero(t, cache.Count())
+		})
+	}
 }
 
 func TestPreparedShortConnectionQuitProductionPath(t *testing.T) {
@@ -1274,6 +1576,9 @@ func TestPreparedShortConnectionQuitProductionPath(t *testing.T) {
 		if req.RefreshSessionAuthRequest == nil || req.RefreshSessionAuthRequest.UserInput == "" {
 			return fmt.Errorf("refresh request did not carry the handshake principal")
 		}
+		backendStateMu.Lock()
+		backendDatabase = req.RefreshSessionAuthRequest.Database
+		backendStateMu.Unlock()
 		refreshChecks.Add(1)
 		refreshRequests <- struct {
 			userInput string
@@ -1581,13 +1886,8 @@ func TestPreparedShortConnectionQuitProductionPath(t *testing.T) {
 			if generation > 0 {
 				setConnID := waitBackendCommand(byte(cmdQuery))
 				require.Contains(t, strings.ToLower(setConnID.query), "set connection id")
-				require.Empty(t, setConnID.database,
-					"ResetSession must clear the prior database before SET CONNECTION ID")
-				if database != "" {
-					useEvent := waitBackendCommand(byte(cmdQuery))
-					require.Equal(t, "use `"+database+"`", strings.ToLower(useEvent.query))
-					require.Equal(t, database, useEvent.database)
-				}
+				require.Equal(t, database, setConnID.database,
+					"reauthentication selects the login database before SET CONNECTION ID")
 			}
 			backendStateMu.Lock()
 			require.Equal(t, database, backendDatabase)
