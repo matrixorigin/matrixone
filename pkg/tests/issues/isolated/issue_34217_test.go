@@ -78,7 +78,7 @@ func readMinusAllFilterResult(t testing.TB, rows *sql.Rows) (map[minusAllFilterR
 	cols, err := rows.ColumnTypes()
 	require.NoError(t, err)
 	require.Len(t, cols, 2)
-	var metadata []string
+	metadata := make([]string, 0, len(cols))
 	for _, col := range cols {
 		nullable, hasNullable := col.Nullable()
 		length, hasLength := col.Length()
@@ -251,13 +251,15 @@ func BenchmarkMinusAllIntegerFilter(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
+				defer func() {
+					if err := rows.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}()
 				if rows.Next() {
 					b.Fatal("unexpected nonempty MINUS ALL result")
 				}
 				if err := rows.Err(); err != nil {
-					b.Fatal(err)
-				}
-				if err := rows.Close(); err != nil {
 					b.Fatal(err)
 				}
 			}
