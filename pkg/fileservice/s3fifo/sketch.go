@@ -46,7 +46,10 @@ type sketch struct {
 }
 
 const (
-	sketchBlockWords = 8
+	sketchBlockWords   = 8
+	sketchMaxFrequency = 15
+	// Repeatedly finding the same resident unread lets a saturated challenger displace it.
+	staleVictimChecks = 128
 	// sketchMinCounters is the least the sketch is sized for.
 	sketchMinCounters = 1 << 12
 	// sketchBytesPerCounter sizes the sketch from the capacity: four counters
@@ -108,7 +111,7 @@ func (s *sketch) increment(hash uint64, sample int64) {
 		word := &s.table[w]
 		for {
 			old := word.Load()
-			if (old>>shift)&15 == 15 {
+			if (old>>shift)&15 == sketchMaxFrequency {
 				break
 			}
 			if word.CompareAndSwap(old, old+(1<<shift)) {
@@ -126,12 +129,19 @@ func (s *sketch) increment(hash uint64, sample int64) {
 // estimate returns the least of hash's counters.
 func (s *sketch) estimate(hash uint64) int {
 	h := spread(hash)
-	est := 15
+	est := sketchMaxFrequency
 	for i := 0; i < 4; i++ {
 		w, shift := s.slot(h, i)
 		est = min(est, int((s.table[w].Load()>>shift)&15))
 	}
 	return est
+}
+
+// admits normally keeps the resident on a tie. At saturation the candidate
+// cannot outscore it, so let a saturated candidate displace a stale resident.
+func (s *sketch) admits(candidate, resident uint64, stale bool) bool {
+	c := s.estimate(candidate)
+	return stale && c == sketchMaxFrequency || c > s.estimate(resident)
 }
 
 // startAging starts a sweep halving every counter, once even when several
