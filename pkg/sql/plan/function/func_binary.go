@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"slices"
 	"sort"
 	"strconv"
@@ -1728,6 +1729,16 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		toLoc = convertTimezone(string(toTz))
 	}
 
+	var maxStartTime, maxEndTime, minStartTime, minEndTime time.Time
+	if ivecs[1].IsConst() && fromLoc != nil {
+		maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
+		minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
+	}
+	if ivecs[2].IsConst() && toLoc != nil {
+		maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
+		minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
+	}
+
 	for i := uint64(0); i < uint64(length); i++ {
 		date, null1 := dates.GetValue(i)
 		fromTz, null2 := fromTzs.GetStrValue(i)
@@ -1756,10 +1767,14 @@ func ConvertTz(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 				}
 				continue
 			}
-			maxStartTime := time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
-			maxEndTime := time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
-			minStartTime := time.Date(0001, 1, 1, 0, 0, 0, 0, fromLoc)
-			minEndTime := time.Date(0001, 1, 1, 0, 0, 0, 0, toLoc)
+			if !ivecs[1].IsConst() {
+				maxStartTime = time.Date(9999, 12, 31, 23, 59, 59, 0, fromLoc)
+				minStartTime = time.Date(1, 1, 1, 0, 0, 0, 0, fromLoc)
+			}
+			if !ivecs[2].IsConst() {
+				maxEndTime = time.Date(9999, 12, 31, 23, 59, 59, 0, toLoc)
+				minEndTime = time.Date(1, 1, 1, 0, 0, 0, 0, toLoc)
+			}
 			startTime := date.ConvertToGoTime(fromLoc)
 			if startTime.After(maxStartTime) { // if startTime > maxTime, return maxTime
 				if err = appendValue(maxStartTime); err != nil {
@@ -6494,7 +6509,30 @@ func normalizeExportSetNumberOfBits(value uint64) int64 {
 	return int64(value)
 }
 
+func exportSetOnCount(bitsValue uint64, numberOfBits int64) int64 {
+	if numberOfBits <= 0 || numberOfBits > 64 {
+		return 0
+	}
+	mask := ^uint64(0)
+	if numberOfBits < 64 {
+		mask = (uint64(1) << uint(numberOfBits)) - 1
+	}
+	return int64(bits.OnesCount64(bitsValue & mask))
+}
+
 func exportSetResultByteLength(bitsValue uint64, on, off, separator []byte, numberOfBits int64, maxResultLen int64) (int, bool) {
+	return exportSetResultByteLengthWithOnCount(
+		bitsValue, on, off, separator, numberOfBits,
+		exportSetOnCount(bitsValue, numberOfBits), maxResultLen)
+}
+
+func exportSetResultByteLengthWithOnCount(
+	bitsValue uint64,
+	on, off, separator []byte,
+	numberOfBits int64,
+	onCount int64,
+	maxResultLen int64,
+) (int, bool) {
 	if numberOfBits < 0 || numberOfBits > 64 {
 		return 0, false
 	}
@@ -6514,12 +6552,6 @@ func exportSetResultByteLength(bitsValue uint64, on, off, separator []byte, numb
 		return true
 	}
 
-	onCount := int64(0)
-	for bit := int64(0); bit < numberOfBits; bit++ {
-		if (bitsValue>>uint(bit))&1 == 1 {
-			onCount++
-		}
-	}
 	if !add(onCount, len(on)) || !add(numberOfBits-onCount, len(off)) ||
 		!add(numberOfBits-1, len(separator)) {
 		return 0, false
@@ -6573,6 +6605,18 @@ func ExportSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 		}
 	}
 
+	precomputedOnCount := int64(-1)
+	if ivecs[0].IsConst() && !ivecs[0].IsConstNull() &&
+		(!numberOfBitsProvided || (ivecs[4].IsConst() && !ivecs[4].IsConstNull())) {
+		bitsUint, _ := getBitsValue(0)
+		numberOfBits := int64(64)
+		if numberOfBitsProvided {
+			value, _ := getNumberOfBits(0)
+			numberOfBits = normalizeExportSetNumberOfBits(value)
+		}
+		precomputedOnCount = exportSetOnCount(bitsUint, numberOfBits)
+	}
+
 	for i := uint64(0); i < uint64(length); i++ {
 		// Extract bits value using the appropriate getter.
 		bitsUint, nullBits := getBitsValue(i)
@@ -6622,8 +6666,16 @@ func ExportSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 			numberOfBits = normalizeExportSetNumberOfBits(nBits)
 		}
 
-		size, ok := exportSetResultByteLength(bitsUint, on, off, separator, numberOfBits,
-			maxStringFunctionResultLength(result))
+		var size int
+		var ok bool
+		if precomputedOnCount >= 0 {
+			size, ok = exportSetResultByteLengthWithOnCount(
+				bitsUint, on, off, separator, numberOfBits, precomputedOnCount,
+				maxStringFunctionResultLength(result))
+		} else {
+			size, ok = exportSetResultByteLength(bitsUint, on, off, separator, numberOfBits,
+				maxStringFunctionResultLength(result))
+		}
 		if !ok {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
@@ -8373,6 +8425,17 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	needles := vector.GenerateFunctionStrParameter(ivecs[0])
 	lists := vector.GenerateFunctionStrParameter(ivecs[1])
 	rs := vector.MustFunctionResult[Tr](result)
+	rowFold := fold != likeFoldNone &&
+		!needleBinary &&
+		!listBinary
+	var constantList *findInSetConstantList
+	if ivecs[1].IsConst() && !ivecs[1].IsConstNull() {
+		listBytes, _ := lists.GetStrValue(0)
+		constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+		if err != nil {
+			return err
+		}
+	}
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
 		listBytes, null2 := lists.GetStrValue(row)
@@ -8382,9 +8445,6 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			}
 			continue
 		}
-		rowFold := fold != likeFoldNone &&
-			!needleBinary &&
-			!listBinary
 		// The needle's comparison representation is row-invariant: prepare
 		// it once and reuse it across every list member instead of folding
 		// or keying the needle again per member (issue #31175 review).
@@ -8396,6 +8456,13 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			} else {
 				foldedNeedle = appendGeneralCILikeFold(nil, strBytes)
 			}
+		}
+		if constantList != nil {
+			position := constantList.position(strBytes, needleKey, foldedNeedle)
+			if err = rs.Append(toResult(position), false); err != nil {
+				return err
+			}
+			continue
 		}
 		position := uint64(0)
 		if len(listBytes) != 0 {
@@ -8428,6 +8495,83 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 		}
 	}
 	return nil
+}
+
+type findInSetConstantList struct {
+	exact    map[string]uint64
+	folded   map[string]uint64
+	foldMode likeFoldMode
+}
+
+func prepareFindInSetConstantList(
+	proc *process.Process,
+	listBytes []byte,
+	fold likeFoldMode,
+	listType types.Type,
+	rowFold bool,
+) (*findInSetConstantList, error) {
+	indexed := &findInSetConstantList{foldMode: fold}
+	if !rowFold {
+		indexed.foldMode = likeFoldNone
+	}
+	if len(listBytes) == 0 {
+		return indexed, nil
+	}
+	indexed.exact = make(map[string]uint64)
+	if rowFold {
+		indexed.folded = make(map[string]uint64)
+	}
+
+	j := 0
+	for rest := listBytes; ; {
+		member, r, more := bytes.Cut(rest, commaSeparator)
+		if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
+			if err := proc.Ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		position := uint64(j + 1)
+		key := string(member)
+		if _, exists := indexed.exact[key]; !exists {
+			indexed.exact[key] = position
+		}
+		if rowFold {
+			var foldedKey []byte
+			if fold == likeFoldUnicodeCI {
+				foldedKey = types.CollationKeyOrOriginal(listType.Charset,
+					appendFindInSetSentinel(member))
+			} else {
+				foldedKey = appendGeneralCILikeFold(nil, member)
+			}
+			key = string(foldedKey)
+			if _, exists := indexed.folded[key]; !exists {
+				indexed.folded[key] = position
+			}
+		}
+		if !more {
+			break
+		}
+		rest = r
+		j++
+	}
+	return indexed, nil
+}
+
+func (indexed *findInSetConstantList) position(strBytes, needleKey, foldedNeedle []byte) uint64 {
+	position := indexed.exact[string(strBytes)]
+	if indexed.foldMode == likeFoldNone {
+		return position
+	}
+	var foldedPosition uint64
+	if indexed.foldMode == likeFoldUnicodeCI {
+		foldedPosition = indexed.folded[string(needleKey)]
+	} else {
+		foldedPosition = indexed.folded[string(foldedNeedle)]
+	}
+	if foldedPosition != 0 && (position == 0 || foldedPosition < position) {
+		return foldedPosition
+	}
+	return position
 }
 
 var commaSeparator = []byte{','}
@@ -8709,7 +8853,81 @@ func TimeDiffString(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	return nil
 }
 
+type timestampDiffUnitEvaluator func(first, second types.Datetime) (int64, error)
+
+type timestampDiffUnitDispatcher struct {
+	evaluator timestampDiffUnitEvaluator
+}
+
+func newTimestampDiffUnitDispatcher(unit *vector.Vector) *timestampDiffUnitDispatcher {
+	if unit.IsConst() && !unit.IsConstNull() {
+		return &timestampDiffUnitDispatcher{}
+	}
+	return nil
+}
+
+func resolveTimestampDiffUnit(unit []byte) (timestampDiffUnitEvaluator, error) {
+	switch strings.ToLower(functionUtil.QuickBytesToStr(unit)) {
+	case "microsecond":
+		return func(first, second types.Datetime) (int64, error) {
+			return int64(second - first), nil
+		}, nil
+	case "second":
+		return func(first, second types.Datetime) (int64, error) {
+			return second.DatetimeMinusWithSecond(first), nil
+		}, nil
+	case "minute":
+		return func(first, second types.Datetime) (int64, error) {
+			return int64(second-first) / (types.MicroSecsPerSec * types.SecsPerMinute), nil
+		}, nil
+	case "hour":
+		return func(first, second types.Datetime) (int64, error) {
+			return int64(second-first) / (types.MicroSecsPerSec * types.SecsPerHour), nil
+		}, nil
+	case "day":
+		return func(first, second types.Datetime) (int64, error) {
+			return int64(second-first) / (types.MicroSecsPerSec * types.SecsPerDay), nil
+		}, nil
+	case "week":
+		return func(first, second types.Datetime) (int64, error) {
+			return int64(second-first) / (types.MicroSecsPerSec * types.SecsPerWeek), nil
+		}, nil
+	case "month":
+		return func(first, second types.Datetime) (int64, error) {
+			return second.ConvertToMonth(first), nil
+		}, nil
+	case "quarter":
+		return func(first, second types.Datetime) (int64, error) {
+			return second.ConvertToMonth(first) / 3, nil
+		}, nil
+	case "year":
+		return func(first, second types.Datetime) (int64, error) {
+			return second.ConvertToMonth(first) / 12, nil
+		}, nil
+	default:
+		return nil, moerr.NewInvalidInputNoCtx("invalid time_stamp_unit input")
+	}
+}
+
+func (dispatcher *timestampDiffUnitDispatcher) evaluate(
+	unit []byte,
+	first, second types.Datetime,
+) (int64, error) {
+	if dispatcher != nil && dispatcher.evaluator != nil {
+		return dispatcher.evaluator(first, second)
+	}
+	evaluator, err := resolveTimestampDiffUnit(unit)
+	if err != nil {
+		return 0, err
+	}
+	if dispatcher != nil {
+		dispatcher.evaluator = evaluator
+	}
+	return evaluator(first, second)
+}
+
 func appendTimestampDiffResult(
+	dispatcher *timestampDiffUnitDispatcher,
 	rs *vector.FunctionResult[int64],
 	unit []byte,
 	first, second types.Datetime,
@@ -8717,8 +8935,7 @@ func appendTimestampDiffResult(
 	if first == types.ZeroDatetime || second == types.ZeroDatetime {
 		return rs.Append(0, true)
 	}
-	unitStr := strings.ToLower(functionUtil.QuickBytesToStr(unit))
-	res, err := second.DateTimeDiffWithUnit(unitStr, first)
+	res, err := dispatcher.evaluate(unit, first, second)
 	if err != nil {
 		return err
 	}
@@ -8729,6 +8946,7 @@ func appendTimestampDiffResult(
 // Supports DATETIME, DATE, TIMESTAMP, and string inputs
 func TimestampDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Datetime](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8742,7 +8960,7 @@ func TimestampDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 				return err
 			}
 		} else {
-			if err = appendTimestampDiffResult(rs, v1, v2, v3); err != nil {
+			if err = appendTimestampDiffResult(dispatcher, rs, v1, v2, v3); err != nil {
 				return err
 			}
 		}
@@ -8756,6 +8974,7 @@ func TimestampDiff(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 // or convert DATE to DATETIME and use TimestampDiff.
 func TimestampDiffDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8772,7 +8991,7 @@ func TimestampDiffDate(ivecs []*vector.Vector, result vector.FunctionResultWrapp
 			// Convert DATE to DATETIME for calculation (time part is 00:00:00)
 			dt2 := v2.ToDatetime()
 			dt3 := v3.ToDatetime()
-			if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+			if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 				return err
 			}
 		}
@@ -8783,6 +9002,7 @@ func TimestampDiffDate(ivecs []*vector.Vector, result vector.FunctionResultWrapp
 // TimestampDiffTimestamp: TIMESTAMPDIFF(unit, timestamp1, timestamp2) - Supports TIMESTAMP inputs
 func TimestampDiffTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8804,7 +9024,7 @@ func TimestampDiffTimestamp(ivecs []*vector.Vector, result vector.FunctionResult
 			// Convert TIMESTAMP to DATETIME for calculation (considering timezone)
 			dt2 := v2.ToDatetime(loc)
 			dt3 := v3.ToDatetime(loc)
-			if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+			if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 				return err
 			}
 		}
@@ -8815,6 +9035,7 @@ func TimestampDiffTimestamp(ivecs []*vector.Vector, result vector.FunctionResult
 // TimestampDiffString: TIMESTAMPDIFF(unit, datetime_string1, datetime_string2) - Supports string inputs
 func TimestampDiffString(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionStrParameter(ivecs[1])
 	p3 := vector.GenerateFunctionStrParameter(ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8864,7 +9085,7 @@ func TimestampDiffString(ivecs []*vector.Vector, result vector.FunctionResultWra
 			dt3 = date3.ToDatetime()
 		}
 
-		if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+		if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 			return err
 		}
 	}
@@ -8875,6 +9096,7 @@ func TimestampDiffString(ivecs []*vector.Vector, result vector.FunctionResultWra
 // When first argument is DATE and second is string, convert DATE to DATETIME (time 00:00:00)
 func TimestampDiffDateString(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[1])
 	p3 := vector.GenerateFunctionStrParameter(ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8911,7 +9133,7 @@ func TimestampDiffDateString(ivecs []*vector.Vector, result vector.FunctionResul
 			dt3 = date3.ToDatetime()
 		}
 
-		if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+		if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 			return err
 		}
 	}
@@ -8922,6 +9144,7 @@ func TimestampDiffDateString(ivecs []*vector.Vector, result vector.FunctionResul
 // When first argument is string and second is DATE, convert DATE to DATETIME (time 00:00:00)
 func TimestampDiffStringDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionStrParameter(ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8958,7 +9181,7 @@ func TimestampDiffStringDate(ivecs []*vector.Vector, result vector.FunctionResul
 		// Convert DATE to DATETIME (time part is 00:00:00)
 		dt3 := v3.ToDatetime()
 
-		if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+		if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 			return err
 		}
 	}
@@ -8969,6 +9192,7 @@ func TimestampDiffStringDate(ivecs []*vector.Vector, result vector.FunctionResul
 // When first argument is TIMESTAMP and second is DATE, convert both to DATETIME and calculate
 func TimestampDiffTimestampDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -8995,7 +9219,7 @@ func TimestampDiffTimestampDate(ivecs []*vector.Vector, result vector.FunctionRe
 		// Convert DATE to DATETIME (time part is 00:00:00)
 		dt3 := v3.ToDatetime()
 
-		if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+		if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 			return err
 		}
 	}
@@ -9006,6 +9230,7 @@ func TimestampDiffTimestampDate(ivecs []*vector.Vector, result vector.FunctionRe
 // When first argument is DATE and second is TIMESTAMP, convert both to DATETIME and calculate
 func TimestampDiffDateTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	p1 := vector.GenerateFunctionStrParameter(ivecs[0])
+	dispatcher := newTimestampDiffUnitDispatcher(ivecs[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Date](ivecs[1])
 	p3 := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](ivecs[2])
 	rs := vector.MustFunctionResult[int64](result)
@@ -9032,7 +9257,7 @@ func TimestampDiffDateTimestamp(ivecs []*vector.Vector, result vector.FunctionRe
 		// Convert TIMESTAMP to DATETIME (considering timezone)
 		dt3 := v3.ToDatetime(loc)
 
-		if err = appendTimestampDiffResult(rs, v1, dt2, dt3); err != nil {
+		if err = appendTimestampDiffResult(dispatcher, rs, v1, dt2, dt3); err != nil {
 			return err
 		}
 	}
