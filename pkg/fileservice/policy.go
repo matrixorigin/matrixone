@@ -69,7 +69,8 @@ type freshObjectWrite struct {
 	used atomic.Bool
 }
 
-// WithFreshObjectWrite lets the first Write to file confirm a lost PUT reply.
+// WithFreshObjectWrite lets the first Write to file confirm a lost PUT reply
+// or return a preflight failure when no upload has started.
 // The owner must have just allocated the name exclusively for this output and
 // must allocate a different name on any subsequent task invocation or restart.
 func WithFreshObjectWrite(ctx context.Context, file string) context.Context {
