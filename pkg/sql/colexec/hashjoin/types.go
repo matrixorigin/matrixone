@@ -83,6 +83,8 @@ type container struct {
 	zvs   []int64
 	vs    []uint64
 	sels  []int32
+	// gatherRows is allocated lazily and reused for bounded build-side gathers.
+	gatherRows []int32
 
 	leftRowMatched bool
 
@@ -343,6 +345,7 @@ func (ctr *container) cleanBucketBatches(proc *process.Process) {
 func (ctr *container) cleanHashMap() {
 	// The remaining match group belongs to the current JoinMap.
 	ctr.sels = nil
+	ctr.gatherRows = nil
 	ctr.buildAreaChecked = false
 	ctr.checkBuildArea = false
 	ctr.checkProbeArea = false
