@@ -32,14 +32,49 @@ func CheckIgnoredRows(ctx CompileContext, ignoredDef *plan.IndexDef, db string, 
 		return err
 	}
 	tbl := sqlquote.QualifiedIdent(db, ignoredDef.IndexTableName)
-	var n int64
-	if err = readRows(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", tbl), func(cols []*vector.Vector, i int) {
-		n = vector.GetFixedAtNoTypeCheck[int64](cols[0], i)
-	}); err != nil || n == 0 || n <= limit && n < rows {
+	n, err := countIgnoredRows(ctx, tbl)
+	if err != nil || n == 0 || n <= limit && n < rows {
 		return err
 	}
+	pk, detail, err := readIgnoredRow(ctx, tbl)
+	if err != nil {
+		return err
+	}
+	if n > limit {
+		return moerr.NewIndexTooManyBadRecordsNoCtx(limit, pk, detail)
+	}
+	return moerr.NewIndexAllRowsBadNoCtx(n, pk, detail)
+}
+
+// CheckIgnoredRowLimit enforces MAX_BAD_RECORDS without a source row count.
+func CheckIgnoredRowLimit(ctx CompileContext, ignoredDef *plan.IndexDef, db string) error {
+	limit, err := catalog.IndexParamMaxBadRecords(ignoredDef.IndexAlgoParams)
+	if err != nil {
+		return err
+	}
+	tbl := sqlquote.QualifiedIdent(db, ignoredDef.IndexTableName)
+	n, err := countIgnoredRows(ctx, tbl)
+	if err != nil || n <= limit {
+		return err
+	}
+	pk, detail, err := readIgnoredRow(ctx, tbl)
+	if err != nil {
+		return err
+	}
+	return moerr.NewIndexTooManyBadRecordsNoCtx(limit, pk, detail)
+}
+
+func countIgnoredRows(ctx CompileContext, tbl string) (int64, error) {
+	var n int64
+	err := readRows(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s", tbl), func(cols []*vector.Vector, i int) {
+		n = vector.GetFixedAtNoTypeCheck[int64](cols[0], i)
+	})
+	return n, err
+}
+
+func readIgnoredRow(ctx CompileContext, tbl string) (string, string, error) {
 	var pk, detail string
-	if err = readRows(ctx, fmt.Sprintf("SELECT CAST(%s AS VARCHAR), %s, %s FROM %s LIMIT 1",
+	err := readRows(ctx, fmt.Sprintf("SELECT CAST(%s AS VARCHAR), %s, %s FROM %s LIMIT 1",
 		sqlquote.Ident(catalog.IndexIgnored_TblCol_Pk), sqlquote.Ident(catalog.IndexIgnored_TblCol_Code),
 		sqlquote.Ident(catalog.IndexIgnored_TblCol_Reason), tbl), func(cols []*vector.Vector, i int) {
 		pk = cols[0].GetStringAt(i)
@@ -48,13 +83,8 @@ func CheckIgnoredRows(ctx CompileContext, ignoredDef *plan.IndexDef, db string, 
 		} else {
 			detail = cols[2].GetStringAt(i)
 		}
-	}); err != nil {
-		return err
-	}
-	if n > limit {
-		return moerr.NewIndexTooManyBadRecordsNoCtx(limit, pk, detail)
-	}
-	return moerr.NewIndexAllRowsBadNoCtx(n, pk, detail)
+	})
+	return pk, detail, err
 }
 
 // readRows calls f for each row of the result of sql.

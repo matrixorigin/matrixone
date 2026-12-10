@@ -15,6 +15,7 @@
 package compile
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -36,6 +37,7 @@ type ignoredCtx struct {
 	n      int64
 	reason string
 	err    error
+	rowErr error
 	sqls   []string
 }
 
@@ -51,6 +53,9 @@ func (c *ignoredCtx) RunSqlWithResult(sql string) (executor.Result, error) {
 		require.NoError(c.t, vector.AppendFixed(bat.Vecs[0], c.n, false, mp))
 		bat.SetRowCount(1)
 		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
+	}
+	if c.rowErr != nil {
+		return executor.Result{}, c.rowErr
 	}
 	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
@@ -87,4 +92,59 @@ func TestCheckIgnoredRows(t *testing.T) {
 	require.ErrorContains(t, CheckIgnoredRows(ctx, def, "db", 2), "boom")
 
 	require.Error(t, CheckIgnoredRows(&ignoredCtx{t: t}, &plan.IndexDef{IndexAlgoParams: `{"max_bad_records":"x"}`}, "db", 1))
+}
+
+func TestCheckIgnoredRowLimit(t *testing.T) {
+	def := &plan.IndexDef{IndexTableName: "ign", IndexAlgoParams: `{"max_bad_records":"2"}`}
+
+	for _, tc := range []struct {
+		name string
+		n    int64
+	}{
+		{"no ignored rows", 0},
+		{"below the limit", 1},
+		{"at the limit", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &ignoredCtx{t: t, n: tc.n}
+			require.NoError(t, CheckIgnoredRowLimit(ctx, def, "db"))
+			require.Equal(t, []string{"SELECT COUNT(*) FROM `db`.`ign`"}, ctx.sqls)
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		reason string
+		detail string
+	}{
+		{"stored reason", "stage://s/a.pdf: file not found", "stage://s/a.pdf: file not found"},
+		{"message from code", "", moerr.MessageOf(moerr.ErrIndexDatalink)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &ignoredCtx{t: t, n: 3, reason: tc.reason}
+			err := CheckIgnoredRowLimit(ctx, def, "db")
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrIndexTooManyBadRecords), "%v", err)
+			require.EqualError(t, err, "the index cannot store more than max_bad_records = 2 rows; row 7: "+tc.detail)
+			require.Len(t, ctx.sqls, 2)
+		})
+	}
+
+	t.Run("invalid limit", func(t *testing.T) {
+		ctx := &ignoredCtx{t: t}
+		def := &plan.IndexDef{IndexTableName: "ign", IndexAlgoParams: `{"max_bad_records":"x"}`}
+		require.ErrorContains(t, CheckIgnoredRowLimit(ctx, def, "db"), `invalid max_bad_records: "x"`)
+		require.Empty(t, ctx.sqls)
+	})
+
+	t.Run("SQL errors", func(t *testing.T) {
+		countErr := errors.New("count query failed")
+		ctx := &ignoredCtx{t: t, err: countErr}
+		require.Same(t, countErr, CheckIgnoredRowLimit(ctx, def, "db"))
+		require.Len(t, ctx.sqls, 1)
+
+		rowErr := errors.New("sample query failed")
+		ctx = &ignoredCtx{t: t, n: 3, rowErr: rowErr}
+		require.Same(t, rowErr, CheckIgnoredRowLimit(ctx, def, "db"))
+		require.Len(t, ctx.sqls, 2)
+	})
 }
