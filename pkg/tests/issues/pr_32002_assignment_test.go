@@ -308,7 +308,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 				exec("insert into decimal_radix " + input)
 				require.Empty(t, warningCodes())
 				assertValue(fitting)
-				exec("delete from decimal_radix")
+				exec("delete from decimal_radix where true")
 			}
 
 			exec("insert into decimal_radix select 0x64")
@@ -352,7 +352,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 			var value string
 			require.NoError(t, conn.QueryRowContext(ctx, "select v from decimal_derived").Scan(&value))
 			require.Equal(t, "999.9", value, source)
-			exec("delete from decimal_derived")
+			exec("delete from decimal_derived where true")
 		}
 		// A set consumes radix values as bytes in its resolved column domain.
 		// Direct numeric radix assignments are already covered above.
@@ -496,7 +496,7 @@ func TestPR32002ReviewBoundaries(t *testing.T) {
 		for _, source := range []string{"0xfff", "(0xfff)", "X'0FFF'", "0b111111111111", "b'111111111111'", "'9999tail'"} {
 			_, err := conn.ExecContext(ctx, "insert into decimals values ("+source+")")
 			require.Error(t, err, source)
-			exec("delete from decimals")
+			exec("delete from decimals where true")
 			exec("insert ignore into decimals values (" + source + ")")
 			require.Equal(t, []int{int(moerr.ER_WARN_DATA_OUT_OF_RANGE)}, warningCodes(), source)
 			require.NoError(t, conn.QueryRowContext(ctx, "select d from decimals").Scan(&assigned))
