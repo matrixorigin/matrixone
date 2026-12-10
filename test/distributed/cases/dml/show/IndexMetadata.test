@@ -129,4 +129,15 @@ alter table t11 drop index ABc;
 show index from t11;
 drop table t11;
 
+-- #34153: Expression distinguishes ordinary and functional parts of the same index.
+create table index_expression_metadata (
+    id int primary key,
+    code varchar(20),
+    doubled int generated always as (id * 2) stored,
+    key idx_prefix (code(8)),
+    key idx_generated (doubled),
+    key idx_mixed (code, (id + 1))
+);
+show index from index_expression_metadata;
+show keys from index_expression_metadata where Expression is not null;
 DROP DATABASE test;

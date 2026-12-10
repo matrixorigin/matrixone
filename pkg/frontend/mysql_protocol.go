@@ -243,6 +243,8 @@ type MysqlProtocolImpl struct {
 
 	//joint capability shared by the server and the client
 	capability uint32
+	// The Proxy cache and migration handshake use the original bit.
+	loginMultiStatements uint32
 
 	//collation id
 	collationID int
@@ -1893,6 +1895,7 @@ func (mp *MysqlProtocolImpl) HandleHandshake(ctx context.Context, payload []byte
 		mp.username.Store(resp320.username)
 		mp.database.Store(resp320.database)
 	}
+	mp.loginMultiStatements = mp.capability & CLIENT_MULTI_STATEMENTS
 	return false, nil
 }
 
