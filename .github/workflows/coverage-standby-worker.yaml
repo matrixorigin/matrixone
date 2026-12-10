@@ -1,6 +1,8 @@
 name: Coverage standby single-group worker
 run-name: >-
-  ${{ fromJSON(inputs.ticket).title_version == 2 && format('GROUP{0}', fromJSON(inputs.ticket).group)
+  ${{ fromJSON(inputs.ticket).kind == 'race' && fromJSON(inputs.ticket).shared == true &&
+      fromJSON(inputs.ticket).isolated == false && format('RACE-PR-{0}', fromJSON(inputs.ticket).nonce) ||
+      fromJSON(inputs.ticket).title_version == 2 && format('GROUP{0}', fromJSON(inputs.ticket).group)
       || format('Coverage standby / {0}/{1}/{2}/{3}/{4}/{5}', fromJSON(inputs.ticket).parent, fromJSON(inputs.ticket).attempt, fromJSON(inputs.ticket).group, fromJSON(inputs.ticket).head, inputs.pool, fromJSON(inputs.ticket).key) }}
 on:
   workflow_dispatch:
@@ -24,6 +26,7 @@ jobs:
     # Bound the runner labels before queueing. In-flight selectors may still send a site.
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.pool == 'cs' &&
+      fromJSON(inputs.ticket).kind != 'race' &&
       (!fromJSON(inputs.ticket).site || contains(fromJSON('["mty","jed","mnl2","ruh"]'), fromJSON(inputs.ticket).site)) &&
       (!fromJSON(inputs.ticket).scale_set || (!fromJSON(inputs.ticket).site &&
       fromJSON(inputs.ticket).pr > 0 && fromJSON(inputs.ticket).pr < 10000000 &&
@@ -48,6 +51,7 @@ jobs:
   idc:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.pool == 'idc' &&
+      fromJSON(inputs.ticket).kind != 'race' &&
       !fromJSON(inputs.ticket).site && !fromJSON(inputs.ticket).scale_set
     uses: matrixorigin/CI/.github/workflows/coverage-worker.yaml@7fd858f2c3cd75bf896c5836644cb7d1bec57ee1
     with:
@@ -62,3 +66,27 @@ jobs:
       S3BUCKET: ${{ secrets.S3BUCKET }}
       S3APIKEY: ${{ secrets.S3APIKEY }}
       S3APISECRET: ${{ secrets.S3APISECRET }}
+  shared-race:
+    name: Reserved CS Race UT
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/4.2-dev') &&
+      github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' &&
+      github.run_attempt == 1 && inputs.pool == 'cs' &&
+      fromJSON(inputs.ticket).kind == 'race' && fromJSON(inputs.ticket).shared == true &&
+      fromJSON(inputs.ticket).isolated == false &&
+      fromJSON(inputs.ticket).base == github.ref_name &&
+      contains(fromJSON('["cs-jed-nc-n0-v1","cs-mty-nc-n0-v1","cs-mnl2-nc-n0-v1","cs-ruh-nc-n0-v1"]'),
+               fromJSON(inputs.ticket).label)
+    permissions:
+      contents: read
+      actions: read
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@f98fee2418c4f8d81474927c2a010a2508b98b66
+    with:
+      cs_race_runner: ${{ fromJSON(inputs.ticket).label }}
+      shared_race_ticket: ${{ inputs.ticket }}
+      race_source: ${{ fromJSON(inputs.ticket).source }}
+      race_head: ${{ fromJSON(inputs.ticket).head }}
+      ut_parallel: 8
+      ut_sharded: false
+    secrets: inherit
