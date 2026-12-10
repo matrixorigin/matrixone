@@ -497,6 +497,42 @@ func (*barrierTimestampWaiter) NotifyLatestCommitTS(timestamp.Timestamp) {}
 func (*barrierTimestampWaiter) Close()                                   {}
 func (*barrierTimestampWaiter) LatestTS() timestamp.Timestamp            { return timestamp.Timestamp{} }
 
+type delayedAdmissionWaiter struct {
+	client.TimestampWaiter
+	published timestamp.Timestamp
+	pending   timestamp.Timestamp
+}
+
+func (w *delayedAdmissionWaiter) LatestTS() timestamp.Timestamp { return w.published }
+func (w *delayedAdmissionWaiter) NotifyLatestCommitTS(ts timestamp.Timestamp) {
+	w.pending = ts
+}
+
+func TestPushClient_LogtailAdmissionWatermark(t *testing.T) {
+	waiter := &delayedAdmissionWaiter{published: timestamp.Timestamp{PhysicalTime: 99}}
+	c := &PushClient{timestampWaiter: waiter}
+	c.receivedLogTailTime.initLogTailTimestamp(waiter)
+	require.Empty(t, c.latestLogtailAdmissionTime(), "startup has no usable watermark")
+	c.receivedLogTailTime.ready.Store(true)
+
+	applied := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 5}
+	for i := range c.receivedLogTailTime.tList {
+		c.receivedLogTailTime.updateTimestamp(i, applied, time.Now())
+	}
+	require.Equal(t, applied, c.LatestLogtailAppliedTime())
+	require.Equal(t, applied, waiter.pending)
+	require.Equal(t, waiter.published, c.latestLogtailAdmissionTime(), "apply cannot lead snapshot admission")
+
+	waiter.published = waiter.pending
+	require.Equal(t, applied, c.latestLogtailAdmissionTime())
+
+	c.invalidateReadContinuity()
+	require.Empty(t, c.latestLogtailAdmissionTime())
+	c.receivedLogTailTime.initLogTailTimestamp(waiter)
+	c.receivedLogTailTime.ready.Store(true)
+	require.Empty(t, c.latestLogtailAdmissionTime(), "the prior admission time cannot lead replay")
+}
+
 func TestPushClient_LatestLogtailAppliedTime(t *testing.T) {
 	var c PushClient
 	tw := client.NewTimestampWaiter(runtime.GetLogger(""))

@@ -823,7 +823,9 @@ const (
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE = 599
 
-	FUNCTION_END_NUMBER = 600
+	// Keep the 4.2-dev function ID; intervening IDs are not backported.
+	MO_LOGTAIL_APPLIED_TIME = 659
+	FUNCTION_END_NUMBER     = 660
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1191,6 +1193,7 @@ var functionIdRegister = map[string]int32{
 	"mo_enable_memory_usage_detail":  MO_ENABLE_MEMORY_USAGE_DETAIL,
 	"mo_disable_memory_usage_detail": MO_DISABLE_MEMORY_USAGE_DETAIL,
 	"mo_ctl":                         MO_CTL,
+	"mo_logtail_applied_time":        MO_LOGTAIL_APPLIED_TIME,
 	"mo_show_visible_bin":            MO_SHOW_VISIBLE_BIN,
 	"mo_show_visible_bin_enum":       MO_SHOW_VISIBLE_BIN_ENUM,
 	"mo_show_col_unique":             MO_SHOW_COL_UNIQUE,
