@@ -69,6 +69,17 @@ create table t7(id int, name varchar(100), scores json, address json, metadata j
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table t7;
 select * from t7;
 
+-- Optional LIST is rejected at schema mapping for NOT NULL vector targets.
+create table pq_optional_list(id int, col_vec_f32 vecf32(3));
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+drop table pq_optional_list;
+create table pq_optional_list(id int primary key, col_vec_f32 vecf32(3) not null);
+insert into pq_optional_list values(-1, '[7,8,9]');
+load data infile {'filepath'='$resources/parquet_fixed_size_list/data.parquet', 'format'='parquet'} into table pq_optional_list;
+select id, col_vec_f32 from pq_optional_list order by id;
+drop table pq_optional_list;
+
 -- Nested text follows CHAR/VARCHAR widths before entering target-typed vectors.
 create table pq_nested_char(id int, address char(4));
 load data infile {'filepath'='$resources/load_data/nested_types.parq', 'format'='parquet'} into table pq_nested_char;

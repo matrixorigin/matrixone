@@ -604,21 +604,16 @@ func (builder *QueryBuilder) appendODKUActionNotNullAssertions(
 		colType := col.Typ
 		// The action stream can temporarily contain NULL even though the target
 		// schema is NOT NULL. Do not let expression folding use the destination
-		// declaration to reduce isnotnull(action_value) to a constant true.
+		// declaration to prove the assertion unnecessary.
 		colType.NotNullable = false
 		colExpr := &plan.Expr{
 			Typ:  colType,
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: colIdx}},
 		}
-		isNotNull, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "isnotnull", []*plan.Expr{colExpr})
-		if err != nil {
-			return 0, err
-		}
 		assertion, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "_check_constraint_assert", []*plan.Expr{
-				isNotNull,
-				makePlan2StringConstExprWithType(fmt.Sprintf("Column '%s' cannot be null", col.Name)),
+			builder.GetContext(), "_not_null_assert", []*plan.Expr{
+				colExpr,
+				makePlan2StringConstExprWithType(col.Name),
 			})
 		if err != nil {
 			return 0, err

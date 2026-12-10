@@ -42,6 +42,10 @@ func TestGroupSumConstantVectorWithStaleNulls(t *testing.T) {
 	for _, arg := range sumArgTypes {
 		for _, groups := range shapes {
 			for _, rows := range rowCounts {
+				if groups == "two" && rows == 1 {
+					// One row produces the same two-group input as shape "one".
+					continue
+				}
 				t.Run(fmt.Sprintf("%s/%s/%d", arg.typ.String(), groups, rows), func(t *testing.T) {
 					checkSumConstant(t, arg.typ, arg.value(1), groups, rows)
 				})

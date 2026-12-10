@@ -15,7 +15,6 @@
 package multi_update
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -83,7 +82,7 @@ func (update *MultiUpdate) insert_main_table(
 			col := updateCtx.TableDef.Cols[insertIdx]
 			if col.Default != nil && !col.Default.NullAbility && !strings.HasPrefix(col.Name, catalog.PrefixCBColName) {
 				if inputBatch.Vecs[inputIdx].HasNull() {
-					return out, moerr.NewConstraintViolation(proc.Ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+					return out, moerr.NewBadNullError(proc.Ctx, col.Name)
 				}
 			}
 		}

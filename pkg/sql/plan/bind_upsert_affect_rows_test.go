@@ -86,25 +86,16 @@ func hasConstraintAssert(p *Plan, assertName string) bool {
 	return false
 }
 
-func hasActionNotNullAssert(p *Plan) bool {
+func hasActionNotNullAssert(p *Plan, column string) bool {
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType != planpb.Node_FILTER || !node.FilterIsBarrier {
 			continue
 		}
 		for _, filter := range node.FilterList {
-			assertFn := filter.GetF()
-			if assertFn == nil || assertFn.Func == nil ||
-				(assertFn.Func.ObjName != "assert" && assertFn.Func.ObjName != "_check_constraint_assert") ||
-				len(assertFn.Args) == 0 {
-				continue
-			}
-			isNotNull := assertFn.Args[0].GetF()
-			if isNotNull == nil || isNotNull.Func == nil ||
-				(isNotNull.Func.ObjName != "isnotnull" && isNotNull.Func.ObjName != "is_not_null") ||
-				len(isNotNull.Args) != 1 {
-				continue
-			}
-			if col := isNotNull.Args[0].GetCol(); col != nil {
+			assertion := filter.GetF()
+			if assertion.GetFunc().GetObjName() == "_not_null_assert" &&
+				len(assertion.Args) == 2 && assertion.Args[0].GetCol() != nil &&
+				assertion.Args[1].GetLit().GetSval() == column {
 				return true
 			}
 		}
@@ -342,7 +333,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 				"nullable expression into NOT NULL still requires the ordered action stream")
 			require.Empty(t, ctx.ForeignKeyChecks,
 				"disabled FK checks must not consume unmaterialized eligibility columns")
-			require.True(t, hasActionNotNullAssert(p),
+			require.True(t, hasActionNotNullAssert(p, "val"),
 				"disabling FK checks must not disable NOT NULL action validation")
 		})
 	})
@@ -360,7 +351,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 				"on duplicate key update val = if(values(val) = 10, null, values(val))")
 		require.NoError(t, err)
 		require.True(t, odkuDedupCtx(t, p).EmitActionRows)
-		require.True(t, hasActionNotNullAssert(p),
+		require.True(t, hasActionNotNullAssert(p, "val"),
 			"NOT NULL must be asserted before the final-action filter can discard an invalid intermediate action")
 
 		fastPath, err := runOneStmt(mock, t,
@@ -384,7 +375,7 @@ func TestUpsertAffectRowsPlan(t *testing.T) {
 				"on duplicate key update b = if(values(b) = 'bad', null, values(b))")
 		require.NoError(t, err)
 		require.True(t, odkuDedupCtx(t, p).EmitActionRows)
-		require.True(t, hasActionNotNullAssert(p))
+		require.True(t, hasActionNotNullAssert(p, "b"))
 		hasFinalBarrier := false
 		for _, node := range p.GetQuery().Nodes {
 			if node.NodeType != planpb.Node_FILTER || !node.FilterIsBarrier || len(node.FilterList) != 1 {

@@ -678,7 +678,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {
 							if constExpr.ValType == tree.P_null {
-								return 0, moerr.NewConstraintViolation(builder.compCtx.GetContext(), fmt.Sprintf("Column '%s' cannot be null", colName))
+								return 0, moerr.NewBadNullError(builder.compCtx.GetContext(), colName)
 							}
 						}
 
@@ -6168,9 +6168,9 @@ func (builder *QueryBuilder) appendSelectedTargetNotNullAssertions(
 			if !updated {
 				continue
 			}
-			isNotNull, buildErr := BindFuncExprImplByPlanExpr(
+			isNull, buildErr := BindFuncExprImplByPlanExpr(
 				builder.GetContext(),
-				"isnotnull",
+				"isnull",
 				[]*plan.Expr{{
 					Typ: selectNode.ProjectList[newPos].Typ,
 					Expr: &plan.Expr_Col{Col: &plan.ColRef{
@@ -6182,29 +6182,25 @@ func (builder *QueryBuilder) appendSelectedTargetNotNullAssertions(
 			if buildErr != nil {
 				return 0, buildErr
 			}
-			notSelected, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"not",
-				[]*plan.Expr{DeepCopyExpr(targetSelected)},
+			violation, buildErr := BindFuncExprImplByPlanExpr(
+				builder.GetContext(), "and", []*plan.Expr{DeepCopyExpr(targetSelected), isNull},
 			)
 			if buildErr != nil {
 				return 0, buildErr
 			}
-			pass, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"or",
-				[]*plan.Expr{notSelected, isNotNull},
+			// Encode only a selected row's violation as NULL. Unselected rows
+			// must pass even when their projected assignment is NULL.
+			input, buildErr := BindFuncExprImplByPlanExpr(
+				builder.GetContext(), "case", []*plan.Expr{
+					violation, makePlan2NullConstExprWithType(), makePlan2BoolConstExprWithType(true),
+				},
 			)
 			if buildErr != nil {
 				return 0, buildErr
 			}
 			assertion, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"_check_constraint_assert",
-				[]*plan.Expr{
-					pass,
-					makePlan2StringConstExprWithType(fmt.Sprintf("Column '%s' cannot be null", col.Name)),
-				},
+				builder.GetContext(), "_not_null_assert",
+				[]*plan.Expr{input, makePlan2StringConstExprWithType(col.Name)},
 			)
 			if buildErr != nil {
 				return 0, buildErr
