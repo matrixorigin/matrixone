@@ -104,7 +104,6 @@ func TestHnswAutoBuildsAdaptiveTop(t *testing.T) {
 			adaptive := findNodeOfType(query, plan.Node_ADAPTIVE_TOP)
 			require.NotNil(t, adaptive)
 			require.Len(t, adaptive.Children, tc.branches)
-			require.False(t, adaptive.AdaptiveTopFallbackOnEmpty)
 			for i, child := range adaptive.Children {
 				require.Equal(t, tc.searches[i], countHnswSearches(query, child), "branch %d", i)
 			}

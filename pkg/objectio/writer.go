@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/pierrec/lz4/v4"
@@ -215,8 +216,11 @@ type objectWriterV1 struct {
 	sortKeySeqnum       uint16
 	appendable          bool
 	chunkedColumnPolicy ChunkedColumnPolicy
-	originSize          uint32
-	size                uint32
+	// dictColumns writes the columns of data blocks whose values allow it
+	// dictionary-coded (vector class DICT); see SetDictColumns.
+	dictColumns bool
+	originSize  uint32
+	size        uint32
 }
 
 type blockData struct {
@@ -224,6 +228,10 @@ type blockData struct {
 	seqnums     *Seqnums
 	data        [][]byte
 	bloomFilter []byte
+	// plainSizes holds, by column index, the plain marshaled size of a
+	// column written DICT; 0 means the extent's own OriginSize. It is nil
+	// when the block has no DICT column.
+	plainSizes []uint32
 }
 
 type WriterType int8
@@ -424,6 +432,15 @@ func (w *objectWriterV1) SetChunkedColumnPolicy(policy ChunkedColumnPolicy) {
 	w.chunkedColumnPolicy = policy
 }
 
+// SetDictColumns has the writer store each column of a data block whose
+// values allow it dictionary-coded (vector class DICT, docs/sql/dict-vector.md).
+// It is for table data: every reader of table data accepts DICT columns, the
+// pool-less ones (Decode) in plain form. Checkpoint, GC and other files whose
+// readers take raw slices without a pool are written plain.
+func (w *objectWriterV1) SetDictColumns() {
+	w.dictColumns = true
+}
+
 func (w *objectWriterV1) SetSortKeySeqnum(seqnum uint16) {
 	w.sortKeySeqnum = seqnum
 }
@@ -522,7 +539,14 @@ func (w *objectWriterV1) prepareBlockMeta(offset uint32, blocks []blockData, col
 			blk.meta.ColumnMeta(blk.seqnums.Seqs[idx]).setLocation(location)
 			offset += location.Length()
 			size += location.Length()
-			oSize += location.OriginSize()
+			// The object-level OriginSize is the plain size even for a
+			// column written DICT: statistics and the planner read it as the
+			// decoded size. Block extents keep the size actually written.
+			if int(idx) < len(blk.plainSizes) && blk.plainSizes[idx] != 0 {
+				oSize += blk.plainSizes[idx]
+			} else {
+				oSize += location.OriginSize()
+			}
 			alg = location.Alg()
 		}
 		if uint16(len(colmeta)) <= idx {
@@ -856,7 +880,7 @@ func (w *objectWriterV1) WriteWithCompress(offset uint32, buf []byte) (data []by
 	return
 }
 
-func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, bat *batch.Batch, seqnums *Seqnums) (int, error) {
+func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, bat *batch.Batch, seqnums *Seqnums, dict bool) (int, error) {
 	// Reject unresolved types before serializing or changing block metadata.
 	for i, vec := range bat.Vecs {
 		if vec.GetType().Oid == types.T_any {
@@ -873,6 +897,13 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 	var size int
 	var chunkedPolicyChecked bool
 	var chunkedColumnAllowed bool
+	// dictVec is the current column dictionary-coded, until it is marshaled.
+	var dictVec *vector.Vector
+	defer func() {
+		if dictVec != nil {
+			dictVec.Free(dictEncodeMP)
+		}
+	}()
 	for i, vec := range bat.Vecs {
 		if i == 0 {
 			rows = vec.Length()
@@ -892,6 +923,26 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		plan, err := vec.PrepareMarshalBinary()
 		if err != nil {
 			return 0, err
+		}
+		// The object's original size stays the plain size: merge and
+		// statistics read it as the data's decoded size.
+		originSize := uint32(plan.Size() + IOEntryHeaderSize)
+		if dict {
+			if dictVec, err = encodeDictForWrite(vec); err != nil {
+				return 0, err
+			}
+			if dictVec != nil {
+				if plan, err = dictVec.PrepareMarshalBinary(); err != nil {
+					return 0, err
+				}
+			}
+		}
+		isDict := dictVec != nil
+		if isDict {
+			if block.plainSizes == nil {
+				block.plainSizes = make([]uint32, len(bat.Vecs))
+			}
+			block.plainSizes[i] = originSize
 		}
 		if plan.Size() > math.MaxInt-IOEntryHeaderSize {
 			return 0, moerr.NewInternalErrorNoCtx("serialized column exceeds supported size")
@@ -922,9 +973,13 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		if err := plan.MarshalTo(sbuf); err != nil {
 			return 0, err
 		}
+		if dictVec != nil {
+			dictVec.Free(dictEncodeMP)
+			dictVec = nil
+		}
 		var ext Extent
 		useChunked := false
-		if sbuf.Len() > columnChunkTargetBytes && vec.Length() > 1 {
+		if !isDict && sbuf.Len() > columnChunkTargetBytes && vec.Length() > 1 {
 			if !chunkedPolicyChecked {
 				chunkedPolicyChecked = true
 				chunkedColumnAllowed = w.chunkedColumnPolicy != nil && w.chunkedColumnPolicy()
@@ -952,7 +1007,7 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setLocation(ext)
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setDataType(uint8(vec.GetType().Oid))
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).SetNullCnt(uint32(vec.GetNulls().Count()))
-		w.originSize += ext.OriginSize()
+		w.originSize += originSize
 	}
 	blockMeta.BlockHeader().SetRows(uint32(rows))
 	*blocks = append(*blocks, block)
@@ -964,7 +1019,7 @@ func (w *objectWriterV1) AddBlock(blockMeta BlockObject, bat *batch.Batch, seqnu
 	w.Lock()
 	defer w.Unlock()
 
-	return w.addBlock(&w.blocks[SchemaData], blockMeta, bat, seqnums)
+	return w.addBlock(&w.blocks[SchemaData], blockMeta, bat, seqnums, w.dictColumns)
 }
 
 func (w *objectWriterV1) AddSubBlock(blockMeta BlockObject, bat *batch.Batch, seqnums *Seqnums, dataType DataMetaType) (int, error) {
@@ -979,7 +1034,7 @@ func (w *objectWriterV1) AddSubBlock(blockMeta BlockObject, bat *batch.Batch, se
 			w.blocks = append(w.blocks, blocks)
 		}
 	}
-	return w.addBlock(&w.blocks[dataType], blockMeta, bat, seqnums)
+	return w.addBlock(&w.blocks[dataType], blockMeta, bat, seqnums, false)
 }
 
 func (w *objectWriterV1) GetBlock(id uint32) BlockObject {

@@ -100,7 +100,7 @@ func TestIssue26874BinaryPreparedStringAssignmentRecoversAfterNull(t *testing.T)
 		require.NoError(t, err)
 		defer requiredStmt.Close()
 		_, err = requiredStmt.ExecContext(ctx, nil)
-		requireIssue26874MySQLError(t, err, 3819)
+		requireIssue26874MySQLError(t, err, 1048)
 		_, err = requiredStmt.ExecContext(ctx, "okay")
 		require.NoError(t, err)
 		var required string

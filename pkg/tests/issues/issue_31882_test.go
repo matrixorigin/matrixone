@@ -230,17 +230,11 @@ func issue31882ValuesSubqueryAndNull(t *testing.T, conn *sql.Conn) {
 	require.NoError(t, err)
 	_, err = conn.ExecContext(ctx, `insert into nn_values_subquery_null values (2, null, (select 1))`)
 	require.Error(t, err, "NOT NULL must reject a bare NULL even when another column carries a subquery")
-	// The checked-out producer is moerr.NewConstraintViolation
-	// (pkg/sql/colexec/multi_update/insert.go and
-	// pkg/sql/colexec/constraint_util.go: "Column '%s' cannot be null");
-	// moerr.ErrConstraintViolation (20304) maps to MySQL errno 3819
-	// (ER_CHECK_CONSTRAINT_VIOLATED) on the wire, and the driver
-	// surfaces it as a typed MySQL error.
 	var mysqlErr *mysql.MySQLError
 	require.ErrorAs(t, err, &mysqlErr,
 		"the rejection must surface as the driver's typed MySQL error")
-	require.Equal(t, uint16(3819), mysqlErr.Number,
-		"moerr.ErrConstraintViolation maps to ER_CHECK_CONSTRAINT_VIOLATED")
+	require.Equal(t, uint16(1048), mysqlErr.Number, "ER_BAD_NULL_ERROR")
+	require.Equal(t, [5]byte{'2', '3', '0', '0', '0'}, mysqlErr.SQLState)
 	require.ErrorContains(t, err, "Column 'a' cannot be null")
 	_, err = conn.ExecContext(ctx, `insert into nn_values_subquery_null values (3, (select 3), null)`)
 	require.NoError(t, err, "the same connection and statement path must stay usable after the rejection")

@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -181,11 +182,19 @@ func TestRestoreHistoricalIcebergCatalogPreservesAllocator(t *testing.T) {
 			}
 			require.NoError(t, err)
 		}
+		recreateHistoricalAllocator := func() {
+			t.Helper()
+			// Reproduce the released sequence: this table had no leading
+			// allocator index when v4.0.5 enabled storage-side allocation.
+			internalExec("alter table mo_catalog.mo_iceberg_catalogs modify catalog_id bigint unsigned not null")
+			internalExec("drop index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs")
+			internalExec(icebergsql.CatalogIDAllocatorUpgradeDDL)
+		}
 		_, err = db.ExecContext(ctx, "create iceberg catalog restore_iceberg_old with ('uri'='https://catalog.example.com/rest','type'='rest','warehouse'='s3://warehouse','auth_mode'='none')")
 		require.NoError(t, err)
 		var oldID uint64
 		require.NoError(t, db.QueryRowContext(ctx, "select catalog_id from mo_catalog.mo_iceberg_catalogs where name='restore_iceberg_old'").Scan(&oldID))
-		internalExec("drop index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs")
+		recreateHistoricalAllocator()
 		_, err = db.ExecContext(ctx, "create snapshot restore_iceberg_legacy for account sys")
 		require.NoError(t, err)
 		internalExec("create index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs(catalog_id)")
@@ -205,7 +214,7 @@ func TestRestoreHistoricalIcebergCatalogPreservesAllocator(t *testing.T) {
 
 		// A conflicting historical definition must fail the whole restore, leaving
 		// both current rows and the current allocator intact.
-		internalExec("drop index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs")
+		recreateHistoricalAllocator()
 		internalExec("create index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs(name)")
 		_, err = db.ExecContext(ctx, "create snapshot restore_iceberg_conflict for account sys")
 		require.NoError(t, err)

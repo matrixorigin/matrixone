@@ -34,6 +34,13 @@ func TestIvfSearchRoundDiagnosticRoundTrip(t *testing.T) {
 	got, ok := DecodeIvfSearchRoundDiagnostic(EncodeIvfSearchRoundDiagnostic(want))
 	require.True(t, ok)
 	require.Equal(t, want, got)
+
+	for _, searches := range [][2]uint64{{1, 0}, {0, 1}, {2, 3}} {
+		want.AutoCounted, want.AutoCount, want.AutoExact, want.AutoIndex = true, 1000, searches[0], searches[1]
+		got, ok = DecodeIvfSearchRoundDiagnostic(EncodeIvfSearchRoundDiagnostic(want))
+		require.True(t, ok)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestIvfSearchRoundDiagnosticRejectsMalformedCarriers(t *testing.T) {
@@ -44,6 +51,8 @@ func TestIvfSearchRoundDiagnosticRejectsMalformedCarriers(t *testing.T) {
 		{Headings: []string{ivfSearchRoundDiagnosticHeading, "x", "0", "1", "2", "3", "0"}},
 		{Headings: []string{ivfSearchRoundDiagnosticHeading, "1", "0", "0", "2", "3", "0"}},
 		{Headings: []string{ivfSearchRoundDiagnosticHeading, "1", "0", "1", "2", "3", "maybe"}},
+		{Headings: []string{ivfSearchRoundDiagnosticHeading, "1", "0", "1", "2", "3", "0", "x", "exact"}},
+		{Headings: []string{ivfSearchRoundDiagnosticHeading, "1", "0", "1", "2", "3", "0", "7", "maybe"}},
 	} {
 		_, ok := DecodeIvfSearchRoundDiagnostic(query)
 		require.False(t, ok, "query=%v", query)

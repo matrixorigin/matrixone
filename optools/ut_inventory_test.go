@@ -30,8 +30,11 @@ func TestRaceInventoryPartition(t *testing.T) {
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
 	}
-	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin"} {
+	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin", "isolated"} {
 		for _, groups := range []int{1, 2, 4, 8, 12} {
+			if layout == "isolated" && groups == 1 {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/%d", layout, groups), func(t *testing.T) {
 				inventory := filepath.Join(t.TempDir(), "inventory")
 				// Include diagnostic output and a final root without a newline.
@@ -39,7 +42,10 @@ func TestRaceInventoryPartition(t *testing.T) {
 					t.Fatal(err)
 				}
 				out, err := exec.Command("bash", "-c", `source ./ut_tools.bash
-partition_race_test_inventory "$1" "$2" "$3" || exit $?
+layout=$3
+root=""
+if [[ "$layout" == isolated ]]; then layout=roundrobin; root=TestFirst; fi
+partition_race_test_inventory "$1" "$2" "$layout" "$root" || exit $?
 for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[i]}" "${shard_counts[i]}"; done`,
 					"bash", inventory, strconv.Itoa(groups), layout).CombinedOutput()
 				if err != nil {
@@ -66,6 +72,11 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 						expected := index % groups
 						if layout == "contiguous" {
 							expected = index / ((len(names) + groups - 1) / groups)
+						} else if layout == "isolated" {
+							expected = 0
+							if index > 0 {
+								expected = 1 + (index-1)%(groups-1)
+							}
 						} else if layout == "cost-roundrobin" {
 							expected = slices.Index(costOrder, name) % groups
 						}
@@ -103,6 +114,7 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin", "0 1 2 3 4 5 6 7"},
 		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
 		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
+		{"embed-clone-isolated", embedPackage, "8", "4", "roundrobin", "clone-first"},
 		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,10 +124,17 @@ function batched_race_cancel_requested() { return 1; }
 function run_race_inventory_with_deadline() {
  printf '%s\n' TestPublicationAccountLockScopesSuffix Test{A..D} TestDataBranchDiffAcrossCheckpointGCAndRestart \
     TestE TestPublicationAccountLockScopes Test{F..L} TestDropAccountConcurrentPublicationGrant > "$3"
+ if [[ "$EXPECT_CLONE_ISOLATION" == 1 ]]; then printf '%s\n' TestCloneCommitMutationMatrixAcrossCNs >> "$3"; fi
 }
 function run_prebuilt_race_commands() {
  local pattern i
  printf '%s\n' "$partition_layout"
+ if [[ "$EXPECT_CLONE_ISOLATION" == 1 ]]; then
+   [[ "${race_patterns[0]}" == '^(TestCloneCommitMutationMatrixAcrossCNs)$' ]] || return 99
+   [[ "${#race_patterns[@]}" == 8 && "$3" == 4 ]] || return 99
+   printf '%s\n' clone-first
+   return 125
+ fi
  for pattern in "${race_patterns[@]}"; do
    for ((i=0; i<batches; i++)); do
      if [[ "$pattern" == "${shard_patterns[i]}" ]]; then printf '%s\n' "$i"; continue 2; fi
@@ -136,8 +155,12 @@ case "$1" in
  *) exit 7 ;;
 esac
 `
+			isolate := "0"
+			if tc.name == "embed-clone-isolated" {
+				isolate = "1"
+			}
 			out, err := scheduleHarnessWithMock(t, script, mock,
-				"PACKAGE="+tc.pkg, "BATCHES="+tc.batches, "PARALLEL="+tc.parallel)
+				"PACKAGE="+tc.pkg, "BATCHES="+tc.batches, "PARALLEL="+tc.parallel, "EXPECT_CLONE_ISOLATION="+isolate)
 			if err != nil {
 				t.Fatalf("layout selection failed: %v\n%s", err, out)
 			}
