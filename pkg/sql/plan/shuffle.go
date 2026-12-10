@@ -1082,12 +1082,17 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	if !standardShuffle && !distinctStateShuffle && !spillPressureShuffle {
 		return
 	}
+	// A new hash distribution must pay for itself unless the group state does.
+	hashAdmitted := node.Stats.HashmapStats.HashmapSize >= threshHoldForHashShuffle ||
+		distinctStateShuffle || spillPressureShuffle
 
 	// Any logical group-by column is constant for a physical equality key, so
 	// it remains a valid distribution key even when it is omitted from the
 	// local hash table. Preserve the highest-NDV choice to avoid skewing a
 	// composite primary key on one of its lower-cardinality components.
-	idx := -1
+	// boundDeterminedGroupNDVs caps a dependent at its single-column key's
+	// NDV, so ties are common; groupShuffleKeyRank breaks them.
+	idx, rank := -1, groupShuffleKeyUnranked
 	highestNDV := float64(0)
 	for i := range node.GroupBy {
 		// Grouping-set branches replace inactive keys with the rollup
@@ -1101,7 +1106,17 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 		}
 		if idx < 0 || node.GroupBy[i].Ndv > highestNDV {
 			highestNDV = node.GroupBy[i].Ndv
-			idx = i
+			idx, rank = i, groupShuffleKeyUnranked
+			continue
+		}
+		if node.GroupBy[i].Ndv < highestNDV {
+			continue
+		}
+		if rank == groupShuffleKeyUnranked {
+			rank = groupShuffleKeyRank(node, builder, idx, afterRemap, hashAdmitted)
+		}
+		if r := groupShuffleKeyRank(node, builder, i, afterRemap, hashAdmitted); r > rank {
+			idx, rank = i, r
 		}
 	}
 	if idx < 0 {
@@ -1123,22 +1138,77 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder, afterRem
 	}
 
 	hashCol, typ := GetHashColumn(node.GroupBy[idx])
-	if hashCol == nil {
+	if hashCol == nil || !groupShuffleSupportsType(typ) {
 		return
 	}
-	//for now ,only support integer and string type
+	node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
+	node.Stats.HashmapStats.Shuffle = true
+	determineShuffleTypeWithColRefMode(hashCol, node, builder, afterRemap)
+	if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash && !hashAdmitted {
+		node.Stats.HashmapStats.Shuffle = false
+	}
+}
+
+// groupShuffleSupportsType reports whether a group shuffle can distribute on a
+// key of this type. For now only integer and string types are supported.
+func groupShuffleSupportsType(typ int32) bool {
 	switch types.T(typ) {
 	case types.T_int64, types.T_int32, types.T_int16, types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
-		node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
-		node.Stats.HashmapStats.Shuffle = true
-		determineShuffleTypeWithColRefMode(hashCol, node, builder, afterRemap)
-		if node.Stats.HashmapStats.ShuffleType == plan.ShuffleType_Hash &&
-			node.Stats.HashmapStats.HashmapSize < threshHoldForHashShuffle &&
-			!distinctStateShuffle && !spillPressureShuffle {
-			node.Stats.HashmapStats.Shuffle = false
-		}
+		return true
 	}
+	return false
+}
 
+// Ranks of group keys with the same NDV, lowest first. The first key of the
+// highest rank becomes the distribution key.
+const (
+	groupShuffleKeyUnranked = iota - 1
+	// The group shuffle cannot distribute on the key, or the strategy it would
+	// use is rejected, so choosing it would give up the shuffle.
+	groupShuffleKeyUnusable
+	groupShuffleKeyDependent
+	// A physical key is what a join below is most likely partitioned on.
+	groupShuffleKeyPhysical
+	// The child is already distributed on the key, so no exchange is added.
+	groupShuffleKeyReused
+)
+
+// groupShuffleKeyRank ranks a key by the strategy the group shuffle would
+// actually use on it. The strategy is derived as the final decision derives it,
+// then the node's strategy is put back.
+func groupShuffleKeyRank(
+	node *plan.Node,
+	builder *QueryBuilder,
+	groupByPos int,
+	afterRemap bool,
+	hashAdmitted bool,
+) int {
+	col, typ := GetHashColumn(node.GroupBy[groupByPos])
+	if col == nil || !groupShuffleSupportsType(typ) {
+		return groupShuffleKeyUnusable
+	}
+	// The exchange hashes a CHAR value's stored bytes, but the group compares
+	// CHAR values without their trailing spaces, so equal values can reach
+	// different owners. The tie-break must not move the distribution to such a
+	// key; a CHAR key listed first is still chosen as before.
+	if types.T(typ) == types.T_char {
+		return groupShuffleKeyUnusable
+	}
+	hashmapStats := node.Stats.HashmapStats
+	saved := *hashmapStats
+	determineShuffleTypeWithColRefMode(col, node, builder, afterRemap)
+	shuffleType, method := hashmapStats.ShuffleType, hashmapStats.ShuffleMethod
+	*hashmapStats = saved
+	if shuffleType == plan.ShuffleType_Hash && !hashAdmitted {
+		return groupShuffleKeyUnusable
+	}
+	if method == plan.ShuffleMethod_Reuse {
+		return groupShuffleKeyReused
+	}
+	if isPhysicalGroupByKey(node, groupByPos) {
+		return groupShuffleKeyPhysical
+	}
+	return groupShuffleKeyDependent
 }
 
 // shouldShuffleGroupState recognizes replicated fixed-size group state that is

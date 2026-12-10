@@ -434,11 +434,17 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 		}
 	}()
 
-	// Record diskIO IO and netwokIO(un memory IO) time Consumption
+	// Record diskIO IO and netwokIO(un memory IO) time Consumption. A read
+	// the memory cache serves whole on its first lookup, before any wait for
+	// another read's IO, is not IO: it is not timed, and not counted in the IO
+	// histograms.
 	stats := statistic.StatsInfoFromContext(ctx)
 	ioStart := time.Now()
+	memoryHit, memoryLookups := false, 0
 	defer func() {
-		stats.AddIOAccessTimeConsumption(time.Since(ioStart))
+		if !memoryHit {
+			stats.AddIOAccessTimeConsumption(time.Since(ioStart))
+		}
 	}()
 
 	if err := ctx.Err(); err != nil {
@@ -446,10 +452,12 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}
 
 	bytesCounter := new(atomic.Int64)
-	t0 := time.Now()
 	defer func() {
+		if memoryHit {
+			return
+		}
 		metric.LocalReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
-		metric.FSReadDurationGetContent.Observe(time.Since(t0).Seconds())
+		metric.FSReadDurationGetContent.Observe(time.Since(ioStart).Seconds())
 	}()
 
 	if len(vector.Entries) == 0 {
@@ -485,13 +493,13 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 read_memory_cache:
 	if l.memCache != nil {
 
-		t0 := time.Now()
+		memoryLookups++
 		err := readCache(ctx, l.memCache, vector)
-		metric.FSReadDurationReadMemoryCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
 			return err
 		}
 		if vector.allDone() {
+			memoryHit = memoryLookups == 1
 			return nil
 		}
 
