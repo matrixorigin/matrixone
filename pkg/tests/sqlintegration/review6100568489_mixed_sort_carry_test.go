@@ -1492,6 +1492,45 @@ func TestReview6255500336BareStarSortCarry(t *testing.T) {
 			query(t, fmt.Sprintf(page, "select l.a,l.b"+from, "*"), headings, want)
 			query(t, fmt.Sprintf(page, "select l.*"+from, "*"), headings, want)
 		})
+		t.Run("nested_column_alias_star", func(t *testing.T) {
+			const from = " from (select 1 as original_a,2 as original_b union all select 2,1) l(a,b) join (select 1 as j,9 as c union all select 2,8) r on l.a=r.j"
+			const local = "with nation as (select 1 as n_nationkey), q as (((with x as (%s), nation as (select -1 as n_nationkey) select * from x) order by x.b*(select max(n_nationkey) from nation) limit 2) limit 1) select * from q"
+			headings, want := []string{"a", "b"}, [][]int{{2, 1}}
+			query(t, fmt.Sprintf(page, "select l.a,l.b"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(page, "select l.*"+from, "*"), headings, want)
+			query(t, fmt.Sprintf(local, "select l.*"+from), headings, want)
+			// buildTable requires exactly as many derived aliases as projected
+			// columns, before addBinding. A partial alias is invalid even with
+			// the explicit projection, and pagination must not mask error 1353.
+			partial := strings.Replace(from, "l(a,b)", "l(a)", 1)
+			for _, projection := range []string{"select l.a,l.b", "select l.*", "select *"} {
+				for _, statement := range []string{
+					projection + partial,
+					fmt.Sprintf(page, projection+partial, "*"),
+					fmt.Sprintf(local, projection+partial),
+				} {
+					var unexpected int
+					err := conn.QueryRowContext(ctx, statement).Scan(&unexpected)
+					var mysqlErr *mysql.MySQLError
+					require.ErrorAs(t, err, &mysqlErr, statement)
+					require.EqualValues(t, 1353, mysqlErr.Number, statement)
+				}
+			}
+
+			query(t, fmt.Sprintf(page, "select *"+from, "*"), []string{"a", "b", "j", "c"}, [][]int{{2, 1, 2, 8}})
+			query(t, fmt.Sprintf(local, "select r.*,l.*"+from), []string{"j", "c", "a", "b"}, [][]int{{2, 8, 2, 1}})
+			exec(t, "create view p_alias as "+fmt.Sprintf(page, "select l.*"+from, "*"))
+			query(t, "select * from p_alias", headings, want)
+			var raw string
+			require.NoError(t, conn.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='r625550_db' and relname='p_alias'").Scan(&raw))
+			var def struct{ Stmt, Definition string }
+			require.NoError(t, json.Unmarshal([]byte(raw), &def))
+			for _, text := range []string{def.Stmt, def.Definition} {
+				require.NotEmpty(t, text)
+				require.NotContains(t, text, "ordinary_trim_")
+				require.NotContains(t, text, "ordinary_carry_")
+			}
+		})
 		t.Run("nested_join_right_qualified_star", func(t *testing.T) {
 			const from = " from (select 1 as j,9 as c union all select 2,8) l join (select 1 as a,2 as b union all select 2,1) r on l.j=r.a"
 			headings, want := []string{"first", "a", "b", "last"}, [][]int{{7, 2, 1, 5}}
