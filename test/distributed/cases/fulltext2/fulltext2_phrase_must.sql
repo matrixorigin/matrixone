@@ -66,4 +66,17 @@ select id from docs where match(body) against('+quick +fox' in boolean mode) and
 set ft2_relevancy_algorithm = 'BM25';
 select id from docs where match(body) against('+quick +fox' in boolean mode) and category = 'tech' order by id;
 
+-- Rank the conjunction of a term and a phrase. The fourth match (10)
+-- has a longer document and loses to the tie between 1 and 6. The
+-- exhaustive control intersects two unbounded, single-clause SQL scans
+-- of the same index generation and adds their scores in FLOAT precision.
+insert into docs values (10, 'quick brown fox jumps across the valley and over the hill', 'tech', 1);
+alter table docs alter reindex ft fulltext2 force_sync;
+
+with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id) select count(*) as qualifying, count(distinct score) as distinct_scores, sum(case when id in (1, 6) and score = (select score from exhaustive where id = 1) then 1 else 0 end) as tied from exhaustive;
+-- @separator:table
+-- @regex("Candidate Limit: 3",true)
+explain with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id), ranked as (select id, match(body) against('+fox +"quick brown"' in boolean mode) as score from docs where match(body) against('+fox +"quick brown"' in boolean mode) order by score desc, id limit 3) select ranked.id, ranked.score = exhaustive.score as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+with fox as (select id, match(body) against('+fox' in boolean mode) as score from docs where match(body) against('+fox' in boolean mode)), phrase as (select id, match(body) against('+"quick brown"' in boolean mode) as score from docs where match(body) against('+"quick brown"' in boolean mode)), exhaustive as (select fox.id, cast(fox.score + phrase.score as float) as score from fox join phrase on fox.id = phrase.id), ranked as (select id, match(body) against('+fox +"quick brown"' in boolean mode) as score from docs where match(body) against('+fox +"quick brown"' in boolean mode) order by score desc, id limit 3) select ranked.id, ranked.score = exhaustive.score as same_score from ranked left join exhaustive on ranked.id = exhaustive.id order by ranked.id;
+
 drop database fulltext2_phrase_must;

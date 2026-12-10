@@ -196,7 +196,7 @@ SQL parser error: You have an error in your SQL syntax; check the manual that co
 INSERT INTO median_02 VALUES(7, 4.402823466351E+38, 5554584122);
 Data truncation: data out of range: data type float32, value '4.402823466351e+38'
 INSERT INTO median_02 VALUES(8, -55845.0, NULL);
-constraint violation: Column 'd2' cannot be null
+Column 'd2' cannot be null
 SELECT median(d1), median(d2) from median_02;
 ➤ median(d1)[8,54,0]  ¦  median(d2)[8,54,0]  𝄀
 191.0  ¦  65534.5554584122

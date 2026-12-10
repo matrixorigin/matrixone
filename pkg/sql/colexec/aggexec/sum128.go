@@ -379,6 +379,7 @@ func (exec *sum128Exec[A]) sumChunks(offset int, groups []uint64, vals []A, null
 	constMask := -min(1, len(vals)-1)
 	var runGroup uint64
 	var run types.Decimal128
+	chunk := sum128Chunk{x: -1}
 	for i, group := range groups {
 		row := offset + i
 		if group == GroupNotMatched || nulls.Contains(uint64(row)) {
@@ -390,12 +391,34 @@ func (exec *sum128Exec[A]) sumChunks(offset int, groups []uint64, vals []A, null
 			continue
 		}
 		if runGroup != GroupNotMatched {
-			exec.add(runGroup-1, run)
+			chunk.add(&exec.aggExec, runGroup-1, run)
 		}
 		runGroup, run = group, v
 	}
 	if runGroup != GroupNotMatched {
-		exec.add(runGroup-1, run)
+		chunk.add(&exec.aggExec, runGroup-1, run)
+	}
+}
+
+// sum128Chunk is add for the runs of one fill. Successive runs mostly fall in
+// one state chunk, so it keeps that chunk's sums and NULLs rather than
+// looking the chunk's vector up for every run.
+type sum128Chunk struct {
+	x     int
+	sums  []types.Decimal128
+	empty *bitmap.Bitmap
+}
+
+// add adds v to the sum of the zero-based group, which then has a value.
+func (c *sum128Chunk) add(exec *aggExec, group uint64, v types.Decimal128) {
+	if x := int(group >> aggBatchSizeShift); x != c.x {
+		state := exec.state[x].vecs[0]
+		c.x, c.sums, c.empty = x, chunkArr[types.Decimal128](state), state.GetNulls().GetBitmap()
+	}
+	row := group & aggBatchSizeMask
+	c.sums[row] = c.sums[row].Add128Unchecked(v)
+	if c.empty.Contains(row) {
+		c.empty.Remove(row)
 	}
 }
 

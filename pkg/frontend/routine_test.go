@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -714,6 +715,28 @@ func TestMigrateConnectionFromPreservesLastAffectedRows(t *testing.T) {
 	require.True(t, resp.LastInsertIDExported)
 	require.Equal(t, uint64(11), resp.FoundRows)
 	require.True(t, resp.TempTableStateExported)
+}
+
+func TestMigrateConnectionFromPreservesMultiStatementOption(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	t.Cleanup(ses.Close)
+	protocol := ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	protocol.loginMultiStatements = CLIENT_MULTI_STATEMENTS
+	protocol.SetCapability(DefaultCapability &^ CLIENT_MULTI_STATEMENTS)
+	protocol.SetEstablished()
+	rt := &Routine{mc: newMigrateController()}
+	rt.protocol.Store(&holder[MysqlRrWr]{value: protocol})
+	rt.setSession(ses)
+
+	resp := &query.MigrateConnFromResponse{}
+	err := rt.migrateConnectionFrom(resp)
+	require.ErrorIs(t, err, moerr.GetOkExpectedNotSafeToStartTransfer())
+	require.Nil(t, resp.Principal)
+
+	protocol.SetCapability(DefaultCapability)
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.NotNil(t, resp.Principal)
 }
 
 func TestMigrateConnectionFromRejectsMissingLastInsertIDCapability(t *testing.T) {
@@ -1542,6 +1565,8 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	routine.setSession(oldSession)
 	rm.sessionManager.AddSession(oldSession)
 	protocol := oldSession.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
+	protocol.loginMultiStatements = CLIENT_MULTI_STATEMENTS
+	protocol.SetCapability(DefaultCapability &^ CLIENT_MULTI_STATEMENTS)
 	oldSession.SetDatabaseName("db1")
 	conn := protocol.GetTcpConnection()
 	rm.setRoutine(conn, protocol.ConnectionID(), routine)
@@ -1561,6 +1586,7 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	require.Equal(t, oldSession.GetUUIDString(), newSession.GetUUIDString())
 	require.Equal(t, connectionID, newSession.GetConnectionID())
 	require.Equal(t, "db1", newSession.GetDatabaseName(), "COM_RESET_CONNECTION preserves the selected database")
+	require.Zero(t, protocol.GetCapability()&CLIENT_MULTI_STATEMENTS, "wire reset preserves connection options")
 	_, err = newSession.GetUserDefinedVar("must_not_leak")
 	require.ErrorContains(t, err, "does not exist")
 	_, err = newSession.GetPrepareStmt(context.Background(), "must_not_leak")
@@ -1584,6 +1610,12 @@ func TestRoutineResetSessionKeepsReplacementRegistered(t *testing.T) {
 	registered = rm.sessionManager.GetAllSessions()
 	require.Len(t, registered, 1, "repeated reset must replace rather than accumulate sessions")
 	require.Same(t, newSession, registered[0])
+
+	oldWireSession := newSession
+	require.NoError(t, routine.resetSessionWithContext(t.Context(), oldSession.GetService(), &query.ResetSessionResponse{}))
+	newSession = routine.getSession()
+	require.NotSame(t, oldWireSession, newSession)
+	require.Equal(t, DefaultCapability, protocol.GetCapability(), "cache reset restores the login option")
 }
 
 func TestRoutineResetSessionFailureRestoresProtocolState(t *testing.T) {
@@ -1955,6 +1987,10 @@ func wireHandshakeResponse(username string) []byte {
 }
 
 func wireHandshakeResponseWithCollation(username, database string, collationID uint8) []byte {
+	return wireHandshakeResponseWithAuth(username, database, collationID, AuthNativePassword, nil)
+}
+
+func wireHandshakeResponseWithAuth(username, database string, collationID uint8, plugin string, auth []byte) []byte {
 	capability := uint32(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH)
 	if database != "" {
 		capability |= CLIENT_CONNECT_WITH_DB
@@ -1964,12 +2000,13 @@ func wireHandshakeResponseWithCollation(username, database string, collationID u
 	binary.LittleEndian.PutUint32(payload[4:], 1<<24)
 	payload[8] = byte(collationID)
 	payload = append(payload, username...)
-	payload = append(payload, 0, 0) // username terminator and empty auth response
+	payload = append(payload, 0, byte(len(auth)))
+	payload = append(payload, auth...)
 	if database != "" {
 		payload = append(payload, database...)
 		payload = append(payload, 0)
 	}
-	payload = append(payload, AuthNativePassword...)
+	payload = append(payload, plugin...)
 	return append(payload, 0)
 }
 
@@ -1996,6 +2033,175 @@ func assertNegotiatedSessionCharset(t *testing.T, ses *Session, charset, collati
 	got, err := ses.GetSessionSysVar("collation_connection")
 	require.NoError(t, err)
 	require.Equal(t, collation, got)
+}
+
+func TestMySQLWireSessionInitializationStatus(t *testing.T) {
+	const username = "wire_session_status_test"
+	password := []byte("wire-test-password")
+	SetSpecialUser(username, password)
+	t.Cleanup(func() {
+		specialUsers.Lock()
+		delete(specialUsers.users, username)
+		specialUsers.Unlock()
+	})
+
+	previousServerVars, ok := serverVarsMap.Load("")
+	require.True(t, ok)
+	serverVarsMap.Store("", &ServerLevelVariables{})
+	t.Cleanup(func() { serverVarsMap.Store("", previousServerVars) })
+
+	GSysVarsMgr.Lock()
+	previousGlobalVars, hadGlobalVars := GSysVarsMgr.accountsGlobalSysVarsMap[sysAccountID]
+	delete(GSysVarsMgr.accountsGlobalSysVarsMap, sysAccountID)
+	GSysVarsMgr.Unlock()
+	t.Cleanup(func() {
+		GSysVarsMgr.Lock()
+		defer GSysVarsMgr.Unlock()
+		if hadGlobalVars {
+			GSysVarsMgr.accountsGlobalSysVarsMap[sysAccountID] = previousGlobalVars
+		} else {
+			delete(GSysVarsMgr.accountsGlobalSysVarsMap, sysAccountID)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		globals     [][]interface{}
+		loginPlugin string
+		wantStatus  uint16
+	}{
+		{"defaults", nil, AuthNativePassword, SERVER_STATUS_AUTOCOMMIT},
+		{"autocommit off", [][]interface{}{{"autocommit", "0"}}, AuthNativePassword, 0},
+		{"no backslash escapes", [][]interface{}{{"sql_mode", "NO_BACKSLASH_ESCAPES"}},
+			AuthNativePassword, SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+		{"autocommit off with no backslash escapes",
+			[][]interface{}{{"autocommit", "0"}, {"sql_mode", "NO_BACKSLASH_ESCAPES"}},
+			"caching_sha2_password", SERVER_STATUS_NO_BACKSLASH_ESCAPES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubEmptyRewriteRuleCache(t)
+			ctrl := gomock.NewController(t)
+			txnClient := mock_frontend.NewMockTxnClient(ctrl)
+			txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), gomock.Any()).
+				Times(2).Return(timestamp.Timestamp{PhysicalTime: math.MaxInt64}, nil)
+			eng := mock_frontend.NewMockEngine(ctrl)
+			eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+			for range 2 {
+				txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+				txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+				txnOp.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+				txnOp.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+				txnOp.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
+				txnOp.EXPECT().Rollback(gomock.Any()).Return(nil)
+				txnClient.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txnOp, nil)
+				eng.EXPECT().New(gomock.Any(), txnOp).Return(nil)
+			}
+			stubs := gostub.Stub(&ExeSqlInBgSes, func(_ context.Context, _ BackgroundExec, sql string) ([]ExecResult, error) {
+				if sql != getSqlForGetSystemVariablesWithAccount(sysAccountID) {
+					return nil, fmt.Errorf("unexpected catalog query: %s", sql)
+				}
+				return []ExecResult{newMrsForGlobalSystemVariables(tc.globals)}, nil
+			})
+			t.Cleanup(stubs.Reset)
+
+			parameters := &config.FrontendParameters{}
+			parameters.SetDefaultValues()
+			parameters.KillRountinesInterval = 0
+			storage := &authenticationBarrierEngine{
+				Engine: eng,
+				acquire: func(context.Context) (timestamp.Timestamp, error) {
+					return timestamp.Timestamp{PhysicalTime: math.MaxInt64}, nil
+				},
+			}
+			setPu("", config.NewParameterUnit(parameters, storage, txnClient, nil))
+			setSessionAlloc("", NewLeakCheckAllocator())
+			rm, err := NewRoutineManager(t.Context(), "")
+			require.NoError(t, err)
+			t.Cleanup(rm.cancelCtx)
+			setRtMgr("", rm)
+
+			serverDone := make(chan struct{})
+			clientConn, serverConn := net.Pipe()
+			t.Cleanup(func() {
+				_ = clientConn.Close()
+				<-serverDone
+			})
+			go func() {
+				defer close(serverDone)
+				defer serverConn.Close()
+				startInnerServer(serverConn)
+			}()
+			require.NoError(t, clientConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+			_, handshake := readWirePacket(t, clientConn)
+			versionEnd := 1
+			for versionEnd < len(handshake) && handshake[versionEnd] != 0 {
+				versionEnd++
+			}
+			require.Greater(t, len(handshake), versionEnd+4)
+			connectionID := binary.LittleEndian.Uint32(handshake[versionEnd+1:])
+			routine := rm.getRoutineByConnID(connectionID)
+			require.NotNil(t, routine)
+			auth := mysqlNativePasswordResponse(password, routine.getProtocol().(*MysqlProtocolImpl).GetSalt())
+
+			assertStatus := func(command string, want uint16) {
+				t.Helper()
+				_, response := readWirePacket(t, clientConn)
+				require.Equal(t, want|extendStatus(0), wireOKPacketStatus(t, response), command)
+			}
+			assertOK := func(command string) {
+				t.Helper()
+				assertStatus(command, tc.wantStatus)
+				txnHandler := routine.getSession().GetTxnHandler()
+				autocommit := tc.wantStatus&SERVER_STATUS_AUTOCOMMIT != 0
+				assert.Equal(t, autocommit, txnHandler.OptionBitsIsSet(OPTION_AUTOCOMMIT), command)
+				assert.Equal(t, !autocommit, txnHandler.OptionBitsIsSet(OPTION_NOT_AUTOCOMMIT), command)
+				assert.False(t, txnHandler.InActiveTxn(), command)
+			}
+			replyToAuthSwitch := func() {
+				t.Helper()
+				seq, response := readWirePacket(t, clientConn)
+				require.NotEmpty(t, response)
+				require.Equal(t, byte(defines.EOFHeader), response[0])
+				require.Contains(t, string(response), AuthNativePassword)
+				writeWirePacket(t, clientConn, seq+1, auth)
+			}
+
+			dirtySession := func() {
+				t.Helper()
+				ses := routine.getSession()
+				dirtyStatus := tc.wantStatus ^ (SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_NO_BACKSLASH_ESCAPES)
+				dirtySQLMode := ""
+				if dirtyStatus&SERVER_STATUS_NO_BACKSLASH_ESCAPES != 0 {
+					dirtySQLMode = "NO_BACKSLASH_ESCAPES"
+				}
+				require.NoError(t, ses.SetSessionSysVar(t.Context(), "sql_mode", dirtySQLMode))
+				require.NoError(t, ses.SetSessionSysVar(t.Context(), "autocommit", dirtyStatus&SERVER_STATUS_AUTOCOMMIT != 0))
+				writeWirePacket(t, clientConn, 0, append([]byte{byte(COM_QUERY)}, "BEGIN"...))
+				assertStatus("dirty session BEGIN", dirtyStatus|SERVER_STATUS_IN_TRANS)
+				require.True(t, ses.GetTxnHandler().InActiveTxn())
+			}
+			writeWirePacket(t, clientConn, 1, wireHandshakeResponseWithAuth(username, "", Utf8mb4CollationID, tc.loginPlugin, auth))
+			if tc.loginPlugin != AuthNativePassword {
+				replyToAuthSwitch()
+			}
+			assertOK("initial authentication")
+
+			dirtySession()
+			writeWirePacket(t, clientConn, 0, wireChangeUserRequest(username, "caching_sha2_password"))
+			replyToAuthSwitch()
+			assertOK("COM_CHANGE_USER")
+
+			dirtySession()
+			writeWirePacket(t, clientConn, 0, []byte{byte(COM_RESET_CONNECTION)})
+			assertOK("COM_RESET_CONNECTION")
+
+			const reassignedID = 42
+			writeWirePacket(t, clientConn, 0, append([]byte{byte(COM_QUERY)}, "/* cloud_nonuser */ SET CONNECTION ID TO 42"...))
+			assertOK("SET CONNECTION ID in a fresh session")
+			require.Equal(t, uint32(reassignedID), routine.getConnectionID())
+		})
+	}
 }
 
 func TestMySQLWireChangeUserAuthSwitchAndRepeatedBorrow(t *testing.T) {
@@ -2224,9 +2430,10 @@ func TestRoutineChangeUserAuthenticatesBeforeReplacingSession(t *testing.T) {
 func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	oldSession := newTestSession(t, ctrl)
+	setProtocolVersionForTest(t, oldSession.GetService(), defines.MORPCLatestVersion)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)
-	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), gomock.Any()).
-		Times(2).
+	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), timestamp.Timestamp{PhysicalTime: math.MaxInt64}).
+		Times(8).
 		Return(timestamp.Timestamp{PhysicalTime: math.MaxInt64}, nil)
 	pu := getPu("")
 	oldTxnClient, oldStorageEngine := pu.TxnClient, pu.StorageEngine
@@ -2234,20 +2441,47 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 		pu.TxnClient = oldTxnClient
 		pu.StorageEngine = oldStorageEngine
 	})
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	db := mock_frontend.NewMockDatabase(ctrl)
+	db.EXPECT().IsSubscription(gomock.Any()).Return(false).Times(5)
+	for i, name := range []string{"information_schema", "MixedDB", "MixedDB", "MixedDB", "information_schema", "mysql"} {
+		op := mock_frontend.NewMockTxnOperator(ctrl)
+		op.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+		op.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+		op.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+		op.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
+		op.EXPECT().Rollback(gomock.Any()).Return(nil)
+		txnClient.EXPECT().New(gomock.Any(), timestamp.Timestamp{PhysicalTime: math.MaxInt64}, gomock.Any()).Return(op, nil)
+		eng.EXPECT().New(gomock.Any(), op).Return(nil)
+		lookup := eng.EXPECT().Database(gomock.Any(), name, op)
+		switch i {
+		case 2:
+			// The next catalog generation no longer contains MixedDB.
+			lookup.Return(nil, moerr.GetOkExpectedEOB())
+		case 3:
+			// A storage read error on one CN must stay retryable, not ErrBadDB.
+			lookup.Return(nil, moerr.NewInternalErrorNoCtx("storage lookup failed"))
+		default:
+			lookup.Return(db, nil)
+		}
+	}
+	eng.EXPECT().Database(gomock.Any(), "information_schema", nil).Return(db, nil)
 	pu.TxnClient = txnClient
-	pu.StorageEngine = &authenticationBarrierEngine{acquire: func(context.Context) (
+	pu.StorageEngine = &authenticationBarrierEngine{Engine: eng, acquire: func(context.Context) (
 		timestamp.Timestamp, error,
 	) {
 		return timestamp.Timestamp{PhysicalTime: math.MaxInt64}, nil
 	}}
 	rm, err := NewRoutineManager(context.Background(), "")
 	require.NoError(t, err)
+	t.Cleanup(rm.cancelCtx)
 	rm.sessionManager = queryservice.NewSessionManager()
 
 	protocol := oldSession.GetResponser().MysqlRrWr().(*MysqlProtocolImpl)
 	protocol.SetCapability(CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH)
 	protocol.SetUserName(rootName)
-	protocol.SetDatabaseName("old_db")
+	oldSession.SetDatabaseName("old_db")
 	oldSalt := []byte("01234567890123456789")
 	protocol.SetSalt(oldSalt)
 	parameters := &config.FrontendParameters{}
@@ -2272,17 +2506,18 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 			current.Close()
 		}
 		routine.cancelRoutineFunc()
-		rm.cancelCtx()
 	})
-	stubs := gostub.StubFunc(&ExeSqlInBgSes, nil, nil)
-	defer stubs.Reset()
+	stubs := gostub.StubFunc(&ExeSqlInBgSes, []ExecResult{newMrsForGlobalSystemVariables(
+		[][]interface{}{{"autocommit", "0"}, {"lower_case_table_names", "0"}},
+	)}, nil)
+	t.Cleanup(stubs.Reset)
 
 	newSalt := []byte("abcdefghijabcdefghij")
 	authResponse := mysqlNativePasswordResponse(password, newSalt)
 	validReq := &query.RefreshSessionAuthRequest{
 		ConnID:        connectionID,
 		UserInput:     user,
-		Database:      "new_db",
+		Database:      "INFORMATION_SCHEMA",
 		AuthResponse:  authResponse,
 		Salt:          newSalt,
 		ClientAddress: "127.0.0.1:3306",
@@ -2321,7 +2556,14 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	require.True(t, resp.Success)
 	require.NotEmpty(t, resp.AuthString)
 	require.Equal(t, user, protocol.GetUserName())
-	require.Equal(t, "new_db", refreshed.GetDatabaseName())
+	assertSelection := func(ses *Session, db string) {
+		t.Helper()
+		require.Equal(t, db, ses.GetDatabaseName())
+		require.Equal(t, db, ses.GetTxnCompileCtx().GetDatabase())
+		require.Zero(t, ses.GetTxnHandler().GetServerStatus()&(SERVER_STATUS_AUTOCOMMIT|SERVER_STATUS_IN_TRANS))
+		require.False(t, ses.GetTxnHandler().InActiveTxn())
+	}
+	assertSelection(refreshed, "information_schema")
 	require.Equal(t, newSalt, protocol.GetSalt())
 	require.Len(t, rm.sessionManager.GetAllSessions(), 1)
 	require.Nil(t, oldSession.GetProc())
@@ -2345,6 +2587,113 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	require.Equal(t, user, protocol.GetUserName())
 	require.Equal(t, newSalt, protocol.GetSalt())
 	require.Len(t, rm.sessionManager.GetAllSessions(), 1)
+
+	refreshDB := func(db string) (*query.RefreshSessionAuthResponse, error) {
+		t.Helper()
+		req := &query.RefreshSessionAuthRequest{
+			ConnID: connectionID, UserInput: user, Database: db, AuthResponse: authResponse,
+			Salt: newSalt, ClientAddress: validReq.ClientAddress,
+		}
+		resp := &query.RefreshSessionAuthResponse{}
+		return resp, rm.RefreshSessionAuthWithContext(t.Context(), req, resp)
+	}
+
+	resp, err = refreshDB("MixedDB")
+	require.NoError(t, err)
+	require.True(t, resp.Success)
+	refreshed = routine.getSession()
+	assertSelection(refreshed, "MixedDB")
+
+	resp, err = refreshDB("MixedDB")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), "%v", err)
+	require.True(t, resp.RequestRejected)
+	require.False(t, resp.Success)
+	require.Same(t, refreshed, routine.getSession())
+	assertSelection(refreshed, "MixedDB")
+
+	resp, err = refreshDB("MixedDB")
+	require.ErrorContains(t, err, "storage lookup failed")
+	require.False(t, moerr.IsMoErrCode(err, moerr.ErrBadDB), "%v", err)
+	require.False(t, resp.RequestRejected)
+	require.False(t, resp.AuthenticationFailed)
+	require.False(t, resp.Success)
+	require.Same(t, refreshed, routine.getSession())
+	assertSelection(refreshed, "MixedDB")
+
+	resp, err = refreshDB("")
+	require.NoError(t, err)
+	require.True(t, resp.Success)
+	assertSelection(routine.getSession(), "")
+
+	// The same bootstrap account selects a canonical name on a fresh login
+	// and COM_CHANGE_USER. USE applies the same system-DB rule in mode zero.
+	protocol.SetDatabaseName("Information_Schema")
+	require.NoError(t, protocol.Authenticate(t.Context()))
+	assertSelection(routine.getSession(), "information_schema")
+
+	change := append([]byte(user), 0, byte(len(authResponse)))
+	change = append(change, authResponse...)
+	change = append(change, "MYSQL"...)
+	change = append(change, 0, byte(Utf8mb4CollationID), 0)
+	change = append(change, AuthNativePassword...)
+	change = append(change, 0)
+	require.NoError(t, routine.changeUserWithContext(t.Context(), change))
+	assertSelection(routine.getSession(), "mysql")
+
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	require.NoError(t, doUse(ctx, routine.getSession(), "InFoRmAtIoN_ScHeMa"))
+	assertSelection(routine.getSession(), "information_schema")
+}
+
+func TestDatabaseSelectionChecksCurrentSubscriptionMembership(t *testing.T) {
+	const subscriberID, publisherID = 8, 7
+	const subscriber, publisher, alias, publication = "subscriber", "publisher", "alias_db", "publication"
+	ctx := defines.AttachAccountId(t.Context(), subscriberID)
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.SetTenantInfo(&TenantInfo{Tenant: subscriber, TenantID: subscriberID})
+	pu := getPu(ses.GetService())
+	previous := pu.StorageEngine
+	t.Cleanup(func() { pu.StorageEngine = previous })
+	eng := mock_frontend.NewMockEngine(ctrl)
+	pu.StorageEngine = eng
+	db := mock_frontend.NewMockDatabase(ctrl)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	eng.EXPECT().Database(ctx, alias, op).Return(db, nil).Times(2)
+	db.EXPECT().IsSubscription(ctx).Return(true).Times(2)
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	defer bh.Close()
+	bh.sql2result["select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_subs' and attname = 'sub_account_name'"] =
+		newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{int64(1)}})
+	bh.sql2result[getSubsSql+" and sub_account_id = 8 and sub_name = 'alias_db'"] = newMrsForRestoreStringRows(
+		[]string{"sub_account_id", "sub_account_name", "sub_name", "sub_time", "pub_account_id", "pub_account_name",
+			"pub_name", "pub_database", "pub_tables", "pub_time", "pub_comment", "status"},
+		[][]interface{}{{int64(subscriberID), subscriber, alias, "", int64(publisherID), publisher,
+			publication, "source_db", "*", "", "", int64(0)}},
+	)
+	publisherSQL, err := getSqlForAccountIdAndStatus(ctx, publisher, true)
+	require.NoError(t, err)
+	bh.sql2result[publisherSQL] = newMrsForRestoreStringRows(
+		[]string{"account_id", "status"}, [][]interface{}{{int64(publisherID), "open"}},
+	)
+	published := &pubsub.PubInfo{DbName: "source_db", SubAccountsStr: subscriber}
+	stubs := gostub.Stub(&getPubInfo, func(ctx context.Context, bg BackgroundExec, name string) (*pubsub.PubInfo, error) {
+		accountID, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, publisherID, accountID)
+		require.Same(t, bh, bg)
+		require.Equal(t, publication, name)
+		return published, nil
+	})
+	t.Cleanup(stubs.Reset)
+
+	require.NoError(t, validateDatabaseSelection(ctx, ses, alias, op, bh))
+	published.SubAccountsStr = "different_subscriber"
+	require.ErrorContains(t, validateDatabaseSelection(ctx, ses, alias, op, bh), "not allowed to subscribe")
+	require.False(t, ses.GetTxnHandler().InActiveTxn())
 }
 
 func TestRoutineManagerRefreshSessionAuthRejectsInvalidTarget(t *testing.T) {

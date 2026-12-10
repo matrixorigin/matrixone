@@ -16,6 +16,7 @@ package objectio
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 )
@@ -31,17 +32,19 @@ type CachedColumnScope struct {
 	marked []bool
 }
 
-func (s *CachedColumnScope) With(entries []fileservice.IOEntry, destinations []*vector.Vector, consume func([]*vector.Vector, []bool) error) error {
-	return s.with(entries, destinations, false, consume)
+// With lends views of entries to consume. A DICT column is lent coded, with a
+// flatten charged to mp (vector.ChargeFlattenTo); With frees it with mp.
+func (s *CachedColumnScope) With(entries []fileservice.IOEntry, destinations []*vector.Vector, mp *mpool.MPool, consume func([]*vector.Vector, []bool) error) error {
+	return s.with(entries, destinations, false, mp, consume)
 }
 
 // WithFixed lends fixed-width inputs without granting a retained cache alias or
 // a trusted validation marker. Variable-width inputs keep With's admission.
-func (s *CachedColumnScope) WithFixed(entries []fileservice.IOEntry, destinations []*vector.Vector, consume func([]*vector.Vector, []bool) error) error {
-	return s.with(entries, destinations, true, consume)
+func (s *CachedColumnScope) WithFixed(entries []fileservice.IOEntry, destinations []*vector.Vector, mp *mpool.MPool, consume func([]*vector.Vector, []bool) error) error {
+	return s.with(entries, destinations, true, mp, consume)
 }
 
-func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*vector.Vector, fixed bool, consume func([]*vector.Vector, []bool) error) error {
+func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*vector.Vector, fixed bool, mp *mpool.MPool, consume func([]*vector.Vector, []bool) error) error {
 	if len(entries) != len(destinations) || consume == nil {
 		return moerr.NewInvalidInputNoCtx("invalid scoped cache column inputs")
 	}
@@ -53,7 +56,7 @@ func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*
 	defer func() {
 		for i, bound := range s.marked {
 			if bound {
-				s.views[i].Free(nil)
+				s.views[i].Free(mp)
 			}
 		}
 		clear(s.inputs)
@@ -64,7 +67,7 @@ func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*
 		if destination == nil {
 			return moerr.NewInvalidInputNoCtx("nil scoped cache column destination")
 		}
-		if _, ok := entry.CachedData.(validatedVectorCacheDataMarker); !ok && !(fixed && destination.GetType().IsFixedLen()) {
+		if !isValidatedVectorCacheData(entry.CachedData) && !(fixed && destination.GetType().IsFixedLen()) {
 			s.inputs[i] = destination
 			continue
 		}
@@ -72,6 +75,9 @@ func (s *CachedColumnScope) with(entries []fileservice.IOEntry, destinations []*
 			return err
 		}
 		s.marked[i] = true
+		if err := chargeCachedDict(&s.views[i], mp); err != nil {
+			return err
+		}
 		if s.views[i].GetType().Oid != destination.GetType().Oid {
 			return moerr.NewInvalidInputNoCtx("scoped cache column type mismatch")
 		}

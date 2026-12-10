@@ -98,18 +98,22 @@ func (limit *Limit) Call(proc *process.Process) (vm.CallResult, error) {
 	length := bat.RowCount()
 	newSeen := limit.ctr.seen + uint64(length)
 	if newSeen >= limit.ctr.limit { // limit - seen
-		if limit.ctr.buf != nil {
-			limit.ctr.buf.CleanOnlyData()
+		// Only a crossing batch needs an owned, truncated copy. An exact
+		// terminal batch can pass through under the normal next-Call lifetime.
+		if newSeen > limit.ctr.limit {
+			if limit.ctr.buf != nil {
+				limit.ctr.buf.CleanOnlyData()
+			}
+			limit.ctr.buf, err = limit.ctr.buf.AppendWithCopy(proc.Ctx, proc.Mp(), bat)
+			if err != nil {
+				return vm.CancelResult, err
+			}
+			limit.ctr.buf.Recursive = bat.Recursive
+			limit.ctr.buf.ShuffleIDX = bat.ShuffleIDX
+			limit.ctr.buf.SetRowCount(bat.RowCount())
+			batch.SetLength(limit.ctr.buf, int(limit.ctr.limit-limit.ctr.seen))
+			result.Batch = limit.ctr.buf
 		}
-		limit.ctr.buf, err = limit.ctr.buf.AppendWithCopy(proc.Ctx, proc.Mp(), bat)
-		if err != nil {
-			return vm.CancelResult, err
-		}
-		limit.ctr.buf.Recursive = bat.Recursive
-		limit.ctr.buf.ShuffleIDX = bat.ShuffleIDX
-		limit.ctr.buf.SetRowCount(bat.RowCount())
-		batch.SetLength(limit.ctr.buf, int(limit.ctr.limit-limit.ctr.seen))
-		result.Batch = limit.ctr.buf
 		if drainForFoundRows {
 			limit.ctr.draining = true
 			result.Status = vm.ExecNext

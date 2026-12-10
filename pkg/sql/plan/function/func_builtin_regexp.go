@@ -978,6 +978,20 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		rs.GetResultVector().GetNulls().AddRange(0, uint64(length))
 		return true, nil
 	}
+	// This fast path uses the default escape. A nonempty raw pattern made
+	// entirely of percent wildcards matches every non-NULL subject.
+	if len(pat) != 0 && len(bytes.TrimLeft(pat, "%")) == 0 {
+		subjects := p1.GetSourceVector()
+		for i := uint64(0); i < uint64(length); i++ {
+			if likeBatchCanceled(ctx, i) {
+				return true, ctx.Err()
+			}
+			if err := rs.Append(true, subjects.IsNull(i)); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
 	pat = likeFoldValue(fold, pat)
 	specialFnForV := likeRowFolder(fold)
 
@@ -996,20 +1010,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.1: anything matches %
-	if n == 1 && pat[0] == '%' {
-		for i := uint64(0); i < uint64(length); i++ {
-			if likeBatchCanceled(ctx, i) {
-				return true, ctx.Err()
-			}
-			_, null1 := p1.GetStrValue(i)
-			if err := rs.Append(true, null1); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	// opt rule #2.2: single char matches _
+	// opt rule #2.1: single char matches _
 	if n == 1 && pat[0] == '_' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -1024,7 +1025,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 		}
 		return true, nil
 	}
-	// opt rule #2.3: single char, no wild card, so it is a simple compare eq.
+	// opt rule #2.2: single char, no wild card, so it is a simple compare eq.
 	if n == 1 && pat[0] != '_' && pat[0] != '%' {
 		for i := uint64(0); i < uint64(length); i++ {
 			if likeBatchCanceled(ctx, i) {
@@ -1134,13 +1135,20 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 			case c0 == '%' && c1 == '%':
 				// Rule 4.6 %foobarzoo%, now it is contains
 				substr := functionUtil.RemoveEscapeChar(pat[1:n-1], DefaultEscapeChar)
+				ascii, asciiOK := asciiSegments([][]byte{substr}, fold)
 				for i := uint64(0); i < uint64(length); i++ {
 					if likeBatchCanceled(ctx, i) {
 						return true, ctx.Err()
 					}
 					v1, null1 := p1.GetStrValue(i)
-					v1 = specialFnForV(v1)
-					if err := rs.Append(bytes.Contains(v1, substr), null1); err != nil {
+					var matched, decided bool
+					if asciiOK && isASCII(v1) {
+						matched, decided = matchASCIISegments(v1, ascii)
+					}
+					if !decided {
+						matched = bytes.Contains(specialFnForV(v1), substr)
+					}
+					if err := rs.Append(matched, null1); err != nil {
 						return true, err
 					}
 				}
@@ -1190,26 +1198,33 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 				pat0 = pat0[idx+1:]
 			}
 
+			ascii, asciiOK := asciiSegments(subpats, fold)
 		outer:
 			for i := uint64(0); i < uint64(length); i++ {
 				if likeBatchCanceled(ctx, i) {
 					return true, ctx.Err()
 				}
 				v1, null1 := p1.GetStrValue(i)
-				v1 = specialFnForV(v1)
 				if null1 {
 					rs.AppendMustNull()
-				} else {
-					for _, sp := range subpats {
-						idx := bytes.Index(v1, sp)
-						if idx == -1 {
-							rs.AppendMustValue(false)
-							continue outer
-						}
-						v1 = v1[idx+len(sp):]
-					}
-					rs.AppendMustValue(true)
+					continue
 				}
+				if asciiOK && isASCII(v1) {
+					if matched, decided := matchASCIISegments(v1, ascii); decided {
+						rs.AppendMustValue(matched)
+						continue
+					}
+				}
+				v1 = specialFnForV(v1)
+				for _, sp := range subpats {
+					idx := bytes.Index(v1, sp)
+					if idx == -1 {
+						rs.AppendMustValue(false)
+						continue outer
+					}
+					v1 = v1[idx+len(sp):]
+				}
+				rs.AppendMustValue(true)
 			}
 			return true, nil
 		}

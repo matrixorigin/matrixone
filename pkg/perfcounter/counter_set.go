@@ -86,3 +86,37 @@ func (c *CounterSet) Reset() {
 	c.FileService.DiskReadSize.Store(0)
 	c.ProtocolOutputWaitNS.Store(0)
 }
+
+// counterSetFields lists every counter of c, for addTo and isZero. A test
+// checks the list against the struct.
+func (c *CounterSet) counterSetFields() [19]*atomic.Int64 {
+	fs := &c.FileService
+	return [19]*atomic.Int64{
+		&fs.S3.List, &fs.S3.Head, &fs.S3.Put, &fs.S3.Get, &fs.S3.Delete, &fs.S3.DeleteMulti,
+		&fs.Cache.Read, &fs.Cache.Hit,
+		&fs.Cache.Memory.Read, &fs.Cache.Memory.Hit,
+		&fs.Cache.Disk.Read, &fs.Cache.Disk.Hit,
+		&fs.Cache.Remote.Read, &fs.Cache.Remote.Hit,
+		&fs.ReadSize, &fs.S3ReadSize, &fs.S3WriteSize, &fs.DiskReadSize,
+		&c.ProtocolOutputWaitNS,
+	}
+}
+
+// addTo adds every non-zero counter of c to dst.
+func (c *CounterSet) addTo(dst *CounterSet) {
+	src, out := c.counterSetFields(), dst.counterSetFields()
+	for i, f := range src {
+		if v := f.Load(); v != 0 {
+			out[i].Add(v)
+		}
+	}
+}
+
+func (c *CounterSet) isZero() bool {
+	for _, f := range c.counterSetFields() {
+		if f.Load() != 0 {
+			return false
+		}
+	}
+	return true
+}

@@ -17,6 +17,7 @@ package explain
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -83,6 +84,48 @@ func TestExplainAnalyzeIvfSearchSummaryWithoutVerboseRoundExpansion(t *testing.T
 	text := buffer.ToString()
 	require.NotContains(t, text, "Vector Index Search Round 1:")
 	require.Contains(t, text, "Vector Index Search Summary: search_count=1 round_count=2 buckets_searched=3")
+}
+
+func TestExplainAnalyzeSumsIvfAutoDecisionsAcrossSearches(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rounds []vectorindex.IvfSearchRoundDiagnostic
+		want   string
+	}{
+		{"one search", []vectorindex.IvfSearchRoundDiagnostic{
+			{Round: 1, BucketCount: 1, AutoCounted: true, AutoCount: 189, AutoExact: 1},
+			{Round: 2, BucketOffset: 1, BucketCount: 1},
+		}, "Vector Index Auto Decision: counted_rows=189 decision=exact"},
+		{"two searches", []vectorindex.IvfSearchRoundDiagnostic{
+			{Round: 1, BucketCount: 1, AutoCounted: true, AutoCount: 18, AutoExact: 1},
+			{Round: 1, BucketCount: 1, AutoCounted: true, AutoCount: 171, AutoExact: 1},
+		}, "Vector Index Auto Decision: counted_rows=189 decision=exact"},
+		{"different decisions", []vectorindex.IvfSearchRoundDiagnostic{
+			{Round: 1, BucketCount: 1, AutoCounted: true, AutoCount: 18, AutoExact: 1},
+			{Round: 1, BucketCount: 1, AutoCounted: true, AutoCount: 20000, AutoIndex: 1},
+		}, "Vector Index Auto Decision: counted_rows=20018 decision=exact:1,index:1"},
+		{"no decision", []vectorindex.IvfSearchRoundDiagnostic{{Round: 1, BucketCount: 1}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := &plan.Query{
+				Steps: []int32{0},
+				Nodes: []*plan.Node{{NodeId: 0, NodeType: plan.Node_PROJECT}},
+			}
+			for _, round := range tc.rounds {
+				query.BackgroundQueries = append(query.BackgroundQueries, vectorindex.EncodeIvfSearchRoundDiagnostic(round))
+			}
+			buffer := NewExplainDataBuffer()
+			require.NoError(t, NewExplainQueryImpl(query).ExplainPlan(
+				context.Background(), buffer, &ExplainOptions{Analyze: true, Format: EXPLAIN_FORMAT_TEXT}))
+			text := buffer.ToString()
+			if tc.want == "" {
+				require.NotContains(t, text, "Vector Index Auto Decision")
+				return
+			}
+			require.Contains(t, text, tc.want)
+			require.Equal(t, 1, strings.Count(text, "Vector Index Auto Decision"))
+		})
+	}
 }
 
 func TestSplitIvfSearchDiagnosticsPreservesOrdinaryBackgroundPlans(t *testing.T) {

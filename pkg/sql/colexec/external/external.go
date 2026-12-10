@@ -53,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"go.uber.org/zap"
 )
 
 var (
@@ -618,12 +619,33 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 
 	offsets = append(offsets, param.FileStartOff)
 	batchSize := (fileSize - param.FileStartOff) / int64(mcpu)
+	boundedJSONLine := !param.Strict && param.Format == tree.JSONLINE
+	var jsonLineFallback string
 	legacyBoundary := param.Format != tree.CSV
 	requiresVerifiedBoundaries := false
 
 	for i := 1; i < mcpu; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if boundedJSONLine {
+			if batchSize >= fileSize-offsets[i-1] {
+				if len(offsets) > 1 {
+					jsonLineFallback = "end_of_file"
+				}
+				break
+			}
+			guess := offsets[i-1] + batchSize
+			var boundary int64
+			boundary, jsonLineFallback, err = probeJSONLineBoundary(ctx, param, fs, readPath, guess, fileSize)
+			if err != nil {
+				return nil, err
+			}
+			if jsonLineFallback != "" {
+				break
+			}
+			offsets = append(offsets, boundary)
+			continue
 		}
 		if param.Strict && batchSize > 0 && offsets[i-1] > math.MaxInt64-batchSize {
 			break
@@ -694,18 +716,26 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 		// the capped reader failed. Verify equality too, then keep verifying
 		// subsequent ranges even when their suffix probes consume less.
 		requiresVerifiedBoundaries = requiresVerifiedBoundaries || limit-attempt.remaining >= strictProbeSoftBytes
-		if requiresVerifiedBoundaries {
-			if param.FileStartOff < 0 || next-param.FileStartOff > attempt.remaining {
+		if !legacyBoundary || requiresVerifiedBoundaries {
+			// Keep the original replay origin and budget from the soft limit onward.
+			start := param.FileStartOff
+			var framingPrefix int64
+			if !requiresVerifiedBoundaries {
+				// Verify short CSV candidates from the last confirmed restart point.
+				start = offsets[i-1]
+				framingPrefix = batchSize
+			}
+			if start < 0 || next-start-framingPrefix > attempt.remaining {
 				break
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			vec.Entries[0].Offset = param.FileStartOff
+			vec.Entries[0].Offset = start
 			if err := fs.Read(ctx, &vec); err != nil {
 				return nil, err
 			}
-			err := verifyStrictTarget(param, &cfg, r, next-param.FileStartOff, attempt)
+			err := verifyStrictTarget(param, &cfg, r, next-start, framingPrefix, attempt)
 			closeErr := r.Close()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
@@ -734,6 +764,13 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if jsonLineFallback != "" {
+		logutil.Warn("load.jsonline.split_downgraded",
+			trace.ContextField(ctx), zap.String("reason", jsonLineFallback),
+			zap.Int("requested_readers", mcpu), zap.Int("admitted_readers", mcpu),
+			zap.Int("actual_readers", len(offsets)), zap.Int("confirmed_boundaries", len(offsets)-1),
+			zap.Int64s("offsets", arr), zap.Int64("file_size", fileSize))
 	}
 	return arr, nil
 }

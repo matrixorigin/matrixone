@@ -252,7 +252,7 @@ func TestCDCBitLiteralPreservesBytes(t *testing.T) {
 		{16, 39, "x'0027'"},
 		{64, 0xff005c27000000ff, "x'ff005c27000000ff'"},
 	} {
-		got, err := convertColIntoSql(context.Background(), tc.value, &types.Type{Oid: types.T_bit, Width: tc.width}, nil)
+		got, err := convertColIntoSql(context.Background(), tc.value, &types.Type{Oid: types.T_bit, Width: tc.width}, nil, false)
 		assert.NoError(t, err)
 		assert.Equal(t, tc.want, string(got))
 	}
@@ -503,7 +503,7 @@ func Test_convertColIntoSql(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := convertColIntoSql(tt.args.ctx, tt.args.data, tt.args.typ, tt.args.sqlBuff)
+			got, err := convertColIntoSql(tt.args.ctx, tt.args.data, tt.args.typ, tt.args.sqlBuff, false)
 			if !tt.wantErr(t, err, fmt.Sprintf("convertColIntoSql(%v, %v, %v, %v)", tt.args.ctx, tt.args.data, tt.args.typ, tt.args.sqlBuff)) {
 				return
 			}
@@ -951,8 +951,15 @@ func Test_makeMysqlConfig(t *testing.T) {
 	assert.True(t, cfg.MultiStatements)
 	assert.True(t, cfg.AllowNativePasswords)
 	// Every physical sink session must establish the literal dialect assumed
-	// by convertColIntoSql.
-	assert.Equal(t, map[string]string{"sql_mode": sinkSessionSQLModeExpr}, cfg.Params)
+	// by convertColIntoSql and the UTC zone extractRowFromEveryVector renders
+	// timestamps in. The driver applies both Params on every physical
+	// connection after the handshake - so pooled or reconnected sessions
+	// included - and a zone-free UTC literal then parses as the same instant
+	// whatever the server or account default time zone is.
+	assert.Equal(t, map[string]string{
+		"sql_mode":  sinkSessionSQLModeExpr,
+		"time_zone": "'+00:00'",
+	}, cfg.Params)
 }
 
 // convertColIntoSql emits backslash-escaped text literals. They round-trip
@@ -995,7 +1002,7 @@ func TestConvertColIntoSqlLiteralRequiresBackslashEscapes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			buf, err := convertColIntoSql(ctx, tc.data, tc.typ, []byte("SELECT "))
+			buf, err := convertColIntoSql(ctx, tc.data, tc.typ, []byte("SELECT "), false)
 			require.NoError(t, err)
 
 			got, err := parseLiteral("", string(buf))
@@ -1027,7 +1034,7 @@ func TestConvertColIntoSqlBitLiteralIndependentOfSQLMode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			typ := types.Type{Oid: types.T_bit, Width: tc.width}
-			buf, err := convertColIntoSql(ctx, tc.value, &typ, []byte("SELECT "))
+			buf, err := convertColIntoSql(ctx, tc.value, &typ, []byte("SELECT "), false)
 			require.NoError(t, err)
 
 			for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
@@ -1287,9 +1294,32 @@ func Test_narrowVectorCdcRoundTrip(t *testing.T) {
 			require.NotNil(t, row[0], "extractRowFromVector produced no value")
 
 			// half 2: that same value must serialize to a quoted vector literal
-			buf, err := convertColIntoSql(ctx, row[0], &c.typ, []byte{})
+			buf, err := convertColIntoSql(ctx, row[0], &c.typ, []byte{}, false)
 			require.NoError(t, err)
 			require.Equal(t, c.wantSQL, string(buf))
+		})
+	}
+}
+
+func TestCDCFloatLiteralPreservesNegativeZeroDomain(t *testing.T) {
+	negativeZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		name  string
+		oid   types.T
+		value any
+		want  string
+	}{
+		{"float-negative-zero", types.T_float32, float32(negativeZero), "-0e0"},
+		{"double-negative-zero", types.T_float64, negativeZero, "-0e0"},
+		{"float-positive-zero", types.T_float32, float32(0), "0"},
+		{"double-nonzero", types.T_float64, -1.25, "-1.25"},
+		{"null", types.T_float64, nil, "NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := tc.oid.ToType()
+			got, err := convertColIntoSql(t.Context(), tc.value, &typ, []byte("VALUES("), false)
+			require.NoError(t, err)
+			require.Equal(t, "VALUES("+tc.want, string(got))
 		})
 	}
 }

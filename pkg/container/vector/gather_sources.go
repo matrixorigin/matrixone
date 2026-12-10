@@ -41,6 +41,11 @@ func (v *Vector) UnionRowsFrom(srcs []*Vector, rows []int64, mp *mpool.MPool) er
 	if err := v.checkMP(mp); err != nil {
 		return err
 	}
+	for _, src := range srcs {
+		if err := flatSource(src); err != nil {
+			return err
+		}
+	}
 	varlen := v.typ.IsVarlen()
 	hasNulls := false
 	area := 0

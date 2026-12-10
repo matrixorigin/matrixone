@@ -39,15 +39,83 @@ type Bytes struct {
 	// as a transient read buffer because it could not reserve cache capacity.
 	cacheAdmissionOwner *fscache.DataOwner
 	refs                refs.Count
+	// frame keeps a few bytes of the content inline, around bytes: the content
+	// is frame[:frameHead], then bytes, then frame[frameHead:frameHead+frameTail].
+	// A cache entry whose payload is a power of two plus a small header then
+	// takes an allocation of exactly the payload's size, without another
+	// allocation for the header. frameTag is the framer's, and kept with it.
+	frame     [BytesFrameSize]byte
+	frameHead uint8
+	frameTail uint8
+	frameTag  uint8
+}
+
+// BytesFrameSize is the most content bytes a Bytes keeps inline.
+const BytesFrameSize = 48
+
+// SetBytesFrame frames data, a Bytes just allocated and filled, with head
+// before and tail after its bytes, kept inline, and tags it. It reports false,
+// changing nothing, when data is not a Bytes, is already framed or the frame
+// does not fit.
+func SetBytesFrame(data fscache.Data, head, tail []byte, tag uint8) bool {
+	b, ok := data.(*Bytes)
+	if !ok || b.framed() || len(head)+len(tail) > BytesFrameSize {
+		return false
+	}
+	copy(b.frame[:], head)
+	copy(b.frame[len(head):], tail)
+	b.frameHead, b.frameTail, b.frameTag = uint8(len(head)), uint8(len(tail)), tag
+	return true
+}
+
+// SetBytesFrameTag changes the tag of framed data before it is shared.
+func SetBytesFrameTag(data fscache.Data, tag uint8) bool {
+	b, ok := data.(*Bytes)
+	if !ok || !b.framed() {
+		return false
+	}
+	b.frameTag = tag
+	return true
+}
+
+// BytesFrame returns the parts of framed data without copying: head and tail
+// are the inline frame and body the allocation. They stay valid while data is
+// retained and must not be written.
+func BytesFrame(data fscache.Data) (head, body, tail []byte, tag uint8, ok bool) {
+	b, isBytes := data.(*Bytes)
+	if !isBytes || !b.framed() {
+		return nil, nil, nil, 0, false
+	}
+	if b.refs.Load() <= 0 {
+		panic("Bytes.BytesFrame: use after free")
+	}
+	head = b.frame[:b.frameHead:b.frameHead]
+	tail = b.frame[b.frameHead : b.frameHead+b.frameTail : b.frameHead+b.frameTail]
+	return head, b.bytes, tail, b.frameTag, true
+}
+
+func (b *Bytes) framed() bool {
+	return b.frameHead+b.frameTail > 0
+}
+
+func (b *Bytes) frameLen() int {
+	return int(b.frameHead) + int(b.frameTail)
+}
+
+func (b *Bytes) clearFrame() {
+	b.frameHead, b.frameTail, b.frameTag = 0, 0, 0
 }
 
 // cacheDataReservation accounts for a buffer that has been allocated for a
 // cache but is not yet retained by the FIFO. The buffer owns the reservation
 // until it is committed by cache insertion or released with the allocation.
 type cacheDataReservation interface {
-	commit()
+	// claim hands the reserved bytes to a cache entry and returns them; zero
+	// once claimed or released.
+	claim() int64
 	release()
-	pending() bool
+	// pendingBytes returns the bytes reserved and not yet claimed or released.
+	pendingBytes() int64
 }
 
 func NewBytes(data []byte) *Bytes {
@@ -62,19 +130,26 @@ func (b *Bytes) Size() int64 {
 	if b.refs.Load() <= 0 {
 		panic("Bytes.Size: use after free")
 	}
-	return int64(len(b.bytes))
+	return int64(len(b.bytes) + b.frameLen())
 }
 
 func (b *Bytes) Capacity() int64 {
 	if b.refs.Load() <= 0 {
 		panic("Bytes.Capacity: use after free")
 	}
-	return int64(cap(b.bytes))
+	return int64(cap(b.bytes) + b.frameLen())
 }
 
 func (b *Bytes) Bytes() []byte {
 	if b.refs.Load() <= 0 {
 		panic("Bytes.Bytes: use after free")
+	}
+	if b.framed() {
+		// A copy: the content is not contiguous. Readers that know the frame
+		// use BytesFrame.
+		head, body, tail, _, _ := BytesFrame(b)
+		buf := make([]byte, 0, len(head)+len(body)+len(tail))
+		return append(append(append(buf, head...), body...), tail...)
 	}
 	return b.bytes
 }
@@ -82,6 +157,13 @@ func (b *Bytes) Bytes() []byte {
 func (b *Bytes) Slice(length int) fscache.Data {
 	if b.refs.Load() <= 0 {
 		panic("Bytes.Slice: use after free")
+	}
+	if b.framed() {
+		if length == len(b.bytes)+b.frameLen() {
+			return b
+		}
+		// A shorter range of framed content gets storage of its own.
+		return NewBytes(b.Bytes()[:length])
 	}
 	b.bytes = b.bytes[:length]
 	return b
@@ -114,6 +196,7 @@ func (b *Bytes) Release() {
 // The latter owns a Bytes with refs already at zero.
 func (b *Bytes) releaseAllocation() {
 	b.bytes = nil
+	b.clearFrame()
 	if b.deallocator != nil {
 		b.deallocator.Deallocate()
 		b.deallocator = nil
@@ -125,20 +208,24 @@ func (b *Bytes) releaseAllocation() {
 }
 
 var _ fscache.DataOwnership = (*Bytes)(nil)
-var _ fscache.DataCachePendingReservation = (*Bytes)(nil)
+var _ fscache.DataCacheReservation = (*Bytes)(nil)
 var _ fscache.DataCacheAdmission = (*Bytes)(nil)
 
-// CommitCacheReservation transfers pending capacity accounting to the FIFO
-// after this buffer has been retained by a cache.
-func (b *Bytes) CommitCacheReservation() {
-	if b.reservation != nil {
-		b.reservation.commit()
+// CacheReservationBytes returns the cache bytes b holds reserved and unclaimed.
+func (b *Bytes) CacheReservationBytes() int64 {
+	if b.reservation == nil {
+		return 0
 	}
+	return b.reservation.pendingBytes()
 }
 
-// CacheReservationPending reports whether b holds a reservation not yet committed.
-func (b *Bytes) CacheReservationPending() bool {
-	return b.reservation != nil && b.reservation.pending()
+// ClaimCacheReservation hands b's reserved bytes to the cache entry b is set
+// as, and returns them.
+func (b *Bytes) ClaimCacheReservation() int64 {
+	if b.reservation == nil {
+		return 0
+	}
+	return b.reservation.claim()
 }
 
 // CacheAdmissionAllowed reports whether this data can enter the destination
@@ -153,6 +240,13 @@ func (b *Bytes) CacheDataOwner() *fscache.DataOwner {
 }
 
 func (b *Bytes) RehomeCacheData(copyData func([]byte) fscache.Data) fscache.Data {
+	if head, body, tail, tag, ok := BytesFrame(b); ok {
+		data := copyData(body)
+		if SetBytesFrame(data, head, tail, tag) {
+			return data
+		}
+		data.Release()
+	}
 	return copyData(b.Bytes())
 }
 

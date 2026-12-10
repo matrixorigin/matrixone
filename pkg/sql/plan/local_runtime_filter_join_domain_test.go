@@ -46,6 +46,15 @@ func joinDomainTestQuery(joinType planpb.Node_JoinType, right bool) *planpb.Quer
 		Nodes: []*planpb.Node{scan(0, 100000), scan(1, 1000), join}}
 }
 
+// joinDomainTestExpectedPass gives the probe scan an exact IN filter of join 2
+// on an ordinary column, which the planner expects to PASS: a unique build of
+// 1000 keys against a limit of 100.
+func joinDomainTestExpectedPass(q *planpb.Query, typ planpb.Type) {
+	q.Nodes[2].Stats.HashmapStats.HashOnPK = true
+	q.Nodes[2].RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 1, UpperLimit: 100, NotOnPk: true, Expr: GetColExpr(typ, -1, 0)}}
+	q.Nodes[0].RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 1, NotOnPk: true, Expr: GetColExpr(typ, 0, 0)}}
+}
+
 func joinDomainTestNotEqual(typ planpb.Type, leftPos, rightPos int32) *planpb.Expr {
 	return &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
@@ -103,6 +112,36 @@ func TestJoinBuildLocalDomainAdmission(t *testing.T) {
 			// A valid exact filter of this join: only the domain rule refuses it.
 			q.Nodes[2].RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 1, Expr: GetColExpr(typ, -1, 0)}}
 			q.Nodes[0].RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 1, Expr: GetColExpr(typ, 0, 0)}}
+		}},
+		// The join's own exact filter on an ordinary column, keyed by a unique
+		// build of 1000 keys against a limit of 100: HashBuild will PASS it.
+		{name: "own runtime filter expected to pass", joinType: planpb.Node_INNER, admitted: true, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+		}},
+		{name: "own runtime filter within its limit", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[2].RuntimeFilterBuildList[0].UpperLimit = 1000
+		}},
+		{name: "duplicate build keys may fit the limit", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[2].Stats.HashmapStats.HashOnPK = false
+		}},
+		{name: "runtime filter on the primary key", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[2].RuntimeFilterBuildList[0].NotOnPk = false
+		}},
+		{name: "point runtime filter", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[2].RuntimeFilterBuildList[0].UpperLimit = 1
+		}},
+		{name: "runtime filter of another join", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[0].RuntimeFilterProbeList[0].Tag = 2
+		}},
+		{name: "second runtime filter that may filter", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
+			joinDomainTestExpectedPass(q, typ)
+			q.Nodes[0].RuntimeFilterProbeList = append(q.Nodes[0].RuntimeFilterProbeList,
+				&planpb.RuntimeFilterSpec{Tag: 2, Expr: GetColExpr(typ, 0, 1), NotOnPk: true})
 		}},
 		{name: "probe is not a scan", joinType: planpb.Node_INNER, change: func(q *planpb.Query) {
 			filter := &planpb.Node{NodeId: 3, NodeType: planpb.Node_FILTER, Children: []int32{0},

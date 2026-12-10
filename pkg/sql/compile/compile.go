@@ -1560,6 +1560,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, err
 	}
 	c.validateDeepRuntimeFilterTopology(deepTags, deepLogicalSafe, steps)
+	if c.execType == plan2.ExecTypeAP_MULTICN {
+		pruneUnreachableOptionalScanRuntimeFilters(qry, steps)
+	}
 	c.bindLocalRuntimeFilterDomains(qry, steps)
 
 	c.installMarkScanGuard(qry, steps)
@@ -3274,6 +3277,18 @@ func (c *Compile) compileExternScanSource(node *plan.Node, planNodeID int32, iso
 	readParallel, writeParallel := c.getReadWriteParallelFlag(param, fileList)
 
 	if readParallel && writeParallel {
+		// A reused fixed-path LOAD plan carries the size from its original
+		// binding. The JSONLINE probe needs this execution's size for exact
+		// reads. Fresh binds and directory listings already supplied it.
+		if c.planGenerationReused && param.ExternType == int32(plan.ExternType_LOAD) &&
+			param.Format == tree.JSONLINE && !param.Strict && !plan2.LoadMayListFiles(param) {
+			statParam := *param
+			if err := plan2.StatFile(&statParam); err != nil {
+				return nil, err
+			}
+			param.FileSize = statParam.FileSize
+			fileSize[0] = statParam.FileSize
+		}
 		return c.compileExternScanParallelReadWrite(node, param, fileList, fileSize, strictSqlMode)
 	} else if writeParallel {
 		return c.compileExternScanParallelWrite(node, param, fileList, fileSize, strictSqlMode, arrowRuntime)
@@ -3746,6 +3761,10 @@ func (c *Compile) compileExternScanParallelWrite(node *plan.Node, param *tree.Ex
 	scope.setRootOperator(extern)
 	c.anal.isFirst = false
 
+	return c.dispatchLoadSource(node, scope)
+}
+
+func (c *Compile) dispatchLoadSource(node *plan.Node, scope *Scope) ([]*Scope, error) {
 	mcpu := c.getLoadWriteS3ParallelSize(node, c.ncpu) // dop of insert scopes
 	if mcpu == 1 {
 		return []*Scope{scope}, nil
@@ -5186,15 +5205,6 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	if len(fileList) > 1 {
 		return nil, moerr.NewInternalError(c.proc.Ctx, "byte-offset parallel read is reserved for a single file")
 	}
-	visibleCols := make([]*plan.ColDef, 0)
-	if param.Strict {
-		for _, col := range node.TableDef.Cols {
-			if !col.Hidden {
-				visibleCols = append(visibleCols, col)
-			}
-		}
-	}
-
 	var mcpu int
 	var ID2Addr map[int]int = make(map[int]int, 0)
 	testConfig, observeRanges := moruntime.GetLoadDataTestConfig(c.proc.GetService(), param.Filepath)
@@ -5234,6 +5244,45 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	parallelSize := GetExternParallelSize(fileSize[0], mcpu)
 	if observeRanges {
 		parallelSize = externParallelSize(fileSize[0], mcpu, testConfig.MinSize)
+	}
+
+	if param.ExternType == int32(plan.ExternType_LOAD) && param.Format == tree.JSONLINE &&
+		param.Strict && param.Parallel && param.ParallelLoadRequested &&
+		!param.Local && param.ScanType != tree.INLINE &&
+		crt.GetCompressType(param.CompressType, fileList[0]) == tree.NOCOMPRESS {
+		readers := min(parallelSize, c.capFanoutByMaxDop(max(1, c.ncpu)))
+		if param.ScanType == tree.S3 {
+			readers = min(readers, external.S3ParallelMaxnum)
+		}
+		if observeRanges && testConfig.OnJSONLinePlan != nil {
+			testConfig.OnJSONLinePlan(moruntime.LoadJSONLinePlan{
+				Candidates: parallelSize, Readers: readers, Coordinator: c.addr,
+				Start: param.FileStartOff, BoundSize: fileSize[0],
+			})
+		}
+
+		// The coordinator's Merge source remains a single execution instance.
+		// Keep IsLoad clear so TP's MergeRun fallback cannot clone it by Idx.
+		// External.Open binds the current source identity, size and logical
+		// ranges. The bound size is only used to plan the local budget.
+		scope := c.constructScopeForExternal(c.addr, false)
+		offsets := []*pipeline.FileOffset{{Offset: []int64{param.FileStartOff, -1}}}
+		op := constructExternal(node, param, c.proc.Ctx, fileList, fileSize, offsets, strictSqlMode, c.arrowExecutionScope(node, param))
+		op.Es.JSONLineReaders = readers
+		op.Es.JSONLineCandidates = parallelSize
+		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		scope.setRootOperator(op)
+		c.anal.isFirst = false
+		return c.dispatchLoadSource(node, scope)
+	}
+
+	visibleCols := make([]*plan.ColDef, 0)
+	if param.Strict {
+		for _, col := range node.TableDef.Cols {
+			if !col.Hidden {
+				visibleCols = append(visibleCols, col)
+			}
+		}
 	}
 
 	var fileOffset [][]int64
@@ -6566,7 +6615,6 @@ func (c *Compile) compileAdaptiveTop(node *plan.Node, candidates [][]*Scope) []*
 	op := adaptivetop.NewArgument()
 	op.LimitExpr = plan2.DeepCopyExpr(node.Limit)
 	op.Branches = len(branches)
-	op.FallbackOnEmpty = node.GetAdaptiveTopFallbackOnEmpty()
 	op.SpillConfig = materialized.SpillConfig{
 		FileFactory: func(name string) (*os.File, error) {
 			spillFS, err := c.proc.GetSpillFileService()
@@ -7708,7 +7756,8 @@ func hasMultiScopeGroup(groups [][]*Scope) bool {
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
 	name := right.GetTableDef().GetTblFunc().GetName()
-	if name == plan2.ViewColumnsFunctionName || name == plan2.SubscriptionViewColumnsFunctionName || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
+	if name == plan2.ViewColumnsFunctionName || name == plan2.SubscriptionViewColumnsFunctionName ||
+		name == plan2.PropertyGraphMetadataFunctionName || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
 		// Session-bound functions and index writers must use the origin process:
 		// a remote mirror workspace cannot publish writes in its transaction.
 		// Gather inputs here without changing the source scans' placement.

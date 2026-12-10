@@ -25,11 +25,14 @@ import (
 )
 
 func ToFixedColNoTypeCheck[T any](v *Vector, ret *[]T) {
-	if v.class == CONSTANT {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
-	} else {
-		*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
+	if v.class != FLAT {
+		if v.class == CONSTANT {
+			*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
+			return
+		}
+		v.mustFlatten()
 	}
+	*ret = toSliceOfLengthNoTypeCheck[T](v, v.length)
 }
 
 func ToFixedCol[T any](v *Vector, ret *[]T) {
@@ -37,6 +40,9 @@ func ToFixedCol[T any](v *Vector, ret *[]T) {
 	// This should be handled more carefully and gracefully.
 	if v.GetType().Oid == types.T_any || len(v.data) == 0 {
 		return
+	}
+	if v.class >= DICT {
+		v.mustFlatten()
 	}
 	if v.class == CONSTANT {
 		*ret = toSliceOfLengthNoTypeCheck[T](v, 1)
@@ -297,4 +303,70 @@ func varlenaElem(data []byte, i int64) *types.Varlena {
 // without a bounds check. The caller has checked r against w's length.
 func varlenaAtUnchecked(w *Vector, r int64) *types.Varlena {
 	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(w.data)), uintptr(r)*types.VarlenaSize))
+}
+
+// elemPtr is the address of a flat vector's first value. RowSources keeps
+// one per source, so a gather finds a value without reading the vector.
+type elemPtr unsafe.Pointer
+
+func firstElem(w *Vector) elemPtr {
+	return elemPtr(unsafe.Pointer(unsafe.SliceData(w.data)))
+}
+
+// varlenaAtElem returns the varlena header of row r of the source at p.
+func varlenaAtElem(p elemPtr, r int64) *types.Varlena {
+	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(p), uintptr(r)*types.VarlenaSize))
+}
+
+// gatherFromElems sets value i of target, a T each, to value rows[i] of the
+// source at data[sources[i]]. The caller checked every row against its
+// source's length.
+func gatherFromElems[T any](target []byte, data []elemPtr, sources, rows []int64) {
+	var zero T
+	size := unsafe.Sizeof(zero)
+	dst := util.UnsafeSliceCastToLength[T](target, len(rows))
+	for i, src := range sources {
+		dst[i] = *(*T)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*size))
+	}
+}
+
+// copyFromElems is gatherFromElems for a width no Go type stands for.
+func copyFromElems(target []byte, width int, data []elemPtr, sources, rows []int64) {
+	w := uintptr(width)
+	for i, src := range sources {
+		from := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*w)), width)
+		copy(target[i*width:(i+1)*width], from)
+	}
+}
+
+// The byte views below are the only place DICT code reinterprets memory; the
+// files that use them need not import unsafe.
+
+// sizeOf returns the size of a T in bytes.
+func sizeOf[T any]() int {
+	var zero T
+	return int(unsafe.Sizeof(zero))
+}
+
+// valueAt returns the T stored at byte offset off of data. Indexing data
+// checks off; the caller ensures the whole T fits.
+func valueAt[T any](data []byte, off int) T {
+	return *(*T)(unsafe.Pointer(&data[off]))
+}
+
+// varlenaAt returns the varlena header at byte offset off of data. Indexing
+// data checks off; the caller ensures the whole header fits.
+func varlenaAt(data []byte, off int) *types.Varlena {
+	return (*types.Varlena)(unsafe.Pointer(&data[off]))
+}
+
+// viewAs returns the start of data as n values of T, sharing its memory. The
+// caller ensures data holds them.
+func viewAs[T any](data []byte, n int) []T {
+	return unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(data))), n)
+}
+
+// asVarlena returns p, a T that is a types.Varlena, as a *types.Varlena.
+func asVarlena[T any](p *T) *types.Varlena {
+	return (*types.Varlena)(unsafe.Pointer(p))
 }

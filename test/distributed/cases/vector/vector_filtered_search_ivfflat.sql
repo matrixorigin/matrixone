@@ -38,10 +38,11 @@ select group_concat(id order by id) from (select id from t where id between 991 
 select group_concat(id order by id) from (select id from t where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=iterative') x;
 select group_concat(id order by id) from (select id from t where id % 7 = 0 order by l2_distance(v, '[500,0]') limit 6 by rank with option 'mode=force') x;
 
--- a filter on the primary key alone runs in the index search: iterative widens, post searches once
+-- a filter on the primary key alone runs in the index search: iterative widens its first round
+-- to the lists that hold the passing rows, here every list; post searches once
 -- @separator:table
 -- @regex("Index Filter", true)
--- @regex("round_count=[2-9]", true)
+-- @regex("round_count=1 buckets_searched=10", true)
 explain analyze select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 select count(*) from (select id from t where id between 991 and 1000 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post') x;
 
@@ -120,17 +121,22 @@ select count(*) as membership_keys from t_auto where file_id = 1;
 select count(*) as post_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=post', 'nprobe=2') p;
 select group_concat(id order by id) as pre_one_list_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1') p;
 select group_concat(id order by id) as force_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=force') f;
+-- auto runs one search, selected from the filter's estimated selectivity.
 -- @separator:table
--- @regex("Adaptive Top", true)
--- @regex("(?s)NProbe: (2)\b.*NProbe: \1\b", true)
+-- @regex("Adaptive Top", false)
+-- @regex("Vector Index Scan", true)
 explain select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
--- The exact-sort table scan in the third child must stay idle.
 -- @separator:table
--- @regex("Vector Index Search Summary: search_count=([2-9]|[1-9][0-9]+) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:([2-4])(?:, 0:\2)+(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:\2(?:, 0:\2)*)? row_limits=", true)
--- @regex("Vector Index Execution: search_count=2 readers=", true)
--- @regex("Sort Key: l2_distance\(t_auto\.v,[^\n]*\n[^\n]*Limit: 4[^\n]*\n[^\n]*Table Scan on vector_filtered_search_ivfflat\.t_auto[^\n]*\n[^\n]*inputRows=0\s+outputRows=0\b", true)
+-- @regex("Vector Index Search Summary: search_count=1 ", true)
+-- @regex("Adaptive Top", false)
 explain analyze select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
 select group_concat(id order by id) as auto_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1') a;
+-- auto may return a short page only at an explicit max_nprobe below the number of lists
+select count(*) as auto_capped_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
+-- without a filter auto widens past a list that holds fewer rows than LIMIT; post does not
+select count(*) as unfiltered_post_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=post', 'nprobe=1') p;
+select count(*) as unfiltered_auto_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1') a;
+select count(*) as unfiltered_capped_rows from (select id from t_auto order by l2_distance(v, '[0,0]') limit 300 by rank with option 'mode=auto', 'nprobe=1', 'max_nprobe=1') a;
 
 -- mode=include is an alias of mode=iterative
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
@@ -149,17 +155,29 @@ select count(*), count(distinct id) from (select c.id from t_cos c where c.id in
 create table t_inc(id bigint primary key, category int not null, tag int, v vecf32(2));
 insert into t_inc select id, category, tag, v from t;
 create index i_inc using ivfflat on t_inc(v) lists = 10 op_type 'vector_l2_ops' include(category);
+-- The default selects the entries that pass a filter on INCLUDE columns and the primary
+-- key, then searches every list exactly when that reads no more blocks than the lists the
+-- first round chose, the index lists otherwise. Each table here is one block.
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=500 decision=exact", true)
+explain analyze select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=10 decision=exact", true)
+explain analyze select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10;
+select group_concat(id order by id) from (select id from t_inc where category = 1 and id > 990 order by l2_distance(v, '[0,0]') limit 10) x;
+set enable_vector_auto_mode_by_default = 0;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", true)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
+set enable_vector_auto_mode_by_default = 1;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
--- post with a filter on an INCLUDE column falls back to force when its page is short
+-- post is one index search: a filter on an INCLUDE column runs after it, with no force fallback
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", false)
--- @regex("Adaptive Top", true)
+-- @regex("Adaptive Top", false)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 -- @separator:table
@@ -186,6 +204,34 @@ select group_concat(id order by id) from (select id from t_inc where category = 
 -- @regex("Index Filter: [^\n]*category", false)
 explain select id from t_inc where category = 1 and id > 500 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=post';
 select group_concat(id order by id) from (select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
+
+-- The default evaluates a filter on INCLUDE columns once, over flushed blocks, rows not yet
+-- flushed, deleted rows and the transaction's own writes, and matches force in each case
+create table t_sel(id bigint primary key, category int not null, v vecf32(2));
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(1, 4000) g;
+create index i_sel using ivfflat on t_sel(v) lists = 8 op_type 'vector_l2_ops' include(category);
+-- @ignore:0
+select mo_ctl('dn', 'checkpoint', '');
+insert into t_sel select result, result % 20, concat('[', result % 97, ',', result % 89, ']') from generate_series(4001, 4400) g;
+delete from t_sel where id % 7 = 0;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=189 decision=exact", true)
+explain analyze select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+-- @separator:table
+-- @regex("Vector Index Auto Decision: counted_rows=5 decision=exact", true)
+explain analyze select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+begin;
+insert into t_sel values (5001, 3, '[0.3,0.7]'), (5002, 3, '[0.4,0.7]'), (5003, 4, '[0.3,0.7]');
+delete from t_sel where id = 4323;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 and id > 4300 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
+select group_concat(id order by id) from (select id from t_sel where category = 3 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=force') x;
+rollback;
 
 -- A sequence filter in pre and iterative is evaluated once per row: the query runs the
 -- exact sort. Each mode uses its own sequence; force is the control.

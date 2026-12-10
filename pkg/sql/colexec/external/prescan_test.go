@@ -40,6 +40,10 @@ type prescanTrackingFS struct {
 
 type prescanTrackingReader struct {
 	io.ReadCloser
+	offset      int64
+	size        int64
+	policy      fileservice.Policy
+	bytesRead   int64
 	readErr     error
 	closes      int
 	partialRead bool
@@ -47,7 +51,8 @@ type prescanTrackingReader struct {
 	onRead      func()
 }
 
-func (r *prescanTrackingReader) Read(p []byte) (int, error) {
+func (r *prescanTrackingReader) Read(p []byte) (n int, err error) {
+	defer func() { r.bytesRead += int64(n) }()
 	if r.onRead != nil {
 		defer r.onRead()
 	}
@@ -81,7 +86,10 @@ func (fs *prescanTrackingFS) Read(ctx context.Context, vec *fileservice.IOVector
 		if entry.ReadCloserForRead == nil {
 			continue
 		}
-		r := &prescanTrackingReader{ReadCloser: *entry.ReadCloserForRead, readErr: fs.readErr, partialRead: fs.partialRead, closeErr: fs.closeErr, onRead: fs.onRead}
+		r := &prescanTrackingReader{
+			ReadCloser: *entry.ReadCloserForRead, offset: entry.Offset, size: entry.Size, policy: vec.Policy,
+			readErr: fs.readErr, partialRead: fs.partialRead, closeErr: fs.closeErr, onRead: fs.onRead,
+		}
 		fs.readers = append(fs.readers, r)
 		fs.t.Cleanup(func() {
 			if r.closes == 0 {
@@ -117,16 +125,15 @@ func TestReadFileOffsetClosesTailScanReaders(t *testing.T) {
 		wantErr     bool
 	}{
 		{name: "multiple probes", cpus: 4, wantOffsets: []int64{0, 4, 4, 8, 8, -1}, wantReaders: 3},
-		{name: "strict multiple probes", strict: true, cpus: 4, wantOffsets: []int64{0, 6, 6, -1}, wantReaders: 2},
+		{name: "strict multiple probes", strict: true, cpus: 4, wantOffsets: []int64{0, 6, 6, -1}, wantReaders: 3},
 		{name: "single worker", cpus: 1, wantOffsets: []int64{0, -1}},
 		{name: "strict EOF", strict: true, readErr: io.EOF, cpus: 4, wantOffsets: []int64{0, -1}, wantReaders: 1},
 		{name: "strict scan error", strict: true, readErr: errors.New("scan failed"), cpus: 4, wantOffsets: []int64{0, -1}, wantReaders: 1},
 		{name: "nonstrict scan error", readErr: errors.New("scan failed"), cpus: 4, wantErr: true, wantReaders: 1},
 		// CSV framing propagates the first storage error without probing again.
 		{name: "partial read error", readErr: errors.New("partial scan failed"), partialRead: true, cpus: 4, wantErr: true, wantReaders: 1},
-		// Physical scanning can consume a buffered newline before exposing the
-		// accompanying error. Keep its later-probe cleanup coverage separately.
-		{name: "JSONLINE partial read error", format: tree.JSONLINE, readErr: errors.New("partial scan failed"), partialRead: true, cpus: 4, wantErr: true, wantReaders: 3},
+		// A buffered delimiter must not hide a read error in the same result.
+		{name: "JSONLINE partial read error", format: tree.JSONLINE, readErr: errors.New("partial scan failed"), partialRead: true, cpus: 4, wantErr: true, wantReaders: 1},
 		{name: "open error", missing: true, cpus: 4},
 		{name: "later open error", failReadAt: 2, cpus: 4, wantReaders: 1},
 		{name: "strict canceled scan", strict: true, readErr: context.Canceled, cpus: 4, wantErr: true, wantReaders: 1},

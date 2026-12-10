@@ -54,6 +54,7 @@ func (q *fifo[K, V]) live(s slot[K, V]) bool {
 // push appends e as the newest member, at order.
 func (q *fifo[K, V]) push(e *entry[K, V], order uint64) {
 	e.queue, e.order = q.id, order
+	e.victimChecks = 0
 	q.buf = append(q.buf, slot[K, V]{e: e, order: order})
 	q.resize(e.size)
 	if len(q.buf)-q.first-q.dead == 1 {
@@ -75,6 +76,12 @@ func (q *fifo[K, V]) pop() (*entry[K, V], bool) {
 	q.compact()
 	q.skipDead()
 	return e, true
+}
+
+// front returns the oldest member, which stays in the queue. The queue is not empty.
+func (q *fifo[K, V]) front() *entry[K, V] {
+	q.skipDead()
+	return q.buf[q.first].e
 }
 
 // forget accounts for member e leaving the queue other than by pop.
@@ -125,79 +132,4 @@ func (q *fifo[K, V]) compact() {
 		clear(q.buf[len(kept):])
 		q.buf, q.first, q.dead = kept, 0, 0
 	}
-}
-
-// ghost is one shard's part of the ghost queue: the hashes of recently evicted keys with their
-// bytes, oldest first. A hash is remembered by its latest entry until a hit takes it or that
-// entry leaves the queue. Every entry counts its bytes until it leaves the queue, as in the
-// cache this package replaces, in total, the ghost queue's bytes over all shards. head is the
-// order of this part's oldest entry, readable without the shard lock.
-type ghost struct {
-	latest map[uint64]uint64
-	ring   []ghostEntry
-	first  int
-	total  *atomic.Int64
-	head   atomic.Uint64
-}
-
-type ghostEntry struct {
-	hash  uint64
-	size  int64
-	order uint64
-}
-
-func (g *ghost) init(total *atomic.Int64) {
-	g.latest = make(map[uint64]uint64)
-	g.total = total
-	g.head.Store(noOrder)
-}
-
-func (g *ghost) len() int {
-	return len(g.ring) - g.first
-}
-
-func (g *ghost) contains(hash uint64) bool {
-	_, ok := g.latest[hash]
-	return ok
-}
-
-// take reports whether hash is remembered, and forgets it.
-func (g *ghost) take(hash uint64) bool {
-	if _, ok := g.latest[hash]; !ok {
-		return false
-	}
-	delete(g.latest, hash)
-	return true
-}
-
-func (g *ghost) add(hash uint64, size int64, order uint64) {
-	g.ring = append(g.ring, ghostEntry{hash: hash, size: size, order: order})
-	g.latest[hash] = order
-	g.total.Add(size)
-	if g.len() == 1 {
-		g.head.Store(order)
-	}
-}
-
-// drop removes the oldest entry, forgetting its hash only if it is the hash's latest entry.
-func (g *ghost) drop() {
-	if g.first == len(g.ring) {
-		return
-	}
-	old := g.ring[g.first]
-	g.first++
-	g.total.Add(-old.size)
-	if order, ok := g.latest[old.hash]; ok && order == old.order {
-		delete(g.latest, old.hash)
-	}
-	if g.first > 1024 && g.first*2 > len(g.ring) {
-		n := copy(g.ring, g.ring[g.first:])
-		g.ring, g.first = g.ring[:n], 0
-	}
-	if g.first == len(g.ring) {
-		g.ring, g.first = g.ring[:0], 0
-		g.head.Store(noOrder)
-		return
-	}
-	g.head.Store(g.ring[g.first].order)
 }

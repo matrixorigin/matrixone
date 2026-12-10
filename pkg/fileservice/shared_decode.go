@@ -36,6 +36,9 @@ import (
 type DecodeSharing struct {
 	Codec      string
 	Parameters [2]uint64
+	// InFlightOnly limits sharing to overlapping conversions. The decoded
+	// result has an independent reference per reader and no read-scope lease.
+	InFlightOnly bool
 }
 
 const (
@@ -52,6 +55,7 @@ type decodedReadKey struct {
 	path                  string
 	offset, size, decoded int64
 	policy                Policy
+	transient             bool
 	codec                 DecodeSharing
 }
 
@@ -280,7 +284,13 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 		entry.participants.Retain()
 		return &decodedReadLease{registry: r, entry: entry}, false, nil
 	}
-	if bytes <= 0 || bytes > r.limit-r.bytes || r.count >= sharedDecodeMaxEntries {
+	limit := r.limit
+	if key.codec.InFlightOnly {
+		// These conversions never pin data for a later read. Even a column
+		// too large to cache can share its in-flight allocation.
+		limit = sharedDecodeMaxBytes
+	}
+	if bytes <= 0 || bytes > limit-r.bytes || r.count >= sharedDecodeMaxEntries {
 		return nil, false, nil
 	}
 	entry := &decodedRead{key: key, done: make(chan struct{}), participants: 1, bytes: bytes}
@@ -304,7 +314,8 @@ func (r *decodedReadRegistry) finish(entry *decodedRead, data fscache.Data, err 
 	if data != nil {
 		data.Retain()
 		entry.data = data
-	} else if r.entries[entry.key] == entry {
+	}
+	if (data == nil || entry.key.codec.InFlightOnly) && r.entries[entry.key] == entry {
 		delete(r.entries, entry.key)
 	}
 	close(entry.done)
@@ -454,10 +465,8 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // This is only an admission hint. Used cache data may be evicted, but pending
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
-	m.capacityMu.Lock()
 	capacity := m.cache.Capacity()
 	available := capacity - m.reservedBytes.Load()
-	m.capacityMu.Unlock()
 	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
 		return false
 	}
@@ -527,7 +536,7 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 		return nil, nil, false, nil
 	}
 	entry := &vector.Entries[index]
-	if entry.cacheAllocationMode == cacheAllocationTransient {
+	if entry.cacheAllocationMode == cacheAllocationTransient && !entry.DecodeSharing.InFlightOnly {
 		return nil, nil, false, nil
 	}
 	sharing := entry.DecodeSharing
@@ -547,12 +556,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
 	var fill *decodedFillTicket
 	fillAttempted := false
-	if coordinateFill && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
+	if coordinateFill && !sharing.InFlightOnly && (!vector.Policy.Any(SkipDiskCacheReads) && sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) ||
 		s.sharedDecodeIndexFillAvailable(vector)) {
 		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
-		if vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(entry.CachedDataSize) {
-			mayStart = false
-		}
 		fill, err = s.decodedReads.acquireFill(key, mayStart)
 		fillAttempted = mayStart || fill != nil
 		if err != nil {
@@ -567,8 +573,16 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 			return original(ctx, reader, data, allocator)
 		}
 		bytes := int64(max(s.memCache.BackingSize(int(key.decoded)), s.memCache.uncachedAllocator.BackingSize(int(key.decoded))))
-		result, ticket, err := s.decodedReads.decode(ctx, key, bytes, func() (fscache.Data, error) { return original(ctx, reader, data, allocator) })
-		lease = ticket
+		conversionKey := key
+		if sharing.InFlightOnly {
+			_, conversionKey.transient = allocator.(*transientDecodeAllocator)
+		}
+		result, ticket, err := s.decodedReads.decode(ctx, conversionKey, bytes, func() (fscache.Data, error) { return original(ctx, reader, data, allocator) })
+		if sharing.InFlightOnly {
+			ticket.release()
+		} else {
+			lease = ticket
+		}
 		return result, err
 	}
 	return func() {

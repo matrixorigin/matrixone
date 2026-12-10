@@ -540,10 +540,10 @@ a.seq = DEFAULT,
 b.seq = DEFAULT;
 SELECT * FROM multi_update_auto_a;
 ➤ id[4,32,0]  ¦  seq[4,32,0]  𝄀
-1  ¦  2
+1  ¦  0
 SELECT * FROM multi_update_auto_b;
 ➤ id[4,32,0]  ¦  seq[4,32,0]  𝄀
-1  ¦  2
+1  ¦  0
 DROP TABLE multi_update_auto_a;
 DROP TABLE multi_update_auto_b;
 DROP TABLE IF EXISTS multi_update_partition_target;
@@ -727,9 +727,22 @@ JOIN multi_update_auto_plain p ON c.id = p.id
 SET
 c.pid = DEFAULT,
 p.v = 9;
+Cannot add or update a child row: a foreign key constraint fails
 SELECT id, pid FROM multi_update_auto_child;
 ➤ id[4,32,0]  ¦  pid[4,32,0]  𝄀
-1  ¦  2
+1  ¦  1
+SELECT id, v FROM multi_update_auto_plain;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  0
+INSERT INTO multi_update_auto_parent VALUES (0);
+UPDATE multi_update_auto_child c
+JOIN multi_update_auto_plain p ON c.id = p.id
+SET
+c.pid = DEFAULT,
+p.v = 9;
+SELECT id, pid FROM multi_update_auto_child;
+➤ id[4,32,0]  ¦  pid[4,32,0]  𝄀
+1  ¦  0
 SELECT id, v FROM multi_update_auto_plain;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  9

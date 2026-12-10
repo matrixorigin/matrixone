@@ -51,7 +51,11 @@ func TestDeadlockMySQLRetryIdentity(t *testing.T) {
 			require.NoError(t, err)
 			defer conns[i].Close()
 		}
-		for round := 0; round < 2; round++ {
+		rounds := 2
+		if testing.Short() {
+			rounds = 1
+		}
+		for round := 0; round < rounds; round++ {
 			func() {
 				txns := make([]*sql.Tx, 2)
 				for i := range txns {
@@ -112,6 +116,6 @@ func TestDeadlockMySQLRetryIdentity(t *testing.T) {
 		}
 		var sum int
 		require.NoError(t, db.QueryRowContext(ctx, "select sum(v) from deadlock_retry_identity.t").Scan(&sum))
-		require.Equal(t, 34, sum)
+		require.Equal(t, 30+2*rounds, sum)
 	})
 }

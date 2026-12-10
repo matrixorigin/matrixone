@@ -29,7 +29,7 @@ select bool_col, count(*) from dictionary_bool_required group by bool_col order 
 drop table dictionary_bool_required;
 create table dictionary_bool_not_null_guard (nullable_bool_col BOOL NOT NULL);
 load data infile {'filepath'='$resources/parquet/parquet_dictionary_bool_nullable.parquet', 'format'='parquet'} into table dictionary_bool_not_null_guard;
-constraint violation: cannot load NULL value into NOT NULL column
+Column 'nullable_bool_col' cannot be null
 select count(*) from dictionary_bool_not_null_guard;
 ➤ count(*)[-5,64,0]  𝄀
 0

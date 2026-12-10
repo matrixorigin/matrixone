@@ -934,7 +934,7 @@ func TestDiskCacheReadUsesMemoryCacheReservation(t *testing.T) {
 	require.True(t, vec.Entries[0].done)
 	data := vec.Entries[0].CachedData.(*Bytes)
 	require.Same(t, memoryCache.allocator.owner, data.CacheDataOwner())
-	require.Zero(t, memoryCache.cache.Used())
+	require.Zero(t, cachedBytes(memoryCache))
 	require.Equal(t, int64(memoryCache.BackingSize(request)), memoryCache.reservedBytes.Load())
 	vec.Release()
 	memoryCache.Flush(ctx)

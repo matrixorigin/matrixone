@@ -269,6 +269,7 @@ type TableStatsInfo struct {
 	AccurateObjectNumber int64
 	ApproxObjectNumber   int64
 	TableRowCount        float64 // Total row count in the table
+	SampledRowCount      int64   // Rows in the objects sampled for column statistics
 }
 
 func NewTableStatsInfo(lenCols int) *TableStatsInfo {
@@ -418,9 +419,15 @@ func UpdateStatsInfo(info *TableStatsInfo, tableDef *plan.TableDef, s *pb.StatsI
 				!util.JudgeIsCompositeClusterByColumn(colName) &&
 				colName != catalog.CPrimaryKeyColName
 			if canFill {
-				info.ShuffleRanges[i].Eval()
-				info.ShuffleRanges[i].ReleaseUnused()
-				s.ShuffleRangeMap[colName] = info.ShuffleRanges[i]
+				histogram := info.ShuffleRanges[i]
+				histogram.Eval()
+				// A late start or missing zone map can leave sampled rows
+				// unrepresented. Keep the legacy estimate in that case.
+				if histogram.IsStrType && histogram.Sz != info.SampledRowCount {
+					histogram.StringResult = nil
+				}
+				histogram.ReleaseUnused()
+				s.ShuffleRangeMap[colName] = histogram
 			}
 			info.ShuffleRanges[i] = nil
 		}
@@ -1750,6 +1757,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 					}
 				}
 			}
+			builder.boundDeterminedGroupNDVs(node)
 			if outcnt > incnt {
 				outcnt = math.Min(incnt, outcnt*math.Pow(childStats.Selectivity, 0.8))
 			}
@@ -2995,6 +3003,7 @@ func fixedTypeRetainedBytes(oid types.T) (float64, bool) {
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
 		types.T_uuid, types.T_enum,
 		types.T_TS, types.T_Rowid, types.T_Blockid:
@@ -3431,7 +3440,145 @@ const (
 	// base block-to-core mapping for dop estimation
 	dopBlocksBaseUnit    int32 = 16 // default: every ~16 blocks add a core
 	dopBlocksPrepareUnit int32 = 64 // prepare: more conservative
+	// A selective predicate can touch one object per key even when the row-count
+	// estimate predicts only one block. Bound the extra local readers so a
+	// clustered lookup does not create a pipeline for every key.
+	sparseScanMinCandidates int32 = 8
+	sparseScanMaxCandidates int32 = 64
+	sparseScanMaxDOP        int32 = 16
 )
+
+// sparseScanCandidates counts literal probe values or bounded ranges on one
+// column. It is an upper-bound parallelism hint, not an estimate of the blocks
+// that will survive pruning.
+func sparseScanCandidates(expr *plan.Expr) (*plan.ColRef, int32) {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return nil, 0
+	}
+	switch fn.Func.ObjName {
+	case "in":
+		if len(fn.Args) == 2 && fn.Args[0].GetCol() != nil && fn.Args[1].GetVec() != nil {
+			return fn.Args[0].GetCol(), min(fn.Args[1].GetVec().GetLen(), sparseScanMaxCandidates)
+		}
+	case "or":
+		if len(fn.Args) < 2 {
+			return nil, 0
+		}
+		var column *plan.ColRef
+		var count int32
+		for _, arg := range fn.Args {
+			armColumn, arm := sparseScanCandidates(arg)
+			if arm == 0 || armColumn == nil || column != nil && (column.RelPos != armColumn.RelPos || column.ColPos != armColumn.ColPos) {
+				return nil, 0
+			}
+			if column == nil {
+				column = armColumn
+			}
+			count = min(count+arm, sparseScanMaxCandidates)
+		}
+		return column, count
+	case "and":
+		if len(fn.Args) == 2 {
+			left, leftLower := sparseScanBound(fn.Args[0])
+			right, rightLower := sparseScanBound(fn.Args[1])
+			if left != nil && right != nil && left.RelPos == right.RelPos &&
+				left.ColPos == right.ColPos && leftLower != rightLower {
+				return left, 1
+			}
+		}
+	case "in_range":
+		if len(fn.Args) >= 3 && fn.Args[0].GetCol() != nil &&
+			fn.Args[1].GetLit() != nil && fn.Args[2].GetLit() != nil {
+			return fn.Args[0].GetCol(), 1
+		}
+	case "=":
+		if len(fn.Args) == 2 {
+			if col := fn.Args[0].GetCol(); col != nil && fn.Args[1].GetLit() != nil {
+				return col, 1
+			}
+			if col := fn.Args[1].GetCol(); col != nil && fn.Args[0].GetLit() != nil {
+				return col, 1
+			}
+		}
+	}
+	return nil, 0
+}
+
+func sparseScanBound(expr *plan.Expr) (*plan.ColRef, bool) {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+		return nil, false
+	}
+	col := fn.Args[0].GetCol()
+	commuted := false
+	if col == nil {
+		col = fn.Args[1].GetCol()
+		commuted = true
+	}
+	if col == nil || fn.Args[0].GetCol() != nil && fn.Args[1].GetCol() != nil {
+		return nil, false
+	}
+	if !commuted && fn.Args[1].GetLit() == nil || commuted && fn.Args[0].GetLit() == nil {
+		return nil, false
+	}
+	switch fn.Func.ObjName {
+	case "<", "<=":
+		return col, commuted
+	case ">", ">=":
+		return col, !commuted
+	}
+	return nil, false
+}
+
+func sparseScanDOP(node *plan.Node, ncpu int32) int32 {
+	if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.Stats == nil ||
+		node.Stats.TableCnt <= float64(blockThresholdForTpQuery*objectio.BlockMaxRows) {
+		return 0
+	}
+	var candidates int32
+	parallel := false
+	for _, expr := range node.BlockFilterList {
+		_, count := sparseScanCandidates(expr)
+		parallel = parallel || count >= sparseScanMinCandidates
+		if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "or" {
+			// Small range unions need fewer readers because each reader may
+			// fetch the same index metadata before scanning its blocks.
+			if count < blockThresholdForTpQuery {
+				count = min(count, 4)
+			} else {
+				count = min(count, sparseScanMaxDOP)
+			}
+		}
+		candidates = max(candidates, count)
+	}
+	if !parallel {
+		return 0
+	}
+	return min(candidates, ncpu, sparseScanMaxDOP)
+}
+
+// A large IN list can be scattered even when the block estimate is one.
+// Range unions have a useful block estimate; avoid promoting a range union
+// whose values are all expected to reside in one or two blocks.
+func sparseScanPromoteTP(node *plan.Node) bool {
+	if sparseScanDOP(node, sparseScanMaxDOP) == 0 {
+		return false
+	}
+	if node.Stats.BlockNum >= 4 {
+		return true
+	}
+	for _, expr := range node.BlockFilterList {
+		fn := expr.GetF()
+		if fn != nil && fn.Func != nil && fn.Func.ObjName == "in" {
+			_, count := sparseScanCandidates(expr)
+			if count >= sparseScanMinCandidates {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func calcDOP(ncpu int32, stats *plan.Stats, isPrepare bool) int32 {
 	if ncpu <= 0 {
@@ -3523,6 +3670,9 @@ func CalcNodeDOP(p *plan.Plan, rootID int32, ncpu int32, lencn int) {
 		}
 	} else {
 		node.Stats.Dop = calcDOP(ncpu, node.Stats, p.IsPrepare)
+		if dop := sparseScanDOP(node, ncpu); dop > node.Stats.Dop {
+			node.Stats.Dop = dop
+		}
 	}
 }
 
@@ -3673,6 +3823,10 @@ func GetExecType(qry *plan.Query, txnHaveDDL bool, isPrepare bool) ExecType {
 				ret = ExecTypeAP_ONECN
 			}
 		}
+		// Preserve TP execution when PREPARE or max_dop=1 cannot use the extra readers.
+		if !isPrepare && qry.GetMaxDop() != 1 && ret == ExecTypeTP && sparseScanPromoteTP(node) {
+			ret = ExecTypeAP_ONECN
+		}
 		// A partitioned index search runs on every CN of an AP plan; any other
 		// search plans like the table function it replaced.
 		if node.NodeType == plan.Node_INDEX_SEARCH_SCAN && IndexSearchScanPartitioned(node.IndexSearchScan) {
@@ -3761,6 +3915,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{
