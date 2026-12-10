@@ -5262,6 +5262,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 	if err := checkFrontendIndexTarget(reqCtx, ses, stmt); err != nil {
 		return stats, err
 	}
+	if err := bindPropertyGraphGrant(reqCtx, ses, stmt); err != nil {
+		return stats, err
+	}
 	if getPu(ses.GetService()).SV.SkipCheckPrivilege {
 		return stats, nil
 	}
