@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1739,6 +1740,91 @@ func TestDeleteDrainsAdmittedDiskCacheWrites(t *testing.T) {
 	require.NoFileExists(t, fullPath)
 	require.NoFileExists(t, rangePath)
 	require.FileExists(t, cache.pathForFile("other"))
+}
+
+func TestDiskCacheFailedInvalidationCapacityFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	cache := newLifecycleTestDiskCache(t)
+	const warm = "unrelated"
+	fill := func(path string, d *DiskCache) {
+		t.Helper()
+		require.NoError(t, d.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("abc")), nil
+		}))
+	}
+	read := func(d *DiskCache, hit bool) {
+		t.Helper()
+		vec := IOVector{FilePath: warm, Entries: []IOEntry{{Size: 3}}}
+		defer vec.Release()
+		require.NoError(t, d.Read(ctx, &vec))
+		require.Equal(t, hit, vec.Entries[0].done)
+	}
+	fill(warm, cache)
+	// Drive the capacity boundary directly: thousands of files/unlink
+	// syscalls aren't needed to simulate distinct unresolved names.
+	for i := range maxRetiredDiskCachePaths {
+		require.ErrorIs(t, cache.retirePath(cache.pathForFile(fmt.Sprintf("victim%d", i)), os.ErrPermission), os.ErrPermission)
+	}
+	read(cache, true)
+	require.ErrorIs(t, cache.retirePath(cache.pathForFile("overflow"), os.ErrPermission), os.ErrPermission)
+	require.FileExists(t, cache.pathForFile(warm))
+	read(cache, false)
+	fill("new", cache)
+	require.NoFileExists(t, cache.pathForFile("new"))
+	require.NoError(t, cache.DeletePaths(ctx, []string{"victim0"}))
+	read(cache, false) // Forgotten retirements cannot be recovered in this root.
+
+	clean := newLifecycleTestDiskCache(t)
+	fill(warm, clean)
+	read(clean, true)
+}
+
+func TestDiskCacheRetryDoesNotClearNewerRangeRetirement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
+	defer cancel()
+	cache := newLifecycleTestDiskCache(t)
+	const path = "obj"
+	ranges := cache.rangeDirectory(path)
+	require.ErrorIs(t, cache.retirePath(ranges, os.ErrPermission), os.ErrPermission)
+	unlinkStarted, resumeUnlink := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeUnlink) })
+	defer resume()
+	blockOnce := sync.OnceFunc(func() {
+		close(unlinkStarted)
+		<-resumeUnlink
+	})
+	cache.removeFile = func(path string) error {
+		blockOnce()
+		return os.Remove(path)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- cache.DeletePaths(ctx, []string{path}) }()
+	select {
+	case <-unlinkStarted: // Older retry took its range retirement snapshot.
+	case <-ctx.Done():
+		t.Fatal("retry did not reach unlink")
+	}
+	// A separate enumeration fails while the older unlink is in flight.
+	// Use a regular file in place of the now-missing directory to force ENOTDIR.
+	require.NoError(t, os.MkdirAll(filepath.Dir(ranges), 0755))
+	require.NoError(t, os.WriteFile(ranges, nil, 0600))
+	_, _, err := cache.diskPathsForDelete([]string{path})
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+	require.NoError(t, os.Remove(ranges))
+	resume()
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("retry did not finish")
+	}
+	entry := IOEntry{Size: 1, Data: []byte("x")}
+	vec := &IOVector{FilePath: path, Entries: []IOEntry{entry}}
+	require.NoError(t, cache.Update(ctx, vec, false))
+	require.NoFileExists(t, rangeFilePath(ranges, entry), "a stale retry must not unblock the newer failed range")
+	require.NoError(t, cache.DeletePaths(ctx, []string{path}))
+	require.NoError(t, cache.Update(ctx, vec, false))
+	require.FileExists(t, rangeFilePath(ranges, entry))
 }
 
 func TestDiskCacheWriterToSourceErrorAndExpiredAdmission(t *testing.T) {

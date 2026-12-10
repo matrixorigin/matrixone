@@ -57,7 +57,7 @@ func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Conte
 	backing := m.BackingSize(size)
 	m.capacityMu.Lock()
 	_, pressure := memoryCachePressureTarget(m.cache.Capacity())
-	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= m.cache.Capacity() {
+	if !m.isClosed() && !pressure && m.backingBytes.Load() <= m.cache.Capacity() {
 		if data := m.reuseReservedCacheData(size, backing, hints); data != nil {
 			m.capacityMu.Unlock()
 			return data
@@ -95,14 +95,14 @@ func (a *nonEvictingDecodeAllocator) BackingSize(size int) int { return a.cache.
 // coordination: this read will remain transient. Concurrent release may make
 // this conservative; actual allocation still validates and reserves capacity.
 func (m *MemCache) cannotReserveWithoutEviction(size int64) bool {
-	return size <= 0 || m.closed.Load() ||
+	return size <= 0 || m.isClosed() ||
 		(m.reservedBytes.Load() == 0 && size > m.cache.Capacity()-m.backingBytes.Load())
 }
 
 // Called under capacityMu by conditional cache publication. The backing charge
 // also covers this fill, so it must fit without releasing any resident buffer.
 func (m *MemCache) nonEvictingPublicationAllowed() bool {
-	return !m.closed.Load() && m.backingBytes.Load() <= m.cache.Capacity()
+	return !m.isClosed() && m.backingBytes.Load() <= m.cache.Capacity()
 }
 
 func (i *IOEntry) allocatorForDecode(fallback CacheDataAllocator) CacheDataAllocator {

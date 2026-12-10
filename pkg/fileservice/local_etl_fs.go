@@ -127,7 +127,8 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	var published bool
+	defer removeUnpublishedLocalFile(f.Name(), &published)
 	defer f.Close()
 
 	var buf []byte
@@ -153,7 +154,7 @@ func (l *LocalETLFS) Write(ctx context.Context, vector IOVector) error {
 		return err
 	}
 
-	_, err = publishLocalFile(f.Name(), nativePath, path.File, false)
+	published, err = publishLocalFile(f.Name(), nativePath, path.File, false)
 	return err
 }
 
@@ -428,11 +429,12 @@ func (l *LocalETLFS) NewWriter(ctx context.Context, filePath string) (io.WriteCl
 	return &writeCloser{
 		w: f,
 		closeFunc: sync.OnceValue(func() error {
-			defer os.Remove(f.Name())
+			var published bool
+			defer removeUnpublishedLocalFile(f.Name(), &published)
 			if err := f.Close(); err != nil {
 				return err
 			}
-			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
+			published, err := publishLocalFile(f.Name(), nativePath, path.File, false)
 			return err
 		}),
 	}, nil

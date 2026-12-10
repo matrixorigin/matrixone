@@ -182,7 +182,7 @@ type diskCacheDownloads struct {
 func (d *DiskCache) startDownload(diskPath, tempPath string) *objectDownload {
 	o := newObjectDownload(tempPath, &d.downloads.rate)
 	d.updatingPaths.L.Lock()
-	if update := d.updatingPaths.m[diskPath]; update == nil || update.deleting {
+	if update := d.updatingPaths.m[diskPath]; update == nil || update.deleting || d.pathRetiredLocked(diskPath) {
 		d.updatingPaths.L.Unlock()
 		o.retire()
 		return nil
@@ -218,6 +218,9 @@ func (d *DiskCache) download(diskPath string) *objectDownload {
 // fetch them, or are more than an eighth of what the download writes before them. It reports whether
 // a download covers the object, and whether it filled entry.
 func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, beforeRead func(context.Context, *IOEntry, string) error) (downloading, filled bool, diskErr, prepareErr error) {
+	if d.pathRetired(diskPath) {
+		return false, false, nil, nil
+	}
 	o := d.download(diskPath)
 	if o == nil {
 		return false, false, nil, nil

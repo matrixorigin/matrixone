@@ -1,0 +1,50 @@
+// Copyright 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fileservice
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPublishLocalFileTransfersStagingName(t *testing.T) {
+	root := t.TempDir()
+	staged, dst := filepath.Join(root, ".tmp.test"), filepath.Join(root, "nested", "object")
+	require.NoError(t, os.WriteFile(staged, []byte("winner"), 0600))
+	published, err := publishLocalFile(staged, dst, "nested/object", false)
+	require.NoError(t, err)
+	require.True(t, published)
+	// No caller cleanup here: even if the writer dies immediately, deleting
+	// dst cannot leave the published contents held by a staging link.
+	require.NoFileExists(t, staged)
+
+	require.NoError(t, os.WriteFile(staged, []byte("next writer"), 0600))
+	removeUnpublishedLocalFile(staged, &published)
+	nextPublished, err := publishLocalFile(staged, dst, "nested/object", false)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+	require.False(t, nextPublished)
+	got, err := os.ReadFile(staged)
+	require.NoError(t, err)
+	require.Equal(t, "next writer", string(got))
+	removeUnpublishedLocalFile(staged, &nextPublished)
+	require.NoFileExists(t, staged)
+	got, err = os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, "winner", string(got))
+}

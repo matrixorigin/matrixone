@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"hash/maphash"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,9 +40,13 @@ type MemCache struct {
 
 	allocator          *bytesAllocator
 	uncachedAllocator  *bytesAllocator
-	closed             atomic.Bool
 	transientDecoder   transientDecodeAllocator
 	nonEvictingDecoder nonEvictingDecodeAllocator
+
+	// The sign bit seals publication; the low bits count admitted updates.
+	// Set notifications run before FIFO entries become evictable. The last
+	// admitted update, not a Close racing the notification, must drain them.
+	publications atomic.Int64
 
 	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
 	// Releases only decrease reservedBytes/backingBytes and must not reacquire
@@ -426,7 +431,7 @@ func (m *MemCache) idlePool(backingSize int) *memoryCacheIdlePool {
 }
 
 func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hints) *Bytes {
-	if backingSize > maxIdleCacheDataBackingSize || hints&malloc.DoNotReuse != 0 || m.closed.Load() {
+	if backingSize > maxIdleCacheDataBackingSize || hints&malloc.DoNotReuse != 0 || m.isClosed() {
 		return nil
 	}
 
@@ -451,14 +456,14 @@ func (m *MemCache) reuseReservedCacheData(size, backingSize int, hints malloc.Hi
 }
 
 func (m *MemCache) recycleReservedCacheData(data *Bytes, backingSize int) bool {
-	if backingSize > maxIdleCacheDataBackingSize || m.closed.Load() || cap(data.bytes) != backingSize {
+	if backingSize > maxIdleCacheDataBackingSize || m.isClosed() || cap(data.bytes) != backingSize {
 		return false
 	}
 
 	pool := m.idlePool(backingSize)
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
-	if m.closed.Load() {
+	if m.isClosed() {
 		return false
 	}
 	select {
@@ -503,7 +508,7 @@ func (m *MemCache) Read(ctx context.Context, vector *IOVector) error {
 }
 
 func (m *MemCache) readValues(ctx context.Context, vector *IOVector, cacheOnly bool) error {
-	if vector.Policy.Any(SkipMemoryCacheReads) {
+	if vector.Policy.Any(SkipMemoryCacheReads) || m.isClosed() {
 		return nil
 	}
 
@@ -570,6 +575,13 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, source *cacheRe
 		return nil
 	}
 
+	// Vectors with no fillable entries do not contend on publication.
+	publishing := false
+	defer func() {
+		if publishing {
+			m.endPublication(ctx)
+		}
+	}()
 	for i := range vector.Entries {
 		entry := &vector.Entries[i]
 		if entry.CachedData == nil {
@@ -586,6 +598,12 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, source *cacheRe
 		key, eligible := vector.cacheKey(path, i, true)
 		if !eligible {
 			continue
+		}
+		if !publishing {
+			if !m.beginPublication() {
+				return nil
+			}
+			publishing = true
 		}
 		if vector.Policy.Any(MemoryCacheNoEvict) {
 			owned, owns := entry.CachedData.(fscache.DataOwnership)
@@ -705,10 +723,32 @@ func (m *MemCache) EvictToCapacityPercent(ctx context.Context, percent int64) in
 	return used
 }
 
+func (m *MemCache) isClosed() bool { return m.publications.Load() < 0 }
+
+func (m *MemCache) beginPublication() bool {
+	for n := m.publications.Load(); n >= 0; n = m.publications.Load() {
+		if m.publications.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *MemCache) endPublication(ctx context.Context) {
+	if m.publications.Add(-1) == math.MinInt64 {
+		m.Flush(context.WithoutCancel(ctx))
+	}
+}
+
 func (m *MemCache) Close(ctx context.Context) {
-	if m.closed.Swap(true) {
+	previous := m.publications.Or(math.MinInt64)
+	if previous < 0 {
 		return
 	}
-	m.Flush(context.WithoutCancel(ctx))
+	// No new pressure sweep should enter a retiring cache's callbacks.
+	// If a publisher is active, it already owns the final drain.
 	allMemoryCaches.Delete(m)
+	if previous == 0 {
+		m.Flush(context.WithoutCancel(ctx))
+	}
 }

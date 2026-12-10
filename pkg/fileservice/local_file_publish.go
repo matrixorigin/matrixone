@@ -35,8 +35,9 @@ func checkLocalFileAbsent(dst, name string) error {
 	}
 }
 
-// publishLocalFile installs a complete, closed staging file. The caller removes
-// the staging name. A directory sync error occurs after publication.
+// publishLocalFile installs a complete, closed staging file and consumes the
+// staging name atomically, including on create-only writes. A directory sync
+// error occurs after publication, so the caller no longer owns the staging name.
 func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 	dir, err := openLocalDir(filepath.Dir(dst))
 	if err != nil {
@@ -44,17 +45,25 @@ func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 	}
 	defer dir.Close()
 	if replace {
-		err = os.Rename(staged, dst)
-	} else {
-		err = os.Link(staged, dst)
+		if err := os.Rename(staged, dst); err != nil {
+			return false, err
+		}
+	} else if err := renameLocalFileNoReplace(staged, dst); err != nil {
 		if os.IsExist(err) {
 			return false, moerr.NewFileAlreadyExistsNoCtx(name)
 		}
-	}
-	if err != nil {
-		return false, err
+		// An unsupported filesystem must not fall back to a check-then-rename
+		// (can overwrite a concurrent winner) or link-then-unlink (two owners).
+		return false, &os.LinkError{Op: "atomic rename without replacement", Old: staged, New: dst, Err: err}
 	}
 	return true, dir.Sync()
+}
+
+// Once published, a reused staging name might belong to another writer.
+func removeUnpublishedLocalFile(staged string, published *bool) {
+	if !*published {
+		_ = os.Remove(staged)
+	}
 }
 
 // openLocalDir creates missing ancestors durably. The caller owns the handle,

@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -146,4 +148,128 @@ func TestMemCacheSetTakesReservationLockOnlyForReservedData(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, reserved.(*Bytes).CacheReservationPending(), "caching commits the reservation")
 	reserved.Release()
+}
+
+func TestMemCacheUpdateAfterCloseKeepsLocalReadResult(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{
+		MemoryCapacity: ptrTo[toml.ByteSize](1 << 20),
+	}, nil)
+	require.NoError(t, err)
+	defer local.Close(context.Background())
+	const object, content = "object", "caller-owned bytes"
+	require.NoError(t, local.Write(ctx, IOVector{
+		FilePath: object, Entries: []IOEntry{{Size: int64(len(content)), Data: []byte(content)}},
+	}))
+
+	// Retire the cache once storage has decoded into a cache allocation, but
+	// before Read publishes it. The default policy allows an ordinary update.
+	var decoded *Bytes
+	var hadReservation bool
+	codec := CacheOriginalData
+	codec.Decode = func(ctx context.Context, _ io.Reader, raw []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+		decoded = allocator.CopyToCacheData(ctx, raw).(*Bytes)
+		hadReservation = decoded.CacheReservationPending()
+		local.Close(ctx)
+		return decoded, nil
+	}
+	vec := IOVector{FilePath: object, Entries: []IOEntry{{Size: int64(len(content)), ToCacheData: codec}}}
+	release := sync.OnceFunc(vec.Release)
+	defer release()
+	require.NoError(t, local.Read(ctx, &vec))
+	require.True(t, hadReservation, "the stopped read entered retirement with cache-owned data")
+	require.Same(t, decoded, vec.Entries[0].CachedData)
+	require.Equal(t, content, string(vec.Entries[0].CachedData.Bytes()))
+	require.EqualValues(t, 1, decoded.refs.Load(), "only the caller owns the result")
+	require.Zero(t, local.memCache.cache.Used())
+	release()
+	require.Zero(t, local.memCache.backingBytes.Load())
+	require.Zero(t, local.memCache.reservedBytes.Load())
+}
+
+func TestMemCacheCloseWhilePostSetIsActive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const content = "caller-owned bytes"
+	var path, warm string
+	inPostSet := make(chan struct{})
+	resumePostSet := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumePostSet) })
+	cache := NewMemCache(fscache.ConstCapacity(1<<20), &CacheCallbacks{
+		PostSet: []CacheCallbackFunc{func(key fscache.CacheKey, _ fscache.Data) {
+			if key.Path == path {
+				close(inPostSet)
+				<-resumePostSet
+			}
+		}},
+		PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {}},
+	}, nil, "")
+	defer cache.Close(context.Background())
+	defer resume()
+
+	// A resident key sharing the callback shard makes a synchronous flush
+	// wait on the callback, even while the active insertion is not evictable.
+	paths := make(map[*sync.Mutex]string)
+	for i := range len(cache.callbacksMu) + 1 {
+		candidate := fmt.Sprintf("p%d", i)
+		lock := cache.callbacksLock(fscache.CacheKey{Path: candidate, Sz: int64(len(content)), Representation: rawCacheFormat})
+		if previous, ok := paths[lock]; ok {
+			path, warm = candidate, previous
+			break
+		}
+		paths[lock] = candidate
+	}
+	require.NotEmpty(t, path)
+	resident := IOVector{FilePath: warm, Entries: []IOEntry{{Size: int64(len(content)), CachedData: NewBytes([]byte(content))}}}
+	releaseResident := sync.OnceFunc(resident.Release)
+	defer releaseResident()
+	require.NoError(t, cache.Update(ctx, &resident, false))
+	require.Positive(t, cache.cache.Used())
+	releaseResident()
+
+	data := cache.CopyToCacheData(ctx, []byte(content)).(*Bytes)
+	vec := IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(len(content)), CachedData: data}}}
+	updated := make(chan struct{})
+	var updateErr error
+	var callerBytes string
+	var callerRefs int32
+	go func() {
+		defer close(updated)
+		defer vec.Release()
+		updateErr = cache.Update(ctx, &vec, false)
+		callerBytes = string(data.Bytes())
+		callerRefs = data.refs.Load()
+	}()
+	select {
+	case <-inPostSet:
+	case <-ctx.Done():
+		t.Fatal("Update did not reach PostSet")
+	}
+	closed := make(chan struct{})
+	go func() {
+		cache.Close(ctx)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("Close waited on an active PostSet callback")
+	}
+	read := IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(len(content))}}}
+	defer read.Release()
+	require.NoError(t, cache.Read(ctx, &read))
+	require.False(t, read.Entries[0].done)
+	resume()
+	select {
+	case <-updated:
+	case <-ctx.Done():
+		t.Fatal("Update did not finish after releasing PostSet")
+	}
+	require.NoError(t, updateErr)
+	require.Equal(t, content, callerBytes)
+	require.EqualValues(t, 1, callerRefs, "the final publisher must release its cache reference")
+	require.Zero(t, cache.cache.Used())
+	require.Zero(t, cache.backingBytes.Load())
+	require.Zero(t, cache.reservedBytes.Load())
 }

@@ -377,7 +377,8 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 	if err != nil {
 		return 0, err
 	}
-	defer os.Remove(f.Name())
+	var published bool
+	defer removeUnpublishedLocalFile(f.Name(), &published)
 	defer f.Close()
 
 	fileWithChecksum, put := l.newChecksumOSFile(ctx, f)
@@ -412,7 +413,7 @@ func (l *LocalFS) write(ctx context.Context, vector IOVector, replace bool) (byt
 		return 0, err
 	}
 
-	published, err := publishLocalFile(f.Name(), nativePath, path.File, replace)
+	published, err = publishLocalFile(f.Name(), nativePath, path.File, replace)
 	if !published {
 		return 0, err
 	}
@@ -987,7 +988,8 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 	return &writeCloser{
 		w: l.newChecksumFile(ctx, f),
 		closeFunc: sync.OnceValue(func() error {
-			defer os.Remove(f.Name())
+			var published bool
+			defer removeUnpublishedLocalFile(f.Name(), &published)
 			if err := f.Sync(); err != nil {
 				_ = f.Close()
 				return err
@@ -996,7 +998,7 @@ func (l *LocalFS) NewWriter(ctx context.Context, filePath string) (io.WriteClose
 			if err := f.Close(); err != nil {
 				return err
 			}
-			_, err := publishLocalFile(f.Name(), nativePath, path.File, false)
+			published, err := publishLocalFile(f.Name(), nativePath, path.File, false)
 			return err
 		}),
 	}, nil

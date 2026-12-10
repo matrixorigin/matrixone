@@ -108,8 +108,8 @@ func (a *diskCacheAsyncState) finishAdmissionLocked(path string) {
 	delete(a.mu.pending, path)
 }
 
-func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}, error) {
-	targets := make(map[string]chan struct{}, len(paths))
+func (d *DiskCache) diskPathsForDelete(paths []string) (targets map[string]chan struct{}, retiredDirs map[string]*byte, err error) {
+	targets = make(map[string]chan struct{}, len(paths))
 	rangeDirs := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
 		rangeDirs[d.rangeDirectory(path)] = struct{}{}
@@ -141,12 +141,25 @@ func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}
 			}
 		}
 	}
+	for path, generation := range d.updatingPaths.retired {
+		if _, dir := rangeDirs[path]; dir {
+			if retiredDirs == nil {
+				retiredDirs = make(map[string]*byte)
+			}
+			retiredDirs[path] = generation
+		} else if _, child := rangeDirs[filepath.Dir(path)]; child {
+			// Also retry a failed unlink if eviction has since removed the
+			// file: an authoritative ENOENT releases its quarantine.
+			if _, queued := targets[path]; !queued {
+				targets[path] = nil
+			}
+		}
+	}
 	d.updatingPaths.L.Unlock()
-	var err error
 	for dir := range rangeDirs {
 		entries, e := os.ReadDir(dir)
 		if e != nil && !os.IsNotExist(e) {
-			err = errors.Join(err, e)
+			err = errors.Join(err, d.retirePath(dir, e)) // unlisted ranges can still be readable
 		}
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), cacheFileSuffix) {
@@ -157,7 +170,7 @@ func (d *DiskCache) diskPathsForDelete(paths []string) (map[string]chan struct{}
 			}
 		}
 	}
-	return targets, err
+	return targets, retiredDirs, err
 }
 
 type diskCacheWriteFailureState struct {

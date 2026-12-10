@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,7 +56,9 @@ type DiskCache struct {
 		m                  map[string]*diskCachePathUpdate
 		readGenerations    map[string]diskCachePathReadGeneration
 		nextReadGeneration uint64
+		retired            map[string]*byte // failed unlinks and failed range-directory listings
 	}
+	retiredPaths atomic.Int32 // count, or -1 to bypass this cache generation on overflow
 
 	cache        *lrucache.Cache[string, struct{}]
 	capacityFunc fscache.CapacityFunc
@@ -64,6 +67,7 @@ type DiskCache struct {
 	async         diskCacheAsyncState
 	writeFailures diskCacheWriteFailureState
 	fileSync      func(*os.File) error
+	removeFile    func(string) error // invalidation unlink
 	load          struct {
 		cancel context.CancelFunc
 		done   chan struct{}
@@ -161,6 +165,7 @@ func newDiskCacheWithDownloadWait(
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
+		removeFile:         os.Remove,
 
 		capacityFunc:         capacityFunc,
 		downloadMaxExtraWait: maxExtraWait,
@@ -364,6 +369,9 @@ func (d *DiskCache) read(
 
 	if vector.Policy.Any(SkipDiskCacheReads) {
 		return false, nil
+	}
+	if d.retiredPaths.Load() < 0 {
+		return false, ctx.Err()
 	}
 
 	var numHit, numRead, numError int64
@@ -640,7 +648,7 @@ func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, ve
 		return err
 	}
 
-	if vector.Policy.Any(SkipDiskCacheWrites) || !version.Current() {
+	if vector.Policy.Any(SkipDiskCacheWrites) || !version.Current() || d.retiredPaths.Load() < 0 {
 		return nil
 	}
 
@@ -670,6 +678,9 @@ func (d *DiskCache) update(ctx context.Context, vector *IOVector, async bool, ve
 		}
 		diskPath := rangeFilePath(ranges, entry)
 		if async {
+			if d.pathRetired(diskPath) {
+				continue // do not copy data into a fill that can never publish
+			}
 			d.scheduleAsyncUpdate(vector.FilePath, diskPath, entry, onWritten, version)
 			continue
 		}
@@ -776,6 +787,9 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 ) (written bool, err error) {
 	asyncSlotOwned := false
 	if asyncFinalize {
+		if d.pathRetired(diskPath) {
+			return false, ctx.Err()
+		}
 		if !d.tryReserveAsyncFileFinalize(diskPath) {
 			return false, nil
 		}
@@ -805,6 +819,9 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 		}
 	} else {
 		doneUpdate, err = d.startUpdateWithCleanupContext(ctx, diskPath, cleanup)
+		if err == errDiskCachePathRetired {
+			return false, nil // the authoritative data remains available
+		}
 		if err != nil {
 			return false, err
 		}
@@ -1030,7 +1047,7 @@ func (d *DiskCache) rangeDirectory(path string) string {
 // reading the file or changing its eviction order.
 func IsWholeObjectCached(fs FileService, path string) bool {
 	s, ok := fs.(*S3FS)
-	return ok && s.diskCache != nil && s.diskCache.cache.Contains(s.diskCache.pathForFile(canonicalCachePath(path)))
+	return ok && s.diskCache != nil && s.diskCache.containsUsableFile(s.diskCache.pathForFile(canonicalCachePath(path)))
 }
 
 func (d *DiskCache) pathForFile(path string) string {
@@ -1041,6 +1058,69 @@ func (d *DiskCache) pathForFile(path string) string {
 }
 
 var ErrNotCacheFile = errorStr("not a cache file")
+
+const errDiskCachePathRetired = errorStr("disk cache path is retired")
+const maxRetiredDiskCachePaths = 1024
+
+// A failed unlink leaves readable bytes under their old name, even if they are
+// not indexed. Keep only unresolved failures, never a history of deleted keys.
+// Once the bound is exceeded, bypass this optional cache for its lifetime.
+// Before restarting after unresolved failures, discard the affected cache root.
+func (d *DiskCache) retirePath(path string, cause error) error {
+	d.updatingPaths.L.Lock()
+	justDisabled := d.retiredPaths.Load() >= 0
+	if justDisabled {
+		q := d.updatingPaths.retired
+		if q == nil {
+			q = make(map[string]*byte)
+			d.updatingPaths.retired = q
+		}
+		if q[path] != nil || len(q) < maxRetiredDiskCachePaths {
+			q[path] = new(byte) // exclude a newer failed listing from an older retry
+			d.retiredPaths.Store(int32(len(q)))
+			d.updatingPaths.Broadcast()
+			d.updatingPaths.L.Unlock()
+			return fmt.Errorf("disk cache path %q retired; retry invalidation or use an empty cache directory on restart: %w", path, cause)
+		}
+		d.retiredPaths.Store(-1)
+		d.updatingPaths.retired = nil
+		d.updatingPaths.Broadcast()
+	}
+	d.updatingPaths.L.Unlock()
+	if justDisabled {
+		logutil.Error("disk cache disabled after too many failed invalidations; restart with an empty cache directory",
+			zap.String("cache-path", d.path), zap.Error(cause))
+	}
+	return fmt.Errorf("disk cache %q disabled after too many failed invalidations; use an empty cache directory on restart: %w", d.path, cause)
+}
+
+func (d *DiskCache) pathRetiredLocked(path string) bool {
+	q := d.updatingPaths.retired
+	return d.retiredPaths.Load() < 0 || len(q) != 0 && (q[path] != nil || q[filepath.Dir(path)] != nil)
+}
+
+func (d *DiskCache) clearRetiredPathLocked(path string) {
+	if q := d.updatingPaths.retired; q[path] != nil {
+		delete(q, path)
+		d.retiredPaths.Store(int32(len(q)))
+	}
+}
+
+func (d *DiskCache) pathRetired(path string) bool {
+	switch d.retiredPaths.Load() {
+	case 0:
+		return false
+	case -1:
+		return true
+	}
+	d.updatingPaths.L.Lock()
+	defer d.updatingPaths.L.Unlock()
+	return d.pathRetiredLocked(path)
+}
+
+func (d *DiskCache) containsUsableFile(path string) bool {
+	return !d.pathRetired(path) && d.cache.Contains(path)
+}
 
 func (d *DiskCache) decodeFilePath(diskPath string) (string, error) {
 	path, err := filepath.Rel(d.path, diskPath)
@@ -1067,6 +1147,10 @@ func (d *DiskCache) startPathReadWithin(
 	LogEvent(ctx, str_disk_cache_wait_update_complete_begin)
 	defer LogEvent(ctx, str_disk_cache_wait_update_complete_end)
 	d.updatingPaths.L.Lock()
+	if d.pathRetiredLocked(path) {
+		d.updatingPaths.L.Unlock()
+		return 0, false
+	}
 	if d.updatingPaths.m[path] == nil {
 		completed := ctx.Err() == nil
 		if completed {
@@ -1097,10 +1181,10 @@ func (d *DiskCache) startPathReadWithin(
 		d.updatingPaths.Broadcast()
 		d.updatingPaths.L.Unlock()
 	})
-	for d.updatingPaths.m[path] != nil && ctx.Err() == nil {
+	for d.updatingPaths.m[path] != nil && ctx.Err() == nil && !d.pathRetiredLocked(path) {
 		d.updatingPaths.Wait()
 	}
-	completed := d.updatingPaths.m[path] == nil && ctx.Err() == nil
+	completed := d.updatingPaths.m[path] == nil && ctx.Err() == nil && !d.pathRetiredLocked(path)
 	if completed {
 		generation = d.addPathReaderLocked(path)
 	}
@@ -1149,7 +1233,7 @@ func (d *DiskCache) tryStartReadReindex(
 ) (done func() error, ok bool) {
 	d.updatingPaths.L.Lock()
 	generation, generationOK := d.updatingPaths.readGenerations[path]
-	if !generationOK || generation.id != generationID || d.updatingPaths.m[path] != nil {
+	if !generationOK || generation.id != generationID || d.updatingPaths.m[path] != nil || d.pathRetiredLocked(path) {
 		d.updatingPaths.L.Unlock()
 		return nil, false
 	}
@@ -1194,10 +1278,14 @@ func (d *DiskCache) startUpdateWithCleanupContext(
 			d.updatingPaths.L.Unlock()
 		})
 	}
-	for d.updatingPaths.m[path] != nil && ctx.Err() == nil {
+	for d.updatingPaths.m[path] != nil && ctx.Err() == nil && !d.pathRetiredLocked(path) {
 		d.updatingPaths.Wait()
 	}
-	if err := ctx.Err(); err != nil {
+	err = ctx.Err()
+	if err == nil && d.pathRetiredLocked(path) {
+		err = errDiskCachePathRetired
+	}
+	if err != nil {
 		d.updatingPaths.L.Unlock()
 		if stopWakeup != nil {
 			stopWakeup()
@@ -1219,7 +1307,7 @@ func (d *DiskCache) tryStartUpdateWithCleanup(
 	cleanup func() error,
 ) (done func() error, ok bool) {
 	d.updatingPaths.L.Lock()
-	if d.updatingPaths.m[path] != nil {
+	if d.updatingPaths.m[path] != nil || d.pathRetiredLocked(path) {
 		d.updatingPaths.L.Unlock()
 		return nil, false
 	}
@@ -1268,8 +1356,8 @@ func (d *DiskCache) newPathUpdateDone(
 }
 
 func (d *DiskCache) finishPathUpdate(path string, update *diskCachePathUpdate) (err error) {
+	d.updatingPaths.L.Lock()
 	for {
-		d.updatingPaths.L.Lock()
 		if d.updatingPaths.m[path] != update {
 			d.updatingPaths.L.Unlock()
 			return err
@@ -1278,6 +1366,13 @@ func (d *DiskCache) finishPathUpdate(path string, update *diskCachePathUpdate) (
 			update.deletion = nil
 			d.updatingPaths.L.Unlock()
 			deletion.err = d.unlinkDiskPath(path)
+			if deletion.err != nil {
+				deletion.err = d.retirePath(path, deletion.err)
+			}
+			d.updatingPaths.L.Lock()
+			if deletion.err == nil {
+				d.clearRetiredPathLocked(path)
+			}
 			close(deletion.done)
 			err = errors.Join(err, deletion.err)
 			continue
@@ -1292,6 +1387,7 @@ func (d *DiskCache) finishPathUpdate(path string, update *diskCachePathUpdate) (
 		d.updatingPaths.L.Unlock()
 
 		err = errors.Join(err, d.removeEvictedFile(path))
+		d.updatingPaths.L.Lock()
 	}
 }
 
@@ -1377,7 +1473,7 @@ func (d *DiskCache) DeletePaths(
 // the current path owner. Readers cannot open that path until removal finishes.
 func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []string) error {
 	d.reads.invalidate(canonical)
-	targets, err := d.diskPathsForDelete(canonical)
+	targets, retiredDirs, err := d.diskPathsForDelete(canonical)
 	deletions := make([]*diskCachePathDeletion, 0, len(targets))
 	for path := range targets {
 		deletions = append(deletions, d.beginPathDeletion(path))
@@ -1398,6 +1494,18 @@ func (d *DiskCache) deletePathsAfterStorage(ctx context.Context, canonical []str
 				return errors.Join(err, ctx.Err())
 			}
 		}
+	}
+	if len(retiredDirs) > 0 {
+		// Every enumerated file has now been removed or individually retired.
+		// A listing failure changed its directory token and remains fenced,
+		// without preventing other objects in this request from recovering.
+		d.updatingPaths.L.Lock()
+		for dir, generation := range retiredDirs {
+			if d.updatingPaths.retired[dir] == generation {
+				d.clearRetiredPathLocked(dir)
+			}
+		}
+		d.updatingPaths.L.Unlock()
 	}
 	return errors.Join(err, ctx.Err())
 }
@@ -1428,7 +1536,7 @@ func (d *DiskCache) beginPathDeletion(path string) *diskCachePathDeletion {
 }
 
 func (d *DiskCache) unlinkDiskPath(path string) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := d.removeFile(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	d.cache.Delete(context.Background(), path)

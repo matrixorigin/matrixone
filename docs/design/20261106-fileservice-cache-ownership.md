@@ -192,6 +192,18 @@ choice of which table switches is unchanged.
   a timed-out or declined wait; `mo_fs_disk_cache_download_declined_bytes_total` counts
   the bytes those range reads fetch again.
 - Upgrade is by full shutdown; no mixed-version behavior is involved.
+- On this hotfix, a failed cache invalidation fences the affected disk-cache
+  paths in the running process. If too many distinct failures remain unresolved,
+  that instance bypasses the entire disk cache. Do not restart or downgrade
+  onto a cache directory with unresolved invalidations: stop the service and
+  point it at a fresh **disposable cache** directory. Do not remove the
+  authoritative object store or a live cache. Retrying cache invalidation is
+  not an instruction to delete an authoritative object that has been recreated.
+- For authoritative LocalFS/LocalETLFS data, create-only writes require native
+  atomic rename without replacement. Before upgrade, test create, duplicate
+  rejection and read-back on a disposable path on the actual mount. Mounts
+  without that capability reject creates; a plain rename would overwrite the
+  winner. This requirement does not apply to writing objects through the S3 API.
 - Fallback: setting the margin to a large value restores waiting for downloads; the
   disk caches' policy and the memory cache's ownership model have no runtime switch.
 

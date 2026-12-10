@@ -93,6 +93,19 @@ func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, staged)
 
+			// A source can fail after staging begins. A failed publisher still
+			// owns its temporary file, but must not expose a destination.
+			const abandoned = "nested/abandoned"
+			sourceErr := errors.New("source failed after writing a byte")
+			err = fs.Write(ctx, IOVector{FilePath: abandoned, Entries: []IOEntry{{Size: 3,
+				ReaderForWrite: readerFunc(func(p []byte) (int, error) { return copy(p, "x"), sourceErr }),
+			}}})
+			require.ErrorIs(t, err, sourceErr)
+			require.NoFileExists(t, filepath.Join(root, abandoned))
+			staged, err = filepath.Glob(filepath.Join(root, ".tmp.*"))
+			require.NoError(t, err)
+			require.Empty(t, staged)
+
 			require.NoError(t, fs.Delete(ctx, path))
 			require.NoError(t, os.Symlink("missing", filepath.Join(root, path)))
 			err = fs.Write(ctx, winner)
@@ -711,4 +724,127 @@ func TestLocalFSCommittedDeleteSurvivesCancellation(t *testing.T) {
 	require.ErrorIs(t, local.Delete(request, "local:obj"), context.Canceled)
 	require.NoFileExists(t, local.toNativeFilePath("obj"))
 	require.NoFileExists(t, cached)
+}
+
+func TestLocalFSCommittedDeleteQuarantinesDiskCacheUnlinkFailure(t *testing.T) {
+	testLocalFSCommittedDeleteQuarantinesDiskCache(t, false)
+}
+
+func TestLocalFSCommittedDeleteQuarantinesUnlistableRanges(t *testing.T) {
+	testLocalFSCommittedDeleteQuarantinesDiskCache(t, true)
+}
+
+func testLocalFSCommittedDeleteQuarantinesDiskCache(t *testing.T, failRangeListing bool) {
+	t.Helper()
+	ctx := t.Context()
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{
+		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](1 << 20), enableDiskCacheForLocalFS: true,
+	}, nil)
+	require.NoError(t, err)
+	defer local.Close(context.Background())
+	local.SetAsyncUpdate(false)
+	cache := local.diskCache
+	s3 := &S3FS{diskCache: cache} // Exercise the admission hint against the same cache.
+	const object, unrelated = "obj", "unrelated"
+	const old, fresh = "oldold", "newnew"
+	const size = 3
+	write := func(path, data string) {
+		t.Helper()
+		require.NoError(t, local.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}}))
+	}
+	populate := func() {
+		t.Helper()
+		// Prime both an exact-range cache hit and a full-object fallback from
+		// real storage. The two ranges distinguish the competing read paths.
+		vec := IOVector{FilePath: object, Policy: SkipMemoryCache, Entries: []IOEntry{{Size: size}}}
+		defer vec.Release()
+		require.NoError(t, local.Read(ctx, &vec))
+		require.NoError(t, cache.SetFile(ctx, object, func(ctx context.Context) (io.ReadCloser, error) {
+			return local.NewReader(ctx, object)
+		}))
+	}
+	read := func(path string, offset int64, want string) {
+		t.Helper()
+		vec := IOVector{FilePath: path, Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: offset, Size: size}}}
+		defer vec.Release()
+		err := local.Read(ctx, &vec)
+		if want == "" {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "deleted-object read: %v", err)
+			return
+		}
+		require.NoError(t, err)
+		require.Same(t, cache, vec.Entries[0].fromCache)
+		require.Equal(t, want, string(vec.Entries[0].Data))
+	}
+
+	write(object, old)
+	populate()
+	hint := &IOVector{Entries: []IOEntry{{Size: size}}}
+	require.True(t, IsWholeObjectCached(s3, object))
+	require.True(t, sharedDecodeDiskFillAvailable(cache, object, hint))
+	// No source for this entry: a successful unrelated read must be a disk
+	// cache hit, not a fallback masked by an available source object.
+	require.NoError(t, cache.Update(ctx, &IOVector{
+		FilePath: unrelated, Entries: []IOEntry{{Size: size, Data: []byte("hit")}},
+	}, false))
+	read(object, 0, old[:size])
+	read(object, size, old[size:])
+
+	full := cache.pathForFile(object)
+	ranges := cache.rangeDirectory(object)
+	exact := rangeFilePath(ranges, IOEntry{Size: size})
+	if failRangeListing {
+		// An existing range can escape enumeration without being removed.
+		// Restore the directory after the delete, making that old range
+		// physically readable before attempting a cache read.
+		hidden := ranges + ".hidden"
+		require.NoError(t, os.Rename(ranges, hidden))
+		require.NoError(t, os.WriteFile(ranges, nil, 0600))
+		require.ErrorIs(t, local.Delete(ctx, object), syscall.ENOTDIR)
+		require.NoError(t, os.Remove(ranges))
+		require.NoError(t, os.Rename(hidden, ranges))
+		require.NoFileExists(t, full)
+	} else {
+		cache.removeFile = func(path string) error {
+			if path == full || path == exact {
+				return &os.PathError{Op: "remove", Path: path, Err: syscall.EACCES}
+			}
+			return os.Remove(path)
+		}
+		require.ErrorIs(t, local.Delete(ctx, object), syscall.EACCES)
+		cache.removeFile = os.Remove
+		raw, err := os.ReadFile(full)
+		require.NoError(t, err)
+		require.Equal(t, old, string(raw))
+	}
+	require.NoFileExists(t, local.toNativeFilePath(object), "the source deletion already committed")
+	require.False(t, IsWholeObjectCached(s3, object), "a stale full-file entry is not usable")
+	require.False(t, sharedDecodeDiskFillAvailable(cache, object, hint), "shared decode must not choose stale disk input")
+	raw, err := os.ReadFile(exact)
+	require.NoError(t, err)
+	require.Equal(t, old[:size], string(raw))
+	read(object, 0, "")
+	read(object, size, "")
+	read(unrelated, 0, "hit")
+
+	// Recreating the source must immediately expose fresh storage, even
+	// before a cache invalidation retry clears the quarantine.
+	write(object, fresh)
+	for _, offset := range []int64{0, size} {
+		func() {
+			vec := IOVector{FilePath: object, Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: offset, Size: size}}}
+			defer vec.Release()
+			require.NoError(t, local.Read(ctx, &vec))
+			require.False(t, vec.Entries[0].WasFromCache())
+			require.Equal(t, fresh[offset:offset+size], string(vec.Entries[0].Data))
+		}()
+	}
+	require.NoError(t, cache.DeletePaths(ctx, []string{object}), "retry clears the cached stale bytes")
+	require.NoFileExists(t, exact)
+	require.NoFileExists(t, full)
+	populate()
+	require.True(t, IsWholeObjectCached(s3, object))
+	require.True(t, sharedDecodeDiskFillAvailable(cache, object, hint))
+	read(object, 0, fresh[:size])
+	read(object, size, fresh[size:])
 }

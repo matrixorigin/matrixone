@@ -509,10 +509,10 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 	if d == nil || d.cache == nil {
 		return false
 	}
-	if d.cache.Contains(d.pathForFile(path)) {
+	if d.containsUsableFile(d.pathForFile(path)) {
 		return true
 	}
-	return len(vector.Entries) == 1 && d.cache.Contains(rangeFilePath(d.rangeDirectory(path), vector.Entries[0]))
+	return len(vector.Entries) == 1 && d.containsUsableFile(rangeFilePath(d.rangeDirectory(path), vector.Entries[0]))
 }
 
 func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (bool, error) {
