@@ -12317,6 +12317,64 @@ func doRevokePrivilegeImplicitly(
 	return nil
 }
 
+// Check once per LOAD DATA LOCAL, against the committed account policy even if
+// the client is pooled or holds an older transaction on a different CN.
+func checkLocalInfilePolicy(ctx context.Context, ses *Session) error {
+	account := ses.GetTenantInfo().GetTenantID()
+	ctx = defines.AttachAccountId(ctx, account)
+	snapshot, err := accountPolicyReadSnapshot(ctx, ses, ses.getLastCommitTS())
+	if err != nil {
+		return err
+	}
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, readSnapshot: snapshot})
+	defer bh.Close()
+	sql := fmt.Sprintf("select count(*), min(variable_value) from mo_catalog.mo_mysql_compatibility_mode where account_id = %d and system_variables = true and variable_name = 'local_infile'", account)
+	if err = bh.Exec(ctx, sql); err != nil {
+		return err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	return validateLocalInfilePolicy(ctx, rows)
+}
+
+func validateLocalInfilePolicy(ctx context.Context, rows []ExecResult) error {
+	if len(rows) != 1 || rows[0] == nil || rows[0].GetRowCount() != 1 || rows[0].GetColumnCount() != 2 {
+		return moerr.NewInternalError(ctx, "invalid local_infile policy result")
+	}
+	row := rows[0]
+	n, err := row.GetUint64(ctx, 0, 0)
+	if err != nil {
+		return err
+	}
+	def := gSysVarsDefs["local_infile"]
+	value := def.Default
+	switch n {
+	case 0:
+		// Only SET GLOBAL creates a local_infile catalog entry.
+	case 1:
+		raw, err := row.GetString(ctx, 0, 1)
+		if err != nil {
+			return err
+		}
+		value, err = def.Type.ConvertFromString(raw)
+		if err != nil {
+			return err
+		}
+	default:
+		return moerr.NewInternalError(ctx, "duplicate local_infile policies")
+	}
+	on, err := valueIsBoolTrue(value)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return moerr.NewLocalInfileDisabled(ctx)
+	}
+	return nil
+}
+
 func doSetGlobalSystemVariable(ctx context.Context, ses *Session, varName string, varValue interface{}) (err error) {
 	accountId := uint64(ses.GetTenantInfo().TenantID)
 	accountName := ses.GetTenantName()

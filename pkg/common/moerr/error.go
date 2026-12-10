@@ -123,6 +123,7 @@ const (
 	ErrGeneratedColumnValue  uint16 = 20355
 	ErrUngroupedColumn       uint16 = 20356
 	ErrUnsupportedPS         uint16 = 20359
+	ErrLocalInfileDisabled   uint16 = 20360
 	ErrAggregateWithoutGroup uint16 = 20357
 
 	// Group 4: unexpected state and io errors
@@ -438,6 +439,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrRegexpIllegalArgument:       {ER_REGEXP_ILLEGAL_ARGUMENT, []string{MySQLDefaultSqlState}, "Illegal argument to a regular expression."},
 
 	// Group 3: invalid input
+	ErrLocalInfileDisabled:   {ER_CLIENT_LOCAL_FILES_DISABLED, []string{"42000"}, "Loading local data is disabled; this must be enabled on both the client and server sides"},
 	ErrUnsupportedPS:         {ER_UNSUPPORTED_PS, []string{MySQLDefaultSqlState}, "This command is not supported in the prepared statement protocol yet"},
 	ErrBadNullError:          {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
 	ErrGeneratedColumnValue:  {ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN, []string{"HY000"}, "The value specified for generated column '%s' in table '%s' is not allowed."},
@@ -1200,6 +1202,10 @@ func NewParseError(ctx context.Context, msg string) *Error {
 func NewConstraintViolationf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrConstraintViolation, msg)
+}
+
+func NewLocalInfileDisabled(ctx context.Context) *Error {
+	return newError(ctx, ErrLocalInfileDisabled)
 }
 
 func NewUnsupportedPS(ctx context.Context) *Error {

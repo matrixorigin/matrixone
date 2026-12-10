@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -179,6 +180,10 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		runBegin := time.Now()
 		if st, ok := execCtx.stmt.(*tree.Load); ok {
 			if st.Local {
+				if err = checkLocalInfilePolicy(execCtx.reqCtx, ses); err != nil {
+					return err
+				}
+				execCtx.proc.Base.LoadLocalReader, execCtx.loadLocalWriter = io.Pipe()
 				loadLocalErrGroup = new(errgroup.Group)
 				loadLocalErrGroup.Go(func() error {
 					return processLoadLocal(ses, execCtx, st.Param, execCtx.loadLocalWriter, execCtx.proc.GetLoadLocalReader())

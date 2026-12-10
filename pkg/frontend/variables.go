@@ -2248,7 +2248,8 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Dynamic:           true,
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("local_infile"),
-		Default:           int64(0),
+		// Unconfigured 4.2 accounts have historically allowed local imports.
+		Default: int64(1),
 	},
 	"lock_wait_timeout": {
 		Name:              "lock_wait_timeout",
