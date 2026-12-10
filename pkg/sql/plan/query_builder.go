@@ -4603,6 +4603,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 			return nil, err
 		}
 		builder.skipStats = builder.canSkipStats()
+		if standaloneSelect {
+			builder.eliminateLiteralZeroValueWindow(rootID)
+		}
 		builder.rewriteLiteralDistinctToLimit(rootID)
 		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
 			return nil, err
@@ -4686,6 +4689,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 
+		if builder.rewriteLeftJoinColumnCount(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		if builder.pushDownOuterCounts(rootID) {
 			ReCalcNodeStats(rootID, builder, true, false, true)
 		}

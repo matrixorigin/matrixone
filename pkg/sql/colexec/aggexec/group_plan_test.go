@@ -171,8 +171,13 @@ func TestPlanGroupAggregates(t *testing.T) {
 			defer mpool.DeleteMPool(mp)
 			rng := rand.New(rand.NewSource(int64(len(tc.name))))
 			// Two state chunks; the last group gets no rows, and every row of
-			// column 0 in group 3 is NULL.
-			const rows, groups = 30000, AggBatchSize + 40
+			// column 0 in group 3 is NULL. Keep one full-size, multi-aggregate
+			// control; other plans still cross AggBatchSize.
+			rows := 10000
+			if tc.name == "two columns and other aggregates" {
+				rows = 30000
+			}
+			const groups = AggBatchSize + 40
 			ids := make([]uint64, rows)
 			for i := range ids {
 				if i%13 != 0 {

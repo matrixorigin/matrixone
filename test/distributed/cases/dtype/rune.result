@@ -608,7 +608,7 @@ select x from aud;
 7.00
 insert ignore into au (id, c, u, dd, nn) values (4, 'd', 'dd', '2020-01-04', null);
 update ignore au set nn = null where id = 1;
-constraint violation: Column 'nn' cannot be null
+Column 'nn' cannot be null
 select id, concat('[', nn, ']') from au order by id;
 ➤ id[4,32,0]  ¦  concat([, nn, ])[12,4,0]  𝄀
 1  ¦  [x]  𝄀

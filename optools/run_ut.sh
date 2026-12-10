@@ -2851,7 +2851,7 @@ function prioritize_slow_embed_batches(){
     local pattern root
     local -a first=() rest=()
     for pattern in "${race_patterns[@]}"; do
-        for root in TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
+        for root in TestCloneCommitMutationMatrixAcrossCNs TestPublicationAccountLockScopes TestDataBranchDiffAcrossCheckpointGCAndRestart \
             TestCDCTargetGenerationContractsOnMO TestCDCSourceGenerationGuardAcrossCN \
             TestSnapshotDatabasePublicationReplayBoundaries TestDropAccountConcurrentPublicationGrant; do
             if [[ "${root}" =~ ${pattern} ]]; then
@@ -2919,16 +2919,22 @@ function run_race_test_batches_impl(){
         deadline=$(( $(date +%s) + 10#${UT_TIMEOUT} * 60 ))
         run_race_inventory_with_deadline "${directory}" "${binary}" "${inventory}" "${deadline}" || status=$?
     fi
-    local partition_layout=contiguous
+    local partition_layout=contiguous isolated_root=""
     if (( status == 0 && 10#${parallel} > 1 )); then
         partition_layout=roundrobin
         if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration &&
             "${batches}" == 4 && "${parallel}" == 4 ]]; then
             partition_layout=cost-roundrobin
         fi
+        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
+            "${batches}" == 8 && "${parallel}" == 4 ]]; then
+            # CI 48255424010: the clone matrix alone took 24.27m in a
+            # 30.29m batch. Do not queue other roots before/after it.
+            isolated_root=TestCloneCommitMutationMatrixAcrossCNs
+        fi
     fi
     if (( status == 0 )); then
-        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" || status=$?
+        partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" "${isolated_root}" || status=$?
     fi
     if batched_race_cancel_requested; then status=125; fi
     if (( status == 124 || status == 125 )); then

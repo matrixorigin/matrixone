@@ -217,7 +217,7 @@ constraint violation: Check constraint 'constrained_reading_nonnegative' is viol
 insert into constrained_device_cfg values
 (null, 'east', '2026-02-01 10:02:00.000000', 'invalid-null-key');
 -- @regex("(?i)cannot be null", true)
-constraint violation: Column 'device' cannot be null
+Column 'device' cannot be null
 select r.id, c.setting
 from constrained_readings r asof left join constrained_device_cfg c
 on r.device = c.device
