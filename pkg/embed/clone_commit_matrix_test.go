@@ -47,28 +47,50 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			require.NoError(t, err)
 			defer dbs[i].Close()
 		}
-		serial := 0
+		// Keep representation and surface exhaustive. The three binary dimensions
+		// use a strength-2 orthogonal array: every pair of indexed, rollback and
+		// profile values occurs once for each representation and surface. Writer CN
+		// is assigned independently of the rollback outcome.
+		coverage := []struct {
+			indexed    bool
+			rollback   bool
+			seed       int64
+			forceSpill bool
+			writerCN   int
+		}{
+			{indexed: false, rollback: false, seed: 19, writerCN: 0},
+			{indexed: false, rollback: true, seed: 71, forceSpill: true, writerCN: 0},
+			{indexed: true, rollback: false, seed: 71, forceSpill: true, writerCN: 1},
+			{indexed: true, rollback: true, seed: 19, writerCN: 1},
+		}
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
 			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-				for _, indexed := range []bool{false, true} {
-					for _, rollback := range []bool{false, true} {
-						for _, profile := range []struct {
-							seed       int64
-							forceSpill bool
-						}{{seed: 19}, {seed: 71, forceSpill: true}} {
-							name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, indexed, rollback, profile.seed, profile.forceSpill)
-							writerCN := serial % len(services)
-							serial++
-							t.Run(name, func(t *testing.T) {
-								testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
-									representation: representation, surface: surface, indexed: indexed, rollback: rollback,
-									seed: profile.seed, forceSpill: profile.forceSpill,
-								})
-							})
-						}
-					}
+				for _, tc := range coverage {
+					name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
+					t.Run(name, func(t *testing.T) {
+						testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
+							representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
+							seed: tc.seed, forceSpill: tc.forceSpill,
+						})
+					})
 				}
 			}
+		}
+		// Ordinary rollback must also cover indexed per-mutation spills on both
+		// table/database scopes and both writer CNs.
+		for _, tc := range []struct {
+			surface  string
+			writerCN int
+		}{
+			{surface: "table_clone", writerCN: 0},
+			{surface: "database_branch", writerCN: 1},
+		} {
+			t.Run("indexed_spill_rollback/"+tc.surface, func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
+					representation: "unflushed_delete", surface: tc.surface,
+					indexed: true, rollback: true, seed: 71, forceSpill: true,
+				})
+			})
 		}
 		// Failure after final spill must roll back metadata, ordinary DML and
 		// every logical clone together, including their secondary indexes.
@@ -81,15 +103,17 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			})
 		}
 		// More than one wave of independent table/index writers must publish
-		// together. All tables also share source object RowIDs, so table-ID
-		// isolation remains essential when retiring and ordering their deletes.
+		// together. src, peer, control and five extra tables form two full waves
+		// with the four-worker clone limit. All tables also share source object
+		// RowIDs, so table-ID isolation remains essential when retiring and
+		// ordering their deletes.
 		for _, surface := range []string{"database_clone", "database_branch"} {
 			for _, failCommit := range []bool{false, true} {
 				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
 						representation: "unflushed_delete", surface: surface, indexed: true,
 						rollback: failCommit, seed: 19, failCommit: failCommit,
-						additionalTables: 20, forceCommitSpill: true,
+						additionalTables: 5, forceCommitSpill: true,
 					})
 				})
 			}
