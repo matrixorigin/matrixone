@@ -2112,6 +2112,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				idx, exists := tableDef.Name2ColIndex[resolved]
 				generated := exists && tableDef.Cols[idx].GeneratedCol != nil
 				if idxDef.Unique {
+					// Ordered upserts maintain the unique index but do not apply
+					// parent-side foreign key actions for an explicit key move.
+					if !generated && len(tableDef.RefChildTbls) != 0 {
+						return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate on a referenced table")
+					}
 					keyMayChange = keyMayChange || affectedCols[resolved]
 				}
 				if !generated || affectedCols[resolved] {
