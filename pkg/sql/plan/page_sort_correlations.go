@@ -270,6 +270,24 @@ func visitPageScalarFreeNames(
 			if sel.Where != nil {
 				scanExpr(sel.Where.Expr, withs, inner, collect)
 			}
+			// Named WINDOW declarations are bound even when no OVER
+			// expression references them. validateNamedWindowDefinitions
+			// binds these authored keys with the owning input's projection
+			// binder, without ORDER/HAVING-style output-alias expansion.
+			// Use the input frame before adding projected alias shields.
+			for _, definition := range sel.Windows {
+				if definition == nil || definition.Spec == nil {
+					continue
+				}
+				for _, expr := range definition.Spec.PartitionBy {
+					scanExpr(expr, withs, inner, collect)
+				}
+				for _, order := range definition.Spec.OrderBy {
+					if order != nil {
+						scanExpr(order.Expr, withs, inner, collect)
+					}
+				}
+			}
 			// Alias-bearing contexts can name a projected output. Shield
 			// those spellings too, instead of treating them as correlations.
 			for _, ex := range sel.Exprs {

@@ -1438,6 +1438,36 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 			query(t, fmt.Sprintf(local, "with unused as (select b from nation), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{2}})
 		})
 
+		t.Run("referenced_cte_named_window_correlation", func(t *testing.T) {
+			const page = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from x) order by (select max(n_nationkey) from nation)+(%s), a desc limit 2) limit 1) select a from q"
+			for _, spec := range []string{"partition by b", "order by b", "partition by x.b", "order by x.b"} {
+				// The window is unused, but the real planner must validate
+				// its keys at the referenced definition's lexical owner.
+				scalar := "with c as (select 1 as k from nation window w as (" + spec + ")) select max(k) from c"
+				query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+			}
+			// The same spellings in SELECT aliases are not the window
+			// definition's input ownership; neither are names of the
+			// referencing CTE consumer.
+			for _, scalar := range []string{
+				"with c as (select 1 as b,1 as k from nation window w as (order by b)) select max(k) from c",
+				"with c as (select 1 as k from nation window w as (partition by b)) select max(k) from c join (select 9 as b) l",
+				"with c as (select 1 as k from nation window w0 as (partition by b), w1 as (w0 order by n_nationkey)) select max(k) from c",
+				"select 1 as k from nation window w as (order by b)",
+			} {
+				query(t, fmt.Sprintf(page, "x.a,x.b", scalar), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(page, "x.a", scalar), []string{"a"}, [][]int{{2}})
+			}
+			// The declaration is still lazy when its CTE is not referenced.
+			query(t, fmt.Sprintf(page, "x.a", "with unused as (select 1 as k from nation window w as (order by no_such_column)), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			// A same-name local input must not be lifted into the
+			// ambiguous subject; a valid unused declaration stays lazy.
+			const local = "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), y as (select 1 as j,9 as c,7 as b union all select 2,8,6), nation as (select 1 as n_nationkey,3 as b), q as (((with nation as (select 1 as n_nationkey) select x.a from x join y on x.a=y.j) order by y.c+(%s)+(select max(n_nationkey) from nation) limit 2) limit 1) select a from q"
+			query(t, fmt.Sprintf(local, "with c as (select 1 as k from nation window w as (partition by b order by b)) select max(k) from c"), []string{"a"}, [][]int{{2}})
+			query(t, fmt.Sprintf(local, "with unused as (select 1 as k window w as (order by b)), c as (select 1 as k) select max(k) from c"), []string{"a"}, [][]int{{2}})
+		})
+
 		t.Run("correlated_sort_scalar_explicit_control", func(t *testing.T) {
 			query(t, "with x as (select 1 as a,2 as b union all select 2 as a,1 as b), nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select x.a,x.b from x) order by (select max(n_nationkey) from nation where n_nationkey=b) limit 2) limit 1) select a from q", []string{"a"}, [][]int{{1}})
 		})
