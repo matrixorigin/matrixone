@@ -227,3 +227,63 @@ func makeAntiContainmentTestPlan(
 	}
 	return &QueryBuilder{qry: query}, outerID, innerID, xID
 }
+
+func TestImpliedAntiJoinRejectsProjectedDifferentKeys(t *testing.T) {
+	// Two correlated NOT EXISTS witnesses can project different columns of
+	// the same physical table into the same slot of their derived
+	// relations. Slot-position equality does not prove the keys are the
+	// same column: merging these witnesses admits rows that violate the
+	// removed membership condition.
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select count(*)
+		from supplier s
+		where not exists (
+			select 1 from (select ps_suppkey from partsupp) p
+			where p.ps_suppkey = s.s_suppkey
+		)
+		and not exists (
+			select 1 from (select ps_availqty from partsupp) q
+			where q.ps_availqty = s.s_suppkey
+		)`)
+	require.NoError(t, err)
+	require.Equal(t, 2, countReachableAntiJoins(logicPlan.GetQuery()))
+}
+
+func TestImpliedAntiJoinKeepsProjectedSameKey(t *testing.T) {
+	// Positive control: both witnesses project the same full-width,
+	// original-order column list, so slot positions preserve their lineage
+	// to the underlying columns and the contained witness is still implied.
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select count(*)
+		from supplier s
+		where not exists (
+			select 1 from (select ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment from partsupp) p
+			where p.ps_suppkey = s.s_suppkey and p.ps_availqty > 0
+		)
+		and not exists (
+			select 1 from (select ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment from partsupp) q
+			where q.ps_suppkey = s.s_suppkey
+		)`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countReachableAntiJoins(logicPlan.GetQuery()))
+}
+
+func TestImpliedAntiJoinKeepsReorderedSameKey(t *testing.T) {
+	// Reordered projections still merge when both witnesses use the same
+	// reorder: the slot-lineage check resolves each referenced slot to its
+	// underlying column on both sides, so the keys are provably the same
+	// column and the contained witness is still implied.
+	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+		select count(*)
+		from supplier s
+		where not exists (
+			select 1 from (select ps_suppkey, ps_partkey from partsupp) p
+			where p.ps_suppkey = s.s_suppkey and p.ps_partkey > 0
+		)
+		and not exists (
+			select 1 from (select ps_suppkey, ps_partkey from partsupp) q
+			where q.ps_suppkey = s.s_suppkey
+		)`)
+	require.NoError(t, err)
+	require.Equal(t, 1, countReachableAntiJoins(logicPlan.GetQuery()))
+}

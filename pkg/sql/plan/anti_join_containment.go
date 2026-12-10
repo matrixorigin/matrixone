@@ -148,17 +148,28 @@ func (builder *QueryBuilder) containedAntiJoinBuild(outer, inner *planpb.Node) b
 	if outer.Children[1] == inner.Children[1] {
 		return false
 	}
-	outerRelation, ok := builder.readAntiContainmentRelation(outer.Children[1])
+	outerWitness, ok := builder.readAntiContainmentWitness(outer.Children[1])
 	if !ok {
 		return false
 	}
-	innerRelation, ok := builder.readAntiContainmentRelation(inner.Children[1])
+	innerWitness, ok := builder.readAntiContainmentWitness(inner.Children[1])
 	if !ok {
 		return false
 	}
+	outerRelation, innerRelation := outerWitness.relation, innerWitness.relation
 	for _, outerTag := range antiContainmentCandidateTags(outerRelation, outer.OnList) {
 		preparedOuter := antiContainmentRelationWithTag(outerRelation, outerTag)
 		for _, innerTag := range antiContainmentCandidateTags(innerRelation, inner.OnList) {
+			// Equal slot positions must denote the same underlying column
+			// before the shared proof compares them; otherwise two
+			// witnesses projecting different keys into the same slot
+			// could be merged and admit rows.
+			if !antiContainmentSlotsAgree(
+				outerWitness, outerTag, outer.OnList,
+				innerWitness, innerTag, inner.OnList,
+			) {
+				continue
+			}
 			preparedInner := antiContainmentRelationWithTag(innerRelation, innerTag)
 			reader := func(nodeID int32) (*semiContainmentRelation, bool) {
 				if nodeID == outer.Children[1] {
@@ -175,6 +186,16 @@ func (builder *QueryBuilder) containedAntiJoinBuild(outer, inner *planpb.Node) b
 		}
 	}
 	return false
+}
+
+// readAntiContainmentRelation returns only the shared relation of a build
+// side walk, for callers that do not need the recorded projection path.
+func (builder *QueryBuilder) readAntiContainmentRelation(nodeID int32) (*semiContainmentRelation, bool) {
+	witness, ok := builder.readAntiContainmentWitness(nodeID)
+	if !ok {
+		return nil, false
+	}
+	return witness.relation, true
 }
 
 func antiContainmentCandidateTags(
@@ -230,8 +251,147 @@ func antiContainmentPassThroughProjection(projections []*planpb.Expr) bool {
 	return true
 }
 
-func (builder *QueryBuilder) readAntiContainmentRelation(nodeID int32) (*semiContainmentRelation, bool) {
-	relation := &semiContainmentRelation{tagToScan: make(map[int32]int)}
+// antiContainmentSlotColumn traces (tag, slot) through the recorded
+// pass-through projections down to the terminal scan and returns the
+// underlying column position. Fails closed on literal slots and on
+// references that cannot be resolved to a real column.
+func antiContainmentSlotColumn(witness *antiContainmentWitness, tag, slot int32) (int32, bool) {
+	for _, layer := range witness.layers {
+		if !antiContainmentNodeBindsTag(layer, tag) {
+			continue
+		}
+		if slot < 0 || int(slot) >= len(layer.ProjectList) {
+			return 0, false
+		}
+		column := layer.ProjectList[slot].GetCol()
+		if column == nil {
+			return 0, false
+		}
+		tag, slot = column.RelPos, column.ColPos
+	}
+	scan := witness.scan
+	if len(scan.ProjectList) == 0 {
+		return slot, true
+	}
+	if slot < 0 || int(slot) >= len(scan.ProjectList) {
+		return 0, false
+	}
+	column := scan.ProjectList[slot].GetCol()
+	if column == nil {
+		return 0, false
+	}
+	return column.ColPos, true
+}
+
+func antiContainmentNodeBindsTag(node *planpb.Node, tag int32) bool {
+	for _, bound := range node.BindingTags {
+		if bound == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// antiContainmentReferencedSlots collects the slot positions referenced
+// under the given tag by the join conditions and the witness predicates.
+// Only these slots can enter the shared proof's expression comparisons.
+func antiContainmentReferencedSlots(tag int32, onList, predicates []*planpb.Expr) map[int32]struct{} {
+	slots := make(map[int32]struct{})
+	var collect func(expr *planpb.Expr)
+	collect = func(expr *planpb.Expr) {
+		if expr == nil {
+			return
+		}
+		switch current := expr.Expr.(type) {
+		case *planpb.Expr_Col:
+			if current.Col != nil && current.Col.RelPos == tag {
+				slots[current.Col.ColPos] = struct{}{}
+			}
+		case *planpb.Expr_Corr:
+			if current.Corr != nil && current.Corr.RelPos == tag {
+				slots[current.Corr.ColPos] = struct{}{}
+			}
+		case *planpb.Expr_Lit:
+			collect(current.Lit.Src)
+		case *planpb.Expr_F:
+			if current.F != nil {
+				for _, arg := range current.F.Args {
+					collect(arg)
+				}
+			}
+		case *planpb.Expr_List:
+			if current.List != nil {
+				for _, item := range current.List.List {
+					collect(item)
+				}
+			}
+		case *planpb.Expr_Sub:
+			if current.Sub != nil {
+				collect(current.Sub.Child)
+			}
+		}
+	}
+	for _, expr := range onList {
+		collect(expr)
+	}
+	for _, expr := range predicates {
+		collect(expr)
+	}
+	return slots
+}
+
+// antiContainmentSlotsAgree traces the slots both sides actually reference
+// to their underlying columns and requires them to match. The shared proof
+// remaps tags and then compares slot positions, which is only sound when
+// an equal slot denotes the same column on both witnesses. Slots referenced
+// by only one side cannot complete a comparison and stay unchecked; a slot
+// referenced by both sides that cannot be resolved fails closed.
+func antiContainmentSlotsAgree(
+	outer *antiContainmentWitness, outerTag int32, outerOnList []*planpb.Expr,
+	inner *antiContainmentWitness, innerTag int32, innerOnList []*planpb.Expr,
+) bool {
+	if !sameSemiContainmentScan(outer.scan, inner.scan) {
+		return false
+	}
+	outerSlots := antiContainmentReferencedSlots(outerTag, outerOnList, outer.relation.predicates)
+	innerSlots := antiContainmentReferencedSlots(innerTag, innerOnList, inner.relation.predicates)
+	for slot := range outerSlots {
+		if _, shared := innerSlots[slot]; !shared {
+			continue
+		}
+		outerColumn, ok := antiContainmentSlotColumn(outer, outerTag, slot)
+		if !ok {
+			return false
+		}
+		innerColumn, ok := antiContainmentSlotColumn(inner, innerTag, slot)
+		if !ok {
+			return false
+		}
+		if outerColumn != innerColumn {
+			return false
+		}
+	}
+	return true
+}
+
+// antiContainmentWitness records the pass-through path from an ANTI build
+// side to its single scan. The shared containment proof remaps tags and
+// then compares slot positions; the recorded path lets those slots be
+// traced to the underlying columns first, so a comparison is only trusted
+// when equal slots denote the same column on both witnesses.
+type antiContainmentWitness struct {
+	relation *semiContainmentRelation
+	layers   []*planpb.Node
+	scan     *planpb.Node
+}
+
+// readAntiContainmentWitness walks a build side and records its pass-through
+// projection layers and terminal scan alongside the shared relation.
+func (builder *QueryBuilder) readAntiContainmentWitness(nodeID int32) (*antiContainmentWitness, bool) {
+	witness := &antiContainmentWitness{
+		relation: &semiContainmentRelation{tagToScan: make(map[int32]int)},
+	}
+	relation := witness.relation
 	tags := make(map[int32]struct{})
 	collectExprs := func(exprs []*planpb.Expr) {
 		for _, expr := range exprs {
@@ -263,6 +423,7 @@ func (builder *QueryBuilder) readAntiContainmentRelation(nodeID int32) (*semiCon
 				return nil, false
 			}
 			collectExprs(node.ProjectList)
+			witness.layers = append(witness.layers, node)
 			nodeID = node.Children[0]
 		case planpb.Node_FILTER:
 			if len(node.Children) != 1 || node.FilterIsBarrier ||
@@ -294,7 +455,8 @@ func (builder *QueryBuilder) readAntiContainmentRelation(nodeID int32) (*semiCon
 					relation.tagToScan[tag] = 0
 				}
 			}
-			return relation, true
+			witness.scan = node
+			return witness, true
 		default:
 			return nil, false
 		}

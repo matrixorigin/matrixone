@@ -33,4 +33,18 @@ id
 5
 6
 7
+insert into a values (1,null),(null,3);
+select id from x where not exists (select 1 from (select k from a) p where p.k=x.k) and not exists (select 1 from (select v from a) q where q.v=x.k) order by id;
+id
+3
+5
+6
+7
+select id from x where not exists (select 1 from (select k from a) p where p.k=x.k and p.k>0) and not exists (select 1 from (select k from a) q where q.k=x.k) order by id;
+id
+3
+4
+5
+6
+7
 drop database anti_join_containment;

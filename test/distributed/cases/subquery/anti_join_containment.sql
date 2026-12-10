@@ -25,4 +25,15 @@ select id from x where not exists (select 1 from a where a.k=x.k and a.v>0) and 
 -- Empty witnesses retain every input row, including duplicate and NULL keys.
 delete from a;
 select id from x where not exists (select 1 from a where a.k=x.k and a.v>0) and not exists (select 1 from a where a.k=x.k) order by id;
+
+-- Projected witnesses bound to different columns must both survive: the
+-- containment proof cannot equate their keys through the slot positions.
+-- Row id=4 is the distinguishing row: its k matches a.v but not a.k, so a
+-- merge that dropped the v-witness would wrongly admit it.
+insert into a values (1,null),(null,3);
+select id from x where not exists (select 1 from (select k from a) p where p.k=x.k) and not exists (select 1 from (select v from a) q where q.v=x.k) order by id;
+
+-- Positive control: the same projection on both witnesses keeps the
+-- implied containment and the unchanged result.
+select id from x where not exists (select 1 from (select k from a) p where p.k=x.k and p.k>0) and not exists (select 1 from (select k from a) q where q.k=x.k) order by id;
 drop database anti_join_containment;
