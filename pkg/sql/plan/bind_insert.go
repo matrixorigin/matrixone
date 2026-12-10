@@ -1807,7 +1807,6 @@ func (builder *QueryBuilder) validateUnusedODKU(
 	tableDef *plan.TableDef,
 	scanTag, selectTag int32,
 	assignments tree.UpdateExprs,
-	declaredIndexes []*plan.IndexDef,
 ) error {
 	previousParams := builder.odkuValidationParams
 	previousSteps := slices.Clone(builder.qry.Steps)
@@ -1824,15 +1823,6 @@ func (builder *QueryBuilder) validateUnusedODKU(
 	for _, name := range tableDef.Pkey.Names {
 		if _, ok := updates[name]; ok {
 			return moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
-		}
-	}
-	for _, index := range declaredIndexes {
-		if index.Unique {
-			for _, part := range index.Parts {
-				if _, ok := updates[catalog.ResolveAlias(part)]; ok {
-					return moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
-				}
-			}
 		}
 	}
 	dependencies := NewGetParamRule()
@@ -1923,7 +1913,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	} else if len(astUpdateExprs) == 1 && astUpdateExprs[0] == nil {
 		onDupAction = plan.Node_IGNORE
 	} else if noODKUConflict(isFakePK, declaredIndexes, tableDef.Indexes, skipUniqueIdx) {
-		if err = builder.validateUnusedODKU(bindCtx, tableDef, scanTag, selectTag, astUpdateExprs, declaredIndexes); err != nil {
+		if err = builder.validateUnusedODKU(bindCtx, tableDef, scanTag, selectTag, astUpdateExprs); err != nil {
 			return 0, err
 		}
 		onDupAction = plan.Node_FAIL
@@ -2122,9 +2112,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				idx, exists := tableDef.Name2ColIndex[resolved]
 				generated := exists && tableDef.Cols[idx].GeneratedCol != nil
 				if idxDef.Unique {
-					if !generated {
-						return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
-					}
 					keyMayChange = keyMayChange || affectedCols[resolved]
 				}
 				if !generated || affectedCols[resolved] {
