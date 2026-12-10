@@ -288,7 +288,7 @@ func TestCachedColumnScopePinsOnlyForCallback(t *testing.T) {
 	scope := &CachedColumnScope{}
 	entries := []fileservice.IOEntry{{CachedData: probe}}
 	failure := moerr.NewInvalidInputNoCtx("injected scoped consumer failure")
-	err = scope.With(entries, []*vector.Vector{output}, func(inputs []*vector.Vector, marked []bool) error {
+	err = scope.With(entries, []*vector.Vector{output}, nil, func(inputs []*vector.Vector, marked []bool) error {
 		require.True(t, marked[0])
 		require.True(t, inputs[0].IsReadOnly())
 		require.Equal(t, int32(1), probe.refs.Load(), "the existing pinned read owns cache lifetime")
@@ -302,7 +302,7 @@ func TestCachedColumnScopePinsOnlyForCallback(t *testing.T) {
 	require.Zero(t, scope.views[0].Length())
 	require.False(t, scope.marked[0])
 	header := &scope.views[0]
-	err = scope.With(entries, []*vector.Vector{output}, func(inputs []*vector.Vector, marked []bool) error {
+	err = scope.With(entries, []*vector.Vector{output}, nil, func(inputs []*vector.Vector, marked []bool) error {
 		require.True(t, marked[0])
 		require.Same(t, header, inputs[0])
 		return output.Union(inputs[0], []int64{0}, mp)
@@ -327,13 +327,13 @@ func TestCachedColumnScopeFixedValidationAndLifetime(t *testing.T) {
 	t.Cleanup(data.Release)
 	entries := []fileservice.IOEntry{{CachedData: data}}
 	scope := &CachedColumnScope{}
-	require.NoError(t, scope.With(entries, []*vector.Vector{output}, func(inputs []*vector.Vector, marked []bool) error {
+	require.NoError(t, scope.With(entries, []*vector.Vector{output}, nil, func(inputs []*vector.Vector, marked []bool) error {
 		require.False(t, marked[0], "ordinary reader policy is unchanged")
 		require.Same(t, output, inputs[0])
 		return nil
 	}))
 	failure := moerr.NewInvalidInputNoCtx("fixed scoped consumer failure")
-	err := scope.WithFixed(entries, []*vector.Vector{output}, func(inputs []*vector.Vector, marked []bool) error {
+	err := scope.WithFixed(entries, []*vector.Vector{output}, nil, func(inputs []*vector.Vector, marked []bool) error {
 		require.True(t, marked[0])
 		require.True(t, inputs[0].IsReadOnly())
 		require.True(t, inputs[0].IsNull(1))
@@ -349,7 +349,7 @@ func TestCachedColumnScopeFixedValidationAndLifetime(t *testing.T) {
 	require.Equal(t, original, encoded)
 	invalid := fileservice.NewBytes(encoded[:IOEntryHeaderSize+1])
 	t.Cleanup(invalid.Release)
-	require.Error(t, scope.WithFixed([]fileservice.IOEntry{{CachedData: invalid}}, []*vector.Vector{output}, func([]*vector.Vector, []bool) error {
+	require.Error(t, scope.WithFixed([]fileservice.IOEntry{{CachedData: invalid}}, []*vector.Vector{output}, nil, func([]*vector.Vector, []bool) error {
 		t.Fatal("untrusted fixed data must be fully validated before callback")
 		return nil
 	}))

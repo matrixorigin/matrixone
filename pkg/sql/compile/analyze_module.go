@@ -344,6 +344,12 @@ func (c *backgroundQueryCollector) add(nodeIdx int, queries []*plan.Query) {
 			merged, _ := vectorindex.DecodeIvfSearchRoundDiagnostic(c.query.BackgroundQueries[index])
 			merged.OutputRows += round.OutputRows
 			merged.Exhausted = merged.Exhausted && round.Exhausted
+			if round.AutoCounted {
+				merged.AutoCounted = true
+				merged.AutoCount += round.AutoCount
+				merged.AutoExact += round.AutoExact
+				merged.AutoIndex += round.AutoIndex
+			}
 			c.query.BackgroundQueries[index] = vectorindex.EncodeIvfSearchRoundDiagnostic(merged)
 			continue
 		}

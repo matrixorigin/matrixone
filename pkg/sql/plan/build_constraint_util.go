@@ -1041,17 +1041,8 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 		return nil
 	}
 	if col.Default != nil && !col.Default.NullAbility {
-		return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
+		return moerr.NewBadNullError(ctx, col.Name)
 	}
-
-	// if col.NotNull {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
-
-	// if (col.Primary && !col.Typ.AutoIncr) ||
-	// 	(col.Default != nil && !col.Default.NullAbility) {
-	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
-	// }
 
 	return nil
 }

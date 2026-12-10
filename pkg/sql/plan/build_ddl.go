@@ -3061,13 +3061,14 @@ func buildCreateTable(
 		tableDef.IsTemporary = stmt.Temporary
 
 		parentID, partitionLike := ctx.GetContext().Value(partitionservice.LikeParentIDKey{}).(uint64)
+		restoreReplay := preserveCheckNamesForRestore(ctx, cloneStmt)
 		if partitionLike {
 			if tableDef.TblId != parentID || !features.IsPartitioned(tableDef.FeatureFlag) {
 				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "partition LIKE source %s.%s does not match parent %d", dbName, tblName, parentID)
 			}
 			// A physical child shares its parent's CHECK names and has no partitions of its own.
 			tableDef.Partition = nil
-		} else if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+		} else if !restoreReplay {
 			// Public LIKE regenerates CHECK names to avoid schema-wide name collisions.
 			renameCheckConstraintsForClone(tableDef)
 		}
@@ -3106,6 +3107,13 @@ func buildCreateTable(
 			originalCtx := ctx.GetContext()
 			replayCtx := WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
 			if replay := ddlReplayForTable(replayCtx, tableDef.Name); replay != nil {
+				// A physical CLONE reconstructs the resolved source's exact
+				// storage layout from catalog metadata. TABLE and DATABASE
+				// CLONE have no user-supplied column or key declarations, so
+				// the private CREATE can carry existing auto-increment tails.
+				if cloneStmt != nil || partitionLike || restoreReplay {
+					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
+				}
 				if cloneStmt != nil || partitionLike {
 					// A clone copies the source's data objects, and a
 					// partition stores its rows as its parent does, so each
@@ -3566,6 +3574,18 @@ func buildCreateTable(
 	}
 	if !stmt.IsAsSelect {
 		if err := validateUniquePersistedTableColumns(ctx.GetContext(), createTable.TableDef); err != nil {
+			return nil, err
+		}
+	}
+	// The archive loader independently verifies the reconstructed definition
+	// against the archive fingerprint before publishing the new relation.
+	if _, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); !archiveReplay {
+		var allowedAutoIncrementTails map[string]struct{}
+		if replay := ddlReplayForTable(ctx.GetContext(), tableName); replay != nil && replay.target.IsTemporary == stmt.Temporary {
+			allowedAutoIncrementTails = replay.allowedAutoIncrementTails
+		}
+		allowedAutoIncrementTails = allowLegacyCatalogAutoIncrement(ctx, createTable.Database, tableName, allowedAutoIncrementTails)
+		if err := validateAutoIncrementKeys(ctx.GetContext(), createTable.TableDef, allowedAutoIncrementTails); err != nil {
 			return nil, err
 		}
 	}
@@ -7157,6 +7177,11 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		}
 		createIndex.TableExist = true
 	}
+	finalTableDef := *tableDef
+	finalTableDef.Indexes = slices.Concat(tableDef.Indexes, indexInfo.TableDef.Indexes)
+	if err := validateAutoIncrementKeys(ctx.GetContext(), &finalTableDef, autoIncrementTailColumns(tableDef)); err != nil {
+		return nil, err
+	}
 	createIndex.Index = indexInfo
 	createIndex.Table = tableName
 	createIndex.TableDef = tableDef
@@ -7595,6 +7620,9 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: tree.Identifier(resolvedIndexName)},
 			}}, ctx)
 		}
+		if err := validateAutoIncrementKeys(ctx.GetContext(), survivingDef, autoIncrementTailColumns(tableDef)); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Plan{
@@ -7914,6 +7942,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	// list drives pre-DDL locking. currentTableDef is the planner-owned evolving
 	// schema used by every subsequent existence and semantic check.
 	currentTableDef := DeepCopyTableDef(tableDef, true)
+	allowedAutoIncrementTails := autoIncrementTailColumns(tableDef)
 	if err := applyAlterTableCharsetDefault(ctx, currentTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
@@ -8539,6 +8568,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					alterTable.TableDef.Name,
 				)
 			}
+			oldColName := col.Name
 			oldColNameOrigin := col.OriginName
 			newColNameOrigin := opt.NewColumnName.ColNameOrigin()
 
@@ -8554,6 +8584,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			)
 			if err != nil {
 				return nil, err
+			}
+			if _, allowed := allowedAutoIncrementTails[oldColName]; allowed {
+				delete(allowedAutoIncrementTails, oldColName)
+				allowedAutoIncrementTails[opt.NewColumnName.ColName()] = struct{}{}
 			}
 			// Only INPLACE sends AlterTableRenameCol.checks to TN. COPY persists
 			// the rewritten CHECK definitions through its temporary-table schema
@@ -8702,6 +8736,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	}
 
 	if err := validateVirtualTimestampExpansion(ctx.GetContext(), currentTableDef); err != nil {
+		return nil, err
+	}
+	if err := validateAutoIncrementKeys(ctx.GetContext(), currentTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
 	alterTable.DetectSqls = detectSqls

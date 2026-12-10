@@ -163,7 +163,7 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	for _, col := range tableDef.Cols {
-		if col.Typ.AutoIncr && !col.Hidden {
+		if col != nil && col.Typ.AutoIncr && !col.Hidden {
 			return true
 		}
 	}
@@ -663,6 +663,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 
 	if err := validateAlterColumnCount(ctx, tableDef, copyTableDef); err != nil {
+		return nil, err
+	}
+	var allowedAutoIncrementTails map[string]struct{}
+	if originalTails := autoIncrementTailColumns(tableDef); len(originalTails) > 0 {
+		allowedAutoIncrementTails = make(map[string]struct{}, len(originalTails))
+		for name, source := range alterTableCtx.alterColMap {
+			if _, allowed := originalTails[source.sexprStr]; source.sexprType == exprColumnName && allowed {
+				allowedAutoIncrementTails[name] = struct{}{}
+			}
+		}
+	}
+	allowedAutoIncrementTails = allowLegacyCatalogAutoIncrement(cctx, schemaName, tableName, allowedAutoIncrementTails)
+	if err := validateAutoIncrementKeys(ctx, copyTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
 

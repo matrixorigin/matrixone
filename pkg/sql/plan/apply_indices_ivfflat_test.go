@@ -16,14 +16,12 @@ package plan
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -494,297 +492,6 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 	assert.NotNil(t, result.vecLitArg)
 }
 
-// TestCalculateAdaptiveNprobe tests the calculateAdaptiveNprobe function
-func TestCalculateAdaptiveNprobe(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-
-	tests := []struct {
-		name        string
-		baseNprobe  int64
-		selectivity float64
-		totalLists  int64
-		expected    int64
-	}{
-		{
-			name:        "nil stats",
-			baseNprobe:  10,
-			selectivity: -1, // Use -1 to indicate nil stats in test helper
-			totalLists:  100,
-			expected:    10,
-		},
-		{
-			name:        "selectivity 1.0",
-			baseNprobe:  10,
-			selectivity: 1.0,
-			totalLists:  100,
-			expected:    10,
-		},
-		{
-			name:        "selectivity 0.25 (compensation 2x)",
-			baseNprobe:  10,
-			selectivity: 0.25,
-			totalLists:  100,
-			expected:    20,
-		},
-		{
-			name:        "selectivity 0.01 (compensation 10x)",
-			baseNprobe:  10,
-			selectivity: 0.01,
-			totalLists:  100,
-			expected:    100,
-		},
-		{
-			name:        "selectivity 0.0001 (compensation 100x, capped by totalLists)",
-			baseNprobe:  10,
-			selectivity: 0.0001,
-			totalLists:  100,
-			expected:    100,
-		},
-		{
-			name:        "adaptive nprobe less than base (should not happen with sqrt(1/s) where s < 1)",
-			baseNprobe:  10,
-			selectivity: 0.99,
-			totalLists:  100,
-			expected:    11, // ceil(10 * sqrt(1/0.99)) = ceil(10 * 1.005) = 11
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var stats *plan.Stats
-			if tt.selectivity >= 0 {
-				stats = &plan.Stats{Selectivity: tt.selectivity}
-			}
-			result := builder.calculateAdaptiveNprobe(tt.baseNprobe, stats, tt.totalLists)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalCandidates verifies that both
-// AUTO index branches inherit the probe budget and POST retains INCLUDE coverage.
-func TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalCandidates(t *testing.T) {
-	for _, nprobe := range []uint64{0, 4} {
-		t.Run(fmt.Sprintf("nprobe=%d", nprobe), func(t *testing.T) {
-			baseProbe := int64(10)
-			if nprobe != 0 {
-				baseProbe = int64(nprobe)
-			}
-			baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
-			mockCtx := &customMockCompilerContext{
-				MockCompilerContext: baseMockCtx,
-				resolveVarFunc: func(varName string, isSystem, isGlobal bool) (interface{}, error) {
-					if varName == "ivf_threads_search" {
-						return int64(4), nil
-					}
-					if varName == "probe_limit" {
-						return int64(10), nil
-					}
-					return baseMockCtx.ResolveVariable(varName, isSystem, isGlobal)
-				},
-			}
-
-			builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
-
-			scanNode := &plan.Node{
-				TableDef: &plan.TableDef{
-					Name: "test_table",
-					Name2ColIndex: map[string]int32{
-						"vec_col": 0,
-						"id":      1,
-					},
-					Cols: []*plan.ColDef{
-						{
-							Name: "vec_col",
-							Typ: plan.Type{
-								Id: int32(types.T_array_float32),
-							},
-						},
-						{
-							Name: "id",
-							Typ: plan.Type{
-								Id:    int32(types.T_int64),
-								Width: 64,
-							},
-						},
-					},
-					Pkey: &plan.PrimaryKeyDef{
-						PkeyColName: "id",
-					},
-				},
-				Stats: &plan.Stats{
-					Selectivity: 0.25, // Compensation factor = sqrt(1/0.25) = 2
-				},
-			}
-			scanNode.TableDef.Name2ColIndex["a"] = 2
-			scanNode.TableDef.Cols = append(scanNode.TableDef.Cols, &plan.ColDef{
-				Name: "a", Typ: plan.Type{Id: int32(types.T_varchar)},
-			})
-
-			vecCtx := &vectorSortContext{
-				distFnExpr: &plan.Function{
-					Func: &ObjectRef{
-						ObjName: "l2_distance",
-					},
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_array_float32)},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									ColPos: 0,
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: int32(types.T_array_float32)},
-							Expr: &plan.Expr_Lit{
-								Lit: &plan.Literal{},
-							},
-						},
-					},
-				},
-				scanNode:   scanNode,
-				rankOption: &plan.RankOption{Mode: "auto", Nprobe: nprobe}, // Enable auto mode
-			}
-			vecCtx.distFnExpr.Args[1].Expr = &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 1, 1}))},
-			}}
-
-			// 1. Adaptive nprobe enabled (auto mode, selectivity 0.25, totalLists 100)
-			idxAlgoParams := `{"op_type": "` + metric.DistFuncOpTypes["l2_distance"] + `", "lists": 100, "included_columns":"a"}`
-			multiTableIndex := makeConsistentIvfMultiTableIndexForTest(
-				"idx_ivf_auto_adaptive",
-				idxAlgoParams,
-				[]string{"vec_col"},
-			)
-			for _, def := range multiTableIndex.IndexDefs {
-				def.IncludedColumns = []string{"a"}
-				scanNode.TableDef.Indexes = append(scanNode.TableDef.Indexes, def)
-			}
-
-			// Case 1: Adaptive mode enabled, compensation applied
-			result, err := builder.prepareIvfIndexContext(vecCtx, multiTableIndex)
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			// AUTO applies 2x compensation to the selected session or query base.
-			assert.Equal(t, baseProbe*2, result.nProbe)
-
-			// Verify the resolved AUTO context reaches the final POST candidate. Merely
-			// testing prepare is insufficient: rebuilding POST as an explicit mode used
-			// to reset InitialProbeCount to the session probe_limit (10).
-			bindCtx := NewBindContext(builder, nil)
-			scanTag := builder.genNewBindTag()
-			scanNode.NodeType = plan.Node_TABLE_SCAN
-			scanNode.ObjRef = &plan.ObjectRef{SchemaName: "db", ObjName: "test_table"}
-			scanNode.BindingTags = []int32{scanTag}
-			scanNode.NodeId = builder.appendNode(scanNode, bindCtx)
-			vecCtx.distFnExpr.Args[0].GetCol().RelPos = scanTag
-			sortID := builder.appendNode(&plan.Node{
-				NodeType:   plan.Node_SORT,
-				Children:   []int32{scanNode.NodeId},
-				OrderBy:    []*plan.OrderBySpec{{Expr: &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: &plan.Expr_F{F: vecCtx.distFnExpr}}}},
-				Limit:      makePlan2Uint64ConstExprWithType(10),
-				RankOption: &plan.RankOption{Mode: "auto", Nprobe: nprobe},
-			}, bindCtx)
-			projectID := builder.appendNode(&plan.Node{
-				NodeType: plan.Node_PROJECT,
-				Children: []int32{sortID},
-				ProjectList: []*plan.Expr{{
-					Typ:  plan.Type{Id: int32(types.T_varchar)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 2, Name: "a"}},
-				}},
-			}, bindCtx)
-			vecCtx.projNode = builder.qry.Nodes[projectID]
-			vecCtx.sortNode = builder.qry.Nodes[sortID]
-			vecCtx.providerNodeID = -1
-			vecCtx.membershipNodeID = -1
-			vecCtx.orderExpr = builder.qry.Nodes[sortID].OrderBy[0].Expr
-			vecCtx.limit = builder.qry.Nodes[sortID].Limit
-			vecCtx.resultLimit = vecCtx.limit
-			inc, incErr := getVectorIndexIncludedColumns(multiTableIndex)
-			require.NoError(t, incErr)
-			require.Equal(t, []string{"a"}, inc)
-			boundaryProj, boundaryChild := ivfIndexOnlyBoundary(vecCtx.projNode, vecCtx.childNode)
-			require.NotNil(t, boundaryProj)
-			required := collectRequiredColumns(boundaryProj, boundaryChild, scanNode, vecCtx.orderExpr, result.partPos, result.origFuncName, result.vecLitArg)
-			projected := collectProjectedColumns(boundaryProj, boundaryChild, scanNode, result.partPos, result.origFuncName, result.vecLitArg)
-			require.True(t, canDoIndexOnlyScan(required, scanNode.TableDef, inc), "required=%v", required)
-			require.Contains(t, projected, "a")
-			root, err := builder.buildAdaptiveIvfTop(projectID, vecCtx, multiTableIndex, nil, nil, result)
-			require.NoError(t, err)
-			adaptive := builder.qry.Nodes[root]
-			require.Equal(t, plan.Node_ADAPTIVE_TOP, adaptive.NodeType)
-			require.Len(t, adaptive.Children, 3)
-			var postScan *plan.Node
-			postHasBaseScan := false
-			var findPostScan func(int32)
-			findPostScan = func(id int32) {
-				n := builder.qry.Nodes[id]
-				if n.NodeType == plan.Node_INDEX_SEARCH_SCAN && postScan == nil {
-					postScan = n
-				}
-				if n.NodeType == plan.Node_TABLE_SCAN {
-					postHasBaseScan = true
-				}
-				for _, child := range n.Children {
-					findPostScan(child)
-				}
-			}
-			findPostScan(adaptive.Children[0])
-			require.NotNil(t, postScan)
-			require.NotNil(t, postScan.IndexSearchScan)
-			require.Equal(t, uint32(baseProbe*2), testIvfScanOptions(t, postScan.IndexSearchScan).InitialProbeCount)
-			require.Equal(t, []string{"a"}, postScan.IndexSearchScan.IncludedColumns)
-			require.False(t, postHasBaseScan, "AUTO POST must remain index-only when INCLUDE covers the projection")
-
-			preScan := findIvfTableFunctionNode(builder, adaptive.Children[1])
-			require.NotNil(t, preScan)
-			require.Equal(t, uint32(baseProbe*2), testIvfScanOptions(t, preScan.IndexSearchScan).InitialProbeCount)
-			multiRound, err := ivfflatplan.MultiRound(preScan.IndexSearchScan)
-			require.NoError(t, err)
-			require.False(t, multiRound)
-
-			// The persisted representation is quoted, while older metadata can contain
-			// a JSON number. Both forms must produce the same adaptive nprobe.
-			quotedLists := makeConsistentIvfMultiTableIndexForTest(
-				"idx_ivf_auto_adaptive_quoted",
-				`{"op_type":"`+metric.DistFuncOpTypes["l2_distance"]+`","lists":"100"}`,
-				[]string{"vec_col"},
-			)
-			vecCtx.rankOption = &plan.RankOption{Mode: "auto", Nprobe: nprobe}
-			vecCtx.scanNode.Stats = &plan.Stats{Selectivity: 0.25}
-			quotedResult, err := builder.prepareIvfIndexContext(vecCtx, quotedLists)
-			require.NoError(t, err)
-			require.NotNil(t, quotedResult)
-			assert.Equal(t, result.nProbe, quotedResult.nProbe)
-
-			// Case 2: Adaptive mode disabled because totalLists is missing
-			idxAlgoParamsNoLists := `{"op_type": "` + metric.DistFuncOpTypes["l2_distance"] + `"}`
-			multiTableIndexNoLists := makeConsistentIvfMultiTableIndexForTest(
-				"idx_ivf_auto_no_lists",
-				idxAlgoParamsNoLists,
-				[]string{"vec_col"},
-			)
-			result, err = builder.prepareIvfIndexContext(vecCtx, multiTableIndexNoLists)
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			// Missing list metadata retains the selected base without amplification.
-			assert.Equal(t, baseProbe, result.nProbe)
-
-			// Case 3: Adaptive mode disabled because mode is "force"
-			vecCtxForce := &vectorSortContext{
-				distFnExpr: vecCtx.distFnExpr,
-				scanNode:   scanNode,
-				rankOption: &plan.RankOption{Mode: "force"},
-			}
-			result, err = builder.prepareIvfIndexContext(vecCtxForce, multiTableIndex)
-			assert.NoError(t, err)
-			// Force mode should return nil (meaning use original search)
-			assert.Nil(t, result)
-		})
-	}
-}
-
 func TestPrepareIvfIndexContext_ImplicitDescendingOrderDisablesIvfRewrite(t *testing.T) {
 	baseMockCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	mockCtx := &customMockCompilerContext{
@@ -1078,7 +785,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 			userMode:                   "auto",
 			enablePrefilterByDefault:   false,
 			enableAutoModeByDefault:    false,
-			expectedMode:               "post",
+			expectedMode:               "pre",
 			expectedIsAutoMode:         true,
 			expectedShouldDisableIndex: false,
 		},
@@ -1088,7 +795,7 @@ func TestResolveVectorSearchMode(t *testing.T) {
 			userMode:                   "",
 			enablePrefilterByDefault:   false,
 			enableAutoModeByDefault:    true,
-			expectedMode:               "post",
+			expectedMode:               "pre",
 			expectedIsAutoMode:         true,
 			expectedShouldDisableIndex: false,
 		},
@@ -1141,11 +848,13 @@ func TestResolveVectorSearchMode(t *testing.T) {
 				vecCtx.rankOption = &plan.RankOption{Mode: tt.userMode}
 			}
 
-			mode, isAutoMode, shouldDisableIndex := builder.resolveVectorSearchMode(
+			mode, isAutoMode, shouldDisableIndex, err := builder.resolveVectorSearchMode(
 				vecCtx,
 				tt.enablePrefilterByDefault,
 				tt.enableAutoModeByDefault,
+				nil,
 			)
+			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectedMode, mode, "mode mismatch")
 			assert.Equal(t, tt.expectedIsAutoMode, isAutoMode, "isAutoMode mismatch")
@@ -1156,42 +865,53 @@ func TestResolveVectorSearchMode(t *testing.T) {
 
 func TestResolveVectorSearchMode_AutoModeTriggersForce(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-
-	// Small table that should trigger force mode in auto
-	vecCtx := &vectorSortContext{
-		scanNode: &plan.Node{
-			Stats: &plan.Stats{
-				TableCnt:    5,
-				Selectivity: 1.0,
-			},
-		},
-		limit: &plan.Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &plan.Literal{
-					Value: &plan.Literal_U64Val{U64Val: 10},
+	for _, filter := range []bool{false, true} {
+		// A table smaller than LIMIT × 2: without a filter auto runs post, with one the exact search.
+		scan := &plan.Node{Stats: &plan.Stats{TableCnt: 5, Selectivity: 1.0}}
+		if filter {
+			scan.BindingTags = []int32{1}
+			scan.FilterList = []*plan.Expr{{
+				Typ: plan.Type{Id: int32(types.T_bool)},
+				Expr: &plan.Expr_F{F: &plan.Function{
+					Func: &plan.ObjectRef{ObjName: "="},
+					Args: []*plan.Expr{
+						{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 3}}},
+						MakePlan2Int32ConstExprWithType(1),
+					},
+				}},
+			}}
+		}
+		vecCtx := &vectorSortContext{
+			scanNode: scan,
+			limit: &plan.Expr{
+				Expr: &plan.Expr_Lit{
+					Lit: &plan.Literal{
+						Value: &plan.Literal_U64Val{U64Val: 10},
+					},
 				},
 			},
-		},
-		rankOption: &plan.RankOption{Mode: "auto"},
+			rankOption: &plan.RankOption{Mode: "auto"},
+		}
+
+		mode, isAutoMode, shouldDisableIndex, err := builder.resolveVectorSearchMode(
+			vecCtx,
+			false, // enablePrefilterByDefault
+			false, // enableAutoModeByDefault
+			nil,
+		)
+		require.NoError(t, err)
+		assert.True(t, isAutoMode)
+		if filter {
+			assert.Equal(t, "force", mode)
+			assert.True(t, shouldDisableIndex)
+		} else {
+			// iterative: a pre search whose rounds widen while the page is short
+			assert.Equal(t, "pre", mode)
+			assert.False(t, shouldDisableIndex)
+		}
 	}
-
-	mode, isAutoMode, shouldDisableIndex := builder.resolveVectorSearchMode(
-		vecCtx,
-		false, // enablePrefilterByDefault
-		false, // enableAutoModeByDefault
-	)
-
-	// Should trigger force mode due to small dataset
-	assert.Equal(t, "force", mode)
-	assert.True(t, isAutoMode)
-	assert.True(t, shouldDisableIndex)
 }
 
-// ============================================================================
-// Tests for buildPkExprFromNode
-// ============================================================================
-
-// TestBuildPkExprFromNode_NilBuilder tests when builder is nil
 func TestBuildPkExprFromNode_NilBuilder(t *testing.T) {
 	var builder *QueryBuilder
 	result := builder.buildPkExprFromNode(0, plan.Type{}, "id")
