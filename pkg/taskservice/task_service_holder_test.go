@@ -292,8 +292,15 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 			"s2": replacement,
 		}},
 	).(*refreshableTaskStorage)
+	// Stop the worker so refresh events remain queued until the test releases
+	// them explicitly. This distinguishes conflict events from real store errors.
+	s.stopper.Stop()
 	defer func() {
-		require.NoError(t, s.Close())
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.mu.store != nil {
+			require.NoError(t, s.mu.store.Close())
+		}
 	}()
 
 	address.Store("s2")
@@ -305,19 +312,24 @@ func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
 		require.ErrorIs(t, err, conflict)
 	}
 	require.Equal(t, 2, store.calls)
-	require.Never(t, func() bool {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.mu.lastAddress != "s1" || s.mu.store != store || store.closes.Load() != 0
-	}, 100*time.Millisecond, 5*time.Millisecond)
+	require.Len(t, s.refreshC, 0, "ordinary conflicts must not enqueue a refresh")
+	require.Equal(t, int32(0), store.closes.Load())
+	s.mu.RLock()
+	require.Equal(t, "s1", s.mu.lastAddress)
+	require.Equal(t, store, s.mu.store)
+	s.mu.RUnlock()
 
 	_, err := s.UpdateCDCTask(ctx, task.TaskStatus_RestartRequested, callback)
 	require.ErrorIs(t, err, storeErr)
-	require.Eventually(t, func() bool {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return s.mu.lastAddress == "s2" && s.mu.store == replacement && store.closes.Load() == 1
-	}, time.Second, 5*time.Millisecond)
+	require.Len(t, s.refreshC, 1, "the permanent error must enqueue exactly one refresh")
+	lastAddress := <-s.refreshC
+	require.Equal(t, "s1", lastAddress)
+	s.refresh(ctx, lastAddress)
+	require.Equal(t, int32(1), store.closes.Load())
+	s.mu.RLock()
+	require.Equal(t, "s2", s.mu.lastAddress)
+	require.Equal(t, replacement, s.mu.store)
+	s.mu.RUnlock()
 }
 
 func TestRefreshTaskStorageCanClose(t *testing.T) {
