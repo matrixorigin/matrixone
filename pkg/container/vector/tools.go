@@ -305,6 +305,40 @@ func varlenaAtUnchecked(w *Vector, r int64) *types.Varlena {
 	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(w.data)), uintptr(r)*types.VarlenaSize))
 }
 
+// elemPtr is the address of a flat vector's first value. RowSources keeps
+// one per source, so a gather finds a value without reading the vector.
+type elemPtr unsafe.Pointer
+
+func firstElem(w *Vector) elemPtr {
+	return elemPtr(unsafe.Pointer(unsafe.SliceData(w.data)))
+}
+
+// varlenaAtElem returns the varlena header of row r of the source at p.
+func varlenaAtElem(p elemPtr, r int64) *types.Varlena {
+	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(p), uintptr(r)*types.VarlenaSize))
+}
+
+// gatherFromElems sets value i of target, a T each, to value rows[i] of the
+// source at data[sources[i]]. The caller checked every row against its
+// source's length.
+func gatherFromElems[T any](target []byte, data []elemPtr, sources, rows []int64) {
+	var zero T
+	size := unsafe.Sizeof(zero)
+	dst := util.UnsafeSliceCastToLength[T](target, len(rows))
+	for i, src := range sources {
+		dst[i] = *(*T)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*size))
+	}
+}
+
+// copyFromElems is gatherFromElems for a width no Go type stands for.
+func copyFromElems(target []byte, width int, data []elemPtr, sources, rows []int64) {
+	w := uintptr(width)
+	for i, src := range sources {
+		from := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(data[src]), uintptr(rows[i])*w)), width)
+		copy(target[i*width:(i+1)*width], from)
+	}
+}
+
 // The byte views below are the only place DICT code reinterprets memory; the
 // files that use them need not import unsafe.
 
