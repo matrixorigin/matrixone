@@ -425,6 +425,42 @@ func TestConcurrentLifetime(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
+func TestEvictionReachabilityConcurrentFill(t *testing.T) {
+	var misuse atomic.Int32
+	c := newCache(4)
+	insert := func(key int) {
+		v := newValue(key, &misuse)
+		inserted, rejected := c.Set(key, v, 1)
+		v.Release()
+		require.True(t, inserted)
+		require.False(t, rejected)
+	}
+
+	insert(1)
+	require.True(t, c.Reserve(1, 4))
+
+	// Queue another fill after the guard reads Used. The two residents
+	// cannot offset the reservation at that earlier Used sample.
+	c.evictor.Lock()
+	used, reachable := c.evictionReachable(0, func() int64 {
+		used := c.Used()
+		insert(2)
+		return used
+	})
+	c.evictor.Unlock()
+	require.Equal(t, int64(2), used)
+	require.False(t, reachable)
+	require.Equal(t, int64(3), c.EvictToIfReachable(context.Background(), 0))
+	require.True(t, c.Contains(1))
+	require.True(t, c.Contains(2))
+
+	c.Unreserve(1)
+	require.Zero(t, c.EvictToIfReachable(context.Background(), 0))
+	require.False(t, c.Contains(1))
+	require.False(t, c.Contains(2))
+	require.Zero(t, misuse.Load())
+}
+
 // Under Admission pressure, a ghost hit whose size cannot fit even after evicting
 // all queued entries (because non-evictable reservations occupy Used) must reject
 // immediately without draining live resident entries.

@@ -33,8 +33,21 @@ type fifo[K comparable, V Value] struct {
 	first int
 	dead  int
 	bytes int64
-	total *atomic.Int64
+	total *fifoBytes
 	head  atomic.Uint64
+}
+
+// fifoBytes counts cumulative additions and removals separately so reachability
+// can bound the queued bytes at the instant it samples Used. Their difference
+// is the queue size, including when the cumulative counters wrap.
+type fifoBytes struct {
+	added   atomic.Int64
+	removed atomic.Int64
+}
+
+func (b *fifoBytes) Load() int64 {
+	removed := b.removed.Load()
+	return b.added.Load() - removed
 }
 
 type slot[K comparable, V Value] struct {
@@ -42,7 +55,7 @@ type slot[K comparable, V Value] struct {
 	order uint64
 }
 
-func (q *fifo[K, V]) init(id queueID, total *atomic.Int64) {
+func (q *fifo[K, V]) init(id queueID, total *fifoBytes) {
 	q.id, q.total = id, total
 	q.head.Store(noOrder)
 }
@@ -89,7 +102,11 @@ func (q *fifo[K, V]) forget(e *entry[K, V]) {
 // resize changes the queue's bytes by delta.
 func (q *fifo[K, V]) resize(delta int64) {
 	q.bytes += delta
-	q.total.Add(delta)
+	if delta >= 0 {
+		q.total.added.Add(delta)
+	} else {
+		q.total.removed.Add(-delta)
+	}
 }
 
 // skipDead drops the slots at the front that are not live, and publishes the new head.

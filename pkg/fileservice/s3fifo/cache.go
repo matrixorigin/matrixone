@@ -105,8 +105,8 @@ type Cache[K comparable, V Value] struct {
 	index      [IndexShards]indexShard[K, V]
 	policy     [PolicyShards]policyShard[K, V]
 	used       atomic.Int64
-	smallBytes atomic.Int64
-	mainBytes  atomic.Int64
+	smallBytes fifoBytes
+	mainBytes  fifoBytes
 	ghostBytes atomic.Int64
 	seq        atomic.Uint64
 	order      atomic.Uint64
@@ -345,7 +345,7 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 			// Active reservations (and not-yet-queued inserts) live in Used outside
 			// small/main and cannot be evicted. If even evicting every queued entry
 			// cannot reach target, reject immediately instead of draining residents.
-			if target < 0 || c.used.Load()-(c.smallBytes.Load()+c.mainBytes.Load()) > target {
+			if _, reachable := c.evictionReachable(target, c.Used); !reachable {
 				c.evictor.Unlock()
 				return 0, insertRejected
 			}
@@ -369,7 +369,7 @@ func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64,
 	if _, cached := ix.index[e.key]; cached || !version.Current() {
 		return 0, insertSkipped
 	}
-	if !c.charge(e.value, e.size, 0, limit) {
+	if !c.charge(e.value, e.size, limit) {
 		return 0, insertRejected
 	}
 	e.seq = c.seq.Add(1)
@@ -398,13 +398,13 @@ func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size
 	}
 }
 
-// charge accounts for value taking size bytes in place of freed bytes: it claims the bytes
+// charge accounts for value taking size bytes: it claims the bytes
 // reserved for value and adds the rest to Used. It changes nothing and fails when Used, with
 // any increase, would be over limit: a value whose bytes are reserved adds nothing, but is not
 // cached by a cache already over its limit either.
-func (c *Cache[K, V]) charge(value V, size, freed, limit int64) bool {
+func (c *Cache[K, V]) charge(value V, size, limit int64) bool {
 	reserved := c.reserved(value)
-	need := size - freed - reserved
+	need := size - reserved
 	for {
 		used := c.used.Load()
 		if max(need, 0) > limit-used {
@@ -512,11 +512,13 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	if e == nil {
 		return r, nil, 0, false, false
 	}
-	c.charge(value, size, e.size, math.MaxInt64)
+	// Keep the old bytes in Used until the old value is no longer queued.
+	c.charge(value, size, math.MaxInt64)
 	if q := ps.queueOf(e); q != nil {
 		inMain = q == &ps.main
 		q.forget(e)
 	}
+	c.used.Add(-e.size)
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
 	return r, e, e.seq, inMain, true
@@ -568,15 +570,16 @@ func (c *Cache[K, V]) EvictTo(ctx context.Context, target int64) int64 {
 }
 
 // EvictToIfReachable behaves like EvictTo, except it stops before evicting any
-// batch when non-evictable bytes in Used (active reservations and not-yet-queued
-// inserts) already exceed target so eviction cannot reach target.
+// batch when it cannot show that evicting queued entries can reach target.
+// Used includes active reservations and not-yet-queued inserts, which cannot
+// be evicted.
 func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int64 {
 	var buf [evictBatch]removal[K, V]
 	target = max(target, 0)
 	for {
 		c.evictor.Lock()
-		used := c.used.Load()
-		if used <= target || used-(c.smallBytes.Load()+c.mainBytes.Load()) > target {
+		used, reachable := c.evictionReachable(target, c.Used)
+		if used <= target || !reachable {
 			c.evictor.Unlock()
 			return used
 		}
@@ -588,6 +591,19 @@ func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int6
 			return used
 		}
 	}
+}
+
+// evictionReachable samples Used between the cumulative queue additions and
+// removals. This bounds the evictable bytes from below at that Used sample:
+// a concurrent enqueue cannot inflate the bound, and a concurrent dequeue
+// can only lower it. The caller holds the evictor, so queue promotions and
+// evictions cannot interleave with the sample.
+func (c *Cache[K, V]) evictionReachable(target int64, sampleUsed func() int64) (used int64, reachable bool) {
+	added := c.smallBytes.added.Load() + c.mainBytes.added.Load()
+	used = sampleUsed()
+	removed := c.smallBytes.removed.Load() + c.mainBytes.removed.Load()
+	queued := max(added-removed, 0)
+	return used, target >= 0 && used-queued <= target
 }
 
 // evictTo is EvictTo evicting in batches of the capacity of buf.

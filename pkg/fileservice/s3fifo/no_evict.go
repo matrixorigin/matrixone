@@ -58,7 +58,7 @@ func (d *DataCache) SetWithoutEviction(ctx context.Context, key fscache.CacheKey
 		if admit != nil && !admit() {
 			return false, true
 		}
-		if !c.charge(value, size, 0, capacity) {
+		if !c.charge(value, size, capacity) {
 			return false, true
 		}
 		e.seq = c.seq.Add(1)
