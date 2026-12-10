@@ -38,6 +38,11 @@ func TestLogServiceFaultControlGate(t *testing.T) {
 	require.Error(t, toError(ctx, resp))
 
 	s.cfg.EnableFaultInjection = true
+	if !logFaultControlCompiled {
+		resp, _ = s.handle(ctx, req, nil)
+		require.ErrorContains(t, toError(ctx, resp), "unavailable in this build")
+		return
+	}
 	resp, _ = s.handle(ctx, pb.Request{Method: pb.FAULT_INJECT}, nil)
 	require.Error(t, toError(ctx, resp))
 	resp, _ = s.handle(ctx, req, nil)
@@ -48,6 +53,9 @@ func TestLogServiceFaultControlGate(t *testing.T) {
 func TestStandbyRetryHonorsCancellationDuringBackoff(t *testing.T) {
 	cfg := ClientConfig{} // validation fails before any network request
 	require.Error(t, cfg.ValidateStandbyClient())
+	cancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	require.Nil(t, NewStandbyClientWithRetry(cancelled, "", cfg))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan StandbyClient, 1)
 	go func() { done <- NewStandbyClientWithRetry(ctx, "", cfg) }()
@@ -62,11 +70,32 @@ func TestStandbyRetryHonorsCancellationDuringBackoff(t *testing.T) {
 	}
 }
 
+func TestInjectFaultHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := InjectFault(ctx, "", "127.0.0.1:1", fault.StatusFault, "")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestLogServiceOneShotFaultPhases(t *testing.T) {
 	ctx := context.Background()
 	fault.Disable()
 	require.True(t, fault.Enable())
 	t.Cleanup(func() { fault.Disable() })
+	s := &Service{cfg: Config{EnableFaultInjection: true}}
+	if !logFaultControlCompiled {
+		for _, point := range []string{
+			"logservice_append_before_commit",
+			"logservice_append_wal_before_commit",
+			"logservice_append_wal_reply_lost",
+		} {
+			require.NoError(t, fault.AddFaultPoint(ctx, point, "1:1::", "return", 0, "", false))
+		}
+		require.False(t, s.shouldFailAppendBeforeCommit(ctx, false))
+		require.False(t, s.shouldFailAppendBeforeCommit(ctx, true))
+		require.False(t, s.shouldDropLogServiceReply(ctx, pb.APPEND_WAL))
+		return
+	}
 
 	for _, tc := range []struct {
 		method pb.MethodType
@@ -76,7 +105,6 @@ func TestLogServiceOneShotFaultPhases(t *testing.T) {
 		{pb.APPEND_WAL, "logservice_append_wal_before_commit"},
 	} {
 		require.NoError(t, fault.AddFaultPoint(ctx, tc.point, "1:1::", "return", 0, "", false))
-		s := &Service{cfg: Config{EnableFaultInjection: true}}
 		resp, _ := s.handle(ctx, pb.Request{Method: tc.method}, nil)
 		require.ErrorIs(t, toError(ctx, resp), dragonboat.ErrTimeout)
 		var points []fault.Point
@@ -90,15 +118,15 @@ func TestLogServiceOneShotFaultPhases(t *testing.T) {
 
 	point := "logservice_append_wal_reply_lost"
 	require.NoError(t, fault.AddFaultPoint(ctx, point, "1:1::", "return", 0, "", false))
-	require.True(t, shouldDropLogServiceReply(ctx, pb.APPEND_WAL))
-	require.False(t, shouldDropLogServiceReply(ctx, pb.APPEND_WAL))
-	require.False(t, shouldDropLogServiceReply(ctx, pb.FAULT_INJECT))
+	require.True(t, s.shouldDropLogServiceReply(ctx, pb.APPEND_WAL))
+	require.False(t, s.shouldDropLogServiceReply(ctx, pb.APPEND_WAL))
+	require.False(t, s.shouldDropLogServiceReply(ctx, pb.FAULT_INJECT))
 
 	require.NoError(t, fault.AddFaultPoint(ctx, point, "1:1::", "wait", 0, "", false))
 	cancelCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	require.True(t, shouldDropLogServiceReply(cancelCtx, pb.APPEND_WAL))
+	require.True(t, s.shouldDropLogServiceReply(cancelCtx, pb.APPEND_WAL))
 	require.Less(t, time.Since(started), 500*time.Millisecond)
 	_, err := fault.RemoveFaultPoint(ctx, point)
 	require.NoError(t, err)
@@ -117,6 +145,10 @@ func TestLogServiceFaultRPC(t *testing.T) {
 	defer cancel()
 	address := cfg.ServiceAddresses[0]
 	status, err := InjectFault(ctx, service.ID(), address, fault.StatusFault, "")
+	if !logFaultControlCompiled {
+		require.ErrorContains(t, err, "unavailable in this build")
+		return
+	}
 	require.NoError(t, err)
 	require.Contains(t, status, "disabled")
 	_, err = InjectFault(ctx, service.ID(), address, fault.EnableFault, "")

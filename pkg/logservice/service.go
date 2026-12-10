@@ -41,7 +41,6 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/util"
-	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 )
@@ -317,8 +316,7 @@ func (s *Service) handleRPCRequest(
 	}
 	defer rr.Release()
 	resp, records := s.handle(ctx, rr.Request, rr.GetPayloadField())
-	if s.cfg.EnableFaultInjection && resp.ErrorCode == 0 && fault.Status() &&
-		shouldDropLogServiceReply(ctx, rr.Method) {
+	if resp.ErrorCode == 0 && s.shouldDropLogServiceReply(ctx, rr.Method) {
 		return nil
 	}
 	var recs []byte
@@ -420,46 +418,6 @@ func (s *Service) handle(ctx context.Context, req pb.Request,
 
 func getResponse(req pb.Request) pb.Response {
 	return pb.Response{Method: req.Method}
-}
-
-func (s *Service) handleFaultInject(ctx context.Context, req pb.Request) pb.Response {
-	resp := getResponse(req)
-	if !s.cfg.EnableFaultInjection {
-		resp.ErrorCode, resp.ErrorMessage = toErrorCode(
-			moerr.NewNotSupported(ctx, "logservice fault injection is disabled"))
-		return resp
-	}
-	if req.FaultInjectRequest == nil {
-		resp.ErrorCode, resp.ErrorMessage = toErrorCode(
-			moerr.NewNotSupported(ctx, "missing fault injection request"))
-		return resp
-	}
-	resp.FaultInjectResult = fault.HandleFaultInject(ctx,
-		req.FaultInjectRequest.Method, req.FaultInjectRequest.Parameters)
-	return resp
-}
-
-func shouldDropLogServiceReply(ctx context.Context, method pb.MethodType) bool {
-	var point string
-	switch method {
-	case pb.APPEND:
-		point = "logservice_append_reply_lost"
-	case pb.APPEND_WAL:
-		point = "logservice_append_wal_reply_lost"
-	case pb.READ:
-		point = "logservice_read_reply_lost"
-	case pb.GET_TRUNCATE:
-		point = "logservice_get_truncate_reply_lost"
-	case pb.LOG_HEARTBEAT:
-		point = "logservice_log_heartbeat_reply_lost"
-	default:
-		return false
-	}
-	_, _, hit := fault.TriggerFaultWithContext(ctx, point)
-	if hit {
-		logutil.Info("logservice reply loss injected", zap.String("fault_point", point))
-	}
-	return hit
 }
 
 func (s *Service) handleGetScheduleCommands(ctx context.Context, req pb.Request) pb.Response {
@@ -613,15 +571,9 @@ func (s *Service) handleAppend(ctx context.Context, req pb.Request, payload []by
 	r := req.LogRequest
 	resp := getResponse(req)
 	wal := len(walRequest) != 0 && walRequest[0]
-	if s.cfg.EnableFaultInjection && fault.Status() {
-		point := "logservice_append_before_commit"
-		if wal {
-			point = "logservice_append_wal_before_commit"
-		}
-		if _, _, hit := fault.TriggerFaultWithContext(ctx, point); hit {
-			resp.ErrorCode, resp.ErrorMessage = toErrorCode(dragonboat.ErrTimeout)
-			return resp
-		}
+	if s.shouldFailAppendBeforeCommit(ctx, wal) {
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(dragonboat.ErrTimeout)
+		return resp
 	}
 	lsn, err := s.store.append(ctx, r.ShardID, payload, wal)
 	if err != nil {

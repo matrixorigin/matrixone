@@ -16,6 +16,7 @@ package fj
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -264,6 +265,63 @@ func TestLogFaultInjectUnknownStore(t *testing.T) {
 	require.Contains(t, got[0].ErrorStr, "not found")
 }
 
+func TestLogFaultInjectUnavailableClusterDetails(t *testing.T) {
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	proc.Ctx = context.Background()
+	got := LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].ErrorStr, "HAKeeper client unavailable")
+
+	proc.Base.Hakeeper = &testHAKeeperClient{
+		value: logpb.ClusterDetails{}, err: errors.New("cluster details unavailable"),
+	}
+	got = LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].ErrorStr, "cluster details unavailable")
+
+	proc.Base.Hakeeper = &testHAKeeperClient{value: logpb.ClusterDetails{
+		LogStores: []logpb.LogStore{{UUID: "log-without-address"}},
+	}}
+	got = LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].ErrorStr, "no LogStores in cluster details")
+}
+
+func TestLogFaultInjectFanoutHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	proc := &process.Process{Base: &process.BaseProcess{
+		Hakeeper: &testHAKeeperClient{value: logpb.ClusterDetails{LogStores: []logpb.LogStore{
+			{UUID: "log-b", ServiceAddress: "127.0.0.1:1"},
+			{UUID: "log-a", ServiceAddress: "127.0.0.1:2"},
+		}}},
+	}}
+	proc.Ctx = ctx
+	got := LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 2)
+	require.Equal(t, "log-a", got[0].PodID)
+	require.Equal(t, "log-b", got[1].PodID)
+	for _, result := range got {
+		require.NotEmpty(t, result.ErrorStr)
+	}
+}
+
+func TestFaultInjectRejectsTargetWithoutSeparator(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	args := make([]*vector.Vector, 0, 3)
+	for _, value := range []string{"log", fault.StatusFault, ""} {
+		v, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(value), 1, mp)
+		require.NoError(t, err)
+		defer v.Free(mp)
+		args = append(args, v)
+	}
+	result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), mp)
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.ErrorContains(t, FaultInject(args, result, proc, 1), "fault injection target must be")
+}
+
 // The local CN keeps the fault point named in the arguments after the
 // argument vectors are freed, so FaultInject must not keep views of them.
 func Test_FaultInjectCopiesArguments(t *testing.T) {
@@ -302,6 +360,7 @@ func Test_FaultInjectCopiesArguments(t *testing.T) {
 	}
 
 	call("cn.", "enable_fault_injection", "")
+	call("log.", "status", "")
 	defer call("cn.", "disable_fault_injection", "")
 	call("cn.", "add_fault_point", "copied_name#:::#echo#7#copied_sarg#false")
 	iv, sv, ok := fault.TriggerFault("copied_name")

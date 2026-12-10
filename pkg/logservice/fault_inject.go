@@ -23,7 +23,7 @@ import (
 )
 
 // InjectFault sends one bounded control request to a LogStore. The server
-// accepts it only when its enable-fault-injection configuration is set.
+// accepts it only in a nightly fault-injection build with the runtime flag set.
 func InjectFault(ctx context.Context, sid, address, command, parameter string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
