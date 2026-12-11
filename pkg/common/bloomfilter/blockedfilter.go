@@ -147,6 +147,25 @@ func (f *BlockedFilter) Shrink(keys int64) {
 	f.blocks = dst
 }
 
+// FalsePositiveRate returns the fraction of absent keys the filter passes.
+// An absent key picks a block and one bit in each of its eight words, all
+// uniformly, so it passes a block with the product of the words' fill
+// fractions; the rate is the mean over blocks. It reads the whole filter.
+func (f *BlockedFilter) FalsePositiveRate() float64 {
+	if len(f.blocks) == 0 {
+		return 0
+	}
+	var sum float64
+	for i := range f.blocks {
+		p := 1.0
+		for _, word := range f.blocks[i] {
+			p *= float64(bits.OnesCount32(word)) / 32
+		}
+		sum += p
+	}
+	return sum / float64(len(f.blocks))
+}
+
 // AddVector adds the non-NULL values of an integer vector. It returns false,
 // adding nothing, for any other vector.
 func (f *BlockedFilter) AddVector(v *vector.Vector) bool {

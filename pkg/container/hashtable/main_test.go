@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build arm64 || amd64
-
 package hashtable
 
-// prefetchAddrs asks the CPU to start loading the cache line at each of the
-// first n addresses. It only hints: it reads and changes nothing, and an
-// address that is not mapped is ignored.
-//
-//go:noescape
-func prefetchAddrs(addrs *uintptr, n int)
+import (
+	"os"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+)
+
+// Every test here checks that the tables prefetch only their own cells.
+func TestMain(m *testing.M) {
+	mpool.CheckPrefetch(true)
+	os.Exit(m.Run())
+}

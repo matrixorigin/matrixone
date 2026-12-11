@@ -64,17 +64,31 @@ func (s *AllocationAccountSelection) validate() error {
 	return nil
 }
 
+// makeHashTableCellSlice allocates a zeroed block of cells. With huge, a
+// block that fills whole huge pages is mapped on them instead: cells are
+// probed at random, and for a large table TLB misses and page faults cost as
+// much as the probe. freeHashTableCellSlice applies the same rule to the
+// block's capacity, given the same huge, so every block is released the way
+// it was obtained.
 func makeHashTableCellSlice[T any](
 	length int,
 	mp *mpool.MPool,
 	selection *AllocationAccountSelection,
 	site mpool.AllocationSite,
+	huge bool,
 ) ([]T, error) {
+	mapped := huge && mpool.FillsHugePages[T](length)
 	if selection == nil {
+		if mapped {
+			return mpool.MmapSlice[T](length, mp)
+		}
 		return mpool.MakeSlice[T](length, mp, true)
 	}
 	if err := selection.validate(); err != nil {
 		return nil, err
+	}
+	if mapped {
+		return mpool.MmapSliceAccounted[T](length, mp, selection.account, selection.owner, site)
 	}
 	return mpool.MakeSliceAccounted[T](
 		length,
@@ -94,11 +108,15 @@ func makeHashTableDescriptorSlice[T any](
 	if selection == nil {
 		return make([]T, length), nil
 	}
-	return makeHashTableCellSlice[T](length, mp, selection, site)
+	return makeHashTableCellSlice[T](length, mp, selection, site, false)
 }
 
-func freeHashTableCellSlice[T any](mp *mpool.MPool, values []T) {
-	if cap(values) > 0 {
+func freeHashTableCellSlice[T any](mp *mpool.MPool, values []T, huge bool) {
+	switch {
+	case cap(values) == 0:
+	case huge && mpool.FillsHugePages[T](cap(values)):
+		mpool.MunmapSlice(mp, values)
+	default:
 		mpool.FreeSlice(mp, values)
 	}
 }
@@ -109,6 +127,6 @@ func freeHashTableDescriptorSlice[T any](
 	selection *AllocationAccountSelection,
 ) {
 	if selection != nil {
-		freeHashTableCellSlice(mp, values)
+		freeHashTableCellSlice(mp, values, false)
 	}
 }

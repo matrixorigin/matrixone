@@ -714,6 +714,7 @@ func (mp *MPool) deallocateAllPtrs() {
 	}
 	mp.ptrs = nil
 	mp.accountedPtrs = nil
+	mp.unmapAll()
 }
 
 func (mp *MPool) EnableDetailRecording() {

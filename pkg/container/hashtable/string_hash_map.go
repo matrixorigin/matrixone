@@ -44,6 +44,10 @@ type StringHashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+
+	// hugePages maps cell blocks that fill whole huge pages on them; see
+	// UseHugePages.
+	hugePages bool
 }
 
 var (
@@ -76,7 +80,7 @@ func (ht *StringHashMap) Free() {
 
 func (ht *StringHashMap) freeCells(cells [][]StringHashMapCell) {
 	for i, block := range cells {
-		freeHashTableCellSlice(ht.mp, block)
+		freeHashTableCellSlice(ht.mp, block, ht.hugePages)
 		cells[i] = nil
 	}
 	freeHashTableDescriptorSlice(ht.mp, cells, ht.account)
@@ -98,6 +102,7 @@ func (ht *StringHashMap) allocateCells(blockCount int, blockCellCnt uint64) ([][
 			ht.mp,
 			ht.account,
 			ht.cellSite(),
+			ht.hugePages,
 		)
 		if err != nil {
 			ht.freeCells(cells)
@@ -128,10 +133,11 @@ func (ht *StringHashMap) appendCells(
 			ht.mp,
 			ht.account,
 			ht.cellSite(),
+			ht.hugePages,
 		)
 		if allocErr != nil {
 			for j := len(ht.cells); j < i; j++ {
-				freeHashTableCellSlice(ht.mp, cells[j])
+				freeHashTableCellSlice(ht.mp, cells[j], ht.hugePages)
 				cells[j] = nil
 			}
 			freeHashTableDescriptorSlice(ht.mp, cells, ht.account)
@@ -140,6 +146,20 @@ func (ht *StringHashMap) appendCells(
 		cells[i] = block
 	}
 	return cells, nil
+}
+
+// SetHugePages chooses whether cell blocks that fill whole huge pages are
+// mapped on huge pages (mpool.Mmap) instead of allocated. Init turns it off.
+// It must be chosen before any block that large exists, since every block is
+// freed by the rule that obtained it.
+func (ht *StringHashMap) SetHugePages(on bool) error {
+	for _, block := range ht.cells {
+		if mpool.FillsHugePages[StringHashMapCell](cap(block)) {
+			return moerr.NewInternalErrorNoCtx("huge pages must be chosen before the hash table grows")
+		}
+	}
+	ht.hugePages = on
+	return nil
 }
 
 func (ht *StringHashMap) Init(mp *mpool.MPool) (err error) {
@@ -157,6 +177,7 @@ func (ht *StringHashMap) InitWithAllocation(
 	}
 	ht.mp = mp
 	ht.account = account
+	ht.hugePages = false
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.elemCnt = 0
 	ht.cellCnt = kInitialCellCnt
