@@ -158,12 +158,18 @@ func TestConstructInExprAtPosBoundsAndRelease(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(bigVec, make([]byte, 2048), false, mp))
 	_, err := readutil.ConstructInExprAtPos(context.Background(), "u", 0, bigVec, mp, 512)
 	require.ErrorIs(t, err, readutil.ErrInExprSingleKeyTooLarge)
+	require.NotErrorIs(t, err, readutil.ErrInExprPayloadTooLarge)
 
 	// 2. Valid small vector with raw MPool (non-view) builds IN expr at exact colPos cleanly.
 	okVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer okVec.Free(mp)
 	require.NoError(t, vector.AppendFixed(okVec, int64(30), false, mp))
 	require.NoError(t, vector.AppendFixed(okVec, int64(10), false, mp))
+	const singleInt64WireLowerBound = 64 + 8
+	_, err = readutil.ConstructInExprAtPos(context.Background(), "pk", 2, okVec, mp, singleInt64WireLowerBound)
+	require.ErrorIs(t, err, readutil.ErrInExprPayloadTooLarge)
+	require.NotErrorIs(t, err, readutil.ErrInExprSingleKeyTooLarge)
+
 	handle, err := readutil.ConstructInExprAtPos(context.Background(), "pk", 2, okVec, mp, 4096)
 	require.NoError(t, err)
 	require.NotNil(t, handle.Expr)

@@ -16,10 +16,10 @@ package readutil
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -163,10 +163,10 @@ func ConstructInExpr(
 var (
 	// ErrInExprSingleKeyTooLarge reports that a single key exceeds the caller's
 	// bounded IN-expression payload limit, before any vector clone or marshal.
-	ErrInExprSingleKeyTooLarge = errors.New("in expression single key exceeds maxBytes")
+	ErrInExprSingleKeyTooLarge = moerr.NewInvalidInputNoCtx("in expression single key exceeds maxBytes")
 	// ErrInExprPayloadTooLarge reports that the combined IN-expression payload
 	// exceeds the caller's maxBytes cap.
-	ErrInExprPayloadTooLarge = errors.New("in expression payload exceeds maxBytes")
+	ErrInExprPayloadTooLarge = moerr.NewInvalidInputNoCtx("in expression payload exceeds maxBytes")
 )
 
 // InExprHandle owns a bounded IN-expression filter and releases its pinned
