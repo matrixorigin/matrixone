@@ -46,7 +46,7 @@ func TestCNDeletionSessionEvidence(t *testing.T) {
 		{"duplicate final", []pb.CNStoreHeartbeat{start, finish, finish}, 1, pb.CNSQLSessionDrained},
 		{"ordinary heartbeat revokes final", []pb.CNStoreHeartbeat{start, finish, start}, 1, pb.CNSQLSessionTracked},
 		{"late final leaves replacement tracked", []pb.CNStoreHeartbeat{start, finish, next, finish}, 2, pb.CNSQLSessionTracked},
-		{"final cannot cover replaced undrained generation", []pb.CNStoreHeartbeat{start, next, finishNext}, 2, pb.CNSQLSessionUnresolved},
+		{"final attests only to replacement", []pb.CNStoreHeartbeat{start, next, finishNext}, 2, pb.CNSQLSessionDrained},
 		{"both generations drained", []pb.CNStoreHeartbeat{start, finish, next, finishNext}, 2, pb.CNSQLSessionDrained},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -102,6 +102,40 @@ func TestCNDeletionSessionEvidence(t *testing.T) {
 		require.Equal(t, &pb.CNDeletionSessionEvidence{Generation: 2, State: pb.CNSQLSessionDrained},
 			deleted[0].CNDeletionSessionEvidence)
 	})
+}
+
+func TestCNReplacementRetainsUndrainedSessionOwner(t *testing.T) {
+	rsm := NewStateMachine(0, 1).(*stateMachine)
+	predecessor := pb.CNStoreHeartbeat{
+		UUID: "cn", ViewMetadataAdmissionSupported: true, ViewMetadataAdmissionGeneration: 1,
+	}
+	replacement := predecessor
+	replacement.ViewMetadataAdmissionGeneration = 2
+	applyCNDeletionHeartbeat(t, rsm, predecessor)
+	applyCNDeletionHeartbeat(t, rsm, replacement)
+	require.Empty(t, projectedCNDeletions(t, rsm))
+	require.Equal(t, []pb.CNDeletionSessionOwner{{UUID: predecessor.UUID, Generation: 1}},
+		rsm.state.CNDeletionSessionOwners)
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+
+	// Neither a final heartbeat from the displaced generation nor a drain
+	// of the replacement can establish retirement of the predecessor.
+	lateFinal := predecessor
+	lateFinal.SQLSessionsDrained = true
+	applyCNDeletionHeartbeat(t, rsm, lateFinal)
+	replacement.SQLSessionsDrained = true
+	applyCNDeletionHeartbeat(t, rsm, replacement)
+	deleteCNForSessionEvidence(t, rsm, replacement.UUID)
+	rsm = recoverCNDeletionSnapshot(t, rsm)
+	require.False(t, rsm.state.CNDeletionSessionsUnknown)
+	require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+
+	applyCNDeletionHeartbeat(t, rsm, predecessor)
+	require.False(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
+	applyCNDeletionHeartbeat(t, rsm, lateFinal)
+	deleteCNForSessionEvidence(t, rsm, predecessor.UUID)
+	require.Empty(t, rsm.state.CNDeletionSessionOwners)
+	require.False(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
 }
 
 func TestCNDeletionSessionEvidenceSnapshot(t *testing.T) {
@@ -191,12 +225,12 @@ func TestCNDeletionSessionEvidenceFailsClosedWithoutIdentity(t *testing.T) {
 		rsm := NewStateMachine(0, 1).(*stateMachine)
 		tracked := pb.CNStoreInfo{ViewMetadataAdmissionGeneration: 1, SQLSessionState: pb.CNSQLSessionTracked}
 		for i := 0; i < maxCNDeletionSessionOwners; i++ {
-			rsm.recordCNDeletionSessions(strconv.Itoa(i), tracked)
+			rsm.recordDepartedCNSessions(strconv.Itoa(i), tracked)
 		}
-		rsm.recordCNDeletionSessions("0", tracked)
+		rsm.recordDepartedCNSessions("0", tracked)
 		require.False(t, rsm.state.CNDeletionSessionsUnknown)
 		require.Len(t, rsm.state.CNDeletionSessionOwners, maxCNDeletionSessionOwners)
-		rsm.recordCNDeletionSessions("overflow", tracked)
+		rsm.recordDepartedCNSessions("overflow", tracked)
 		require.Empty(t, rsm.state.CNDeletionSessionOwners)
 		rsm = recoverCNDeletionSnapshot(t, rsm)
 		require.True(t, rsm.handleClusterDetailsQuery(Config{}).CNDeletionSessionsUnresolved)
