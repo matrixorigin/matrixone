@@ -2079,6 +2079,7 @@ func TestAccountedSupportedAggregateFamiliesResidentAndSpillMatch(t *testing.T) 
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			resident, residentRecords, residentReloads := run(t, tc, 1<<30)
 			spilled, spillRecords, spillReloads := run(t, tc, 16)
 			require.Len(t, resident, 64)
@@ -3388,6 +3389,7 @@ func TestStreamingGroupMixedDistinctSpill(t *testing.T) {
 		cancelReset bool
 	}{{"eof", 2, false}, {"resume", 3, false}, {"cancel-reset", 2, true}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			proc := testutil.NewProcess(t)
 			defer proc.Free()
 			baseContext := proc.Ctx
