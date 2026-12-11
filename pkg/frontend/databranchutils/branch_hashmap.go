@@ -191,10 +191,6 @@ const (
 type branchHashmap struct {
 	allocator      malloc.Allocator
 	metadataBudget BranchHashmapMetadataBudget
-	// strictCapacity rejects an entry that cannot fit after spilling instead of
-	// placing that entry on the unaccounted Go heap. It is used by recovery
-	// stores whose capacity contract must fail closed.
-	strictCapacity bool
 	rawEncodedKeys bool
 
 	valueTypes []types.Type
@@ -237,12 +233,6 @@ func WithBranchHashmapMetadataBudget(budget BranchHashmapMetadataBudget) BranchH
 func WithBranchHashmapAllocator(allocator malloc.Allocator) BranchHashmapOption {
 	return func(bh *branchHashmap) {
 		bh.allocator = allocator
-	}
-}
-
-func withBranchHashmapStrictCapacity() BranchHashmapOption {
-	return func(bh *branchHashmap) {
-		bh.strictCapacity = true
 	}
 }
 
@@ -655,9 +645,6 @@ func (bh *branchHashmap) flushPreparedEntries(ctx context.Context, shardEntries 
 				return bh.spillPreparedEntries(ctx, chunk)
 			}
 			if len(chunk) <= 1 {
-				if bh.strictCapacity {
-					return err
-				}
 				// Fallback to Go heap for single entry when allocator is exhausted.
 				buf = make([]byte, totalBytes)
 			} else {
