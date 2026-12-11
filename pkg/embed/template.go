@@ -71,7 +71,7 @@ bucket = "{{.DataDir}}/s3"
 [fileservice.cache]
 memory-capacity = "32MB"
 disk-capacity = "1GB"
-disk-path = "{{.DataDir}}/file-service-cache"
+disk-path = "{{.DataDir}}/file-service-cache-tn"
 
 [[fileservice]]
 name = "ETL"
@@ -129,7 +129,7 @@ bucket = "{{.DataDir}}/s3"
 [fileservice.cache]
 memory-capacity = "32MB"
 disk-capacity = "32MB"
-disk-path = "{{.DataDir}}/file-service-cache"
+disk-path = "{{.DataDir}}/file-service-cache-cn-{{.I}}"
 
 [[fileservice]]
 name = "ETL"
