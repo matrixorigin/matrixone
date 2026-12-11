@@ -309,7 +309,7 @@ func TestSetNamesRejectsClientIneligibleCharsets(t *testing.T) {
 	}
 }
 
-func TestMigrationDoesNotReplayUserVariableSet(t *testing.T) {
+func TestMigrationReplaysSafeSystemVariableSet(t *testing.T) {
 	stubSeededRoleRuleCache(t)
 	source, wire := newScalarSQLTestSession(t, 51)
 	locks := mock_lock.NewMockLockService(gomock.NewController(t))
@@ -320,8 +320,10 @@ func TestMigrationDoesNotReplayUserVariableSet(t *testing.T) {
 	source.proc.Base.LockService = locks
 	t.Cleanup(func() { function.DiscardMigratedUserLevelLocks(source.proc) })
 
-	const journal = "set @x = get_lock('migration-set-test', 0), session block_encryption_mode = 'aes-128-cbc'"
+	const journal = "set @x = get_lock('migration-set-test', 0), session block_encryption_mode = cast('aes-128-cbc' as char)"
+	const computed = "SET SESSION time_zone = CONCAT('+00', ':00')"
 	scalarSQL(t, source, wire, journal)
+	scalarSQL(t, source, wire, computed)
 	requireScalarText(t, scalarSQL(t, source, wire, "select release_lock('migration-set-test')"), "1")
 	require.Empty(t, function.UserLevelLocksForMigration(source.proc))
 	want, err := source.GetUserDefinedVar("x")
@@ -339,19 +341,31 @@ func TestMigrationDoesNotReplayUserVariableSet(t *testing.T) {
 	dst.proc.Base.LockService = locks
 	require.NoError(t, Migrate(t.Context(), dst, &query.MigrateConnToRequest{
 		ConnID: 52, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars,
-		SetVarStmts: []string{journal},
+		SetVarStmts: []string{computed, journal},
 	}))
 	got, err := dst.GetUserDefinedVar("x")
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Empty(t, function.UserLevelLocksForMigration(dst.proc))
+	zone, err := dst.GetSessionSysVar("time_zone")
+	require.NoError(t, err)
+	require.Equal(t, "+00:00", zone)
 	mode, err := dst.GetSessionSysVar("block_encryption_mode")
 	require.NoError(t, err)
 	require.Equal(t, "aes-128-cbc", mode)
 
-	// The final snapshot cannot supply the historical @x used by this SET.
-	require.ErrorIs(t, Migrate(t.Context(), dst, &query.MigrateConnToRequest{
-		ConnID: 52, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars,
-		SetVarStmts: []string{"set session block_encryption_mode = coalesce(@x, 'aes-128-ecb')"},
-	}), moerr.GetOkExpectedNotSafeToStartTransfer())
+	for _, value := range []string{
+		"coalesce(@x, '+00:00')",
+		"concat((select '+00'), ':00')",
+		"concat(get_lock('migration-set-test', 0), ':00')",
+		"cast(nextval('migration_set_test') as char)",
+		"setval('migration_set_test', 1)",
+		"sleep(0)",
+		"rand()",
+	} {
+		require.ErrorIs(t, Migrate(t.Context(), dst, &query.MigrateConnToRequest{
+			ConnID: 52, RoleState: exported.RoleState, UserDefinedVars: exported.UserDefinedVars,
+			SetVarStmts: []string{"set session time_zone = " + value},
+		}), moerr.GetOkExpectedNotSafeToStartTransfer(), value)
+	}
 }

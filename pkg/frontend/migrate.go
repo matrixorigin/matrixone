@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // migrateController is created in Routine and used to serialize lifecycle
@@ -244,9 +245,8 @@ func restoreMigrationUserVars(ses *Session, data []byte) error {
 	return nil
 }
 
-// A journaled system assignment can depend on values that are unavailable at
-// its original point in the journal. Only replay literals, local system
-// variable reads and arithmetic over those inputs.
+// Replay expressions computed from literals and session system variables.
+// Builtins must be known to compute their results from their arguments.
 func migrationReplayableSetValue(expr tree.Expr) bool {
 	switch e := expr.(type) {
 	case *tree.NumVal, *tree.StrVal, *tree.DefaultVal, *tree.UnresolvedName:
@@ -259,6 +259,27 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 		return migrationReplayableSetValue(e.Expr)
 	case *tree.BinaryExpr:
 		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
+	case *tree.CastExpr:
+		return migrationReplayableSetValue(e.Expr)
+	case *tree.FuncExpr:
+		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||
+			e.AggType != 0 || e.WindowSpec != nil || len(e.OrderBy) != 0 {
+			return false
+		}
+		name := ref.ColName()
+		if !function.IsRowLocalDataBuiltin(name) && !slices.Contains([]string{
+			"concat", "concat_ws", "coalesce", "if", "ifnull", "replace",
+			"substr", "substring", "trim", "ltrim", "rtrim",
+		}, name) {
+			return false
+		}
+		for _, arg := range e.Exprs {
+			if !migrationReplayableSetValue(arg) {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
