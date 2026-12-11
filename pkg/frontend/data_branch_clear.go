@@ -229,7 +229,7 @@ func dataBranchClearKeyFilter(
 	vec := vector.NewVec(typ, mp)
 	defer vec.Free(mp)
 	err := keys.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		return cursor.ForEach(func(_ []byte, row []byte) error {
+		return cursor.ForEach(ctx, func(_ []byte, row []byte) error {
 			tuple, _, err := keys.DecodeRow(row)
 			if err != nil {
 				return err
@@ -413,7 +413,7 @@ func reconcileDataBranchBaselineRows(
 		}
 	}
 	seen := make([]bool, baseline.RowCount())
-	_, err := data.PopByVectorsStream(keys, false, func(idx int, _ []byte, row []byte) error {
+	_, err := data.PopByVectorsStream(ctx, keys, false, func(idx int, _ []byte, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -554,7 +554,7 @@ func matchDataBranchFakeClearDeletes(
 		keys[i] = wrapped.batch.Vecs[col]
 	}
 	seen := make([]bool, wrapped.batch.RowCount())
-	_, err := rows.PopByVectorsStream(keys, false, func(idx int, _ []byte, row []byte) error {
+	_, err := rows.PopByVectorsStream(ctx, keys, false, func(idx int, _ []byte, row []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -619,7 +619,7 @@ func emitDataBranchClearChanges(
 		return err
 	}
 	err := rows.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
-		return cursor.ForEach(func(_, row []byte) error {
+		return cursor.ForEach(ctx, func(_, row []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}

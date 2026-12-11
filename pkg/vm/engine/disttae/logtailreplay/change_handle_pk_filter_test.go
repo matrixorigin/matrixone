@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -706,6 +707,47 @@ func TestHistoricalChangesObjectPKPruning(t *testing.T) {
 			require.Equal(t, tc.wantRead, objectMayMatchPK(obj, tc.filter, tc.tombstone))
 		})
 	}
+}
+
+func TestCatalogCreationPrunesByDatabaseAndPhysicalID(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeUint32(42)
+	packer.EncodeStringType([]byte("sales"))
+	prefix := append([]byte(nil), packer.Bytes()...)
+	packer.EncodeStringType([]byte("old_table_name"))
+	matching := index.BuildZM(types.T_varchar, packer.Bytes())
+	packer.Reset()
+	packer.EncodeUint32(42)
+	packer.EncodeStringType([]byte("other_db"))
+	packer.EncodeStringType([]byte("old_table_name"))
+	unrelated := index.BuildZM(types.T_varchar, packer.Bytes())
+
+	const tableID = uint64(1234)
+	filter := &engine.PKFilter{
+		ObjectZMIsPK:    true,
+		CatalogCreation: &engine.CatalogCreationLookup{TableID: tableID, DatabasePrefix: prefix},
+	}
+	var object objectio.ObjectEntry
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&object.ObjectStats, matching))
+	require.True(t, objectMayMatchPK(object, filter, false))
+	require.False(t, objectMayMatchPK(object, filter, true))
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&object.ObjectStats, unrelated))
+	require.False(t, objectMayMatchPK(object, filter, false))
+	unrelated.SetMaxTruncated()
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&object.ObjectStats, unrelated))
+	require.True(t, objectMayMatchPK(object, filter, false))
+
+	block := objectio.BuildBlockMeta(1)
+	block.BlockHeader().SetMetaColumnCount(1)
+	idColumn := block.MustGetColumn(catalog.MO_TABLES_REL_ID_IDX)
+	require.True(t, replayBlockMayMatch(block, filter, 0))
+	candidateID := tableID + 1
+	idColumn.SetZoneMap(index.BuildZM(types.T_uint64, types.EncodeUint64(&candidateID)))
+	require.False(t, replayBlockMayMatch(block, filter, 0))
+	candidateID = tableID
+	idColumn.SetZoneMap(index.BuildZM(types.T_uint64, types.EncodeUint64(&candidateID)))
+	require.True(t, replayBlockMayMatch(block, filter, 0))
 }
 
 // Exercise the range-recovery constructor and actual object reads together:

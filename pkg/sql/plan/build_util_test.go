@@ -1779,6 +1779,44 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 	require.Equal(t, "cast", ignore.GetF().GetFunc().GetObjName())
 }
 
+func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	compiler := NewMockCompilerContext(true, proc)
+	ctx := compiler.GetContext()
+	target := plan.Type{Id: int32(types.T_int64)}
+	for _, source := range []types.T{types.T_datetime, types.T_time} {
+		t.Run(source.String(), func(t *testing.T) {
+			base := &ColDef{Name: "x", Typ: plan.Type{Id: int32(source), Scale: 3}}
+			name := tree.NewUnresolvedColName("x")
+			def := &tree.ColumnTableDef{
+				Name:       tree.NewUnresolvedColName("g"),
+				Attributes: []tree.ColumnAttribute{&tree.AttributeGeneratedAlways{Expr: name}},
+			}
+			generated, err := buildGeneratedExpr(ctx, def, target, []*ColDef{base}, proc)
+			require.NoError(t, err)
+			root := generated.Expr.GetF()
+			require.Equal(t, "cast_strict", root.GetFunc().GetObjName())
+			legacy, err := makePlan2CastExpr(ctx, DeepCopyExpr(root.Args[0]), target)
+			require.NoError(t, err)
+			col := &ColDef{Name: "g", Typ: target, GeneratedCol: generated}
+			table := &plan.TableDef{Cols: []*ColDef{base, col}}
+
+			sensitive, err := AnalyzeTableDumpBindings(compiler, table, table)
+			require.NoError(t, err)
+			require.True(t, sensitive, "new archives must carry the rounding wrapper")
+
+			recovered, _, err := RecoverTableDumpV1Bindings(compiler, table)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			require.True(t, sameTableDumpBoundExpression(legacy, recovered.Cols[1].GeneratedCol.Expr))
+			sensitive, err = AnalyzeTableDumpBindings(compiler, table, recovered)
+			require.NoError(t, err)
+			require.False(t, sensitive, "a supplied legacy tree can be proved against the same SQL")
+			require.Equal(t, "cast_strict", col.GeneratedCol.Expr.GetF().GetFunc().GetObjName())
+		})
+	}
+}
+
 func TestAssignmentCastProtocolGate(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	rt := moruntime.ServiceRuntime(proc.GetService())

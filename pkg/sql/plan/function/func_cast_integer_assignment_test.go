@@ -25,6 +25,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTemporalToBigIntAssignmentRoundsBeforePacking(t *testing.T) {
+	target := types.T_int64.ToType()
+	nulls := []bool{false, false, true}
+	for _, source := range []struct {
+		input              FunctionTestInput
+		rounded, truncated []int64
+	}{
+		{
+			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(3), []types.Datetime{
+				types.DatetimeFromClock(2024, 2, 29, 23, 59, 59, 400000),
+				types.DatetimeFromClock(2024, 2, 29, 23, 59, 59, 500000),
+				0,
+			}, nulls),
+			[]int64{20240229235959, 20240301000000, 0},
+			[]int64{20240229235959, 20240229235959, 0},
+		},
+		{
+			NewFunctionTestInput(types.T_time.ToTypeWithScale(3), []types.Time{
+				types.TimeFromClock(false, 12, 34, 59, 400000),
+				types.TimeFromClock(true, 12, 34, 59, 500000),
+				0,
+			}, nulls),
+			[]int64{123459, -123500, 0},
+			[]int64{123459, -123459, 0},
+		},
+	} {
+		for _, tc := range []struct {
+			name string
+			mode castMode
+			want []int64
+		}{
+			{"strict", castModeStrictStringWidth, source.rounded},
+			{"assignment", castModeAssignment, source.rounded},
+			{"ignore", castModeAssignmentIgnore, source.rounded},
+			{"ordinary", castModeNormal, source.truncated},
+		} {
+			t.Run(source.input.typ.Oid.String()+"/"+tc.name, func(t *testing.T) {
+				proc := newMemoryFunctionTestProcess(t)
+				t.Cleanup(func() {
+					proc.Free()
+					require.Zero(t, proc.Mp().CurrNB())
+				})
+				test := NewFunctionTestCase(proc, []FunctionTestInput{
+					source.input,
+					NewFunctionTestInput(target, []int64{}, nil),
+				}, NewFunctionTestResult(target, false, tc.want, nulls),
+					func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+						return newCast(parameters, result, proc, length, tc.mode, false)
+					})
+				ok, info := test.RunAndFree()
+				require.True(t, ok, info)
+			})
+		}
+	}
+}
+
 func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, sqlMode string
