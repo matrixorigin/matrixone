@@ -35,15 +35,18 @@
 #define MAX_THREADS 8
 #define THREAD_KEYS (1u << 16)  // keys per sorting thread at least
 
-enum { EMPTY = 0, SEG = 1, BITMAP = 2 };
+// RANGE: after finalize, a sparse page whose keys fit a bitmap over the words covering
+// them, within the sparse ratio's bits per key.
+enum { EMPTY = 0, SEG = 1, BITMAP = 2, RANGE = 3 };
+_Static_assert(WORDS <= 256, "a RANGE page's first word must fit in a byte");
 #define UNSORTED 0x80
 
 typedef struct {
   uint64_t idx;
-  uint32_t off;  // segment offset, or bitmap number
-  uint16_t n;    // offsets in the segment
-  uint8_t cls;   // segment size class: 2^cls offsets
-  uint8_t kind;  // EMPTY, SEG or BITMAP; UNSORTED for a segment not sorted
+  uint32_t off;  // segment offset, bitmap number, or RANGE position in the range words
+  uint16_t n;    // offsets in the segment, or keys of a RANGE page
+  uint8_t cls;   // segment size class: 2^cls offsets; first word of a RANGE page
+  uint8_t kind;  // EMPTY, SEG, BITMAP or RANGE; UNSORTED for a segment not sorted
 } mo_pb_page_t;
 
 typedef struct {
@@ -57,6 +60,12 @@ typedef struct {
   uint64_t *keys;       // flat buffer: keys of pages without an entry
   uint8_t *cnt;         // keycap hashed counters of the flat keys' pages
   size_t nkeys, keycap;
+  uint64_t *rw;         // RANGE pages: a word count, then the words
+  size_t rwcap;
+  bool packed;          // sparse pages packed by mo_pb_pack: segments exact, RANGE pages
+  uint64_t *bmflat;     // a loaded set's bitmap pages, contiguous
+  uint64_t loaded;      // bytes of a loaded set's block, 0 for a built set
+  uint32_t ratio;       // sparse ratio
   uint32_t dense;       // keys from which a page is a bitmap
   uint32_t promote;     // keys from which a page gets an entry
   bool readable;        // finalized: segments sorted, flat keys sorted with their index
@@ -105,13 +114,16 @@ static inline size_t mo_pb_cslot(uint64_t idx, size_t n) {
 }
 
 static inline uint64_t *mo_pb_bm(const mo_pbitmap_t *b, uint32_t i) {
+  if (b->bmflat) return b->bmflat + (size_t)i * WORDS;
   return b->chunks[i / CHUNK] + (size_t)(i % CHUNK) * WORDS;
 }
 
 static uint64_t mo_pb_bytes(const mo_pbitmap_t *b) {
+  if (b->loaded) return b->loaded;
   return (uint64_t)b->cap * sizeof(mo_pb_page_t) + (uint64_t)b->segcap * 2 +
          (uint64_t)b->nchunks * (CHUNK * PAGE_BYTES + sizeof(uint64_t *)) +
          (uint64_t)b->keycap * sizeof(uint64_t) + (b->cnt ? b->keycap : 0) +
+         (uint64_t)b->rwcap * sizeof(uint64_t) +
          (b->bstart ? (uint64_t)(b->nb + 1) * sizeof(size_t) : 0) + b->scratch;
 }
 
@@ -321,10 +333,130 @@ static void mo_pb_sort_segs(mo_pbitmap_t *b) {
     if (b->slots[i].kind == (SEG | UNSORTED)) mo_pb_sort_seg(b, &b->slots[i]);
 }
 
+// ---- packing of a finalized bitmap
+
+// mo_pb_range_words returns the words covering the sorted segment p.
+static inline uint32_t mo_pb_range_words(const mo_pbitmap_t *b, const mo_pb_page_t *p) {
+  const uint16_t *s = b->seg + p->off;
+  return (uint32_t)(s[p->n - 1] >> 6) - (uint32_t)(s[0] >> 6) + 1;
+}
+
+// mo_pb_range_offsets writes the offsets of RANGE page p into out in ascending order.
+static void mo_pb_range_offsets(const mo_pbitmap_t *b, const mo_pb_page_t *p, uint16_t *out) {
+  const uint64_t *w = b->rw + p->off + 1;
+  const uint32_t nw = (uint32_t)b->rw[p->off];
+  uint32_t m = 0;
+  for (uint32_t j = 0; j < nw; j++)
+    for (uint64_t x = w[j]; x; x &= x - 1) out[m++] = (uint16_t)((p->cls + j) * 64 + (uint32_t)__builtin_ctzll(x));
+}
+
+// mo_pb_pack packs the sorted segments of a finalized bitmap: a page whose covering words
+// hold at most ratio bits per key becomes a RANGE page, the others keep exactly their
+// offsets. It keeps the bitmap as it is when the packed form does not fit the budget.
+static void mo_pb_pack(mo_pbitmap_t *b) {
+  size_t nseg = 0, nrw = 0;
+  for (size_t i = 0; i < b->cap; i++) {
+    const mo_pb_page_t *p = &b->slots[i];
+    if (p->kind != SEG || !p->n) continue;
+    const uint32_t nw = mo_pb_range_words(b, p);
+    if ((uint64_t)nw * 64 <= (uint64_t)b->ratio * p->n) {
+      nrw += 1 + nw;
+    } else {
+      nseg += p->n;
+    }
+  }
+  if (!mo_pb_fits(b, (uint64_t)nseg * 2 + (uint64_t)nrw * 8)) return;
+  uint16_t *seg = nseg ? malloc(nseg * 2) : NULL;
+  uint64_t *rw = nrw ? calloc(nrw, sizeof(uint64_t)) : NULL;
+  if ((nseg && !seg) || (nrw && !rw)) {
+    free(seg);
+    free(rw);
+    return;
+  }
+  size_t at = 0, rat = 0;
+  for (size_t i = 0; i < b->cap; i++) {
+    mo_pb_page_t *p = &b->slots[i];
+    if (p->kind != SEG || !p->n) continue;
+    const uint16_t *s = b->seg + p->off;
+    const uint32_t nw = mo_pb_range_words(b, p);
+    if ((uint64_t)nw * 64 <= (uint64_t)b->ratio * p->n) {
+      const uint32_t first = s[0] >> 6;
+      rw[rat] = nw;
+      uint64_t *w = rw + rat + 1;
+      // each run of consecutive offsets sets its bits word by word
+      for (uint32_t j = 0; j < p->n;) {
+        uint32_t e = j;
+        while (e + 1 < p->n && s[e + 1] == s[e] + 1) e++;
+        uint32_t a = s[j] - first * 64;
+        const uint32_t z = s[e] - first * 64;
+        while (a <= z) {
+          const uint32_t top = (a | 63) < z ? (a | 63) : z, len = top - a + 1;
+          w[a >> 6] |= (len == 64 ? ~0ULL : ((1ULL << len) - 1)) << (a & 63);
+          a = top + 1;
+        }
+        j = e + 1;
+      }
+      p->kind = RANGE;
+      p->cls = (uint8_t)first;
+      p->off = (uint32_t)rat;
+      rat += 1 + nw;
+    } else {
+      memcpy(seg + at, s, p->n * sizeof(uint16_t));
+      p->off = (uint32_t)at;
+      at += p->n;
+    }
+  }
+  free(b->seg);
+  free(b->rw);
+  b->seg = seg;
+  b->segcap = b->segused = nseg;
+  for (int c = 0; c < NCLS; c++) b->freel[c] = NONE;
+  b->rw = rw;
+  b->rwcap = nrw;
+  b->packed = true;
+}
+
+// mo_pb_unpack turns a packed bitmap back into segments of size classes before it changes.
+static int mo_pb_unpack(mo_pbitmap_t *b) {
+  if (!b->packed) return MO_PBITMAP_OK;
+  size_t total = 0;
+  for (size_t i = 0; i < b->cap; i++) {
+    const mo_pb_page_t *p = &b->slots[i];
+    if (p->kind == SEG || p->kind == RANGE) total += (size_t)1 << mo_pb_cls_for(p->n);
+  }
+  if (total > UINT32_MAX) return MO_PBITMAP_OOM;
+  if (!mo_pb_fits(b, (uint64_t)total * 2)) return MO_PBITMAP_BUDGET;
+  uint16_t *seg = total ? malloc(total * 2) : NULL;
+  if (total && !seg) return MO_PBITMAP_OOM;
+  size_t at = 0;
+  for (size_t i = 0; i < b->cap; i++) {
+    mo_pb_page_t *p = &b->slots[i];
+    if (p->kind != SEG && p->kind != RANGE) continue;
+    const int cls = mo_pb_cls_for(p->n);
+    if (p->kind == RANGE) {
+      mo_pb_range_offsets(b, p, seg + at);
+    } else {
+      memcpy(seg + at, b->seg + p->off, p->n * sizeof(uint16_t));
+    }
+    p->kind = SEG;
+    p->cls = (uint8_t)cls;
+    p->off = (uint32_t)at;
+    at += (size_t)1 << cls;
+  }
+  free(b->seg);
+  free(b->rw);
+  b->seg = seg;
+  b->segcap = b->segused = total;
+  b->rw = NULL;
+  b->rwcap = 0;
+  b->packed = false;
+  return MO_PBITMAP_OK;
+}
+
 // ---- add
 
-// MO_PB_RUN_NOT_TAKEN tells the add loop to add a run key by key.
-#define MO_PB_RUN_NOT_TAKEN (-1)
+// PB_RUN_NOT_TAKEN tells the add loop to add a run key by key.
+#define PB_RUN_NOT_TAKEN (-1)
 
 // mo_pb_add_run adds a run of n offsets o of page idx, which is not a bitmap and gets
 // fewer than its sparse ratio of them, in one step: into its segment, grown once to the class it
@@ -335,13 +467,13 @@ static int mo_pb_add_run(mo_pbitmap_t *b, uint64_t idx, const uint16_t *o, size_
   int status;
   mo_pb_page_t *p = mo_pb_find(b, idx);
   if (!p) {
-    if (n < b->promote) return MO_PB_RUN_NOT_TAKEN;
+    if (n < b->promote) return PB_RUN_NOT_TAKEN;
     const int cls = mo_pb_cls_for((uint32_t)n);
     if ((status = mo_pb_ensure_slots(b, 1)) || (status = mo_pb_ensure_seg(b, cls))) return status;
     p = mo_pb_new_seg(b, idx, cls);
   } else {
     const size_t total = (size_t)p->n + n;
-    if (total >= b->dense) return MO_PB_RUN_NOT_TAKEN;
+    if (total >= b->dense) return PB_RUN_NOT_TAKEN;
     const int cls = mo_pb_cls_for((uint32_t)total);
     if (cls != p->cls) {
       if ((status = mo_pb_ensure_seg(b, cls))) return status;
@@ -374,13 +506,13 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
   return MO_PBITMAP_OK;
 }
 
-// MO_PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T. Without NULLs,
+// PB_DEFINE_ADD defines NAME, which adds the non-NULL keys of type T. Without NULLs,
 // a run of keys of one page is added in one pass: straight into a bitmap when the page
 // is one or the run fills it to the sparse ratio, else as offsets into a segment
 // (mo_pb_add_run); other keys one by one:
 // a key of a page with an entry goes into it, another into the flat buffer until its
 // page's counter reaches the entry threshold, when the page gets an entry.
-#define MO_PB_DEFINE_ADD(T, NAME)                                                       \
+#define PB_DEFINE_ADD(T, NAME)                                                       \
   static int NAME(mo_pbitmap_t *b, const unsigned char *data, size_t nitem,             \
                   const void *nulls, size_t start) {                                    \
     uint64_t lo = b->lo, hi = b->hi, added = 0, cur = UINT64_MAX;                       \
@@ -497,7 +629,7 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
             i = j - 1;                                                                  \
             continue;                                                                   \
           }                                                                             \
-          if (status != MO_PB_RUN_NOT_TAKEN) break;                                     \
+          if (status != PB_RUN_NOT_TAKEN) break;                                     \
           status = MO_PBITMAP_OK;                                                       \
           cur = UINT64_MAX;                                                             \
         }                                                                               \
@@ -533,10 +665,10 @@ static int mo_pb_bitmap_for(mo_pbitmap_t *b, uint64_t idx, mo_pb_page_t **p) {
     return status;                                                                      \
   }
 
-MO_PB_DEFINE_ADD(uint8_t, mo_pb_add_u8)
-MO_PB_DEFINE_ADD(uint16_t, mo_pb_add_u16)
-MO_PB_DEFINE_ADD(uint32_t, mo_pb_add_u32)
-MO_PB_DEFINE_ADD(uint64_t, mo_pb_add_u64)
+PB_DEFINE_ADD(uint8_t, mo_pb_add_u8)
+PB_DEFINE_ADD(uint16_t, mo_pb_add_u16)
+PB_DEFINE_ADD(uint32_t, mo_pb_add_u32)
+PB_DEFINE_ADD(uint64_t, mo_pb_add_u64)
 
 int mo_pbitmap_create(void **out, uint32_t sparse_ratio, uint32_t entry_keys) {
   if (!sparse_ratio) sparse_ratio = MO_PBITMAP_SPARSE_RATIO;
@@ -545,6 +677,7 @@ int mo_pbitmap_create(void **out, uint32_t sparse_ratio, uint32_t entry_keys) {
   if (!out || entry_keys < 2 || entry_keys > UINT8_MAX || dense_keys < entry_keys) return MO_PBITMAP_INVALID_INPUT;
   mo_pbitmap_t *b = calloc(1, sizeof(mo_pbitmap_t));
   if (!b) return MO_PBITMAP_OOM;
+  b->ratio = sparse_ratio;
   b->dense = dense_keys;
   b->promote = entry_keys;
   for (int c = 0; c < NCLS; c++) b->freel[c] = NONE;
@@ -557,10 +690,15 @@ int mo_pbitmap_create(void **out, uint32_t sparse_ratio, uint32_t entry_keys) {
 void mo_pbitmap_free(void *pb) {
   mo_pbitmap_t *b = pb;
   if (!b) return;
+  if (b->loaded) {
+    free(b);
+    return;
+  }
   for (size_t i = 0; i < b->nchunks; i++) free(b->chunks[i]);
   free(b->chunks);
   free(b->slots);
   free(b->seg);
+  free(b->rw);
   free(b->keys);
   free(b->cnt);
   free(b->bstart);
@@ -572,10 +710,16 @@ int mo_pbitmap_add_fixed_from(void *pb, const void *key, size_t len, size_t elem
                               size_t start, uint64_t max_bytes) {
   if (!pb || (elemsz != 1 && elemsz != 2 && elemsz != 4 && elemsz != 8) ||
       nitem > len / elemsz || (nitem && !key) || start > nitem ||
-      (nullmap && nitem && (nitem - 1) / 8 >= nullmaplen)) return MO_PBITMAP_INVALID_INPUT;
+      (nullmap && nitem && (nitem - 1) / 8 >= nullmaplen) || ((mo_pbitmap_t *)pb)->loaded)
+    return MO_PBITMAP_INVALID_INPUT;
   mo_pbitmap_t *b = pb;
   int status;
   b->max_bytes = max_bytes;
+  if (start < nitem && b->packed && (status = mo_pb_unpack(b)) != MO_PBITMAP_OK) {
+    b->next = start;
+    b->max_bytes = 0;
+    return status;
+  }
   if (start < nitem) b->readable = false;
   switch (elemsz) {
   case 1:
@@ -1022,11 +1166,16 @@ static int mo_pb_sort_flat(mo_pbitmap_t *d, mo_pbitmap_t **runs, size_t nr, size
 
 int mo_pbitmap_merge_all(void *dst, void *const *srcs, size_t n, uint64_t max_bytes) {
   mo_pbitmap_t *d = dst;
-  if (!d || (n && !srcs)) return MO_PBITMAP_INVALID_INPUT;
+  if (!d || (n && !srcs) || (n && d->loaded)) return MO_PBITMAP_INVALID_INPUT;
   for (size_t r = 0; r < n; r++)
-    if (!srcs[r] || srcs[r] == d) return MO_PBITMAP_INVALID_INPUT;
+    if (!srcs[r] || srcs[r] == d || ((const mo_pbitmap_t *)srcs[r])->loaded) return MO_PBITMAP_INVALID_INPUT;
   if (d->readable && n == 0) return MO_PBITMAP_OK;
-  int status = mo_pbitmap_finish(d, max_bytes);
+  d->max_bytes = max_bytes;
+  int status = mo_pb_unpack(d);
+  d->max_bytes = 0;
+  for (size_t r = 0; status == MO_PBITMAP_OK && r < n; r++) status = mo_pb_unpack(srcs[r]);
+  if (status != MO_PBITMAP_OK) return status;
+  status = mo_pbitmap_finish(d, max_bytes);
   for (size_t r = 0; status == MO_PBITMAP_OK && r < n; r++) status = mo_pbitmap_finish(srcs[r], 0);
   if (status != MO_PBITMAP_OK) return status;
   d->max_bytes = max_bytes;
@@ -1087,6 +1236,9 @@ int mo_pbitmap_merge_all(void *dst, void *const *srcs, size_t n, uint64_t max_by
   d->max_bytes = 0;
   if (status != MO_PBITMAP_OK) return status;
   mo_pb_sort_segs(d);
+  d->max_bytes = max_bytes;
+  mo_pb_pack(d);
+  d->max_bytes = 0;
   d->readable = true;
   for (size_t r = 1; r <= n; r++) {
     const mo_pbitmap_t *s = runs[r];
@@ -1148,6 +1300,10 @@ uint64_t mo_pbitmap_count(const void *pb) {
 
 static inline bool mo_pb_page_has(const mo_pbitmap_t *b, const mo_pb_page_t *p, uint16_t o) {
   if (p->kind == BITMAP) return (mo_pb_bm(b, p->off)[o >> 6] >> (o & 63)) & 1;
+  if (p->kind == RANGE) {
+    const uint32_t j = (uint32_t)(o >> 6) - p->cls;
+    return j < b->rw[p->off] && (b->rw[p->off + 1 + j] >> (o & 63)) & 1;
+  }
   const uint16_t *s = b->seg + p->off;
   uint32_t lo = 0, hi = p->n;
   while (lo < hi) {
@@ -1218,10 +1374,12 @@ int mo_pbitmap_or_words(const void *pb, uint64_t base, uint64_t nbits, uint64_t 
     const mo_pb_page_t *p = &b->slots[i];
     if (!p->kind) continue;
     const uint64_t first = p->idx << BITS;
-    if (p->kind == BITMAP) {
-      const uint64_t *w = mo_pb_bm(b, p->off);
-      for (uint32_t j = 0; j < WORDS; j++) {
-        const uint64_t at = first + (uint64_t)j * 64;
+    if (p->kind == BITMAP || p->kind == RANGE) {
+      const uint64_t *w = p->kind == BITMAP ? mo_pb_bm(b, p->off) : b->rw + p->off + 1;
+      const uint32_t nw = p->kind == BITMAP ? WORDS : (uint32_t)b->rw[p->off];
+      const uint64_t from = first + (p->kind == BITMAP ? 0 : (uint64_t)p->cls * 64);
+      for (uint32_t j = 0; j < nw; j++) {
+        const uint64_t at = from + (uint64_t)j * 64;
         if (!w[j] || at < base) continue;
         const uint64_t wi = (at - base) / 64;
         if (wi < nwords) words[wi] |= wi == nwords - 1 ? w[j] & last : w[j];
@@ -1274,10 +1432,12 @@ static bool mo_pb_walk(const mo_pbitmap_t *b, bool (*fn)(uint64_t key, void *sta
     const mo_pb_page_t *p = pages[pi];
     const uint64_t first = p->idx << BITS;
     while (ok && ki < b->nkeys && b->keys[ki] < first) ok = fn(b->keys[ki++], state);
-    if (p->kind == BITMAP) {
-      const uint64_t *w = mo_pb_bm(b, p->off);
-      for (uint32_t j = 0; ok && j < WORDS; j++)
-        for (uint64_t x = w[j]; ok && x; x &= x - 1) ok = fn(first + (uint64_t)j * 64 + (uint64_t)__builtin_ctzll(x), state);
+    if (p->kind == BITMAP || p->kind == RANGE) {
+      const uint64_t *w = p->kind == BITMAP ? mo_pb_bm(b, p->off) : b->rw + p->off + 1;
+      const uint32_t nw = p->kind == BITMAP ? WORDS : (uint32_t)b->rw[p->off];
+      const uint64_t from = first + (p->kind == BITMAP ? 0 : (uint64_t)p->cls * 64);
+      for (uint32_t j = 0; ok && j < nw; j++)
+        for (uint64_t x = w[j]; ok && x; x &= x - 1) ok = fn(from + (uint64_t)j * 64 + (uint64_t)__builtin_ctzll(x), state);
     } else {
       for (uint32_t j = 0; ok && j < p->n; j++) ok = fn(first + b->seg[p->off + j], state);
     }
@@ -1312,150 +1472,209 @@ int mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), vo
   return oom ? MO_PBITMAP_OOM : MO_PBITMAP_OK;
 }
 
-// ---- serialization
+// ---- serialization: the bytes are the read-only set
 
-static size_t mo_pb_seg_bytes(uint32_t n) {
-  return ((size_t)n * sizeof(uint16_t) + 7) & ~(size_t)7;
+#define MAGIC 0x3250424D4F4DULL  // "MOMBP2"
+#define HEAD_WORDS 10
+
+_Static_assert(sizeof(mo_pb_page_t) == 16, "page slot is 16 bytes");
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "bucket starts are 8 bytes");
+
+static size_t mo_pb_pad8(size_t n) {
+  return (n + 7) & ~(size_t)7;
+}
+
+// mo_pb_layout counts what the bytes of b hold: 16-bit offsets of its segments, its bitmaps
+// and the words of its RANGE pages with their counts.
+static void mo_pb_layout(const mo_pbitmap_t *b, size_t *segn, size_t *nbm, size_t *nrw) {
+  *segn = *nbm = *nrw = 0;
+  for (size_t i = 0; b->npages && i < b->cap; i++) {
+    const mo_pb_page_t *p = &b->slots[i];
+    if (p->kind == BITMAP) {
+      (*nbm)++;
+    } else if (p->kind == RANGE) {
+      *nrw += 1 + b->rw[p->off];
+    } else if (p->kind) {
+      *segn += p->n;
+    }
+  }
 }
 
 size_t mo_pbitmap_serialized_size(const void *pb) {
   const mo_pbitmap_t *b = pb;
-  size_t n = 2 * sizeof(uint64_t);
+  size_t n = HEAD_WORDS * sizeof(uint64_t);
   if (!b) return n;
-  for (size_t i = 0; i < b->cap; i++) {
-    const mo_pb_page_t *p = &b->slots[i];
-    if (p->kind) n += 2 * sizeof(uint64_t) + (p->kind == BITMAP ? PAGE_BYTES : mo_pb_seg_bytes(p->n));
-  }
-  return n + b->nkeys * sizeof(uint64_t);
+  size_t segn, nbm, nrw;
+  mo_pb_layout(b, &segn, &nbm, &nrw);
+  if (b->npages) n += b->cap * sizeof(mo_pb_page_t);
+  n += mo_pb_pad8(segn * sizeof(uint16_t)) + nbm * PAGE_BYTES + nrw * sizeof(uint64_t) + b->nkeys * sizeof(uint64_t);
+  if (b->nkeys) n += (b->nb + 1) * sizeof(uint64_t);
+  return n;
 }
 
 bool mo_pbitmap_serialize_into(const void *pb, uint8_t *buf, size_t len) {
   const mo_pbitmap_t *b = pb;
-  if (!b || !buf || len != mo_pbitmap_serialized_size(pb)) return false;
-  bool ok;
-  const mo_pb_page_t **pages = mo_pb_sorted_pages(b, &ok);
-  if (!ok) return false;
-  const uint64_t head[2] = {b->npages, b->nkeys};
+  if (!b || !buf || !b->readable || len != mo_pbitmap_serialized_size(pb)) return false;
+  size_t segn, nbm, nrw;
+  mo_pb_layout(b, &segn, &nbm, &nrw);
+  const size_t cap = b->npages ? b->cap : 0;
+  const uint64_t head[HEAD_WORDS] = {MAGIC, cap, b->npages, segn, nbm, nrw, b->nkeys,
+                                     b->nkeys ? b->nb : 0, b->blo, (uint64_t)b->bsh};
   memcpy(buf, head, sizeof(head));
-  uint8_t *at = buf + sizeof(head);
-  for (size_t i = 0; i < b->npages; i++) {
-    const mo_pb_page_t *p = pages[i];
-    const uint64_t h[2] = {p->idx, (uint64_t)(p->kind == BITMAP ? BITMAP : SEG) | ((uint64_t)p->n << 8)};
-    memcpy(at, h, sizeof(h));
-    at += sizeof(h);
-    if (p->kind == BITMAP) {
-      memcpy(at, mo_pb_bm(b, p->off), PAGE_BYTES);
-      at += PAGE_BYTES;
+  uint8_t *slots = buf + sizeof(head);
+  uint8_t *seg = slots + cap * sizeof(mo_pb_page_t);
+  uint8_t *bm = seg + mo_pb_pad8(segn * sizeof(uint16_t));
+  uint8_t *rw = bm + nbm * PAGE_BYTES;
+  uint8_t *keys = rw + nrw * sizeof(uint64_t);
+  memset(seg, 0, (size_t)(bm - seg));
+  uint32_t so = 0, bo = 0, ro = 0;
+  for (size_t i = 0; i < cap; i++) {
+    mo_pb_page_t p = b->slots[i];
+    if (p.kind == BITMAP) {
+      memcpy(bm + (size_t)bo * PAGE_BYTES, mo_pb_bm(b, p.off), PAGE_BYTES);
+      p.off = bo++;
+      p.cls = 0;
+    } else if (p.kind == RANGE) {
+      const size_t nw = 1 + b->rw[p.off];
+      memcpy(rw + (size_t)ro * sizeof(uint64_t), b->rw + p.off, nw * sizeof(uint64_t));
+      p.off = ro;
+      ro += (uint32_t)nw;
+    } else if (p.kind) {
+      memcpy(seg + (size_t)so * sizeof(uint16_t), b->seg + p.off, p.n * sizeof(uint16_t));
+      p.off = so;
+      p.kind = SEG;
+      p.cls = 0;
+      so += p.n;
     } else {
-      const size_t sz = mo_pb_seg_bytes(p->n);
-      memset(at, 0, sz);
-      memcpy(at, b->seg + p->off, p->n * sizeof(uint16_t));
-      at += sz;
+      memset(&p, 0, sizeof(p));
     }
+    memcpy(slots + i * sizeof(mo_pb_page_t), &p, sizeof(p));
   }
-  if (b->nkeys) memcpy(at, b->keys, b->nkeys * sizeof(uint64_t));
-  free(pages);
+  if (b->nkeys) {
+    memcpy(keys, b->keys, b->nkeys * sizeof(uint64_t));
+    memcpy(keys + b->nkeys * sizeof(uint64_t), b->bstart, (b->nb + 1) * sizeof(uint64_t));
+  }
   return true;
 }
 
-int mo_pbitmap_deserialize(const void *data, size_t len, void **out) {
-  if (!out || !data || len < 2 * sizeof(uint64_t)) return MO_PBITMAP_INVALID_INPUT;
-  *out = NULL;
-  uint64_t head[2];
-  memcpy(head, data, sizeof(head));
-  const uint64_t np = head[0], nk = head[1];
-  const uint8_t *at = (const uint8_t *)data + sizeof(head), *end = (const uint8_t *)data + len;
-  if (np > (size_t)(end - at) / (2 * sizeof(uint64_t))) return MO_PBITMAP_INVALID_INPUT;
-  void *pb = NULL;
-  int status = mo_pbitmap_create(&pb, 0, 0);
-  if (status != MO_PBITMAP_OK) return status;
-  mo_pbitmap_t *b = pb;
-  status = mo_pb_ensure_slots(b, (size_t)np);
-  uint64_t prev = 0;
-  for (uint64_t i = 0; status == MO_PBITMAP_OK && i < np; i++) {
-    uint64_t h[2];
-    if ((size_t)(end - at) < sizeof(h)) {
-      status = MO_PBITMAP_INVALID_INPUT;
-      break;
-    }
-    memcpy(h, at, sizeof(h));
-    at += sizeof(h);
-    const uint64_t idx = h[0], kind = h[1] & 0xff, n = h[1] >> 8;
-    if ((i > 0 && idx <= prev) || idx > (UINT64_MAX >> BITS)) {
-      status = MO_PBITMAP_INVALID_INPUT;
-      break;
-    }
-    prev = idx;
-    if (kind == BITMAP && n == 0) {
-      if ((size_t)(end - at) < PAGE_BYTES) {
-        status = MO_PBITMAP_INVALID_INPUT;
-        break;
-      }
-      if ((status = mo_pb_ensure_bm(b))) break;
-      mo_pb_page_t *p = mo_pb_new_bitmap(b, idx);
-      memcpy(mo_pb_bm(b, p->off), at, PAGE_BYTES);
-      at += PAGE_BYTES;
+// mo_pb_words_range adds the keys of the nw words w, the first covering key first, to the
+// count and range of b; false when a word at either end is empty.
+static bool mo_pb_words_range(mo_pbitmap_t *b, const uint64_t *w, uint32_t nw, uint64_t first, uint64_t *n) {
+  if (!w[0] || !w[nw - 1]) return false;
+  for (uint32_t j = 0; j < nw; j++) {
+    if (!w[j]) continue;
+    const uint64_t at = first + (uint64_t)j * 64;
+    const uint64_t lo = at + (uint64_t)__builtin_ctzll(w[j]), hi = at + 63 - (uint64_t)__builtin_clzll(w[j]);
+    b->lo = lo < b->lo ? lo : b->lo;
+    b->hi = hi > b->hi ? hi : b->hi;
+    *n += (uint64_t)__builtin_popcountll(w[j]);
+  }
+  return true;
+}
+
+// mo_pb_check validates a loaded set and computes its count and range; false when the
+// bytes are not a set mo_pbitmap_serialize_into writes.
+static bool mo_pb_check(mo_pbitmap_t *b, size_t segn, size_t nbm, size_t nrw) {
+  size_t used = 0;
+  for (size_t i = 0; b->npages && i < b->cap; i++) {
+    const mo_pb_page_t *p = &b->slots[i];
+    if (!p->kind) continue;
+    used++;
+    if (p->idx > (UINT64_MAX >> BITS) || mo_pb_find(b, p->idx) != p) return false;
+    const uint64_t first = p->idx << BITS;
+    if (p->kind == BITMAP) {
+      uint64_t n = 0;
+      if (p->off >= nbm) return false;
       const uint64_t *w = mo_pb_bm(b, p->off);
-      for (uint32_t j = 0; j < WORDS; j++) {
-        if (!w[j]) continue;
-        const uint64_t first = (idx << BITS) + (uint64_t)j * 64;
-        const uint64_t lo = first + (uint64_t)__builtin_ctzll(w[j]), hi = first + 63 - (uint64_t)__builtin_clzll(w[j]);
-        b->lo = lo < b->lo ? lo : b->lo;
-        b->hi = hi > b->hi ? hi : b->hi;
-        b->added += (uint64_t)__builtin_popcountll(w[j]);
-      }
-    } else if (kind == SEG && n >= 1 && n <= SPAN) {
-      const size_t sz = mo_pb_seg_bytes((uint32_t)n);
-      const int cls = mo_pb_cls_for((uint32_t)n);
-      if ((size_t)(end - at) < sz) {
-        status = MO_PBITMAP_INVALID_INPUT;
-        break;
-      }
-      if ((status = mo_pb_ensure_seg(b, cls))) break;
-      mo_pb_page_t *p = mo_pb_new_seg(b, idx, cls);
-      memcpy(b->seg + p->off, at, n * sizeof(uint16_t));
-      p->n = (uint16_t)n;
-      at += sz;
-      const uint16_t *s = b->seg + p->off;
-      for (uint32_t j = 0; j < n; j++) {
-        if (s[j] >= SPAN || (j > 0 && s[j] <= s[j - 1])) status = MO_PBITMAP_INVALID_INPUT;
-      }
-      const uint64_t lo = (idx << BITS) + s[0], hi = (idx << BITS) + s[n - 1];
-      b->lo = lo < b->lo ? lo : b->lo;
-      b->hi = hi > b->hi ? hi : b->hi;
+      for (uint32_t j = 0; j < WORDS; j++) n += (uint64_t)__builtin_popcountll(w[j]);
+      if (!n) return false;
+      n = 0;
+      // the first and last non-empty words bound the page's range
+      uint32_t lo = 0, hi = WORDS - 1;
+      while (!w[lo]) lo++;
+      while (!w[hi]) hi--;
+      mo_pb_words_range(b, w + lo, hi - lo + 1, first + (uint64_t)lo * 64, &n);
       b->added += n;
+    } else if (p->kind == RANGE) {
+      if (p->off >= nrw) return false;
+      const uint64_t nw = b->rw[p->off];
+      uint64_t n = 0;
+      if (!nw || nw > nrw - p->off - 1 || p->cls + nw > WORDS) return false;
+      if (!mo_pb_words_range(b, b->rw + p->off + 1, (uint32_t)nw, first + (uint64_t)p->cls * 64, &n)) return false;
+      if (n != p->n) return false;
+      b->added += n;
+    } else if (p->kind == SEG) {
+      if (!p->n || p->off > segn || p->n > segn - p->off) return false;
+      const uint16_t *o = b->seg + p->off;
+      for (uint32_t j = 0; j < p->n; j++)
+        if (o[j] >= SPAN || (j && o[j] <= o[j - 1])) return false;
+      b->lo = first + o[0] < b->lo ? first + o[0] : b->lo;
+      b->hi = first + o[p->n - 1] > b->hi ? first + o[p->n - 1] : b->hi;
+      b->added += p->n;
     } else {
-      status = MO_PBITMAP_INVALID_INPUT;
+      return false;
     }
   }
-  if (status == MO_PBITMAP_OK && (size_t)(end - at) / sizeof(uint64_t) != nk) status = MO_PBITMAP_INVALID_INPUT;
-  if (status == MO_PBITMAP_OK && (size_t)(end - at) % sizeof(uint64_t)) status = MO_PBITMAP_INVALID_INPUT;
-  if (status == MO_PBITMAP_OK && nk) {
-    uint64_t *keys = malloc(nk * sizeof(uint64_t));
-    if (!keys) {
-      status = MO_PBITMAP_OOM;
-    } else {
-      memcpy(keys, at, nk * sizeof(uint64_t));
-      for (size_t i = 0; status == MO_PBITMAP_OK && i < nk; i++) {
-        if ((i > 0 && keys[i] <= keys[i - 1]) || mo_pb_find(b, keys[i] >> BITS)) status = MO_PBITMAP_INVALID_INPUT;
-      }
-      if (status == MO_PBITMAP_OK) {
-        int sh;
-        size_t nb;
-        mo_pb_shape(keys[0], keys[nk - 1], &sh, &nb);
-        status = mo_pb_set_flat(b, keys, nk, nk, keys[0], sh, nb, NULL);
-        b->lo = keys[0] < b->lo ? keys[0] : b->lo;
-        b->hi = keys[nk - 1] > b->hi ? keys[nk - 1] : b->hi;
-        b->added += nk;
-      }
-      if (status != MO_PBITMAP_OK && b->keys != keys) free(keys);
-    }
+  if (used != b->npages) return false;
+  if (!b->nkeys) return true;
+  if (b->bsh < 0 || b->bsh > 63 || !b->nb || b->bstart[0] != 0 || b->bstart[b->nb] != b->nkeys) return false;
+  for (size_t k = 0; k < b->nb; k++)
+    if (b->bstart[k] > b->bstart[k + 1]) return false;
+  for (size_t k = 0, i = 0; i < b->nkeys; i++) {
+    const uint64_t key = b->keys[i];
+    if ((i && key <= b->keys[i - 1]) || key < b->blo || mo_pb_find(b, key >> BITS)) return false;
+    while (k < b->nb && b->bstart[k + 1] <= i) k++;
+    if (k >= b->nb || (key - b->blo) >> b->bsh != k) return false;
   }
-  if (status != MO_PBITMAP_OK) {
-    mo_pbitmap_free(pb);
-    return status;
-  }
+  b->lo = b->keys[0] < b->lo ? b->keys[0] : b->lo;
+  b->hi = b->keys[b->nkeys - 1] > b->hi ? b->keys[b->nkeys - 1] : b->hi;
+  b->added += b->nkeys;
+  return true;
+}
+
+int mo_pbitmap_load(const void *data, size_t len, void **out) {
+  if (!out) return MO_PBITMAP_INVALID_INPUT;
+  *out = NULL;
+  uint64_t h[HEAD_WORDS];
+  if (!data || len < sizeof(h)) return MO_PBITMAP_INVALID_INPUT;
+  memcpy(h, data, sizeof(h));
+  const uint64_t cap = h[1], np = h[2], segn = h[3], nbm = h[4], nrw = h[5], nk = h[6], nb = h[7];
+  // every count is bounded by len before the sizes are added up
+  if (h[0] != MAGIC || cap > len / sizeof(mo_pb_page_t) || np > cap || (cap && (np == cap || (cap & (cap - 1)))) ||
+      (!cap && np) || segn > len / 2 || nbm > len / PAGE_BYTES || nrw > len / 8 || nk > len / 8 || nb > len / 8 ||
+      (nk && !nb) || (!nk && nb) || h[9] > 63)
+    return MO_PBITMAP_INVALID_INPUT;
+  const size_t want = sizeof(h) + cap * sizeof(mo_pb_page_t) + mo_pb_pad8(segn * 2) + nbm * PAGE_BYTES + nrw * 8 +
+                      nk * 8 + (nk ? (nb + 1) * 8 : 0);
+  if (want != len) return MO_PBITMAP_INVALID_INPUT;
+  const size_t at = (sizeof(mo_pbitmap_t) + 63) & ~(size_t)63;
+  mo_pbitmap_t *b = malloc(at + len);
+  if (!b) return MO_PBITMAP_OOM;
+  memset(b, 0, sizeof(*b));
+  uint8_t *body = (uint8_t *)b + at;
+  memcpy(body, data, len);
+  b->loaded = at + len;
+  b->cap = cap;
+  b->npages = np;
+  b->slots = (mo_pb_page_t *)(body + sizeof(h));
+  b->seg = (uint16_t *)((uint8_t *)b->slots + cap * sizeof(mo_pb_page_t));
+  b->bmflat = (uint64_t *)((uint8_t *)b->seg + mo_pb_pad8(segn * 2));
+  b->rw = b->bmflat + nbm * WORDS;
+  b->keys = b->rw + nrw;
+  b->nkeys = nk;
+  b->nb = nb;
+  b->bstart = nk ? (size_t *)(b->keys + nk) : NULL;
+  b->blo = h[8];
+  b->bsh = (int)h[9];
+  b->ratio = MO_PBITMAP_SPARSE_RATIO;
+  for (int c = 0; c < NCLS; c++) b->freel[c] = NONE;
+  b->lo = UINT64_MAX;
+  b->packed = true;
   b->readable = true;
-  *out = pb;
+  if (!mo_pb_check(b, segn, nbm, nrw)) {
+    free(b);
+    return MO_PBITMAP_INVALID_INPUT;
+  }
+  *out = b;
   return MO_PBITMAP_OK;
 }

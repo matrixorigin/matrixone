@@ -100,12 +100,22 @@ void mo_pbitmap_test_fixed(const void *pb, const void *key, size_t len, size_t e
 // Calls fn on each key in ascending order until fn returns false; MO_PBITMAP_OOM when
 // allocation fails before any key.
 int mo_pbitmap_foreach(const void *pb, bool (*fn)(uint64_t key, void *state), void *state);
-// [npages u64][nflat u64], then per page in ascending order [idx u64][kind u64: 1 for
-// offsets, 2 for a bitmap; offset count << 8] and its sorted 16-bit offsets padded to 8
-// bytes or its bitmap words, then the nflat flat keys in ascending order, none in a page.
+// The bytes of a finalized bitmap are the structure its reads use, at fixed places:
+// [magic][cap][npages][segment offsets][bitmaps][range words][flat keys][buckets][bucket
+// base][bucket shift] (10 u64), the page table (cap 16-byte slots: idx u64, offset u32,
+// count u16, first word u8, kind u8: 0 empty, 1 offsets, 2 bitmap, 3 range), the sorted
+// 16-bit offsets padded to 8 bytes, the bitmaps, the range words (per range page its
+// word count, then its words from the first word), the flat keys in ascending order and
+// the buckets' first keys (buckets + 1 u64). A slot's offset is the position of its
+// first 16-bit offset, its bitmap's number, or the position of its word count; its count
+// is its keys (offsets and range pages).
 size_t mo_pbitmap_serialized_size(const void *pb);
+// Writes the bytes of a finalized bitmap; false for one not finalized or a wrong len.
 bool mo_pbitmap_serialize_into(const void *pb, uint8_t *buf, size_t len);
-int mo_pbitmap_deserialize(const void *data, size_t len, void **out);
+// Copies the bytes into one block and checks them once; the set is read where it lies,
+// is read-only (add and merge refuse it), and is freed by mo_pbitmap_free.
+// MO_PBITMAP_INVALID_INPUT for bytes mo_pbitmap_serialize_into does not write.
+int mo_pbitmap_load(const void *data, size_t len, void **out);
 
 // Sorts a[0..n) in place (an in-place radix sort); keys already in order are left.
 void mo_pbitmap_sort_keys(uint64_t *a, size_t n);

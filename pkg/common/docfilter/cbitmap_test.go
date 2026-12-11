@@ -384,32 +384,77 @@ func TestPagedBitmapBuildCanceled(t *testing.T) {
 	}
 }
 
-// The load bound covers what a payload rebuilds, including pages of one offset whose page
-// table entry and smallest segment are larger than their payload.
+// A loaded paged bitmap holds its payload's copy and a header, within the load bound,
+// and answers as the set it was built from, for flat keys, offsets and bitmaps.
 func TestPagedBitmapLoadBytesBoundsPayload(t *testing.T) {
-	payload := func(pages, offsets int) []byte {
-		seg := (offsets*2 + 7) &^ 7
-		out := binary.LittleEndian.AppendUint64(nil, uint64(pages))
-		out = binary.LittleEndian.AppendUint64(out, 0)
-		for i := 0; i < pages; i++ {
-			out = binary.LittleEndian.AppendUint64(out, uint64(i*2))
-			out = binary.LittleEndian.AppendUint64(out, 1|uint64(offsets)<<8)
-			for j := 0; j < offsets; j++ {
-				out = binary.LittleEndian.AppendUint16(out, uint16(j))
+	mp := mpool.MustNewZero()
+	page := int64(1) << 13
+	for _, tc := range []struct {
+		name string
+		keys func() []int64
+	}{
+		{"flat keys", func() []int64 {
+			k := make([]int64, 0, 70000)
+			for i := int64(0); i < 70000; i++ {
+				k = append(k, i*2*page)
 			}
-			out = append(out, make([]byte, seg-offsets*2)...)
-		}
-		return out
-	}
-	for _, tc := range []struct{ pages, offsets int }{{65537, 1}, {65537, 16}, {1, 1}} {
-		data := payload(tc.pages, tc.offsets)
-		f, err := NewCPagedBitmapFilter(data)
-		require.NoError(t, err)
-		bound, ok := pagedBitmapLoadBytes(data)
-		require.True(t, ok)
-		held := (&PagedBitmap{ptr: f.ptr}).bytes()
-		f.Free()
-		require.LessOrEqual(t, held, bound, "%d pages of %d offsets", tc.pages, tc.offsets)
+			return k
+		}},
+		{"offsets", func() []int64 {
+			k := make([]int64, 0, 65536*16)
+			for p := int64(0); p < 65536; p++ {
+				for j := int64(0); j < 16; j++ {
+					k = append(k, p*2*page+j*7)
+				}
+			}
+			return k
+		}},
+		{"bitmaps and a far key", func() []int64 {
+			k := make([]int64, 0, 4*page+1)
+			for i := int64(0); i < 4*page; i++ {
+				k = append(k, i)
+			}
+			return append(k, 1<<60)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := tc.keys()
+			v := vector.NewVec(types.T_int64.ToType(), mp)
+			defer v.Free(mp)
+			require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+			p, err := NewPagedBitmap(nil)
+			require.NoError(t, err)
+			require.NoError(t, p.Add(v))
+			built, count, err := p.Build(context.Background(), nil)
+			require.NoError(t, err)
+			defer built.Free()
+			require.IsType(t, &CPagedBitmapFilter{}, built)
+			require.Equal(t, uint64(len(keys)), count)
+			data, err := Marshal(built)
+			require.NoError(t, err)
+			require.Equal(t, TagPagedBitmap, data[0])
+			f, err := NewCPagedBitmapFilter(data[1:])
+			require.NoError(t, err)
+			defer f.Free()
+			bound, ok := pagedBitmapLoadBytes(data[1:])
+			require.True(t, ok)
+			held := (&PagedBitmap{ptr: f.ptr}).bytes()
+			require.LessOrEqual(t, int64(len(data)-1), held)
+			require.LessOrEqual(t, held, bound)
+			n, err := ExactKeyCount(f)
+			require.NoError(t, err)
+			require.Equal(t, uint64(len(keys)), n)
+			got := f.TestVector(v, nil)
+			for i, hit := range got {
+				require.Equal(t, uint8(1), hit, "key %d", keys[i])
+			}
+			miss := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+			binary.LittleEndian.PutUint64(miss, uint64(keys[0]+1))
+			require.Equal(t, keys[1] == keys[0]+1, f.Test(miss))
+			data[len(data)-1] ^= 0xff
+			_, err = NewCPagedBitmapFilter(data[1 : len(data)-1])
+			require.Error(t, err)
+		})
 	}
 }
 

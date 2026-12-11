@@ -16,7 +16,6 @@ package objectio
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -115,17 +114,21 @@ func newMembershipTestFilter(t testing.TB, mp *mpool.MPool, kind string, ids []i
 		require.NoError(t, err)
 		member, err = docfilter.NewCRoaringFilter(data)
 	case "paged":
-		// one bitmap page of 8192 keys holding the ids: [npages 1][flat keys 0], then the
-		// page [index 0][kind 2: bitmap] and its bits
-		page := make([]byte, 8192/8)
-		for _, id := range ids {
-			page[id/8] |= 1 << (id % 8)
-		}
-		payload := binary.LittleEndian.AppendUint64(nil, 1)
-		payload = binary.LittleEndian.AppendUint64(payload, 0)
-		payload = binary.LittleEndian.AppendUint64(payload, 0)
-		payload = binary.LittleEndian.AppendUint64(payload, 2)
-		member, err = docfilter.NewCPagedBitmapFilter(append(payload, page...))
+		// A far key that matches no row makes the set a paged bitmap; it is read from its
+		// bytes.
+		require.NoError(t, vector.AppendFixed(vec, int64(1)<<60, false, mp))
+		var built docfilter.MembershipFilter
+		pb, perr := docfilter.NewPagedBitmap(nil)
+		require.NoError(t, perr)
+		require.NoError(t, pb.Add(vec))
+		built, _, err = pb.Build(context.Background(), nil)
+		require.NoError(t, err)
+		require.IsType(t, &docfilter.CPagedBitmapFilter{}, built)
+		var data []byte
+		data, err = docfilter.Marshal(built)
+		built.Free()
+		require.NoError(t, err)
+		member, err = docfilter.New(data)
 	case "csorted":
 		// A far key that matches no row makes the set sparse.
 		require.NoError(t, vector.AppendFixed(vec, int64(1)<<60, false, mp))

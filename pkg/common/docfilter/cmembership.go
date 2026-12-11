@@ -35,7 +35,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/binary"
 	"math"
 	"slices"
 	"unsafe"
@@ -779,31 +778,29 @@ func (f *CPagedBitmapFilter) taggedBytes() ([]byte, error) {
 	return data, nil
 }
 
-// NewCPagedBitmapFilter rebuilds a paged bitmap from its serialized pages.
+// NewCPagedBitmapFilter loads a paged bitmap from its bytes: one copy in C memory, which
+// its reads use where it lies.
 func NewCPagedBitmapFilter(payload []byte) (*CPagedBitmapFilter, error) {
 	if len(payload) == 0 {
 		return nil, moerr.NewInvalidInputNoCtx("paged bitmap: empty payload")
 	}
 	var ptr unsafe.Pointer
-	if status := C.mo_pbitmap_deserialize(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.MO_PBITMAP_OK {
+	if status := C.mo_pbitmap_load(unsafe.Pointer(&payload[0]), C.size_t(len(payload)), &ptr); status != C.MO_PBITMAP_OK {
 		return nil, moerr.NewInvalidInputNoCtxf("paged bitmap: invalid payload (status %d)", int(status))
 	}
 	return newCPagedBitmapFilter(ptr, nil), nil
 }
 
-// pagedBitmapLoadBytes bounds the C memory a payload rebuilds: up to 128 bytes per page
-// for its page table entry and smallest segment, 4 times the payload for segments
-// rounded to their size classes and bitmaps in chunks, and the first allocations and
-// the flat keys' bucket index.
+// pagedBitmapLoadBytes is the retained payload, its copy in C memory and the set's
+// header.
 func pagedBitmapLoadBytes(payload []byte) (int64, bool) {
-	if uint64(len(payload)) > uint64(math.MaxInt64/8) {
+	if uint64(len(payload)) > uint64(math.MaxInt64/2)-pagedBitmapHeaderBytes {
 		return 0, false
 	}
-	pages := uint64(0)
-	if len(payload) >= 8 {
-		pages = min(binary.LittleEndian.Uint64(payload), uint64(len(payload))/16)
-	}
-	return int64(len(payload))*4 + int64(pages)*128 + 128<<10, true
+	return int64(len(payload))*2 + pagedBitmapHeaderBytes, true
 }
+
+// pagedBitmapHeaderBytes bounds the C header of a loaded set.
+const pagedBitmapHeaderBytes = 1 << 10
 
 var _ CFilter = (*CPagedBitmapFilter)(nil)

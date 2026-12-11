@@ -3,7 +3,8 @@
 Owner issue: #34106. Builds on `20261012-filtered-vector-search.md` (the PRE plan shape and
 its membership join).
 
-Status: implemented in #34195 (`cgo/pbitmap.c`, `cgo/pbitmap.h`).
+Status: implemented in #34195 (`cgo/pbitmap.c`, `cgo/pbitmap.h`): the library of
+github.com/cpegeric/pbitmap with an `mo_` prefix on its names.
 
 ## Problem
 
@@ -57,6 +58,11 @@ collector's keys, and the final sort ran on one thread: 2.7 s for 88M random key
   `cbitmap.c`.
 - **The merge sorts on its own threads** (2026-12-10): up to 8 threads, from 64K flat keys up,
   started by the C code outside MO's scheduler, for the duration of one merge.
+- **Sparse pages are packed at finalize** (2026-12-11): exact segments, or a range bitmap
+  over the words holding the page's keys.
+- **The bytes are the set** (2026-12-11): a finalized set is serialized as its read
+  structures, and a load copies the bytes once and reads them where they lie, with no page
+  table, segment or bucket index rebuilt.
 - **The shuffle rule covers every membership builder.** It changes plans only where a
   membership spec exists before shuffle planning (the DML pass); vector PRE and fulltext
   joins get their specs after it.
@@ -91,12 +97,35 @@ buffer or a segment.
 `finalize` is a merge of one set. A single set skips step 3: its counters already gave storage
 to every page that reached the entry threshold.
 
+### Packing
+
+After the merge, `finalize` packs the sparse pages: their sorted offsets are copied into a
+segment buffer of exactly their size, without size classes or free blocks. A sparse page whose
+keys sit in part of the page becomes a range bitmap instead: the words covering its first to
+last key, kept when they take at most the sparse ratio's bits per key (16 bits at 1/16, the
+rule that makes a whole page a bitmap). Adding to, finishing or merging a packed set first
+unpacks it into segments of size classes, within the budget of that call. When the packed form
+does not fit the budget of `finalize`, the set stays unpacked and is still readable.
+
 ### Reads
 
 A finalized set is immutable; any number of readers may test it at once. A test finds the
-key's page: a bitmap tests a bit, a segment binary-searches its sorted offsets, and a key of a
-page without storage is looked up through the bucket index. Iteration and serialization are in
-ascending key order.
+key's page: a bitmap or a range bitmap tests a bit, a segment binary-searches its sorted
+offsets, and a key of a page without storage is looked up through the bucket index. Iteration
+and serialization are in ascending key order.
+
+### Serialization
+
+The bytes of a finalized set are its read structures, with every reference an offset into
+them: a header of 10 words (magic, page table size, pages, 16-bit offsets, bitmaps, range
+words, flat keys, buckets, bucket base and shift), the page table as it is hashed, the sorted
+offsets of the segments (padded to 8 bytes), the bitmaps, the range words (per range page its
+word count, then its words), the flat keys in ascending order and the buckets' first keys.
+`mo_pbitmap_load` copies them into one block and checks them once: every count bounded by the
+length, each page found by its own lookup, sorted offsets within the page, bitmaps and range
+words not empty at their ends, range pages within their page with their key count, sorted flat
+keys in their buckets and on no page with storage. Bytes that fail are rejected. A loaded set
+is read-only: `add` and `merge_all` refuse it.
 
 ### The membership built from it
 
@@ -117,8 +146,8 @@ Every call that allocates (`add`, `finish`, `merge_all`, `finalize`) takes a byt
 makes room for an operation before changing anything, and when the room would exceed the
 budget it stops with `MO_PBITMAP_BUDGET`, the memory it needs, and for `add` the first row not
 added. Repeating the call with that budget completes it. A serialized set is reserved before it
-is loaded at 4 times its size plus 128 bytes per page (the page table entry and smallest segment
-of a page of one key). The Go owner (`docfilter.PagedBitmap`)
+is loaded at twice its size (the bytes held by the reader and their copy) plus its header. The
+Go owner (`docfilter.PagedBitmap`)
 reserves each budget with the CN memory admission before the call and releases what the set
 does not hold after it; a refused budget doubles the next step, and a merge reserves its
 sources' bytes upfront, so a call repeats a bounded number of times.
