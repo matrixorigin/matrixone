@@ -2770,13 +2770,23 @@ func handshakeCacheWireBackend(t *testing.T, capability uint32) (*serverConn, ne
 func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 	const standard = frontend.CLIENT_PROTOCOL_41 | frontend.CLIENT_SECURE_CONNECTION
 	const deprecateEOF = standard | frontend.CLIENT_DEPRECATE_EOF
-	runTestWithNewConnCacheWithAuthConstructor(t, nil, func(cache ConnCache) {
+	runTestWithNewConnCacheWithMaxNum(t, 2, 2, func(cache ConnCache) {
 		label := newLabelInfo(Tenant(frontend.GetDefaultTenant()), nil)
 		key, err := label.getHash()
 		require.NoError(t, err)
 		first, firstPeer := handshakeCacheWireBackend(t, deprecateEOF)
+		oldest, oldestPeer := handshakeCacheWireBackend(t, deprecateEOF)
 		wrapped := &protocolMemoryServerConn{ServerConn: first}
+		require.True(t, cache.Push(key, oldest))
 		require.True(t, cache.Push(key, wrapped))
+
+		var checks []*CNServer
+		ccache := cache.(*connCache)
+		ccache.moCluster = nil
+		ccache.canReuseCN = func(cn *CNServer, _ clientInfo) bool {
+			checks = append(checks, cn)
+			return true
+		}
 
 		fresh := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
 		router := &shortHandshakeRouter{sc: fresh, response: cacheWireOK(0x0a10)}
@@ -2845,17 +2855,25 @@ func TestClientConnCachePreservesHandshakeCapabilities(t *testing.T) {
 
 		login(standard, fresh, nil, 0x0a10)
 		require.Equal(t, 1, router.connectCalls)
-		require.Equal(t, 1, cache.Count())
+		require.Equal(t, 2, cache.Count())
+		require.Empty(t, checks)
 
 		second, secondPeer := handshakeCacheWireBackend(t, standard)
 		require.True(t, cache.Push(key, second))
+		require.Equal(t, 2, cache.Count())
+		_, err = oldestPeer.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
 		login(standard, second, secondPeer, 0x0812)
 		require.Equal(t, 1, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
+		require.Equal(t, []*CNServer{second.cnServer}, checks)
 
 		login(deprecateEOF, wrapped, firstPeer, 0x0812)
 		require.Zero(t, cache.Count())
 		require.Equal(t, 1, router.connectCalls)
+		require.Len(t, checks, 2)
+		require.Same(t, second.cnServer, checks[0])
+		require.Same(t, first.cnServer, checks[1])
 	})
 }
 

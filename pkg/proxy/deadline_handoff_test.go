@@ -80,8 +80,12 @@ func (s *deadlineRearmingServerConn) ExecStmtContext(
 	return s.ExecStmt(stmt, resp)
 }
 
-func (s *deadlineRearmingServerConn) skipCacheCheckout(capability uint32) bool {
-	return skipCacheCheckout(s.ServerConn, capability)
+func (s *deadlineRearmingServerConn) cacheProfile() cacheProfile {
+	return serverConnCacheProfile(s.ServerConn)
+}
+
+func (s *deadlineRearmingServerConn) cacheClosed() bool {
+	return serverConnCacheClosed(s.ServerConn)
 }
 
 func (s *deadlineRearmingServerConn) checkout(ctx context.Context, connID uint32) ([]byte, error) {

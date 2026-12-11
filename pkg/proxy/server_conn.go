@@ -721,9 +721,28 @@ func checkoutCachedConnection(ctx context.Context, sc ServerConn, connID uint32)
 	return nil, nil
 }
 
-func skipCacheCheckout(sc ServerConn, capability uint32) bool {
-	if skippable, ok := sc.(interface{ skipCacheCheckout(uint32) bool }); ok {
-		return skippable.skipCacheCheckout(capability)
+// cacheProfile distinguishes negotiated protocol shapes from ServerConn
+// implementations without capability information.
+type cacheProfile struct {
+	shape      uint32
+	negotiated bool
+}
+
+type cacheProfileServerConn interface {
+	cacheProfile() cacheProfile
+	cacheClosed() bool
+}
+
+func serverConnCacheProfile(sc ServerConn) cacheProfile {
+	if profiled, ok := sc.(cacheProfileServerConn); ok {
+		return profiled.cacheProfile()
+	}
+	return cacheProfile{}
+}
+
+func serverConnCacheClosed(sc ServerConn) bool {
+	if profiled, ok := sc.(cacheProfileServerConn); ok {
+		return profiled.cacheClosed()
 	}
 	return false
 }
@@ -737,14 +756,14 @@ func cacheProtocolShape(capability uint32) uint32 {
 		frontend.CLIENT_SESSION_TRACK | frontend.CLIENT_DEPRECATE_EOF)
 }
 
-func (s *serverConn) skipCacheCheckout(capability uint32) bool {
-	if cacheProtocolShape(s.capability) == cacheProtocolShape(capability) {
-		return false
-	}
-	// An already closed backend still needs to be removed from the cache.
+func (s *serverConn) cacheProfile() cacheProfile {
+	return cacheProfile{shape: cacheProtocolShape(s.capability), negotiated: true}
+}
+
+func (s *serverConn) cacheClosed() bool {
 	s.tunnelOwner.Lock()
 	defer s.tunnelOwner.Unlock()
-	return !s.tunnelOwner.closed
+	return s.tunnelOwner.closed
 }
 
 // checkout returns the CN's current status using the single SET CONNECTION ID
