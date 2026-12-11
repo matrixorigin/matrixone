@@ -37,8 +37,7 @@ import (
 // CREATE: the physical source owner P_src carries the catalog keys, quota,
 // and the recorded artifact, while the mo_pubs lock key and the coverage
 // read belong to the publication account P_pub. For ordinary publications
-// P_src == P_pub and every emitted lock key and query is byte-identical to
-// the pre-change single-account flow.
+// P_src == P_pub and the lock keys match the single-account flow.
 
 // snapshotPublicationRow is one mo_pubs row plus the subscriber membership
 // verdict, as read by resolveAccountFromPublication (provisional) and by the
@@ -51,12 +50,17 @@ type snapshotPublicationRow struct {
 	databaseID   uint64
 	tableList    string
 	accountList  string
+	sourceHint   *uint32 // nil on legacy publication rows
 }
 
 // databaseScoped reports the C9 coverage shape: a row with a persisted
 // database_id binds exactly one physical database.
 func (r *snapshotPublicationRow) databaseScoped() bool {
 	return r.databaseID != 0
+}
+
+type snapshotPublicationReadOptions struct {
+	lock, missingAsNil, needSourceHint bool
 }
 
 // readSnapshotPublicationRow performs the exact mo_pubs read of
@@ -69,15 +73,24 @@ func readSnapshotPublicationRow(
 	pubAccountName string,
 	pubName string,
 	currentAccount string,
-	lock bool,
-	missingAsNil bool,
+	opts snapshotPublicationReadOptions,
 ) (row *snapshotPublicationRow, err error) {
 	// Query mo_pubs to get publication info and verify permission
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	queryPubSQL := fmt.Sprintf(`SELECT account_id, account_name, pub_name, database_name, database_id, table_list, account_list 
-			FROM mo_catalog.mo_pubs 
-			WHERE account_name = '%s' AND pub_name = '%s'`, strings.ReplaceAll(pubAccountName, "'", "''"), strings.ReplaceAll(pubName, "'", "''"))
-	if lock {
+	extra := ""
+	if opts.needSourceHint {
+		withExtra, err := checkColExists(systemCtx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "extra")
+		if err != nil {
+			return nil, err
+		}
+		if withExtra {
+			extra = ", cast(extra as varchar)"
+		}
+	}
+	queryPubSQL := fmt.Sprintf("SELECT account_id, account_name, pub_name, database_name, database_id, table_list, account_list%s \n"+
+		"\t\t\tFROM mo_catalog.mo_pubs \n"+
+		"\t\t\tWHERE account_name = '%s' AND pub_name = '%s'", extra, strings.ReplaceAll(pubAccountName, "'", "''"), strings.ReplaceAll(pubName, "'", "''"))
+	if opts.lock {
 		// ALTER/DROP PUBLICATION updates this row. Hold its lock through the
 		// snapshot transaction so membership cannot change after authorization.
 		queryPubSQL += " for update"
@@ -95,7 +108,7 @@ func readSnapshotPublicationRow(
 	}
 
 	if !execResultArrayHasData(erArray) {
-		if missingAsNil {
+		if opts.missingAsNil {
 			return nil, nil
 		}
 		return nil, moerr.NewInternalErrorf(ctx, "publication %s.%s does not exist", pubAccountName, pubName)
@@ -126,6 +139,11 @@ func readSnapshotPublicationRow(
 		if accountList, err = erArray[0].GetString(ctx, i, 6); err != nil {
 			return nil, err
 		}
+		if extra != "" {
+			if row.sourceHint, err = publicationSourceHint(ctx, erArray[0], i, 7); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if accountID > uint64(^uint32(0)) {
 		return nil, moerr.NewInternalErrorf(ctx, "publication %s.%s has invalid account id %d", pubAccountName, pubName, accountID)
@@ -147,7 +165,7 @@ func readSnapshotPublicationRow(
 // resolveAccountFromPublication keeps its historical signature; the row read
 // and membership check are shared with the snapshot publication protocol.
 func resolveAccountFromPublication(ctx context.Context, bh BackgroundExec, pubAccountName string, pubName string, currentAccount string, lock bool) (accountID uint64, accountName string, err error) {
-	row, err := readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, currentAccount, lock, false)
+	row, err := readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, currentAccount, snapshotPublicationReadOptions{lock: lock})
 	if err != nil {
 		return 0, "", err
 	}
@@ -167,7 +185,7 @@ func deriveSnapshotPublicationSource(
 	if !row.databaseScoped() {
 		return row.accountID, nil
 	}
-	physID, _, err = getDbAccountIdAndTypeById(ctx, bh, row.databaseName, row.databaseID)
+	physID, _, err = getDbAccountIdAndTypeById(ctx, bh, row.databaseName, row.databaseID, row.accountID, row.accountList, row.sourceHint)
 	if err != nil {
 		return 0, err
 	}
@@ -250,7 +268,7 @@ func resolveSnapshotPublicationBinding(
 	pubAccountName string,
 	pubName string,
 ) (*snapshotPublicationBinding, error) {
-	row, err := readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, subscriberName, false, false)
+	row, err := readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, subscriberName, snapshotPublicationReadOptions{needSourceHint: true})
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +303,7 @@ func revalidateSnapshotPublicationBinding(
 	b *snapshotPublicationBinding,
 ) error {
 	reread, err := readSnapshotPublicationRow(
-		ctx, bh, b.row.accountName, b.row.pubName, b.subscriberName, false, true)
+		ctx, bh, b.row.accountName, b.row.pubName, b.subscriberName, snapshotPublicationReadOptions{missingAsNil: true, needSourceHint: true})
 	if err != nil {
 		return err
 	}
@@ -359,7 +377,7 @@ func lockPublicationSnapshotOwner(
 	if err = checkPublicationSubscriberGeneration(ctx, bh, subscriberName, subscriberID); err != nil {
 		return nil, 0, err
 	}
-	row, err = readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, subscriberName, true, false)
+	row, err = readSnapshotPublicationRow(ctx, bh, pubAccountName, pubName, subscriberName, snapshotPublicationReadOptions{lock: true, needSourceHint: true})
 	if err != nil {
 		return nil, 0, err
 	}

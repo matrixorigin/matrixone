@@ -1102,6 +1102,12 @@ func handleCloneTable(
 		}
 	}
 
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(reqCtx, ses, toAccountId); err != nil {
+		return
+	}
+	defer releaseTarget()
+
 	ctx = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), toAccountId)
 
 	var sql string
@@ -1422,6 +1428,12 @@ func handleCloneDatabaseWithSource(
 			}
 		}()
 	}
+
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(reqCtx, ses, source.toAccountId); err != nil {
+		return
+	}
+	defer releaseTarget()
 
 	trace.Log(reqCtx, "clone phase", "create target database")
 	ctx1 = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), source.toAccountId)

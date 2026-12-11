@@ -354,8 +354,8 @@ func (h Header) SetSchemaVersion(ver uint32) {
 	copy(h[8+2+ExtentSize:8+2+ExtentSize+4], types.EncodeUint32(&ver))
 }
 
-func (h Header) SchemaVersion(ver uint32) {
-	types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
+func (h Header) SchemaVersion() uint32 {
+	return types.DecodeUint32(h[8+2+ExtentSize : 8+2+ExtentSize+4])
 }
 
 // Magic returns the object magic stored in the first 8 bytes of the header

@@ -1402,7 +1402,7 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		// subscription.
 		bh := newAdmissionBh(t)
 
-		subMeta, err := checkSubscriptionValidCommon(context.Background(), ses, "s_view", "sys", "pub1", bh)
+		subMeta, err := testPublicationPin(t).checkSubscriptionValidCommon(context.Background(), ses, "s_view", "sys", "pub1", bh)
 		require.NoError(t, err)
 		require.Equal(t, "v_only", subMeta.Tables)
 		require.NotContains(t, joinStrings(bh.executedSQLs), "from mo_catalog.mo_tables where reldatabase")
@@ -1718,6 +1718,76 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 	})
 }
 
+func TestPublicationColdForeignOwnerLookup(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 0)
+	const db = "fsrc"
+	exact := fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(7), db)
+	target := subscriptionPublisherAccountLookupSQL([]string{"owner"})
+	bh := &backgroundExecTest{}
+	bh.init()
+	bh.sql2result[exact] = newMrsForPublicationColumns([]string{"account_id", "dat_type"}, nil)
+	bh.sql2result[target] = newMrsForPublicationColumns(
+		[]string{"account_id", "account_name"}, [][]interface{}{{uint64(2), "owner"}})
+
+	_, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, pubsub.AccountAll, nil)
+	require.ErrorContains(t, err, "does not exist")
+	require.Equal(t, []string{exact}, bh.executedSQLs)
+
+	bh.executedSQLs = nil
+	bh.sql2err[exact] = context.Canceled
+	_, _, err = getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{exact}, bh.executedSQLs)
+
+	delete(bh.sql2err, exact)
+	bh.executedSQLs = nil
+	bh.beforeExec = func(sql string) {
+		if sql == target {
+			bh.sql2result[exact] = newMrsForPublicationColumns(
+				[]string{"account_id", "dat_type"}, [][]interface{}{{uint64(2), ""}})
+		}
+	}
+	id, _, err := getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, "owner,reader", nil)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), id)
+	require.Equal(t, []string{exact, target, exact}, bh.executedSQLs)
+
+	// A stale or inconsistent hint must not authorize the row found by name/ID.
+	wrong := uint32(1)
+	_, _, err = getDbAccountIdAndTypeById(ctx, bh, db, 7, 0, pubsub.AccountAll, &wrong)
+	require.ErrorContains(t, err, "does not match")
+}
+
+func TestPublicationSourceHint(t *testing.T) {
+	for _, tc := range []struct {
+		raw            any
+		want           uint32
+		known, invalid bool
+	}{
+		{nil, 0, false, false},
+		{`null`, 0, false, true},
+		{`[]`, 0, false, true},
+		{`{"future_key":true}`, 0, false, false},
+		{`{"source_account_id":0}`, 0, true, false},
+		{`{"source_account_id":42,"future_key":[1]}`, 42, true, false},
+		{`{"source_account_id":4294967296}`, 0, false, true},
+	} {
+		rows := newMrsForRestoreStringRows([]string{"extra"}, [][]interface{}{{tc.raw}})
+		source, err := publicationSourceHint(t.Context(), rows, 0, 0)
+		if tc.invalid {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		if tc.known {
+			require.NotNil(t, source)
+			require.Equal(t, tc.want, *source)
+		} else {
+			require.Nil(t, source)
+		}
+	}
+}
+
 // TestCheckSubscriptionValidCommonResolvesPhysicalSource proves the
 // subscription metadata itself carries the account that physically owns the
 // published database: admission validates the physical catalog, and every
@@ -1767,7 +1837,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 
 	t.Run("the physical owner of the published database is resolved", func(t *testing.T) {
 		bh := newCommonBh(t)
-		subMeta, err := checkSubscriptionValidCommon(ctx, ses, "s_fsrc", "sys", "pub1", bh)
+		subMeta, err := testPublicationPin(t).checkSubscriptionValidCommon(ctx, ses, "s_fsrc", "sys", "pub1", bh)
 		require.NoError(t, err)
 		require.NotNil(t, subMeta)
 		require.Equal(t, int32(2), subMeta.AccountId,
@@ -1781,7 +1851,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 		defer func() { publisher.DbId = 7 }()
 		bh := newCommonBh(t)
 
-		subMeta, err := checkSubscriptionValidCommon(ctx, ses, "s_legacy", "sys", "pub1", bh)
+		subMeta, err := testPublicationPin(t).checkSubscriptionValidCommon(ctx, ses, "s_legacy", "sys", "pub1", bh)
 		require.NoError(t, err)
 		require.Equal(t, int32(0), subMeta.AccountId)
 		require.NotContains(t, joinStrings(bh.executedSQLs),
@@ -1793,7 +1863,7 @@ func TestCheckSubscriptionValidCommonResolvesPhysicalSource(t *testing.T) {
 		wantErr := errors.New("catalog unavailable")
 		bh.sql2err[fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(7), testPublicationScopeDatabase)] = wantErr
 
-		_, err := checkSubscriptionValidCommon(ctx, ses, "s_fsrc", "sys", "pub1", bh)
+		_, err := testPublicationPin(t).checkSubscriptionValidCommon(ctx, ses, "s_fsrc", "sys", "pub1", bh)
 		require.Error(t, err)
 		require.ErrorContains(t, err, wantErr.Error())
 	})
@@ -1998,6 +2068,13 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 }
 
+func testPublicationPin(t *testing.T) *publicationCatalogPin {
+	t.Helper()
+	pin := new(publicationCatalogPin)
+	t.Cleanup(pin.close)
+	return pin
+}
+
 // TestResolvePublicationDatabaseByNameAuthorizesForeignSource proves a
 // database owned by another account is resolved as a publication source only
 // for the sys account: an ordinary administrator must not be able to publish
@@ -2019,7 +2096,7 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 		bh.sql2result[dbIDSQL(1)] = dbRows(9)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
-		databaseCtx, dbId, _, err := resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
+		databaseCtx, dbId, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
 		require.NoError(t, err)
 		require.Equal(t, uint64(9), dbId)
 		accountID, err := defines.GetAccountId(databaseCtx)
@@ -2030,10 +2107,11 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	t.Run("sys may source a database owned by a target account", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result[dbIDSQL(0)] = newMrsForPublicationColumns([]string{"dat_id", "dat_type"}, nil)
 		bh.sql2result[dbIDSQL(2)] = dbRows(7)
 		ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 
-		databaseCtx, dbId, _, err := resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
+		databaseCtx, dbId, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
 		require.NoError(t, err)
 		require.Equal(t, uint64(7), dbId)
 		accountID, err := defines.GetAccountId(databaseCtx)
@@ -2047,10 +2125,11 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 		// The database exists only in the account that owns it, and that
 		// owner is the publication's sole target: the publication grants no
 		// account visibility the owner lacks.
+		bh.sql2result[dbIDSQL(1)] = newMrsForPublicationColumns([]string{"dat_id", "dat_type"}, nil)
 		bh.sql2result[dbIDSQL(2)] = dbRows(7)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
-		databaseCtx, dbId, _, err := resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
+		databaseCtx, dbId, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
 		require.NoError(t, err)
 		require.Equal(t, uint64(7), dbId)
 		accountID, err := defines.GetAccountId(databaseCtx)
@@ -2061,10 +2140,11 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 	t.Run("a general publisher cannot expose another account's database to a third account", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result[dbIDSQL(1)] = newMrsForPublicationColumns([]string{"dat_id", "dat_type"}, nil)
 		bh.sql2result[dbIDSQL(2)] = dbRows(7)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
-		_, _, _, err := resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2, 4})
+		_, _, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2, 4})
 		require.Error(t, err)
 		require.ErrorContains(t, err,
 			"a foreign source may be published by the sys account, or to the owner account alone")
@@ -2081,9 +2161,19 @@ func TestResolvePublicationDatabaseByNameAuthorizesForeignSource(t *testing.T) {
 			[]string{"dat_id", "dat_type"}, nil)
 		ctx := defines.AttachAccount(context.Background(), 1, rootID, moAdminRoleID)
 
-		_, _, _, err := resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
+		_, _, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
 		require.Error(t, err)
 		require.ErrorContains(t, err, "database 'fs9db' does not exist")
+	})
+
+	t.Run("publisher read errors stop the owner search", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2err[dbIDSQL(1)] = context.Canceled
+		ctx := defines.AttachAccountId(context.Background(), 1)
+		_, _, _, err := testPublicationPin(t).resolvePublicationDatabaseByName(ctx, bh, "fs9db", []uint32{2})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []string{dbIDSQL(1)}, bh.executedSQLs)
 	})
 }
 
@@ -2144,8 +2234,18 @@ func TestCheckSubscriptionValidCommonRejectsUnauthorizedForeignSource(t *testing
 
 	t.Run("the statement path rejects instead of resolving a publisher decoy", func(t *testing.T) {
 		bh := newUnauthorizedBh(t)
+		original := ses.txnHandler.storage
+		t.Cleanup(func() { ses.txnHandler.storage = original })
+		activated := false
+		ses.txnHandler.storage = &featureLimitCatalogEngine{activate: func(_ context.Context, id uint32) error {
+			require.Equal(t, uint32(2), id)
+			require.NotContains(t, bh.executedSQLs, fmt.Sprintf(getDbAccountIdAndTypByIdFormat, uint64(7), testPublicationScopeDatabase))
+			activated = true
+			return nil
+		}}
 
-		_, err := checkSubscriptionValidCommon(ctx, ses, "s_hij", "acc2", "pub1", bh)
+		_, err := testPublicationPin(t).checkSubscriptionValidCommon(ctx, ses, "s_hij", "acc2", "pub1", bh)
+		require.True(t, activated)
 		require.Error(t, err)
 		require.ErrorContains(t, err,
 			"a foreign source may be published by the sys account, or to the owner account alone")

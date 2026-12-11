@@ -473,6 +473,13 @@ func (exec *txnExecutor) exec(
 			// restore context at the end of the function
 			exec.ctx = originCtx
 		}()
+		if statementOption.RequiresTenantCatalog() {
+			release, err := engine.AcquireTenantCatalog(exec.ctx, exec.s.eng, statementOption.AccountID())
+			if err != nil {
+				return executor.Result{}, err
+			}
+			defer release()
+		}
 	}
 	//------------------------------------------------------------------------------------------------------------------
 	if statementOption.IgnoreForeignKey() {

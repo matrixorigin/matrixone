@@ -303,6 +303,7 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	remoteCatalogPins *engine.TenantCatalogPins // owned by the running remote pipeline
 	// Unprepared source metadata owners, never scheduled or run.
 	dependentSourceScopes []*Scope
 	scopes                []*Scope

@@ -179,6 +179,7 @@ create snapshot sp_src_base for table fsrc_db base;
 
 drop publication if exists p_fsrc;
 create publication p_fsrc database fsrc_db table base account vw02,vw03;
+select count(*) from mo_catalog.mo_pubs p join mo_catalog.mo_account a on json_unquote(json_extract(p.extra, '$.source_account_id')) = cast(a.account_id as char) where p.pub_name = 'p_fsrc' and a.account_name = 'vw02';
 -- the publisher (sys) now owns a same-named decoy database with different
 -- objects, including a decoy-only table the publication never lists
 drop database if exists fsrc_db;

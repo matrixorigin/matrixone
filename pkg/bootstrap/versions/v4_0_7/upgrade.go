@@ -95,6 +95,12 @@ func (v *versionHandle) UpgradeClusterEntryPage(_ context.Context, index int, tx
 	entry := clusterUpgEntries[index]
 	txn = limitedCatalogTxn{TxnExecutor: txn, limit: objectLimit}
 	start := time.Now()
+	if entry.UpgSql == publicationDatabaseIndexSQL {
+		// Finish the paged backfill before building or verifying the source index.
+		if more, err := upgradePublicationSources(txn); err != nil || more {
+			return more, err
+		}
+	}
 	if entry.TableName == catalog.MOSysAsyncTask && entry.UpgType == versions.MODIFY_METADATA {
 		accountID := uint32(txn.Txn().TxnOptions().AccountID)
 		done, err := entry.CheckFunc(txn, accountID)

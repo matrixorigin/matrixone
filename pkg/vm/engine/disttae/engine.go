@@ -149,6 +149,12 @@ func New(
 	for _, opt := range options {
 		opt(e)
 	}
+	if e.TracksTenantCatalog() {
+		s := newLazyCatalogCNState()
+		s.idle = newCatalogIdlePolicy(e.config.idleMode, e.config.idleTTL, e.config.retainAccounts)
+		s.idle.applied = e.pClient.LatestLogtailAppliedTime
+		e.pClient.lazyCatalog = s
+	}
 
 	if err := e.init(ctx); err != nil {
 		panic(err)
@@ -564,7 +570,9 @@ func (e *Engine) loadDatabaseFromStorage(
 	}
 	if row := res.Batches[0].RowCount(); row != 1 {
 		logerror()
-		panic("FIND_TABLE loadDatabaseFromStorage failed: table result row cnt != 1")
+		return nil, moerr.NewInternalErrorf(ctx,
+			"catalog-load loadDatabaseFromStorage: unexpected row count %d for %s.%v",
+			row, name, accountID)
 	}
 	bat := res.Batches[0]
 
@@ -624,8 +632,9 @@ func (e *Engine) Database(
 
 	catalog := e.GetLatestCatalogCache()
 
-	if ok := catalog.GetDatabase(item); !ok {
-		if !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) {
+	if found, visible := catalog.LookupDatabase(item); !found {
+		if !visible || !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
+			!e.pClient.CanServeAccount(accountId, op.SnapshotTS()) {
 			logutil.Info(
 				"engine.database.load.from.storage",
 				zap.String("name", name),
@@ -772,7 +781,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 	// not found in tableOps, try cache
 	if tableName == "" {
 		cache := e.GetLatestCatalogCache()
-		cacheItem := cache.GetTableByIdAndTime(accountId, 0 /*db is not specified */, tableId, txn.op.SnapshotTS())
+		cacheItem, visible := cache.LookupTableByID(accountId, 0 /*db is not specified */, tableId, txn.op.SnapshotTS())
 		if cacheItem == nil {
 			latest := cache.GetTableById(accountId, 0, tableId)
 			if latest != nil && isSessionTemporaryCatalogItem(
@@ -794,7 +803,8 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !cache.CanServe(types.TimestampToTS(op.SnapshotTS())) {
+		} else if !visible || !cache.CanServe(types.TimestampToTS(op.SnapshotTS())) ||
+			!e.pClient.CanServeAccount(accountId, op.SnapshotTS()) {
 			// not found in cache, try storage
 			logutil.Info(
 				"engine.relation.load.from.storage",
@@ -1506,6 +1516,52 @@ func (e *Engine) cleanMemoryTableWithTable(dbId, tblId uint64) {
 
 func (e *Engine) PushClient() *PushClient {
 	return &e.pClient
+}
+
+// ActivateTenantCatalog implements engine.TenantCatalogActivator.
+func (e *Engine) ActivateTenantCatalog(ctx context.Context, accountID uint32) error {
+	return e.pClient.ActivateTenantCatalog(ctx, e, accountID)
+}
+
+func (e *Engine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at timestamp.Timestamp) error {
+	c := &e.pClient
+	if c.lazyCatalog == nil || !c.lazyCatalog.isEnabled() || id == 0 {
+		return nil
+	}
+	if c.lazyCatalog.idle == nil || !c.lazyCatalog.idle.evict {
+		return c.ActivateTenantCatalog(ctx, e, id)
+	}
+	if c.LatestLogtailAppliedTime().Less(at) {
+		if _, err := e.cli.WaitLogTailAppliedAt(ctx, at); err != nil {
+			return err
+		}
+	}
+	c.lifecycleMu.Lock()
+	owner := c.ctx
+	c.lifecycleMu.Unlock()
+	if owner == nil || c.closed.Load() {
+		return context.Canceled
+	}
+	if err := owner.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := c.recoverIdleCatalog(ctx, owner, e, id, true)
+	return err
+}
+
+func (e *Engine) HasFullCatalogSubscription() bool {
+	return !e.config.lazyCatalogSubscription
+}
+
+func (e *Engine) TracksTenantCatalog() bool {
+	return e.config.lazyCatalogSubscription && e.config.idleTTL > 0 && (e.config.idleMode == "observe" || e.config.idleMode == "evict")
+}
+
+func (e *Engine) AcquireTenantCatalog(ctx context.Context, id uint32) (func(), error) {
+	return e.pClient.acquireTenantCatalog(ctx, e, id)
 }
 
 // TryToSubscribeTable implements the LogtailEngine interface.

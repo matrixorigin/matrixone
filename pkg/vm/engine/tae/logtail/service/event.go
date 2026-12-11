@@ -64,6 +64,10 @@ func (n *Notifier) NotifyReadBarrier(
 	ctx context.Context,
 	barrier readBarrierEvent,
 ) error {
+	return n.enqueueControl(ctx, event{barrier: &barrier})
+}
+
+func (n *Notifier) enqueueControl(ctx context.Context, e event) error {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	if n.closed {
@@ -74,7 +78,7 @@ func (n *Notifier) NotifyReadBarrier(
 		return n.ctx.Err()
 	case <-ctx.Done():
 		return context.Cause(ctx)
-	case n.C <- event{barrier: &barrier}:
+	case n.C <- e:
 		return nil
 	}
 }
@@ -95,6 +99,9 @@ func (n *Notifier) Drain() {
 			if event.barrier != nil && event.barrier.release != nil {
 				callbacks = append(callbacks, event.barrier.release)
 			}
+			if event.activation != nil {
+				callbacks = append(callbacks, event.activation.history.abort)
+			}
 		default:
 			n.mu.Unlock()
 			for _, callback := range callbacks {
@@ -106,8 +113,9 @@ func (n *Notifier) Drain() {
 }
 
 type event struct {
-	from, to timestamp.Timestamp
-	closeCB  func()
-	logtails []logtail.TableLogtail
-	barrier  *readBarrierEvent
+	from, to   timestamp.Timestamp
+	closeCB    func()
+	logtails   []logtail.TableLogtail
+	barrier    *readBarrierEvent
+	activation *activationResult
 }

@@ -133,6 +133,8 @@ func TestPublicationMutationUsesLifecycleOwnerTxn(t *testing.T) {
 	}
 }
 
+const publicationExtraColumnSQL = "select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'extra'"
+
 func Test_doCreatePublication(t *testing.T) {
 	mockedAccountsResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
@@ -223,6 +225,7 @@ func Test_doCreatePublication(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedPublicationRelations(ctrl))
 		// insert into mo_pubs
+		bh.EXPECT().GetExecResultSet().Return(nil) // pre-extra catalog
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		// getSubInfosFromPub
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
@@ -385,6 +388,121 @@ func TestCreatePublicationIfNotExistsSkipsExistingPublication(t *testing.T) {
 		require.NotContains(t, sql, "select account_id from mo_catalog.mo_account where account_id in")
 		require.NotContains(t, sql, "insert into mo_catalog.mo_pubs")
 		require.NotContains(t, sql, "mo_catalog.mo_subs")
+	}
+}
+
+func TestPublicationInsertSourceMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, db, raw, wantExtra string
+		foreign, legacy          bool
+	}{
+		{name: "local sys", db: "db1", wantExtra: `'{"source_account_id":0}'`},
+		{name: "foreign", db: "db1", foreign: true, wantExtra: `'{"source_account_id":1}'`},
+		{name: "account level", db: "*", wantExtra: "NULL"},
+		{name: "pre-column", db: "db1", legacy: true},
+		{name: "restored destination replaces historical owner", db: "db1",
+			raw: `{"next":18446744073709551615,"source_account_id":37}`, wantExtra: `'{"next":18446744073709551615,"source_account_id":0}'`},
+		{name: "account level restore keeps extensions", db: "*",
+			raw: `{"source_account_id":37,"future":{"v":"O'Brien"}}`, wantExtra: `'{"future":{"v":"O''Brien"}}'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh, ctx, _ := newCreatePublicationIfNotExistsTest(t, false, false)
+			ctx = defines.AttachAccount(ctx, sysAccountID, 56, 42)
+			if !tc.legacy {
+				bh.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{1}})
+			}
+			if tc.foreign {
+				bh.sql2result[fmt.Sprintf(getDbIdAndTypFormat, tc.db, 0)] = newMrsEmpty()
+				bh.sql2result[fmt.Sprintf(getDbIdAndTypFormat, tc.db, 1)] = newMrsForRestoreStringRows(
+					[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(8), ""}})
+			}
+			pub := &pubsub.PubInfo{
+				PubName: "pub1", DbName: tc.db, TablesStr: pubsub.TableAll, SubAccountsStr: "acc1", Comment: "note",
+				Extra: tc.raw,
+			}
+			stop := errors.New("insert reached")
+			bh.sqlPrefixErr["insert into mo_catalog.mo_pubs"] = stop
+			if tc.raw == "" {
+				stmt := publicationStatementForReplay(pub)
+				t.Cleanup(stmt.Free)
+				require.ErrorIs(t, createPublication(ctx, bh, stmt, 1), stop)
+			} else {
+				require.ErrorIs(t, createPublicationFromRestoreInfo(ctx, bh, pub, 42, nil), stop)
+			}
+			insert := bh.executedSQLs[len(bh.executedSQLs)-1]
+			if tc.legacy {
+				require.NotContains(t, insert, "extra")
+				require.Contains(t, insert, "now(), 42, 56, 'note');")
+			} else {
+				require.Contains(t, insert, "owner, creator, comment, extra)")
+				require.Contains(t, insert, "now(), 42, 56, 'note', "+tc.wantExtra+");")
+			}
+		})
+	}
+}
+
+func TestPublicationAlterSourceAssignment(t *testing.T) {
+	old := uint32(7)
+	t.Run("JSON null is not an object to patch", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{1}})
+		pub := &pubsub.PubInfo{DbName: "old", Extra: "null"}
+		_, err := publicationSourceAssignment(defines.AttachAccountId(t.Context(), 7), bh, pub, "new", 13)
+		require.ErrorContains(t, err, "expected an object")
+	})
+	for _, tc := range []struct {
+		name, oldDB, db, raw, want string
+		hint                       *uint32
+		legacy, readExtra          bool
+	}{
+		{name: "unrelated", oldDB: "db", db: "db", hint: &old},
+		{name: "wildcard unchanged", oldDB: "*", db: "*"},
+		{name: "wildcard with future keys", oldDB: "*", db: "*", raw: `{"future":false}`},
+		{name: "wildcard with explicit null key", oldDB: "*", db: "*", raw: `{"source_account_id":null,"future":false}`, readExtra: true,
+			want: `, database_name = '*', database_id = 0, extra = '{"future":false}'`},
+		{name: "backfill missing hint", oldDB: "db", db: "db",
+			want: ", database_name = 'db', database_id = 1, extra = json_set(coalesce(extra, json_object()), '$.source_account_id', 7)"},
+		{name: "database rebind", oldDB: "db", db: "newdb", hint: &old,
+			want: ", database_name = 'newdb', database_id = 1, extra = json_set(coalesce(extra, json_object()), '$.source_account_id', 7)"},
+		{name: "pre-column rebind", oldDB: "db", db: "newdb", legacy: true,
+			want: ", database_name = 'newdb', database_id = 1"},
+		{name: "remove sole key", oldDB: "db", db: "*", hint: &old, raw: `{"source_account_id":7}`, readExtra: true,
+			want: ", database_name = '*', database_id = 0, extra = NULL"},
+		{name: "remove only source key", oldDB: "db", db: "*", hint: &old, raw: `{"source_account_id":7,"k":[null,{"n":9007199254740993}]}`, readExtra: true,
+			want: `, database_name = '*', database_id = 0, extra = '{"k":[null,{"n":9007199254740993}]}'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			if !tc.legacy {
+				bh.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{1}})
+			}
+			const lockedRead = "select cast(extra as varchar) from mo_catalog.mo_pubs where account_id = 23 and pub_name = 'p' for update"
+			if tc.readExtra {
+				bh.sql2result[lockedRead] = newMrsForRestoreStringRows([]string{"extra"}, [][]interface{}{{tc.raw}})
+			}
+			pub := &pubsub.PubInfo{PubAccountId: 23, PubName: "p", DbName: tc.oldDB, SourceAccountID: tc.hint, Extra: tc.raw}
+			if tc.oldDB != "*" {
+				pub.DbId = 1
+			}
+			var dbID uint64
+			if tc.db != "*" {
+				dbID = 1
+			}
+			assignment, err := publicationSourceAssignment(defines.AttachAccountId(t.Context(), 7), bh, pub, tc.db, dbID)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, assignment)
+			switch {
+			case tc.want == "":
+				require.Empty(t, bh.executedSQLs)
+			case tc.readExtra:
+				require.Equal(t, []string{publicationExtraColumnSQL, lockedRead}, bh.executedSQLs)
+				require.Equal(t, []uint32{0, 0}, bh.executionAccountIDs)
+			default:
+				require.Equal(t, []string{publicationExtraColumnSQL}, bh.executedSQLs)
+			}
+		})
 	}
 }
 
@@ -744,6 +862,7 @@ func Test_doAlterPublication(t *testing.T) {
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
+		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(12)).Return(true, nil)
 		return []interface{}{er}
 	}
 
@@ -855,6 +974,7 @@ func Test_doAlterPublication(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedAlterPublicationRelations(ctrl))
 		// getSubInfosFromPub
+		bh.EXPECT().GetExecResultSet().Return(mockedCheckColResults(ctrl)) // ALTER writes extra on rebind
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		bh.EXPECT().GetExecResultSet().Return(mockedSubInfoResults(ctrl))
 		// updateMoSubs
@@ -909,6 +1029,7 @@ func Test_doAlterPublication2(t *testing.T) {
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
+		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(12)).Return(true, nil)
 		return []interface{}{er}
 	}
 
@@ -1093,10 +1214,14 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 				publicationAccounts = pubsub.AccountAll
 			}
 			pubSQL := fmt.Sprintf(getPubInfoSql, sysAccountID) + " and pub_name = 'pub1'"
-			bh.sql2result[pubSQL] = newMrsForRestoreStringRows(
-				[]string{"account_id", "account_name", "pub_name", "database_name", "database_id", "table_list", "account_list", "created_time", "update_time", "owner", "creator", "comment"},
-				[][]interface{}{{int64(sysAccountID), sysAccountName, "pub1", test.publication, test.publicationID, pubsub.TableAll, publicationAccounts, "", nil, uint64(0), uint64(0), "old"}},
-			)
+			columns := []string{"account_id", "account_name", "pub_name", "database_name", "database_id", "table_list", "account_list", "created_time", "update_time", "owner", "creator", "comment"}
+			row := []interface{}{int64(sysAccountID), sysAccountName, "pub1", test.publication, test.publicationID, pubsub.TableAll, publicationAccounts, "", nil, uint64(0), uint64(0), "old"}
+			if test.targetLookupDB != "" {
+				bh.sql2result[publicationExtraColumnSQL] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{1}})
+				pubSQL = fmt.Sprintf(getPubInfoWithExtraSQL, sysAccountID) + " and pub_name = 'pub1'"
+				columns, row = append(columns, "extra"), append(row, `{"source_account_id":0,"future":"keep"}`)
+			}
+			bh.sql2result[pubSQL] = newMrsForRestoreStringRows(columns, [][]interface{}{row})
 			if test.lookupDB != "" {
 				dbSQL, err := getSqlForGetDbIdAndType(ctx, test.lookupDB, true, uint64(sysAccountID))
 				require.NoError(t, err)
@@ -1113,6 +1238,9 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 				)
 			}
 			if test.targetLookupDB != "" {
+				publisherSQL, err := getSqlForGetDbIdAndType(ctx, test.targetLookupDB, true, uint64(sysAccountID))
+				require.NoError(t, err)
+				bh.sql2result[publisherSQL] = newMrsForRestoreStringRows([]string{"dat_id", "dat_type"}, nil)
 				dbSQL, err := getSqlForGetDbIdAndType(ctx, test.targetLookupDB, true, 1)
 				require.NoError(t, err)
 				bh.sql2result[dbSQL] = newMrsForRestoreStringRows(
@@ -1172,7 +1300,8 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 				require.NoError(t, err)
 				require.Contains(t, bh.executedSQLs, publisherLookup)
 				require.Contains(t, bh.executedSQLs, targetLookup)
-				require.Contains(t, strings.Join(bh.executedSQLs, "\n"), "database_id = 8")
+				require.Contains(t, strings.Join(bh.executedSQLs, "\n"),
+					"database_id = 8, extra = json_set(coalesce(extra, json_object()), '$.source_account_id', 1)")
 			}
 			if test.tableLookupDB != "" {
 				tableSQL := "show tables from " + sqlquote.Ident(test.tableLookupDB)
@@ -1221,6 +1350,7 @@ func Test_doDropPublication(t *testing.T) {
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(9)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetUint64(gomock.Any(), uint64(0), uint64(10)).Return(uint64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(11)).Return("", nil).AnyTimes()
+		er.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(12)).Return(true, nil)
 		return []interface{}{er}
 	}
 
@@ -1273,8 +1403,7 @@ func Test_doDropPublication(t *testing.T) {
 	})
 }
 
-func TestGetSqlForInsertIntoMoPubs(t *testing.T) {
-	ctx := defines.AttachAccountId(context.Background(), 0)
+func TestPublicationInsertNameValidation(t *testing.T) {
 	kases := []struct {
 		pubName      string
 		databaseName string
@@ -1282,23 +1411,34 @@ func TestGetSqlForInsertIntoMoPubs(t *testing.T) {
 	}{
 		{
 			pubName:      "abc",
-			databaseName: "abc",
+			databaseName: "db1",
 			err:          false,
 		},
 		{
 			pubName:      "abc\t",
-			databaseName: "abc",
+			databaseName: "db1",
 			err:          true,
 		},
 		{
 			pubName:      "abc",
-			databaseName: "abc\t",
+			databaseName: "db1\t",
 			err:          true,
 		},
 	}
 	for _, k := range kases {
-		_, err := getSqlForInsertIntoMoPubs(ctx, 0, "sys", k.pubName, k.databaseName, 0, false, "", "", "", true)
-		require.Equal(t, k.err, err != nil)
+		t.Run(k.pubName+"/"+k.databaseName, func(t *testing.T) {
+			bh, ctx, stmt := newCreatePublicationIfNotExistsTest(t, false, false)
+			stmt.Name, stmt.Database = tree.Identifier(k.pubName), tree.Identifier(k.databaseName)
+			stop := errors.New("insert reached")
+			bh.sqlPrefixErr["insert into mo_catalog.mo_pubs"] = stop
+			err := createPublication(ctx, bh, stmt, 1)
+			if k.err {
+				require.ErrorContains(t, err, "invalid input")
+				require.NotContains(t, strings.Join(bh.executedSQLs, "\n"), "insert into mo_catalog.mo_pubs")
+			} else {
+				require.ErrorIs(t, err, stop)
+			}
+		})
 	}
 }
 
@@ -2342,6 +2482,13 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 			wantDbs:     []string{"db1", "db1", "db1"},
 			wantTables:  []string{pubsub.TableAll, "ta", "tb"},
 		},
+		{
+			name:       "sys enumerates a cold publication owner's tables",
+			tenantName: sysAccountName, tenantID: sysAccountID, newSchema: true,
+			pubs:        []pubRow{{accountID: 1, accountName: "acc1", dbName: "db1", tables: pubsub.TableAll, subs: "acc2"}},
+			tablesQuery: true, tables: []string{"ta"},
+			wantDbs: []string{"db1", "db1"}, wantTables: []string{pubsub.TableAll, "ta"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -2387,7 +2534,17 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 			}
 
 			spc := &tree.ShowPublicationCoverage{Name: "pub1"}
+			var activated []uint32
+			ses.txnHandler.storage = &featureLimitCatalogEngine{activate: func(_ context.Context, id uint32) error {
+				activated = append(activated, id)
+				return nil
+			}}
 			err := doShowPublicationCoverage(ctx, ses, spc)
+			if tc.tablesQuery && tc.tenantID != uint32(tc.pubs[0].accountID) {
+				require.Equal(t, []uint32{uint32(tc.pubs[0].accountID)}, activated)
+			} else {
+				require.Empty(t, activated)
+			}
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tc.wantErr)

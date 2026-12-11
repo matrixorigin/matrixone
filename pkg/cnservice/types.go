@@ -137,7 +137,11 @@ type Config struct {
 	// FileService file service configuration
 
 	Engine struct {
-		Type EngineType `toml:"type"`
+		Type                    EngineType    `toml:"type"`
+		CatalogSubscriptionMode string        `toml:"catalog-subscription-mode"`
+		CatalogIdleMode         string        `toml:"catalog-cache-idle-mode"`
+		CatalogIdleTTL          toml.Duration `toml:"catalog-cache-idle-ttl"`
+		CatalogRetainAccounts   []uint32      `toml:"catalog-cache-retain-accounts"`
 
 		// only prefetch the matched dbname.tablename
 		//	'^mo_catalog\.mo_tables$',
@@ -368,6 +372,22 @@ func (c *Config) Validate() error {
 	if c.Engine.Type != EngineDistributedTAE {
 		return moerr.NewBadConfigNoCtx("unsupported CN engine: " + string(c.Engine.Type))
 	}
+	switch c.Engine.CatalogSubscriptionMode {
+	case "":
+		c.Engine.CatalogSubscriptionMode = "full"
+	case "lazy", "full":
+	default:
+		return moerr.NewBadConfigNoCtx("unsupported catalog-subscription-mode: " + c.Engine.CatalogSubscriptionMode)
+	}
+	switch c.Engine.CatalogIdleMode {
+	case "", "off":
+	case "observe", "evict":
+		if c.Engine.CatalogSubscriptionMode != "lazy" || c.Engine.CatalogIdleTTL.Duration <= 0 {
+			return moerr.NewBadConfigNoCtx("catalog-cache-idle-mode requires lazy subscription and a positive catalog-cache-idle-ttl")
+		}
+	default:
+		return moerr.NewBadConfigNoCtx("unsupported catalog-cache-idle-mode: " + c.Engine.CatalogIdleMode)
+	}
 	if c.Cluster.RefreshInterval.Duration == 0 {
 		c.Cluster.RefreshInterval.Duration = time.Second * 10
 	}
@@ -561,6 +581,9 @@ func (c *SiriusConfig) validate() error {
 
 // SetDefaultValue applies defaults without Validate's checks or global side effects.
 func (c *Config) SetDefaultValue() {
+	if c.Engine.CatalogSubscriptionMode == "" {
+		c.Engine.CatalogSubscriptionMode = "full"
+	}
 	foundMachineHost := c.setServiceDefaults()
 	c.setHAKeeperDefaults()
 	c.setTaskRunnerDefaults()

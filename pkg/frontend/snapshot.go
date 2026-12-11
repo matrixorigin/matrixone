@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -915,6 +916,24 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
+func acquireAccountCatalog(ctx context.Context, ses FeSession, accountID uint32) (func(), error) {
+	if accountID != 0 {
+		if h := ses.GetTxnHandler(); h != nil {
+			return engine.AcquireTenantCatalog(ctx, h.GetStorage(), accountID)
+		}
+	}
+	return func() {}, nil
+}
+
+func ensureAccountCatalogHistory(ctx context.Context, ses FeSession, id uint32, at timestamp.Timestamp) error {
+	if id != 0 {
+		if h := ses.GetTxnHandler(); h != nil {
+			return engine.EnsureTenantCatalogHistory(ctx, h.GetStorage(), id, at)
+		}
+	}
+	return nil
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	bh.SetRestore(true)
@@ -1006,6 +1025,19 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
 		return
+	}
+
+	// activate the target account's catalog so internal SQL can see its tables
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(ctx, ses, toAccountId); err != nil {
+		return
+	}
+	defer releaseTarget()
+
+	if restoreAccount != toAccountId {
+		if err = ensureAccountCatalogHistory(ctx, ses, restoreAccount, timestamp.Timestamp{PhysicalTime: snapshot.ts}); err != nil {
+			return
+		}
 	}
 
 	if stmt.Level == tree.RESTORELEVELTABLE {
@@ -1229,7 +1261,7 @@ func preflightRestoreSnapshotEntry(
 		if err != nil {
 			return err
 		}
-		if err = preflightRestoreAccountMetadata(ctx, bh, snapshot.ts, sourceAccount, targetAccount, targetExists); err != nil {
+		if err = preflightRestoreAccountMetadata(ctx, ses, bh, snapshot.ts, sourceAccount, targetAccount, targetExists); err != nil {
 			return err
 		}
 		if snapshot.level == tree.RESTORELEVELCLUSTER.String() {
@@ -3561,7 +3593,7 @@ func restoreToCluster(ctx context.Context,
 	for _, account := range pastExistsAccount {
 		accountID := uint32(account.accountId)
 		targetID, exists := currentIDs[account.accountName]
-		if err = preflightRestoreAccountMetadata(ctx, bh, snapshotTs, accountID, targetID, exists); err != nil {
+		if err = preflightRestoreAccountMetadata(ctx, ses, bh, snapshotTs, accountID, targetID, exists); err != nil {
 			return err
 		}
 		if err = preflightLogicalRestoreAccountFromTS(
@@ -4008,6 +4040,19 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 		return err
 	}
 	ctx = ownershipCtx
+
+	// activate the target account's catalog so internal SQL can see its tables
+	var releaseTarget func()
+	if releaseTarget, err = acquireAccountCatalog(ctx, ses, uint32(toAccountId)); err != nil {
+		return
+	}
+	defer releaseTarget()
+
+	if uint64(fromAccount) != toAccountId {
+		if err = ensureAccountCatalogHistory(ctx, ses, uint32(fromAccount), timestamp.Timestamp{PhysicalTime: snapshotTs}); err != nil {
+			return
+		}
+	}
 
 	// drop foreign key related tables first
 	if isNeedToCleanToDatabase {

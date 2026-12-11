@@ -20,8 +20,43 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
+
+type restorePreflightCatalogEngine struct {
+	featureLimitCatalogEngine
+	history func(uint32, timestamp.Timestamp) error
+}
+
+func (e *restorePreflightCatalogEngine) EnsureTenantCatalogHistory(_ context.Context, id uint32, at timestamp.Timestamp) error {
+	return e.history(id, at)
+}
+
+func TestRestoreCatalogActivationBeforePreflight(t *testing.T) {
+	ses := &Session{feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}}}
+	bh := &backgroundExecTest{}
+	bh.init()
+	var accounts []uint32
+	stop := moerr.NewInternalErrorNoCtx("target activation failed")
+	e := &restorePreflightCatalogEngine{}
+	ses.txnHandler.storage = e
+	e.history = func(account uint32, at timestamp.Timestamp) error {
+		require.Equal(t, uint32(42), account)
+		require.Equal(t, timestamp.Timestamp{PhysicalTime: 123}, at)
+		accounts = append(accounts, account)
+		return nil
+	}
+	e.activate = func(_ context.Context, account uint32) error {
+		require.Equal(t, uint32(43), account)
+		accounts = append(accounts, account)
+		return stop
+	}
+	err := preflightRestoreAccountMetadata(t.Context(), ses, bh, 123, 42, 43, true)
+	require.ErrorIs(t, err, stop)
+	require.Equal(t, []uint32{42, 43}, accounts)
+	require.Empty(t, bh.executedSQLs)
+}
 
 func TestIcebergAccountRestorePreflight(t *testing.T) {
 	const list = "select relname from mo_catalog.mo_tables {MO_TS = 123} where account_id = 42 and reldatabase = 'mo_catalog' and relname in ('mo_iceberg_catalogs','mo_iceberg_principal_map','mo_iceberg_residency_policy','mo_iceberg_tables','mo_iceberg_refs','mo_iceberg_publish_jobs','mo_iceberg_orphan_files','mo_iceberg_maintenance_jobs')"

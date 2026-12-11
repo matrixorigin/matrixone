@@ -1903,6 +1903,111 @@ type LogtailReadBarrier interface {
 	AcquireLogtailReadBarrier(ctx context.Context) (frontier timestamp.Timestamp, err error)
 }
 
+// TenantCatalogActivator is an optional interface for engines that support
+// lazy per-account catalog loading. If the engine implements this interface,
+// tenant-context execution must activate the catalog before resolving names,
+// including remote pipelines that do not authenticate a local session.
+type TenantCatalogActivator interface {
+	ActivateTenantCatalog(ctx context.Context, accountID uint32) error
+}
+
+// EnsureTenantCatalogHistory makes the account's catalog logtail available to
+// snapshot readers. It does not require that the account still exists today.
+func EnsureTenantCatalogHistory(ctx context.Context, eng Engine, id uint32, at timestamp.Timestamp) error {
+	if id == 0 {
+		return nil
+	}
+	if h, ok := eng.(interface {
+		EnsureTenantCatalogHistory(context.Context, uint32, timestamp.Timestamp) error
+	}); ok {
+		return h.EnsureTenantCatalogHistory(ctx, id, at)
+	}
+	if a, ok := eng.(TenantCatalogActivator); ok {
+		return a.ActivateTenantCatalog(ctx, id)
+	}
+	return nil
+}
+
+type TenantCatalogHolder interface {
+	TracksTenantCatalog() bool
+	AcquireTenantCatalog(context.Context, uint32) (func(), error)
+}
+
+func TracksTenantCatalog(eng Engine) bool {
+	h, ok := eng.(TenantCatalogHolder)
+	return ok && h.TracksTenantCatalog()
+}
+
+// AcquireTenantCatalog pins the catalog for the lifetime of its consumer.
+// Engines without eviction retain the existing activation contract.
+func AcquireTenantCatalog(ctx context.Context, eng Engine, id uint32) (func(), error) {
+	if id != 0 {
+		if h, ok := eng.(TenantCatalogHolder); ok && h.TracksTenantCatalog() {
+			return h.AcquireTenantCatalog(ctx, id)
+		}
+		if a, ok := eng.(TenantCatalogActivator); ok {
+			if err := a.ActivateTenantCatalog(ctx, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return func() {}, nil
+}
+
+// TenantCatalogPins holds each referenced account once for one execution.
+// Activation can wait for logtail, so it must not hold the set's lock.
+type TenantCatalogPins struct {
+	mu       sync.Mutex
+	releases map[uint32]func()
+	closed   bool
+}
+
+func (p *TenantCatalogPins) Hold(ctx context.Context, eng Engine, id uint32) error {
+	if id == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	exists, closed := p.releases[id] != nil, p.closed
+	p.mu.Unlock()
+	if closed {
+		return context.Canceled
+	}
+	if exists {
+		return nil
+	}
+	release, err := AcquireTenantCatalog(ctx, eng, id)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	closed = p.closed
+	if !closed && p.releases[id] == nil {
+		if p.releases == nil {
+			p.releases = make(map[uint32]func())
+		}
+		p.releases[id] = release
+		release = nil
+	}
+	p.mu.Unlock()
+	if release != nil {
+		release()
+	}
+	if closed {
+		return context.Canceled
+	}
+	return nil
+}
+
+func (p *TenantCatalogPins) Close() {
+	p.mu.Lock()
+	releases := p.releases
+	p.releases, p.closed = nil, true
+	p.mu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}
+
 // CatalogCacheGCer is an optional interface for engines that support
 // on-demand GC of the in-memory catalog cache.
 type CatalogCacheGCer interface {

@@ -50,18 +50,20 @@ type AccountInfo struct {
 }
 
 type PubInfo struct {
-	PubAccountId   uint32
-	PubAccountName string
-	PubName        string
-	DbName         string
-	DbId           uint64
-	TablesStr      string
-	SubAccountsStr string
-	CreateTime     string
-	UpdateTime     string
-	Owner          uint32
-	Creator        uint32
-	Comment        string
+	PubAccountId    uint32
+	PubAccountName  string
+	PubName         string
+	DbName          string
+	DbId            uint64
+	SourceAccountID *uint32 // Physical database owner, if recorded (zero is sys).
+	Extra           string  // Raw publication metadata for replay; empty for SQL NULL or a pre-column row.
+	TablesStr       string
+	SubAccountsStr  string
+	CreateTime      string
+	UpdateTime      string
+	Owner           uint32
+	Creator         uint32
+	Comment         string
 }
 
 func (pubInfo *PubInfo) GetSubAccountNames() (names []string) {

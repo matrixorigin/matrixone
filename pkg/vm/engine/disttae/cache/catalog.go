@@ -15,7 +15,9 @@
 package cache
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ import (
 	"github.com/tidwall/btree"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -41,7 +44,7 @@ import (
 )
 
 func NewCatalog() *CatalogCache {
-	cc := &CatalogCache{
+	cc := &CatalogCache{catalogCacheData: &catalogCacheData{
 		tables: &tableCache{
 			data:       btree.NewBTreeG(tableItemLess),
 			cpkeyIndex: btree.NewBTreeG(tableItemCPKeyLess),
@@ -55,7 +58,7 @@ func NewCatalog() *CatalogCache {
 			start types.TS
 			end   types.TS
 		}{start: types.MaxTs()},
-	}
+	}}
 	cc.tableQueryProbePool.New = func() any {
 		return new(TableItem)
 	}
@@ -265,7 +268,7 @@ func (cc *CatalogCache) Databases(accountId uint32, ts timestamp.Timestamp) []st
 		AccountId: accountId,
 	}
 	mp := make(map[string]struct{})
-	cc.databases.data.Ascend(key, func(item *DatabaseItem) bool {
+	cc.ascendDatabases(key, ts, func(item *DatabaseItem) bool {
 		if item.AccountId != accountId {
 			return false
 		}
@@ -293,7 +296,7 @@ func (cc *CatalogCache) Tables(accountId uint32, databaseId uint64,
 		DatabaseId: databaseId,
 	}
 	mp := make(map[string]struct{})
-	cc.tables.data.Ascend(key, func(item *TableItem) bool {
+	cc.ascendTables(key, ts, func(item *TableItem) bool {
 		if item.AccountId != accountId || item.DatabaseId != databaseId {
 			return false
 		}
@@ -319,6 +322,12 @@ func (cc *CatalogCache) Tables(accountId uint32, databaseId uint64,
 // GetTableByIdAndTime's complexicity is O(n), where n is the number of all tables in the database
 // Note: if databaseId is 0, it means the database is not specified. will scan all tables under the account
 func (cc *CatalogCache) GetTableByIdAndTime(accountID uint32, databaseId, tblId uint64, ts timestamp.Timestamp) *TableItem {
+	item, _ := cc.LookupTableByID(accountID, databaseId, tblId, ts)
+	return item
+}
+
+// LookupTableByID also reports whether the account was readable during this lookup.
+func (cc *CatalogCache) LookupTableByID(accountID uint32, databaseId, tblId uint64, ts timestamp.Timestamp) (*TableItem, bool) {
 	// Snapshot of the table data:
 	// acc dbid tblname ts
 	//   0 42 A 5
@@ -344,7 +353,7 @@ func (cc *CatalogCache) GetTableByIdAndTime(accountID uint32, databaseId, tblId 
 
 	prevTableName := ""
 	prevDbId := databaseId
-	cc.tables.data.Ascend(key, func(item *TableItem) bool {
+	visible := cc.ascendTables(key, ts, func(item *TableItem) bool {
 		if item.AccountId != accountID {
 			return false
 		}
@@ -375,7 +384,7 @@ func (cc *CatalogCache) GetTableByIdAndTime(accountID uint32, databaseId, tblId 
 		// no need to check the items with the same name
 		return true
 	})
-	return rel
+	return rel, visible
 }
 
 // GetTablesByIdAndTime resolves IDs in one traversal of the name-ordered
@@ -397,7 +406,7 @@ func (cc *CatalogCache) GetTablesByIdAndTime(accountID uint32, databaseID uint64
 	remaining := len(wanted)
 	prevTableName := ""
 	prevDatabaseID := databaseID
-	cc.tables.data.Ascend(&TableItem{AccountId: accountID, DatabaseId: databaseID}, func(item *TableItem) bool {
+	cc.ascendTables(&TableItem{AccountId: accountID, DatabaseId: databaseID}, ts, func(item *TableItem) bool {
 		if item.AccountId != accountID {
 			return false
 		}
@@ -492,7 +501,7 @@ func (cc *CatalogCache) GetTableByName(aid uint32, databaseID uint64, tableName 
 		Ts:         types.MaxTs().ToTimestamp(),
 	}
 	var current *TableItem
-	cc.tables.data.Ascend(probe, func(item *TableItem) bool {
+	cc.ascendTables(probe, probe.Ts, func(item *TableItem) bool {
 		if item.AccountId != aid || item.DatabaseId != databaseID || item.Name != tableName {
 			return false
 		}
@@ -506,9 +515,15 @@ func (cc *CatalogCache) GetTableByName(aid uint32, databaseID uint64, tableName 
 }
 
 func (cc *CatalogCache) GetTable(tbl *TableItem) bool {
+	found, _ := cc.LookupTable(tbl)
+	return found
+}
+
+// LookupTable distinguishes an authoritative miss from a rebuilding projection.
+func (cc *CatalogCache) LookupTable(tbl *TableItem) (bool, bool) {
 	var find bool
 
-	cc.tables.data.Ascend(tbl, func(item *TableItem) bool {
+	visible := cc.ascendTables(tbl, tbl.Ts, func(item *TableItem) bool {
 		if item.AccountId != tbl.AccountId ||
 			item.DatabaseId != tbl.DatabaseId ||
 			item.Name != tbl.Name {
@@ -523,7 +538,7 @@ func (cc *CatalogCache) GetTable(tbl *TableItem) bool {
 		return false
 	})
 
-	return find
+	return find, visible
 }
 
 func (cc *CatalogCache) GetStartTS() types.TS {
@@ -554,39 +569,49 @@ func (cc *CatalogCache) GetPreparedMetadataTS() timestamp.Timestamp {
 }
 
 func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
-	var find bool
+	// qry.Ts is the comparison baseline, not the snapshot being read. A
+	// matching live identity is sufficient even if GC retired its history.
+	// On a miss, a GC or rebuild may also have discarded a DROP tombstone.
+	cannotConfirm := func(matched bool) bool {
+		return cc.visibility != nil && !cc.visibility.CanReuseVersion(qry.AccountId, qry.Ts, matched)
+	}
+	dbMatched := qry.DatabaseName == ""
 	if qry.DatabaseName != "" {
+		var changed bool
 		key := cc.databaseQueryProbePool.Get().(*DatabaseItem)
 		*key = DatabaseItem{
 			AccountId: qry.AccountId,
 			Name:      qry.DatabaseName,
 			Ts:        types.MaxTs().ToTimestamp(),
 		}
-		cc.databases.data.Ascend(key, func(item *DatabaseItem) bool {
+		visible := cc.ascendDatabases(key, key.Ts, func(item *DatabaseItem) bool {
 			if item.AccountId != qry.AccountId || item.Name != qry.DatabaseName {
 				return false
 			}
-			if item.Ts.Greater(qry.Ts) && (item.deleted || item.Id != qry.DatabaseId) {
-				find = true
-			}
+			dbMatched = !item.deleted && item.Id == qry.DatabaseId
+			changed = !dbMatched && item.Ts.Greater(qry.Ts)
 			return false
 		})
 		releaseDatabaseQueryProbe(&cc.databaseQueryProbePool, key)
-		if find {
+		if !visible || changed {
 			return true
 		}
 	}
 	if qry.Name == "" {
+		// An unnamed dependency has no identity to compare across a rebuild.
+		if (qry.DatabaseId == 0 || qry.DatabaseName == "") && cc.visibility != nil && !cc.visibility.CoversSince(qry.AccountId, qry.Ts) {
+			return true
+		}
 		if qry.DatabaseId == 0 {
 			cc.tableChange.RLock()
 			latest := cc.tableChange.byAccount[tableChangeBucket(qry.AccountId)]
 			cc.tableChange.RUnlock()
-			return latest.Greater(qry.Ts)
+			return latest.Greater(qry.Ts) || cannotConfirm(dbMatched)
 		}
 		// A database-only marker protects the target database identity. The
 		// database lookup above already detected deletion/recreation, and table
 		// changes inside the same database are unrelated to that dependency.
-		return false
+		return cannotConfirm(dbMatched)
 	}
 
 	key := cc.tableQueryProbePool.Get().(*TableItem)
@@ -596,27 +621,30 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		Name:       qry.Name,
 		Ts:         types.MaxTs().ToTimestamp(), // get the latest version
 	}
-	cc.tables.data.Ascend(key, func(item *TableItem) bool {
+	var same, changed bool
+	visible := cc.ascendTables(key, key.Ts, func(item *TableItem) bool {
 		if item.AccountId != qry.AccountId || item.DatabaseId != qry.DatabaseId || item.Name != qry.Name {
 			return false
 		}
 
-		if item.Ts.Greater(qry.Ts) {
-			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version ||
-				(qry.Owner != nil && item.Owner != *qry.Owner) {
-				find = true
-			}
-		}
+		identityChanged := item.deleted || item.Id != qry.TableId || (qry.Owner != nil && item.Owner != *qry.Owner)
+		same = !identityChanged && item.Version == qry.Version
+		changed = item.Ts.Greater(qry.Ts) && (identityChanged || item.Version > qry.Version)
 		return false
 	})
 	releaseTableQueryProbe(&cc.tableQueryProbePool, key)
-	return find
+	return !visible || changed || cannotConfirm(dbMatched && same)
 }
 
 func (cc *CatalogCache) GetDatabase(db *DatabaseItem) bool {
+	found, _ := cc.LookupDatabase(db)
+	return found
+}
+
+func (cc *CatalogCache) LookupDatabase(db *DatabaseItem) (bool, bool) {
 	var find bool
 
-	cc.databases.data.Ascend(db, func(item *DatabaseItem) bool {
+	visible := cc.ascendDatabases(db, db.Ts, func(item *DatabaseItem) bool {
 		if item.AccountId != db.AccountId || item.Name != db.Name {
 			return false
 		}
@@ -629,7 +657,7 @@ func (cc *CatalogCache) GetDatabase(db *DatabaseItem) bool {
 		return false
 	})
 
-	return find
+	return find, visible
 }
 
 func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
@@ -641,6 +669,9 @@ func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 	for i, ts := range timestamps {
 		pk := cpks.GetBytesAt(i)
 		cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts.ToTimestamp()}, func(item *TableItem) bool {
+			if !bytes.Equal(item.CPKey, pk) {
+				return false
+			}
 			newItem := &TableItem{
 				deleted:    true,
 				Id:         item.Id,
@@ -664,6 +695,9 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 	for i, ts := range timestamps {
 		pk := cpks.GetBytesAt(i)
 		cc.databases.cpkeyIndex.Ascend(&DatabaseItem{CPKey: pk, Ts: ts.ToTimestamp()}, func(item *DatabaseItem) bool {
+			if !bytes.Equal(item.CPKey, pk) {
+				return false
+			}
 			newItem := &DatabaseItem{
 				deleted:   true,
 				Id:        item.Id,
@@ -675,7 +709,7 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 				CreateSql: item.CreateSql,
 				Ts:        ts.ToTimestamp(),
 			}
-			cc.databases.data.Set(newItem)
+			cc.setDatabaseVersion(newItem)
 			return false
 		})
 	}
@@ -746,7 +780,7 @@ func (cc *CatalogCache) setTableItem(item *TableItem, updateCPKey bool) {
 }
 
 func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
-	cc.tables.data.Set(item)
+	cc.setTableVersion(item)
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
 	}
@@ -761,6 +795,10 @@ func tableChangeBucket(accountID uint32) uint32 {
 }
 
 func ParseColumnsBatchAnd(bat *batch.Batch, f func(map[TableItemKey]Columns)) {
+	f(parseColumnsBatch(bat))
+}
+
+func parseColumnsBatch(bat *batch.Batch) map[TableItemKey]Columns {
 	var tblKey TableItemKey
 
 	mp := make(map[TableItemKey]Columns) // TableItem -> columns
@@ -817,7 +855,7 @@ func ParseColumnsBatchAnd(bat *batch.Batch, f func(map[TableItemKey]Columns)) {
 		col.GeneratedExpr = append(col.GeneratedExpr, generatedExprs.GetBytesAt(i)...)
 		mp[tblKey] = append(mp[tblKey], col)
 	}
-	f(mp)
+	return mp
 }
 
 func InitTableItemWithColumns(item *TableItem, cols Columns) {
@@ -887,35 +925,80 @@ func deriveReplayClusterKey(item *TableItem) *readutil.ClusterKeyDescriptor {
 func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 	cc.tableChange.Lock()
 	defer cc.tableChange.Unlock()
-	ParseColumnsBatchAnd(bat, func(mp map[TableItemKey]Columns) {
-		queryKey := new(TableItem)
-		for k, cols := range mp {
-			queryKey.Name = k.Name
-			queryKey.AccountId = k.AccountId
-			queryKey.DatabaseId = k.DatabaseId
-			queryKey.Id = k.Id
-			queryKey.Ts = k.Ts.toTs()
-			item, exist := cc.tables.data.Get(queryKey)
-			if !exist && cc.columnUpdateLeavesProjectionUnchanged(queryKey, cols) {
-				continue
-			}
-			if !exist || item.deleted || item.Id != k.Id {
-				logutil.Errorf(
-					"catalog-cache table %v-%v-%v not found when inserting columns",
-					k.AccountId, k.DatabaseId, k.Name,
-				)
-				continue
-			}
-			InitTableItemWithColumns(item, cols)
+	key := new(TableItem)
+	for k, cols := range parseColumnsBatch(bat) {
+		if item := cc.columnTable(key, k, cols); item != nil {
+			cc.setColumnSchemaLocked(item.withColumns(cols))
 		}
-	})
+	}
+}
+
+// ReplayColumns applies a snapshot to this cache generation. The caller queues
+// live updates until replay finishes; other tenants need not wait for schema construction.
+func (cc *CatalogCache) ReplayColumns(ctx context.Context, bat *batch.Batch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := new(TableItem)
+	for k, cols := range parseColumnsBatch(bat) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if item := cc.columnTable(key, k, cols); item != nil {
+			if err := cc.publishReplaySchema(ctx, item, item.withColumns(cols)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (cc *CatalogCache) columnTable(key *TableItem, k TableItemKey, cols Columns) *TableItem {
+	key.Name, key.AccountId, key.DatabaseId, key.Id, key.Ts = k.Name, k.AccountId, k.DatabaseId, k.Id, k.Ts.toTs()
+	item, ok := cc.tables.data.Get(key)
+	if ok && !item.deleted && item.Id == k.Id {
+		return item
+	}
+	if ok || !cc.columnUpdateLeavesProjectionUnchanged(key, cols) {
+		logutil.Errorf("catalog-cache table %v-%v-%v not found when inserting columns", k.AccountId, k.DatabaseId, k.Name)
+	}
+	return nil
+}
+
+func (item *TableItem) withColumns(cols Columns) *TableItem {
+	next := *item // Published items are immutable, including for readers holding the old version.
+	InitTableItemWithColumns(&next, cols)
+	return &next
+}
+
+func (cc *CatalogCache) publishReplaySchema(ctx context.Context, old, next *TableItem) error {
+	// GC deletes by key, and eviction uses this same lock order. Neither may
+	// remove the version between the identity check and the two index writes.
+	cc.gcMu.Lock()
+	defer cc.gcMu.Unlock()
+	cc.tableChange.Lock()
+	defer cc.tableChange.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if current, _ := cc.tables.data.Get(old); current != old {
+		return moerr.NewInternalErrorf(ctx, "catalog replay: table %d/%d/%s (id %d) changed during schema construction",
+			old.AccountId, old.DatabaseId, old.Name, old.Id)
+	}
+	cc.setColumnSchemaLocked(next)
+	return nil
+}
+
+func (cc *CatalogCache) setColumnSchemaLocked(item *TableItem) {
+	cc.setTableVersion(item)
+	cc.tables.cpkeyIndex.Set(item)
 }
 
 func (cc *CatalogCache) InsertDatabase(bat *batch.Batch) {
 	cc.tableChange.Lock()
 	defer cc.tableChange.Unlock()
 	ParseDatabaseBatchAnd(bat, func(item *DatabaseItem) {
-		cc.databases.data.Set(item)
+		cc.setDatabaseVersion(item)
 		cc.databases.cpkeyIndex.Set(item)
 	})
 }
@@ -1296,6 +1379,9 @@ func (cc *CatalogCache) ReplayClusterKey(account uint32, dbID, tableID uint64, n
 	probe := &TableItem{AccountId: account, DatabaseId: dbID, Name: name, Ts: at}
 	var result *readutil.ClusterKeyDescriptor
 	cc.tables.data.Ascend(probe, func(item *TableItem) bool {
+		if cc.visibility != nil && !cc.visibility.CoversSince(account, at) {
+			return false
+		}
 		if item.AccountId != account || item.DatabaseId != dbID || item.Name != name {
 			return false
 		}

@@ -513,6 +513,15 @@ func publicationSystemRelationAvailable(
 		return true, nil
 	}
 
+	for _, target := range targetAccountIDs {
+		if target != publicationTargetAnyGeneralAccount {
+			releaseTarget, err := acquirePublicationCatalog(ctx, bh, target)
+			if err != nil {
+				return false, err
+			}
+			defer releaseTarget()
+		}
+	}
 	sql := fmt.Sprintf(
 		getPublicationSystemRelationFormat,
 		sanitizeSQLInput(database), sanitizeSQLInput(relation))

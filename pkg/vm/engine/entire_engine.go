@@ -151,3 +151,20 @@ func (e *EntireEngine) GetMessageCenter() any {
 func (e *EntireEngine) GetService() string {
 	return e.Engine.GetService()
 }
+
+func (e *EntireEngine) ActivateTenantCatalog(ctx context.Context, accountID uint32) error {
+	if activator, ok := e.Engine.(TenantCatalogActivator); ok {
+		return activator.ActivateTenantCatalog(ctx, accountID)
+	}
+	return nil
+}
+
+func (e *EntireEngine) TracksTenantCatalog() bool { return TracksTenantCatalog(e.Engine) }
+
+func (e *EntireEngine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at timestamp.Timestamp) error {
+	return EnsureTenantCatalogHistory(ctx, e.Engine, id, at)
+}
+
+func (e *EntireEngine) AcquireTenantCatalog(ctx context.Context, id uint32) (func(), error) {
+	return AcquireTenantCatalog(ctx, e.Engine, id)
+}
