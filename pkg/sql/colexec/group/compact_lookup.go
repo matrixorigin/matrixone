@@ -119,6 +119,9 @@ func (ctr *container) previewCompactGroups(vecs []*vector.Vector, start, count i
 	if len(vecs) == 2 && count > 1 && vecs[0].GetType().Oid == types.T_char && vecs[1].GetType().Oid == types.T_char {
 		return lookup.previewFlatTuple(vecs, start, count)
 	}
+	if len(vecs) == 2 && count > 1 && vecs[0].GetType().Oid == types.T_rune1 && vecs[1].GetType().Oid == types.T_rune1 {
+		return lookup.previewRuneTuple(vecs, start, count)
+	}
 	clear(lookup.codes[:count])
 	for col, vec := range vecs {
 		if !compactColumnCodes(vec, start, lookup.codes[:count], col == 0) {
@@ -166,6 +169,42 @@ func (lookup *compactGroupLookup) previewFlatTuple(vecs []*vector.Vector, start,
 		return groupInsertPreview{}, false, nil
 	}
 	return groupInsertPreview{values: lookup.values[:count], inserted: lookup.inserted[:count], existingOnly: true}, true, nil
+}
+
+// previewRuneTuple is previewFlatTuple for two Rune1 columns (TPC-H Q1's
+// l_returnflag, l_linestatus): one pass computes each row's code and looks
+// up its group, without a branch per row. A code point that has no compact
+// code makes a code that is masked into range and invalidates the whole
+// chunk once the pass is over, so nothing it computed is used.
+func (lookup *compactGroupLookup) previewRuneTuple(vecs []*vector.Vector, start, count int) (groupInsertPreview, bool, error) {
+	left := vector.MustFixedColNoTypeCheck[types.Rune1](vecs[0])[start : start+count]
+	right := vector.MustFixedColNoTypeCheck[types.Rune1](vecs[1])[start : start+count]
+	codes, values, ids := lookup.codes[:count], lookup.values[:count], lookup.ids
+	right = right[:len(left)]
+	codes = codes[:len(left)]
+	values = values[:len(left)]
+	// The codes are those of compactColumnCodes: '' is 0, code point c is
+	// c + 1. Codes at or above compactCharDomain-1 have none, and set a bit
+	// of invalid at or above it.
+	var invalid uint32
+	missed := false
+	for i := range left {
+		a, b := uint32(left[i][0]+1), uint32(right[i][0]+1)
+		invalid |= a | b
+		code := (a&0xff)*compactCharDomain + b&0xff
+		codes[i] = code
+		id := ids[code]
+		values[i] = id
+		missed = missed || id == 0
+	}
+	if invalid >= compactCharDomain-1 {
+		return groupInsertPreview{}, false, nil
+	}
+	lookup.eligible = true
+	if missed {
+		return groupInsertPreview{}, false, nil
+	}
+	return groupInsertPreview{values: values, inserted: lookup.inserted[:count], existingOnly: true}, true, nil
 }
 
 // compactColumnCodes sets codes (first column) or appends to them (second
