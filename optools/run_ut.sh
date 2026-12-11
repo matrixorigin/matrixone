@@ -2387,6 +2387,10 @@ function run_prebuilt_race_commands(){
     fi
     previous_term_trap=$(trap -p TERM)
     function stop_prebuilt_race_commands(){
+        # Stopping is terminal: TERM must not interrupt pre-drain diagnostics
+        # or replace the owner before its descendants are joined. In Bash 5.2,
+        # a pending trap can also break command-substitution parsing here.
+        trap '' TERM
         local expired_file index
         # A pre-drain copy is explicitly live and potentially partial. Hard
         # links stay attached to the writer; copy fallbacks are finalized below.
@@ -2395,9 +2399,6 @@ function run_prebuilt_race_commands(){
                 retain_prebuilt_race_failure "${reports[index]}" "${index}" live-potentially-partial
             fi
         done
-        # Failed ownership is terminal: keep TERM ignored until the parent
-        # receives 125, rather than restoring a trap that can replace it.
-        trap '' TERM
         if ! terminate_ut_process_groups 20 ${child_pids[@]+"${child_pids[@]}"} >&2; then exit 125; fi
         wait 2>/dev/null || true
         # Watchdogs are now joined: a published failure remains authoritative
