@@ -182,15 +182,20 @@ func viewDescriptionRelation(
 	if err != nil {
 		return "", nil, nil, false, err
 	}
+	relation, err := metadataDescriptionRelation(ctx, def.TblId, cols, accountID, databaseName, viewName)
+	return relation, cols, dependencies, dependsOnUdf, err
+}
+
+func metadataDescriptionRelation(ctx CompilerContext, relationID uint64, cols []*ColDef, accountID uint32, databaseName, relationName string) (string, error) {
 	rows := make([]string, 0, len(cols))
 	for i, col := range cols {
 		if err := ctx.GetContext().Err(); err != nil {
-			return "", nil, nil, false, err
+			return "", err
 		}
 		typ := MakeTypeByPlan2Type(col.Typ)
 		typeBytes, err := types.Encode(&typ)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", err
 		}
 		defaultDef := col.Default
 		if defaultDef == nil {
@@ -198,7 +203,7 @@ func viewDescriptionRelation(
 		}
 		defaultBytes, err := types.Encode(defaultDef)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", err
 		}
 		notNull := 0
 		if col.Typ.NotNullable {
@@ -206,11 +211,11 @@ func viewDescriptionRelation(
 		}
 		rows = append(rows, fmt.Sprintf(
 			"row(%d,%d,%s,%s,%s,%d,unhex('%s'),%s,%d,unhex('%s'),0,0,0,cast(null as varchar),'')",
-			accountID, def.TblId, formatStrLit(databaseName), formatStrLit(viewName),
+			accountID, relationID, formatStrLit(databaseName), formatStrLit(relationName),
 			formatStrLit(col.GetOriginCaseName()), i+1, hex.EncodeToString(typeBytes), formatStrLit(col.Typ.Enumvalues), notNull,
 			hex.EncodeToString(defaultBytes)))
 	}
 	return "(select * from (values " + strings.Join(rows, ",") + ") as view_columns(" +
 		"account_id,att_relname_id,att_database,att_relname,attname,attnum,atttyp,attr_enum,attnotnull," +
-		"att_default,att_is_hidden,att_is_auto_increment,attr_has_generated,attr_generated,att_comment))", cols, dependencies, dependsOnUdf, nil
+		"att_default,att_is_hidden,att_is_auto_increment,attr_has_generated,attr_generated,att_comment))", nil
 }

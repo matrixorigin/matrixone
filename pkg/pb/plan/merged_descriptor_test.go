@@ -27,9 +27,10 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	want := map[string]map[string]int32{
 		"Type":             {"numeric_attributes": 14},
 		"Function":         {"routine_call": 6},
-		"Node":             {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98},
+		"HashMapStats":     {"ranges": 11, "stringRanges": 12},
+		"Node":             {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98, "query_publication_ref": 200},
 		"PreInsertUkCtx":   {"key_diagnostic_exprs": 19},
-		"Query":            {"correlation": 19, "integer_precision": 20, "execution_dependent_access": 22, "select_lock_references": 21, "local_runtime_filter_domains": 23, "enum_set_result_types": 24, "routine_dependencies": 25},
+		"Query":            {"correlation": 19, "integer_precision": 20, "execution_dependent_access": 22, "select_lock_references": 21, "local_runtime_filter_domains": 23, "enum_set_result_types": 24, "routine_dependencies": 25, "query_publication_references": 27},
 		"Expr":             {"candidate_filter": 27},
 		"CreateDatabase":   {"defaults": 5},
 		"AlterDatabase":    {"defaults": 3},
@@ -40,6 +41,25 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	}
 	file := decodePlanDescriptor(t, proto.FileDescriptor("plan.proto"))
 	for _, message := range file.GetMessageType() {
+		if message.GetName() == "Node" {
+			for _, field := range []struct {
+				name   string
+				number int32
+			}{
+				{"adaptive_top_fallback_on_empty", 92},
+				{"query_publication_output", 99},
+			} {
+				require.Contains(t, message.GetReservedName(), field.name)
+				reserved := false
+				for _, span := range message.GetReservedRange() {
+					if span.GetStart() <= field.number && field.number < span.GetEnd() {
+						reserved = true
+						break
+					}
+				}
+				require.True(t, reserved, "Node must reserve former %s tag %d", field.name, field.number)
+			}
+		}
 		if message.GetName() == "Expr" || message.GetName() == "FoldVal" {
 			for _, field := range message.GetField() {
 				require.NotEqual(t, "temporal_candidate_guard", field.GetName())
@@ -61,6 +81,20 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	require.Empty(t, want, "missing merged message descriptors")
 }
 
+func TestNodeReadPolicyAndQueryPublicationWireTags(t *testing.T) {
+	var readPolicy Node
+	// Field 98 is the upstream uint64 read policy. 528 combines SkipFullFilePreloads and ColumnPrefetch.
+	require.NoError(t, readPolicy.Unmarshal([]byte{0x90, 0x06, 0x90, 0x04}))
+	require.Equal(t, uint64(528), readPolicy.ReadPolicy)
+	require.Zero(t, readPolicy.QueryPublicationRef)
+
+	var publication Node
+	// Field 200 is the uint32 query publication reference. Use fixed wire bytes to lock the tag.
+	require.NoError(t, publication.Unmarshal([]byte{0xc0, 0x0c, 0x01}))
+	require.Equal(t, uint32(1), publication.QueryPublicationRef)
+	require.Zero(t, publication.ReadPolicy)
+}
+
 func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	original := validIntegerPrecisionQuery()
 	original.ExecutionDependentAccess = true
@@ -77,8 +111,11 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 		FunctionRef: &FunctionRef{FunctionId: 3, Revision: 7},
 		Language:    "SQL", NamespaceFingerprint: "namespace",
 	}}
+	original.QueryPublicationReferences = []*QueryPublicationReference{{
+		SubscriptionName: "sub", PublicationName: "pub",
+	}}
 	original.Nodes = append(original.Nodes, &Node{
-		NodeType: Node_TABLE_SCAN, NodeId: int32(len(original.Nodes)), ReadPolicy: 1,
+		NodeType: Node_TABLE_SCAN, NodeId: int32(len(original.Nodes)), ReadPolicy: 528, QueryPublicationRef: 1,
 	})
 	encoded, err := original.Marshal()
 	require.NoError(t, err)
@@ -91,6 +128,7 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	require.Equal(t, original.SelectLockReferences, decoded.SelectLockReferences)
 	require.Equal(t, original.EnumSetResultTypes, decoded.EnumSetResultTypes)
 	require.Equal(t, original.RoutineDependencies, decoded.RoutineDependencies)
+	require.Equal(t, original.QueryPublicationReferences, decoded.QueryPublicationReferences)
 	require.Equal(t, original.Nodes, decoded.Nodes)
 }
 

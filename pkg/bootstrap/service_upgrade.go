@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v2_0_0"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -319,7 +320,11 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 			// version. Reject that route before any catalog mutation instead of
 			// repeatedly advancing the tenant counter or hanging recovery. Once
 			// released, further catalog migrations must use a newer version.
-			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" && v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset {
+			const mainOffsetBeforeMetricTables = 53
+			knownV407Source := versions.Compare(final.Version, "4.0.8") >= 0 &&
+				(v.VersionOffset == mainOffsetBeforeMetricTables || v.VersionOffset == v4_0_8.QueryPublicationPreviewOffset)
+			if v.IsReady() && versions.Compare(final.Version, "4.0.7") >= 0 && v.Version == "4.0.7" &&
+				v.VersionOffset != v4_0_7.Handler.Metadata().VersionOffset && !knownV407Source {
 				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(
 					"catalog 4.0.7 offset %d differs from binary offset %d; 4.0.7 is frozen and further migrations require a new catalog version",
 					v.VersionOffset, v4_0_7.Handler.Metadata().VersionOffset)}
@@ -499,10 +504,8 @@ func (s *service) checkUpgradeRecovery(target versions.Version, txn executor.Txn
 			(u.State != versions.StateCreated && u.State != versions.StateUpgradingTenant && u.State != versions.StateReady) {
 			return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf("cannot resume invalid upgrade step %s", u.String())}
 		}
-		// Offset-only legs target only the frozen 4.0.7 stage, whose only
-		// durable per-account progress marker cannot identify two offsets
-		// of the same version. Reject resumption here exactly as the
-		// pre-mutation check rejects creating it.
+		// The frozen 4.0.7 stage records per-account progress by version.
+		// Reject offset-only legs whose completion that marker cannot represent.
 		if u.FromVersion == v4_0_7.Handler.Metadata().Version &&
 			u.ToVersion == v4_0_7.Handler.Metadata().Version {
 			return &terminalUpgradeError{moerr.NewInvalidStateNoCtx("unsupported in-progress 4.0.7 offset-only upgrade; 4.0.7 is frozen and further migrations require a new catalog version")}

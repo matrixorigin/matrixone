@@ -448,6 +448,20 @@ func (c *compilerContext) GetSubscriptionMeta(dbName string, snapshot *plan.Snap
 	return delegate.GetSubscriptionMeta(dbName, snapshot)
 }
 
+// Internal CTAS population has the original statement's compiler delegate and
+// rebinds the source in that same data transaction and authorization epoch.
+func (c *compilerContext) ResolveQueryPublicationSource(
+	meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot,
+) (*plan.ObjectRef, *plan.TableDef, error) {
+	resolver, ok := c.sessionCompilerContextValue().(interface {
+		ResolveQueryPublicationSource(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
+	})
+	if !ok {
+		return nil, nil, moerr.NewNotSupported(c.GetContext(), "query publication source resolution without a frontend statement")
+	}
+	return resolver.ResolveQueryPublicationSource(meta, name, snapshot)
+}
+
 func (c *compilerContext) sessionCompilerContext() (plan.CompilerContext, error) {
 	errCtx := c.ctx
 	if errCtx == nil {

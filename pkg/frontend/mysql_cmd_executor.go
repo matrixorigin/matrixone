@@ -522,6 +522,11 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 
 	dbName := stmt.DbName
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			// There are no source statistics or physical relations in this
+			// namespace. The planner's physical table-status query is empty.
+			return nil
+		}
 		dbName = subMeta.DbName
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(subMeta.AccountId))
 	}
@@ -2729,6 +2734,9 @@ func writeExplainResult(
 	query := exPlan.GetQuery()
 	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
+	}
+	if len(query.GetQueryPublicationReferences()) != 0 {
+		return moerr.NewNotSupported(reqCtx, "EXPLAIN for a query publication")
 	}
 	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
 		return err

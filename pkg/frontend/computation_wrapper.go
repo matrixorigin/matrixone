@@ -1917,6 +1917,7 @@ func initExecuteStmtParamWithResolverInSession(
 			proof = func(expr *plan.Expr) bool { return preparedBinaryIntegerCastDiagnosticFree(prepareStmt, expr, true) }
 		}
 		if key == prepareStmt.runtimeSpecializationKey && prepareStmt.runtimePlan != nil &&
+			planReuse(false, prepareStmt.runtimePlan, preparedLogicalPlan).reusable &&
 			!fieldTypes.NeedsReprepare(cwft.paramBindings, cwft.paramVals) &&
 			plan2.MatchPreparedDecimalFloatProofs(prepareStmt.runtimeDecimalFloatProofs, cwft.paramBindings, cwft.paramVals) {
 			safe, probeErr := plan2.ProbePreparedDiagnosticCandidatesWithProof(cwft.proc, prepareStmt.runtimeDiagnosticCandidates, proof)

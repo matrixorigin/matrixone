@@ -17,6 +17,7 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,10 +261,19 @@ func (db *crossingFakeDB) mutations() []string {
 	return out
 }
 
+// Keep the original crossing fixtures on a binary whose target is 4.0.7.
+func initFrozenV407Upgrade(s *service) {
+	s.initUpgrade()
+	end := slices.IndexFunc(s.handles, func(handler VersionHandle) bool {
+		return handler == v4_0_7.Handler
+	})
+	s.handles = s.handles[:end+1]
+}
+
 func newCrossingService(t *testing.T, db *crossingFakeDB) *service {
 	t.Helper()
 	s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, db,
-		(*service).initUpgrade)
+		initFrozenV407Upgrade)
 	t.Cleanup(s.stopper.Stop)
 	return s
 }

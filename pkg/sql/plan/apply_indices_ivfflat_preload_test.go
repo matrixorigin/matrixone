@@ -180,10 +180,13 @@ func TestIvfflatIndexOnlyBaseScanIsNotNarrow(t *testing.T) {
 	require.False(t, readsColumnRanges(scanNode))
 }
 
-func TestDeepCopyNodeKeepsReadPolicy(t *testing.T) {
-	node := &plan.Node{NodeType: plan.Node_TABLE_SCAN}
+func TestDeepCopyNodeKeepsReadPolicyAndQueryPublicationRef(t *testing.T) {
+	node := &plan.Node{NodeType: plan.Node_TABLE_SCAN, QueryPublicationRef: 1}
 	readColumnRanges(node)
-	require.Equal(t, node.ReadPolicy, DeepCopyNode(node).ReadPolicy)
+
+	copied := DeepCopyNode(node)
+	require.Equal(t, node.ReadPolicy, copied.ReadPolicy)
+	require.Equal(t, node.QueryPublicationRef, copied.QueryPublicationRef)
 }
 
 // readsColumnRanges reports whether a scan prefetches only its columns and never

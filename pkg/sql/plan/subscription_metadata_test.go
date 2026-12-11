@@ -1290,6 +1290,19 @@ func TestBuildSubscriptionMetadataPersistedSystemViews(t *testing.T) {
 	}
 }
 
+func TestInformationSchemaColumnPrivilegesRemainNotNullable(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	logicPlan, err := runOneStmt(mock, t, sysview.InformationSchemaColumnsDDL)
+	require.NoError(t, err)
+	for _, col := range logicPlan.GetDdl().GetCreateView().GetTableDef().GetCols() {
+		if strings.EqualFold(col.Name, "PRIVILEGES") {
+			require.True(t, col.Typ.NotNullable)
+			return
+		}
+	}
+	t.Fatal("missing PRIVILEGES column in information_schema.COLUMNS")
+}
+
 func TestBuildSubscriptionTablesUsesOneReachableProducer(t *testing.T) {
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(false, newPlanTestProcess(t)),

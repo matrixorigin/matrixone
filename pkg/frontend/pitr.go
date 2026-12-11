@@ -974,6 +974,7 @@ func doAlterPitr(ctx context.Context, ses *Session, stmt *tree.AlterPitr) (err e
 }
 
 func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (stats statistic.StatsArray, err error) {
+	ctx = trackQueryPublicationRestore(ctx)
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	bh.SetRestore(true)
 	defer func() {
@@ -1149,6 +1150,16 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	if !accountExist {
 		return stats, moerr.NewInternalErrorf(ctx, "account `%s` does not exists at timestamp: %v", tenantInfo.GetTenant(), nanoTimeFormat(ts))
 	}
+
+	if restoreLevel != tree.RESTORELEVELTABLE {
+		owner := &tenantInfo.TenantID
+		if restoreLevel == tree.RESTORELEVELCLUSTER {
+			owner = nil
+		}
+		if err = loadQueryPublicationRestoreDependencies(ctx, bh, ts, owner, dbName); err != nil {
+			return stats, err
+		}
+	}
 	if restoreLevel == tree.RESTORELEVELCLUSTER {
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
 		if err = restoreToCluster(ctx, ses, bh, pitrName, ts, &retiredMongoDBAccountIDs); err != nil {
@@ -1198,6 +1209,11 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 	}
+	if restoreLevel == tree.RESTORELEVELTABLE {
+		if ctx, err = prepareTableQueryPublicationRestore(ctx, ses, bh, tenantInfo.TenantID, tenantInfo.TenantID, dbName, tblName, ts); err != nil {
+			return stats, err
+		}
+	}
 	ownershipCtx, ownershipErr := prepareRestoreOwnership(ctx, bh, ts, tenantInfo.TenantID, tenantInfo.TenantID, dbName, tblName, selected)
 	if ownershipErr != nil {
 		return stats, ownershipErr
@@ -1232,6 +1248,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	viewMap := make(map[string]*tableInfo)
 	databaseRecreated := false
 
+	queryPublicationRestoreState(ctx).deferPitr = true
 	// restore according the restore level
 	switch restoreLevel {
 	case tree.RESTORELEVELACCOUNT:
@@ -1278,6 +1295,16 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err != nil {
 			return
 		}
+	}
+
+	for _, pub := range queryPublicationRestoreState(ctx).pitrPublications {
+		toCtx := defines.AttachAccount(ctx, tenantInfo.TenantID, pub.Creator, pub.Owner)
+		if err = createPublicationFromRestoreInfo(toCtx, bh, pub, ts, publicationOmittedViews(viewMap)); err != nil {
+			return stats, err
+		}
+	}
+	if err = rebindTableQueryPublicationsAfterRestore(ctx, bh); err != nil {
+		return stats, err
 	}
 
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
@@ -1564,28 +1591,8 @@ func restoreToDatabaseOrTableWithPitr(
 
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to create database: '%v'", pitrName, dbName))
 	if isSubDb {
-
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(ctx, sid, bh, pitrName, dbName, ts)
-		if err != nil {
-			return databaseRecreated, err
-		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, no publication", pitrName, dbName))
-			return
-		}
-
-		// create db with publication
-		getLogger(sid).Info(fmt.Sprintf("[%s] start to create db with pub: %v, create db sql: %s", pitrName, dbName, createDbSql))
-		if err = execRestoreCreateDatabase(ctx, bh, dbName, createDbSql); err != nil {
-			return
-		}
-		databaseRecreated = !restoreToTbl
-		return
+		return restoreSubscriptionDatabase(ctx, sid, bh, pitrName,
+			NewSubDbRestoreRecord(dbName, curAccount, curAccount, createDbSql, ts), false)
 	} else {
 		createDbSql = appendDatabaseDefaultsSQL(createDatabaseIfNotExistsSQL(dbName), definition.defaults)
 		// create db
@@ -1756,7 +1763,15 @@ func reCreateTableWithPitr(
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+		return err
+	}
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	recordQueryPublicationRestoreTable(ctx, bh, accountID, accountID, tblInfo)
+	return recordTableQueryPublicationClone(ctx, accountID, accountID, tblInfo)
 }
 
 func getTableInfoWithPitr(
@@ -2677,7 +2692,7 @@ func createPubByPitr(
 	ts int64,
 	omittedViews map[restoreObjectName]struct{}) (err error) {
 	// read pub info from mo_pubs
-	sql := getPubInfoWithPitr(ts, toAccountId, dbName)
+	sql := publicationCatalogProjection(ctx, bh, getPubInfoWithPitr(ts, toAccountId, dbName), ts)
 	getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
 
 	bh.ClearExecResultSet()
@@ -2696,6 +2711,10 @@ func createPubByPitr(
 
 	// restore pub to toAccount
 	for _, pubInfo := range pubInfos {
+		if state := queryPublicationRestoreState(ctx); pubInfo.IsQuery() && state != nil && state.deferPitr {
+			state.pitrPublications = append(state.pitrPublications, pubInfo)
+			continue
+		}
 		// mo_pubs stores the role in owner and the user in creator.  AttachAccount
 		// takes the user before the role, so keep the historical publication
 		// identities in their respective context slots while replaying the CREATE.

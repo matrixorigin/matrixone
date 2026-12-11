@@ -2568,6 +2568,7 @@ type privilegeItem struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 // compoundEntry is the entry has multi privilege items
@@ -7514,6 +7515,7 @@ type privilegeTips struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 type privilegeTipsArray []privilegeTips
@@ -7725,7 +7727,25 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 			}
 		}
 
+		for _, reference := range q.QueryPublicationReferences {
+			if reference == nil || reference.SubscriptionName == "" || reference.SubscriptionId == 0 ||
+				reference.PublicationName == "" || reference.DefinitionId == "" {
+				return nil, nil, moerr.NewInternalErrorNoCtx("invalid query publication authorization reference")
+			}
+			appendPt(privilegeTips{
+				typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: reference.SubscriptionName,
+				tableName: reference.PublicationName, viewPath: reference.ViewPath, queryPublication: true,
+				clusterTableOperation: clusterTableSelect,
+			})
+		}
 		for nodeID, node := range q.Nodes {
+			if index := node.GetQueryPublicationRef(); index != 0 {
+				if node.GetNodeType() != plan.Node_TABLE_SCAN || uint64(index) > uint64(len(q.QueryPublicationReferences)) ||
+					node.GetObjRef().GetPubInfo() == nil || uint32(node.GetObjRef().GetPubInfo().GetTenantId()) != q.QueryPublicationReferences[index-1].PublisherId {
+					return nil, nil, moerr.NewInternalErrorNoCtx("invalid query publication scan authorization reference")
+				}
+				continue
+			}
 			if _, ok := icebergDMLScans[int32(nodeID)]; ok {
 				continue
 			}
@@ -8522,6 +8542,7 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
 			viewPath:              tips.viewPath,
+			queryPublication:      tips.queryPublication,
 			objectRef:             tips.objectRef,
 			dbName:                tips.databaseName,
 			tableName:             tips.tableName,
@@ -8890,6 +8911,9 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 						if err != nil {
 							return false, 0, err
 						}
+						if mi.queryPublication {
+							pls = []privilegeLevelType{privilegeLevelStarStar, privilegeLevelDatabaseStar, privilegeLevelStar}
+						}
 
 						yes = false
 						writeDirectly := priv.writeDatabaseAndTableDirectly
@@ -8949,7 +8973,7 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 							}
 
 							if viewAllowed {
-								if skipBaseCheck || (tempEntry.objType == objectTypeView && len(viewPath) > 0) {
+								if skipBaseCheck && !mi.queryPublication || (tempEntry.objType == objectTypeView && len(viewPath) > 0) {
 									yes = true
 								} else {
 									cacheToUse := cache

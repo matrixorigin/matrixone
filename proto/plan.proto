@@ -225,6 +225,27 @@ message SubscriptionMeta {
   string account_name = 4; // pubAccountName
   string sub_name = 5; // subName(subscription side db name)
   string tables = 6; // pubTables (separated by ',')
+  // Empty for physical table publications.
+  string query_definition = 7;
+  uint64 query_database_id = 8;
+}
+
+message QueryPublicationReference {
+  string subscription_name = 1;
+  uint64 subscription_id = 2;
+  uint32 publisher_id = 3;
+  string publication_name = 4;
+  string definition_id = 5;
+  repeated ViewStep view_path = 6;
+}
+
+// Public result identity captured before rewriting the executable plan.
+message QueryPublicationResultColumn {
+  uint32 position = 1;
+  uint32 reference = 2;
+  string name = 3;
+  reserved 4; // Branches with separate protocol type metadata use this field.
+  bool not_nullable = 5;
 }
 
 message IndexScanInfo {
@@ -1418,6 +1439,12 @@ message Node {
 
   // TABLE_SCAN only: the fileservice.Policy bits the scan adds to its reads.
   uint64 read_policy = 98;
+
+  reserved 99;
+  reserved "query_publication_output";
+
+  // One-based index into Query.query_publication_references.
+  uint32 query_publication_ref = 200;
 }
 
 message SnapshotExtraInfo {
@@ -1968,6 +1995,15 @@ message Query {
   // A table rewrite participated in binding this query. Carry this through
   // plan reuse so DML EXPLAIN can protect the bound policy and row image.
   bool has_table_rewrite = 26;
+
+  // Logical reads survive elimination of their executable scans.
+  repeated QueryPublicationReference query_publication_references = 27;
+
+  // SHOW materializes the current query publication metadata during binding.
+  bool has_query_publication_metadata = 28;
+
+  // Sparse list sorted by final SELECT output position.
+  repeated QueryPublicationResultColumn query_publication_result_columns = 29 [(gogoproto.nullable) = false];
 }
 
 message TransationControl {

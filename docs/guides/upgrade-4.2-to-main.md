@@ -1,8 +1,10 @@
-# Stopped upgrade from 4.2 to catalog 4.0.7
+# Stopped upgrade from 4.2 to main
 
-This procedure upgrades a stopped 4.2 release directly to current main.
-Intermediate development versions, mixed-version operation and downgrade are
-outside this upgrade contract. Existing data and snapshots in 4.2 remain in scope.
+This procedure upgrades a stopped 4.2 deployment directly to current `main`,
+whose final catalog is `4.0.9` at offset `1`. The `main` binary runs all
+intermediate catalog migration steps. Intermediate development versions,
+mixed-version operation and downgrade are outside this upgrade contract.
+Existing data and snapshots in 4.2 remain in scope.
 
 Before starting any new-version service, connect to the running 4.2 deployment
 as a system administrator and check for CDC tasks across all accounts:
@@ -208,7 +210,8 @@ already exist: inspect it before proceeding. Choose a new path when regenerating
 Review each template record by UUID and replace its `"decision":null` with
 `"user"` or `"branch"`. Do not change the remaining fields or their order in the
 file; do not automatically classify records by name. A template containing
-only the header needs no decisions. The header is:
+only the header needs no decisions. Keep the header target at `4.0.7`, the
+intermediate catalog step that consumes the file:
 
 ```json
 {"format":"matrixone-catalog-snapshot-decisions-v1","target":"4.0.7"}
@@ -231,8 +234,8 @@ mo-service -cfg /path/to/cn.toml -catalog-upgrade-decisions /path/to/decisions.n
 
 The command publishes `SHARED:/catalog-upgrade/4.0.7/decisions.ndjson`. If
 publication fails, repair the file and rerun the command before restarting the
-CNs. The publisher rejects incomplete or invalid decisions before writing. On
-restart the upgrade rechecks the preimages; a changed snapshot or edge is
+CNs. The publisher rejects incomplete or invalid decisions before writing. The
+`4.0.7` step rechecks the preimages; a changed snapshot or edge is
 rejected instead of applying a stale decision. If preflight was not run, the
 startup diagnostic reports at most 128 undecided snapshots per attempt; use a
 restored 4.2 backup to run the complete preflight, or assemble and republish

@@ -1094,7 +1094,7 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 	parentFilter := DeepCopyExpr(barrierExpr)
 	builder.qry.Nodes = []*plan.Node{
 		{
-			NodeType:    plan.Node_PRE_INSERT,
+			NodeType:    plan.Node_TABLE_SCAN,
 			BindingTags: []int32{tag},
 			ProjectList: []*plan.Expr{DeepCopyExpr(barrierExpr)},
 		},
@@ -1103,7 +1103,6 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 			Children:        []int32{0},
 			FilterList:      []*plan.Expr{barrierExpr},
 			FilterIsBarrier: true,
-			Limit:           MakePlan2Uint64ConstExprWithType(1),
 		},
 	}
 
@@ -1112,6 +1111,11 @@ func TestBarrierFilterIsFilterPushdownBoundary(t *testing.T) {
 	require.Equal(t, []*plan.Expr{parentFilter}, cantPushdown)
 	require.Equal(t, []*plan.Expr{barrierExpr}, builder.qry.Nodes[1].FilterList)
 	require.Empty(t, builder.qry.Nodes[0].FilterList)
+
+	builder.qry.Nodes[1].FilterIsBarrier = false
+	_, cantPushdown = builder.pushdownFilters(1, []*plan.Expr{parentFilter}, false)
+	require.Empty(t, cantPushdown)
+	require.Contains(t, builder.qry.Nodes[0].FilterList, parentFilter)
 }
 
 func TestDedupUpdateIsFilterPushdownBoundary(t *testing.T) {

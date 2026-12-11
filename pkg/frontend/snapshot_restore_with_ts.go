@@ -465,23 +465,9 @@ func restoreDatabaseFromTS(
 	}
 
 	if isSubDb {
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(toCtx, sid, bh, "", dbName, snapshotTs)
-		if err != nil {
-			return err
-		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%d:%d] skip restore db: %v, no publication", restoreAccount, snapshotTs, dbName))
-			return
-		}
-
-		// create db with publication
-		getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to create db with pub: %v, create db sql: %s", restoreAccount, snapshotTs, dbName, createDbSql))
-		if err = execRestoreCreateDatabase(toCtx, bh, dbName, createDbSql); err != nil {
-			return
-		}
-
-		return
+		_, err = restoreSubscriptionDatabase(toCtx, sid, bh, fmt.Sprintf("%d:%d", restoreAccount, snapshotTs),
+			NewSubDbRestoreRecord(dbName, restoreAccount, toAccountId, createDbSql, snapshotTs), false)
+		return err
 	} else {
 		createDbSql = appendDatabaseDefaultsSQL(createDatabaseIfNotExistsSQL(dbName), definition.defaults)
 		// create db
@@ -676,7 +662,11 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+		return err
+	}
+	recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo)
+	return nil
 }
 
 func restoreSystemDatabaseFromTS(

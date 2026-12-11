@@ -743,7 +743,7 @@ func TestUpgradeRetryBackoff(t *testing.T) {
 }
 
 func TestV407RejectsDifferentOffsetBeforeCreatingRoute(t *testing.T) {
-	for _, offset := range []uint32{1, 1000} {
+	for _, offset := range []uint32{1, 54, 56, 1000} {
 		t.Run(fmt.Sprint(offset), func(t *testing.T) {
 			runtime.RunTest("", func(runtime.Runtime) {
 				target := versions.Version{Version: "4.0.7", VersionOffset: offset, State: versions.StateReady}
@@ -817,7 +817,7 @@ func TestV407ReadySourceDoesNotCreateAnotherRoute(t *testing.T) {
 				return executor.Result{}, nil
 			}
 		}, &testTxnOperator{})
-		s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, (*service).initUpgrade)
+		s := newServiceForTest("", &memLocker{}, clock.NewHLCClock(func() int64 { return 0 }, 0), nil, exec, initFrozenV407Upgrade)
 		t.Cleanup(s.stopper.Stop)
 		require.NoError(t, s.doCheckUpgrade(t.Context()))
 		require.Empty(t, routes, "a completed current catalog must not create another route")

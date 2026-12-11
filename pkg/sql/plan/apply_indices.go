@@ -1667,11 +1667,14 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 		return -1, -1, nil
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, snapshot, nil)
+	idxObjRef, idxTableDef, err := builder.resolveRegularScanIndex(node, idxDef, snapshot)
 	if err != nil {
 		return -1, -1, err
 	}
 	if idxObjRef == nil || idxTableDef == nil {
+		if node.QueryPublicationRef != 0 {
+			return -1, -1, nil
+		}
 		return -1, -1, moerr.NewInternalErrorf(builder.GetContext(), "index table metadata for %s is unavailable", idxDef.IndexName)
 	}
 	if len(idxTableDef.Cols) < 2 {
@@ -1695,8 +1698,9 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 			IsIndexScan: true, IndexName: idxDef.IndexName, BelongToTable: node.ObjRef.ObjName,
 			Parts: slices.Clone(idxDef.Parts), IsUnique: idxDef.Unique, IndexTableName: idxDef.IndexTableName,
 		},
-		BindingTags:  []int32{idxTag},
-		ScanSnapshot: node.ScanSnapshot,
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
 	}, builder.ctxByNode[node.NodeId])
 	builder.inheritIndexHints(idxNodeID, node.NodeId)
 	forceScanNodeStatsTP(idxNodeID, builder)
@@ -1750,11 +1754,14 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 		snapshot = &Snapshot{}
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, snapshot, nil)
+	idxObjRef, idxTableDef, err := builder.resolveRegularScanIndex(node, idxDef, snapshot)
 	if err != nil {
 		return -1, err
 	}
 	if idxObjRef == nil || idxTableDef == nil {
+		if node.QueryPublicationRef != 0 {
+			return -1, nil
+		}
 		return -1, moerr.NewInternalErrorf(builder.GetContext(), "index table metadata for %s is unavailable", idxDef.IndexName)
 	}
 	if len(idxTableDef.Cols) < 2 {
@@ -2744,7 +2751,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 	sawScorable := false
 	var sampleGroup [engine.MaxPointSampleCandidates]indexPointAccess
 	var sampleCount int
-	sampleEligible := !ignoreStats && !preferSortedScan && !builder.isReusablePlan() && len(spatialIndexes) == 0 &&
+	sampleEligible := node.QueryPublicationRef == 0 && !ignoreStats && !preferSortedScan && !builder.isReusablePlan() && len(spatialIndexes) == 0 &&
 		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
 	deferPrefixCandidate := func(candidate regularIndexAccessCandidate) {
@@ -5713,7 +5720,8 @@ func (builder *QueryBuilder) buildRegularIndexOnlyScan(
 	var hidden TableResolution
 	access := match.observation
 	if necessary {
-		if access.budget <= 0 || access.scan != node || match.cost == nil || match.cost.node != node || idxColMap == nil || node.ObjRef == nil ||
+		if node.QueryPublicationRef != 0 ||
+			access.budget <= 0 || access.scan != node || match.cost == nil || match.cost.node != node || idxColMap == nil || node.ObjRef == nil ||
 			node.TableDef == nil || node.Stats == nil || node.TableDef.Pkey == nil || len(node.BindingTags) == 0 || len(node.ProjectList) != 0 ||
 			node.NodeId < 0 || int(node.NodeId) >= len(builder.ctxByNode) || builder.qry.Nodes[node.NodeId] != node ||
 			!match.cost.indexCoversRequiredColumns(idxDef) || builder.nextBindTag == math.MaxInt32 {
@@ -5735,14 +5743,14 @@ func (builder *QueryBuilder) buildRegularIndexOnlyScan(
 	if necessary {
 		idxObjRef, idxTableDef, err = resolver.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, &hidden)
 	} else {
-		idxObjRef, idxTableDef, err = builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, nil)
+		idxObjRef, idxTableDef, err = builder.resolveRegularScanIndex(node, idxDef, scanSnapshot)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if idxObjRef == nil || idxTableDef == nil || len(idxTableDef.Cols) < 2 ||
 		idxTableDef.Cols[0] == nil || idxTableDef.Cols[1] == nil {
-		if necessary {
+		if necessary || node.QueryPublicationRef != 0 {
 			return nil, nil
 		}
 		return nil, moerr.NewInternalError(builder.GetContext(), "missing regular index table metadata")
@@ -5918,6 +5926,7 @@ func (builder *QueryBuilder) observedBaseCheaper(node *plan.Node, index *IndexDe
 
 func makeRegularIndexOnlyScan(source *plan.Node, index *IndexDef, scan *plan.Node) *plan.Node {
 	scan.ParentObjRef = source.ObjRef
+	scan.QueryPublicationRef = source.QueryPublicationRef
 	scan.IndexScanInfo = plan.IndexScanInfo{IsIndexScan: true, IndexName: index.IndexName,
 		BelongToTable: source.ObjRef.ObjName, Parts: slices.Clone(index.Parts),
 		IsUnique: index.Unique, IndexTableName: index.IndexTableName}
@@ -6486,14 +6495,14 @@ func (builder *QueryBuilder) applyIndexJoinWithFallback(idxDef *IndexDef, node *
 		return node.NodeId, -1
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, nil)
+	idxObjRef, idxTableDef, err := builder.resolveRegularScanIndex(node, idxDef, scanSnapshot)
 	if err != nil {
 		if (sampled || filterType == KeySetIndexCondition) && keySetPlanningControlError(builder.GetContext(), err) == nil {
 			return node.NodeId, -1
 		}
 		panic(err)
 	}
-	if sampled && (idxObjRef == nil || idxTableDef == nil) {
+	if (sampled || node.QueryPublicationRef != 0) && (idxObjRef == nil || idxTableDef == nil) {
 		return node.NodeId, -1
 	}
 	if filterType == KeySetIndexCondition {
@@ -6544,14 +6553,15 @@ func (builder *QueryBuilder) applyIndexJoinWithFallback(idxDef *IndexDef, node *
 	}
 
 	idxTableNode := &plan.Node{
-		NodeType:      plan.Node_TABLE_SCAN,
-		TableDef:      idxTableDef,
-		ObjRef:        idxObjRef,
-		IndexScanInfo: idxScanInfo,
-		ParentObjRef:  DeepCopyObjectRef(node.ObjRef),
-		FilterList:    []*plan.Expr{idxFilter},
-		BindingTags:   []int32{idxTag},
-		ScanSnapshot:  node.ScanSnapshot,
+		NodeType:            plan.Node_TABLE_SCAN,
+		TableDef:            idxTableDef,
+		ObjRef:              idxObjRef,
+		IndexScanInfo:       idxScanInfo,
+		ParentObjRef:        DeepCopyObjectRef(node.ObjRef),
+		FilterList:          []*plan.Expr{idxFilter},
+		BindingTags:         []int32{idxTag},
+		ScanSnapshot:        node.ScanSnapshot,
+		QueryPublicationRef: node.QueryPublicationRef,
 	}
 	idxTableNodeID := builder.appendNode(idxTableNode, builder.ctxByNode[node.NodeId])
 	builder.inheritIndexHints(idxTableNodeID, node.NodeId)
@@ -6783,6 +6793,10 @@ func (builder *QueryBuilder) findJoinIndexCandidate(
 	colRefCnt map[[2]int32]int,
 	forceJoinIndex, preflight bool,
 ) (*joinIndexCandidate, error) {
+	// This join access resolves a new probe scan via the caller's catalog.
+	if leftChild.QueryPublicationRef != 0 {
+		return nil, nil
+	}
 	sid := builder.compCtx.GetProcess().GetService()
 	scanSnapshot := leftChild.ScanSnapshot
 	if scanSnapshot == nil {

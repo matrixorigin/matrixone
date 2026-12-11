@@ -91,10 +91,16 @@ func enumTextStringOperand(ctx context.Context, expr *Expr) (*Expr, error) {
 		}
 		return expr, nil
 	}
-	if types.T(expr.Typ.Id).IsRune() {
+	if !types.T(expr.Typ.Id).IsRune() {
+		return expr, nil
+	}
+	typ := makeTypeByPlan2Expr(expr)
+	if typ.IsRuneVarchar() {
 		return runeAsString(ctx, expr)
 	}
-	return expr, nil
+	// CHAR comparison does not depend on PAD_CHAR_TO_FULL_LENGTH.
+	str := typ.RuneStringType()
+	return appendComparisonCastBeforeExpr(ctx, expr, makePlan2Type(&str))
 }
 
 // Mixed IN lists compare each numeric candidate to the ENUM ordinal and each

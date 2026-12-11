@@ -175,6 +175,7 @@ func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName str
 		SELECT pub_name, table_list
 		FROM mo_catalog.mo_pubs
 		WHERE account_id = %d AND database_name = '%s'
+		AND scope_kind = 0 AND query_definition IS NULL AND table_list <> '' AND table_list <> '*'
 	`, accountId, dbName)
 	rs, err := c.runSqlWithResultAndOptions(
 		sql,
@@ -195,11 +196,14 @@ func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName str
 	})
 
 	for pubName, tableListStr := range pubNameTableListMap {
-		if tableListStr == pubsub.TableAll {
+		if tableListStr == pubsub.TableAll || tableListStr == "" {
 			continue
 		}
 
 		newTableListStr := pubsub.RemoveTable(tableListStr, dropTblName)
+		if newTableListStr == tableListStr {
+			continue
+		}
 		// update pub
 		sql = fmt.Sprintf(`
 			UPDATE mo_catalog.mo_pubs

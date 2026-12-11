@@ -1,0 +1,216 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package v4_0_8_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_9"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/stretchr/testify/require"
+)
+
+func TestQueryPublicationClusterUpgradeColumns(t *testing.T) {
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_8.Handler.HandleClusterUpgrade)
+}
+
+func TestV409ReconcilesQueryPublicationAndMetricCatalog(t *testing.T) {
+	testQueryPublicationClusterUpgradeColumns(t, v4_0_9.Handler.HandleClusterUpgrade)
+}
+
+func testQueryPublicationClusterUpgradeColumns(t *testing.T, upgrade func(context.Context, executor.TxnExecutor) error) {
+	t.Helper()
+	const addScope = "alter table mo_catalog.mo_pubs add column scope_kind tinyint unsigned not null default 0"
+	const addDefinition = "alter table mo_catalog.mo_pubs add column query_definition mediumtext default null"
+	const widenDefinition = "alter table mo_catalog.mo_pubs modify column query_definition mediumtext default null"
+	const createReceipt = "CREATE TABLE IF NOT EXISTS system_metrics.metric_batch_receipt" +
+		" (batch_id varchar(36) primary key, created_at datetime(6) not null default current_timestamp(6))"
+	const createProgress = "CREATE TABLE IF NOT EXISTS system_metrics.metric_file_progress" +
+		" (publisher_id varchar(36) not null, first_seq bigint not null, last_seq bigint not null," +
+		" revision tinyint not null default 0, primary key (publisher_id, first_seq))"
+	const receiptRow = "saved batch receipt"
+	const progressRow = "saved file progress"
+	type column struct {
+		dataType, nullable, defaultValue string
+	}
+	scope := column{"TINYINT UNSIGNED", "NO", "0"}
+	text := column{"TEXT", "YES", "NULL"}
+	mediumText := column{"MEDIUMTEXT", "YES", ""}
+	readErr := errors.New("catalog read failure")
+	ddlErr := errors.New("catalog DDL failure")
+	for _, test := range []struct {
+		name     string
+		scope    column
+		def      column
+		receipt  string
+		progress string
+		changes  []string
+		wrongCol string
+		readErr  error
+		ddlFails string
+	}{
+		{name: "main 4.0.7/53", changes: []string{addScope, addDefinition}},
+		{name: "QUERY preview 4.0.7/55", scope: scope, def: text, changes: []string{widenDefinition}},
+		{name: "main 4.0.7/55", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
+		{name: "main 4.0.7/65", receipt: receiptRow, progress: progressRow, changes: []string{addScope, addDefinition}},
+		{name: "QUERY 4.0.8/1", scope: scope, def: mediumText},
+		{name: "QUERY 4.0.8/2", scope: scope, def: mediumText, receipt: receiptRow, progress: progressRow},
+		{name: "receipt table already installed", scope: scope, def: mediumText, receipt: receiptRow},
+		{name: "progress table already installed", scope: scope, def: mediumText, progress: progressRow},
+		{name: "scope column already installed", scope: scope, changes: []string{addDefinition}},
+		{name: "missing scope with definition present", def: mediumText, changes: []string{addScope}},
+		{name: "invalid scope type", scope: column{"INT", "NO", "0"}, wrongCol: "scope_kind"},
+		{name: "invalid scope nullability", scope: column{"TINYINT UNSIGNED", "YES", "0"}, wrongCol: "scope_kind"},
+		{name: "invalid scope default", scope: column{"TINYINT UNSIGNED", "NO", "1"}, wrongCol: "scope_kind"},
+		{name: "invalid definition type", def: column{"VARCHAR", "YES", "NULL"}, wrongCol: "query_definition"},
+		{name: "invalid definition nullability", def: column{"MEDIUMTEXT", "NO", "NULL"}, wrongCol: "query_definition"},
+		{name: "invalid definition default", def: column{"TEXT", "YES", "1"}, wrongCol: "query_definition"},
+		{name: "scope read fails", wrongCol: "scope_kind", readErr: readErr},
+		{name: "definition read fails", wrongCol: "query_definition", readErr: readErr},
+		{name: "scope DDL fails", ddlFails: addScope},
+		{name: "definition DDL fails", scope: scope, def: text, ddlFails: widenDefinition},
+		{name: "receipt DDL fails", scope: scope, def: mediumText, ddlFails: createReceipt},
+		{name: "progress DDL fails", scope: scope, def: mediumText, ddlFails: createProgress},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pool := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() {
+				require.Zero(t, pool.CurrNB())
+				mpool.DeleteMPool(pool)
+			})
+			current := map[string]column{"scope_kind": test.scope, "query_definition": test.def}
+			metricTables := make(map[string]string)
+			if test.receipt != "" {
+				metricTables[createReceipt] = test.receipt
+			}
+			if test.progress != "" {
+				metricTables[createProgress] = test.progress
+			}
+			failDDL := test.ddlFails
+			var metricAttempts []string
+			var changes []string
+			txn := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+				if strings.Contains(sql, "FROM mo_catalog.mo_columns") {
+					require.Contains(t, sql, "AND account_id = 0")
+					for name, value := range current {
+						if strings.HasSuffix(sql, "att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = '"+name+"';") {
+							if name == test.wrongCol && test.readErr != nil {
+								return executor.Result{}, test.readErr
+							}
+							if value.dataType == "" {
+								return executor.Result{}, nil
+							}
+							return queryPublicationUpgradeColumnResult(t, pool, value.dataType, value.nullable, value.defaultValue), nil
+						}
+					}
+				}
+				if sql == createReceipt || sql == createProgress {
+					metricAttempts = append(metricAttempts, sql)
+					if sql == failDDL {
+						return executor.Result{}, ddlErr
+					}
+					if _, exists := metricTables[sql]; !exists {
+						metricTables[sql] = ""
+					}
+					// A nonempty result also lets the pool check prove that
+					// each successful metric DDL releases its result.
+					result := executor.NewMemResult([]types.Type{types.T_int8.ToType()}, pool)
+					result.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendFixedRows(result, 0, []int8{1}))
+					return result.GetResult(), nil
+				}
+				if sql == failDDL {
+					return executor.Result{}, ddlErr
+				}
+				switch sql {
+				case addScope:
+					current["scope_kind"] = scope
+				case addDefinition, widenDefinition:
+					current["query_definition"] = mediumText
+				default:
+					t.Fatalf("unexpected SQL: %s", sql)
+				}
+				changes = append(changes, sql)
+				return executor.Result{}, nil
+			}, nil)
+			err := upgrade(t.Context(), txn)
+			if test.ddlFails != "" {
+				require.ErrorIs(t, err, ddlErr)
+				require.Empty(t, changes)
+				switch test.ddlFails {
+				case createReceipt:
+					require.Equal(t, []string{createReceipt}, metricAttempts)
+					require.Empty(t, metricTables)
+				case createProgress:
+					require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+					require.Equal(t, map[string]string{createReceipt: ""}, metricTables)
+				default:
+					require.Empty(t, metricAttempts)
+					return
+				}
+				failDDL = ""
+				metricAttempts = nil
+				err = upgrade(t.Context(), txn)
+			}
+			if test.wrongCol != "" {
+				if test.readErr != nil {
+					require.ErrorIs(t, err, test.readErr)
+				} else {
+					require.ErrorContains(t, err, "incompatible mo_pubs column "+test.wrongCol)
+				}
+				require.Empty(t, changes)
+				require.Empty(t, metricAttempts)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.changes, changes)
+			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+			wantMetrics := map[string]string{createReceipt: test.receipt, createProgress: test.progress}
+			require.Equal(t, wantMetrics, metricTables)
+			changes = nil
+			metricAttempts = nil
+			require.NoError(t, upgrade(t.Context(), txn))
+			require.Empty(t, changes)
+			require.Equal(t, []string{createReceipt, createProgress}, metricAttempts)
+			require.Equal(t, wantMetrics, metricTables)
+		})
+	}
+}
+
+func queryPublicationUpgradeColumnResult(t *testing.T, pool *mpool.MPool, dataType, nullable, defaultValue string) executor.Result {
+	t.Helper()
+	text := types.T_varchar.ToType()
+	number := types.T_int64.ToType()
+	result := executor.NewMemResult([]types.Type{
+		text, text, number, number, number, number, types.T_int32.ToType(), text, text, text,
+	}, pool)
+	result.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(result, 0, []string{dataType}))
+	require.NoError(t, executor.AppendStringRows(result, 1, []string{nullable}))
+	for i := 2; i <= 5; i++ {
+		require.NoError(t, executor.AppendFixedRows(result, i, []int64{0}))
+	}
+	require.NoError(t, executor.AppendFixedRows(result, 6, []int32{1}))
+	require.NoError(t, executor.AppendStringRows(result, 7, []string{defaultValue}))
+	require.NoError(t, executor.AppendStringRows(result, 8, []string{""}))
+	require.NoError(t, executor.AppendStringRows(result, 9, []string{""}))
+	return result.GetResult()
+}

@@ -139,6 +139,9 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW CREATE TABLE for a query publication")
+		}
 		if !pubsub.InSubMetaTables(sub, tblName) {
 			return nil, moerr.NewInternalErrorNoCtxf("table %s not found in publication %s", tblName, sub.Name)
 		}
@@ -250,6 +253,10 @@ func buildShowCreateView(stmt *tree.ShowCreateView, ctx CompilerContext) (*Plan,
 	dbName, err = databaseIsValid(getSuitableDBName(dbName, ""), ctx, snapshot)
 	if err != nil {
 		return nil, err
+	}
+
+	if sub, err := ctx.GetSubscriptionMeta(dbName, snapshot); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "SHOW CREATE VIEW for a query publication")
 	}
 
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, snapshot, nil)
@@ -424,6 +431,9 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return buildShowQueryPublicationTables(stmt, ctx, sub)
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 		ctx.SetQueryingSubscription(sub)
@@ -495,6 +505,9 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 		return nil, err
 	}
 	if sub != nil {
+		if sub.QueryDefinition != "" {
+			return buildShowQueryPublicationTableNumber(ctx, sub)
+		}
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
 		ctx.SetQueryingSubscription(sub)
@@ -538,6 +551,9 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return buildShowQueryPublicationColumnNumber(ctx, sub, tblName)
+	}
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil, nil)
 	if err != nil {
 		return nil, err
@@ -720,6 +736,9 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext, isPrepareStmt
 	}
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
+	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
+		return buildShowQueryPublicationColumns(stmt, ctx, sub, tblName, isPrepareStmt)
+	}
 	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil, nil)
 	if err != nil {
 		return nil, err
@@ -1497,14 +1516,24 @@ func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
 }
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {
+	if provider, ok := ctx.(queryPublicationCreateProvider); ok {
+		sql, err := provider.QueryPublicationCreateSQL(stmt.Name)
+		if err != nil {
+			return nil, err
+		}
+		if sql != "" {
+			return markQueryPublicationMetadata(buildShowQueryPublicationCreate(ctx, stmt.Name, sql))
+		}
+	}
 	ddlType := plan.DataDefinition_SHOW_TARGET
 	accountId, err := ctx.GetAccountId()
 	if err != nil {
 		return nil, err
 	}
-	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name='%s';", accountId, stmt.Name)
+	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name=%s;", accountId, sqlquote.String(stmt.Name))
 	ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), catalog.System_Account))
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// A missing or table-scoped publication can become query-scoped before EXECUTE.
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
 func buildShowPublicationCoverage(stmt *tree.ShowPublicationCoverage, ctx CompilerContext) (*Plan, error) {

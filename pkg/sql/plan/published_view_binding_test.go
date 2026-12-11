@@ -109,6 +109,33 @@ func TestPublishedViewDescriptionRecordsPrivateDependencies(t *testing.T) {
 	require.Nil(t, compiler.GetQueryingSubscription())
 }
 
+type publishedViewProbeCompiler struct {
+	*publishedViewTestCompiler
+	probes []string
+}
+
+func (c *publishedViewProbeCompiler) GetSubscriptionMeta(database string, snapshot *Snapshot) (*SubscriptionMeta, error) {
+	c.probes = append(c.probes, database)
+	return c.publishedViewTestCompiler.GetSubscriptionMeta(database, snapshot)
+}
+
+func TestQueryPublicationProbeSkipsAdmittedViewSources(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	f.addView(t, "middle_v", "select n_nationkey as k from nation")
+	f.addView(t, "root_v", "select k from middle_v")
+	compiler := &publishedViewProbeCompiler{publishedViewTestCompiler: newPublishedViewTestCompiler(t, f)}
+	query, err := mysql.Parse(t.Context(), "select k from sub.root_v", 1)
+	require.NoError(t, err)
+	defer query[0].Free()
+
+	built, err := BuildPlan(compiler, query[0], false, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"sub"}, compiler.probes)
+	require.Equal(t, []string{"middle_v", "nation"}, compiler.reads)
+	require.Empty(t, built.GetQuery().GetQueryPublicationReferences())
+	require.Nil(t, compiler.GetQueryingSubscription())
+}
+
 func TestPublishedViewDatabaseDescriptionInheritsSubscriptionWithoutPrivateResolver(t *testing.T) {
 	f := newViewSchemaTestFixture(t)
 	f.addView(t, "middle_v", "select n_nationkey as k from nation")

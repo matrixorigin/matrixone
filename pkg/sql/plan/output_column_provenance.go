@@ -65,7 +65,9 @@ type SourceColumn struct {
 type OutputColumnProvenance struct {
 	// Result-only field identity retained through internal ANY_VALUE lowering.
 	// This never restores schema/default source identity for an aggregate.
-	EnumSetResultType  *plan.Type
+	EnumSetResultType *plan.Type
+	// Publication provenance is independent of catalog identity and defaults.
+	QueryPublication   *plan.QueryPublicationResultColumn
 	IntegerPrecisionID uint32
 	// Planner-local display length of a DECIMAL DIV expression, captured before
 	// optimization and carried only across transparent query boundaries.
@@ -250,7 +252,13 @@ func (bc *BindContext) outputColumnProvenanceForExpr(expr *plan.Expr) (result Ou
 	if binding == nil || col.ColPos < 0 || int(col.ColPos) >= len(binding.outputColumnProvenance) {
 		return OutputColumnProvenance{State: ProvenanceNone}
 	}
-	return binding.outputColumnProvenance[col.ColPos]
+	provenance := binding.outputColumnProvenance[col.ColPos]
+	if source := provenance.QueryPublication; source != nil && source.NotNullable && bc.nullExtendedTags[col.RelPos] {
+		nullable := *source
+		nullable.NotNullable = false
+		provenance.QueryPublication = &nullable
+	}
+	return provenance
 }
 
 func (bc *BindContext) outputColumnProvenanceForProject(colPos int32) OutputColumnProvenance {
@@ -269,6 +277,18 @@ func (bc *BindContext) outputColumnProvenanceForBoundary() []OutputColumnProvena
 		provenance[i] = bc.outputColumnProvenanceForProject(int32(i))
 	}
 	return provenance
+}
+
+// Duplicate elimination and aggregation can preserve a declared domain
+// without preserving the protocol identity of an individual source column.
+func (bc *BindContext) clearQueryPublicationProvenance() {
+	for i := range bc.headings {
+		provenance := bc.outputColumnProvenanceForProject(int32(i))
+		if provenance.QueryPublication != nil {
+			provenance.QueryPublication = nil
+			bc.setOutputColumnProvenance(int32(i), provenance)
+		}
+	}
 }
 
 func (bc *BindContext) clearOutputColumnProvenance() {

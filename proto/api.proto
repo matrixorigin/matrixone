@@ -381,6 +381,7 @@ message SchemaExtra {
     uint32 key_format = 21;
     uint32 collation_version = 22;
     plan.EnumUnsupportedDefault enum_unsupported_default = 23;
+    CopyColumnOrigins copy_column_origins = 24;
 }
 
 // Int64Map mainly used in unit test
@@ -432,4 +433,15 @@ message MergeTaskEntry {
 message CheckpointResp {
     string Location = 1;
     uint64 truncateLsn = 2;
+}
+
+message CopyColumnOrigins {
+    uint64 physical_id = 1;
+    repeated CopyColumnOrigin columns = 2;
+}
+
+message CopyColumnOrigin {
+    uint32 sequence = 1;
+    uint64 original_physical_id = 2;
+    uint32 original_sequence = 3;
 }
