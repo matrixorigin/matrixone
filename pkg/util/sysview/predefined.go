@@ -234,10 +234,17 @@ var (
 		"SOURCE_LINE int DEFAULT NULL" +
 		")"
 
+	// InformationSchemaProcesslistDDL is the historical v1.2.0 definition.
 	InformationSchemaProcesslistDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
 		"select node_id, conn_id, session_id, account, user, host, db, "+
 		"session_start, command, info, txn_id, statement_id, statement_type, "+
 		"query_type, sql_source_type, query_start, client_host, role, proxy_host "+
+		"from PROCESSLIST() A", InformationDBConst)
+
+	InformationSchemaProcesslistWithIDDDL = fmt.Sprintf("CREATE VIEW %s.PROCESSLIST AS "+
+		"select node_id, conn_id, session_id, account, user, host, db, "+
+		"session_start, command, info, txn_id, statement_id, statement_type, "+
+		"query_type, sql_source_type, query_start, client_host, role, proxy_host, conn_id AS ID "+
 		"from PROCESSLIST() A", InformationDBConst)
 
 	InformationSchemaUserPrivilegesDDL = "CREATE TABLE information_schema.USER_PRIVILEGES (" +

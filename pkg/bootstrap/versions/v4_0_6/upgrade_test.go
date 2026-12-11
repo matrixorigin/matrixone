@@ -31,7 +31,7 @@ import (
 )
 
 func TestUpgradeEntries(t *testing.T) {
-	require.Len(t, tenantUpgEntries, 6)
+	require.Len(t, tenantUpgEntries, 7)
 	require.Len(t, clusterUpgEntries, 1)
 	require.Equal(t, retireKafkaSinkDaemonTasks.UpgSql, clusterUpgEntries[0].UpgSql)
 	require.Equal(t, mongodb.TableConnections, tenantUpgEntries[0].TableName)
@@ -63,6 +63,13 @@ func TestUpgradeEntries(t *testing.T) {
 	require.Equal(t, "STATISTICS", statistics.TableName)
 	require.Equal(t, versions.MODIFY_VIEW, statistics.UpgType)
 	require.Equal(t, sysview.InformationSchemaStatisticsDDL, statistics.UpgSql)
+
+	processlist := tenantUpgEntries[6]
+	require.Equal(t, sysview.InformationDBConst, processlist.Schema)
+	require.Equal(t, "PROCESSLIST", processlist.TableName)
+	require.Equal(t, versions.MODIFY_VIEW, processlist.UpgType)
+	require.Equal(t, sysview.InformationSchemaProcesslistWithIDDDL, processlist.UpgSql)
+	require.NotContains(t, sysview.InformationSchemaProcesslistDDL, "conn_id AS ID")
 
 	meta := Handler.Metadata()
 	require.Equal(t, "4.0.6", meta.Version)
