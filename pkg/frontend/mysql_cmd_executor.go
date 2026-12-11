@@ -2259,6 +2259,13 @@ func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInp
 	}
 }
 
+func appendJSONTablePolicyWarnings(ses *Session, count uint64) {
+	const message = "Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead."
+	for range count {
+		ses.AppendWarningDiagnostic(moerr.ER_WARN_DEPRECATED_SYNTAX, message)
+	}
+}
+
 func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) error {
 	if sv.Like != nil && sv.Where != nil {
 		return moerr.NewSyntaxError(execCtx.reqCtx, "like clause and where clause cannot exist at the same time")
@@ -3137,7 +3144,7 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 		return rewritten, nil, nil, err
 	}
 
-	stmts, err := mysql.ParseWithSQLMode(
+	stmts, jsonTablePolicyWarnings, err := mysql.ParseWithSQLModeAndJSONTablePolicyWarnings(
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
@@ -3160,6 +3167,10 @@ func parsePreparedStatement(execCtx *ExecCtx, ses *Session, rewritten string) (s
 		}
 		return rewritten, nil, nil, moerr.NewInvalidInput(execCtx.reqCtx,
 			"prepared statement must contain exactly one statement")
+	}
+
+	if execCtx.ses == ses && isTopLevelClientStatement(ses, execCtx, execCtx.input) {
+		appendJSONTablePolicyWarnings(ses, jsonTablePolicyWarnings[0])
 	}
 
 	var remapDb map[string]string
@@ -4773,6 +4784,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	var cmdGetObjectStmt *InternalCmdGetObject
 	var cmdObjectListStmt *InternalCmdObjectList
 	var parsedFragments []mysql.SQLFragment
+	var jsonTablePolicyWarnings map[int]uint64
 	var err error
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
@@ -4826,10 +4838,12 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		}
 		stmts = append(stmts, cmdCheckSnapshotFlushedStmt)
 	} else {
-		stmts, parsedFragments, err = parseSqlWithFragments(execCtx, ses.GetMySQLParser(), parserSQLMode)
+		parser := ses.GetMySQLParser()
+		stmts, parsedFragments, err = parseSqlWithFragments(execCtx, parser, parserSQLMode)
 		if err != nil {
 			return nil, err
 		}
+		jsonTablePolicyWarnings = parser.JSONTablePolicyWarnings()
 		if execCtx.rewriteEnabled {
 			err = parsers.AddRewriteHintsWithSQLModeAndLowerCaseTableNames(
 				execCtx.reqCtx, stmts, execCtx.input.getSql(), parserSQLMode, parserLowerCaseTableNames(ses))
@@ -4897,6 +4911,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	execCtx.input.setSqlSourceTypes(ses, sources)
 	for i, stmt := range stmts {
 		tcw := InitTxnComputationWrapper(ses, stmt, proc)
+		tcw.jsonTablePolicyWarnings = jsonTablePolicyWarnings[i]
 		tcw.SetSchedulingSQL(statementSchedulingSQL[i])
 		if len(statementRemaps) == len(stmts) {
 			tcw.SetRemapDb(statementRemaps[i])
@@ -5260,6 +5275,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 	reqCtx, span := trace.Debug(reqCtx, "authenticateUserCanExecuteStatement")
 	defer span.End()
 	if err := checkFrontendIndexTarget(reqCtx, ses, stmt); err != nil {
+		return stats, err
+	}
+	if err := bindPropertyGraphGrant(reqCtx, ses, stmt); err != nil {
 		return stats, err
 	}
 	if getPu(ses.GetService()).SV.SkipCheckPrivilege {
@@ -7153,6 +7171,14 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				}
 				execCtx.effectiveTxnStatement, execCtx.effectiveTxnDefaultDatabase = effectiveStmt, effectiveDefaultDatabase
 				installStatementRemap(execCtx, cw)
+			}
+		}
+
+		if tcw, ok := cw.(*TxnComputationWrapper); ok && tcw.jsonTablePolicyWarnings != 0 {
+			// A direct repeat must parse again to obtain its syntax warnings.
+			canCache = false
+			if isTopLevelClientStatement(ses, execCtx, currentInput) {
+				appendJSONTablePolicyWarnings(ses, tcw.jsonTablePolicyWarnings)
 			}
 		}
 

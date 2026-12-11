@@ -241,7 +241,7 @@ func TestUsedStaysWithinCapacity(t *testing.T) {
 func TestQueuePushAgainAfterForget(t *testing.T) {
 	var total atomic.Int64
 	var q fifo[int, *value]
-	q.init(inWindow, &total)
+	q.init(inWindow, &total, nil)
 	a, b := &entry[int, *value]{key: 1, size: 1}, &entry[int, *value]{key: 2, size: 2}
 	q.push(a, 1)
 	q.push(b, 2)

@@ -27,6 +27,9 @@ import (
 
 func assertDecimal64StateEqual(t *testing.T, actual, expected *sumDecimal64FastExec) {
 	t.Helper()
+	// Compare the sums, not how each executor stores them.
+	require.NoError(t, actual.widenIfNarrow())
+	require.NoError(t, expected.widenIfNarrow())
 	require.Equal(t, expected.GetNumGroups(), actual.GetNumGroups())
 	for c := range expected.state {
 		for v := range expected.state[c].vecs {
@@ -348,6 +351,8 @@ func TestDecimal64DenseBatchPreservesUncheckedPrefixSemantics(t *testing.T) {
 			nearMax, err := types.Decimal128Max.Sub128(one)
 			require.NoError(t, err)
 			for _, exec := range []*sumDecimal64FastExec{actual, expected} {
+				// The seed needs the declared Decimal128 state.
+				require.NoError(t, exec.widenIfNarrow())
 				chunkArr[types.Decimal128](exec.state[0].vecs[0])[0] = nearMax
 				vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])[0] = 1
 			}

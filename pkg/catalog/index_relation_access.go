@@ -69,6 +69,10 @@ func RequiresPrivilegedRelationAccess(name, kind string, flags uint64) bool {
 	if strings.EqualFold(kind, SystemTemporaryTable) || strings.EqualFold(kind, SystemPersistRel) || strings.EqualFold(kind, SystemTransientRel) {
 		return false
 	}
+	// A property graph is a user object that the table listings leave out.
+	if kind == SystemGraphRel {
+		return false
+	}
 	for _, coreKind := range userVisibleRelationKinds {
 		if strings.EqualFold(kind, coreKind) {
 			return false

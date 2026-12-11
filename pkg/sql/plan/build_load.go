@@ -667,6 +667,9 @@ func buildLoad(stmt *tree.Load, ctx CompilerContext, isPrepareStmt bool) (*Plan,
 	// the LOAD *source* param, which would otherwise clobber the target's.
 	externalWriteTarget := false
 	externalWriteTargetCreatesql := ""
+	if IsPropertyGraph(originTableDef) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), originTableDef.DbName, originTableDef.Name)
+	}
 	if originTableDef.TableType == catalog.SystemExternalRel {
 		if _, ok := GetWriteFilePattern(getExternParamFromTableDef(originTableDef)); ok {
 			externalWriteTarget = true

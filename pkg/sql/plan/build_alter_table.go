@@ -1563,6 +1563,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if tableDef.ViewSql != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
 	}
+	if IsPropertyGraph(tableDef) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), tableDef.DbName, tableDef.Name)
+	}
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
 	}

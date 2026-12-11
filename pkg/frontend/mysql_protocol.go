@@ -891,7 +891,8 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	}
 	paramTypes := dcPrepare.Prepare.ParamTypes
 	numParams := len(paramTypes)
-	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
+	ses := mp.GetSession()
+	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(ses))
 	directIntegerLengths := directIntegerResultLengths(stmt.PrepareStmt, columns)
 	numColumns := len(columns)
 	switch stmt.PrepareStmt.(type) {
@@ -914,7 +915,7 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	// filter [00]
 	data = append(data, 0)
 	// warning count
-	data = append(data, 0, 0) // TODO support warning count
+	data = mp.io.AppendUint16(data, ses.warningCount())
 	if err := mp.appendPacket(data); err != nil {
 		return err
 	}

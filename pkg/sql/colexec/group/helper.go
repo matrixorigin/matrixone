@@ -240,6 +240,9 @@ type ResHashRelated struct {
 	compact         *compactGroupLookup
 	compactRows     int
 	compactDisabled bool
+	// HugePages maps the hash table's large cell blocks on huge pages; it
+	// takes effect when the table is built.
+	HugePages bool
 }
 
 type groupInsertPreview struct {
@@ -392,6 +395,10 @@ func (hr *ResHashRelated) BuildHashTable(
 		if err != nil {
 			return err
 		}
+		if err = h.SetHugePages(hr.HugePages); err != nil {
+			h.Free()
+			return err
+		}
 		hr.Hash = h
 		if !reuseIterator {
 			hr.TxnItr = h.NewTransactionalIterator()
@@ -409,6 +416,10 @@ func (hr *ResHashRelated) BuildHashTable(
 			)
 		}
 		if err != nil {
+			return err
+		}
+		if err = h.SetHugePages(hr.HugePages); err != nil {
+			h.Free()
 			return err
 		}
 		if directIndex {
