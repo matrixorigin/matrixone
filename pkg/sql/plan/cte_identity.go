@@ -329,9 +329,12 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 				// by the statement itself. Keep its once-run producer in
 				// region zero; dependent calls read independent cursors on
 				// that producer instead of rebinding or re-evaluating it.
-				// Recursive dependencies may keep their private rounds
-				// behind this nonrecursive publication boundary.
-				if round == nil && builder.admitStatementSharedCTE(id, statementOwner) {
+				// This also applies to a read inside a private recursive
+				// round of the dependent invocation: the shared producer
+				// is proved independently of that round's feedback. The
+				// proof still requires a statement-owned root and rejects
+				// any capture or private frontier dependency.
+				if builder.admitStatementSharedCTE(id, statementOwner) {
 					return nil
 				}
 				return moerr.NewNYI(builder.GetContext(), "shared CTE capture across dependent invocations")

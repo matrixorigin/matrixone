@@ -6691,12 +6691,14 @@ func sqlBodyReferencesRadix(body, sqlMode string, allowPrepare bool) bool {
 func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
 	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
 	defer mysqlparser.PutScanner(scanner)
-	// A nonempty radix literal with a scale-zero target is faithful only
-	// when its unsigned magnitude fits the declared integer digit budget.
-	// Overflow, positive scale and empty binary literals retain the prior
-	// fail-closed guard.
+	// The historical coefficient denotes magnitude * 10^-scale,
+	// while current binding denotes the magnitude itself. Their exact
+	// values agree iff the scale or magnitude is zero. Require a valid
+	// target and a nonempty literal (empty binary follows another path).
+	// A nonzero magnitude also must fit the declared precision; otherwise
+	// the two conversion/error policies need not be replay-equivalent.
 	lossless := func(raw string, width, scale int) bool {
-		if scale != 0 || width <= 0 || width > 65 || len(raw) <= 2 {
+		if scale < 0 || width <= 0 || width > 65 || scale > width || len(raw) <= 2 {
 			return false
 		}
 		base, limit := 16, 64
@@ -6713,7 +6715,10 @@ func SQLMayReplayDifferentRadixCast(body, sqlMode string) bool {
 				return false
 			}
 		}
-		return len(magnitude.String()) <= width
+		if magnitude.Sign() == 0 {
+			return true
+		}
+		return scale == 0 && len(magnitude.String()) <= width
 	}
 	// Preserve lexical lookahead (including executable comments) in the
 	// same token stream rather than indexing raw SQL around a token.

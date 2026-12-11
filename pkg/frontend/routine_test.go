@@ -3080,14 +3080,23 @@ func TestMigrateConnectionFromAllowsLosslessLegacyRadixPreparedStmt(t *testing.T
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
-	handle := &PrepareStmt{Name: "historical_scale_zero", Sql: "select cast(0x41 as decimal(6,0))", rewritePolicyCaptured: true, legacyRadixBinding: true}
-	require.NoError(t, ses.SetPrepareStmt(t.Context(), handle.Name, handle))
+	handles := []*PrepareStmt{
+		{Name: "historical_scale_zero", Sql: "select cast(0x41 as decimal(6,0))", rewritePolicyCaptured: true, legacyRadixBinding: true},
+		{Name: "historical_zero_value", Sql: "select cast(0x00 as decimal(6,4))", rewritePolicyCaptured: true, legacyRadixBinding: true},
+	}
+	for _, handle := range handles {
+		require.NoError(t, ses.SetPrepareStmt(t.Context(), handle.Name, handle))
+	}
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 	resp := &query.MigrateConnFromResponse{}
 	require.NoError(t, rt.migrateConnectionFrom(resp))
-	require.Len(t, resp.PrepareStmts, 1)
-	require.Equal(t, handle.Name, resp.PrepareStmts[0].Name)
+	require.Len(t, resp.PrepareStmts, len(handles))
+	names := make([]string, 0, len(resp.PrepareStmts))
+	for _, stmt := range resp.PrepareStmts {
+		names = append(names, stmt.Name)
+	}
+	require.ElementsMatch(t, []string{handles[0].Name, handles[1].Name}, names)
 }
 
 func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
@@ -3105,6 +3114,13 @@ func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
 		{"select 0x41 as decimal", false},
 		{"select 'cast(0x41 as decimal(6,4))'", false},
 		{"select cast(0x41 as decimal(6,0))", false},
+		{"select cast(0x00 as decimal(6,4))", false},
+		{"select cast(x'0000' as numeric(4,4))", false},
+		{"select convert(b'000', decimal(6,4))", false},
+		{"select (0x00)::decimal(6,4)", false},
+		{"select cast(0x0001 as decimal(6,4))", true},
+		{"select cast(x'' as decimal(6,4))", true},
+
 		{"select cast((x'41') as numeric(2,0))", false},
 		{"select convert(b'1000001', decimal(2))", false},
 		{"select (0x41)::decimal", false},
