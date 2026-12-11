@@ -527,18 +527,21 @@ func TestPolicyTPCH(t *testing.T) {
 	trace, workingSet := tpchTrace(1, 3, 0.03)
 	from := len(trace) / 3
 	for _, share := range []float64{0.05, 0.15, 0.3, 0.6, 1.1} {
-		capacity := int64(float64(workingSet) * share)
-		// These assertions do not consume OPT; skip its construction and full-trace simulation.
-		r := compare(t, fmt.Sprintf("cache=%3.0f%%", 100*share), capacity, trace, from, false)
-		ours := r["wtinylfu"]
-		for _, other := range []string{"s3fifo", "s3fifo+skip", "s3fifo+fill", "lru"} {
-			assert.GreaterOrEqual(t, ours.byteHit(), r[other].byteHit(), "share %v, %s", share, other)
-		}
-		if share < 1 {
-			assert.Less(t, ours.insertedBytes, r["s3fifo"].insertedBytes/3, "share %v: churn", share)
-		} else {
-			assert.Greater(t, ours.byteHit(), 0.99, "share %v: the data fits", share)
-		}
+		t.Run(fmt.Sprintf("cache=%3.0f%%", 100*share), func(t *testing.T) {
+			t.Parallel()
+			capacity := int64(float64(workingSet) * share)
+			// These assertions do not consume OPT; skip its construction and full-trace simulation.
+			r := compare(t, fmt.Sprintf("cache=%3.0f%%", 100*share), capacity, trace, from, false)
+			ours := r["wtinylfu"]
+			for _, other := range []string{"s3fifo", "s3fifo+skip", "s3fifo+fill", "lru"} {
+				assert.GreaterOrEqual(t, ours.byteHit(), r[other].byteHit(), "share %v, %s", share, other)
+			}
+			if share < 1 {
+				assert.Less(t, ours.insertedBytes, r["s3fifo"].insertedBytes/3, "share %v: churn", share)
+			} else {
+				assert.Greater(t, ours.byteHit(), 0.99, "share %v: the data fits", share)
+			}
+		})
 	}
 }
 
@@ -670,7 +673,8 @@ func TestPolicyLoopOfVariedSizes(t *testing.T) {
 			trace = append(trace, simAccess{key: uint64(k), size: sizes[k]})
 		}
 	}
-	r2 := compare(t, "varied", total/4, trace, 5*keys)
+	// These assertions do not consume OPT; skip its construction and full-trace simulation.
+	r2 := compare(t, "varied", total/4, trace, 5*keys, false)
 	require.Greater(t, r2["wtinylfu"].byteHit(), 0.24)
 	require.Less(t, r2["wtinylfu"].insertedBytes, total/20, "few misses enter cache memory")
 }
