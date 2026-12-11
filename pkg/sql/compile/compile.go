@@ -6445,8 +6445,8 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 
 	materializedSource := c.getMaterializedSource(step)
 	var rs *Scope
-	if materializedSource != nil || node.UpdateCountCtx != nil {
-		// Materialized sources and the count callback are local state. Terminate
+	if materializedSource != nil || node.UpdateCountCtx != nil || len(node.RuntimeFilterBuildList) != 0 {
+		// Materialized sources, count callbacks and runtime filters are local. Terminate
 		// their producer on the coordinator, grouping same-CN shuffle buckets so
 		// every remote producer scope remains independently executable.
 		ss = c.groupShuffleBucketsByCNIfNeeded(ss)
@@ -6469,6 +6469,7 @@ func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*
 	currentFirstFlag := c.anal.isFirst
 	dispatchLocal := constructDispatchLocal(true, true, node.RecursiveSink, node.RecursiveCte, receivers)
 	dispatchLocal.MaterializedSource = materializedSource
+	dispatchLocal.KeyFilterSpecs = node.RuntimeFilterBuildList
 	dispatchLocal.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(dispatchLocal)
 	c.anal.isFirst = false
