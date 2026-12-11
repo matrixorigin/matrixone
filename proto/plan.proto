@@ -1974,6 +1974,21 @@ message Query {
   // A table rewrite participated in binding this query. Carry this through
   // plan reuse so DML EXPLAIN can protect the bound policy and row image.
   bool has_table_rewrite = 26;
+
+  // Relations that GRAPH_TABLE needs SELECT on, with the access path each was
+  // bound under. A pattern is lowered to joins over base tables, so the plan
+  // has no node for the graph, and the optimizer may remove the scan of a
+  // table the pattern matched.
+  repeated GraphAccess graph_accesses = 27;
+}
+
+// GraphAccess names a property graph that a GRAPH_TABLE read, or a base table
+// that its pattern matched.
+message GraphAccess {
+  string database_name = 1;
+  string relation_name = 2;
+  // Views the GRAPH_TABLE was bound inside, in authorization order.
+  repeated ViewStep view_path = 3;
 }
 
 message TransationControl {

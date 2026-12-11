@@ -1,0 +1,358 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+)
+
+// graphExprPlan decides where each expression of one GRAPH_TABLE is evaluated.
+//
+// Expressions without aggregates, windows or subqueries are rewritten into
+// every UNION ALL branch over that branch's scans. An aggregate, a window and
+// MATCHNUM must see the matches of every branch, and a subquery should be
+// planned once rather than once per branch. So when COLUMNS has one of them,
+// or a predicate has a subquery, the plan is deferred: the branches project
+// the per-match values those expressions read (slots), and an outer query over
+// the UNION ALL evaluates COLUMNS and those predicates once.
+type graphExprPlan struct {
+	names    []string // output column names, in COLUMNS order
+	deferred bool
+	// deferPredicate marks, by pattern position, the element predicates the
+	// outer query evaluates; its last entry stands for the graph predicate.
+	deferPredicate []bool
+
+	alias       string // the derived table the outer query reads
+	matchNumber bool   // COLUMNS reads MATCHNUM()
+	slots       []graphSlot
+	slotIndex   map[graphSlotKey]int
+	slotNames   map[string]bool
+	columns     tree.SelectExprs // COLUMNS over slots
+	filter      tree.Expr        // deferred predicates over slots
+}
+
+// graphSlotKind is what a slot holds for a variable and a property.
+type graphSlotKind int
+
+const (
+	graphSlotValue  graphSlotKind = iota // the property value
+	graphSlotExists                      // PROPERTY_EXISTS
+)
+
+type graphSlotKey struct {
+	kind               graphSlotKind
+	variable, property string
+}
+
+// graphMatchNumberColumn names the match number. Like a slot name it cannot
+// be written as an unquoted identifier.
+const graphMatchNumberColumn = "matchnum()"
+
+// graphSlot is one per-match value a branch projects for the outer query.
+type graphSlot struct {
+	key  graphSlotKey
+	name string
+}
+
+func (p *graphPatternPlanner) graphElements() []tree.GraphElement {
+	path := &p.pattern.Paths[0]
+	elements := make([]tree.GraphElement, 0, 1+2*len(path.Hops))
+	elements = append(elements, path.Source)
+	for _, hop := range path.Hops {
+		elements = append(elements, hop.Edge, hop.Destination)
+	}
+	return elements
+}
+
+// planExprs validates every expression of the pattern before enumeration and
+// decides where each one is evaluated.
+func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
+	g := p.pattern
+	names, err := graphOutputNames(ctx, g.Columns, p.domains)
+	if err != nil {
+		return err
+	}
+	plan := &graphExprPlan{names: names}
+	p.exprs = plan
+	elements := p.graphElements()
+	predicates := make([]tree.Expr, len(elements)+1)
+	for i, el := range elements {
+		if el.Where != nil {
+			predicates[i] = el.Where.Expr
+		}
+	}
+	if g.Where != nil {
+		predicates[len(elements)] = g.Where.Expr
+	}
+
+	// The probe leaves references unresolved: it rejects unsupported
+	// constructs by name and finds aggregates, subqueries and the table names
+	// subqueries declare.
+	probe := graphExprRewriter{ctx: ctx, variables: p.domains, values: graphProbeValues{}}
+	plan.deferPredicate = make([]bool, len(predicates))
+	for i, e := range predicates {
+		if e == nil {
+			continue
+		}
+		probe.sawSubquery = false
+		if _, err := probe.rewriteGraphExpr(e); err != nil {
+			return err
+		}
+		plan.deferPredicate[i] = probe.sawSubquery
+		plan.deferred = plan.deferred || probe.sawSubquery
+	}
+	probe.sawAggregate, probe.sawSubquery, probe.inColumns = false, false, true
+	for _, col := range g.Columns {
+		if _, err := probe.rewriteGraphExpr(col.Expr); err != nil {
+			return err
+		}
+	}
+	plan.matchNumber = probe.sawMatchNumber
+	plan.deferred = plan.deferred || probe.sawAggregate || probe.sawWindow || probe.sawSubquery || probe.sawMatchNumber
+	if !plan.deferred {
+		return nil
+	}
+
+	// A table a subquery declares under the derived table's name would hide it.
+	plan.alias = "graph_table"
+	for i := 1; probe.aliases[plan.alias]; i++ {
+		plan.alias = "graph_table_" + strconv.Itoa(i)
+	}
+	plan.slotIndex = make(map[graphSlotKey]int)
+	plan.slotNames = make(map[string]bool)
+	for i, e := range predicates {
+		if !plan.deferPredicate[i] {
+			continue
+		}
+		local, restricted := "", i < len(elements)
+		if restricted && elements[i].Variable != nil {
+			local = elements[i].Variable.Compare()
+		}
+		r := graphExprRewriter{ctx: ctx, variables: p.domains, values: plan.slotValues(ctx, p, restricted, local)}
+		expr, err := r.rewriteGraphExpr(e)
+		if err != nil {
+			return err
+		}
+		plan.filter = graphAnd(plan.filter, expr)
+	}
+	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: plan.slotValues(ctx, p, false, ""), inColumns: true}
+	for i, col := range g.Columns {
+		expr, err := r.rewriteGraphExpr(col.Expr)
+		if err != nil {
+			return err
+		}
+		plan.columns = append(plan.columns, tree.SelectExpr{Expr: expr, As: graphOutputAlias(col, plan.names[i])})
+	}
+	return nil
+}
+
+// graphOutputNames names the COLUMNS items. An item without AS gets the name
+// the same item of a derived table gets: a property reference is named after
+// its property, any other expression after its text as written. Output names
+// must be distinct, as the columns of a MySQL derived table must.
+func graphOutputNames(ctx context.Context, columns tree.SelectExprs, domains map[string]*graphVariableDomain) ([]string, error) {
+	names := make([]string, len(columns))
+	seen := make(map[string]bool, len(columns))
+	for i, col := range columns {
+		switch {
+		case col.As != nil && !col.As.Empty():
+			names[i] = col.As.Origin()
+		default:
+			if ref, ok := col.Expr.(*tree.UnresolvedName); ok {
+				if err := graphRefShapeError(ctx, ref, domains); err != nil {
+					return nil, err
+				}
+			}
+			// Name the item before its references are rewritten for a branch.
+			names[i], _ = implicitSelectHeading(col.Expr)
+		}
+		key := strings.ToLower(names[i])
+		if seen[key] {
+			return nil, moerr.NewErrDupFieldName(ctx, names[i])
+		}
+		seen[key] = true
+	}
+	return names, nil
+}
+
+func graphOutputAlias(col tree.SelectExpr, name string) *tree.CStr {
+	if col.As != nil && !col.As.Empty() {
+		return col.As
+	}
+	return tree.NewCStr(name, 1)
+}
+
+// graphSlotValues resolves the graph values of a deferred expression to
+// slots. A restricted resolver serves an element predicate, which may only
+// read its own variable, local.
+type graphSlotValues struct {
+	ctx        context.Context
+	plan       *graphExprPlan
+	planner    *graphPatternPlanner
+	restricted bool
+	local      string
+}
+
+func (plan *graphExprPlan) slotValues(ctx context.Context, p *graphPatternPlanner, restricted bool, local string) graphSlotValues {
+	return graphSlotValues{ctx: ctx, plan: plan, planner: p, restricted: restricted, local: local}
+}
+
+func (v graphSlotValues) domain(variable string) (*graphVariableDomain, error) {
+	domain, declared := v.planner.domains[variable]
+	if declared && v.restricted && variable != v.local {
+		return nil, moerr.NewNotSupportedf(v.ctx, "GRAPH_TABLE element predicate referencing another element's variable %s", variable)
+	}
+	if !declared {
+		return nil, moerr.NewInvalidInputf(v.ctx, "unknown graph variable %s", variable)
+	}
+	return domain, nil
+}
+
+func (v graphSlotValues) property(name *tree.UnresolvedName) (tree.Expr, error) {
+	if err := graphRefShapeError(v.ctx, name, v.planner.domains); err != nil {
+		return nil, err
+	}
+	key := graphSlotKey{kind: graphSlotValue, variable: graphVariableName(name), property: strings.ToLower(name.ColName())}
+	domain, err := v.domain(key.variable)
+	if err != nil {
+		return nil, err
+	}
+	_, known, err := domain.propertyType(v.ctx, key.property)
+	if err != nil {
+		return nil, err
+	}
+	if !known {
+		return nil, moerr.NewInvalidInputf(v.ctx, "unknown graph property %s", tree.String(name, dialect.MYSQL))
+	}
+	return v.plan.slot(key), nil
+}
+
+func (v graphSlotValues) propertyExists(variable, property string) (tree.Expr, error) {
+	if _, err := v.domain(variable); err != nil {
+		return nil, err
+	}
+	return v.plan.slot(graphSlotKey{kind: graphSlotExists, variable: variable, property: property}), nil
+}
+
+func (v graphSlotValues) matchNumber() (tree.Expr, error) {
+	return graphColumn(v.plan.alias, graphMatchNumberColumn), nil
+}
+
+func (plan *graphExprPlan) slot(key graphSlotKey) tree.Expr {
+	i, ok := plan.slotIndex[key]
+	if !ok {
+		i = len(plan.slots)
+		plan.slotIndex[key] = i
+		plan.slots = append(plan.slots, graphSlot{key: key, name: plan.slotName(key)})
+	}
+	return graphColumn(plan.alias, plan.slots[i].name)
+}
+
+// slotName names a slot after the expression it stands for. The dot and the
+// parentheses keep the name out of reach of an unqualified column name in a
+// subquery, which could otherwise bind to the slot instead of failing.
+func (plan *graphExprPlan) slotName(key graphSlotKey) string {
+	base := key.variable + "." + key.property
+	if key.kind == graphSlotExists {
+		base = "property_exists(" + key.variable + ", " + key.property + ")"
+	}
+	name := base
+	for i := 1; plan.slotNames[name]; i++ {
+		name = base + "_" + strconv.Itoa(i)
+	}
+	plan.slotNames[name] = true
+	return name
+}
+
+// branchColumns builds the projection of one branch: the COLUMNS items, or
+// the slots when the plan is deferred.
+func (plan *graphExprPlan) branchColumns(ctx context.Context, scope graphScope, columns tree.SelectExprs) (tree.SelectExprs, error) {
+	if !plan.deferred {
+		out := make(tree.SelectExprs, 0, len(columns))
+		for i, col := range columns {
+			expr, err := scope.rewrite(ctx, col.Expr)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, tree.SelectExpr{Expr: expr, As: graphOutputAlias(col, plan.names[i])})
+		}
+		return out, nil
+	}
+	out := make(tree.SelectExprs, 0, len(plan.slots)+1)
+	for _, slot := range plan.slots {
+		var expr tree.Expr
+		var err error
+		switch slot.key.kind {
+		case graphSlotExists:
+			expr, err = scope.propertyExists(ctx, slot.key.variable, slot.key.property)
+		default:
+			ref := tree.NewUnresolvedName(tree.NewCStr(slot.key.variable, 1), tree.NewCStr(slot.key.property, 1))
+			expr, err = scope.property(ctx, ref)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, tree.SelectExpr{Expr: expr, As: tree.NewCStr(slot.name, 1)})
+	}
+	if len(out) == 0 {
+		// The outer query reads no property, e.g. COLUMNS (count(*) AS n).
+		out = append(out, tree.SelectExpr{Expr: tree.NewNumVal(int64(1), "1", false, tree.P_int64), As: tree.NewCStr("graph_match", 1)})
+	}
+	return out, nil
+}
+
+// outer wraps the UNION ALL of the branches in the query that evaluates the
+// deferred expressions. MATCHNUM numbers the matches that pass every
+// predicate in a query between the two, so that COLUMNS reads one number per
+// match even under aggregation.
+func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause {
+	from := func(stmt tree.SelectStatement) *tree.From {
+		derived := tree.NewAliasedTableExpr(&tree.ParenTableExpr{Expr: &tree.Select{Select: stmt}}, plan.alias, nil)
+		return &tree.From{Tables: tree.TableExprs{derived}}
+	}
+	filtered := &tree.SelectClause{From: from(union)}
+	if plan.filter != nil {
+		filtered.Where = &tree.Where{Type: tree.AstWhere, Expr: plan.filter}
+	}
+	if !plan.matchNumber {
+		filtered.Exprs = plan.columns
+		return filtered
+	}
+	for _, slot := range plan.slots {
+		filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphColumn(plan.alias, slot.name), As: tree.NewCStr(slot.name, 1)})
+	}
+	filtered.Exprs = append(filtered.Exprs, tree.SelectExpr{Expr: graphRowNumber(), As: tree.NewCStr(graphMatchNumberColumn, 1)})
+	return &tree.SelectClause{From: from(filtered), Exprs: plan.columns}
+}
+
+// graphRowNumber is ROW_NUMBER() OVER (), as the parser builds it.
+func graphRowNumber() tree.Expr {
+	name := tree.NewUnresolvedColName("row_number")
+	return &tree.FuncExpr{
+		Func:     tree.FuncName2ResolvableFunctionReference(name),
+		FuncName: tree.NewCStr("row_number", 1),
+		WindowSpec: &tree.WindowSpec{Frame: &tree.FrameClause{
+			Type:  tree.Range,
+			Start: &tree.FrameBound{Type: tree.Preceding, UnBounded: true},
+			End:   &tree.FrameBound{Type: tree.Following, UnBounded: true},
+		}},
+	}
+}
