@@ -15,7 +15,9 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -152,38 +154,45 @@ func (tbl *txnTableDelegate) ReadRowsByRowID(
 		}
 	}
 	ranges := readutil.NewBlockListRelationData(0, readutil.WithPartitionState(pState))
-	if err = func() error {
-		iter, err := pState.NewObjectsIter(snapshot, true, false)
+	objects := make(map[objectio.ObjectNameShort]struct{}, len(blocks))
+	for block := range blocks {
+		objects[*objectio.ShortName(&block)] = struct{}{}
+	}
+	objectNames := make([]objectio.ObjectNameShort, 0, len(objects))
+	for name := range objects {
+		objectNames = append(objectNames, name)
+	}
+	slices.SortFunc(objectNames, func(a, b objectio.ObjectNameShort) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	for _, name := range objectNames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		obj, visible, err := pState.GetVisibleDataObject(name, snapshot)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer iter.Close()
-		for iter.Next() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			obj := iter.Entry()
-			var meta objectio.ObjectDataMeta
-			if obj.Rows() == 0 {
-				loc := obj.ObjectLocation()
-				loaded, err := objectio.FastLoadObjectMeta(ctx, &loc, false, tbl.origin.getTxn().engine.fs)
-				if err != nil {
-					return err
-				}
-				meta = loaded.MustDataMeta()
-			}
-			objectio.ForeachBlkInObjStatsList(true, meta, func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
-				if blocks[blk.BlockID] {
-					blk.SetFlagByObjStats(&obj.ObjectStats)
-					ranges.AppendBlockInfo(&blk)
-					delete(blocks, blk.BlockID)
-				}
-				return true
-			}, obj.ObjectStats)
+		if !visible {
+			continue
 		}
-		return nil
-	}(); err != nil {
-		return nil, err
+		var meta objectio.ObjectDataMeta
+		if obj.Rows() == 0 {
+			loc := obj.ObjectLocation()
+			loaded, err := objectio.FastLoadObjectMeta(ctx, &loc, false, tbl.origin.getTxn().engine.fs)
+			if err != nil {
+				return nil, err
+			}
+			meta = loaded.MustDataMeta()
+		}
+		objectio.ForeachBlkInObjStatsList(true, meta, func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
+			if blocks[blk.BlockID] {
+				blk.SetFlagByObjStats(&obj.ObjectStats)
+				ranges.AppendBlockInfo(&blk)
+				delete(blocks, blk.BlockID)
+			}
+			return true
+		}, obj.ObjectStats)
 	}
 	err = ScanSnapshotWithCurrentRanges(ctx, "materialized-view-rowid-lookup", tbl, ranges, snapshot, scanAttrs, scanTypes, nil, 1, mp,
 		func(bat *batch.Batch) error {

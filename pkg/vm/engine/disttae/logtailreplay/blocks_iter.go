@@ -436,6 +436,19 @@ func (p *PartitionState) GetObject(name objectio.ObjectNameShort) (objectio.Obje
 	return objectio.ObjectEntry{}, false
 }
 
+// GetVisibleDataObject finds one data object without walking the table's object
+// list. Deleted objects remain available until the partition history is GC-ed.
+func (p *PartitionState) GetVisibleDataObject(name objectio.ObjectNameShort, snapshot types.TS) (objectio.ObjectEntry, bool, error) {
+	if err := p.checkObjectSnapshot(snapshot); err != nil {
+		return objectio.ObjectEntry{}, false, err
+	}
+	obj, ok := p.GetObject(name)
+	if !ok || !obj.Visible(snapshot) {
+		return objectio.ObjectEntry{}, false, nil
+	}
+	return obj, true, nil
+}
+
 func (p *PartitionState) CollectTombstoneObjects(
 	snapshot types.TS,
 	appendTo func(stats *objectio.ObjectStats),
