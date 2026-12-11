@@ -15,6 +15,7 @@
 package fj
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/uuid"
@@ -187,4 +188,13 @@ func Test_CanTransferCnFaultInject(t *testing.T) {
 	}
 	ret := CNFaultInject([]string{}, "ENABLE_FAULT_INJECTION", "", a1.proc)
 	require.Equal(t, res, ret)
+}
+
+func TestLogFaultInjectWithoutHAKeeper(t *testing.T) {
+	proc := &process.Process{Base: &process.BaseProcess{}}
+	proc.Ctx = context.Background()
+	got := LogFaultInject(nil, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Equal(t, log, got[0].PodType)
+	require.Contains(t, got[0].ErrorStr, "HAKeeper client unavailable")
 }
