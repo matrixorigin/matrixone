@@ -16,6 +16,7 @@ package bloomfilter
 
 import (
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -188,6 +189,54 @@ func (f *BlockedFilter) AddVector(v *vector.Vector) bool {
 		}
 	}
 	return true
+}
+
+// AddVectorConcurrent is AddVector for a filter that other goroutines fill at
+// the same time: it sets each key's bits with atomic ORs, so concurrent adds
+// lose no bit and need no lock. It sets the same bits as AddVector. Tests of
+// the filter must happen after every add, ordered by the caller's
+// synchronization, as for AddVector.
+func (f *BlockedFilter) AddVectorConcurrent(v *vector.Vector) bool {
+	keys, nulls, n, ok := blockedFilterInput(v)
+	if !ok {
+		return false
+	}
+	if n > 0 {
+		switch v.GetType().TypeSize() {
+		case 1:
+			blockedFilterAddAtomic(f.blocks, blockedFilterKeys[int8](keys, n), nulls)
+		case 2:
+			blockedFilterAddAtomic(f.blocks, blockedFilterKeys[int16](keys, n), nulls)
+		case 4:
+			blockedFilterAddAtomic(f.blocks, blockedFilterKeys[int32](keys, n), nulls)
+		case 8:
+			blockedFilterAddAtomic(f.blocks, blockedFilterKeys[int64](keys, n), nulls)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// blockedFilterAddAtomic is blockedFilterAddScalar with atomic ORs. A bit
+// already set is not written again: keys repeat, and a block's words fill up,
+// so most ORs would only take the cache line from the other writers.
+func blockedFilterAddAtomic[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64) {
+	mask := uint64(len(blocks) - 1)
+	for i, k := range keys {
+		if blockedFilterNull(nulls, i) {
+			continue
+		}
+		h := blockedFilterHash(uint64(int64(k)))
+		b := &blocks[(h>>32)&mask]
+		h32 := uint32(h)
+		for j := range b {
+			bit := uint32(1) << ((h32 * blockedFilterSalt[j]) >> 27)
+			if atomic.LoadUint32(&b[j])&bit == 0 {
+				atomic.OrUint32(&b[j], bit)
+			}
+		}
+	}
 }
 
 // TestFixedVectorInto writes, for each row of an integer vector, 1 to result

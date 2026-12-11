@@ -176,6 +176,75 @@ func TestLocalDomainConcurrentSources(t *testing.T) {
 	require.Zero(t, g.Snapshot().Used)
 }
 
+// Sources add their keys at the same time, under the read lock: no key is
+// lost, and the observed count is exact. A Close racing the adds frees the
+// filter only once no add is running.
+func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
+	proc, g := localDomainTestProcess(t, 16<<20)
+	const sources, batches, perBatch = 8, 4, 500
+	d, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(d.Close)
+	vecs := make([][]*vector.Vector, sources)
+	for id := range vecs {
+		for b := range batches {
+			keys := make([]int64, perBatch)
+			for i := range keys {
+				keys[i] = int64(((id*batches+b)*perBatch + i) * 7)
+			}
+			vec := testutil.MakeInt64Vector(keys, nil, proc.Mp())
+			t.Cleanup(func() { vec.Free(proc.Mp()) })
+			vecs[id] = append(vecs[id], vec)
+		}
+	}
+	var wg sync.WaitGroup
+	for id := range sources {
+		wg.Go(func() {
+			p, err := d.Begin(proc, id, sources)
+			require.NoError(t, err)
+			for _, vec := range vecs[id] {
+				require.NoError(t, p.AddVector(proc.Ctx, vec, perBatch))
+			}
+			p.Complete(false)
+		})
+	}
+	wg.Wait()
+	bloom, empty, err := d.Wait(proc.Ctx)
+	require.NoError(t, err)
+	require.False(t, empty)
+	for id := range vecs {
+		for _, vec := range vecs[id] {
+			mask := make([]uint8, perBatch)
+			require.True(t, bloom.TestFixedVectorInto(vec, mask))
+			for _, found := range mask {
+				require.Equal(t, uint8(1), found, "no key is lost")
+			}
+		}
+	}
+	rows, _, _ := d.Stats()
+	require.Equal(t, int64(sources*batches*perBatch), rows)
+	d.Close()
+	require.Zero(t, g.Snapshot().Used)
+
+	racing, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	t.Cleanup(racing.Close)
+	for id := range sources {
+		wg.Go(func() {
+			p, err := racing.Begin(proc, id, sources)
+			if err != nil {
+				return
+			}
+			for _, vec := range vecs[id] {
+				if p.AddVector(proc.Ctx, vec, perBatch) != nil {
+					return
+				}
+			}
+		})
+	}
+	racing.Close()
+	wg.Wait()
+	require.Zero(t, g.Snapshot().Used)
+}
+
 func TestLocalDomainCompletedCardinalityAdmission(t *testing.T) {
 	proc, _ := localDomainTestProcess(t, 16<<20)
 	// The estimate fails the 10% ratio. Actual completed keys may still qualify.

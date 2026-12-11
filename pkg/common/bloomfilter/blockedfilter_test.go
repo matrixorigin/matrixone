@@ -19,6 +19,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -416,4 +417,50 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 			require.InDelta(t, measured, predicted, 0.002+0.05*measured, "load %dx", load)
 		})
 	}
+}
+
+// Concurrent adds set exactly the bits serial adds do, whatever the order.
+func TestBlockedFilterAddConcurrentMatchesSerial(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, oid := range []types.T{types.T_int32, types.T_int64} {
+		const writers, perWriter = 8, 5000
+		serial, shared := newTestBlockedFilter(t, writers*perWriter), newTestBlockedFilter(t, writers*perWriter)
+		vecs := make([]*vector.Vector, writers)
+		for w := range vecs {
+			vecs[w] = vector.NewVec(oid.ToType(), mp)
+			for i := 0; i < perWriter; i++ {
+				// Writers overlap on a third of their keys, and some rows are NULL.
+				key := int64(w*perWriter*2/3 + i)
+				require.NoError(t, vector.AppendAny(vecs[w], castTestKey(oid, key), i%97 == 0, mp))
+			}
+			require.True(t, serial.AddVector(vecs[w]))
+		}
+		var wg sync.WaitGroup
+		for _, vec := range vecs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				require.True(t, shared.AddVectorConcurrent(vec))
+			}()
+		}
+		wg.Wait()
+		require.Equal(t, serial.blocks, shared.blocks, oid.String())
+		for _, vec := range vecs {
+			vec.Free(mp)
+		}
+	}
+}
+
+func castTestKey(oid types.T, v int64) any {
+	switch oid {
+	case types.T_int8:
+		return int8(v)
+	case types.T_int16:
+		return int16(v)
+	case types.T_int32:
+		return int32(v)
+	case types.T_uint64:
+		return uint64(v)
+	}
+	return v
 }
