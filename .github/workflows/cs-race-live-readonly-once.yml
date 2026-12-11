@@ -13,11 +13,11 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/weilu-runner-test' &&
-      github.event.before == '09a485fbb31ce36600d6ae9fecfc96e2fb35e47d'
+      github.event.before == '159789370522894ba02822ffed4538a4ca0feedf'
     strategy:
       fail-fast: false
       matrix:
-        site: [JED, MTY, MNL2, RUH]
+        site: [MTY]
     runs-on: ubuntu-latest
     environment: ci
     timeout-minutes: 4
@@ -103,11 +103,19 @@ jobs:
                   active = cap.runner_set(item, sets)
                   desired = active.get("spec", {}).get("replicas") if active else None
                   uid = active.get("metadata", {}).get("name", "") if active else ""
-                  bound = sum(1 for p in pods if p.get("metadata", {}).get("namespace") == "cicd"
-                              and p.get("metadata", {}).get("name", "").startswith(uid + "-runner-")
-                              and not p.get("metadata", {}).get("deletionTimestamp")) if uid else None
+                  matched = [p for p in pods if p.get("metadata", {}).get("namespace") == "cicd"
+                             and p.get("metadata", {}).get("name", "").startswith(uid + "-runner-")
+                             and not p.get("metadata", {}).get("deletionTimestamp")] if uid else []
+                  bound = len(matched) if uid else None
+                  running = sum(p.get("status", {}).get("phase") == "Running" for p in matched)
+                  ready = sum(any(c.get("name") == "runner" and c.get("ready") is True
+                                  for c in p.get("status", {}).get("containerStatuses", []))
+                              for p in matched)
                   pools.append({"name": name, "covers": coverage, "labels": labels,
                       "active_desired": desired, "active_bound": bound,
+                      "active_running_pods": running, "active_ready_runners": ready,
+                      "arc_current_runners": item.get("status", {}).get("currentRunners"),
+                      "arc_pending_runners": item.get("status", {}).get("pendingEphemeralRunners"),
                       "phase": safe_label(item.get("status", {}).get("phase")),
                       "max_runners": config.get("maxRunners"),
                       "node": safe_label(template.get("nodeSelector", {}).get("kubernetes.io/hostname")),
