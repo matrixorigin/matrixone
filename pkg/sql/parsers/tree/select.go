@@ -455,6 +455,9 @@ type SelectClause struct {
 	// the result by its internal alias; neither field is SQL syntax.
 	PaginationCarryProbes []PaginationCarryProbe
 	PaginationCarryLookup []PaginationCarryProbe
+	// PaginationForwardProjectedCarry marks the synthetic WITH carrier,
+	// whose star preserves the visible ordinals of its sole input.
+	PaginationForwardProjectedCarry bool
 }
 
 // PaginationCarryProbe carries an original lookup identity. Ordinary

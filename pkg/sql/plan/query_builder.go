@@ -7639,20 +7639,19 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
 				!(ownLimitCompose && chk == subject) {
-				if chk == subject && subject.Limit != nil && len(subject.OrderBy) == 0 &&
-					limit == nil && len(orderBy) > 0 {
-					// An otherwise-qualifying own-limit subject
-					// declines here only because the scalar-capture shadow made
-					// ownLimitCompose false - the capture verdict the terminal
-					// guard enforces, so the subquery lexically must not re-home
-					// across the subject's declarations. Decline WITH the
-					// capture verdict so the proven-local carry, not the plain
-					// wrap, composes the trailing sort around the authored
-					// own-limit region: the plain derived page projects only
-					// the authored terminal and loses the unprojected local
-					// sort column outright. Deeper clause-bearing levels keep
-					// the plain decline - composition cannot cross them.
-					return nil, nil, false, true
+				if chk == subject && subject.Limit != nil && len(subject.OrderBy) == 0 && len(orderBy) > 0 {
+					// An ORDER-only page can use the proven scalar-capture
+					// carry when native composition would change WITH scope.
+					if limit == nil {
+						return nil, nil, false, true
+					}
+					// With two independent LIMITs DISTINCT can still
+					// forward a bound, already visible key. The pages stay
+					// separate and neither LIMIT moves into the other scope.
+					if sc, ok := subject.Select.(*tree.SelectClause); ok && sc.Distinct &&
+						ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, false) {
+						return nil, nil, false, true
+					}
 				}
 				return nil, nil, false, false
 			}
@@ -8273,30 +8272,20 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				sc.GroupBy != nil && (sc.GroupBy.Apart || sc.GroupBy.Cube || sc.GroupBy.GroupingSets || sc.GroupBy.Rollup) {
 				return nil, nil, nil, nil, false
 			}
-			// DISTINCT must not gain another value projection. Record
-			// qualified direct sort names for the subject's real binding
-			// to match against the already selected output positions.
-			var probes []tree.PaginationCarryProbe
-			seen := map[paginationCarryName]struct{}{}
-			for _, item := range orders {
-				if item == nil || item.Expr == nil {
-					continue
+			// Use the qualified identities already collected from direct ORDER
+			// expressions and nested scalars. Defer ambiguous ownership to the
+			// real bind, where a scalar's local FROM takes precedence.
+			probes := make([]tree.PaginationCarryProbe, 0, len(deferredKeys)+len(needQualified))
+			for _, key := range deferredKeys {
+				if key.table != "" {
+					probes = append(probes, tree.PaginationCarryProbe{Database: key.database, Qualifier: key.table, Column: key.column, ProjectedOnly: true})
 				}
-				walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
-					if _, sub := e.(*tree.Subquery); sub {
-						return false
-					}
-					un, ok := e.(*tree.UnresolvedName)
-					if !ok || un.Star || un.NumParts < 2 || un.NumParts > 3 {
-						return true
-					}
-					key := paginationCarryName{database: un.DbName(), table: un.TblName(), column: un.ColName()}
-					if _, found := seen[key]; !found {
-						seen[key] = struct{}{}
-						probes = append(probes, tree.PaginationCarryProbe{Database: key.database, Qualifier: key.table, Column: key.column, ProjectedOnly: true})
-					}
-					return true
-				})
+			}
+			for _, ref := range needQualified {
+				key := paginationCarryName{table: ref[0], column: ref[1]}
+				if !deferredSeen[key] {
+					probes = append(probes, tree.PaginationCarryProbe{Qualifier: key.table, Column: key.column, ProjectedOnly: true})
+				}
 			}
 			if len(probes) == 0 {
 				return nil, nil, nil, nil, false
@@ -8839,7 +8828,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 	}
 	for i := len(stages) - 1; i >= 0; i-- {
 		limit, orderBy := stages[i].limit, stages[i].orderBy
-		hostEnclosingWith := func() {
+		hostEnclosingWith := func(forwardProjectedCarry bool) {
 			// The WITH stays on its terminal region: a clause-free carrier
 			// hosted here, where the WITH-bearing composition ends and just
 			// before the first enclosing page applies, keeps the CTE scope
@@ -8853,7 +8842,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			if len(enclosing) > 0 && i < enclosingBoundary && s.With != nil && !withHosted {
 				carrier := &tree.Select{
 					Select: &tree.SelectClause{
-						Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
+						PaginationForwardProjectedCarry: forwardProjectedCarry,
+						Exprs:                           tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
 						From: &tree.From{
 							Tables: tree.TableExprs{
 								&tree.AliasedTableExpr{
@@ -8874,7 +8864,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			// A pure grouping wrapper without its own clauses is already the
 			// inner select's semantic: keep the body as bound, but the first
 			// boundary stage still hosts the region's WITH.
-			hostEnclosingWith()
+			hostEnclosingWith(false)
 			continue
 		}
 		capDeclined := false
@@ -8991,7 +8981,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				carried = len(trimForStage) > 0
 			}
 		}
-		hostEnclosingWith()
+		hostEnclosingWith(len(stageCarryProbes) > 0 && stageCarryProbes[0].ProjectedOnly)
 		alias := tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("ordinary_cte_page_%d", i))}
 		// The synthetic page must own its own ORDER
 		// expressions. The binder qualifies references in place - already
@@ -12927,6 +12917,14 @@ func (builder *QueryBuilder) bindSelectClause(
 	ctx.fullGroupByProof = nil
 	if nodeID, err = builder.buildFrom(clause.From.Tables, ctx, isRoot); err != nil {
 		return
+	}
+	if clause.PaginationForwardProjectedCarry && len(ctx.bindings) == 1 {
+		// The synthetic carrier is SELECT * over one derived input.
+		// Share its immutable slot metadata without publishing bindings in
+		// the carrier's lexical scope.
+		if input := builder.ctxByNode[ctx.bindings[0].nodeId]; input != nil {
+			ctx.paginationProjectedCarry = input.paginationProjectedCarry
+		}
 	}
 	if len(clause.PaginationCarryLookup) > 0 {
 		if err = ctx.installPaginationCarryLookup(builder.GetContext(), clause.PaginationCarryLookup); err != nil {

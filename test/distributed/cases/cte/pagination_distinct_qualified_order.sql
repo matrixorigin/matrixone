@@ -22,4 +22,13 @@ with n as (select 1 as k), q as (((with n as (select 1 as k) select distinct pag
 with n as (select 1 as k), q as (((with n as (select 1 as k) select distinct page_rows.a from cte_page_distinct_order.page_rows) order by (select max(k) from n)+(select 1),cte_page_distinct_order.page_rows.b asc limit 2) limit 1) select a from q;
 with n as (select 1 as k), q as (((with n as (select 1 as k) select distinct page_rows.a from cte_page_distinct_order.page_rows) order by (select max(k) from n)+(select 1),cte_page_absent_scope.page_rows.a asc limit 2) limit 1) select a from q;
 
+-- An enclosing page keeps its scalar outside the WITH carrier's local scope.
+(with page_rows as (select -1 as b) select distinct page_rows.a from cte_page_distinct_order.page_rows limit 2) order by cte_page_distinct_order.page_rows.a*(select max(b) from page_rows) desc limit 1;
+
+-- A projected column can be referenced solely by the ORDER scalar.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a from cte_page_distinct_order.page_rows) order by (select cte_page_distinct_order.page_rows.a*k from n) desc,a asc limit 2) limit 1) select a from q;
+
+-- The scalar's own relation still wins when it shadows the projected key.
+with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_rows.a from cte_page_distinct_order.page_rows) order by (select page_rows.a*k from n)-(select page_rows.a from (select 7 as a) page_rows) desc,a asc limit 2) limit 1) select a from q;
+
 drop database cte_page_distinct_order;

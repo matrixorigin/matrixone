@@ -1661,6 +1661,25 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					_, err = conn.ExecContext(ctx, fmt.Sprintf(wrong, "page_distinct.a", "", "select 1"))
 					require.ErrorContains(t, err, "missing FROM-clause entry")
 				})
+				t.Run("distinct_projection_through_with_carrier", func(t *testing.T) {
+					exec("create table page_distinct(a int,b int)")
+					defer exec("drop table page_distinct")
+					exec("insert into page_distinct values(1,2),(1,3),(2,1)")
+					const page = "(with page_distinct as (select -1 as b) select distinct page_distinct.a from r6254_db.page_distinct limit 2) order by %s*(select max(b) from page_distinct) desc limit 1"
+					query(t, fmt.Sprintf(page, "a"), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, "r6254_db.page_distinct.a"), []string{"a"}, [][]int{{2}})
+				})
+				t.Run("distinct_projected_key_inside_order_scalar", func(t *testing.T) {
+					exec("create table page_distinct(a int,b int)")
+					defer exec("drop table page_distinct")
+					exec("insert into page_distinct values(1,2),(1,3),(2,1)")
+					const page = "with n as (select 1 as k), q as (((with n as (select -1 as k) select distinct page_distinct.a from r6254_db.page_distinct) order by %s desc,a asc limit 2) limit 1) select a from q"
+					query(t, fmt.Sprintf(page, "(select r6254_db.page_distinct.a*k from n)"), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, "(select page_distinct.a*k from n)"), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(page, "(select page_distinct.a*k from n)-(select page_distinct.a from (select 7 as a) page_distinct)"), []string{"a"}, [][]int{{2}})
+					_, err := conn.ExecContext(ctx, fmt.Sprintf(page, "(select r6254_db.page_distinct.b*k from n)"))
+					require.ErrorContains(t, err, "missing FROM-clause entry")
+				})
 
 				// A compound sort may carry a hidden nonprojected input.
 				// Likewise a projection alias named b must not replace the
