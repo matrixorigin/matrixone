@@ -1707,75 +1707,137 @@ func (d *DiskCache) DeletePaths(ctx context.Context, paths []string) error {
 
 func (d *DiskCache) deletePrepared(ctx context.Context, canonical []string, release func()) error {
 	keys := make([]string, len(canonical))
-	removes := make([]func() error, len(canonical))
 	for i, path := range canonical {
-		keys[i], removes[i] = d.clearPath(path)
+		keys[i] = d.clearPath(path)
 	}
 	if release != nil {
 		release()
 	}
-	for i, key := range keys {
-		d.pub.removeLater(ctx, key, removes[i])
+	for _, key := range keys {
+		d.pub.removeRangesLater(ctx, key)
 	}
 	return nil
 }
 
 // clearPath stops the fills of the object at path without waiting for them, trips the
 // fences of its publications begun, forgets its prefetched size and makes its cached
-// ranges stale, so no read opens them. It returns the object's key and the removal of its
-// ranges, for the publisher.
-func (d *DiskCache) clearPath(path string) (string, func() error) {
+// ranges stale, so no read opens them. It returns the object's key for the publisher.
+func (d *DiskCache) clearPath(path string) string {
 	key := d.objectKey(path)
 	d.loadDeletes.deleted(key)
 	d.pub.trip(key)
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	d.ranges.retireAll(key)
-	return key, func() error { return d.removeRanges(key) }
+	return key
 }
 
 // removeRanges removes the cached ranges of the object with key, stale or not, each one
 // whatever the others return, and returns their errors joined. A range whose file is not
 // removed stays in the cache, stale.
 func (d *DiskCache) removeRanges(key string) error {
-	var errs []error
-	paths := d.ranges.staleOf(key)
-	for _, r := range d.ranges.of(key) {
-		paths = append(paths, r.diskPath)
-	}
-	for _, path := range paths {
-		if err := d.removeRange(path, key); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
-	return d.finishRetirement(key)
+	return d.removeRangesBatch([]string{key})
 }
 
-// removeRange removes the cached range file at path of the object with key. A range whose
-// file is not removed stays in the cache, stale.
-func (d *DiskCache) removeRange(path, key string) error {
+// removeRangesBatch runs with publisher ownership of every object in keys.
+// Unlink first, then sync each affected parent once; do not forget a stale
+// range (or its durable intent) until that range's namespace is durable.
+// In particular, an error for one directory must not clear any of its
+// objects' retirement intents, even when their physical unlink succeeded.
+func (d *DiskCache) removeRangesBatch(keys []string) error {
+	objects := make(map[string]struct{}, len(keys))
+	paths := make(map[string]string)
+	for _, key := range keys {
+		objects[key] = struct{}{}
+		for _, r := range d.ranges.of(key) {
+			paths[r.diskPath] = key
+		}
+	}
+	d.ranges.stale.Range(func(path, key any) bool {
+		if _, ok := objects[key.(string)]; ok {
+			paths[path.(string)] = key.(string)
+		}
+		return true
+	})
+
+	type removedRange struct{ path, key string }
+	parents := make(map[string][]removedRange)
+	failed := make(map[string]bool)
+	var errs []error
+	for path, key := range paths {
+		if err := d.unlinkRange(path, key); err != nil {
+			failed[key] = true
+			errs = append(errs, err)
+			continue
+		}
+		// Explicit delete jobs always establish removal durability, even
+		// if an earlier job has already cleared an intent in the meantime.
+		parent := filepath.Dir(path)
+		parents[parent] = append(parents[parent], removedRange{path, key})
+	}
+	for _, ranges := range parents {
+		if err := d.syncRemovedCacheParent(ranges[0].path); err != nil {
+			errs = append(errs, err)
+			for _, r := range ranges {
+				d.ranges.retire(r.path, r.key)
+				failed[r.key] = true
+			}
+			continue
+		}
+		for _, r := range ranges {
+			d.forgetRange(r.path, true)
+		}
+	}
+	for key := range objects {
+		if !failed[key] {
+			errs = append(errs, d.finishRetirement(key))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// unlinkRange is the physical phase of removal. Keep metadata until the
+// corresponding durability proof is complete.
+func (d *DiskCache) unlinkRange(path, key string) error {
 	err := os.Remove(path)
 	d.files.changed(path)
 	if err != nil && !os.IsNotExist(err) {
 		d.ranges.retire(path, key)
 		return err
 	}
-	if d.retirements.has(key) {
+	return nil
+}
+
+// removeRange removes the cached range file at path of the object with key.
+// A range whose file is not durably removed stays in the cache, stale.
+func (d *DiskCache) removeRange(path, key string) error {
+	if err := d.unlinkRange(path, key); err != nil {
+		return err
+	}
+	durable := d.retirements.has(key)
+	if durable {
 		if err := d.syncRemovedCacheParent(path); err != nil {
 			d.ranges.retire(path, key)
 			return err
 		}
 	}
+	d.forgetRange(path, durable)
+	return nil
+}
+
+func (d *DiskCache) forgetRange(path string, durable bool) {
 	if d.cache.Contains(path) {
 		d.preloads.deleted(path)
 	}
-	d.cache.Delete(context.Background(), path)
+	if durable {
+		// The publisher already unlinked and synced this file. Only
+		// release the cache entry; do not enqueue a second removal.
+		d.cache.DeleteAfterRemoval(context.Background(), path)
+	} else {
+		d.cache.Delete(context.Background(), path)
+	}
 	d.ranges.remove(path)
 	d.ranges.stale.Delete(path)
-	return nil
 }
 
 // removeStale removes the stale files of the objects with keys: their entry directories

@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -426,4 +427,169 @@ func TestDiskCacheRetirementProofRejectsMembershipABA(t *testing.T) {
 	unblock()
 	require.NoError(t, <-done)
 	require.True(t, r.has(key))
+}
+
+// A publisher batch unlinks all of its ready objects before any durability
+// proof. One failed parent sync must protect every affected object, without
+// keeping an unrelated successfully synced object retired.
+func TestDiskCacheBatchRetirementDirectorySync(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	// Find two ordinary objects in the same cache shard and a third in
+	// another. Only these three physical range files are needed.
+	firstByShard := make(map[string]string)
+	var names []string
+	for i := 0; i <= diskCacheShardCount; i++ {
+		name := "batch-" + strconv.Itoa(i)
+		shard := diskCacheShard(name)
+		if first, ok := firstByShard[shard]; ok {
+			names = []string{first, name}
+			break
+		}
+		firstByShard[shard] = name
+	}
+	require.Len(t, names, 2)
+	for shard, name := range firstByShard {
+		if shard != diskCacheShard(names[0]) {
+			names = append(names, name)
+			break
+		}
+	}
+	require.Len(t, names, 3)
+	failedDir := filepath.Join(root, diskCacheShard(names[0]))
+	var failSync atomic.Bool
+	failSync.Store(true)
+	syncStarted, syncResume := make(chan struct{}), make(chan struct{})
+	markStarted := sync.OnceFunc(func() {
+		close(syncStarted)
+		<-syncResume
+	})
+	resumeSync := sync.OnceFunc(func() { close(syncResume) })
+	var mu sync.Mutex
+	syncs := make(map[string]int)
+	d, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{
+		retirementSyncDir: func(dir string) error {
+			markStarted()
+			mu.Lock()
+			syncs[dir]++
+			mu.Unlock()
+			if failSync.Load() && dir == failedDir {
+				return os.ErrPermission
+			}
+			return syncLocalDir(dir)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { d.Close(context.Background()) })
+	t.Cleanup(resumeSync)
+	<-d.load.done
+	d.pub.workers = 1
+	paths := make([]string, 0, len(names))
+	keys := make([]string, 0, len(names))
+	for _, name := range names {
+		entry := IOEntry{Size: 3, Data: []byte("old")}
+		require.NoError(t, d.Update(ctx, &IOVector{FilePath: name, Entries: []IOEntry{entry}}, false))
+		paths = append(paths, d.pathForIOEntry(name, entry))
+		keys = append(keys, d.objectKey(name))
+	}
+	d.Flush(ctx)
+	for _, path := range paths {
+		require.FileExists(t, path)
+	}
+	held, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	require.True(t, d.pub.queue("batch-gate", queuedJob{kind: "test-gate"}, func() error {
+		close(held)
+		<-release
+		return nil
+	}))
+	waitClosed(t, held, "publisher gate")
+	require.NoError(t, d.DeletePaths(ctx, names))
+	for _, key := range keys {
+		require.True(t, d.retirements.has(key))
+	}
+	unblock()
+	waitClosed(t, syncStarted, "batch directory sync")
+	// The first actual fsync is held. Every path must have been unlinked,
+	// but no marker may have been forgotten, even for the other directory.
+	for i, path := range paths {
+		require.NoFileExists(t, path)
+		require.True(t, d.retirements.has(keys[i]))
+	}
+	resumeSync()
+	d.Flush(ctx)
+	mu.Lock()
+	got := syncs[failedDir]
+	total := 0
+	for _, n := range syncs {
+		total += n
+	}
+	mu.Unlock()
+	require.Equal(t, 1, got, "both objects share one directory proof")
+	require.Equal(t, 2, total, "one sync per affected parent")
+	for i := 0; i < 2; i++ {
+		require.True(t, d.retirements.has(keys[i]))
+		require.Contains(t, d.ranges.staleOf(keys[i]), paths[i])
+	}
+	require.False(t, d.retirements.has(keys[2]))
+	require.Empty(t, d.ranges.staleOf(keys[2]))
+	failSync.Store(false)
+	require.NoError(t, d.DeletePaths(ctx, names[:2]))
+	d.Flush(ctx)
+	for _, key := range keys {
+		require.False(t, d.retirements.has(key))
+		require.Empty(t, d.ranges.staleOf(key))
+	}
+}
+
+// A ready deletion must not acquire ownership of an unrelated object whose
+// publisher is blocked, even when both removals are adjacent in the queue.
+func TestDiskCacheBatchRetirementDoesNotJoinBlockedObject(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	const ready, blocked = "ready", "blocked"
+	require.NotEqual(t, diskCacheShard(ready), diskCacheShard(blocked))
+	readySync := make(chan struct{})
+	signalReady := sync.OnceFunc(func() { close(readySync) })
+	d, err := newDiskCache(ctx, root, fscache.ConstCapacity(1<<20), nil, false, nil, "", "", diskCacheOptions{
+		retirementSyncDir: func(dir string) error {
+			if dir == filepath.Join(root, diskCacheShard(ready)) {
+				signalReady()
+			}
+			return syncLocalDir(dir)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { d.Close(context.Background()) })
+	<-d.load.done
+	d.pub.workers = 2
+	for _, name := range []string{ready, blocked} {
+		require.NoError(t, d.Update(ctx, &IOVector{FilePath: name, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}, false))
+	}
+	d.Flush(ctx)
+
+	hold := func(key string) func() {
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(unblock)
+		require.True(t, d.pub.queue(key, queuedJob{kind: "test-gate", path: key}, func() error {
+			close(entered)
+			<-release
+			return nil
+		}))
+		waitClosed(t, entered, "publisher gate")
+		return unblock
+	}
+	unblockObject := hold(d.objectKey(blocked))
+	unblockWorker := hold("unrelated-gate")
+	require.NoError(t, d.DeletePaths(ctx, []string{ready, blocked}))
+	unblockWorker()
+	waitClosed(t, readySync, "independent directory sync")
+	require.True(t, d.retirements.has(d.objectKey(blocked)))
+	unblockObject()
+	d.Flush(ctx)
+	for _, name := range []string{ready, blocked} {
+		require.False(t, d.retirements.has(d.objectKey(name)))
+	}
 }

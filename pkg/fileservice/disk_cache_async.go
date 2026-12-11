@@ -40,6 +40,9 @@ const (
 	publisherQueueSize = 512
 	// publisherWorkers is the number of publications a publisher publishes at once.
 	publisherWorkers = 4
+	// Coalesce only ready range-delete jobs. The admission bound remains
+	// publisherQueueSize individual jobs, not batches.
+	retirementRemoveBatchSize = 64
 	// publisherLongWait is the wait for room in the queue that is logged.
 	publisherLongWait            = time.Second
 	publisherLongWaitLogKey      = "disk-cache-publisher-wait"
@@ -60,9 +63,11 @@ type publication struct {
 	// job names a removal queued without waiting.
 	job queuedJob
 	// sweep marks the removal of the stale files of objects, which are set once it is
-	// taken; it is ordered by each of them.
+	// taken. A range-delete batch also owns the listed objects, with its additional
+	// queued jobs retained until their individual pending counts are settled.
 	sweep   bool
 	objects []string
+	batch   []*publication
 	// seq orders it among the publications submitted and the removals queued.
 	seq uint64
 	// publish makes it durable, renames it into place and indexes it, and reports whether
@@ -141,13 +146,15 @@ type publisher struct {
 	}
 }
 
-// queuedJob names a removal queued without waiting: its kind ("evict", "reindex",
-// "repair", "unload", "delete" or "sweep") and the path it changes.
+// queuedJob names a removal queued without waiting: its kind and the path
+// it changes. Only an explicit range-delete job can be coalesced as a batch.
 type queuedJob struct{ kind, path string }
 
 // sweepJob names the sweep: the removal of the stale files of the objects that have them
 // when it is taken.
 var sweepJob = queuedJob{kind: "sweep"}
+
+const rangeDeleteJobKind = "range-delete"
 
 type diskCacheWriteFailureState struct {
 	failed          atomic.Bool
@@ -592,8 +599,35 @@ func (p *publisher) takeQueued() *publication {
 		if seqs := p.mu.inJobs[q.object]; !q.sweep && len(seqs) > 0 && seqs[0] < q.seq {
 			continue
 		}
+		next := e.Next()
 		p.mu.queued.Remove(e)
 		delete(p.mu.waiting, q.job)
+		if p.readyRangeDeleteLocked(q) {
+			// Only combine adjacent jobs whose objects are already ready.
+			// Never make a ready deletion wait behind an unrelated
+			// in-flight publication or reorder a prior queued job.
+			for next != nil && len(q.batch)+1 < retirementRemoveBatchSize {
+				other := next.Value.(*publication)
+				if !p.readyRangeDeleteLocked(other) {
+					break
+				}
+				e := next
+				next = e.Next()
+				p.mu.queued.Remove(e)
+				delete(p.mu.waiting, other.job)
+				q.batch = append(q.batch, other)
+			}
+			if len(q.batch) != 0 {
+				q.objects = make([]string, 0, len(q.batch)+1)
+				q.objects = append(q.objects, q.object)
+				for _, other := range q.batch {
+					q.objects = append(q.objects, other.object)
+				}
+				q.publish = func(context.Context) (bool, error) {
+					return true, p.d.removeRangesBatch(q.objects)
+				}
+			}
+		}
 		if p.mu.room != nil {
 			close(p.mu.room)
 			p.mu.room = nil
@@ -603,7 +637,13 @@ func (p *publisher) takeQueued() *publication {
 	}
 	if pub == nil || !pub.sweep {
 		if pub != nil {
-			p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
+			if len(pub.batch) == 0 {
+				p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
+			} else {
+				for _, object := range pub.objects {
+					p.mu.taken[object] = append(p.mu.taken[object], pub)
+				}
+			}
 		}
 		p.mu.Unlock()
 		return pub
@@ -622,6 +662,16 @@ func (p *publisher) takeQueued() *publication {
 	}
 	p.mu.Unlock()
 	return pub
+}
+
+// readyRangeDeleteLocked identifies queued range deletions that can run now.
+// Index-directory deletion and other removal callbacks keep their own jobs.
+func (p *publisher) readyRangeDeleteLocked(pub *publication) bool {
+	if p.d.dirEntries || pub.job.kind != rangeDeleteJobKind || len(p.mu.taken[pub.object]) != 0 {
+		return false
+	}
+	seqs := p.mu.inJobs[pub.object]
+	return len(seqs) == 0 || seqs[0] >= pub.seq
 }
 
 // queue has a worker run remove as job, a removal of object, without waiting for it, and
@@ -744,7 +794,7 @@ func (p *publisher) runTaken(pub *publication) {
 		p.d.evictForDiskFull(p.ctx, pub.err)
 	}
 	p.mu.Lock()
-	if pub.sweep {
+	if pub.sweep || len(pub.batch) != 0 {
 		for _, object := range pub.objects {
 			p.leaveTakenLocked(pub, object)
 		}
@@ -755,6 +805,9 @@ func (p *publisher) runTaken(pub *publication) {
 	p.mu.finished = make(chan struct{})
 	p.mu.Unlock()
 	p.release(pub)
+	for _, other := range pub.batch {
+		p.release(other)
+	}
 }
 
 // leaveTakenLocked removes pub, done, from the publications of object taken.
@@ -774,7 +827,7 @@ func (p *publisher) leaveTakenLocked(pub *publication, object string) {
 // its object, or of each of its objects for the sweep, taken before it is done, any other
 // once every removal taken before it is.
 func (p *publisher) turnLocked(pub *publication) bool {
-	if !pub.sweep {
+	if !pub.sweep && len(pub.batch) == 0 {
 		return p.turnOfLocked(pub, pub.object)
 	}
 	for _, object := range pub.objects {
@@ -814,7 +867,19 @@ func (p *publisher) waited(start time.Time) {
 // sweep, which removes the stale files of the object. Once the publisher is closed,
 // remove runs after its workers exit.
 func (p *publisher) removeLater(ctx context.Context, object string, remove func() error) {
-	if p.queueWithin(ctx, true, object, queuedJob{"delete", object}, remove) {
+	p.queueRemovalLater(ctx, object, queuedJob{"delete", object}, remove)
+}
+
+// removeRangesLater only queues the DiskCache's standard range-removal
+// operation, so the publisher may replace these closures with one batch.
+func (p *publisher) removeRangesLater(ctx context.Context, object string) {
+	p.queueRemovalLater(ctx, object, queuedJob{rangeDeleteJobKind, object}, func() error {
+		return p.d.removeRanges(object)
+	})
+}
+
+func (p *publisher) queueRemovalLater(ctx context.Context, object string, job queuedJob, remove func() error) {
+	if p.queueWithin(ctx, true, object, job, remove) {
 		return
 	}
 	go func() {
