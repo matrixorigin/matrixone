@@ -5452,6 +5452,10 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 // or SET bitmap.  Keep this narrowly structural: only the wrappers made by
 // makeEnumOrSetDisplayValue are unwrapped.
 func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
+	return storedMySQLSpecialTypeExprForBuilder(expr, nil)
+}
+
+func storedMySQLSpecialTypeExprForBuilder(expr *Expr, builder *QueryBuilder) (*Expr, bool) {
 	if isSetDisplayValueExpr(expr) {
 		return storedSetBitmapExpr(expr)
 	}
@@ -5459,7 +5463,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCall(fn) {
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCallForBuilder(fn, builder) {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -5668,11 +5672,17 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			// Keep the ordinal available until the comparison is bound.
 			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
 		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
-			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			// Resolve a direct display wrapper once. Both collation selection and
+			// ordinal recovery otherwise validate the same member domain.
+			comparisonProject := project
+			if raw, ok := storedMySQLSpecialTypeExprForBuilder(project, b.builder); ok && isEnumPlanType(&raw.Typ) {
+				comparisonProject = raw
+			}
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], comparisonProject}, subCtx)
 			if !found || selected.identity != types.EnumCollationGeneralCI {
 				continue
 			}
-			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+			recovered, changed, err = enumComparisonOrdinal(comparisonProject, subCtx, b.builder)
 		default:
 			continue
 		}

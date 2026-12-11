@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,10 +80,18 @@ func distinctEnumRawProject(ctx *BindContext, visible int32) (int32, bool, error
 // enumDisplayColumn recognizes a read of one stored ordinal with a fixed
 // domain. A computed operand or a sourced literal can have other dependencies.
 func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
-	if !isEnumDisplayValueExpr(expr) {
+	return enumDisplayColumnForBuilder(expr, nil)
+}
+
+func enumDisplayColumnForBuilder(expr *plan.Expr, builder *QueryBuilder) *plan.Expr {
+	if expr == nil {
 		return nil
 	}
 	f := expr.GetF()
+	if f == nil || f.Func == nil || f.Func.ObjName != moEnumCastIndexToValueFun ||
+		!validMySQLSpecialDisplayCallForBuilder(f, builder) {
+		return nil
+	}
 	id, overload := function.DecodeOverloadID(f.Func.Obj)
 	if id != function.CAST_INDEX_TO_VALUE || overload != int32(len(f.Args)-2) ||
 		f.Args[0].GetLit().Src != nil || (len(f.Args) == 3 && f.Args[2].GetLit().Src != nil) {
@@ -265,12 +274,18 @@ func (builder *QueryBuilder) projectedEnumConversionType(expr *Expr) (plan.Type,
 	return domain, found
 }
 
-// Domain arguments are VARCHAR even when the definition is empty. This keeps
-// the literal visible to consumers that safely unwrap the display conversion.
+// Domain arguments are opaque metadata, not SQL string values. A byte-length
+// upper bound is sufficient for their internal VARCHAR type and avoids scanning
+// the complete definition to infer a character width on every use.
 func mysqlSpecialDomainConst(definition string) *plan.Expr {
-	expr := makePlan2StringConstExprWithType(definition)
-	expr.Typ.Id = int32(types.T_varchar)
-	return expr
+	return &plan.Expr{
+		Expr: makePlan2StringConstExpr(definition),
+		Typ: plan.Type{
+			Id:          int32(types.T_varchar),
+			NotNullable: true,
+			Width:       int32(min(len(definition), math.MaxInt32)),
+		},
+	}
 }
 
 // Slot 1 remains the value for both persisted overload shapes.
@@ -1341,10 +1356,35 @@ func isNullLiteralExpr(expr *Expr) bool {
 	return ok && lit.Lit != nil && lit.Lit.Isnull
 }
 
+type enumDomainKey struct {
+	values   string
+	encoding uint32
+}
+
+func (builder *QueryBuilder) validEnumDomain(values string, encoding uint32) bool {
+	if builder == nil {
+		return types.ValidateEnumMembers(values, encoding) == nil
+	}
+	key := enumDomainKey{values: values, encoding: encoding}
+	if valid, ok := builder.enumDomainValidity[key]; ok {
+		return valid
+	}
+	valid := types.ValidateEnumMembers(values, encoding) == nil
+	if builder.enumDomainValidity == nil {
+		builder.enumDomainValidity = make(map[enumDomainKey]bool)
+	}
+	builder.enumDomainValidity[key] = valid
+	return valid
+}
+
 // validMySQLSpecialDisplayCall recognizes only a well-formed presentation
 // wrapper for its stored operand. Dynamic or mismatched definitions must still
 // execute their conversion and cannot be unwrapped to bypass an error.
 func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
+	return validMySQLSpecialDisplayCallForBuilder(fn, nil)
+}
+
+func validMySQLSpecialDisplayCallForBuilder(fn *plan.Function, builder *QueryBuilder) bool {
 	if fn == nil || fn.Func == nil || (len(fn.Args) != 2 && len(fn.Args) != 3) ||
 		fn.Args[0] == nil || fn.Args[1] == nil {
 		return false
@@ -1400,5 +1440,5 @@ func validMySQLSpecialDisplayCall(fn *plan.Function) bool {
 	if encoding != typ.EnumEncoding {
 		return false
 	}
-	return types.ValidateEnumMembers(value.Sval, encoding) == nil
+	return builder.validEnumDomain(value.Sval, encoding)
 }

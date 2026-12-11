@@ -548,7 +548,7 @@ func rewriteEnumValueComparison(ctx context.Context, name string, args []*Expr, 
 			}
 		}
 		cmp, err := BindFuncExprImplByPlanExpr(ctx, "_enum_param_compare", []*Expr{
-			raw, value, makePlan2StringConstExprWithType(raw.Typ.Enumvalues),
+			raw, value, mysqlSpecialDomainConst(raw.Typ.Enumvalues),
 			makePlan2Int64ConstExprWithType(int64(raw.Typ.EnumEncoding)),
 			makePlan2Int64ConstExprWithType(collationID),
 			makePlan2BoolConstExprWithType(name == "<=>"),

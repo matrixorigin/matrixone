@@ -118,6 +118,37 @@ func TestEnumDisplayWrapperEncoding(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestEnumDisplayValidationUsesExactDomain(t *testing.T) {
+	builder := &QueryBuilder{}
+	for _, tc := range []struct {
+		values   string
+		encoding uint32
+		valid    bool
+	}{
+		{"1#1:x", types.EnumEncodingFramed, true},
+		{"1#2:x", types.EnumEncodingFramed, false},
+		// The same bytes have a different meaning in the legacy encoding.
+		{"1#2:x", types.EnumEncodingLegacy, true},
+		{"1#1:x", types.EnumEncodingFramed, true},
+	} {
+		raw := &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_enum), Enumvalues: tc.values, EnumEncoding: tc.encoding},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+		}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		_, unwrapped := storedMySQLSpecialTypeExprForBuilder(display, builder)
+		require.Equal(t, tc.valid, unwrapped, "domain %q encoding %d", tc.values, tc.encoding)
+		require.Equal(t, !tc.valid, detectedExprWhetherTimeRelated(display, builder))
+		if tc.valid {
+			mismatch := DeepCopyExpr(display)
+			mismatch.GetF().Args[0].GetLit().Value = &plan.Literal_Sval{Sval: "different"}
+			_, unwrapped = storedMySQLSpecialTypeExprForBuilder(mismatch, builder)
+			require.False(t, unwrapped, "a cached domain must not hide a mismatched wrapper")
+		}
+	}
+}
+
 func TestInsertDistinctEnumKeepsRepresentativeOrdinal(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b0:", EnumEncoding: 1}

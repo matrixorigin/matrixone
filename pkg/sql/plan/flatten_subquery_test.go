@@ -223,7 +223,7 @@ func TestDirectCorrelatedEnumDisplay(t *testing.T) {
 	require.Same(t, ordinal.GetCorr(), directScalarProjectionCorr(display))
 	require.True(t, paginationExpressionSafe(display))
 	require.True(t, emptyCorrelatedScalarResultSafe(display))
-	require.False(t, detectedExprWhetherTimeRelated(display))
+	require.False(t, detectedExprWhetherTimeRelated(display, nil))
 	require.False(t, scalarResultMayChangeWhenRepeated(display))
 
 	for _, mutate := range []func(*plan.Expr){
