@@ -11,7 +11,7 @@ import time
 ROOT = pathlib.Path.cwd()
 OUT = ROOT / "scratch/race60-stage-canary"
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = "151cc708158c79d886e18ff72abd25e47dfea546"
+BASE = "159f25f41ce9a7859849701940256782ce2bea77"
 PACKAGES = [
     "github.com/matrixorigin/matrixone/pkg/tests/upgrade",
     "github.com/matrixorigin/matrixone/pkg/tests/arrowload",
@@ -42,13 +42,21 @@ def git_file(path):
 def cgroup_stats():
     values = {}
     base = pathlib.Path("/sys/fs/cgroup")
-    for name in ("memory.current", "memory.stat", "memory.events", "cpu.stat"):
+    for name in ("memory.current", "memory.stat", "memory.events", "cpu.stat", "io.stat"):
         try:
             data = (base / name).read_text().strip()
         except OSError:
             continue
         if name == "memory.current":
             values[name] = int(data)
+        elif name == "io.stat":
+            total = collections.Counter()
+            for line in data.splitlines():
+                for field in line.split()[1:]:
+                    key, value = field.split("=", 1)
+                    if key in ("rbytes", "wbytes"):
+                        total[key] += int(value)
+            values.update({f"{name}.{key}": value for key, value in total.items()})
         else:
             for line in data.splitlines():
                 key, value = line.split()
@@ -57,16 +65,22 @@ def cgroup_stats():
     return values
 
 
-def test_results(path):
+def test_results(path, mode):
     cases = collections.Counter()
-    with path.open() as report:
+    timings = []
+    with path.open() as report, (OUT / f"{mode}-multicn.jsonl").open("w") as multicn:
         for line in report:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if event.get("Package") == PACKAGES[4]:
+                multicn.write(line)
             if event.get("Test") and event.get("Action") in ("pass", "fail", "skip"):
                 cases[(event["Package"], event["Test"], event["Action"])] += 1
+                if "/" not in event["Test"]:
+                    timings.append((event.get("Elapsed", 0), event["Package"], event["Test"]))
+    (OUT / f"{mode}-slow-tests.json").write_text(json.dumps(sorted(timings, reverse=True), indent=2))
     return cases
 
 
@@ -121,17 +135,19 @@ def run(mode, script_text, profile_text):
                "before": before, "after": after, "peak": peak}
     print("SUMMARY", json.dumps(summary, sort_keys=True), flush=True)
     (OUT / f"{mode}-summary.json").write_text(json.dumps(summary, indent=2))
-    if result.returncode or not raw_path_file.exists():
-        raise RuntimeError(f"{mode} scheduler failed or did not publish its report")
+    if not raw_path_file.exists():
+        raise RuntimeError(f"{mode} scheduler did not publish its report")
+    raw = pathlib.Path(raw_path_file.read_text().strip())
+    cases = test_results(raw, mode) if raw.is_file() else collections.Counter()
+    if result.returncode:
+        raise RuntimeError(f"{mode} scheduler failed")
     checkpoint_text = checkpoint.read_text()
     if mode == "candidate" and "pooled embedded-cluster race-test packages" not in checkpoint_text:
         raise RuntimeError("candidate fell back instead of exercising the pooled scheduler")
     if mode == "baseline" and "label=embedded-cluster race-test packages" not in checkpoint_text:
         raise RuntimeError("baseline did not exercise the ordinary scheduler")
-    raw = pathlib.Path(raw_path_file.read_text().strip())
     subprocess.run(["python3", str(ROOT / "optools/validate_ut_report.py"),
                     "--require-complete", str(raw)], check=True)
-    cases = test_results(raw)
     if not cases or len({pkg for pkg, _, _ in cases}) != len(PACKAGES):
         raise RuntimeError(f"{mode}: missing case or package results")
     if any(action == "fail" or count != 1 for (_, _, action), count in cases.items()):
@@ -149,10 +165,10 @@ def main():
     subprocess.run(["go", "list", "-mod=readonly", "-race", "-gcflags=all=-dwarf=false",
                     "-tags=matrixone_test", "-p=2", "-test", "-deps", "-export", *PACKAGES],
                    cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=True)
-    before = run("baseline", git_file("optools/run_ut.sh"),
-                 git_file("optools/testdata/ut_race_cost_profile.tsv"))
     after = run("candidate", (ROOT / "optools/run_ut.sh").read_text(),
                 (ROOT / "optools/testdata/ut_race_cost_profile.tsv").read_text())
+    before = run("baseline", git_file("optools/run_ut.sh"),
+                 git_file("optools/testdata/ut_race_cost_profile.tsv"))
     missing = before - after
     extra = after - before
     parity = {"baseline_cases": sum(before.values()), "candidate_cases": sum(after.values()),

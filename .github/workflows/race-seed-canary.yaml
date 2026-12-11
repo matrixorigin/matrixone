@@ -39,5 +39,6 @@ jobs:
           path: |
             scratch/race60-stage-canary/*.json
             scratch/race60-stage-canary/*-checkpoint.log
+            scratch/race60-stage-canary/*-multicn.jsonl
           retention-days: 7
           if-no-files-found: warn

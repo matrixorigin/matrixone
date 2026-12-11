@@ -2319,9 +2319,19 @@ function cleanup_embedded_prebuild(){
                 return 1
             fi
         done
-        rm -f "${CLUSTER_PREBUILD_REPORT}" "${CLUSTER_PREBUILD_REPORT}".*
+        if ! rm -f "${CLUSTER_PREBUILD_REPORT}" "${CLUSTER_PREBUILD_REPORT}".*; then
+            logger "ERR" "failed to remove embedded build artifacts; retained ${CLUSTER_PREBUILD_DIR}"
+            restore_ut_term_trap "${saved_term_trap}"
+            if (( term_pending != 0 && UT_TERMINATING == 0 )); then handle_ut_termination; fi
+            return 1
+        fi
     fi
-    if [[ -n "${CLUSTER_PREBUILD_DIR}" ]]; then rmdir "${CLUSTER_PREBUILD_DIR}"; fi
+    if [[ -n "${CLUSTER_PREBUILD_DIR}" ]] && ! rmdir "${CLUSTER_PREBUILD_DIR}"; then
+        logger "ERR" "failed to remove embedded build directory; retained ${CLUSTER_PREBUILD_DIR}"
+        restore_ut_term_trap "${saved_term_trap}"
+        if (( term_pending != 0 && UT_TERMINATING == 0 )); then handle_ut_termination; fi
+        return 1
+    fi
     CLUSTER_PREBUILD_DIR=""
     CLUSTER_PREBUILD_REPORT=""
     restore_ut_term_trap "${saved_term_trap}"
@@ -2513,8 +2523,9 @@ function run_prebuilt_race_commands(){
                 fi
                 status=1
                 retain_prebuilt_race_failure "${reports[index]}" "${index}"
-                scheduled=${#race_packages[@]}
-                break
+                # Another package in the same pool has its own timeout and
+                # should still run; the expired batch remains a hard failure.
+                continue
             fi
             if ! exec 7>"${reports[index]}"; then
                 stop_prebuilt_race_commands
@@ -2655,8 +2666,8 @@ function run_prebuilt_embedded_tests(){
     # overlap. The package list is derived from go list, so move it to the
     # front together with its exact command tuple. The displaced first owner
     # takes its former slot; artifact filenames retain compilation order.
-    # Embedded deadlines remain unset: the dispatcher starts each package's
-    # timeout at admission, independently of its position in this wave.
+    # Preserve any shared deadline with its command; other packages start
+    # their timeouts independently when the dispatcher admits them.
     for (( package_index = 0; package_index < ${#race_packages[@]}; package_index++ )); do
         if [[ "${race_packages[package_index]}" == "${high_footprint_package}" ]]; then
             if (( package_index != 0 )); then
@@ -2878,7 +2889,7 @@ function run_race_test_batches_impl(){
     local prebuilt_scope=${7:-} prebuilt_base=${8:-}
     local dispatch_hard_timeout=${9:-$((10#${UT_TIMEOUT} * 60 + 120))}
     local metadata="${binary}-metadata" inventory="${binary}-inventory"
-    local directory import_path test_file deadline=0 status=0 index effective_go_flags
+    local directory import_path test_file scan_status deadline=0 status=0 index effective_go_flags
     local remaining fallback_timeout
     local -a shard_patterns=() shard_counts=()
     local test_count=0 profiled_count=0
@@ -2917,21 +2928,25 @@ function run_race_test_batches_impl(){
         if ! go list ${GO_MODULE_MODE} -race -tags "${TAGS}" \
             -f '{{.Dir}}{{"\t"}}{{.ImportPath}}{{"\n"}}{{range .TestGoFiles}}{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{.}}{{"\n"}}{{end}}' \
             "${package}" > "${metadata}" ||
-            ! IFS=$'\t' read -r directory import_path < "${metadata}"; then
+            ! IFS=$'\t' read -r directory import_path < "${metadata}" ||
+            [[ -z "${directory}" || -z "${import_path}" ]]; then
             status=1
         elif [[ "${main_contract}" == independent ]]; then
             if batched_race_cancel_requested; then return 125; fi
             # A TestMain may own cross-root assertions or process-wide state.
             # A caller may opt in only after auditing its cleanup-only contract;
             # inventory and every batch still execute the real TestMain.
-            while IFS= read -r test_file; do
-                [[ -n "${test_file}" ]] || continue
-                if batched_race_cancel_requested; then return 125; fi
-                if grep -Eq '(^|[^[:alnum:]_])TestMain([^[:alnum:]_]|$)' "${directory}/${test_file}"; then
-                    status=1
-                    break
-                fi
-            done < <(tail -n +2 "${metadata}")
+            {
+                IFS= read -r _ || status=1
+                while (( status == 0 )) && IFS= read -r test_file; do
+                    [[ -n "${test_file}" ]] || continue
+                    if batched_race_cancel_requested; then return 125; fi
+                    scan_status=0
+                    grep -Eq '(^|[^[:alnum:]_])TestMain([^[:alnum:]_]|$)' "${directory}/${test_file}" || scan_status=$?
+                    # A match or an unreadable source both prevent splitting.
+                    if (( scan_status != 1 )); then status=1; break; fi
+                done
+            } < "${metadata}" || status=1
         fi
     fi
     if batched_race_cancel_requested; then return 125; fi
@@ -2997,7 +3012,18 @@ function run_race_test_batches_impl(){
     fi
     if (( status == 124 || status == 125 )); then
         if (( status == 124 )); then
-            logger "ERR" "${package} batching discovery exhausted its shared timeout; refusing an unbounded fallback" >&2
+            logger "ERR" "${package} batching discovery exhausted its shared timeout" >&2
+            if [[ -n "${prebuilt_scope}" ]]; then
+                # The dispatcher reports the expired package without starting
+                # it, while preserving the independent packages' deadlines.
+                rm -f "${metadata}" "${inventory}"
+                status=0
+                MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" GOMAXPROCS="${child_go_budget}" \
+                    run_prebuilt_embedded_tests "${prebuilt_scope}" "${prebuilt_base}" "${dispatch_hard_timeout}" \
+                        "${package}" "${deadline}" || status=$?
+                if (( status == 125 )) || batched_race_cancel_requested; then return 125; fi
+                return 124
+            fi
             rm -f "${metadata}" "${inventory}" "${binary}"
         else
             logger "ERR" "${package} batching discovery canceled or could not establish drainage; refusing fallback" >&2
