@@ -32,13 +32,17 @@ import (
 
 func TestNonuniqueInnerLongProbePayloadCapacity(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		matches   int
-		probeRows int
+		name         string
+		matches      int
+		probeRows    int
+		buildBatches bool
 	}{
-		{name: "duplicate group", matches: 128, probeRows: 1},
-		{name: "across gather chunks", matches: 2*hashmap.UnitLimit + 1, probeRows: 1},
-		{name: "different probe values", matches: 128, probeRows: 2},
+		{name: "empty build", probeRows: 1},
+		{name: "one match without build payload", matches: 1, probeRows: 1},
+		{name: "duplicates without build payload", matches: 2*hashmap.UnitLimit + 1, probeRows: 2},
+		{name: "duplicate group", matches: 128, probeRows: 1, buildBatches: true},
+		{name: "across gather chunks", matches: 2*hashmap.UnitLimit + 1, probeRows: 1, buildBatches: true},
+		{name: "different probe values", matches: 128, probeRows: 2, buildBatches: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keyType, textType := types.T_int64.ToType(), types.T_varchar.ToType()
@@ -46,6 +50,7 @@ func TestNonuniqueInnerLongProbePayloadCapacity(t *testing.T) {
 				[][]*plan.Expr{{newExpr(0, keyType)}, {newExpr(0, keyType)}})
 			join.arg.JoinType, join.arg.NonEqCond = plan.Node_INNER, nil
 			join.arg.LeftTypes, join.arg.RightTypes = []types.Type{keyType, textType}, []types.Type{keyType}
+			join.barg.NeedBatches = tc.buildBatches
 			registry, err := mpool.NewAllocationAccountRegistry(1, 128)
 			require.NoError(t, err)
 			account, err := registry.Open(64 << 10)
@@ -92,6 +97,12 @@ func TestNonuniqueInnerLongProbePayloadCapacity(t *testing.T) {
 			require.NoError(t, err)
 			result, err := vm.Exec(join.arg, join.proc)
 			require.NoError(t, err)
+			if tc.matches == 0 {
+				if result.Batch != nil {
+					require.Zero(t, result.Batch.RowCount())
+				}
+				return
+			}
 			require.Equal(t, tc.probeRows*tc.matches, result.Batch.RowCount())
 			area := tc.probeRows * 4096
 			require.Equal(t, area, len(result.Batch.Vecs[0].GetArea()))

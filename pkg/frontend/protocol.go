@@ -332,7 +332,9 @@ func (mp *MysqlProtocolImpl) sendErrorResponse(resp *Response) error {
 
 	// Error diagnostics use Session.mu and therefore must be recorded before
 	// taking the protocol lock used to serialize the packet.
-	if ses != nil {
+	// Drivers can retry an unsupported native prepare as a text statement.
+	// Keep the preceding diagnostics intact for that statement to inspect.
+	if ses != nil && (resp.cmd != int(COM_STMT_PREPARE) || code != moerr.ER_UNSUPPORTED_PS) {
 		ses.appendErrorDiagnostic(code, errMsg)
 	}
 	mp.m.Lock()
