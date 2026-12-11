@@ -3076,6 +3076,20 @@ func TestMigrateConnectionFromRejectsLegacyRadixPreparedStmt(t *testing.T) {
 	require.Equal(t, current.Name, resp.PrepareStmts[0].Name)
 }
 
+func TestMigrateConnectionFromAllowsLosslessLegacyRadixPreparedStmt(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	t.Cleanup(ses.Close)
+	handle := &PrepareStmt{Name: "historical_scale_zero", Sql: "select cast(0x41 as decimal(6,0))", rewritePolicyCaptured: true, legacyRadixBinding: true}
+	require.NoError(t, ses.SetPrepareStmt(t.Context(), handle.Name, handle))
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	resp := &query.MigrateConnFromResponse{}
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+	require.Len(t, resp.PrepareStmts, 1)
+	require.Equal(t, handle.Name, resp.PrepareStmts[0].Name)
+}
+
 func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
 	for _, tc := range []struct {
 		sql      string
@@ -3090,6 +3104,13 @@ func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
 		{"select cast(_binary 0x41 as decimal(6,4))", false},
 		{"select 0x41 as decimal", false},
 		{"select 'cast(0x41 as decimal(6,4))'", false},
+		{"select cast(0x41 as decimal(6,0))", false},
+		{"select cast((x'41') as numeric(2,0))", false},
+		{"select convert(b'1000001', decimal(2))", false},
+		{"select (0x41)::decimal", false},
+		{"select cast(0x41 as decimal(1,0))", true},
+		{"select cast(x'' as decimal(6,0))", true},
+		{"select cast(0x41 as decimal(6,0)),cast(0x41 as decimal(6,4))", true},
 		{"select cast(0x41 as decimal(6,4))", true},
 		{"select cast((x'41') as numeric(6,4))", true},
 		{"select convert(b'1000001', decimal(6,4))", true},

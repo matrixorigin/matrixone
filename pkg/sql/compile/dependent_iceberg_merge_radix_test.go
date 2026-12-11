@@ -1676,6 +1676,82 @@ func TestDependentIcebergMergeRadixWritePolicy(t *testing.T) {
 		require.Equal(t, 1, coord.aborts)
 	})
 
+	t.Run("guarded_when_nested_recursive_member_shared_cte", func(t *testing.T) {
+		const prefix = "with flags as (with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n) as (select 1 union all select n+1 from r join seed s on s.k=1 where n<3 and s.v<1) select n from r) merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const insert = " then insert(id,d) values(s.id,s.d)"
+		const demanded = prefix + "when not matched and exists(select 1 from flags where n=3)" + insert
+		coord, codes, err, probe := runStatement(demanded, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists(select 1 from flags where n=3) then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+		cfReadErr = errors.New("forced nested shared seed error")
+		defer func() { cfReadErr = nil }()
+		coord, _, err, probe = runStatement(demanded, "STRICT_TRANS_TABLES", true)
+		require.ErrorContains(t, err, "forced nested shared seed error")
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		require.Zero(t, coord.commits)
+		require.Equal(t, 1, coord.aborts)
+	})
+	t.Run("guarded_when_equality_join_exists_sharing", func(t *testing.T) {
+		const prefix = "merge into gold_orders t using (select a.id*10+b.id as id,b.d as d from dim_orders a,dim_orders b) s on t.id=s.id "
+		const subquery = "(select 1 from cf_scalar p join dim_orders q on p.k=q.id where p.k=1)"
+		const insert = " then insert(id,d) values(s.id,s.d)"
+		coord, codes, err, probe := runStatement(prefix+"when not matched and exists "+subquery+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionNoop, row.action)
+		}
+		coord, codes, err, probe = runStatement(prefix+"when not matched and not exists "+subquery+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		// A fresh statement with a matching equality key must not reuse
+		// the previous false value. A volatile predicate is not eligible.
+		matching := strings.Replace(subquery, "p.k=1", "p.k=2", 1)
+		coord, codes, err, probe = runStatement(prefix+"when not matched and exists "+matching+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 1, probe.opens)
+		require.Equal(t, 1, probe.closes)
+		for _, row := range coord.rows {
+			require.Equal(t, icebergapi.DMLMergeActionInsert, row.action)
+		}
+		volatile := strings.Replace(matching, "p.k=2", "p.k=2 and rand()<1", 1)
+		coord, codes, err, probe = runStatement(prefix+"when not matched and exists "+volatile+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Equal(t, 4, probe.opens)
+		require.Equal(t, 4, probe.closes)
+		coord, codes, err, probe = runStatement(prefix+"when matched and exists "+subquery+" then update set d=s.d when not matched"+insert, "STRICT_TRANS_TABLES", true)
+		require.NoError(t, err)
+		require.Empty(t, codes)
+		require.Len(t, coord.rows, 4)
+		require.Zero(t, probe.opens)
+		require.Zero(t, probe.closes)
+	})
 	t.Run("guarded_when_recursive_member_shared_cte", func(t *testing.T) {
 		// The volatile publication is INSIDE the recursive member's input,
 		// not just a value projected after recursion. Both rounds must

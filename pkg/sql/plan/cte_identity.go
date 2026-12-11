@@ -249,10 +249,30 @@ func (builder *QueryBuilder) classifyCTEEvaluation(id int32, seen map[int32]bool
 // publication; invocation-local or captured sources are not eligible.
 func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner *BindContext) bool {
 	pending := make(map[int32]bool)
+	// The outermost publication must be declared by the MERGE statement.
+	// A nested producer may be declared inside the body of a publication
+	// already reached by this closure: that body runs once in region zero.
+	// Do not generalize this to an arbitrary descendant of the MERGE block,
+	// or to a declaration inside a private recursive member.
+	bodyOwners := make(map[*BindContext]bool)
+	owned := func(declaration *BindContext) bool {
+		if declaration.queryBlockOwner == statementOwner {
+			return true
+		}
+		for ctx := declaration; ctx != nil; ctx = ctx.parent {
+			if ctx.cteState.cteBindType == CteBindTypeRecurStmt {
+				return false
+			}
+			if bodyOwners[ctx.queryBlockOwner] {
+				return true
+			}
+		}
+		return false
+	}
 	eligible := func(id int32) bool {
 		bound := builder.semanticCTESinks[id]
 		if bound == nil || bound.output.isCorrelated || bound.ref.declarationCtx == nil ||
-			bound.ref.declarationCtx.queryBlockOwner != statementOwner {
+			!owned(bound.ref.declarationCtx) {
 			return false
 		}
 		n := builder.qry.Nodes[id]
@@ -260,6 +280,9 @@ func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner 
 			return false
 		}
 		pending[id] = true
+		if ctx := builder.ctxByNode[id]; ctx != nil && ctx.queryBlockOwner != nil {
+			bodyOwners[ctx.queryBlockOwner] = true
+		}
 		return true
 	}
 	if statementOwner == nil || !eligible(root) || !builder.qry.ProveStatementSharedCTEClosure(root, eligible) {
