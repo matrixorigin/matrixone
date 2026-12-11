@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -45,6 +46,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
+
+// The harness simulates writes in the coordinator, so no transaction RPC should run.
+type raceTxnSender struct{}
+
+func (raceTxnSender) Send(context.Context, []txn.TxnRequest) (*rpc.SendResult, error) {
+	return nil, errors.New("unexpected transaction RPC in FULLTEXT2 concurrency harness")
+}
+
+func (raceTxnSender) Close() error { return nil }
 
 type raceResource int
 
@@ -427,6 +437,11 @@ func (c *raceDDLCompileCtx) RunSqlWithResult(sql string) (executor.Result, error
 func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 	const phaseWait = 5 * time.Second
 
+	defaultRuntime := moruntime.ServiceRuntime("")
+	t.Cleanup(func() {
+		require.Same(t, defaultRuntime, moruntime.ServiceRuntime(""), "default runtime was replaced")
+	})
+
 	waitSignal := func(t *testing.T, ctx context.Context, ch <-chan struct{}, label string) {
 		t.Helper()
 		select {
@@ -448,13 +463,18 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 		coord := newIgnoredMergeCoord(initialLimit)
 		mp := mpool.MustNewZero()
 		serviceID := fmt.Sprintf("ft2-merge-race-%d", time.Now().UnixNano())
-		rt := moruntime.NewRuntime(metadata.ServiceType_CN, serviceID, zap.NewNop())
+		rt := moruntime.NewRuntime(metadata.ServiceType_CN, serviceID, zap.NewNop(),
+			moruntime.WithClock(clock.NewHLCClock(func() int64 { return time.Now().UnixNano() }, 0)))
 		exec := &raceCoordSQLExecutor{mp: mp}
 		rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
 		moruntime.SetupServiceBasedRuntime(serviceID, rt)
 		t.Cleanup(func() {
 			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+			require.True(t, moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt))
 		})
+		tc := client.NewTxnClient(serviceID, raceTxnSender{})
+		t.Cleanup(func() { require.NoError(t, tc.Close()) })
+		tc.Resume()
 
 		var txnMu sync.Mutex
 		txnMap := make(map[client.TxnOperator]*raceTxn)
@@ -542,33 +562,30 @@ func TestFulltext2MergeAndISCPConcurrency(t *testing.T) {
 				pre()
 			}
 			tx := coord.begin("iscp")
-			var err error
-			client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
-				// Seed the defaults of an optimistic SI CN. The consumer must
-				// override them before the transaction sees any writes.
-				defaults := make([]client.TxnOption, 0, 2+len(opts))
-				defaults = append(defaults,
-					client.WithTxnMode(txn.TxnMode_Optimistic),
-					client.WithTxnIsolation(txn.TxnIsolation_SI),
-				)
-				options := append(defaults, opts...)
-				err = sqlexec.RunTxnWithSqlContext(ctx, eng, tc, cnUUID, accountID, duration, resolveVars, cbdata,
-					func(sqlproc *sqlexec.SqlProcess, data any) error {
-						txnOp := sqlproc.SqlCtx.Txn()
-						meta := txnOp.Txn()
-						if !meta.IsPessimistic() || meta.Isolation != txn.TxnIsolation_RC {
-							return fmt.Errorf("ignored-row flush requires pessimistic RC, got %s/%s", meta.Mode, meta.Isolation)
-						}
-						registerTxn(txnOp, tx)
-						if err := f(sqlproc, data); err != nil {
-							return err
-						}
-						if preCommit != nil {
-							preCommit()
-						}
-						return nil
-					}, options...)
-			})
+			// Seed the defaults of an optimistic SI CN. The consumer must
+			// override them before the transaction sees any writes.
+			defaults := make([]client.TxnOption, 0, 2+len(opts))
+			defaults = append(defaults,
+				client.WithTxnMode(txn.TxnMode_Optimistic),
+				client.WithTxnIsolation(txn.TxnIsolation_SI),
+			)
+			options := append(defaults, opts...)
+			err := sqlexec.RunTxnWithSqlContext(ctx, eng, tc, cnUUID, accountID, duration, resolveVars, cbdata,
+				func(sqlproc *sqlexec.SqlProcess, data any) error {
+					txnOp := sqlproc.SqlCtx.Txn()
+					meta := txnOp.Txn()
+					if !meta.IsPessimistic() || meta.Isolation != txn.TxnIsolation_RC {
+						return fmt.Errorf("ignored-row flush requires pessimistic RC, got %s/%s", meta.Mode, meta.Isolation)
+					}
+					registerTxn(txnOp, tx)
+					if err := f(sqlproc, data); err != nil {
+						return err
+					}
+					if preCommit != nil {
+						preCommit()
+					}
+					return nil
+				}, options...)
 			if err != nil {
 				coord.rollback(tx)
 				return err
