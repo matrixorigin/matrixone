@@ -15,6 +15,8 @@
 package hashtable
 
 import (
+	"fmt"
+	"math/rand"
 	"testing"
 	"unsafe"
 
@@ -362,4 +364,78 @@ func BenchmarkHashTableResizeAccounting(b *testing.B) {
 		b.StopTimer()
 		completeHashTableAllocation(b, registry, account)
 	})
+}
+
+// With huge pages chosen, cell blocks that fill whole huge pages are mapped
+// and smaller ones allocated; without, every block is allocated. Growth and
+// Free release each block the way it was obtained, accounted or not, and
+// leave nothing charged or mapped.
+func TestHashTableCellBlocksMappedOrAllocated(t *testing.T) {
+	huge := mpool.HugePageSize()
+	for _, tc := range []struct{ accounted, hugePages bool }{
+		{false, false}, {false, true}, {true, false}, {true, true},
+	} {
+		t.Run(fmt.Sprintf("accounted=%v/huge=%v", tc.accounted, tc.hugePages), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			var registry *mpool.AllocationAccountRegistry
+			var account *mpool.AllocationAccount
+			var selection *AllocationAccountSelection
+			if tc.accounted {
+				registry, account, selection = newHashTableAllocation(t, 1<<30, 1024)
+			}
+			mappings, _ := mpool.MappedRegions()
+			ht := new(Int64HashMap)
+			require.NoError(t, ht.InitWithAllocation(mp, selection))
+			require.NoError(t, ht.SetHugePages(tc.hugePages))
+			rng := rand.New(rand.NewSource(7))
+			hashes, values := make([]uint64, 256), make([]uint64, 256)
+			for n := 0; n < 300_000; n += len(hashes) {
+				for i := range hashes {
+					hashes[i] = rng.Uint64() | 1
+				}
+				require.NoError(t, ht.InsertBatch(len(hashes), hashes, nil, values))
+			}
+			require.Greater(t, len(ht.cells), 1, "the table must span several blocks")
+			// Once a block fills a huge page the choice is fixed.
+			if huge > 0 {
+				require.Error(t, ht.SetHugePages(!tc.hugePages))
+			}
+
+			mapped := 0
+			for _, block := range ht.cells {
+				if tc.hugePages && mpool.FillsHugePages[Int64HashMapCell](cap(block)) {
+					mapped++
+					require.Zero(t, uintptr(unsafe.Pointer(&block[0]))%uintptr(huge))
+				}
+			}
+			if tc.hugePages && huge > 0 && maxBlockSize%uint64(huge) == 0 {
+				require.Equal(t, len(ht.cells), mapped)
+			}
+			live, _ := mpool.MappedRegions()
+			require.Equal(t, mappings+mapped, live)
+
+			ht.Free()
+			require.Zero(t, mp.CurrNB())
+			live, _ = mpool.MappedRegions()
+			require.Equal(t, mappings, live)
+			if tc.accounted {
+				completeHashTableAllocation(t, registry, account)
+			}
+		})
+	}
+}
+
+// Init starts a table without huge pages, whatever its previous life chose.
+func TestHashTableInitResetsHugePages(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ht := new(StringHashMap)
+	require.NoError(t, ht.Init(mp))
+	require.NoError(t, ht.SetHugePages(true))
+	require.True(t, ht.hugePages)
+	ht.Free()
+	require.NoError(t, ht.Init(mp))
+	require.False(t, ht.hugePages)
+	ht.Free()
 }

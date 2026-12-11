@@ -42,6 +42,10 @@ type Int64HashMap struct {
 
 	version uint64
 	admit   ResizeAdmission
+
+	// hugePages maps cell blocks that fill whole huge pages on them; see
+	// UseHugePages.
+	hugePages bool
 }
 
 var (
@@ -74,7 +78,7 @@ func (ht *Int64HashMap) Free() {
 
 func (ht *Int64HashMap) freeCells(cells [][]Int64HashMapCell) {
 	for i, block := range cells {
-		freeHashTableCellSlice(ht.mp, block)
+		freeHashTableCellSlice(ht.mp, block, ht.hugePages)
 		cells[i] = nil
 	}
 	freeHashTableDescriptorSlice(ht.mp, cells, ht.account)
@@ -96,6 +100,7 @@ func (ht *Int64HashMap) allocateCells(blockCount int, blockCellCnt uint64) ([][]
 			ht.mp,
 			ht.account,
 			ht.cellSite(),
+			ht.hugePages,
 		)
 		if err != nil {
 			ht.freeCells(cells)
@@ -126,10 +131,11 @@ func (ht *Int64HashMap) appendCells(
 			ht.mp,
 			ht.account,
 			ht.cellSite(),
+			ht.hugePages,
 		)
 		if allocErr != nil {
 			for j := len(ht.cells); j < i; j++ {
-				freeHashTableCellSlice(ht.mp, cells[j])
+				freeHashTableCellSlice(ht.mp, cells[j], ht.hugePages)
 				cells[j] = nil
 			}
 			freeHashTableDescriptorSlice(ht.mp, cells, ht.account)
@@ -138,6 +144,20 @@ func (ht *Int64HashMap) appendCells(
 		cells[i] = block
 	}
 	return cells, nil
+}
+
+// SetHugePages chooses whether cell blocks that fill whole huge pages are
+// mapped on huge pages (mpool.Mmap) instead of allocated. Init turns it off.
+// It must be chosen before any block that large exists, since every block is
+// freed by the rule that obtained it.
+func (ht *Int64HashMap) SetHugePages(on bool) error {
+	for _, block := range ht.cells {
+		if mpool.FillsHugePages[Int64HashMapCell](cap(block)) {
+			return moerr.NewInternalErrorNoCtx("huge pages must be chosen before the hash table grows")
+		}
+	}
+	ht.hugePages = on
+	return nil
 }
 
 func (ht *Int64HashMap) Init(mp *mpool.MPool) (err error) {
@@ -155,6 +175,7 @@ func (ht *Int64HashMap) InitWithAllocation(
 	}
 	ht.mp = mp
 	ht.account = account
+	ht.hugePages = false
 	ht.blockCellCntBits = kInitialCellCntBits
 	ht.cellCntMask = kInitialCellCnt - 1
 	ht.elemCnt = 0
@@ -519,9 +540,7 @@ func (ht *Int64HashMap) prefetchHomeCells(addrs *[maxProbeGroup]uintptr, hashes 
 		idx := hash & mask
 		addrs[i] = uintptr(unsafe.Pointer(&cells[idx>>bits][idx&blockMask]))
 	}
-	if len(hashes) > 0 {
-		prefetchAddrs(&addrs[0], len(hashes))
-	}
+	ht.mp.Prefetch(addrs[:len(hashes)])
 }
 
 func (ht *Int64HashMap) findCell(hash uint64) *Int64HashMapCell {
