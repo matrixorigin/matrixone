@@ -752,10 +752,25 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		builder.removeRedundantJoinCond(node.Children[1], make(map[[2]int32]int), nil)
 		return colGroup
 	}
+	outerJoin := node.NodeType == plan.Node_JOIN &&
+		(node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_RIGHT ||
+			node.JoinType == plan.Node_OUTER || node.JoinType == plan.Node_ASOF_LEFT ||
+			node.JoinType == plan.Node_SINGLE)
+	parentColGroup := colGroup
+	if outerJoin {
+		// Equalities learned below a null-extending join do not hold on its
+		// null-extended rows. Use a private closure inside this subtree and
+		// leave the ancestor's equality groups unchanged.
+		colMap = make(map[[2]int32]int)
+		colGroup = nil
+	}
 	for i := range node.Children {
 		colGroup = builder.removeRedundantJoinCond(node.Children[i], colMap, colGroup)
 	}
 	if len(node.OnList) == 0 {
+		if outerJoin {
+			return parentColGroup
+		}
 		return colGroup
 	}
 
@@ -801,6 +816,9 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 	}
 	node.OnList = newOnList
 
+	if outerJoin {
+		return parentColGroup
+	}
 	return colGroup
 }
 
