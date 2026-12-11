@@ -70,4 +70,94 @@ show index ignored from p;
 select id from p where match(body) against('plain');
 ➤ id[-5,64,0]  𝄀
 1
+create table t(id bigint primary key, v text);
+insert into t values (1,'{"a":"controlword"}'),(2,'{bad');
+create fulltext2 index ix on t(v) with parser json_value max_bad_records 1 comment 'JSON value index';
+alter table t alter reindex ix fulltext2 max_bad_records=0;
+the index cannot store more than max_bad_records = 0 rows; row 2: the text the index parses as JSON is not valid JSON: invalid input: json text {bad
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,183,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `id` bigint NOT NULL,
+  `v` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+ FULLTEXT2 `ix`(`v`) WITH PARSER json_value max_bad_records = 1  COMMENT 'JSON value index'
+)
+alter table t alter reindex ix fulltext2 merge max_bad_records=0;
+the index cannot store more than max_bad_records = 0 rows; row 2: the text the index parses as JSON is not valid JSON: invalid input: json text {bad
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,183,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `id` bigint NOT NULL,
+  `v` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+ FULLTEXT2 `ix`(`v`) WITH PARSER json_value max_bad_records = 1  COMMENT 'JSON value index'
+)
+show index ignored from t;
+➤ Key_name[12,65535,0]  ¦  Primary_key[12,65535,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
+ix  ¦  2  ¦  20351  ¦  the text the index parses as JSON is not valid JSON: invalid input: json text {bad  ¦  2026-12-09 19:08:44
+show index status from t;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  t  ¦  running  ¦  null  ¦  1  ¦  1  ¦  2026-12-09 19:08:44
+alter table t alter reindex ix fulltext2 merge max_bad_records=2;
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,183,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `id` bigint NOT NULL,
+  `v` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+ FULLTEXT2 `ix`(`v`) WITH PARSER json_value max_bad_records = 2  COMMENT 'JSON value index'
+)
+show index status from t;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  t  ¦  running  ¦  null  ¦  1  ¦  2  ¦  2026-12-09 19:08:44
+alter table t alter reindex ix fulltext2 merge max_bad_records=1;
+show create table t;
+➤ Table[12,1,0]  ¦  Create Table[12,183,0]  𝄀
+t  ¦  CREATE TABLE `t` (
+  `id` bigint NOT NULL,
+  `v` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+ FULLTEXT2 `ix`(`v`) WITH PARSER json_value max_bad_records = 1  COMMENT 'JSON value index'
+)
+show index status from t;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  t  ¦  running  ¦  null  ¦  1  ¦  1  ¦  2026-12-09 19:08:44
+set @t_ft2_storage = (select index_table_name from mo_catalog.mo_indexes where name = 'ix' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 't') limit 1);
+insert into t values (3,'{"a":"laterword"}');
+set @t_tail_sql = concat('select count(*) > 0 as tail_ready from `', database(), '`.`', @t_ft2_storage, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare t_tail from @t_tail_sql;
+execute t_tail;
+➤ tail_ready[-7,1,0]  𝄀
+1
+deallocate prepare t_tail;
+select id from t where match(v) against('laterword');
+➤ id[-5,64,0]  𝄀
+3
+show index status from t;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ix  ¦  t  ¦  running  ¦  null  ¦  1  ¦  1  ¦  2026-12-09 19:09:43
+create table tc(a int, b varchar(10), v text, primary key(a, b));
+insert into tc values (1,'ok','{"a":"alpha"}'),(2,'bad','{bad');
+create fulltext2 index ixc on tc(v) with parser json_value max_bad_records 1 comment 'composite key index';
+show index ignored from tc;
+➤ Key_name[12,65535,0]  ¦  Primary_key[-1,16383,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
+ixc  ¦  X'3A1502460162616400'  ¦  20351  ¦  the text the index parses as JSON is not valid JSON: invalid input: json text {bad  ¦  2026-12-10 15:55:07
+alter table tc alter reindex ixc fulltext2 merge max_bad_records=0;
+the index cannot store more than max_bad_records = 0 rows; row X'3A1502460162616400': the text the index parses as JSON is not valid JSON: invalid input: json text {bad
+select a, b from tc where serial(a, b) = X'3A1502460162616400';
+➤ a[4,32,0]  ¦  b[12,10,0]  𝄀
+2  ¦  bad
+show create table tc;
+➤ Table[12,2,0]  ¦  Create Table[12,215,0]  𝄀
+tc  ¦  CREATE TABLE `tc` (
+  `a` int NOT NULL,
+  `b` varchar(10) NOT NULL,
+  `v` text DEFAULT NULL,
+  PRIMARY KEY (`a`,`b`),
+ FULLTEXT2 `ixc`(`v`) WITH PARSER json_value max_bad_records = 1  COMMENT 'composite key index'
+)
+show index status from tc;
+➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
+ixc  ¦  tc  ¦  running  ¦  null  ¦  1  ¦  1  ¦  2026-12-10 15:55:07
 drop database ft2_ignored;

@@ -42,6 +42,23 @@ func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []
 	}
 }
 
+// blockedFilterAddHashes is blockedFilterAdd for keys already hashed.
+func blockedFilterAddHashes(blocks [][8]uint32, hashes []uint64) {
+	mask := uint64(len(blocks) - 1)
+	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
+	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
+	one := archsimd.BroadcastUint32x4(1)
+	down := blockedFilterDown()
+	for _, h := range hashes {
+		b := &blocks[(h>>32)&mask]
+		hv := archsimd.BroadcastUint32x4(uint32(h))
+		bitLo := one.Shift(hv.Mul(saltLo).Shift(down).BitsToInt32())
+		bitHi := one.Shift(hv.Mul(saltHi).Shift(down).BitsToInt32())
+		archsimd.LoadUint32x4(b[0:4]).Or(bitLo).Store(b[0:4])
+		archsimd.LoadUint32x4(b[4:8]).Or(bitHi).Store(b[4:8])
+	}
+}
+
 // blockedFilterTestHashes checks a key's eight words as two NEON vectors: one
 // multiply and one per-lane shift make four bit masks at once.
 func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
