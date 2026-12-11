@@ -431,8 +431,9 @@ type Compile struct {
 	// use for duplicate check
 	fuzzys []*fuzzyCheck
 
-	lockMeta   *LockMeta
-	lockTables map[uint64]*plan.LockTarget
+	lockMeta               *LockMeta
+	lockTables             map[uint64]*plan.LockTarget
+	odkuOverlayLockTargets []odkuOverlayLockTarget
 	// prePipelineLockTableID requests normal table-lock admission for one newly
 	// created target of an internal INSERT. It is not a proof of a held lock.
 	prePipelineLockTableID uint64

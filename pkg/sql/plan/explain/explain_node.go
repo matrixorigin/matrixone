@@ -285,6 +285,8 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 		pname = "PreInsert UniqueKey"
 	case plan.Node_PRE_INSERT_SK:
 		pname = "PreInsert SecondaryKey"
+	case plan.Node_ODKU_OVERLAY:
+		pname = "OdkuOverlay"
 	case plan.Node_FUZZY_FILTER:
 		pname = "Fuzzy Filter for duplicate key"
 	case plan.Node_LOCK_OP:
@@ -366,6 +368,11 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 			buf.WriteString(" on ")
 			if ndesc.Node.PostDmlCtx != nil && ndesc.Node.PostDmlCtx.Ref != nil {
 				buf.WriteString(ndesc.Node.PostDmlCtx.Ref.GetSchemaName() + "." + ndesc.Node.PostDmlCtx.Ref.GetObjName())
+			}
+		case plan.Node_ODKU_OVERLAY:
+			buf.WriteString(" on ")
+			if ndesc.Node.OdkuOverlayCtx != nil && ndesc.Node.OdkuOverlayCtx.BaseObjRef != nil {
+				buf.WriteString(ndesc.Node.OdkuOverlayCtx.BaseObjRef.GetSchemaName() + "." + ndesc.Node.OdkuOverlayCtx.BaseObjRef.GetObjName())
 			}
 		}
 	}

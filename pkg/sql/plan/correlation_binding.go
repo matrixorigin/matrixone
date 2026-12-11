@@ -872,6 +872,11 @@ func (builder *QueryBuilder) assignCorrelationStages() error {
 				mark(expr, &stageBinding{kind: plan.CorrelationStage_ASSIGNMENT, image: uint32(i + 1)})
 			}
 		}
+		if ctx := node.OdkuOverlayCtx; ctx != nil {
+			for i, expr := range ctx.UpdateColExprList {
+				mark(expr, &stageBinding{kind: plan.CorrelationStage_ASSIGNMENT, image: uint32(i + 1)})
+			}
+		}
 		return plan.VisitExpressionsInOwner(node, func(e *plan.Expr) error {
 			return plan.VisitExprTree(e, func(e *plan.Expr) error {
 				d := e.GetDependent()

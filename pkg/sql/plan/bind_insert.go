@@ -3659,17 +3659,43 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	idxNeedUpdate := make([]bool, len(tableDef.Indexes))
+	hasUpdatedUniqueIdx := false
 	for i, idxDef := range tableDef.Indexes {
 		for _, part := range idxDef.Parts {
 			if columnPossiblyChanged(tableDef, possiblyChangedCols, part) {
 				if idxDef.Unique {
-					return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
+					hasUpdatedUniqueIdx = true
+					break
 				} else {
 					idxNeedUpdate[i] = true
 					break
 				}
 			}
 		}
+	}
+	if hasUpdatedUniqueIdx && onDupAction == plan.Node_UPDATE {
+		return builder.buildOdkuOverlayInsertPlan(
+			bindCtx,
+			dmlCtx,
+			tableDef,
+			lastNodeID,
+			selectNode,
+			selectTag,
+			scanTag,
+			updateInputTag,
+			colName2Idx,
+			skipUniqueIdx,
+			idxNeedUpdate,
+			possiblyChangedCols,
+			immutablePrimaryKeyCols,
+			autoUpdateCols,
+			updateExprs,
+			updateColIdxList,
+			updateColExprList,
+			irregularIndexes,
+			autoIncrementGeneratedColumn,
+			isFakePK,
+		)
 	}
 
 	// Materialize lock keys for composite and prefix unique indexes in advance.

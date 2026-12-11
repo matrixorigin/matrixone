@@ -659,6 +659,7 @@ func (c *Compile) clear() {
 	for k := range c.lockTables {
 		delete(c.lockTables, k)
 	}
+	c.odkuOverlayLockTargets = nil
 	for k := range c.nodeRegs {
 		delete(c.nodeRegs, k)
 	}
@@ -935,6 +936,11 @@ func (c *Compile) prePipelineInitializer() (startedSources []*materialized.Sourc
 	}
 	if err = c.maybePromoteLoadUniqueIndexes(); err != nil {
 		return nil, err
+	}
+	if !c.disableLock {
+		if err = c.lockOdkuOverlayTables(); err != nil {
+			return nil, err
+		}
 	}
 
 	// init data source.
@@ -2422,6 +2428,13 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.compilePreInsertUk(node, ss)
 		return ss, nil
+	case plan.Node_ODKU_OVERLAY:
+		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		if err != nil {
+			return nil, err
+		}
+		c.setAnalyzeCurrent(ss, int(curNodeIdx))
+		return c.compileOdkuOverlay(node, ss)
 	case plan.Node_PRE_INSERT_SK:
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {

@@ -73,7 +73,7 @@ func parallelUnionProjectionHasOnlyRowExpressions(node *plan.Node) bool {
 		node.IndexSearchScan != nil || node.ClusterTable != nil ||
 		node.InsertCtx != nil || node.DeleteCtx != nil || node.PreInsertCtx != nil ||
 		node.PreInsertUkCtx != nil || node.PreInsertSkCtx != nil || node.PostDmlCtx != nil ||
-		len(node.UpdateCtxList) != 0 || node.DedupJoinCtx != nil || node.Fuzzymessage != nil {
+		len(node.UpdateCtxList) != 0 || node.DedupJoinCtx != nil || node.OdkuOverlayCtx != nil || node.Fuzzymessage != nil {
 		return false
 	}
 	remaining := *node

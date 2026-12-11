@@ -838,3 +838,80 @@ insert into t_odku_source_order values (1,1,10,0),(4,4,40,0),(5,5,50,0);
 insert into t_odku_source_order values (100,20,200,1),(101,20,10,2) on duplicate key update payload=values(payload);
 select id,u1,u2,payload from t_odku_source_order order by id;
 drop table t_odku_source_order;
+
+-- ============================================================
+-- Issue #34154: ON DUPLICATE KEY UPDATE modifying secondary UNIQUE key columns
+-- ============================================================
+drop table if exists t_odku_uk_34154;
+create table t_odku_uk_34154 (id int primary key, u int unique key, v int);
+insert into t_odku_uk_34154 values (1, 10, 1);
+-- Freed UK reuse + chained collision within one multi-row statement.
+insert into t_odku_uk_34154 values (99, 10, 100), (2, 10, 200), (3, 20, 300)
+  on duplicate key update u = u + 10, v = values(v);
+select row_count();
+select id, u, v from t_odku_uk_34154 order by id;
+select id, u from t_odku_uk_34154 where u = 10;
+select id, u from t_odku_uk_34154 where u = 20;
+select id, u from t_odku_uk_34154 where u = 30;
+
+-- Post-UPDATE duplicate: strict mode rolls back atomically; INSERT IGNORE skips only conflicting action.
+insert into t_odku_uk_34154 values (1, 99, 999) on duplicate key update u = 10, v = values(v);
+select id, u, v from t_odku_uk_34154 order by id;
+insert ignore into t_odku_uk_34154 values (1, 99, 999), (4, 40, 400) on duplicate key update u = 10, v = values(v);
+select id, u, v from t_odku_uk_34154 order by id;
+
+-- Restored no-op (u: 30->50->30) and NULL transition on composite UK.
+drop table if exists t_odku_uk_comp_34154;
+create table t_odku_uk_comp_34154 (id int primary key, u1 int, u2 int, v int, unique key uk_u (u1, u2));
+insert into t_odku_uk_comp_34154 values (1, 1, 10, 100), (2, 1, null, 200);
+insert into t_odku_uk_comp_34154 values (1, 1, 20, 101), (1, 1, 10, 100)
+  on duplicate key update u2 = values(u2), v = values(v);
+select row_count();
+select id, u1, u2, v from t_odku_uk_comp_34154 order by id;
+insert into t_odku_uk_comp_34154 values (1, 1, null, 111), (3, 1, null, 300)
+  on duplicate key update u2 = values(u2), v = values(v);
+select id, u1, u2, v from t_odku_uk_comp_34154 order by id;
+
+-- Correlated subquery + PREPARE/EXECUTE reuse modifying secondary UK.
+drop table if exists t_odku_uk_ref_34154;
+create table t_odku_uk_ref_34154 (k int primary key, delta int);
+insert into t_odku_uk_ref_34154 values (1, 50);
+insert into t_odku_uk_34154 values (1, 30, 500), (5, 30, 600)
+  on duplicate key update u = u + (select delta from t_odku_uk_ref_34154 where k = t_odku_uk_34154.id), v = values(v);
+select id, u, v from t_odku_uk_34154 order by id;
+prepare p_odku_uk_34154 from 'insert into t_odku_uk_34154 values (?, ?, ?) on duplicate key update u = ?, v = values(v)';
+set @p_id=2, @p_u=10, @p_v=222, @p_nu=15;
+execute p_odku_uk_34154 using @p_id, @p_u, @p_v, @p_nu;
+set @p_id=6, @p_u=10, @p_v=666, @p_nu=25;
+execute p_odku_uk_34154 using @p_id, @p_u, @p_v, @p_nu;
+deallocate prepare p_odku_uk_34154;
+select id, u, v from t_odku_uk_34154 order by id;
+
+-- Phase-1 explicit gates: partitioned table, float/double UK, and foreign-key table.
+drop table if exists t_odku_uk_part_34154;
+create table t_odku_uk_part_34154 (id int primary key, u int unique key) partition by key(id) partitions 2;
+insert into t_odku_uk_part_34154 values (1, 10) on duplicate key update u = 20;
+drop table t_odku_uk_part_34154;
+
+drop table if exists t_odku_uk_flt_34154;
+create table t_odku_uk_flt_34154 (id int primary key, u double unique key);
+insert into t_odku_uk_flt_34154 values (1, 1.5) on duplicate key update u = 2.5;
+drop table t_odku_uk_flt_34154;
+
+drop table if exists t_odku_uk_fk_c_34154;
+drop table if exists t_odku_uk_fk_p_34154;
+create table t_odku_uk_fk_p_34154 (p int primary key);
+insert into t_odku_uk_fk_p_34154 values (1);
+create table t_odku_uk_fk_c_34154 (id int primary key, p int, u int unique key, foreign key (p) references t_odku_uk_fk_p_34154(p));
+insert into t_odku_uk_fk_c_34154 values (1, 1, 10);
+insert into t_odku_uk_fk_c_34154 values (1, 1, 10) on duplicate key update u = 20;
+set foreign_key_checks = 0;
+insert into t_odku_uk_fk_c_34154 values (1, 1, 10) on duplicate key update u = 20;
+select id, p, u from t_odku_uk_fk_c_34154 order by id;
+set foreign_key_checks = 1;
+
+drop table t_odku_uk_fk_c_34154;
+drop table t_odku_uk_fk_p_34154;
+drop table t_odku_uk_ref_34154;
+drop table t_odku_uk_comp_34154;
+drop table t_odku_uk_34154;

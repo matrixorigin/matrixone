@@ -124,6 +124,8 @@ const (
 	VectorQuery
 	// Dependent owns coordinator-local parameter programs and continuations.
 	Dependent
+	// OdkuOverlay is coordinator-local only (never sent over RemoteRun).
+	OdkuOverlay
 	// OpTypeEnd is the exclusive upper bound for executable operator types.
 	// New operator types must be added before it.
 	OpTypeEnd
@@ -203,6 +205,7 @@ func init() {
 		AdaptiveTop:             "AdaptiveTop",
 		VectorQuery:             "VectorQuery",
 		Dependent:               "Dependent",
+		OdkuOverlay:             "OdkuOverlay",
 		MinusAll:                "MinusAll",
 	}
 

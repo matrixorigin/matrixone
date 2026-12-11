@@ -447,6 +447,10 @@ func (b *sqlJSONPlanBuilder) addNodeDetails(item *sqlJSONNode, node *plan.Node) 
 				return err
 			}
 		}
+	case plan.Node_ODKU_OVERLAY:
+		if node.OdkuOverlayCtx != nil {
+			item.TableName = sqlJSONTargetName(node.OdkuOverlayCtx.BaseObjRef, node.OdkuOverlayCtx.BaseTableDef)
+		}
 	case plan.Node_MULTI_UPDATE:
 		for _, update := range node.UpdateCtxList {
 			if update == nil {
@@ -1006,6 +1010,10 @@ func (b *sqlJSONPlanBuilder) resolveUpdateRef(node *plan.Node, ref *plan.ColRef,
 				}
 				return b.resolveUpdateExpr(node, node.WinSpecList[pos], active)
 			}
+		case plan.Node_ODKU_OVERLAY:
+			if name := sqlJSONOdkuOverlaySlotName(node.OdkuOverlayCtx, ref.ColPos); name != "" {
+				return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: name}}}, true
+			}
 		case plan.Node_UNION, plan.Node_UNION_ALL:
 			if ref.RelPos == 0 {
 				if len(node.Children) != 2 {
@@ -1049,6 +1057,55 @@ func (b *sqlJSONPlanBuilder) resolveUpdateRef(node *plan.Node, ref *plan.ColRef,
 		}
 	}
 	return nil, false
+}
+
+func sqlJSONOdkuOverlaySlotName(ctx *plan.OdkuOverlayCtx, colPos int32) string {
+	if ctx == nil || ctx.BaseTableDef == nil || colPos < 0 {
+		return ""
+	}
+	nonRowIDIdx := int32(0)
+	for _, col := range ctx.BaseTableDef.Cols {
+		if col == nil || col.Name == catalog.Row_ID {
+			continue
+		}
+		if nonRowIDIdx == colPos {
+			return ctx.BaseTableDef.Name + "." + col.Name
+		}
+		nonRowIDIdx++
+	}
+	if colPos == ctx.OrigRowidOutCol {
+		return ctx.BaseTableDef.Name + "." + catalog.Row_ID
+	}
+	if colPos == ctx.AffectedRowsWeightOutCol {
+		return "odku_overlay.affected_rows_weight"
+	}
+	if colPos == ctx.PhysicalChangedOutCol {
+		return "odku_overlay.physical_changed"
+	}
+	for i, outPos := range ctx.OrigCaptureOutCols {
+		if outPos == colPos && i < len(ctx.OrigCaptureBaseCols) {
+			baseIdx := int(ctx.OrigCaptureBaseCols[i])
+			if baseIdx >= 0 && baseIdx < len(ctx.BaseTableDef.Cols) && ctx.BaseTableDef.Cols[baseIdx] != nil {
+				return "odku_overlay.orig_" + ctx.BaseTableDef.Cols[baseIdx].Name
+			}
+		}
+	}
+	for _, u := range ctx.UniqueIndexes {
+		if u == nil || u.TableDef == nil {
+			continue
+		}
+		switch colPos {
+		case u.InsIdxKeyOutCol:
+			return u.TableDef.Name + "." + u.LookupColName
+		case u.InsIdxPriOutCol:
+			return u.TableDef.Name + "." + catalog.IndexTablePrimaryColName
+		case u.OldIdxRowidOutCol:
+			return u.TableDef.Name + "." + catalog.Row_ID
+		case u.OldIdxDelKeyOutCol:
+			return u.TableDef.Name + ".old_" + u.LookupColName
+		}
+	}
+	return "odku_overlay.col_" + strconv.Itoa(int(colPos))
 }
 
 func (b *sqlJSONPlanBuilder) resolveUpdateExpr(node *plan.Node, expr *plan.Expr, active map[sqlJSONUpdateExprKey]bool) (*plan.Expr, bool) {

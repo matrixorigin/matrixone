@@ -221,14 +221,25 @@ func configureMockOnUpdateGeneratedUniqueIndex(t *testing.T, mock *MockOptimizer
 	registerMockGeneratedIndexTable(t, mock, base, indexTableName, generatedCol)
 }
 
-func TestInsertOnDupOnUpdateGeneratedUniqueKeyRejected(t *testing.T) {
+func TestInsertOnDupOnUpdateGeneratedUniqueKeyUsesOdkuOverlay(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	configureMockOnUpdateGeneratedUniqueIndex(t, mock)
 
-	_, err := runOneStmt(mock, t,
+	pl, err := runOneStmt(mock, t,
 		"insert into constraint_test.t_on_update_gen (id, val) values (1, 2) "+
 			"on duplicate key update val = values(val)")
-	require.ErrorContains(t, err, "unsupported DML: update unique key on duplicate")
+	require.NoError(t, err)
+	var overlay *planpb.Node
+	for _, n := range pl.GetQuery().GetNodes() {
+		if n.NodeType == planpb.Node_ODKU_OVERLAY {
+			overlay = n
+			break
+		}
+	}
+	require.NotNil(t, overlay)
+	require.NotNil(t, overlay.OdkuOverlayCtx)
+	require.Len(t, overlay.OdkuOverlayCtx.UniqueIndexes, 1)
+	require.True(t, overlay.OdkuOverlayCtx.UniqueIndexes[0].NeedsOldRowid)
 }
 
 func configureMockGeneratedIndex(t *testing.T, mock *MockOptimizer, unique bool) string {
@@ -276,14 +287,25 @@ func configureMockGeneratedPrimaryKey(t *testing.T, mock *MockOptimizer) {
 	base.Indexes = nil
 }
 
-func TestInsertOnDupGeneratedUniqueKeyRejected(t *testing.T) {
+func TestInsertOnDupGeneratedUniqueKeyUsesOdkuOverlay(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	configureMockGeneratedIndex(t, mock, true)
 
-	_, err := runOneStmt(mock, t,
+	pl, err := runOneStmt(mock, t,
 		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
 			"on duplicate key update val = values(val)")
-	require.ErrorContains(t, err, "unsupported DML: update unique key on duplicate")
+	require.NoError(t, err)
+	var overlay *planpb.Node
+	for _, n := range pl.GetQuery().GetNodes() {
+		if n.NodeType == planpb.Node_ODKU_OVERLAY {
+			overlay = n
+			break
+		}
+	}
+	require.NotNil(t, overlay)
+	require.NotNil(t, overlay.OdkuOverlayCtx)
+	require.Len(t, overlay.OdkuOverlayCtx.UniqueIndexes, 1)
+	require.True(t, overlay.OdkuOverlayCtx.UniqueIndexes[0].NeedsOldRowid)
 }
 
 func TestInsertOnDupUnrelatedColumnWithGeneratedUniqueKeySucceeds(t *testing.T) {

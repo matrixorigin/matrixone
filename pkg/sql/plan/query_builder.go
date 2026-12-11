@@ -4024,6 +4024,122 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			})
 		}
 
+	case plan.Node_ODKU_OVERLAY:
+		ctx := node.OdkuOverlayCtx
+		if ctx == nil || len(node.Children) != 1 || len(node.BindingTags) != 1 {
+			return nil, moerr.NewInternalError(builder.GetContext(), "invalid ODKU_OVERLAY node")
+		}
+		outputTag := node.BindingTags[0]
+
+		for _, col := range ctx.InputBaseCols {
+			colRefCnt[[2]int32{col.RelPos, col.ColPos}]++
+		}
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col != nil {
+				colRefCnt[[2]int32{col.RelPos, col.ColPos}]++
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			increaseRefCnt(ctx.InputPkIdentityExpr, 1, colRefCnt)
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u != nil && u.InputKeyExpr != nil {
+				increaseRefCnt(u.InputKeyExpr, 1, colRefCnt)
+			}
+		}
+		for _, expr := range ctx.UpdateColExprList {
+			increaseRefCnt(expr, 1, colRefCnt)
+		}
+
+		childRemapping, err := builder.remapAllColRefs(
+			node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
+		if err != nil {
+			return nil, err
+		}
+
+		envAMap := childRemapping.globalToLocal
+		envBMap := make(map[[2]int32][2]int32, len(ctx.BaseTableDef.Cols))
+		for j := range ctx.BaseTableDef.Cols {
+			envBMap[[2]int32{ctx.BaseScanTag, int32(j)}] = [2]int32{0, int32(j)}
+		}
+		envCMap := make(map[[2]int32][2]int32, len(envBMap)+len(envAMap))
+		for k, v := range envBMap {
+			envCMap[k] = v
+		}
+		for k, v := range envAMap {
+			envCMap[k] = [2]int32{1, v[1]}
+		}
+
+		remapInfo.tip = "OdkuOverlayCtx"
+		for i, col := range ctx.InputBaseCols {
+			colRefCnt[[2]int32{col.RelPos, col.ColPos}]--
+			if err := builder.remapSingleColRef(&ctx.InputBaseCols[i], envAMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col == nil {
+				continue
+			}
+			colRefCnt[[2]int32{col.RelPos, col.ColPos}]--
+			if err := builder.remapSingleColRef(col, envAMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			increaseRefCnt(ctx.InputPkIdentityExpr, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(ctx.InputPkIdentityExpr, envAMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		if ctx.BasePkIdentityExpr != nil {
+			if err := builder.remapColRefForExpr(ctx.BasePkIdentityExpr, envBMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		for _, expr := range ctx.BasePkDiagnosticExprs {
+			if err := builder.remapColRefForExpr(expr, envBMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		for _, expr := range ctx.UpdateRowChecks {
+			if err := builder.remapColRefForExpr(expr, envBMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u == nil {
+				continue
+			}
+			if u.InputKeyExpr != nil {
+				increaseRefCnt(u.InputKeyExpr, -1, colRefCnt)
+				if err := builder.remapColRefForExpr(u.InputKeyExpr, envAMap, &remapInfo); err != nil {
+					return nil, err
+				}
+			}
+			if u.CurrentKeyExpr != nil {
+				if err := builder.remapColRefForExpr(u.CurrentKeyExpr, envBMap, &remapInfo); err != nil {
+					return nil, err
+				}
+			}
+			for _, expr := range u.DiagnosticExprs {
+				if err := builder.remapColRefForExpr(expr, envBMap, &remapInfo); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for idx, expr := range ctx.UpdateColExprList {
+			increaseRefCnt(expr, -1, colRefCnt)
+			remapInfo.srcExprIdx = idx
+			if err := builder.remapColRefForExpr(expr, envCMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
+
+		for pos := range node.ProjectList {
+			remapping.addColRef([2]int32{outputTag, int32(pos)})
+		}
+
 	case plan.Node_PRE_INSERT:
 		if node.PreInsertCtx.IsNewUpdate && len(node.BindingTags) == 1 && len(node.ProjectList) > 0 {
 			outputTag := node.BindingTags[0]

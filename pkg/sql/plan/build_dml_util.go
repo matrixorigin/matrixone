@@ -1079,6 +1079,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					node.NodeType == plan.Node_PRE_INSERT ||
 					node.NodeType == plan.Node_PRE_INSERT_UK ||
 					node.NodeType == plan.Node_PRE_INSERT_SK ||
+					node.NodeType == plan.Node_ODKU_OVERLAY ||
 					node.NodeType == plan.Node_MULTI_UPDATE ||
 					node.InsertCtx != nil || node.PreInsertCtx != nil {
 					markInsertDownstream(node.NodeId)
