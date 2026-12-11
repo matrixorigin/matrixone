@@ -1,5 +1,6 @@
 # Integer millisecond costs from successful CI runs. Split clone estimates
 # include a margin over scenario timings in runs 48708505416 and 48706083353.
+# New issue roots use timings from run 48708505416.
 # Unprofiled roots are distributed evenly.
 github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	22305
 github.com/matrixorigin/matrixone/pkg/embed	TestAnyShardReadyTimeout	1
@@ -107,6 +108,7 @@ github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue25986BinaryExecuteRe
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26012MultiKeyEnumOrder	910
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26118DatabaseCopiesPreserveHashIdentifiers	14890
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26120SnapshotBranchKeepsHistoricalParentIdentity	6370
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26121DatabaseOperationsKeepOrdinaryInternalLookingTables	18240
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26144CloneAndBranchPreserveForeignKeyNames	11030
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26220ViewExplicitColumnList	1410
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26226ViewDistinctUsesVisibleSetValue	12520
@@ -116,6 +118,7 @@ github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26640CrossAccountRes
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26840PreparedJSONModifyPreservesValueTypes	1030
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26866BinaryPreparedNthValueOffsetValidation	820
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26873BinaryPreparedEnumAndYearCoveringIndex	1215
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26875ForeignKeyActions	18250
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26879PreparedCommonValuePeerOverflow	570
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue26879PreparedJointMarkerDomains	1030
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue27055DatabaseCloneReadsExplicitTransactionSource	9070
@@ -152,12 +155,14 @@ github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue28911BinaryUncompres
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29095RewriteMetadataVisibility	125620
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29133RenameAdmissionSerializesRoleRuleWrite	2030
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29148PreparedOwnerPolicyLifecycle	20420
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity	13770
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29208CopyAlterMatchesTableSnapshotIdentity	3760
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29208HistoricalSnapshotKeepsLineage	109350
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29208TenantSnapshotDuringCopy	11630
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29395DropDatabaseStatementRollback	4900
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29399AccountRestoreRollsBackInvalidPrivileges	78555
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29399PartialRestoreSerializesPrivilegeRemoval	65390
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29400CopyAlterRetainedGatePromotionFastFails	52840
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29400DropDatabaseDoesNotHoldBranchDAGAfterTable	4770
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29400DropTableRCReclaimFailureKeepsTemporaryOrder	9225
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29400IndependentCopyAltersProgressInPessimisticRC	31670
@@ -169,11 +174,13 @@ github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29876CleanupLifecycl
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue29876CrossDatabaseCorrelation	24420
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30090ReplaceViewLifecycleOrder	7590
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30245LockingReadRetriesBeforeLimit	2490
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30375CTASSequence	10590
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30582CommentOnlyQueriesInTransaction	950
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30936GeneratedExpressionMetadataLength	4355
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue30936IndexPrefixSubPartMetadata	4080
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31401AlterCopyRebuildTransaction	92420
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31401DatabaseCleanup	1
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31401ScalarRefreshProgress	66420
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31401ScalarRetainedLocksFastFail	5730
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31824SelfJoinMultiTargetUpdateUnique	31180
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestIssue31901EnumSmallintUnsignedNumericCoercion	8210
@@ -186,6 +193,7 @@ github.com/matrixorigin/matrixone/pkg/tests/issues	TestPR32002ReviewBoundaries	6
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestPendingForeignKeySurvivesInternalReplacement	9280
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestPrimaryKeyUpsertIdentity	8500
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestShareSkipLockedAcrossCNs	1620
+github.com/matrixorigin/matrixone/pkg/tests/issues	TestStatementAuthorizationEpochAcrossCatalogCommit	32860
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestTableStatisticsOwnerPolicySQL	910
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestTenantCatalogRegressions	59010
 github.com/matrixorigin/matrixone/pkg/tests/issues	TestUnicodeUniqueDiagnostics	40005
