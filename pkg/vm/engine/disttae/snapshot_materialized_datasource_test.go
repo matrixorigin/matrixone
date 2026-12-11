@@ -533,24 +533,26 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 				require.NoError(t, iter.Close())
 			}
 
-			h := &PartitionChangesHandle{currentPSFrom: start, currentPSTo: end, fs: fs, mp: mp}
-			require.NoError(t, h.installSnapshotStateRangeHandle(ctx, tbl, state))
+			// Simulate an outer stream that captured the MV row-ID policy.
+			// Its later split and Next calls can receive plain contexts.
+			h := &PartitionChangesHandle{currentPSFrom: start, currentPSTo: end, retainRowID: true, fs: fs, mp: mp}
+			require.NoError(t, h.installSnapshotStateRangeHandle(h.collectChangesContext(context.Background()), tbl, state))
 			defer h.Close()
 			if tc.hole {
-				data, _, _, err := h.currentChangeHandle.Next(ctx, mp)
+				data, _, _, err := h.currentChangeHandle.Next(context.Background(), mp)
 				require.Nil(t, data)
 				require.ErrorContains(t, err, "column sequence 1 is missing within")
 				return
 			}
 			if tc.logtailWidth > payloadType.Width || tc.objectWidth > payloadType.Width {
-				data, _, _, err := h.currentChangeHandle.Next(ctx, mp)
+				data, _, _, err := h.currentChangeHandle.Next(context.Background(), mp)
 				require.Nil(t, data)
 				require.ErrorContains(t, err, "column sequence 1 has a different type")
 				return
 			}
 			got := make(map[int64]result)
 			for {
-				data, tombstone, _, err := h.currentChangeHandle.Next(ctx, mp)
+				data, tombstone, _, err := h.currentChangeHandle.Next(context.Background(), mp)
 				require.NoError(t, err)
 				require.Nil(t, tombstone)
 				if data == nil {
