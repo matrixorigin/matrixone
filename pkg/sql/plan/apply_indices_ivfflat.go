@@ -141,7 +141,7 @@ func (builder *QueryBuilder) resolveVectorSearchMode(
 	}
 
 	// 4. Handle explicitly specified pre/post mode
-	if userMode == "pre" || ivfIterativeMode(userMode) {
+	if userMode == "pre" || ivfIterativeMode(userMode) || userMode == ivfIterativeFilterMode {
 		return "pre", false, false, nil
 	}
 	if userMode == "post" {
@@ -678,7 +678,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// other mode evaluates them in it.
 	if vecCtx.rankOption != nil {
 		switch vecCtx.rankOption.Mode {
-		case "", "pre", "iterative", "auto":
+		case "", "pre", "iterative", "auto", ivfIterativeFilterMode:
 		default:
 			includeAwareColumns = nil
 		}
@@ -747,6 +747,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
+	// mode=iterative_filter runs every filter in each round's lists, so each must read only
+	// INCLUDE columns and the primary key.
+	iterativeFilter := vectorRankMode(vecCtx) == ivfIterativeFilterMode
+	if iterativeFilter && (vecCtx.hasMembership || len(decisionFilters) > 0) {
+		return nodeID, moerr.NewNotSupported(builder.GetContext(),
+			"mode=iterative_filter with a filter on columns not in the INCLUDE list of the vector index")
+	}
 	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
 	bucketExpandStep := uint64(0)
 	if iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
@@ -764,7 +771,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// key is in the membership; iterative rounds extend their lists to the row limit. A
 	// pre search with only a membership tests it while reading its probe lists.
 	membershipSelect := (vecCtx.hasMembership || len(decisionFilters) > 0) && (iterative || autoDecideExact)
-	if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || membershipSelect) {
+	if iterativeFilter {
+		scanOptions = ivfIterativeFilterScanOptions(ivfCtx)
+	} else if ivfCtx.pushdownEnabled && (len(typedPreFilters) > 0 || membershipSelect) {
 		scanOptions.Select = true
 		scanOptions.ExtendLists = iterative
 		scanOptions.DecideExact = autoDecideExact
@@ -1458,4 +1467,20 @@ func resultColumnPositionByName(tableDef *plan.TableDef, name string) (int32, bo
 		found = int32(pos)
 	}
 	return found, found >= 0
+}
+
+// ivfIterativeFilterMode searches the probed lists in rounds, applying the filters on
+// INCLUDE columns to the entries of each round's lists only, and probes the next nprobe
+// lists while the page is short; it selects no entries before the first round.
+const ivfIterativeFilterMode = "iterative_filter"
+
+// ivfIterativeFilterScanOptions returns the scan options of mode=iterative_filter.
+func ivfIterativeFilterScanOptions(ivfCtx *ivfIndexContext) ivfflatplan.ScanOptions {
+	step := uint32(max(ivfCtx.nProbe, 1))
+	return ivfflatplan.ScanOptions{
+		InitialProbeCount: uint32(ivfCtx.nProbe),
+		BucketExpandStep:  step,
+		ThreadsSearch:     ivfCtx.nThread,
+		IterativeFilter:   true,
+	}
 }

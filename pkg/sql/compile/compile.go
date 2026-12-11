@@ -7427,7 +7427,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
 		if hb, ok := build.(*hashbuild.HashBuild); ok && hb.CollectsMembershipKeys() {
-			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()))
+			hb.MembershipGroup = addMembershipCollectors(node, rs[0], buildScopes, toEngineNode(c.currentCNWorker()), hb.ConsumesMembershipBatches())
 		}
 		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 	}
@@ -7520,10 +7520,12 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 }
 
 // addMembershipCollectors adds a MembershipCollect to each build pipeline of a
-// broadcast hash join on one CN whose hash build publishes an integer membership of a
-// key column, and returns their group; nil when the join does not qualify or a build
-// pipeline runs on another node than the hash build (the merge scope on buildNode).
-func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope, buildNode engine.Node) *membershipcollect.Group {
+// broadcast hash join on one CN whose hash build publishes a membership of a key column,
+// an integer or another key a bloom filter holds (ApproximateProbeKeys), and returns
+// their group; nil when the join does not qualify or a build pipeline runs on another
+// node than the hash build (the merge scope on buildNode). With consume the collectors
+// keep their batches: the hash build needs only the keys.
+func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope, buildNode engine.Node, consume bool) *membershipcollect.Group {
 	join, ok := probe.RootOp.(*hashjoin.HashJoin)
 	if !ok || join.AsofBuildLeft || len(node.RuntimeFilterBuildList) == 0 || len(join.EqConds) != 2 || len(join.EqConds[1]) != 1 {
 		return nil
@@ -7531,8 +7533,11 @@ func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope
 	spec := node.RuntimeFilterBuildList[0]
 	key := join.EqConds[1][0]
 	col := key.GetCol()
-	if spec == nil || !spec.UseMembershipFilter || col == nil || col.ColPos < 0 ||
-		!docfilter.SupportsBitset(types.T(key.Typ.Id).ToType()) {
+	if spec == nil || !spec.UseMembershipFilter || col == nil || col.ColPos < 0 {
+		return nil
+	}
+	integer := docfilter.SupportsBitset(types.T(key.Typ.Id).ToType())
+	if !integer && (spec.ApproximateProbeKeys <= 0 || types.T(key.Typ.Id).IsFloat()) {
 		return nil
 	}
 	for _, s := range buildScopes {
@@ -7540,9 +7545,11 @@ func addMembershipCollectors(node *plan.Node, probe *Scope, buildScopes []*Scope
 			return nil
 		}
 	}
-	group := membershipcollect.NewGroup()
+	group := membershipcollect.NewGroup(uint64(max(spec.ApproximateProbeKeys, 0)), consume)
+	// A bloom filter that replaces the hash map must be built: the build keeps no batches.
+	required := spec.MustApply || !integer && join.ProbesBuildKeyOnly()
 	for _, s := range buildScopes {
-		op := membershipcollect.NewArgument(col.ColPos, types.T(key.Typ.Id), spec.MustApply, group)
+		op := membershipcollect.NewArgument(col.ColPos, types.T(key.Typ.Id), required, group)
 		op.SetIdx(s.RootOp.GetOperatorBase().GetIdx())
 		s.setRootOperator(op)
 	}

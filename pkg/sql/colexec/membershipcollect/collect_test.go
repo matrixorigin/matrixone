@@ -36,7 +36,7 @@ func int64Vec(t *testing.T, mp *mpool.MPool, keys []int64) *vector.Vector {
 }
 
 func collect(t *testing.T, mp *mpool.MPool, keys []int64) *KeyCollector {
-	c, err := NewKeyCollector(nil)
+	c, err := NewKeyCollector(types.T_int64, BloomSize{}, nil)
 	require.NoError(t, err)
 	v := int64Vec(t, mp, keys)
 	defer v.Free(mp)
@@ -94,7 +94,7 @@ func TestKeyCollectorMerge(t *testing.T) {
 
 func TestGroupTake(t *testing.T) {
 	mp := mpool.MustNewZero()
-	g := NewGroup()
+	g := NewGroup(0, false)
 	g.Register()
 	g.Register()
 	g.Publish(collect(t, mp, []int64{1}), nil)
@@ -125,7 +125,7 @@ func TestGroupTake(t *testing.T) {
 func TestMembershipCollectPassesBatchesAndPublishes(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	mp := proc.Mp()
-	g := NewGroup()
+	g := NewGroup(0, false)
 	op := NewArgument(1, types.T_int64, true, g)
 	bat := batch.NewWithSize(2)
 	bat.Vecs[0] = int64Vec(t, mp, []int64{7, 8, 9})
@@ -149,11 +149,49 @@ func TestMembershipCollectPassesBatchesAndPublishes(t *testing.T) {
 	op.Free(proc, false, nil)
 }
 
+// A collector of a consuming group keeps its input batches and counts their rows; varchar
+// keys go to a bloom filter of the group's size and seed.
+func TestMembershipCollectConsumesBatches(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	mp := proc.Mp()
+	g := NewGroup(100, true)
+	require.True(t, g.Consumes())
+	op := NewArgument(0, types.T_varchar, true, g)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = testutil.MakeVarcharVector([]string{"k1", "k2", "k3"}, nil, mp)
+	bat.SetRowCount(3)
+	defer bat.Clean(mp)
+	op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat}))
+	require.NoError(t, op.Prepare(proc))
+	res, err := vm.Exec(op, proc)
+	require.NoError(t, err)
+	require.True(t, res.Batch.IsEmpty(), "the batch is kept")
+	res, err = vm.Exec(op, proc)
+	require.NoError(t, err)
+	require.Nil(t, res.Batch)
+	parts, err := g.Take()
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	require.EqualValues(t, 3, parts[0].Rows())
+	f, n, err := parts[0].Build(context.Background(), nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, n)
+	for _, k := range []string{"k1", "k2", "k3"} {
+		require.True(t, f.Test([]byte(k)))
+	}
+	f.Free()
+	parts[0].Free()
+	op.Free(proc, false, nil)
+
+	g.PassBatches()
+	require.False(t, g.Consumes())
+}
+
 func TestMembershipCollectKeyTypeMismatch(t *testing.T) {
 	for _, required := range []bool{true, false} {
 		proc := testutil.NewProcess(t)
 		mp := proc.Mp()
-		g := NewGroup()
+		g := NewGroup(0, false)
 		op := NewArgument(0, types.T_int32, required, g)
 		bat := batch.NewWithSize(1)
 		bat.Vecs[0] = int64Vec(t, mp, []int64{1})

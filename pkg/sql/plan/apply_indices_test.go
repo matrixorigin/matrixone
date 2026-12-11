@@ -12174,3 +12174,31 @@ func TestRangeBackfillSkipsLargePairedRangeByStats(t *testing.T) {
 		}
 	}
 }
+
+// A bloom membership may replace the PRE join's exact key check, sized for the table's
+// rows, only for a key that is neither an integer nor a float and when the row-fetch scan
+// re-checks every filter of the copied scan.
+func TestApproximateProbeKeys(t *testing.T) {
+	varchar := planpb.Type{Id: int32(types.T_varchar)}
+	scan := &planpb.Node{Stats: &planpb.Stats{TableCnt: 715679.4}}
+	for _, tc := range []struct {
+		name     string
+		in       vectorPreFilterInput
+		scan     *planpb.Node
+		rowFetch bool
+		want     int64
+	}{
+		{"varchar key", vectorPreFilterInput{pkType: varchar}, scan, true, 715680},
+		{"integer key", vectorPreFilterInput{pkType: planpb.Type{Id: int32(types.T_int64)}}, scan, true, 0},
+		{"float key", vectorPreFilterInput{pkType: planpb.Type{Id: int32(types.T_float64)}}, scan, true, 0},
+		{"serialized key", vectorPreFilterInput{pkType: varchar, serializePK: true}, scan, true, 0},
+		{"a filter only the copied scan applies", vectorPreFilterInput{pkType: varchar}, scan, false, 0},
+		{"filters added to the copied scan", vectorPreFilterInput{pkType: varchar, producerFilters: []*planpb.Expr{{}}}, scan, true, 0},
+		{"unknown rows", vectorPreFilterInput{pkType: varchar}, &planpb.Node{}, true, 0},
+		{"capped", vectorPreFilterInput{pkType: varchar}, &planpb.Node{Stats: &planpb.Stats{TableCnt: 5e9}}, true, maxApproximateProbeKeys},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, approximateProbeKeys(tc.in, tc.scan, tc.rowFetch))
+		})
+	}
+}

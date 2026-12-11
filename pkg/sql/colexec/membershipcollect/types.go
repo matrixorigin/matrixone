@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -28,8 +29,9 @@ const opName = "membership_collect"
 
 var _ vm.Operator = new(MembershipCollect)
 
-// MembershipCollect passes its input batches on unchanged and adds the integer keys of
-// column KeyCol to a KeyCollector, which it publishes to Group when its input ends.
+// MembershipCollect adds the keys of column KeyCol to a KeyCollector, which it
+// publishes to Group when its input ends. It passes its input batches on unchanged, or
+// keeps them when the group consumes them.
 type MembershipCollect struct {
 	KeyCol  int32
 	KeyType types.T
@@ -77,7 +79,7 @@ func (c *MembershipCollect) Call(proc *process.Process) (vm.CallResult, error) {
 	if !c.registered {
 		c.registered = true
 		c.Group.Register()
-		keys, err := NewKeyCollector(docfilter.AdmissionForService(proc.GetService()))
+		keys, err := NewKeyCollector(c.KeyType, c.Group.Bloom(), docfilter.AdmissionForService(proc.GetService()))
 		if err != nil {
 			if err = c.stop(err); err != nil {
 				return vm.CancelResult, err
@@ -115,6 +117,10 @@ func (c *MembershipCollect) Call(proc *process.Process) (vm.CallResult, error) {
 		if err = c.stop(err); err != nil {
 			return vm.CancelResult, err
 		}
+		return result, nil
+	}
+	if c.Group.Consumes() {
+		result.Batch = batch.EmptyBatch
 	}
 	return result, nil
 }

@@ -15830,11 +15830,13 @@ func parseRankOption(options map[string]string, ctx context.Context) (*plan.Rank
 		// - "auto": Adaptive mode that automatically selects the best strategy
 		// - "iterative": "pre" that widens the search until LIMIT rows qualify or a cap is reached
 		// - "include": ivfflat's earlier name for "iterative", an alias of it
+		// - "iterative_filter": ivfflat rounds that apply INCLUDE filters to the probed lists only
 		if modeLower == "include" {
 			modeLower = "iterative"
 		}
-		if modeLower != "pre" && modeLower != "post" && modeLower != "force" && modeLower != "auto" && modeLower != "iterative" {
-			return nil, moerr.NewInvalidInputf(ctx, "mode must be 'pre', 'post', 'force', 'auto' or 'iterative', got '%s'", mode)
+		if modeLower != "pre" && modeLower != "post" && modeLower != "force" && modeLower != "auto" && modeLower != "iterative" &&
+			modeLower != "iterative_filter" {
+			return nil, moerr.NewInvalidInputf(ctx, "mode must be 'pre', 'post', 'force', 'auto', 'iterative' or 'iterative_filter', got '%s'", mode)
 		}
 		rankOption.Mode = modeLower
 	}

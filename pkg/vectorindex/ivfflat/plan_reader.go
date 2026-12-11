@@ -499,6 +499,9 @@ func searchPlanReader[T types.RealNumbers](
 		}
 		return err
 	}
+	if r.opts.IterativeFilter {
+		return searchIterativeFilter(r, sqlproc, key, algo, query)
+	}
 
 	firstRound, hasFirstRound, err := ivfflatplan.FirstRoundLimit(r.req)
 	if err != nil {

@@ -17,6 +17,7 @@ package hashbuild
 import (
 	"errors"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 
@@ -283,21 +284,38 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 }
 
 // membershipKeyColumn returns the retained build-batch column of the membership key
-// when the integer filter is built from the build batches, else -1: the key is the
-// plain integer column of the only join condition of a non-dedup build.
+// when the filter is built from the build batches, else -1: the key is the plain column
+// of the only join condition of a non-dedup build, an integer, or another type whose
+// membership may be a bloom filter (approximateProbe).
 func (hashBuild *HashBuild) membershipKeyColumn() int {
 	spec := hashBuild.RuntimeFilterSpec
 	if spec == nil || !spec.UseMembershipFilter || hashBuild.IsDedup || len(hashBuild.Conditions) != 1 || hashBuild.Conditions[0] == nil {
 		return -1
 	}
 	col := hashBuild.Conditions[0].GetCol()
-	if col == nil || col.ColPos < 0 || !docfilter.SupportsBitset(types.T(hashBuild.Conditions[0].Typ.Id).ToType()) {
+	if col == nil || col.ColPos < 0 ||
+		!docfilter.SupportsBitset(types.T(hashBuild.Conditions[0].Typ.Id).ToType()) && !hashBuild.approximateProbe() {
 		return -1
 	}
 	return int(col.ColPos)
 }
 
-// membershipBuild is the membership runtime filter of an integer key column: the keys
+// approximateProbe reports whether the join's consumer re-checks every row, so a bloom
+// filter of a key that is neither an integer nor a float may replace the hash map.
+func (hashBuild *HashBuild) approximateProbe() bool {
+	spec := hashBuild.RuntimeFilterSpec
+	return spec != nil && spec.ApproximateProbeKeys > 0 && len(hashBuild.Conditions) == 1 &&
+		hashBuild.Conditions[0] != nil && !types.T(hashBuild.Conditions[0].Typ.Id).IsFloat()
+}
+
+// membershipRequired reports whether the membership must be built: a required filter, or
+// a bloom filter that replaces the hash map of a key-only probe, whose batches the build
+// does not keep.
+func (hashBuild *HashBuild) membershipRequired() bool {
+	return hashBuild.RuntimeFilterSpec.MustApply || hashBuild.MembershipProbe && hashBuild.approximateProbe()
+}
+
+// membershipBuild is the membership runtime filter of a key column: the keys
 // of every input batch, collected by the hash build or by the collectors of its group;
 // then the message type, and for MEMBERSHIP the filter and its key count, or the build
 // error.
@@ -324,20 +342,28 @@ func (m *membershipBuild) release() {
 	*m = membershipBuild{}
 }
 
-// membershipFromKeys reports whether the build publishes an integer membership of its
-// key column.
-// CollectsMembershipKeys reports whether the build collects the keys of its integer
-// membership, so collectors installed before it are taken (membershipFromKeys).
+// ConsumesMembershipBatches reports whether the build keeps no input batch: its
+// membership replaces the hash map of a key-only probe and must be built, so the
+// collectors before it may keep their batches.
+func (hashBuild *HashBuild) ConsumesMembershipBatches() bool {
+	return hashBuild.MembershipProbe && hashBuild.RuntimeFilterSpec != nil &&
+		hashBuild.membershipRequired() && hashBuild.membershipFromKeys() && hashBuild.LocalDomain == nil
+}
+
+// CollectsMembershipKeys reports whether the build collects the keys of its membership,
+// so collectors installed before it are taken (membershipFromKeys).
 func (hashBuild *HashBuild) CollectsMembershipKeys() bool {
 	return hashBuild.membershipFromKeys()
 }
 
+// membershipFromKeys reports whether the build publishes a membership of its key column
+// collected from its batches.
 func (hashBuild *HashBuild) membershipFromKeys() bool {
 	return hashBuild.membershipKeyColumn() >= 0 && !hashBuild.IsShuffle &&
 		(hashBuild.JoinDiagnostic == nil || hashBuild.RuntimeFilterSpec.MustApply)
 }
 
-// startMembershipKeys starts collecting the keys of an integer membership, unless the
+// startMembershipKeys starts collecting the keys of the membership, unless the
 // collectors of its group collect them.
 func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 	m := &hashBuild.ctr.membership
@@ -349,7 +375,9 @@ func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 	if hashBuild.MembershipGroup != nil {
 		return nil
 	}
-	keys, err := membershipcollect.NewKeyCollector(docfilter.AdmissionForService(proc.GetService()))
+	bloom := membershipcollect.BloomSize{Keys: uint64(max(hashBuild.RuntimeFilterSpec.ApproximateProbeKeys, 0)), Seed: rand.Uint64()}
+	keys, err := membershipcollect.NewKeyCollector(types.T(hashBuild.Conditions[0].Typ.Id), bloom,
+		docfilter.AdmissionForService(proc.GetService()))
 	if err != nil {
 		return hashBuild.stopMembershipKeys(err)
 	}
@@ -358,7 +386,8 @@ func (hashBuild *HashBuild) startMembershipKeys(proc *process.Process) error {
 }
 
 // collectMembershipKeys adds the key column of an input batch. An optional membership
-// whose keys cannot be kept publishes PASS; a required one fails the build.
+// whose keys cannot be kept publishes PASS; a required one (membershipRequired) fails
+// the build.
 func (hashBuild *HashBuild) collectMembershipKeys(bat *batch.Batch) error {
 	m := &hashBuild.ctr.membership
 	if !m.collecting || m.keys == nil {
@@ -375,7 +404,7 @@ func (hashBuild *HashBuild) collectMembershipKeys(bat *batch.Batch) error {
 }
 
 func (hashBuild *HashBuild) stopMembershipKeys(err error) error {
-	if hashBuild.RuntimeFilterSpec.MustApply {
+	if hashBuild.membershipRequired() {
 		return err
 	}
 	m := &hashBuild.ctr.membership
@@ -395,10 +424,16 @@ func (hashBuild *HashBuild) takeGroupKeys() error {
 		return moerr.NewInternalErrorNoCtx("membership group has no collector")
 	}
 	m.keys = parts[0]
-	return m.keys.Merge(parts[1:])
+	if err := m.keys.Merge(parts[1:]); err != nil {
+		return err
+	}
+	if hashBuild.MembershipGroup.Consumes() {
+		hashBuild.ctr.hashmapBuilder.InputBatchRowCount += int(m.keys.Rows())
+	}
+	return nil
 }
 
-// buildMembershipFromKeys builds the integer membership filter of the collected keys,
+// buildMembershipFromKeys builds the membership filter of the collected keys,
 // for handleRuntimeFilter to publish, and frees them.
 func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 	m := &hashBuild.ctr.membership
@@ -409,7 +444,7 @@ func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 	m.built, m.typ = true, message.RuntimeFilter_PASS
 	if m.collecting && hashBuild.MembershipGroup != nil {
 		if err := hashBuild.takeGroupKeys(); err != nil {
-			if hashBuild.RuntimeFilterSpec.MustApply {
+			if hashBuild.membershipRequired() {
 				m.typ, m.err = message.RuntimeFilter_MEMBERSHIP, err
 			}
 			m.collecting = false
@@ -434,7 +469,7 @@ func (hashBuild *HashBuild) buildMembershipFromKeys(proc *process.Process) {
 		m.typ = message.RuntimeFilter_DROP
 	case card > math.MaxInt32:
 		filter.Free()
-		if hashBuild.RuntimeFilterSpec.MustApply {
+		if hashBuild.membershipRequired() {
 			m.err = moerr.NewInvalidInputNoCtx("membership runtime filter has too many keys")
 		}
 	default:
@@ -454,7 +489,7 @@ func (ctr *container) releaseJoinMembership() {
 // cannot be built fails the statement, so no hash map is built from the batches.
 func (hashBuild *HashBuild) membershipOnly() bool {
 	return hashBuild.MembershipProbe && hashBuild.RuntimeFilterSpec != nil &&
-		hashBuild.RuntimeFilterSpec.MustApply && hashBuild.ctr.membership.collecting
+		hashBuild.membershipRequired() && hashBuild.ctr.membership.collecting
 }
 
 // emptyMembershipBuild ends a membership-only build without a membership: a build of
@@ -472,12 +507,13 @@ func (hashBuild *HashBuild) emptyMembershipBuild() error {
 	return nil
 }
 
-// membershipReplacesHashMap shares the built exact membership with the join map, so
-// the hash map is not built, when the join probes only for key presence.
+// membershipReplacesHashMap shares the built membership with the join map, so the hash
+// map is not built, when the join probes only for key presence: an exact membership, or
+// a bloom filter whose false positives the join's consumer removes (approximateProbe).
 func (hashBuild *HashBuild) membershipReplacesHashMap() bool {
 	m := &hashBuild.ctr.membership
 	if !hashBuild.MembershipProbe || !m.built || m.typ != message.RuntimeFilter_MEMBERSHIP ||
-		m.err != nil || m.filter == nil || !m.filter.Exact() {
+		m.err != nil || m.filter == nil || !m.filter.Exact() && !hashBuild.approximateProbe() {
 		return false
 	}
 	hashBuild.ctr.releaseJoinMembership()

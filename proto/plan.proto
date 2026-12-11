@@ -1786,6 +1786,11 @@ message RuntimeFilterSpec {
   // probe-side acceleration. Consumers must reject PASS instead of executing
   // a bounded operation without this input.
   bool must_apply = 12;
+  // Nonzero when the consumer of the producer join re-checks every row: a
+  // membership with false positives (a bloom filter) may then replace the join's
+  // exact key check. It is at least the rows the producer scans; the bloom filter
+  // is sized for the keys the build collects.
+  int64 approximate_probe_keys = 13;
 }
 
 message IdList {

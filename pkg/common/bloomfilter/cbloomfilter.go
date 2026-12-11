@@ -662,3 +662,71 @@ func (bf *CBloomFilter) GetK() uint32 {
 	}
 	return uint32(C.bloomfilter_get_k(bf.ptr))
 }
+
+// HashVector appends the hashes of the non-NULL keys of v under seed to dst, two words
+// per key, and returns it; dst must have room for 2*v.Length() more words.
+func HashVector(seed uint64, v *vector.Vector, dst []uint64) []uint64 {
+	if v.IsConstNull() {
+		return dst
+	}
+	nitem, isConst := vecPhysCount(v)
+	if nitem == 0 {
+		return dst
+	}
+	if cap(dst)-len(dst) < 2*int(nitem) {
+		panic("bloomfilter: HashVector destination too small")
+	}
+	out := dst[len(dst):cap(dst)]
+	var nullptr unsafe.Pointer
+	var nulllen C.size_t
+	if nullbm := v.GetNulls().GetBitmap(); !isConst && nullbm != nil {
+		if words := nullbm.WordsCovering(int(nitem)); words != nil {
+			nullptr = unsafe.Pointer(&words[0])
+			nulllen = C.size_t(len(words) * 8)
+		}
+	}
+	typeSize := v.GetType().TypeSize()
+	var n C.size_t
+	if v.GetType().IsFixedLen() {
+		data := v.GetData()
+		n = C.bloomfilter_hash_fixed(C.uint64_t(seed), unsafe.Pointer(&data[0]), C.size_t(len(data)), C.size_t(typeSize), C.size_t(nitem), nullptr, nulllen, (*C.uint64_t)(unsafe.Pointer(&out[0])))
+		runtime.KeepAlive(data)
+	} else {
+		varlenData := vector.MustFixedColWithTypeCheck[types.Varlena](v)
+		area := v.GetArea()
+		n = C.bloomfilter_hash_varlena(C.uint64_t(seed), unsafe.Pointer(&varlenData[0]), C.size_t(len(varlenData)*typeSize), C.size_t(typeSize), C.size_t(nitem), unsafe.Pointer(unsafe.SliceData(area)), C.size_t(len(area)), nullptr, nulllen, (*C.uint64_t)(unsafe.Pointer(&out[0])))
+		runtime.KeepAlive(varlenData)
+		runtime.KeepAlive(area)
+	}
+	runtime.KeepAlive(nullptr)
+	runtime.KeepAlive(out)
+	return dst[:len(dst)+2*int(n)]
+}
+
+// AddHashes adds the keys whose hashes HashVector wrote under the filter's seed.
+func (bf *CBloomFilter) AddHashes(hashes []uint64) {
+	if bf == nil || bf.ptr == nil || len(hashes) < 2 {
+		return
+	}
+	C.bloomfilter_add_hashes(bf.ptr, (*C.uint64_t)(unsafe.Pointer(&hashes[0])), C.size_t(len(hashes)/2))
+	runtime.KeepAlive(hashes)
+}
+
+// ComputeNearestMemAndHashCountC is ComputeMemAndHashCountC with the bit count rounded to
+// the nearest power of two, not up, and returns the filter's memory bytes; the false
+// positive rate is then at most about twice probability. ok is false outside the
+// supported cardinalities.
+func ComputeNearestMemAndHashCountC(rowCount int64, probability float64) (nbits uint64, k uint32, bytes int64, ok bool) {
+	if rowCount <= 0 || rowCount >= 1_000_000_001 {
+		return 0, 0, 0, false
+	}
+	nbits, k = ComputeMemAndHashCountC(rowCount, probability)
+	if probability <= 0 {
+		probability = 0.001
+	}
+	need := -float64(k) * float64(rowCount) / math.Log(1-math.Pow(probability, 1.0/float64(k)))
+	if nbits > 64 && float64(nbits/2)*math.Sqrt2 >= need {
+		nbits /= 2
+	}
+	return nbits, k, int64(uint64(C.sizeof_bloomfilter_t) + (nbits+7)/8), true
+}

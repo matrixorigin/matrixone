@@ -265,6 +265,94 @@ func TestHashBuildMembershipVarcharKeysAreBloom(t *testing.T) {
 	require.Nil(t, msg.Filter, "a required membership is integer only")
 }
 
+// With ApproximateProbeKeys, the varchar keys are collected from the batches into a
+// bloom filter that replaces the hash map of a key-only probe; without it, the bloom
+// filter is built from the hash map's unique keys and the hash map stays.
+func TestHashBuildMembershipApproximateProbe(t *testing.T) {
+	keys := varcharKeys("a", "b", "a", "c")
+	for _, tc := range []struct {
+		name        string
+		approximate int64
+		probe       bool
+		fromKeys    bool
+		card        int32
+		replacesMap bool
+	}{
+		{"key-only probe", 10, true, true, 4, true},
+		{"other join", 10, false, true, 4, false},
+		{"no mark", 0, true, false, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			admission := &countingMembershipAdmission{}
+			spec := &plan.RuntimeFilterSpec{Tag: 193, ApproximateProbeKeys: tc.approximate}
+			bt, msg := buildMembershipFilter(t, types.T_varchar.ToType(), keys, spec, admission, false)
+			require.Equal(t, tc.fromKeys, bt.arg.membershipFromKeys())
+			require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, msg.Typ)
+			require.EqualValues(t, tc.card, msg.Card, "a bloom filter from the batches counts duplicates")
+			require.False(t, msg.Filter.Exact())
+			for _, key := range []string{"a", "b", "c"} {
+				require.True(t, msg.Filter.Test([]byte(key)))
+			}
+			// the same filter, kept for the join, replaces the hash map only under the mark
+			bt.arg.MembershipProbe = tc.probe
+			m := &bt.arg.ctr.membership
+			*m = membershipBuild{built: true, typ: message.RuntimeFilter_MEMBERSHIP, filter: docfilter.TryShare(msg.Filter)}
+			require.Equal(t, tc.replacesMap, bt.arg.membershipReplacesHashMap())
+			require.Equal(t, tc.replacesMap, bt.arg.ctr.joinMembership != nil)
+			bt.arg.ctr.releaseJoinMembership()
+			m.release()
+			msg.Destroy()
+			require.Equal(t, admission.acquired, admission.released)
+		})
+	}
+
+	// a bloom filter that replaces the hash map must be built: a refused reservation fails
+	_, msg := buildMembershipFilterOn(t, types.T_varchar.ToType(), newExpr(0, types.T_varchar.ToType()), keys,
+		&plan.RuntimeFilterSpec{Tag: 194, ApproximateProbeKeys: 10}, &refuseFirstAdmission{}, false)
+	require.EqualValues(t, message.RuntimeFilter_PASS, msg.Typ, "an optional bloom filter of another join publishes PASS")
+}
+
+// The collectors of a group merge their bloom filters of varchar keys.
+func TestHashBuildMembershipBloomFromCollectorGroup(t *testing.T) {
+	typ := types.T_varchar.ToType()
+	tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+	defer func() {
+		tc.arg.Free(tc.proc, false, nil)
+		tc.proc.GetMessageBoard().Reset()
+		tc.proc.Free()
+	}()
+	group := membershipcollect.NewGroup(100, true)
+	tc.arg.MembershipGroup = group
+	tc.arg.MembershipProbe = true
+	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 195, Expr: newExpr(0, typ), UseMembershipFilter: true, ApproximateProbeKeys: 100}
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	require.True(t, tc.arg.membershipRequired())
+	publish := func(keys ...string) {
+		c, err := membershipcollect.NewKeyCollector(types.T_varchar, group.Bloom(), nil)
+		require.NoError(t, err)
+		v := testutil.MakeVarcharVector(keys, nil, tc.proc.Mp())
+		defer v.Free(tc.proc.Mp())
+		require.NoError(t, c.Add(v))
+		group.Publish(c, nil)
+	}
+	group.Register()
+	group.Register()
+	publish("x1", "x2")
+	publish("x3")
+	require.NoError(t, tc.arg.startMembershipKeys(tc.proc))
+	require.True(t, tc.arg.ConsumesMembershipBatches())
+	tc.arg.buildMembershipFromKeys(tc.proc)
+	require.Equal(t, 3, tc.arg.ctr.hashmapBuilder.InputBatchRowCount, "the rows the collectors kept")
+	m := &tc.arg.ctr.membership
+	require.NoError(t, m.err)
+	require.EqualValues(t, message.RuntimeFilter_MEMBERSHIP, m.typ)
+	require.EqualValues(t, 3, m.card)
+	for _, k := range []string{"x1", "x2", "x3"} {
+		require.True(t, m.filter.Test([]byte(k)))
+	}
+	require.True(t, tc.arg.membershipReplacesHashMap())
+}
+
 func TestHashBuildMembershipIntegerKeysNeverBloom(t *testing.T) {
 	typ, keys := types.T_int64.ToType(), int64Keys(1, 2, 3)
 	admission := &refuseFirstAdmission{}
@@ -675,12 +763,12 @@ func TestHashBuildMembershipFromCollectorGroup(t *testing.T) {
 				tc2.proc.GetMessageBoard().Reset()
 				tc2.proc.Free()
 			}()
-			group := membershipcollect.NewGroup()
+			group := membershipcollect.NewGroup(0, false)
 			tc2.arg.MembershipGroup = group
 			tc2.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{Tag: 191, Expr: newExpr(0, typ), UseMembershipFilter: true, MustApply: tc.mustApply}
 			require.NoError(t, tc2.arg.Prepare(tc2.proc))
 			publish := func(keys ...int64) {
-				c, err := membershipcollect.NewKeyCollector(nil)
+				c, err := membershipcollect.NewKeyCollector(types.T_int64, membershipcollect.BloomSize{}, nil)
 				require.NoError(t, err)
 				v := testutil.MakeInt64Vector(keys, nil, tc2.proc.Mp())
 				defer v.Free(tc2.proc.Mp())

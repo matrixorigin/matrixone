@@ -393,3 +393,44 @@ int bloomfilter_or(bloomfilter_t *dst, const bloomfilter_t *a, const bloomfilter
     return 0;
 }
 
+
+size_t bloomfilter_hash_fixed(uint64_t seed, const void *key, size_t len, size_t elemsz, size_t nitem, const void *nullmap, size_t nullmaplen, uint64_t *out) {
+    const char *k = (const char *) key;
+    size_t n = 0;
+    for (size_t i = 0, j = 0; i < nitem && j < len; i++, j += elemsz, k += elemsz) {
+        if (!nullmap || !bitmap_test((uint64_t *) nullmap, i)) {
+            bloom_hash_t h = bloom_calculate_hash(k, elemsz, seed);
+            out[2 * n] = h.h1;
+            out[2 * n + 1] = h.h2;
+            n++;
+        }
+    }
+    return n;
+}
+
+size_t bloomfilter_hash_varlena(uint64_t seed, const void *keys, size_t len, size_t elemsz, size_t nitem, const void *area, size_t area_len, const void *nullmap, size_t nullmaplen, uint64_t *out) {
+    const uint8_t *v = (const uint8_t *)keys;
+    size_t n = 0;
+    for (size_t i = 0, j = 0; i < nitem && j < len; i++, j += elemsz, v += elemsz) {
+        if (!nullmap || !bitmap_test((uint64_t *) nullmap, i)) {
+            uint32_t vlen;
+            const uint8_t *data = varlena_get_byte_slice(v, area, &vlen);
+            bloom_hash_t h = bloom_calculate_hash(data, vlen, seed);
+            out[2 * n] = h.h1;
+            out[2 * n + 1] = h.h2;
+            n++;
+        }
+    }
+    return n;
+}
+
+void bloomfilter_add_hashes(bloomfilter_t *bf, const uint64_t *hashes, size_t n) {
+    if (bf->nbits == 0) return;
+    for (size_t j = 0; j < n; j++) {
+        bloom_hash_t h = { hashes[2 * j], hashes[2 * j + 1] };
+        for (int i = 0; i < bf->k; i++) {
+            bitmap_set((uint64_t *) bf->bitmap, bloom_calculate_pos(h, i, bf->nbits));
+        }
+    }
+}
+

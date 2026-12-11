@@ -15,6 +15,7 @@
 package membershipcollect
 
 import (
+	"math/rand/v2"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -25,6 +26,10 @@ import (
 // before its pipeline ends; the hash build takes them after its input ends, so every
 // registered collector has published by then.
 type Group struct {
+	bloom BloomSize
+	// consume makes the collectors keep their input batches: the hash build needs only
+	// the keys and their row count.
+	consume    bool
 	mu         sync.Mutex
 	registered int
 	parts      []*KeyCollector
@@ -32,9 +37,26 @@ type Group struct {
 	freed      bool
 }
 
-// NewGroup returns an empty group.
-func NewGroup() *Group {
-	return &Group{}
+// NewGroup returns an empty group whose collectors hash non-integer keys with one seed
+// when bloomKeys is nonzero; with consume they keep their input batches.
+func NewGroup(bloomKeys uint64, consume bool) *Group {
+	return &Group{bloom: BloomSize{Keys: bloomKeys, Seed: rand.Uint64()}, consume: consume}
+}
+
+// Consumes reports whether the collectors keep their input batches.
+func (g *Group) Consumes() bool {
+	return g.consume
+}
+
+// PassBatches makes the collectors pass their input batches on; it is called before
+// the group's execution.
+func (g *Group) PassBatches() {
+	g.consume = false
+}
+
+// Bloom returns the bloom size the collectors of the group share.
+func (g *Group) Bloom() BloomSize {
+	return g.bloom
 }
 
 // Register counts one collector of the current execution.

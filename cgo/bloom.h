@@ -156,6 +156,17 @@ void bloomfilter_test_and_add_varlena(bloomfilter_t *bf, const void *keys, size_
 int bloomfilter_or(bloomfilter_t *dst, const bloomfilter_t *a, const bloomfilter_t *b);
 
 /*
+ * Writes the hash (two words) of each non-NULL key under seed to out; returns the keys hashed.
+ */
+size_t bloomfilter_hash_fixed(uint64_t seed, const void *key, size_t len, size_t elemsz, size_t nitem, const void *nullmap, size_t nullmaplen, uint64_t *out);
+size_t bloomfilter_hash_varlena(uint64_t seed, const void *keys, size_t len, size_t elemsz, size_t nitem, const void *area, size_t area_len, const void *nullmap, size_t nullmaplen, uint64_t *out);
+
+/*
+ * Adds n keys by the hashes bloomfilter_hash_* wrote under the filter's seed.
+ */
+void bloomfilter_add_hashes(bloomfilter_t *bf, const uint64_t *hashes, size_t n);
+
+/*
  * Returns the number of bits in the bloom filter.
  */
 static inline uint64_t bloomfilter_get_nbits(const bloomfilter_t *bf) {

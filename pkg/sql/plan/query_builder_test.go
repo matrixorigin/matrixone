@@ -7843,8 +7843,14 @@ func TestParseRankOption(t *testing.T) {
 		rankOption, err := parseRankOption(options, ctx)
 		require.Error(t, err)
 		require.Nil(t, rankOption)
-		require.Contains(t, err.Error(), "mode must be 'pre', 'post', 'force', 'auto' or 'iterative'")
+		require.Contains(t, err.Error(), "mode must be 'pre', 'post', 'force', 'auto', 'iterative' or 'iterative_filter'")
 		require.Contains(t, err.Error(), "invalid")
+	})
+
+	t.Run("valid mode iterative_filter", func(t *testing.T) {
+		rankOption, err := parseRankOption(map[string]string{"mode": "ITERATIVE_FILTER"}, ctx)
+		require.NoError(t, err)
+		require.Equal(t, "iterative_filter", rankOption.Mode)
 	})
 
 	t.Run("valid mode force", func(t *testing.T) {

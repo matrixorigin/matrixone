@@ -559,13 +559,13 @@ func (jm *JoinMap) GetRowCount() int64 {
 	return jm.rowCnt
 }
 
-// SetMembership hands the join map the exact key set a key-only probe tests; the
-// join map frees it.
+// SetMembership hands the join map the key set a key-only probe tests: exact, or a
+// bloom filter whose false positives the join's consumer removes. The join map frees it.
 func (jm *JoinMap) SetMembership(f docfilter.MembershipFilter) {
 	jm.membership = f
 }
 
-// Membership returns the exact key set of a join map built without a hash map.
+// Membership returns the key set of a join map built without a hash map.
 func (jm *JoinMap) Membership() docfilter.MembershipFilter {
 	if jm == nil {
 		return nil

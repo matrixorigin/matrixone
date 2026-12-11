@@ -16,6 +16,7 @@ package docfilter
 
 import (
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
@@ -344,6 +345,100 @@ func NewBloom(visit VectorVisitor, count uint64, admission MemoryAdmission) (Mem
 		return nil, err
 	}
 	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, nil
+}
+
+// BloomKeys collects the hashes of keys of any type under one seed; parts with the same
+// seed merge by their hashes, and Build adds them all to one bloom filter sized for them.
+type BloomKeys struct {
+	seed      uint64
+	admission MemoryAdmission
+	parts     [][]uint64
+	releases  []func()
+}
+
+// NewBloomKeys returns an empty collection of keys hashed with seed, whose memory is
+// reserved with admission.
+func NewBloomKeys(seed uint64, admission MemoryAdmission) *BloomKeys {
+	return &BloomKeys{seed: seed, admission: admission, parts: [][]uint64{nil}}
+}
+
+// Add adds the hashes of the non-NULL keys of v.
+func (b *BloomKeys) Add(v *vector.Vector) error {
+	cur := &b.parts[len(b.parts)-1]
+	need := 2 * v.Length()
+	if free := cap(*cur) - len(*cur); free < need {
+		grow := max(cap(*cur), need)
+		release, err := acquireMemory(b.admission, int64(grow)*8)
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			b.releases = append(b.releases, release)
+		}
+		*cur = slices.Grow(*cur, grow)
+	}
+	*cur = bloomfilter.HashVector(b.seed, v, *cur)
+	return nil
+}
+
+// Keys returns the number of keys added, duplicates included.
+func (b *BloomKeys) Keys() uint64 {
+	var n uint64
+	for _, p := range b.parts {
+		n += uint64(len(p) / 2)
+	}
+	return n
+}
+
+// Merge moves the hashes of others into b.
+func (b *BloomKeys) Merge(others ...*BloomKeys) error {
+	for _, o := range others {
+		if o.seed != b.seed {
+			return moerr.NewInternalErrorNoCtx("docfilter: bloom keys with different seeds")
+		}
+		b.parts = append(b.parts, o.parts...)
+		b.releases = append(b.releases, o.releases...)
+		o.parts, o.releases = nil, nil
+	}
+	return nil
+}
+
+// Build returns a bloom filter of the keys sized for their number, and that number,
+// duplicates included; it frees the hashes and returns nil with no keys.
+func (b *BloomKeys) Build() (MembershipFilter, uint64, error) {
+	defer b.Free()
+	count := b.Keys()
+	if count == 0 {
+		return nil, 0, nil
+	}
+	if count > math.MaxInt64 {
+		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	nbits, k, bytes, ok := bloomfilter.ComputeNearestMemAndHashCountC(int64(count), bloomFpProbability)
+	if !ok {
+		return nil, 0, moerr.NewInvalidInputNoCtx("docfilter: invalid bloom size")
+	}
+	release, err := acquireMemory(b.admission, bytes)
+	if err != nil {
+		return nil, 0, err
+	}
+	bf := bloomfilter.NewCBloomFilterWithSeed(nbits, k, b.seed)
+	for _, p := range b.parts {
+		bf.AddHashes(p)
+	}
+	return &cbloomFilter{bf: bf, memory: newSharedMemoryRelease(release)}, count, nil
+}
+
+// Free releases the hashes and their reservation.
+func (b *BloomKeys) Free() {
+	if b == nil {
+		return
+	}
+	b.parts = nil
+	for _, r := range b.releases {
+		r()
+	}
+	b.releases = nil
 }
 
 // TryShare returns a new reference to f, or nil when f is nil or already released.

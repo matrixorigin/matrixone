@@ -51,6 +51,9 @@ type ScanOptions struct {
 	// is the membership set when the set holds at most this many keys; a larger set is
 	// tested while the probed lists are read. Negative never runs it, 0 always does.
 	MembershipSelectKeys int64 `json:"membership_select_keys,omitempty"`
+	// IterativeFilter runs mode=iterative_filter: rounds of BucketExpandStep lists that
+	// apply the pushed-down filters to their lists' entries only.
+	IterativeFilter bool `json:"iterative_filter,omitempty"`
 }
 
 // EncodeScanOptions returns the algo_options bytes of opts.

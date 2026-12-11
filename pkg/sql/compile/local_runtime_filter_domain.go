@@ -145,6 +145,10 @@ func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 					id, count = i, len(sources)
 				}
 				source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+				// The domain reads the key of every input batch of the build.
+				if source.build.MembershipGroup != nil {
+					source.build.MembershipGroup.PassBatches()
+				}
 			}
 			bindLocalDomainProbes(descriptor, scans, domain)
 			continue

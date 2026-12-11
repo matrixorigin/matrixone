@@ -210,6 +210,55 @@ func TestNewForCVectorsMatchesUniqueKeys(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// BloomKeys parts with one size and seed merge into a filter holding every key; their
+// reservations follow the filter, and parts with another seed do not merge.
+func TestBloomKeys(t *testing.T) {
+	mp := mpool.MustNewZero()
+	admission := &recordingMemoryAdmission{grant: true}
+	vec := func(keys ...string) *vector.Vector {
+		v := vector.NewVec(types.T_varchar.ToType(), mp)
+		for _, k := range keys {
+			require.NoError(t, vector.AppendBytes(v, []byte(k), false, mp))
+		}
+		require.NoError(t, vector.AppendBytes(v, nil, true, mp))
+		return v
+	}
+	a, b := NewBloomKeys(7, admission), NewBloomKeys(7, admission)
+	va, vb := vec("k1", "k2"), vec("k3")
+	defer va.Free(mp)
+	defer vb.Free(mp)
+	require.NoError(t, a.Add(va))
+	require.NoError(t, b.Add(vb))
+	require.NoError(t, a.Merge(b))
+	require.EqualValues(t, 3, a.Keys(), "NULL rows are not added")
+	f, added, err := a.Build()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, added)
+	require.False(t, f.Exact())
+	for _, k := range []string{"k1", "k2", "k3"} {
+		require.True(t, f.Test([]byte(k)))
+	}
+	require.False(t, f.Test([]byte("k4")))
+	require.Len(t, admission.acquired, 3, "two hash buffers and the filter")
+	require.Len(t, admission.released, 2, "Build releases the hash buffers")
+	f.Free()
+	require.Len(t, admission.released, 3)
+
+	c, d := NewBloomKeys(7, nil), NewBloomKeys(8, nil)
+	require.Error(t, c.Merge(d))
+	c.Free()
+
+	e := NewBloomKeys(7, nil)
+	f, added, err = e.Build()
+	require.NoError(t, err)
+	require.Nil(t, f)
+	require.Zero(t, added)
+
+	refused := NewBloomKeys(7, &recordingMemoryAdmission{grant: false})
+	require.Error(t, refused.Add(va))
+	refused.Free()
+}
+
 // MarshalWithMemoryAdmission reserves exactly the marshaled bytes before allocating them,
 // for every producer filter, and returns no bytes when the reservation is refused.
 func TestMarshalWithMemoryAdmission(t *testing.T) {
