@@ -16,6 +16,8 @@ package logservicedriver
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -421,16 +423,60 @@ func (e *LogEntry) AppendEntry(buf []byte) (offset, length uint32) {
 // PXU TODO: codec?
 func (e LogEntry) ForEachEntry(
 	fn func(entry *entry.Entry),
-) (err error) {
+) error {
+	return e.forEachEntry(context.Background(), entry.NewEmptyEntry, func(en *entry.Entry) error {
+		fn(en)
+		return nil
+	})
+}
+
+// forEachEntry transfers each decoded entry to visit, which owns it even if
+// the visit fails. A failed visit stops the walk.
+func (e LogEntry) forEachEntry(
+	ctx context.Context,
+	newEntry func() *entry.Entry,
+	visit func(*entry.Entry) error,
+) error {
 	for i, end := 0, int(e.GetEntryCount()); i < end; i++ {
-		buf := e.GetEntry(i)
-		entry := entry.NewEmptyEntry()
-		if _, err = entry.UnmarshalBinary(buf[:]); err != nil {
-			return
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
-		fn(entry)
+		buf := e.GetEntry(i)
+		en := newEntry()
+		if err := decodeLogEntry(en, buf); err != nil {
+			return err
+		}
+		if err := visit(en); err != nil {
+			return err
+		}
 	}
-	return
+	return nil
+}
+
+func decodeLogEntry(en *entry.Entry, buf []byte) (err error) {
+	decoded := false
+	defer finishUntransferredEntry(en, &decoded, &err)
+	_, err = en.UnmarshalBinary(buf)
+	decoded = err == nil
+	return err
+}
+
+var errReplayEntryUnwound = errors.New("WAL replay unwound before transferring entry ownership")
+
+func finishUntransferredEntry(en *entry.Entry, transferred *bool, err *error) {
+	if *transferred {
+		return
+	}
+	cause := *err
+	if cause == nil {
+		cause = errReplayEntryUnwound
+	}
+	finishReplayEntry(en, cause)
+}
+
+func finishReplayEntry(en *entry.Entry, err error) {
+	en.DoneWithErr(err)
+	en.Entry.Free()
 }
 
 type SkipCmd []byte
