@@ -1,5 +1,7 @@
 # MatrixOne 只读 Hive Catalog 设计
 
+修订 r1，待独立设计审批。基于 [PR #34092 审查所引用的设计版本](https://github.com/matrixorigin/matrixone/blob/e3b2ce516d5e4210bc1a77ec206e20797df8064e/docs/design/hive-readonly-catalog.md)。本次修订记录与主线 SQL/PGQ 目录升级的衔接，并明确部署和回退边界。
+
 关联 [matrixorigin/matrixone#34069](https://github.com/matrixorigin/matrixone/issues/34069)。M1 实现基线为主线 e49600ee22。M2 从 M1 提交 9225240398 开发。M3 基于 M2 提交 efaf6c85d7，三个里程碑均在只读 Hive Parquet 范围内。
 
 ## 用户目标与首发范围
@@ -17,7 +19,7 @@ CREATE EXTERNAL TABLE sales_orders FROM HIVE CATALOG wh DATABASE sales TABLE ord
 SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 ```
 
-租户级 mo_catalog.mo_hive_catalogs 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用；已有租户通过新增的 v4.0.8 租户升级项获得同一表结构。v4.0.7 的升级序列保持冻结。升级后重启复用已完成的升级记录。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存；执行时解析。M1 使用一个启用的 S3 Stage；表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。MO 的表级 RESTORE 会按现有外表规则拒绝恢复该别名；可保存 SHOW CREATE TABLE 输出，由管理员重建。本地快照无法冻结 HMS 或 S3 内容。
+租户级 `mo_catalog.mo_hive_catalogs` 记录唯一名称、自增身份、HMS URI 和存储 Stage 引用。已有租户通过 v4.0.8 租户升级项获得同一表结构，升级后重启复用已完成的升级记录。Hive 迁移保留主线的 v4.0.7 升级序列，包括 SQL/PGQ 的十个信息模式视图。执行时重读当前租户的配置，校验 Catalog 身份。删除并用同名重建 Catalog 后，旧别名必须重新创建。普通读者需要本地别名的 SELECT 权限。凭据以引用保存，执行时解析。M1 使用一个启用的 S3 Stage。表和分区 LOCATION 必须属于它的 bucket 和路径前缀。普通 SELECT 不能修改它。执行 CN 通过现有内部外表任务传输取得本次扫描的存储参数。DDL 展示、执行计划和日志只公开脱敏后的引用。首版拒绝 DML、TRUNCATE 和通过别名修改远端 schema。删除别名只删除本地绑定。MO 的表级 RESTORE 会按现有外表规则拒绝恢复该别名，可保存 SHOW CREATE TABLE 输出，由管理员重建。本地快照无法冻结 HMS 或 S3 内容。
 
 ## 从表名到一批数据
 
@@ -37,7 +39,9 @@ SELECT dt, sum(amount) FROM sales_orders GROUP BY dt;
 | M2 常用静态过滤 | Stage 路径外表、STRING/DATE 分区过滤、普通列过滤跳过 Parquet 行组 | 分别记录实际 LIST、打开文件、已选和跳过行组、读取字节 |
 | M3 大表与 JOIN | 有界枚举及发送、Runtime Filter 跳过未打开文件、按收益引入页索引和 Bloom | 首批返回延迟、协调 CN 峰值内存、早到/晚到过滤器分别节省的 I/O |
 
-M1 在每次扫描中顺序列举已登记位置；扫描文件最多 100,000 个，任务索引使用 64 MiB 估算预算，HMS 单次 RPC 期限 10 秒，HMS 和文件枚举合用最长 60 秒的规划上下文。达到预算须明确失败；取消要向 HMS、LIST、Reader 和有界队列传播。分页请求出错前不可提交残缺的成员集合。不要缓存权限失败或半页结果。协议升级期间将新扫描限制在具备相应能力的 CN；旧节点忽略新字段会产生错误行时必须禁止混部下发。别名的持久化版本选项会使旧协调 CN 直接报错；运往执行 CN 的任务还带有旧 Reader 无法识别的格式标识。
+M1 在每次扫描中顺序列举已登记位置。扫描文件最多 100,000 个，任务索引使用 64 MiB 估算预算，HMS 单次 RPC 期限 10 秒，HMS 和文件枚举合用最长 60 秒的规划上下文。达到预算须明确失败，取消要向 HMS、LIST、Reader 和有界队列传播。分页请求出错前不可提交残缺的成员集合。不要缓存权限失败或半页结果。
+
+部署遵循停机升级契约。替换全部服务进程后再运行 Hive 查询，协调 CN 与执行 CN 使用同一代二进制。持久化别名带 `hive_catalog_version=1`，协调端拒绝未知版本，执行端校验随扫描传输的 Hive 格式标识和分区描述。回退时使用升级前备份，升级后写入的目录及别名需要在重新升级后按需重建。
 
 ### M2 静态裁剪与 Stage 路径外表
 
