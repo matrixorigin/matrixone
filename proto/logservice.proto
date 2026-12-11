@@ -887,7 +887,7 @@ message ClusterDetails {
   repeated ProxyStore ProxyStores = 4 [(gogoproto.nullable) = false];
   repeated DeletedStore DeletedStores = 5 [(gogoproto.nullable) = false];
   ViewMetadataAdmission ViewMetadataAdmission = 6;
-  // A deleted generation is neither inventoried by a current CN nor known to have drained.
+  // A deleted or replaced generation is neither inventoried by a current CN nor known to have drained.
   bool CNDeletionSessionsUnresolved = 7;
 }
 
@@ -973,7 +973,7 @@ message CheckerState {
 }
 
 message CNDeletionSessionEvidence {
-  // The state applies to this generation in the slot at deletion time.
+  // Session state at deletion, reconciled if the same generation subsequently drains before replacement.
   uint64 Generation = 1;
   CNSQLSessionState State = 2;
 }
@@ -1084,7 +1084,7 @@ message HAKeeperRSMState {
   // A nonzero term identifies the committed LogStore expiry policy.
   uint64 LogStoreTimeoutPolicyTerm = 47;
   uint64 LogStoreTimeoutPolicyTicks = 48;
-  // Outstanding deletions are independent of the seven-day display history.
+  // Outstanding deleted or replaced generations are independent of the seven-day display history.
   repeated CNDeletionSessionOwner CNDeletionSessionOwners = 49 [(gogoproto.nullable) = false];
   // Ownership cannot be reconstructed after losing an unidentifiable or excess generation.
   bool CNDeletionSessionsUnknown = 50;

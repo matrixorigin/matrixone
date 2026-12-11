@@ -435,6 +435,8 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 		name        string
 		deletions   []logpb.CNDeletionSessionEvidence
 		expireAfter int
+		replacement bool
+		drainFirst  bool
 		wantDrop    bool
 	}{
 		{name: "normal retirement", deletions: []logpb.CNDeletionSessionEvidence{drained}, wantDrop: true},
@@ -445,6 +447,12 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 		{name: "drained deletion can expire", deletions: []logpb.CNDeletionSessionEvidence{drained}, expireAfter: 1, wantDrop: true},
 		{name: "same generation drains after history expiry", deletions: []logpb.CNDeletionSessionEvidence{tracked, drained}, expireAfter: 1, wantDrop: true},
 		{name: "different generation drains after history expiry", deletions: []logpb.CNDeletionSessionEvidence{tracked, drainedNext}, expireAfter: 1},
+		{name: "replacement cannot cover live predecessor", replacement: true},
+		{name: "replacement after predecessor drains", replacement: true, drainFirst: true, wantDrop: true},
+		{name: "replacement preserves drain after same generation returns", deletions: []logpb.CNDeletionSessionEvidence{tracked},
+			replacement: true, drainFirst: true, wantDrop: true},
+		{name: "replacement preserves drain after history expiry", deletions: []logpb.CNDeletionSessionEvidence{tracked},
+			expireAfter: 1, replacement: true, drainFirst: true, wantDrop: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rsm := hakeeper.NewStateMachine(0, 1)
@@ -485,10 +493,22 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 				}
 				deletedAt += time.Hour
 			}
+			if test.replacement {
+				heartbeat(retired, 1, false)
+				if test.drainFirst {
+					heartbeat(retired, 1, true)
+				}
+				heartbeat(retired, 2, false)
+			}
 
 			state, err := rsm.Lookup(&hakeeper.StateQuery{})
 			require.NoError(t, err)
-			require.NotContains(t, state.(*logpb.CheckerState).CNState.Stores, retired)
+			stores := state.(*logpb.CheckerState).CNState.Stores
+			if test.replacement {
+				require.Equal(t, uint64(2), stores[retired].ViewMetadataAdmissionGeneration)
+			} else {
+				require.NotContains(t, stores, retired)
+			}
 			details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
 			require.NoError(t, err)
 			deletions := details.(*logpb.ClusterDetails).DeletedStores
@@ -496,7 +516,11 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 			require.Len(t, deletions, len(wantDeletions))
 			for i, deletion := range deletions {
 				require.Equal(t, retired, deletion.UUID)
-				require.Equal(t, &wantDeletions[i], deletion.CNDeletionSessionEvidence)
+				expected := wantDeletions[i]
+				if test.replacement && test.drainFirst {
+					expected = drained
+				}
+				assert.Equal(t, &expected, deletion.CNDeletionSessionEvidence)
 			}
 
 			physical := defines.GenTempTableName(uuid.New(), "db", "candidate")
@@ -509,6 +533,16 @@ func TestCleanOrphanTempTablesAfterSameGenerationRetirement(t *testing.T) {
 				details: func(context.Context) (logpb.ClusterDetails, error) {
 					return *details.(*logpb.ClusterDetails), nil
 				},
+			}
+			rm.pu.QueryClient = tempGCQueryClient{
+				send: func(_ context.Context, addr string, _ *querypb.Request) (*querypb.Response, error) {
+					require.Equal(t, retired+"-query", addr)
+					return &querypb.Response{
+						CmdMethod:               querypb.CmdMethod_ShowProcessList,
+						ShowProcessListResponse: &querypb.ShowProcessListResponse{},
+					}, nil
+				},
+				release: func(*querypb.Response) {},
 			}
 			err = rm.cleanOrphanTempTables()
 			if test.wantDrop {

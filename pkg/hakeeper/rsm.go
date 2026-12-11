@@ -1338,6 +1338,14 @@ func (s *stateMachine) handleCNHeartbeat(cmd []byte) (result sm.Result) {
 	if !s.updateCNViewMetadataAdmission(hb) {
 		return s.attachViewMetadataAdmission(sm.Result{}, hb.UUID, false)
 	}
+	if registered && previous.ViewMetadataAdmissionGeneration != hb.ViewMetadataAdmissionGeneration {
+		// Replacement and deletion both remove a generation from the live
+		// inventory. Preserve its ownership before using the new inventory.
+		s.recordDepartedCNSessions(hb.UUID, previous)
+		if previous.SQLSessionState == pb.CNSQLSessionDrained {
+			s.reconcileReplacedCNDrain(hb.UUID, previous.ViewMetadataAdmissionGeneration)
+		}
+	}
 	sessionState := cnSQLSessionState(previous, registered, hb)
 	if sessionState != previous.SQLSessionState {
 		current := s.state.CNState.Stores[hb.UUID]
@@ -1372,17 +1380,10 @@ func cnSQLSessionState(previous pb.CNStoreInfo, registered bool, hb pb.CNStoreHe
 	if hb.UUID == "" || !hb.ViewMetadataAdmissionSupported || generation == 0 {
 		return pb.CNSQLSessionUnresolved
 	}
-	if !registered {
+	if !registered || generation != previous.ViewMetadataAdmissionGeneration {
 		return pb.CNSQLSessionTracked
 	}
-	if previous.ViewMetadataAdmissionGeneration == 0 ||
-		(previous.SQLSessionState != pb.CNSQLSessionTracked && previous.SQLSessionState != pb.CNSQLSessionDrained) {
-		return pb.CNSQLSessionUnresolved
-	}
-	if generation != previous.ViewMetadataAdmissionGeneration {
-		if previous.SQLSessionState == pb.CNSQLSessionDrained {
-			return pb.CNSQLSessionTracked
-		}
+	if previous.SQLSessionState != pb.CNSQLSessionTracked && previous.SQLSessionState != pb.CNSQLSessionDrained {
 		return pb.CNSQLSessionUnresolved
 	}
 	if hb.SQLSessionsDrained {
@@ -1778,7 +1779,7 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 	delete(s.state.ViewMetadataAdmissionCNTargetTicks, uuid)
 	if store, ok := s.state.CNState.Stores[uuid]; ok {
 		delete(s.state.CNState.Stores, uuid)
-		s.recordCNDeletionSessions(uuid, store)
+		s.recordDepartedCNSessions(uuid, store)
 		var addr string
 		addrItems := strings.Split(store.SQLAddress, ":")
 		if len(addrItems) > 1 {
@@ -1799,10 +1800,10 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.R
 	return sm.Result{}
 }
 
-// Bound the replicated safety state even when deleted CNs never return.
+// Bound the replicated safety state even when departed CN generations never return.
 const maxCNDeletionSessionOwners = 1024
 
-func (s *stateMachine) recordCNDeletionSessions(uuid string, store pb.CNStoreInfo) {
+func (s *stateMachine) recordDepartedCNSessions(uuid string, store pb.CNStoreInfo) {
 	if s.state.CNDeletionSessionsUnknown {
 		return
 	}
@@ -1832,6 +1833,18 @@ func (s *stateMachine) recordCNDeletionSessions(uuid string, store pb.CNStoreInf
 	s.state.CNDeletionSessionOwners = append(owners, pb.CNDeletionSessionOwner{
 		UUID: uuid, Generation: generation,
 	})
+}
+
+func (s *stateMachine) reconcileReplacedCNDrain(uuid string, generation uint64) {
+	// A replacement has no deletion event to carry the confirmed drain.
+	// Reconcile earlier tracked deletions of this same generation in place.
+	for _, deleted := range s.state.DeletedStores {
+		evidence := deleted.CNDeletionSessionEvidence
+		if deleted.StoreType == "CN" && deleted.UUID == uuid && evidence != nil &&
+			evidence.Generation == generation && evidence.State == pb.CNSQLSessionTracked {
+			evidence.State = pb.CNSQLSessionDrained
+		}
+	}
 }
 
 func (s *stateMachine) markCNDeletionSessionsUnknown() {

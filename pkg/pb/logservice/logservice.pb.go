@@ -5590,7 +5590,7 @@ type ClusterDetails struct {
 	ProxyStores           []ProxyStore           `protobuf:"bytes,4,rep,name=ProxyStores,proto3" json:"ProxyStores"`
 	DeletedStores         []DeletedStore         `protobuf:"bytes,5,rep,name=DeletedStores,proto3" json:"DeletedStores"`
 	ViewMetadataAdmission *ViewMetadataAdmission `protobuf:"bytes,6,opt,name=ViewMetadataAdmission,proto3" json:"ViewMetadataAdmission,omitempty"`
-	// A deleted generation is neither inventoried by a current CN nor known to have drained.
+	// A deleted or replaced generation is neither inventoried by a current CN nor known to have drained.
 	CNDeletionSessionsUnresolved bool     `protobuf:"varint,7,opt,name=CNDeletionSessionsUnresolved,proto3" json:"CNDeletionSessionsUnresolved,omitempty"`
 	XXX_NoUnkeyedLiteral         struct{} `json:"-"`
 	XXX_unrecognized             []byte   `json:"-"`
@@ -6304,7 +6304,7 @@ func (m *CheckerState) GetLogStoreTimeoutPolicyTicks() uint64 {
 }
 
 type CNDeletionSessionEvidence struct {
-	// The state applies to this generation in the slot at deletion time.
+	// Session state at deletion, reconciled if the same generation subsequently drains before replacement.
 	Generation           uint64            `protobuf:"varint,1,opt,name=Generation,proto3" json:"Generation,omitempty"`
 	State                CNSQLSessionState `protobuf:"varint,2,opt,name=State,proto3,enum=logservice.CNSQLSessionState" json:"State,omitempty"`
 	XXX_NoUnkeyedLiteral struct{}          `json:"-"`
@@ -6593,7 +6593,7 @@ type HAKeeperRSMState struct {
 	// A nonzero term identifies the committed LogStore expiry policy.
 	LogStoreTimeoutPolicyTerm  uint64 `protobuf:"varint,47,opt,name=LogStoreTimeoutPolicyTerm,proto3" json:"LogStoreTimeoutPolicyTerm,omitempty"`
 	LogStoreTimeoutPolicyTicks uint64 `protobuf:"varint,48,opt,name=LogStoreTimeoutPolicyTicks,proto3" json:"LogStoreTimeoutPolicyTicks,omitempty"`
-	// Outstanding deletions are independent of the seven-day display history.
+	// Outstanding deleted or replaced generations are independent of the seven-day display history.
 	CNDeletionSessionOwners []CNDeletionSessionOwner `protobuf:"bytes,49,rep,name=CNDeletionSessionOwners,proto3" json:"CNDeletionSessionOwners"`
 	// Ownership cannot be reconstructed after losing an unidentifiable or excess generation.
 	CNDeletionSessionsUnknown bool     `protobuf:"varint,50,opt,name=CNDeletionSessionsUnknown,proto3" json:"CNDeletionSessionsUnknown,omitempty"`
