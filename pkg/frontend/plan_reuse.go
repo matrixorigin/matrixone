@@ -56,6 +56,10 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 // logical metadata walks, and ordinary generation updates do not repeat the
 // COM_QUERY admission checks. A fresh scalar value is not a fresh access choice.
 func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuseDecision {
+	return planReuseWithViewMode(schemaChanged, p, layer, ViewMetadataModeCompat)
+}
+
+func planReuseWithViewMode(schemaChanged bool, p *plan.Plan, layer planReuseLayer, viewMode ViewMetadataMode) planReuseDecision {
 	allow := planReuseDecision{valid: true, reusable: true}
 	deny := planReuseDecision{valid: true}
 	switch layer {
@@ -104,14 +108,28 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 		if plan2.PreparedPlanHasPercentileParams(p) || plan2.PreparedPlanHasEwmParams(p) {
 			return deny
 		}
+		if plan2.PreparedPlanDependsOnSubscriptionMetadata(p) {
+			return deny
+		}
 		query := p.GetQuery()
 		if query == nil {
 			return allow
 		}
+		if viewMode == ViewMetadataModeDerived && len(query.GetViewReferences()) > 0 {
+			return deny
+		}
 		for _, node := range query.GetNodes() {
+			if node == nil {
+				continue
+			}
+			if viewMode == ViewMetadataModeDerived {
+				if tf := node.GetTableDef().GetTblFunc(); tf != nil && isLogicalViewMetadataTableFunc(tf.GetName()) {
+					return deny
+				}
+			}
 			// The external snapshot is fixed during compilation and is not
 			// covered by the MatrixOne schema-change timestamp.
-			if node != nil && node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
+			if node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
 				return deny
 			}
 		}

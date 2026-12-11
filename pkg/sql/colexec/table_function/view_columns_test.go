@@ -273,3 +273,61 @@ func TestSkippableViewDescriptionError(t *testing.T) {
 		require.False(t, plan.IsInvalidViewDefinitionError(err), err)
 	}
 }
+
+type stubInvisibleViewSchemaProvider struct {
+	authErr error
+	proc    *process.Process
+}
+
+func (p *stubInvisibleViewSchemaProvider) OpenViewSchemaBinding(ctx context.Context) (*plan.ViewSchemaBinding, error) {
+	gen, err := p.proc.GetExecutionResourceBudget()
+	if err != nil {
+		return nil, err
+	}
+	return &plan.ViewSchemaBinding{
+		Compiler:   plan.NewEmptyCompilerContext(p.proc),
+		Generation: gen,
+		Check:      func() error { return nil },
+		Authorize: func(context.Context, string, string, *plan.Snapshot) error {
+			return p.authErr
+		},
+		Close: func() {},
+	}, nil
+}
+
+func TestViewColumnsStartDerivedInvisibleAndError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		authErr error
+		wantErr error
+	}{
+		{name: "invisible skipped", authErr: plan.ErrViewSchemaInvisible, wantErr: nil},
+		{name: "fatal auth error propagated", authErr: moerr.NewInternalErrorNoCtx("catalog auth rpc failed"), wantErr: moerr.NewInternalErrorNoCtx("catalog auth rpc failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, tf, proc := viewColumnsOutputFixture(t, nil)
+			dbVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("app"), 1, proc.Mp())
+			require.NoError(t, err)
+			defer dbVec.Free(proc.Mp())
+			nameVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("v_hidden"), 1, proc.Mp())
+			require.NoError(t, err)
+			defer nameVec.Free(proc.Mp())
+			idVec, err := vector.NewConstFixed(types.T_uint64.ToType(), uint64(42), 1, proc.Mp())
+			require.NoError(t, err)
+			defer idVec.Free(proc.Mp())
+			tf.ctr.argVecs = []*vector.Vector{dbVec, nameVec, idVec}
+
+			req := plan.NewViewMetadataRequest(proc.Ctx, &stubInvisibleViewSchemaProvider{authErr: tc.authErr, proc: proc})
+			defer req.Close()
+			proc.Ctx = req.Context()
+
+			err = s.start(tf, proc, 0, nil)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				require.Empty(t, s.columns)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr.Error())
+			}
+		})
+	}
+}

@@ -37,10 +37,11 @@ const (
 )
 
 var (
-	ErrViewSchemaChanged error = moerr.NewInvalidStateNoCtx("view schema visibility changed; retry the statement")
-	ErrViewSchemaClosed  error = moerr.NewInvalidStateNoCtx("view schema request is closed")
-	ErrViewSchemaBusy    error = moerr.NewInvalidStateNoCtx("view schema request already has an active binder")
-	ErrViewSchemaLimit   error = moerr.NewResourceExhaustedf(context.Background(), "view schema request resource limit exceeded")
+	ErrViewSchemaChanged   error = moerr.NewInvalidStateNoCtx("view schema visibility changed; retry the statement")
+	ErrViewSchemaClosed    error = moerr.NewInvalidStateNoCtx("view schema request is closed")
+	ErrViewSchemaBusy      error = moerr.NewInvalidStateNoCtx("view schema request already has an active binder")
+	ErrViewSchemaLimit     error = moerr.NewResourceExhaustedf(context.Background(), "view schema request resource limit exceeded")
+	ErrViewSchemaInvisible error = moerr.NewInvalidStateNoCtx("view schema candidate is invisible")
 )
 
 // ViewSchemaBinding belongs to one statement. Check must reject a change of
@@ -58,6 +59,27 @@ type ViewSchemaBinding struct {
 
 type ViewSchemaProvider interface {
 	OpenViewSchemaBinding(context.Context) (*ViewSchemaBinding, error)
+}
+
+type viewSchemaCandidateIDKey struct{}
+
+// WithViewSchemaCandidateID binds the candidate relation ID being described so
+// admission compares authorization against the exact candidate identity rather
+// than an ambient name lookup.
+func WithViewSchemaCandidateID(ctx context.Context, id uint64) context.Context {
+	if ctx == nil || id == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, viewSchemaCandidateIDKey{}, id)
+}
+
+// ViewSchemaCandidateID returns the candidate relation ID bound on ctx, if any.
+func ViewSchemaCandidateID(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	id, _ := ctx.Value(viewSchemaCandidateIDKey{}).(uint64)
+	return id
 }
 
 // ViewSchemaRequest is an opt-in, read-only derivation boundary. Existing SQL
@@ -79,6 +101,7 @@ type ViewSchemaRequest struct {
 	memoBytes    int
 	work, roots  int
 	binds, hits  uint64
+	candidateID  uint64
 	memoDisabled bool
 }
 
@@ -115,7 +138,11 @@ func (r *ViewSchemaRequest) Describe(database, name string, snapshot *Snapshot) 
 	return result, unwrapViewSchemaDefinitionError(err)
 }
 
-func (r *ViewSchemaRequest) describe(database, name string, snapshot *Snapshot) (result *ViewSchemaResult, err error) {
+func (r *ViewSchemaRequest) describe(database, name string, snapshot *Snapshot) (*ViewSchemaResult, error) {
+	return r.describeCandidate(database, name, 0, snapshot)
+}
+
+func (r *ViewSchemaRequest) describeCandidate(database, name string, candidateID uint64, snapshot *Snapshot) (result *ViewSchemaResult, err error) {
 	select {
 	case <-r.ctx.Done():
 		return nil, context.Cause(r.ctx)
@@ -124,7 +151,10 @@ func (r *ViewSchemaRequest) describe(database, name string, snapshot *Snapshot) 
 		return nil, ErrViewSchemaBusy
 	}
 	completed := false
+	prevCandidateID := r.candidateID
+	r.candidateID = candidateID
 	defer func() {
+		r.candidateID = prevCandidateID
 		if !completed {
 			r.clearMemo()
 		}
@@ -147,7 +177,7 @@ func (r *ViewSchemaRequest) describe(database, name string, snapshot *Snapshot) 
 		return nil, ErrViewSchemaLimit
 	}
 	snapshot = DeepCopySnapshot(snapshot)
-	if err = r.binding.Authorize(r.workCtx, database, name, snapshot); err != nil {
+	if err = r.binding.Authorize(WithViewSchemaCandidateID(r.workCtx, candidateID), database, name, snapshot); err != nil {
 		return nil, r.cause(err)
 	}
 	if err = r.check(); err != nil {

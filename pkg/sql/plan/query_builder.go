@@ -14706,6 +14706,19 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					ctx, tableDef, snapshot, obj, schema, table,
 				)
 			} else {
+				if !(strings.EqualFold(schema, INFORMATION_SCHEMA) && strings.EqualFold(table, "columns")) {
+					if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state == nil || !state.planning {
+						if probe := viewSchemaModeProbe(builder.GetContext()); probe != nil {
+							derived, probeErr := probe(builder.GetContext())
+							if probeErr != nil {
+								return 0, "", probeErr
+							}
+							if derived {
+								return 0, "", ErrViewSchemaSwitchToDerived
+							}
+						}
+					}
+				}
 				nodeID, err = builder.bindView(
 					ctx, tableDef, snapshot, obj, schema, table, nil,
 				)

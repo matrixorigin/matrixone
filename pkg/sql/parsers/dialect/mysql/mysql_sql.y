@@ -5021,6 +5021,18 @@ alter_account_stmt:
             comment,
         )
     }
+|   ALTER ACCOUNT exists_opt account_name_or_param SET ID '=' STRING
+    {
+        if $3 {
+            yylex.Error("IF EXISTS is not supported for ALTER ACCOUNT ... SET VIEW_METADATA")
+            return 1
+        }
+        if !strings.EqualFold($6, "VIEW_METADATA") {
+            yylex.Error("syntax error at or near \"" + $6 + "\"")
+            return 1
+        }
+        $$ = tree.NewAlterAccountViewMetadata($4, $8)
+    }
 
 alter_database_defaults_stmt:
     ALTER database_or_schema db_name database_default_options

@@ -187,6 +187,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -247,6 +248,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -289,6 +291,7 @@ func Test_createPubByPitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -431,6 +434,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -466,6 +470,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -509,6 +514,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -546,6 +552,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -591,6 +598,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -628,6 +636,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -674,6 +683,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -711,6 +721,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -756,6 +767,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -790,11 +802,13 @@ func Test_doRestorePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -853,6 +867,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -888,11 +903,13 @@ func Test_doRestorePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -951,6 +968,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -985,11 +1003,13 @@ func Test_doRestorePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1048,6 +1068,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1083,11 +1104,13 @@ func Test_doRestorePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1146,6 +1169,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1184,6 +1208,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1227,6 +1252,7 @@ func Test_doRestorePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1265,6 +1291,7 @@ func Test_doRestorePitr(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1312,6 +1339,7 @@ func Test_doRestorePitrValid(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1349,6 +1377,7 @@ func Test_doRestorePitrValid(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1393,6 +1422,7 @@ func Test_doRestorePitrValid(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1430,6 +1460,7 @@ func Test_doRestorePitrValid(t *testing.T) {
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1566,6 +1597,7 @@ func Test_doRestorePitr_Account(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1599,11 +1631,13 @@ func Test_doRestorePitr_Account(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1692,6 +1726,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1725,11 +1760,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1811,6 +1848,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1844,11 +1882,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -1932,6 +1972,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1965,11 +2006,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2051,6 +2094,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2085,11 +2129,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2173,6 +2219,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2207,11 +2254,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2293,6 +2342,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2327,11 +2377,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2419,6 +2471,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2453,11 +2506,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2541,6 +2596,7 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2575,11 +2631,13 @@ func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testi
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2692,6 +2750,7 @@ func Test_doCreatePitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2724,11 +2783,13 @@ func Test_doCreatePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2832,6 +2893,7 @@ func Test_RestorePitrBadTimeStamp(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2862,6 +2924,7 @@ func Test_RestorePitrBadTimeStamp(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		_, err := doRestorePitr(ctx, ses, stmt)
 		assert.Error(t, err)
@@ -2878,6 +2941,7 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2901,11 +2965,13 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		stmt := &tree.RestorePitr{
 			Level:     tree.RESTORELEVELACCOUNT,
@@ -2926,6 +2992,7 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2949,11 +3016,13 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		stmt := &tree.RestorePitr{
 			Level:     tree.RESTORELEVELACCOUNT,
@@ -2974,6 +3043,7 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -2997,11 +3067,13 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		stmt := &tree.RestorePitr{
 			Level:     tree.RESTORELEVELACCOUNT,
@@ -3022,6 +3094,7 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3045,11 +3118,13 @@ func Test_RestorePitrFaultTolerance(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		stmt := &tree.RestorePitr{
 			Level:     tree.RESTORELEVELACCOUNT,
@@ -3115,6 +3190,7 @@ func Test_restoreViews(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3138,11 +3214,13 @@ func Test_restoreViews(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		var (
 			err         error
@@ -3190,6 +3268,7 @@ func Test_restoreViews(t *testing.T) {
 			"use `quote``db`",
 			"drop view if exists `quote view`",
 			"create view `quote``db`.`quote view` as select 1",
+			"select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update",
 		}, bh.executedSQLs)
 
 		viewMap = map[string]*tableInfo{
@@ -3220,6 +3299,7 @@ func Test_restoreViewsSkipMissingDependency(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3243,6 +3323,7 @@ func Test_restoreViewsSkipMissingDependency(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		missingSQL := "create view skip_v as select * from missing_t"
 		okSQL := "create view ok_v as select 1"
@@ -3349,6 +3430,7 @@ func Test_restoreViewsWithPitr(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3372,12 +3454,14 @@ func Test_restoreViewsWithPitr(t *testing.T) {
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 		ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		viewMap := map[string]*tableInfo{}
 		err := restoreViewsWithPitr(ctx, ses, bh, "sp01", 0, viewMap, "sys", 0)
@@ -3417,6 +3501,7 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3450,11 +3535,13 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -3506,6 +3593,7 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3539,11 +3627,13 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -3595,6 +3685,7 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3629,11 +3720,13 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -3685,6 +3778,7 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -3719,11 +3813,13 @@ func Test_RestoreOtherAccount(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		//no result set
 		bh.sql2result["begin;"] = nil
 		bh.sql2result["commit;"] = nil
 		bh.sql2result["rollback;"] = nil
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -4209,6 +4305,7 @@ func Test_restoreViewsSkipsUnservableView(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -4231,6 +4328,7 @@ func Test_restoreViewsSkipsUnservableView(t *testing.T) {
 		}
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
+		bh.sql2result["select view_metadata_version from mo_catalog.mo_account where account_id = 0 for update"] = newSingleInt64ResultSet(0, true)
 
 		badSQL := "create view ft_v as select id from docs where match(body) against('x')"
 		okSQL := "create view ok_v as select 1"

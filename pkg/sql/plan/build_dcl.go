@@ -77,14 +77,8 @@ func CheckPrepareStatement(ctx context.Context, stmt tree.Statement) error {
 
 func getPreparePlan(ctx CompilerContext, stmt tree.Statement, planningInput *PlanningInput) (*Plan, *Query, error) {
 	if state, _ := ctx.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil && state.planning {
-		switch source := stmt.(type) {
-		case *tree.Select, *tree.ParenSelect:
-		case *tree.CreateTable:
-			if !source.IsAsSelect || source.AsSource == nil {
-				return nil, nil, moerr.NewNotSupported(ctx.GetContext(), "view schema planning requires SELECT or CTAS")
-			}
-		default:
-			return nil, nil, moerr.NewNotSupported(ctx.GetContext(), "view schema planning requires SELECT or CTAS")
+		if err := validateViewSchemaStatementSupported(ctx.GetContext(), stmt); err != nil {
+			return nil, nil, err
 		}
 	}
 	if err := CheckPrepareStatement(ctx.GetContext(), stmt); err != nil {

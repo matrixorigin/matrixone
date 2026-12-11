@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -183,15 +184,17 @@ func buildPreparedBoundQuery(ctx context.Context, ses FeSession, compiler plan2.
 	}
 	sink, _ := ses.(plan2.JSONMergeWarningSink)
 	planning = plan2.AttachJSONMergeWarningContext(planning, sink, plan2.JSONMergeWarningInternalReprepare)
+	if probe := viewSchemaModeProbeForSession(planning, ses); probe != nil {
+		planning = plan2.WithViewSchemaModeProbe(planning, probe)
+	}
 	compiler.SetContext(planning)
 	defer compiler.SetContext(previous)
 	var bound *plan2.PreparedExecutionPlan
 	_, err := buildPlanWithStats(planning, ses, compiler, func() (*plan2.Plan, error) {
 		var buildErr error
-		var selected bool
-		bound, selected, buildErr = buildViewSchemaValidationPreparedPlan(planning, ses, compiler, stmt, bindings, values)
-		if !selected {
-			bound, buildErr = plan2.BuildPreparedExecutionPlan(compiler, stmt, bindings, values)
+		bound, buildErr = plan2.BuildPreparedExecutionPlan(compiler, stmt, bindings, values)
+		if errors.Is(buildErr, plan2.ErrViewSchemaSwitchToDerived) {
+			bound, buildErr = buildDerivedViewSchemaPreparedPlan(planning, ses, compiler, stmt, bindings, values)
 		}
 		if buildErr != nil {
 			return nil, buildErr

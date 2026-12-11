@@ -44,25 +44,31 @@ func (c authorizationTransitionContext) Err() error                  { return c.
 // An epoch owns authorization for one semantic statement, including its helper
 // reads. It is independent of the user's (possibly older) data transaction.
 type authorizationEpoch struct {
-	owner     *Session
-	exec      *ExecCtx
-	identity  rewriteRuleIdentity
-	ctx       context.Context
-	parent    context.Context
-	cancel    context.CancelFunc
-	prepared  rewritePolicyRequest
-	mu        sync.Mutex
-	entered   bool
-	ended     bool
-	started   bool
-	acquiring bool
-	pending   chan struct{}
-	engine    *disttae.Engine
-	admitted  *txnclient.SnapshotAdmission
-	err       error
-	version   disttae.PrivilegeCacheVersion
-	minimum   timestamp.Timestamp
-	proofErr  error
+	owner             *Session
+	exec              *ExecCtx
+	identity          rewriteRuleIdentity
+	ctx               context.Context
+	parent            context.Context
+	cancel            context.CancelFunc
+	prepared          rewritePolicyRequest
+	mu                sync.Mutex
+	entered           bool
+	ended             bool
+	started           bool
+	acquiring         bool
+	pending           chan struct{}
+	engine            *disttae.Engine
+	admitted          *txnclient.SnapshotAdmission
+	err               error
+	version           disttae.PrivilegeCacheVersion
+	minimum           timestamp.Timestamp
+	proofErr          error
+	viewModeSet       bool
+	viewModeAcquiring bool
+	viewModePending   chan struct{}
+	viewMode          ViewMetadataMode
+	viewModeErr       error
+	viewAdmissionByDB map[string]*viewDatabaseAdmissionEntry
 }
 
 func beginAuthorizationEpoch(ctx context.Context, ses *Session, exec *ExecCtx) (context.Context, *authorizationEpoch) {

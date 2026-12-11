@@ -15,9 +15,72 @@
 package plan
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+var (
+	ErrViewSchemaSwitchToDerived   error = moerr.NewInvalidStateNoCtx("switch to derived view schema planning")
+	ErrViewMetadataSwitchToDerived error = moerr.NewInvalidStateNoCtx("switch to derived view metadata planning")
+)
+
+type ViewSchemaModeProbe func(context.Context) (derived bool, err error)
+
+type viewSchemaModeProbeKey struct{}
+
+// WithViewSchemaModeProbe attaches a lazy tenant view-metadata mode probe used
+// only when planning actually encounters a View or logical column metadata source.
+func WithViewSchemaModeProbe(ctx context.Context, probe ViewSchemaModeProbe) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, viewSchemaModeProbeKey{}, probe)
+}
+
+func viewSchemaModeProbe(ctx context.Context) ViewSchemaModeProbe {
+	if ctx == nil {
+		return nil
+	}
+	probe, _ := ctx.Value(viewSchemaModeProbeKey{}).(ViewSchemaModeProbe)
+	return probe
+}
+
+// BuildPreparedExecutionPlan binds a parameterized prepared execution plan under
+// the S3 read-only View derivation boundary using an isolated process.
+func (r *ViewSchemaRequest) BuildPreparedExecutionPlan(
+	stmt tree.Statement, bindings []PreparedSourceBinding, values []any, parent *process.Process,
+) (*PreparedExecutionPlan, error) {
+	var bound *PreparedExecutionPlan
+	_, err := r.buildPlan(stmt, true, func(compiler CompilerContext) (*Plan, error) {
+		proc := compiler.GetProcess()
+		if proc == nil || parent == nil || proc == parent {
+			return nil, moerr.NewInternalError(r.ctx, "prepared View binding requires an isolated process")
+		}
+		params := parent.GetPrepareParams()
+		if params != nil {
+			n := params.Length()
+			isBin := make([]bool, n)
+			for i := range n {
+				isBin[i] = parent.GetPrepareParamIsBin(i)
+			}
+			proc.SetPrepareParamsWithIsBin(params, isBin)
+			defer proc.SetPrepareParams(nil)
+		}
+		var buildErr error
+		bound, buildErr = BuildPreparedExecutionPlan(compiler, stmt, bindings, values)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		return bound.Plan, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return bound, nil
+}
 
 // BuildPlan is the opt-in SELECT/CTAS/PREPARE consumer of the read-only View binding
 // contract. It binds a real executable subtree, never a description memo scan.
@@ -27,9 +90,37 @@ import (
 // Neither the plan nor its provenance retains this request or its compiler.
 // Existing SQL entry points do not select this mode automatically.
 func (r *ViewSchemaRequest) BuildPlan(stmt tree.Statement, isPrepare bool) (*Plan, error) {
+	return r.BuildPlanWithInput(stmt, isPrepare, nil)
+}
+
+// BuildPlanWithInput is like BuildPlan but forwards optimizer scheduling input
+// while keeping admission, authorization, dependency capture, and request
+// ownership identical across SELECT, DML, DDL, EXPLAIN, PREPARE, and CTAS.
+func (r *ViewSchemaRequest) BuildPlanWithInput(stmt tree.Statement, isPrepare bool, planningInput *PlanningInput) (*Plan, error) {
 	return r.buildPlan(stmt, isPrepare, func(compiler CompilerContext) (*Plan, error) {
-		return BuildPlan(compiler, stmt, isPrepare, nil)
+		return BuildPlan(compiler, stmt, isPrepare, planningInput)
 	})
+}
+
+func validateViewSchemaStatementSupported(ctx context.Context, stmt tree.Statement) error {
+	switch s := stmt.(type) {
+	case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement:
+	case *tree.Insert, *tree.MultiInsert, *tree.Replace, *tree.Update, *tree.Delete:
+	case *tree.CreateView, *tree.AlterView:
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+	case *tree.PrepareStmt:
+	case *tree.PrepareString:
+		if len(s.Sql) > viewSchemaInputLimit {
+			return ErrViewSchemaLimit
+		}
+	case *tree.CreateTable:
+		if !s.IsAsSelect || s.AsSource == nil {
+			return moerr.NewNotSupported(ctx, "view schema planning requires SELECT or CTAS")
+		}
+	default:
+		return moerr.NewNotSupported(ctx, "view schema planning requires SELECT or CTAS")
+	}
+	return nil
 }
 
 // buildPlan keeps admission, authorization, dependency capture and lifetime in
@@ -49,19 +140,8 @@ func (r *ViewSchemaRequest) buildPlan(stmt tree.Statement, isPrepare bool, build
 		}
 		r.gate <- struct{}{}
 	}()
-	switch s := stmt.(type) {
-	case *tree.Select, *tree.ParenSelect:
-	case *tree.PrepareStmt:
-	case *tree.PrepareString:
-		if len(s.Sql) > viewSchemaInputLimit {
-			return nil, ErrViewSchemaLimit
-		}
-	case *tree.CreateTable:
-		if !s.IsAsSelect || s.AsSource == nil {
-			return nil, moerr.NewNotSupported(r.ctx, "view schema planning requires SELECT or CTAS")
-		}
-	default:
-		return nil, moerr.NewNotSupported(r.ctx, "view schema planning requires SELECT or CTAS")
+	if err := validateViewSchemaStatementSupported(r.ctx, stmt); err != nil {
+		return nil, err
 	}
 	if err = r.open(); err != nil {
 		return nil, err

@@ -2419,6 +2419,37 @@ func (ses *Session) cachePlanWithSnapshotsAndStatsVersions(
 		sql, stmts, plans, planSnapshotTS, planStatsVersions, protocolVersion)
 }
 
+func (ses *Session) cachePlanWithSnapshotsStatsVersionsAndViewMode(
+	sql string,
+	stmts []tree.Statement,
+	plans []*plan.Plan,
+	planSnapshotTS []timestamp.Timestamp,
+	planStatsVersions []map[optimizerStatsTableKey]uint64,
+	viewMode ViewMetadataMode,
+	versions ...int64,
+) {
+	if len(sql) == 0 {
+		return
+	}
+	statsVersions, versionsConsistent := aggregatePlanStatsVersions(planStatsVersions)
+	if !versionsConsistent || !optimizerStatsVersionsCurrent(ses.GetService(), statsVersions) {
+		freeStmts(stmts)
+		return
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache == nil {
+		freeStmts(stmts)
+		return
+	}
+	protocolVersion := currentProtocolVersion(ses.proc)
+	if len(versions) > 0 {
+		protocolVersion = versions[0]
+	}
+	ses.planCache.cacheWithPlanSnapshotsStatsVersionsAndViewMode(
+		sql, stmts, plans, planSnapshotTS, planStatsVersions, viewMode, protocolVersion)
+}
+
 func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 	if len(sql) == 0 {
 		return nil

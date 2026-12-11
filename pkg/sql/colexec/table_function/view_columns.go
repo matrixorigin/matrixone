@@ -15,6 +15,7 @@
 package table_function
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -179,6 +180,28 @@ func (tableFunction *TableFunction) ApplyPreserveBatch() bool {
 }
 
 func (s *viewColumnsState) startDerived(tf *TableFunction, proc *process.Process, nthRow int) error {
+	if nthRow == 0 && len(tf.ctr.argVecs) >= 2 && tf.ctr.argVecs[0].Length() > 1 {
+		n := tf.ctr.argVecs[0].Length()
+		candidates := make([]plan.ViewMetadataCandidate, 0, n)
+		for i := 0; i < n; i++ {
+			if tf.ctr.argVecs[0].IsNull(uint64(i)) || tf.ctr.argVecs[1].IsNull(uint64(i)) {
+				continue
+			}
+			dbName := tf.ctr.argVecs[0].GetStringAt(i)
+			tblName := tf.ctr.argVecs[1].GetStringAt(i)
+			if dbName != "" && tblName != "" {
+				candidates = append(candidates, plan.ViewMetadataCandidate{
+					Database: dbName,
+					Name:     tblName,
+				})
+			}
+		}
+		if len(candidates) > 1 {
+			if err := plan.PrefetchViewMetadataAdmission(proc.Ctx, candidates); err != nil {
+				return err
+			}
+		}
+	}
 	for _, arg := range tf.ctr.argVecs {
 		if arg.IsNull(uint64(nthRow)) {
 			return nil
@@ -188,10 +211,13 @@ func (s *viewColumnsState) startDerived(tf *TableFunction, proc *process.Process
 	name := tf.ctr.argVecs[1].GetStringAt(nthRow)
 	ids := vector.GenerateFunctionFixedTypeParameter[uint64](tf.ctr.argVecs[2])
 	id, _ := ids.GetValue(uint64(nthRow))
-	result, invalid, err := plan.DescribeViewMetadataCandidate(proc.Ctx, database, name, tf.ScanSnapshot)
+	result, invalid, err := plan.DescribeViewMetadataCandidateWithID(proc.Ctx, database, name, id, tf.ScanSnapshot)
 	if err != nil {
 		if cause := proc.Ctx.Err(); cause != nil {
 			return cause
+		}
+		if errors.Is(err, plan.ErrViewSchemaInvisible) {
+			return nil
 		}
 		if !invalid {
 			return err

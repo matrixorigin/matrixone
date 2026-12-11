@@ -858,7 +858,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 		// Retry compilation can itself emit expression diagnostics.
 		warnings = newWarningAttempt(c.proc, promoteGroupConcatCut)
-		nextRunC, buildErr := c.buildRetryCompile(defChanged, false, nil)
+		nextRunC, buildErr := c.buildRetryCompile(defChanged || c.shouldForceLogicalRebuildOnRetry(), false, nil)
 		carriedPreRunWall = time.Since(attemptStart)
 		attemptPreRunWall = carriedPreRunWall
 		if buildErr != nil {
@@ -1173,6 +1173,10 @@ func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffs
 			}
 			planForRetry, e = c.buildFallbackPlanFunc(topContext)
 		} else {
+			if c.buildPlanFunc == nil {
+				e = moerr.NewInternalError(topContext, "compile retry requires a plan rebuild owner")
+				return nil, e
+			}
 			planForRetry, e = c.buildPlanFunc(topContext)
 		}
 		if e != nil {
@@ -1406,5 +1410,30 @@ func resetStatsInfoPreRun(stats *statistic.StatsInfo, isInExecutor bool) {
 		stats.ResetCompilePreRunOnceDuration()
 		stats.ResetCompilePreRunOnceWaitLock()
 		stats.ResetScopePrepareDuration()
+	}
+}
+
+func (c *Compile) shouldForceLogicalRebuildOnRetry() bool {
+	if c == nil || c.proc == nil || !plan2.HasViewMetadataRequest(c.proc.GetTopContext()) {
+		return false
+	}
+	if ddl := c.pn.GetDdl(); ddl != nil && ddl.GetDdlType() == plan.DataDefinition_SHOW_COLUMNS {
+		return true
+	}
+	return isShowColumnsRetryStmt(c.stmt)
+}
+
+func isShowColumnsRetryStmt(stmt tree.Statement) bool {
+	switch s := stmt.(type) {
+	case *tree.ShowColumns:
+		return true
+	case *tree.ExplainStmt:
+		return isShowColumnsRetryStmt(s.Statement)
+	case *tree.ExplainAnalyze:
+		return isShowColumnsRetryStmt(s.Statement)
+	case *tree.ExplainPhyPlan:
+		return isShowColumnsRetryStmt(s.Statement)
+	default:
+		return false
 	}
 }

@@ -45,6 +45,17 @@ func (builder *QueryBuilder) buildViewColumns(tbl *tree.TableFunction, ctx *Bind
 		}
 	}
 	derived := HasViewMetadataRequest(builder.GetContext())
+	if !derived {
+		if probe := viewSchemaModeProbe(builder.GetContext()); probe != nil {
+			isDerived, probeErr := probe(builder.GetContext())
+			if probeErr != nil {
+				return 0, probeErr
+			}
+			if isDerived {
+				return 0, ErrViewMetadataSwitchToDerived
+			}
+		}
+	}
 	if derived {
 		wantArgs = 3 // caller-visible database/name and snapshot-visible identity
 	}

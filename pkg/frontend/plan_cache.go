@@ -24,14 +24,16 @@ import (
 )
 
 type cachedPlan struct {
-	sql               string
-	stmts             []tree.Statement
-	plans             []*plan.Plan
-	planSnapshotTS    []timestamp.Timestamp
-	protocolVersion   int64
-	statsVersions     map[optimizerStatsTableKey]uint64
-	planStatsVersions []map[optimizerStatsTableKey]uint64
-	invalid           bool
+	sql                     string
+	stmts                   []tree.Statement
+	plans                   []*plan.Plan
+	planSnapshotTS          []timestamp.Timestamp
+	protocolVersion         int64
+	statsVersions           map[optimizerStatsTableKey]uint64
+	planStatsVersions       []map[optimizerStatsTableKey]uint64
+	viewMetadataMode        ViewMetadataMode
+	viewMetadataFeatureFree bool
+	invalid                 bool
 }
 
 // planCache uses LRU to cache plan for the same sql
@@ -73,6 +75,19 @@ func (pc *planCache) cacheWithPlanSnapshotsAndStatsVersions(
 	planStatsVersions []map[optimizerStatsTableKey]uint64,
 	versions ...int64,
 ) {
+	pc.cacheWithPlanSnapshotsStatsVersionsAndViewMode(
+		sql, stmts, plans, planSnapshotTS, planStatsVersions, ViewMetadataModeUnset, versions...)
+}
+
+func (pc *planCache) cacheWithPlanSnapshotsStatsVersionsAndViewMode(
+	sql string,
+	stmts []tree.Statement,
+	plans []*plan.Plan,
+	planSnapshotTS []timestamp.Timestamp,
+	planStatsVersions []map[optimizerStatsTableKey]uint64,
+	viewMode ViewMetadataMode,
+	versions ...int64,
+) {
 	protocolVersion := currentProtocolVersion(nil)
 	if len(versions) > 0 {
 		protocolVersion = versions[0]
@@ -99,28 +114,33 @@ func (pc *planCache) cacheWithPlanSnapshotsAndStatsVersions(
 			return
 		}
 	}
+	featureFree := plansViewMetadataFeatureFree(stmts, plans)
 	if element, ok := pc.cachePool[sql]; ok {
 		freeStmts(element.Value.(*cachedPlan).stmts)
 		element.Value = &cachedPlan{
-			sql:               sql,
-			stmts:             stmts,
-			plans:             plans,
-			planSnapshotTS:    planSnapshotTS,
-			protocolVersion:   protocolVersion,
-			statsVersions:     statsVersions,
-			planStatsVersions: clonePlanStatsVersions(planStatsVersions),
+			sql:                     sql,
+			stmts:                   stmts,
+			plans:                   plans,
+			planSnapshotTS:          planSnapshotTS,
+			protocolVersion:         protocolVersion,
+			statsVersions:           statsVersions,
+			planStatsVersions:       clonePlanStatsVersions(planStatsVersions),
+			viewMetadataMode:        viewMode,
+			viewMetadataFeatureFree: featureFree,
 		}
 		pc.lruList.MoveToFront(element)
 		return
 	}
 	element := pc.lruList.PushFront(&cachedPlan{
-		sql:               sql,
-		stmts:             stmts,
-		plans:             plans,
-		planSnapshotTS:    planSnapshotTS,
-		protocolVersion:   protocolVersion,
-		statsVersions:     statsVersions,
-		planStatsVersions: clonePlanStatsVersions(planStatsVersions),
+		sql:                     sql,
+		stmts:                   stmts,
+		plans:                   plans,
+		planSnapshotTS:          planSnapshotTS,
+		protocolVersion:         protocolVersion,
+		statsVersions:           statsVersions,
+		planStatsVersions:       clonePlanStatsVersions(planStatsVersions),
+		viewMetadataMode:        viewMode,
+		viewMetadataFeatureFree: featureFree,
 	})
 	pc.cachePool[sql] = element
 	if pc.lruList.Len() > pc.capacity {
@@ -271,11 +291,35 @@ func (pc *planCache) updatePlanGeneration(
 	if !versionsConsistent {
 		return false
 	}
+	updatedPlans := make([]*plan.Plan, len(cached.plans))
+	copy(updatedPlans, cached.plans)
+	updatedPlans[index] = newPlan
+	newFeatureFree := plansViewMetadataFeatureFree(cached.stmts, updatedPlans)
+	if !newFeatureFree && (cached.viewMetadataFeatureFree || !cached.viewMetadataMode.IsValid()) {
+		cached.invalid = true
+		return false
+	}
 	cached.plans[index] = newPlan
 	cached.planSnapshotTS[index] = planSnapshotTS
 	cached.statsVersions = aggregated
 	cached.planStatsVersions = updatedPlanStatsVersions
+	cached.viewMetadataFeatureFree = newFeatureFree
+	if newFeatureFree {
+		cached.viewMetadataMode = ViewMetadataModeUnset
+	}
 	pc.lruList.MoveToFront(element)
+	return true
+}
+
+func plansViewMetadataFeatureFree(stmts []tree.Statement, plans []*plan.Plan) bool {
+	if len(stmts) != len(plans) || len(plans) == 0 {
+		return false
+	}
+	for i := range plans {
+		if !isViewMetadataFeatureFree(stmts[i], plans[i]) {
+			return false
+		}
+	}
 	return true
 }
 

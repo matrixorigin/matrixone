@@ -304,6 +304,8 @@ type PrepareStmt struct {
 	// A direct tenant-admin read of a physical index was admitted while this
 	// plan was bound. A caller-owned procedure must rebind before using it.
 	directIndexReadAdmitted bool
+	viewMetadataMode        ViewMetadataMode
+	viewMetadataFeatureFree bool
 
 	// params is owned by the statement; paramsMP is the pool it was created
 	// with (the executing process's pool) and is freed with.

@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -23,6 +24,38 @@ import (
 )
 
 type viewMetadataRequestKey struct{}
+
+type ViewMetadataCandidate struct {
+	Database string
+	Name     string
+}
+
+type ViewMetadataPrefetcher func(context.Context, []ViewMetadataCandidate) error
+
+type viewMetadataPrefetcherKey struct{}
+
+// WithViewMetadataPrefetcher attaches a statement-scoped candidate prefetcher
+// so bulk INFORMATION_SCHEMA.COLUMNS scans batch authorization lookups across
+// the actual input batch independently of candidate order.
+func WithViewMetadataPrefetcher(ctx context.Context, fn ViewMetadataPrefetcher) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, viewMetadataPrefetcherKey{}, fn)
+}
+
+// PrefetchViewMetadataAdmission pre-warms authorization admission for a batch
+// of candidates using the statement-scoped prefetcher, if present.
+func PrefetchViewMetadataAdmission(ctx context.Context, candidates []ViewMetadataCandidate) error {
+	if ctx == nil || len(candidates) <= 1 {
+		return nil
+	}
+	fn, _ := ctx.Value(viewMetadataPrefetcherKey{}).(ViewMetadataPrefetcher)
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, candidates)
+}
 
 // ViewMetadataRequest is the opt-in owner shared by a statement's SHOW and
 // relational metadata consumers. The caller must keep it alive through operator
@@ -64,6 +97,30 @@ func viewMetadataRequest(ctx context.Context) *ViewMetadataRequest {
 
 func HasViewMetadataRequest(ctx context.Context) bool { return viewMetadataRequest(ctx) != nil }
 
+// ResetForRetry clears memoized bindings from a prior compilation attempt while
+// preserving the same statement deadline, cumulative work counter, and M/A
+// isolation domain across compile retries.
+func (r *ViewMetadataRequest) ResetForRetry() {
+	if r == nil || r.schema == nil {
+		return
+	}
+	select {
+	case <-r.ctx.Done():
+		return
+	case <-r.gate:
+	}
+	defer func() { r.gate <- struct{}{} }()
+	r.schema.clearMemo()
+}
+
+// ResetViewMetadataRequestForRetry resets the active ViewMetadataRequest memo
+// on ctx if present.
+func ResetViewMetadataRequestForRetry(ctx context.Context) {
+	if r := viewMetadataRequest(ctx); r != nil {
+		r.ResetForRetry()
+	}
+}
+
 // DescribeViewMetadata returns a complete result, never a stale fallback. The
 // consumer owns Release, including on formatting errors and early termination.
 func DescribeViewMetadata(ctx context.Context, database, name string, snapshot *Snapshot) (*ViewSchemaResult, error) {
@@ -75,6 +132,13 @@ func DescribeViewMetadata(ctx context.Context, database, name string, snapshot *
 // errors that a bulk scan may skip. Authorization, root lookup and provider
 // failures remain fatal, even if they use a missing-object error code.
 func DescribeViewMetadataCandidate(ctx context.Context, database, name string, snapshot *Snapshot) (*ViewSchemaResult, bool, error) {
+	return DescribeViewMetadataCandidateWithID(ctx, database, name, 0, snapshot)
+}
+
+// DescribeViewMetadataCandidateWithID describes a View candidate whose scanned
+// relation ID is already known, ensuring authorization compares against that
+// exact candidate identity.
+func DescribeViewMetadataCandidateWithID(ctx context.Context, database, name string, candidateID uint64, snapshot *Snapshot) (*ViewSchemaResult, bool, error) {
 	r := viewMetadataRequest(ctx)
 	if r == nil {
 		return nil, false, moerr.NewNotSupported(ctx, "derived View metadata requires its statement request")
@@ -104,10 +168,13 @@ func DescribeViewMetadataCandidate(ctx context.Context, database, name string, s
 	// must not cancel its sibling's later binding when its process is freed.
 	stop := context.AfterFunc(ctx, func() { r.cancel(context.Cause(ctx)) })
 	defer stop()
-	result, err := r.schema.describe(database, name, snapshot)
+	result, err := r.schema.describeCandidate(database, name, candidateID, snapshot)
 	if cause := context.Cause(ctx); cause != nil {
 		result.Release()
 		return nil, false, cause
+	}
+	if errors.Is(err, ErrViewSchemaInvisible) {
+		return nil, false, ErrViewSchemaInvisible
 	}
 	_, definitionFailure := err.(*viewSchemaDefinitionError)
 	err = unwrapViewSchemaDefinitionError(err)

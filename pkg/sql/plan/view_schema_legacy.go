@@ -19,6 +19,9 @@ import (
 	"reflect"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
@@ -51,14 +54,18 @@ func requireViewSchemaCreationContext(ctx context.Context, definition string) er
 // mapping after the source schema changes. This gate is exclusive to the
 // opt-in View schema request; ordinary SQL keeps its existing behavior.
 func rejectViewSchemaUnstableStar(request *ViewSchemaRequest, statement *tree.Select) error {
+	return rejectViewSchemaUnstableStarWithCheck(request.workCtx, request.check, statement)
+}
+
+func rejectViewSchemaUnstableStarWithCheck(ctx context.Context, check func() error, statement *tree.Select) error {
 	if statement == nil {
 		return nil
 	}
 	pending := []reflect.Value{reflect.ValueOf(statement)}
 	visited := make(map[treeClonePointer]struct{})
 	for visits := 0; len(pending) > 0; visits++ {
-		if visits%256 == 0 {
-			if err := request.check(); err != nil {
+		if visits%256 == 0 && check != nil {
+			if err := check(); err != nil {
 				return err
 			}
 		}
@@ -93,7 +100,7 @@ func rejectViewSchemaUnstableStar(request *ViewSchemaRequest, statement *tree.Se
 				}
 			}
 			if clause, ok := value.Interface().(*tree.SelectClause); ok && selectClauseOutputHasStar(clause) {
-				return moerr.NewNotSupported(request.workCtx, "LEGACY_STAR_UNAVAILABLE: persisted View projection has an unfrozen star")
+				return moerr.NewNotSupported(ctx, "LEGACY_STAR_UNAVAILABLE: persisted View projection has an unfrozen star")
 			}
 			value = value.Elem()
 		}
@@ -110,5 +117,54 @@ func rejectViewSchemaUnstableStar(request *ViewSchemaRequest, statement *tree.Se
 			}
 		}
 	}
-	return request.check()
+	if check != nil {
+		return check()
+	}
+	return nil
+}
+
+// ValidateViewDefinitionForDerivedMode performs bounded, read-only eligibility
+// checks on a persisted View definition without executing the view or requiring
+// its referenced base tables to currently exist.
+func ValidateViewDefinitionForDerivedMode(ctx context.Context, database, name, definition string) error {
+	if len(definition) > viewSchemaInputLimit {
+		return ErrViewSchemaLimit
+	}
+	if err := requireViewSchemaCreationContext(ctx, definition); err != nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s requires ALTER VIEW repair before derived metadata activation: %v", database, name, err)
+	}
+	var viewData ViewData
+	if err := json.Unmarshal([]byte(definition), &viewData); err != nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s has unreadable metadata and requires ALTER VIEW repair", database, name)
+	}
+	if viewData.LowerCaseTableNames == nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s lacks creation context and requires ALTER VIEW repair", database, name)
+	}
+	parserSQLMode := legacyViewParserSQLMode
+	if viewData.SQLMode != nil {
+		parserSQLMode = *viewData.SQLMode
+	}
+	parseCtx := mysql.WithParseLimits(ctx, mysql.ParseLimits{Input: viewSchemaInputLimit, Tokens: 32768, Work: 64 << 20})
+	stmts, err := parsers.ParseWithSQLMode(parseCtx, dialect.MYSQL, viewData.Stmt, *viewData.LowerCaseTableNames, parserSQLMode)
+	if err != nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s failed definition parse and requires ALTER VIEW repair", database, name)
+	}
+	defer func() {
+		for _, s := range stmts {
+			if s != nil {
+				s.Free()
+			}
+		}
+	}()
+	if len(stmts) != 1 {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s has invalid definition count and requires ALTER VIEW repair", database, name)
+	}
+	createView, ok := stmts[0].(*tree.CreateView)
+	if !ok || createView.AsSource == nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s is not a valid CREATE VIEW definition and requires ALTER VIEW repair", database, name)
+	}
+	if err := rejectViewSchemaUnstableStarWithCheck(ctx, ctx.Err, createView.AsSource); err != nil {
+		return moerr.NewNotSupportedf(ctx, "view %s.%s requires ALTER VIEW repair before derived metadata activation: %v", database, name, err)
+	}
+	return nil
 }
