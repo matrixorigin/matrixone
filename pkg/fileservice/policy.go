@@ -14,7 +14,10 @@
 
 package fileservice
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+)
 
 type Policy uint64
 
@@ -63,6 +66,26 @@ func (c Policy) CacheFullFile() bool {
 }
 
 type contextKeyPolicy struct{}
+
+type freshObjectWriteKey struct{}
+
+type freshObjectWrite struct {
+	file string
+	used atomic.Bool
+}
+
+// WithFreshObjectWrite lets the first Aliyun Write confirm a lost reply or
+// return a task error on EOF. The owner must allocate this name exclusively,
+// publish references only after a successful Write, and abandon the name on
+// failure, even across task retries and restarts.
+func WithFreshObjectWrite(ctx context.Context, file string) context.Context {
+	return context.WithValue(ctx, freshObjectWriteKey{}, &freshObjectWrite{file: file})
+}
+
+func claimFreshObjectWrite(ctx context.Context, file string) bool {
+	w, _ := ctx.Value(freshObjectWriteKey{}).(*freshObjectWrite)
+	return w != nil && w.file == file && w.used.CompareAndSwap(false, true)
+}
 
 // WithFileServicePolicy attaches a read/write cache policy to ctx.
 // Callers deeper in the stack (e.g. LoadPersistedColumnData) will pick it

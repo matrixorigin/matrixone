@@ -34,6 +34,30 @@ func NewOrder(typ types.Type, desc, nullsLast bool) Compare {
 	return newCompareFor(typ, desc, nullsLast, true)
 }
 
+// NewOrderWithCollation applies a plan's internal order override to a copy of
+// the comparison type. The vectors keep their original types and ownership.
+func NewOrderWithCollation(typ types.Type, desc, nullsLast bool, collation string) Compare {
+	if collation == types.OrderCollationBinary {
+		typ.Charset = types.CharsetBinary
+	}
+	if collation == types.OrderCollationPhysicalFloat {
+		switch typ.Oid {
+		case types.T_float32:
+			return newCompare(physicalOrder(types.Float32PhysicalCompare, desc), genericCopy[float32], nullsLast)
+		case types.T_float64:
+			return newCompare(physicalOrder(types.Float64PhysicalCompare, desc), genericCopy[float64], nullsLast)
+		}
+	}
+	return NewOrder(typ, desc, nullsLast)
+}
+
+func physicalOrder[T any](cmp func(T, T) int, desc bool) func(T, T) int {
+	if desc {
+		return func(x, y T) int { return cmp(y, x) }
+	}
+	return cmp
+}
+
 func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 	switch typ.Oid {
 	case types.T_bool:
@@ -253,6 +277,11 @@ func (c *compare[T]) Vector() *vector.Vector {
 
 func (c *compare[T]) Set(idx int, vec *vector.Vector) {
 	c.vs[idx] = vec
+	if vec == nil {
+		c.ns[idx], c.xs[idx], c.gs[idx] = nil, nil, nil
+		c.isConstNull[idx] = false
+		return
+	}
 	c.ns[idx] = vec.GetNulls()
 	c.xs[idx] = vector.ExpandFixedCol[T](vec)
 	c.isConstNull[idx] = vec.IsConstNull()

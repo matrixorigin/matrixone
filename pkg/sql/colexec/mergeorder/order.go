@@ -70,7 +70,7 @@ func (ctr *container) generateCompares(fs []*plan.OrderBySpec) {
 
 		exprTyp := fs[i].Expr.Typ
 		typ := vector.ProtoTypeToType(exprTyp)
-		ctr.compares[i] = compare.NewOrder(typ, desc, nullsLast)
+		ctr.compares[i] = compare.NewOrderWithCollation(typ, desc, nullsLast, fs[i].Collation)
 	}
 }
 

@@ -70,6 +70,8 @@ type ivfSearchState struct {
 	// Owned reference to the complete build-side runtime-filter keys (optional).
 	// IVF code converts it into an exact-pk filter or entries membership filter.
 	runtimeFilterData *keycodec.KeyPayload
+	rawRankPos        int32
+	rawRankScores     []float64
 	indexReaderParam  *plan.IndexReaderParam
 }
 
@@ -110,6 +112,7 @@ func (u *ivfSearchState) reset(tf *TableFunction, proc *process.Process) {
 	u.offset = 0
 	u.keys = nil
 	u.distances = nil
+	u.rawRankScores = nil
 	u.includeData = nil
 	u.includeNulls = nil
 	u.cursor = nil
@@ -160,8 +163,17 @@ func (u *ivfSearchState) call(tf *TableFunction, proc *process.Process) (vm.Call
 			}
 		}
 
-		vector.AppendAny(u.batch.Vecs[0], u.keys[u.offset], false, proc.Mp())
-		vector.AppendFixed(u.batch.Vecs[1], u.distances[u.offset], false, proc.Mp())
+		if err := vector.AppendAny(u.batch.Vecs[0], u.keys[u.offset], false, proc.Mp()); err != nil {
+			return vm.CancelResult, err
+		}
+		if err := vector.AppendFixed(u.batch.Vecs[1], u.distances[u.offset], false, proc.Mp()); err != nil {
+			return vm.CancelResult, err
+		}
+		if u.rawRankPos > 1 {
+			if err := vector.AppendFixed(u.batch.Vecs[u.rawRankPos], u.rawRankScores[u.offset], false, proc.Mp()); err != nil {
+				return vm.CancelResult, err
+			}
+		}
 		for i, col := range u.includeColumns {
 			isNull := false
 			if u.includeNulls != nil {
@@ -169,7 +181,9 @@ func (u *ivfSearchState) call(tf *TableFunction, proc *process.Process) (vm.Call
 					isNull = nulls[u.offset]
 				}
 			}
-			vector.AppendAny(u.batch.Vecs[2+i], u.includeData[col][u.offset], isNull, proc.Mp())
+			if err := vector.AppendAny(u.batch.Vecs[2+i], u.includeData[col][u.offset], isNull, proc.Mp()); err != nil {
+				return vm.CancelResult, err
+			}
 		}
 		u.offset++
 		u.emittedCandidates++
@@ -211,6 +225,7 @@ func (u *ivfSearchState) free(tf *TableFunction, proc *process.Process, pipeline
 	u.runtimeFilterData = nil
 	u.keys = nil
 	u.distances = nil
+	u.rawRankScores = nil
 	u.includeData = nil
 	u.includeNulls = nil
 	u.cursor = nil
@@ -253,6 +268,9 @@ func ivfSearchPrepare(proc *process.Process, arg *TableFunction) (tvfState, erro
 	}
 
 	st.indexReaderParam = arg.IndexReaderParam
+	if order := st.indexReaderParam.GetOrderBy(); len(order) == 2 {
+		st.rawRankPos = order[0].GetExpr().GetCol().GetColPos()
+	}
 
 	return st, err
 
@@ -270,6 +288,7 @@ func (u *ivfSearchState) start(tf *TableFunction, proc *process.Process, nthRow 
 		u.offset = 0
 		u.keys = nil
 		u.distances = nil
+		u.rawRankScores = nil
 		u.includeData = nil
 		u.includeNulls = nil
 		u.cursor = nil
@@ -408,6 +427,7 @@ func (u *ivfSearchState) start(tf *TableFunction, proc *process.Process, nthRow 
 	u.offset = 0
 	u.keys = nil
 	u.distances = nil
+	u.rawRankScores = nil
 	u.includeData = make(map[string][]any, len(u.includeColumns))
 	u.includeNulls = make(map[string][]bool, len(u.includeColumns))
 	for _, col := range u.includeColumns {
@@ -512,6 +532,7 @@ func (u *ivfSearchState) fetchNextRound(tf *TableFunction, proc *process.Process
 	if u.cursor != nil && u.cursor.Exhausted {
 		u.keys = nil
 		u.distances = nil
+		u.rawRankScores = nil
 		for _, col := range u.includeColumns {
 			u.includeData[col] = nil
 			u.includeNulls[col] = nil
@@ -624,6 +645,10 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 		BucketExpandStep:        bucketExpandStep,
 		SearchCursor:            searchCursor,
 	}
+	if u.rawRankPos > 1 {
+		u.rawRankScores = u.rawRankScores[:0]
+		rt.RawRankScores = &u.rawRankScores
+	}
 	if plan.BoundType(u.tblcfg.UpperBoundType) != plan.BoundType_UNBOUNDED {
 		// The search index is cached across statements; source equality, bound,
 		// and current table names must come from this invocation.
@@ -647,6 +672,9 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 	keySlice, ok := keys.([]any)
 	if !ok {
 		return moerr.NewInternalError(proc.Ctx, "keys is not []any")
+	}
+	if rt.RawRankScores != nil && len(u.rawRankScores) != len(keySlice) {
+		return moerr.NewInternalError(proc.Ctx, "ivf_search: raw score count does not match keys")
 	}
 	for _, col := range u.includeColumns {
 		if len(includeResult.Data[col]) != len(keySlice) {

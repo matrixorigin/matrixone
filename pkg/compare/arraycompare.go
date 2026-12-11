@@ -27,7 +27,7 @@ func (c arrayCompare) Vector() *vector.Vector {
 
 func (c arrayCompare) Set(idx int, v *vector.Vector) {
 	c.vs[idx] = v
-	c.isConstNull[idx] = v.IsConstNull()
+	c.isConstNull[idx] = v != nil && v.IsConstNull()
 }
 
 func (c arrayCompare) Copy(vecSrc, vecDst int, src, dst int64, proc *process.Process) error {

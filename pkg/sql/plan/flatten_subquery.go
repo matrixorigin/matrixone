@@ -177,6 +177,29 @@ func (builder *QueryBuilder) hasCorrelatedScalarSetSubquery(expr *plan.Expr) boo
 	return false
 }
 
+// An aggregate can fail even when its input expressions are total, so
+// preserve the enclosing branch's demand before decorrelating it.
+func (builder *QueryBuilder) hasCorrelatedAggregateSubquery(expr *plan.Expr) bool {
+	found := false
+	_ = visitPlanExprTree(expr, func(node *plan.Expr) error {
+		sub := node.GetSub()
+		if found || sub == nil || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) {
+			return nil
+		}
+		ctx := builder.ctxByNode[sub.NodeId]
+		if ctx != nil && ctx.isCorrelated {
+			switch sub.Typ {
+			case plan.SubqueryRef_SCALAR:
+				found = len(ctx.aggregates) > 0
+			case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS:
+				found = builder.existsCorrelationCrossesAggregate(sub.NodeId)
+			}
+		}
+		return nil
+	})
+	return found
+}
+
 func (builder *QueryBuilder) canDeferCorrelatedScalarSetProjection(
 	ctx *BindContext,
 	nodeID int32,
@@ -323,8 +346,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			conditional := i > 0 && (functionID == function.IFF || functionID == function.CASE || functionID == function.COALESCE)
 			childSelective := selective || conditional
 			childDemand := demand
-			if conditional && allowDemand && arg != nil && hasSubquery(arg) &&
-				(builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) {
+			if conditional && arg != nil && hasSubquery(arg) &&
+				(allowDemand && (builder.hasCorrelatedSet || builder.hasCorrelatedScalarSetSubquery(arg)) ||
+					(allowDemand || scope != nil && scope.where) && builder.hasCorrelatedAggregateSubquery(arg)) {
 				if selective && demand == nil {
 					childDemand = nil
 				} else {
@@ -397,7 +421,8 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 			}
 		}
 		unmaskedSet := false
-		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, demand, &unmaskedSet, existenceProof)
+		canEvaluateAllRows := allowDemand || scope != nil && scope.where
+		nodeID, expr, err = builder.flattenSubquery(nodeID, ref, ctx, nullResultRejected, selective, allowDeepGate, canEvaluateAllRows, demand, &unmaskedSet, existenceProof)
 		if err == nil && ownsSet {
 			var reusable *plan.Expr
 			var resultDemand *plan.Expr
@@ -649,6 +674,7 @@ func (builder *QueryBuilder) flattenSubquery(
 	nullResultRejected bool,
 	selective bool,
 	allowDeepGate bool,
+	canEvaluateAllRows bool,
 	demand *plan.Expr,
 	unmaskedSet *bool,
 	existenceProof *correlatedExistenceProof,
@@ -773,6 +799,31 @@ func (builder *QueryBuilder) flattenSubquery(
 		}
 	}
 
+	legacyGroupedExists, groupedExistsSet := false, false
+	if (subquery.Typ == plan.SubqueryRef_EXISTS || subquery.Typ == plan.SubqueryRef_NOT_EXISTS) &&
+		builder.existsCorrelationCrossesAggregate(subID) {
+		// Keep a literal zero limit on the original right subtree. Compile
+		// skips that subtree, while the bound plan retains its dependencies.
+		legacyGroupedExists = rootLimitIsZero
+		if !legacyGroupedExists {
+			groupingSafe, errorFree, repeatable := builder.existsAggregateGroupingSafe(subID, selective)
+			// A nil demand can also mean an opaque guard. Only error-free
+			// expressions may be evaluated eagerly under such a guard.
+			// For range predicates that can split groups, 4.2 requires a
+			// repeatable domain, as with scalar aggregates and pagination.
+			allowLegacy := groupingSafe && (errorFree || !selective && repeatable)
+			groupedExistsSet = !groupingSafe && builder.hasCorrelatedSet && builder.subtreeContainsSet(subID)
+			if !groupedExistsSet && !(groupingSafe && errorFree) {
+				root, result, err := builder.flattenCorrelatedExistsAggregate(nodeID, subID, ctx,
+					subquery.Typ == plan.SubqueryRef_NOT_EXISTS, selective, canEvaluateAllRows, allowLegacy, demand)
+				if result != nil || err != nil {
+					return root, result, err
+				}
+			}
+			legacyGroupedExists = allowLegacy
+		}
+	}
+
 	var emptyScalarMarker *plan.Expr
 	if rootLimitIsZero && subquery.Typ == plan.SubqueryRef_SCALAR {
 		// A computed right-hand projection may be inlined above the join. Keep
@@ -790,9 +841,13 @@ func (builder *QueryBuilder) flattenSubquery(
 	if subquery.Typ == plan.SubqueryRef_SCALAR && len(subCtx.aggregates) > 0 {
 		mayDiscardScalarRow, hasScalarPagination = builder.scalarPaginationProperties(subID)
 	}
-	pagination, byteKeyBoundary, preserveBoundary, err := builder.prepareCorrelatedPagination(nodeID, subID, subCtx, subquery.Typ)
-	if err != nil {
-		return 0, nil, err
+	var pagination *postJoinPagination
+	byteKeyBoundary, preserveBoundary := int32(-1), int32(-1)
+	if !legacyGroupedExists {
+		pagination, byteKeyBoundary, preserveBoundary, err = builder.prepareCorrelatedPagination(nodeID, subID, subCtx, subquery.Typ)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	if pagination != nil && scalarMixed && scalarOuterResult != nil {
 		// The normalized root projection already supplies a non-NULL match
@@ -814,9 +869,11 @@ func (builder *QueryBuilder) flattenSubquery(
 	commonSetInput := false
 	guardedPartition := false
 	totalExistence := false
-	strictSetKeys := len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
+	// Keep the set-domain owner for grouped set operands. Require its
+	// domain or exact common keys before allowing aggregate pull-up.
+	strictSetKeys := groupedExistsSet || !legacyGroupedExists && len(builder.correlatedDerivedSetBoundary) > 0 && builder.hasCorrelatedDerivedSetBoundary(subID)
 	scalarDistinct := subquery.Typ == plan.SubqueryRef_SCALAR && subCtx.isDistinct
-	if (builder.hasCorrelatedSet || scalarDistinct) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
+	if !legacyGroupedExists && (builder.hasCorrelatedSet || scalarDistinct) && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
 		if root, result, ok, decomposeErr := builder.flattenCorrelatedUnionMembership(nodeID, subID, subquery, subCtx, ctx); ok || decomposeErr != nil {
 			if ok && decomposeErr == nil {
 				*unmaskedSet = true
@@ -913,7 +970,7 @@ func (builder *QueryBuilder) flattenSubquery(
 		if mayDiscardScalarRow {
 			return 0, nil, moerr.NewNYI(builder.GetContext(), "non-equality scalar aggregate with row-discarding pagination")
 		}
-		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx)
+		return builder.flattenScalarSubqueryWithNonEqAgg(nodeID, subID, subCtx, preds, ctx, selective, canEvaluateAllRows, demand)
 	}
 
 	filterPreds, joinPreds := decreaseDepthAndDispatch(preds)
@@ -2499,6 +2556,7 @@ func containsCorrelatedNonEqComparison(expr *plan.Expr) bool {
 // producing the correct result.
 func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	nodeID, subID int32, subCtx *BindContext, preds []*plan.Expr, ctx *BindContext,
+	selective, canEvaluateAllRows bool, demand *plan.Expr,
 ) (int32, *plan.Expr, error) {
 	// Find the AGG node in the subquery plan
 	aggNode := builder.findAggNodeBelow(subID)
@@ -2573,29 +2631,32 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	// Reuse the outer binding tag as the AGG's group tag so that existing
 	// column references to the outer table remain valid after the AGG.
 	//
-	// Restrictions (avoid known correctness traps):
-	//  1. Exactly one outer binding.  Multiple bindings would force us to
-	//     pick a single tag for the AGG, dropping access to the others.
-	//  2. The single binding must have at least one hidden column (Row_ID).
+	// The direct rewrite needs a binding-local row identity. When that is not
+	// available, use the correlated value domain, which preserves the original
+	// outer relation and rejoins one aggregate result per parameter tuple.
+	// The single-binding fast path needs at least one hidden column (Row_ID).
 	//     Without a unique row identifier in GROUP BY, duplicate outer rows
 	//     would be merged by the AGG, producing wrong results.  Base table
 	//     scans always carry Row_ID; derived tables (FROM (...) sub) do not.
-	if len(ctx.bindings) != 1 {
-		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery referencing multiple outer tables will be supported in future version")
-	}
-	outerBinding := ctx.bindings[0]
 	hasHiddenCol := false
-	for _, hidden := range outerBinding.colIsHidden {
-		if hidden {
-			hasHiddenCol = true
-			break
+	if len(ctx.bindings) == 1 {
+		for _, hidden := range ctx.bindings[0].colIsHidden {
+			if hidden {
+				hasHiddenCol = true
+				break
+			}
 		}
 	}
 	if !hasHiddenCol {
+		if root, expr, handled, err := builder.flattenScalarSubqueryWithNonEqAggDomain(
+			nodeID, subID, innerID, aggNode, subCtx, ctx, joinPreds, selective, canEvaluateAllRows, demand,
+		); handled || err != nil {
+			return root, expr, err
+		}
 		return 0, nil, moerr.NewNYIf(builder.GetContext(),
-			"aggregation with non equal predicate in scalar subquery on derived tables will be supported in future version")
+			"non-equality scalar aggregate shape cannot be safely decorrelated")
 	}
+	outerBinding := ctx.bindings[0]
 	outerGroupBy := make([]*plan.Expr, 0, len(outerBinding.cols))
 	for i := range outerBinding.cols {
 		outerGroupBy = append(outerGroupBy, &plan.Expr{

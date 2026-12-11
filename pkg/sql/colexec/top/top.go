@@ -240,7 +240,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[pos].GetType(), desc, nullsLast),
+					compare.NewOrderWithCollation(*bat.Vecs[pos].GetType(), desc, nullsLast, ap.Fs[idx].Collation),
 				)
 			}
 		} else {
@@ -253,7 +253,9 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 			}
 			for i := 0; i < len(bat.Vecs); i++ {
 				var desc, nullsLast bool
+				var collation string
 				if pos, ok := mp[i]; ok {
+					collation = ap.Fs[pos].Collation
 					desc = ap.Fs[pos].Flag&plan.OrderBySpec_DESC != 0
 					if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
 						nullsLast = false
@@ -265,7 +267,7 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 				}
 				ctr.cmps = append(
 					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[i].GetType(), desc, nullsLast),
+					compare.NewOrderWithCollation(*bat.Vecs[i].GetType(), desc, nullsLast, collation),
 				)
 			}
 		}

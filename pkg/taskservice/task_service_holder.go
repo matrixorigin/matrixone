@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
@@ -666,9 +667,20 @@ func (s *refreshableTaskStorage) ClaimCDCRestart(ctx context.Context, task task.
 	return claimed, err
 }
 
+// isOrdinaryTaskStorageConflict reports a bare transactional conflict. The
+// current store already executed the statement, so refreshing it cannot resolve
+// the conflict. Joined errors may also contain commit or rollback failures and
+// retain the existing refresh behavior.
+func isOrdinaryTaskStorageConflict(err error) bool {
+	if driverErr, ok := err.(*mysql.MySQLError); ok {
+		return driverErr.Number == moerr.ErrTxnWWConflict
+	}
+	return moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict)
+}
+
 func (s *refreshableTaskStorage) UpdateCDCTask(ctx context.Context, targetStatus task.TaskStatus, callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error), conditions ...Condition) (int, error) {
 	v, lastAddress, err := s.UpdateCdcTaskSub(ctx, targetStatus, callback, conditions...)
-	if err != nil {
+	if err != nil && !isOrdinaryTaskStorageConflict(err) {
 		s.maybeRefresh(lastAddress)
 	}
 	return v, err

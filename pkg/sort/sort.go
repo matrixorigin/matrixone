@@ -16,6 +16,7 @@ package sort
 
 import (
 	"math/bits"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -405,41 +406,62 @@ func sortByVector(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector,
 
 // SortByVectors sorts row selectors by multiple vectors. Each later vector is
 // applied only within rows that are equal on every preceding vector.
-func SortByVectors(
+func SortByVectors(os []int64, vectors []*vector.Vector, desc, nullsLast []bool) {
+	SortByVectorsWithComparators(os, vectors, desc, nullsLast, nil)
+}
+
+// SortByVectorsWithComparators uses bound row comparators for the overridden
+// keys. Nil comparators use the vector's SQL order, including peer detection.
+func SortByVectorsWithComparators(
 	os []int64,
 	vectors []*vector.Vector,
-	desc []bool,
-	nullsLast []bool,
+	desc, nullsLast []bool,
+	comparators []func(int64, int64) int,
 ) {
 	if len(os) < 2 || len(vectors) == 0 {
 		return
 	}
-	if len(vectors) != len(desc) || len(vectors) != len(nullsLast) {
+	if len(vectors) != len(desc) || len(vectors) != len(nullsLast) ||
+		len(comparators) != 0 && len(vectors) != len(comparators) {
 		panic("sort: mismatched multi-column sort metadata")
 	}
 
-	sortSelectorsByVector(os, vectors[0], desc[0], nullsLast[0])
+	sortKey := func(i int, sels []int64) {
+		if len(comparators) != 0 && comparators[i] != nil {
+			slices.SortFunc(sels, comparators[i])
+			return
+		}
+		sortSelectorsByVector(sels, vectors[i], desc[i], nullsLast[i])
+	}
+	sortKey(0, os)
 	if len(vectors) == 1 {
 		return
 	}
 
 	partitions := make([]int64, 0, 16)
 	diffs := make([]bool, len(os))
-	previous := vectors[0]
 	for i := 1; i < len(vectors); i++ {
-		partitions = mopartition.PartitionForOrder(os, diffs, partitions, previous)
-		vec := vectors[i]
-		if !vec.IsConst() {
-			for j := range partitions {
+		if len(comparators) != 0 && comparators[i-1] != nil {
+			partitions = append(partitions[:0], 0)
+			compare := comparators[i-1]
+			for j := 1; j < len(os); j++ {
+				diffs[j] = diffs[j] || compare(os[j-1], os[j]) != 0
+				if diffs[j] {
+					partitions = append(partitions, int64(j))
+				}
+			}
+		} else {
+			partitions = mopartition.PartitionForOrder(os, diffs, partitions, vectors[i-1])
+		}
+		if !vectors[i].IsConst() {
+			for j, start := range partitions {
 				end := len(os)
 				if j+1 < len(partitions) {
 					end = int(partitions[j+1])
 				}
-				start := int(partitions[j])
-				sortSelectorsByVector(os[start:end], vec, desc[i], nullsLast[i])
+				sortKey(i, os[start:end])
 			}
 		}
-		previous = vec
 	}
 }
 

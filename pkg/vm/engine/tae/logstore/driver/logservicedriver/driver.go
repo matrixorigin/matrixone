@@ -45,27 +45,6 @@ type replayState struct {
 	waitCh chan struct{}
 }
 
-func newReplayState(
-	done bool,
-	err error,
-	mode driver.ReplayMode,
-	waitCh chan struct{},
-) *replayState {
-	if waitCh == nil {
-		waitCh = make(chan struct{}, 1)
-	}
-	return &replayState{
-		mode:   mode,
-		done:   done,
-		waitCh: waitCh,
-	}
-}
-
-func (s *replayState) Done(err error) {
-	s.err = err
-	close(s.waitCh)
-}
-
 func (s *replayState) WaitC() <-chan struct{} {
 	return s.waitCh
 }
@@ -272,15 +251,23 @@ func (d *LogServiceDriver) Replay(
 		return moerr.NewInternalErrorNoCtx("replay already done")
 	}
 
-	replayState := newReplayState(false, nil, mode, nil)
-	if !d.replayState.CompareAndSwap(oldState, replayState) {
+	waitCh := make(chan struct{})
+	if oldState != nil || !d.replayState.CompareAndSwap(nil, &replayState{mode: mode, waitCh: waitCh}) {
 		return moerr.NewInternalErrorNoCtx("concurrent replay")
 	}
 
+	normalExit := false
 	defer func() {
-		doneState := newReplayState(true, err, mode, replayState.waitCh)
-		d.replayState.Store(doneState)
-		doneState.Done(err)
+		var panicValue any
+		if !normalExit {
+			panicValue = recover()
+			err = replayPanicError(panicValue)
+		}
+		d.replayState.Store(&replayState{mode: mode, done: true, err: err, waitCh: waitCh})
+		close(waitCh)
+		if !normalExit {
+			panic(panicValue)
+		}
 	}()
 
 	onLogRecord := func(r logservice.LogRecord) {
@@ -318,14 +305,6 @@ func (d *LogServiceDriver) Replay(
 			d.recordSequenceNumbers(psn, e.DSNRange())
 		},
 	))
-	opts = append(opts, WithReplayerOnReplayDone(
-		func(replayErr error, dsnStats DSNStats) {
-			if replayErr != nil {
-				return
-			}
-			d.initState(&dsnStats)
-		},
-	))
 	if replayOpt != nil {
 		opts = append(opts, WithReplayerPollTruncateInterval(replayOpt.PollTruncateInterval))
 	}
@@ -338,6 +317,11 @@ func (d *LogServiceDriver) Replay(
 	)
 
 	err = replayer.Replay(ctx)
+	if err == nil {
+		stats := replayer.ExportDSNStats()
+		d.initState(&stats)
+	}
+	normalExit = true
 	return
 }
 
@@ -372,6 +356,9 @@ func (d *LogServiceDriver) readFromBackend(
 		)
 	}()
 
+	if ctx.Err() != nil {
+		return 0, nil, context.Cause(ctx)
+	}
 	var client *wrappedClient
 	if client, err = d.clientPool.Get(); err != nil {
 		return
@@ -379,24 +366,27 @@ func (d *LogServiceDriver) readFromBackend(
 	defer client.Putback()
 
 	for {
-		ctx, cancel := context.WithTimeoutCause(
-			ctx,
-			DefaultOneTryTimeout,
-			moerr.CauseReadFromLogService,
-		)
+		if ctx.Err() != nil {
+			return 0, nil, context.Cause(ctx)
+		}
+		marker := &replayAttemptTimeoutCause{cause: moerr.CauseReadFromLogService}
+		attemptCtx, cancel := context.WithTimeoutCause(ctx, DefaultOneTryTimeout, marker)
 
-		if records, nextPSN, err = client.wrapped.Read(
-			ctx, firstPSN, uint64(maxSize),
-		); err == nil {
-			cancel()
+		records, nextPSN, err = client.wrapped.Read(attemptCtx, firstPSN, uint64(maxSize))
+		err = normalizeReplayAttemptError(ctx, attemptCtx, marker, err)
+		cancel()
+		if err == nil || ctx.Err() != nil {
 			break
 		}
-		cancel()
 		retryTimes++
 		if time.Since(t0) > d.config.MaxTimeout {
 			break
 		}
-		time.Sleep(d.config.RetryInterval(retryTimes))
+		select {
+		case <-ctx.Done():
+			return 0, nil, context.Cause(ctx)
+		case <-time.After(d.config.RetryInterval(retryTimes)):
+		}
 	}
 
 	return
@@ -422,5 +412,6 @@ func (d *LogServiceDriver) GetCfg() *Config {
 
 func (d *LogServiceDriver) canWrite() bool {
 	replayState := d.replayState.Load()
-	return replayState != nil && replayState.done && replayState.mode == driver.ReplayMode_ReplayForWrite
+	return replayState != nil && replayState.done && replayState.err == nil &&
+		replayState.mode == driver.ReplayMode_ReplayForWrite
 }

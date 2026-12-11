@@ -42,21 +42,22 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 		protocol     int64
 		wantFallback bool
 		wantRounded  bool
+		wantRawRank  bool
 	}{
 		{name: "implicit float32 entries", wantRounded: true},
 		{name: "explicit float32 entries with base fetch", params: `,"quantization":"float32"`, baseRow: true, wantRounded: true},
-		{name: "float64 entries", vectorType: types.T_array_float64},
+		{name: "float64 entries", vectorType: types.T_array_float64, wantRawRank: true},
 		{name: "float64 source downcast to float32", vectorType: types.T_array_float64, params: `,"quantization":"float32"`},
-		{name: "float16 entries", params: `,"quantization":"float16"`},
+		{name: "float16 entries", params: `,"quantization":"float16"`, wantRawRank: true},
 		{name: "asynchronous entries", params: `,"async":"true"`},
 		{name: "explicit rank", rankMode: "post"},
 		{name: "force keeps relational sort", rankMode: "force", wantFallback: true},
 		{name: "ID only", idOnly: true},
-		{name: "float64 ID only", vectorType: types.T_array_float64, idOnly: true},
+		{name: "float64 ID only", vectorType: types.T_array_float64, idOnly: true, wantRawRank: true},
 		{name: "squared L2", fn: metric.DistFn_L2sqDistance},
 		{name: "float64 squared L2", vectorType: types.T_array_float64, fn: metric.DistFn_L2sqDistance},
 		{name: "float64 score before protocol 13", vectorType: types.T_array_float64, protocol: defines.MORPCVersion12, wantFallback: true},
-		{name: "float64 ID only before protocol 13", vectorType: types.T_array_float64, idOnly: true, protocol: defines.MORPCVersion12},
+		{name: "float64 ID only before protocol 13", vectorType: types.T_array_float64, idOnly: true, protocol: defines.MORPCVersion12, wantRawRank: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
@@ -121,9 +122,19 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			} else {
 				require.Equal(t, pb.Node_FUNCTION_SCAN, input.NodeType)
 			}
-			scoreColumn := sort.OrderBy[0].Expr
-			require.Equal(t, search.BindingTags[0], scoreColumn.GetCol().GetRelPos())
-			require.EqualValues(t, 1, scoreColumn.GetCol().GetColPos())
+			tag := search.BindingTags[0]
+			scoreColumn := GetColExpr(search.TableDef.Cols[1].Typ, tag, 1)
+			rankColumn := scoreColumn
+			if tc.wantRawRank {
+				rawPos := len(search.TableDef.Cols) - 1
+				raw := search.TableDef.Cols[rawPos]
+				require.Equal(t, "__mo_ivf_raw_score", raw.Name)
+				rankColumn = GetColExpr(raw.Typ, tag, int32(rawPos))
+			}
+			require.Len(t, sort.OrderBy, 2)
+			require.Equal(t, rankColumn, sort.OrderBy[0].Expr)
+			require.Equal(t, GetColExpr(search.TableDef.Cols[0].Typ, tag, 0), sort.OrderBy[1].Expr)
+			require.Equal(t, sort.OrderBy, search.GetIndexReaderParam().GetOrderBy())
 			if tc.idOnly {
 				require.EqualValues(t, 0, ctx.projNode.ProjectList[0].GetCol().GetColPos())
 				return

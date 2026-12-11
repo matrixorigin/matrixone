@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -768,7 +769,8 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 			return err
 		}
 	}
-	_, _, err = writer.Sync(ctx)
+	// This merged output gets a fresh object ID above on every invocation.
+	_, _, err = writer.Sync(fileservice.WithFreshObjectWrite(ctx, name.String()))
 	if err != nil {
 		return err
 	}
