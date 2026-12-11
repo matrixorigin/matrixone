@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -3669,11 +3670,19 @@ func combinePlanExprsBalanced(ctx context.Context, op string, exprs []*plan.Expr
 }
 
 func (b *baseBinder) bindFuncExpr(astExpr *tree.FuncExpr, depth int32, isRoot bool) (*Expr, error) {
+	if astExpr.JsonValue != nil {
+		return b.bindJsonValueExpr(astExpr, depth)
+	}
 	funcRef, ok := astExpr.Func.FunctionReference.(*tree.UnresolvedName)
 	if !ok {
 		return nil, moerr.NewNYIf(b.GetContext(), "function expr '%v'", astExpr)
 	}
 	funcName := funcRef.ColName()
+	// Generic SQL spellings must still go through the public two-argument
+	// contract. Catalog and optimizer rebinding use bound plan arguments.
+	if strings.EqualFold(funcName, "json_value") && len(astExpr.Exprs) != 2 {
+		return nil, moerr.NewInvalidArg(b.GetContext(), "json_value requires document and path", len(astExpr.Exprs))
+	}
 	if strings.EqualFold(funcName, "values") {
 		// VALUES in a nested ODKU subquery still names the incoming row of
 		// that assignment owner. Count query blocks, skipping binderless
@@ -3948,6 +3957,327 @@ func (b *baseBinder) bindGenericFunctionExpr(name string, astArgs []tree.Expr, d
 		return nil, err
 	}
 	return bindFuncExprImplUdf(b, name, udf, astArgs, args, depth, zeroScalarArgs)
+}
+
+func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Expr, error) {
+	if len(astExpr.Exprs) != 2 {
+		return nil, moerr.NewInvalidArg(b.GetContext(), "json_value requires document and path", len(astExpr.Exprs))
+	}
+	spec := astExpr.JsonValue
+	target := types.NewWithCharset(types.T_varchar, 512, 0, types.CharsetUTF8MB4Bin)
+	if spec.Returning != nil {
+		if spec.Returning.Type == nil {
+			return nil, moerr.NewInvalidArg(b.GetContext(), "json_value RETURNING type", "")
+		}
+		planTarget, err := getTypeFromAst(b.GetContext(), spec.Returning.Type)
+		if err != nil {
+			return nil, err
+		}
+		target = makeTypeByPlan2Type(planTarget)
+		astType := spec.Returning.Type.InternalType
+		// JSON_VALUE FLOAT(p) stays FLOAT for all accepted p. The shared
+		// type grammar uses DOUBLE for FLOAT(p) with p > 24 in declarations.
+		switch strings.ToLower(astType.FamilyString) {
+		case "float":
+			target = types.New(types.T_float32, 0, tree.NotDefineDec)
+		case "double", "real":
+			target.Width = 0
+		case "char", "varchar", "binary":
+			if err := setJSONValueStringTarget(b.GetContext(), &target, astType, spec.Returning.Charset); err != nil {
+				return nil, err
+			}
+		default:
+			if spec.Returning.Charset != "" {
+				return nil, moerr.NewInvalidInputf(b.GetContext(),
+					"JSON_VALUE CHARACTER SET is only valid for character RETURNING types")
+			}
+		}
+		if err := validateJSONValueTarget(b.GetContext(), target); err != nil {
+			return nil, err
+		}
+		if err := validateJSONValueTargetSyntax(b.GetContext(), spec.Returning.Type); err != nil {
+			return nil, err
+		}
+	}
+	targetPlan := makePlan2Type(&target)
+	targetArgPlan := targetPlan
+	if spec.Returning == nil {
+		// Keep the clause-bearing overload's implicit VARCHAR(512) target
+		// distinguishable from an explicit VARCHAR target at execution time.
+		// The public result type remains targetPlan; T_any is only the internal
+		// overload marker for the omitted RETURNING clause.
+		implicitTarget := types.T_any.ToType()
+		targetArgPlan = makePlan2Type(&implicitTarget)
+	}
+	document, err := b.impl.BindExpr(astExpr.Exprs[0], depth, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := function.ValidateJSONValueDocumentType(b.GetContext(), makeTypeByPlan2Expr(document)); err != nil {
+		return nil, err
+	}
+	path, err := b.impl.BindExpr(astExpr.Exprs[1], depth, false)
+	if err != nil {
+		return nil, err
+	}
+
+	if lit := path.GetLit(); lit != nil && !lit.Isnull {
+		if text, ok := lit.Value.(*plan.Literal_Sval); ok {
+			if _, err := function.ParseJSONValuePath(b.GetContext(), text.Sval); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	typeExpr := &Expr{Typ: targetArgPlan, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
+	args := []*Expr{document, path, typeExpr}
+	for _, response := range []*tree.JsonValueResponse{&spec.OnEmpty, &spec.OnError} {
+		mode := response.Mode
+		if mode == tree.JsonValueImplicitResponse {
+			mode = tree.JsonValueNullResponse
+		}
+		args = append(args, &Expr{Expr: makePlan2Int64ConstExprWithType(int64(mode)).Expr, Typ: plan.Type{Id: int32(types.T_int64), NotNullable: true}})
+		if response.Mode == tree.JsonValueDefaultResponse {
+			defaultExpr, err := bindJSONValueDefaultLiteral(b.GetContext(), response.Default, target, targetPlan, b.GetProcess())
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, defaultExpr)
+		} else {
+			args = append(args, &Expr{Expr: &plan.Expr_Lit{Lit: &Const{Isnull: true}}, Typ: targetPlan})
+		}
+	}
+	argsType := make([]types.Type, len(args))
+	for i, arg := range args {
+		argsType[i] = makeTypeByPlan2Expr(arg)
+	}
+	fGet, err := function.GetFunctionByName(b.GetContext(), "json_value", argsType)
+	if err != nil {
+		return nil, err
+	}
+	retTyp := targetPlan
+	retTyp.NotNullable = false
+	expr := &Expr{
+		Expr: &plan.Expr_F{F: &plan.Function{Func: getFunctionObjRef(fGet.GetEncodedOverloadID(), "json_value"), Args: args}},
+		Typ:  retTyp,
+	}
+	return expr, b.observeExpressionProtocol(expr)
+}
+
+func setJSONValueStringTarget(ctx context.Context, target *types.Type, astType tree.InternalType, name string) error {
+	charset := types.CharsetUTF8MB4Bin
+	if name != "" {
+		value, ok := charsetForName(name)
+		if !ok {
+			return moerr.NewInvalidInputf(ctx, "unsupported character set '%s'", name)
+		}
+		charset = uint8(value)
+	}
+	if strings.EqualFold(astType.FamilyString, "binary") {
+		if name != "" {
+			return moerr.NewParseErrorf(ctx, "JSON_VALUE BINARY RETURNING type cannot use character set '%s'", name)
+		}
+		charset = types.CharsetBinary
+	}
+
+	// SQL/JSON string results are variable length, including RETURNING
+	// CHAR(n) and BINARY(n). Omitting n requests an unbounded result.
+	oid := types.T_varchar
+	if charset == types.CharsetBinary {
+		oid = types.T_varbinary
+	}
+	if astType.DisplayWith < 0 {
+		oid = types.T_text
+		if charset == types.CharsetBinary {
+			oid = types.T_blob
+		}
+	}
+	*target = types.NewWithCharset(oid, max(astType.DisplayWith, 0), 0, charset)
+	return nil
+}
+
+func bindJSONValueDefaultLiteral(ctx context.Context, expr tree.Expr, target types.Type, typ plan.Type, proc *process.Process) (*Expr, error) {
+	text, temporal, err := jsonValueDefaultLiteralText(ctx, expr, target.Oid)
+	if err != nil {
+		return nil, err
+	}
+	value, err := function.ConvertJSONValueDefault(ctx, text, temporal, target, proc)
+	if err != nil {
+		return nil, err
+	}
+	typ.NotNullable = true
+	switch v := value.(type) {
+	case string:
+		return &Expr{Typ: typ, Expr: makePlan2StringConstExprWithType(v).Expr}, nil
+	case types.Date:
+		return &Expr{Typ: typ, Expr: makePlan2DateConstExpr(int32(v))}, nil
+	case types.Datetime:
+		return &Expr{Typ: typ, Expr: makePlan2DateTimeConstExpr(int64(v))}, nil
+	case types.Time:
+		return &Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &Const{Value: &plan.Literal_Timeval{Timeval: int64(v)}}}}, nil
+	case types.MoYear:
+		return &Expr{Typ: typ, Expr: makePlan2Int32ConstExpr(int32(v))}, nil
+	case int64:
+		return &Expr{Typ: typ, Expr: makePlan2Int64ConstExprWithType(v).Expr}, nil
+	case uint64:
+		return &Expr{Typ: typ, Expr: makePlan2Uint64ConstExprWithType(v).Expr}, nil
+	case float32:
+		return &Expr{Typ: typ, Expr: makePlan2Float32ConstExpr(v)}, nil
+	case float64:
+		return &Expr{Typ: typ, Expr: makePlan2Float64ConstExpr(v)}, nil
+	case types.Decimal64:
+		return MakePlan2Decimal64ExprWithType(v, &typ), nil
+	case types.Decimal128:
+		return MakePlan2Decimal128ExprWithType(v, &typ), nil
+	case types.Decimal256:
+		constant := vector.NewVecWithData(target, 1, types.EncodeFixed(v), nil, nil)
+		constant.SetClass(vector.CONSTANT)
+		data, err := constant.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		return &Expr{Typ: typ, Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{
+			Data: data, Len: 1, StringSource: uint32(types.StringSourceLiteral), DecimalLiteralRequiresV82: true,
+		}}}, nil
+	default:
+		return nil, moerr.NewInternalErrorf(ctx, "unsupported JSON_VALUE DEFAULT representation %T", value)
+	}
+}
+
+func jsonValueDefaultLiteralText(ctx context.Context, expr tree.Expr, target types.T) (text, temporal string, err error) {
+	var sign string
+	if unary, ok := expr.(*tree.UnaryExpr); ok {
+		if unary.Op == tree.UNARY_MINUS {
+			sign = "-"
+		}
+		expr = unary.Expr
+	}
+	if literal, ok := expr.(*tree.FuncExpr); ok && len(literal.Exprs) == 1 {
+		temporal = strings.ToLower(literal.FuncName.Origin())
+		expr = literal.Exprs[0]
+	}
+	num, ok := expr.(*tree.NumVal)
+	if !ok || num.ValType == tree.P_null {
+		return "", "", moerr.NewInvalidInput(ctx, "JSON_VALUE DEFAULT requires a non-NULL literal")
+	}
+	text = num.String()
+	approximate := num.ValType == tree.P_float64 && strings.ContainsAny(text, "eE")
+	if target == types.T_json {
+		// MySQL parses the SQL literal's string representation as JSON.
+		// Approximate numerics and binary literals have a binary charset.
+		switch {
+		case approximate, num.ValType == tree.P_hexnum, num.ValType == tree.P_bit,
+			num.ValType == tree.P_ScoreBinary, num.ValType == tree.P_ScoreBinaryHexnum:
+			return "", "", moerr.NewInvalidJSONCharset(ctx, "binary")
+		}
+	}
+	switch num.ValType {
+	case tree.P_int64, tree.P_uint64:
+		text = strings.TrimLeft(text, "0")
+		if text == "" {
+			text = "0"
+			if target == types.T_uint64 {
+				sign = ""
+			}
+		}
+	case tree.P_float64:
+		// The shared scanner also classifies ordinary fractional literals
+		// as FLOAT. Only exponent notation denotes an approximate SQL
+		// literal for JSON_VALUE DEFAULT; preserve the decimal spelling.
+		if approximate {
+			v, _ := num.Float64()
+			if (math.Abs(v) < 1e15 && math.Abs(v) >= 1e-15) || v == 0 {
+				text = strconv.FormatFloat(v, 'f', -1, 64)
+			} else {
+				mantissa, exponent, _ := strings.Cut(strconv.FormatFloat(v, 'e', -1, 64), "e")
+				e, _ := strconv.Atoi(exponent)
+				text = mantissa + "e" + strconv.Itoa(e)
+			}
+			break
+		}
+		fallthrough
+	case tree.P_decimal:
+		integer, fraction, hasPoint := strings.Cut(text, ".")
+		integer = strings.TrimLeft(integer, "0")
+		if integer == "" {
+			integer = "0"
+		}
+		text = integer
+		if target == types.T_uint64 && integer == "0" && strings.TrimRight(fraction, "0") == "" {
+			sign = ""
+		}
+		if hasPoint {
+			text += "." + fraction
+		}
+	case tree.P_bool:
+		if strings.EqualFold(text, "true") {
+			text = "1"
+		} else {
+			text = "0"
+		}
+	case tree.P_hexnum, tree.P_ScoreBinaryHexnum:
+		hexText := text[2:]
+		if len(hexText)%2 != 0 {
+			hexText = "0" + hexText
+		}
+		data, decodeErr := hex.DecodeString(hexText)
+		return string(data), temporal, decodeErr
+	case tree.P_bit:
+		data, decodeErr := util.DecodeBinaryString(text[2:])
+		return string(data), temporal, decodeErr
+	}
+	return sign + text, temporal, nil
+}
+
+func validateJSONValueTarget(ctx context.Context, target types.Type) error {
+	// typeswitch:partial JSON_VALUE RETURNING supports FLOAT/DOUBLE, not low-precision floats.
+	switch target.Oid {
+	case types.T_char, types.T_varchar, types.T_text,
+		types.T_binary, types.T_varbinary, types.T_blob,
+		types.T_json,
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64,
+		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_date, types.T_year:
+		// Supported JSON_VALUE RETURNING families.
+	case types.T_time, types.T_datetime:
+		if target.Scale < 0 || target.Scale > 6 {
+			return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE fractional precision %d", target.Scale)
+		}
+	default:
+		return moerr.NewInvalidInputf(ctx, "unsupported JSON_VALUE RETURNING type %s", target.String())
+	}
+	if target.Oid.IsDecimal() && (target.Width <= 0 || target.Width > 65 || target.Scale < 0 || target.Scale > 30 || target.Scale > target.Width) {
+		return moerr.NewInvalidInputf(ctx, "invalid JSON_VALUE decimal precision %d,%d", target.Width, target.Scale)
+	}
+	return nil
+}
+
+func validateJSONValueTargetSyntax(ctx context.Context, target *tree.T) error {
+	if target == nil {
+		return moerr.NewInvalidArg(ctx, "json_value RETURNING type", "")
+	}
+	name := strings.ToLower(target.InternalType.FamilyString)
+	switch name {
+	case "float":
+		if target.InternalType.Scale != tree.NotDefineDec {
+			return moerr.NewParseError(ctx, "JSON_VALUE RETURNING FLOAT accepts only one precision argument")
+		}
+		if p := target.InternalType.DisplayWith; p > 53 {
+			return moerr.NewErrTooBigPrecision(ctx, int64(p), "CAST", 53)
+		}
+	case "double", "real":
+		if (target.InternalType.DisplayWith != tree.NotDefineDisplayWidth &&
+			target.InternalType.DisplayWith != tree.DefaultDisplayWidth) || target.InternalType.Scale != tree.NotDefineDec {
+			return moerr.NewParseErrorf(ctx, "JSON_VALUE RETURNING %s does not accept precision or scale", name)
+		}
+	case "year":
+		if target.InternalType.DisplayWith != 0 {
+			return moerr.NewInvalidInputf(ctx, "JSON_VALUE RETURNING YEAR does not accept a width")
+		}
+	}
+	return nil
 }
 
 // bindGroupingFuncExpr binds GROUPING arguments directly to their registered

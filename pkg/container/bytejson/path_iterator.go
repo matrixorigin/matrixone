@@ -28,8 +28,9 @@ import (
 // grows with the active path/container depth; a wildcard's children are
 // visited one at a time.
 type PathIterator struct {
-	stack   []pathMatchFrame
-	initErr error
+	stack           []pathMatchFrame
+	initErr         error
+	recursiveVisits map[recursivePathVisit]struct{}
 }
 
 // PathMatchIterator is retained as a descriptive alias for callers that used
@@ -45,6 +46,11 @@ type pathMatchFrame struct {
 	phase     pathMatchPhase
 	index     int
 	end       int
+}
+
+type recursivePathVisit struct {
+	node      *byte
+	remaining int
 }
 
 type pathMatchPhase uint8
@@ -93,6 +99,7 @@ func (it *PathIterator) Reset(root ByteJson, path *Path) {
 	clear(it.stack)
 	it.stack = it.stack[:0]
 	it.initErr = nil
+	it.recursiveVisits = nil
 	if path == nil {
 		it.initErr = moerr.NewInvalidInputNoCtx("JSON path iterator requires a path")
 		return
@@ -104,6 +111,47 @@ func (it *PathIterator) Reset(root ByteJson, path *Path) {
 	it.stack = append(it.stack, pathMatchFrame{value: root, path: *path})
 }
 
+// QuerySingleDistinctValue classifies matches on a validated document. Two
+// paths through recursive descent can reach the same node. Traversal stops
+// only when a second distinct node is found.
+func (bj ByteJson) QuerySingleDistinctValue(ctx context.Context, path Path) (value ByteJson, exists, multiple bool, err error) {
+	var frames [8]pathMatchFrame
+	it := PathIterator{stack: frames[:1]}
+	it.stack[0] = pathMatchFrame{value: bj, path: path}
+
+	// With multiple recursive legs, different descent routes can reach the
+	// same node at the same recursive leg. Track those states for this query
+	// so each such subtree is explored only once per leg.
+	recursive := false
+	for _, sub := range path.paths {
+		if sub.tp == subPathDoubleStar {
+			if recursive {
+				it.recursiveVisits = make(map[recursivePathVisit]struct{})
+				break
+			}
+			recursive = true
+		}
+	}
+
+	first, found, err := it.NextContext(ctx)
+	if err != nil || !found {
+		return Null, false, false, err
+	}
+	for {
+		next, found, err := it.NextContext(ctx)
+		if err != nil {
+			return Null, false, false, err
+		}
+		if !found {
+			return first, true, false, nil
+		}
+		// Each node has its own backing bytes, including inline literals.
+		if &first.Data[0] != &next.Data[0] {
+			return first, true, true, nil
+		}
+	}
+}
+
 // Close releases traversal state and all borrowed document views. Reset may
 // be called after Close to reuse the iterator.
 func (it *PathIterator) Close() {
@@ -113,6 +161,7 @@ func (it *PathIterator) Close() {
 	clear(it.stack)
 	it.stack = nil
 	it.initErr = nil
+	it.recursiveVisits = nil
 }
 
 // Next returns the next path match. A JSON null value is returned with ok=true;
@@ -133,8 +182,7 @@ func (it *PathIterator) NextContext(ctx context.Context) (value ByteJson, ok boo
 			// iterator is borrowed-view based, so retaining a partially walked
 			// stack after a malformed offset would make a later retry unsafe.
 			if it != nil {
-				clear(it.stack)
-				it.stack = nil
+				it.Close()
 			}
 			value, ok = ByteJson{}, false
 			err = moerr.NewInvalidInputNoCtxf("invalid JSON document: %v", recovered)
@@ -171,6 +219,14 @@ func (it *PathIterator) NextContext(ctx context.Context) (value ByteJson, ok boo
 
 			switch sub.tp {
 			case subPathDoubleStar:
+				if it.recursiveVisits != nil {
+					visit := recursivePathVisit{node: &top.value.Data[0], remaining: len(top.path.paths)}
+					if _, visited := it.recursiveVisits[visit]; visited {
+						it.popFrame()
+						continue
+					}
+					it.recursiveVisits[visit] = struct{}{}
+				}
 				// A double-star first yields the suffix at the current value,
 				// matching ByteJson.query's recursive-descent order.
 				it.stack = append(it.stack, pathMatchFrame{value: top.value, path: remaining})

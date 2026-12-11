@@ -4,6 +4,116 @@ Joe
 select json_value('{"fname": "Joe", "lname": "Palmer"}', '$.lname');
 json_value({"fname": "Joe", "lname": "Palmer"}, $.lname)
 Palmer
+select json_value('{"a":[12]}', '$.a');
+json_value({"a":[12]}, $.a)
+[12]
+select json_value('{"a":{"k":1}}', '$.a');
+json_value({"a":{"k":1}}, $.a)
+{"k": 1}
+select json_value('{}', '$.missing' default 'empty' on empty);
+json_value({}, $.missing default 'empty' on empty)
+empty
+select json_value('{"a":"bad"}', '$.a' returning unsigned default 7 on error);
+json_value({"a":"bad"}, $.a returning unsigned default 7 on error)
+7
+select json_value('{}', '$.missing' returning signed default ' 12' on empty) as signed_empty;
+signed_empty
+12
+select json_value('{"a":"bad"}', '$.a' returning signed default ' 12' on error) as signed_error;
+signed_error
+12
+select json_value('{}', '$.missing' returning unsigned default ' 12' on empty) as unsigned_empty;
+unsigned_empty
+12
+select json_value('{"a":"bad"}', '$.a' returning unsigned default ' 12' on error) as unsigned_error;
+unsigned_error
+12
+select json_value('{"a":1,"b":2}', '$.*' returning unsigned default 7 on error);
+json_value({"a":1,"b":2}, $.* returning unsigned default 7 on error)
+7
+select json_value('{"a":[12]}', '$.a' returning json);
+json_value({"a":[12]}, $.a returning json)
+[12]
+select json_value('{"a":"longer"}', '$.a' returning char(4) default 'back' on error);
+json_value({"a":"longer"}, $.a returning char(4) default 'back' on error)
+back
+select json_value(null, '$.a' default 'empty' on empty);
+json_value(null, $.a default 'empty' on empty)
+null
+select json_value('{"d":"2024-01-02 12:34:56"}', '$.d' returning date default '2000-01-01' on error) as d;
+d
+2024-01-02
+select json_value('{"d":"2024-01-02"}', '$.d' returning date) as d;
+d
+2024-01-02
+select json_value('{}', '$.a' returning unsigned default 5 on empty default 7 on error) as n;
+n
+5
+select json_value('{"a":"bad"}', '$.a' returning unsigned default 5 on empty default 7 on error) as n;
+n
+7
+select json_value('{"a":1,"b":2}', '$.*' default 'empty' on empty default 'error' on error) as s;
+s
+error
+select json_value('{"a":1,"b":2}', '$.*' returning json default '5' on empty default '7' on error) as j;
+j
+7
+select json_value('{}', '$.a' returning json default '5' on empty default '7' on error) as j;
+j
+5
+create table json_value_responses (id int, doc varchar(100));
+insert into json_value_responses values (1, '{}'), (2, '{"a":"bad"}'), (3, '{"a":9}'), (4, '{"a":null}');
+select id, json_value(doc, '$.a' returning unsigned default 5 on empty default 7 on error) as n from json_value_responses order by id;
+id	n
+1	5
+2	7
+3	9
+4	null
+select id from json_value_responses where json_value(doc, '$.a' returning unsigned default 5 on empty default 7 on error) = 7 order by id;
+id
+2
+drop table json_value_responses;
+create view json_value_view as select json_value('{"a":[12]}', '$.a') as extracted;
+select extracted from json_value_view;
+extracted
+[12]
+drop view json_value_view;
+prepare json_value_stmt from 'select json_value(?, ''$.a'' returning unsigned default 7 on error)';
+set @json_value_doc = '{"a":"bad"}';
+execute json_value_stmt using @json_value_doc;
+json_value(?, $.a returning unsigned default 7 on error)
+7
+deallocate prepare json_value_stmt;
+drop table if exists json_value_ctas;
+create table json_value_ctas as select json_value('{"a":[12]}', '$.a') as extracted;
+select extracted from json_value_ctas;
+extracted
+[12]
+drop table json_value_ctas;
+drop table if exists json_value_generated;
+create table json_value_generated (id int primary key, doc json, extracted varchar(512) generated always as (json_value(doc, '$.a')) stored, key extracted_idx (extracted));
+insert into json_value_generated(id, doc) values (1, '{"a":[12]}'), (2, '{"a":{"k":1}}'), (3, '{"a":"scalar"}');
+select id, extracted from json_value_generated order by id;
+id	extracted
+1	[12]
+2	{"k": 1}
+3	scalar
+select id, extracted from json_value_generated force index(extracted_idx) where extracted = '[12]';
+id	extracted
+1	[12]
+select id, extracted from json_value_generated force index(extracted_idx) where extracted = '{"k": 1}';
+id	extracted
+2	{"k": 1}
+update json_value_generated set doc = '{"a":[99]}' where id = 3;
+select id, extracted from json_value_generated order by id;
+id	extracted
+1	[12]
+2	{"k": 1}
+3	[99]
+select id, extracted from json_value_generated force index(extracted_idx) where extracted = '[99]';
+id	extracted
+3	[99]
+drop table json_value_generated;
 select json_value('{"item": "shoes", "price": "49.95"}', '$.price');
 json_value({"item": "shoes", "price": "49.95"}, $.price)
 49.95
@@ -22,6 +132,8 @@ null
 select json_value(null, '$.a');
 json_value(null, $.a)
 null
+select json_value('{}', '$[');
+invalid argument json_value, bad value invalid path expression
 select json_value('{"a": 1}', null);
 json_value({"a": 1}, null)
 null
@@ -117,3 +229,508 @@ select id from json_value_generated_idx force index(extracted_idx) where extract
 id
 3
 drop table json_value_generated_idx;
+select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) null on error) as t;
+t
+12:34:56
+select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) default '01:02:03' on error) as t;
+t
+12:34:56
+select json_value('{"t":"2024-01-02 12:34:56"}', '$.t' returning time(6) error on error) as t;
+t
+12:34:56
+select json_value('"123456"', '$' returning time default '01:02:03' on error) as compact_fallback, json_value(cast('"-123456.789"' as json), '$' returning time(3)) as compact_null, json_value('"12:34:56"', '$' returning time default '01:02:03' on error) as clock_time;
+compact_fallback	compact_null	clock_time
+01:02:03	null	12:34:56
+select json_value('"20240102123456"', '$' returning time default '01:02:03' on error) as compact_datetime, json_value('"240102123456.1239"', '$' returning time(3)) as short_year_datetime, json_value('"12:34:56."', '$' returning time) as empty_fraction;
+compact_datetime	short_year_datetime	empty_fraction
+12:34:56	12:34:56.123000000	12:34:56
+select json_value(json_object('v', cast('2024-01-02 12:34:56' as datetime)), '$.v' returning time default '01:02:03' on error) as native_datetime, json_value(json_object('v', cast('2024-01-02' as date)), '$.v' returning time) as native_date, json_value(json_object('v', cast('12:34:56' as time)), '$.v' returning time) as native_time;
+native_datetime	native_date	native_time
+01:02:03	null	12:34:56
+select json_value('{"d":"2024-01-02 00:00:00"}', '$.d' returning date null on error) as d;
+d
+2024-01-02
+select json_value('{"d":"2024-01-02 12:34:56"}', '$.d' returning date error on error) as d;
+d
+2024-01-02
+select json_value('"12:34:56"', '$' returning time(6) default '2024-01-02 12:34:56' on empty);
+json_value("12:34:56", $ returning time(6) default '2024-01-02 12:34:56' on empty)
+12:34:56
+select json_value('"12:34:56"', '$' returning time(6) default '2024-01-02 12:34:56' on error);
+json_value("12:34:56", $ returning time(6) default '2024-01-02 12:34:56' on error)
+12:34:56
+select json_value('"2024-01-02"', '$' returning date default '2024-01-02 12:34:56' on empty);
+json_value("2024-01-02", $ returning date default '2024-01-02 12:34:56' on empty)
+2024-01-02
+select json_value('"2024-01-02"', '$' returning date default '2024-01-02 12:34:56' on error);
+json_value("2024-01-02", $ returning date default '2024-01-02 12:34:56' on error)
+2024-01-02
+select json_value(null, '$[' returning time(6) null on error);
+Invalid JSON path expression. The error is around character position 2.
+select json_value(null, '$[') as legacy_null;
+legacy_null
+null
+select json_value(cast(null as json), '$[') as json_null, json_value('invalid document', null) as path_null;
+json_null	path_null
+null	null
+drop table if exists json_value_legacy_nulls;
+create table json_value_legacy_nulls (id int primary key, j json, txt varchar(32), p varchar(16));
+insert into json_value_legacy_nulls values (1, null, null, '$['), (2, null, null, '$['), (3, '{"a":1}', 'invalid document', null), (4, '{}', '{}', '$.a'), (5, '{"a":5}', '{"a":5}', '$.a'), (6, '{}', 'invalid document', '$[');
+select id, json_value(j, p) as jv, json_value(txt, p) as tv from json_value_legacy_nulls where id between 1 and 2 order by id;
+id	jv	tv
+1	null	null
+2	null	null
+select id, json_value(j, p) as jv, json_value(txt, p) as tv from json_value_legacy_nulls where id < 6 order by id;
+id	jv	tv
+1	null	null
+2	null	null
+3	null	null
+4	null	null
+5	5	5
+select id from json_value_legacy_nulls where id < 6 and json_value(j, p) is null order by id;
+id
+1
+2
+3
+4
+select json_value(j, p null on error) as jv from json_value_legacy_nulls where id = 1;
+Invalid JSON path expression. The error is around character position 2.
+drop table json_value_legacy_nulls;
+create table json_value_temporal (id int primary key, doc json, text_doc varchar(100), t time(6) generated always as (json_value(doc, '$.t' returning time(6) default '01:02:03' on error)) stored, key t_idx(t));
+insert into json_value_temporal(id, doc, text_doc) values (1, '{"t":"2024-01-02 12:34:56"}', '{"t":"2024-01-02 12:34:56"}'), (2, '{"t":"12:34:56"}', '{"t":"12:34:56"}'), (3, '{"t":"bad"}', '{"t":"bad"}');
+select id, t, json_value(text_doc, '$.t' returning time(6) default '01:02:03' on error) as text_t from json_value_temporal order by id;
+id	t	text_t
+1	12:34:56	12:34:56
+2	12:34:56	12:34:56
+3	01:02:03	01:02:03
+select id from json_value_temporal force index(t_idx) where t = '01:02:03';
+id
+3
+create view json_value_temporal_view as select id, json_value(doc, '$.t' returning time(6) null on error) as t from json_value_temporal;
+select id, t from json_value_temporal_view order by id;
+id	t
+1	12:34:56
+2	12:34:56
+3	null
+alter view json_value_temporal_view as select id, json_value(doc, '$.t' returning time(6) default '01:02:03' on error) as t from json_value_temporal;
+select id, t from json_value_temporal_view order by id;
+id	t
+1	12:34:56
+2	12:34:56
+3	01:02:03
+drop view json_value_temporal_view;
+drop table json_value_temporal;
+prepare json_value_time_stmt from 'select json_value(?, ''$.t'' returning time(6) default ''01:02:03'' on error) as t';
+set @json_value_time_doc = '{"t":"2024-01-02 12:34:56"}';
+execute json_value_time_stmt using @json_value_time_doc;
+t
+12:34:56
+set @json_value_time_doc = '{"t":"12:34:56"}';
+execute json_value_time_stmt using @json_value_time_doc;
+t
+12:34:56
+deallocate prepare json_value_time_stmt;
+prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''invalid date'' on empty)';
+invalid argument parsedate, bad value invalid date
+prepare json_value_bad_default from 'select json_value(''"2024-01-02"'', ''$'' returning date default ''invalid date'' on error)';
+invalid argument parsedate, bad value invalid date
+prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''invalid time'' on empty)';
+invalid input: invalid time value invalid time
+prepare json_value_bad_default from 'select json_value(''"12:34:56"'', ''$'' returning time(6) default ''invalid time'' on error)';
+invalid input: invalid time value invalid time
+set @json_value_saved_sql_mode = @@sql_mode;
+set sql_mode = '';
+drop view if exists json_value_reuse_view;
+drop table if exists json_value_reuse;
+create table json_value_reuse (doc json);
+insert into json_value_reuse values (null);
+select json_value(doc, '$[') as legacy_null, count(*) as n from json_value_reuse group by json_value(doc, '$[');
+legacy_null	n
+null	1
+select json_value(doc, '$[' null on error) as clause_null, count(*) as n from json_value_reuse group by json_value(doc, '$[');
+Invalid JSON path expression. The error is around character position 2.
+select count(*) as n from json_value_reuse group by json_value(doc, '$[') having json_value(doc, '$[' null on error) is null;
+Invalid JSON path expression. The error is around character position 2.
+delete from json_value_reuse;
+insert into json_value_reuse values (json_quote(repeat('x',512))), (json_quote(repeat('x',513)));
+select length(json_value(doc, '$')) as legacy_length, json_value(doc, '$' null on error) is null as clause_null, count(*) as n from json_value_reuse group by json_value(doc, '$') order by legacy_length;
+legacy_length	clause_null	n
+512	0	1
+513	1	1
+select length(json_value(doc, '$')) as legacy_length, count(*) as n from json_value_reuse group by json_value(doc, '$') having json_value(doc, '$' null on error) is null;
+legacy_length	n
+513	1
+select length(json_value(doc, '$' null on error)) as clause_length, count(*) as n from json_value_reuse group by json_value(doc, '$' null on empty) having json_value(doc, '$' null on empty null on error) is not null;
+clause_length	n
+512	1
+create view json_value_reuse_view as select json_value(doc, '$' null on error) is null as clause_null, count(*) as n from json_value_reuse group by json_value(doc, '$');
+select clause_null, n from json_value_reuse_view order by clause_null;
+clause_null	n
+0	1
+1	1
+drop view json_value_reuse_view;
+drop table json_value_reuse;
+set sql_mode = @json_value_saved_sql_mode;
+select json_value('"x"', '$' returning char) as omitted_char, json_value('"x"', '$' returning char(12)) as sized_char, json_value('"7"', '$' returning unsigned) as unsigned_control;
+omitted_char	sized_char	unsigned_control
+x	x	7
+drop table if exists json_value_char_origin;
+create table json_value_char_origin (id int primary key, doc json, d varchar(32) default (json_value('"seed"', '$' returning char)), g varchar(32) generated always as (json_value(doc, '$' returning char)) stored);
+insert into json_value_char_origin(id, doc) values (1, '"alpha"');
+select id, d, g from json_value_char_origin order by id;
+id	d	g
+1	seed	alpha
+alter table json_value_char_origin add column extra int default 7, algorithm=copy;
+insert into json_value_char_origin(id, doc) values (2, '"beta"');
+select id, d, g, extra from json_value_char_origin order by id;
+id	d	g	extra
+1	seed	alpha	7
+2	seed	beta	7
+drop table json_value_char_origin;
+drop view if exists json_value_calendar_view;
+create view json_value_calendar_view as select week(cast('2024-12-31' as date), 3) as w, dayofyear(cast('2024-12-31' as date)) as d, json_value('1', '$' returning signed) as v;
+select w, d, v from json_value_calendar_view;
+w	d	v
+1	366	1
+drop view json_value_calendar_view;
+select json_value('123.45', '$' returning signed default -7 on error) as number_value, json_value('"123.45"', '$' returning signed default -7 on error) as string_value, json_value('123.55', '$' returning signed default -7 on error) as rounded_value;
+number_value	string_value	rounded_value
+123	-7	124
+select json_value('"123.455"', '$' returning decimal(6,2)) as rounded_decimal, json_value('123.45', '$' returning decimal(6,4)) as decimal_overflow;
+rounded_decimal	decimal_overflow
+123.46	null
+select json_value('{}', '$.x' returning signed default 9007199254740993 on empty) as exact_default;
+exact_default
+9007199254740993
+select json_value('1', '$' returning signed default 9007199254740993e0 on empty);
+Data truncation: Truncated incorrect INTEGER SIGNED value: '9.007199254740992e15'
+select json_value('1', '$' returning signed default 'true' on error);
+Data truncation: Truncated incorrect INTEGER SIGNED value: 'true'
+select json_value('43', '$' returning year) as short_year, json_value('2026', '$' returning year) + 0 as full_year;
+short_year	full_year
+null	2026
+select json_value('2026', '$' returning year default 1 on error);
+Data truncation: YEAR value is out of range in 'json_value'
+select json_value('{}', '$.x' returning signed default true on empty) as bool_default;
+bool_default
+1
+prepare json_value_exact_default from 'select json_value(?, ''$.x'' returning signed default 9007199254740993 on empty) as exact_default';
+set @json_value_empty_doc = '{}';
+execute json_value_exact_default using @json_value_empty_doc;
+exact_default
+9007199254740993
+deallocate prepare json_value_exact_default;
+select json_value('{}', '$.x' returning date default date '2020-01-02' on empty) as d, json_value('{}', '$.x' returning time default time '12:34:56' on empty) as t, json_value('{}', '$.x' returning datetime default timestamp '2020-01-02 12:34:56' on empty) as dt;
+d	t	dt
+2020-01-02	12:34:56	2020-01-02 12:34:56
+select json_value('["2020-01-01","2020-01-02"]', '$[*]' returning date default date '1999-12-31' on error) as typed_error_default;
+typed_error_default
+1999-12-31
+select hex(json_value('"a"', '$' returning binary(4))) as binary_result, hex(json_value('{}', '$.x' returning binary(4) default 'a' on empty)) as binary_default, hex(json_value('"a"', '$' returning binary)) as binary_unbounded;
+binary_result	binary_default	binary_unbounded
+61	61	61
+select json_value('"a"', '$' returning char(4)) = 'A' as binary_collation, json_value('"a"', '$' returning char(4) charset utf8mb4) like 'A' as explicit_charset;
+binary_collation	explicit_charset
+0	1
+select json_value('1', '$.x' error on empty);
+Data truncation: No value was found by 'json_value' on the specified path.
+select json_value('[1,2]', '$[*]' error on error);
+Data truncation: More than one value was found by 'json_value' on the specified path.
+select JSON_VALUE('1', '$');
+JSON_VALUE(1, $)
+1
+create table json_value_roundtrip (id int primary key, doc varchar(32));
+insert into json_value_roundtrip values (1, '{}'), (2, '{"x": "invalid"}'), (3, '{"x": 3}');
+set @json_value_roundtrip_sql_mode = @@sql_mode;
+set sql_mode = '';
+create view json_value_roundtrip_standard as select *, json_value(doc, '$.x' returning signed integer default 5 on empty default 7 on error) as n, json_value(doc, '$.x' returning char(5) default 'a\\b''c' on empty default 'd\\e''f' on error) as s from json_value_roundtrip;
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create view json_value_roundtrip_nbe as select *, json_value(doc, '$.x' returning unsigned int default 5 on empty default 7 on error) as n, json_value(doc, '$.x' returning char(5) default 'a\b''c' on empty default 'd\e''f' on error) as s from json_value_roundtrip;
+select id, n, hex(s) as text_hex from json_value_roundtrip_standard order by id;
+id	n	text_hex
+1	5	615C622763
+2	7	645C652766
+3	3	33
+set sql_mode = '';
+select id, n, hex(s) as text_hex from json_value_roundtrip_nbe order by id;
+id	n	text_hex
+1	5	615C622763
+2	7	645C652766
+3	3	33
+set sql_mode = @json_value_roundtrip_sql_mode;
+drop view json_value_roundtrip_standard;
+drop view json_value_roundtrip_nbe;
+drop table json_value_roundtrip;
+set @json_value_check_sql_mode = @@sql_mode;
+set sql_mode = '';
+create table json_value_check_default (id int primary key, doc varchar(32), constraint ck_json_value_default check (hex(json_value(doc, '$.x' returning char(5) default 'a\\b''c' on empty)) = '615C622763'));
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+insert into json_value_check_default values (1, '{}');
+insert into json_value_check_default values (2, '{"x":"other"}');
+constraint violation: Check constraint 'ck_json_value_default' is violated
+select id, doc from json_value_check_default order by id;
+id	doc
+1	{}
+drop table json_value_check_default;
+set sql_mode = @json_value_check_sql_mode;
+drop table if exists json_value_warning_rows;
+create table json_value_warning_rows (id int primary key);
+insert into json_value_warning_rows values (1), (2), (3);
+select json_value('bad', '$' returning signed null on error) as v from json_value_warning_rows order by id;
+v
+null
+null
+null
+show count(*) warnings;
+@@session.warning_count
+3
+select json_value('bad', '$' returning signed default 7 on error) as v from json_value_warning_rows order by id;
+v
+7
+7
+7
+show count(*) warnings;
+@@session.warning_count
+3
+select json_value('"7"', '$' returning signed null on error) as v from json_value_warning_rows order by id;
+v
+7
+7
+7
+show count(*) warnings;
+@@session.warning_count
+0
+select case when id=2 then json_value('bad', '$' returning signed null on error) else 5 end as v from json_value_warning_rows order by id;
+v
+5
+null
+5
+show count(*) warnings;
+@@session.warning_count
+1
+select json_value('"bad"', '$' returning signed default 7 on error) as v from json_value_warning_rows order by id;
+v
+7
+7
+7
+show count(*) warnings;
+@@session.warning_count
+0
+select json_value('bad', '$' returning signed error on error) as v;
+Data truncation: Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 0.
+drop table json_value_warning_rows;
+select json_value(123, '$' returning signed default -7 on error) as invalid_doc_type;
+Data truncation: Invalid data type for JSON data in argument 1 to function json_value; a JSON string or JSON type is required.
+select json_value(x'3132', '$' returning signed default -7 on error) as binary_doc;
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select json_value(x'3132', '$' returning signed) as unused_binary_doc where 1=0;
+unused_binary_doc
+select json_value(cast(null as binary), '$' returning signed) as null_binary_doc;
+null_binary_doc
+null
+select json_value('{}', '$[' returning signed) as invalid_path where 1=0;
+Invalid JSON path expression. The error is around character position 2.
+select json_value('"900:00:00"', '$' returning time default '00:00:01' on error) as ranged_time, json_value('"420101"', '$' returning date) as compact_date;
+ranged_time	compact_date
+00:00:01	2042-01-01
+select json_value('1', '$' returning time default time '900:00:00' on error) as invalid_typed_time;
+Incorrect TIME value: '900:00:00'
+select json_value('{}', '$.x' returning time default date '2020-01-02' on empty) as midnight;
+midnight
+00:00:00
+select json_value(concat('"', repeat('9', 38), '.5"'), '$' returning decimal(38,0) default -7 on error) as decimal_carry;
+decimal_carry
+100000000000000000000000000000000000000
+select json_value('1.234567890123456789', '$' returning decimal(30,18)) as raw_number, json_value('"1.234567890123456789"', '$' returning decimal(30,18)) as exact_text;
+raw_number	exact_text
+1.234567890123457000	1.234567890123456789
+select json_value('1.25', '$' returning float(25)) as float_precision;
+float_precision
+1.25
+select json_value('1', '$' returning float(54)) as float_precision_range;
+Too-big precision 54 specified for 'CAST'. Maximum is 53.
+select json_value('1', '$' returning float(10,2)) as float_display_width;
+SQL parser error: JSON_VALUE RETURNING FLOAT accepts only one precision argument
+select json_value(repeat('[',101), '$' returning signed default -7 on error) as too_deep;
+Data truncation: The JSON document exceeds the maximum depth.
+select json_value(' ', '$' returning signed default -7 on error) as empty_document;
+empty_document
+-7
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "The document is empty." at position 1.
+select json_value('{"n":1e999}', '$.n' returning signed default -7 on error) as document_number_overflow;
+document_number_overflow
+-7
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Number too big to be stored in double." at position 5.
+set time_zone = '+00:00';
+set timestamp = 1700000000;
+prepare json_value_temporal_default from 'select json_value(''{}'', ''$.x'' returning datetime default time ''12:34:56'' on empty) as prepared_datetime';
+set timestamp = 1700100000;
+execute json_value_temporal_default;
+prepared_datetime
+2023-11-14 12:34:56
+deallocate prepare json_value_temporal_default;
+create view json_value_calendar_view as select json_value('{}', '$.x' returning datetime default time '12:34:56' on empty) as view_datetime;
+set timestamp = 1700200000;
+select view_datetime from json_value_calendar_view;
+view_datetime
+2023-11-17 12:34:56
+drop view json_value_calendar_view;
+set time_zone = '+03:00';
+select json_value('{}', '$.x' returning datetime default timestamp '2020-01-02 12:34:56+01:00' on empty) as zoned_datetime;
+zoned_datetime
+2020-01-02 14:34:56
+set time_zone = default;
+set timestamp = default;
+select json_value('1.000000059604644775390625', '$' returning float) as raw_midpoint, json_value('"1.000000059604644775390625"', '$' returning float) as text_midpoint, json_value('{}', '$.x' returning float default 1.000000059604644775390625 on empty) as default_midpoint;
+raw_midpoint	text_midpoint	default_midpoint
+1	1	1
+select json_value('{}', '$.x' returning datetime(6) default timestamp '2020-01-02 12:34:56.9999999' on empty) as typed_timestamp, json_value('"2020-01-02 12:34:56.9999999"', '$' returning datetime(6)) as extracted_timestamp;
+typed_timestamp	extracted_timestamp
+2020-01-02 12:34:57	2020-01-02 12:34:56.999999000
+select json_value('[1]', '$**[0]' returning signed error on error) as single_node, json_value('[1,1]', '$**[0]' returning signed default 7 on error) as two_nodes;
+single_node	two_nodes
+1	7
+select json_value('{"a":1,"nested":{"a":2}}', '$**.a' returning signed default 7 on error) as recursive_multiple, json_value('{"a":1}', '$**.missing' returning signed default 9 on empty error on error) as recursive_empty;
+recursive_multiple	recursive_empty
+7	9
+select json_value('{"child":{"child":{"leaf":42}}}', '$**.child**.leaf' returning signed error on error) as repeated_match, json_value('{"child":{"leaf":1,"nested":{"leaf":1}}}', '$**.child**.leaf' returning signed default 7 on error) as distinct_matches, json_value('{"child":{"leaf":1}}', '$**.child**.missing' returning signed default 9 on empty) as no_match;
+repeated_match	distinct_matches	no_match
+42	7	9
+select json_value('{"😀":1}', '$.😀' returning signed) as invalid_unquoted_member;
+Invalid JSON path expression. The error is around character position 6.
+select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted_unicode_member;
+quoted_unicode_member
+1
+select json_value('{"a" 3}', '$' returning signed default 7 on error) as missing_colon;
+missing_colon
+7
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Missing a colon after a name of object member." at position 5.
+select json_value('{"a" 3}', '$' returning signed error on error) as missing_colon_error;
+Data truncation: Invalid JSON text in argument 1 to function json_value: "Missing a colon after a name of object member." at position 5.
+select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_decimal_default;
+exact_decimal_default
+9007199254740993.00
+select json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_decimal_error;
+exact_decimal_error
+-9007199254740993.00
+select json_value('{}', '$.x' returning decimal(16,16) default '000.0000000000000001' on empty) as tiny_decimal_empty, json_value('[]', '$' returning decimal(16,16) default '-000.0000000000000001' on error) as tiny_decimal_error;
+tiny_decimal_empty	tiny_decimal_error
+0.0000000000000001	-0.0000000000000001
+select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty) as surplus_scale;
+Data truncation: DECIMAL DEFAULT value is out of range in 'json_value'
+select json_value('{}', '$.x' returning signed default 1.0 on empty) as decimal_to_signed;
+Data truncation: Truncated incorrect INTEGER SIGNED value: '1.0'
+select json_value('"1 "', '$' returning double default 17 on error) as extracted_trailing, json_value('" 1"', '$' returning float default 17 on error) as extracted_leading, json_value('{}', '$.x' returning double default '1 ' on empty) as default_trailing;
+extracted_trailing	extracted_leading	default_trailing
+17	1	1
+select date_format(json_value('{}', '$.x' returning datetime(6) default timestamp '200102123456.9999999' on empty), '%Y-%m-%d %H:%i:%s.%f') as compact_typed_timestamp, date_format(json_value('"200102123456.9999999"', '$' returning datetime(6)), '%Y-%m-%d %H:%i:%s.%f') as compact_extraction;
+compact_typed_timestamp	compact_extraction
+2020-01-02 12:34:57.000000	2020-01-02 12:34:56.999999
+select json_value('{}', '$.x' returning date default date '200102' on empty) as compact_date_default, json_value('{}', '$.x' returning datetime default '20200102' on empty) as compact_datetime_default;
+compact_date_default	compact_datetime_default
+2020-01-02	2020-01-02 00:00:00
+select json_value('{"a":1e}', '$' returning signed default 7 on error) as missing_exponent;
+missing_exponent
+7
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Miss exponent in number." at position 7.
+select json_value('1e+', '$' returning signed default 7 on error) as missing_exponent_eof;
+missing_exponent_eof
+7
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Miss exponent in number." at position 3.
+select json_value('{"a":1.}', '$' returning signed error on error) as missing_fraction;
+Data truncation: Invalid JSON text in argument 1 to function json_value: "Miss fraction part in number." at position 7.
+set time_zone = '+00:00';
+select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
+zoned_default
+2020-01-01 22:34:56.125000
+select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
+Data truncation: TIME DEFAULT value is out of range in 'json_value'
+set @json_value_offset_sql = concat('select cast(json_value(''{}'', ''$.x'' returning time(3) default ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as next_day_clock, cast(json_value(''{}'', ''$.x'' returning time(3) default timestamp ''', date_format(utc_date(), '%Y-%m-%d'), ' 23:30:00.125-01:00'' on empty) as char) as typed_next_day_clock');
+prepare json_value_offset_default from @json_value_offset_sql;
+execute json_value_offset_default;
+next_day_clock	typed_next_day_clock
+00:30:00.125	00:30:00.125
+deallocate prepare json_value_offset_default;
+select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01:00' on empty) as overflow_datetime;
+Data truncation: Truncated incorrect datetime value: '9999-12-31 23:30:00-01:00'
+select json_value('{}', '$.x' returning datetime default timestamp '9999-12-31 23:30:00-01:00' on empty) as typed_overflow_datetime;
+Data truncation: Truncated incorrect datetime value: '9999-12-31 23:30:00-01:00'
+select json_value('{}', '$.x' returning datetime(6) default '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_datetime;
+Data truncation: Truncated incorrect datetime value: '0001-01-01 00:59:59.999999+01:00'
+select json_value('{}', '$.x' returning datetime(6) default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as typed_underflow_datetime;
+Data truncation: Truncated incorrect datetime value: '0001-01-01 00:59:59.999999+01:00'
+select json_value('{}', '$.x' returning date default '2020-01-02 00:30:00+01:00' on empty) as date_empty, json_value('[]', '$' returning date default '2020-01-02 23:30:00.125-01:00' on error) as date_error;
+date_empty	date_error
+2020-01-01	2020-01-03
+select json_value('{}', '$.x' returning date default '9999-12-31 23:30:00-01:00' on empty) as string_overflow_date;
+Data truncation: Truncated incorrect date value: '9999-12-31 23:30:00-01:00'
+set @json_value_date_saved_mode = @@sql_mode;
+set sql_mode = '';
+select json_value('{}', '$.x' returning date default '2020-01-02 22:59:59.9999999-01:00' on empty) as date_fraction;
+date_fraction
+2020-01-03
+set sql_mode = 'TIME_TRUNCATE_FRACTIONAL';
+select json_value('{}', '$.x' returning date default '2020-01-02 22:59:59.9999999-01:00' on empty) as date_fraction;
+date_fraction
+2020-01-02
+set sql_mode = @json_value_date_saved_mode;
+select json_value('{}', '$.x' returning date default timestamp '9999-12-31 23:30:00-01:00' on empty) as overflow_date;
+Data truncation: Truncated incorrect date value: '9999-12-31 23:30:00-01:00'
+select json_value('{}', '$.x' returning date default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_date;
+Data truncation: Truncated incorrect date value: '0001-01-01 00:59:59.999999+01:00'
+select json_value('{}', '$.x' returning date default timestamp '0001-01-01 01:00:00+01:00' on empty) as min_date, json_value('{}', '$.x' returning date default timestamp '9999-12-31 22:59:59.999999-01:00' on empty) as max_date;
+min_date	max_date
+0001-01-01	9999-12-31
+set time_zone = '+08:00';
+select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
+datetime_default	time_default
+2020-01-02 06:34:56	06:34:56
+set time_zone = default;
+select json_value('{}', '$.x' returning json default x'3132' on empty) as binary_default;
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select json_value('{}', '$.x' returning json default 1e0 on empty) as approximate_default;
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select json_value('{}', '$.x' returning json default 1 on empty) as integer_json, json_value('{}', '$.x' returning json default '12' on empty) as text_json;
+integer_json	text_json
+1	12
+select json_value('{}', '$.x' returning unsigned default -0 on empty) as numeric_zero;
+numeric_zero
+0
+select json_value('{}', '$.x' returning unsigned default '-00' on empty) as text_zero;
+Data truncation: UNSIGNED DEFAULT value is out of range in 'json_value'
+select json_value('"\\uD800"', '$' default 'ERR' on error) as high_surrogate;
+high_surrogate
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 1.
+select json_value('"\\uDC00"', '$' default 'ERR' on error) as low_surrogate;
+low_surrogate
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 1.
+select json_value('{"\\uD800":1}', '$' returning json error on error) as surrogate_key;
+Data truncation: Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 2.
+select json_value('"\\uD83D\\uDE00"', '$' returning char) as paired_surrogates;
+paired_surrogates
+😀
+show count(*) warnings;
+@@session.warning_count
+0
+select json_value('"1e+', '$' default 'ERR' on error) as open_string;
+open_string
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Missing a closing quotation mark in string." at position 4.

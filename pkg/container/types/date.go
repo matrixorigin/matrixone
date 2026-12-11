@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
 const (
@@ -410,6 +412,16 @@ func parseDateCast(ctx context.Context, s string, observe bool, discardedClock *
 		return DateFromCalendar(year, month, day), nil
 	}
 	return -1, temporalInvalidArg(ctx, "parsedate", s, observe)
+}
+
+// ParseDateCastWithoutTime preserves ParseDateCast's date grammar while
+// rejecting a datetime component in a typed DATE literal.
+func ParseDateCastWithoutTime(s string) (Date, error) {
+	s = strings.TrimSpace(s)
+	if strings.ContainsAny(s, " T") {
+		return ZeroDate, moerr.NewInvalidArgNoCtx("parsedate", s)
+	}
+	return ParseDateCast(s)
 }
 
 // date[0001-01-01 to 9999-12-31]

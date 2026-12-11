@@ -374,6 +374,71 @@ func TestPathIteratorCancellationLeavesCursorResumable(t *testing.T) {
 	require.Equal(t, "1", value.String())
 }
 
+type pathCheckBudget struct {
+	context.Context
+	cancel context.CancelFunc
+	left   int
+}
+
+func (ctx *pathCheckBudget) Err() error {
+	if ctx.left == 0 {
+		ctx.cancel()
+	} else {
+		ctx.left--
+	}
+	return ctx.Context.Err()
+}
+
+func TestQuerySingleDistinctValueStopsAfterTwoMatches(t *testing.T) {
+	root, err := ParseFromString(`[1,1,1]`)
+	require.NoError(t, err)
+	path, err := ParseJsonPath("$[*]")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Five traversal steps can reach the first two elements only.
+	budget := &pathCheckBudget{Context: ctx, cancel: cancel, left: 5}
+	value, exists, multiple, err := root.QuerySingleDistinctValue(budget, path)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.True(t, multiple)
+	require.Equal(t, "1", value.String())
+	require.NoError(t, ctx.Err())
+}
+
+func TestQuerySingleDistinctValueBoundsRecursiveWork(t *testing.T) {
+	root, err := ParseFromString(`{"child":{"child":{"child":{"child":{"leaf":42}}}}}`)
+	require.NoError(t, err)
+	path, err := ParseJsonPath("$**.child**.child**.leaf")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Check a deterministic traversal budget independent of machine speed.
+	budget := &pathCheckBudget{Context: ctx, cancel: cancel, left: 80}
+	value, exists, multiple, err := root.QuerySingleDistinctValue(budget, path)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.False(t, multiple)
+	require.Equal(t, "42", value.String())
+}
+
+func TestQuerySingleDistinctValuePropagatesCancellation(t *testing.T) {
+	root, err := ParseFromString(`[{"a":1},{"b":2}]`)
+	require.NoError(t, err)
+	path, err := ParseJsonPath("$**.a")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	budget := &pathCheckBudget{Context: ctx, cancel: cancel, left: 5}
+	_, exists, multiple, err := root.QuerySingleDistinctValue(budget, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, exists)
+	require.False(t, multiple)
+}
+
 func TestPathIteratorDoesNotCollectWholeWildcard(t *testing.T) {
 	const count = 10_000
 	var document strings.Builder

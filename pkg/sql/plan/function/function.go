@@ -1179,6 +1179,10 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		if oid == powerNullOnNonFiniteOverload {
 			return false
 		}
+	case JSON_VALUE:
+		if oid == 2 {
+			return false
+		}
 	case DIV, INTEGER_DIV, MOD,
 		EXP, COT, DEGREES, ACOSH, ATANH,
 		JSON_EXTRACT, JSON_EXTRACT_STRING, JSON_EXTRACT_FLOAT64,

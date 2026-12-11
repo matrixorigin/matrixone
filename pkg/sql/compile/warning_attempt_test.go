@@ -23,6 +23,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -42,6 +44,87 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestJSONValueWarningsFollowSelectedRowsAndAttemptOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rows      []uint64
+		commit    bool
+		published uint64
+	}{
+		{"no selected rows", []uint64{}, true, 0},
+		{"selected rows", []uint64{0, 2}, true, 2},
+		{"all rows", nil, true, 3},
+		{"discarded attempt", nil, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t, testutil.WithFileService(nil))
+			t.Cleanup(proc.Free)
+			proc.SetStmtProfile(&process.StmtProfile{})
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+			proc.SetBaseProcessRunningStatus(true)
+			session := &remoteWarningSession{}
+			proc.Session = session
+
+			text := func(value string) *plan.Expr {
+				return &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}}}}
+			}
+			number := plan2.MakePlan2Int64ConstExprWithType
+			target := &plan.Expr{Typ: types.T_int64.ToType().PlanType(), Expr: &plan.Expr_T{T: &plan.TargetType{}}}
+			const rows = 3
+			docType := types.T_varchar.ToType()
+			document := &plan.Expr{Typ: docType.PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+			expr := &plan.Expr{Typ: target.Typ, Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: planfunction.EncodeOverloadID(planfunction.JSON_VALUE, 2), ObjName: "json_value"},
+				Args: []*plan.Expr{document, text("$"), target, number(1), number(0), number(3), number(7)},
+			}}}
+			bad := []byte("bad")
+			values := testutil.MakeVarlenaVector([][]byte{bad, bad, bad}, nil, docType, proc.Mp())
+			t.Cleanup(func() { values.Free(proc.Mp()) })
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = values
+			input.SetRowCount(rows)
+			eval, err := colexec.NewExpressionExecutor(proc, expr)
+			require.NoError(t, err)
+			t.Cleanup(eval.Free)
+			var selected *bitmap.Bitmap
+			if tc.rows != nil {
+				selected = new(bitmap.Bitmap)
+				t.Cleanup(selected.Free)
+				require.NoError(t, selected.InitWithSize(rows, proc.Mp()))
+				for _, row := range tc.rows {
+					selected.Add(row)
+				}
+			}
+
+			attempt := newWarningAttempt(proc, false)
+			defer func() {
+				if attempt != nil {
+					attempt.finish(false, session)
+				}
+			}()
+			result, err := eval.Eval(proc, []*batch.Batch{input}, selected)
+			require.NoError(t, err)
+			require.Equal(t, rows, result.Length())
+			for row := uint64(0); row < rows; row++ {
+				if selected == nil || selected.Contains(row) {
+					require.False(t, result.IsNull(row))
+					require.Equal(t, int64(7), vector.GetFixedAtWithTypeCheck[int64](result, int(row)))
+				} else {
+					require.True(t, result.IsNull(row))
+				}
+			}
+			require.Zero(t, session.totalWarnings, "an in-flight attempt must not publish to the session")
+			attempt.finish(tc.commit, session)
+			attempt = nil
+			require.Equal(t, tc.published, session.totalWarnings)
+			for _, warning := range session.warnings {
+				require.Equal(t, moerr.ER_INVALID_JSON_TEXT_IN_PARAM, warning.code)
+			}
+			require.Nil(t, proc.WarningSink)
+		})
+	}
+}
 
 func TestWarningAttemptPreservesNoteLevelsAndRetry(t *testing.T) {
 	proc := testutil.NewProcess(t)
