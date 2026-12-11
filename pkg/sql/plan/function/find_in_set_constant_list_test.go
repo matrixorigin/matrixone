@@ -195,10 +195,11 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 		name    string
 		charset uint8
 		want    []uint64
+		checks  int
 	}{
-		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}},
-		{"general", text.Charset, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}},
-		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502, 1501, 1502, 1501, 1502, 1501, 1502}},
+		{"unicode", types.CharsetUTF8MB4UnicodeCI, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}, 5},
+		{"general", text.Charset, []uint64{1501, 1501, 1501, 1501, 1501, 1501, 1501, 1501}, 5},
+		{"legacy binary", types.CharsetLegacy, []uint64{1501, 1502, 1501, 1502, 1501, 1502, 1501, 1502}, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listType := text
@@ -213,7 +214,9 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
 			ok, info := caseData.RunAndFree()
 			require.True(t, ok, info)
-			require.Equal(t, 5, probe.checks, "two near-end scans must pay for the whole-list size probe before indexing")
+			// Folded matches stop on A before the final member. A byte-wise
+			// hit on the terminal a learns the size without the size probe.
+			require.Equal(t, tc.checks, probe.checks, "completed hits avoid redundant size learning")
 			require.Less(t, probe.checks, len(tc.want), "later rows must reuse the index instead of scanning every row")
 		})
 	}
@@ -412,4 +415,37 @@ func TestFindInSetDynamicListAfterConstantIndex(t *testing.T) {
 	)
 	succeed, info := caseData.RunAndFree()
 	require.True(t, succeed, info)
+}
+
+func TestFindInSetCompletedHitLearnsThresholdWithoutRereading(t *testing.T) {
+	members := make([]string, 1025)
+	for i := range members {
+		members[i] = fmt.Sprintf("member%d", i)
+	}
+	members[1] = strings.Repeat("x", 1<<20)
+	list := strings.Join(members, ",")
+	for _, tc := range []struct {
+		name    string
+		needles []string
+		want    []uint64
+	}{
+		{"late then early", []string{members[1024], members[0]}, []uint64{1025, 1}},
+		{"early then late", []string{members[0], members[1024]}, []uint64{1, 1025}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			probe := &findInSetProbeContext{Context: proc.Ctx}
+			proc.Ctx = probe
+			text := types.T_varchar.ToType()
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, tc.needles, nil),
+				NewFunctionTestConstInput(text, []string{list}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+			// The only check is at member 1,024. A redundant size probe over
+			// the 1 MiB list adds checks at each 64 KiB chunk boundary.
+			require.Equal(t, 1, probe.checks, "a complete hit already knows the member count")
+		})
+	}
 }

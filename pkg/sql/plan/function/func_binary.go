@@ -8523,10 +8523,12 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 			// slice per row, matching the upstream no-allocation iteration.
 			j := 0
 			noLaterNonNull := false
-			missedWholeList := false
+			completedWholeList := false
 			scannedBytes := 0
 			for rest := listBytes; ; {
 				member, r, more := bytes.Cut(rest, commaSeparator)
+				// Reaching the boundary teaches the size even on a hit.
+				completedWholeList = !more
 				if constantListEligible && !state.thresholdKnown {
 					scannedBytes = len(listBytes) - len(r)
 				}
@@ -8543,7 +8545,6 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 					break
 				}
 				if !more {
-					missedWholeList = true
 					break
 				}
 				// Once a long scan can amortize an index, finish this row via
@@ -8577,8 +8578,8 @@ func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
 				rest = r
 				j++
 			}
-			if missedWholeList && constantListEligible && !state.thresholdKnown {
-				// A completed miss already visited every member of the
+			if completedWholeList && constantListEligible && !state.thresholdKnown {
+				// A completed scan already visited every member of the
 				// constant list, so the member count needed to price index
 				// setup is learned without reading anything new.
 				state.workThreshold = max(state.workThreshold, (j+1)*2)
