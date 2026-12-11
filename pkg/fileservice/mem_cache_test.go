@@ -98,6 +98,8 @@ func TestMemCacheLeak(t *testing.T) {
 	assert.Nil(t, err)
 	vec.Release()
 
+	assert.Equal(t, int64(1), cachedBytes(m))
+	m.releaseIdleCacheData()
 	assert.Equal(t, int64(1), m.cache.Capacity()-m.cache.Available())
 	assert.Equal(t, int64(size)-1, m.cache.Available())
 	assert.Equal(t, int64(1), m.cache.Used())
@@ -683,7 +685,7 @@ func TestMemoryCachePressureAdmissionSkipsWritesAboveTarget(t *testing.T) {
 		}},
 	}
 	assert.NoError(t, cache.Update(ctx, vec, false))
-	assert.Equal(t, int64(5), cache.cache.Used())
+	assert.Equal(t, int64(5), cachedBytes(cache), "the copy made for the rejected entry is idle, not cached")
 
 	_, ok := cache.cache.Get(ctx, fscache.CacheKey{Path: "foo", Offset: 5, Sz: 1})
 	assert.False(t, ok)
@@ -773,7 +775,7 @@ func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
 		}},
 	}
 	assert.NoError(t, cache.Update(ctx, coldVec, false))
-	assert.Equal(t, int64(2), cache.cache.Used())
+	assert.Equal(t, int64(2), cachedBytes(cache), "the copy made for the rejected entry is idle, not cached")
 	_, ok = cache.cache.Get(ctx, key3)
 	assert.False(t, ok)
 
@@ -786,7 +788,7 @@ func TestMemoryCachePressureAdmissionAdmitsGhostEntry(t *testing.T) {
 		}},
 	}
 	assert.NoError(t, cache.Update(ctx, ghostVec, false))
-	assert.Equal(t, int64(2), cache.cache.Used())
+	assert.Equal(t, int64(2), cachedBytes(cache))
 	_, ok = cache.cache.Get(ctx, key0)
 	assert.True(t, ok)
 	_, ok = cache.cache.Get(ctx, key1)
@@ -823,4 +825,10 @@ func TestMemoryCachePressureAdmissionExpires(t *testing.T) {
 func setTestMemoryCache(cache fscache.DataCache, ctx context.Context, key fscache.CacheKey, data fscache.Data) error {
 	_, err := cache.Set(ctx, key, data, fscache.ReadVersion{})
 	return err
+}
+
+// cachedBytes is the part of a MemCache's Used held by cached entries: Used also counts the
+// reservations of allocated data not yet cached, idle buffers kept for reuse included.
+func cachedBytes(m *MemCache) int64 {
+	return m.cache.Used() - m.reservedBytes.Load()
 }
