@@ -16,7 +16,6 @@ package mpool
 
 import (
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -78,16 +77,16 @@ func (mp *MPool) checkPrefetch(addrs []uintptr) {
 // liveRanges returns the [start, end) address ranges of mp's live
 // allocations and mappings.
 func (mp *MPool) liveRanges() (ranges [][2]uintptr) {
-	add := func(ptr unsafe.Pointer, size int64) {
-		ranges = append(ranges, [2]uintptr{uintptr(ptr), uintptr(ptr) + uintptr(size)})
+	add := func(start uintptr, size int64) {
+		ranges = append(ranges, [2]uintptr{start, start + uintptr(size)})
 	}
 	if mp.noLock {
 		// The owner's own maps: Prefetch runs on the owner's goroutine.
 		for ptr, hdr := range mp.ptrs {
-			add(ptr, int64(hdr.allocSz))
+			add(uintptr(ptr), int64(hdr.allocSz))
 		}
 		for ptr, meta := range mp.accountedPtrs {
-			add(ptr, int64(meta.hdr.allocSz))
+			add(uintptr(ptr), int64(meta.hdr.allocSz))
 		}
 	} else {
 		for i := range globalPtrShards {
@@ -95,12 +94,12 @@ func (mp *MPool) liveRanges() (ranges [][2]uintptr) {
 			shard.mu.Lock()
 			for ptr, reg := range shard.m {
 				if reg.owner.id == mp.id {
-					add(ptr, int64(reg.allocSz))
+					add(uintptr(ptr), int64(reg.allocSz))
 				}
 			}
 			for ptr, meta := range shard.accounted {
 				if meta.hdr.poolId == mp.id {
-					add(ptr, int64(meta.hdr.allocSz))
+					add(uintptr(ptr), int64(meta.hdr.allocSz))
 				}
 			}
 			shard.mu.Unlock()
@@ -109,7 +108,7 @@ func (mp *MPool) liveRanges() (ranges [][2]uintptr) {
 	mappedRegions.Lock()
 	for ptr, region := range mappedRegions.m {
 		if region.pool.id == mp.id {
-			add(ptr, region.size)
+			add(uintptr(ptr), region.size)
 		}
 	}
 	mappedRegions.Unlock()

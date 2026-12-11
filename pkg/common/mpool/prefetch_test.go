@@ -15,13 +15,13 @@
 package mpool
 
 import (
+	"reflect"
 	"testing"
-	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
 
-func addrOf(bs []byte, i int) uintptr { return uintptr(unsafe.Pointer(&bs[i])) }
+func addrOf(bs []byte, i int) uintptr { return reflect.ValueOf(&bs[i]).Pointer() }
 
 // With checking on, Prefetch accepts any address inside the pool's live
 // allocations and mappings, and refuses everything else: the Go heap,
