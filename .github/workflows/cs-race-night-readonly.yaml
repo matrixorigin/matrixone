@@ -9,7 +9,7 @@ jobs:
   capacity:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
-      github.run_attempt == 1 && github.event.before == '5ba742ba8fbf1a1550e21ec45d6281efadce0496'
+      github.run_attempt == 1 && github.event.before == '7f724466ebe8f81d7618e6c878a246bb4be469c7'
     runs-on: ubuntu-latest
     environment: ci
     timeout-minutes: 6
