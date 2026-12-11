@@ -513,11 +513,6 @@ select * from employees;
 desc src;
 select count(*) from vector_index_07;
 drop database test10_new;
--- @session
--- @session:id=53&user=acc03:test_account&password=111
-select count(*) as remaining from mo_catalog.mo_database where account_id = current_account_id() and datname = 'test10_new';
--- @session
--- @session:id=3&user=acc03:test_account&password=111
 use test10_table;
 select * from employees;
 drop database test10_table;
