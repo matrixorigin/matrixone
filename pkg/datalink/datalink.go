@@ -268,6 +268,11 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 		FilePath: readPath,
 		Entries:  []fileservice.IOEntry{fileservice.ReadAtMostEntry(d.Offset, d.Size, &r)},
 	}
+	// A bounded read from a configured service can hit a range cached by
+	// another consumer before a peer replaced the external file.
+	if d.Size >= 0 && !d.ownsService(path) {
+		vec.Policy = fileservice.SkipAllCache
+	}
 	err = fs.Read(proc.Ctx, &vec)
 	if err != nil {
 		if d.ownsService(path) {

@@ -37,7 +37,7 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/aliyun/credentials-go/credentials"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1053,10 +1053,7 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			if tc.diskCache {
-				cache, err := newFileServiceDiskCache(ctx, CacheConfig{
-					DiskPath:     ptrTo(t.TempDir()),
-					DiskCapacity: ptrTo[toml.ByteSize](2 * totalSize),
-				}, nil, "")
+				cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(2*totalSize), nil, false, nil, "")
 				require.NoError(t, err)
 				require.NotNil(t, cache)
 				fs.diskCache = cache

@@ -49,7 +49,6 @@ type DiskCache struct {
 	cancelDownloads      context.CancelFunc
 
 	path               string
-	generation         *diskCacheGeneration
 	closed             atomic.Bool
 	cacheDataAllocator CacheDataAllocator
 	perfCounterSets    []*perfcounter.CounterSet
@@ -60,7 +59,6 @@ type DiskCache struct {
 		readGenerations    map[string]diskCachePathReadGeneration
 		nextReadGeneration uint64
 		retired            map[string]*byte // failed unlinks and failed range-directory listings
-		sourceMutations    int
 	}
 	retiredPaths atomic.Int32 // count, or -1 to bypass this cache generation on overflow
 
@@ -114,8 +112,6 @@ type openedDiskCacheFile struct {
 	generation uint64
 }
 
-// NewDiskCache opens a caller-owned scratch directory. FileServices use
-// newFileServiceDiskCache to enforce safe reuse across service restarts.
 func NewDiskCache(
 	ctx context.Context,
 	path string,
@@ -126,7 +122,7 @@ func NewDiskCache(
 	name string,
 ) (ret *DiskCache, err error) {
 	return newDiskCacheWithDownloadWait(ctx, path, capacity, perfCounterSets, asyncLoad,
-		cacheDataAllocator, name, DefaultDiskDownloadMaxExtraWait, nil)
+		cacheDataAllocator, name, DefaultDiskDownloadMaxExtraWait)
 }
 
 func newDiskCacheWithDownloadWait(
@@ -138,7 +134,6 @@ func newDiskCacheWithDownloadWait(
 	cacheDataAllocator CacheDataAllocator,
 	name string,
 	maxExtraWait time.Duration,
-	generation *diskCacheGeneration,
 ) (ret *DiskCache, err error) {
 	err = os.MkdirAll(path, 0755)
 	if err != nil {
@@ -169,7 +164,6 @@ func newDiskCacheWithDownloadWait(
 			rangeCost: rangeReadCostModel{latency: 0.02, bytesPerS: 100 << 20},
 		},
 		path:               path,
-		generation:         generation,
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
@@ -232,9 +226,6 @@ func newDiskCacheWithDownloadWait(
 			close(ret.load.done)
 		}()
 		ret.loadCache(loadCtx)
-		if generation != nil {
-			generation.removeDiscarded()
-		}
 	}
 
 	if asyncLoad {
@@ -1496,11 +1487,6 @@ func (d *DiskCache) DeletePaths(
 	if err != nil {
 		return err
 	}
-	finish, err := d.beginSourceMutation()
-	if err != nil {
-		return err
-	}
-	defer finish()
 	return d.deletePathsAfterStorage(ctx, canonical)
 }
 
@@ -1592,24 +1578,10 @@ func fileSize(info fs.FileInfo) int64 {
 }
 
 func (d *DiskCache) Close(ctx context.Context) {
-	if g := d.generation; g != nil {
-		g.closeOnce.Do(func() {
-			d.updatingPaths.L.Lock()
-			d.closed.Store(true)
-			d.updatingPaths.Broadcast()
-			d.updatingPaths.L.Unlock()
-			go d.finishGeneration()
-		})
-		select {
-		case <-g.done:
-		case <-ctx.Done():
-		}
-		return
-	}
-	d.drain(ctx)
-}
-
-func (d *DiskCache) drain(ctx context.Context) {
+	d.updatingPaths.L.Lock()
+	d.closed.Store(true)
+	d.updatingPaths.Broadcast()
+	d.updatingPaths.L.Unlock()
 	d.cancelDownloads()
 	// A canceled ctx means terminal draining is incomplete. Callers must not
 	// reuse the cache directory for a new DiskCache generation until a later

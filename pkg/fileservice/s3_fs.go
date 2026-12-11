@@ -324,20 +324,27 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 		*config.DiskCapacity > DisableCacheCapacity &&
 		config.DiskPath != nil {
 		var err error
-		s.diskCache, err = newFileServiceDiskCache(ctx, config, s.perfCounterSets, s.name)
+		s.diskCache, err = newDiskCacheWithDownloadWait(
+			ctx,
+			*config.DiskPath,
+			fscache.ConstCapacity(int64(*config.DiskCapacity)),
+			s.perfCounterSets,
+			true,
+			nil,
+			s.name,
+			config.diskDownloadMaxExtraWait(),
+		)
 		if err != nil {
 			return err
 		}
-		if s.diskCache != nil && s.memCache != nil {
+		if s.memCache != nil {
 			s.diskCache.cacheDataAllocator = s.memCache
 			s.diskCache.reads = &s.memCache.reads
 		}
-		if s.diskCache != nil {
-			logutil.Info("fileservice: disk cache initialized",
-				zap.Any("fs-name", s.name),
-				zap.Any("config", config),
-			)
-		}
+		logutil.Info("fileservice: disk cache initialized",
+			zap.Any("fs-name", s.name),
+			zap.Any("config", config),
+		)
 	}
 	if s.memCache != nil {
 		s.decodedReads = newDecodedReadRegistry(min(int64(*config.MemoryCapacity), s.memCache.cache.Capacity()))
@@ -1601,12 +1608,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 	}
 
-	finish, err := s.diskCache.beginSourceMutation()
-	if err != nil {
-		return err
-	}
-	defer finish()
-	err = s.storage.Delete(ctx, keys...)
+	err := s.storage.Delete(ctx, keys...)
 	return invalidateFileCaches(ctx, filePaths, s.diskCache, s.memCache, err)
 }
 

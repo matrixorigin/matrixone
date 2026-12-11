@@ -181,11 +181,10 @@ choice of which table switches is unchanged.
 
 ## Compatibility, rollout and operations
 
-- On this hotfix, FileService opens a private, versioned subdirectory of
-  `disk-path`. On first upgrade, both full-object and range caches start cold;
-  legacy files are not used or removed by the hotfix. Allow space for those
-  files and one discarded generation during warm-up, or provision a fresh
-  disposable cache directory for each upgraded service.
+- FileService uses the configured `disk-path` directly, as on 4.2-dev.
+  Upgrading from the legacy 4.2.9 layout removes its old range files during
+  indexing; full-object files remain usable. With an unchanged source and the
+  same retained volume, subsequent restarts can hit both kinds of cache.
 - New configuration: `disk-download-max-extra-wait` in `[fileservice.cache]`, default
   200 ms, the budget the previous fixed wait for a downloading object used. Larger
   values make fewer object-storage requests and slower reads; 0 the fastest reads.
@@ -194,17 +193,14 @@ choice of which table switches is unchanged.
   a timed-out or declined wait; `mo_fs_disk_cache_download_declined_bytes_total` counts
   the bytes those range reads fetch again.
 - Upgrade is by full shutdown; no mixed-version behavior is involved.
-- On this hotfix, a failed invalidation fences the affected cache paths in
-  process. Each start isolates the previous disk generation before opening any
-  cached file, even after clean shutdown: other nodes may have changed the source.
-  First reads after restart are cold. Cleanup runs in the background with one
-  discard slot. An instance that cannot isolate its old files or finds another
-  owner holding the directory lock bypasses its disk cache for that lifetime.
-  Use a distinct disk-path per instance for cache performance. The mount needs
-  file locks,
-  atomic directory rename and directory sync. Use a fresh **disposable cache**
-  directory on downgrade to an older binary without these guards. Do not
-  remove the authoritative object store or a live cache.
+- Use a separate disposable cache directory per instance. A local failed
+  invalidation fences paths only in the running process. A retained directory
+  is not proof of freshness after a peer deletes or reuses a name, either live
+  or while the reader is stopped ([#34367](https://github.com/matrixorigin/matrixone/issues/34367)).
+  Bounded DATALINK reads of externally named files on configured services
+  bypass these caches. On downgrade, or after a suspected invalidation failure,
+  use a fresh disposable cache directory on the stopped instance; never remove
+  authoritative storage or another instance's live cache.
 - For authoritative LocalFS/LocalETLFS data, create-only writes require native
   atomic rename without replacement. Before upgrade, test create, duplicate
   rejection and read-back on a disposable path on the actual mount. Mounts
