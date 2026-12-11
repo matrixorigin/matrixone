@@ -184,6 +184,16 @@ func runDataBranchMergePickExplicitTxn(t *testing.T, parentCtx context.Context, 
 	errMsg := execExpectError(t, ctx, db, "data branch pick pick_src into base keys(3)")
 	require.Contains(t, errMsg, dataBranchMergePickTxnError)
 	execSQLDB(t, ctx, db, "rollback")
+
+	execSQLDB(t, ctx, db, "begin")
+	execSQLDB(t, ctx, db, "create table uncommitted_source (id int primary key, v int)")
+	execSQLDB(t, ctx, db, "insert into uncommitted_source values (3,3)")
+	_, err := db.ExecContext(ctx, "data branch merge uncommitted_source into base when conflict skip")
+	execSQLDB(t, ctx, db, "rollback")
+	var unpublished *mysql.MySQLError
+	require.ErrorAs(t, err, &unpublished)
+	require.Equal(t, moerr.ErrInternal, unpublished.Number)
+	require.Equal(t, [][]string{{"1", "9"}, {"2", "2"}}, queryStringRows(t, ctx, db, "select id, v from base order by id"))
 }
 
 func runDataBranchMergePickAutocommitOff(t *testing.T, parentCtx context.Context, db *sql.DB) {
