@@ -188,7 +188,7 @@ func (item replayApplyItem) finish(err error) {
 }
 
 func replayPanicError(value any) error {
-	return fmt.Errorf("WAL replay panicked: %v", value)
+	return moerr.NewInternalErrorf(context.Background(), "WAL replay panicked: %v", value)
 }
 
 type replayApplyPanic struct{ value any }

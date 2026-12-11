@@ -17,11 +17,11 @@ package logservicedriver
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -402,7 +402,7 @@ func (e *LogEntry) AppendEntry(buf []byte) (offset, length uint32) {
 	return
 }
 
-var errReplayEntryAborted = errors.New("WAL replay entry processing aborted")
+var errReplayEntryAborted = moerr.NewInternalErrorNoCtx("WAL replay entry processing aborted")
 
 // ForEachEntry passes ownership of each decoded entry to fn.
 func (e LogEntry) ForEachEntry(fn func(*entry.Entry)) error {

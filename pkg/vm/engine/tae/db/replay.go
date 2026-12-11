@@ -295,7 +295,7 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl) {
 		if !normalExit {
 			panicValue = recover()
 			if err == nil {
-				err = fmt.Errorf("WAL replay panicked: %v", panicValue)
+				err = moerr.NewInternalErrorf(context.Background(), "WAL replay panicked: %v", panicValue)
 			}
 		}
 		closeQueueAndWait()
