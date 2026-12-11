@@ -3566,3 +3566,298 @@ func TestCorrelatedExistsBoundEqualityDomain(t *testing.T) {
 		})
 	}
 }
+
+func TestCorrelatedExistsMixedDomainPagination(t *testing.T) {
+	for _, consumer := range []struct {
+		sql     string
+		reducer plan.SubqueryRef_Type
+	}{
+		{"EXISTS", plan.SubqueryRef_EXISTS},
+		{"NOT EXISTS", plan.SubqueryRef_NOT_EXISTS},
+	} {
+		for _, domain := range []struct {
+			name         string
+			inner, outer types.T
+			ops          []string
+		}{
+			{"json-bool", types.T_json, types.T_bool, []string{"=", "<=>"}},
+			{"integer", types.T_int32, types.T_int32, []string{"="}},
+		} {
+			for _, op := range domain.ops {
+				for _, page := range []string{"LIMIT 1", "LIMIT 1 OFFSET 0", "LIMIT 1 OFFSET 1", "LIMIT 0", "LIMIT 0 OFFSET 1"} {
+					t.Run(consumer.sql+"/"+domain.name+"/"+op+"/"+page, func(t *testing.T) {
+						opt := NewMockOptimizer(true, newPlanTestProcess(t))
+						for _, col := range opt.ctxt.tables["nation"].Cols {
+							switch col.Name {
+							case "n_name":
+								col.Typ = plan.Type{Id: int32(domain.inner)}
+							case "n_comment":
+								col.Typ = plan.Type{Id: int32(domain.outer)}
+							}
+						}
+						p, err := runOneStmt(opt, t, fmt.Sprintf(`SELECT o.n_nationkey FROM nation o
+							WHERE %s (SELECT 1 FROM nation i WHERE i.n_name %s o.n_comment %s)`,
+							consumer.sql, op, page))
+						require.NoError(t, err)
+						q := p.GetQuery()
+						nodes := reachableFlattenSubqueryNodes(q)
+						var partitioned bool
+						for _, node := range nodes {
+							for _, expr := range node.WinSpecList {
+								if window := expr.GetW(); window != nil && window.Name == "row_number" && len(window.PartitionBy) > 0 {
+									partitioned = true
+								}
+							}
+						}
+
+						hasPositivePageOffset := page == "LIMIT 1 OFFSET 1"
+						if domain.inner == domain.outer || !hasPositivePageOffset {
+							require.Empty(t, q.GetCorrelation().GetPrograms())
+							require.Equal(t, hasPositivePageOffset, partitioned)
+							assertReachablePlanHasNoCorrelatedExpr(t, q)
+							return
+						}
+
+						require.False(t, partitioned)
+						require.NoError(t, q.ValidateCorrelation())
+						programs := q.GetCorrelation().GetPrograms()
+						require.Len(t, programs, 1)
+						require.Len(t, programs[0].InputTypes, 1)
+						require.Equal(t, int32(domain.outer), programs[0].InputTypes[0].Id)
+						var reducers []plan.SubqueryRef_Type
+						for _, node := range nodes {
+							require.NoError(t, plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
+								return plan.VisitExprTree(expr, func(expr *plan.Expr) error {
+									if call := expr.GetDependent(); call != nil {
+										reducers = append(reducers, call.Reducer)
+									}
+									return nil
+								})
+							}))
+						}
+						require.Equal(t, []plan.SubqueryRef_Type{consumer.reducer}, reducers)
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestCorrelatedRootPaginationWithSharedVolatileCTE(t *testing.T) {
+	emptyPages := []string{"LIMIT 0", "LIMIT 0 OFFSET 2", "LIMIT 0 OFFSET 18446744073709551615", "LIMIT 0 OFFSET ?"}
+	existentialPages := append([]string{"LIMIT 1", "LIMIT 1 OFFSET 0"}, emptyPages...)
+	for _, tc := range []struct {
+		consumer     string
+		pages        []string
+		captureError bool
+	}{
+		{"EXISTS", existentialPages, false},
+		{"NOT EXISTS", existentialPages, false},
+		{"10 IN", emptyPages, false},
+		{"10 NOT IN", emptyPages, false},
+		{"9 < ANY", emptyPages, false},
+		{"19 > ALL", emptyPages, false},
+		{"10 =", emptyPages, true},
+	} {
+		for _, page := range tc.pages {
+			t.Run(tc.consumer+"/"+page, func(t *testing.T) {
+				opt := NewEmptyMockOptimizer(newPlanTestProcess(t))
+				opt.ctxt.dbs = map[string]bool{"tpch": true}
+				opt.ctxt.tables["inner_json"] = &plan.TableDef{TblId: 1, Name: "inner_json", Cols: []*plan.ColDef{
+					{Name: "k", Typ: plan.Type{Id: int32(types.T_json)}},
+					{Name: "g", Typ: plan.Type{Id: int32(types.T_int32)}},
+				}}
+				opt.ctxt.tables["outer_bool"] = &plan.TableDef{TblId: 2, Name: "outer_bool", Cols: []*plan.ColDef{
+					{Name: "k", Typ: plan.Type{Id: int32(types.T_bool)}},
+				}}
+				opt.ctxt.objects["inner_json"] = &plan.ObjectRef{Obj: 1, ObjName: "inner_json"}
+				opt.ctxt.objects["outer_bool"] = &plan.ObjectRef{Obj: 2, ObjName: "outer_bool"}
+				sql := fmt.Sprintf(`WITH shared AS (SELECT k, g, RAND() AS r FROM inner_json)
+					SELECT COUNT(*) FROM outer_bool o WHERE %s
+						(SELECT i.g FROM shared i WHERE i.k <=> o.k AND i.r >= 0 %s)`, tc.consumer, page)
+				prepared := page == "LIMIT 0 OFFSET ?"
+				if prepared {
+					sql = "PREPARE page FROM '" + sql + "'"
+				}
+				p, err := runOneStmt(opt, t, sql)
+				if tc.captureError {
+					require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
+					return
+				}
+				require.NoError(t, err)
+				if prepared {
+					p = p.GetDcl().GetPrepare().GetPlan()
+				}
+				q := p.GetQuery()
+				require.NotNil(t, q)
+				require.Empty(t, q.GetCorrelation().GetPrograms())
+				assertReachablePlanHasNoCorrelatedExpr(t, q)
+			})
+		}
+	}
+}
+
+func TestCorrelatedPaginationBoundsAndCTE(t *testing.T) {
+	const direct = "SELECT 1 FROM nation i WHERE i.n_name <=> o.n_comment "
+	const cte = "WITH matches AS (SELECT i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment"
+	for _, tc := range []struct {
+		name, subquery string
+		prepared       bool
+		dependent      bool
+	}{
+		{"parameter limit", direct + "LIMIT ?", true, true},
+		{"parameter offset", direct + "LIMIT 1 OFFSET ?", true, true},
+		{"derived page below literal root", "SELECT * FROM (" + direct + "LIMIT 1 OFFSET 1) d LIMIT 1", false, true},
+		{"CTE page below literal root", cte + " AND RAND() >= 0 LIMIT 1 OFFSET 1) SELECT * FROM matches LIMIT 1", false, true},
+		{"standalone offset", direct + "OFFSET 1", false, true},
+		// RAND forces CTE publication, so admission must follow a source step.
+		{"source step", cte + " AND RAND() >= 0) SELECT * FROM matches LIMIT 1 OFFSET 1", false, true},
+		{"integer CTE", cte + ") SELECT * FROM matches LIMIT 1 OFFSET 1", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner, outer := types.T_int32, types.T_int32
+			if tc.dependent {
+				inner, outer = types.T_json, types.T_bool
+			}
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, col := range opt.ctxt.tables["nation"].Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = plan.Type{Id: int32(inner)}
+				case "n_comment":
+					col.Typ = plan.Type{Id: int32(outer)}
+				}
+			}
+			sql := "SELECT o.n_nationkey FROM nation o WHERE EXISTS (" + tc.subquery + ")"
+			if tc.prepared {
+				sql = "PREPARE page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(opt, t, sql)
+			require.NoError(t, err)
+			if tc.prepared {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			require.NotNil(t, q)
+			require.NoError(t, q.ValidateCorrelation())
+			programs := q.GetCorrelation().GetPrograms()
+			if tc.dependent {
+				require.Len(t, programs, 1)
+				require.Len(t, programs[0].InputTypes, 1)
+				require.Equal(t, int32(outer), programs[0].InputTypes[0].Id)
+				if tc.name == "source step" || tc.name == "CTE page below literal root" {
+					require.Contains(t, q.GetCorrelation().GetStepOwners(), uint32(1))
+				}
+				return
+			}
+			require.Empty(t, programs)
+			var partitioned bool
+			for _, node := range reachableFlattenSubqueryNodes(q) {
+				for _, expr := range node.WinSpecList {
+					if window := expr.GetW(); window != nil && window.Name == "row_number" && len(window.PartitionBy) > 0 {
+						partitioned = true
+					}
+				}
+			}
+			require.True(t, partitioned)
+		})
+	}
+}
+
+func TestCorrelatedPaginationSourceStepAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		inner, outer            types.T
+		rootLimit, rootOffset   uint64
+		deepPage, throughSource bool
+		wantDependent           bool
+	}{
+		{"mixed with root offset", types.T_json, types.T_bool, 1, 1, false, true, true},
+		{"mixed with only root limit", types.T_json, types.T_bool, 1, 0, false, true, false},
+		{"mixed with source page under root limit", types.T_json, types.T_bool, 1, 0, true, true, true},
+		{"mixed with nested page under zero root limit", types.T_json, types.T_bool, 0, 2, true, false, true},
+		{"same domain with source page under root limit", types.T_int32, types.T_int32, 1, 0, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Isolate the depth-one filter from the deeper lexical references
+			// that can independently make a correlated CTE dependent.
+			inner := GetColExpr(plan.Type{Id: int32(tc.inner)}, 1, 0)
+			outer := &plan.Expr{
+				Typ:  plan.Type{Id: int32(tc.outer)},
+				Expr: &plan.Expr_Corr{Corr: &plan.CorrColRef{RelPos: 2, Depth: 1}},
+			}
+			equality, err := BindFuncExprImplByPlanExpr(t.Context(), "<=>", []*plan.Expr{inner, outer})
+			require.NoError(t, err)
+			source := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{1}}
+			if tc.deepPage {
+				source.Limit = MakePlan2Uint64ConstExprWithType(1)
+			}
+			root := &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{2}, Limit: MakePlan2Uint64ConstExprWithType(tc.rootLimit)}
+			if tc.throughSource {
+				root.Children[0] = 4
+			}
+			if tc.rootOffset != 0 {
+				root.Offset = MakePlan2Uint64ConstExprWithType(tc.rootOffset)
+			}
+			builder := &QueryBuilder{qry: &plan.Query{
+				Steps: []int32{3},
+				Nodes: []*plan.Node{
+					{NodeType: plan.Node_TABLE_SCAN},
+					{NodeType: plan.Node_FILTER, Children: []int32{0}, FilterList: []*plan.Expr{equality}},
+					source,
+					{NodeType: plan.Node_SINK, Children: []int32{2}},
+					{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}},
+					root,
+				},
+			}}
+			require.Equal(t, tc.wantDependent, builder.subqueryNeedsDependent(&plan.SubqueryRef{
+				NodeId: 5, Typ: plan.SubqueryRef_EXISTS,
+			}))
+		})
+	}
+}
+
+func TestCorrelatedQuantifiedMixedDomainPagination(t *testing.T) {
+	const input = " (SELECT i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment "
+	for _, tc := range []struct {
+		name, sql string
+		outer     types.T
+		prepared  bool
+	}{
+		{"in", "SELECT 1 IN (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1) FROM nation o", types.T_bool, false},
+		{"not-in", "SELECT 1 NOT IN" + input + "LIMIT 1 OFFSET 1) FROM nation o", types.T_bool, false},
+		{"any", "SELECT 0 < ANY (SELECT i.n_nationkey FROM nation i WHERE o.n_comment <=> i.n_name LIMIT 1) FROM nation o", types.T_bool, false},
+		{"all", "SELECT 0 < ALL" + input + "LIMIT 1) FROM nation o", types.T_bool, false},
+		{"all with JSON/numeric", "SELECT 0 < ALL (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1 OFFSET 1) FROM nation o", types.T_float32, false},
+		{"scalar", "SELECT (SELECT i.n_nationkey FROM nation i WHERE i.n_name = o.n_comment LIMIT 1 OFFSET 1) FROM nation o", types.T_bool, false},
+		{"scalar with outer projection", "SELECT (SELECT o.n_nationkey + i.n_nationkey FROM nation i WHERE i.n_name <=> o.n_comment LIMIT 2) FROM nation o", types.T_bool, false},
+		{"in with parameter limit", "SELECT 1 IN" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+		{"any with parameter limit", "SELECT 0 < ANY" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+		{"all with parameter limit", "SELECT 0 < ALL" + input + "LIMIT ?) FROM nation o", types.T_bool, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			for _, col := range opt.ctxt.tables["nation"].Cols {
+				switch col.Name {
+				case "n_name":
+					col.Typ = plan.Type{Id: int32(types.T_json)}
+				case "n_comment":
+					col.Typ = plan.Type{Id: int32(tc.outer)}
+				}
+			}
+			sql := tc.sql
+			if tc.prepared {
+				sql = "PREPARE page FROM '" + sql + "'"
+			}
+			p, err := runOneStmt(opt, t, sql)
+			require.NoError(t, err)
+			if tc.prepared {
+				p = p.GetDcl().GetPrepare().GetPlan()
+			}
+			q := p.GetQuery()
+			require.NotNil(t, q)
+			require.NoError(t, q.ValidateCorrelation())
+			require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+		})
+	}
+}

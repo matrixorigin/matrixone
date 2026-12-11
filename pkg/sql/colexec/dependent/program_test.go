@@ -147,3 +147,66 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	}
 	require.Equal(t, map[int32]int{0: 2, 1: 8, 3: 6}, opened)
 }
+
+func TestDependentPaginationNullBounds(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	nullableBound := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_uint64)},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
+	}
+	one := plan2.MakePlan2Uint64ConstExprWithType(1)
+	valueType := plan.Type{Id: int32(types.T_int32)}
+	for _, tc := range []struct {
+		name          string
+		limit, offset *plan.Expr
+		want          []int32
+	}{
+		{"null limit", nullableBound, nil, nil},
+		{"null limit with offset", nullableBound, one, nil},
+		{"null offset", nil, nullableBound, []int32{10, 20}},
+		{"null offset with limit", one, nullableBound, []int32{10}},
+		{"both null", nullableBound, nullableBound, nil},
+		{"non-null control", one, one, []int32{20}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &plan.Query{
+				StmtType: plan.Query_SELECT,
+				Steps:    []int32{0},
+				Nodes: []*plan.Node{{
+					NodeType:    plan.Node_VALUE_SCAN,
+					Limit:       tc.limit,
+					Offset:      tc.offset,
+					ProjectList: []*plan.Expr{plan2.GetColExpr(valueType, 0, 0)},
+				}},
+				Correlation: &plan.CorrelationSpec{Version: plan.CorrelationVersion, StepOwners: []uint32{0}},
+			}
+			template, err := dependent.Compile(proc.Ctx, q, func(*plan.Node) (dependent.SourceFactory, error) {
+				return func(_ *process.Process, allocation *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
+					b := batch.NewWithSize(1)
+					b.Vecs[0] = vector.NewVec(types.T_int32.ToType(), allocation)
+					if err := vector.AppendFixedList(b.Vecs[0], []int32{10, 20}, nil, allocation); err != nil {
+						b.Clean(allocation)
+						return nil, err
+					}
+					b.SetRowCount(2)
+					return &testSource{batch: b, close: func() { b.Clean(allocation) }}, nil
+				}, nil
+			})
+			require.NoError(t, err)
+			execution, err := template.NewExecution(proc, proc.Mp())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, execution.Close()) }()
+			var got []int32
+			for {
+				b, err := execution.Next(proc.Ctx)
+				require.NoError(t, err)
+				if b == nil {
+					break
+				}
+				got = append(got, vector.MustFixedColWithTypeCheck[int32](b.Vecs[0])...)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

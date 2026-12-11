@@ -133,9 +133,9 @@ select max(i.k) from inner_rows i where i.bucket <=> o.bucket group by i.g havin
 6  𝄀
 7  𝄀
 9
-create table outer_bool(k bool);
+create table outer_bool(id int, k bool);
 create table inner_json(k json, g int);
-insert into outer_bool values (true);
+insert into outer_bool values (1,true);
 insert into inner_json values ('1',10),('2',10);
 select sum(cast(i.k = o.k as signed)) as matches from inner_json i cross join outer_bool o;
 ➤ matches[3,38,0]  𝄀
@@ -153,6 +153,78 @@ select count(*) from inner_json i where i.k <=> o.k group by i.g having count(*)
 );
 ➤ matches[-5,64,0]  𝄀
 1
+insert into outer_bool values (2,false),(3,null),(4,true);
+insert into inner_json values ('0',20),(null,20);
+select o.id,
+exists (select 1 from inner_json i where i.k = o.k limit 1) as present,
+not exists (select 1 from inner_json i where i.k = o.k limit 1) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  1  ¦  0
+select o.id,
+exists (select 1 from inner_json i where i.k = o.k limit 1 offset 1) as present,
+not exists (select 1 from inner_json i where i.k = o.k limit 1 offset 1) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  0  ¦  1  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  1  ¦  0
+select o.id,
+exists (select 1 from inner_json i where i.k = o.k limit 0) as present,
+not exists (select 1 from inner_json i where i.k = o.k limit 0) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  0  ¦  1  𝄀
+2  ¦  0  ¦  1  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  0  ¦  1
+select o.id,
+exists (select 1 from inner_json i where i.k <=> o.k limit 1) as present,
+not exists (select 1 from inner_json i where i.k <=> o.k limit 1) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  1  ¦  0  𝄀
+3  ¦  1  ¦  0  𝄀
+4  ¦  1  ¦  0
+select o.id,
+exists (select 1 from inner_json i where i.k <=> o.k limit 1 offset 1) as present,
+not exists (select 1 from inner_json i where i.k <=> o.k limit 1 offset 1) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  1  ¦  0  𝄀
+2  ¦  0  ¦  1  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  1  ¦  0
+select o.id,
+exists (select 1 from inner_json i where i.k <=> o.k limit 0) as present,
+not exists (select 1 from inner_json i where i.k <=> o.k limit 0) as absent
+from outer_bool o order by o.id;
+➤ id[4,32,0]  ¦  present[-6,8,0]  ¦  absent[-6,8,0]  𝄀
+1  ¦  0  ¦  1  𝄀
+2  ¦  0  ¦  1  𝄀
+3  ¦  0  ¦  1  𝄀
+4  ¦  0  ¦  1
+prepare mixed_json_page from 'select o.id from outer_bool o where exists (select 1 from inner_json i where i.k <=> o.k limit ? offset 1) order by o.id';
+set @mixed_json_page_limit = 1;
+execute mixed_json_page using @mixed_json_page_limit;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
+set @mixed_json_page_limit = 0;
+execute mixed_json_page using @mixed_json_page_limit;
+➤ id[4,32,0]
+deallocate prepare mixed_json_page;
+select o.id from outer_bool o where exists (
+select 1 from inner_json i where i.k <=> o.k offset 1
+) order by o.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4
 insert into inner_t values (2,1);
 select o.k from outer_t o where exists (
 select max(i.k) from inner_t i where i.k = o.k group by i.g having count(*) >= 2

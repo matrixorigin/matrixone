@@ -15,13 +15,15 @@
 package plan
 
 import (
+	"math"
+	"strings"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"strings"
 )
 
 // Policies separate query execution from owners that only validate a bound
@@ -369,15 +371,17 @@ func (builder *QueryBuilder) scalarRootZeroNeedsDependent(sub *plan.SubqueryRef)
 // Select the general path before any destructive pull-up. A previously bound
 // dependent child makes its enclosing relation dependent even when all of its
 // own references are local. Ordinary one-level plans keep their existing path.
-func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
+func (builder *QueryBuilder) subqueryNeedsDependent(subquery *plan.SubqueryRef) bool {
 	q := &plan.Query{Nodes: builder.qry.Nodes, Steps: builder.qry.Steps}
 	// WalkQueryNodes walks the global directory; this selection is restricted
 	// to the candidate relation and its source dependencies.
 	type candidate struct {
-		id       int32
-		setInput bool
+		id           int32
+		subqueryRoot bool
+		setInput     bool
+		paginated    bool
 	}
-	pending := []candidate{{id: root}}
+	pending := []candidate{{id: subquery.NodeId, subqueryRoot: true}}
 	seen := make(map[candidate]bool)
 	for len(pending) > 0 {
 		current := pending[len(pending)-1]
@@ -393,6 +397,17 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 		n := q.Nodes[id]
 		if builder.dependentRelations[id] {
 			return true
+		}
+		// Keep a mixed-domain filter below pagination in the same invocation.
+		// Its comparison can match rows from several inner partitions.
+		paginated := current.paginated || (n.Limit != nil || n.Offset != nil) &&
+			!(current.subqueryRoot && legacyRootPagination(n, subquery.Typ))
+		if paginated && n.NodeType == plan.Node_FILTER {
+			for _, predicate := range n.FilterList {
+				if hasMixedCorrelationPartitionEquality(predicate) {
+					return true
+				}
+			}
 		}
 		// Legacy pull-up only extracts filter predicates. Correlated ON
 		// predicates on JOIN and APPLY must stay at the row matching boundary.
@@ -422,17 +437,41 @@ func (builder *QueryBuilder) subqueryNeedsDependent(root int32) bool {
 			return true
 		}
 		setInput := current.setInput || isSetOperation(n.NodeType)
+		childIsSubqueryRoot := current.subqueryRoot && isTransparentSubqueryRoot(n)
 		for _, child := range n.Children {
-			pending = append(pending, candidate{id: child, setInput: setInput})
+			pending = append(pending, candidate{
+				id: child, subqueryRoot: childIsSubqueryRoot, setInput: setInput, paginated: paginated,
+			})
 		}
 		for _, step := range n.SourceStep {
 			if step < 0 || int(step) >= len(q.Steps) {
 				return true
 			}
-			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput})
+			pending = append(pending, candidate{id: q.Steps[step], setInput: setInput, paginated: paginated})
 		}
 	}
 	return false
+}
+
+// These are the root pages rewriteCorrelatedPagination can handle without
+// partitioning. It accepts a zero limit before inspecting the offset.
+func legacyRootPagination(node *plan.Node, subqueryType plan.SubqueryRef_Type) bool {
+	limit, literalLimit := getLiteralUint64(node.Limit)
+	if !literalLimit {
+		return false
+	}
+	if limit == 0 {
+		switch subqueryType {
+		case plan.SubqueryRef_EXISTS, plan.SubqueryRef_NOT_EXISTS,
+			plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
+			return true
+		default:
+			return false
+		}
+	}
+	offset, _, literalOffset := literalPaginationValue(node.Offset)
+	return (subqueryType == plan.SubqueryRef_EXISTS || subqueryType == plan.SubqueryRef_NOT_EXISTS) &&
+		literalOffset && offset == 0 && limit <= math.MaxInt64 && node.RankOption == nil
 }
 
 // Remap each region without moving expressions across demand stages. Ordinary

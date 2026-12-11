@@ -18,10 +18,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -64,11 +65,12 @@ func TestCorrelatedGroupedExists(t *testing.T) {
 
 func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schema string) {
 	t.Helper()
-	exec := func(statement string) {
+	execSQL := func(t *testing.T, statement string) {
 		t.Helper()
 		_, err := conn.ExecContext(ctx, statement)
 		require.NoError(t, err, statement)
 	}
+	exec := func(statement string) { execSQL(t, statement) }
 	exec("create database " + schema)
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -82,9 +84,9 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 	exec("insert into outer_t values (1),(2),(3),(4),(null)")
 	exec("insert into inner_t values (1,1),(2,1),(3,1)")
 
-	check := func(t *testing.T, query string, want ...int) {
+	checkQuery := func(t *testing.T, query string, run func() (*sql.Rows, error), want ...int) {
 		t.Helper()
-		rows, err := conn.QueryContext(ctx, query)
+		rows, err := run()
 		require.NoError(t, err, query)
 		defer func() { require.NoError(t, rows.Close()) }()
 		var got []int
@@ -96,6 +98,12 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 		require.NoError(t, rows.Err())
 		t.Logf("%s => %v", query, got)
 		require.Equal(t, want, got, query)
+	}
+	check := func(t *testing.T, query string, want ...int) {
+		t.Helper()
+		checkQuery(t, query, func() (*sql.Rows, error) {
+			return conn.QueryContext(ctx, query)
+		}, want...)
 	}
 	t.Run("issue-34001", func(t *testing.T) {
 		query := "select count(*) from outer_t o where " + groupedExists
@@ -196,15 +204,247 @@ func checkGroupedExists(t *testing.T, ctx context.Context, conn *sql.Conn, schem
 			order by o.id`, 1, 2, 3, 4, 5, 6, 7, 9)
 	})
 
+	exec("create table outer_bool(id int, k bool)")
+	exec("create table inner_json(k json, g int)")
+	exec("insert into outer_bool values (1,true)")
+	exec("insert into inner_json values ('1',10),('2',10)")
 	t.Run("json-boolean-equality", func(t *testing.T) {
-		exec("create table outer_bool(k bool)")
-		exec("create table inner_json(k json, g int)")
-		exec("insert into outer_bool values (true)")
-		exec("insert into inner_json values ('1',10),('2',10)")
 		for _, op := range []string{"=", "<=>"} {
 			check(t, "select sum(cast(i.k "+op+" o.k as signed)) from inner_json i cross join outer_bool o", 2)
 			check(t, "select count(*) from outer_bool o where exists (select count(*) from inner_json i where i.k "+
 				op+" o.k group by i.g having count(*) >= 2)", 1)
+		}
+	})
+
+	exec("insert into outer_bool values (2,false),(3,null),(4,true)")
+	exec("insert into inner_json values ('0',20),(null,20)")
+	t.Run("json-boolean-pagination", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, op, page    string
+			exists, notExists []int
+		}{
+			{name: "eq-limit", op: "=", page: "limit 1", exists: []int{1, 2, 4}, notExists: []int{3}},
+			{name: "eq-offset", op: "=", page: "limit 1 offset 1", exists: []int{1, 4}, notExists: []int{2, 3}},
+			{name: "eq-zero", op: "=", page: "limit 0", notExists: []int{1, 2, 3, 4}},
+			{name: "null-safe-limit", op: "<=>", page: "limit 1", exists: []int{1, 2, 3, 4}},
+			{name: "null-safe-offset", op: "<=>", page: "limit 1 offset 1", exists: []int{1, 4}, notExists: []int{2, 3}},
+			{name: "null-safe-zero", op: "<=>", page: "limit 0", notExists: []int{1, 2, 3, 4}},
+		} {
+			subquery := "(select 1 from inner_json i where i.k " + tc.op + " o.k " + tc.page + ")"
+			t.Run(tc.name+"/exists", func(t *testing.T) {
+				check(t, "select o.id from outer_bool o where exists "+subquery+" order by o.id", tc.exists...)
+			})
+			t.Run(tc.name+"/not-exists", func(t *testing.T) {
+				check(t, "select o.id from outer_bool o where not exists "+subquery+" order by o.id", tc.notExists...)
+			})
+		}
+	})
+
+	t.Run("json-boolean-existential-pagination-boundaries", func(t *testing.T) {
+		const shared = "with shared as (select k, rand() as r from inner_json) "
+		const sharedInput = "select 1 from shared i where i.k <=> o.k and i.r >= 0 "
+		const derived = "select * from (select i.g from inner_json i where i.k <=> o.k limit 1 offset 1) d "
+		const local = "with matches as (select i.g from inner_json i where i.k <=> o.k and rand() >= 0 limit 1 offset 1) " +
+			"select * from matches "
+		for _, tc := range []struct {
+			name, with, subquery string
+			exists, notExists    []int
+		}{
+			{"shared-limit-one", shared, sharedInput + "limit 1", []int{1, 2, 3, 4}, nil},
+			{"shared-limit-zero", shared, sharedInput + "limit 0", nil, []int{1, 2, 3, 4}},
+			{"shared-zero-offset", shared, sharedInput + "limit 1 offset 0", []int{1, 2, 3, 4}, nil},
+			{"shared-empty-page-with-offset", shared, sharedInput + "limit 0 offset 2", nil, []int{1, 2, 3, 4}},
+			{"derived-page", "", derived + "limit 1", []int{1, 4}, []int{2, 3}},
+			{"local-cte-page", "", local + "limit 1", []int{1, 4}, []int{2, 3}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := "(" + tc.subquery + ") order by o.id"
+				prefix := tc.with + "select o.id from outer_bool o where "
+				check(t, prefix+"exists "+body, tc.exists...)
+				check(t, prefix+"not exists "+body, tc.notExists...)
+			})
+		}
+	})
+
+	t.Run("json-boolean-empty-shared-page", func(t *testing.T) {
+		const prefix = "with shared as (select k, g, rand() as r from inner_json) " +
+			"select count(*) from outer_bool o where "
+		const page = " (select i.g from shared i where i.k <=> o.k and i.r >= 0 limit 0"
+		execSQL(t, "set @page_off = 1")
+		for _, tc := range []struct {
+			consumer string
+			count    int
+		}{
+			{"exists", 0},
+			{"not exists", 4},
+			{"10 in", 0},
+			{"10 not in", 4},
+			{"9 < any", 0},
+			{"19 > all", 4},
+		} {
+			t.Run(tc.consumer, func(t *testing.T) {
+				query := prefix + tc.consumer + page
+				literal := query + ")"
+				check(t, literal, tc.count)
+				planText, err := testutils.QueryText(ctx, conn, "explain verbose "+literal)
+				require.NoError(t, err)
+				require.NotEmpty(t, planText)
+				require.NotContains(t, planText, "dependent program=")
+
+				check(t, query+" offset @page_off)", tc.count)
+				prepared := query + " offset ?)"
+				stmt, err := conn.PrepareContext(ctx, prepared)
+				require.NoError(t, err, prepared)
+				defer func() { require.NoError(t, stmt.Close()) }()
+				checkQuery(t, prepared, func() (*sql.Rows, error) {
+					return stmt.QueryContext(ctx, 1)
+				}, tc.count)
+			})
+		}
+	})
+
+	t.Run("json-boolean-quantified-and-scalar-pagination", func(t *testing.T) {
+		const page = "(select i.g from inner_json i where i.k <=> o.k order by i.g limit 1 offset 1)"
+		check(t, "select o.id from outer_bool o where 10 in "+page+" order by o.id", 1, 4)
+		check(t, "select o.id from outer_bool o where 10 not in "+page+" order by o.id", 2, 3)
+		check(t, "select o.id from outer_bool o where 9 < any "+page+" order by o.id", 1, 4)
+		check(t, "select o.id from outer_bool o where 10 < all "+page+" order by o.id", 2, 3)
+		check(t, `select coalesce((select o.id + i.g from inner_json i where o.k <=> i.k
+			order by i.g limit 1 offset 1), -1) from outer_bool o order by o.id`, 11, -1, -1, 14)
+	})
+
+	t.Run("json-boolean-pagination-bounds", func(t *testing.T) {
+		const input = "i.g from inner_json i where i.k <=> o.k order by i.g "
+		const direct = "select " + input
+		// The always-true volatile predicate forces a CTE source step.
+		const cte = "with matches as (select i.g from inner_json i where i.k <=> o.k and rand() >= 0) " +
+			"select g from matches order by g limit 1 offset 1"
+		type execution struct {
+			args       []any
+			want       []int
+			outOfRange bool
+		}
+		for _, consumer := range []struct {
+			name, query          string
+			empty, first, second []int
+		}{
+			{"exists", "select o.id from outer_bool o where exists (%s) order by o.id",
+				nil, []int{1, 2, 3, 4}, []int{1, 4}},
+			{"not-exists", "select o.id from outer_bool o where not exists (%s) order by o.id",
+				[]int{1, 2, 3, 4}, nil, []int{2, 3}},
+			{"in", "select o.id from outer_bool o where 10 in (%s) order by o.id",
+				nil, []int{1, 4}, []int{1, 4}},
+			{"any", "select o.id from outer_bool o where 9 < any (%s) order by o.id",
+				nil, []int{1, 2, 3, 4}, []int{1, 4}},
+			{"all", "select o.id from outer_bool o where 19 > all (%s) order by o.id",
+				[]int{1, 2, 3, 4}, []int{1, 4}, []int{1, 2, 3, 4}},
+			{"scalar", "select coalesce((%s), -1) from outer_bool o order by o.id",
+				[]int{-1, -1, -1, -1}, []int{10, 20, 20, 10}, []int{10, -1, -1, 10}},
+		} {
+			t.Run(consumer.name, func(t *testing.T) {
+				check(t, fmt.Sprintf(consumer.query, direct+"limit 1"), consumer.first...)
+				check(t, fmt.Sprintf(consumer.query, direct+"offset 1"), consumer.second...)
+				check(t, fmt.Sprintf(consumer.query, cte), consumer.second...)
+				execSQL(t, "set @page_lim = 1, @page_off = 1")
+				check(t, fmt.Sprintf(consumer.query, direct+"limit @page_lim offset @page_off"), consumer.second...)
+
+				standalone := direct
+				standaloneSecond := consumer.second
+				if consumer.name == "scalar" {
+					// The fixture repeats g=10 for true. Make the unbounded
+					// scalar input single-row without dropping any keys.
+					standalone = "select distinct " + input
+					standaloneSecond = consumer.empty
+				}
+				for _, page := range []struct {
+					input, clause string
+					executions    []execution
+				}{
+					{direct, "limit ? offset 1", []execution{
+						{args: []any{1}, want: consumer.second}, {args: []any{0}, want: consumer.empty},
+					}},
+					{direct, "limit 1 offset ?", []execution{
+						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: consumer.second},
+						{args: []any{0}, want: consumer.first},
+					}},
+					{direct, "limit ?", []execution{
+						{args: []any{nil}, want: consumer.empty}, {args: []any{1}, want: consumer.first},
+						{args: []any{0}, want: consumer.empty},
+					}},
+					{direct, "limit 0 offset ?", []execution{
+						{args: []any{1}, want: consumer.empty}, {args: []any{-1}, outOfRange: true},
+					}},
+					{direct, "limit ? offset ?", []execution{
+						{args: []any{nil, nil}, want: consumer.empty}, {args: []any{nil, 1}, want: consumer.empty},
+						{args: []any{1, nil}, want: consumer.first}, {args: []any{1, 1}, want: consumer.second},
+					}},
+					{standalone, "offset ?", []execution{
+						{args: []any{nil}, want: consumer.first}, {args: []any{1}, want: standaloneSecond},
+					}},
+				} {
+					query := fmt.Sprintf(consumer.query, page.input+page.clause)
+					runs := page.executions
+					if consumer.name == "exists" && page.clause == "limit ? offset ?" {
+						runs = append([]execution{
+							{args: []any{-1, nil}, outOfRange: true},
+							{args: []any{nil, -1}, outOfRange: true},
+						}, runs...)
+					}
+					checkExecutions := func(t *testing.T, run func(*testing.T, []any) (*sql.Rows, error)) {
+						t.Helper()
+						for _, execution := range runs {
+							t.Run(fmt.Sprint(execution.args), func(t *testing.T) {
+								if execution.outOfRange {
+									rows, err := run(t, execution.args)
+									if err == nil {
+										defer func() { require.NoError(t, rows.Close()) }()
+										require.False(t, rows.Next(), "negative pagination returned a row")
+										err = rows.Err()
+									}
+									var mysqlErr *mysql.MySQLError
+									require.ErrorAs(t, err, &mysqlErr)
+									require.Equal(t, uint16(1690), mysqlErr.Number)
+									require.Equal(t, "22003", string(mysqlErr.SQLState[:]))
+									return
+								}
+								checkQuery(t, query, func() (*sql.Rows, error) {
+									return run(t, execution.args)
+								}, execution.want...)
+							})
+						}
+					}
+					t.Run(page.clause+"/text", func(t *testing.T) {
+						execSQL(t, "prepare mixed_page from '"+query+"'")
+						t.Cleanup(func() {
+							cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer cancel()
+							_, err := conn.ExecContext(cleanupCtx, "deallocate prepare mixed_page")
+							require.NoError(t, err)
+						})
+						checkExecutions(t, func(t *testing.T, args []any) (*sql.Rows, error) {
+							assignments, vars := make([]string, len(args)), make([]string, len(args))
+							for i, arg := range args {
+								vars[i] = fmt.Sprintf("@page_arg%d", i)
+								value := "null"
+								if arg != nil {
+									value = fmt.Sprint(arg)
+								}
+								assignments[i] = vars[i] + " = " + value
+							}
+							execSQL(t, "set "+strings.Join(assignments, ", "))
+							return conn.QueryContext(ctx, "execute mixed_page using "+strings.Join(vars, ", "))
+						})
+					})
+					t.Run(page.clause+"/binary", func(t *testing.T) {
+						stmt, err := conn.PrepareContext(ctx, query)
+						require.NoError(t, err, query)
+						defer func() { require.NoError(t, stmt.Close()) }()
+						checkExecutions(t, func(_ *testing.T, args []any) (*sql.Rows, error) {
+							return stmt.QueryContext(ctx, args...)
+						})
+					})
+				}
+			})
 		}
 	})
 

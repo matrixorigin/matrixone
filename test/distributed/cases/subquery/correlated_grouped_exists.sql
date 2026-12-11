@@ -78,9 +78,9 @@ select o.id from outer_keys o where exists (
 ) order by o.id;
 
 -- The JSON numbers compare equal to TRUE but have distinct JSON grouping keys.
-create table outer_bool(k bool);
+create table outer_bool(id int, k bool);
 create table inner_json(k json, g int);
-insert into outer_bool values (true);
+insert into outer_bool values (1,true);
 insert into inner_json values ('1',10),('2',10);
 select sum(cast(i.k = o.k as signed)) as matches from inner_json i cross join outer_bool o;
 select count(*) as matches from outer_bool o where exists (
@@ -90,6 +90,45 @@ select sum(cast(i.k <=> o.k as signed)) as matches from inner_json i cross join 
 select count(*) as matches from outer_bool o where exists (
     select count(*) from inner_json i where i.k <=> o.k group by i.g having count(*) >= 2
 );
+
+-- Pagination counts matching JSON rows per outer BOOL, including NULL-safe matches.
+insert into outer_bool values (2,false),(3,null),(4,true);
+insert into inner_json values ('0',20),(null,20);
+select o.id,
+    exists (select 1 from inner_json i where i.k = o.k limit 1) as present,
+    not exists (select 1 from inner_json i where i.k = o.k limit 1) as absent
+from outer_bool o order by o.id;
+select o.id,
+    exists (select 1 from inner_json i where i.k = o.k limit 1 offset 1) as present,
+    not exists (select 1 from inner_json i where i.k = o.k limit 1 offset 1) as absent
+from outer_bool o order by o.id;
+select o.id,
+    exists (select 1 from inner_json i where i.k = o.k limit 0) as present,
+    not exists (select 1 from inner_json i where i.k = o.k limit 0) as absent
+from outer_bool o order by o.id;
+select o.id,
+    exists (select 1 from inner_json i where i.k <=> o.k limit 1) as present,
+    not exists (select 1 from inner_json i where i.k <=> o.k limit 1) as absent
+from outer_bool o order by o.id;
+select o.id,
+    exists (select 1 from inner_json i where i.k <=> o.k limit 1 offset 1) as present,
+    not exists (select 1 from inner_json i where i.k <=> o.k limit 1 offset 1) as absent
+from outer_bool o order by o.id;
+select o.id,
+    exists (select 1 from inner_json i where i.k <=> o.k limit 0) as present,
+    not exists (select 1 from inner_json i where i.k <=> o.k limit 0) as absent
+from outer_bool o order by o.id;
+
+-- Prepared and standalone bounds count rows after the mixed-domain comparison.
+prepare mixed_json_page from 'select o.id from outer_bool o where exists (select 1 from inner_json i where i.k <=> o.k limit ? offset 1) order by o.id';
+set @mixed_json_page_limit = 1;
+execute mixed_json_page using @mixed_json_page_limit;
+set @mixed_json_page_limit = 0;
+execute mixed_json_page using @mixed_json_page_limit;
+deallocate prepare mixed_json_page;
+select o.id from outer_bool o where exists (
+    select 1 from inner_json i where i.k <=> o.k offset 1
+) order by o.id;
 
 insert into inner_t values (2,1);
 select o.k from outer_t o where exists (
