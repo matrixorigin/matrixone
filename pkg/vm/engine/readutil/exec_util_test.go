@@ -347,6 +347,48 @@ func TestFilterObjectsContainsMetadataLoadPanic(t *testing.T) {
 	require.Zero(t, blocks.Len())
 }
 
+func TestFilterObjectsReturnsCancellationDuringConsumption(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cacheHit bool
+		count    int
+	}{
+		{name: "before later objects in final batch", count: 2},
+		{name: "during last object in final batch", count: 1},
+		{name: "during inline cache hit", count: 1, cacheHit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			cause := errors.New("canceled during object filtering")
+			objects := make([]objectio.ObjectStats, tc.count)
+			for i := range objects {
+				objects[i] = filterTestObject(t, byte(i+1))
+			}
+			load := func(_ context.Context, _ *objectio.ObjectStats, _ objectio.ObjectMeta, _ objectio.BloomFilter, cacheOnly bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+				if cacheOnly && !tc.cacheHit {
+					return nil, nil, errMetadataCacheMiss
+				}
+				return nil, nil, nil
+			}
+			consumed := 0
+			filter := func(objectio.ObjectMeta, objectio.BloomFilter) (bool, error) {
+				consumed++
+				cancel(cause)
+				return false, nil
+			}
+			var blocks objectio.BlockInfoSlice
+			_, _, _, _, _, _, _, _, err := FilterObjects(
+				ctx, engine.RangesParam{}, nil, load, filter, nil, nil,
+				nil, nil, objects, &blocks, false, nil, nil,
+			)
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, 1, consumed)
+			require.Zero(t, blocks.Len())
+		})
+	}
+}
+
 func TestFilterObjectsLastBatchContextCauseAndPartialFailure(t *testing.T) {
 	customCause := errors.New("parent query canceled with custom cause")
 

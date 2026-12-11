@@ -111,8 +111,8 @@ func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 	fs := &blockedObjectDelete{blocked: blocked.String(), cancel: cancel}
 	registry := NewLocalInsertObjectRegistry(ctx, fs, 2)
 	// Start with the timed-out delete first and exercise the collector directly.
-	registry.garbage.PushBack(*blocked.ObjectId())
-	registry.garbage.PushBack(*healthy.ObjectId())
+	registry.garbage.PushBack(blocked.String())
+	registry.garbage.PushBack(healthy.String())
 	registry.used = registry.garbage.Len()
 	require.Equal(t, 2, registry.collect(attempt))
 	nextAttempt, nextCancel := context.WithCancel(ctx)

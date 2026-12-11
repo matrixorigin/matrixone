@@ -21,7 +21,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,6 +35,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -670,7 +674,7 @@ func TestPartitionMultiUpdateReclaimsSiblingWritersUnderMemoryPressure(t *testin
 				raw:     tc.op,
 				writers: make(map[uint64]*s3WriterDelegate, 2),
 			}
-			t.Cleanup(func() { partOp.freePartitionWriters(proc) })
+			t.Cleanup(func() { partOp.freePartitionWriters(proc, false) })
 
 			w1, err := partOp.getS3Writer(proc.GetService(), 1)
 			require.NoError(t, err)
@@ -737,7 +741,7 @@ func TestPartitionMultiUpdateReclaimsSiblingWritersUnderMemoryPressure(t *testin
 			for _, c := range w1.updateCtxs {
 				require.Equal(t, uint64(4), rows[c.TableDef.TblId])
 			}
-			partOp.freePartitionWriters(proc)
+			partOp.freePartitionWriters(proc, false)
 			require.Zero(t, m.reserved)
 			require.Equal(t, m.granted, m.released)
 			require.False(t, m.invalidRelease)
@@ -992,6 +996,75 @@ func TestS3WriterLegacyInsertFirstAndOversizedWideRowPreReservesSpillMemory(t *t
 		require.Equal(t, m.granted, m.released)
 		require.False(t, m.invalidRelease)
 	})
+}
+
+type engineWithCleanupRegistry struct {
+	engine.Engine
+	registry *colexec.LocalInsertObjectRegistry
+}
+
+func (e *engineWithCleanupRegistry) LocalInsertObjectRegistry() *colexec.LocalInsertObjectRegistry {
+	return e.registry
+}
+
+func TestMultiUpdateTerminalFreeHandsOffPendingObjects(t *testing.T) {
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partitioned=%t", partitioned), func(t *testing.T) {
+			_, ctrl, proc := prepareTestCtx(t, true)
+			t.Cleanup(proc.Free)
+			baseFS := proc.GetFileService()
+			t.Cleanup(func() { baseFS.Close(context.Background()) })
+			sharedFS, err := colexec.GetSharedFSFromProc(proc)
+			require.NoError(t, err)
+			flaky := &failOnceDeleteFS{FileService: sharedFS, err: errors.New("injected delete failure")}
+			proc.Base.FileService = flaky
+
+			// Keep the background loop stopped so we can observe ownership
+			// after Free, then exercise the registry's shutdown drain.
+			workerCtx, stopWorker := context.WithCancel(t.Context())
+			stopWorker()
+			registry := colexec.NewLocalInsertObjectRegistry(workerCtx, flaky, 1)
+			tc := buildTestCase(prepareTestInsertMultiUpdateCtx(false, false), prepareTestEng(ctrl, false), nil, 0, UpdateWriteS3, false)
+			tc.op.Engine = &engine.EntireEngine{Engine: &engineWithCleanupRegistry{Engine: tc.op.Engine, registry: registry}}
+			require.NoError(t, tc.op.Prepare(proc))
+			writer := tc.op.ctr.s3Writer
+
+			var op vm.Operator = tc.op
+			if partitioned {
+				part := &PartitionMultiUpdate{raw: tc.op, writers: map[uint64]*s3WriterDelegate{1: writer}}
+				tc.op.ctr.s3Writer = nil
+				op = part
+			}
+
+			id := objectio.MockObjectName().SegmentId()
+			save := func(suffix uint16) string {
+				name := objectio.BuildObjectName(&id, suffix).String()
+				require.NoError(t, sharedFS.Write(t.Context(), fileservice.IOVector{
+					FilePath: name, Entries: []fileservice.IOEntry{{Size: 1, Data: []byte{1}}},
+				}))
+				return name
+			}
+			unpublished := save(7)
+			unrelated := save(0)
+			writer.pendingCleanupObjects = []string{unpublished}
+			flaky.failRemaining.Store(2)
+			op.Reset(proc, true, flaky.err)
+			require.Equal(t, []string{unpublished}, writer.pendingCleanupObjects)
+			op.Free(proc, true, flaky.err)
+			require.Empty(t, writer.pendingCleanupObjects, "cleanup ownership must leave the freed writer")
+			require.Error(t, registry.CheckCleanupCapacity())
+			_, err = sharedFS.StatFile(t.Context(), unpublished)
+			require.NoError(t, err, "both foreground deletions failed")
+
+			cleanupCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			require.NoError(t, registry.Close(cleanupCtx))
+			_, err = sharedFS.StatFile(t.Context(), unpublished)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "the exact unpublished filename must be reclaimed: %v", err)
+			_, err = sharedFS.StatFile(t.Context(), unrelated)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestMultiUpdateResetCleansUpUnpublishedObjectsAndRetriesDeleteFailure(t *testing.T) {

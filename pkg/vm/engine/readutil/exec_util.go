@@ -151,7 +151,11 @@ func FilterObjects(
 		miss  bool
 	}
 	var pending []pendingObject
+	canCancel := ctx.Done() != nil
 	consume := func(objStats *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter) (err error) {
+		if canCancel && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		var ok bool
 		if objectFilterOp != nil {
 			objectFilterTotal++
@@ -330,7 +334,6 @@ func FilterObjects(
 		pending = pending[:0]
 		return nil
 	}
-	canCancel := ctx.Done() != nil
 	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
 		if canCancel && ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -362,9 +365,6 @@ func FilterObjects(
 		meta, bf, err := loadOp(ctx, objStats, nil, nil, true)
 		if err == nil && len(pending) == 0 {
 			loadHit++
-			if canCancel && ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
 			return consume(objStats, meta, bf)
 		}
 		if err != nil && err != errMetadataCacheMiss {
@@ -389,6 +389,9 @@ func FilterObjects(
 	)
 	if err == nil {
 		err = flush()
+	}
+	if err == nil && canCancel && ctx.Err() != nil {
+		err = context.Cause(ctx)
 	}
 	return
 }

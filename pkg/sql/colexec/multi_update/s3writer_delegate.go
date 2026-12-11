@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/deletion"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -126,6 +127,7 @@ type s3WriterDelegate struct {
 	tailFlushed           bool
 	cleanupUnpublished    bool
 	pendingCleanupObjects []string
+	cleanupRegistry       *colexec.LocalInsertObjectRegistry
 	metadataSpool         *colexec.MetadataSpool
 	metadataWritten       int64
 	metadataSpoolRead     int64
@@ -160,6 +162,21 @@ func newS3Writer(
 	update *MultiUpdate,
 ) (*s3WriterDelegate, error) {
 
+	engineImpl := update.Engine
+	if entire, ok := engineImpl.(*engine.EntireEngine); ok && entire != nil {
+		engineImpl = entire.Engine
+	}
+	var cleanupRegistry *colexec.LocalInsertObjectRegistry
+	if owner, ok := engineImpl.(interface {
+		LocalInsertObjectRegistry() *colexec.LocalInsertObjectRegistry
+	}); ok {
+		cleanupRegistry = owner.LocalInsertObjectRegistry()
+		if cleanupRegistry != nil && update.Action == UpdateWriteS3 {
+			if err := cleanupRegistry.CheckCleanupCapacity(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	tableCount := len(update.MultiUpdateCtx)
 	writer := &s3WriterDelegate{
 		insertSinkers:  make([]*colexec.CNS3Writer, tableCount),
@@ -180,6 +197,7 @@ func newS3Writer(
 		insertFreeLists:     make([]*containers.BatchFreeList, tableCount),
 		isRemote:            update.IsRemote,
 		rejectZeroTemporal:  update.RejectZeroTemporal,
+		cleanupRegistry:     cleanupRegistry,
 	}
 	for i := range writer.insertFreeLists {
 		writer.insertFreeLists[i] = containers.NewBatchFreeList(nil, nil, true)
@@ -1279,7 +1297,13 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 		if err != nil && writer.cleanupUnpublished {
 			ctx, cancel := pendingObjectCleanupContext(proc)
 			defer cancel()
-			err = errors.Join(err, s3Writer.Discard(ctx))
+			var firstDeleteErr error
+			for _, name := range s3Writer.TakeAllPersistedNamesForAbort() {
+				if deleteErr := writer.deletePendingObject(ctx, fs, name); firstDeleteErr == nil {
+					firstDeleteErr = deleteErr
+				}
+			}
+			err = errors.Join(err, firstDeleteErr, s3Writer.Close())
 		} else {
 			_ = s3Writer.Close()
 		}

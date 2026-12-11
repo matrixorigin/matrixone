@@ -22,6 +22,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -53,6 +55,27 @@ func (writer *s3WriterDelegate) deleteUnpublishedStats(proc *process.Process, ct
 	return err
 }
 
+func (writer *s3WriterDelegate) deletePendingObject(ctx context.Context, fs fileservice.FileService, name string) error {
+	err := fs.Delete(ctx, name)
+	if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		return nil
+	}
+	if err != nil {
+		writer.pendingCleanupObjects = append(writer.pendingCleanupObjects, name)
+	}
+	return err
+}
+
+func (writer *s3WriterDelegate) handoffPendingCleanup(err error) {
+	if len(writer.pendingCleanupObjects) > 0 && writer.cleanupRegistry != nil {
+		writer.cleanupRegistry.RetainUnpublishedObjects(writer.pendingCleanupObjects)
+		writer.pendingCleanupObjects = nil
+	}
+	if err != nil {
+		logutil.Warnf("multi-update writer cleanup failed: %v; unqueued objects: %v", err, writer.pendingCleanupObjects)
+	}
+}
+
 func (writer *s3WriterDelegate) metadataObjectNames(offset, size int64) (int64, uint64, error) {
 	if size < 8 {
 		return 0, 0, io.ErrUnexpectedEOF
@@ -79,7 +102,6 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 		defer cancel()
 	}
 	var first error
-	var failedNames []string
 	record := func(err error) {
 		if first == nil {
 			first = err
@@ -87,11 +109,12 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 	}
 	remove := func(name string) {
 		fs, err := colexec.GetSharedFSFromProc(proc)
-		if err == nil {
-			err = fs.Delete(ctx, name)
-		}
 		if err != nil {
-			failedNames = append(failedNames, name)
+			writer.pendingCleanupObjects = append(writer.pendingCleanupObjects, name)
+			record(err)
+			return
+		}
+		if err := writer.deletePendingObject(ctx, fs, name); err != nil {
 			record(err)
 		}
 	}
@@ -168,9 +191,6 @@ func (writer *s3WriterDelegate) cleanupPendingObjects(proc *process.Process, ctx
 			}
 		}
 		pos += 9 + int64(n)
-	}
-	if len(failedNames) > 0 {
-		writer.pendingCleanupObjects = append(writer.pendingCleanupObjects, failedNames...)
 	}
 	return first
 }

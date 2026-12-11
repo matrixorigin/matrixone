@@ -350,7 +350,7 @@ func (op *PartitionMultiUpdate) Free(
 	err error,
 ) {
 	op.raw.Free(proc, pipelineFailed, err)
-	op.freePartitionWriters(proc)
+	op.freePartitionWriters(proc, true)
 }
 
 func (op *PartitionMultiUpdate) Release() {
@@ -363,12 +363,12 @@ func (op *PartitionMultiUpdate) Reset(
 	err error,
 ) {
 	op.raw.Reset(proc, pipelineFailed, err)
-	op.freePartitionWriters(proc)
+	op.freePartitionWriters(proc, false)
 }
 
 // The wrapper owns writers in both Build and Eval. A partial execution must
 // retire both sets before its grants, temporary files or pools can be reused.
-func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process) {
+func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process, terminal bool) {
 	var cleanupCtx context.Context
 	var cancel context.CancelFunc
 	defer func() {
@@ -382,7 +382,10 @@ func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process) {
 			!(len(w.pendingCleanupObjects) == 0 && !w.hasActiveInsertSinkers() && w.metadataPass == 1 && w.metadataSpoolRead == w.metadataWritten) {
 			cleanupCtx, cancel = pendingObjectCleanupContext(proc)
 		}
-		if err := w.freeWithCleanupContext(proc, cleanupCtx); err != nil {
+		err := w.freeWithCleanupContext(proc, cleanupCtx)
+		if terminal {
+			w.handoffPendingCleanup(err)
+		} else if err != nil {
 			logutil.Warnf("partition writer cleanup failed: %v", err)
 			if len(w.pendingCleanupObjects) > 0 {
 				retry = append(retry, w)
