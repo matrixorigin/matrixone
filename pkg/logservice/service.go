@@ -299,6 +299,9 @@ func (s *Service) handleRPCRequest(
 	}
 	defer rr.Release()
 	resp, records := s.handle(ctx, rr.Request, rr.GetPayloadField())
+	if resp.ErrorCode == 0 && s.shouldDropLogServiceReply(ctx, rr.Method, rr.LogRequest.TNID > 0) {
+		return nil
+	}
 	var recs []byte
 	if len(records.Records) > 0 {
 		recs = MustMarshal(&records)
@@ -375,6 +378,8 @@ func (s *Service) handle(ctx context.Context, req pb.Request,
 		return s.handleCheckHealth(ctx, req), pb.LogRecordResponse{}
 	case pb.READ_LSN:
 		return s.handleReadLsn(ctx, req)
+	case pb.FAULT_INJECT:
+		return s.handleFaultInject(ctx, req), pb.LogRecordResponse{}
 	default:
 		resp := getResponse(req)
 		resp.ErrorCode, resp.ErrorMessage = toErrorCode(
@@ -515,6 +520,10 @@ func (s *Service) handleConnectRO(ctx context.Context, req pb.Request) pb.Respon
 func (s *Service) handleAppend(ctx context.Context, req pb.Request, payload []byte) pb.Response {
 	r := req.LogRequest
 	resp := getResponse(req)
+	if s.shouldFailAppendBeforeCommit(ctx, r.TNID > 0) {
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(dragonboat.ErrTimeout)
+		return resp
+	}
 	lsn, err := s.store.append(ctx, r.ShardID, payload)
 	if err != nil {
 		resp.ErrorCode, resp.ErrorMessage = toErrorCode(err)

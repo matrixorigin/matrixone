@@ -68,6 +68,8 @@ var (
 
 // Config defines the Configurations supported by the Log Service.
 type Config struct {
+	// EnableFaultInjection permits the internal control RPC only in nightly builds.
+	EnableFaultInjection bool `toml:"enable-fault-injection"`
 	// FS is the underlying virtual FS used by the log service. Leave it as empty
 	// in production.
 	FS vfs.FS
