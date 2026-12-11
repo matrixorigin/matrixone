@@ -125,8 +125,10 @@ data branch create table child from src;
 create table independent_fail(k int primary key,v int);
 create table independent_skip(k int primary key,v int);
 create snapshot pick_lost_lo for account sys;
--- Original creation evidence survives a same-ID catalog rewrite.
-alter table independent_fail comment='after creation';
+-- Retained physical rebuild edges preserve the original creation evidence.
+alter table independent_fail modify column v int, algorithm=copy;
+alter table independent_fail comment='after copy';
+truncate table independent_skip;
 alter table independent_skip rename column v to restored_value;
 alter table independent_skip rename column restored_value to v;
 update src set v=52 where k=2;

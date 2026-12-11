@@ -529,9 +529,9 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	if !independent {
 		switch {
 		case sourceOrigin.present && srcID == 0 && !targetOrigin.present && dstID != 0:
-			independent = newPickRootAfterRestore(ctx, ses, bh, target, source)
+			independent = newPickRootAfterRestore(ctx, ses, bh, dag, target, source)
 		case targetOrigin.present && dstID == 0 && !sourceOrigin.present && srcID != 0:
-			independent = newPickRootAfterRestore(ctx, ses, bh, source, target)
+			independent = newPickRootAfterRestore(ctx, ses, bh, dag, source, target)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -544,35 +544,48 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 }
 
 // newPickRootAfterRestore proves independence without recovering the restored
-// table's old root. The other endpoint must be an original table with no
-// incoming lineage edge, created after the restored logical table was visible.
-func newPickRootAfterRestore(ctx context.Context, ses *Session, bh BackgroundExec, independent, restored pickRestoreSide) bool {
-	if len(independent.path) != 1 {
-		return false
-	}
+// table's old root. The other endpoint must trace back through physical
+// replacements to its own original table, created after the restored logical
+// table was visible.
+func newPickRootAfterRestore(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
+	independent, restored pickRestoreSide,
+) bool {
 	independentCtx := identityCtx(ctx, independent.owner)
-	id := independent.rel.GetTableID(independentCtx)
 	def := independent.rel.GetTableDef(independentCtx)
-	if id != plan.SnapshotTableID(def) {
+	root := plan.SnapshotTableID(def)
+	// A truncated or missing rebuild chain cannot prove the original root,
+	// and a logical fork can inherit data from the restored lineage.
+	if len(independent.path) == 0 || independent.path[0] != root {
 		return false
 	}
+	for _, child := range independent.path[1:] {
+		if !dag.IsLineageOnly(child) {
+			return false
+		}
+	}
+
 	handler := ses.GetTxnHandler()
 	txn := handler.GetTxn()
 	snapshot := types.TimestampToTS(txn.SnapshotTS())
-	key := packMoTablesCPKey(independent.owner.account, def.GetDbName(), independent.rel.GetTableName())
-	created, original, err := readTableCatalogCommitTS(independentCtx, ses, id, snapshot, key)
-	if err != nil {
-		return false
+	var created types.TS
+	var original bool
+	if len(independent.path) == 1 {
+		key := packMoTablesCPKey(independent.owner.account, def.GetDbName(), independent.rel.GetTableName())
+		var err error
+		created, original, err = readTableCatalogCommitTS(independentCtx, ses, root, snapshot, key)
+		if err != nil {
+			return false
+		}
 	}
 	if !original {
-		// In-place DDL replaces the catalog row without changing the table ID.
-		// Only the original insert proves when the table became independent.
+		// DDL can replace the original catalog row. Only its version-zero
+		// insert proves when the independent table was created.
 		lowerBound, err := getDatabaseCreatedTimeLowerBound(independentCtx, ses, independent.owner, independent.rel, snapshot, nil)
 		if err != nil {
 			return false
 		}
 		created, err = getTableCreationCommitTSByCollectChanges(
-			independentCtx, ses, id, snapshot, lowerBound,
+			independentCtx, ses, root, snapshot, lowerBound,
 			packMoDatabaseCPKey(independent.owner.account, def.GetDbName()), false, true,
 		)
 		if err != nil {
@@ -594,7 +607,7 @@ func newPickRootAfterRestore(ctx context.Context, ses *Session, bh BackgroundExe
 	if err != nil {
 		return false
 	}
-	key = packMoTablesCPKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
+	key := packMoTablesCPKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
 	visible, _, err := readTableCatalogCommitTS(sysCtx, ses, metadata.GetTableID(sysCtx), snapshot, key)
 	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
 		return false

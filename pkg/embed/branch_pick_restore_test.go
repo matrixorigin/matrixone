@@ -280,10 +280,16 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		exec("create table pick_mixed_restore.new_dst(k int primary key,v int)")
 		exec("create table pick_mixed_restore.old_dst(k int primary key,v int)")
 		exec("create table pick_mixed_restore.altered_dst(k int primary key,v int)")
+		exec("create table pick_mixed_restore.rebuilt_dst(k int primary key,v int)")
 		exec("insert into pick_mixed_restore.new_dst values(9,90)")
 		exec("insert into pick_mixed_restore.old_dst values(9,90)")
 		exec("insert into pick_mixed_restore.altered_dst values(9,90)")
+		exec("insert into pick_mixed_restore.rebuilt_dst values(9,90)")
+		exec("data branch create table pick_mixed_restore.forked_dst from pick_mixed_restore.old_dst")
 		exec("create snapshot pick_mixed_lo for account sys")
+		exec("alter table pick_mixed_restore.rebuilt_dst modify column v int, algorithm=copy")
+		exec("alter table pick_mixed_restore.rebuilt_dst comment='after copy'")
+		exec("alter table pick_mixed_restore.forked_dst modify column v int, algorithm=copy")
 		exec("alter table pick_mixed_restore.altered_dst comment='after creation'")
 		exec("alter table pick_mixed_older.dst comment='after restore'")
 		catalogRow := "select rel_id,rel_version from mo_catalog.mo_tables "
@@ -292,6 +298,12 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 		require.Len(t, original, 1)
 		require.Equal(t, "0", original[0][1])
 		require.Equal(t, [][]string{{original[0][0], "1"}}, query(catalogRow+catalogFilter, 2))
+		require.Equal(t, [][]string{{"alter"}}, query(
+			"select b.level from mo_catalog.mo_branch_metadata b "+
+				"join mo_catalog.mo_tables current_tbl on b.table_id=current_tbl.rel_id "+
+				"join mo_catalog.mo_tables {snapshot='pick_mixed_lo'} original_tbl on b.p_table_id=original_tbl.rel_id "+
+				"where current_tbl.account_id=0 and current_tbl.reldatabase='pick_mixed_restore' "+
+				"and current_tbl.relname='rebuilt_dst' and original_tbl.relname='rebuilt_dst'", 1))
 		exec("update pick_mixed_restore.new_src set v=52 where k=2")
 		exec("update pick_mixed_restore.old_src set v=62 where k=2")
 		exec("insert into pick_mixed_restore.new_src values(3,80)")
@@ -313,6 +325,20 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 			require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}},
 				query("select k,v from pick_mixed_restore.altered_dst order by k", 2))
 			exec("delete from pick_mixed_restore.altered_dst where k in (2,3)")
+			exec("data branch pick pick_mixed_restore.old_src into pick_mixed_restore.rebuilt_dst" + window + mode)
+			require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}},
+				query("select k,v from pick_mixed_restore.rebuilt_dst order by k", 2))
+			exec("delete from pick_mixed_restore.rebuilt_dst where k in (2,3)")
+			if !lateCommit {
+				_, err = db.ExecContext(ctx, "data branch pick pick_mixed_restore.old_src into pick_mixed_restore.forked_dst"+window+mode)
+				require.ErrorContains(t, err, "branch history unavailable after restore")
+				require.Equal(t, [][]string{{"9", "90"}}, query("select k,v from pick_mixed_restore.forked_dst order by k", 2))
+			} else {
+				exec("data branch pick pick_mixed_restore.old_src into pick_mixed_restore.forked_dst" + window + mode)
+				require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}},
+					query("select k,v from pick_mixed_restore.forked_dst order by k", 2))
+				exec("delete from pick_mixed_restore.forked_dst where k in (2,3)")
+			}
 			exec("data branch pick pick_mixed_restore.new_src into pick_mixed_restore.new_dst" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
 				query("select k,v from pick_mixed_restore.new_dst order by k", 2))
