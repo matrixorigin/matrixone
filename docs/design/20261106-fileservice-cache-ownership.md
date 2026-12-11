@@ -210,6 +210,11 @@ choice of which table switches is unchanged.
   rejection and read-back on a disposable path on the actual mount. Mounts
   without that capability reject creates; a plain rename would overwrite the
   winner. This requirement does not apply to writing objects through the S3 API.
+  To check a target mount without modifying live objects, build the candidate's
+  `pkg/fileservice` Go test binary for the target OS/arch and run
+  `TMPDIR=/disposable/dir/on/the/mount ./fileservice.test -test.v -test.run '^TestPublishLocalFileTransfersStagingName$'`
+  as the service UID. Require a named pass for each writable mount, or do not
+  upgrade that deployment. Do not require a write probe for read-only ETL inputs.
 - Fallback: setting the margin to a large value restores waiting for downloads; the
   disk caches' policy and the memory cache's ownership model have no runtime switch.
 

@@ -1779,6 +1779,32 @@ func TestDiskCacheFailedInvalidationCapacityFailsClosed(t *testing.T) {
 	read(clean, true)
 }
 
+func TestDiskCacheEvictionResolvesOnlyRemovedFile(t *testing.T) {
+	ctx := t.Context()
+	cache := newLifecycleTestDiskCache(t)
+	entry := IOEntry{Offset: 0, Size: 3, Data: []byte("old")}
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: "victim", Entries: []IOEntry{entry}}, false))
+	dir := cache.rangeDirectory("victim")
+	path := rangeFilePath(dir, entry)
+	cache.removeFile = func(name string) error {
+		if name == path {
+			return os.ErrPermission
+		}
+		return os.Remove(name)
+	}
+	require.ErrorIs(t, cache.DeletePaths(ctx, []string{"victim"}), os.ErrPermission)
+	require.True(t, cache.pathRetired(path))
+	require.NoError(t, cache.removeEvictedFile(path)) // still indexed, not removed
+	require.FileExists(t, path)
+	require.True(t, cache.pathRetired(path))
+
+	require.ErrorIs(t, cache.retirePath(dir, os.ErrPermission), os.ErrPermission)
+	cache.cache.ForceEvictWithWait(ctx, cache.cache.Used())
+	require.NoFileExists(t, path)
+	require.EqualValues(t, 1, cache.retiredPaths.Load())
+	require.True(t, cache.pathRetired(dir))
+}
+
 func TestDiskCacheRetryDoesNotClearNewerRangeRetirement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), diskCacheLifecycleTestTimeout)
 	defer cancel()

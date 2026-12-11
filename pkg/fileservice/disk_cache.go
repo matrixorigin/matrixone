@@ -1427,6 +1427,13 @@ func (d *DiskCache) removeEvictedFile(path string) error {
 	} else {
 		metric.FSDiskCacheEvictCounter.Add(1)
 	}
+	// The eviction owner has proved this file absent. Do not clear a
+	// directory fence: unenumerated sibling ranges may still be stale.
+	if d.retiredPaths.Load() > 0 {
+		d.updatingPaths.L.Lock()
+		d.clearRetiredPathLocked(path)
+		d.updatingPaths.L.Unlock()
+	}
 	d.removeEmptyRangeDirectory(path)
 	return nil
 }
