@@ -15,7 +15,6 @@
 package databranchutils
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"math"
@@ -26,8 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
-
-var errVisibleStateDrainFull = moerr.NewInternalErrorNoCtx("visible-state drain batch is full")
 
 // These stores write and probe batches of snapshot rows. Fewer buckets reduce
 // the number of files opened per input batch.
@@ -219,79 +216,79 @@ func (s *branchHashmapVisibleStateStore) PopBatch(
 func (s *branchHashmapVisibleStateStore) Drain(
 	ctx context.Context,
 	maxEntries int,
-	fn func(key, value []byte) error,
+	visit func(key, value []byte) (bool, error),
 ) (int, error) {
-	if maxEntries <= 0 || fn == nil {
+	if maxEntries <= 0 || visit == nil {
 		return 0, nil
 	}
 	if s == nil || s.hashmap == nil {
 		return 0, moerr.NewInternalErrorNoCtx("visible-state store is closed")
 	}
 	drained := 0
+	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for drained < maxEntries && s.drainShard < len(s.hashmap.shards) {
 		if err := ctx.Err(); err != nil {
 			return drained, err
 		}
 		shard := s.hashmap.shards[s.drainShard]
-		keys, err := s.drainKeys(ctx, shard, maxEntries-drained)
-		if err != nil {
+		shard.lock()
+		count, stop, err := s.drainShardRows(ctx, shard, maxEntries-drained, &scan, visit)
+		shard.unlock()
+		drained += count
+		if stop || err != nil {
 			return drained, err
 		}
-		if len(keys) == 0 {
-			s.drainShard++
-			s.drainBucket = 0
-			continue
-		}
-		err = s.PopBatch(ctx, keys, func(index int, value []byte) error {
-			if err := fn(keys[index], value); err != nil {
-				return err
-			}
-			drained++
-			return nil
-		})
-		if err != nil {
-			return drained, err
-		}
+		s.drainShard++
+		s.drainBucket = 0
 	}
 	return drained, nil
 }
 
-func (s *branchHashmapVisibleStateStore) drainKeys(
-	ctx context.Context, shard *hashShard, limit int,
-) ([][]byte, error) {
-	shard.lock()
-	defer shard.unlock()
-	keys := make([][]byte, 0, limit)
-	for entry := shard.mem.lruHead; entry >= 0; entry = shard.mem.entries[entry].lruNext {
-		keys = append(keys, bytes.Clone(shard.mem.entries[entry].keyBytes()))
-		if len(keys) == limit {
-			return keys, nil
+func (s *branchHashmapVisibleStateStore) drainShardRows(
+	ctx context.Context, shard *hashShard, limit int, scan *spillScanBuffer,
+	visit func(key, value []byte) (bool, error),
+) (drained int, stop bool, err error) {
+	for shard.mem.lruHead >= 0 {
+		if err := ctx.Err(); err != nil {
+			return drained, true, err
+		}
+		index := shard.mem.lruHead
+		entry := &shard.mem.entries[index]
+		consume, err := visit(entry.keyBytes(), entry.valueBytes())
+		if err != nil || !consume {
+			return drained, true, err
+		}
+		removed, _ := shard.mem.removeEntry(index)
+		shard.memInUse -= removed
+		atomic.AddInt64(&shard.items, -1)
+		drained++
+		if drained == limit {
+			return drained, true, nil
 		}
 	}
 	if shard.spill == nil {
-		return keys, nil
+		return drained, false, nil
 	}
-	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for s.drainBucket < shard.spill.bucketCount {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		err := shard.spill.forEachEntry(ctx, s.drainBucket, &scan, func(key, _ []byte) error {
-			if len(keys) == limit {
-				return errVisibleStateDrainFull
+		err := shard.spill.scanBucket(ctx, s.drainBucket, scanReasonForEach, scan, func(row *spillScanRow) (bool, error) {
+			consume, err := visit(row.key, row.value)
+			if err != nil || !consume {
+				stop = true
+				return true, err
 			}
-			keys = append(keys, bytes.Clone(key))
-			return nil
+			row.remove = true
+			shard.spill.stats.recordMatch(len(row.value), true)
+			atomic.AddInt64(&shard.items, -1)
+			drained++
+			stop = drained == limit
+			return stop, nil
 		})
-		if err == errVisibleStateDrainFull {
-			return keys, nil
-		}
-		if err != nil {
-			return nil, err
+		if stop || err != nil {
+			return drained, true, err
 		}
 		s.drainBucket++
 	}
-	return keys, nil
+	return drained, false, nil
 }
 
 func (s *branchHashmapVisibleStateStore) Len() int64 {
