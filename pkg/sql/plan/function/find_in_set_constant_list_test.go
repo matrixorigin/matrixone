@@ -22,7 +22,9 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -78,6 +80,58 @@ func TestFindInSetConstantListBuildsOnlyAfterExtraScanWork(t *testing.T) {
 			// A long streaming scan and index construction each check context at
 			// the 1024th member; early hits and NULL rows do neither.
 			require.Equal(t, tc.checks, probe.checks)
+		})
+	}
+}
+
+// Inspect the cache used by the real evaluation kernel: short-list scans
+// never reach the cancellation checkpoint, so context-check counts cannot
+// distinguish a full scan on every row from indexed lookups.
+func TestFindInSetShortConstantListAdmission(t *testing.T) {
+	members := make([]string, 512)
+	for i := range members {
+		members[i] = fmt.Sprintf("item%03d", i)
+	}
+	shortList := strings.Join(members, ",")
+	for _, tc := range []struct {
+		name    string
+		list    string
+		needles []string
+		want    []uint64
+		rows    int
+		indexed bool
+	}{
+		{"alternating final two members", shortList, []string{members[510], members[511]}, []uint64{511, 512}, 8, true},
+		{"penultimate member without terminal hits", shortList, []string{members[510]}, []uint64{511}, 8, true},
+		{"first-member hits", shortList, []string{members[0]}, []uint64{1}, 1025, false},
+		{"two prefix hits before long tail", strings.Repeat("a,", 1024) + "target," + strings.Repeat("b,", 100000) + "last", []string{"target"}, []uint64{1025}, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			needles, want := make([]string, tc.rows), make([]uint64, tc.rows)
+			for i := range needles {
+				needles[i] = tc.needles[i%len(tc.needles)]
+				want[i] = tc.want[i%len(tc.want)]
+			}
+			proc := testutil.NewProcess(t)
+			var state findInSetConstantListState
+			evaluate := func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+				state = findInSetConstantListState{workThreshold: 1024}
+				return findInSetResultWithState(inputs, result, proc, length, func(v uint64) uint64 { return v }, &state)
+			}
+			text := types.T_varchar.ToType()
+			fc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, needles, nil),
+				NewFunctionTestConstInput(text, []string{tc.list}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, want, nil), evaluate)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+			if tc.indexed {
+				require.NotNil(t, state.indexed, "repeated useful short-list scans must construct the index")
+				require.Equal(t, uint64(511), state.indexed.exact[members[510]])
+				require.Equal(t, uint64(512), state.indexed.exact[members[511]])
+			} else {
+				require.Nil(t, state.indexed, "cheap hits must not pay for index setup")
+			}
 		})
 	}
 }

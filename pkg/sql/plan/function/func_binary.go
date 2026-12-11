@@ -8374,6 +8374,28 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	length int,
 	toResult func(uint64) Tr,
 ) (err error) {
+	state := findInSetConstantListState{workThreshold: 1024}
+	return findInSetResultWithState(ivecs, result, proc, length, toResult, &state)
+}
+
+// The constant-list index and its admission budget belong to one evaluation.
+// The public entry point creates fresh state for every call.
+type findInSetConstantListState struct {
+	indexed        *findInSetConstantList
+	thresholdKnown bool
+	workThreshold  int
+	work           int
+	scannedBytes   int // capped at the constant list's byte length
+}
+
+func findInSetResultWithState[Tr types.FixedSizeTExceptStrType](
+	ivecs []*vector.Vector,
+	result vector.FunctionResultWrapper,
+	proc *process.Process,
+	length int,
+	toResult func(uint64) Tr,
+	state *findInSetConstantListState,
+) (err error) {
 	if len(ivecs) == 3 {
 		var (
 			cachedDefinition string
@@ -8428,7 +8450,6 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	rowFold := fold != likeFoldNone &&
 		!needleBinary &&
 		!listBinary
-	var constantList *findInSetConstantList
 	constantListEligible := ivecs[1].IsConst() && !ivecs[1].IsConstNull()
 	// Count only comparisons after the first member. First-member hits are
 	// already O(1) and cannot amortize a full-list index, however many rows
@@ -8437,10 +8458,6 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	// a completed miss, or from a probe priced by bytes already visited in
 	// earlier rows. A few hits in a short prefix cannot pay for reading an
 	// arbitrarily long tail merely because they passed 1024 comparisons.
-	indexWorkThreshold := 1024
-	indexThresholdKnown := false
-	indexWork := 0
-	indexScanBytes := 0 // capped at the constant list's byte length
 	for row := uint64(0); row < uint64(length); row++ {
 		strBytes, null1 := needles.GetStrValue(row)
 		listBytes, null2 := lists.GetStrValue(row)
@@ -8450,8 +8467,33 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			}
 			continue
 		}
-		if constantListEligible && constantList == nil && indexThresholdKnown && indexWork >= indexWorkThreshold {
-			constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+		// Price a probe at row boundaries, including lists shorter than
+		// the cancellation cadence. Earlier useful scans must pay its full
+		// byte cost; first-member hits and untouched tails still defer it.
+		if constantListEligible && !state.thresholdKnown && state.work >= state.workThreshold &&
+			state.scannedBytes >= len(listBytes) {
+			// Pricing the index itself reads the whole list. Admit that
+			// probe only after earlier lookups already visited at least
+			// as many bytes. Chunking bounds cancellation latency.
+			members := 1
+			for start := 0; start < len(listBytes); {
+				end := min(start+65536, len(listBytes))
+				members += bytes.Count(listBytes[start:end], commaSeparator)
+				start = end
+				if start < len(listBytes) {
+					if err = proc.Ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
+			// One long row alone does not predict that later rows
+			// will reuse the index. Require two list-equivalents of
+			// observed scans before spending a full list on setup.
+			state.workThreshold = max(state.workThreshold, members*2)
+			state.thresholdKnown = true
+		}
+		if constantListEligible && state.indexed == nil && state.thresholdKnown && state.work >= state.workThreshold {
+			state.indexed, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
 			if err != nil {
 				return err
 			}
@@ -8468,8 +8510,8 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				foldedNeedle = appendGeneralCILikeFold(nil, strBytes)
 			}
 		}
-		if constantList != nil {
-			position := constantList.position(strBytes, needleKey, foldedNeedle)
+		if state.indexed != nil {
+			position := state.indexed.position(strBytes, needleKey, foldedNeedle)
 			if err = rs.Append(toResult(position), false); err != nil {
 				return err
 			}
@@ -8485,7 +8527,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			scannedBytes := 0
 			for rest := listBytes; ; {
 				member, r, more := bytes.Cut(rest, commaSeparator)
-				if constantListEligible && !indexThresholdKnown {
+				if constantListEligible && !state.thresholdKnown {
 					scannedBytes = len(listBytes) - len(r)
 				}
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
@@ -8493,28 +8535,6 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 					// like the other extended scans in this package.
 					if err = proc.Ctx.Err(); err != nil {
 						return err
-					}
-					if constantListEligible && !indexThresholdKnown && indexWork >= indexWorkThreshold &&
-						indexScanBytes >= len(listBytes) {
-						// Pricing the index itself reads the whole list. Admit that
-						// probe only after earlier lookups already visited at least
-						// as many bytes. Chunking bounds cancellation latency.
-						members := 1
-						for start := 0; start < len(listBytes); {
-							end := min(start+65536, len(listBytes))
-							members += bytes.Count(listBytes[start:end], commaSeparator)
-							start = end
-							if start < len(listBytes) {
-								if err = proc.Ctx.Err(); err != nil {
-									return err
-								}
-							}
-						}
-						// One long row alone does not predict that later rows
-						// will reuse the index. Require two list-equivalents of
-						// observed scans before spending a full list on setup.
-						indexWorkThreshold = max(indexWorkThreshold, members*2)
-						indexThresholdKnown = true
 					}
 				}
 				if bytes.Equal(member, strBytes) ||
@@ -8530,8 +8550,8 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				// that index only if there is another non-NULL row to reuse it.
 				// Probe at the existing cancellation cadence, not per member.
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask &&
-					indexThresholdKnown && constantListEligible && !noLaterNonNull &&
-					j >= indexWorkThreshold-1-indexWork {
+					state.thresholdKnown && constantListEligible && !noLaterNonNull &&
+					j >= state.workThreshold-1-state.work {
 					hasLaterNonNull := false
 					for next := row + 1; next < uint64(length); next++ {
 						if (next-row)&findInSetMemberScanCancelMask == 0 {
@@ -8545,11 +8565,11 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 						}
 					}
 					if hasLaterNonNull {
-						constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
+						state.indexed, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
 						if err != nil {
 							return err
 						}
-						position = constantList.position(strBytes, needleKey, foldedNeedle)
+						position = state.indexed.position(strBytes, needleKey, foldedNeedle)
 						break
 					}
 					noLaterNonNull = true
@@ -8557,18 +8577,18 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				rest = r
 				j++
 			}
-			if missedWholeList && constantListEligible && !indexThresholdKnown {
+			if missedWholeList && constantListEligible && !state.thresholdKnown {
 				// A completed miss already visited every member of the
 				// constant list, so the member count needed to price index
 				// setup is learned without reading anything new.
-				indexWorkThreshold = max(indexWorkThreshold, (j+1)*2)
-				indexThresholdKnown = true
+				state.workThreshold = max(state.workThreshold, (j+1)*2)
+				state.thresholdKnown = true
 			}
-			if constantListEligible && !indexThresholdKnown {
-				indexScanBytes += min(scannedBytes, len(listBytes)-indexScanBytes)
+			if constantListEligible && !state.thresholdKnown {
+				state.scannedBytes += min(scannedBytes, len(listBytes)-state.scannedBytes)
 			}
-			if constantListEligible && indexWork < indexWorkThreshold {
-				indexWork += min(j, indexWorkThreshold-indexWork)
+			if constantListEligible && state.work < state.workThreshold {
+				state.work += min(j, state.workThreshold-state.work)
 			}
 		}
 		if err = rs.Append(toResult(position), false); err != nil {
