@@ -279,9 +279,19 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 
 		exec("create table pick_mixed_restore.new_dst(k int primary key,v int)")
 		exec("create table pick_mixed_restore.old_dst(k int primary key,v int)")
+		exec("create table pick_mixed_restore.altered_dst(k int primary key,v int)")
 		exec("insert into pick_mixed_restore.new_dst values(9,90)")
 		exec("insert into pick_mixed_restore.old_dst values(9,90)")
+		exec("insert into pick_mixed_restore.altered_dst values(9,90)")
 		exec("create snapshot pick_mixed_lo for account sys")
+		exec("alter table pick_mixed_restore.altered_dst comment='after creation'")
+		exec("alter table pick_mixed_older.dst comment='after restore'")
+		catalogRow := "select rel_id,rel_version from mo_catalog.mo_tables "
+		catalogFilter := " where account_id=0 and reldatabase='pick_mixed_restore' and relname='altered_dst'"
+		original := query(catalogRow+"{snapshot='pick_mixed_lo'}"+catalogFilter, 2)
+		require.Len(t, original, 1)
+		require.Equal(t, "0", original[0][1])
+		require.Equal(t, [][]string{{original[0][0], "1"}}, query(catalogRow+catalogFilter, 2))
 		exec("update pick_mixed_restore.new_src set v=52 where k=2")
 		exec("update pick_mixed_restore.old_src set v=62 where k=2")
 		exec("insert into pick_mixed_restore.new_src values(3,80)")
@@ -299,6 +309,10 @@ func testBoundedPickRestoreWithMixedCatalogHistory(t *testing.T, faultPoint, mod
 			require.NoError(t, err)
 			require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}}, query(oldRows, 2))
 			exec("delete from pick_mixed_restore.old_dst where k in (2,3)")
+			exec("data branch pick pick_mixed_restore.old_src into pick_mixed_restore.altered_dst" + window + mode)
+			require.Equal(t, [][]string{{"2", "62"}, {"3", "81"}, {"9", "90"}},
+				query("select k,v from pick_mixed_restore.altered_dst order by k", 2))
+			exec("delete from pick_mixed_restore.altered_dst where k in (2,3)")
 			exec("data branch pick pick_mixed_restore.new_src into pick_mixed_restore.new_dst" + window + mode)
 			require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
 				query("select k,v from pick_mixed_restore.new_dst order by k", 2))

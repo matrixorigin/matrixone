@@ -125,6 +125,10 @@ data branch create table child from src;
 create table independent_fail(k int primary key,v int);
 create table independent_skip(k int primary key,v int);
 create snapshot pick_lost_lo for account sys;
+-- Original creation evidence survives a same-ID catalog rewrite.
+alter table independent_fail comment='after creation';
+alter table independent_skip rename column v to restored_value;
+alter table independent_skip rename column restored_value to v;
 update src set v=52 where k=2;
 insert into src values(3,80);
 update child set v=62 where k=2;

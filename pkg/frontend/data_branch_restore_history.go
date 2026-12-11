@@ -561,7 +561,25 @@ func newPickRootAfterRestore(ctx context.Context, ses *Session, bh BackgroundExe
 	snapshot := types.TimestampToTS(txn.SnapshotTS())
 	key := packMoTablesCPKey(independent.owner.account, def.GetDbName(), independent.rel.GetTableName())
 	created, original, err := readTableCatalogCommitTS(independentCtx, ses, id, snapshot, key)
-	if err != nil || created.IsEmpty() || !original {
+	if err != nil {
+		return false
+	}
+	if !original {
+		// In-place DDL replaces the catalog row without changing the table ID.
+		// Only the original insert proves when the table became independent.
+		lowerBound, err := getDatabaseCreatedTimeLowerBound(independentCtx, ses, independent.owner, independent.rel, snapshot, nil)
+		if err != nil {
+			return false
+		}
+		created, err = getTableCreationCommitTSByCollectChanges(
+			independentCtx, ses, id, snapshot, lowerBound,
+			packMoDatabaseCPKey(independent.owner.account, def.GetDbName()), false, true,
+		)
+		if err != nil {
+			return false
+		}
+	}
+	if created.IsEmpty() {
 		return false
 	}
 
