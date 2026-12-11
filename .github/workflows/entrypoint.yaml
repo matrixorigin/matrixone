@@ -164,7 +164,7 @@ jobs:
     name: Matrixone SCA alongside shared UT
     needs: [preflight]
     if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
-    uses: matrixorigin/CI/.github/workflows/ci.yaml@4feeceacbab020a671c1a3f3e528d397c54325d9
+    uses: matrixorigin/CI/.github/workflows/ci.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
     with:
       run_ut: false
     secrets: inherit
@@ -177,7 +177,7 @@ jobs:
       contents: read
       actions: write
       pull-requests: read
-    uses: matrixorigin/CI/.github/workflows/shared-pr-ut.yaml@4feeceacbab020a671c1a3f3e528d397c54325d9
+    uses: matrixorigin/CI/.github/workflows/shared-pr-ut.yaml@1f1beab4cf94c9eaa87f39c27f4eceabb3564f2c
     secrets: inherit
 
   matrixone-upgrade-ci:
