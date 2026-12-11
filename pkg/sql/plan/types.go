@@ -857,8 +857,7 @@ type OptimizerHints struct {
 // cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
 // lookup runs inside. Nodes are appended at region entry and never rewritten
 // in place, so nested CTE body regions compose their restrictions instead of
-// overwriting each other (PR 32906 reviews 5985861342/5985871552/5985967332,
-// root19 C2/C3).
+// overwriting each other.
 type cteOwnerNode struct {
 	cte  *CTERef
 	next *cteOwnerNode
@@ -867,8 +866,7 @@ type cteOwnerNode struct {
 // pendingCTE reports whether cte is the later same-WITH declaration of any
 // region owner on the chain: a name is withheld only when it belongs to that
 // owner's pending declarations and the candidate entry
-// carries the same WITH identity, so legal earlier siblings stay visible
-// (root19 C1).
+// carries the same WITH identity, so legal earlier siblings stay visible.
 func (n *cteOwnerNode) pendingCTE(name string, cte *CTERef) bool {
 	for node := n; node != nil; node = node.next {
 		if node.cte == nil || cte == nil || cte.withClause == nil {
