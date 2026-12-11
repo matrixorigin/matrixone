@@ -182,7 +182,7 @@ func TestLocalDomainConcurrentSources(t *testing.T) {
 func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
 	proc, g := localDomainTestProcess(t, 16<<20)
 	const sources, batches, perBatch = 8, 4, 500
-	d, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+	d, peak := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
 	t.Cleanup(d.Close)
 	vecs := make([][]*vector.Vector, sources)
 	for id := range vecs {
@@ -196,18 +196,35 @@ func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
 			vecs[id] = append(vecs[id], vec)
 		}
 	}
+	// The reservation covers a scratch for each source that adds at the same
+	// time, beside the filter and the stripe locks; one source needs neither.
+	filter, ok := bloomfilter.BlockedFilterBytes(sources * batches * perBatch)
+	require.True(t, ok)
+	const probe = LocalDomainBatchRows*9 + 256
+	require.Equal(t, filter+probe+sources*(128+bloomfilter.BlockedFilterScratchBytes)+bloomfilter.BlockedFilterLocksBytes, peak)
+	_, single := NewLocalDomain(types.T_int64, sources*batches*perBatch, 1, 1, 100_000_000)
+	require.Equal(t, filter+probe+128, single)
 	var wg sync.WaitGroup
+	failed := make([]error, sources)
 	for id := range sources {
 		wg.Go(func() {
 			p, err := d.Begin(proc, id, sources)
-			require.NoError(t, err)
 			for _, vec := range vecs[id] {
-				require.NoError(t, p.AddVector(proc.Ctx, vec, perBatch))
+				if err == nil {
+					err = p.AddVector(proc.Ctx, vec, perBatch)
+				}
 			}
-			p.Complete(false)
+			if err == nil {
+				p.Complete(false)
+			}
+			failed[id] = err
 		})
 	}
 	wg.Wait()
+	for _, err := range failed {
+		require.NoError(t, err)
+	}
+	require.Equal(t, peak, g.Snapshot().Used, "the sources' scratch is reserved while they add")
 	bloom, empty, err := d.Wait(proc.Ctx)
 	require.NoError(t, err)
 	require.False(t, empty)
@@ -224,6 +241,21 @@ func TestLocalDomainConcurrentSourcesDistinctKeys(t *testing.T) {
 	require.Equal(t, int64(sources*batches*perBatch), rows)
 	d.Close()
 	require.Zero(t, g.Snapshot().Used)
+
+	// A budget one byte short of the peak, scratch included, refuses the
+	// domain; the peak itself admits it.
+	for _, short := range []uint64{1, 0} {
+		tightProc, tight := localDomainTestProcess(t, peak-short)
+		bounded, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
+		t.Cleanup(bounded.Close)
+		_, err := bounded.Begin(tightProc, 0, sources)
+		require.NoError(t, err)
+		require.Equal(t, short != 0, bounded.AdmissionRefused())
+		require.Equal(t, short == 0, bounded.Enabled())
+		if short == 0 {
+			require.Equal(t, peak, tight.Snapshot().Used)
+		}
+	}
 
 	racing, _ := NewLocalDomain(types.T_int64, sources*batches*perBatch, sources, 1, 100_000_000)
 	t.Cleanup(racing.Close)

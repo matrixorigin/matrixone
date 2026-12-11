@@ -216,11 +216,23 @@ type BlockedFilterLocks struct {
 // cache line per stripe.
 const BlockedFilterLocksBytes = blockedFilterStripes * 64
 
+// BlockedFilterScratch is one writer's working memory for AddVectorStriped:
+// a chunk of hashed keys, and the same hashes sorted by stripe. It is too
+// large for the writer's stack (a goroutine stack that grows to hold it is
+// copied, and again after each time the runtime shrinks it), so each writer
+// keeps one for all its adds and the caller accounts for it.
+type BlockedFilterScratch struct {
+	hashes, sorted [blockedFilterAddChunk]uint64
+}
+
+// BlockedFilterScratchBytes is the size of a BlockedFilterScratch.
+const BlockedFilterScratchBytes = 2 * blockedFilterAddChunk * 8
+
 // AddVectorStriped is AddVector for a filter that other goroutines fill at the
-// same time, each with AddVectorStriped and the same locks. It sets the same
-// bits as AddVector. Tests of the filter must happen after every add, ordered
-// by the caller's synchronization, as for AddVector.
-func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterLocks) bool {
+// same time, each with AddVectorStriped, the same locks and a scratch of its
+// own. It sets the same bits as AddVector. Tests of the filter must happen
+// after every add, ordered by the caller's synchronization, as for AddVector.
+func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) bool {
 	keys, nulls, n, ok := blockedFilterInput(v)
 	if !ok {
 		return false
@@ -228,13 +240,13 @@ func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterL
 	if n > 0 {
 		switch v.GetType().TypeSize() {
 		case 1:
-			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int8](keys, n), nulls, locks)
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int8](keys, n), nulls, locks, scratch)
 		case 2:
-			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int16](keys, n), nulls, locks)
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int16](keys, n), nulls, locks, scratch)
 		case 4:
-			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int32](keys, n), nulls, locks)
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int32](keys, n), nulls, locks, scratch)
 		case 8:
-			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int64](keys, n), nulls, locks)
+			blockedFilterAddStriped(f.blocks, blockedFilterKeys[int64](keys, n), nulls, locks, scratch)
 		default:
 			return false
 		}
@@ -249,8 +261,8 @@ func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterL
 // would need no lock, but cost about 6x the vector add per key even with one
 // writer (eight ordered atomics per key on arm64): more than a shared mutex
 // loses to waiting.
-func blockedFilterAddStriped[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64, locks *BlockedFilterLocks) {
-	var hashes, sorted [blockedFilterAddChunk]uint64
+func blockedFilterAddStriped[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) {
+	hashes, sorted := &scratch.hashes, &scratch.sorted
 	mask := uint64(len(blocks) - 1)
 	// A stripe is a run of len(blocks)/64 blocks, or one block in a smaller
 	// filter.

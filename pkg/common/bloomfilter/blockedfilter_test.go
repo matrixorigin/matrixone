@@ -424,7 +424,8 @@ func TestBlockedFilterEstimatesItsFalsePositiveRate(t *testing.T) {
 // fewer blocks than stripes, over several chunks of rows with NULLs.
 func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 	mp := mpool.MustNewZero()
-	for _, oid := range []types.T{types.T_int32, types.T_int64} {
+	// One type of each key width, and an unsigned one.
+	for _, oid := range []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint64} {
 		for _, size := range []int64{8 * 5000, 40} {
 			const writers, perWriter = 8, 5000
 			serial, shared := newTestBlockedFilter(t, size), newTestBlockedFilter(t, size)
@@ -440,19 +441,25 @@ func TestBlockedFilterAddStripedMatchesSerial(t *testing.T) {
 			}
 			var locks BlockedFilterLocks
 			var wg sync.WaitGroup
-			for _, vec := range vecs {
+			added := make([]bool, writers)
+			for w, vec := range vecs {
 				wg.Go(func() {
-					require.True(t, shared.AddVectorStriped(vec, &locks))
+					added[w] = shared.AddVectorStriped(vec, &locks, new(BlockedFilterScratch))
 				})
 			}
 			wg.Wait()
+			require.NotContains(t, added, false)
 			require.Equal(t, serial.blocks, shared.blocks, "%s, %d blocks", oid.String(), len(shared.blocks))
 			for _, vec := range vecs {
 				vec.Free(mp)
 			}
 		}
 	}
-	require.False(t, newTestBlockedFilter(t, 40).AddVectorStriped(vector.NewVec(types.T_varchar.ToType(), mp), &BlockedFilterLocks{}))
+	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer unsupported.Free(mp)
+	require.False(t, newTestBlockedFilter(t, 40).AddVectorStriped(unsupported, &BlockedFilterLocks{}, new(BlockedFilterScratch)))
+	var scratch BlockedFilterScratch
+	require.Equal(t, BlockedFilterScratchBytes, 8*(len(scratch.hashes)+len(scratch.sorted)))
 }
 
 // BenchmarkBlockedFilterAddWriters fills a filter of TPC-H Q7's size (10
@@ -487,6 +494,7 @@ func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 			defer f.Free()
 			var mu sync.Mutex
 			var locks BlockedFilterLocks
+			scratch := make([]BlockedFilterScratch, c.writers)
 			for b.Loop() {
 				clear(f.blocks)
 				var wg sync.WaitGroup
@@ -494,7 +502,7 @@ func BenchmarkBlockedFilterAddWriters(b *testing.B) {
 					wg.Go(func() {
 						for _, vec := range vecs[w] {
 							if c.striped {
-								f.AddVectorStriped(vec, &locks)
+								f.AddVectorStriped(vec, &locks, &scratch[w])
 								continue
 							}
 							mu.Lock()

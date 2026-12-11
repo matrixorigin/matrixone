@@ -93,7 +93,9 @@ type LocalDomain struct {
 	closed     bool
 	err        error
 	// nonempty, buildRows and buildTime are updated by sources under the read
-	// lock.
+	// lock. buildTime is the sum over sources of the time each spent adding,
+	// waits for stripe locks included, plus the seal: with sources that add
+	// at the same time it exceeds the elapsed time.
 	nonempty  atomic.Bool
 	buildRows atomic.Int64
 	buildTime atomic.Int64 // nanoseconds
@@ -116,6 +118,10 @@ type LocalDomainBinding struct {
 type LocalDomainSource struct {
 	owner    *LocalDomain
 	complete bool
+	// scratch is this source's working memory for striped adds, from its
+	// first add until it completes. The domain's peak accounts for one per
+	// source.
+	scratch *bloomfilter.BlockedFilterScratch
 }
 
 func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
@@ -140,7 +146,9 @@ func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes in
 	}
 	peak := bytes + uint64(probes)*(LocalDomainBatchRows*9+256) + uint64(sources)*128
 	if sources > 1 {
-		peak += bloomfilter.BlockedFilterLocksBytes
+		// Sources that add at the same time share the stripe locks, and each
+		// holds a scratch of its own while it adds.
+		peak += bloomfilter.BlockedFilterLocksBytes + uint64(sources)*bloomfilter.BlockedFilterScratchBytes
 	}
 	if peak > LocalDomainQueryCap {
 		return nil, 0
@@ -486,7 +494,10 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 	if d.locks == nil {
 		added = d.bloom.AddVector(vec)
 	} else {
-		added = d.bloom.AddVectorStriped(vec, d.locks)
+		if p.scratch == nil {
+			p.scratch = new(bloomfilter.BlockedFilterScratch)
+		}
+		added = d.bloom.AddVectorStriped(vec, d.locks, p.scratch)
 	}
 	d.buildTime.Add(int64(time.Since(start)))
 	if !added {
@@ -509,6 +520,7 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		return
 	}
 	p.complete = true
+	p.scratch = nil
 	d.finished++
 	if pass {
 		d.disableLocked(LocalDomainPartial)
@@ -551,6 +563,9 @@ func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, boo
 	return d.bloom, !d.nonempty.Load(), nil
 }
 
+// Stats returns the keys observed, the build time summed over the sources
+// (not elapsed time: concurrent sources each count their own, see buildTime)
+// and the reserved bytes.
 func (d *LocalDomain) Stats() (rows int64, buildTime time.Duration, bytes uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
