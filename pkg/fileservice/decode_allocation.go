@@ -55,29 +55,28 @@ func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Conte
 		return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
 	}
 	backing := m.BackingSize(size)
-	m.capacityMu.Lock()
-	_, pressure := memoryCachePressureTarget(m.cache.Capacity())
-	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= m.cache.Capacity() {
-		if data := m.reuseReservedCacheData(size, backing, hints); data != nil {
-			m.capacityMu.Unlock()
-			return data
+	want := int64(backing)
+	capacity := m.cache.Capacity()
+	_, pressure := memoryCachePressureTarget(capacity)
+	if !m.closed.Load() && !pressure && m.backingBytes.Load() <= capacity {
+		if data := m.popIdleCacheData(backing, hints); data != nil {
+			return prepareReusedCacheData(data, size, hints)
 		}
-		if int64(backing) <= m.cache.Capacity()-m.backingBytes.Load() &&
-			int64(backing) <= m.cache.Capacity()-m.cache.Used()-m.reservedBytes.Load() {
-			m.reservedBytes.Add(int64(backing))
-			m.backingBytes.Add(int64(backing))
-			reservation := &memoryCacheReservation{cache: m, bytes: int64(backing)}
-			m.capacityMu.Unlock()
-			data, err := m.allocator.tryAllocateCacheBytes(size, hints)
-			if err != nil {
-				reservation.release()
-				panic(err)
+		if m.tryReserveBackingBytes(want, capacity) {
+			if !m.closed.Load() && m.dataCache.Reserve(want, capacity) {
+				m.reservedBytes.Add(want)
+				reservation := &memoryCacheReservation{cache: m, bytes: want}
+				data, err := m.allocator.tryAllocateCacheBytes(size, hints)
+				if err != nil {
+					reservation.release()
+					panic(err)
+				}
+				data.reservation = reservation
+				return data
 			}
-			data.reservation = reservation
-			return data
+			m.releaseBackingBytes(want)
 		}
 	}
-	m.capacityMu.Unlock()
 	return m.transientDecoder.AllocateCacheDataWithHint(ctx, size, hints)
 }
 
@@ -99,8 +98,8 @@ func (m *MemCache) cannotReserveWithoutEviction(size int64) bool {
 		(m.reservedBytes.Load() == 0 && size > m.cache.Capacity()-m.backingBytes.Load())
 }
 
-// Called under capacityMu by conditional cache publication. The backing charge
-// also covers this fill, so it must fit without releasing any resident buffer.
+// Called by conditional cache publication. The backing charge also covers this
+// fill, so it must fit without releasing any resident buffer.
 func (m *MemCache) nonEvictingPublicationAllowed() bool {
 	return !m.closed.Load() && m.backingBytes.Load() <= m.cache.Capacity()
 }
