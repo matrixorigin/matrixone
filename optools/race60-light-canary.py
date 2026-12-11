@@ -4,6 +4,7 @@ import collections
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +43,16 @@ def stats():
     return result
 
 
+def normalize_name(package, name):
+    if package.endswith('/pkg/frontend') and re.match(r'TestClone(Catalog|Sequence|Routine)SnapshotReadBoundary/', name):
+        return re.sub(r'/\d{15,}-([07])$', r'/<time>-\1', name)
+    if package.endswith('/pkg/vm/engine/disttae') and name.startswith('TestSessionTemporarySchemaCatalogVisibility/'):
+        return re.sub(r'__mo_tmp_[0-9a-f]{32}_', '__mo_tmp_<id>_', name)
+    if package.endswith('/pkg/vm/engine/tae/db/gc/v3') and name.startswith('TestParseUnpublishedObjectID/'):
+        return re.sub(r'/[0-9a-f-]{36}_', '/<id>_', name)
+    return name
+
+
 def outcomes(path):
     cases, slow = collections.Counter(), []
     with path.open() as report:
@@ -52,6 +63,7 @@ def outcomes(path):
                 continue
             package, test, action = event.get("Package"), event.get("Test"), event.get("Action")
             if package and test and action in ("pass", "fail", "skip"):
+                test = normalize_name(package, test)
                 cases[(package, test, action)] += 1
                 if "/" not in test:
                     slow.append((event.get("Elapsed", 0), package, test))
@@ -139,8 +151,8 @@ def main():
     memory_limit = (CGROUP / "memory.max").read_text().strip()
     if not memory_limit.isdigit() or ANON_LIMIT >= int(memory_limit):
         raise RuntimeError("memory guard requires a bounded cgroup larger than the guard")
-    baseline = run(6)
     candidate = run(8)
+    baseline = run(6)
     missing, extra = baseline - candidate, candidate - baseline
     parity = {"p6_cases": sum(baseline.values()), "p8_cases": sum(candidate.values()),
               "missing": [list(k) + [v] for k, v in missing.items()],
