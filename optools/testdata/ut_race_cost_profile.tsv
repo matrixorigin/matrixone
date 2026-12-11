@@ -1,6 +1,5 @@
 # Integer millisecond costs from successful CI runs. Split clone estimates
 # include a margin over scenario timings in runs 48708505416 and 48706083353.
-# Split branch-clear estimates use scenario timings from run 48758793899.
 # Unprofiled roots are distributed evenly.
 github.com/matrixorigin/matrixone/pkg/embed	TestAnalyzeParallelVisibilityAndFailure	22305
 github.com/matrixorigin/matrixone/pkg/embed	TestAnyShardReadyTimeout	1
@@ -41,10 +40,8 @@ github.com/matrixorigin/matrixone/pkg/embed	TestColumnsUpgradeWithoutEntryKeepsP
 github.com/matrixorigin/matrixone/pkg/embed	TestCreateEmbeddedIcebergTenantAccountRejectsInvalidRetryPolicy	1
 github.com/matrixorigin/matrixone/pkg/embed	TestCreateEmbeddedIcebergTenantAccountRejectsNonConnectionErrors	1
 github.com/matrixorigin/matrixone/pkg/embed	TestCreateEmbeddedIcebergTenantAccountStopsWhenContextIsCancelled	1
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchAfterTableClear	55000
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchBoundedClear	85000
+github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchAfterTableClear	183155
 github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchClearBoundaryAfterGC	41035
-github.com/matrixorigin/matrixone/pkg/embed	TestDataBranchClearSchemaAndKeys	85000
 github.com/matrixorigin/matrixone/pkg/embed	TestDefaultTmpFileServiceUsesServiceDataDir	1
 github.com/matrixorigin/matrixone/pkg/embed	TestDiscardSharedClusterOnlyAcceptsCompletedWithdrawalTimeout	1
 github.com/matrixorigin/matrixone/pkg/embed	TestDoStartLockedConcurrentErrors	1

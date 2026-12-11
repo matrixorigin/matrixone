@@ -32,8 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newDataBranchClearDB(t *testing.T) *sql.DB {
-	t.Helper()
+func TestDataBranchAfterTableClear(t *testing.T) {
 	require.NoError(t, CloseBaseClusterTests())
 	require.NoError(t, CloseSingleCNBaseClusterTests())
 	c, err := NewCluster(WithTesting(), WithPreStart(adjustBasicClusterService))
@@ -52,12 +51,6 @@ func newDataBranchClearDB(t *testing.T) *sql.DB {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
-
-	return db
-}
-
-func TestDataBranchAfterTableClear(t *testing.T) {
-	db := newDataBranchClearDB(t)
 
 	// The full statement matrices in merge_issue_32003.sql and
 	// branch_rebuild_lifecycle.sql run in distributed BVT.
@@ -182,11 +175,6 @@ func TestDataBranchAfterTableClear(t *testing.T) {
 		require.Equal(t, [][]string{{"m2", "UPDATE", "1", "a", "33"}}, query("data branch diff m2 against m1", 5))
 		exec("drop database branch_clear_copy")
 	})
-}
-
-func TestDataBranchBoundedClear(t *testing.T) {
-	db := newDataBranchClearDB(t)
-
 	t.Run("between", func(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 		for _, stmt := range []string{
@@ -408,11 +396,6 @@ func TestDataBranchBoundedClear(t *testing.T) {
 			})
 		}
 	})
-}
-
-func TestDataBranchClearSchemaAndKeys(t *testing.T) {
-	db := newDataBranchClearDB(t)
-
 	t.Run("fake_pk_double_truncate", func(t *testing.T) {
 		exec, _ := branchClearSQL(t, db)
 		exec("create database branch_clear_fake_rekey")
