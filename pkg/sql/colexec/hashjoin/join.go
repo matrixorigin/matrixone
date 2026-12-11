@@ -2062,6 +2062,9 @@ func (ctr *container) appendUniqueMatches(hashJoin *HashJoin, proc *process.Proc
 // appendBuildPayloadRows gathers at most one scratch chunk, preserving tuple
 // order across physical build batches. It may reuse both ordinal slices.
 func (ctr *container) appendBuildPayloadRows(hashJoin *HashJoin, proc *process.Process, rightRows, leftRows []int64) (int, error) {
+	if !hashJoin.NeedBuildBatches() {
+		return len(rightRows), nil
+	}
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
 		return 0, err

@@ -265,20 +265,31 @@ type floatFillGroup struct {
 // state. The group operator fills at most hashmap.UnitLimit rows; a longer
 // fill adds as fills of that many rows.
 func (exec *sum64Exec[A, T]) batchFillFloat(offset int, groups []uint64, vec *vector.Vector) {
-	switch {
-	case len(groups) <= 16:
-		var table [16]floatFillGroup
-		exec.floatFill(offset, groups, vec, table[:0])
-	case len(groups) <= 64:
-		var table [64]floatFillGroup
-		exec.floatFill(offset, groups, vec, table[:0])
-	case len(groups) <= hashmap.UnitLimit:
-		var table [hashmap.UnitLimit]floatFillGroup
-		exec.floatFill(offset, groups, vec, table[:0])
-	default:
+	if len(groups) > hashmap.UnitLimit {
 		for start := 0; start < len(groups); start += hashmap.UnitLimit {
 			exec.batchFillFloat(offset+start, groups[start:min(start+hashmap.UnitLimit, len(groups))], vec)
 		}
+		return
+	}
+	// A fill reaches at most one entry per row or live group. Do not clear a
+	// full table for a few groups; keep the same fill and commit boundaries.
+	entries := len(groups)
+	if len(exec.state) == 1 {
+		entries = min(entries, int(exec.state[0].length))
+	}
+	switch {
+	case entries <= 1:
+		var table [1]floatFillGroup
+		exec.floatFill(offset, groups, vec, table[:0])
+	case entries <= 16:
+		var table [16]floatFillGroup
+		exec.floatFill(offset, groups, vec, table[:0])
+	case entries <= 64:
+		var table [64]floatFillGroup
+		exec.floatFill(offset, groups, vec, table[:0])
+	default:
+		var table [hashmap.UnitLimit]floatFillGroup
+		exec.floatFill(offset, groups, vec, table[:0])
 	}
 }
 
