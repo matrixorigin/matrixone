@@ -29,12 +29,13 @@ import (
 const ZeroRelevanceGuardExpr = "zero_relevance_guard"
 
 // BuildMembershipFilter serializes the membership filter of a membership runtime
-// filter into a docfilter membership payload.
-func BuildMembershipFilter(proc *process.Process, filter docfilter.MembershipFilter) ([]byte, error) {
+// filter into a docfilter membership payload, reserved with the CN memory admission.
+// release returns the reservation once the payload is no longer held.
+func BuildMembershipFilter(proc *process.Process, filter docfilter.MembershipFilter) (payload []byte, release func(), err error) {
 	if filter == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return docfilter.Marshal(filter)
+	return docfilter.MarshalWithMemoryAdmission(filter, docfilter.AdmissionForService(proc.GetService()))
 }
 
 // CheckZeroRelevanceGuard evaluates the folded zero-relevance guard of a MATCH

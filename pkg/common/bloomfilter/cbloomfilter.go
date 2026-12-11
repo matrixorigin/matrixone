@@ -233,6 +233,18 @@ func (bf *CBloomFilter) MarshalWithPrefix(prefix byte) ([]byte, error) {
 	return bf.marshal(prefix, true)
 }
 
+// MarshaledSize returns the length of Marshal, without the prefix of MarshalWithPrefix.
+func (bf *CBloomFilter) MarshaledSize() (int64, error) {
+	if bf == nil || bf.ptr == nil {
+		return 0, moerr.NewInternalErrorNoCtx("CBloomFilter.MarshaledSize: CBloomFilter or C.bloomfilter_t is nil")
+	}
+	var clen C.size_t
+	if C.bloomfilter_marshal(bf.ptr, &clen) == nil || uint64(clen) >= uint64(^uint(0)>>1) {
+		return 0, moerr.NewInternalErrorNoCtx("CBloomFilter.MarshaledSize: invalid filter")
+	}
+	return int64(clen), nil
+}
+
 func (bf *CBloomFilter) marshal(prefix byte, prefixed bool) ([]byte, error) {
 	if bf == nil || bf.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("CBloomFilter.Marshal: CBloomFilter or C.bloomfilter_t is nil")

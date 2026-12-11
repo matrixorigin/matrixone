@@ -424,6 +424,14 @@ func (f *CbitmapFilter) CHandle() unsafe.Pointer { return f.ptr }
 func (f *CbitmapFilter) CKind() byte { return TagCbitmap }
 
 // taggedBytes returns the TagCbitmap payload of the bitset.
+// taggedSize returns the length of taggedBytes.
+func (f *CbitmapFilter) taggedSize() (int64, error) {
+	if f == nil || f.ptr == nil {
+		return 0, moerr.NewInternalErrorNoCtx("cbitmap: invalid filter")
+	}
+	return int64(C.mo_cbitmap_serialized_size(f.ptr)) + 1, nil
+}
+
 func (f *CbitmapFilter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("cbitmap: invalid filter")

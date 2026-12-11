@@ -254,6 +254,14 @@ func (f *CRoaringFilter) CHandle() unsafe.Pointer { return f.ptr }
 func (f *CRoaringFilter) CKind() byte { return TagCRoaring }
 
 // taggedBytes returns the TagCRoaring payload of the bitset.
+// taggedSize returns the length of taggedBytes.
+func (f *CRoaringFilter) taggedSize() (int64, error) {
+	if f == nil || f.ptr == nil {
+		return 0, moerr.NewInternalErrorNoCtx("croaring: invalid filter")
+	}
+	return int64(C.mo_croaring_serialized_size(f.ptr)) + 1, nil
+}
+
 func (f *CRoaringFilter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("croaring: invalid filter")

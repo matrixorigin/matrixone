@@ -389,6 +389,48 @@ func TryShare(f MembershipFilter) MembershipFilter {
 	return f.Share()
 }
 
+// MarshaledSize returns the length of Marshal(f).
+func MarshaledSize(f MembershipFilter) (int64, error) {
+	switch t := f.(type) {
+	case *CbitmapFilter:
+		return t.taggedSize()
+	case *CRoaringFilter:
+		return t.taggedSize()
+	case *CSorted64Filter:
+		return t.taggedSize()
+	case *CPagedBitmapFilter:
+		return t.taggedSize()
+	case *cbloomFilter:
+		if !t.Valid() {
+			return 0, moerr.NewInternalErrorNoCtx("docfilter: invalid membership filter")
+		}
+		n, err := t.bf.MarshaledSize()
+		return n + 1, err
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("docfilter: cannot serialize membership filter %T", f)
+	}
+}
+
+// MarshalWithMemoryAdmission is Marshal with the bytes reserved through admission before
+// they are allocated. release returns the reservation once the bytes are no longer held;
+// it is nil when nothing was reserved.
+func MarshalWithMemoryAdmission(f MembershipFilter, admission MemoryAdmission) (data []byte, release func(), err error) {
+	size, err := MarshaledSize(f)
+	if err != nil {
+		return nil, nil, err
+	}
+	if release, err = acquireMemory(admission, size); err != nil {
+		return nil, nil, err
+	}
+	if data, err = Marshal(f); err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, nil, err
+	}
+	return data, release, nil
+}
+
 // Marshal serializes f as the tagged bytes New reconstructs. A cbitmap, CRoaring,
 // sorted64, paged bitmap or bloom filter keeps its own structure. The bytes are a Go
 // copy of the filter; serializing allocates no C memory.

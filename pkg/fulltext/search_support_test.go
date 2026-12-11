@@ -29,9 +29,10 @@ import (
 
 func TestBuildMembershipFilter(t *testing.T) {
 	proc := testutil.NewProc(t)
-	payload, err := BuildMembershipFilter(proc, nil)
+	payload, release, err := BuildMembershipFilter(proc, nil)
 	require.NoError(t, err)
 	require.Nil(t, payload)
+	require.Nil(t, release)
 
 	testutil.AssertInvalidRuntimeKeys(t, []byte{1, 2, 3})
 
@@ -41,8 +42,11 @@ func TestBuildMembershipFilter(t *testing.T) {
 	data, err := keys.MarshalBinary()
 	require.NoError(t, err)
 	filter, _ := testutil.RuntimeMembership(t, data)
-	payload, err = BuildMembershipFilter(proc, filter)
+	payload, release, err = BuildMembershipFilter(proc, filter)
 	require.NoError(t, err)
+	if release != nil {
+		defer release()
+	}
 	require.Equal(t, docfilter.TagSorted64, payload[0])
 	reconstructed, err := docfilter.New(payload)
 	require.NoError(t, err)
@@ -55,8 +59,11 @@ func TestBuildMembershipFilter(t *testing.T) {
 	data, err = strs.MarshalBinary()
 	require.NoError(t, err)
 	filter, _ = testutil.RuntimeMembership(t, data)
-	payload, err = BuildMembershipFilter(proc, filter)
+	payload, release, err = BuildMembershipFilter(proc, filter)
 	require.NoError(t, err)
+	if release != nil {
+		defer release()
+	}
 	require.Equal(t, docfilter.TagBloom, payload[0], "non-integer keys travel as a bloom filter")
 	reconstructed, err = docfilter.New(payload)
 	require.NoError(t, err)

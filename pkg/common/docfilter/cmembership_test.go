@@ -210,6 +210,51 @@ func TestNewForCVectorsMatchesUniqueKeys(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+// MarshalWithMemoryAdmission reserves exactly the marshaled bytes before allocating them,
+// for every producer filter, and returns no bytes when the reservation is refused.
+func TestMarshalWithMemoryAdmission(t *testing.T) {
+	mp := mpool.MustNewZero()
+	values := make([]int64, 5000)
+	for i := range values {
+		values[i] = 7 + int64(i)*(1<<20)
+	}
+	v := buildIntVec(t, mp, types.T_int64.ToType(), values, nil)
+	defer v.Free(mp)
+	exact, err := NewForC(v, nil)
+	require.NoError(t, err)
+	defer exact.Free()
+	bloom, err := NewBloom(func(fn func(*vector.Vector) error) error { return fn(v) }, uint64(len(values)), nil)
+	require.NoError(t, err)
+	defer bloom.Free()
+	pb, err := NewPagedBitmap(nil)
+	require.NoError(t, err)
+	require.NoError(t, pb.Add(v))
+	paged, _, err := pb.Build(context.Background(), nil)
+	require.NoError(t, err)
+	defer paged.Free()
+	require.IsType(t, &CPagedBitmapFilter{}, paged)
+	for _, f := range []MembershipFilter{exact, bloom, paged} {
+		size, err := MarshaledSize(f)
+		require.NoError(t, err)
+
+		refused := &recordingMemoryAdmission{grant: false}
+		data, release, err := MarshalWithMemoryAdmission(f, refused)
+		require.Error(t, err)
+		require.Nil(t, data)
+		require.Nil(t, release)
+		require.Equal(t, []int64{size}, refused.acquired)
+
+		granted := &recordingMemoryAdmission{grant: true}
+		data, release, err = MarshalWithMemoryAdmission(f, granted)
+		require.NoError(t, err)
+		require.Equal(t, size, int64(len(data)), "%T", f)
+		require.Equal(t, []int64{size}, granted.acquired)
+		require.Empty(t, granted.released)
+		release()
+		require.Equal(t, []int64{size}, granted.released)
+	}
+}
+
 // The tagged bytes of every producer filter reconstruct the same membership.
 func TestMarshalProducerFilters(t *testing.T) {
 	mp := mpool.MustNewZero()

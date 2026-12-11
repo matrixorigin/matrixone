@@ -412,6 +412,18 @@ func (f *CSorted64Filter) CKind() byte { return TagSorted64 }
 
 // taggedBytes returns the TagSorted64 payload of the set: the tag, then its C
 // [count][sorted uint64 keys] words.
+// taggedSize returns the length of taggedBytes.
+func (f *CSorted64Filter) taggedSize() (int64, error) {
+	if f == nil || f.ptr == nil {
+		return 0, moerr.NewInternalErrorNoCtx("sorted64: invalid filter")
+	}
+	count := uint64(*f.ptr)
+	if count > uint64(math.MaxInt64/8)-2 {
+		return 0, moerr.NewInternalErrorNoCtx("sorted64: invalid count")
+	}
+	return int64(count+1)*8 + 1, nil
+}
+
 func (f *CSorted64Filter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: invalid filter")
@@ -765,6 +777,14 @@ func (f *CPagedBitmapFilter) CKind() byte { return TagPagedBitmap }
 
 // taggedBytes returns the tag, then the serialized pages, written straight into the Go
 // buffer so serializing allocates no C memory.
+// taggedSize returns the length of taggedBytes.
+func (f *CPagedBitmapFilter) taggedSize() (int64, error) {
+	if f == nil || f.ptr == nil {
+		return 0, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
+	}
+	return int64(C.mo_pbitmap_serialized_size(f.ptr)) + 1, nil
+}
+
 func (f *CPagedBitmapFilter) taggedBytes() ([]byte, error) {
 	if f == nil || f.ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("paged bitmap: invalid filter")
