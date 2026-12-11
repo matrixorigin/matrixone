@@ -482,20 +482,32 @@ func TestAliyunEOFFreshNameCannotAuthorizeAnotherWrite(t *testing.T) {
 		name      string
 		file      string
 		collision bool
+		firstPut  bool
 	}{
+		{name: "no fresh name grant"},
 		{name: "different file", file: "another-object"},
 		{name: "rewrite after existing file", file: "object", collision: true},
+		{name: "second write with the same grant", file: "object", firstPut: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var steps []aliyunEOFStep
+			missing := aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+				aliyunEOFNotFound(w)
+			}}
 			if tc.collision {
 				steps = append(steps, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
 					w.WriteHeader(http.StatusOK)
 				}})
 			}
-			steps = append(steps, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
-				aliyunEOFNotFound(w)
-			}}, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+			if tc.firstPut {
+				steps = append(steps, missing, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
+					object := readAliyunEOFObject(t, r, data)
+					w.Header().Set(aliyunEOFCRCHeader, object.crc)
+					w.WriteHeader(http.StatusOK)
+				}})
+			}
+			// The target is absent again when the next Write checks it.
+			steps = append(steps, missing, aliyunEOFStep{http.MethodPut, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get(aliyunEOFWriteIDHeader) != "" {
 					t.Error("unexpected write ID for a name without ownership")
 				}
@@ -507,10 +519,16 @@ func TestAliyunEOFFreshNameCannotAuthorizeAnotherWrite(t *testing.T) {
 			}})
 			sdk := newAliyunEOFFixture(t, nil, steps...)
 			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
-			ctx := WithFreshObjectWrite(aliyunEOFContext(t), tc.file)
+			ctx := aliyunEOFContext(t)
+			if tc.file != "" {
+				ctx = WithFreshObjectWrite(ctx, tc.file)
+			}
 			vector := IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}
 			if tc.collision {
 				require.True(t, moerr.IsMoErrCode(fs.Write(ctx, vector), moerr.ErrFileAlreadyExists))
+			}
+			if tc.firstPut {
+				require.NoError(t, fs.Write(ctx, vector))
 			}
 			require.PanicsWithValue(t, "found EOF in Write", func() { _ = fs.Write(ctx, vector) })
 		})
@@ -813,13 +831,19 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 		name             string
 		confirmed        bool
 		preflightFailure bool
+		cancelOn         string
 	}{
 		{name: "confirmed", confirmed: true},
-		{name: "missing proof triggers EOF guard"},
-		{name: "unconfirmed preflight triggers EOF guard", preflightFailure: true},
+		{name: "unresolved PUT returns internal error"},
+		{name: "cancelled PUT confirmation preserves cancellation", cancelOn: http.MethodHead},
+		{name: "preflight failure aborts before upload", preflightFailure: true},
+		{name: "cancelled preflight preserves cancellation", preflightFailure: true, cancelOn: aliyunEOFBasicHEAD},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(aliyunEOFContext(t))
+			defer cancel()
 			var object aliyunEOFObject
+			var putReplyErr error
 			steps := []aliyunEOFStep{
 				{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
 					dropAliyunEOFReply(t, w)
@@ -850,30 +874,97 @@ func TestAliyunEOFS3FSWrite(t *testing.T) {
 			sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
 				return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
 					resp, err := next.RoundTrip(r)
+					if r.Method == http.MethodHead && err == nil {
+						request := r.Method
+						if r.URL.Query().Has("objectMeta") {
+							request = aliyunEOFBasicHEAD
+						}
+						if request == tc.cancelOn {
+							_ = resp.Body.Close()
+							cancel()
+							return nil, r.Context().Err()
+						}
+					}
 					if errors.Is(err, io.EOF) {
 						err = &url.Error{Op: r.Method, URL: aliyunEOFDiagnosticURL, Err: err}
+						if r.Method == http.MethodPut {
+							putReplyErr = err
+						}
 					}
 					return resp, err
 				})
 			}, steps...)
 
 			// Dynamic S3 services may have no configured name. Pass the full
-			// inline path so both EOF panic stages exercise its parsed file name.
+			// inline path so both EOF stages exercise its parsed file name.
 			fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
-			ctx := WithFreshObjectWrite(aliyunEOFContext(t), "object")
-			write := func() error {
-				return fs.Write(ctx, IOVector{
-					FilePath: inlinePath,
-					Entries:  []IOEntry{{Size: int64(len(payload)), Data: payload}},
-				})
-			}
-			if tc.confirmed {
-				require.NoError(t, write())
+			ctx = WithFreshObjectWrite(ctx, "object")
+			err := fs.Write(ctx, IOVector{
+				FilePath: inlinePath,
+				Entries:  []IOEntry{{Size: int64(len(payload)), Data: payload}},
+			})
+			if tc.preflightFailure {
+				require.NoError(t, putReplyErr)
 			} else {
-				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
+				require.ErrorIs(t, putReplyErr, io.EOF)
+			}
+			switch {
+			case tc.confirmed:
+				require.NoError(t, err)
+			case tc.cancelOn != "":
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.ErrorIs(t, err, context.Canceled)
+				require.NotErrorIs(t, err, io.EOF)
+			default:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "got %v", err)
+				require.NotErrorIs(t, err, io.EOF)
+				require.NotContains(t, err.Error(), "canary")
+				if tc.preflightFailure {
+					require.ErrorContains(t, err, "existence check for object returned EOF before PUT")
+				} else {
+					require.ErrorContains(t, err, "returned EOF without confirmation")
+				}
 			}
 		})
 	}
+}
+
+func TestAliyunEOFS3FSWritePartialBody(t *testing.T) {
+	payload := []byte("partially consumed PUT")
+	var puts int
+	sdk := newAliyunEOFFixture(t, func(next *http.Transport) http.RoundTripper {
+		return aliyunEOFRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPut {
+				return next.RoundTrip(r)
+			}
+			puts++
+			assert.Equal(t, "/"+aliyunEOFBucket+"/"+aliyunEOFKey, r.URL.Path)
+			assert.NotEmpty(t, r.Header.Get(aliyunEOFWriteIDHeader))
+			defer r.Body.Close()
+
+			// Consume one byte locally and fail before sending the PUT.
+			var first [1]byte
+			n, err := io.ReadFull(r.Body, first[:])
+			assert.NoError(t, err)
+			assert.Equal(t, len(first), n)
+			assert.Equal(t, payload[:1], first[:])
+			return nil, io.EOF
+		})
+	}, aliyunEOFStep{aliyunEOFBasicHEAD, func(w http.ResponseWriter, _ *http.Request) {
+		aliyunEOFNotFound(w)
+	}})
+
+	// The fixture expects only the existence HEAD, so any verification HEAD fails the test.
+	fs := &S3FS{keyPrefix: "prefix", rawStorage: sdk, storage: sdk}
+	ctx := WithFreshObjectWrite(aliyunEOFContext(t), "object")
+	err := fs.Write(ctx, IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Size: int64(len(payload)), Data: payload}},
+	})
+	require.Equal(t, 1, puts, "attempted PUTs")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "got %v", err)
+	require.ErrorContains(t, err, "returned EOF without confirmation")
+	require.NotErrorIs(t, err, io.EOF)
 }
 
 func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
@@ -903,8 +994,8 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 		fresh      bool
 	}{
 		{name: "fresh key with stable entries confirms", replayable: true, fresh: true},
-		{name: "stable entries on reusable key preserve EOF", replayable: true},
-		{name: "one-shot entry on fresh key remains opaque", fresh: true},
+		{name: "stable entries without ownership panic on EOF", replayable: true},
+		{name: "one-shot entry on fresh key returns internal error", fresh: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wantConfirmation := tc.fresh && tc.replayable
@@ -964,9 +1055,14 @@ func TestAliyunEOFS3FSLargeWrite(t *testing.T) {
 					Policy:   ReplayDataForDiskCache,
 				})
 			}
-			if wantConfirmation {
+			switch {
+			case wantConfirmation:
 				require.NoError(t, write())
-			} else {
+			case tc.fresh:
+				err := write()
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), "got %v", err)
+				require.NotErrorIs(t, err, io.EOF)
+			default:
 				require.PanicsWithValue(t, "found EOF in Write", func() { _ = write() })
 			}
 		})

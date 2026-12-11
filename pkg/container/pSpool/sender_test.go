@@ -200,6 +200,20 @@ func TestCachedBatchPreservesAllocationProvenance(t *testing.T) {
 	)
 	cache.CacheBatch(useCache, cacheID, other)
 
+	// A spool may explicitly own its copy even when the source belongs to a
+	// different account. The source's existing allocation is not relabeled.
+	func() {
+		ownedCache := initCachedBatch(mp, 1)
+		defer ownedCache.free()
+		ownedCache.copyAccount = selection
+		beforeOwner, beforeSource := account.Snapshot().Used, otherAccount.Snapshot().Used
+		owned, useCache, cacheID, err := ownedCache.GetCopiedBatch(otherSource)
+		require.NoError(t, err)
+		defer ownedCache.CacheBatch(useCache, cacheID, owned)
+		require.Same(t, selection, owned.Vecs[0].AllocationAccountSelection())
+		require.Greater(t, account.Snapshot().Used, beforeOwner)
+		require.Equal(t, beforeSource, otherAccount.Snapshot().Used)
+	}()
 	firstSource.Clean(mp)
 	secondSource.Clean(mp)
 	otherSource.Clean(mp)

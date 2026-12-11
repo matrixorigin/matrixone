@@ -74,9 +74,10 @@ type freshObjectWrite struct {
 	used atomic.Bool
 }
 
-// WithFreshObjectWrite lets the first Write to file confirm a lost PUT reply.
-// The owner must have just allocated the name exclusively for this output and
-// must allocate a different name on any subsequent task invocation or restart.
+// WithFreshObjectWrite lets the first Aliyun Write confirm a lost reply or
+// return a task error on EOF. The owner must allocate this name exclusively,
+// publish references only after a successful Write, and abandon the name on
+// failure, even across task retries and restarts.
 func WithFreshObjectWrite(ctx context.Context, file string) context.Context {
 	return context.WithValue(ctx, freshObjectWriteKey{}, &freshObjectWrite{file: file})
 }

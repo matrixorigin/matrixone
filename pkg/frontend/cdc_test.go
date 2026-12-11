@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/prashantv/gostub"
@@ -565,12 +566,14 @@ type testTaskData struct {
 var _ taskservice.TaskService = new(testTaskService)
 
 type testTaskService struct {
-	data       []testTaskData
-	db         *sql.DB
-	dTask      []task.DaemonTask
-	curDTaskId int
-	taskKeyMap map[taskservice.CDCTaskKey]struct{}
-	sqlExec    taskservice.SqlExecutor
+	data                []testTaskData
+	db                  *sql.DB
+	dTask               []task.DaemonTask
+	curDTaskId          int
+	taskKeyMap          map[taskservice.CDCTaskKey]struct{}
+	sqlExec             taskservice.SqlExecutor
+	updateCDCTaskErrors []error
+	updateCDCTaskCalls  int
 }
 
 func (ts *testTaskService) TruncateCompletedTasks(ctx context.Context) error {
@@ -598,6 +601,12 @@ func (ts *testTaskService) UpdateCDCTask(
 	status task.TaskStatus,
 	callback func(context.Context, task.TaskStatus, map[taskservice.CDCTaskKey]struct{}, taskservice.SqlExecutor) (int, error),
 	condition ...taskservice.Condition) (int, error) {
+	ts.updateCDCTaskCalls++
+	if len(ts.updateCDCTaskErrors) > 0 {
+		err := ts.updateCDCTaskErrors[0]
+		ts.updateCDCTaskErrors = ts.updateCDCTaskErrors[1:]
+		return 0, err
+	}
 	ts.data = append(ts.data, testTaskData{
 		status: status,
 	})
@@ -2051,14 +2060,19 @@ func Test_updateCdc_restart(t *testing.T) {
 		TaskId:    "taskID-1",
 	}] = struct{}{}
 
-	pu.TaskService = &testTaskService{
+	taskService := &testTaskService{
 		db:         db,
 		taskKeyMap: taskKeyMap,
 		sqlExec: &testSqlExecutor{
 			db:     db,
 			genIdx: genSqlIdx,
 		},
+		updateCDCTaskErrors: []error{&mysql.MySQLError{
+			Number:  moerr.ErrTxnWWConflict,
+			Message: "w-w conflict",
+		}},
 	}
+	pu.TaskService = taskService
 
 	setPu("", &pu)
 
@@ -2080,6 +2094,74 @@ func Test_updateCdc_restart(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err = execInFrontend(tt.args.ses, tt.args.ses.GetTxnCompileCtx().execCtx)
 			assert.NoError(t, err, fmt.Sprintf("updateCdc(%v, %v, %v)", tt.args.ctx, tt.args.ses, tt.args.st))
+		})
+	}
+	require.Equal(t, 2, taskService.updateCDCTaskCalls)
+}
+
+func Test_updateCdc_restartConflictRetryBoundaries(t *testing.T) {
+	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict, Message: "w-w conflict"}
+	permanent := errors.New("permanent failure")
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		status    task.TaskStatus
+		errors    []error
+		wantCalls int
+		wantError error
+	}{
+		{
+			name:      "restart retry budget is bounded",
+			ctx:       context.Background(),
+			status:    task.TaskStatus_RestartRequested,
+			errors:    []error{conflict, conflict, conflict, permanent},
+			wantCalls: 3,
+			wantError: conflict,
+		},
+		{
+			name:      "pause conflict is not retried",
+			ctx:       context.Background(),
+			status:    task.TaskStatus_PauseRequested,
+			errors:    []error{conflict, permanent},
+			wantCalls: 1,
+			wantError: conflict,
+		},
+		{
+			name:      "permanent restart error is not retried",
+			ctx:       context.Background(),
+			status:    task.TaskStatus_RestartRequested,
+			errors:    []error{permanent},
+			wantCalls: 1,
+			wantError: permanent,
+		},
+		{
+			name:      "joined rollback error is not retried",
+			ctx:       context.Background(),
+			status:    task.TaskStatus_RestartRequested,
+			errors:    []error{errors.Join(conflict, permanent)},
+			wantCalls: 1,
+			wantError: conflict,
+		},
+		{
+			name:      "canceled restart is not retried",
+			ctx:       canceledCtx,
+			status:    task.TaskStatus_RestartRequested,
+			errors:    []error{conflict, permanent},
+			wantCalls: 1,
+			wantError: conflict,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			taskService := &testTaskService{updateCDCTaskErrors: tt.errors}
+			setPu("", &config.ParameterUnit{TaskService: taskService})
+			err := doUpdateCDCTask(tt.ctx, tt.status, 0, "task1", false, "")
+			require.ErrorIs(t, err, tt.wantError)
+			require.Equal(t, tt.wantCalls, taskService.updateCDCTaskCalls)
 		})
 	}
 }

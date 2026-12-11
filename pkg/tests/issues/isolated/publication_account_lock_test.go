@@ -331,11 +331,15 @@ func TestCreatePublicationBeyondLockSliceCapacity(t *testing.T) {
 	require.NoError(t, rows.Err())
 	require.Equal(t, names, granted)
 	// The other CN must be able to delete keys from both held-key segments.
-	dropCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
+	// Give each drop its own deadline so one slow cleanup cannot consume the other's budget.
+	dropRecipient := func(name string) error {
+		dropCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		_, err := owner.ExecContext(dropCtx, "drop account "+name)
+		return err
+	}
 	for _, name := range []string{names[0], names[maxSlice]} {
-		_, err = owner.ExecContext(dropCtx, "drop account "+name)
-		require.NoError(t, err)
+		require.NoError(t, dropRecipient(name), "drop account %s", name)
 	}
 	var remaining int
 	require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_subs where pub_account_id=0 and pub_name='wide_pub' and status=0").Scan(&remaining))

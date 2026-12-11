@@ -125,10 +125,76 @@ func (exec *sumAvgExec[T, A]) BulkFill(groupIndex int, vectors []*vector.Vector)
 	if exec.IsDistinct() {
 		return exec.BatchFill(0, slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()), vectors)
 	}
+	if oid := exec.aggInfo.argTypes[0].Oid; oid == types.T_float32 || oid == types.T_float64 {
+		return exec.bulkFillFloatSingleGroup(groupIndex, vectors[0])
+	}
 	if exec.isSum {
 		return exec.bulkFillSumSingleGroup(groupIndex, vectors)
 	}
 	return exec.bulkFillAvgSingleGroup(groupIndex, vectors)
+}
+
+// Floating-point overflow is allowed. Accumulate each batch in the same order
+// as the checked path without calling the always-successful check for every row.
+func (exec *sumAvgExec[T, A]) bulkFillFloatSingleGroup(groupIndex int, vec *vector.Vector) error {
+	n := vec.Length()
+	if n == 0 {
+		return nil
+	}
+
+	vals := vector.MustFixedColNoTypeCheck[A](vec)
+	var localSum T
+	var count int64
+	switch {
+	case vec.IsConst():
+		if vec.IsNull(0) {
+			return nil
+		}
+		value := T(vals[0])
+		localSum = value
+		for i := 1; i < n; i++ {
+			localSum += value
+		}
+		count = int64(n)
+	case !vec.HasNull():
+		localSum = T(vals[0])
+		for _, value := range vals[1:] {
+			localSum += T(value)
+		}
+		count = int64(n)
+	default:
+		nulls := vec.GetNulls().GetBitmap()
+		for i, value := range vals {
+			if nulls.Contains(uint64(i)) {
+				continue
+			}
+			if count == 0 {
+				localSum = T(value)
+			} else {
+				localSum += T(value)
+			}
+			count++
+		}
+		if count == 0 {
+			return nil
+		}
+	}
+
+	g := uint64(groupIndex)
+	x := int(g >> aggBatchSizeShift)
+	y := g & aggBatchSizeMask
+	sumVec := exec.state[x].vecs[0]
+	sums := chunkArr[T](sumVec)
+	sums[y] += localSum
+	if exec.isSum {
+		if sumVec.IsNull(y) {
+			sumVec.UnsetNull(y)
+		}
+	} else {
+		counts := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[1])
+		counts[y] += count
+	}
+	return nil
 }
 
 func (exec *sumAvgExec[T, A]) bulkFillSumSingleGroup(groupIndex int, vectors []*vector.Vector) error {

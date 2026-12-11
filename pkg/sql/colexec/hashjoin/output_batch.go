@@ -271,6 +271,70 @@ func (ctr *container) appendUniqueLeftBuildRun(hashJoin *HashJoin, proc *process
 	return nil
 }
 
+const minBuildGather = 8
+
+// appendBuildColumn keeps match order while gathering consecutive selections
+// from the same build batch. Only use the bulk path when it cannot introduce
+// data, area, NULL or grouping bitmap allocations that UnionOne would not need.
+func (ctr *container) appendBuildColumn(dst *vector.Vector, column int32, sels []int32, mp *mpool.MPool) error {
+	if dst.GetType().IsVarlen() || len(sels) > dst.Capacity()-dst.Length() {
+		return ctr.appendBuildColumnScalar(dst, column, sels, mp)
+	}
+
+	previousShort := false
+	for len(sels) > 0 {
+		batchIndex, row := ctr.locateBuildRow(int64(sels[0]))
+		build := ctr.rightBats[batchIndex]
+		start := int64(sels[0]) - row
+		end := start + int64(build.RowCount())
+		n := 1
+		for n < len(sels) && n < hashmap.UnitLimit {
+			ordinal := int64(sels[n])
+			if ordinal < start || ordinal >= end {
+				break
+			}
+			n++
+		}
+		// Consecutive short runs do not amortize per-run setup. One short run
+		// can be a batch-boundary tail before a longer run.
+		short := n < minBuildGather
+		if short && previousShort {
+			return ctr.appendBuildColumnScalar(dst, column, sels, mp)
+		}
+		previousShort = short
+		src := build.Vecs[column]
+		if !short && !src.HasNull() && !src.HasGrouping() {
+			if ctr.gatherRows == nil {
+				ctr.gatherRows = make([]int32, hashmap.UnitLimit)
+			}
+			for i, sel := range sels[:n] {
+				ctr.gatherRows[i] = int32(int64(sel) - start)
+			}
+			if err := dst.UnionInt32(src, ctr.gatherRows[:n], mp); err != nil {
+				return err
+			}
+		} else {
+			for _, sel := range sels[:n] {
+				if err := dst.UnionOne(src, int64(sel)-start, mp); err != nil {
+					return err
+				}
+			}
+		}
+		sels = sels[n:]
+	}
+	return nil
+}
+
+func (ctr *container) appendBuildColumnScalar(dst *vector.Vector, column int32, sels []int32, mp *mpool.MPool) error {
+	for _, sel := range sels {
+		batchIndex, row := ctr.locateBuildRow(int64(sel))
+		if err := dst.UnionOne(ctr.rightBats[batchIndex].Vecs[column], row, mp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ctr *container) appendOutputRow(hashJoin *HashJoin, proc *process.Process, row outputRow) error {
 	for i, column := range hashJoin.ResultCols {
 		dst := ctr.resBat.Vecs[i]
