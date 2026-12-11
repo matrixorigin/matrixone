@@ -951,3 +951,53 @@ func TestAdmitViewSurfaceAllowsLogicalIdentityAcrossAlterReplacement(t *testing.
 	require.NoError(t, err)
 	require.Equal(t, ViewAdmissionAdmitted, out)
 }
+
+func TestAdmitViewSurfaceRejectsHistoricalLocalViewAuthorizedByReplacementSubscription(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+	ses.GetTxnHandler().txnOp = &stubTxnOperator{}
+
+	stubEng := &stubSubscriptionEngine{
+		dbFn: func(ctx context.Context, name string, txn client.TxnOperator) (engine.Database, error) {
+			return &stubLocalViewDatabase{
+				relFn: func(_ context.Context, _ string, _ any) (engine.Relation, error) {
+					return &stubLocalViewRelation{tableID: 301, logicalID: 3010}, nil
+				},
+			}, nil
+		},
+	}
+	setPu(ses.GetService(), &config.ParameterUnit{StorageEngine: stubEng})
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if strings.Contains(sql, "__mo_visible_tables") {
+				return &MysqlResultSet{}, nil
+			}
+			if strings.Contains(sql, "mo_catalog.mo_database") {
+				return newSingleInt64ResultSet(1, true), nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	out, err := AdmitViewSurfaceWithCandidate(ctx, ses, ViewAdmissionSurfaceInfoSchema, "shared_name", "v_local", 301, &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 50}})
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionInvisible, out)
+}

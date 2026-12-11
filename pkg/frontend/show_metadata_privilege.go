@@ -141,27 +141,33 @@ func authenticateShowMetadata(ctx context.Context, ses *Session, stmt tree.State
 }
 
 func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, table string) (covered bool, retErr error) {
+	covered, _, retErr = checkSubscriptionShowCoverageWithOrigin(ctx, ses, database, table)
+	return covered, retErr
+}
+
+func checkSubscriptionShowCoverageWithOrigin(ctx context.Context, ses *Session, database, table string) (covered bool, isSub bool, retErr error) {
 	if ses == nil || table == "" {
-		return true, nil
+		return true, false, nil
 	}
 	if database == "" {
 		database = ses.GetDatabaseName()
 	}
 	if database == "" {
-		return true, nil
+		return true, false, nil
 	}
 	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
 	if optErr != nil {
-		return false, optErr
+		return false, false, optErr
 	}
 	bh := ses.GetBackgroundExec(ctx, readOption)
 	defer bh.Close()
 	if err := bh.Exec(ctx, "begin;"); err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() {
 		if finishErr := finishTxn(ctx, bh, retErr); retErr == nil && finishErr != nil {
 			covered = false
+			isSub = false
 			retErr = finishErr
 		}
 	}()
@@ -172,20 +178,23 @@ func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, 
 		authTxn = ses.GetTxnHandler().GetTxn()
 	}
 	if authTxn == nil {
-		return true, nil
+		return true, false, nil
 	}
 	subMeta, confirmedAbsent, subErr := readSubscriptionMetaStrict(ctx, database, ses, authTxn, bh)
 	if subErr != nil {
 		retErr = subErr
-		return false, subErr
+		return false, false, subErr
 	}
 	if confirmedAbsent {
-		return false, nil
+		return false, false, nil
 	}
-	if subMeta != nil && !subscriptionCoversTable(subMeta, table) {
-		return false, nil
+	if subMeta != nil {
+		isSub = true
+		if !subscriptionCoversTable(subMeta, table) {
+			return false, true, nil
+		}
 	}
-	return true, nil
+	return true, isSub, nil
 }
 
 const (

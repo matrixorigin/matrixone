@@ -1091,13 +1091,14 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 					if modeErr != nil {
 						return modeErr
 					}
-					if rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord, srcMode); rtnErr != nil {
+					toAccountId, isNewAccount, rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord, srcMode)
+					if rtnErr != nil {
 						return
 					}
-					isNewAccount = true
-
-					if toAccountId, rtnErr = getAccountId(ctx, bh, accountRecord.accountName); rtnErr != nil {
-						return
+					if toAccountId == 0 {
+						if toAccountId, rtnErr = getAccountId(ctx, bh, accountRecord.accountName); rtnErr != nil {
+							return
+						}
 					}
 				}
 			} else {

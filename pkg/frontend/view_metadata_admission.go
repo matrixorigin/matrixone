@@ -161,12 +161,21 @@ func AdmitViewSurfaceWithCandidate(
 			}
 			return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
 		}
-		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
+		covered, isSub, subErr := checkSubscriptionShowCoverageWithOrigin(catalogCtx, ses, database, name)
 		if subErr != nil {
 			return ViewAdmissionDenied, subErr
 		}
 		if !covered {
 			return ViewAdmissionInvisible, nil
+		}
+		if isSub {
+			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+			if matchErr != nil {
+				return ViewAdmissionDenied, matchErr
+			}
+			if !matched {
+				return ViewAdmissionInvisible, nil
+			}
 		}
 		return ViewAdmissionAdmitted, nil
 
@@ -195,12 +204,21 @@ func AdmitViewSurfaceWithCandidate(
 			}
 			return ViewAdmissionInvisible, nil
 		}
-		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
+		covered, isSub, subErr := checkSubscriptionShowCoverageWithOrigin(catalogCtx, ses, database, name)
 		if subErr != nil {
 			return ViewAdmissionDenied, subErr
 		}
 		if !covered {
 			return ViewAdmissionInvisible, nil
+		}
+		if isSub {
+			matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+			if matchErr != nil {
+				return ViewAdmissionDenied, matchErr
+			}
+			if !matched {
+				return ViewAdmissionInvisible, nil
+			}
 		}
 		return ViewAdmissionAdmitted, nil
 
@@ -251,6 +269,13 @@ func admitInfoSchemaFromEpoch(
 		if res.subConfirmedAbsent || (res.subMeta != nil && !subscriptionCoversTable(res.subMeta, name)) {
 			return ViewAdmissionInvisible, nil
 		}
+		matched, matchErr := candidateMatchesSubscriptionNamespace(catalogCtx, ses, database, name, candidateID, snapshot)
+		if matchErr != nil {
+			return ViewAdmissionDenied, matchErr
+		}
+		if !matched {
+			return ViewAdmissionInvisible, nil
+		}
 		return ViewAdmissionAdmitted, nil
 	}
 	uncommittedAllowed, uncommittedErr := admitUncommittedLocalRelation(catalogCtx, ses, database, name, candidateID, snapshot)
@@ -261,6 +286,58 @@ func admitInfoSchemaFromEpoch(
 		return ViewAdmissionAdmitted, nil
 	}
 	return ViewAdmissionInvisible, nil
+}
+
+func candidateMatchesSubscriptionNamespace(
+	catalogCtx context.Context,
+	ses *Session,
+	database, name string,
+	candidateID uint64,
+	snapshot *plan.Snapshot,
+) (bool, error) {
+	if err := catalogCtx.Err(); err != nil {
+		return false, err
+	}
+	if ses == nil || database == "" || ses.GetTxnHandler() == nil {
+		return true, nil
+	}
+	userTxn := ses.GetTxnHandler().GetTxn()
+	if userTxn == nil {
+		return true, nil
+	}
+	txnOp := userTxn
+	if snapshot != nil && snapshot.TS != nil {
+		txnOp = userTxn.CloneSnapshotOp(*snapshot.TS)
+	}
+	pu := getPu(ses.GetService())
+	if pu == nil || pu.StorageEngine == nil {
+		return true, nil
+	}
+	dbMeta, dbErr := pu.StorageEngine.Database(catalogCtx, database, txnOp)
+	if dbErr != nil {
+		if moerr.IsMoErrCode(dbErr, moerr.OkExpectedEOB) ||
+			moerr.IsMoErrCode(dbErr, moerr.ErrBadDB) {
+			return false, nil
+		}
+		return false, dbErr
+	}
+	if dbMeta == nil || !dbMeta.IsSubscription(catalogCtx) {
+		return false, nil
+	}
+	if candidateID != 0 && name != "" {
+		rel, relErr := dbMeta.Relation(catalogCtx, name, nil)
+		if relErr != nil {
+			if moerr.IsMoErrCode(relErr, moerr.OkExpectedEOB) ||
+				moerr.IsMoErrCode(relErr, moerr.ErrNoSuchTable) {
+				return false, nil
+			}
+			return false, relErr
+		}
+		if rel == nil || rel.GetTableID(catalogCtx) != candidateID {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func resolveCandidateLocalIdentity(

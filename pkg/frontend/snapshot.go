@@ -1414,19 +1414,21 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 							return
 						}
 
-						rntErr = createDroppedAccount(ctx, ses, bh, snapshot.snapshotName, *accountRecord, sourceViewMode)
+						var created bool
+						toAccountId, created, rntErr = createDroppedAccount(ctx, ses, bh, snapshot.snapshotName, *accountRecord, sourceViewMode)
 						if rntErr != nil {
 							err = rntErr
 							return
 						}
-
-						toAccountId, rntErr = getAccountId(ctx, bh, accountRecord.accountName)
-						if rntErr != nil {
-							err = rntErr
-							return
+						if toAccountId == 0 {
+							toAccountId, rntErr = getAccountId(ctx, bh, accountRecord.accountName)
+							if rntErr != nil {
+								err = rntErr
+								return
+							}
 						}
 
-						return fromAccountId, toAccountId, true, sourceViewMode, nil
+						return fromAccountId, toAccountId, created, sourceViewMode, nil
 					}
 					return
 				}
@@ -3660,29 +3662,30 @@ func restoreToCluster(ctx context.Context,
 			return modeErr
 		}
 		// create dropped account
-		err = createDroppedAccount(ctx, ses, bh, snapshotName, account, srcMode)
-		if err != nil {
-			return err
+		newAccountId, created, createErr := createDroppedAccount(ctx, ses, bh, snapshotName, account, srcMode)
+		if createErr != nil {
+			return createErr
 		}
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] create account %v  success", snapshotName, account.accountName))
 
 		// restore to account
-		// 1.0 get new create Account id
-		var newAccountId uint32
-		newAccountId, err = getAccountId(ctx, bh, account.accountName)
-		if err != nil {
-			return err
+		// 1.0 get new create Account id if not returned from locked creation path
+		if newAccountId == 0 {
+			newAccountId, err = getAccountId(ctx, bh, account.accountName)
+			if err != nil {
+				return err
+			}
 		}
 
 		isRestoreToCluster = true
-		isNeedToCleanToDatabase = false
+		isNeedToCleanToDatabase = !created
 
 		// 2.0 restore droped account to new account
 		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase)
 		if err != nil {
 			return err
 		}
-		if applyErr := applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(newAccountId), srcMode, true); applyErr != nil {
+		if applyErr := applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(newAccountId), srcMode, created); applyErr != nil {
 			return applyErr
 		}
 		catalogRestores = append(catalogRestores, catalogRestoreAccountPair{
@@ -3745,6 +3748,7 @@ func restoreToAccountUsingCluster(
 		return err
 	}
 
+	var created bool
 	var sourceViewMode ViewMetadataMode
 	destAccount := string(stmt.ToAccountName)
 	if len(destAccount) > 0 {
@@ -3765,19 +3769,21 @@ func restoreToAccountUsingCluster(
 				return err
 			}
 			// create account
-			err = createDroppedAccount(ctx, ses, bh, snapshotName, *ar, sourceViewMode)
+			toAccountId, created, err = createDroppedAccount(ctx, ses, bh, snapshotName, *ar, sourceViewMode)
 			if err != nil {
 				return err
 			}
-			toAccountId, err = getAccountId(ctx, bh, srcAccount)
-			if err != nil {
-				return err
+			if toAccountId == 0 {
+				toAccountId, err = getAccountId(ctx, bh, srcAccount)
+				if err != nil {
+					return err
+				}
 			}
-			isNeedToCleanToDatabase = false
+			isNeedToCleanToDatabase = !created
 		}
 	}
 
-	if !isNeedToCleanToDatabase && !sourceViewMode.IsValid() {
+	if created && !sourceViewMode.IsValid() {
 		sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshotTs, srcAccount)
 		if err != nil {
 			return err
@@ -3790,7 +3796,7 @@ func restoreToAccountUsingCluster(
 	if err = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
 		return err
 	}
-	if err = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), sourceViewMode, !isNeedToCleanToDatabase); err != nil {
+	if err = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), sourceViewMode, created); err != nil {
 		return err
 	}
 	if toAccountId == catalog.System_Account {
@@ -3943,7 +3949,7 @@ func prepareViewMetadataMutation(
 	return false, nil
 }
 
-func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord, sourceViewMode ViewMetadataMode) (err error) {
+func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord, sourceViewMode ViewMetadataMode) (accountID uint32, created bool, err error) {
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to re-create dropped account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
 
 	createAccountSql := makeCreateAccountSqlByAccountRecord(account)
@@ -3954,7 +3960,7 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	var ast []tree.Statement
 	ast, err = mysql.Parse(ctx, createAccountSql, 1)
 	if err != nil {
-		return
+		return 0, false, err
 	}
 
 	ca := ast[0].(*tree.CreateAccount)
@@ -3974,18 +3980,18 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	stmt.AdminName = b.bind(ca.AuthOption.AdminName)
 	stmt.IdentStr = b.bindIdentStr(&ca.AuthOption.IdentifiedType)
 	if b.err != nil {
-		return b.err
+		return 0, false, b.err
 	}
 
 	bh.SetRestore(false)
 	defer func() {
 		bh.SetRestore(true)
 	}()
-	err = InitGeneralTenant(ctx, bh, ses, stmt)
+	created, accountID, err = initGeneralTenantWithOutcome(ctx, bh, ses, stmt)
 	if err != nil {
-		return
+		return 0, false, err
 	}
-	return
+	return accountID, created, nil
 }
 
 func dropExistsAccount(

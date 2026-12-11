@@ -399,11 +399,11 @@ func TestViewMetadataDMLDDLExplainMixedAndSecurityAcceptance(t *testing.T) {
 		require.NoError(t, err)
 
 		// V12: raw mo_columns on the persisted view still retains varchar(10) while derived metadata serves varchar(64).
-		var rawLen int
+		var rawColType string
 		require.NoError(t, sys.QueryRowContext(ctx,
-			"select count(*) from mo_catalog.mo_columns c join mo_catalog.mo_account a on c.account_id = a.account_id where a.account_name = ? and c.att_database = 'app' and c.att_relname = 'v1' and c.attname = 'b'",
-			account).Scan(&rawLen))
-		require.Equal(t, 1, rawLen)
+			"select lower(mo_show_visible_bin(c.atttyp, 3)) from mo_catalog.mo_columns c join mo_catalog.mo_account a on c.account_id = a.account_id where a.account_name = ? and c.att_database = 'app' and c.att_relname = 'v1' and c.attname = 'b'",
+			account).Scan(&rawColType))
+		require.Equal(t, "varchar(10)", rawColType)
 
 		// P0-1: DML (INSERT..SELECT, UPDATE, DELETE), DDL (CREATE/ALTER VIEW), EXPLAIN, and View + I_S.COLUMNS mixed query.
 		_, err = tenant.ExecContext(ctx, "create table app.sink(a int, b varchar(64))")

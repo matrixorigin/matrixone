@@ -11589,8 +11589,14 @@ type createAccount struct {
 }
 
 // InitGeneralTenant initializes the application level tenant
-func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (err error) {
+func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
+	_, _, err := initGeneralTenantWithOutcome(ctx, bh, ses, ca)
+	return err
+}
+
+func initGeneralTenantWithOutcome(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (created bool, accountID uint32, err error) {
 	var exists bool
+	var existingAccountID uint32
 	var newTenant *TenantInfo
 	var newTenantCtx context.Context
 	var mp *mpool.MPool
@@ -11601,7 +11607,7 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	finalVersion := ses.rm.baseService.GetFinalVersion()
 
 	if !tenant.IsSysTenant() {
-		return moerr.NewInternalErrorf(ctx, "tenant %s user %s role %s do not have the privilege to create the new account", tenant.GetTenant(), tenant.GetUser(), tenant.GetDefaultRole())
+		return false, 0, moerr.NewInternalErrorf(ctx, "tenant %s user %s role %s do not have the privilege to create the new account", tenant.GetTenant(), tenant.GetUser(), tenant.GetDefaultRole())
 	}
 	start := time.Now()
 	defer func() {
@@ -11611,17 +11617,17 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	// normalize the name
 	err = normalizeNameOfAccount(ctx, ca)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 
 	ca.AdminName, err = normalizeName(ctx, ca.AdminName)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 
 	if ca.IdentTyp == tree.AccountIdentifiedByPassword {
 		if len(ca.IdentStr) == 0 {
-			return moerr.NewInternalError(ctx, "password is empty string")
+			return false, 0, moerr.NewInternalError(ctx, "password is empty string")
 		}
 	}
 
@@ -11631,7 +11637,7 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	mp, err = mpool.NewMPool("init_general_tenant", 0, mpool.NoFixed)
 	if err != nil {
 		st.End()
-		return err
+		return false, 0, err
 	}
 	st.End()
 	defer mpool.DeleteMPool(mp)
@@ -11682,6 +11688,7 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 			if !ca.IfNotExists { // do nothing
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
 			}
+			existingAccountID, rtnErr = getAccountId(ctx, bh, ca.Name)
 			return rtnErr
 		} else {
 			newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
@@ -11767,15 +11774,18 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	}
 
 	if err = createNewAccount(); err != nil {
-		return err
+		return false, 0, err
 	}
 
 	if !exists {
 		if err = createSubscription(ctx, bh, newTenant); err != nil {
-			return err
+			return false, 0, err
+		}
+		if newTenant != nil {
+			return true, newTenant.GetTenantID(), nil
 		}
 	}
-	return err
+	return false, existingAccountID, err
 }
 
 func inheritViewMetadataRevalidation(
