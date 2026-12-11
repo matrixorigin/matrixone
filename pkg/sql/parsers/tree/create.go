@@ -5418,6 +5418,9 @@ type AccountIdentified struct {
 	// AuthPlugin is the authentication plugin named by the MySQL 8.0
 	// `IDENTIFIED WITH <plugin> BY 'password'` form; empty otherwise.
 	AuthPlugin string
+	// AuthPluginSet records that a WITH clause was written, so an explicitly
+	// empty name (`WITH '' BY ...`) is distinguishable from no clause at all.
+	AuthPluginSet bool
 }
 
 func NewAccountIdentified(t AccountIdentifiedOption, s Expr) *AccountIdentified {
@@ -5434,9 +5437,13 @@ func (node *AccountIdentified) Format(ctx *FmtCtx) {
 	switch node.Typ {
 	case AccountIdentifiedByPassword:
 		ctx.WriteString(" identified")
-		if node.AuthPlugin != "" {
+		if node.AuthPluginSet || node.AuthPlugin != "" {
 			ctx.WriteString(" with ")
-			ctx.WriteString(node.AuthPlugin)
+			if node.AuthPlugin == "" {
+				ctx.WriteString("''")
+			} else {
+				ctx.WriteString(node.AuthPlugin)
+			}
 		}
 		if isParam {
 			ctx.WriteString(" by ?")

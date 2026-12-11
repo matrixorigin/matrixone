@@ -24,8 +24,10 @@ import (
 // the reference point for the Uptime reported by COM_STATISTICS.
 var frontendStartTime = time.Now()
 
-// frontendQuestions counts the client statements and commands accepted by this
-// CN, mirroring MySQL's global Questions status counter for COM_STATISTICS.
+// frontendQuestions counts the client statements executed by this CN
+// (COM_QUERY, COM_INIT_DB, COM_FIELD_LIST and every native COM_STMT_EXECUTE;
+// a native COM_STMT_PREPARE is not counted), mirroring MySQL's global
+// Questions status counter for COM_STATISTICS.
 var frontendQuestions atomic.Uint64
 
 // formatComStatistics renders the COM_STATISTICS reply in the layout MySQL

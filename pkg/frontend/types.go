@@ -2222,7 +2222,6 @@ func (ses *feSessionImpl) GetSqlCount() uint64 {
 
 func (ses *feSessionImpl) addSqlCount(a uint64) {
 	ses.sqlCount += a
-	frontendQuestions.Add(a)
 }
 
 func (ses *feSessionImpl) GetUUID() []byte {

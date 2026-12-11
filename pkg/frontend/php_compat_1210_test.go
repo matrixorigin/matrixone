@@ -16,15 +16,27 @@ package frontend
 
 import (
 	"context"
+	"encoding/binary"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend/constant"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 func TestFormatComStatistics(t *testing.T) {
@@ -78,4 +90,159 @@ func TestCheckAccountAuthPlugin(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
 	require.Contains(t, err.Error(), "auth_socket")
+}
+
+// The statement record must not retain the password literal of CREATE USER or
+// ALTER USER, with or without the IDENTIFIED WITH <plugin> form. Dummy values
+// only; the assertions never print the literal.
+func TestRecordStatementRedactsUserPasswordLiteral(t *testing.T) {
+	ctx := context.Background()
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	setPu("", config.NewParameterUnit(sv, nil, nil, nil))
+
+	const dummy = "dummy-pw-for-test"
+	for _, sql := range []string{
+		"create user u1 identified by '" + dummy + "'",
+		"create user u1 identified with caching_sha2_password by '" + dummy + "'",
+		"alter user u1 identified by '" + dummy + "'",
+		"alter user u1 identified with mysql_native_password by '" + dummy + "'",
+	} {
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+		cw := mock_frontend.NewMockComputationWrapper(ctrl)
+		cw.EXPECT().GetUUID().Return(make([]byte, 16))
+		cw.EXPECT().GetAst().Return(stmt)
+		cw.EXPECT().BinaryExecute().Return(false, "")
+		_, err = RecordStatement(ctx, ses, ses.GetProc(), cw, time.Now(), sql, constant.ExternSql, true)
+		require.NoError(t, err)
+
+		recorded := ses.GetSqlOfStmt()
+		require.False(t, strings.Contains(recorded, dummy), "statement record kept a password literal for %q", strings.SplitN(sql, " identified", 2)[0])
+		require.Contains(t, recorded, "******")
+		require.Contains(t, redactStatementTextForLogging(stmt, sql), "******")
+		require.False(t, strings.Contains(redactStatementTextForLogging(stmt, sql), dummy))
+	}
+}
+
+// An explicit IDENTIFIED WITH ” BY ... names a plugin (the empty one). It must
+// be rejected like any other unsupported name instead of being read as "no
+// plugin given" and silently accepted as password authentication.
+func TestCheckAccountAuthPluginRejectsExplicitEmptyName(t *testing.T) {
+	ctx := context.Background()
+	for _, sql := range []string{
+		"create user u1 identified with '' by 'x'",
+		"alter user u1 identified with '' by 'x'",
+	} {
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+		var ident *tree.AccountIdentified
+		switch s := stmt.(type) {
+		case *tree.CreateUser:
+			ident = s.Users[0].AuthOption
+		case *tree.AlterUser:
+			ident = s.Users[0].AuthOption
+		}
+		require.NotNil(t, ident)
+		err = checkAccountAuthPlugin(ctx, ident)
+		require.Error(t, err, sql)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	}
+	// Omitting WITH entirely stays valid.
+	stmt, err := mysql.ParseOne(ctx, "create user u1 identified by 'x'", 1)
+	require.NoError(t, err)
+	require.NoError(t, checkAccountAuthPlugin(ctx, stmt.(*tree.CreateUser).Users[0].AuthOption))
+}
+
+// The admitted aliases name the one verifier MatrixOne stores. Callers can ask
+// which method an admitted name resolves to instead of inferring it from the
+// absence of an error.
+func TestAccountAuthPluginCompatibilityMapping(t *testing.T) {
+	for _, name := range []string{"mysql_native_password", "caching_sha2_password", "sha256_password", "Caching_SHA2_Password"} {
+		require.Equal(t, "mysql_native_password", effectiveAccountAuthPlugin(name), name)
+	}
+	require.Equal(t, "", effectiveAccountAuthPlugin("auth_socket"))
+}
+
+// COM_STATISTICS Questions counts executed statements: a native prepare is not
+// a question, and every native execute of the same handle is one.
+func TestComStatisticsQuestionsCountNativeExecute(t *testing.T) {
+	ctx := context.TODO()
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+
+	stmtID := uint32(322)
+	stmtName := getPrepareStmtName(stmtID)
+	st := tree.NewPrepareString(tree.Identifier(stmtName), "select ?, ?")
+	stmts, err := mysql.Parse(ctx, st.Sql, 1)
+	require.NoError(t, err)
+	compCtx := plan.NewEmptyCompilerContext(newPlanTestProcess(t))
+	preparePlan, err := buildPlan(ctx, nil, compCtx, st)
+	require.NoError(t, err)
+	proc := ses.GetProc()
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+	prepareStmt := &PrepareStmt{
+		Name:        stmtName,
+		PreparePlan: preparePlan,
+		PrepareStmt: stmts[0],
+		proc:        proc,
+		params:      params,
+		paramsMP:    proc.Mp(),
+	}
+	defer prepareStmt.Close()
+	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, prepareStmt))
+
+	execute := func() {
+		data := make([]byte, 0, 10)
+		buf := make([]byte, 4)
+		binary.LittleEndian.PutUint32(buf, stmtID)
+		data = append(data, buf...)
+		data = append(data, 0, 0, 0, 0, 0, 0, 0)
+		data = append(data, 0)
+		_, err := ExecRequest(ses, ec, &Request{cmd: COM_STMT_EXECUTE, data: data})
+		require.NoError(t, err)
+	}
+	before := frontendQuestions.Load()
+	execute()
+	execute()
+	require.Equal(t, before+2, frontendQuestions.Load(), "each native execute is one question")
+}
+
+func TestComStatisticsQuestionsDoNotCountNativePrepare(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	workspace := newTestWorkspace()
+	txnOperator := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	txnOperator.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+	txnOperator.EXPECT().Commit(gomock.Any()).Return(nil).AnyTimes()
+	txnOperator.EXPECT().Rollback(gomock.Any()).Return(nil).AnyTimes()
+	txnOperator.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
+	txnOperator.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+	txnOperator.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	txnOperator.EXPECT().TryEnterRunSqlWithTokenAndSQL(gomock.Any(), gomock.Any()).Return(uint64(1), nil).AnyTimes()
+	txnOperator.EXPECT().ExitRunSqlWithToken(gomock.Any()).AnyTimes()
+
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.ruleCache = map[string]string{}
+	ses.GetResponser().MysqlRrWr().(*MysqlProtocolImpl).SetSession(ses)
+	ses.txnHandler = InitTxnHandler(ses.GetService(), nil, ctx, txnOperator)
+	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx.ses = ses
+
+	before := frontendQuestions.Load()
+	resp, err := ExecRequest(ses, execCtx, &Request{cmd: COM_STMT_PREPARE, data: []byte("explain analyze select 1")})
+	require.NoError(t, err)
+	require.Nil(t, resp)
+	_, err = ses.GetPrepareStmt(ctx, getPrepareStmtName(ses.GetLastStmtId()))
+	require.NoError(t, err, "the control prepare must have succeeded")
+	require.Equal(t, before, frontendQuestions.Load(), "a native prepare is not a question")
 }

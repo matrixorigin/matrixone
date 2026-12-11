@@ -70,11 +70,20 @@ func TestIdentifiedWithPluginByPassword(t *testing.T) {
 		require.Equal(t, c.plugin, users[0].AuthOption.AuthPlugin)
 	}
 
+	// An explicitly empty plugin name is kept, not read as "no WITH clause".
+	stmt, err := ParseOne(context.Background(), "create user u6 identified with '' by 'secret'", 1)
+	require.NoError(t, err)
+	opt := stmt.(*tree.CreateUser).Users[0].AuthOption
+	require.True(t, opt.AuthPluginSet)
+	require.Empty(t, opt.AuthPlugin)
+	require.Equal(t, "create user u6 identified with '' by '******'", tree.String(stmt, dialect.MYSQL))
+
 	// The existing forms keep their meaning.
-	stmt, err := ParseOne(context.Background(), "create user u4 identified by 'secret'", 1)
+	stmt, err = ParseOne(context.Background(), "create user u4 identified by 'secret'", 1)
 	require.NoError(t, err)
 	require.Equal(t, "create user u4 identified by '******'", tree.String(stmt, dialect.MYSQL))
 	require.Empty(t, stmt.(*tree.CreateUser).Users[0].AuthOption.AuthPlugin)
+	require.False(t, stmt.(*tree.CreateUser).Users[0].AuthOption.AuthPluginSet)
 	stmt, err = ParseOne(context.Background(), "create user u5 identified with 'abc'", 1)
 	require.NoError(t, err)
 	require.Equal(t, tree.AccountIdentifiedWithSSL, stmt.(*tree.CreateUser).Users[0].AuthOption.Typ)

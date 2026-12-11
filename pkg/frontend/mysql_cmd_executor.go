@@ -361,6 +361,11 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog,
 		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection:
 		return tree.String(statement, dialect.MYSQL)
+	case *tree.CreateUser, *tree.AlterUser:
+		// IDENTIFIED [WITH <plugin>] BY '<password>' carries the password as a
+		// literal; AccountIdentified.Format renders it as '******', so the
+		// re-rendered statement is the safe recorded representation.
+		return tree.String(statement, dialect.MYSQL)
 	case *tree.CreateTable:
 		// A datastream external table's WITH options may carry an 'apikey'
 		// secret, and an ESQL/SQL foreign table's inline 'config' carries
@@ -3682,20 +3687,31 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 	return InitUser(execCtx.reqCtx, ses.(*Session), tenant, cu)
 }
 
-// checkAccountAuthPlugin admits the MySQL authentication plugins named by
-// `IDENTIFIED WITH <plugin> BY 'password'`. MatrixOne stores one password
-// verifier and negotiates the handshake plugin itself, so each admitted name
-// is accepted as a spelling of password authentication; any other plugin is
-// rejected rather than silently ignored.
-func checkAccountAuthPlugin(ctx context.Context, ident *tree.AccountIdentified) error {
-	if ident == nil || ident.AuthPlugin == "" {
-		return nil
-	}
-	switch strings.ToLower(ident.AuthPlugin) {
+// effectiveAccountAuthPlugin resolves the plugin named by
+// `IDENTIFIED WITH <plugin> BY 'password'` to the authentication method
+// MatrixOne actually applies. MatrixOne stores one password verifier and
+// negotiates the handshake plugin itself, so each admitted name is a
+// compatibility spelling of "mysql_native_password". It returns "" for a name
+// that is not admitted, including the empty name.
+func effectiveAccountAuthPlugin(name string) string {
+	switch strings.ToLower(name) {
 	case "mysql_native_password", "caching_sha2_password", "sha256_password":
+		return "mysql_native_password"
+	}
+	return ""
+}
+
+// checkAccountAuthPlugin admits the MySQL authentication plugins that resolve
+// through effectiveAccountAuthPlugin and rejects every other selection, an
+// explicitly empty name included, rather than silently ignoring it.
+func checkAccountAuthPlugin(ctx context.Context, ident *tree.AccountIdentified) error {
+	if ident == nil || (ident.AuthPlugin == "" && !ident.AuthPluginSet) {
 		return nil
 	}
-	return moerr.NewNotSupportedf(ctx, "authentication plugin '%s'", ident.AuthPlugin)
+	if effectiveAccountAuthPlugin(ident.AuthPlugin) == "" {
+		return moerr.NewNotSupportedf(ctx, "authentication plugin '%s'", ident.AuthPlugin)
+	}
+	return nil
 }
 
 // handleDropUser drops the user for the tenant
@@ -7671,6 +7687,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		// so doComQuery can bind each hint to its own computation wrapper; a
 		// request-scoped marker would leak into unhinted sibling statements.
 		ses.addSqlCount(1)
+		frontendQuestions.Add(1)
 		// Freeze the policy once, then let doComQuery materialize it under the
 		// SQL mode current for each staged statement.
 		rewritePolicy, rewriteErr := captureRewritePolicy(execCtx.reqCtx, ses)
@@ -7695,6 +7712,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_INIT_DB:
 		var dbname = commonutil.UnsafeBytesToString(req.GetData().([]byte))
 		ses.addSqlCount(1)
+		frontendQuestions.Add(1)
 		query := "use `" + dbname + "`"
 		err = doComQuery(ses, execCtx, &UserInput{sql: query})
 		if err != nil {
@@ -7705,6 +7723,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 	case COM_FIELD_LIST:
 		var payload = commonutil.UnsafeBytesToString(req.GetData().([]byte))
 		ses.addSqlCount(1)
+		frontendQuestions.Add(1)
 		query := makeCmdFieldListSql(payload)
 		err = doComQuery(ses, execCtx, &UserInput{sql: query})
 		if err != nil {
@@ -7784,6 +7803,9 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 
 	case COM_STMT_EXECUTE:
 		ses.SetCmd(COM_STMT_EXECUTE)
+		// COM_STATISTICS Questions counts executions, not prepares: every native
+		// execute of a handle is one question, like MySQL's Questions counter.
+		frontendQuestions.Add(1)
 		var prepareStmt *PrepareStmt
 		sql, prepareStmt, err = parseStmtExecute(execCtx.reqCtx, ses, req.GetData().([]byte))
 		if err != nil {

@@ -10264,6 +10264,7 @@ user_identified:
         Typ: tree.AccountIdentifiedByPassword,
         Str: tree.NewNumVal($5, $5, false, tree.P_char),
         AuthPlugin: $3.Compare(),
+        AuthPluginSet: true,
     }
     }
 |   IDENTIFIED WITH STRING BY STRING
@@ -10272,6 +10273,7 @@ user_identified:
         Typ: tree.AccountIdentifiedByPassword,
         Str: tree.NewNumVal($5, $5, false, tree.P_char),
         AuthPlugin: $3,
+        AuthPluginSet: true,
     }
     }
 
