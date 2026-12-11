@@ -7,6 +7,7 @@ drop publication if exists query_copy_keep;
 drop publication if exists query_copy_replace;
 drop publication if exists query_geo_projection;
 drop publication if exists query_decimal_division;
+drop publication if exists query_prepared_show;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -550,6 +551,38 @@ select quotient from query_sub_decimal_division.query_decimal_division;
 0.0000
 drop database query_sub_decimal_division;
 drop publication query_decimal_division;
+prepare show_missing_pub from 'show create publication query_prepared_show';
+execute show_missing_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]
+create publication query_prepared_show database query_sales table orders account query_reader;
+prepare show_table_pub from 'show create publication query_prepared_show';
+execute show_table_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  𝄀
+query_prepared_show  ¦  CREATE PUBLICATION query_prepared_show DATABASE query_sales TABLE orders ACCOUNT query_reader
+drop publication query_prepared_show;
+create publication query_prepared_show database query_sales query
+(select id from orders) account query_reader;
+execute show_missing_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
+query_prepared_show  ¦  CREATE PUBLICATION `query_prepared_show` DATABASE `query_sales` QUERY (select `orders`.`id` as `id` from `orders`) ACCOUNT `query_reader`  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES  ¦  4  ¦  1
+execute show_table_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
+query_prepared_show  ¦  CREATE PUBLICATION `query_prepared_show` DATABASE `query_sales` QUERY (select `orders`.`id` as `id` from `orders`) ACCOUNT `query_reader`  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES  ¦  4  ¦  1
+prepare show_query_pub from 'show create publication query_prepared_show';
+execute show_query_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
+query_prepared_show  ¦  CREATE PUBLICATION `query_prepared_show` DATABASE `query_sales` QUERY (select `orders`.`id` as `id` from `orders`) ACCOUNT `query_reader`  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES  ¦  4  ¦  1
+drop publication query_prepared_show;
+create publication query_prepared_show database query_sales table customers account query_reader;
+execute show_query_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  𝄀
+query_prepared_show  ¦  CREATE PUBLICATION query_prepared_show DATABASE query_sales TABLE customers ACCOUNT query_reader
+drop publication query_prepared_show;
+execute show_query_pub;
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]
+deallocate prepare show_missing_pub;
+deallocate prepare show_table_pub;
+deallocate prepare show_query_pub;
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;

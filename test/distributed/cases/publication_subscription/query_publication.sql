@@ -7,6 +7,7 @@ drop publication if exists query_copy_keep;
 drop publication if exists query_copy_replace;
 drop publication if exists query_geo_projection;
 drop publication if exists query_decimal_division;
+drop publication if exists query_prepared_show;
 drop database if exists query_sales;
 drop account if exists query_reader;
 drop account if exists query_reader_two;
@@ -368,6 +369,45 @@ select quotient from query_sub_decimal_division.query_decimal_division;
 drop database query_sub_decimal_division;
 -- @session
 drop publication query_decimal_division;
+
+-- 另一连接替换同名发布后，EXECUTE 使用当前发布类型对应的列。
+prepare show_missing_pub from 'show create publication query_prepared_show';
+execute show_missing_pub;
+
+-- @session:id=4&user=sys:dump&password=111
+create publication query_prepared_show database query_sales table orders account query_reader;
+-- @session
+
+prepare show_table_pub from 'show create publication query_prepared_show';
+execute show_table_pub;
+
+-- @session:id=4&user=sys:dump&password=111
+drop publication query_prepared_show;
+create publication query_prepared_show database query_sales query
+    (select id from orders) account query_reader;
+-- @session
+
+execute show_missing_pub;
+execute show_table_pub;
+prepare show_query_pub from 'show create publication query_prepared_show';
+execute show_query_pub;
+
+-- @session:id=4&user=sys:dump&password=111
+drop publication query_prepared_show;
+create publication query_prepared_show database query_sales table customers account query_reader;
+-- @session
+
+execute show_query_pub;
+
+-- @session:id=4&user=sys:dump&password=111
+drop publication query_prepared_show;
+-- @session
+
+execute show_query_pub;
+deallocate prepare show_missing_pub;
+deallocate prepare show_table_pub;
+deallocate prepare show_query_pub;
+
 drop database query_sales;
 drop account query_reader;
 drop account query_reader_two;

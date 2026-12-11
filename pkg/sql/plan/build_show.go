@@ -1249,7 +1249,8 @@ func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx Compiler
 	}
 	sql := fmt.Sprintf("SELECT pub_name AS Publication, concat('CREATE PUBLICATION ', pub_name, ' DATABASE ', database_name, CASE table_list WHEN '*' THEN '' ELSE concat(' TABLE ', table_list) END, ' ACCOUNT ', account_list) AS 'Create Publication' FROM mo_catalog.mo_pubs WHERE account_id = %d AND pub_name=%s;", accountId, sqlquote.String(stmt.Name))
 	ctx.SetContext(defines.AttachAccountId(ctx.GetContext(), catalog.System_Account))
-	return returnByRewriteSQL(ctx, sql, ddlType)
+	// A missing or TABLE publication can become a QUERY publication with a different result schema.
+	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
 func buildShowPublicationCoverage(stmt *tree.ShowPublicationCoverage, ctx CompilerContext) (*Plan, error) {

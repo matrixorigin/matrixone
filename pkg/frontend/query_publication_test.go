@@ -100,12 +100,14 @@ func TestShowCreateQueryPublicationReplaysAuthorSettings(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		missing    bool
 		scope      uint8
 		tables     string
 		definition any
 	}{
 		{name: "query", scope: pubsub.PublicationScopeQuery, definition: encoded},
 		{name: "table", scope: pubsub.PublicationScopeTables, tables: "t"},
+		{name: "missing", missing: true},
 		{name: "invalid query", scope: pubsub.PublicationScopeQuery, definition: invalidSQL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -116,6 +118,9 @@ func TestShowCreateQueryPublicationReplaysAuthorSettings(t *testing.T) {
 				case strings.Contains(sql, "from mo_catalog.mo_columns"):
 					row = []any{1}
 				case strings.Contains(sql, "from mo_catalog.mo_pubs"):
+					if tc.missing {
+						return &MysqlResultSet{}, nil
+					}
 					row = []any{int32(4), "owner", "export", "sales", uint64(5), tc.tables, "reader", "now",
 						nil, uint32(0), uint32(1), comment, false, tc.scope, tc.definition}
 				default:
@@ -133,25 +138,29 @@ func TestShowCreateQueryPublicationReplaysAuthorSettings(t *testing.T) {
 				publications:        &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: reqCtx, ses: session}},
 			}
 			ctx.SetContext(reqCtx)
-			stmt, err := mysql.ParseOne(reqCtx, "show create publication export", 1)
+			stmt, err := mysql.ParseOne(reqCtx, "prepare show_pub from 'show create publication export'", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := plan2.BuildPlan(ctx, stmt, false)
+			prepared, err := plan2.BuildPlan(ctx, stmt, false)
 			if tc.name == "invalid query" {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 				return
 			}
 			require.NoError(t, err)
+			require.True(t, queryPublicationPlanIsDynamic(prepared))
+			p := prepared.GetDcl().GetPrepare().GetPlan()
+			require.True(t, shouldRebuildPreparePlan(false, p))
+			require.False(t, shouldCachePrepareCompile(p))
+			require.False(t, checkNodeCanCache(p))
 			query := p.GetQuery()
-			columns := plan2.GetResultColumnsFromPlan(p)
-			if tc.name == "table" {
+			require.True(t, query.GetHasQueryPublicationMetadata())
+			columns := getPreparedResultColumnsFromPlan(&tree.ShowCreatePublications{}, prepared, false)
+			if tc.scope != pubsub.PublicationScopeQuery {
 				require.Equal(t, []string{"Publication", "Create Publication"}, query.GetHeadings())
 				require.Len(t, columns, 2)
-				require.False(t, query.GetHasQueryPublicationMetadata())
 				return
 			}
 
-			require.True(t, query.GetHasQueryPublicationMetadata())
 			require.Equal(t, []string{"Publication", "Create Publication", "sql_mode", "div_precision_increment", "lower_case_table_names"}, query.GetHeadings())
 			require.Len(t, columns, 5)
 			require.Len(t, query.Steps, 1)
