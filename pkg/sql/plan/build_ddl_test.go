@@ -139,7 +139,11 @@ func TestBuildDropTemporaryTableOnlyTargetsTemporaryTable(t *testing.T) {
 
 	ctx := NewMockCompilerContext(false)
 	_, err = BuildPlan(ctx, stmt, false)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+	var detail *moerr.Error
+	require.ErrorAs(t, err, &detail)
+	require.Equal(t, moerr.ErrDropNonExistsTable, detail.ErrorCode())
+	require.Equal(t, moerr.ER_BAD_TABLE_ERROR, detail.MySQLCode())
+	require.Equal(t, "42S02", detail.SqlState())
 
 	ctx.tables["nation"].IsTemporary = true
 	p, err := BuildPlan(ctx, stmt, false)

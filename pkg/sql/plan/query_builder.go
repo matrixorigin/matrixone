@@ -9852,7 +9852,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, err
 		}
 		if tableDef == nil {
-			return 0, moerr.NewParseErrorf(builder.GetContext(), "table %q does not exist", table)
+			return 0, moerr.NewNoSuchTablef(builder.GetContext(), "SQL parser error: table %q does not exist", table)
 		}
 		relation := PublishedViewBoundRelation{Schema: schema, Name: table, Meta: subMeta, Snapshot: snapshot, Ref: obj, Def: tableDef, Local: local}
 		if checkPublicDependency {
