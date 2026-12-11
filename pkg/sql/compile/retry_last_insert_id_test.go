@@ -65,9 +65,15 @@ func TestRetryRestoresStatementStartLastInsertID(t *testing.T) {
 	// the failed attempt generated 42
 	c.proc.SetLastInsertID(42)
 	c.proc.SetStatementLastInsertID(42)
+	c.proc.SetReplaceLastExplicitID(9)
+	c.stmt = &tree.Replace{}
+	require.Equal(t, uint64(42), c.statementLastInsertID())
 
 	var wait time.Duration
 	require.NoError(t, c.prepareRetryTransition(&wait))
 	require.Equal(t, uint64(7), c.proc.GetLastInsertID())
-	require.Zero(t, c.proc.GetStatementLastInsertID())
+	require.Zero(t, c.statementLastInsertID())
+	c.proc.SetReplaceLastExplicitID(12)
+	require.Equal(t, uint64(12), c.statementLastInsertID())
+	require.Equal(t, uint64(7), c.proc.GetLastInsertID())
 }

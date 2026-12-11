@@ -689,6 +689,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			RuntimeFilterSpec:  t.RuntimeFilterSpec,
 		}
 	case *preinsert.PreInsert:
+		if t.ReplaceAutoIncrementColumn != 0 {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("REPLACE insert ID must be recorded on the coordinator")
+		}
 		if size := t.TableDef.GetAutoIdCache(); size != 0 {
 			if proc == nil {
 				return ctxId, nil, moerr.NewNotSupportedNoCtx("AUTO_ID_CACHE remote execution requires a process")

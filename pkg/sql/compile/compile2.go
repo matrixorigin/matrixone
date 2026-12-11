@@ -1025,7 +1025,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
 	// value from the rolled-back attempt win the new attempt's result, and
 	// restore the LAST_INSERT_ID this statement started with until the retry
 	// generates a replacement value.
-	c.proc.SetStatementLastInsertID(0)
+	c.proc.ResetStatementInsertIDs()
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
 	c.proc.ResetODKUResult()
 

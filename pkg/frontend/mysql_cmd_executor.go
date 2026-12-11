@@ -7120,10 +7120,8 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		// set it (e.g. a status statement) does not inherit a stale AffectRows.
 		execCtx.runResult = nil
 		// The process is reused for every statement in a multi-statement
-		// COM_QUERY.  The generated-key field belongs to this statement's OK
-		// packet, so clear it before executing each statement while leaving the
-		// session-visible LAST_INSERT_ID state in LastInsertID untouched.
-		proc.SetStatementLastInsertID(0)
+		// COM_QUERY. Clear the OK-packet insert IDs before the next statement.
+		proc.ResetStatementInsertIDs()
 		// A COM_QUERY may contain multiple statements.  The previous statement
 		// can have published a generated ODKU value to the session after the
 		// process was initialized, so reseed the expression-visible process

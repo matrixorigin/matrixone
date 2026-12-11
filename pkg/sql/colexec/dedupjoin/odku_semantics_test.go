@@ -169,18 +169,18 @@ func TestODKUUint64AtAcceptsIntegerStorageDomains(t *testing.T) {
 			vec := vector.NewVec(test.typ, proc.Mp())
 			t.Cleanup(func() { vec.Free(proc.Mp()) })
 			require.NoError(t, test.append(vec))
-			got, ok := odkuUint64At(vec, 0)
+			got, ok := vector.GetIntegerAsUint64(vec, 0)
 			require.Equal(t, test.ok, ok)
 			if test.ok {
 				require.Equal(t, test.want, got)
 			}
-			_, ok = odkuUint64At(vec, 1)
+			_, ok = vector.GetIntegerAsUint64(vec, 1)
 			require.False(t, ok, "out-of-range rows must not produce an ODKU id")
 		})
 	}
 
 	var nilVec *vector.Vector
-	_, ok := odkuUint64At(nilVec, 0)
+	_, ok := vector.GetIntegerAsUint64(nilVec, 0)
 	require.False(t, ok)
 }
 
@@ -687,7 +687,7 @@ func TestODKUOrdinalRejectsSignedIDReinterpretation(t *testing.T) {
 	for _, value := range []int64{-1, 1} {
 		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixed(vec, value, false, proc.Mp()))
-		_, validID := odkuUint64At(vec, 0)
+		_, validID := vector.GetIntegerAsUint64(vec, 0)
 		require.True(t, validID)
 		_, validOrdinal := odkuOrdinalAt(vec, 0)
 		require.False(t, validOrdinal)

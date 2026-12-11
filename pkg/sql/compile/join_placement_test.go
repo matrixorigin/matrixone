@@ -18,13 +18,75 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dedupjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
 	windowop "github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReplaceDedupDispatchPreservesRemoteProbe(t *testing.T) {
+	localCN := engine.Node{Addr: "local:6001", Mcpu: 1}
+	peer := engine.Node{Addr: "remote:6001", Mcpu: 1}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{localCN, peer})
+
+	probe := newScope(Remote)
+	probe.NodeInfo = peer
+	probe.Proc = c.proc.NewNoContextChildProc(0)
+	dedup := dedupjoin.NewArgument()
+	dedup.Conditions = make([][]*plan.Expr, 2)
+	probe.setRootOperator(dedup)
+
+	source := c.newEmptyMergeScope()
+	source.Proc = c.proc.NewNoContextChildProc(0)
+	pre := preinsert.NewArgument()
+	pre.ReplaceAutoIncrementColumn = 1
+	source.setRootOperator(pre)
+	result := []*Scope{probe, source}
+	t.Cleanup(func() { ReleaseScopes(result) })
+
+	filter := &plan.RuntimeFilterSpec{Tag: 42}
+	join := &plan.Node{JoinType: plan.Node_DEDUP,
+		DedupJoinCtx:           &plan.DedupJoinCtx{DedupBuildKeepLast: true},
+		Stats:                  &plan.Stats{HashmapStats: &plan.HashMapStats{}},
+		RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{filter},
+	}
+	probes, sources := []*Scope{probe}, []*Scope{source}
+	require.True(t, c.canDispatchReplaceDedupBuild(join, probes, sources))
+	probe.NodeInfo = localCN
+	require.False(t, c.canDispatchReplaceDedupBuild(join, probes, sources))
+	probe.NodeInfo = peer
+	require.False(t, c.canDispatchReplaceDedupBuild(join, []*Scope{probe, probe}, sources))
+	pre.ReplaceAutoIncrementColumn = 0
+	require.False(t, c.canDispatchReplaceDedupBuild(join, probes, sources))
+	pre.ReplaceAutoIncrementColumn = 1
+
+	c.dispatchReplaceDedupBuild(join, probe, source)
+	require.Len(t, probe.PreScopes, 1)
+	remoteBuild := probe.PreScopes[0]
+	require.Equal(t, peer, remoteBuild.NodeInfo)
+	require.Same(t, filter, remoteBuild.RootOp.(*hashbuild.HashBuild).RuntimeFilterSpec)
+	require.Empty(t, remoteBuild.PreScopes)
+	sender := source.RootOp.(*dispatch.Dispatch)
+	require.Len(t, sender.RemoteRegs, 1)
+	require.Equal(t, peer.Addr, sender.RemoteRegs[0].NodeAddr)
+	require.Len(t, remoteBuild.RemoteReceivRegInfos, 1)
+	require.Equal(t, sender.RemoteRegs[0].Uuid, remoteBuild.RemoteReceivRegInfos[0].Uuid)
+	require.Equal(t, localCN.Addr, remoteBuild.RemoteReceivRegInfos[0].FromAddr)
+	_, err := encodeScope(probe)
+	require.NoError(t, err)
+
+	result = c.finishProductBuilds(probes, true)
+	require.Len(t, result, 1)
+	require.True(t, result[0].ConcurrentPreScopes)
+	require.Equal(t, []*Scope{probe, source}, result[0].PreScopes)
+	require.True(t, c.auxiliaryProductScopes[source])
+	require.Equal(t, localCN.Addr, source.NodeInfo.Addr)
+}
 
 func TestBroadcastJoinInputColocation(t *testing.T) {
 	nodes := engine.Nodes{{Id: "local", Addr: "local:6001", Mcpu: 1}, {Id: "remote", Addr: "remote:6001", Mcpu: 1}, {Id: "other", Addr: "other:6001", Mcpu: 1}}

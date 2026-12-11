@@ -509,6 +509,9 @@ type BaseProcess struct {
 	// value when an INSERT supplies all auto-increment values explicitly.
 	StatementLastInsertID *uint64
 	statementInsertIDMu   sync.Mutex
+	// replaceLastExplicitID belongs to one statement attempt and is only
+	// published to the client when REPLACE succeeds without generating an ID.
+	replaceLastExplicitID atomic.Uint64
 	// ODKUResult keeps the transient facts needed to publish an
 	// INSERT ... ON DUPLICATE KEY UPDATE result.  It is statement-scoped and
 	// shared by child processes; unlike LastInsertID it is not visible to SQL
@@ -960,6 +963,33 @@ func (proc *Process) SetStatementLastInsertID(num uint64) {
 	if proc.Base.StatementLastInsertID != nil {
 		atomic.StoreUint64(proc.Base.StatementLastInsertID, num)
 	}
+}
+
+// ResetStatementInsertIDs discards both OK-packet values while retaining the
+// session value.
+func (proc *Process) ResetStatementInsertIDs() {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.SetStatementLastInsertID(0)
+	proc.Base.replaceLastExplicitID.Store(0)
+}
+
+func (proc *Process) SetReplaceLastExplicitID(id uint64) {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.Base.replaceLastExplicitID.Store(id)
+}
+
+func (proc *Process) GetReplaceProtocolID() (id uint64, generated bool) {
+	if proc == nil || proc.Base == nil {
+		return 0, false
+	}
+	if id := proc.GetStatementLastInsertID(); id != 0 {
+		return id, true
+	}
+	return proc.Base.replaceLastExplicitID.Load(), false
 }
 
 // ResetODKUResult starts a fresh ODKU statement generation.  It deliberately

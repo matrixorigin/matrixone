@@ -66,6 +66,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
 	partitionop "github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	windowop "github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
@@ -3327,7 +3328,7 @@ func TestCompileShuffleJoinDistributesSinkScanHashbuild(t *testing.T) {
 				require.IsType(t, &hashbuild.HashBuild{}, scope.PreScopes[0].RootOp)
 				hashbuildByCN[scope.NodeInfo.Addr]++
 				if scope.NodeInfo.Addr == nodes[1].Addr {
-					_, hasSinkScan := sinkScanDependencyNode([]*Scope{scope})
+					_, hasSinkScan := pinnedInputNode([]*Scope{scope})
 					require.False(t, hasSinkScan,
 						"the in-process SINK_SCAN dependency must never enter a remote scope tree")
 				}
@@ -3342,7 +3343,7 @@ func TestCompileShuffleJoinDistributesSinkScanHashbuild(t *testing.T) {
 
 			localSinkOwners := 0
 			for _, scope := range result {
-				_, hasSinkScan := sinkScanDependencyNode([]*Scope{scope})
+				_, hasSinkScan := pinnedInputNode([]*Scope{scope})
 				if hasSinkScan {
 					localSinkOwners++
 					require.Equal(t, nodes[0].Addr, scope.NodeInfo.Addr)
@@ -3405,7 +3406,7 @@ func TestCompileJoinGroupsExternalSinkScanOwner(t *testing.T) {
 			sinkOwnerGroups := 0
 			for _, scope := range grouped {
 				groupedByCN[scope.NodeInfo.Addr] = scope
-				_, hasSinkScan := sinkScanDependencyNode([]*Scope{scope})
+				_, hasSinkScan := pinnedInputNode([]*Scope{scope})
 				if hasSinkScan {
 					sinkOwnerGroups++
 					require.Equal(t, owner.Addr, scope.NodeInfo.Addr)
@@ -4225,6 +4226,108 @@ func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompileReplaceProtocolIDSourcePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sources []engine.Node
+		tracked bool
+		merge   bool
+	}{
+		{"single local", []engine.Node{{Addr: "local-cn:6001", Mcpu: 1}}, true, false},
+		{"single remote", []engine.Node{{Addr: "remote-cn-a:6001", Mcpu: 1}}, true, true},
+		{"parallel local", []engine.Node{{Addr: "local-cn:6001", Mcpu: 4}}, true, true},
+		{"nested mixed", []engine.Node{{Addr: "local-cn:6001", Mcpu: 1}, {Addr: "remote-cn-a:6001", Mcpu: 2}}, true, true},
+		{"untracked", []engine.Node{{Addr: "local-cn:6001", Mcpu: 1}, {Addr: "remote-cn-a:6001", Mcpu: 2}}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr = "local-cn:6001"
+			c.anal = &AnalyzeModule{qry: &plan.Query{}}
+			newInput := func(n engine.Node) *Scope {
+				s := newScope(Remote)
+				s.NodeInfo = n
+				s.Proc = c.proc.NewNoContextChildProc(0)
+				s.setRootOperator(projection.NewArgument())
+				return s
+			}
+			var input []*Scope
+			for _, n := range tc.sources {
+				input = append(input, newInput(n))
+			}
+			if tc.name == "nested mixed" {
+				child := newInput(engine.Node{Addr: "remote-cn-a:6001", Mcpu: 3})
+				input[1].PreScopes = append(input[1].PreScopes, child)
+			}
+			pre := &plan.PreInsertCtx{Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}}
+			if tc.tracked {
+				pre.ReplaceAutoIncrementColumn = 1
+			}
+			out, err := c.compilePreInsert(nil, &plan.Node{PreInsertCtx: pre}, input)
+			require.NoError(t, err)
+			t.Cleanup(func() { ReleaseScopes(out) })
+			if !tc.tracked {
+				require.Equal(t, input, out)
+				require.Equal(t, 2, out[1].NodeInfo.Mcpu)
+				return
+			}
+			require.Len(t, out, 1)
+			require.Equal(t, c.addr, out[0].NodeInfo.Addr)
+			require.Equal(t, 1, out[0].NodeInfo.Mcpu)
+			require.Same(t, c.proc.Base, out[0].Proc.Base)
+			require.Equal(t, int32(1), out[0].RootOp.(*preinsert.PreInsert).ReplaceAutoIncrementColumn)
+			if tc.merge {
+				require.Equal(t, input, out[0].PreScopes)
+				for i, source := range input {
+					require.Equal(t, tc.sources[i].Mcpu, source.NodeInfo.Mcpu)
+					remote, withoutOutput := getScopeForRemoteRunEncoding(source)
+					require.False(t, withoutOutput)
+					_, err = encodeScope(remote)
+					require.NoError(t, err)
+				}
+			} else {
+				require.Same(t, input[0], out[0])
+			}
+			_, err = encodeScope(out[0])
+			require.ErrorContains(t, err, "REPLACE insert ID must be recorded on the coordinator")
+		})
+	}
+}
+
+func TestReplaceProtocolIDInputStaysOnCoordinatorUnderJoin(t *testing.T) {
+	nodes := engine.Nodes{
+		{Id: "local", Addr: "local:6001", Mcpu: 1},
+		{Id: "remote", Addr: "remote:6001", Mcpu: 2},
+	}
+	c := newCompileForShuffleJoinTest(t, nodes)
+	c.cnList = nodes[1:]
+
+	buildRoot := preinsert.NewArgument()
+	buildRoot.ReplaceAutoIncrementColumn = 1
+	build := newScope(Merge)
+	build.NodeInfo = nodes[0]
+	build.Proc = c.proc.NewNoContextChildProc(0)
+	build.setRootOperator(buildRoot)
+	t.Cleanup(func() { ReleaseScopes([]*Scope{build}) })
+
+	probe := newScope(Remote)
+	probe.NodeInfo = scopeNodeWithMcpu(nodes[1], 1)
+	probe.Proc = c.proc.NewNoContextChildProc(0)
+	probe.setRootOperator(projection.NewArgument())
+
+	stageNodes, pinned := c.shuffleJoinStageNodes([]*Scope{probe}, []*Scope{build})
+	require.True(t, pinned)
+	require.Len(t, stageNodes, 2)
+	require.Equal(t, nodes[1].Addr, stageNodes[0].Addr)
+	require.Equal(t, nodes[0].Addr, stageNodes[1].Addr)
+
+	broadcastProbe, broadcastBuild := c.colocateBroadcastJoinInputs([]*Scope{probe}, []*Scope{build})
+	t.Cleanup(func() { ReleaseScopes(broadcastProbe) })
+	require.True(t, c.scopesRunOnCoordinator(broadcastProbe))
+	require.True(t, c.scopesRunOnCoordinator(broadcastBuild))
+	require.Same(t, probe, broadcastProbe[0].PreScopes[0])
+	require.Same(t, build, broadcastBuild[0])
 }
 
 func TestWindowIntervalValidationPrecedesSourceInitialization(t *testing.T) {

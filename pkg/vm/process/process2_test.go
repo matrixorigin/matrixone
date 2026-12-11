@@ -182,6 +182,36 @@ func TestAffectedRows(t *testing.T) {
 	assert.Equal(t, int64(0), proc.GetAffectedRows())
 }
 
+func TestReplaceProtocolIDSemantics(t *testing.T) {
+	// Frontend tests also use processes without a BaseProcess.
+	partial := &Process{}
+	partial.SetReplaceLastExplicitID(12)
+	partial.ResetStatementInsertIDs()
+	id, generated := partial.GetReplaceProtocolID()
+	require.Zero(t, id)
+	require.False(t, generated)
+
+	var sessionID, statementID uint64
+	proc := &Process{Base: &BaseProcess{LastInsertID: &sessionID, StatementLastInsertID: &statementID}}
+	proc.SetLastInsertID(500)
+	proc.SetReplaceLastExplicitID(12)
+	id, generated = proc.GetReplaceProtocolID()
+	require.Equal(t, uint64(12), id)
+	require.False(t, generated)
+	require.Equal(t, uint64(500), proc.GetLastInsertID())
+
+	proc.SetStatementLastInsertIDIfEarlier(13)
+	id, generated = proc.GetReplaceProtocolID()
+	require.Equal(t, uint64(13), id)
+	require.True(t, generated)
+
+	proc.ResetStatementInsertIDs()
+	id, generated = proc.GetReplaceProtocolID()
+	require.Zero(t, id)
+	require.False(t, generated)
+	require.Equal(t, uint64(13), proc.GetLastInsertID())
+}
+
 func TestStatementLastInsertIDSemantics(t *testing.T) {
 	// Partially initialized processes are used by a few frontend unit tests;
 	// the setters must remain no-ops until a BaseProcess is attached.

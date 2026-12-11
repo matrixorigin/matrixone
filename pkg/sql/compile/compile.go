@@ -84,6 +84,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
@@ -6921,6 +6922,12 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		}
 	}
 
+	if c.canDispatchReplaceDedupBuild(node, probeScopes, buildScopes) {
+		probes := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
+		c.dispatchReplaceDedupBuild(node, probes[0], buildScopes[0])
+		return probes
+	}
+
 	// Resolve local SINK_SCAN/foreign dependencies before any force-one-CN
 	// reshaping. FULL, DEDUP and right-sided equi joins can then change the
 	// probe owner; colocate their build again before installing HashJoin.
@@ -7465,6 +7472,28 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 	return rs
 }
 
+// Dispatch normalized REPLACE rows to the original probe CN so the build's
+// runtime filter can prune the target scan before opening its readers.
+func (c *Compile) dispatchReplaceDedupBuild(node *plan.Node, probe, source *Scope) {
+	build := newScope(Remote)
+	build.NodeInfo = scopeNodeWithMcpu(probe.NodeInfo, 1)
+	build.Proc = c.proc.NewNoContextChildProc(1)
+	mergeOp := merge.NewArgument()
+	mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	build.setRootOperator(mergeOp)
+	build.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
+		c, probe.RootOp, int32(probe.NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
+	probe.PreScopes = append(probe.PreScopes, build)
+
+	dispatchOp := constructDispatch(0, []*Scope{build}, source, node, false)
+	dispatchOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	source.setRootOperator(dispatchOp)
+	// Start the coordinator source alongside the probe tree. It cannot be
+	// serialized under the remote probe because it owns the OK-packet ID.
+	c.pendingProductBuilds = append(c.pendingProductBuilds, &pendingProductBuild{source: source})
+	c.hasMergeOp = true
+}
+
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
 	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
 		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
@@ -7660,11 +7689,14 @@ func (c *Compile) finishProductBuilds(scopes []*Scope, mergeResults bool) []*Sco
 		}
 		// Build connectors belong to the job, not to the result receiver set. Thus
 		// ordinary/ordered/partial result merges retain their existing semantics.
-		job := c.newMergeScope(pending.builds)
-		if pending.source != nil {
-			job.PreScopes = append(job.PreScopes, pending.source)
+		job := pending.source
+		if len(pending.builds) != 0 {
+			job = c.newMergeScope(pending.builds)
+			if pending.source != nil {
+				job.PreScopes = append(job.PreScopes, pending.source)
+			}
+			job.ConcurrentPreScopes = true
 		}
-		job.ConcurrentPreScopes = true
 		if c.auxiliaryProductScopes == nil {
 			c.auxiliaryProductScopes = make(map[*Scope]bool)
 		}
@@ -8861,9 +8893,10 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	// deduplication. VALUES keeps its row-list order; ORDER BY has already
 	// produced a globally ordered stream. Unordered SELECT has no SQL-defined
 	// order. Merge streams batches with existing backpressure, not a row cache.
-	if node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult && !c.scopesRunOnCoordinator(ss) {
+	preCtx := node.PreInsertCtx
+	if (preCtx.GetTrackOdkuResult() || preCtx.GetReplaceAutoIncrementColumn() != 0) &&
+		!c.scopesRunOnCoordinator(ss) {
 		ss = []*Scope{c.newMergeScope(ss)}
-		ss[0].NodeInfo.Mcpu = 1
 	}
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
@@ -9741,15 +9774,13 @@ func (c *Compile) queryWorkerStageNodes() engine.Nodes {
 	return c.materializeScheduledWorkers(decision.Workers)
 }
 
-// shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
-// allowing the shuffle receivers to use every query worker. SINK_SCAN consumes
-// an in-process PipelineEdge created for another query step, so its scope cannot
-// be serialized to a remote CN. Including its owning CN in the receiver set lets
-// attachShuffleDispatchSource keep that scope local; the following dispatch can
-// still send buckets to hashbuild receivers on the other query workers.
+// shuffleJoinStageNodes keeps pinned inputs on their owning CN while using
+// every query worker for shuffle receivers. Including the owner lets
+// attachShuffleDispatchSource keep the pinned scope local and still send
+// buckets to hashbuild receivers on the other workers.
 func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engine.Nodes, bool) {
-	stageNode, hasSinkScan := sinkScanDependencyNode(probeScopes, buildScopes)
-	if !hasSinkScan {
+	stageNode, pinned := pinnedInputNode(probeScopes, buildScopes)
+	if !pinned {
 		return c.queryWorkerStageNodes(), false
 	}
 	if stageNode.Addr == "" {
@@ -9764,12 +9795,12 @@ func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engi
 	return append(stageNodes, scopeNodeWithMcpu(stageNode, 1)), true
 }
 
-func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
+func pinnedInputNode(scopeLists ...[]*Scope) (engine.Node, bool) {
 	visitedScopes := make(map[*Scope]bool)
 	visitedOps := make(map[vm.Operator]bool)
 	for _, scopes := range scopeLists {
 		for _, s := range scopes {
-			if node, ok := scopeTreeSinkScanNode(s, visitedScopes, visitedOps); ok {
+			if node, ok := scopeTreePinnedInputNode(s, visitedScopes, visitedOps); ok {
 				return node, true
 			}
 		}
@@ -9777,29 +9808,26 @@ func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
 	return engine.Node{}, false
 }
 
-func scopeTreeSinkScanNode(s *Scope, visitedScopes map[*Scope]bool, visitedOps map[vm.Operator]bool) (engine.Node, bool) {
+func scopeTreePinnedInputNode(s *Scope, visitedScopes map[*Scope]bool, visitedOps map[vm.Operator]bool) (engine.Node, bool) {
 	if s == nil || visitedScopes[s] {
 		return engine.Node{}, false
 	}
 	visitedScopes[s] = true
-	if operatorTreeContainsSinkScan(s.RootOp, visitedOps) {
+	if operatorTreeContainsPinnedInput(s.RootOp, visitedOps) {
 		return s.NodeInfo, true
 	}
 	for _, pre := range s.PreScopes {
-		if node, ok := scopeTreeSinkScanNode(pre, visitedScopes, visitedOps); ok {
+		if node, ok := scopeTreePinnedInputNode(pre, visitedScopes, visitedOps); ok {
 			return node, true
 		}
 	}
 	return engine.Node{}, false
 }
 
-// operatorTreeContainsSinkScan reports whether the operator tree contains a
-// CN-pinned local source: a SINK_SCAN merge (consumes an in-process
-// PipelineEdge) or an ESQL/SQL foreign external scan (its connection cache
-// lives only on the interactive session's CN). Either one must keep its
-// owning CN inside the shuffle receiver stage set, or no receiver tree would
-// ever start the scope and every shuffle receiver would wait forever.
-func operatorTreeContainsSinkScan(op vm.Operator, visited map[vm.Operator]bool) bool {
+// operatorTreeContainsPinnedInput identifies local dependencies that cannot
+// move with a join: SINK_SCAN edges, session-owned external sources, and the
+// PRE_INSERT that records a REPLACE result in the coordinator process.
+func operatorTreeContainsPinnedInput(op vm.Operator, visited map[vm.Operator]bool) bool {
 	if op == nil || visited[op] {
 		return false
 	}
@@ -9811,9 +9839,12 @@ func operatorTreeContainsSinkScan(op vm.Operator, visited map[vm.Operator]bool) 
 		(ext.Es.ForeignScan != nil || ext.Es.KafkaScan != nil) {
 		return true
 	}
+	if insert, ok := op.(*preinsert.PreInsert); ok && insert.ReplaceAutoIncrementColumn != 0 {
+		return true
+	}
 	base := op.GetOperatorBase()
 	for i := 0; i < base.NumChildren(); i++ {
-		if operatorTreeContainsSinkScan(base.GetChildren(i), visited) {
+		if operatorTreeContainsPinnedInput(base.GetChildren(i), visited) {
 			return true
 		}
 	}

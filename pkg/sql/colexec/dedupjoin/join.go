@@ -1741,43 +1741,13 @@ func appendODKUActionMetadata(
 	return false, nil
 }
 
-func odkuUint64At(vec *vector.Vector, row int) (uint64, bool) {
-	if vec == nil || row < 0 || row >= vec.Length() || vec.IsNull(uint64(row)) {
-		return 0, false
-	}
-	switch vec.GetType().Oid {
-	case types.T_int8:
-		v := vector.GetFixedAtNoTypeCheck[int8](vec, row)
-		return uint64(v), true
-	case types.T_int16:
-		v := vector.GetFixedAtNoTypeCheck[int16](vec, row)
-		return uint64(v), true
-	case types.T_int32:
-		v := vector.GetFixedAtNoTypeCheck[int32](vec, row)
-		return uint64(v), true
-	case types.T_int64:
-		v := vector.GetFixedAtNoTypeCheck[int64](vec, row)
-		return uint64(v), true
-	case types.T_uint8:
-		return uint64(vector.GetFixedAtNoTypeCheck[uint8](vec, row)), true
-	case types.T_uint16:
-		return uint64(vector.GetFixedAtNoTypeCheck[uint16](vec, row)), true
-	case types.T_uint32:
-		return uint64(vector.GetFixedAtNoTypeCheck[uint32](vec, row)), true
-	case types.T_uint64:
-		return vector.GetFixedAtNoTypeCheck[uint64](vec, row), true
-	default:
-		return 0, false
-	}
-}
-
 // Row ordinals are produced by PRE_INSERT as unsigned provenance. Signed
 // AUTO_INCREMENT reinterpretation is an ID contract, never an ordinal cast.
 func odkuOrdinalAt(vec *vector.Vector, row int) (uint64, bool) {
 	if vec == nil || vec.GetType().Oid != types.T_uint64 {
 		return 0, false
 	}
-	return odkuUint64At(vec, row)
+	return vector.GetIntegerAsUint64(vec, row)
 }
 
 func (ctr *container) recordODKUGenerated(
@@ -1800,7 +1770,7 @@ func (ctr *container) recordODKUGenerated(
 	if !ok {
 		return
 	}
-	id, ok := odkuUint64At(input.Vecs[ap.ODKUGeneratedAutoIncrementCol], row)
+	id, ok := vector.GetIntegerAsUint64(input.Vecs[ap.ODKUGeneratedAutoIncrementCol], row)
 	if !ok {
 		return
 	}
@@ -1828,7 +1798,7 @@ func (ctr *container) recordODKUAction(
 	if !ok {
 		return
 	}
-	id, ok := odkuUint64At(target.Vecs[ap.ODKUTargetAutoIncrementCol], targetRow)
+	id, ok := vector.GetIntegerAsUint64(target.Vecs[ap.ODKUTargetAutoIncrementCol], targetRow)
 	if !ok {
 		return
 	}
@@ -1848,7 +1818,7 @@ func (ctr *container) recordODKUExplicitAction(
 	if !ok {
 		return
 	}
-	id, ok := odkuUint64At(input.Vecs[ap.ODKUGeneratedAutoIncrementCol], inputRow)
+	id, ok := vector.GetIntegerAsUint64(input.Vecs[ap.ODKUGeneratedAutoIncrementCol], inputRow)
 	if !ok {
 		return
 	}

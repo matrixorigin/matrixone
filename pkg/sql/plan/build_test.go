@@ -5980,6 +5980,47 @@ func TestReplacePKTable(t *testing.T) {
 	runTestShouldError(mock, t, sqls)
 }
 
+func TestReplaceProtocolIDPlanSource(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, tc := range []struct {
+		name, sql string
+		want      int32
+	}{
+		{"implicit list", "replace into auto_t values (9, 1)", 1},
+		{"column list order", "replace into auto_t(val, seq) values (1, 9)", 1},
+		{"set", "replace into auto_t set seq=9, val=1", 1},
+		{"select", "replace into auto_t(seq, val) select 9, 1", 1},
+		{"prepare", "prepare p from 'replace into auto_t(seq, val) values (?, ?)'", 1},
+		{"omitted", "replace into auto_t(val) values (1)", 0},
+		{"hidden only", "replace into fake_pk_t values (1, 'one')", 0},
+		{"ordinary insert", "insert into auto_t values (9, 1)", 0},
+		{"on duplicate", "insert into auto_t values (9, 1) on duplicate key update val=2", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			if prepare := p.GetDcl().GetPrepare(); prepare != nil {
+				p = prepare.GetPlan()
+			}
+			for _, q := range []*plan.Query{p.GetQuery(), DeepCopyQuery(p.GetQuery())} {
+				var tracked []int32
+				for _, node := range q.Nodes {
+					ctx := node.GetPreInsertCtx()
+					if col := ctx.GetReplaceAutoIncrementColumn(); col != 0 {
+						require.Equal(t, "auto_t", ctx.TableDef.Name)
+						tracked = append(tracked, col)
+					}
+				}
+				if tc.want == 0 {
+					require.Empty(t, tracked)
+				} else {
+					require.Equal(t, []int32{tc.want}, tracked)
+				}
+			}
+		})
+	}
+}
+
 func TestReplaceScalarSubqueriesInValuesAndSet(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	tests := []string{

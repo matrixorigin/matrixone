@@ -16,6 +16,7 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
@@ -58,7 +59,7 @@ func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) b
 		// selected hash-join topology instead of silently forcing broadcast.
 		// A CN-pinned source can add another receiver to shuffleJoinStageNodes;
 		// retain the old fallback when that owner is not the coordinator.
-		owner, pinned := sinkScanDependencyNode(probe, build)
+		owner, pinned := pinnedInputNode(probe, build)
 		if !pinned || sameExecutionAddr(owner.Addr, c.addr) {
 			return false
 		}
@@ -66,10 +67,27 @@ func (c *Compile) joinNeedsLocalWindow(node *plan.Node, probe, build []*Scope) b
 	return hasWindow
 }
 
+func (c *Compile) canDispatchReplaceDedupBuild(node *plan.Node, probe, build []*Scope) bool {
+	if node.JoinType != plan.Node_DEDUP || !node.GetDedupJoinCtx().GetDedupBuildKeepLast() ||
+		len(probe) != 1 || probe[0].ipAddrMatch(c.addr) || !c.scopesRunOnCoordinator(build) {
+		return false
+	}
+	// REPLACE's source pipeline owns the final normalized row. A pinned
+	// input further down the scope tree does not establish this ownership.
+	tracked := false
+	_ = vm.HandleAllOp(build[0].RootOp, func(_, op vm.Operator) error {
+		if insert, ok := op.(*preinsert.PreInsert); ok && insert.ReplaceAutoIncrementColumn != 0 {
+			tracked = true
+		}
+		return nil
+	})
+	return tracked
+}
+
 // JoinMap is a process-local dependency, not a remotely transported result.
 // With a single probe, a remote build on another CN cannot publish its map to
 // that probe. Merge batches first and construct both join operators locally.
-// Local SINK_SCAN/foreign inputs must also stay with their owning process;
+// Pinned inputs must also stay with their owning process;
 // attaching such a build below a remote probe does not relocate that state.
 // Shuffle has its own owner-aware stage placement and does not use this path.
 func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, []*Scope) {
@@ -77,7 +95,7 @@ func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, 
 	if c.joinInputsOnCoordinator(probe, build) {
 		return probe, build
 	}
-	_, hasLocalInput := sinkScanDependencyNode(probe, build)
+	_, hasLocalInput := pinnedInputNode(probe, build)
 	remoteBuildMismatch := len(probe) == 1 && c.IsSingleScope(build) &&
 		build[0].Magic == Remote && !sameExecutionNode(probe[0].NodeInfo, build[0].NodeInfo)
 	if !hasLocalInput && !remoteBuildMismatch {

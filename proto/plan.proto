@@ -1732,6 +1732,9 @@ message PreInsertCtx {
   // ODKU provenance names the user-visible AUTO_INCREMENT source column.
   // Hidden fake-primary-key allocations must not be treated as the source.
   int32 odku_auto_increment_column = 17;
+  // One-based PRE_INSERT input column for the REPLACE protocol result.
+  // Zero leaves tracking disabled.
+  int32 replace_auto_increment_column = 18;
 }
 
 // RuntimeFilterKeyEncoding records the versioned producer-side closure

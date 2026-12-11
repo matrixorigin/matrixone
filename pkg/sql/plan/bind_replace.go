@@ -1395,10 +1395,14 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	colCount := len(tableDef.Cols)
 	colName2Idx := make(map[string]int32, colCount+len(tableDef.Indexes)*2)
 	hasAutoCol := false
-	for _, col := range tableDef.Cols {
+	firstVisibleAutoIncrement := -1
+	for i, col := range tableDef.Cols {
 		if col.Typ.AutoIncr {
 			hasAutoCol = true
-			break
+			if !col.Hidden {
+				firstVisibleAutoIncrement = i
+				break
+			}
 		}
 	}
 
@@ -1422,8 +1426,12 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 	materializeCols := make(map[int32]bool, colCount)
 	materializeOrder := make([]int32, 0, colCount)
 
+	var replaceAutoIncrementColumn int32
 	for i, col := range tableDef.Cols {
 		if oldExpr, exists := insertColToExpr[col.Name]; exists {
+			if i == firstVisibleAutoIncrement {
+				replaceAutoIncrementColumn = int32(len(projList1)) + 1
+			}
 			if !col.Typ.AutoIncr && replaceExprAlwaysStaticNull(oldExpr, builder.qry, 0) {
 				columnIsNull[col.Name] = true
 			}
@@ -1682,11 +1690,12 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 			NodeType: plan.Node_PRE_INSERT,
 			Children: []int32{lastNodeID},
 			PreInsertCtx: &plan.PreInsertCtx{
-				Ref:           objRef,
-				TableDef:      tableDef,
-				HasAutoCol:    hasAutoCol,
-				CompPkeyExpr:  compPkeyExpr,
-				ClusterByExpr: clusterByExpr,
+				Ref:                        objRef,
+				TableDef:                   tableDef,
+				HasAutoCol:                 hasAutoCol,
+				CompPkeyExpr:               compPkeyExpr,
+				ClusterByExpr:              clusterByExpr,
+				ReplaceAutoIncrementColumn: replaceAutoIncrementColumn,
 			},
 			BindingTags: []int32{preInsertTag},
 		}, tmpCtx)

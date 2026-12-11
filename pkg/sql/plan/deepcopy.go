@@ -187,6 +187,7 @@ func DeepCopyPreInsertCtx(ctx *plan.PreInsertCtx) *plan.PreInsertCtx {
 		TrackOdkuResult:              ctx.TrackOdkuResult,
 		OdkuOrdinalColumn:            ctx.OdkuOrdinalColumn,
 		OdkuAutoIncrementColumn:      ctx.OdkuAutoIncrementColumn,
+		ReplaceAutoIncrementColumn:   ctx.ReplaceAutoIncrementColumn,
 	}
 
 	return newCtx

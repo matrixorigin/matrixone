@@ -877,6 +877,10 @@ func (c *Compile) statementLastInsertID() uint64 {
 		id, _ := c.proc.GetODKUProtocolIDForSource(insert.IsValuesSource())
 		return id
 	}
+	if _, ok := c.stmt.(*tree.Replace); ok {
+		id, _ := c.proc.GetReplaceProtocolID()
+		return id
+	}
 	return c.proc.GetStatementLastInsertID()
 }
 

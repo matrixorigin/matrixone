@@ -335,13 +335,19 @@ func perCNLocalRuntimeFilterTopologyError(
 // CTE). The logical filter then has no publisher on some scan CNs. A scan
 // waits for its tag before opening readers, and messages are current-CN only.
 // Remove just those optional scan waits; colocated filters and join execution
-// remain unchanged. Index, dedup and required filters have separate contracts.
+// remain unchanged. REPLACE can also move its DEDUP build to retain the
+// result on the coordinator. Other DEDUP, index and required filters have
+// separate contracts.
 func pruneUnreachableOptionalScanRuntimeFilters(qry *plan.Query, roots []*Scope) {
 	if qry == nil {
 		return
 	}
 	scanTags := make(map[int32]bool)
+	tracksReplaceID := false
 	for _, node := range qry.Nodes {
+		if node.GetPreInsertCtx().GetReplaceAutoIncrementColumn() != 0 {
+			tracksReplaceID = true
+		}
 		if node == nil || node.NodeType != plan.Node_TABLE_SCAN {
 			continue
 		}
@@ -356,8 +362,10 @@ func pruneUnreachableOptionalScanRuntimeFilters(qry *plan.Query, roots []*Scope)
 	}
 	var tags []int32
 	for _, node := range qry.Nodes {
-		if node == nil || node.NodeType != plan.Node_JOIN ||
-			node.JoinType == plan.Node_INDEX || node.JoinType == plan.Node_DEDUP {
+		if node == nil || node.NodeType != plan.Node_JOIN || node.JoinType == plan.Node_INDEX {
+			continue
+		}
+		if node.JoinType == plan.Node_DEDUP && (!tracksReplaceID || !node.GetDedupJoinCtx().GetDedupBuildKeepLast()) {
 			continue
 		}
 		for _, spec := range node.RuntimeFilterBuildList {

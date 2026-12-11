@@ -86,6 +86,8 @@ type PreInsert struct {
 	TargetRowNumberCol      int32
 	TargetActiveCol         int32
 	TargetRowIDCol          int32
+	// One-based source column. A single coordinator worker records its last row.
+	ReplaceAutoIncrementColumn int32
 
 	vm.OperatorBase
 }

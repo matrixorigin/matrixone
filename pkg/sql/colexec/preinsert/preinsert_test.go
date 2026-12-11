@@ -418,6 +418,68 @@ func TestPreInsertHasAutoCol(t *testing.T) {
 	require.Equal(t, int64(0), proc.GetMPool().CurrNB())
 }
 
+func TestPreInsertReplaceProtocolIDAcrossBatches(t *testing.T) {
+	proc := testutil.NewProc(t)
+	t.Cleanup(proc.Free)
+	proc.SetLastInsertID(700)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
+		return "NO_AUTO_VALUE_ON_ZERO", nil
+	})
+
+	ctrl := gomock.NewController(t)
+	incrService := mock_frontend.NewMockAutoIncrementService(ctrl)
+	proc.Base.IncrService = incrService
+	// A later batch generates an ID before its explicit last row. The generated
+	// ID must win even though later rows continue to update the explicit fallback.
+	incrService.EXPECT().
+		InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), 2, gomock.Any()).
+		Return(uint64(0), nil).Times(3)
+	incrService.EXPECT().
+		InsertValues(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), 2, gomock.Any()).
+		Return(uint64(81), nil)
+
+	pre := &PreInsert{
+		HasAutoCol: true,
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{
+			{Name: "payload", Typ: i64typ},
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int64), AutoIncr: true}},
+		}, Pkey: &plan.PrimaryKeyDef{}},
+		Attrs:                      []string{"payload", "id"},
+		ReplaceAutoIncrementColumn: 2,
+	}
+	inputIDs := [][]int64{{70, 29}, {30, -3}, {22, 0}, {81, 40}}
+	input := make([]*batch.Batch, 0, len(inputIDs))
+	for _, ids := range inputIDs {
+		bat := batch.NewWithSize(2)
+		bat.Vecs[0] = testutil.MakeInt64Vector([]int64{11, 12}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeInt64Vector(ids, nil, proc.Mp())
+		bat.SetRowCount(len(ids))
+		input = append(input, bat)
+		t.Cleanup(func() { bat.Clean(proc.Mp()) })
+	}
+	// The mock supplies the batches but leaves ownership with the test.
+	pre.AppendChild(colexec.NewMockOperator().WithBatchs(input))
+	t.Cleanup(func() { pre.Free(proc, false, nil) })
+	require.NoError(t, pre.Prepare(proc))
+
+	for i, want := range []uint64{29, ^uint64(0) - 2, 0, 81} {
+		result, err := pre.Call(proc)
+		require.NoError(t, err)
+		require.Equal(t, 2, result.Batch.RowCount())
+		id, generated := proc.GetReplaceProtocolID()
+		require.Equal(t, want, id)
+		require.Equal(t, i == len(input)-1, generated)
+	}
+	require.Equal(t, uint64(81), proc.GetLastInsertID())
+	proc.ResetStatementInsertIDs()
+	_, err := pre.Call(proc)
+	require.NoError(t, err)
+	id, generated := proc.GetReplaceProtocolID()
+	require.Zero(t, id)
+	require.False(t, generated)
+	require.Equal(t, uint64(81), proc.GetLastInsertID())
+}
+
 func TestShouldConvertZeroToNullSkipOnUpdate(t *testing.T) {
 	proc := testutil.NewProc(t)
 	defer proc.Free()

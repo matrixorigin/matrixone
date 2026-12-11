@@ -370,3 +370,35 @@ func viewAs[T any](data []byte, n int) []T {
 func asVarlena[T any](p *T) *types.Varlena {
 	return (*types.Varlena)(unsafe.Pointer(p))
 }
+
+// GetIntegerAsUint64 reads an integer cell using Go's uint64 conversion,
+// including the modulo representation of a negative signed value.
+func GetIntegerAsUint64(vec *Vector, row int) (uint64, bool) {
+	if vec == nil || row < 0 || row >= vec.Length() || vec.IsNull(uint64(row)) {
+		return 0, false
+	}
+	switch vec.GetType().Oid {
+	case types.T_int8:
+		v := GetFixedAtNoTypeCheck[int8](vec, row)
+		return uint64(v), true
+	case types.T_int16:
+		v := GetFixedAtNoTypeCheck[int16](vec, row)
+		return uint64(v), true
+	case types.T_int32:
+		v := GetFixedAtNoTypeCheck[int32](vec, row)
+		return uint64(v), true
+	case types.T_int64:
+		v := GetFixedAtNoTypeCheck[int64](vec, row)
+		return uint64(v), true
+	case types.T_uint8:
+		return uint64(GetFixedAtNoTypeCheck[uint8](vec, row)), true
+	case types.T_uint16:
+		return uint64(GetFixedAtNoTypeCheck[uint16](vec, row)), true
+	case types.T_uint32:
+		return uint64(GetFixedAtNoTypeCheck[uint32](vec, row)), true
+	case types.T_uint64:
+		return GetFixedAtNoTypeCheck[uint64](vec, row), true
+	default:
+		return 0, false
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -310,6 +311,119 @@ func TestIssue28349AutoIncrementPublicPaths(t *testing.T) {
 		require.Equal(t, int64(2), queryInt64(t, "select last_insert_id()"),
 			"REPLACE must publish the generated replacement key")
 		exec(t, "drop table ai_replace")
+
+		t.Run("replace_protocol_id", func(t *testing.T) {
+			checkOK := func(result sql.Result, wantRows, wantID int64) {
+				t.Helper()
+				rows, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.Equal(t, wantRows, rows)
+				id, err := result.LastInsertId()
+				require.NoError(t, err)
+				require.Equal(t, wantID, id)
+			}
+			checkQuery := func(statement string, wantRows, wantID int64) {
+				t.Helper()
+				result, err := conn.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+				checkOK(result, wantRows, wantID)
+			}
+			sessionID := func(want int64) {
+				t.Helper()
+				require.Equal(t, want, queryInt64(t, "select last_insert_id()"))
+			}
+
+			exec(t, "create table ai_replace_seed(id bigint auto_increment primary key, v int) auto_increment=777")
+			exec(t, "insert into ai_replace_seed(v) values (1)")
+			sessionID(777)
+			exec(t, "create table ai_replace_ok(id bigint auto_increment primary key, uk int unique, v int check(v>=0))")
+			checkQuery("replace into ai_replace_ok values (9, 10, 1)", 1, 9)
+			checkQuery("replace into ai_replace_ok set id=9, uk=10, v=2", 2, 9)
+			sessionID(777)
+
+			stmt, err := conn.PrepareContext(ctx, "replace into ai_replace_ok(id, uk, v) values (?, ?, ?)")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, id := range []int64{9, 38} {
+				result, err := stmt.ExecContext(ctx, id, 10, id)
+				require.NoError(t, err)
+				checkOK(result, 2, id)
+				sessionID(777)
+			}
+			require.Equal(t, [][]int64{{38, 10, 38}},
+				queryInt64Rows(t, "select id, uk, v from ai_replace_ok where uk=10", 3))
+
+			checkQuery("replace into ai_replace_ok values (100, 20, 1), ((select 3), 30, 2)", 2, 3)
+			checkQuery("replace into ai_replace_ok values (-3, 40, 1)", 1, -3)
+			sessionID(777)
+
+			exec(t, "create table ai_replace_source(id bigint primary key, uk int)")
+			exec(t, "insert into ai_replace_source values (88, 61), (13, 62)")
+			checkQuery("replace into ai_replace_ok select id, uk, 1 from ai_replace_source order by id asc", 2, 88)
+			checkQuery("replace into ai_replace_ok select id, uk, 2 from ai_replace_source order by id desc", 4, 13)
+			sessionID(777)
+
+			// Both source and ordered output cross the generate_series batch
+			// boundary. The lowest value arrives in the final batch.
+			exec(t, "create table ai_replace_batch(id bigint auto_increment primary key)")
+			checkQuery("replace into ai_replace_batch select result from generate_series(1, 8193) g order by result desc", 8193, 1)
+			require.Equal(t, [][]int64{{8193, 1, 8193}}, queryInt64Rows(t,
+				"select count(*), min(id), max(id) from ai_replace_batch", 3))
+			sessionID(777)
+
+			checkQuery("replace into ai_replace_ok values (NULL, 70, 1), (2, 71, 2)", 2, 101)
+			sessionID(101)
+			checkQuery("replace into ai_replace_ok values (7, 72, 1), (NULL, 73, 2)", 2, 102)
+			sessionID(102)
+			require.Equal(t, [][]int64{{101, 70}, {2, 71}, {7, 72}, {102, 73}},
+				queryInt64Rows(t, "select id, uk from ai_replace_ok where uk between 70 and 73 order by uk", 2))
+
+			exec(t, "create table ai_replace_hidden(uk int unique)")
+			checkQuery("replace into ai_replace_hidden values (1)", 1, 0)
+			exec(t, "create table ai_replace_hidden_user(id bigint auto_increment unique, v int)")
+			checkQuery("replace into ai_replace_hidden_user values (23, 1)", 1, 23)
+			sessionID(102)
+
+			exec(t, "set @replace_saved_sql_mode = @@sql_mode")
+			func() {
+				exec(t, "set sql_mode = 'NO_AUTO_VALUE_ON_ZERO'")
+				defer exec(t, "set sql_mode = @replace_saved_sql_mode")
+				checkQuery("replace into ai_replace_ok values (77, 74, 1), (0, 75, 2)", 2, 0)
+				require.Equal(t, int64(0), queryInt64(t, "select id from ai_replace_ok where uk=75"))
+				sessionID(102)
+			}()
+
+			_, err = conn.ExecContext(ctx, "replace into ai_replace_ok values (38, 10, -1), (202, 99, 1)")
+			require.Error(t, err)
+			require.Equal(t, [][]int64{{38, 10, 38}}, queryInt64Rows(t,
+				"select id, uk, v from ai_replace_ok where uk in (10,99) order by uk", 3))
+			checkQuery("replace into ai_replace_ok select id, uk, v from ai_replace_ok where false", 0, 0)
+			checkQuery("replace into ai_replace_ok values (45, 45, 1); replace into ai_replace_ok select id, uk, v from ai_replace_ok where false", 0, 0)
+			sessionID(102)
+
+			internal := testutils.GetSQLExecutor(cn)
+			result, err := internal.Exec(ctx, "replace into ai_replace_ok values (48, 10, 48), (46, 46, 46)",
+				executor.Options{}.WithDatabase(dbName))
+			require.NoError(t, err)
+			defer result.Close()
+			require.Equal(t, uint64(3), result.AffectedRows)
+			require.Equal(t, uint64(46), result.LastInsertID)
+
+			exec(t, "create table ai_replace_multiple(grp int primary key, first_id int auto_increment, second_id int auto_increment)")
+			checkQuery("replace into ai_replace_multiple(second_id, grp, first_id) values (80, 1, 7)", 1, 7)
+			sessionID(102)
+			checkQuery("replace into ai_replace_multiple(second_id, grp, first_id) values (NULL, 2, 11)", 1, 81)
+			sessionID(81)
+			require.Equal(t, [][]int64{{1, 7, 80}, {2, 11, 81}},
+				queryInt64Rows(t, "select grp, first_id, second_id from ai_replace_multiple order by grp", 3))
+
+			exec(t, "create table ai_replace_visible_name(pk int primary key, `__mo_fake_pk_col` bigint unsigned auto_increment unique)")
+			checkQuery("replace into ai_replace_visible_name values (1, 9223372036854775808)", 1, -1<<63)
+			var visibleID uint64
+			require.NoError(t, conn.QueryRowContext(ctx, "select `__mo_fake_pk_col` from ai_replace_visible_name where pk=1").Scan(&visibleID))
+			require.Equal(t, uint64(1)<<63, visibleID)
+			sessionID(81)
+		})
 
 		// Two explicit CN endpoints: another writer owns a different range but
 		// must honor its own series, independent of the creating session.

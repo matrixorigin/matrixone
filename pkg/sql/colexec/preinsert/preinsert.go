@@ -441,6 +441,14 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 		if err != nil {
 			return result, err
 		}
+		if preInsert.ReplaceAutoIncrementColumn != 0 {
+			pos := int(preInsert.ColOffset + preInsert.ReplaceAutoIncrementColumn - 1)
+			id, ok := vector.GetIntegerAsUint64(workBat.Vecs[pos], selectedCount-1)
+			if !ok {
+				return result, moerr.NewInternalError(proc.Ctx, "missing REPLACE auto-increment value after allocation")
+			}
+			proc.SetReplaceLastExplicitID(id)
+		}
 		if preInsert.HasTargetSelector {
 			for idx, col := range preInsert.TableDef.Cols {
 				if !col.Typ.AutoIncr {
