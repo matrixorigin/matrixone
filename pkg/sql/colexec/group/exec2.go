@@ -107,6 +107,7 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	group.ctr.groupConcatWarnings.SetWarningBudget(
 		process.WarningDiagnosticBudgetForProcess(proc))
 	group.ctr.mp = mpool.MustNewNoLock("group_mpool")
+	group.ctr.hr.HugePages = proc.HugePagesEnabled()
 	if group.ctr.allocationAccount != nil {
 		if err = group.ctr.mp.BindAllocationAccount(
 			group.ctr.allocationAccount,
