@@ -50,6 +50,21 @@ with recursive t(n) as (
 -- A WITH on an outer parenthesized query wrapper still owns the inner names.
 with recursive t(n) as (select 1 union all (with t as (select 5 as n) (select a.n from t a join t b on a.n=b.n) limit 1)) select n from t order by n;
 
+-- An unrelated inner WITH must preserve the outer local t.
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (with u as (select 1 as x) select n from t) limit 1)) select n from t order by n;
+
+-- Inner declarations capture their own enclosing lexical frame.
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (with u as (select n+2 as n from t) select n from u) limit 1)) select n from t order by n;
+
+-- A nonrecursive same-name definition can read the preceding outer t.
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (with t as (select n+1 as n from t) select n from t) limit 1)) select n from t order by n;
+
+-- An inner same-name declaration still takes precedence.
+with recursive t(n) as (select 1 union all (with t as (select 5 as n) (with t as (select 7 as n) select n from t) limit 1)) select n from t order by n;
+
+-- The same lexical rule applies without recursion.
+with t as (select 5 as n) (with u as (select 1 as x) select n from t) limit 1;
+
 -- A member-local WITH declaring a different name composes with the genuine
 -- self-reference: recursion proceeds alongside the local block.
 with recursive t(n) as (

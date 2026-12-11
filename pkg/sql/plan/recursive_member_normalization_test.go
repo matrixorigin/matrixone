@@ -67,3 +67,24 @@ func TestRecursiveMemberLimitDoesNotMutateDeclaration(t *testing.T) {
 		require.Same(t, originalLimit, member.Select.Limit, "the declared member keeps its original result window")
 	}
 }
+
+func TestRecursiveMemberNestedWithScopes(t *testing.T) {
+	for _, inner := range []string{
+		"with u as (select 1 as x) select n from t",
+		"with u as (select n+2 as n from t) select n from u",
+		"with t as (select n+1 as n from t) select n from t",
+		"with t as (select 7 as n) select n from t",
+	} {
+		t.Run(inner, func(t *testing.T) {
+			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			_, err := runOneStmt(opt, t, "with recursive t(n) as (select 1 union all (with t as (select 5 as n) ("+inner+") limit 1)) select n from t order by n")
+			require.NoError(t, err, "nested WITH must retain each enclosing declaration frame")
+		})
+	}
+}
+
+func TestParenthesizedWithKeepsEnclosingScope(t *testing.T) {
+	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	_, err := runOneStmt(opt, t, "with t as (select 5 as n) (with u as (select 1 as x) select n from t) limit 1")
+	require.NoError(t, err, "flattened parentheses must preserve WITH scopes outside recursive CTEs too")
+}

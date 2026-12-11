@@ -6716,8 +6716,12 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 				effectiveSelectLockInfo = stmt.SelectLockInfo
 			}
 
-			//stmt may be replaced above.
-			//do preprocess CTEs again
+			// Parentheses share the query block, but each WITH introduces
+			// a lexical declaration layer. Preserve the enclosing map before
+			// preprocessCte replaces it, including its declaration identities.
+			if stmt.With != nil && len(ctx.cteByName) != 0 {
+				ctx.parent = newCTEDeclarationContext(builder, ctx)
+			}
 			err = builder.preprocessCte(stmt, ctx)
 			if err != nil {
 				return 0, err
