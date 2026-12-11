@@ -40,6 +40,9 @@ func TestHooksParallelizeOnlySingleRoundScans(t *testing.T) {
 	can, err = Hooks{}.CanParallelize(&plan.IndexSearchScan{AlgoExprNames: []string{"first_round_limit"}})
 	require.NoError(t, err)
 	require.False(t, can)
+	can, err = Hooks{}.CanParallelize(&plan.IndexSearchScan{AlgoOptions: []byte(`{"initial_probe_count":4,"iterative":true}`)})
+	require.NoError(t, err)
+	require.False(t, can, "an iterative search widens on a single reader")
 	_, err = Hooks{}.CanParallelize(&plan.IndexSearchScan{AlgoOptions: []byte(`{`)})
 	require.Error(t, err)
 }

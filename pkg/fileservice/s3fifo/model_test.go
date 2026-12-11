@@ -33,9 +33,10 @@ type model struct {
 }
 
 type modelObject struct {
-	key  int
-	size int64
-	freq int
+	key          int
+	size         int64
+	freq         int
+	victimChecks int
 }
 
 func newModel(capacity int64) *model {
@@ -56,12 +57,20 @@ func (m *model) used() int64 {
 func (m *model) windowLimit() int64    { return m.capacity / windowShare }
 func (m *model) protectedLimit() int64 { return (m.capacity - m.windowLimit()) / 10 * 8 }
 
-func (m *model) estimate(o *modelObject) int { return m.sketch.estimate(hashInt(o.key)) }
+func (m *model) admits(candidate, resident *modelObject) bool {
+	c := m.sketch.estimate(hashInt(candidate.key))
+	r := m.sketch.estimate(hashInt(resident.key))
+	if c == sketchMaxFrequency && r == sketchMaxFrequency {
+		return resident.victimChecks >= staleVictimChecks
+	}
+	return c > r
+}
 
 func (m *model) get(key int) {
 	m.sketch.increment(hashInt(key), sketchSampleFactor*int64(len(m.objects)))
 	if o := m.objects[key]; o != nil {
 		o.freq = min(o.freq+1, maxFreq)
+		o.victimChecks = 0
 	}
 }
 
@@ -114,12 +123,12 @@ func (m *model) evictTo(target int64) {
 	}
 }
 
-// compete makes the window's oldest object compete with main's victim: the one seen less often
-// leaves, a tie keeping main's. It reports whether an object was evicted.
+// compete makes the window's oldest object compete with main's victim. It reports whether
+// an object was evicted.
 func (m *model) compete() bool {
 	v, q := m.mainVictim()
 	cand := popFront(&m.window)
-	if v == nil || m.estimate(cand) > m.estimate(v) {
+	if v == nil || m.admits(cand, v) {
 		cand.freq = 0
 		m.probation = append(m.probation, cand)
 		if v == nil {
@@ -138,6 +147,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 	for {
 		if bytesOf(m.protected) > m.protectedLimit() && len(m.protected) > 0 {
 			o := popFront(&m.protected)
+			o.victimChecks = 0
 			if o.freq > 0 {
 				o.freq--
 				m.protected = append(m.protected, o)
@@ -154,6 +164,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 				m.protected = append(m.protected, o)
 				continue
 			}
+			o.victimChecks++
 			return o, &m.probation
 		}
 		if len(m.protected) > 0 {
@@ -164,6 +175,7 @@ func (m *model) mainVictim() (*modelObject, *[]*modelObject) {
 				m.protected = append(m.protected, o)
 				continue
 			}
+			o.victimChecks++
 			return o, &m.protected
 		}
 		return nil, nil
@@ -208,6 +220,7 @@ func (m *model) replace(key int, size int64) bool {
 		}
 	}
 	o.size = size
+	o.victimChecks = 0
 	m.maintain()
 	return true
 }
@@ -223,6 +236,46 @@ func (m *model) delete(key int) {
 	}
 }
 
+func TestModelReplaceRestartsVictimChecks(t *testing.T) {
+	const capacity, size = 4 << 10, 3 << 10
+	const resident, challenger = 1, 2
+	c := newIntCache(capacity, hashInt)
+	m := newModel(capacity)
+
+	// Warm both frequencies on misses, before either key has a queue position.
+	for _, key := range []int{resident, challenger} {
+		for range sketchMaxFrequency {
+			_, _, hit, err := c.Get(key, nil)
+			require.NoError(t, err)
+			require.False(t, hit)
+			m.get(key)
+		}
+	}
+	set := func(key int) {
+		c.Set(key, intValue(key), size)
+		m.set(key, size)
+	}
+	set(resident)
+	for range staleVictimChecks - 1 {
+		set(challenger)
+	}
+	require.True(t, c.Replace(resident, intValue(resident), size))
+	require.True(t, m.replace(resident, size))
+
+	for range staleVictimChecks - 1 {
+		set(challenger)
+	}
+	require.True(t, c.Contains(resident))
+	require.False(t, c.Contains(challenger))
+	require.Contains(t, m.objects, resident)
+	require.NotContains(t, m.objects, challenger)
+	set(challenger)
+	require.False(t, c.Contains(resident))
+	require.True(t, c.Contains(challenger))
+	require.NotContains(t, m.objects, resident)
+	require.Contains(t, m.objects, challenger)
+}
+
 // Used sequentially, the cache keeps the keys, and fills its queues, as the model does: the
 // sharded, concurrent queues and the competition across shards are the plain policy.
 func TestMatchesModel(t *testing.T) {
@@ -233,7 +286,8 @@ func TestMatchesModel(t *testing.T) {
 		r := rand.New(rand.NewSource(capacity + 7))
 		for i := 0; i < 20000; i++ {
 			k := r.Intn(400)
-			switch op := r.Intn(20); {
+			op := r.Intn(20)
+			switch {
 			case op < 7:
 				if v, _, ok, _ := c.Get(k, nil); ok {
 					v.Release()
@@ -265,8 +319,15 @@ func TestMatchesModel(t *testing.T) {
 			require.Equal(t, bytesOf(m.protected), c.protectedBytes.Load(), "capacity %d, op %d", capacity, i)
 			require.Equal(t, m.objects[k] != nil, c.Contains(k), "capacity %d, op %d, key %d", capacity, i, k)
 
+			// Get cannot change resident membership. Keep the complete set
+			// verification for mutations only; all other invariants above still
+			// run after every operation.
+			if op < 7 {
+				continue
+			}
+
 			// This test is sequential. Check the complete resident set after
-			// each operation without locking for every absent key.
+			// each mutation without locking for every absent key.
 			residents := 0
 			for shard := range c.index {
 				for key, entry := range c.index[shard].index {

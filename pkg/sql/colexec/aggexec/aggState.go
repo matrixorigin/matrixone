@@ -108,11 +108,14 @@ func writeBoundedOpaqueState(
 }
 
 type aggInfo struct {
-	aggId              int64
-	isDistinct         bool
-	argTypes           []types.Type
-	retType            types.Type
-	stateTypes         []types.Type
+	aggId      int64
+	isDistinct bool
+	argTypes   []types.Type
+	retType    types.Type
+	stateTypes []types.Type
+	// narrowState makes new chunks store their first state vector as int64
+	// (narrowStateType) instead of stateTypes[0]; see narrow_state.go.
+	narrowState        bool
 	emptyNull          bool
 	saveArg            bool
 	opaqueArg          bool
@@ -270,6 +273,9 @@ func (ag *aggState) initWithAllocation(
 	if !info.saveArg {
 		ag.vecs = make([]*vector.Vector, len(info.stateTypes))
 		for i, typ := range info.stateTypes {
+			if i == 0 && info.narrowState {
+				typ = narrowStateType
+			}
 			ag.vecs[i], err = allocation.newVector(typ, mp)
 			if err != nil {
 				for j := 0; j < i; j++ {
@@ -1382,7 +1388,7 @@ func (ag *aggState) readSpillState(
 	// physical vectors when possible; otherwise initialize one exact-capacity
 	// state under the incoming aggregate's recovery allocation selection.
 	reuse := !info.saveArg && len(ag.vecs) == len(info.stateTypes) &&
-		ag.capacity >= cnt
+		ag.capacity >= cnt && ag.storesStateTypes(info)
 	if !reuse {
 		ag.free(mp)
 		if err := ag.initWithAllocation(mp, 0, cnt, info, false, allocation); err != nil {
@@ -1571,7 +1577,8 @@ func (ag *aggState) readStateWithAllocation(
 		return 0, moerr.NewInternalErrorNoCtxf("invalid count: %d", cnt)
 	}
 	reuseVectors := !info.saveArg && info.makeMarshalerUnmarshaler == nil &&
-		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt
+		len(ag.vecs) == len(info.stateTypes) && ag.capacity >= cnt &&
+		ag.storesStateTypes(info)
 	if reuseVectors {
 		ag.length = cnt
 		for _, vec := range ag.vecs {
@@ -2654,6 +2661,13 @@ type aggExec struct {
 	standby                []aggState
 	allocation             *AllocationAccount
 	distinctFixedAdmission distinctFixedAdmissionPlan
+	// wireScratch holds a narrow chunk's first state vector in its wire type
+	// while a writer reads it (wireChunk). It is created on the first such
+	// write, reused, and freed with the executor.
+	wireScratch *vector.Vector
+	wireView    aggState
+	// mayHoldNarrow is set while a chunk may store narrow sums.
+	mayHoldNarrow bool
 }
 
 // SetCanonicalDistinctKeyWire selects the v79 marker-bearing opaque DISTINCT
@@ -2758,6 +2772,8 @@ func (ae *aggExec) ClearAllocationAccount(allocation *AllocationAccount) error {
 	if len(ae.state) != 0 || len(ae.standby) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
+	// The scratch came from the accounted pool; release it there.
+	ae.freeWireScratch()
 	ae.mp, ae.baseMP = ae.baseMP, nil
 	ae.allocation = nil
 	return nil
@@ -2967,7 +2983,11 @@ func (ae *aggExec) saveIntermediateResult(
 		if i >= len(ae.state) {
 			return moerr.NewInternalErrorNoCtxf("aggregate state chunk out of range: %d >= %d", i, len(ae.state))
 		}
-		if err := ae.state[i].writeStateToBuf(
+		chunk, err := ae.wireChunk(i)
+		if err != nil {
+			return err
+		}
+		if err := chunk.writeStateToBuf(
 			ae.mp, &ae.aggInfo, flags[i], writer); err != nil {
 			return err
 		}
@@ -2996,7 +3016,11 @@ func (ae *aggExec) SaveSpillIntermediateRows(
 	if err := types.WriteUint64(writer, spillMagicNumber); err != nil {
 		return err
 	}
-	written, err := ae.state[chunk].writeSpillStateRows(
+	state, err := ae.wireChunk(chunk)
+	if err != nil {
+		return err
+	}
+	written, err := state.writeSpillStateRows(
 		ae.mp, &ae.aggInfo, rows, writer)
 	if err != nil {
 		return err
@@ -3016,6 +3040,7 @@ func (ae *aggExec) UnmarshalSpillFromReader(
 		return moerr.NewInvalidInputNoCtx("invalid aggregate spill decoder")
 	}
 	mp = ae.accountedMP(mp)
+	ae.narrowState = false
 	magic, err := types.ReadUint64(reader)
 	if err != nil {
 		return err
@@ -3062,7 +3087,11 @@ func (ae *aggExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) er
 	if err := types.WriteInt32(writer, int32(1)); err != nil {
 		return err
 	}
-	if err := ae.state[chunk].writeAllStatesToBuf(
+	state, err := ae.wireChunk(chunk)
+	if err != nil {
+		return err
+	}
+	if err := state.writeAllStatesToBuf(
 		ae.mp, writer, &ae.aggInfo); err != nil {
 		return err
 	}
@@ -3128,6 +3157,7 @@ func (ae *aggExec) UnmarshalFromReader(reader io.Reader, mp *mpool.MPool) (retEr
 		return moerr.NewInvalidInputNoCtx("invalid aggregate state decoder")
 	}
 	mp = ae.accountedMP(mp)
+	ae.narrowState = false
 	defer func() {
 		if retErr != nil {
 			ae.Free()
@@ -3323,6 +3353,7 @@ func (ae *aggExec) Free() {
 	}
 	ae.state = nil
 	ae.freeStandby()
+	ae.freeWireScratch()
 }
 
 func (ae *aggExec) freeStandby() {

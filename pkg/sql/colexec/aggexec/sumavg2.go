@@ -1226,6 +1226,9 @@ func (exec *sumAvgDecExec[A, S]) Fill(groupIndex int, row int, vectors []*vector
 	if exec.IsDistinct() {
 		return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
 	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if groupIndex == -1 || vec.IsNull(uint64(row)) {
 		return nil
@@ -1258,6 +1261,9 @@ func (exec *sumAvgDecExec[A, S]) windowSlidingSupported() bool {
 }
 
 func (exec *sumAvgDecExec[A, S]) addWindowRow(row int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if windowRowIsNull(vec, row) {
 		return nil
@@ -1282,6 +1288,9 @@ func (exec *sumAvgDecExec[A, S]) addWindowRow(row int, vectors []*vector.Vector)
 }
 
 func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if windowRowIsNull(vec, row) {
 		return nil
@@ -1317,6 +1326,9 @@ func (exec *sumAvgDecExec[A, S]) removeWindowRow(row int, vectors []*vector.Vect
 func (exec *sumAvgDecExec[A, S]) BulkFill(groupIndex int, vectors []*vector.Vector) error {
 	if exec.IsDistinct() {
 		return exec.bulkFillDistinctArgs(groupIndex, vectors)
+	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
 	}
 	if exec.isSum {
 		return exec.bulkFillSumSingleGroup(groupIndex, vectors)
@@ -1499,6 +1511,16 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 	if n == 0 {
 		return nil
 	}
+	if exec.mayHoldNarrow {
+		done := exec.batchFillSumNarrow(offset, groups, vec)
+		if done == n {
+			return nil
+		}
+		if err := exec.widenNarrowChunks(); err != nil {
+			return err
+		}
+		offset, groups, n = offset+done, groups[done:], n-done
+	}
 	argScale := exec.aggInfo.argTypes[0].Scale
 	args, selection, isConst := fixedAggregateInput[A](vec)
 
@@ -1540,18 +1562,8 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 			s := slotOf[h]
 			if s == slotEmpty {
 				if nSlots >= maxSlots {
-					x := int(g >> aggBatchSizeShift)
-					y := g & aggBatchSizeMask
-					sums := chunkArr[S](exec.state[x].vecs[0])
-					sumVec := exec.state[x].vecs[0]
-					if sumVec.IsNull(y) {
-						sumVec.UnsetNull(y)
-						sums[y] = val
-					} else {
-						var err error
-						if sums[y], err = decimalStateAdd(sums[y], val); err != nil {
-							return err
-						}
+					if err := exec.addSum(int(g>>aggBatchSizeShift), g&aggBatchSizeMask, val); err != nil {
+						return err
 					}
 					break
 				}
@@ -1579,16 +1591,41 @@ func (exec *sumAvgDecExec[A, S]) batchFillSum(offset int, groups []uint64, vecto
 
 	lastX := -1
 	var sums []S
+	var narrowSums []int64
 	var sumVec *vector.Vector
 	for s := 0; s < nSlots; s++ {
 		g := localGrps[s]
 		x := int(g >> aggBatchSizeShift)
 		if x != lastX {
 			lastX = x
-			sums = chunkArr[S](exec.state[x].vecs[0])
 			sumVec = exec.state[x].vecs[0]
+			sums, narrowSums = nil, nil
+			if isNarrow(sumVec) {
+				narrowSums = vector.MustFixedColNoTypeCheck[int64](sumVec)
+			} else {
+				sums = chunkArr[S](sumVec)
+			}
 		}
 		y := g & aggBatchSizeMask
+		if narrowSums != nil {
+			if v, ok := narrowValue(localSums[s]); ok {
+				if sumVec.IsNull(y) {
+					sumVec.UnsetNull(y)
+					narrowSums[y] = v
+					continue
+				}
+				if t, ok := addNarrow(narrowSums[y], v); ok {
+					narrowSums[y] = t
+					continue
+				}
+			}
+			// addSum widens the state: read the chunk again.
+			if err := exec.addSum(x, y, localSums[s]); err != nil {
+				return err
+			}
+			lastX = -1
+			continue
+		}
 		if sumVec.IsNull(y) {
 			sumVec.UnsetNull(y)
 			sums[y] = localSums[s]
@@ -1650,15 +1687,9 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 			s := slotOf[h]
 			if s == slotEmpty {
 				if nSlots >= maxSlots {
-					x := int(g >> aggBatchSizeShift)
-					y := g & aggBatchSizeMask
-					sums := chunkArr[S](exec.state[x].vecs[0])
-					var err error
-					if sums[y], err = decimalStateAdd(sums[y], val); err != nil {
+					if err := exec.addAvg(int(g>>aggBatchSizeShift), g&aggBatchSizeMask, val, 1); err != nil {
 						return err
 					}
-					cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[1])
-					cnts[y]++
 					break
 				}
 				s = uint8(nSlots)
@@ -1685,23 +1716,11 @@ func (exec *sumAvgDecExec[A, S]) batchFillAvg(offset int, groups []uint64, vecto
 		}
 	}
 
-	lastX := -1
-	var sums []S
-	var cnts []int64
 	for s := 0; s < nSlots; s++ {
 		g := localGrps[s]
-		x := int(g >> aggBatchSizeShift)
-		if x != lastX {
-			lastX = x
-			sums = chunkArr[S](exec.state[x].vecs[0])
-			cnts = vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[1])
-		}
-		y := g & aggBatchSizeMask
-		var err error
-		if sums[y], err = decimalStateAdd(sums[y], localSums[s]); err != nil {
+		if err := exec.addAvg(int(g>>aggBatchSizeShift), g&aggBatchSizeMask, localSums[s], localCnts[s]); err != nil {
 			return err
 		}
-		cnts[y] += localCnts[s]
 	}
 	return nil
 }
@@ -1715,6 +1734,12 @@ func (exec *sumAvgDecExec[A, S]) BatchMerge(next AggFuncExec, offset int, groups
 	other := next.(*sumAvgDecExec[A, S])
 	if exec.IsDistinct() {
 		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
+	}
+	if err = exec.widenIfNarrow(); err != nil {
+		return err
+	}
+	if err = other.widenIfNarrow(); err != nil {
+		return err
 	}
 
 	for i, grp := range groups {
@@ -2018,6 +2043,9 @@ func preflightNullsForZeroCounts(
 }
 
 func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
+	if err := exec.widenIfNarrow(); err != nil {
+		return nil, err
+	}
 	var err error
 	resultType := exec.aggInfo.retType
 	vecs := make([]*vector.Vector, len(exec.state))
@@ -2338,6 +2366,8 @@ func newSumAvgDecExec[A sumAvgDecimalArg, S sumAvgDecimalState](mp *mpool.MPool,
 		saveArg:    isDistinct,
 	}
 
+	exec.narrowState = narrowDecimalArgument[A](isDistinct)
+	exec.mayHoldNarrow = exec.narrowState
 	if isSum {
 		exec.aggInfo.stateTypes = []types.Type{sumTyp}
 	} else {
