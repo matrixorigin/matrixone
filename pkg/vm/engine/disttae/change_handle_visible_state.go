@@ -254,36 +254,29 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 	for {
 		if len(h.afterRows) == 0 {
 			h.releaseAfterWindow()
-			if err = h.prepareAfterWindow(ctx); err != nil {
+			if err = h.prepareAfterWindow(ctx, data, tombstone); err != nil {
 				h.releaseAfterWindow()
 				cleanOutput()
 				return nil, nil, hint, err
 			}
+			if h.isBatchFull(data, tombstone) {
+				data, tombstone = h.normalizeOutput(data, tombstone)
+				return data, tombstone, hint, nil
+			}
 			if len(h.afterBatches) == 0 && len(h.afterRows) == 0 {
+				if h.afterSpool != nil {
+					continue
+				}
 				break
 			}
 		}
 		for len(h.afterRows) > 0 {
-			change := h.afterRows[0]
-			if change.changed {
-				if change.foundBefore && !h.skipDeletes {
-					if err = h.appendTombstoneRow(tombstone, visibleStateRow{
-						pk: change.key, rowID: change.beforeRowID,
-					}); err != nil {
-						cleanOutput()
-						return nil, nil, hint, err
-					}
-				}
-				if change.source == nil {
-					err = h.appendSpooledAfterRow(data, change.spooled)
-				} else {
-					err = h.appendDataRow(data, change.source, change.row)
-				}
-				if err != nil {
-					cleanOutput()
-					return nil, nil, hint, err
-				}
+			if err = h.appendAfterChange(data, tombstone, &h.afterRows[0]); err != nil {
+				h.releaseAfterWindow()
+				cleanOutput()
+				return nil, nil, hint, err
 			}
+			h.afterRows[0] = visibleStateAfterRow{}
 			h.afterRows = h.afterRows[1:]
 			if h.isBatchFull(data, tombstone) {
 				data, tombstone = h.normalizeOutput(data, tombstone)
@@ -299,14 +292,32 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 		}
 	} else if h.beforeRows != nil && h.beforeRows.Len() > 0 {
 		remaining := int(h.coarseMaxRow) - tombstone.RowCount()
-		pending := make([]visibleStateRow, 0, remaining)
-		_, err = h.beforeRows.Drain(ctx, remaining, func(key, value []byte) error {
+		var pending []visibleStateRow
+		var used, reserved int64
+		defer func() {
+			if reserved > 0 {
+				h.resources.ReleaseBuffer(reserved)
+			}
+		}()
+		_, err = h.beforeRows.Drain(ctx, remaining, func(key, value []byte) (bool, error) {
 			row, decodeErr := decodeVisibleStateRow(key, value)
 			if decodeErr != nil {
-				return decodeErr
+				return false, decodeErr
 			}
-			pending = append(pending, visibleStateRow{pk: key, rowID: bytes.Clone(row.rowID)})
-			return nil
+			bytesNeeded := int64(len(key)+len(row.rowID)) + visibleStateAfterProbeBytes
+			admitted, err := h.reserveReadback(&reserved, used+bytesNeeded)
+			if err != nil {
+				return false, err
+			}
+			if !admitted {
+				if len(pending) != 0 {
+					return false, nil
+				}
+				return true, h.appendTombstoneRow(tombstone, row)
+			}
+			used += bytesNeeded
+			pending = append(pending, visibleStateRow{pk: bytes.Clone(key), rowID: bytes.Clone(row.rowID)})
+			return true, nil
 		})
 		if err != nil {
 			cleanOutput()
@@ -331,6 +342,23 @@ func (h *VisibleStateChangesHandle) Next(ctx context.Context, _ *mpool.MPool) (d
 
 	data, tombstone = h.normalizeOutput(data, tombstone)
 	return data, tombstone, hint, nil
+}
+
+func (h *VisibleStateChangesHandle) appendAfterChange(
+	data, tombstone *batch.Batch, change *visibleStateAfterRow,
+) error {
+	if !change.changed {
+		return nil
+	}
+	if change.foundBefore && !h.skipDeletes {
+		if err := h.appendTombstoneRow(tombstone, visibleStateRow{pk: change.key, rowID: change.beforeRowID}); err != nil {
+			return err
+		}
+	}
+	if change.source == nil {
+		return h.appendSpooledAfterRow(data, change.spooled)
+	}
+	return h.appendDataRow(data, change.source, change.row)
 }
 
 func (h *VisibleStateChangesHandle) Close() error {
@@ -919,9 +947,9 @@ func (h *VisibleStateChangesHandle) readSnapshotBatch(ctx context.Context, scan 
 	return nil, nil
 }
 
-func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context) error {
+func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context, data, tombstone *batch.Batch) error {
 	if h.afterSpool != nil {
-		return h.prepareSpooledAfterWindow(ctx)
+		return h.prepareSpooledAfterWindow(ctx, data, tombstone)
 	}
 	var bytesUsed int64
 	var rowCount int
@@ -987,56 +1015,114 @@ func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context) erro
 	return h.compareAfterRows(ctx, keys, changes)
 }
 
-func (h *VisibleStateChangesHandle) prepareSpooledAfterWindow(ctx context.Context) error {
+func (h *VisibleStateChangesHandle) prepareSpooledAfterWindow(ctx context.Context, data, tombstone *batch.Batch) error {
 	if h.afterSpool.Len() == 0 {
 		return h.closeAfterSpool()
 	}
-	keys := make([][]byte, 0, h.spoolWindowRows)
-	changes := make([]visibleStateAfterRow, 0, h.spoolWindowRows)
-	_, err := h.afterSpool.Drain(ctx, h.spoolWindowRows, func(key, value []byte) error {
+	var keys [][]byte
+	var changes []visibleStateAfterRow
+	var used int64
+	drained, err := h.afterSpool.Drain(ctx, h.spoolWindowRows, func(key, value []byte) (bool, error) {
+		if h.isBatchFull(data, tombstone) {
+			return false, nil
+		}
+		bytesNeeded := int64(len(value)) + 2*int64(len(key)) + visibleStateAfterProbeBytes
+		admitted, err := h.reserveReadback(&h.afterReserved, used+bytesNeeded)
+		if err != nil {
+			return false, err
+		}
+		if !admitted {
+			if len(changes) != 0 {
+				return false, nil
+			}
+			// An oversized row or a full shared budget still permits a
+			// borrowed row to go straight through comparison to the output.
+			change := visibleStateAfterRow{spooled: value, key: key, changed: true}
+			err := h.beforeRows.PopBatch(ctx, [][]byte{key}, func(_ int, before []byte) error {
+				return h.matchAfterRow(&change, before)
+			})
+			if err != nil {
+				return false, err
+			}
+			return true, h.appendAfterChange(data, tombstone, &change)
+		}
+		used += bytesNeeded
+		key = bytes.Clone(key)
 		keys = append(keys, key)
-		changes = append(changes, visibleStateAfterRow{spooled: value, key: key, changed: true})
-		return nil
+		changes = append(changes, visibleStateAfterRow{spooled: bytes.Clone(value), key: key, changed: true})
+		return true, nil
 	})
 	if err != nil {
 		return err
 	}
-	if len(changes) == 0 {
+	if drained == 0 {
 		return moerr.NewInternalErrorNoCtx("visible-state spill drain did not advance")
 	}
+	if len(changes) == 0 {
+		return nil
+	}
 	return h.compareAfterRows(ctx, keys, changes)
+}
+
+func (h *VisibleStateChangesHandle) reserveReadback(reserved *int64, needed int64) (bool, error) {
+	if needed > visibleStateAfterWindowBytes {
+		return false, nil
+	}
+	missing := needed - *reserved
+	if missing <= 0 {
+		return true, nil
+	}
+	// Amortize admission checks for narrow rows. Under pressure, ask for
+	// only the bytes this row needs before ending the window.
+	grant := min(max(missing, mpool.MB), visibleStateAfterWindowBytes-*reserved)
+	err := h.resources.ReserveBuffer(grant)
+	if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) && grant != missing {
+		grant = missing
+		err = h.resources.ReserveBuffer(grant)
+	}
+	if moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	*reserved += grant
+	return true, nil
 }
 
 func (h *VisibleStateChangesHandle) compareAfterRows(
 	ctx context.Context, keys [][]byte, changes []visibleStateAfterRow,
 ) error {
 	err := h.beforeRows.PopBatch(ctx, keys, func(index int, value []byte) error {
-		change := &changes[index]
-		before, err := decodeVisibleStateRow(change.key, value)
-		if err != nil {
-			return err
-		}
-		var after []byte
-		if change.source != nil {
-			after = h.encodeComparableRow(change.source, change.row, &h.afterScan)
-		} else {
-			spooled, err := decodeVisibleStateRow(change.key, change.spooled)
-			if err != nil {
-				return err
-			}
-			after = spooled.row
-		}
-		change.foundBefore = true
-		change.changed = !bytes.Equal(before.row, after)
-		if change.changed && h.retainRowID && !h.skipDeletes {
-			change.beforeRowID = bytes.Clone(before.rowID)
-		}
-		return nil
+		return h.matchAfterRow(&changes[index], value)
 	})
 	if err != nil {
 		return err
 	}
 	h.afterRows = changes
+	return nil
+}
+
+func (h *VisibleStateChangesHandle) matchAfterRow(change *visibleStateAfterRow, value []byte) error {
+	before, err := decodeVisibleStateRow(change.key, value)
+	if err != nil {
+		return err
+	}
+	var after []byte
+	if change.source != nil {
+		after = h.encodeComparableRow(change.source, change.row, &h.afterScan)
+	} else {
+		spooled, err := decodeVisibleStateRow(change.key, change.spooled)
+		if err != nil {
+			return err
+		}
+		after = spooled.row
+	}
+	change.foundBefore = true
+	change.changed = !bytes.Equal(before.row, after)
+	if change.changed && h.retainRowID && !h.skipDeletes {
+		change.beforeRowID = bytes.Clone(before.rowID)
+	}
 	return nil
 }
 

@@ -15,6 +15,7 @@
 package databranchutils
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -71,7 +72,7 @@ func TestVisibleStateStoreSpillsAndDrainsHighCardinality(t *testing.T) {
 	drained := 0
 	drainedEmptyKey := false
 	for store.Len() > 0 {
-		n, err := store.Drain(t.Context(), 137, func(key, value []byte) error {
+		n, err := store.Drain(t.Context(), 137, func(key, value []byte) (bool, error) {
 			if len(key) == 0 {
 				require.Equal(t, entries[0].Value, value)
 				drainedEmptyKey = true
@@ -80,7 +81,7 @@ func TestVisibleStateStoreSpillsAndDrainsHighCardinality(t *testing.T) {
 				require.Len(t, value, 48)
 			}
 			drained++
-			return nil
+			return true, nil
 		})
 		require.NoError(t, err)
 		require.Positive(t, n)
@@ -124,9 +125,9 @@ func TestVisibleStateStoreReclaimsSharedAllocationBeforeRetry(t *testing.T) {
 	require.True(t, store.Spilled())
 
 	found := make(map[string][]byte)
-	_, err = store.Drain(t.Context(), len(entries)+1, func(key, value []byte) error {
-		found[string(key)] = value
-		return nil
+	_, err = store.Drain(t.Context(), len(entries)+1, func(key, value []byte) (bool, error) {
+		found[string(key)] = bytes.Clone(value)
+		return true, nil
 	})
 	require.NoError(t, err)
 	want := map[string][]byte{string(added.Key): added.Value}
@@ -189,20 +190,34 @@ func TestVisibleStateStoreBoundaryErrors(t *testing.T) {
 	}))
 	require.Equal(t, []byte("empty-key row"), value)
 	callbackErr := moerr.NewInternalErrorNoCtx("drain callback failed")
-	drained, err := store.Drain(t.Context(), 1, func(key, value []byte) error {
+	drained, err := store.Drain(t.Context(), 1, func(key, value []byte) (bool, error) {
 		require.Equal(t, []byte{0}, key)
 		require.Equal(t, []byte("zero-byte key row"), value)
-		return callbackErr
+		return false, callbackErr
 	})
 	require.Zero(t, drained)
 	require.Same(t, callbackErr, err)
 
-	drained, err = store.Drain(t.Context(), 0, func(_, _ []byte) error {
+	drained, err = store.Drain(t.Context(), 0, func(_, _ []byte) (bool, error) {
 		require.FailNow(t, "zero-sized drain invoked callback")
-		return nil
+		return false, nil
 	})
 	require.NoError(t, err)
 	require.Zero(t, drained)
+	drained, err = store.Drain(t.Context(), 1, func(key, value []byte) (bool, error) {
+		require.Equal(t, []byte{0}, key)
+		require.Equal(t, []byte("zero-byte key row"), value)
+		return false, nil
+	})
+	require.NoError(t, err)
+	require.Zero(t, drained)
+	drained, err = store.Drain(t.Context(), 1, func(key, value []byte) (bool, error) {
+		require.Equal(t, []byte{0}, key)
+		require.Equal(t, []byte("zero-byte key row"), value)
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, drained)
 
 	require.NoError(t, store.Close())
 	require.Zero(t, limitedAllocatorUsed(allocator))
@@ -213,7 +228,7 @@ func TestVisibleStateStoreBoundaryErrors(t *testing.T) {
 	require.ErrorContains(t, err, "store is closed")
 	err = store.PopBatch(t.Context(), [][]byte{[]byte("closed")}, func(int, []byte) error { return nil })
 	require.ErrorContains(t, err, "store is closed")
-	_, err = store.Drain(t.Context(), 1, func(_, _ []byte) error { return nil })
+	_, err = store.Drain(t.Context(), 1, func(_, _ []byte) (bool, error) { return true, nil })
 	require.ErrorContains(t, err, "store is closed")
 }
 

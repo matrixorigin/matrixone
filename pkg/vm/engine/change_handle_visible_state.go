@@ -68,9 +68,10 @@ type VisibleStateStore interface {
 	// PopBatch reports each found value once with its index in keys. The
 	// callback receives a detached value and can be called in any order.
 	PopBatch(ctx context.Context, keys [][]byte, found func(index int, value []byte) error) error
-	// Drain removes and reports up to maxEntries of the remaining rows.
-	// The reported keys and values are detached from the store.
-	Drain(ctx context.Context, maxEntries int, fn func(key, value []byte) error) (int, error)
+	// Drain visits up to maxEntries of the remaining rows. Key and value
+	// are borrowed for the callback. Returning false or an error leaves the
+	// current row in the store and stops the drain.
+	Drain(ctx context.Context, maxEntries int, visit func(key, value []byte) (consume bool, err error)) (int, error)
 	// Spilled reports whether batch probes can share reads of the same spill files.
 	Spilled() bool
 	Len() int64
