@@ -202,6 +202,88 @@ rates stay comfortably below the measured cleanup capacity, or a refined
 durability strategy. A candidate is to coalesce removed names by parent
 directory and sync each affected directory once before clearing the
 corresponding intents; preserve the existing per-object publication fence,
-error/restart proof and bounded queue. It is a separate design choice, not
-claimed implemented by this PR. No production latency or throughput result
-is asserted by this local probe.
+error/restart proof and bounded queue. This was the design correction chosen and implemented in section I below.
+No production latency or throughput result is asserted by this local probe.
+
+## I. Bounded batched retirement durability
+
+The section H resident-GC regression is not a necessary cost of the
+write-ahead retirement intent. It has two causes: a separate fsync after
+each range unlink, interleaved with further metadata mutations, and the
+LRU's ordinary eviction callback scheduling a second physical removal of
+a range the publisher has already durably removed.
+
+Keep the pre-mutation intent, generation checks, physical namespace proof,
+and existing 512-job publisher admission bound. Do not add a worker,
+journal, unbounded sweep, timer, or deferred proof registry.
+
+- An explicit range-delete job has a distinct kind. At dequeue, the
+  publisher combines at most 64 consecutive **ready** range-delete
+  jobs, each with no taken owner or earlier submitted publication.
+  Index-directory jobs, arbitrary removal callbacks, and a deletion
+  blocked behind an existing publisher are not coalesced. The batch
+  holds each selected object's existing publisher ownership. A new
+  publication for one of them cannot enter between unlink and sync.
+  Both queue admission and each original pending count retain their
+  meaning; release all original jobs after the batch so Flush/Close
+  cover physical and durable completion. Up to four existing workers
+  may hold batches; scratch is proportional to the ranges of at most
+  64 objects per active batch.
+- For a batch (including one object with multiple ranges), snapshot
+  the selected stale and live paths once, unlink all of them, then sync
+  each distinct affected parent directory once. Reuse the existing
+  missing-parent/ancestor proof. Physical unlink and sync errors keep
+  the affected range stale and the corresponding intent retained; a
+  different directory's successful removal can finish independently.
+  Only after the proof release its indexed range and accounting. The
+  existing generation/active-reservation/shared-owner checks still
+  gate marker reclamation. Startup, incomplete namespace proof,
+  shared-directory recovery, and cancellation sweep retain their
+  conservative existing paths.
+- A durably removed file needs only LRU index/accounting release:
+  `DeleteAfterRemoval` runs postEvict exactly once but skips
+  prepareEvict's redundant physical-removal callback. Ordinary
+  eviction and a removal without durability proof keep their existing
+  callback. Already pending independent evictions still gate intent
+  cleanup.
+
+This batches namespace mutations before durability confirmation, rather
+than merely hiding their latency by dropping publisher backpressure. The
+fixed 64-object bound trades a short, bounded group-service interval for
+actual reduction of filesystem sync work; no wait to form a batch is
+added when the queue is empty.
+
+### Follow-up measurement
+
+Repeat the section H real-filesystem probes with unchanged settings and
+one range per resident object. Main-side FileService source was unchanged
+from the earlier measurement; the final candidate implementation is
+`c3be6136f70543962498d2be6fb3d474d8b16c3b`, based on `c06f035648`.
+Measurements are local developer-host probes, not isolated production
+benchmarks. For the final candidate GC probe (three waves, 12 calls):
+
+| 4 workers × 1,000 paths | Delete P50 main / original PR / batched | Full wave drain P50 main / original PR / batched |
+|---|---:|---:|
+| Cold | 18.5 / 93.2 / 73.2 ms | 18.9 / 99.7 / 79.2 ms |
+| Resident | 213 ms / 9.17 s / 394 ms | 221 ms / 10.77 s / 533 ms |
+
+Two earlier batched iterations with the same sync/accounting mechanism
+produced resident Delete P50 of 256–290 ms and drain P50 of 339–440 ms.
+The final run is reported rather than the fastest run. On the smaller
+resident 32-object case, the batched implementation at `51baa41475`
+had 3.27 ms foreground P50 and 6.25 ms complete drain (previously
+3.28–3.30 ms / 89.87–90.92 ms); eight concurrent 32-object batches had
+25.2 ms foreground and 52.0 ms drain (previously 29.04–29.34 ms /
+739–746 ms). The final change after this smaller probe only explicitly
+typed the queued range-delete job and removed the redundant foreground
+closure slice.
+
+The final 4,000-resident-object wave reduced foreground latency by about
+96% and total drain by about 95% compared with the original retirement
+implementation. It still costs more than main, including the durable
+intent sync and remaining per-directory operations; the cold small-batch
+~3 ms intent cost is not removed. Do not infer a production SLA or
+unlimited sustainable retirement rate from these measurements. Correctness
+is tested at the shared directory, sync failure, later retry, independent
+blocked-object ordering, LRU callback/accounting and existing queue/close
+boundaries. Main-specific design approval is still requested.
