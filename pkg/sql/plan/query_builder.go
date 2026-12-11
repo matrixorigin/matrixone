@@ -4994,6 +4994,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
 		return
 	}
+	if isRoot && ctx.parent == nil && builder.qry.StmtType == plan.Query_SELECT {
+		builder.qry.ResultOrigins = builder.bindResultOrigins(ctx)
+	}
 	if builder.bindingSetExpression {
 		for _, expr := range ctx.projects {
 			if domain, ok := expressionStringCollation(expr); ok && needsConnectionCollation(expr, domain.rank) {
@@ -7295,6 +7298,48 @@ func (builder *QueryBuilder) bindHaving(
 	return splitAndBindCondition(builder, clause.Expr, AliasAfterColumn, ctx)
 }
 
+// Capture direct column reads before decorrelation, index selection or
+// projection folding can substitute a different physical expression.
+func (builder *QueryBuilder) bindResultOrigins(ctx *BindContext) []plan.ResultColumnOrigin {
+	var origins []plan.ResultColumnOrigin
+	for i, expr := range ctx.projects {
+		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
+			expr = raw
+		}
+		col := expr.GetCol()
+		if col == nil {
+			continue
+		}
+		binding := ctx.bindingByTag[col.RelPos]
+		if binding == nil || binding.nodeId < 0 || int(binding.nodeId) >= len(builder.qry.Nodes) {
+			continue
+		}
+		scan := builder.qry.Nodes[binding.nodeId]
+		if scan.NodeType != plan.Node_TABLE_SCAN || scan.DirectView != "" || len(scan.OriginViews) != 0 ||
+			col.ColPos < 0 || int(col.ColPos) >= len(scan.TableDef.GetCols()) {
+			continue
+		}
+		table := scan.TableDef
+		source := table.Cols[col.ColPos]
+		if source.Hidden {
+			continue
+		}
+		if origins == nil {
+			origins = make([]plan.ResultColumnOrigin, len(ctx.projects))
+		}
+		origin := &origins[i]
+		*origin = plan.ResultColumnOrigin{Schema: binding.db, Table: table.Name, Alias: binding.table,
+			Column: source.GetOriginCaseName(), TypeId: source.Typ.Id, EnumCollation: source.Typ.EnumCollation}
+		for _, index := range table.Indexes {
+			if !index.Unique && len(index.Parts) > 0 && index.Parts[0] == source.Name {
+				origin.MultipleKey = true
+				break
+			}
+		}
+	}
+	return origins
+}
+
 func (builder *QueryBuilder) bindProjection(
 	ctx *BindContext,
 	projectionBinder *ProjectionBinder,
@@ -7316,11 +7361,7 @@ func (builder *QueryBuilder) bindProjection(
 			ctx.projectByExpr[exprKey] = int32(i)
 		}
 
-		source := proj
-		if raw := mysqlSpecialDisplayColumn(proj); raw != nil {
-			source = raw
-		}
-		if col := source.GetCol(); col != nil {
+		if col := proj.GetCol(); col != nil {
 			if binding, ok := ctx.bindingByTag[col.RelPos]; ok {
 				col.DbName = binding.db
 				col.TblName = binding.table

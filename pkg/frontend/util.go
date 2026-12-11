@@ -2294,23 +2294,19 @@ func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query,
 	if err != nil {
 		return nil, err
 	}
-	table, source, alias := plan2.ResultColumnSource(query, pos)
-	if source == nil || source.Hidden {
+	origins := query.GetResultOrigins()
+	if pos < 0 || pos >= len(origins) || origins[pos].Column == "" {
 		return c, nil
 	}
-	c.SetOrgTable(table.Name)
-	c.SetOrgName(source.GetOriginCaseName())
-	if alias != "" {
-		c.SetTable(alias)
+	origin := &origins[pos]
+	c.SetOrgTable(origin.Table)
+	c.SetOrgName(origin.Column)
+	c.SetTable(origin.Alias)
+	c.SetSchema(origin.Schema)
+	if origin.MultipleKey {
+		c.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
 	}
-	c.SetSchema(table.DbName)
-	for _, index := range table.Indexes {
-		if !index.Unique && len(index.Parts) > 0 && index.Parts[0] == source.Name {
-			c.flag |= uint16(defines.MULTIPLE_KEY_FLAG)
-			break
-		}
-	}
-	switch types.T(source.Typ.Id) {
+	switch types.T(origin.TypeId) {
 	case types.T_binary:
 		c.flag |= uint16(defines.BINARY_FLAG)
 		c.SetColumnType(defines.MYSQL_TYPE_STRING)
@@ -2320,7 +2316,7 @@ func resultMysqlColumn(ctx context.Context, col *plan.ColDef, query *plan.Query,
 	case types.T_enum:
 		c.SetColumnType(defines.MYSQL_TYPE_STRING)
 		c.flag |= uint16(defines.ENUM_FLAG)
-		if source.Typ.EnumCollation == types.EnumCollationGeneralCI {
+		if origin.EnumCollation == types.EnumCollationGeneralCI {
 			c.SetCharset(uint16(Utf8mb4CollationID))
 		} else {
 			c.SetCharset(uint16(utf8mb4BinCollationID))

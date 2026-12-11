@@ -756,50 +756,6 @@ func BuildPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bool) (*P
 	}
 }
 
-// ResultColumnSource follows positional references in the final SELECT plan.
-// Expressions, set operations and view boundaries have no single public
-// storage origin. A binder-inserted display conversion is still a column read.
-func ResultColumnSource(q *Query, pos int) (*TableDef, *ColDef, string) {
-	if q == nil || q.StmtType != plan.Query_SELECT || len(q.Steps) == 0 {
-		return nil, nil, ""
-	}
-	id := q.Steps[len(q.Steps)-1]
-	alias := ""
-	for id >= 0 && int(id) < len(q.Nodes) {
-		n := q.Nodes[id]
-		if n == nil || pos < 0 || pos >= len(n.ProjectList) || n.DirectView != "" || len(n.OriginViews) > 0 {
-			break
-		}
-		expr := n.ProjectList[pos]
-		if raw := mysqlSpecialDisplayColumn(expr); raw != nil {
-			expr = raw
-		}
-		col := expr.GetCol()
-		if col == nil || col.ColPos < 0 {
-			break
-		}
-		if alias == "" {
-			alias = col.TblName
-		}
-		pos = int(col.ColPos)
-		switch n.NodeType {
-		case plan.Node_TABLE_SCAN:
-			if pos < len(n.GetTableDef().GetCols()) {
-				return n.TableDef, n.TableDef.Cols[pos], alias
-			}
-			return nil, nil, ""
-		case plan.Node_PROJECT, plan.Node_FILTER, plan.Node_SORT, plan.Node_JOIN:
-			if col.RelPos < 0 || int(col.RelPos) >= len(n.Children) {
-				return nil, nil, ""
-			}
-			id = n.Children[col.RelPos]
-		default:
-			return nil, nil, ""
-		}
-	}
-	return nil, nil, ""
-}
-
 // GetResultColumnsFromPlan
 func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 	getResultColumnsByProjectionlist := func(query *Query) []*ColDef {

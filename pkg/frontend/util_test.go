@@ -2478,21 +2478,12 @@ func TestExtractEnumDomainFromMoColumns(t *testing.T) {
 }
 
 func TestResultColumnOrigins(t *testing.T) {
-	// A reordered projection, including an expression with the same result
-	// type, must not infer column identity from a heading or output position.
-	number := &plan2.ColDef{Name: "n", Typ: plan2.Type{Id: int32(types.T_uint32)}}
-	label := &plan2.ColDef{Name: "e", Typ: plan2.Type{Id: int32(types.T_enum), EnumCollation: types.EnumCollationUTF8Bin}}
-	binary := &plan2.ColDef{Name: "b", Typ: plan2.Type{Id: int32(types.T_varbinary)}}
-	table := &plan2.TableDef{Name: "items", Cols: []*plan2.ColDef{number, label, binary}, Indexes: []*plan2.IndexDef{{Parts: []string{"n"}}}}
-	scan := &plan2.Node{NodeType: plan2.Node_TABLE_SCAN, TableDef: table}
-	for i, col := range table.Cols {
-		scan.ProjectList = append(scan.ProjectList, plan.GetColExpr(col.Typ, 0, int32(i)))
-	}
-	project := &plan2.Node{NodeType: plan2.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan2.Expr{
-		plan.GetColExpr(label.Typ, 0, 1), plan.GetColExpr(number.Typ, 0, 0), plan.GetColExpr(binary.Typ, 0, 2),
-		{Typ: number.Typ, Expr: &plan2.Expr_Lit{Lit: &plan2.Literal{Isnull: true}}},
+	q := &plan2.Query{ResultOrigins: []plan2.ResultColumnOrigin{
+		{Table: "items", Alias: "a", Column: "e", TypeId: int32(types.T_enum), EnumCollation: types.EnumCollationUTF8Bin},
+		{Table: "items", Alias: "a", Column: "n", TypeId: int32(types.T_uint32), MultipleKey: true},
+		{Table: "items", Alias: "a", Column: "b", TypeId: int32(types.T_varbinary)},
+		{},
 	}}
-	q := &plan2.Query{StmtType: plan2.Query_SELECT, Steps: []int32{1}, Nodes: []*plan2.Node{scan, project}}
 	for i, tc := range []struct {
 		name  string
 		typ   defines.MysqlType
@@ -2502,8 +2493,8 @@ func TestResultColumnOrigins(t *testing.T) {
 		{"n", defines.MYSQL_TYPE_LONG, defines.UNSIGNED_FLAG | defines.MULTIPLE_KEY_FLAG},
 		{"b", defines.MYSQL_TYPE_VAR_STRING, defines.BINARY_FLAG},
 	} {
-		project.ProjectList[i].GetCol().TblName = "a"
-		c, err := resultMysqlColumn(t.Context(), &plan2.ColDef{Name: "alias", Typ: project.ProjectList[i].Typ}, q, i)
+		col := &plan2.ColDef{Name: "alias", Typ: plan2.Type{Id: q.ResultOrigins[i].TypeId}}
+		c, err := resultMysqlColumn(t.Context(), col, q, i)
 		require.NoError(t, err)
 		require.Equal(t, "a", c.Table())
 		require.Equal(t, "items", c.OrgTable())
@@ -2511,7 +2502,7 @@ func TestResultColumnOrigins(t *testing.T) {
 		require.Equal(t, tc.typ, c.ColumnType())
 		require.Equal(t, uint16(tc.flags), c.Flag())
 	}
-	c, err := resultMysqlColumn(t.Context(), number, q, 3)
+	c, err := resultMysqlColumn(t.Context(), &plan2.ColDef{Name: "n", Typ: plan2.Type{Id: int32(types.T_uint32)}}, q, 3)
 	require.NoError(t, err)
 	require.Empty(t, c.OrgTable())
 	require.Zero(t, c.Flag()&uint16(defines.MULTIPLE_KEY_FLAG))
