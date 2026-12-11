@@ -419,13 +419,18 @@ func (ses *Session) setUserDefinedVarWithType(
 
 // GetUserDefinedVar gets value of the user defined variable
 func (ses *Session) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	val, ok := ses.userDefinedVars[sqlcompat.ToLower(name)]
-	if !ok {
+	val, _ := ses.lookupUserDefinedVar(name)
+	if val == nil {
 		return nil, moerr.NewInternalErrorNoCtxf(errorUserVariableDoesNotExist(), name)
 	}
 	return val, nil
+}
+
+// A missing variable has no stored type or value until it is assigned.
+func (ses *Session) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.userDefinedVars[sqlcompat.ToLower(name)], nil
 }
 
 // AddTempTable adds the temporary table to the session

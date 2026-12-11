@@ -1431,6 +1431,13 @@ func (backSes *backSession) GetUserDefinedVar(name string) (*UserDefinedVar, err
 	return backSes.upstream.GetUserDefinedVar(name)
 }
 
+func (backSes *backSession) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	if backSes.upstream == nil {
+		return nil, moerr.NewInternalErrorNoCtx("do not support user defined var in background exec")
+	}
+	return backSes.upstream.lookupUserDefinedVar(name)
+}
+
 func (backSes *backSession) SetUserDefinedVar(name string, value interface{}, sql string) error {
 	if backSes.upstream == nil {
 		return moerr.NewInternalError(context.Background(), "do not support set user defined var in background exec")

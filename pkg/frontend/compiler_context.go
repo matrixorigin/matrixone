@@ -912,11 +912,13 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 		}
 	} else {
 		var udVar *UserDefinedVar
-		if udVar, err = tcc.GetSession().GetUserDefinedVar(varName); err != nil {
+		if udVar, err = tcc.GetSession().lookupUserDefinedVar(varName); err != nil {
 			return nil, err
 		}
 
-		varValue = udVar.Value
+		if udVar != nil {
+			varValue = udVar.Value
+		}
 	}
 
 	return
@@ -929,11 +931,8 @@ func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar,
 	if isSystemVar {
 		return false, nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
-	if err != nil {
-		return false, err
-	}
-	return udVar.Type.Oid == types.T_varbinary, nil
+	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	return udVar != nil && udVar.Type.Oid == types.T_varbinary, err
 }
 
 func (tcc *TxnCompilerContext) BindingSetExpression() bool {
@@ -960,11 +959,11 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 			}
 		}
 	}
-	variable, err := tcc.GetSession().GetUserDefinedVar(name)
+	variable, err := tcc.GetSession().lookupUserDefinedVar(name)
 	var kind vector.PrepareParamKind
 	var collation uint8
-	var valueType types.Type
-	if err == nil {
+	valueType := types.T_text.ToType()
+	if variable != nil {
 		valueType = variable.Type
 		kind, collation = prepareParamKindFromType(valueType.Oid), valueType.Charset
 	}
@@ -981,7 +980,7 @@ func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.P
 			}
 			if !found {
 				cw.userVarTypes = append(cw.userVarTypes, userVariableTypeDependency{
-					name: name, valueType: valueType, exists: err == nil,
+					name: name, valueType: valueType, exists: variable != nil,
 				})
 			}
 			tracked = true
@@ -1031,8 +1030,8 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 		}
 		return prepareParamKindFromValue(value), nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
-	if err != nil {
+	udVar, err := tcc.GetSession().lookupUserDefinedVar(varName)
+	if udVar == nil {
 		return vector.PrepareParamNone, err
 	}
 	return prepareParamKindFromType(udVar.Type.Oid), nil

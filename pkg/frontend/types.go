@@ -821,6 +821,7 @@ type FeSession interface {
 	GetSessionSysVars() *SystemVariables
 	GetSessionSysVar(name string) (interface{}, error)
 	GetUserDefinedVar(name string) (*UserDefinedVar, error)
+	lookupUserDefinedVar(name string) (*UserDefinedVar, error)
 	SetUserDefinedVar(name string, value interface{}, sql string) error
 	GetDebugString() string
 	GetFromRealUser() bool

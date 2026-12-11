@@ -128,8 +128,9 @@ func TestPlanCacheUserVariableTypeDependencies(t *testing.T) {
 
 	missingCW := &TxnComputationWrapper{stmt: &trackedStatement{}, plan: &plan.Plan{}, protocolVersion: currentProtocolVersion(nil)}
 	tcc.execCtx.cw = missingCW
-	_, _, tracked, err = tcc.ResolveUserVariableType("later")
-	require.Error(t, err)
+	kind, _, tracked, err = tcc.ResolveUserVariableType("later")
+	require.NoError(t, err)
+	require.Equal(t, vector.PrepareParamNone, kind)
 	require.True(t, tracked)
 	ses.cacheExecutedPlans("missing", []ComputationWrapper{missingCW}, missingCW.protocolVersion)
 	missingCW.Free()
