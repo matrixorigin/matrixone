@@ -134,6 +134,7 @@ func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
 		}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			checkGroupDerivesAggregates(t, tc.query, tc.run, tc.name == "avgs")
 		})
 	}
