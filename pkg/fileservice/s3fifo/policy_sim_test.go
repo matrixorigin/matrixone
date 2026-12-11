@@ -673,10 +673,14 @@ func TestPolicyLoopOfVariedSizes(t *testing.T) {
 			trace = append(trace, simAccess{key: uint64(k), size: sizes[k]})
 		}
 	}
-	// These assertions do not consume OPT; skip its construction and full-trace simulation.
-	r2 := compare(t, "varied", total/4, trace, 5*keys, false)
-	require.Greater(t, r2["wtinylfu"].byteHit(), 0.24)
-	require.Less(t, r2["wtinylfu"].insertedBytes, total/20, "few misses enter cache memory")
+	// Only the W-TinyLFU result is asserted; do not replay the trace through
+	// reference policies whose results are not consumed.
+	cache := newSimCache(t, total/4, true)
+	defer cache.close()
+	r2 := simulate(cache, trace, 5*keys)
+	t.Logf("varied wtinylfu %v", r2)
+	require.Greater(t, r2.byteHit(), 0.24)
+	require.Less(t, r2.insertedBytes, total/20, "few misses enter cache memory")
 }
 
 // replayTraceEnv names a MemCache trace to replay in TestReplayMemCacheTrace, and
