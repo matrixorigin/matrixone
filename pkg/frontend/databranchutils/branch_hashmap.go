@@ -392,14 +392,9 @@ func (bh *branchHashmap) PutByVectorsWithContext(ctx context.Context, vecs []*ve
 		staged.rows = bh.getPreparedEntryBatch(min(putBatchSize, rowCount))
 	}
 	defer staged.reset()
-	for idx := 0; idx < rowCount; idx++ {
+	appendRow := func(idx int) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if idx != 0 && idx%putBatchSize == 0 {
-			if err := staged.flush(ctx); err != nil {
-				return err
-			}
 		}
 		keyPacker.Reset()
 		if err := encodeRow(keyPacker, vecs, keyCols, idx); err != nil {
@@ -409,11 +404,68 @@ func (bh *branchHashmap) PutByVectorsWithContext(ctx context.Context, vecs []*ve
 		if err := encodeRow(valuePacker, vecs, valueCols, idx); err != nil {
 			return err
 		}
-		if err := staged.add(ctx, keyPacker.GetBuf(), valuePacker.GetBuf(), true); err != nil {
+		return staged.add(ctx, keyPacker.GetBuf(), valuePacker.GetBuf(), true)
+	}
+	for start := 0; start < rowCount; start += putBatchSize {
+		end := min(start+putBatchSize, rowCount)
+		for idx := start; idx < end; idx++ {
+			if err := appendRow(idx); err != nil {
+				return err
+			}
+			if staged.spilling {
+				if err := bh.appendSpillVectorBatch(ctx, vecs, keyCols, keyPacker, idx+1, end, appendRow); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if err := staged.flush(ctx); err != nil {
 			return err
 		}
 	}
-	return staged.flush(ctx)
+	return ctx.Err()
+}
+
+// appendSpillVectorBatch groups one vector batch by its on-disk destinations.
+// The input vectors remain available throughout the write, so grouping keeps
+// only row indices and the encoder can reuse the bounded spill payload buffer.
+func (bh *branchHashmap) appendSpillVectorBatch(
+	ctx context.Context,
+	vecs []*vector.Vector,
+	keyCols []int,
+	keyPacker *types.Packer,
+	start, end int,
+	appendRow func(int) error,
+) error {
+	type destination struct {
+		shard  uint64
+		bucket uint32
+	}
+	positions := make(map[destination][]int)
+	for idx := start; idx < end; idx++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		keyPacker.Reset()
+		if err := encodeRow(keyPacker, vecs, keyCols, idx); err != nil {
+			return err
+		}
+		hash := hashKey(keyPacker.GetBuf())
+		dst := destination{
+			shard:  hash % uint64(bh.shardCount),
+			bucket: uint32(hash) & (bh.spillBucketCount - 1),
+		}
+		positions[dst] = append(positions[dst], idx)
+	}
+	// Indices within each destination retain input order, including duplicates.
+	for _, group := range positions {
+		for _, idx := range group {
+			if err := appendRow(idx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type preparedRows struct {
