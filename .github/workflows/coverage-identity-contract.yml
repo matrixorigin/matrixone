@@ -94,7 +94,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: b94c9503d6b2a87831319b95c671c83d086b0ce7
+          ref: f24c24d141a9b836ee9ccf183ada60a9b284cd9b
           path: .coverage-companion
           persist-credentials: false
           sparse-checkout: |
