@@ -2568,8 +2568,11 @@ func decideCollectRange(
 		return
 	}
 
+	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
 	resolveEndpoint := func(rel engine.Relation, tableID uint64, snap types.TS, path []uint64) (types.TS, error) {
-		if !dagInfo.hasLCA() && len(path) == 1 {
+		// An explicit transaction can see uncommitted catalog writes. Check its
+		// endpoints before CollectChanges reads their committed history.
+		if !explicitTxn && !dagInfo.hasLCA() && len(path) == 1 {
 			// This side reads from the beginning of its physical history.
 			return types.TS{}, nil
 		}
