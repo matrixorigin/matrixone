@@ -17,11 +17,11 @@ package logservicedriver
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -461,7 +461,7 @@ func decodeLogEntry(en *entry.Entry, buf []byte) (err error) {
 	return err
 }
 
-var errReplayEntryUnwound = errors.New("WAL replay unwound before transferring entry ownership")
+var errReplayEntryUnwound = moerr.NewInternalErrorNoCtx("WAL replay unwound before transferring entry ownership")
 
 func finishUntransferredEntry(en *entry.Entry, transferred *bool, err *error) {
 	if *transferred {

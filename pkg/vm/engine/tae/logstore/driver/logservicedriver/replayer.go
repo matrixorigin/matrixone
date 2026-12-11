@@ -16,7 +16,6 @@ package logservicedriver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -45,7 +44,7 @@ const (
 	DefaultPollTruncateInterval = time.Second * 5
 )
 
-var errReplayPanicked = errors.New("WAL replay panicked")
+var errReplayPanicked = moerr.NewInternalErrorNoCtx("WAL replay panicked")
 
 type pendingDSNRange struct {
 	start uint64
