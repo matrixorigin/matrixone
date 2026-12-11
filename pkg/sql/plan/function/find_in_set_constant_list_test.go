@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -161,6 +162,74 @@ func TestFindInSetDeferredIndexKeepsEarlierFoldedPosition(t *testing.T) {
 			require.Equal(t, 4, probe.checks, "expected streaming scans followed by index construction")
 		})
 	}
+}
+
+func TestFindInSetBoundaryHitDoesNotReadListTail(t *testing.T) {
+	text := types.T_varchar.ToType()
+	// The needle sits immediately after the first cancellation checkpoint,
+	// in front of a ~200KB tail. Counting the list's members reads that
+	// tail; a batch whose first row already hits there must not pay for it.
+	list := strings.Repeat("a,", 1024) + "target," + strings.Repeat("b,", 100000) + "last"
+	for _, tc := range []struct {
+		name    string
+		needles []string
+		want    []uint64
+		checks  int
+	}{
+		{name: "first-row boundary hit never reads the tail", needles: []string{"target"},
+			want: []uint64{1025}, checks: 1},
+		{name: "member count probe waits for a prior row's long scan", needles: []string{"target", "target"},
+			want: []uint64{1025, 1025}, checks: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			probe := &findInSetProbeContext{Context: proc.Ctx}
+			proc.Ctx = probe
+			caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(text, tc.needles, nil),
+				NewFunctionTestConstInput(text, []string{list}, nil),
+			}, NewFunctionTestResult(types.T_uint64.ToType(), false, tc.want, nil), FindInSet)
+			ok, info := caseData.RunAndFree()
+			require.True(t, ok, info)
+			// One check scans to the boundary hit. The deferred probe on the
+			// second row adds its checkpoint plus three 64KB chunk checks;
+			// the first row alone must never read past the member it needs.
+			require.Equal(t, tc.checks, probe.checks)
+		})
+	}
+}
+
+func TestFindInSetMissLearnsThresholdWithoutRereadingList(t *testing.T) {
+	text := types.T_varchar.ToType()
+	// 2100 distinct 36-byte members (~78KB, so a whole-list member count
+	// costs exactly one visible 64KB chunk check). A completed miss has
+	// already visited every member, so the threshold it teaches must be
+	// learned without reading the list again.
+	member := func(i int) string {
+		return fmt.Sprintf("member%06daaaaaaaaaaaaaaaaaaaaaaaa", i)
+	}
+	var list strings.Builder
+	for i := 0; i < 2100; i++ {
+		if i > 0 {
+			list.WriteByte(',')
+		}
+		list.WriteString(member(i))
+	}
+	needles := []string{"zzz-missing", member(2099), member(2099), member(2099)}
+	proc := testutil.NewProcess(t)
+	probe := &findInSetProbeContext{Context: proc.Ctx}
+	proc.Ctx = probe
+	caseData := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(text, needles, nil),
+		NewFunctionTestConstInput(text, []string{list.String()}, nil),
+	}, NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 2100, 2100, 2100}, nil), FindInSet)
+	ok, info := caseData.RunAndFree()
+	require.True(t, ok, info)
+	// 7 = full miss scan (2 checkpoints) + second late scan (2) + third
+	// scan reaching the checkpoint that finishes via the index (1) +
+	// index construction (2). Rereading the list to count members would
+	// add an 8th check before any of these.
+	require.Equal(t, 7, probe.checks, "a completed miss must teach the member count without rereading the list")
 }
 
 func BenchmarkFindInSetConstantListAdaptive(b *testing.B) {

@@ -8432,7 +8432,11 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 	constantListEligible := ivecs[1].IsConst() && !ivecs[1].IsConstNull()
 	// Count only comparisons after the first member. First-member hits are
 	// already O(1) and cannot amortize a full-list index, however many rows
-	// there are. Build only after enough real work and for rows that can reuse it.
+	// there are. Build only after enough real work and for rows that can reuse
+	// it. The member count needed to price that work is learned for free from
+	// a completed miss, or from a probe that runs only after an earlier row
+	// already paid a long scan - never on the first one, so an early hit in a
+	// huge list never reads the list's tail.
 	indexWorkThreshold := 1024
 	indexThresholdKnown := false
 	indexWork := 0
@@ -8445,7 +8449,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			}
 			continue
 		}
-		if constantListEligible && constantList == nil && indexWork >= indexWorkThreshold {
+		if constantListEligible && constantList == nil && indexThresholdKnown && indexWork >= indexWorkThreshold {
 			constantList, err = prepareFindInSetConstantList(proc, listBytes, fold, listType, rowFold)
 			if err != nil {
 				return err
@@ -8476,6 +8480,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 			// slice per row, matching the upstream no-allocation iteration.
 			j := 0
 			noLaterNonNull := false
+			missedWholeList := false
 			for rest := listBytes; ; {
 				member, r, more := bytes.Cut(rest, commaSeparator)
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask {
@@ -8484,9 +8489,12 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 					if err = proc.Ctx.Err(); err != nil {
 						return err
 					}
-					if constantListEligible && !indexThresholdKnown {
-						// Count actual members only after a long scan. Chunking
-						// bounds cancellation latency even for enormous lists.
+					if constantListEligible && !indexThresholdKnown && indexWork >= indexWorkThreshold {
+						// Count actual members only once an earlier row already
+						// paid a long scan: that reuse evidence is what makes
+						// reading the whole list cheaper than the work a second
+						// long batch would otherwise repeat. Chunking bounds
+						// cancellation latency even for enormous lists.
 						members := 1
 						for start := 0; start < len(listBytes); {
 							end := min(start+65536, len(listBytes))
@@ -8511,13 +8519,14 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 					break
 				}
 				if !more {
+					missedWholeList = true
 					break
 				}
 				// Once a long scan can amortize an index, finish this row via
 				// that index only if there is another non-NULL row to reuse it.
 				// Probe at the existing cancellation cadence, not per member.
 				if j&findInSetMemberScanCancelMask == findInSetMemberScanCancelMask &&
-					constantListEligible && !noLaterNonNull &&
+					indexThresholdKnown && constantListEligible && !noLaterNonNull &&
 					j >= indexWorkThreshold-1-indexWork {
 					hasLaterNonNull := false
 					for next := row + 1; next < uint64(length); next++ {
@@ -8543,6 +8552,13 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				}
 				rest = r
 				j++
+			}
+			if missedWholeList && constantListEligible && !indexThresholdKnown {
+				// A completed miss already visited every member of the
+				// constant list, so the member count needed to price index
+				// setup is learned without reading anything new.
+				indexWorkThreshold = max(indexWorkThreshold, (j+1)*2)
+				indexThresholdKnown = true
 			}
 			if constantListEligible && indexWork < indexWorkThreshold {
 				indexWork += min(j, indexWorkThreshold-indexWork)
