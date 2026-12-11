@@ -398,7 +398,7 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.close()) })
 	first := spillEntry{hash: 1, key: []byte("k1"), value: []byte("a")}
-	require.NoError(t, store.appendEntries(0, []spillEntry{first}))
+	require.NoError(t, store.appendEntries(t.Context(), 0, []spillEntry{first}))
 	bucket := &store.buckets[0]
 	require.Len(t, bucket.segments, 1)
 	oldSize := bucket.segments[0].size
@@ -408,7 +408,7 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 		{hash: 2, key: []byte("k2"), value: []byte("b")},
 		{hash: 3, key: []byte("k3"), value: []byte("c")},
 	}
-	require.Error(t, store.appendEntries(0, next))
+	require.Error(t, store.appendEntries(t.Context(), 0, next))
 	require.Len(t, bucket.segments, 1)
 	require.Equal(t, oldSize, bucket.segments[0].size)
 	require.Equal(t, uint64(1), bucket.rowCount)
@@ -424,7 +424,7 @@ func TestSpillStoreAppendEntriesRollbackExistingSegment(t *testing.T) {
 	}))
 	require.Equal(t, []string{"k1"}, keys)
 	store.file = file
-	require.NoError(t, store.appendEntries(0, next))
+	require.NoError(t, store.appendEntries(t.Context(), 0, next))
 	keys = nil
 	require.NoError(t, store.scanBucket(t.Context(), 0, scanReasonGet, &scan, func(_ uint64, key, _ []byte, _ uint64) (bool, error) {
 		keys = append(keys, string(key))
@@ -438,11 +438,11 @@ func TestSpillStoreRollbackFailureSealsReads(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.close()) })
 	entry := spillEntry{hash: 1, key: []byte("k1"), value: []byte("a")}
-	require.NoError(t, store.appendEntries(0, []spillEntry{entry}))
+	require.NoError(t, store.appendEntries(t.Context(), 0, []spillEntry{entry}))
 	store.file = failingSpillFile{
 		spillFile: store.file, truncateErr: errors.New("injected rollback failure"),
 	}
-	require.Error(t, store.appendEntries(0, []spillEntry{entry}))
+	require.Error(t, store.appendEntries(t.Context(), 0, []spillEntry{entry}))
 	require.Error(t, store.failed)
 	var rows [][]byte
 	require.ErrorIs(t, store.collect(t.Context(), 0, entry.hash, entry.key, &rows, nil, true, scanReasonGet), store.failed)
@@ -548,7 +548,7 @@ func TestBranchHashmapSpillScanFindsRowsAppendedAfterRemoval(t *testing.T) {
 	appendRow := func(bucket uint32, key, value string) {
 		t.Helper()
 		encoded := []byte(key)
-		require.NoError(t, store.appendEntries(bucket, []spillEntry{
+		require.NoError(t, store.appendEntries(t.Context(), bucket, []spillEntry{
 			{hash: hashKey(encoded), key: encoded, value: []byte(value)},
 		}))
 	}
@@ -595,10 +595,10 @@ func TestBranchHashmapSpillWriteFailureRejectsReads(t *testing.T) {
 	store, err := newSpillStore(t.TempDir(), 1, 0)
 	require.NoError(t, err)
 	rows := []spillEntry{{hash: hashKey([]byte("a")), key: []byte("a"), value: []byte("1")}}
-	require.NoError(t, store.appendEntries(0, rows))
+	require.NoError(t, store.appendEntries(t.Context(), 0, rows))
 	require.NoError(t, store.file.Close())
 
-	require.ErrorIs(t, store.appendEntries(0, rows), os.ErrClosed)
+	require.ErrorIs(t, store.appendEntries(t.Context(), 0, rows), os.ErrClosed)
 	var scan spillScanBuffer
 	require.ErrorIs(t, store.forEachEntry(t.Context(), 0, &scan, func(_, _ []byte) error {
 		t.Error("read returned a row after a spill write failed")
@@ -1087,7 +1087,7 @@ func TestBranchHashmapMigrateCancelsBeforeRemovedSpillRecord(t *testing.T) {
 	source := bh.(*branchHashmap)
 	shard := source.shards[hashKey(key)%uint64(source.shardCount)]
 	shard.lock()
-	_, _, err = shard.spillLocked(1)
+	_, _, err = shard.spillLocked(t.Context(), 1)
 	shard.unlock()
 	require.NoError(t, err)
 	require.NotNil(t, shard.spill)
@@ -2511,7 +2511,7 @@ func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
 	defer func() { require.NoError(t, store.close()) }()
 	key := []byte("key")
 	hash := hashKey(key)
-	require.NoError(t, store.appendEntries(0, []spillEntry{
+	require.NoError(t, store.appendEntries(t.Context(), 0, []spillEntry{
 		{hash: hash, key: key, value: []byte("keep")},
 		{hash: hash, key: key, value: []byte("deleted")},
 	}))

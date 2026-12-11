@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"reflect"
 	"slices"
 	"sort"
@@ -528,7 +529,7 @@ func (h *VisibleStateChangesHandle) initPrimaryKeys(ctx context.Context) error {
 }
 
 func (h *VisibleStateChangesHandle) forEachSnapshotRow(
-	src *batch.Batch, scan *visibleStateSnapshotScan, visit func(row int) error,
+	ctx context.Context, src *batch.Batch, scan *visibleStateSnapshotScan, visit func(row int) error,
 ) error {
 	visitRow := visit
 	if len(scan.sharedRows) != 0 {
@@ -551,6 +552,9 @@ func (h *VisibleStateChangesHandle) forEachSnapshotRow(
 			return err
 		}
 		for _, row := range selected {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
 			if err = visitRow(int(row)); err != nil {
 				return err
 			}
@@ -558,6 +562,9 @@ func (h *VisibleStateChangesHandle) forEachSnapshotRow(
 		return nil
 	}
 	for row := range src.RowCount() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if h.primaryKeys != nil {
 			if _, selected := h.primaryKeys[string(pk.GetRawBytesAt(row))]; !selected {
 				continue
@@ -580,37 +587,87 @@ func (h *VisibleStateChangesHandle) loadVisibleRows(
 		if err != nil || readBatch == nil {
 			return maxRowBytes, err
 		}
-		entries := make([]engine.VisibleStateEntry, 0, readBatch.RowCount())
-		err = h.forEachSnapshotRow(readBatch, scan, func(row int) error {
-			pkBytes, rowBytes := h.encodeSnapshotRow(readBatch, row, scan)
-			var rowID []byte
-			if h.retainRowID {
-				if readBatch.Vecs[scan.rowIDIdx].IsNull(uint64(row)) {
-					return moerr.NewInternalErrorNoCtx("visible-state snapshot row has null rowid")
-				}
-				rowID = h.encodeValue(readBatch.Vecs[scan.rowIDIdx], row)
-			}
-			value := encodeVisibleStateRow(rowID, rowBytes)
-			maxRowBytes = max(maxRowBytes, len(value)+len(pkBytes))
-			entries = append(entries, engine.VisibleStateEntry{Key: pkBytes, Value: value})
-			return nil
-		})
-		if err == nil {
-			err = store.PutBatch(entries)
-		}
+		maxBatchRowBytes, err := h.putVisibleRows(ctx, readBatch, scan, store)
 		readBatch.Clean(h.mp)
 		if err != nil {
 			return 0, err
 		}
+		maxRowBytes = max(maxRowBytes, maxBatchRowBytes)
 	}
 }
 
-func encodeVisibleStateRow(rowID, row []byte) []byte {
-	encoded := make([]byte, 4+len(rowID)+len(row))
-	binary.LittleEndian.PutUint32(encoded[:4], uint32(len(rowID)))
-	copy(encoded[4:], rowID)
-	copy(encoded[4+len(rowID):], row)
-	return encoded
+func (h *VisibleStateChangesHandle) putVisibleRows(
+	ctx context.Context, src *batch.Batch, scan *visibleStateSnapshotScan, store engine.VisibleStateStore,
+) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	entries := make([]engine.VisibleStateEntry, 0, min(src.RowCount(), objectio.BlockMaxRows))
+	var rowID *vector.Vector
+	if h.retainRowID {
+		rowID = src.Vecs[scan.rowIDIdx]
+	}
+	var header [5]byte
+	writeValue := func(row int, dst io.Writer) error {
+		var id []byte
+		if rowID != nil {
+			id = rowID.GetRawBytesAt(row)
+		}
+		binary.LittleEndian.PutUint32(header[:4], uint32(len(id)))
+		if _, err := dst.Write(header[:4]); err != nil {
+			return err
+		}
+		if id != nil {
+			if _, err := dst.Write(id); err != nil {
+				return err
+			}
+		}
+		for _, idx := range scan.compareIdxes {
+			fieldHeader, field := visibleStateField(src.Vecs[idx], row, &header)
+			if _, err := dst.Write(fieldHeader); err != nil {
+				return err
+			}
+			if len(field) != 0 {
+				if _, err := dst.Write(field); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	var maxRowBytes int
+	pk := src.Vecs[scan.pkIdx]
+	err := h.forEachSnapshotRow(ctx, src, scan, func(row int) error {
+		size := 4
+		if rowID != nil {
+			if rowID.IsNull(uint64(row)) {
+				return moerr.NewInternalErrorNoCtx("visible-state snapshot row has null rowid")
+			}
+			size += len(rowID.GetRawBytesAt(row))
+		}
+		for _, idx := range scan.compareIdxes {
+			field := src.Vecs[idx]
+			if field.IsNull(uint64(row)) {
+				size++
+			} else {
+				size += len(header) + len(field.GetRawBytesAt(row))
+			}
+		}
+		key := visibleStateRawValue(pk, row)
+		maxRowBytes = max(maxRowBytes, len(key)+size)
+		entries = append(entries, engine.VisibleStateEntry{Key: key, SourceRow: row, ValueSize: size})
+		if len(entries) == cap(entries) {
+			if err := store.PutBatch(ctx, entries, writeValue); err != nil {
+				return err
+			}
+			entries = entries[:0]
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return maxRowBytes, store.PutBatch(ctx, entries, writeValue)
 }
 
 func decodeVisibleStateRow(pk, encoded []byte) (visibleStateRow, error) {
@@ -923,7 +980,7 @@ func (h *VisibleStateChangesHandle) prepareAfterWindow(ctx context.Context) erro
 	changes := make([]visibleStateAfterRow, 0, rowCount)
 	for _, src := range h.afterBatches {
 		pk := src.Vecs[h.afterScan.pkIdx]
-		err := h.forEachSnapshotRow(src, &h.afterScan, func(row int) error {
+		err := h.forEachSnapshotRow(ctx, src, &h.afterScan, func(row int) error {
 			key := h.encodeValue(pk, row)
 			keys = append(keys, key)
 			changes = append(changes, visibleStateAfterRow{
@@ -991,36 +1048,37 @@ func (h *VisibleStateChangesHandle) compareAfterRows(
 	return nil
 }
 
-func (h *VisibleStateChangesHandle) encodeSnapshotRow(src *batch.Batch, row int, scan *visibleStateSnapshotScan) ([]byte, []byte) {
-	pkBytes := h.encodeValue(src.Vecs[scan.pkIdx], row)
-	return pkBytes, h.encodeComparableRow(src, row, scan)
-}
-
 func (h *VisibleStateChangesHandle) encodeComparableRow(src *batch.Batch, row int, scan *visibleStateSnapshotScan) []byte {
 	rowBytes := make([]byte, 0, 128)
+	var header [5]byte
 	for _, idx := range scan.compareIdxes {
-		rowBytes = h.encodeField(rowBytes, src.Vecs[idx], row)
+		fieldHeader, field := visibleStateField(src.Vecs[idx], row, &header)
+		rowBytes = append(rowBytes, fieldHeader...)
+		rowBytes = append(rowBytes, field...)
 	}
 	return rowBytes
 }
 
-func (h *VisibleStateChangesHandle) encodeField(dst []byte, vec *vector.Vector, row int) []byte {
+func visibleStateField(vec *vector.Vector, row int, header *[5]byte) ([]byte, []byte) {
 	if vec.IsNull(uint64(row)) {
-		return append(dst, 0)
+		header[0] = 0
+		return header[:1], nil
 	}
-	dst = append(dst, 1)
-	valBytes := vec.GetRawBytesAt(row)
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(valBytes)))
-	dst = append(dst, lenBuf[:]...)
-	return append(dst, valBytes...)
+	header[0] = 1
+	field := vec.GetRawBytesAt(row)
+	binary.LittleEndian.PutUint32(header[1:], uint32(len(field)))
+	return header[:], field
 }
 
 func (h *VisibleStateChangesHandle) encodeValue(vec *vector.Vector, row int) []byte {
+	return bytes.Clone(visibleStateRawValue(vec, row))
+}
+
+func visibleStateRawValue(vec *vector.Vector, row int) []byte {
 	if vec.IsNull(uint64(row)) {
 		return nil
 	}
-	return bytes.Clone(vec.GetRawBytesAt(row))
+	return vec.GetRawBytesAt(row)
 }
 
 func (h *VisibleStateChangesHandle) appendSpooledAfterRow(dst *batch.Batch, encoded []byte) error {

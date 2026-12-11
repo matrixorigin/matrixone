@@ -211,7 +211,7 @@ func (r *dataBranchVisibleStateRecoveryResources) NewVisibleStateStore() (engine
 	if r == nil || r.allocator == nil {
 		return nil, moerr.NewInternalErrorNoCtx("data branch visible-state recovery requires an allocator")
 	}
-	return databranchutils.NewVisibleStateStore(r.allocator)
+	return databranchutils.NewVisibleStateStore(r.allocator, r.allocator.throttler)
 }
 
 func (r *dataBranchVisibleStateRecoveryResources) ReserveBuffer(bytes int64) error {
