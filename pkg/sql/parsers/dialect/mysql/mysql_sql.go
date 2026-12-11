@@ -24614,16 +24614,9 @@ yydefault:
 		var yyLOCAL *tree.Fields
 //line mysql_sql.y:7170
 		{
-			// MySQL SELECT INTO OUTFILE accepts the same FIELDS sub-clauses as
-			// LOAD DATA, in any order, each at most effective once (the last one
-			// wins, mirroring the LOAD merge above).
+			// Match LOAD DATA's last-wins handling of repeated FIELDS options.
 			res := &tree.Fields{
-				Terminated: &tree.Terminated{
-					Value: ",",
-				},
-				EnclosedBy: &tree.EnclosedBy{
-					Value: '"',
-				},
+				Terminated: &tree.Terminated{Value: ","},
 			}
 			for _, f := range yyDollar[2].fieldsListUnion() {
 				if f.Terminated != nil {
@@ -24638,6 +24631,13 @@ yydefault:
 				if f.EscapedBy != nil {
 					res.EscapedBy = f.EscapedBy
 				}
+			}
+			// Preserve the historical OUTFILE default. When the caller sets
+			// ESCAPED BY to the default enclosure byte, leave an omitted
+			// enclosure distinguishable from an explicitly shared pair.
+			if res.EnclosedBy == nil &&
+				(res.EscapedBy == nil || res.EscapedBy.Value != tree.DefaultFieldsEnclosedBy[0]) {
+				res.EnclosedBy = &tree.EnclosedBy{Value: tree.DefaultFieldsEnclosedBy[0]}
 			}
 			yyLOCAL = res
 		}
