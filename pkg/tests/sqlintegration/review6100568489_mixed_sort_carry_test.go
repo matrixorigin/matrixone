@@ -1606,6 +1606,46 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					query(t, fmt.Sprintf(grouped, "x.a", scalar), []string{"a"}, [][]int{{2}})
 				}
 			}
+			t.Run("database_qualified_correlation", func(t *testing.T) {
+				exec("create table page_physical(a int,b int)")
+				exec("insert into page_physical values(1,2),(2,1)")
+				const physical = "r6254_db.page_physical"
+				const physicalPage = "with nation as (select 1 as n_nationkey), q as (((with nation as (select 1 as n_nationkey) select %s from " + physical + " %s) order by (select max(n_nationkey) from nation)+(%s), a asc limit 2) limit 1) select a from q"
+				for _, grouping := range []string{"group by page_physical.a,page_physical.b", "group by " + physical + ".a," + physical + ".b", "group by 1," + physical + ".b"} {
+					windowScalar := "with c as (select 1 as k from " + source + " window w as (partition by " + physical + ".b)) select max(k) from c"
+					query(t, "select page_physical.a from "+physical+" "+grouping+" order by ("+windowScalar+"),a asc limit 1", []string{"a"}, [][]int{{1}})
+					query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, windowScalar), []string{"a"}, [][]int{{1}})
+					valueScalar := "select " + physical + ".b from " + source + " limit 1"
+					query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, valueScalar), []string{"a"}, [][]int{{2}})
+				}
+				// Neither a known local schema nor an ungrouped terminal
+				// should erase the database-qualified input identity.
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", "", "select "+physical+".b from dual"), []string{"a"}, [][]int{{2}})
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", "", "select "+physical+".b from "+source+" limit 1"), []string{"a"}, [][]int{{2}})
+				exec("create database r6254_peer")
+				defer cleanupSQLIntegration(t, cn, "drop database if exists r6254_peer")
+				exec("create table r6254_peer.page_physical(a int,b int)")
+				exec("insert into r6254_peer.page_physical values(1,99)")
+				grouping := "group by page_physical.a,page_physical.b"
+				// The same table spelling in a different schema must not
+				// shadow the outer physical relation's qualified column.
+				peer := "select " + physical + ".b from " + source + " join r6254_peer.page_physical on true limit 1"
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, peer), []string{"a"}, [][]int{{2}})
+				combined := "(" + peer + ")+(select r6254_peer.page_physical.b from " + source + " join r6254_peer.page_physical on true limit 1)"
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, combined), []string{"a"}, [][]int{{2}})
+				windowBoth := "with c as (select 1 as k from " + source + " join r6254_peer.page_physical on true window w as (partition by " + physical + ".b,r6254_peer.page_physical.b)) select max(k) from c"
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, windowBoth), []string{"a"}, [][]int{{1}})
+				// In the matching namespace the real local lookup must
+				// win even when the subject column is also a group key.
+				local := "select " + physical + ".b from " + source + " join " + physical + " on true where " + physical + ".a=1 limit 1"
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", grouping, local), []string{"a"}, [][]int{{1}})
+				query(t, fmt.Sprintf(physicalPage, "page_physical.a", "group by page_physical.a", local), []string{"a"}, [][]int{{1}})
+				_, groupErr := conn.ExecContext(ctx, fmt.Sprintf(physicalPage, "page_physical.a", "group by page_physical.a,2", "select "+physical+".b from "+source+" limit 1"))
+				require.Error(t, groupErr, "a deferred carry must not make authored GROUP BY ordinal 2 valid")
+
+				_, err := conn.ExecContext(ctx, fmt.Sprintf(physicalPage, "page_physical.a", grouping, "select r6254_absent.page_physical.b from "+source+" limit 1"))
+				require.ErrorContains(t, err, "missing FROM-clause entry")
+			})
 			// The inherited star has an unproved schema as well; the real
 			// binder, not the source-specific inference, owns the lookup.
 			inherited := strings.Replace(page, "nation as (select 1 as n_nationkey), q", "tv as (select * from "+source+"), nation as (select 1 as n_nationkey), q", 1)

@@ -1044,7 +1044,7 @@ type BindContext struct {
 	ordinaryVisibleArity int
 	// Deferred original-subject lookups used only when a nested binder
 	// reaches a synthetic page after its own local lookup.
-	paginationCarryLookup map[[2]string]paginationCarryBinding
+	paginationCarryLookup map[paginationCarryName]paginationCarryBinding
 
 	builder *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for

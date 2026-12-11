@@ -450,7 +450,7 @@ type SelectClause struct {
 	// prefix to the authored headings for view capture. It is never SQL syntax.
 	PaginationVisibleHeadings []string
 	// PaginationCarryProbes and PaginationCarryLookup are planner-only
-	// metadata for an unknown local schema in a nested ORDER subquery.
+	// metadata for a deferred input lookup in a nested ORDER subquery.
 	// The subject binds a slot against its real FROM and the page consumes
 	// the result by its internal alias; neither field is SQL syntax.
 	PaginationCarryProbes []PaginationCarryProbe
@@ -461,7 +461,7 @@ type SelectClause struct {
 // disjoint internal headings. Exactly one heading is emitted by the
 // subject's actual bind: bound value, absent name or ambiguity.
 type PaginationCarryProbe struct {
-	Qualifier, Column                                             string
+	Database, Qualifier, Column                                   string
 	ValueAlias, MissingAlias, AmbiguousAlias, AmbiguousTableAlias string
 }
 

@@ -8203,8 +8203,8 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// Unknown-schema references are not free-name proofs. Preserve the
 		// authored spelling and let the real subject bind provide a
 		// deferred lookup when a child binder actually needs it.
-		var deferredKeys [][2]string
-		deferredSeen := make(map[[2]string]bool)
+		var deferredKeys []paginationCarryName
+		deferredSeen := make(map[paginationCarryName]bool)
 		localColumns := func(te tree.TableExpr, localScopes []*tree.With) []string {
 			savedProvided, savedOrdered, savedCapturing := provided, starOrdered, starCapturing
 			savedScopes, savedNested := scopes, nestedScopeStack
@@ -8232,7 +8232,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						exprShadowNames[strings.ToLower(un.ColName())] = struct{}{}
 					}
 				}, func(un *tree.UnresolvedName) {
-					key := [2]string{un.TblName(), un.ColName()}
+					key := paginationCarryName{database: un.DbName(), table: un.TblName(), column: un.ColName()}
 					if !deferredSeen[key] {
 						deferredSeen[key] = true
 						deferredKeys = append(deferredKeys, key)
@@ -8322,7 +8322,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					}
 					if gun.NumParts == 1 {
 						groupKeyNames[strings.ToLower(gun.ColName())] = struct{}{}
-					} else if gun.NumParts == 2 && gun.CStrParts[1] != nil {
+					} else if (gun.NumParts == 2 || gun.NumParts == 3) && gun.CStrParts[1] != nil {
 						col := strings.ToLower(gun.ColName())
 						qual := strings.ToLower(gun.CStrParts[1].Compare())
 						if _, isMember := fromMembers[qual]; isMember {
@@ -8334,12 +8334,20 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 			}
 			projectedAliases := map[string]struct{}{}
+			visibleOutputs := map[string]int{}
+			hasStarProjection := false
 			for i := range sc.Exprs {
+				if col, ok := sc.Exprs[i].Expr.(*tree.UnresolvedName); ok && col.Star {
+					hasStarProjection = true // its headings are not enumerated here
+				}
 				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
 					low := strings.ToLower(sc.Exprs[i].As.Compare())
+					visibleOutputs[low]++
 					if _, isInput := provided[low]; !isInput {
 						projectedAliases[low] = struct{}{}
 					}
+				} else if col, ok := sc.Exprs[i].Expr.(*tree.UnresolvedName); ok && !col.Star && col.CStrParts[0] != nil {
+					visibleOutputs[strings.ToLower(col.ColName())]++
 				}
 			}
 			isGroupedName := func(low string) bool {
@@ -8355,7 +8363,16 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				return false
 			}
 			for nm := range needed {
-				if !isGroupedName(strings.ToLower(nm)) {
+				low := strings.ToLower(nm)
+				// A bare ORDER name that denotes a unique authored
+				// output needs no input carry. Its actual projection
+				// will be checked by the group binder, including when
+				// GROUP BY names it by ordinal rather than spelling.
+				_, usedAsInput := exprShadowNames[low]
+				if !usedAsInput && !hasStarProjection && visibleOutputs[low] == 1 {
+					continue
+				}
+				if !isGroupedName(low) {
 					return nil, nil, nil, nil, false
 				}
 			}
@@ -8687,7 +8704,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					cqAllocated[alias] = struct{}{}
 				}
 				probes = append(probes, tree.PaginationCarryProbe{
-					Qualifier: key[0], Column: key[1],
+					Database: key.database, Qualifier: key.table, Column: key.column,
 					ValueAlias: aliases[0], MissingAlias: aliases[1], AmbiguousAlias: aliases[2], AmbiguousTableAlias: aliases[3],
 				})
 				break

@@ -273,7 +273,16 @@ func visitPageScalarFreeNames(
 				scan(n.Select, withs, frames, nil, collect)
 				return false
 			case *tree.UnresolvedName:
-				if !collect || n.Star || n.NumParts < 1 || n.NumParts > 2 || n.CStrParts[0] == nil {
+				if !collect || n.Star || n.NumParts < 1 || n.NumParts > 3 || n.CStrParts[0] == nil ||
+					n.NumParts >= 2 && n.CStrParts[1] == nil || n.NumParts == 3 && n.CStrParts[2] == nil {
+					return true
+				}
+				// A table spelling alone does not prove database namespace
+				// ownership. Keep a fully qualified reference authored,
+				// regardless of local schema inference, and let the actual
+				// nested binder consult its local namespace before the page.
+				if n.NumParts == 3 {
+					uncertain(n)
 					return true
 				}
 				// Do not decide ownership, or rename the reference, if
@@ -524,6 +533,13 @@ func visitPageScalarFreeNames(
 	scan(stmt, orderScopes, nil, nil, true)
 }
 
+// paginationCarryName is the original binder lookup identity, not merely
+// a table/column spelling. A database-qualified reference cannot use a
+// same-named relation in another database.
+type paginationCarryName struct {
+	database, table, column string
+}
+
 // paginationCarryBinding is a binding in the actual synthetic page, not
 // a rewritten name in the unknown local SELECT. This makes the fallback
 // independent of the local schema, including collisions with generated names.
@@ -546,7 +562,7 @@ func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe, gr
 		binding, ok = bc.bindingByCol[p.Column]
 		ambiguous = ok && binding == nil
 	} else {
-		binding, ambiguousTable = bc.resolveTableBinding("", p.Qualifier)
+		binding, ambiguousTable = bc.resolveTableBinding(p.Database, p.Qualifier)
 	}
 	if binding != nil {
 		pos := binding.FindColumn(p.Column)
@@ -555,6 +571,10 @@ func (bc *BindContext) paginationCarryProjection(p tree.PaginationCarryProbe, gr
 			if p.Qualifier != "" {
 				ref.NumParts = 2
 				ref.CStrParts[1] = tree.NewCStr(p.Qualifier, bc.lower)
+				if p.Database != "" {
+					ref.NumParts = 3
+					ref.CStrParts[2] = tree.NewCStr(p.Database, bc.lower)
+				}
 			}
 			if !grouped || bc.paginationCarryGroupKey(binding, pos, ref) {
 				return tree.SelectExpr{Expr: ref, As: tree.NewCStr(p.ValueAlias, 1)}
@@ -604,9 +624,9 @@ func (bc *BindContext) installPaginationCarryLookup(c context.Context, probes []
 		return moerr.NewInternalError(c, "pagination carry lookup requires one derived input")
 	}
 	b := bc.bindings[0]
-	bc.paginationCarryLookup = make(map[[2]string]paginationCarryBinding, len(probes))
+	bc.paginationCarryLookup = make(map[paginationCarryName]paginationCarryBinding, len(probes))
 	for _, p := range probes {
-		key := [2]string{p.Qualifier, p.Column}
+		key := paginationCarryName{database: p.Database, table: p.Qualifier, column: p.Column}
 		found := 0
 		for i, alias := range []string{p.ValueAlias, p.MissingAlias, p.AmbiguousAlias, p.AmbiguousTableAlias} {
 			pos := b.FindColumn(alias)

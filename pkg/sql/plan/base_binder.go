@@ -842,8 +842,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	// branch below.
 	var joinOnUnresolved error
 
-	deferred, hasDeferred := b.ctx.paginationCarryLookup[[2]string{table, col}]
-	hasDeferred = hasDeferred && depth > 0 && db == ""
+	deferred, hasDeferred := b.ctx.paginationCarryLookup[paginationCarryName{database: db, table: table, column: col}]
+	hasDeferred = hasDeferred && depth > 0
 	if ordinal, registered := b.pageStarOrdinal(astExpr); registered && b.ctx != nil {
 		// The wrap's generated page star reference: bind positionally to the
 		// sole derived binding's column by relation tag and ordinal. A
