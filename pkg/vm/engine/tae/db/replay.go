@@ -86,12 +86,24 @@ func (ctl *replayCtl) Wait() (err error) {
 func (ctl *replayCtl) Done(err error) {
 	ctl.err = err
 	ctl.doneTime = time.Now()
-	// PXU TODO: why onSuccess is called even if there is an error. since
-	// any error before will be panic.(Fix it later)
+	ctl.finish()
+	close(ctl.doneCh)
+}
+
+func (ctl *replayCtl) finish() {
+	replayer := ctl.replayer
+	if release := replayer.releaseCheckpointReplay; release != nil {
+		replayer.releaseCheckpointReplay = nil
+		defer release()
+	}
+	if ctl.err != nil {
+		return
+	}
+	replayer.db.usageMemo.EstablishFromCKPs()
+	replayer.db.Catalog.ReplayTableRows()
 	if ctl.onSuccess != nil {
 		ctl.onSuccess()
 	}
-	close(ctl.doneCh)
 }
 
 func (ctl *replayCtl) Stop() (err error) {
@@ -146,7 +158,8 @@ type WalReplayer struct {
 
 	lsn uint64
 
-	replayAObjectCreates map[replayAObjectCreateKey]types.TS
+	replayAObjectCreates    map[replayAObjectCreateKey]types.TS
+	releaseCheckpointReplay func()
 }
 
 type replayAObjectCreateKey struct {
@@ -251,58 +264,65 @@ func (replayer *WalReplayer) Schedule(
 	ctl *replayCtl,
 	err error,
 ) {
+	ctl = newReplayCtl(replayer, mode, onDone)
+	ctx, ctl.causeCancel = context.WithCancelCause(ctx)
+	go replayer.runReplay(ctx, ctl)
+	return
+}
+
+func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl) {
 	var (
-		wg       sync.WaitGroup
-		cmdQueue = make(chan *txnbase.TxnCmd, 100)
+		wg          sync.WaitGroup
+		cmdQueue    = make(chan *txnbase.TxnCmd, 100)
+		err         error
+		queueClosed bool
+		normalExit  bool
 	)
+	closeQueueAndWait := func() {
+		if queueClosed {
+			return
+		}
+		cmdQueue <- txnbase.NewEndCmd()
+		close(cmdQueue)
+		queueClosed = true
+		wg.Wait()
+	}
 	wg.Add(1)
 	go replayer.applyReplayTxnLoop(cmdQueue, &wg)
 
-	ctl = newReplayCtl(
-		replayer,
-		mode,
-		func() {
-			replayer.db.usageMemo.EstablishFromCKPs()
-			replayer.db.Catalog.ReplayTableRows()
-			if onDone != nil {
-				onDone()
+	defer func() {
+		var panicValue any
+		if !normalExit {
+			panicValue = recover()
+			if err == nil {
+				err = moerr.NewInternalErrorf(context.Background(), "WAL replay panicked: %v", panicValue)
 			}
-		},
-	)
-	ctx, ctl.causeCancel = context.WithCancelCause(ctx)
-
-	go func() {
-		var err2 error
-		defer func() {
-			logger := logutil.Info
-			if err2 != nil {
-				logger = logutil.Error
-			}
-			logger(
-				"Wal-Replay-Trace-End",
-				zap.Duration("apply-cost", replayer.applyDuration),
-				zap.Int("read-count", replayer.readCount),
-				zap.Int("apply-count", replayer.applyCount),
-				zap.Uint64("max-lsn", replayer.maxLSN.Load()),
-				zap.Error(err2),
-			)
-			ctl.Done(err2)
-		}()
-		err2 = replayer.db.Wal.Replay(
-			ctx,
-			replayer.MakeReplayHandle(cmdQueue),
-			ctl.GetMode,
-			nil,
-		)
-		cmdQueue <- txnbase.NewEndCmd()
-		close(cmdQueue)
-		wg.Wait()
-		if err2 != nil {
-			return
 		}
-		err2 = replayer.postReplayWal()
+		closeQueueAndWait()
+		logger := logutil.Info
+		if err != nil {
+			logger = logutil.Error
+		}
+		logger(
+			"Wal-Replay-Trace-End",
+			zap.Duration("apply-cost", replayer.applyDuration),
+			zap.Int("read-count", replayer.readCount),
+			zap.Int("apply-count", replayer.applyCount),
+			zap.Uint64("max-lsn", replayer.maxLSN.Load()),
+			zap.Error(err),
+		)
+		ctl.Done(err)
+		if !normalExit {
+			panic(panicValue)
+		}
 	}()
-	return
+
+	err = replayer.db.Wal.Replay(ctx, replayer.MakeReplayHandle(cmdQueue), ctl.GetMode, nil)
+	closeQueueAndWait()
+	if err == nil {
+		err = replayer.postReplayWal()
+	}
+	normalExit = true
 }
 
 func (replayer *WalReplayer) MaxLSN() uint64 {
