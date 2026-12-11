@@ -153,8 +153,8 @@ pooled = [('multicn','multicn',None)]
 for i, group in enumerate(groups):
     pooled.append(('upgrade',f'upgrade-{i}', '^(' + '|'.join(re.escape(n) for n in group) + ')$'))
 pooled += [(name, name, None) for name in ('arrowload','partition','shard','testutils')]
-run('baseline', baseline)
 run('pooled', pooled)
+run('baseline', baseline)
 
 def cases(mode):
     result = {}
