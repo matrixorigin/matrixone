@@ -326,7 +326,6 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQ
 	var err error
 	normalExit := false
 	defer func() {
-		p := recover()
 		if !normalExit {
 			if err == nil {
 				err = moerr.NewInternalErrorNoCtx("WAL replay panicked")
@@ -348,9 +347,6 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQ
 			zap.Error(err),
 		)
 		ctl.Done(err)
-		if !normalExit {
-			panic(p)
-		}
 	}()
 
 	err = replayer.db.Wal.Replay(ctx, replayer.MakeReplayHandle(cmdQueue), ctl.GetMode, nil)

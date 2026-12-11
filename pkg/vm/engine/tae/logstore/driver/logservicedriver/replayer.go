@@ -29,6 +29,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
+	"github.com/samber/lo"
 	"go.uber.org/zap"
 )
 
@@ -845,9 +846,6 @@ func (r *replayer) streamApplying(
 		if normalExit {
 			return
 		}
-		// With GODEBUG=panicnil=1, recovering panic(nil) yields nil.
-		panicked = true
-		panicValue = recover()
 		// Release a blocked send before draining. The producer still owns
 		// the pending entry until its send succeeds and is the sole closer.
 		cancelReplay(errReplayPanicked)
@@ -860,44 +858,48 @@ func (r *replayer) streamApplying(
 		}
 	}()
 
-	// The producer can still be sending or waiting on an admitted entry.
-	// Complete the entire queue even when replay has been canceled.
-	for e := range sourceC {
-		r.stats.scheduleLSNCount++
-		if ctx.Err() != nil {
-			finishReplayEntry(e, context.Cause(ctx))
-			continue
+	panicValue, _ = lo.TryWithErrorValue(func() error {
+		// The producer can still be sending or waiting on an admitted entry.
+		// Complete the entire queue even when replay has been canceled.
+		for e := range sourceC {
+			r.stats.scheduleLSNCount++
+			if ctx.Err() != nil {
+				finishReplayEntry(e, context.Cause(ctx))
+				continue
+			}
+
+			active = e
+			settled = false
+			t0 := time.Now()
+
+			state := r.handle(e)
+			if state == driver.RE_Nomal {
+				_, lsn := e.Entry.GetLsn()
+				dsn := e.DSN
+				if r.replayedState.lastAppliedDSN < dsn {
+					r.replayedState.lastAppliedDSN = dsn
+					r.replayedState.lastAppliedLSN = lsn
+				}
+
+				if r.stats.appliedLSNCount.Load() == 0 {
+					r.replayedState.firstAppliedDSN = dsn
+					r.replayedState.firstAppliedLSN = lsn
+				}
+				r.stats.appliedLSNCount.Add(1)
+				if r.onApplied != nil {
+					r.onApplied(e)
+				}
+			}
+			settled = true
+			finishReplayEntry(e, nil)
+
+			r.stats.applyDuration += time.Since(t0)
 		}
-
-		active = e
-		settled = false
-		t0 := time.Now()
-
-		state := r.handle(e)
-		if state == driver.RE_Nomal {
-			_, lsn := e.Entry.GetLsn()
-			dsn := e.DSN
-			if r.replayedState.lastAppliedDSN < dsn {
-				r.replayedState.lastAppliedDSN = dsn
-				r.replayedState.lastAppliedLSN = lsn
-			}
-
-			if r.stats.appliedLSNCount.Load() == 0 {
-				r.replayedState.firstAppliedDSN = dsn
-				r.replayedState.firstAppliedLSN = lsn
-			}
-			r.stats.appliedLSNCount.Add(1)
-			if r.onApplied != nil {
-				r.onApplied(e)
-			}
-		}
-		settled = true
-		finishReplayEntry(e, nil)
-
-		r.stats.applyDuration += time.Since(t0)
-	}
-	normalExit = true
-	return false, nil
+		normalExit = true
+		return nil
+	})
+	// TryWithErrorValue reports success for panic(nil) with GODEBUG=panicnil=1.
+	return !normalExit, panicValue
 }
 
 // this function reads the next batch of records from the backend
