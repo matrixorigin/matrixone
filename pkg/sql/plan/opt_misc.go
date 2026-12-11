@@ -893,6 +893,11 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 	if !node.Stats.HashmapStats.HashOnPK {
 		goto END
 	}
+	for _, expr := range node.OnList {
+		if ContainsVolatileFunction(expr) {
+			goto END
+		}
+	}
 	if builder.joinOwnsConstantDiagnostic(node) || builder.subtreeOwnsConstantDiagnostic(node.Children[1]) {
 		goto END
 	}
