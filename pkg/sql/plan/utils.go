@@ -4521,6 +4521,11 @@ func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]plan.Type {
 				add(expr, true)
 			}
 		}
+		if node.OdkuOverlayCtx != nil {
+			for _, expr := range node.OdkuOverlayCtx.UpdateColExprList {
+				add(expr, true)
+			}
+		}
 		if node.RowsetData != nil {
 			for _, col := range node.RowsetData.Cols {
 				for _, row := range col.Data {

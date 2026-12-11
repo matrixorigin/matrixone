@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/minus"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/minusall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/odkuoverlay"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
@@ -288,6 +289,48 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 			op.AppendChild(ports[0])
 			ports[0].SetIdx(int(n.NodeId))
 			return op, nil
+		}
+	case plan.Node_ODKU_OVERLAY:
+		if n.OdkuOverlayCtx == nil {
+			return nil, nil, moerr.NewInternalError(c.proc.Ctx, "dependent ODKU_OVERLAY missing context")
+		}
+		var updates []*colexec.DependentExpressionProgram
+		hasDep := false
+		for _, expr := range n.OdkuOverlayCtx.UpdateColExprList {
+			_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+				hasDep = hasDep || e.GetDependent() != nil
+				return nil
+			})
+		}
+		if hasDep {
+			for _, expr := range n.OdkuOverlayCtx.UpdateColExprList {
+				prog, err := colexec.CompileDependentExpressions(c.proc.Ctx, []*plan.Expr{expr})
+				if err != nil {
+					return nil, nil, err
+				}
+				updates = append(updates, prog)
+			}
+		}
+		updateCols := n.OdkuOverlayCtx.UpdateColIdxList
+		factory = func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
+			overlay := odkuoverlay.NewArgument()
+			overlay.Ctx = n.OdkuOverlayCtx
+			overlay.Engine = c.e
+			overlay.TxnOffset = c.TxnOffset
+			overlay.SetAnalyzeControl(int(n.NodeId), false)
+			ports[0].SetIdx(int(n.NodeId))
+			overlay.AppendChild(ports[0])
+			if !hasDep {
+				return overlay, nil
+			}
+			root := &dependent.OdkuOverlayKernel{
+				Overlay:    overlay,
+				Updates:    updates,
+				UpdateCols: updateCols,
+			}
+			root.SetAnalyzeControl(int(n.NodeId), false)
+			root.AppendChild(overlay)
+			return root, nil
 		}
 	case plan.Node_LOCK_OP, plan.Node_PRE_INSERT, plan.Node_PRE_INSERT_UK, plan.Node_PRE_INSERT_SK, plan.Node_INSERT, plan.Node_MULTI_UPDATE, plan.Node_DELETE, plan.Node_POSTDML:
 		parents := c.compileODKUParents(n.GetPreInsertUkCtx().GetInsertForeignKeys())

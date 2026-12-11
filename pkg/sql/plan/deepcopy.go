@@ -326,6 +326,87 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 	return newCtx
 }
 
+func DeepCopyOdkuOverlayCtx(ctx *plan.OdkuOverlayCtx) *plan.OdkuOverlayCtx {
+	if ctx == nil {
+		return nil
+	}
+	newCtx := &plan.OdkuOverlayCtx{
+		BaseObjRef:                DeepCopyObjectRef(ctx.BaseObjRef),
+		BaseTableDef:              DeepCopyTableDef(ctx.BaseTableDef, true),
+		IsFakePk:                  ctx.IsFakePk,
+		IsInsertIgnore:            ctx.IsInsertIgnore,
+		CountFoundRows:            ctx.CountFoundRows,
+		BasePkPointLookupEligible: ctx.BasePkPointLookupEligible,
+		BasePkColPos:              ctx.BasePkColPos,
+		BaseRowidColPos:           ctx.BaseRowidColPos,
+		BaseAutoIncrColPos:        ctx.BaseAutoIncrColPos,
+		ExpectedBaseTableVersion:  ctx.ExpectedBaseTableVersion,
+		BasePhysicalPkType:        ctx.BasePhysicalPkType,
+		InputBaseCols:             slices.Clone(ctx.InputBaseCols),
+		InputPkIdentityExpr:       DeepCopyExpr(ctx.InputPkIdentityExpr),
+		BasePkIdentityExpr:        DeepCopyExpr(ctx.BasePkIdentityExpr),
+		UpdateColIdxList:          slices.Clone(ctx.UpdateColIdxList),
+		UpdateColExprList:         DeepCopyExprList(ctx.UpdateColExprList),
+		UpdateRowChecks:           DeepCopyExprList(ctx.UpdateRowChecks),
+		UpdateNotNullColIdxList:   slices.Clone(ctx.UpdateNotNullColIdxList),
+		UpdateCheckColIdxList:     slices.Clone(ctx.UpdateCheckColIdxList),
+		OrigRowidOutCol:           ctx.OrigRowidOutCol,
+		AffectedRowsWeightOutCol:  ctx.AffectedRowsWeightOutCol,
+		PhysicalChangedOutCol:     ctx.PhysicalChangedOutCol,
+		OrigCaptureBaseCols:       slices.Clone(ctx.OrigCaptureBaseCols),
+		OrigCaptureOutCols:        slices.Clone(ctx.OrigCaptureOutCols),
+		BaseScanTag:               ctx.BaseScanTag,
+		InputChildTag:             ctx.InputChildTag,
+		BasePkKeyName:             ctx.BasePkKeyName,
+		BasePkDiagnosticExprs:     DeepCopyExprList(ctx.BasePkDiagnosticExprs),
+		BasePkKeyTypes:            slices.Clone(ctx.BasePkKeyTypes),
+	}
+	if ctx.InputPkCol != nil {
+		col := *ctx.InputPkCol
+		newCtx.InputPkCol = &col
+	}
+	if ctx.OdkuGeneratedCol != nil {
+		col := *ctx.OdkuGeneratedCol
+		newCtx.OdkuGeneratedCol = &col
+	}
+	if ctx.OdkuOrdinalCol != nil {
+		col := *ctx.OdkuOrdinalCol
+		newCtx.OdkuOrdinalCol = &col
+	}
+	if ctx.OdkuGeneratedAutoIncrCol != nil {
+		col := *ctx.OdkuGeneratedAutoIncrCol
+		newCtx.OdkuGeneratedAutoIncrCol = &col
+	}
+	if len(ctx.UniqueIndexes) > 0 {
+		newCtx.UniqueIndexes = make([]*plan.OdkuOverlayUniqueIndex, len(ctx.UniqueIndexes))
+		for i, u := range ctx.UniqueIndexes {
+			if u == nil {
+				continue
+			}
+			newCtx.UniqueIndexes[i] = &plan.OdkuOverlayUniqueIndex{
+				ObjRef:               DeepCopyObjectRef(u.ObjRef),
+				TableDef:             DeepCopyTableDef(u.TableDef, true),
+				IndexName:            u.IndexName,
+				LookupColName:        u.LookupColName,
+				InputKeyExpr:         DeepCopyExpr(u.InputKeyExpr),
+				CurrentKeyExpr:       DeepCopyExpr(u.CurrentKeyExpr),
+				DiagnosticExprs:      DeepCopyExprList(u.DiagnosticExprs),
+				KeyTypes:             slices.Clone(u.KeyTypes),
+				IsInputArbitration:   u.IsInputArbitration,
+				NeedsOldRowid:        u.NeedsOldRowid,
+				PointLookupEligible:  u.PointLookupEligible,
+				InsIdxKeyOutCol:      u.InsIdxKeyOutCol,
+				InsIdxPriOutCol:      u.InsIdxPriOutCol,
+				OldIdxRowidOutCol:    u.OldIdxRowidOutCol,
+				OldIdxDelKeyOutCol:   u.OldIdxDelKeyOutCol,
+				ExpectedTableVersion: u.ExpectedTableVersion,
+				PhysicalPkType:       u.PhysicalPkType,
+			}
+		}
+	}
+	return newCtx
+}
+
 func deepCopyODKUForeignKeys(checks []plan.ODKUForeignKeyCheck) []plan.ODKUForeignKeyCheck {
 	out := slices.Clone(checks)
 	for i, check := range checks {
@@ -417,6 +498,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		DedupKeyExprs:          DeepCopyExprList(node.DedupKeyExprs),
 		UpdateCtxList:          DeepCopyUpdateCtxList(node.UpdateCtxList),
 		DedupJoinCtx:           DeepCopyDedupJoinCtx(node.DedupJoinCtx),
+		OdkuOverlayCtx:         DeepCopyOdkuOverlayCtx(node.OdkuOverlayCtx),
 		IndexReaderParam:       DeepCopyIndexReaderParam(node.IndexReaderParam),
 		ScanSnapshot:           DeepCopySnapshot(node.ScanSnapshot),
 		IndexSearchScan:        DeepCopyIndexSearchScan(node.IndexSearchScan),

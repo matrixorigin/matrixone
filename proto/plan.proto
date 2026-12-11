@@ -1137,6 +1137,9 @@ message Node {
     // Coordinator-local scalar query-vector selection and its materialized readers.
     VECTOR_QUERY_TOP = 58;
     VECTOR_QUERY_SOURCE = 59;
+    // Coordinator-local sequential overlay for ON DUPLICATE KEY UPDATE
+    // statements that update secondary UNIQUE key columns.
+    ODKU_OVERLAY = 60;
   }
 
   enum JoinType {
@@ -1418,6 +1421,73 @@ message Node {
 
   // TABLE_SCAN only: the fileservice.Policy bits the scan adds to its reads.
   uint64 read_policy = 98;
+
+  // ODKU_OVERLAY only: sequential overlay state for secondary UNIQUE updates.
+  OdkuOverlayCtx odku_overlay_ctx = 99;
+}
+
+message OdkuOverlayUniqueIndex {
+  ObjectRef obj_ref = 1;
+  TableDef table_def = 2;
+  string index_name = 3;
+  string lookup_col_name = 4;
+  Expr input_key_expr = 5;
+  Expr current_key_expr = 6;
+  repeated Expr diagnostic_exprs = 7;
+  repeated Type key_types = 8 [(gogoproto.nullable) = false];
+  bool is_input_arbitration = 9;
+  bool needs_old_rowid = 10;
+  bool point_lookup_eligible = 11;
+  int32 ins_idx_key_out_col = 12;
+  int32 ins_idx_pri_out_col = 13;
+  int32 old_idx_rowid_out_col = 14;
+  int32 old_idx_del_key_out_col = 15;
+  uint32 expected_table_version = 16;
+  Type physical_pk_type = 17 [(gogoproto.nullable) = false];
+}
+
+message OdkuOverlayCtx {
+  ObjectRef base_obj_ref = 1;
+  TableDef base_table_def = 2;
+  bool is_fake_pk = 3;
+  bool is_insert_ignore = 4;
+  bool count_found_rows = 5;
+  bool base_pk_point_lookup_eligible = 6;
+  int32 base_pk_col_pos = 7;
+  int32 base_rowid_col_pos = 8;
+  int32 base_auto_incr_col_pos = 9;
+  uint32 expected_base_table_version = 10;
+  Type base_physical_pk_type = 11 [(gogoproto.nullable) = false];
+
+  repeated ColRef input_base_cols = 12 [(gogoproto.nullable) = false];
+  ColRef input_pk_col = 13;
+  ColRef odku_generated_col = 14;
+  ColRef odku_ordinal_col = 15;
+  ColRef odku_generated_auto_incr_col = 16;
+
+  Expr input_pk_identity_expr = 17;
+  Expr base_pk_identity_expr = 18;
+
+  repeated int32 update_col_idx_list = 19;
+  repeated Expr update_col_expr_list = 20;
+  repeated Expr update_row_checks = 21;
+  repeated int32 update_not_null_col_idx_list = 22;
+  repeated int32 update_check_col_idx_list = 23;
+
+  repeated OdkuOverlayUniqueIndex unique_indexes = 24;
+
+  int32 orig_rowid_out_col = 25;
+  int32 affected_rows_weight_out_col = 26;
+  int32 physical_changed_out_col = 27;
+  repeated int32 orig_capture_base_cols = 28;
+  repeated int32 orig_capture_out_cols = 29;
+
+  int32 base_scan_tag = 30;
+  int32 input_child_tag = 31;
+
+  string base_pk_key_name = 32;
+  repeated Expr base_pk_diagnostic_exprs = 33;
+  repeated Type base_pk_key_types = 34 [(gogoproto.nullable) = false];
 }
 
 message SnapshotExtraInfo {

@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -157,6 +158,145 @@ func ConstructInExpr(
 		data,
 		false,
 	), nil
+}
+
+var (
+	// ErrInExprSingleKeyTooLarge reports that a single key exceeds the caller's
+	// bounded IN-expression payload limit, before any vector clone or marshal.
+	ErrInExprSingleKeyTooLarge = moerr.NewInvalidInputNoCtx("in expression single key exceeds maxBytes")
+	// ErrInExprPayloadTooLarge reports that the combined IN-expression payload
+	// exceeds the caller's maxBytes cap.
+	ErrInExprPayloadTooLarge = moerr.NewInvalidInputNoCtx("in expression payload exceeds maxBytes")
+)
+
+// InExprHandle owns a bounded IN-expression filter and releases its pinned
+// capacity reservation when Close is invoked.
+type InExprHandle struct {
+	Expr  *plan.Expr
+	Close func()
+}
+
+// ConstructInExprAtPos builds a sorted, compact, memory-accounted IN filter
+// targeting column position colPos. When maxBytes > 0 it enforces a zero-alloc
+// lower-bound check before cloning and an exact PrepareMarshalBinaryTrusted cap
+// before allocating the wire buffer.
+func ConstructInExprAtPos(
+	ctx context.Context,
+	colName string,
+	colPos int32,
+	colVec *vector.Vector,
+	mp *mpool.MPool,
+	maxBytes int,
+) (InExprHandle, error) {
+	if colVec == nil || colVec.Length() == 0 {
+		return InExprHandle{Close: func() {}}, nil
+	}
+	const wireHeaderLowerBound = 64
+	length := colVec.Length()
+	var liveExt uint64
+	if colVec.GetType().IsVarlen() {
+		varlenBytes := uint64(types.VarlenaSize)
+		varlenSlice := vector.MustFixedColNoTypeCheck[types.Varlena](colVec)
+		nsp := colVec.GetNulls()
+		var totalLower uint64 = wireHeaderLowerBound
+		for i := 0; i < length; i++ {
+			if nsp.Contains(uint64(i)) {
+				continue
+			}
+			var ext uint64
+			if !varlenSlice[i].IsSmall() {
+				_, extLen := varlenSlice[i].OffsetLen()
+				ext = uint64(extLen)
+			}
+			if maxBytes > 0 && wireHeaderLowerBound+varlenBytes+ext > uint64(maxBytes) {
+				return InExprHandle{}, ErrInExprSingleKeyTooLarge
+			}
+			liveExt += ext
+			totalLower += varlenBytes + ext
+		}
+		if maxBytes > 0 && totalLower > uint64(maxBytes) {
+			return InExprHandle{}, ErrInExprPayloadTooLarge
+		}
+	} else if maxBytes > 0 {
+		elemSize := uint64(colVec.GetType().TypeSize())
+		if wireHeaderLowerBound+elemSize > uint64(maxBytes) {
+			return InExprHandle{}, ErrInExprSingleKeyTooLarge
+		}
+		if wireHeaderLowerBound+uint64(length)*elemSize > uint64(maxBytes) {
+			return InExprHandle{}, ErrInExprPayloadTooLarge
+		}
+	}
+
+	needsSort := !colVec.GetSorted() && length > 1 && !colVec.GetNulls().Any()
+	bloatedVarlen := colVec.GetType().IsVarlen() && uint64(len(colVec.GetArea())) > 2*liveExt+64*1024
+	src := colVec
+	var owned *vector.Vector
+	if needsSort || bloatedVarlen {
+		cloneMP := mp
+		var tempMP *mpool.MPool
+		if cloneMP == nil {
+			tempMP = mpool.MustNewZero()
+			defer mpool.DeleteMPool(tempMP)
+			cloneMP = tempMP
+		}
+		var err error
+		owned, err = colVec.CloneWindow(0, length, cloneMP)
+		if err != nil {
+			return InExprHandle{}, err
+		}
+		defer owned.Free(cloneMP)
+		if needsSort {
+			if err := owned.InplaceSortAndCompact(cloneMP); err != nil {
+				return InExprHandle{}, err
+			}
+		}
+		src = owned
+	}
+
+	marshalPlan, err := src.PrepareMarshalBinaryTrusted()
+	if err != nil {
+		return InExprHandle{}, err
+	}
+	wireSize := marshalPlan.Size()
+	if maxBytes > 0 && wireSize > maxBytes {
+		if src.Length() == 1 {
+			return InExprHandle{}, ErrInExprSingleKeyTooLarge
+		}
+		return InExprHandle{}, ErrInExprPayloadTooLarge
+	}
+
+	var lease *mpool.CapacityLease
+	if mp != nil && mp.IsView() && wireSize > 0 {
+		lease, err = mp.ReservePinnedCapacity(uint64(wireSize))
+		if err != nil {
+			return InExprHandle{}, err
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed && lease != nil {
+			lease.Release()
+		}
+	}()
+
+	dst := make([]byte, wireSize)
+	if _, err = marshalPlan.MarshalToBytes(dst); err != nil {
+		return InExprHandle{}, err
+	}
+	colExpr := NewColumnExpr(int(colPos), colVec.GetType().PlanType(), colName)
+	expr := sqlutil.MakeInExpr(ctx, colExpr, int32(src.Length()), dst, false)
+	closeFn := func() {}
+	if lease != nil {
+		released := false
+		closeFn = func() {
+			if !released {
+				released = true
+				lease.Release()
+			}
+		}
+	}
+	committed = true
+	return InExprHandle{Expr: expr, Close: closeFn}, nil
 }
 
 // normalizeInPayload re-encodes an IN payload in ascending order with the sorted

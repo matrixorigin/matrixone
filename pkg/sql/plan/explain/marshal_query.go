@@ -191,6 +191,8 @@ func (m MarshalNodeImpl) GetNodeTitle(ctx context.Context, options *ExplainOptio
 		return "preinsert_uk", nil
 	case plan.Node_PRE_INSERT_SK:
 		return "preinsert_sk", nil
+	case plan.Node_ODKU_OVERLAY:
+		return "odku_overlay", nil
 	case plan.Node_SINK:
 		return "sink", nil
 	case plan.Node_SINK_SCAN:
@@ -584,6 +586,11 @@ func (m MarshalNodeImpl) GetNodeLabels(ctx context.Context, options *ExplainOpti
 	case plan.Node_PRE_INSERT_SK:
 		labels = append(labels, models.Label{
 			Name:  Label_Pre_InsertSk, //"pre insert sk",
+			Value: []string{},
+		})
+	case plan.Node_ODKU_OVERLAY:
+		labels = append(labels, models.Label{
+			Name:  Label_Pre_InsertUk,
 			Value: []string{},
 		})
 	case plan.Node_SINK:

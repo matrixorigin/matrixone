@@ -97,6 +97,24 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 		}
 	}
 
+	if ctx := node.OdkuOverlayCtx; ctx != nil {
+		increaseRefCntForColRefList(ctx.InputBaseCols, 2, colRefCnt)
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col != nil {
+				colRefCnt[[2]int32{col.RelPos, col.ColPos}] += 2
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			increaseRefCnt(ctx.InputPkIdentityExpr, 2, colRefCnt)
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u != nil && u.InputKeyExpr != nil {
+				increaseRefCnt(u.InputKeyExpr, 2, colRefCnt)
+			}
+		}
+		increaseRefCntForExprList(ctx.UpdateColExprList, 2, colRefCnt)
+	}
+
 	for _, updateCtx := range node.UpdateCtxList {
 		increaseRefCntForColRefList(updateCtx.InsertCols, 2, colRefCnt)
 		increaseRefCntForColRefList(updateCtx.DeleteCols, 2, colRefCnt)
@@ -309,7 +327,7 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if parentType == plan.Node_DELETE {
 		return false
 	}
-	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK {
+	if parentType == plan.Node_INSERT || parentType == plan.Node_PRE_INSERT || parentType == plan.Node_PRE_INSERT_UK || parentType == plan.Node_PRE_INSERT_SK || parentType == plan.Node_ODKU_OVERLAY {
 		return false
 	}
 	for _, expr := range node.ProjectList {
@@ -474,6 +492,26 @@ func replaceColumnsForNode(node *plan.Node, projMap map[[2]int32]*plan.Expr) {
 				}
 			}
 		}
+	}
+
+	if ctx := node.OdkuOverlayCtx; ctx != nil {
+		replaceColumnsForColRefList(ctx.InputBaseCols, projMap)
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col != nil {
+				cols := []plan.ColRef{*col}
+				replaceColumnsForColRefList(cols, projMap)
+				*col = cols[0]
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			ctx.InputPkIdentityExpr = replaceColumnsForExpr(ctx.InputPkIdentityExpr, projMap)
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u != nil && u.InputKeyExpr != nil {
+				u.InputKeyExpr = replaceColumnsForExpr(u.InputKeyExpr, projMap)
+			}
+		}
+		replaceColumnsForExprList(ctx.UpdateColExprList, projMap)
 	}
 
 	for _, updateCtx := range node.UpdateCtxList {
@@ -840,6 +878,24 @@ func (builder *QueryBuilder) removeEffectlessLeftJoins(nodeID int32, tagCnt map[
 		}
 	}
 
+	if ctx := node.OdkuOverlayCtx; ctx != nil {
+		increaseTagCntForColRefList(ctx.InputBaseCols, 2, tagCnt)
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col != nil {
+				tagCnt[col.RelPos] += 2
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			increaseTagCnt(ctx.InputPkIdentityExpr, 2, tagCnt)
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u != nil && u.InputKeyExpr != nil {
+				increaseTagCnt(u.InputKeyExpr, 2, tagCnt)
+			}
+		}
+		increaseTagCntForExprList(ctx.UpdateColExprList, 2, tagCnt)
+	}
+
 	for _, updateCtx := range node.UpdateCtxList {
 		increaseTagCntForColRefList(updateCtx.InsertCols, 2, tagCnt)
 		increaseTagCntForColRefList(updateCtx.DeleteCols, 2, tagCnt)
@@ -908,6 +964,24 @@ END:
 		}
 	}
 
+	if ctx := node.OdkuOverlayCtx; ctx != nil {
+		increaseTagCntForColRefList(ctx.InputBaseCols, -2, tagCnt)
+		for _, col := range odkuOverlayMetadataCols(ctx) {
+			if col != nil {
+				tagCnt[col.RelPos] -= 2
+			}
+		}
+		if ctx.InputPkIdentityExpr != nil {
+			increaseTagCnt(ctx.InputPkIdentityExpr, -2, tagCnt)
+		}
+		for _, u := range ctx.UniqueIndexes {
+			if u != nil && u.InputKeyExpr != nil {
+				increaseTagCnt(u.InputKeyExpr, -2, tagCnt)
+			}
+		}
+		increaseTagCntForExprList(ctx.UpdateColExprList, -2, tagCnt)
+	}
+
 	for _, updateCtx := range node.UpdateCtxList {
 		increaseTagCntForColRefList(updateCtx.InsertCols, -2, tagCnt)
 		increaseTagCntForColRefList(updateCtx.DeleteCols, -2, tagCnt)
@@ -924,6 +998,18 @@ END:
 	}
 
 	return nodeID
+}
+
+func odkuOverlayMetadataCols(ctx *plan.OdkuOverlayCtx) []*plan.ColRef {
+	if ctx == nil {
+		return nil
+	}
+	return []*plan.ColRef{
+		ctx.InputPkCol,
+		ctx.OdkuGeneratedCol,
+		ctx.OdkuOrdinalCol,
+		ctx.OdkuGeneratedAutoIncrCol,
+	}
 }
 
 func dedupJoinMetadataCols(ctx *plan.DedupJoinCtx) []*plan.ColRef {
