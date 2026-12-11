@@ -545,6 +545,76 @@ func TestEvictionReachabilityConcurrentFill(t *testing.T) {
 	require.Zero(t, misuse.Load())
 }
 
+func TestEvictionReachabilityAfterReplacementCounterWrap(t *testing.T) {
+	const residentSize = int64(1<<62 - 1)
+	for _, tc := range []struct {
+		name         string
+		main         bool
+		replacements int
+	}{
+		{"small", false, 4},
+		{"main", true, 4},
+		{"main after epoch rollover", true, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var misuse atomic.Int32
+			c := newCache(math.MaxInt64, func(o *Options[int, *value]) {
+				o.Admission = func(int64) (int64, bool) { return residentSize, true }
+			})
+			old, next, ghost := newValue(1, &misuse), newValue(2, &misuse), newValue(3, &misuse)
+			defer old.Release()
+			defer next.Release()
+			defer ghost.Release()
+
+			inserted, _ := c.Set(3, ghost, 1)
+			require.True(t, inserted)
+			require.Zero(t, c.EvictTo(context.Background(), 0))
+			if tc.main {
+				inserted, _ = c.Set(1, old, 1)
+				require.True(t, inserted)
+				require.Zero(t, c.EvictTo(context.Background(), 0))
+			}
+			inserted, rejected := c.Set(1, old, residentSize)
+			require.True(t, inserted)
+			require.False(t, rejected)
+			if tc.main {
+				require.Equal(t, residentSize, c.mainBytes.Load())
+			}
+			require.True(t, c.Reserve(1, math.MaxInt64))
+
+			// Complete the replacements between the guard's queue observations.
+			c.evictor.Lock()
+			used, reachable := c.evictionReachable(0, func() int64 {
+				for range tc.replacements {
+					require.False(t, c.Replace(1, next, math.MaxInt64))
+				}
+				return c.Used()
+			})
+			c.evictor.Unlock()
+			require.Equal(t, residentSize+1, used)
+			require.False(t, reachable)
+
+			require.Equal(t, residentSize+1, c.EvictToIfReachable(context.Background(), 0))
+			inserted, rejected = c.Set(3, ghost, residentSize)
+			require.False(t, inserted)
+			require.True(t, rejected)
+			got, _, ok, err := c.Get(1, nil)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Same(t, old, got)
+			got.Release()
+			require.False(t, c.Contains(3))
+			require.Equal(t, residentSize, liveBytes(c))
+			require.Equal(t, residentSize+1, c.Used())
+
+			c.Unreserve(1)
+			require.Zero(t, c.EvictToIfReachable(context.Background(), 0))
+			require.False(t, c.Contains(1))
+			require.Zero(t, misuse.Load())
+		})
+	}
+}
+
 // Under Admission pressure, a ghost hit whose size cannot fit even after evicting
 // all queued entries (because non-evictable reservations occupy Used) must reject
 // immediately without draining live resident entries.

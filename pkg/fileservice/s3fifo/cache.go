@@ -595,10 +595,13 @@ func (c *Cache[K, V]) EvictToIfReachable(ctx context.Context, target int64) int6
 // can only lower it. The caller holds the evictor, so queue promotions and
 // evictions cannot interleave with the sample.
 func (c *Cache[K, V]) evictionReachable(target int64, sampleUsed func() int64) (used int64, reachable bool) {
-	added := c.smallBytes.added.Load() + c.mainBytes.added.Load()
+	smallRemoved := c.smallBytes.removed.sample()
+	mainRemoved := c.mainBytes.removed.sample()
+	smallAdded := c.smallBytes.added.Load()
+	mainAdded := c.mainBytes.added.Load()
 	used = sampleUsed()
-	removed := c.smallBytes.removed.Load() + c.mainBytes.removed.Load()
-	queued := max(added-removed, 0)
+	queued := c.smallBytes.lowerBound(smallAdded, smallRemoved) +
+		c.mainBytes.lowerBound(mainAdded, mainRemoved)
 	return used, target >= 0 && used-queued <= target
 }
 
