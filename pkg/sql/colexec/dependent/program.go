@@ -1031,17 +1031,20 @@ func (i *invocation) Close(cause error) error {
 
 type region struct {
 	existenceOnly bool
-	sources       []*sourceEdge
-	frontier      *sourceEdge
-	frontierStep  int32
-	execution     *Execution
-	template      *regionTemplate
-	proc          *process.Process
-	budget        *process.ExecutionResourceGeneration
-	cursors       []*cursor
-	charged       uint64
-	closed        bool
-	failure       error
+	// Recursive generations borrow explicitly admitted seed sources from
+	// the invocation root. They continue to own their private frontiers.
+	invocation   *region
+	sources      []*sourceEdge
+	frontier     *sourceEdge
+	frontierStep int32
+	execution    *Execution
+	template     *regionTemplate
+	proc         *process.Process
+	budget       *process.ExecutionResourceGeneration
+	cursors      []*cursor
+	charged      uint64
+	closed       bool
+	failure      error
 }
 
 func (e *Execution) newRegion(proc *process.Process, id uint32) (*region, error) {

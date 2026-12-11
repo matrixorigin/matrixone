@@ -1429,6 +1429,9 @@ message Node {
   // MERGE statement-owned CTE sink admitted for lazy dependent clause reads.
   // Its once-run producer belongs to region zero, not a row invocation.
   bool statement_shared_cte = 99;
+  // A guarded MERGE invocation's capture-free CTE seed can be read by
+  // its recursive rounds without re-evaluating the declaration.
+  bool invocation_shared_cte = 100;
 }
 
 message SnapshotExtraInfo {

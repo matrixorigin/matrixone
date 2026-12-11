@@ -28,6 +28,7 @@
 package compile
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -505,4 +506,55 @@ func TestIcebergMergeWhenLocalRecursiveStatementSeedWire(t *testing.T) {
 	require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
 	source.Children = original
 	require.NoError(t, decoded.ValidateCorrelation())
+}
+
+func TestIcebergMergeWhenLocalRecursiveInvocationSeedWire(t *testing.T) {
+	const sql = "merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(with recursive seed as (select k,rand() as v from cf_scalar where k=1), r(n,v) as (select 1,seed.v from seed union all select n+1,r.v from r join seed z on z.v=r.v where n<3) select 1 from r where n=3) then update set id=s.id"
+	q, err := buildStampProbe(t, sql)
+	require.NoError(t, err)
+	require.NoError(t, q.ValidateCorrelation())
+	wire, err := proto.Marshal(q)
+	require.NoError(t, err)
+	decoded := new(plan.Query)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.NoError(t, decoded.ValidateCorrelation())
+	step := int32(-1)
+	for i := range decoded.Steps {
+		if decoded.IsInvocationSharedCTEStep(int32(i)) {
+			require.Equal(t, int32(-1), step)
+			step = int32(i)
+		}
+		require.False(t, decoded.IsStatementSharedCTEStep(int32(i)))
+	}
+	require.GreaterOrEqual(t, step, int32(0))
+	owner := decoded.Correlation.StepOwners[step]
+	require.Positive(t, owner)
+	source := decoded.Nodes[decoded.Steps[step]]
+	require.True(t, plan2.DeepCopyNode(source).InvocationSharedCte)
+	readers := 0
+	frontier := int32(-1)
+	for id, n := range decoded.Nodes {
+		if n.NodeType == plan.Node_SINK_SCAN && len(n.SourceStep) == 1 && n.SourceStep[0] == step {
+			readers++
+		}
+		if n.NodeType == plan.Node_RECURSIVE_SCAN {
+			frontier = int32(id)
+		}
+	}
+	require.GreaterOrEqual(t, readers, 2, "anchor and member independently read one invocation seed")
+	require.GreaterOrEqual(t, frontier, int32(0))
+	original := source.Children
+	source.Children = []int32{frontier}
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "invocation shared CTE source closure")
+	source.Children = original
+	decoded.Correlation.StepOwners[step] = 0
+	require.Error(t, decoded.ValidateCorrelation(), "invocation seed cannot be relabeled as region zero")
+	decoded.Correlation.StepOwners[step] = owner
+	source.StatementSharedCte = true
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "invalid statement shared CTE owner")
+	source.StatementSharedCte = false
+	require.NoError(t, decoded.ValidateCorrelation())
+	captured := strings.Replace(sql, "rand() as v", "rand()+s.id as v", 1)
+	_, err = buildStampProbe(t, captured)
+	require.ErrorContains(t, err, "shared CTE capture across recursive rounds")
 }

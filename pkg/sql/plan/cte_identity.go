@@ -294,9 +294,41 @@ func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner 
 	return true
 }
 
-// A dependent invocation owns its own sources. It cannot capture a statement's
-// unstable materialized value or carry that value through fresh recursive rounds.
-// Validate before dependent binding substitutes any correlated expression.
+// admitInvocationSharedCTE admits a seed declared in the guarded query block
+// itself, outside recursive members. The lifetime is that invocation (not the
+// MERGE statement), and every reached dependency must be independent of the
+// reader's private feedback and captured caller slots.
+func (builder *QueryBuilder) admitInvocationSharedCTE(root int32, owner *BindContext) bool {
+	pending := make(map[int32]bool)
+	eligible := func(id int32) bool {
+		bound := builder.semanticCTESinks[id]
+		if bound == nil || bound.output.isCorrelated || bound.ref.declarationCtx == nil ||
+			bound.ref.declarationCtx.queryBlockOwner != owner {
+			return false
+		}
+		for ctx := bound.ref.declarationCtx; ctx != nil; ctx = ctx.parent {
+			if ctx.cteState.cteBindType == CteBindTypeRecurStmt {
+				return false
+			}
+		}
+		n := builder.qry.Nodes[id]
+		if n.NodeType != planpb.Node_SINK || n.RecursiveSink || n.RecursiveCte || n.StatementSharedCte {
+			return false
+		}
+		pending[id] = true
+		return true
+	}
+	if owner == nil || !eligible(root) || !builder.qry.ProveInvocationSharedCTEClosure(root, eligible) {
+		return false
+	}
+	for id := range pending {
+		builder.qry.Nodes[id].InvocationSharedCte = true
+	}
+	return true
+}
+
+// A dependent invocation owns its own sources. Validate publication ownership
+// before dependent binding substitutes any correlated expression.
 func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *BindContext) error {
 	if len(builder.semanticCTESinks) == 0 {
 		return nil
@@ -348,6 +380,9 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 					}
 				}
 				if declaredRound != round {
+					if statementOwner != nil && declaredRound == nil && builder.admitInvocationSharedCTE(id, owner) {
+						return nil
+					}
 					return moerr.NewNYI(builder.GetContext(), "shared CTE capture across recursive rounds")
 				}
 			}
