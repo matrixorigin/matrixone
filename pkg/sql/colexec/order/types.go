@@ -17,6 +17,7 @@ package order
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -73,8 +74,10 @@ type container struct {
 	batWaitForSort *batch.Batch
 	rbat           *batch.Batch
 
-	desc      []bool // ds[i] == true: the attrs[i] are in descending order
-	nullsLast []bool
+	desc        []bool // ds[i] == true: the attrs[i] are in descending order
+	nullsLast   []bool
+	compares    []compare.Compare
+	compareRows []func(int64, int64) int
 
 	sortExprExecutor []colexec.ExpressionExecutor
 	sortVectors      []*vector.Vector

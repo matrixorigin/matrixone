@@ -17,8 +17,10 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"iter"
 	"net/http"
@@ -220,6 +222,7 @@ func (a *AliyunSDK) Stat(
 	info, err := a.statObject(
 		ctx,
 		key,
+		IsRetryableError,
 	)
 	if err != nil {
 		return
@@ -235,6 +238,15 @@ func (a *AliyunSDK) Stat(
 	return
 }
 
+type aliyunFreshKey struct{}
+
+// S3FS installs the storage key only for the call that claimed the owner's
+// fresh file name. Upstream Write calls retain their original context.
+func isFreshAliyunKey(ctx context.Context, key string) bool {
+	name, ok := ctx.Value(aliyunFreshKey{}).(string)
+	return ok && name == key
+}
+
 func (a *AliyunSDK) Exists(
 	ctx context.Context,
 	key string,
@@ -247,10 +259,26 @@ func (a *AliyunSDK) Exists(
 		return false, err
 	}
 
-	_, err := a.statObject(
-		ctx,
-		key,
-	)
+	fresh := isFreshAliyunKey(ctx, key)
+	retry := IsRetryableError
+	if fresh {
+		// Let the bounded probe below handle EOF for a fresh output.
+		retry = isRetryableAliyunNonEOF
+	}
+	_, err := a.statObject(ctx, key, retry)
+	if fresh && errors.Is(err, io.EOF) && ctx.Err() == nil {
+		// No PUT has started. Only a definitive existence result supersedes
+		// the original EOF; a failed probe must not change the caller's policy.
+		probeCtx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
+		_, reason, probeErr := a.probeObjectMeta(probeCtx, key, false)
+		cancel()
+		if probeErr == nil || a.is404(probeErr) {
+			err = probeErr
+		} else {
+			logutil.Warn("Aliyun Exists recheck failed", zap.String("key", key), zap.String("reason", reason),
+				storageErrorField("error", err), storageErrorField("probe-error", probeErr))
+		}
+	}
 	if err != nil {
 		if a.is404(err) {
 			return false, nil
@@ -267,43 +295,28 @@ func (a *AliyunSDK) Write(
 	r io.Reader,
 	sizeHint *int64,
 	expire *time.Time,
-) (
-	err error,
-) {
-	defer wrapSizeMismatchErr(&err)
-
+) error {
+	var err error
 	if sizeHint != nil && *sizeHint < smallObjectThreshold {
-		data, err := io.ReadAll(r)
+		var data []byte
+		data, err = io.ReadAll(r)
 		if err != nil {
+			wrapSizeMismatchErr(&err)
 			return err
 		}
+		attempt := 0
 		_, err = DoWithRetryContext(ctx, "write", func() (int, error) {
-			return 0, a.putObject(
-				ctx,
-				key,
-				bytes.NewReader(data),
-				sizeHint,
-				expire,
-			)
-		}, maxRetryAttemps, IsRetryableError)
-		if err != nil {
-			return err
-		}
-
+			attempt++
+			return 0, a.putObject(ctx, key, bytes.NewReader(data), sizeHint, expire, attempt)
+		}, maxRetryAttemps, isRetryableAliyunNonEOF)
 	} else {
-		err = a.putObject(
-			ctx,
-			key,
-			r,
-			sizeHint,
-			expire,
-		)
-		if err != nil {
-			return err
-		}
+		err = a.putObject(ctx, key, r, sizeHint, expire, 1)
 	}
-
-	return
+	// Preserve the original ambiguous PUT error for the S3FS EOF guard.
+	if !errors.Is(err, io.EOF) {
+		wrapSizeMismatchErr(&err)
+	}
+	return err
 }
 
 func (a *AliyunSDK) Read(
@@ -427,24 +440,159 @@ func (a *AliyunSDK) listObjects(ctx context.Context, prefix string, cont string)
 	)
 }
 
-func (a *AliyunSDK) statObject(ctx context.Context, key string) (http.Header, error) {
+// A wrapped EOF can also match a retryable network error. Preserve it so the
+// caller can perform its bounded check and retain the original write outcome.
+func isRetryableAliyunNonEOF(err error) bool {
+	return !errors.Is(err, io.EOF) && IsRetryableError(err)
+}
+
+func (a *AliyunSDK) statObject(ctx context.Context, key string, retry func(error) bool) (http.Header, error) {
 	ctx, task := gotrace.NewTask(ctx, "AliyunSDK.statObject")
 	defer task.End()
 	return DoWithRetryContext(
 		ctx,
 		"s3 head object",
 		func() (http.Header, error) {
-			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-				counter.FileService.S3.Head.Add(1)
-			}, a.perfCounterSets...)
-			return a.bucket.GetObjectMeta(
-				key,
-				oss.WithContext(ctx),
-			)
+			return a.getObjectMeta(ctx, key, false)
 		},
 		maxRetryAttemps,
-		IsRetryableError,
+		retry,
 	)
+}
+
+const (
+	aliyunWriteID         = "mo-write-id"
+	aliyunEOFProbeTimeout = 2 * time.Second
+	aliyunPutConfirmed    = "confirmed"
+)
+
+// Keep credential-provider throws from a supplemental HEAD inside the probe.
+// The original EOF still determines whether the caller may retry the write.
+func (a *AliyunSDK) probeObjectMeta(ctx context.Context, key string, detailed bool) (h http.Header, reason string, err error) {
+	// A credential callback can leave through throw before getObjectMeta returns.
+	reason = "head-signing-failed"
+	defer catch(&err)
+	h, err = a.getObjectMeta(ctx, key, detailed)
+	if err == nil {
+		return h, "", nil
+	}
+	var serviceErr oss.ServiceError
+	if errors.As(err, &serviceErr) && serviceErr.StatusCode == http.StatusNotFound {
+		return h, "head-not-found", err
+	}
+	return h, "head-failed", err
+}
+
+func (a *AliyunSDK) getObjectMeta(ctx context.Context, key string, detailed bool) (http.Header, error) {
+	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+		counter.FileService.S3.Head.Add(1)
+	}, a.perfCounterSets...)
+	if detailed {
+		// Basic GetObjectMeta does not return user metadata.
+		return a.bucket.GetObjectDetailedMeta(key, oss.WithContext(ctx))
+	}
+	return a.bucket.GetObjectMeta(key, oss.WithContext(ctx))
+}
+
+var aliyunCRCTable = crc64.MakeTable(crc64.ECMA)
+
+// The object writer owns these immutable entries until the synchronous Write
+// returns. The upload still goes through the original reader and cache path.
+type aliyunReplayablePut struct {
+	io.Reader
+	entries []IOEntry
+}
+
+type aliyunPutBody struct {
+	src      io.Reader
+	buffered *bytes.Reader // independent cursor on the buffered PUT
+	// The HTTP transport may still be reading when PutObject returns an error.
+	read   atomic.Int64
+	failed atomic.Bool
+}
+
+func (b *aliyunPutBody) Read(p []byte) (int, error) {
+	n, err := b.src.Read(p)
+	if err != nil && err != io.EOF {
+		b.failed.Store(true)
+	}
+	b.read.Add(int64(n))
+	return n, err
+}
+
+func (b *aliyunPutBody) confirmationFailure(ctx context.Context, size int64) string {
+	switch {
+	case ctx.Err() != nil:
+		return "context-done"
+	case b.read.Load() != size:
+		return "body-incomplete"
+	case b.failed.Load():
+		return "body-read-error"
+	default:
+		return ""
+	}
+}
+
+func (a *AliyunSDK) confirmPut(ctx context.Context, key, id string, size int64, body *aliyunPutBody) (reason string, probeErr error) {
+	if reason := body.confirmationFailure(ctx, size); reason != "" {
+		return reason, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, aliyunEOFProbeTimeout, context.DeadlineExceeded)
+	defer cancel()
+	h, reason, err := a.probeObjectMeta(ctx, key, true)
+	if err != nil {
+		return reason, err
+	}
+	if h.Get("X-Oss-Meta-"+aliyunWriteID) != id {
+		return "write-id-mismatch", nil
+	}
+	if h.Get(oss.HTTPHeaderContentLength) != strconv.FormatInt(size, 10) {
+		return "length-mismatch", nil
+	}
+	serverCRC, err := strconv.ParseUint(h.Get(oss.HTTPHeaderOssCRC64), 10, 64)
+	if err != nil {
+		return "crc-missing-or-invalid", nil
+	}
+	matches := body.matchesCRC(ctx, size, serverCRC)
+	if reason := body.confirmationFailure(ctx, size); reason != "" {
+		return reason, ctx.Err()
+	}
+	if !matches {
+		return "crc-mismatch", nil
+	}
+	return aliyunPutConfirmed, nil
+}
+
+func (b *aliyunPutBody) matchesCRC(ctx context.Context, size int64, want uint64) bool {
+	if b.buffered != nil {
+		if int64(b.buffered.Len()) != size {
+			return false
+		}
+		h := crc64.New(aliyunCRCTable)
+		_, _ = b.buffered.WriteTo(h)
+		return h.Sum64() == want
+	}
+
+	// Hash only on a lost reply. A generic stream cannot be reread, and
+	// hashing every healthy upload a second time adds significant CPU cost.
+	r, ok := b.src.(*aliyunReplayablePut)
+	if !ok {
+		return false
+	}
+	var total int64
+	var sum uint64
+	for _, entry := range r.entries {
+		total += entry.Size
+		for data := entry.Data; len(data) > 0; {
+			if ctx.Err() != nil {
+				return false
+			}
+			n := min(len(data), 1<<20)
+			sum = crc64.Update(sum, aliyunCRCTable, data[:n])
+			data = data[n:]
+		}
+	}
+	return total == size && sum == want
 }
 
 func (a *AliyunSDK) putObject(
@@ -453,6 +601,7 @@ func (a *AliyunSDK) putObject(
 	r io.Reader,
 	sizeHint *int64,
 	expire *time.Time,
+	attempt int,
 ) (err error) {
 	defer catch(&err)
 	ctx, task := gotrace.NewTask(ctx, "AliyunSDK.putObject")
@@ -468,26 +617,57 @@ func (a *AliyunSDK) putObject(
 		opts = append(opts, oss.Expires(*expire))
 	}
 
-	var n atomic.Int64
-	r = &countingReader{R: r, C: &n}
+	body := &aliyunPutBody{src: r}
+	var writeID string
 	if sizeHint != nil {
 		opts = append(opts, oss.ContentLength(*sizeHint))
+		if *sizeHint >= 0 && isFreshAliyunKey(ctx, key) {
+			switch source := r.(type) {
+			case *bytes.Reader:
+				snapshot := *source
+				body.buffered = &snapshot
+				writeID = rand.Text()
+			case *aliyunReplayablePut:
+				writeID = rand.Text()
+			}
+			if writeID != "" {
+				opts = append(opts, oss.Meta(aliyunWriteID, writeID))
+			}
+		}
 		defer func() {
-			if err == nil && n.Load() != *sizeHint {
+			if err == nil && body.read.Load() != *sizeHint {
 				err = moerr.NewSizeNotMatchNoCtx(key)
 			}
 		}()
 	}
-
 	recordS3PutRequest(ctx, a.perfCounterSets...)
 
 	err = a.bucket.PutObject(
 		key,
-		r,
+		body,
 		opts...,
 	)
+	if errors.Is(err, io.EOF) {
+		reason := "ineligible-key-or-source"
+		var probeErr error
+		if attempt > 1 {
+			// HEAD can verify this PUT, but an earlier attempt can still publish
+			// after the caller reuses the key. Preserve the current PUT's EOF.
+			reason = "prior-put-attempt"
+		} else if writeID != "" {
+			reason, probeErr = a.confirmPut(ctx, key, writeID, *sizeHint, body)
+		}
+		confirmed := reason == aliyunPutConfirmed
+		logutil.Warn("Aliyun PUT returned EOF", zap.String("key", key), zap.String("write-id", writeID),
+			zap.Int64p("size", sizeHint), zap.Int64("bytes-read", body.read.Load()), zap.Bool("confirmed", confirmed),
+			zap.Int("attempt", attempt), zap.String("reason", reason),
+			storageErrorField("error", err), storageErrorField("probe-error", probeErr))
+		if confirmed {
+			err = nil
+		}
+	}
 	if err == nil {
-		recordS3AcceptedBytes(ctx, n.Load(), a.perfCounterSets...)
+		recordS3AcceptedBytes(ctx, body.read.Load(), a.perfCounterSets...)
 	}
 	return err
 }

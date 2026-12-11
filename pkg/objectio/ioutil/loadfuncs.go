@@ -445,6 +445,44 @@ func LoadColumnDataByTopN(
 	return sels, dists, fromCache, err
 }
 
+// LoadColumnsByRankedVectorTopN pins one embedding column, acquiring the key
+// lease on the first contender. The same key lease supplies the output keys.
+func LoadColumnsByRankedVectorTopN(
+	ctx context.Context,
+	column, keyColumn uint16,
+	typ, keyType types.Type,
+	fs fileservice.FileService,
+	location objectio.Location,
+	selectRows []int64,
+	op *objectio.IndexReaderTopOp,
+	keyOutput *vector.Vector,
+	mp *mpool.MPool,
+	policy fileservice.Policy,
+) ([]int64, []float64, error) {
+	if mp == nil {
+		return nil, nil, moerr.NewInvalidInputNoCtx("nil mpool for object column topn")
+	}
+	embeddings, _, err := readColumnsData(ctx, []uint16{column}, []types.Type{typ},
+		fs, location, nil, mp, policy, objectio.ShareScopedDecodedColumn)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer objectio.ReleaseIOVector(&embeddings)
+
+	var keys fileservice.IOVector
+	defer objectio.ReleaseIOVector(&keys)
+	loadKey := func() (fileservice.IOEntry, error) {
+		var err error
+		keys, _, err = readColumnsData(ctx, []uint16{keyColumn}, []types.Type{keyType},
+			fs, location, nil, mp, policy, objectio.ShareScopedDecodedColumn)
+		if err != nil {
+			return fileservice.IOEntry{}, err
+		}
+		return keys.Entries[0], nil
+	}
+	return objectio.SearchCachedRankedVectorTopN(ctx, embeddings.Entries[0], selectRows, op, mp, loadKey, keyOutput)
+}
+
 // LoadColumnDataBySearchAndCheckTS searches a varlen column and checks whether
 // any selected row's requested commit timestamp lies in (from, to].
 func LoadColumnDataBySearchAndCheckTS(

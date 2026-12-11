@@ -14,6 +14,41 @@
 
 package types
 
+import "math"
+
+const (
+	OrderCollationBinary = "binary"
+	// OrderCollationPhysicalFloat orders a float key as its packed storage identity.
+	OrderCollationPhysicalFloat = "physical_float"
+)
+
+// PhysicalKeyCollation describes the non-default comparison for a physical key.
+func PhysicalKeyCollation(oid T) string {
+	if oid == T_char || oid == T_varchar {
+		return OrderCollationBinary
+	}
+	if oid.IsFloat() {
+		return OrderCollationPhysicalFloat
+	}
+	return ""
+}
+
+func Float32PhysicalCompare(x, y float32) int {
+	a, b := math.Float32bits(x), math.Float32bits(y)
+	// Match the packer: flip every bit for negatives and only the sign
+	// bit for nonnegatives, then compare as unsigned integers.
+	a ^= (0 - (a >> 31)) | 1<<31
+	b ^= (0 - (b >> 31)) | 1<<31
+	return GenericAscCompare(a, b)
+}
+
+func Float64PhysicalCompare(x, y float64) int {
+	a, b := math.Float64bits(x), math.Float64bits(y)
+	a ^= (0 - (a >> 63)) | 1<<63
+	b ^= (0 - (b >> 63)) | 1<<63
+	return GenericAscCompare(a, b)
+}
+
 func BoolAscCompare(x, y bool) int {
 	if x == y {
 		return 0

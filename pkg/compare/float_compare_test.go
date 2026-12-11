@@ -15,6 +15,7 @@
 package compare
 
 import (
+	"bytes"
 	"math"
 	"testing"
 
@@ -70,5 +71,54 @@ func TestFloatOrderCompareOrdersNaNAndNull(t *testing.T) {
 				require.Positive(t, cmp.Compare(0, 0, 3, 1))
 			}
 		})
+	}
+}
+
+func TestPhysicalFloatOrderMatchesPackedIdentity(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		require.Zero(t, mp.CurrNB())
+		mpool.DeleteMPool(mp)
+	})
+	packer := types.NewPacker()
+	t.Cleanup(packer.Close)
+	t.Run("float32", func(t *testing.T) {
+		bits := []uint32{0xffc00002, 0xffc00001, 0xff800000, 0xbf800000, 0x80000000, 0, 0x3f800000, 0x7f800000, 0x7fc00001, 0x7fc00002}
+		v := vector.NewVec(types.T_float32.ToType())
+		defer v.Free(mp)
+		var packed [][]byte
+		for _, bit := range bits {
+			f := math.Float32frombits(bit)
+			require.NoError(t, vector.AppendFixed(v, f, false, mp))
+			packer.Reset()
+			packer.EncodeFloat32(f)
+			packed = append(packed, packer.Bytes())
+		}
+		assertPhysicalOrder(t, v, packed)
+	})
+	t.Run("float64", func(t *testing.T) {
+		bits := []uint64{0xfff8000000000002, 0xfff8000000000001, 0xfff0000000000000, 0xbff0000000000000, 1 << 63, 0, 0x3ff0000000000000, 0x7ff0000000000000, 0x7ff8000000000001, 0x7ff8000000000002}
+		v := vector.NewVec(types.T_float64.ToType())
+		defer v.Free(mp)
+		var packed [][]byte
+		for _, bit := range bits {
+			f := math.Float64frombits(bit)
+			require.NoError(t, vector.AppendFixed(v, f, false, mp))
+			packer.Reset()
+			packer.EncodeFloat64(f)
+			packed = append(packed, packer.Bytes())
+		}
+		assertPhysicalOrder(t, v, packed)
+	})
+}
+
+func assertPhysicalOrder(t *testing.T, v *vector.Vector, packed [][]byte) {
+	t.Helper()
+	cmp := NewOrderWithCollation(*v.GetType(), false, false, types.OrderCollationPhysicalFloat)
+	cmp.Set(0, v)
+	for i, a := range packed {
+		for j, b := range packed {
+			require.Equal(t, bytes.Compare(a, b), cmp.Compare(0, 0, int64(i), int64(j)))
+		}
 	}
 }

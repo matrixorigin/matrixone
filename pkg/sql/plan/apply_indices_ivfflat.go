@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
 
 type ivfIndexContext struct {
@@ -1398,11 +1399,8 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 			return false
 		}
 	}
-	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
-		name, err := q.String()
-		if err != nil || !strings.EqualFold(name, "float32") {
-			return false
-		}
+	if name, explicit := ivfEntryQuantization(ivf.params); explicit && !strings.EqualFold(name, metric.Quantization_F32_Str) {
+		return false
 	}
 	eq := scalar[0].GetF()
 	if eq.GetFunc().GetObjName() != "=" || len(eq.Args) != 2 {
@@ -1655,8 +1653,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.
 		// A quantized or asynchronously maintained entry can straddle that bound.
-		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		requireCoveredL2 = asyncIndex || quantization.Exists()
+		_, explicitQuantization := ivfEntryQuantization(ivfCtx.params)
+		requireCoveredL2 = asyncIndex || explicitQuantization
 		// Ordinary filtered searches already using IVF can keep the entries
 		// reader's Top-K when their only distance predicate is an upper bound.
 		// Keep the original plan choice for ordinary queries on explicit encodings.
@@ -2204,6 +2202,27 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = joinNodeID
 	}
 
+	// Ordinary bounded POST uses the same tuple at the nested SQL, CN merge,
+	// and final result limits. Membership and multi-round plans have other caps.
+	mode := vecCtx.rankOption.GetMode()
+	if !pushdownEnabled && !usePreFilter && tblCfg.CoveredScalar == nil &&
+		(mode == "" || mode == "post") && outerResultNeedExpr != nil {
+		cols := tableFuncNode.TableDef.Cols
+		scorePos := int32(1)
+		if ivfPostNeedsRawScore(ivfCtx) {
+			scorePos = int32(len(cols))
+			const rawScore = "__mo_ivf_raw_score"
+			tableFuncNode.TableDef.Cols = append(cols, &plan.ColDef{
+				Name: rawScore, OriginName: rawScore, Typ: cols[1].Typ,
+			})
+		}
+		tableFuncNode.IndexReaderParam.OrderBy = []*plan.OrderBySpec{
+			{Expr: GetColExpr(cols[1].Typ, tableFuncTag, scorePos), Flag: plan.OrderBySpec_ASC},
+			{Expr: GetColExpr(cols[0].Typ, tableFuncTag, 0), Flag: plan.OrderBySpec_ASC,
+				Collation: types.PhysicalKeyCollation(types.T(cols[0].Typ.Id))},
+		}
+	}
+
 	// Register the search only after accepting the plan. The business query
 	// can already use the default alias for its own table.
 	alias := "mo_ivf_alias_0"
@@ -2226,20 +2245,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		scanNode.Offset = nil
 	}
 
-	// Create SortBy, still sort directly by table function's score, let remap map ColRef to corresponding output column
-	orderByScore := []*OrderBySpec{
-		{
-			Expr: &plan.Expr{
-				Typ: tableFuncNode.TableDef.Cols[1].Typ, // score column
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 1, // score column
-					},
-				},
-			},
-			Flag: vecCtx.sortDirection,
-		},
+	projectedScore := GetColExpr(tableFuncNode.TableDef.Cols[1].Typ, tableFuncTag, 1)
+	orderByScore := DeepCopyOrderBySpecList(tableFuncNode.IndexReaderParam.OrderBy)
+	if len(orderByScore) == 0 {
+		orderByScore = []*OrderBySpec{{Expr: DeepCopyExpr(projectedScore), Flag: vecCtx.sortDirection}}
 	}
 	resultLimit, resultOffset := vectorResultPagination(vecCtx)
 
@@ -2255,7 +2264,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	projNode.Children[0] = sortByID
 
-	projectedScore := orderByScore[0].Expr
 	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
 	needsSQLScore := postL2Predicate != nil
 	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
@@ -2362,6 +2370,27 @@ func ivfPostL2UpperPredicate(ivf *ivfIndexContext, remaining []*plan.Expr, bound
 	return nil
 }
 
+func ivfEntryQuantization(params string) (name string, explicit bool) {
+	q, _ := sonic.GetFromString(params, catalog.Quantization)
+	if !q.Exists() {
+		return "", false
+	}
+	name, _ = q.String()
+	return name, true
+}
+
+func ivfPostNeedsRawScore(ivf *ivfIndexContext) bool {
+	entryType := types.T(ivf.partType.Id)
+	name, _ := ivfEntryQuantization(ivf.params)
+	if quantized, ok := quantizer.ToVectorType(name); ok {
+		entryType = quantized
+	}
+	// Every distinct nonnegative F32 value has a distinct F64 square root.
+	// F64 input and affine rescaling can collapse distinct scores.
+	return entryType == types.T_array_int8 || entryType == types.T_array_uint8 ||
+		ivf.origFuncName == metric.DistFn_L2Distance && entryType != types.T_array_float32
+}
+
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
 	return ivf.origFuncName == metric.DistFn_L2Distance && ivfUsesSourcePrecision(ivf, async, types.T_array_float32)
 }
@@ -2375,15 +2404,14 @@ func ivfUsesSourcePrecision(ivf *ivfIndexContext, async bool, elemType types.T) 
 			return false
 		}
 	}
-	q, _ := sonic.GetFromString(ivf.params, catalog.Quantization)
-	if !q.Exists() {
+	name, explicit := ivfEntryQuantization(ivf.params)
+	if !explicit {
 		return true
 	}
-	name, err := q.String()
 	if elemType == types.T_array_float64 {
-		return err == nil && strings.EqualFold(name, metric.Quantization_F64_Str)
+		return strings.EqualFold(name, metric.Quantization_F64_Str)
 	}
-	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
+	return strings.EqualFold(name, metric.Quantization_F32_Str)
 }
 
 func projectsIvfOrderScore(proj, child *plan.Node, order *plan.Expr) bool {
