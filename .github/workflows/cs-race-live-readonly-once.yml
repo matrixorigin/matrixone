@@ -13,7 +13,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
       github.ref == 'refs/heads/weilu-runner-test' &&
-      github.event.before == 'efaa46ca07a55ecaa714fe59913a097a94173b3b'
+      github.event.before == 'de34c6c134de3772a4068d2b66cabd7445048e33'
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +37,20 @@ jobs:
           sparse-checkout: scripts/coverage_cs_capacity.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Install kubectl locally for kubeconfig validation
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64) arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          url="https://dl.k8s.io/release/v1.31.0/bin/linux/$arch/kubectl"
+          curl --fail --silent --show-error --location --connect-timeout 5 --max-time 45 "$url" -o "$RUNNER_TEMP/kubectl"
+          curl --fail --silent --show-error --location --connect-timeout 5 --max-time 15 "$url.sha256" -o "$RUNNER_TEMP/kubectl.sha256"
+          printf '%s  %s\n' "$(< "$RUNNER_TEMP/kubectl.sha256")" "$RUNNER_TEMP/kubectl" | sha256sum --check --status
+          chmod 700 "$RUNNER_TEMP/kubectl"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: List existing runner pools without creating or dispatching anything
         timeout-minutes: 2
         env:
