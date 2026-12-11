@@ -476,6 +476,8 @@ func tableExprMentionsSequenceMutation(te tree.TableExpr) bool {
 		return tableExprMentionsSequenceMutation(t.Left) || tableExprMentionsSequenceMutation(t.Right)
 	case *tree.ParenTableExpr:
 		return tableExprMentionsSequenceMutation(t.Expr)
+	case *tree.UnpivotTableExpr:
+		return tableExprMentionsSequenceMutation(t.Source)
 	case *tree.Select:
 		return selectMentionsSequenceMutation(t)
 	case *tree.ParenSelect:

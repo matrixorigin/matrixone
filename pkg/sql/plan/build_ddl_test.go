@@ -2089,6 +2089,30 @@ func TestGenViewTableDefPersistsExpandedStarSelectList(t *testing.T) {
 	require.ErrorContains(t, err, "column n_extra does not exist")
 }
 
+func TestGenViewTableDefPersistsExpandedStarInsideUnpivot(t *testing.T) {
+	const rootSQL = "create view v_unpivot as select u.k, u.v from (select * from nation) s unpivot (v for k in (n_nationkey, n_regionkey)) u"
+	ctx := &rootSQLCompilerContext{
+		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		rootSQL:             rootSQL,
+	}
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, rootSQL, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	built, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	tableDef := built.GetDdl().GetCreateView().GetTableDef()
+	var viewData ViewData
+	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
+	require.NotContains(t, viewData.Definition, "*")
+	require.Contains(t, viewData.Definition, "`nation`.`n_nationkey`")
+	require.Contains(t, viewData.Definition, "`nation`.`n_regionkey`")
+
+	replayed, err := buildOneQuery(t, ctx, viewData.Definition, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"k", "v"}, replayed.GetQuery().GetHeadings())
+}
+
 func TestGenViewTableDefPersistsExpandedStarForMultiStatementRootSQL(t *testing.T) {
 	const rootSQL = "create view v_star_multi as select * from nation; select 1"
 	ctx := &rootSQLCompilerContext{

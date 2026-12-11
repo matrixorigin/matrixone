@@ -679,6 +679,8 @@ func tableExprHasStar(table tree.TableExpr) bool {
 		return tableExprHasStar(tableExpr.Expr)
 	case *tree.ParenTableExpr:
 		return tableExprHasStar(tableExpr.Expr)
+	case *tree.UnpivotTableExpr:
+		return tableExprHasStar(tableExpr.Source)
 	case *tree.JoinTableExpr:
 		return tableExprHasStar(tableExpr.Left) || tableExprHasStar(tableExpr.Right) || joinCondHasStar(tableExpr.Cond)
 	case *tree.ApplyTableExpr:
@@ -1517,6 +1519,11 @@ func viewTableExprWithExpandedStars(
 		stableExpr, rewritten := viewTableExprWithExpandedStars(tableExpr.Expr, expandedSelectLists)
 		stableParen.Expr = stableExpr
 		return &stableParen, rewritten
+	case *tree.UnpivotTableExpr:
+		stableUnpivot := *tableExpr
+		stableExpr, rewritten := viewTableExprWithExpandedStars(tableExpr.Source, expandedSelectLists)
+		stableUnpivot.Source = stableExpr
+		return &stableUnpivot, rewritten
 	case *tree.JoinTableExpr:
 		stableJoin := *tableExpr
 		left, leftRewritten := viewTableExprWithExpandedStars(tableExpr.Left, expandedSelectLists)

@@ -7852,3 +7852,18 @@ func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
 		})
 	}
 }
+
+func TestUnpivotKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"select unpivot from unpivot",
+		"select unpivot.c from t unpivot",
+		"select unpivot(1)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.IsType(t, &tree.Select{}, stmt)
+		})
+	}
+}

@@ -15,6 +15,7 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -580,6 +581,9 @@ func (l *Lexer) Lex(lval *yySymType) int {
 	if typ == ID && l.lastToken != int('.') && strings.EqualFold(str, "asof") && l.asofJoinPhraseAhead() {
 		typ = ASOF
 	}
+	if typ == ID && l.lastToken != int('.') && strings.EqualFold(str, "unpivot") && l.unpivotClauseAhead() {
+		typ = UNPIVOT
+	}
 	// ADMIN is contextual to the role-grant clause `WITH ADMIN OPTION`
 	// (MySQL 8.0 GRANT role TO user WITH ADMIN OPTION). Everywhere else the
 	// word stays a plain identifier: users, roles, CTEs, tables and columns
@@ -711,6 +715,28 @@ func (l *Lexer) adminOptionAhead() bool {
 	return next == OPTION
 }
 
+// unpivotClauseAhead distinguishes a table suffix from a bare identifier,
+// function call, or derived table alias with a column list.
+func (l *Lexer) unpivotClauseAhead() bool {
+	lookahead := *l.scanner
+	lookahead.strBuilder = bytes.Buffer{}
+	if lookahead.MysqlSpecialComment != nil {
+		sub := *lookahead.MysqlSpecialComment
+		sub.strBuilder = bytes.Buffer{}
+		lookahead.MysqlSpecialComment = &sub
+	}
+	if token, _ := lookahead.Scan(); token != int('(') {
+		return false
+	}
+	token, word := lookahead.Scan()
+	// The grammar checks whether a keyword in this position is a valid ident.
+	if token != ID && token != QUOTE_ID && (token <= 0 || !isUnquotedIdentifierLetterAt(word, 0)) {
+		return false
+	}
+	token, _ = lookahead.Scan()
+	return token == FOR
+}
+
 // hasAsofLeftFactorAlias follows the right edge of a table-reference chain,
 // which is the table factor immediately preceding an ASOF modifier.
 func hasAsofLeftFactorAlias(expr tree.TableExpr) bool {
@@ -718,6 +744,8 @@ func hasAsofLeftFactorAlias(expr tree.TableExpr) bool {
 		switch e := expr.(type) {
 		case *tree.AliasedTableExpr:
 			return e.As.Alias != ""
+		case *tree.UnpivotTableExpr:
+			return e.Alias != ""
 		case *tree.JoinTableExpr:
 			if e.Right != nil {
 				expr = e.Right
