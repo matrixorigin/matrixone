@@ -1552,6 +1552,10 @@ func (e *Engine) EnsureTenantCatalogHistory(ctx context.Context, id uint32, at t
 	return err
 }
 
+func (e *Engine) HasFullCatalogSubscription() bool {
+	return !e.config.lazyCatalogSubscription
+}
+
 func (e *Engine) TracksTenantCatalog() bool {
 	return e.config.lazyCatalogSubscription && e.config.idleTTL > 0 && (e.config.idleMode == "observe" || e.config.idleMode == "evict")
 }

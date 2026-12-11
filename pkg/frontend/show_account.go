@@ -507,6 +507,13 @@ func updateObjectCount(ori *vector.Vector, cnt int64, rowIdx int) {
 }
 
 func doShowAccounts(ctx context.Context, ses *Session, sa *tree.ShowAccounts) (err error) {
+	account := ses.GetTenantInfo()
+	if account.IsSysTenant() {
+		if eng := sessionCatalogEngine(ses); eng == nil || !eng.HasFullCatalogSubscription() {
+			return moerr.NewInvalidState(ctx, "SHOW ACCOUNTS for sys requires a full catalog CN")
+		}
+	}
+
 	var sql string
 	var accIds [][]int64
 	var accInfosBatches []*batch.Batch
@@ -538,8 +545,6 @@ func doShowAccounts(ctx context.Context, ses *Session, sa *tree.ShowAccounts) (e
 
 	bh := ses.GetRawBatchBackgroundExec(ctx)
 	defer bh.Close()
-
-	account := ses.GetTenantInfo()
 
 	err = bh.Exec(ctx, "begin;")
 	t0 := time.Now()

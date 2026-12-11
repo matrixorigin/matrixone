@@ -124,6 +124,34 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 	require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='mixed_b'").Scan(&id))
 	cold := lazy.RawService().(cnservice.Service).GetEngine().(*disttae.Engine).PushClient()
 	require.False(t, cold.CanServeAccount(id, types.MaxTs().ToTimestamp()))
+	t.Run("sys show accounts requires a full CN", func(t *testing.T) {
+		for _, query := range []string{"show accounts", "show accounts like 'mixed_b'", "show accounts like 'mixed_a'"} {
+			_, err := sys.ExecContext(ctx, query)
+			require.ErrorContains(t, err, "SHOW ACCOUNTS for sys requires a full catalog CN")
+		}
+		require.False(t, cold.DebugCatalogAccountState(id).InWantedAccounts)
+		onlyAccount := func(db *sql.DB, query, want string) {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, query)
+			require.NoError(t, err)
+			defer rows.Close()
+			cols, err := rows.Columns()
+			require.NoError(t, err)
+			require.True(t, rows.Next())
+			var name string
+			dest := make([]any, len(cols))
+			for i := range dest {
+				dest[i] = new(any)
+			}
+			dest[0] = &name
+			require.NoError(t, rows.Scan(dest...))
+			require.Equal(t, want, name)
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		}
+		onlyAccount(reader, "show accounts like 'mixed_b'", "mixed_b")
+		onlyAccount(a, "show accounts", "mixed_a")
+	})
 	cn := full.RawService().(cnservice.Service)
 	push := cn.GetEngine().(*disttae.Engine).PushClient()
 	reconnected := make(chan struct{}, 1)
