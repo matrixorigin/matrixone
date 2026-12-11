@@ -25,6 +25,8 @@ jobs:
         uses: matrixorigin/CI/actions/seed-go-caches@main
         with:
           flavor: race
+          transport: registry
+          image: registry.cn-shanghai.aliyuncs.com/matrixorigin/matrixone@sha256:7591a261324decb2a8784a13ea321ec2b92fba715019ac0177e8e6a83483b467
       - name: Require a completed seed
         run: |
           test -s "$GOCACHE/.matrixone-seed.json" || { echo 'No seed was published; no cache speed claim is possible.'; exit 1; }
