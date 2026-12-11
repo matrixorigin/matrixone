@@ -548,6 +548,7 @@ type paginationCarryBinding struct {
 	pos            int32
 	ambiguous      bool
 	ambiguousTable bool
+	projectedOnly  bool
 }
 
 // Bind the possible dependency against the subject's actual FROM. Only a
@@ -615,6 +616,50 @@ func (bc *BindContext) paginationCarryGroupKey(binding *Binding, pos int32, ref 
 	return ok && groupPos >= 0 && int(groupPos) < len(bc.groups)
 }
 
+// Record only an already bound visible source column. Use relation tags
+// and ordinals, not SQL spelling, so a same-named alias or another database
+// cannot substitute for the requested input or widen the DISTINCT keys.
+func (bc *BindContext) recordPaginationProjectedCarries(probes []tree.PaginationCarryProbe) {
+	for _, p := range probes {
+		if !p.ProjectedOnly {
+			continue
+		}
+		if bc.paginationProjectedCarry == nil {
+			bc.paginationProjectedCarry = make(map[paginationCarryName]paginationCarryBinding)
+		}
+		key := paginationCarryName{database: p.Database, table: p.Qualifier, column: p.Column}
+		binding, ambiguousTable := bc.resolveTableBinding(p.Database, p.Qualifier)
+		if ambiguousTable {
+			bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguousTable: true, projectedOnly: true}
+			continue
+		}
+		if binding == nil {
+			continue
+		}
+		pos := binding.FindColumn(p.Column)
+		if pos == AmbiguousName {
+			bc.paginationProjectedCarry[key] = paginationCarryBinding{ambiguous: true, projectedOnly: true}
+			continue
+		}
+		if pos < 0 {
+			continue
+		}
+		for i, project := range bc.projects {
+			if source, ok := transparentOutputSourceExpr(project); ok {
+				project = source
+			}
+			col := project.GetCol()
+			if col != nil && col.RelPos == bc.groupTag && col.ColPos >= 0 && int(col.ColPos) < len(bc.groups) {
+				col = bc.groups[col.ColPos].GetCol()
+			}
+			if col != nil && col.RelPos == binding.tag && col.ColPos == pos {
+				bc.paginationProjectedCarry[key] = paginationCarryBinding{pos: int32(i), projectedOnly: true}
+				break
+			}
+		}
+	}
+}
+
 // Read the subject probe result by its unique internal heading. Exactly
 // one heading must exist per probe, even if the input name was ambiguous.
 // The probe and wrapper can be independently cloned: no mutable AST-side
@@ -627,6 +672,24 @@ func (bc *BindContext) installPaginationCarryLookup(c context.Context, probes []
 	bc.paginationCarryLookup = make(map[paginationCarryName]paginationCarryBinding, len(probes))
 	for _, p := range probes {
 		key := paginationCarryName{database: p.Database, table: p.Qualifier, column: p.Column}
+		if p.ProjectedOnly {
+			// The derived input carries its actual subject context and
+			// visible projection order. No private heading is introduced.
+			source := bc.builder.ctxByNode[b.nodeId]
+			if source == nil || source.paginationProjectedCarry == nil {
+				return moerr.NewInternalError(c, "missing DISTINCT pagination projection metadata")
+			}
+			if projected, ok := source.paginationProjectedCarry[key]; ok {
+				if !projected.ambiguous && !projected.ambiguousTable {
+					if projected.pos < 0 || int(projected.pos) >= len(b.cols) {
+						return moerr.NewInternalError(c, "DISTINCT pagination projection out of range")
+					}
+					projected.binding = b
+				}
+				bc.paginationCarryLookup[key] = projected
+			}
+			continue
+		}
 		found := 0
 		for i, alias := range []string{p.ValueAlias, p.MissingAlias, p.AmbiguousAlias, p.AmbiguousTableAlias} {
 			pos := b.FindColumn(alias)

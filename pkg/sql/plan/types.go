@@ -1046,7 +1046,10 @@ type BindContext struct {
 	// a synthetic page after its own local lookup, or when that page binds
 	// a fully qualified direct ORDER expression.
 	paginationCarryLookup map[paginationCarryName]paginationCarryBinding
-	bindingPageOrder      bool
+	// DISTINCT carries refer to existing output positions, never added
+	// projections. Only the synthetic page that asks for them consumes these.
+	paginationProjectedCarry map[paginationCarryName]paginationCarryBinding
+	bindingPageOrder         bool
 
 	builder *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for

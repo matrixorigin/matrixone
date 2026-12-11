@@ -457,12 +457,13 @@ type SelectClause struct {
 	PaginationCarryLookup []PaginationCarryProbe
 }
 
-// PaginationCarryProbe carries the original lookup identity and four
-// disjoint internal headings. Exactly one heading is emitted by the
-// subject's actual bind: bound value, absent name or ambiguity.
+// PaginationCarryProbe carries an original lookup identity. Ordinary
+// subjects emit one of four disjoint internal headings; DISTINCT subjects
+// instead publish only the ordinal of an already selected source column.
 type PaginationCarryProbe struct {
 	Database, Qualifier, Column                                   string
 	ValueAlias, MissingAlias, AmbiguousAlias, AmbiguousTableAlias string
+	ProjectedOnly                                                 bool
 }
 
 func (node *SelectClause) Format(ctx *FmtCtx) {

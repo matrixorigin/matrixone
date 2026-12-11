@@ -1629,6 +1629,39 @@ func TestReview6254199080PaginationOwnership(t *testing.T) {
 					descPage := strings.Replace(directPage, physical+".a asc", "("+physical+".a) desc", 1)
 					query(t, fmt.Sprintf(descPage, "page_physical.a", grouping, "select 1"), []string{"a"}, [][]int{{2}})
 				}
+				t.Run("distinct_qualified_direct_key", func(t *testing.T) {
+					exec("create table page_distinct(a int,b int)")
+					defer exec("drop table page_distinct")
+					exec("insert into page_distinct values(1,2),(1,3),(2,1)")
+					const relation = "r6254_db.page_distinct"
+					pageSQL := strings.ReplaceAll(physicalPage, physical, relation)
+					pageSQL = strings.Replace(pageSQL, "select %s from", "select distinct %s from", 1)
+					query(t, fmt.Sprintf(pageSQL, "page_distinct.a", "", "select 1"), []string{"a"}, [][]int{{1}})
+					qualified := strings.Replace(pageSQL, ", a asc", ", "+relation+".a desc", 1)
+					query(t, fmt.Sprintf(qualified, "page_distinct.a", "", "select 1"), []string{"a"}, [][]int{{2}})
+					twoPart := strings.Replace(qualified, relation+".a desc", "page_distinct.a desc", 1)
+					query(t, fmt.Sprintf(twoPart, "page_distinct.a", "", "select 1"), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(qualified, "page_distinct.*", "", "select 1"), []string{"a"}, [][]int{{2}})
+					query(t, fmt.Sprintf(qualified, "page_distinct.a", "group by page_distinct.a", "select 1"), []string{"a"}, [][]int{{2}})
+					// The same selected binding remains accessible under a
+					// different output alias and inside a direct expression.
+					aliasOrder := strings.Replace(qualified, relation+".a desc", "("+relation+".a+0) desc", 1)
+					aliasOrder = strings.Replace(aliasOrder, "select a from q", "select shown from q", 1)
+					query(t, fmt.Sprintf(aliasOrder, "page_distinct.a as shown", "", "select 1"), []string{"shown"}, [][]int{{2}})
+					// Both rows with a=1 collapse even though their b differs.
+					all := strings.Replace(pageSQL, ", a asc", ", "+relation+".a asc", 1)
+					all = strings.Replace(all, ") limit 1) select a from q", ") limit 2) select a from q order by a", 1)
+					query(t, fmt.Sprintf(all, "page_distinct.a", "", "select 1"), []string{"a"}, [][]int{{1}, {2}})
+					nonprojected := strings.Replace(qualified, relation+".a desc", relation+".b asc", 1)
+					_, err := conn.ExecContext(ctx, fmt.Sprintf(nonprojected, "page_distinct.a", "", "select 1"))
+					require.Error(t, err, "DISTINCT cannot widen its projection for an unselected key")
+					_, err = conn.ExecContext(ctx, fmt.Sprintf(qualified, "page_distinct.b as a", "", "select 1"))
+					require.Error(t, err, "a same-named projection alias must not impersonate a qualified input")
+					wrong := strings.Replace(qualified, relation+".a desc", "r6254_absent.page_distinct.a desc", 1)
+					_, err = conn.ExecContext(ctx, fmt.Sprintf(wrong, "page_distinct.a", "", "select 1"))
+					require.ErrorContains(t, err, "missing FROM-clause entry")
+				})
+
 				// A compound sort may carry a hidden nonprojected input.
 				// Likewise a projection alias named b must not replace the
 				// database-qualified physical b used by ORDER BY.

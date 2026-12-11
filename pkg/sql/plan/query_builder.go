@@ -8263,8 +8263,63 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			resolveFromTables(scTerm.From.Tables)
 		}
 		sc, okSc := terminal.Select.(*tree.SelectClause)
-		if !okSc || sc.Distinct || sc.From == nil {
+		if !okSc || sc.From == nil {
 			return nil, nil, nil, nil, false
+		}
+		if sc.Distinct {
+			// Generated grouping-set and SAMPLE outputs have their own
+			// projection contracts; do not infer an ordinary slot there.
+			if selectClauseHasSampleExpr(sc) || len(sc.OrderByOriginalExprs) > 0 ||
+				sc.GroupBy != nil && (sc.GroupBy.Apart || sc.GroupBy.Cube || sc.GroupBy.GroupingSets || sc.GroupBy.Rollup) {
+				return nil, nil, nil, nil, false
+			}
+			// DISTINCT must not gain another value projection. Record
+			// qualified direct sort names for the subject's real binding
+			// to match against the already selected output positions.
+			var probes []tree.PaginationCarryProbe
+			seen := map[paginationCarryName]struct{}{}
+			for _, item := range orders {
+				if item == nil || item.Expr == nil {
+					continue
+				}
+				walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+					if _, sub := e.(*tree.Subquery); sub {
+						return false
+					}
+					un, ok := e.(*tree.UnresolvedName)
+					if !ok || un.Star || un.NumParts < 2 || un.NumParts > 3 {
+						return true
+					}
+					key := paginationCarryName{database: un.DbName(), table: un.TblName(), column: un.ColName()}
+					if _, found := seen[key]; !found {
+						seen[key] = struct{}{}
+						probes = append(probes, tree.PaginationCarryProbe{Database: key.database, Qualifier: key.table, Column: key.column, ProjectedOnly: true})
+					}
+					return true
+				})
+			}
+			if len(probes) == 0 {
+				return nil, nil, nil, nil, false
+			}
+			clone, memo := cloneTreeSelectCorrespondence(subject, capture)
+			if clone == nil {
+				return nil, nil, nil, nil, false
+			}
+			term := clone
+			for {
+				paren, ok := term.Select.(*tree.ParenSelect)
+				if !ok || paren.Select == nil {
+					break
+				}
+				term = paren.Select
+			}
+			clause, ok := term.Select.(*tree.SelectClause)
+			if !ok {
+				return nil, nil, nil, nil, false
+			}
+			clause.PaginationCarryProbes = probes
+			stageCarryProbes = probes
+			return clone, memo, nil, nil, true
 		}
 		// Probes may add values to an ordinary row projection. For a
 		// grouped terminal, restrict them to the same legal group-key
@@ -8931,7 +8986,9 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 				stageTrimExprs = trimForStage
 				stageQualRenames = qualRenames
-				carried = true
+				// Projected-only DISTINCT carries need neither an
+				// added column nor a trimming projection.
+				carried = len(trimForStage) > 0
 			}
 		}
 		hostEnclosingWith()
@@ -10141,6 +10198,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	projectionBinder = NewProjectionBinder(builder, ctx, havingBinder)
 	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
 		return
+	}
+	if expandedSelectClause != nil {
+		ctx.recordPaginationProjectedCarries(expandedSelectClause.PaginationCarryProbes)
 	}
 	var viewRawProjects []*plan.Expr
 	if ctx.restoreViewMySQLSpecialTypes && astOrderBy != nil && !ctx.isDistinct &&
@@ -13022,18 +13082,22 @@ func (builder *QueryBuilder) bindSelectClause(
 		start := len(selectList)
 		probes := make(tree.SelectExprs, 0, len(clause.PaginationCarryProbes))
 		for _, probe := range clause.PaginationCarryProbes {
-			probes = append(probes, ctx.paginationCarryProjection(probe, clause.GroupBy != nil || astTimeWindow != nil))
-		}
-		if selectList, err = appendSelectList(builder, ctx, selectList, probes...); err != nil {
-			return
-		}
-		if capture, metadataBinding := builder.compCtx.(viewDependencyScope); metadataBinding {
-			if err = capture.chargeViewColumns(len(selectList) - start); err != nil {
-				return
+			if !probe.ProjectedOnly {
+				probes = append(probes, ctx.paginationCarryProjection(probe, clause.GroupBy != nil || astTimeWindow != nil))
 			}
 		}
-		if err = registerAliases(start); err != nil {
-			return
+		if len(probes) > 0 {
+			if selectList, err = appendSelectList(builder, ctx, selectList, probes...); err != nil {
+				return
+			}
+			if capture, metadataBinding := builder.compCtx.(viewDependencyScope); metadataBinding {
+				if err = capture.chargeViewColumns(len(selectList) - start); err != nil {
+					return
+				}
+			}
+			if err = registerAliases(start); err != nil {
+				return
+			}
 		}
 	}
 
