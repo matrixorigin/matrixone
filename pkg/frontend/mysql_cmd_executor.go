@@ -5491,6 +5491,10 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}
 
 		return resp, nil
+	case COM_STATISTICS:
+		stats := ses.getRoutineManager().statisticsText(time.Now())
+		return NewResponse(StatisticsResponse, 0, 0, 0, 0, int(COM_STATISTICS), stats), nil
+
 	case COM_PING:
 		setRowCount(ses, ses.GetProc(), 0)
 		resp = NewGeneralOkResponse(COM_PING, ses.GetTxnHandler().GetServerStatus())

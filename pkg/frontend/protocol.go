@@ -37,6 +37,7 @@ const (
 	ResultResponse
 	// LocalInfileRequest local infile message
 	LocalInfileRequest
+	StatisticsResponse
 )
 
 const (
@@ -245,6 +246,8 @@ func (mp *MysqlProtocolImpl) SendResponse(ctx context.Context, resp *Response) e
 			return mp.sendOKPacket(resp.affectedRows, resp.lastInsertId, status, resp.warnings, "")
 		}
 		return mp.sendOKPacket(resp.affectedRows, resp.lastInsertId, status, resp.warnings, s)
+	case StatisticsResponse:
+		return mp.writePackets([]byte(resp.data.(string)))
 	case EoFResponse:
 		return mp.sendEOFPacket(0, status)
 	case ErrorResponse:

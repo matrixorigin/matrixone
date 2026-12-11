@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -42,6 +43,8 @@ import (
 )
 
 type RoutineManager struct {
+	startedAt              time.Time
+	questions              atomic.Uint64
 	lockReadLimiter        *motrace.LockReadLimiter
 	mu                     sync.RWMutex
 	ctx                    context.Context
@@ -469,6 +472,10 @@ func (rm *RoutineManager) Handler(rs *Conn, msg []byte) error {
 	ses := routine.getSession()
 
 	req := ToRequest(payload)
+	switch req.cmd {
+	case COM_QUERY, COM_STMT_EXECUTE, COM_INIT_DB:
+		rm.questions.Add(1)
+	}
 	//handle request
 	err = routine.handleRequest(req)
 	if routine.isTerminalRetired() && (err == nil || skipClientQuit(err.Error())) {
@@ -666,6 +673,7 @@ func NewRoutineManager(ctx context.Context, service string) (*RoutineManager, er
 	}
 	sqlTaskCtx, cancelSQLTasks := context.WithCancel(ctx)
 	rm := &RoutineManager{
+		startedAt:        time.Now(),
 		lockReadLimiter:  motrace.NewLockReadLimiter(),
 		ctx:              ctx,
 		sqlTaskCtx:       sqlTaskCtx,
