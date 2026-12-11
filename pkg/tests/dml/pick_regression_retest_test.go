@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +47,21 @@ func openRetestSQLDBForCN(t *testing.T, c embed.Cluster, index int) *sql.DB {
 	require.NoError(t, err)
 	db.SetMaxOpenConns(1)
 	return db
+}
+
+func openBranchTestDatabase(t *testing.T, c embed.Cluster) (*sql.DB, string) {
+	t.Helper()
+	db := openRetestSQLDB(t, c)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	name := strings.ToLower(strings.ReplaceAll(testutils.GetDatabaseName(t), "/", "_"))
+	execSQLDB(t, t.Context(), db, "create database `"+name+"`")
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		execSQLDB(t, ctx, db, "drop database `"+name+"`")
+	})
+	execSQLDB(t, t.Context(), db, "use `"+name+"`")
+	return db, name
 }
 
 func TestDataBranchPickRetestRegressions(t *testing.T) {

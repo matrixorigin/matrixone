@@ -294,6 +294,95 @@ func TestLocalDomainMaxPass(t *testing.T) {
 	require.Equal(t, LocalDomainUnprofitable, d2.Snapshot().PassReason, "the default bound is 0.1")
 }
 
+// A join-build domain preferred for a target of a scan domain is admitted
+// with the query's other domains: they reserve first, whichever operator
+// starts first. A build domain that covers every target of the shared domain
+// runs on that domain's reservation, so the two are never both charged.
+func TestLocalDomainAdmissionReservesBaselineFirst(t *testing.T) {
+	// 20M and 15M keys need a filter of about 32 MiB, 10M keys about 16 MiB.
+	const large, medium, small = 20e6, 15e6, 10e6
+	for _, tc := range []struct {
+		name          string
+		shared, build int64
+		capacity      uint64 // 0: exactly what the admitted domains may hold
+		later         bool   // an unrelated baseline domain takes part
+		replace       bool   // the build domain covers every target of shared
+		refused       bool   // the build domain is refused
+	}{
+		{name: "both fit", shared: large, build: small, capacity: 64 << 20},
+		{name: "only the shared domain fits", shared: large, build: small, capacity: 40 << 20, refused: true},
+		{name: "a later baseline domain is served before the build domain", shared: large, build: small, capacity: 56 << 20, later: true, refused: true},
+		{name: "the build domain replaces the shared domain", shared: large, build: small, replace: true},
+		// The review's case: 20M, 15M and 10M keys. Reserving the build domain
+		// before the shared domain is released would need all three at once.
+		{name: "a replacement holds no more than the larger side", shared: large, build: medium, later: true, replace: true},
+		{name: "a larger build domain adds only the difference", shared: small, build: large, later: true, replace: true},
+		{name: "a refused build domain replaces nothing", shared: small, build: large, capacity: 40 << 20, later: true, replace: true, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared, _ := NewLocalDomain(types.T_int64, tc.shared, 1, 2, 250e6)
+			later, _ := NewLocalDomain(types.T_int64, small, 1, 1, 250e6)
+			build, _ := NewLocalDomain(types.T_int64, tc.build, 1, 1, 250e6)
+			for _, d := range []*LocalDomain{shared, later, build} {
+				require.NotNil(t, d)
+				t.Cleanup(d.Close)
+			}
+			baseline := []*LocalDomain{shared}
+			want := shared.peak
+			if tc.later {
+				baseline = append(baseline, later)
+				want += later.peak
+			}
+			replaced := tc.replace && !tc.refused
+			switch {
+			case replaced:
+				want += max(shared.peak, build.peak) - shared.peak
+			case !tc.refused:
+				want += build.peak
+			}
+			capacity := tc.capacity
+			if capacity == 0 {
+				capacity = want
+			}
+			proc, g := localDomainTestProcess(t, capacity)
+			admission := NewLocalDomainAdmission(baseline, []*LocalDomain{build})
+			if tc.replace {
+				admission.Replace(shared, build)
+			}
+			// The build domain's operator starts first.
+			require.NoError(t, build.PrepareProbe(proc))
+			require.Equal(t, tc.refused, build.AdmissionRefused())
+			require.Equal(t, !tc.refused, build.Enabled())
+			require.Equal(t, !replaced, shared.Enabled())
+			require.False(t, shared.AdmissionRefused())
+			if tc.later {
+				require.True(t, later.Enabled())
+			}
+			if replaced {
+				require.Equal(t, LocalDomainReplaced, shared.Snapshot().PassReason)
+			}
+			require.Equal(t, want, g.Snapshot().Used)
+			require.Equal(t, want, g.Snapshot().PeakUsed, "no reservation is held only for a moment")
+
+			// A replaced domain's source and probes pass without work.
+			source, err := shared.Begin(proc, 0, 1)
+			require.NoError(t, err)
+			source.Complete(false)
+			bloom, empty, err := shared.Wait(proc.Ctx)
+			require.NoError(t, err)
+			require.False(t, empty && replaced)
+			require.Equal(t, replaced, bloom == nil)
+			// The build domain's own operators find it admitted.
+			require.NoError(t, build.PrepareProbe(proc))
+			require.Equal(t, want, g.Snapshot().Used)
+			for _, d := range []*LocalDomain{shared, later, build} {
+				d.Close()
+			}
+			require.Zero(t, g.Snapshot().Used)
+		})
+	}
+}
+
 // A filter sized for far fewer keys than its sources add passes most absent
 // keys. Completion measures that and turns the domain into PASS; the same
 // filter at its sized load stays active.
