@@ -62,6 +62,7 @@ type issue31401CopyObserver struct {
 }
 
 func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
+	fixtureRunID := time.Now().UnixNano()
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
@@ -76,12 +77,16 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				master := strings.HasPrefix(scenario, "master_")
 				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 				defer cancel()
-				name := "issue31401_txn_" + scenario
-				resetIssue277xxDatabase(t, ctx, db, name)
+				name := fmt.Sprintf("issue31401_txn_%d_%s", fixtureRunID, scenario)
+				// Run-scoped names preserve direct creation without allowing stale
+				// catalog state from an earlier shared-cluster run to collide.
+				execSQLRequire(t, ctx, db, "create database `"+name+"`")
 				defer func() {
 					clean, stop := context.WithTimeout(context.Background(), 10*time.Second)
 					defer stop()
-					_, _ = db.ExecContext(clean, "drop database if exists "+name)
+					if _, err := db.ExecContext(clean, "drop database if exists `"+name+"`"); err != nil {
+						t.Errorf("drop issue31401 database %s: %v", name, err)
+					}
 				}()
 				lineageRemoved := mode == "lineage_removed"
 				lineageMode := mode == "lineage" || mode == "late_lineage" || lineageRemoved
@@ -113,7 +118,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 						defer stop()
-						_, _ = db.ExecContext(cleanup, "drop snapshot if exists "+name)
+						if _, err := db.ExecContext(cleanup, "drop snapshot if exists "+name); err != nil {
+							t.Errorf("drop issue31401 snapshot %s: %v", name, err)
+						}
 					}()
 				}
 				if mode == "fk_grant" {
@@ -121,7 +128,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					defer func() {
 						cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 						defer stop()
-						_, _ = db.ExecContext(cleanup, "drop role if exists "+name)
+						if _, err := db.ExecContext(cleanup, "drop role if exists "+name); err != nil {
+							t.Errorf("drop issue31401 role %s: %v", name, err)
+						}
 					}()
 					execSQLRequire(t, ctx, db, "grant select on table "+name+".t to "+name)
 				}
