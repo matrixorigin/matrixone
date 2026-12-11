@@ -565,12 +565,12 @@ func (rm *RoutineManager) MigrateConnectionFromWithContext(
 		if states := function.UserLevelLocksForMigration(routine.getSession().proc); len(states) > 0 {
 			return moerr.NewInternalErrorNoCtx("cannot migrate connection while user-level locks are held")
 		}
-		return routine.migrateConnectionFromWithContext(ctx, nil)
+		return routine.migrateConnectionFromWithContext(ctx, nil, false)
 	case query.MigrateConnFromAction_MigrateConnFromEnableUserLevelLockRelease:
 		routine.getSession().userLevelLocksMigrated = false
 		return nil
 	default:
-		return routine.migrateConnectionFromWithContext(ctx, resp)
+		return routine.migrateConnectionFromWithContext(ctx, resp, req.UserDefinedVarsSupported)
 	}
 }
 

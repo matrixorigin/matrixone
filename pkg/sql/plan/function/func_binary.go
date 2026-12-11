@@ -12359,17 +12359,8 @@ func validateAESIV(functionName string, modeInfo aesModeInfo, hasIV, nullIV bool
 }
 
 func getAESMode(proc *process.Process) (aesModeInfo, error) {
-	mode := "aes-128-ecb"
-	if proc != nil && proc.GetResolveVariableFunc() != nil {
-		if v, err := proc.GetResolveVariableFunc()("block_encryption_mode", true, false); err == nil && v != nil {
-			if s, ok := v.(string); ok && s != "" {
-				mode = s
-			}
-		}
-	}
-	mode = strings.ToLower(mode)
-	switch mode {
-	case "aes-128-ecb":
+	switch strings.ToLower(process.ResolveBlockEncryptionMode(proc)) {
+	case "", "aes-128-ecb":
 		return aesModeInfo{keyLen: 16, needsIV: false, useCBC: false}, nil
 	case "aes-256-cbc":
 		return aesModeInfo{keyLen: 32, needsIV: true, useCBC: true}, nil

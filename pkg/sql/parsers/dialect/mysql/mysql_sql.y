@@ -3015,21 +3015,21 @@ var_assignment:
 |   NAMES charset_name
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
         }
     }
 |   NAMES charset_name COLLATE DEFAULT
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
         }
     }
 |   NAMES charset_name COLLATE name_string
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: tree.NewNumVal($2, $2, false, tree.P_char),
             Reserved: tree.NewNumVal($4, $4, false, tree.P_char),
         }
@@ -3037,7 +3037,7 @@ var_assignment:
 |   NAMES DEFAULT
     {
         $$ = &tree.VarAssignmentExpr{
-            Name: strings.ToLower($1),
+            Name: strings.ToLower($1), SetNames: true,
             Value: &tree.DefaultVal{},
         }
     }

@@ -303,6 +303,7 @@ func (th *TxnHandler) Create(execCtx *ExecCtx) error {
 			clearBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 			setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 		} else {
+			clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
 			setBits(&th.optionBits, OPTION_NOT_AUTOCOMMIT)
 			clearBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 		}
@@ -870,6 +871,7 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 			return err
 		}
 		clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
+		setBits(&th.optionBits, OPTION_AUTOCOMMIT)
 		setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
 	} else if old && !on { //on -> off
 		clearBits(&th.optionBits, OPTION_AUTOCOMMIT)
@@ -879,12 +881,20 @@ func (th *TxnHandler) SetAutocommit(execCtx *ExecCtx, old, on bool) error {
 	return nil
 }
 
-func (th *TxnHandler) setAutocommitOn() {
+// withDerivedAutocommit saves both masks before the derived query changes
+// them and restores the exact outer transaction flags when it exits.
+func (th *TxnHandler) withDerivedAutocommit() func() {
 	th.mu.Lock()
-	defer th.mu.Unlock()
+	optionBits, serverStatus := th.optionBits, th.serverStatus
 	clearBits(&th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT)
 	setBits(&th.optionBits, OPTION_AUTOCOMMIT)
 	setBits(&th.serverStatus, uint32(SERVER_STATUS_AUTOCOMMIT))
+	th.mu.Unlock()
+	return func() {
+		th.mu.Lock()
+		th.optionBits, th.serverStatus = optionBits, serverStatus
+		th.mu.Unlock()
+	}
 }
 
 func (th *TxnHandler) IsShareTxn() bool {

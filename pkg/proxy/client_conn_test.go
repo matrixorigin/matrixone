@@ -2516,7 +2516,10 @@ func Test_connectToBackend_UsesRouteSelectedOnlyForFirstLogin(t *testing.T) {
 	require.Equal(t, 0, router.routeForTransferCalls)
 
 	// Migration / transfer must export the source first and use plain Connect.
-	source := &migrationUserLockQueryClient{userLevelLockReleaseSupported: true}
+	source := &migrationUserLockQueryClient{
+		userLevelLockReleaseSupported: true,
+		userDefinedVars:               []byte{1},
+	}
 	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
 		clusterservice.WithServices([]metadata.CNService{
 			{ServiceID: "source", SQLAddress: "127.0.0.1:7000", QueryAddress: "query"},

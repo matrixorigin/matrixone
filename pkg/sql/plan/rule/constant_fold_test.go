@@ -131,3 +131,37 @@ func TestConstantFoldKeepsRandomBytesPerEvaluation(t *testing.T) {
 		})
 	}
 }
+
+func TestConstantFoldKeepsSessionDependentAES(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	literal := func(value string) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Lit{
+			Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: value}},
+		}}
+	}
+	call := func(name string, argTypes []types.Type, result types.T, args ...*plan.Expr) *plan.Expr {
+		overload, err := function.GetFunctionByName(t.Context(), name, argTypes)
+		require.NoError(t, err)
+		return &plan.Expr{Typ: plan.Type{Id: int32(result)}, Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{Obj: overload.GetEncodedOverloadID(), ObjName: name}, Args: args,
+		}}}
+	}
+	varchar, blob := types.T_varchar.ToType(), types.T_blob.ToType()
+	for _, name := range []string{"aes_encrypt", "aes_decrypt"} {
+		t.Run(name, func(t *testing.T) {
+			aes := call(name, []types.Type{varchar, varchar}, types.T_blob, literal("x"), literal("k"))
+			overload, ok := function.GetFunctionByIdWithoutError(aes.GetF().Func.Obj)
+			require.True(t, ok)
+			require.True(t, overload.CannotFold())
+			require.False(t, overload.InvalidInSchema())
+			require.False(t, function.GetFunctionIsVolatileOrRealTimeRelatedByName(name))
+			expr := call("hex", []types.Type{blob}, types.T_varchar, aes)
+			require.False(t, IsConstant(expr, true))
+			for _, prepared := range []bool{false, true} {
+				folded := NewConstantFold(prepared).constantFold(expr, proc)
+				require.NotNil(t, folded.GetF())
+				require.NotNil(t, folded.GetF().Args[0].GetF())
+			}
+		})
+	}
+}

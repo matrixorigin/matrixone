@@ -959,6 +959,8 @@ type ExecCtx struct {
 	input           *UserInput
 	//In the session migration, skip the response to the client
 	inMigration bool
+	// replayingMigrationSet limits the proxy SET journal to session system variables.
+	replayingMigrationSet bool
 	// Set only by the MySQL protocol dispatcher, not by internal SQL callers.
 	clientSQLRequest bool
 	// analyzeDerived marks a nested query executed by ANALYZE rather than a client SELECT.
@@ -1603,19 +1605,11 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 		}
 	}
 
-	// ensure session system variables container exists in embed/basic cluster
-	if ses.sesSysVars == nil {
-		ses.sesSysVars = &SystemVariables{mp: make(map[string]interface{})}
-	}
-	// Guard: session vars must not share storage with global vars.
-	if ses.gSysVars != nil && ses.sesSysVars == ses.gSysVars {
-		ses.sesSysVars = ses.gSysVars.Clone()
-	}
-
+	vars := ses.sessionVariablesForWrite()
 	if def.UpdateSessVar != nil {
-		err = def.UpdateSessVar(ctx, ses, ses.sesSysVars, name, val)
+		err = def.UpdateSessVar(ctx, ses, vars, name, val)
 	} else {
-		ses.sesSysVars.Set(name, val)
+		vars.Set(name, val)
 	}
 	if err == nil && name == "sql_mode" {
 		ses.updateSqlModeCaches(oldMatrixOneNative, val)
@@ -1642,6 +1636,16 @@ func (ses *Session) SetSessionSysVar(ctx context.Context, name string, val inter
 		ses.RemoveAllPrepareStmts()
 	}
 	return
+}
+
+func (ses *Session) sessionVariablesForWrite() *SystemVariables {
+	// Embedded sessions may not yet have their own system variables.
+	if ses.sesSysVars == nil {
+		ses.sesSysVars = &SystemVariables{mp: make(map[string]interface{})}
+	} else if ses.sesSysVars == ses.gSysVars {
+		ses.sesSysVars = ses.gSysVars.Clone()
+	}
+	return ses.sesSysVars
 }
 
 func validateTimeoutLimits(ctx context.Context, ses *Session, name string, val interface{}) error {

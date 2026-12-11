@@ -255,6 +255,14 @@ func (proc *Process) DetachPrepareParams() PrepareParamsState {
 	return state
 }
 
+// BorrowPrepareParams preserves ownership across a derived statement that
+// shares this process. Its cleanup may clear the borrowed binding.
+func (proc *Process) BorrowPrepareParams() func() {
+	state := proc.DetachPrepareParams()
+	proc.setPrepareParams(state.prepareParams, state.isBin, false)
+	return func() { proc.RestorePrepareParams(state) }
+}
+
 // RestorePrepareParams restores state previously returned by
 // DetachPrepareParams.
 func (proc *Process) RestorePrepareParams(state PrepareParamsState) {

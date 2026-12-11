@@ -1746,7 +1746,10 @@ func TestTransferSync_SkipCachePopOnMigration(t *testing.T) {
 	serverProxy, server := net.Pipe()
 	defer serverProxy.Close()
 	defer server.Close()
-	source := &migrationUserLockQueryClient{userLevelLockReleaseSupported: true}
+	source := &migrationUserLockQueryClient{
+		userLevelLockReleaseSupported: true,
+		userDefinedVars:               []byte{1},
+	}
 	cluster := clusterservice.NewMOCluster("", nil, 0, clusterservice.WithDisableRefresh(),
 		clusterservice.WithServices([]metadata.CNService{
 			{ServiceID: "source", SQLAddress: serverProxy.RemoteAddr().String(), QueryAddress: "query"},

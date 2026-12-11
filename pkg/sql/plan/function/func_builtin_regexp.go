@@ -1020,9 +1020,14 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 }
 
 func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, occurrence int64) (r string, err error) {
-	// check position
-	if pos < 1 || pos > int64(len(str)) {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, len(str))
+	// Convert the character position to a byte offset in the original input.
+	start := 0
+	for character := int64(1); character < pos && start < len(str); character++ {
+		_, width := utf8.DecodeRuneInString(str[start:])
+		start += width
+	}
+	if pos < 1 || start == len(str) {
+		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
 	}
 	// check occurrence
 	if occurrence < 0 {
@@ -1036,18 +1041,17 @@ func (rs *regexpSet) regularReplace(pat string, str string, repl string, pos, oc
 	}
 
 	expand := strings.ContainsAny(repl, "$\\")
-	var matches [][]int
-	if expand {
-		matches = reg.FindAllStringSubmatchIndex(str, -1)
-	} else if pos == 1 && occurrence == 0 {
-		return reg.ReplaceAllLiteralString(str, repl), nil
-	} else {
-		matches = reg.FindAllStringIndex(str, -1)
+	if !expand && occurrence == 0 {
+		return reg.ReplaceAllLiteralStringFrom(str, repl, start), nil
 	}
-
-	for len(matches) > 0 && int64(matches[0][0]) < pos-1 {
-		matches = matches[1:]
+	limit := -1
+	if occurrence > 0 {
+		if occurrence-1 > int64(len(str)-start) {
+			return str, nil
+		}
+		limit = int(occurrence)
 	}
+	matches := reg.FindAllStringSubmatchIndexFrom(str, start, limit)
 	if len(matches) == 0 || occurrence > int64(len(matches)) {
 		return str, nil
 	}

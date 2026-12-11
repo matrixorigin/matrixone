@@ -241,3 +241,47 @@ func TestSQLFileAccessContextIsAcquisitionScoped(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, SQLFileAccessContext(canceled, proc).Err(), context.Canceled)
 }
+
+func TestBorrowPrepareParamsRetainsOuterOwnership(t *testing.T) {
+	for _, owned := range []bool{true, false} {
+		mp := mpool.MustNewZero()
+		t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		proc := &Process{Base: &BaseProcess{mp: mp}}
+		params := vector.NewVec(types.T_text.ToType())
+		require.NoError(t, vector.AppendBytes(params, []byte("binary parameter longer than inline storage"), false, proc.Mp()))
+		allocated := mp.CurrNB() + mp.OnHeapCurrNB()
+		require.Positive(t, allocated)
+		kinds := []vector.PrepareParamKind{vector.PrepareParamBinaryString}
+		if owned {
+			proc.SetOwnedPrepareParamsWithMeta(params, []bool{true}, kinds)
+		} else {
+			proc.SetPrepareParamsWithMeta(params, []bool{true}, kinds)
+		}
+
+		for i := 0; i < 2; i++ {
+			restore := proc.BorrowPrepareParams()
+			require.Same(t, params, proc.GetPrepareParams())
+			require.False(t, proc.Base.prepareParamsOwned)
+			proc.Free()
+			require.Equal(t, allocated, mp.CurrNB()+mp.OnHeapCurrNB())
+			restore()
+			require.Same(t, params, proc.GetPrepareParams())
+			require.Equal(t, owned, proc.Base.prepareParamsOwned)
+			require.True(t, proc.GetPrepareParamIsBin(0))
+			require.Equal(t, kinds[0], proc.GetPrepareParamKind(0))
+		}
+		proc.Free()
+		if !owned {
+			require.Equal(t, allocated, mp.CurrNB()+mp.OnHeapCurrNB())
+			params.Free(proc.Mp())
+		}
+		require.Zero(t, mp.CurrNB()+mp.OnHeapCurrNB())
+	}
+}
+
+func TestGetPrepareParamsAtWithoutBindings(t *testing.T) {
+	proc := &Process{Base: &BaseProcess{}, Ctx: t.Context()}
+	value, err := proc.GetPrepareParamsAt(0)
+	require.ErrorContains(t, err, "index 0 not exists")
+	require.Nil(t, value)
+}

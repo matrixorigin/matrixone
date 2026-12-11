@@ -17,7 +17,8 @@ package tree
 // Do evaluates its expressions for their side effects and discards the values.
 type Do struct {
 	statementImpl
-	Exprs []DoExpr
+	Exprs               []DoExpr
+	HasParameterMarkers bool
 }
 
 type DoExpr struct {

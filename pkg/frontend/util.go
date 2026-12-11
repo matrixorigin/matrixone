@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +231,7 @@ func getExprValueWithPrepareMeta(
 		return v.ColName(), nil
 	}
 
-	return evalScalarExpression(e, ses, execCtx, preparedExpression, valueType, isBin...)
+	return evalScalarExpression(e, ses, execCtx, preparedExpression, false, valueType, isBin...)
 }
 
 // evalScalarExpression uses SELECT semantics for scalar expressions, including
@@ -240,6 +241,7 @@ func evalScalarExpression(
 	ses *Session,
 	execCtx *ExecCtx,
 	preparedExpression bool,
+	discard bool,
 	valueType *types.Type,
 	isBin ...*bool,
 ) (interface{}, error) {
@@ -275,9 +277,13 @@ func evalScalarExpression(
 		return nil, err
 	}
 
-	//run the statement in the same session
-	ses.ClearResultBatches()
-	//!!!different ExecCtx
+	output := discardExpressionResult
+	if !discard {
+		ses.ClearResultBatches()
+		defer ses.ClearResultBatches()
+		output = batchFetcher
+	}
+
 	tempExecCtx := ExecCtx{
 		reqCtx: execCtx.reqCtx,
 		ses:    ses,
@@ -294,8 +300,8 @@ func evalScalarExpression(
 		ses.GetTxnCompileCtx().SetExecCtx(execCtx)
 	}()
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression)
-	if err != nil {
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, preparedExpression, output)
+	if err != nil || discard {
 		return nil, err
 	}
 
@@ -474,17 +480,17 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_text, types.T_blob, types.T_datalink:
 		return vec.GetStringAt(0), nil
 	case types.T_array_float32:
-		return vector.GetArrayAt[float32](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[float32](vec, 0)), nil
 	case types.T_array_float64:
-		return vector.GetArrayAt[float64](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[float64](vec, 0)), nil
 	case types.T_array_bf16:
-		return vector.GetArrayAt[types.BF16](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[types.BF16](vec, 0)), nil
 	case types.T_array_float16:
-		return vector.GetArrayAt[types.Float16](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[types.Float16](vec, 0)), nil
 	case types.T_array_int8:
-		return vector.GetArrayAt[int8](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[int8](vec, 0)), nil
 	case types.T_array_uint8:
-		return vector.GetArrayAt[uint8](vec, 0), nil
+		return slices.Clone(vector.GetArrayAt[uint8](vec, 0)), nil
 	case types.T_decimal64:
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, 0)
 		return val.Format(vec.GetType().Scale), nil

@@ -451,3 +451,32 @@ func TestCurrentRoleContextWireRoundTrip(t *testing.T) {
 		require.Equal(t, want, got.CurrentRoleContext)
 	}
 }
+
+func TestCodecCarriesExecutionBlockEncryptionMode(t *testing.T) {
+	proc, _ := newCodecTestProcess(t)
+	t.Cleanup(func() {
+		proc.GetPrepareParams().Free(proc.Mp())
+		proc.Free()
+		mpool.DeleteMPool(proc.Mp())
+	})
+	codec := NewCodecService(fakeCodecTxnClient{op: fakeCodecTxnOperator{}}, nil, nil, nil, nil, nil, nil, nil)
+	mode := "aes-128-ecb"
+	proc.SetResolveVariableFunc(func(name string, system, global bool) (interface{}, error) {
+		if name == "block_encryption_mode" && system && !global {
+			return mode, nil
+		}
+		return nil, nil
+	})
+	for _, nextMode := range []string{"aes-256-cbc", "aes-128-ecb"} {
+		mode = nextMode
+		data, err := codec.Encode(proc, "select aes_encrypt('x','k')")
+		require.NoError(t, err)
+		var info pipeline.ProcessInfo
+		require.NoError(t, info.Unmarshal(data))
+		decoded, err := codec.Decode(proc.Ctx, info)
+		require.NoError(t, err)
+		t.Cleanup(decoded.Free)
+		require.Nil(t, decoded.GetResolveVariableFunc())
+		require.Equal(t, nextMode, ResolveBlockEncryptionMode(decoded))
+	}
+}

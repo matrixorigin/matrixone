@@ -988,6 +988,34 @@ func doSetVar(
 	}
 
 	for _, assign := range sv.Assignments {
+		if execCtx.replayingMigrationSet && !assign.SetNames {
+			if !assign.System || assign.Global {
+				continue
+			}
+			if !migrationReplayableSetValue(assign.Value) {
+				return moerr.GetOkExpectedNotSafeToStartTransfer()
+			}
+		}
+		if assign.SetNames {
+			var charset string
+			if _, useDefault := assign.Value.(*tree.DefaultVal); useDefault {
+				value, err := ses.GetGlobalSysVar("character_set_client")
+				if err != nil {
+					return err
+				}
+				charset, _ = value.(string)
+			} else {
+				charset = assign.Value.String()
+			}
+			var collation string
+			if assign.Reserved != nil {
+				collation = assign.Reserved.String()
+			}
+			if err := ses.setNames(execCtx.reqCtx, charset, collation, assign.Reserved != nil); err != nil {
+				return err
+			}
+			continue
+		}
 		name := assign.Name
 		var value interface{}
 		userVarValueType = types.Type{}
@@ -1007,22 +1035,7 @@ func doSetVar(
 			}
 		}
 
-		if name == "names" {
-			// The parser stores the explicit COLLATE name in Reserved.
-			explicitCollation := assign.Reserved != nil
-			for _, variable := range []string{
-				"character_set_client", "character_set_connection", "character_set_results",
-			} {
-				if err = setVarFunc(assign.System || explicitCollation, assign.Global, variable, value, sql); err != nil {
-					return err
-				}
-			}
-			if explicitCollation {
-				if err = setVarFunc(true, false, "collation_connection", assign.Reserved.String(), sql); err != nil {
-					return err
-				}
-			}
-		} else if name == "clear_privilege_cache" {
+		if name == "clear_privilege_cache" {
 			//if it is global variable, it does nothing.
 			if !assign.Global {
 				//if the value is 'on or off', just invalidate the privilege cache
@@ -1093,13 +1106,16 @@ handle setvar
 */
 func executeDo(ses *Session, execCtx *ExecCtx, stmt *tree.Do) error {
 	prepared := preparedSetExpression(execCtx)
+	if !prepared && stmt.HasParameterMarkers {
+		return moerr.NewParseError(execCtx.reqCtx, "parameter markers are only allowed in prepared statements")
+	}
 	for _, item := range stmt.Exprs {
 		var valueType types.Type
 		var resultType *types.Type
 		if item.Target != nil {
 			resultType = &valueType
 		}
-		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, resultType)
+		value, err := evalScalarExpression(item.Expr, ses, execCtx, prepared, item.Target == nil, resultType)
 		if err != nil {
 			return err
 		}
@@ -4679,6 +4695,9 @@ func executeStmt(ses *Session,
 	defer ses.ExitFPrint(FPExecStmt)
 	defer execCtx.closeShowMetadataAuthorizationView(ses)
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
+	if _, textExecute := execCtx.stmt.(*tree.Execute); textExecute || execCtx.input.isBinaryProtExecute {
+		defer execCtx.proc.SetPrepareParams(nil)
+	}
 
 	var cmpBegin time.Time
 	var ret interface{}

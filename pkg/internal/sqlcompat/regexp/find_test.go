@@ -520,3 +520,23 @@ func TestFindAllStringSubmatchIndex(t *testing.T) {
 		testFindAllSubmatchIndex(&test, MustCompile(test.pat).FindAllStringSubmatchIndex(test.text, -1), t)
 	}
 }
+
+func TestFindAllStringSubmatchIndexFromLimit(t *testing.T) {
+	re := MustCompile(`(a)`)
+	input := strings.Repeat("a", 4096)
+	const start = 1
+	first := testing.AllocsPerRun(3, func() {
+		matches := re.FindAllStringSubmatchIndexFrom(input, start, 1)
+		if len(matches) != 1 || matches[0][0] != start || matches[0][1] != start+1 {
+			t.Fatalf("unexpected first match: %v", matches)
+		}
+	})
+	all := testing.AllocsPerRun(3, func() {
+		if matches := re.FindAllStringSubmatchIndexFrom(input, start, -1); len(matches) != len(input)-start {
+			t.Fatalf("found %d matches, want %d", len(matches), len(input)-start)
+		}
+	})
+	if first >= all/16 {
+		t.Fatalf("one occurrence allocated %.0f times, all occurrences allocated %.0f times", first, all)
+	}
+}

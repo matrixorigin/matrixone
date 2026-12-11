@@ -535,3 +535,35 @@ func Test_BuiltIn_RegularSubstr(t *testing.T) {
 		require.Equal(t, c.expected, val, i)
 	}
 }
+
+func TestRegexpReplaceStartsAtRequestedCharacter(t *testing.T) {
+	op := newOpBuiltInRegexp()
+	for _, tc := range []struct {
+		name, input, pattern, replacement, want string
+		pos, occurrence                         int64
+	}{
+		{"overlap", "aaa", "(aa)", "<$1>", "a<aa>", 2, 0},
+		{"literal", "aaa", "aa", "X", "aX", 2, 1},
+		{"multibyte", "猫é猫é猫", "(é猫)", "<$1>", "猫<é猫><é猫>", 2, 0},
+		{"second", "界aaaaaa", "(aa)", "<$1>", "界aa<aa>aa", 2, 2},
+		{"pastMatches", "界aaaaaa", "(aa)", "<$1>", "界aaaaaa", 3, 3},
+		{"beginLine", "ab", "^b", "X", "ab", 2, 1},
+		{"beginText", "ab", `\A(b)`, "<$1>", "ab", 2, 0},
+		{"multiline", "a\nb", "(?m)^b", "X", "a\nX", 2, 1},
+		{"laterLine", "a\nb\nb", "(?m)^b", "X", "a\nb\nX", 2, 2},
+		{"endLine", "a\nb\nc", "(?m)b$", "X", "a\nX\nc", 2, 1},
+		{"endText", "猫ab", `b\z`, "X", "猫aX", 2, 0},
+		{"wordBoundary", "ab b", `\bb`, "X", "ab X", 2, 1},
+		{"nonWordBoundary", "ab b", `\Bb`, "X", "aX b", 2, 1},
+		{"nonWordBoundaryLiteralAll", "ab b", `\Bb`, "X", "aX b", 2, 0},
+		{"zeroWidthAtStart", "a b", `\b`, "X", "aX b", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := op.regMap.regularReplace(tc.pattern, tc.input, tc.replacement, tc.pos, tc.occurrence)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+	_, err := op.regMap.regularReplace(".", "猫", "X", 2, 0)
+	require.Error(t, err, "a character position cannot start inside a UTF-8 sequence")
+}

@@ -33,6 +33,10 @@ const MySQLDefaultSqlState = "HY000"
 const (
 	ErrWrongParamCountToNativeFct uint16 = 20333
 	ErrAESInvalidIV               uint16 = 20334
+	ErrUnknownCharacterSet        uint16 = 20355
+	ErrUnknownCollation           uint16 = 20356
+	ErrCollationCharsetMismatch   uint16 = 20357
+	ErrWrongValueForVar           uint16 = 20358
 )
 
 const (
@@ -467,6 +471,11 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 
 	ErrWrongParamCountToNativeFct: {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
 	ErrAESInvalidIV:               {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
+
+	ErrUnknownCharacterSet:      {ER_UNKNOWN_CHARACTER_SET, []string{"42000"}, "Unknown character set: '%-.64s'"},
+	ErrUnknownCollation:         {ER_UNKNOWN_COLLATION, []string{"HY000"}, "Unknown collation: '%-.64s'"},
+	ErrCollationCharsetMismatch: {ER_COLLATION_CHARSET_MISMATCH, []string{"42000"}, "COLLATION '%s' is not valid for CHARACTER SET '%s'"},
+	ErrWrongValueForVar:         {ER_WRONG_VALUE_FOR_VAR, []string{"42000"}, "Variable '%-.64s' can't be set to the value of '%-.200s'"},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -1108,6 +1117,22 @@ func NewDataTruncatedf(ctx context.Context, typ string, format string, args ...a
 
 func NewEnumSetValueTruncated(ctx context.Context, message string) *Error {
 	return newError(ctx, ErrEnumSetValueTruncated, message)
+}
+
+func NewUnknownCharacterSet(ctx context.Context, charset string) *Error {
+	return newError(ctx, ErrUnknownCharacterSet, charset)
+}
+
+func NewUnknownCollation(ctx context.Context, collation string) *Error {
+	return newError(ctx, ErrUnknownCollation, collation)
+}
+
+func NewCollationCharsetMismatch(ctx context.Context, collation, charset string) *Error {
+	return newError(ctx, ErrCollationCharsetMismatch, collation, charset)
+}
+
+func NewWrongValueForVar(ctx context.Context, name, value string) *Error {
+	return newError(ctx, ErrWrongValueForVar, name, value)
 }
 
 func NewInvalidArg(ctx context.Context, arg string, val any) *Error {

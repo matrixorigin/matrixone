@@ -2526,6 +2526,11 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 	if cause := context.Cause(migrationCtx); cause != nil {
 		return cause
 	}
+	// Restore final values after the SET journal and before preparing statements
+	// that may bind user-variable type metadata.
+	if err := restoreMigrationUserVars(ses, req.UserDefinedVars); err != nil {
+		return err
+	}
 	return replayMigrationPrepares(migrationCtx, ses, req.PrepareStmts)
 }
 

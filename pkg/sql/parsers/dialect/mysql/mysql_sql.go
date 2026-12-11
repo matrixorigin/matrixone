@@ -16569,8 +16569,9 @@ yydefault:
 //line mysql_sql.y:3016
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				Name:  strings.ToLower(yyDollar[1].str),
-				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
+				SetNames: true,
+				Name:     strings.ToLower(yyDollar[1].str),
+				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16580,8 +16581,9 @@ yydefault:
 //line mysql_sql.y:3023
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				Name:  strings.ToLower(yyDollar[1].str),
-				Value: tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
+				SetNames: true,
+				Name:     strings.ToLower(yyDollar[1].str),
+				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -16591,6 +16593,7 @@ yydefault:
 //line mysql_sql.y:3030
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
+				SetNames: true,
 				Name:     strings.ToLower(yyDollar[1].str),
 				Value:    tree.NewNumVal(yyDollar[2].str, yyDollar[2].str, false, tree.P_char),
 				Reserved: tree.NewNumVal(yyDollar[4].str, yyDollar[4].str, false, tree.P_char),
@@ -16603,8 +16606,9 @@ yydefault:
 //line mysql_sql.y:3038
 		{
 			yyLOCAL = &tree.VarAssignmentExpr{
-				Name:  strings.ToLower(yyDollar[1].str),
-				Value: &tree.DefaultVal{},
+				SetNames: true,
+				Name:     strings.ToLower(yyDollar[1].str),
+				Value:    &tree.DefaultVal{},
 			}
 		}
 		yyVAL.union = yyLOCAL
