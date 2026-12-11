@@ -2367,7 +2367,7 @@ function prebuilt_race_package_is_high_footprint(){
 function run_prebuilt_race_commands(){
     local stage=$1 report=$2 parallel=$3 hard_timeout_seconds=$4
     local exclusive_high_footprint=${5:-0}
-    local index candidate scheduled=0 active=0 high_footprint_active=0 progress status=0 child_status now remaining deadline
+    local index candidate scheduled=0 active=0 high_footprint_active=0 progress status=0 child_status now remaining deadline watchdog_delay
     local previous_term_trap term_pending=0
     local -a child_pids=() test_pids=() watchdog_pids=() started=()
     local -a reports=() expired=()
@@ -2538,9 +2538,11 @@ function run_prebuilt_race_commands(){
             set +m
             if prebuilt_race_cancel_requested; then cancel_prebuilt_race_commands; fi
 
+            watchdog_delay=$((remaining + hard_timeout_seconds - 10#${UT_TIMEOUT} * 60))
+            if (( watchdog_delay < 0 )); then watchdog_delay=0; fi
             set -m
             (
-                sleep "$((remaining + hard_timeout_seconds - 10#${UT_TIMEOUT} * 60))"
+                sleep "${watchdog_delay}"
                 if ut_process_group_alive "${test_pids[index]}"; then
                     : > "${expired[index]}"
                     logger "ERR" "prebuilt ${stage} package ${race_packages[index]} exceeded its hard timeout" >&2
@@ -2628,6 +2630,7 @@ function run_prebuilt_race_commands(){
 
 function run_prebuilt_embedded_tests(){
     local package_scope=$1 report_base=$2 hard_timeout_seconds=$3
+    local deadline_package=${4:-} package_deadline=${5:-0}
     local package package_dir package_import package_index=0
     local package_parallel=${UT_EMBEDDED_PACKAGE_PARALLEL}
     local high_footprint_package='github.com/matrixorigin/matrixone/pkg/embed'
@@ -2644,6 +2647,8 @@ function run_prebuilt_embedded_tests(){
         race_dirs[package_index]=${package_dir}
         race_binaries[package_index]="${report_base}.package.${package_index}.test"
         race_patterns[package_index]='.*'
+        race_deadlines[package_index]=0
+        if [[ "${package}" == "${deadline_package}" ]]; then race_deadlines[package_index]=${package_deadline}; fi
         package_index=$((package_index + 1))
     done <<< "${package_scope}"
     # Keep the high-footprint shared-cluster package out of the first pooled
@@ -2667,6 +2672,9 @@ function run_prebuilt_embedded_tests(){
                 package=${race_patterns[0]}
                 race_patterns[0]=${race_patterns[package_index]}
                 race_patterns[package_index]=${package}
+                package=${race_deadlines[0]}
+                race_deadlines[0]=${race_deadlines[package_index]}
+                race_deadlines[package_index]=${package}
             fi
             break
         fi
@@ -2867,6 +2875,8 @@ function prioritize_slow_embed_batches(){
 function run_race_test_batches_impl(){
     local package=$1 binary=$2 batches=$3 parallel=${4:-1}
     local child_go_budget=${5:-} main_contract=${6:-independent}
+    local prebuilt_scope=${7:-} prebuilt_base=${8:-}
+    local dispatch_hard_timeout=${9:-$((10#${UT_TIMEOUT} * 60 + 120))}
     local metadata="${binary}-metadata" inventory="${binary}-inventory"
     local directory import_path test_file deadline=0 status=0 index effective_go_flags
     local remaining fallback_timeout
@@ -2878,11 +2888,27 @@ function run_race_test_batches_impl(){
     # when execution starts. The parent consumes only after joining/draining.
     : > "${PREBUILT_RACE_REPORT}" || return 125
     if batched_race_cancel_requested; then return 125; fi
+    if [[ -n "${prebuilt_scope}" && -z "${prebuilt_base}" ]] ||
+        [[ -z "${prebuilt_scope}" && -n "${prebuilt_base}" ]]; then
+        return 2
+    fi
     # Preparation may use the complete ordinary command only before any
     # selected test has executed. A runtime failure never reruns earlier roots.
-    effective_go_flags=$(go env GOFLAGS 2>/dev/null) || status=1
+    if ! effective_go_flags=$(go env GOFLAGS 2>/dev/null); then
+        if [[ -n "${prebuilt_scope}" ]]; then
+            logger "ERR" "cannot verify GOFLAGS for prebuilt package preparation" >&2
+            return 1
+        fi
+        status=1
+    fi
     if batched_race_cancel_requested; then return 125; fi
-    if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then status=1; fi
+    if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then
+        if [[ -n "${prebuilt_scope}" ]]; then
+            logger "ERR" "GOFLAGS changed during prebuilt package preparation" >&2
+            return 1
+        fi
+        status=1
+    fi
     case "${main_contract}" in
         independent|cleanup-only) ;;
         *) status=1 ;;
@@ -2910,9 +2936,13 @@ function run_race_test_batches_impl(){
     fi
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
-        env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} \
-            -short -tags "${TAGS}" -p 1 -c -o "${binary}" "${package}" >&2 || status=$?
+        if [[ -n "${prebuilt_scope}" ]]; then
+            [[ -x "${binary}" ]] || status=1
+        else
+            env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
+                go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} \
+                -short -tags "${TAGS}" -p 1 -c -o "${binary}" "${package}" >&2 || status=$?
+        fi
     fi
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
@@ -2936,6 +2966,12 @@ function run_race_test_batches_impl(){
                 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
                     partition_layout=cost-lpt
                     partition_profile=${UT_RACE_COST_PROFILE}
+                    ;;
+                github.com/matrixorigin/matrixone/pkg/tests/upgrade)
+                    if [[ -n "${prebuilt_scope}" ]]; then
+                        partition_layout=cost-lpt
+                        partition_profile=${UT_RACE_COST_PROFILE}
+                    fi
                     ;;
             esac
         fi
@@ -2982,6 +3018,17 @@ function run_race_test_batches_impl(){
             fallback_timeout=$((10#${UT_TIMEOUT} * 60))
         fi
         if batched_race_cancel_requested; then return 125; fi
+        if [[ -n "${prebuilt_scope}" ]]; then
+            # No test has run. Keep the prebuilt package binaries and run the
+            # complete ordinary pool if upgrade discovery or partitioning fails.
+            rm -f "${metadata}" "${inventory}"
+            logger "WRN" "${package} batching unavailable; run the complete prebuilt package pool" >&2
+            MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" GOMAXPROCS="${child_go_budget}" \
+                run_prebuilt_embedded_tests "${prebuilt_scope}" "${prebuilt_base}" "${dispatch_hard_timeout}" \
+                    "${package}" "${deadline}"
+            return $?
+        fi
+        if batched_race_cancel_requested; then return 125; fi
         # No batch has executed and discovery is finished. Do not retain a
         # large prebuilt binary while the complete fallback links another one.
         rm -f "${metadata}" "${inventory}" "${binary}"
@@ -2991,14 +3038,42 @@ function run_race_test_batches_impl(){
         run_batched_race_fallback "${package}" "${fallback_timeout}" || status=$?
         return "${status}"
     fi
-    for (( index=0; index<batches; index++ )); do
-        (( shard_counts[index] > 0 )) || continue
-        race_packages+=("${import_path}")
-        race_dirs+=("${directory}")
-        race_binaries+=("${binary}")
-        race_patterns+=("${shard_patterns[index]}")
-        race_deadlines+=("${deadline}")
-    done
+    if [[ -n "${prebuilt_scope}" ]]; then
+        local selected selected_dir selected_import selected_index=0
+        while IFS= read -r selected; do
+            [[ -n "${selected}" ]] || continue
+            if ! IFS=$'\t' read -r selected_dir selected_import < "${prebuilt_base}.package.${selected_index}.meta" ||
+                [[ -z "${selected_dir}" || "${selected_import}" != "${selected}" || ! -x "${prebuilt_base}.package.${selected_index}.test" ]]; then
+                return 1
+            fi
+            if [[ "${selected}" == "${package}" ]]; then
+                for (( index=0; index<batches; index++ )); do
+                    (( shard_counts[index] > 0 )) || continue
+                    race_packages+=("${import_path}")
+                    race_dirs+=("${directory}")
+                    race_binaries+=("${binary}")
+                    race_patterns+=("${shard_patterns[index]}")
+                    race_deadlines+=("${deadline}")
+                done
+            else
+                race_packages+=("${selected_import}")
+                race_dirs+=("${selected_dir}")
+                race_binaries+=("${prebuilt_base}.package.${selected_index}.test")
+                race_patterns+=('.*')
+                race_deadlines+=(0)
+            fi
+            selected_index=$((selected_index + 1))
+        done <<< "${prebuilt_scope}"
+    else
+        for (( index=0; index<batches; index++ )); do
+            (( shard_counts[index] > 0 )) || continue
+            race_packages+=("${import_path}")
+            race_dirs+=("${directory}")
+            race_binaries+=("${binary}")
+            race_patterns+=("${shard_patterns[index]}")
+            race_deadlines+=("${deadline}")
+        done
+    fi
     if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/embed &&
           "${batches}" == 8 && "${parallel}" == 4 ]]; then
         # All command fields except the root filter are identical in this pool.
@@ -3019,7 +3094,7 @@ function run_race_test_batches_impl(){
     status=0
     MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${parallel}" \
         run_prebuilt_race_commands "${CURRENT_UT_COMMAND_STAGE:-serial}" "${PREBUILT_RACE_REPORT}" \
-            "${parallel}" "$((10#${UT_TIMEOUT} * 60 + 120))" || status=$?
+            "${parallel}" "${dispatch_hard_timeout}" || status=$?
     if (( status != 125 )) && ! batched_race_cancel_requested; then
         rm -f "${metadata}" "${inventory}"
     fi
@@ -3032,14 +3107,57 @@ function run_embedded_tests(){
     local prebuild_status=1
     local test_status=0
     local report_base="${CLUSTER_PREBUILD_REPORT}"
+    local prebuild_scope=${package_scope} pooled_ordinary=0
     local hard_timeout_seconds=0
     local package_dir=""
     local package_import=""
+    local ordinary_scope=${package_scope} package package_status=0 main_contract package_batches
+    local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
+    local multicn_package=github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn
+    local -a batched_packages=()
+    if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
+        for package in ${package_scope}; do
+            case "${package}" in
+                github.com/matrixorigin/matrixone/pkg/embed|\
+                github.com/matrixorigin/matrixone/pkg/tests/dml|\
+                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
+                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
+                    batched_packages+=("${package}") ;;
+            esac
+        done
+        if (( ${#batched_packages[@]} > 0 )); then
+            ordinary_scope=$(remove_packages_from_scope "${ordinary_scope}" "${batched_packages[@]}")
+        fi
+    fi
 
     if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
         finish_embedded_prebuild
         prebuild_status=$?
         if (( prebuild_status == 125 )); then return 125; fi
+    elif [[ "${OSTYPE_PREFIX}" == linux && "${UT_PARALLEL}" == 8 &&
+            "${UT_EMBEDDED_BATCHES}" == 4 && "${UT_EMBEDDED_PACKAGE_PARALLEL}" == 4 ]] &&
+        grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}" &&
+        grep -Fxq "${multicn_package}" <<< "${ordinary_scope}"; then
+        local pool_safe=1 effective_go_flags
+        for package in ${ordinary_scope}; do
+            if prebuilt_race_package_is_high_footprint "${package}"; then pool_safe=0; break; fi
+        done
+        # Prebuilt binaries must not bypass caller-supplied Go selection flags.
+        effective_go_flags=$(go env GOFLAGS 2>/dev/null) || pool_safe=0
+        if [[ -n "${GOFLAGS:-}" || -n "${effective_go_flags:-}" ]]; then pool_safe=0; fi
+        if (( pool_safe )); then
+            # Start the other long package first; the existing dispatcher then
+            # shares four slots between it, upgrade batches and remaining work.
+            prebuild_scope="${multicn_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${multicn_package}")"
+            start_embedded_prebuild "${prebuild_scope}" 2 || return $?
+            if [[ -n "${CLUSTER_PREBUILD_JOB_PID}" ]]; then
+                pooled_ordinary=1
+                finish_embedded_prebuild
+                prebuild_status=$?
+                if (( prebuild_status == 125 )); then return 125; fi
+                report_base=${CLUSTER_PREBUILD_REPORT}
+            fi
+        fi
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
         local package=""
@@ -3072,39 +3190,39 @@ function run_embedded_tests(){
                 break
             fi
             package_index=$((package_index + 1))
-        done <<< "${package_scope}"
+        done <<< "${prebuild_scope}"
     fi
     if (( prebuild_status == 0 )) && [[ -n "${report_base}" ]]; then
-        logger "INF" "Run embedded-cluster race-test packages from binaries compiled during the issues stage"
         PREBUILT_RACE_REPORT="${G_WKSP}/${G_TS}-embedded-race-report.out"
-        run_ut_command embedded "prebuilt embedded-cluster race-test packages" \
-            run_prebuilt_embedded_tests "${package_scope}" "${report_base}" "${hard_timeout_seconds}"
+        if (( pooled_ordinary )); then
+            local upgrade_binary="" index=0
+            while IFS= read -r package; do
+                [[ -n "${package}" ]] || continue
+                if [[ "${package}" == "${upgrade_package}" ]]; then
+                    upgrade_binary="${report_base}.package.${index}.test"
+                fi
+                index=$((index + 1))
+            done <<< "${prebuild_scope}"
+            run_ut_command embedded "pooled embedded-cluster race-test packages" \
+                run_race_test_batches "${upgrade_package}" "${upgrade_binary}" 4 4 2 independent "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
+        else
+            logger "INF" "Run embedded-cluster race-test packages from binaries compiled during the issues stage"
+            run_ut_command embedded "prebuilt embedded-cluster race-test packages" \
+                run_prebuilt_embedded_tests "${prebuild_scope}" "${report_base}" "${hard_timeout_seconds}"
+        fi
         test_status=$?
         if (( test_status == 125 )); then return 125; fi
         consume_race_report PREBUILT_RACE_REPORT || test_status=1
+        [[ -z "${PREBUILT_RACE_REPORT}" ]] || return 1
         cleanup_embedded_prebuild || return 1
-        return "${test_status}"
+        report_base=""
+        if (( ! pooled_ordinary )); then return "${test_status}"; fi
+        ordinary_scope=""
     fi
 
     if [[ -n "${report_base}" ]]; then
         logger "WRN" "embedded prebuild failed with status ${prebuild_status}; use the authoritative complete-scope go test"
         cleanup_embedded_prebuild || return 1
-    fi
-    local ordinary_scope=${package_scope} package package_status=0 main_contract package_batches
-    local -a batched_packages=()
-    if [[ "${UT_EMBEDDED_BATCHES}" == 4 ]]; then
-        for package in ${package_scope}; do
-            case "${package}" in
-                github.com/matrixorigin/matrixone/pkg/embed|\
-                github.com/matrixorigin/matrixone/pkg/tests/dml|\
-                github.com/matrixorigin/matrixone/pkg/tests/issues/isolated|\
-                github.com/matrixorigin/matrixone/pkg/tests/sqlintegration)
-                    batched_packages+=("${package}") ;;
-            esac
-        done
-        if (( ${#batched_packages[@]} > 0 )); then
-            ordinary_scope=$(remove_packages_from_scope "${ordinary_scope}" "${batched_packages[@]}")
-        fi
     fi
     # Reuse Go's package scheduler and the existing cluster lease pool. Keep
     # the complete wave serial if any owner requires high-footprint exclusion,
@@ -3122,7 +3240,6 @@ function run_embedded_tests(){
             ordinary_env=(MO_TEST_CLUSTER_ADMISSION_POOL_SIZE="${ordinary_parallel}" GOMAXPROCS=2)
             # The upgrade suite outlasts the other packages in this pool.
             # Give Go its link and test work first when it is in the inventory.
-            local upgrade_package=github.com/matrixorigin/matrixone/pkg/tests/upgrade
             if grep -Fxq "${upgrade_package}" <<< "${ordinary_scope}"; then
                 ordinary_scope="${upgrade_package}"$'\n'"$(remove_packages_from_scope "${ordinary_scope}" "${upgrade_package}")"
             fi

@@ -135,6 +135,103 @@ printf 'authoritative\n'
 [[ "$MODE" != test-failure ]] || exit 7
 `
 
+func TestEmbeddedOrdinaryPoolKeepsEveryPackage(t *testing.T) {
+	t.Parallel()
+	mock := `#!/bin/bash
+case "$1" in
+ version) exit 0 ;;
+ env) [[ "$MODE" != env-failure ]] || exit 7; printf '%s\n' "${GOFLAGS:-}"; exit 0 ;;
+ list)
+  package=${!#}; leaf=${package##*/}
+  if [[ "$MODE" == metadata-failure && "$leaf" == arrowload && "$*" != *TestGoFiles* ]]; then exit 7; fi
+  mkdir -p "$CASE_DIR/package-$leaf"
+  if [[ "$MODE" == testmain && "$leaf" == upgrade ]]; then
+   printf 'func TestMain() {}\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
+  else
+   printf 'package fixture\n' > "$CASE_DIR/package-$leaf/fixture_test.go"
+  fi
+  printf '%s\t%s\nfixture_test.go\n' "$CASE_DIR/package-$leaf" "$package"
+  exit 0 ;;
+ test)
+  if [[ " $* " == *' -c '* ]]; then
+   package=${!#}; leaf=${package##*/}
+   mkdir "$CASE_DIR/compiled-$leaf" || exit 90
+   [[ "$MODE" != build-failure || "$leaf" != arrowload ]] || exit 7
+   while [[ "$1" != -o ]]; do shift; done
+   if [[ "$MODE" == bad-inventory && "$leaf" == upgrade ]]; then
+    printf '#!/bin/bash\nprintf "TestA\\nTestA\\n"\n' > "$2"
+   else
+    printf '#!/bin/bash\nprintf "TestA\\nTestB\\nTestC\\nTestD\\n"\n' > "$2"
+   fi
+   chmod +x "$2"
+   exit 0
+  fi
+  touch "$CASE_DIR/fallback"
+  printf '{"Action":"pass","Package":"fallback"}\n'
+  exit 0 ;;
+ tool)
+  [[ "$2" == test2json && "$MO_TEST_CLUSTER_ADMISSION_POOL_SIZE" == 4 && "$GOMAXPROCS" == 2 ]] || exit 91
+  package=""; selector=""
+  while (( $# )); do
+   case "$1" in -p) package=$2; shift ;; -test.run=*) selector=${1#*=} ;; esac
+   shift
+  done
+  [[ -n "$package" && -n "$selector" ]] || exit 92
+  printf '%s %s\n' "$package" "$selector" >> "$CASE_DIR/events"
+  if [[ "$MODE" == failure && "$package" == */upgrade && "$selector" == *TestA* ]]; then
+   printf '{"Action":"fail","Package":"%s"}\n' "$package"
+   exit 7
+  fi
+  printf '{"Action":"pass","Package":"%s"}\n' "$package"
+  exit 0 ;;
+esac
+exit 93
+`
+	for _, mode := range []string{"success", "testmain", "bad-inventory", "low-disk", "goflags", "env-failure", "metadata-failure", "build-failure", "unknown-package", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			script := `source ./run_ut.sh UT
+function logger() { :; }
+trap handle_ut_termination TERM
+UT_PARALLEL=8 OSTYPE_PREFIX=linux UT_EMBEDDED_BATCHES=4 UT_EMBEDDED_PACKAGE_PARALLEL=4
+UT_PREBUILD_MIN_FREE_KB=1 UT_TIMEOUT=17 TAGS=matrixone_test
+scope=$'github.com/matrixorigin/matrixone/pkg/tests/upgrade\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn'
+if [[ "$MODE" == low-disk ]]; then
+ function df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nmock 1 1 0 100%% /\n'; }
+elif [[ "$MODE" == goflags ]]; then
+ export GOFLAGS='-run=TestA'
+elif [[ "$MODE" == unknown-package ]]; then
+ scope+=$'\ngithub.com/matrixorigin/matrixone/pkg/tests/unknown'
+fi
+: > "$CASE_DIR/events"
+status=0
+run_embedded_tests "$scope" || status=$?
+if [[ "$MODE" == failure ]]; then [[ "$status" == 1 ]] || exit 94; else [[ "$status" == 0 ]] || exit 95; fi
+if [[ "$MODE" == low-disk || "$MODE" == goflags || "$MODE" == env-failure || "$MODE" == metadata-failure || "$MODE" == build-failure || "$MODE" == unknown-package ]]; then
+ [[ -f "$CASE_DIR/fallback" && ! -s "$CASE_DIR/events" ]] || exit 96
+else
+ [[ ! -e "$CASE_DIR/fallback" ]] || exit 97
+ [[ $(grep -c '/multicn ' "$CASE_DIR/events") == 1 && $(grep -c '/arrowload ' "$CASE_DIR/events") == 1 ]] || exit 98
+ if [[ "$MODE" == testmain || "$MODE" == bad-inventory ]]; then
+  [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 1 ]] || exit 99
+  grep -Fxq 'github.com/matrixorigin/matrixone/pkg/tests/upgrade .*' "$CASE_DIR/events" || exit 100
+ else
+  [[ $(grep -c '/upgrade ' "$CASE_DIR/events") == 4 ]] || exit 101
+  for name in TestA TestB TestC TestD; do
+   [[ $(grep -c "/upgrade .*${name}" "$CASE_DIR/events") == 1 ]] || exit 102
+  done
+ fi
+fi
+[[ -z "$CURRENT_UT_PID$CLUSTER_PREBUILD_JOB_PID$PREBUILT_RACE_REPORT$CLUSTER_PREBUILD_DIR" ]] || exit 103
+`
+			out, err := scheduleHarnessWithMock(t, script, mock, "MODE="+mode)
+			if err != nil {
+				t.Fatalf("ordinary pool %s: %v\n%s", mode, err, out)
+			}
+		})
+	}
+}
+
 func TestEmbeddedPrebuildAuthoritativeExecution(t *testing.T) {
 	t.Parallel()
 	defaultScript := `unset UT_PREBUILD_EMBEDDED

@@ -304,7 +304,7 @@ if [[ "$USE_LPT" == 1 ]]; then
   overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
   duplicate) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 1 "$PACKAGE" TestA 2 > "$CASE_DIR/lpt-profile" ;;
   fifo) rm "$CASE_DIR/lpt-profile"; mkfifo "$CASE_DIR/lpt-profile" ;;
-  awkfail) function awk() { return 2; } ;;
+  awkfail) function awk() { cat > /dev/null; return 2; } ;;
  esac
  export UT_RACE_COST_PROFILE="$CASE_DIR/lpt-profile"
 fi
@@ -1025,6 +1025,56 @@ esac
 	want := map[string]int{"one": 1, "round": 20, "seed:a": 1, "seed:b": 1, "seed:c": 1, "example": 1, "parallel": 4}
 	if !reflect.DeepEqual(control, want) || !reflect.DeepEqual(batched, control) || !reflect.DeepEqual(lpt, control) || !reflect.DeepEqual(wholePlan, control) {
 		t.Fatalf("runtime coverage/stress changed: control=%v batched=%v lpt=%v plan=%v want=%v", control, batched, lpt, wholePlan, want)
+	}
+
+	// Mix the same real upgrade inventory with two whole packages through the
+	// dispatcher. The synthetic fixture records every root, fuzz seed, example
+	// and stress iteration, so a missing or repeated selection is observable.
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedRecord := filepath.Join(root, "mixed")
+	mixedMock := `#!/bin/bash
+case "$1" in
+ version|env) exit 0 ;;
+ list) printf '%s\t%s\ninventory_test.go\n' "$INVENTORY_DIR" "${!#}" ;;
+ tool) exec "$REAL_GO" "$@" ;;
+ *) exit 81 ;;
+esac
+`
+	mixedScript := `source ./run_ut.sh UT
+function logger() { :; }
+scope=$'example/multicn\nexample/upgrade\nexample/other'
+base="$CASE_DIR/prebuilt"
+index=0
+while IFS= read -r package; do
+ cp "$INVENTORY_BINARY" "$base.package.$index.test" || exit 90
+ printf '%s\t%s\n' "$INVENTORY_DIR" "$package" > "$base.package.$index.meta"
+ index=$((index+1))
+done <<< "$scope"
+PREBUILT_RACE_REPORT="$CASE_DIR/mixed-report"
+run_ut_command embedded mixed run_race_test_batches example/upgrade "$base.package.1.test" 4 4 4 independent "$scope" "$base" 2520 || exit 91
+consume_race_report PREBUILT_RACE_REPORT || exit 92
+[[ -z "$PREBUILT_RACE_REPORT$CURRENT_UT_PID" ]] || exit 93
+`
+	if out, err := scheduleHarnessWithMock(t, mixedScript, mixedMock,
+		"REAL_GO="+realGo, "INVENTORY_DIR="+root, "INVENTORY_BINARY="+binary, "INVENTORY_RECORD="+mixedRecord); err != nil {
+		t.Fatalf("mixed runtime inventory: %v\n%s", err, out)
+	}
+	mixedData, err := os.ReadFile(mixedRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSpace(string(mixedData)), "\n") {
+		mixed[line]++
+	}
+	for name, count := range want {
+		want[name] = 3 * count
+	}
+	if !reflect.DeepEqual(mixed, want) {
+		t.Fatalf("mixed pool changed runtime coverage/stress: got=%v want=%v", mixed, want)
 	}
 }
 

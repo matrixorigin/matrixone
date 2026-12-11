@@ -547,6 +547,7 @@ func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 		{"profile-engine-undrained", "", "8", "1", "2", "125", "0", "0", "1", "6", "linux", "2", "4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			expectedOverlap := "0"
 			effectiveBudget := tc.budget
 			if effectiveBudget == "" {

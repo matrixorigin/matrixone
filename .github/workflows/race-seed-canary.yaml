@@ -1,4 +1,4 @@
-name: UT racing ordinary pool experiment
+name: UT racing ordinary scheduler comparison
 on:
   workflow_dispatch:
 permissions:
@@ -7,9 +7,11 @@ jobs:
   compare:
     if: github.repository == 'matrixorigin/matrixone'
     runs-on: amd64-mo-shanghai-8c16g
-    timeout-minutes: 70
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          fetch-depth: 4
       - uses: matrixorigin/CI/actions/setup-env@main
         with:
           setup-java: true
@@ -23,19 +25,19 @@ jobs:
           set -euo pipefail
           make config
           make cgo
-      - name: Execute exact same tests in both layouts
+      - name: Compare actual scheduler including compilation
         env:
           GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
         run: |
           set -euo pipefail
-          python3 optools/race60-pool-canary.py
+          python3 optools/race60-stage-canary.py
       - name: Upload measurements
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: race60-pool-canary
+          name: race60-stage-canary
           path: |
-            scratch/race60-pool-canary/*.json
-            scratch/race60-pool-canary/*.jsonl
+            scratch/race60-stage-canary/*.json
+            scratch/race60-stage-canary/*-checkpoint.log
           retention-days: 7
           if-no-files-found: warn

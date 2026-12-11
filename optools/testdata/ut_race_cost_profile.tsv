@@ -270,3 +270,21 @@ github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestVirtualTimestampC
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestWindowNullDomainAndRange	3800
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	TestWindowScalarSubqueryInputs	1660
 github.com/matrixorigin/matrixone/pkg/tests/sqlintegration	Test_TxnExecutorExec	585
+# Upgrade root costs from successful CI run 48618400680.
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestPythonRoutineSQLBoundaries	27170
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestReleasedCatalogLoginRepairsRoutineSchema	83390
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406MaintenanceCleansHistoricalOrphanObjectPrivileges	37370
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406MaintenanceIsTenantLocalAndCleansLateCreatedTenant	28880
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406UpgradeCreatesViewMetadataCatalogTables	1490
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV406UpgradeRecoversLegacyTinyText	10410
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407LoginRejectsAccountDroppedAfterAuthentication	11130
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407LoginRepairsTenantCreatedAfterUpgradeSnapshot	17330
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeAddsIndexMetadataProvenanceColumns	6730
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeDatabaseDefaults	32610
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradePropertyGraphViews	40590
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestV407UpgradeRefreshesStatistics	31720
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionPrivileges	6140
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionPublicSQL	18620
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionSubscription	106040
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	TestViewDescriptionUdfDatabaseContext	6730
+github.com/matrixorigin/matrixone/pkg/tests/upgrade	Test_UpgradeEntry	60
