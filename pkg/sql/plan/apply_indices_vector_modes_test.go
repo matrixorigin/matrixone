@@ -94,14 +94,13 @@ func TestHnswAutoRunsIterativePre(t *testing.T) {
 		sql       string
 		semi      bool
 		iterative bool
-		overFetch bool
 	}{
 		{"filter", `select id from hnsw_auto where category = 1
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, true, true},
 		{"no_filter", `select id from hnsw_auto
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false, true},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=auto'`, false, false},
 		{"explicit_post", `select id from hnsw_auto
-			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false, false},
+			order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=post'`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := hnswAutoPlanFixture(t, tc.sql)
@@ -111,9 +110,10 @@ func TestHnswAutoRunsIterativePre(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.iterative, opts.Iterative)
 			require.Equal(t, tc.semi, findReachableSemiJoin(query, query.Steps[0]) != nil)
-			require.Equal(t, tc.overFetch, search.IndexSearchScan.PostFilterOverFetch)
+			require.False(t, search.IndexSearchScan.PostFilterOverFetch)
 			if tc.semi {
-				require.EqualValues(t, 10000, opts.PrefilterExactThreshold)
+				// vector_membership_ratio (0.01) of the fixture's 1000 rows
+				require.EqualValues(t, 10, opts.PrefilterExactThreshold)
 			}
 		})
 	}
@@ -147,8 +147,8 @@ func TestHnswIterativeWidens(t *testing.T) {
 		iterative bool
 		exact     int64
 	}{
-		{"pre", true, false, 10000},
-		{"iterative", true, true, 10000},
+		{"pre", true, false, 10},
+		{"iterative", true, true, 10},
 		{"post", false, false, 0},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -293,20 +293,20 @@ func cuvsAutoMockCtx(t *testing.T) *customMockCompilerContext {
 
 func TestCuvsAutoRunsIterative(t *testing.T) {
 	for _, tc := range []struct {
-		name, filter, option      string
-		iterative, pre, overFetch bool
+		name, filter, option string
+		iterative, pre       bool
 	}{
-		{"auto, include filter", " where category = 1", "mode=auto", true, false, true},
-		{"auto, filter outside the search", " where note = 2", "mode=auto", true, true, false},
-		{"auto, no filter", "", "mode=auto", true, false, false},
-		{"auto, distance filter only", " where l2_distance(v,'[0,0]') < 1", "mode=auto", false, false, true},
-		{"default, include filter", " where category = 1", "", true, false, true},
-		{"default, filter outside the search", " where note = 2", "", true, true, false},
-		{"default, no filter", "", "", true, false, false},
-		{"explicit post", " where category = 1", "mode=post", false, false, true},
+		{"auto, include filter", " where category = 1", "mode=auto", true, false},
+		{"auto, filter outside the search", " where note = 2", "mode=auto", true, true},
+		{"auto, no filter", "", "mode=auto", true, false},
+		{"auto, distance filter only", " where l2_distance(v,'[0,0]') < 1", "mode=auto", false, false},
+		{"default, include filter", " where category = 1", "", true, false},
+		{"default, filter outside the search", " where note = 2", "", true, true},
+		{"default, no filter", "", "", true, false},
+		{"explicit post", " where category = 1", "mode=post", false, false},
 		// a volatile filter cannot run in both PRE scans: auto runs one search that keeps the
-		// INCLUDE filter and over-fetches
-		{"auto, volatile filter", " where category = 1 and rand() < 2", "mode=auto", false, false, true},
+		// INCLUDE filter
+		{"auto, volatile filter", " where category = 1 and rand() < 2", "mode=auto", false, false},
 	} {
 		for _, idx := range []struct {
 			algo  string
@@ -326,7 +326,7 @@ func TestCuvsAutoRunsIterative(t *testing.T) {
 				search := findNodeOfType(query, plan.Node_INDEX_SEARCH_SCAN)
 				require.NotNil(t, search)
 				require.Equal(t, tc.pre, findReachableSemiJoin(query, query.Steps[0]) != nil)
-				require.Equal(t, tc.overFetch, search.IndexSearchScan.PostFilterOverFetch)
+				require.False(t, search.IndexSearchScan.PostFilterOverFetch)
 				if idx.algo == catalog.MoIndexCagraAlgo.ToString() {
 					opts, err := cagraplan.DecodeScanOptions(search.IndexSearchScan.AlgoOptions)
 					require.NoError(t, err)

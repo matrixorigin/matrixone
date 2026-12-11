@@ -926,7 +926,6 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		ranked    []int64
 		decide    bool   // DecideExact
 		blocksMin int64  // ExactBlocks
-		rowsMax   uint64 // ExactRows
 		extend    bool   // ExtendLists
 		factor    uint64 // CandidateFactor
 		limit     uint
@@ -940,29 +939,25 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		searches [][4]uint64
 	}{
 		// Lists 10 and 20 hold the 6 rows and read blocks 0 and 1, all the blocks.
-		{"exact reads no more blocks than the lists", blocks, memory, ranked, true, 0, 0, true, 1, 6, 9, true, true, 4,
+		{"exact reads no more blocks than the lists", blocks, memory, ranked, true, 0, true, 1, 6, 9, true, true, 4,
 			k(11, 12, 7, 8, 1, 10), [][4]uint64{{9, 2, 9, 6}}},
 		// List 30 holds the 1 row and reads block 1 only.
-		{"lists that read fewer blocks than exact", blocks, memory, []int64{30, 10, 20, 40}, true, 0, 0, true, 1, 1, 9, false, false, 1,
+		{"lists that read fewer blocks than exact", blocks, memory, []int64{30, 10, 20, 40}, true, 0, true, 1, 1, 9, false, false, 1,
 			k(7), [][4]uint64{{1, 1, 1, 1}}},
-		// The same lists, with vector_auto_exact_rows 9: the 9 passing entries are searched
-		// exactly.
-		{"exact within the exact rows", blocks, memory, []int64{30, 10, 20, 40}, true, 0, 9, true, 1, 1, 9, true, true, 4,
-			k(11), [][4]uint64{{9, 2, 9, 1}}},
 		// The same lists, with vector_auto_exact_blocks 2: exact reads 2 blocks.
-		{"exact within the exact blocks", blocks, memory, []int64{30, 10, 20, 40}, true, 2, 0, true, 1, 1, 9, true, true, 4,
+		{"exact within the exact blocks", blocks, memory, []int64{30, 10, 20, 40}, true, 2, true, 1, 1, 9, true, true, 4,
 			k(11), [][4]uint64{{9, 2, 9, 1}}},
 		// List 10 alone holds the limit 3; a factor of 2 needs 6 rows, so list 20 is added.
-		{"factor 1 searches the lists that hold the limit", blocks, memory, ranked, false, 0, 0, true, 1, 3, 9, false, false, 1,
+		{"factor 1 searches the lists that hold the limit", blocks, memory, ranked, false, 0, true, 1, 3, 9, false, false, 1,
 			k(8, 1, 10), [][4]uint64{{4, 2, 4, 3}}},
-		{"factor 2 searches the lists that hold twice the limit", blocks, memory, ranked, false, 0, 0, true, 2, 3, 9, false, false, 2,
+		{"factor 2 searches the lists that hold twice the limit", blocks, memory, ranked, false, 0, true, 2, 3, 9, false, false, 2,
 			k(11, 8, 1), [][4]uint64{{7, 2, 7, 3}}},
-		{"lists that need every list search every list", blocks, memory, ranked, true, 0, 0, true, 1, 9, 9, true, true, 4,
+		{"lists that need every list search every list", blocks, memory, ranked, true, 0, true, 1, 9, 9, true, true, 4,
 			k(11, 12, 7, 8, 1, 10, 3, 4, 6), [][4]uint64{{9, 2, 9, 9}}},
 		// Without extend (pre), the round searches its probed list 10 only.
-		{"pre searches its probed list", blocks, memory, ranked, false, 0, 0, false, 1, 6, 9, false, false, 1,
+		{"pre searches its probed list", blocks, memory, ranked, false, 0, false, 1, 6, 9, false, false, 1,
 			k(8, 1, 10, 3), [][4]uint64{{4, 2, 4, 4}}},
-		{"no entries return no rows", nil, nil, ranked, true, 0, 0, true, 1, 6, 0, false, true, 4, []any{}, nil},
+		{"no entries return no rows", nil, nil, ranked, true, 0, true, 1, 6, 0, false, true, 4, []any{}, nil},
 	} {
 		for _, threads := range []int64{1, 2} {
 			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
@@ -985,7 +980,7 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
 				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: tc.ranked}
 				auto := &vectorindex.IvfFilterSelection{ExtendLists: tc.extend, CandidateFactor: tc.factor,
-					DecideExact: tc.decide, ExactBlocks: tc.blocksMin, ExactRows: tc.rowsMax}
+					DecideExact: tc.decide, ExactBlocks: tc.blocksMin}
 				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 				keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,
@@ -1349,13 +1344,13 @@ func TestIvfflatSelectionWithMembership(t *testing.T) {
 		members []int64 // the membership's keys
 		// count is the membership's key count; above exactPkFilterThreshold the search
 		// does not scan every list for it.
-		count   uint64
-		ranked  []int64
-		rowsMax uint64 // ExactRows
-		limit   uint
-		keys    []any
-		counted uint64
-		exact   bool
+		count     uint64
+		ranked    []int64
+		blocksMin int64 // ExactBlocks
+		limit     uint
+		keys      []any
+		counted   uint64
+		exact     bool
 	}{
 		{"membership only", allPass(blocks), allPass([][]selectEntry{memory})[0], false,
 			[]int64{1, 2, 8, 9, 11, 99}, 200, []int64{10, 20, 30, 40}, 100, 10,
@@ -1366,11 +1361,12 @@ func TestIvfflatSelectionWithMembership(t *testing.T) {
 		{"keys absent from the entries", blocks, memory, true,
 			[]int64{100, 101}, 200, []int64{10, 20, 30, 40}, 100, 10,
 			[]any{}, 0, false},
-		// Two entries pass both: within vector_auto_exact_rows 2 the search is exact.
+		// Two entries pass both, in two blocks: within vector_auto_exact_blocks 2 the search is
+		// exact.
 		{"the combined count decides exact", blocks, memory, true,
 			[]int64{1, 7}, 200, []int64{30, 10, 20, 40}, 2, 1,
 			k(7), 2, true},
-		// The same with vector_auto_exact_rows 1: list 30 holds the limit, one block.
+		// The same with vector_auto_exact_blocks 1: list 30 holds the limit, one block.
 		{"the combined count decides the index search", blocks, memory, true,
 			[]int64{1, 7}, 200, []int64{30, 10, 20, 40}, 1, 1,
 			k(7), 2, false},
@@ -1408,7 +1404,7 @@ func TestIvfflatSelectionWithMembership(t *testing.T) {
 					IncludeColumns: []string{"category"}, ThreadsSearch: threads}
 				cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: tc.ranked}
 				auto := &vectorindex.IvfFilterSelection{ExtendLists: true, CandidateFactor: 1,
-					DecideExact: true, ExactRows: tc.rowsMax}
+					DecideExact: true, ExactBlocks: tc.blocksMin}
 				idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
 				keys, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
 					Limit: tc.limit, Probe: 1, SearchCursor: cursor, IvfRoutePrepared: true,

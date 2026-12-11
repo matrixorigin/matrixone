@@ -147,7 +147,7 @@ select id from t_ivf where tag >= 20
 order by l2_distance(v,'[1,1,1,1]') limit 3
 ) t;
 ➤ n[-5,64,0]  𝄀
-3
+2
 explain with knn as (
 select id, l2_distance(v,'[1,1,1,1]') as d from t_ivf
 order by l2_distance(v,'[1,1,1,1]') limit 3

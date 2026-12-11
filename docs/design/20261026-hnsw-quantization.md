@@ -81,11 +81,14 @@ other or against rows at that end of the range. REINDEX after the data distribut
 restores the ordering.
 
 **D7 — Exact prefiltered search below a threshold.** When a prefiltered search knows the
-exact number of qualifying rows and it is at most `hnsw_prefilter_exact_threshold`, the index
-search computes the distance to every qualifying row instead of walking the graph. The
-threshold is a session variable, range `[0, 1e9]`, default 10000 (as `vector_auto_exact_rows`); `0` disables exact search.
-The decision uses the qualifying row count, not a selectivity estimate: it bounds the number
-of distances an exact search computes. The search still tests every indexed row against the
+exact number of qualifying rows and it is at most `vector_membership_ratio` (range `[0, 1]`,
+default 0.01) of the table's rows, the index search computes the distance to every qualifying
+row instead of walking the graph; `0`, or a table whose rows are unknown, disables exact
+search. The decision uses the qualifying row count, not a selectivity estimate. 2026-12-11:
+the ratio replaces the row count `hnsw_prefilter_exact_threshold` (default 10000), which is
+removed. On 10M wiki rows exact search took 4–54 ms up to 100K qualifying rows, at recall
+1.0, where the graph walk took up to 3.5 s on 12.5K clustered rows; IVF-Flat's selection
+uses the same ratio. The search still tests every indexed row against the
 filter, a membership lookup per row with no distance, so its cost also grows with the index
 size. The threshold and its value are shown in `EXPLAIN VERBOSE` of a prefiltered search.
 

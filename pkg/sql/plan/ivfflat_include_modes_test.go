@@ -266,7 +266,7 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeWithIncludeFilterIsOneSearch(t 
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tableFuncNode.NodeType)
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Zero(t, testAlgoExpr(tableFuncNode.IndexSearchScan, ivfflatplan.FirstRoundLimitExpr))
 	require.Zero(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).BucketExpandStep)
@@ -513,7 +513,7 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModePartialPushdownKeepsResidual
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Len(t, tableFuncNode.IndexSearchScan.PreFilters, 1)
 	assert.Equal(t, int32(5), tableFuncNode.IndexSearchScan.PreFilters[0].GetF().Args[0].GetCol().ColPos)
 	assert.Equal(t, catalog.SystemSI_IVFFLAT_IncludeColPrefix+"category", tableFuncNode.IndexSearchScan.PreFilters[0].GetF().Args[0].GetCol().Name)
@@ -559,7 +559,7 @@ func TestApplyIndicesForSortUsingIvfflat_IncludeModeResidualOnlyUsesSingleRoundP
 	require.NotNil(t, tableFuncNode)
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(2), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Zero(t, testAlgoExpr(tableFuncNode.IndexSearchScan, ivfflatplan.FirstRoundLimitExpr))
 	require.Len(t, tableFuncNode.RuntimeFilterProbeList, 1)
@@ -719,7 +719,7 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeWithFiltersUsesCandidateWindow(t
 	require.Len(t, tableFuncNode.TableDef.Cols, 2)
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
 	require.Equal(t, uint64(3), tableFuncNode.IndexSearchScan.GetCandidateLimit().GetLit().GetU64Val())
-	require.True(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
+	require.False(t, tableFuncNode.IndexSearchScan.GetPostFilterOverFetch())
 	require.Empty(t, tableFuncNode.IndexSearchScan.PreFilters)
 	require.Len(t, tableFuncNode.RuntimeFilterProbeList, 1)
 	require.True(t, tableFuncNode.Stats.GetForceOneCN())
@@ -1032,11 +1032,10 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				require.Equal(t, tc.mode == "auto" || tc.autoDefault == 1, opts.DecideExact)
 				if opts.DecideExact {
 					require.Equal(t, int64(7), opts.ExactBlocks)
-					require.Equal(t, int64(10000), opts.ExactRows)
 				} else {
 					require.Zero(t, opts.ExactBlocks)
-					require.Zero(t, opts.ExactRows)
 				}
+				require.Zero(t, opts.MembershipSelectKeys)
 				if tc.want == "iterative" {
 					require.Equal(t, tc.factor, opts.CandidateFactor)
 				} else {
@@ -1050,9 +1049,7 @@ func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
 				require.Equal(t, tc.want == "iterative", opts.ExtendLists)
 				decide := tc.mode == "auto" || tc.autoDefault == 1
 				require.Equal(t, decide, opts.DecideExact)
-				if decide {
-					require.Equal(t, int64(10000), opts.ExactRows)
-				}
+				require.Equal(t, max(int64(vecCtx.scanNode.Stats.TableCnt*0.01), 1), opts.MembershipSelectKeys)
 				require.Equal(t, tc.factor, opts.CandidateFactor)
 			} else {
 				require.False(t, opts.Select)

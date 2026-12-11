@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -206,28 +208,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	if err != nil || hnswCtx == nil {
 		return nodeID, err
 	}
-	autoPost := false
 	if builder.ivfAutoRequested(vecCtx) {
 		// auto: a filtered search runs iterative PRE, which searches the membership keys
-		// exactly up to hnsw_prefilter_exact_threshold and widens the graph search above.
+		// exactly up to its exact threshold and widens the graph search above.
 		// Without a filter, with a query vector from a provider row (which receives no
 		// membership) or with a filter the PRE scans cannot both evaluate, it runs the index
-		// search once with the post-filter candidate budget, so rows the join drops (rows
-		// deleted since the last index sync) are replaced. It never scans the table: the
-		// index is maintained asynchronously, and only mode=force reads the table (#29889).
+		// search once. It never scans the table: the index is maintained asynchronously, and
+		// only mode=force reads the table (#29889).
 		filtered := vecCtx.hasMembership || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) ||
 			builder.scanHasMatchedFullTextFilter(scanNode)
 		if filtered && vecCtx.providerNodeID < 0 && builder.vectorPreFilterReplaySafe(vecCtx) {
 			builder.setVectorRankMode(vecCtx, "iterative")
 		} else {
 			builder.setVectorRankMode(vecCtx, "post")
-			autoPost = true
 		}
 	}
 
-	// With a residual filter the hnsw search is JOIN-ed against the scan and the
-	// filter drops index candidates, so execution over-fetches the candidate
-	// budget from k (#26869). A PRE search returns only qualifying keys.
 	usePreFilter := builder.hnswUsesPreFilter(vecCtx)
 	if usePreFilter && (vecCtx.providerNodeID >= 0 || !builder.vectorPreFilterReplaySafe(vecCtx)) {
 		// A per-row query vector runs the search in APPLY, which receives no membership
@@ -235,11 +231,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 		// leave the query to the exact sort.
 		return nodeID, nil
 	}
-	postFilterOverFetch := (autoPost || hasFilterBesidesNotNull(scanNode, hnswCtx.partPos)) && !usePreFilter
 
 	var exactThreshold int64
 	if usePreFilter {
-		if exactThreshold, err = builder.resolveInt64Variable("hnsw_prefilter_exact_threshold", 10000); err != nil {
+		if exactThreshold, err = builder.hnswExactThreshold(scanNode); err != nil {
 			return 0, err
 		}
 	}
@@ -270,16 +265,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 		// Named-snapshot read TS; DeepCopySnapshot(nil) is nil (#27927).
 		ScanSnapshot: DeepCopySnapshot(scanNode.ScanSnapshot),
 		IndexSearchScan: &plan.IndexSearchScan{
-			SourceTable:         DeepCopyObjectRef(scanNode.ObjRef),
-			SourceTableDef:      DeepCopyTableDef(scanNode.TableDef, true),
-			ScanSnapshot:        DeepCopySnapshot(scanNode.ScanSnapshot),
-			Index:               DeepCopyIndexDef(hnswCtx.idxDef),
-			QueryPayload:        DeepCopyExpr(hnswCtx.vecLitArg),
-			DistanceFunction:    hnswCtx.origFuncName,
-			Direction:           vecCtx.sortDirection,
-			CandidateLimit:      DeepCopyExpr(limit),
-			PostFilterOverFetch: postFilterOverFetch,
-			AlgoOptions:         algoOptions,
+			SourceTable:      DeepCopyObjectRef(scanNode.ObjRef),
+			SourceTableDef:   DeepCopyTableDef(scanNode.TableDef, true),
+			ScanSnapshot:     DeepCopySnapshot(scanNode.ScanSnapshot),
+			Index:            DeepCopyIndexDef(hnswCtx.idxDef),
+			QueryPayload:     DeepCopyExpr(hnswCtx.vecLitArg),
+			DistanceFunction: hnswCtx.origFuncName,
+			Direction:        vecCtx.sortDirection,
+			CandidateLimit:   DeepCopyExpr(limit),
+			AlgoOptions:      algoOptions,
 			HiddenTables: []*plan.IndexHiddenTableRef{
 				{Role: catalog.Hnsw_TblType_Metadata, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: hnswCtx.metaDef.IndexTableName}},
 				{Role: catalog.Hnsw_TblType_Storage, Object: &plan.ObjectRef{SchemaName: scanNode.ObjRef.SchemaName, ObjName: hnswCtx.idxDef.IndexTableName}},
@@ -479,4 +473,15 @@ func (builder *QueryBuilder) getArgsFromDistFnForJoin(
 		return distFnArgs[1], distFnArgs[0], true
 	}
 	return
+}
+
+// hnswExactThreshold returns the largest membership a prefiltered search of scanNode scans
+// exactly: vector_membership_ratio of the table's rows; 0, no exact search, when the ratio
+// is 0 or the table's rows are unknown.
+func (builder *QueryBuilder) hnswExactThreshold(scanNode *plan.Node) (int64, error) {
+	ratio, err := builder.resolveFloat64Variable("vector_membership_ratio", 0.01)
+	if err != nil || ratio <= 0 || scanNode.Stats == nil || scanNode.Stats.TableCnt < 1 {
+		return 0, err
+	}
+	return int64(min(scanNode.Stats.TableCnt*ratio, float64(math.MaxInt64/2))), nil
 }

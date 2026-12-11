@@ -406,10 +406,10 @@ func TestApplyIndicesForSortUsingIvfpq_Success(t *testing.T) {
 }
 
 // TestApplyIndicesForSortUsingIvfpq_RichPushdown drives the optimizer through
-// the branches the basic success/over-fetch tests don't reach:
+// the branches the basic success tests don't reach:
 //   - INCLUDE columns + PK pushdown into the predsJSON arg
 //   - a peelable distance filter that lands on tableFuncNode.FilterList
-//   - constant-limit + residual filter → the over-fetch numeric branch
+//   - constant-limit + residual filter
 //   - vecCtx.childNode set so the projMap rewrite runs
 func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	mock := &customMockCompilerContext{
@@ -566,7 +566,7 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	join := builder.qry.Nodes[sort.Children[0]]
 	tf := builder.qry.Nodes[join.Children[1]]
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tf.NodeType)
-	assert.True(t, tf.IndexSearchScan.PostFilterOverFetch)
+	assert.False(t, tf.IndexSearchScan.PostFilterOverFetch)
 	opts, err := ivfpqplan.DecodeScanOptions(tf.IndexSearchScan.AlgoOptions)
 	require.NoError(t, err)
 	assert.NotEmpty(t, opts.FilterJSON, "INCLUDE predicate should be pushed to the search")
@@ -575,7 +575,7 @@ func TestApplyIndicesForSortUsingIvfpq_RichPushdown(t *testing.T) {
 	assert.Len(t, scanNode.FilterList, 1)
 }
 
-func TestApplyIndicesForSortUsingIvfpq_Success_WithFiltersOverFetch(t *testing.T) {
+func TestApplyIndicesForSortUsingIvfpq_Success_WithFiltersAsksForLimit(t *testing.T) {
 	mock := &customMockCompilerContext{
 		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
@@ -666,8 +666,8 @@ func TestApplyIndicesForSortUsingIvfpq_Success_WithFiltersOverFetch(t *testing.T
 	join := builder.qry.Nodes[sort.Children[0]]
 	right := builder.qry.Nodes[join.Children[1]]
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, right.NodeType)
-	assert.True(t, right.IndexSearchScan.PostFilterOverFetch)
-	// The candidate limit stays the raw k; execution over-fetches.
+	assert.False(t, right.IndexSearchScan.PostFilterOverFetch)
+	// The candidate limit stays the raw k.
 	assert.NotNil(t, right.IndexSearchScan.CandidateLimit.GetCol())
 	assert.Nil(t, right.Limit)
 }

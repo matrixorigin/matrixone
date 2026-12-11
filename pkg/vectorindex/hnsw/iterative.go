@@ -25,13 +25,10 @@ import (
 // max_itopk nor vector_max_itopk is set (pgvector's hnsw.max_scan_tuples default).
 const DefaultMaxInternalTopK = 20000
 
-// predictionSafety multiplies the requested count predicted from the selectivity.
-const predictionSafety = 2
-
 // IterativeSearch is the HNSW widening policy. A round requests ITopK keys from usearch,
-// which searches with max(ITopK, ef_search). The first round requests the larger of the
-// candidate budget and, when the selectivity is known, k·N/|S| times predictionSafety;
-// each further round doubles it. A round that returns min(k, |S|) rows, or requests the
+// which searches with max(ITopK, ef_search) and returns only keys the membership holds.
+// The first round requests the larger of the candidate budget and k; each further round
+// doubles it. A round that returns min(k, |S|) rows, or requests the
 // cap or every indexed row, is the last. usearch cannot resume a search, so every round
 // searches again.
 type IterativeSearch struct{}
@@ -40,12 +37,7 @@ var _ searchplugin.IterativeSearchHooks = IterativeSearch{}
 
 // StartRound returns the first round of req.
 func (IterativeSearch) StartRound(_ *plan.IndexSearchScan, req searchplugin.Request, stats searchplugin.SearchStats) searchplugin.Round {
-	k := max(req.ResultLimit, 1)
-	start := max(req.CandidateBudget, k)
-	if stats.Members != 0 && stats.IndexRows != 0 {
-		predicted := (k*stats.IndexRows + stats.Members - 1) / stats.Members * predictionSafety
-		start = max(start, min(predicted, stats.IndexRows))
-	}
+	start := max(req.CandidateBudget, req.ResultLimit, 1)
 	return searchplugin.Round{ITopK: min(start, iterativeCap(req, stats))}
 }
 

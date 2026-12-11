@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	cagraplan "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,12 +115,6 @@ func TestNewSearchRejectsInvalidScans(t *testing.T) {
 
 	_, err = newSearch(proc, cagraSpec(t, types.T_array_float32, params), cagraRequest(types.T_array_float16, 1))
 	require.ErrorContains(t, err, "does not match the index base column type")
-}
-
-func TestPostFilterBudgetIsPostFilterLimit(t *testing.T) {
-	for _, k := range []uint64{1, 2, 10, 100, 1000} {
-		require.Equal(t, overfetch.PostFilterLimit(k), Hooks{}.PostFilterCandidateBudget(k))
-	}
 }
 
 func TestExplainSettingsDescribesIndexFilter(t *testing.T) {

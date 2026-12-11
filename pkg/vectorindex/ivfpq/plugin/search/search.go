@@ -33,7 +33,6 @@ import (
 	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	ivfpqruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -42,7 +41,6 @@ type Hooks struct{}
 
 var _ searchplugin.Hooks = Hooks{}
 var _ searchplugin.ExplainHooks = Hooks{}
-var _ searchplugin.CandidateBudgetHooks = Hooks{}
 var _ searchplugin.ProbeKnobsHooks = Hooks{}
 var _ searchplugin.IndexFilterHooks = Hooks{}
 var _ searchplugin.MembershipHooks = Hooks{}
@@ -117,11 +115,6 @@ func describeIndexFilter(spec *plan.IndexSearchScan, filterJSON string) (string,
 		return "", err
 	}
 	return vectorindex.DescribeIndexFilter(filterJSON, include, spec.GetSourceTableDef().GetPkey().GetPkeyColName())
-}
-
-// PostFilterCandidateBudget is the ivfpq post-filter over-fetch of resultLimit.
-func (Hooks) PostFilterCandidateBudget(resultLimit uint64) uint64 {
-	return overfetch.PostFilterLimit(resultLimit)
 }
 
 func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) (engine.Reader, error) {

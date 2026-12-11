@@ -31,7 +31,6 @@ import (
 	cagraplan "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/plan"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -40,7 +39,6 @@ type Hooks struct{}
 
 var _ searchplugin.Hooks = Hooks{}
 var _ searchplugin.ExplainHooks = Hooks{}
-var _ searchplugin.CandidateBudgetHooks = Hooks{}
 var _ searchplugin.IndexFilterHooks = Hooks{}
 var _ searchplugin.MembershipHooks = Hooks{}
 var _ searchplugin.IterativeSearchHooks = Hooks{}
@@ -114,11 +112,6 @@ func describeIndexFilter(spec *plan.IndexSearchScan, filterJSON string) (string,
 		return "", err
 	}
 	return vectorindex.DescribeIndexFilter(filterJSON, include, spec.GetSourceTableDef().GetPkey().GetPkeyColName())
-}
-
-// PostFilterCandidateBudget is the cagra post-filter over-fetch of resultLimit.
-func (Hooks) PostFilterCandidateBudget(resultLimit uint64) uint64 {
-	return overfetch.PostFilterLimit(resultLimit)
 }
 
 func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) (engine.Reader, error) {

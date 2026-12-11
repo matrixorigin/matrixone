@@ -190,10 +190,3 @@ type IterativeSearchHooks interface {
 	// search that restarts each round, and of all rounds for one that continues.
 	NextRound(spec *plan.IndexSearchScan, req Request, stats SearchStats, prev Round, got uint64) (Round, bool)
 }
-
-// CandidateBudgetHooks optionally sizes the candidate budget of a scan whose
-// results are post-filtered (IndexSearchScan.PostFilterOverFetch). Without it
-// the budget is overfetch.FilteredPostModeLimit(resultLimit).
-type CandidateBudgetHooks interface {
-	PostFilterCandidateBudget(resultLimit uint64) uint64
-}

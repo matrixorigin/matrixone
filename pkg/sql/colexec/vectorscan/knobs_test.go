@@ -18,9 +18,12 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	_ "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin"
 	_ "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin"
 	"github.com/stretchr/testify/require"
@@ -87,6 +90,29 @@ func TestApplySearchKnobs(t *testing.T) {
 		require.Equal(t, tc.want, req.CandidateBudget, "%+v", tc)
 		require.Equal(t, tc.maxITopK, req.MaxInternalTopK)
 		require.Equal(t, uint64(64), req.MaxNprobe)
+	}
+}
+
+// With itopk set, a vector search's budget is at least the budget it has without the knob:
+// its result limit, and 2 more with a bloom membership.
+func TestApplySearchKnobsVectorBloomFloor(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	keys := testutil.NewStringVector(2, types.T_varchar.ToType(), proc.Mp(), false, nil, []string{"a", "b"})
+	defer keys.Free(proc.Mp())
+	data, err := keys.MarshalBinary()
+	require.NoError(t, err)
+	bloom, _ := testutil.RuntimeMembership(t, data)
+	defer bloom.Free()
+	require.False(t, bloom.Exact())
+	spec := &plan.IndexSearchScan{Index: &plan.IndexDef{IndexAlgo: "ivfflat"}, InternalTopk: 5}
+	for _, tc := range []struct {
+		membership docfilter.MembershipFilter
+		want       uint64
+	}{{nil, 10}, {bloom, 12}} {
+		req := searchplugin.Request{ResultLimit: 10, MembershipFilter: tc.membership}
+		require.NoError(t, ApplySearchKnobs(&req, spec, nil))
+		require.Equal(t, tc.want, req.CandidateBudget)
 	}
 }
 

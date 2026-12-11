@@ -32,7 +32,6 @@ import (
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -42,7 +41,6 @@ type Hooks struct{}
 
 var _ searchplugin.Hooks = Hooks{}
 var _ searchplugin.ExplainHooks = Hooks{}
-var _ searchplugin.CandidateBudgetHooks = Hooks{}
 var _ searchplugin.MembershipHooks = Hooks{}
 
 // SupportsMembership reports true: the search applies Request.MembershipFilter to every
@@ -77,11 +75,6 @@ func (Hooks) ExplainSettings(spec *plan.IndexSearchScan, detailed bool) ([]strin
 		settings = append(settings, "PrefilterExactThreshold: "+strconv.FormatInt(opts.PrefilterExactThreshold, 10))
 	}
 	return settings, nil
-}
-
-// PostFilterCandidateBudget is the hnsw post-filter over-fetch of resultLimit.
-func (Hooks) PostFilterCandidateBudget(resultLimit uint64) uint64 {
-	return overfetch.PostFilterLimit(resultLimit)
 }
 
 func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) (engine.Reader, error) {

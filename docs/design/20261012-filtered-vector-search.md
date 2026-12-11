@@ -81,7 +81,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 | `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
-| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search that requests the post-filter candidate budget so rows deleted since the last index sync do not shorten the page (2026-12-09); cagra, ivfpq: `iterative` with or without a filter, with no exact search over a small filter; with a filter the PRE scans cannot both evaluate, one index search with the post-filter candidate budget (2026-12-09) |
+| `auto` | ivfflat: one search selected from the filter and its estimated selectivity (below); hnsw: `iterative` with a filter (exact over at most 10000 keys), otherwise one index search (2026-12-09); cagra, ivfpq: `iterative` with or without a filter, with no exact search over a small filter; with a filter the PRE scans cannot both evaluate, one index search (2026-12-09) |
 | `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:
@@ -135,8 +135,9 @@ literal that is not one `key=value` pair, is an error. `LIMIT` rows are
 returned; the knobs only size the internal search.
 
 With `itopk` set, the candidate budget of a search is `max(itopk, LIMIT)`, lowered to
-`max_itopk`; without it, the budget is the algorithm's over-fetch of `LIMIT`. `pre` and `post` run
-one search with that budget. Otherwise the caps bound only the widening of `iterative`. A
+`max_itopk`; without it, the budget is `LIMIT` in every mode, plus 2 when the membership is a
+bloom filter, for its false positives (2026-12-11); with `itopk` the budget is at least that.
+`pre` and `post` run one search with that budget. Otherwise the caps bound only the widening of `iterative`. A
 budget above the indexed rows searches every row: hnsw and ivfpq bound it by the index rows,
 ivfflat by the rows of the probed lists.
 
@@ -144,7 +145,7 @@ Defaults and precedence (most specific wins):
 
 | knob | SQL option | session variable | index parameter | built-in |
 |---|---|---|---|---|
-| `itopk` | `itopk` | `vector_itopk` | `ef_search` (hnsw), `itopk_size` (cagra) | the over-fetch of `LIMIT` |
+| `itopk` | `itopk` | `vector_itopk` | `ef_search` (hnsw), `itopk_size` (cagra) | `LIMIT` (+2 with a bloom membership) |
 | `max_itopk` | `max_itopk` | `vector_max_itopk` | — | `iterative`: 20000 (hnsw), 1024 (cagra) |
 | `nprobe` | `nprobe` | `probe_limit` | — | `probe_limit` default |
 | `max_nprobe` | `max_nprobe` | `vector_max_nprobe` | — | `iterative`: every list |
@@ -173,7 +174,8 @@ A knob with no effect in the chosen mode is accepted, so the same SQL runs in ev
 In `iterative` with a membership set, the selectivity is exact: `|S|` qualifying keys over `N`
 indexed rows (hnsw) or `n_lists` lists (ivfflat).
 
-- hnsw starts at the larger of the candidate budget and `k · N / |S| × 2`, at most `max_itopk`.
+- hnsw starts at the candidate budget, at most `max_itopk`: usearch returns only members, so the
+  selectivity does not raise it (2026-12-11).
 - ivfflat starts at the larger of `nprobe` and `n_lists · budget / |S| × 2`, at most `max_nprobe`.
 - cagra starts at the candidate budget and leaves cuVS `filtering_rate` on auto, so the filter
   rate is applied once, by cuVS. `max_itopk` caps what MatrixOne passes; cuVS may scale its
@@ -201,7 +203,8 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   runtime filter; that query keeps the exact sort.
 - `auto` (and a query without `BY RANK` while `enable_vector_auto_mode_by_default` is on):
   with a filter or a membership join, `iterative`: the PRE plan, which searches the membership
-  keys exactly when at most `hnsw_prefilter_exact_threshold` (10000) pass and otherwise widens
+  keys exactly when at most `vector_membership_ratio` (default 0.01) of the table's rows pass
+  (2026-12-11) and otherwise widens
   the filtered graph search. Without a filter, with a query vector from a provider row (which
   receives no membership) or with a filter the PRE scans cannot both evaluate, one index
   search. It never runs `force`: the index is maintained asynchronously, and only an explicit
@@ -246,8 +249,8 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   `iterative`, with or without a filter (`resolveCuvsAutoMode`, `pkg/sql/plan/apply_indices_cuvs.go`).
   INCLUDE-column and primary-key filters run in the search; any other filter builds the PRE
   shape and reaches the search as membership. A filter the PRE scans cannot both evaluate (a
-  volatile or sequence expression) runs one index search with the post-filter candidate budget,
-  keeping the INCLUDE filters in the search. It never runs `force`:
+  volatile or sequence expression) runs one index search, keeping the INCLUDE filters in the
+  search. It never runs `force`:
   the index is maintained asynchronously, and only `mode=force` reads the table (#29889). There
   is no exact search over a small membership: a filter that leaves fewer qualifying rows than
   the graph search finds within `max_itopk` returns a short page.
@@ -321,9 +324,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   - filters only on INCLUDE columns and the primary key: `iterative`, deciding at run time. The
     first round selects the entries of the index version that pass the filters, reading the
     entries' INCLUDE and key columns, not their vectors. A count of 0 returns no rows. The
-    first round searches every list, an exact search over the entries that pass, when at most
-    `vector_auto_exact_rows` (default 10,000) entries pass, or when it reads no more blocks than
-    the lists the round chose, or than `vector_auto_exact_blocks` (default 0); otherwise the
+    first round searches every list, an exact search over the entries that pass, when it reads
+    no more blocks than the lists the round chose, or than `vector_auto_exact_blocks`
+    (default 0); otherwise the
     index rounds run, each
     round's lists extended until they hold `ivf_candidate_factor` (default 4) × the round's row
     limit of passing entries. `EXPLAIN ANALYZE` shows `Vector Index Auto Decision: counted_rows=N decision=exact|index`, with
@@ -335,6 +338,9 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
     a filter. The `iterative` search then decides at run time as above, counting the entries
     that pass the filters on INCLUDE columns and the primary key and whose key the exact
     membership set holds; with a bloom membership it runs the index rounds without counting.
+    With no filter on INCLUDE columns or the primary key, it selects only when the membership
+    set holds at most `vector_membership_ratio` (default 0.01) of the table's rows;
+    a larger set is applied while scanning the lists of the membership rounds (2026-12-11).
 
   A query without a `BY RANK` option runs `auto` while `enable_vector_auto_mode_by_default`
   is on (the default). For filters on other columns the estimate decides speed, not the rows:
@@ -546,7 +552,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 
 | Alternative | Decision |
 |---|---|
-| A fixed over-fetch multiplier only | Rejected: the issue's 0/10 and recall 0.18 come from it. The over-fetch stays the budget when `itopk` is unset. |
+| A fixed over-fetch multiplier only | Rejected: the issue's 0/10 and recall 0.18 come from it. Removed for vector indexes 2026-12-11: the budget is `LIMIT`. |
 | An exact tier inside `pre` for small qualifying sets, or an `exact` option | Rejected: `pre` is a filtered ANN; `mode=force` is the exact path. |
 | One generic iterative search for all algorithms | Rejected: knobs and widening differ (restart vs continue, beam vs probes); one policy per algorithm. |
 | The widening loop in C++ | Rejected: the loop is policy, kept in Go next to the other algorithms'; C++ keeps the single search. |
@@ -608,7 +614,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   whenever the probed lists hold fewer than `LIMIT` qualifying rows, not only when the whole
   index does.
 - Knobs by family, set in SQL options and session variables, the SQL option first. `probe_limit`
-  stays `nprobe`'s session default. The over-fetch tables stay the budget when `itopk` is unset.
+  stays `nprobe`'s session default.
 - The `iterative` `max_itopk` default is 20000 (pgvector's `hnsw.max_scan_tuples` default) on hnsw
   and 1024 on cagra, the most keys one cuVS CAGRA search returns. cagra rejects a SQL `itopk` or
   `max_itopk` above 1024 and lowers a session value above it: the session variables are shared
@@ -673,6 +679,21 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - 2026-12-10 (#34106): a join that builds a membership is never shuffled. IVF-Flat builds its
   PRE shape before join ordering, and from about 2M build rows a hash shuffle split the build:
   the default mode failed to compile and `pre` failed its runtime-filter topology check.
+- 2026-12-11: a vector search asks for `LIMIT` candidates in every mode (`pre`, `iterative`,
+  `post`, `auto` and its one-search fallbacks), plus 2 when its membership is a bloom filter,
+  for the bloom filter's false positives; the post-filter over-fetch is removed for vector
+  indexes and fulltext2 (classic fulltext keeps it). The hnsw `iterative` first round is the candidate budget, not
+  `k · N / |S| × 2`. The over-fetch sized an in-search filter as if it ran after the search:
+  on 10M wiki rows hnsw `iterative` took 17 s at 1% selectivity (2,000 members requested)
+  against `pre`'s 89 ms, at recall 1.0 against 0.995. `post` returns a short page whenever the
+  nearest candidates fail its filter; rows deleted since the last sync of an asynchronous index
+  can shorten the page of a search with no filter.
+- 2026-12-11 (accepted, eventual consistency): a search whose candidates the join drops after
+  it returns a short page and does not widen. That is `post`, `auto`'s one-search fallbacks (a
+  query vector per row, a filter the PRE scans cannot both evaluate, a cagra or ivfpq PRE shape
+  that cannot be built) and a search with no filter on an index that has not synced deletes.
+  The search cannot see what the join drops, so `iterative` does not widen there. A per-row
+  query vector getting the membership inside each search is #34376.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

@@ -75,6 +75,19 @@ search, which evaluated the filter again: **the filter was evaluated twice.**
 - 2026-12-08: `pre` and `iterative` search the selection too, keeping their meaning: `pre` searches
   its `probe` lists once, without extending them; `iterative` extends each round's lists. With a
   filter, `auto` runs the index search over the selection or the exact search, never `post`.
+- 2026-12-11: the exact search no longer runs from a row count; `vector_auto_exact_rows` is
+  removed and only the block rule decides. On 10M wiki rows (bf16, a 12 GB cache that does not
+  hold the vectors), 1,000 entries spread over the index passed: the count chose exact, which
+  read every list (1,921 entry blocks, no cache hits) in 2.7 s, against about 0.2 s for the index
+  search over 12,500 spread entries. Measured on 10M; 1M fits in the cache and hides the reads.
+- 2026-12-11: an `iterative` or `auto` search whose only filter is the membership set selects
+  only when the set holds at most `vector_membership_ratio` (default 0.01) of the table's
+  rows (the plan's row count); a larger set is applied while scanning, with the
+  membership rounds. On 10M rows with a filter on a non-INCLUDE column, `iterative` took
+  12–14 ms without the selection at 1%–50% and 26–41 ms with it, at the same recall from 2% on;
+  at 1% the selection raised recall from 0.505 to 0.54. `1` always selects, `0` never (the
+  same variable sets hnsw's exact search). A search with
+  filters on INCLUDE columns or the primary key always selects.
 - 2026-12-08 (review): `pre` keeps the selection although it uses no count. On 1M entries with a
   filter on an INCLUDE column, `pre` took 3.3, 4.0 and 5.3 ms at 1%, 10% and 50% with the
   selection and 10.3, 10.8 and 11.4 ms reading its `nprobe` lists, decoding the same vector
@@ -120,18 +133,16 @@ counts the passing rows of each list, flushed and unflushed.
 ### Decision
 
 - A count of 0 returns no rows.
-- In the first round of `auto`, the exact search runs when at most `vector_auto_exact_rows`
-  (default 10,000) entries pass. With the vectors cached, it then costs about the index search
-  and returns the exact rows: on 1M rows, 4–6 ms at recall 1.0 against 4 ms at recall 0.55–0.84.
-- Otherwise, after step 2 chooses the round's lists, the exact search runs when the blocks that
+- In the first round of `auto`, after step 2 chooses the round's lists, the exact search runs
+  when the blocks that
   hold a passing row are no more than the blocks that hold a passing row of the chosen lists, or
   than `vector_auto_exact_blocks` (default 0). A block read decodes the block's whole vector
   column when it is not cached, so the exact search then costs no more reads, or the reads the
   session allows.
 - Otherwise the index search runs.
 - 2026-12-09 (review): `max_nprobe` caps the lists the index search extends to. The exact search
-  is not a list search: it scores the passing entries, at most `vector_auto_exact_rows` or the
-  blocks above, and runs with any `max_nprobe`.
+  is not a list search: it scores the passing entries in the blocks above, and runs with any
+  `max_nprobe`.
 
 ### Rounds: steps 2 and 3
 
@@ -234,8 +245,7 @@ column is chunked; TN flush and merge do not write chunked columns, and vector c
 compress (0.98). The cost appears only when the vector columns are not cached: with a 4 GB
 memory cache on the same 1M rows, the exact search over 100 to 10,000 entries takes 4–6 ms.
 Chunked or uncompressed vector columns are a storage change, to investigate separately. Until
-then, beyond `vector_auto_exact_rows`, the exact search runs only when it reads no more blocks
-than the index search.
+then the exact search runs only when it reads no more blocks than the index search.
 
 ## Memory admission
 

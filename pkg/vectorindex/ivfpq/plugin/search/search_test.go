@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	ivfpqplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -120,12 +119,6 @@ func TestNewSearchRejectsInvalidScans(t *testing.T) {
 	require.ErrorContains(t, err, "does not match the index base column type")
 	_, err = newSearch(proc, ivfpqSpec(t, types.T_array_float32, params), ivfpqRequest(types.T_array_float64, 1))
 	require.ErrorContains(t, err, "must be a float32 array")
-}
-
-func TestPostFilterBudgetIsPostFilterLimit(t *testing.T) {
-	for _, k := range []uint64{1, 2, 10, 100, 1000} {
-		require.Equal(t, overfetch.PostFilterLimit(k), Hooks{}.PostFilterCandidateBudget(k))
-	}
 }
 
 func TestNewSearchIterative(t *testing.T) {

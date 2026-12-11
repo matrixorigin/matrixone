@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/overfetch"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -164,7 +163,6 @@ func TestNewReaderSearchesTheCandidateBudget(t *testing.T) {
 			require.Equal(t, tc.want, r.(*reader).plannedLimit)
 		})
 	}
-	require.Equal(t, overfetch.PostFilterLimit(1), Hooks{}.PostFilterCandidateBudget(1))
 }
 
 func TestEmptyScanChecksTheGuard(t *testing.T) {

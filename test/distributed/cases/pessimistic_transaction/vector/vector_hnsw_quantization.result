@@ -642,20 +642,20 @@ insert into t_g select result, if(result % 500 = 0, 1, 0),
 cast(concat('[', cast(result % 50 as char), ',', cast(floor(result / 50) as char), ']') as vecf32(2))
 from generate_series(1, 5000) gs;
 create index i_g using hnsw on t_g(v) m = 4 ef_construction = 8 ef_search = 4;
-select @@hnsw_prefilter_exact_threshold;
-➤ @@hnsw_prefilter_exact_threshold[-1,16383,0]  𝄀
-10000
-set hnsw_prefilter_exact_threshold = -1;
-internal error: convert to the system variable int type failed
-set hnsw_prefilter_exact_threshold = 1000000001;
-internal error: convert to the system variable int type failed
-set hnsw_prefilter_exact_threshold = 1000000000;
-select @@hnsw_prefilter_exact_threshold;
-➤ @@hnsw_prefilter_exact_threshold[-1,16383,0]  𝄀
-1000000000
-set hnsw_prefilter_exact_threshold = default;
+select @@vector_membership_ratio;
+➤ @@vector_membership_ratio[-1,16383,0]  𝄀
+0.01
+set vector_membership_ratio = -1;
+internal error: convert to the system variable uint type failed
+set vector_membership_ratio = 1.5;
+internal error: convert to the system variable uint type failed
+set vector_membership_ratio = 1;
+select @@vector_membership_ratio;
+➤ @@vector_membership_ratio[-1,16383,0]  𝄀
+1
+set vector_membership_ratio = default;
 explain verbose select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
--- @regex("PrefilterExactThreshold: 10000", true)
+-- @regex("PrefilterExactThreshold: ", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=100.00)  𝄀
   Output: t_g.id  𝄀
@@ -670,8 +670,9 @@ Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=10
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan[0] on hnsw_quantization.t_g (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=36.02)  𝄀
                     Output: t_g.id  𝄀
-                    Table: 't_g' (0:'id', 1:'c') shuffle: hash(id)  𝄀
-                    Filter Cond: (t_g.c = 1)  𝄀
+                    Table: 't_g' (0:'id', 1:'c', 2:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_g.c = 1), (t_g.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_g.c = 1)  𝄀
                     Runtime Filter Probe: t_g.id  𝄀
               ->  Join[3] (cost=5000.00 outcnt=0.00 selectivity=0.0000 dop=0 hashmapSize=2500.00 rowsize=100.00)  𝄀
                     Output: #[0,0], #[0,1]  𝄀
@@ -681,12 +682,13 @@ Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=10
                     ->  Vector Index Scan[1] on i_g [l2_distance] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0)  𝄀
                           Output: pkid, score  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
-                          Vector Index: i_g, Metric: l2_distance, Candidate Limit: 10, ThreadsSearch: 0, PrefilterExactThreshold: 10000  𝄀
+                          Vector Index: i_g, Metric: l2_distance, Candidate Limit: 10, ThreadsSearch: 0, PrefilterExactThreshold: 50  𝄀
                     ->  Table Scan[2] on hnsw_quantization.t_g (cost=5000.00 outcnt=2500.00 selectivity=0.5000 dop=0 blockNum=2 rowsize=36.02)  𝄀
                           Output: t_g.id  𝄀
                           Table: 't_g' (0:'id', 1:'c') shuffle: hash(id)  𝄀
-                          Filter Cond: (t_g.c = 1)
-set hnsw_prefilter_exact_threshold = 0;
+                          Filter Cond: (t_g.c = 1)  𝄀
+                          Block Filter Cond: (t_g.c = 1)
+set vector_membership_ratio = 0;
 explain verbose select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 -- @regex("PrefilterExactThreshold", false)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
@@ -703,8 +705,9 @@ Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=10
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan[0] on hnsw_quantization.t_g (cost=1.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=36.02)  𝄀
                     Output: t_g.id  𝄀
-                    Table: 't_g' (0:'id', 1:'c') shuffle: hash(id)  𝄀
-                    Filter Cond: (t_g.c = 1)  𝄀
+                    Table: 't_g' (0:'id', 1:'c', 2:'v') shuffle: hash(id)  𝄀
+                    Filter Cond: (t_g.c = 1), (t_g.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_g.c = 1)  𝄀
                     Runtime Filter Probe: t_g.id  𝄀
               ->  Join[3] (cost=5000.00 outcnt=0.00 selectivity=0.0000 dop=0 hashmapSize=2500.00 rowsize=100.00)  𝄀
                     Output: #[0,0], #[0,1]  𝄀
@@ -718,7 +721,8 @@ Project[6] (cost=0.00 outcnt=0.00 selectivity=0.0000 dop=0 blockNum=1 rowsize=10
                     ->  Table Scan[2] on hnsw_quantization.t_g (cost=5000.00 outcnt=2500.00 selectivity=0.5000 dop=0 blockNum=2 rowsize=36.02)  𝄀
                           Output: t_g.id  𝄀
                           Table: 't_g' (0:'id', 1:'c') shuffle: hash(id)  𝄀
-                          Filter Cond: (t_g.c = 1)
+                          Filter Cond: (t_g.c = 1)  𝄀
+                          Block Filter Cond: (t_g.c = 1)
 select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=force';
 ➤ id[-5,64,0]  𝄀
 500  𝄀
@@ -731,7 +735,7 @@ select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank 
 4000  𝄀
 4500  𝄀
 5000
-set hnsw_prefilter_exact_threshold = default;
+set vector_membership_ratio = default;
 explain select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 -- @regex("Vector Index Scan on", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
@@ -744,7 +748,8 @@ Project  𝄀
               Join Cond: (t_g.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_g  𝄀
-                    Filter Cond: (t_g.c = 1)  𝄀
+                    Filter Cond: (t_g.c = 1), (t_g.v IS NOT NULL)  𝄀
+                    Block Filter Cond: (t_g.c = 1)  𝄀
                     Runtime Filter Probe: t_g.id  𝄀
               ->  Join  𝄀
                     Join Type: SEMI  𝄀
@@ -754,7 +759,8 @@ Project  𝄀
                           Runtime Filter Probe: #[8,0]  𝄀
                           Vector Index: i_g, Metric: l2_distance, Candidate Limit: 10  𝄀
                     ->  Table Scan on hnsw_quantization.t_g  𝄀
-                          Filter Cond: (t_g.c = 1)
+                          Filter Cond: (t_g.c = 1)  𝄀
+                          Block Filter Cond: (t_g.c = 1)
 select id from t_g where c = 1 order by l2_distance(v,'[0,0]') limit 10 by rank with option 'mode=pre';
 ➤ id[-5,64,0]  𝄀
 500  𝄀
@@ -777,7 +783,7 @@ select id from t_g where c = 1 order by l2_distance(v,'[24,51]') limit 3 by rank
 2500  𝄀
 3000  𝄀
 2000
-set hnsw_prefilter_exact_threshold = default;
+set vector_membership_ratio = default;
 select t.relname, count(*) from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id = t.rel_id
 where t.reldatabase = 'hnsw_quantization' and i.algo_table_type = 'hnsw_dict' group by t.relname order by t.relname;
 ➤ relname[12,5000,0]  ¦  count(*)[-5,64,0]  𝄀

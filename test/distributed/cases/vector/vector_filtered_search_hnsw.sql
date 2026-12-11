@@ -58,7 +58,7 @@ select group_concat(id order by id) from (select id from t_l2 where id % 7 = 0 o
 select group_concat(id order by id) from (select id from t_l2 where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=include') x;
 
 -- mode=auto: with a filter, iterative PRE (an exact search over at most
--- hnsw_prefilter_exact_threshold keys); the flush gives the planner the table statistics that
+-- vector_membership_ratio of the table's rows); the flush gives the planner the table statistics that
 -- keep auto from choosing force for a small table
 select mo_ctl('dn', 'flush', 'vector_filtered_search_hnsw.t_l2');
 -- @separator:table

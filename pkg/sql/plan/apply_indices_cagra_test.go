@@ -385,10 +385,10 @@ func TestApplyIndicesForSortUsingCagra_Success(t *testing.T) {
 }
 
 // TestApplyIndicesForSortUsingCagra_RichPushdown drives the optimizer through
-// the branches the basic success/over-fetch tests don't reach:
+// the branches the basic success tests don't reach:
 //   - INCLUDE columns + PK pushdown into the predsJSON arg
 //   - a peelable distance filter that lands on tableFuncNode.FilterList
-//   - constant-limit + residual filter → the over-fetch numeric branch
+//   - constant-limit + residual filter
 //   - vecCtx.childNode set so the projMap rewrite runs
 func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 	mock := &customMockCompilerContext{
@@ -454,7 +454,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 		}},
 	}
 
-	// Residual filter that survives both peels — keeps over-fetch branch alive.
+	// Residual filter that survives both peels.
 	residual := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}}}
 
 	scanNode := &plan.Node{
@@ -519,8 +519,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 			Typ:  plan.Type{Id: int32(types.T_float64)},
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
 		},
-		// Constant limit + non-empty FilterList → triggers the over-fetch
-		// numeric branch (lines that scale the limit by an over-fetch factor).
+		// Constant limit + non-empty FilterList.
 		limit:       &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 5}}}},
 		resultLimit: makePlan2Uint64ConstExprWithType(5),
 		// The default mode runs the INCLUDE filter in the search and the residual
@@ -557,7 +556,7 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 	join := builder.qry.Nodes[sort.Children[0]]
 	tf := builder.qry.Nodes[join.Children[1]]
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, tf.NodeType)
-	assert.True(t, tf.IndexSearchScan.PostFilterOverFetch)
+	assert.False(t, tf.IndexSearchScan.PostFilterOverFetch)
 	opts, err := cagraplan.DecodeScanOptions(tf.IndexSearchScan.AlgoOptions)
 	require.NoError(t, err)
 	assert.NotEmpty(t, opts.FilterJSON, "INCLUDE predicate should be pushed to the search")
@@ -567,9 +566,9 @@ func TestApplyIndicesForSortUsingCagra_RichPushdown(t *testing.T) {
 }
 
 // Same as the success test but with a non-constant LIMIT and a residual
-// FilterList on the scan, exercising the over-fetch limit branch and the
-// peelAndRewriteDistFnFilters branch.
-func TestApplyIndicesForSortUsingCagra_Success_WithFiltersOverFetch(t *testing.T) {
+// FilterList on the scan, exercising the limit and the peelAndRewriteDistFnFilters
+// branches.
+func TestApplyIndicesForSortUsingCagra_Success_WithFiltersAsksForLimit(t *testing.T) {
 	mock := &customMockCompilerContext{
 		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
 		resolveVarFunc: func(name string, isSys, isGlobal bool) (interface{}, error) {
@@ -599,8 +598,7 @@ func TestApplyIndicesForSortUsingCagra_Success_WithFiltersOverFetch(t *testing.T
 		TableDef:    tableDef,
 		ObjRef:      &plan.ObjectRef{SchemaName: "db"},
 		BindingTags: []int32{builder.genNewBindTag()},
-		// Trigger the "over-fetch"/limit branch with a residual filter the
-		// pushdown can't peel.
+		// A residual filter the pushdown can't peel.
 		FilterList: []*plan.Expr{
 			{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}}},
 		},
@@ -633,8 +631,7 @@ func TestApplyIndicesForSortUsingCagra_Success_WithFiltersOverFetch(t *testing.T
 			Typ:  plan.Type{Id: int32(types.T_float64)},
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
 		},
-		// Non-Lit limit forces the "DeepCopyExpr(limit)" branch in the
-		// over-fetch code path.
+		// Non-Lit limit forces the "DeepCopyExpr(limit)" branch.
 		limit:       &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
 		resultLimit: &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{}}},
 		rankOption:  &plan.RankOption{Mode: "post"},
@@ -662,8 +659,8 @@ func TestApplyIndicesForSortUsingCagra_Success_WithFiltersOverFetch(t *testing.T
 	join := builder.qry.Nodes[sort.Children[0]]
 	right := builder.qry.Nodes[join.Children[1]]
 	require.Equal(t, plan.Node_INDEX_SEARCH_SCAN, right.NodeType)
-	assert.True(t, right.IndexSearchScan.PostFilterOverFetch)
-	// The candidate limit stays the raw k; execution over-fetches.
+	assert.False(t, right.IndexSearchScan.PostFilterOverFetch)
+	// The candidate limit stays the raw k.
 	assert.NotNil(t, right.IndexSearchScan.CandidateLimit.GetCol())
 	assert.Nil(t, right.Limit)
 }

@@ -545,12 +545,11 @@ func searchPlanReader[T types.RealNumbers](
 	}
 	var selection *vectorindex.IvfFilterSelection
 	if r.opts.Select && (len(r.req.PreFilters) > 0 || r.req.HasMembershipFilter) &&
-		(r.generation == nil || r.generation.parallelism == 1) {
+		(r.generation == nil || r.generation.parallelism == 1) && r.selectsMembership() {
 		selection = &vectorindex.IvfFilterSelection{
 			ExtendLists:     r.opts.ExtendLists,
 			CandidateFactor: uint64(max(r.opts.CandidateFactor, 1)),
 			DecideExact:     r.opts.DecideExact,
-			ExactRows:       uint64(max(r.opts.ExactRows, 0)),
 			ExactBlocks:     max(r.opts.ExactBlocks, 0),
 			MaxLists:        iterativeListCap(r.req, stats),
 		}
@@ -615,6 +614,19 @@ func searchPlanReader[T types.RealNumbers](
 // widensMembership reports whether the membership search of r widens: a membership
 // filter on the only reader of the search or of its CN's partition, not one of several
 // local readers of a generation.
+// selectsMembership reports whether a search whose only filter is the membership set
+// selects its entries: always when MembershipSelectKeys is 0, never when it is negative,
+// otherwise when the set holds at most MembershipSelectKeys keys.
+func (r *planReader) selectsMembership() bool {
+	switch {
+	case len(r.req.PreFilters) > 0 || r.opts.MembershipSelectKeys == 0:
+		return true
+	case r.opts.MembershipSelectKeys < 0:
+		return false
+	}
+	return r.req.MembershipCount <= uint64(r.opts.MembershipSelectKeys)
+}
+
 func (r *planReader) widensMembership() bool {
 	if !r.req.HasMembershipFilter {
 		return false

@@ -466,9 +466,9 @@ func (sel *entrySelection) blocksOf(probed map[int64]struct{}) int {
 // searchSelection returns the limit nearest entries of sel, as scanEntriesInDomain
 // returns them. With exact it searches every passing entry (probed is nil). Otherwise it
 // searches the lists of cursor's round, extended as req asks; it searches exactly instead
-// when those lists cover every list, or when req decides exact and at most req.ExactRows
-// entries pass or the passing entries read no more blocks than the lists, or than
-// req.ExactBlocks. max_nprobe (req.MaxLists) bounds only the lists extended.
+// when those lists cover every list, or when req decides exact and the passing entries
+// read no more blocks than the lists, or than req.ExactBlocks. max_nprobe (req.MaxLists)
+// bounds only the lists extended.
 func (idx *IvfflatSearchIndex[T]) searchSelection(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
 	query []T, sel *entrySelection, req *vectorindex.IvfFilterSelection,
@@ -509,9 +509,6 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	listStart := time.Now()
 	// probed holds the lists the round searches; nil searches every passing entry.
 	var probed map[int64]struct{}
-	if !exact && req.DecideExact && cursor.Round == 1 && sel.count <= req.ExactRows {
-		exact = true
-	}
 	if !exact {
 		need := uint64(0)
 		if req.ExtendLists {

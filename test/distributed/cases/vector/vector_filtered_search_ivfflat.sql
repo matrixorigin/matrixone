@@ -20,9 +20,16 @@ create index i using ivfflat on t(v) lists = 10 op_type 'vector_l2_ops';
 
 -- the issue fixture: the nearest lists hold no qualifying row; the search selects the
 -- entries whose key is in the membership set and extends its lists to them
+set vector_membership_ratio = 1;
 -- @separator:table
 -- @regex("Join Type: SEMI", true)
 -- @regex("selection_rows=500 ", true)
+explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
+set vector_membership_ratio = 0.01;
+-- a membership of 500 of 1000 rows is above the ratio: no selection, the membership rounds
+-- @separator:table
+-- @regex("Join Type: SEMI", true)
+-- @regex("selection_rows=0 ", true)
 explain analyze select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative';
 select count(*) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10) x;
 select group_concat(id order by id) from (select id from t where category = 1 order by l2_distance(v, '[0,0]') limit 10 by rank with option 'mode=iterative') x;
@@ -248,10 +255,12 @@ insert into t_mem select result, result % 20, result % 150, concat('[', result %
 delete from t_mem where id % 7 = 0;
 select count(*) from t_mem where tag < 50;
 select count(*) from t_mem where tag < 50 and category = 3;
+set vector_membership_ratio = 1;
 -- @separator:table
 -- @regex("Join Type: SEMI", true)
 -- @regex("Vector Index Auto Decision: counted_rows=1285 decision=exact", true)
 explain analyze select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10;
+set vector_membership_ratio = 0.01;
 select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10) x;
 select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=auto') x;
 select group_concat(id order by id) from (select id from t_mem where tag < 50 order by l2_distance(v, '[0.3,0.7]') limit 10 by rank with option 'mode=pre', 'nprobe=8') x;

@@ -319,13 +319,12 @@ type IndexConfig struct {
 // pushed-down filters once, before the first round, and to search that selection in every
 // round. With ExtendLists, each round's lists are extended until they hold
 // CandidateFactor × the round's row limit passing entries. With DecideExact, the first
-// round searches every list exactly when at most ExactRows entries pass, or when that
-// reads no more blocks than its lists, or than ExactBlocks.
+// round searches every list exactly when that reads no more blocks than its lists, or
+// than ExactBlocks.
 type IvfFilterSelection struct {
 	ExtendLists     bool
 	CandidateFactor uint64
 	DecideExact     bool
-	ExactRows       uint64
 	ExactBlocks     int64
 	// MaxLists bounds the lists the rounds probe in total; 0 for no bound.
 	MaxLists uint64

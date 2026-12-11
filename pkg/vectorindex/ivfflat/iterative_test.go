@@ -170,3 +170,29 @@ func TestPlanReaderWidensMembership(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanReaderSelectsMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		filters int
+		maxKeys int64
+		count   uint64
+		selects bool
+	}{
+		{"no key bound", 0, 0, 1 << 20, true},
+		{"at the key bound", 0, 100, 100, true},
+		{"above the key bound", 0, 100, 101, false},
+		{"filters in the search", 1, 100, 101, true},
+		{"never", 0, -1, 1, false},
+		{"filters in the search, never", 1, -1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &planReader{}
+			r.opts.MembershipSelectKeys = tc.maxKeys
+			r.req.HasMembershipFilter = true
+			r.req.MembershipCount = tc.count
+			r.req.PreFilters = make([]*plan.Expr, tc.filters)
+			require.Equal(t, tc.selects, r.selectsMembership())
+		})
+	}
+}
