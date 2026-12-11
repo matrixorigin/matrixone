@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -367,10 +368,10 @@ func Test_handshake(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-// TestMOServerRejectsFlushPrivilegesBinaryPrepare exercises the Go MySQL
+// TestMOServerRejectsUnsupportedBinaryPrepare exercises the Go MySQL
 // driver's binary prepared-statement protocol against the server connection
 // loop, beyond the request-level executor test.
-func TestMOServerRejectsFlushPrivilegesBinaryPrepare(t *testing.T) {
+func TestMOServerRejectsUnsupportedBinaryPrepare(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	t.Cleanup(func() { _ = serverConn.Close() })
@@ -408,11 +409,14 @@ func TestMOServerRejectsFlushPrivilegesBinaryPrepare(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	require.NoError(t, db.Ping(), "handshake and command roundtrip must succeed")
 
-	prepared, err := db.Prepare("flush privileges")
-	if prepared != nil {
-		defer prepared.Close()
+	for _, query := range []string{"flush privileges", "show warnings", "show errors"} {
+		prepared, err := db.Prepare(query)
+		require.Nil(t, prepared)
+		var wireErr *mysql.MySQLError
+		require.ErrorAs(t, err, &wireErr, query)
+		require.Equal(t, uint16(1295), wireErr.Number, query)
+		require.Equal(t, "HY000", string(wireErr.SQLState[:]), query)
 	}
-	require.ErrorContains(t, err, "SQL parser error", "the binary COM_STMT_PREPARE request must reach the prepareable-statement parser")
 	require.NoError(t, db.Ping(), "the same protocol connection must remain usable after the error")
 	require.NoError(t, db.Close())
 

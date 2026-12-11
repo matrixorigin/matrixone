@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import sys
@@ -461,6 +462,18 @@ def main(argv: List[str]) -> int:
             f"[ut_setup] fixture={fixture} phase={phase} count={count} "
             f"total={format_duration(float(total))} max={format_duration(float(maximum))}"
             f"{error_suffix}"
+        )
+    # Aggregates alone cannot identify which test owns a slow fixture phase.
+    # Report a bounded set from the already-read records, including the test
+    # process and cluster when available so the run can be diagnosed later.
+    for fields, seconds in heapq.nlargest(5, records, key=lambda record: record[1]):
+        if seconds < 1:
+            break
+        print(
+            f"[ut_setup] slow phase fixture={fields['fixture']} phase={fields['phase']} "
+            f"duration={format_duration(seconds)} status={fields.get('status', '?')} "
+            f"package={fields.get('package', '?')[:200]} test={fields.get('test', '?')[:200]} "
+            f"pid={fields.get('pid', '?')} cluster={fields.get('cluster_id', '?')}"
         )
     diagnosis = summarize_embedded_diagnostics(records)
     if diagnosis is not None:
