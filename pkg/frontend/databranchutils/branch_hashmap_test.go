@@ -2404,6 +2404,62 @@ func TestBranchHashmapCoalescesDeniedRows(t *testing.T) {
 	require.Equal(t, values, stored)
 }
 
+func TestBranchHashmapCoalescesDistributedDeniedRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	allocator := newLimitedAllocator(0)
+	bh, err := NewBranchHashmap(
+		WithBranchHashmapAllocator(allocator),
+		WithBranchHashmapMetadataBudget(allocator),
+		WithBranchHashmapShardCount(4),
+		WithBranchHashmapSpillBucketCount(128),
+		WithBranchHashmapSpillRoot(t.TempDir()),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, bh.Close()) }()
+
+	source := bh.(*branchHashmap)
+	files := make([]*countingSpillWriteFile, 0, len(source.shards))
+	for _, shard := range source.shards {
+		store, err := shard.ensureSpillStore()
+		require.NoError(t, err)
+		file := &countingSpillWriteFile{spillFile: store.file}
+		store.file = file
+		files = append(files, file)
+	}
+
+	ids := make([]int64, putBatchSize)
+	values := make([]string, len(ids))
+	payload := strings.Repeat("a", 1024)
+	for i := range ids {
+		ids[i] = int64(i)
+		values[i] = payload
+	}
+	keys, rows := buildInt64Vector(t, mp, ids), buildStringVector(t, mp, values)
+	defer keys.Free(mp)
+	defer rows.Free(mp)
+
+	require.NoError(t, bh.PutByVectorsWithContext(t.Context(), []*vector.Vector{keys, rows}, []int{0}))
+	writes := 0
+	for _, file := range files {
+		writes += file.writes
+	}
+	t.Logf("%d spill writes for %d distinct 1 KiB rows across 128 buckets", writes, len(ids))
+	require.Less(t, writes, len(ids)/10, "one vector batch should coalesce writes even across many buckets")
+
+	stored := make([]int64, 0, len(ids))
+	require.NoError(t, bh.ForEachShardParallel(func(cursor ShardCursor) error {
+		return cursor.ForEach(t.Context(), func(_, row []byte) error {
+			tuple, _, err := bh.DecodeRow(row)
+			require.NoError(t, err)
+			require.Equal(t, payload, string(tuple[1].([]byte)))
+			stored = append(stored, tuple[0].(int64))
+			return nil
+		})
+	}, 1))
+	require.ElementsMatch(t, ids, stored)
+}
+
 type stagingBudgetObserver struct {
 	*limitedAllocator
 	request        uint64
