@@ -56,6 +56,9 @@ func (exec *sumDecimal64FastExec) windowSlidingSupported() bool {
 }
 
 func (exec *sumDecimal64FastExec) addWindowRow(row int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if windowRowIsNull(vec, row) {
 		return nil
@@ -72,6 +75,9 @@ func (exec *sumDecimal64FastExec) addWindowRow(row int, vectors []*vector.Vector
 }
 
 func (exec *sumDecimal64FastExec) removeWindowRow(row int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if windowRowIsNull(vec, row) {
 		return nil
@@ -118,6 +124,9 @@ func newSumDecimal64FastExec(mp *mpool.MPool, isSum bool, aggID int64, isDistinc
 	// Always allocate sum + count. Count tracks group-has-data for SUM
 	// and row count for AVG division. This avoids per-row null checks on accumulator.
 	exec.aggInfo.stateTypes = []types.Type{fastSumTyp, types.T_int64.ToType()}
+	// Sums are kept in int64 until one does not fit (narrow_state.go).
+	exec.narrowState = !isDistinct
+	exec.mayHoldNarrow = exec.narrowState
 	return &exec
 }
 
@@ -139,6 +148,9 @@ func newSumDecimal64LegacyStateExec(
 func (exec *sumDecimal64FastExec) Fill(groupIndex int, row int, vectors []*vector.Vector) error {
 	if exec.IsDistinct() {
 		return exec.BatchFill(row, []uint64{uint64(groupIndex + 1)}, vectors)
+	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
 	}
 	vec := vectors[0]
 	if groupIndex == -1 || vec.IsNull(uint64(row)) {
@@ -164,6 +176,9 @@ func (exec *sumDecimal64FastExec) BulkFill(groupIndex int, vectors []*vector.Vec
 }
 
 func (exec *sumDecimal64FastExec) bulkFillSingleGroup(groupIndex int, vectors []*vector.Vector) error {
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
 	vec := vectors[0]
 	if vec.IsConstNull() {
 		return nil
@@ -264,15 +279,14 @@ func (exec *sumDecimal64FastExec) batchFillNarrowCounted(offset int, groups []ui
 
 // foldNarrow adds each group's total in d to its state.
 func (exec *sumDecimal64FastExec) foldNarrow(d *narrowDense) error {
-	sums := chunkArr[types.Decimal128](exec.state[0].vecs[0])
-	cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
 	for g := 1; g <= int(exec.state[0].length); g++ {
 		lo, hi, count := d.total(g)
 		if count == 0 {
 			continue
 		}
-		sums[g-1] = sums[g-1].Add128Unchecked(types.Decimal128{B0_63: lo, B64_127: hi})
-		cnts[g-1] += count
+		if err := exec.addDecimal64Sum(0, uint64(g-1), types.Decimal128{B0_63: lo, B64_127: hi}, count); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -280,6 +294,16 @@ func (exec *sumDecimal64FastExec) foldNarrow(d *narrowDense) error {
 func (exec *sumDecimal64FastExec) batchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	if len(exec.state) == 1 && exec.state[0].length <= 256 {
 		return exec.batchFillDense(offset, groups, vectors[0])
+	}
+	if exec.mayHoldNarrow {
+		done := exec.batchFillNarrowRows(offset, groups, vectors[0])
+		if done == len(groups) {
+			return nil
+		}
+		if err := exec.widenNarrowChunks(); err != nil {
+			return err
+		}
+		offset, groups = offset+done, groups[done:]
 	}
 	vec := vectors[0]
 	vals := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
@@ -400,11 +424,10 @@ func (exec *sumDecimal64FastExec) batchFillDenseGroups(offset int, groups []uint
 		localCnts[g]++
 	}
 
-	sums := chunkArr[types.Decimal128](exec.state[0].vecs[0])
-	cnts := vector.MustFixedColNoTypeCheck[int64](exec.state[0].vecs[1])
 	for _, g := range touched[:nTouched] {
-		sums[g] = sums[g].Add128Unchecked(localSums[g])
-		cnts[g] += localCnts[g]
+		if err := exec.addDecimal64Sum(0, uint64(g), localSums[g], localCnts[g]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -417,6 +440,12 @@ func (exec *sumDecimal64FastExec) BatchMerge(next AggFuncExec, offset int, group
 	other := next.(*sumDecimal64FastExec)
 	if exec.IsDistinct() {
 		return exec.batchMergeArgs(&other.aggExec, offset, groups, true)
+	}
+	if err := exec.widenIfNarrow(); err != nil {
+		return err
+	}
+	if err := other.widenIfNarrow(); err != nil {
+		return err
 	}
 
 	lastX1, lastX2 := -1, -1
@@ -456,6 +485,9 @@ func (exec *sumDecimal64FastExec) SetExtraInformation(partialResult any, _ int) 
 }
 
 func (exec *sumDecimal64FastExec) Flush() (_ []*vector.Vector, retErr error) {
+	if err := exec.widenIfNarrow(); err != nil {
+		return nil, err
+	}
 	resultType := exec.aggInfo.retType
 	vecs := make([]*vector.Vector, len(exec.state))
 	defer func() {
