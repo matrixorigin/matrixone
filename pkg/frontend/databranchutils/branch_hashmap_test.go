@@ -2138,7 +2138,9 @@ func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	bucket := &store.buckets[0]
-	bucket.setTombstone(1)
+	var rows [][]byte
+	require.NoError(t, store.collect(t.Context(), 0, hash, key, &rows,
+		newValueRemovalPlan(true, []byte("deleted")), false, scanReasonPopValue))
 	// The trailing deleted record must not be read once the first match
 	// cancels the request. Reading it would return EOF.
 	require.NoError(t, os.Truncate(store.file.Name(), bucket.segments[1].offset))
@@ -2150,10 +2152,41 @@ func TestSpillPointRemovalStopsBeforeRemovedRecordOnCancellation(t *testing.T) {
 		cancel()
 		return false
 	}
-	var rows [][]byte
 	err = store.collect(ctx, 0, hash, key, &rows, plan, false, scanReasonPopValue)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestSpillOutOfOrderRemovalsAcrossPages(t *testing.T) {
+	store, err := newSpillStore(t.TempDir(), 1, 0)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.close()) }()
+	first, last := []byte("first live"), []byte("last live")
+	early, late := []byte("early removal"), []byte("late removal")
+	fill := []byte("filler")
+	rows := make([]spillEntry, spillTombstonePageRows+2)
+	for i := range rows {
+		rows[i] = spillEntry{hash: hashKey(fill), key: fill, value: fill}
+	}
+	for i, key := range map[int][]byte{0: first, 1: early, len(rows) - 2: late, len(rows) - 1: last} {
+		rows[i] = spillEntry{hash: hashKey(key), key: key, value: key}
+	}
+	_, err = store.appendEntries(t.Context(), 0, rows)
+	require.NoError(t, err)
+
+	read := func(key []byte, plan *removalPlan) [][]byte {
+		t.Helper()
+		var values [][]byte
+		require.NoError(t, store.collect(t.Context(), 0, hashKey(key), key, &values, plan, true, scanReasonPop))
+		return values
+	}
+	for _, key := range [][]byte{late, early} {
+		require.Equal(t, [][]byte{key}, read(key, newRemovalPlan(true)))
+	}
+	require.Empty(t, read(early, nil))
+	require.Empty(t, read(late, nil))
+	require.Equal(t, [][]byte{first}, read(first, newRemovalPlan(true)))
+	require.Equal(t, [][]byte{last}, read(last, nil))
 }
 
 func TestBranchHashmapSpillsWhenResidentMetadataExceedsBudget(t *testing.T) {

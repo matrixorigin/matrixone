@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -3017,6 +3018,7 @@ type spillStore struct {
 	bucketMask      uint64
 	maxSegmentBytes uint64
 	buckets         []spillBucket
+	tombstones      spillTombstonePage
 	stats           spillStats
 }
 
@@ -3027,9 +3029,8 @@ type spillEntry struct {
 }
 
 type spillBucket struct {
-	segments  []*spillSegment
-	rowCount  uint64
-	tombstone *tombstoneBitmap
+	segments []*spillSegment
+	rowCount uint64
 	// Keep the position of the first row not yet known to be removed.
 	// The offset can be at the end of the last segment, where the next append starts.
 	firstLive spillPosition
@@ -3044,12 +3045,64 @@ type spillPosition struct {
 type spillSegment struct {
 	// The bucket owns this range in the shard's sparse spill file. Reads
 	// cover only the written bytes, including when another bucket follows it.
-	offset int64
-	size   int64
+	offset          int64
+	size            int64
+	tombstoneOffset int64
+	tombstonePages  uint64
+	firstRow        uint64
 }
 
-type tombstoneBitmap struct {
-	bits []uint64
+// Marks for out-of-order removals occupy sparse space after each segment.
+// A shard reads and writes these marks one page at a time.
+const (
+	spillTombstonePageBytes = 1024
+	spillTombstonePageRows  = 8 * spillTombstonePageBytes
+)
+
+type spillTombstonePage struct {
+	segment *spillSegment
+	index   uint64
+	data    [spillTombstonePageBytes]byte
+	dirty   bool
+}
+
+func (ss *spillStore) tombstoneBits(seg *spillSegment, row uint64) (*byte, byte, error) {
+	localRow := row - seg.firstRow
+	pageIndex := localRow / spillTombstonePageRows
+	page := &ss.tombstones
+	if page.segment != seg || page.index != pageIndex {
+		if err := ss.flushTombstones(); err != nil {
+			return nil, 0, err
+		}
+		page.segment = nil
+		clear(page.data[:])
+		if pageIndex < seg.tombstonePages {
+			offset := seg.tombstoneOffset + int64(pageIndex)*spillTombstonePageBytes
+			if _, err := ss.file.ReadAt(page.data[:], offset); err != nil {
+				return nil, 0, err
+			}
+		}
+		page.segment, page.index = seg, pageIndex
+	}
+	return &page.data[(localRow%spillTombstonePageRows)/8], byte(1 << (localRow % 8)), nil
+}
+
+func (ss *spillStore) flushTombstones() error {
+	if ss.writeErr != nil {
+		return ss.writeErr
+	}
+	page := &ss.tombstones
+	if !page.dirty {
+		return nil
+	}
+	offset := page.segment.tombstoneOffset + int64(page.index)*spillTombstonePageBytes
+	if _, err := ss.file.WriteAt(page.data[:], offset); err != nil {
+		ss.writeErr = err
+		return err
+	}
+	page.segment.tombstonePages = max(page.segment.tombstonePages, page.index+1)
+	page.dirty = false
+	return nil
 }
 
 type scanReason uint8
@@ -3331,11 +3384,16 @@ func (ss *spillStore) appendRows(
 				writing = false
 			}
 			capacity := max(ss.maxSegmentBytes, uint64(entryBytes))
-			if capacity > uint64(math.MaxInt64-ss.nextOffset) {
+			maxRows := capacity / spillEntryHeaderSize
+			markBytes := ((maxRows + spillTombstonePageRows - 1) / spillTombstonePageRows) * spillTombstonePageBytes
+			if free := uint64(math.MaxInt64 - ss.nextOffset); capacity > free || markBytes > free-capacity {
 				return written, moerr.NewInternalErrorNoCtx("branch hashmap spill file exceeds the supported size")
 			}
-			seg = &spillSegment{offset: ss.nextOffset}
-			ss.nextOffset += int64(capacity)
+			seg = &spillSegment{
+				offset: ss.nextOffset, firstRow: bucket.rowCount,
+				tombstoneOffset: ss.nextOffset + int64(capacity),
+			}
+			ss.nextOffset += int64(capacity + markBytes)
 			bucket.segments = append(bucket.segments, seg)
 			ss.stats.segmentsCreated++
 		}
@@ -3379,9 +3437,16 @@ type spillScanBuffer struct {
 	record     []byte
 }
 
+type spillScanRow struct {
+	hash   uint64
+	key    []byte
+	value  []byte
+	remove bool
+}
+
 func (ss *spillStore) forEachEntry(ctx context.Context, bucketID uint32, scan *spillScanBuffer, fn func(key []byte, value []byte) error) error {
-	return ss.scanBucket(ctx, bucketID, scanReasonForEach, scan, func(_ uint64, key []byte, value []byte, _ uint64) (bool, error) {
-		return false, fn(key, value)
+	return ss.scanBucket(ctx, bucketID, scanReasonForEach, scan, func(row *spillScanRow) (bool, error) {
+		return false, fn(row.key, row.value)
 	})
 }
 
@@ -3392,7 +3457,8 @@ func (ss *spillStore) collect(ctx context.Context, bucketID uint32, hash uint64,
 	}
 	ss.stats.recordProbe(reason, 1, 1)
 	var scan spillScanBuffer
-	return ss.scanBucket(ctx, bucketID, reason, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+	return ss.scanBucket(ctx, bucketID, reason, &scan, func(row *spillScanRow) (bool, error) {
+		entryHash, entryKey, entryValue := row.hash, row.key, row.value
 		if entryHash != hash || !bytes.Equal(entryKey, key) {
 			return false, nil
 		}
@@ -3411,7 +3477,7 @@ func (ss *spillStore) collect(ctx context.Context, bucketID uint32, hash uint64,
 				copy(payload, entryValue)
 				*dst = append(*dst, payload)
 			}
-			bucket.setTombstone(rid)
+			row.remove = true
 			ss.stats.recordMatch(len(entryValue), true)
 		}
 		if !plan.hasRemaining() {
@@ -3421,7 +3487,10 @@ func (ss *spillStore) collect(ctx context.Context, bucketID uint32, hash uint64,
 	})
 }
 
-func (ss *spillStore) scanBucket(ctx context.Context, bucketID uint32, reason scanReason, scan *spillScanBuffer, fn func(hash uint64, key []byte, value []byte, rid uint64) (bool, error)) error {
+func (ss *spillStore) scanBucket(
+	ctx context.Context, bucketID uint32, reason scanReason, scan *spillScanBuffer,
+	fn func(*spillScanRow) (stop bool, err error),
+) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -3433,7 +3502,17 @@ func (ss *spillStore) scanBucket(ctx context.Context, bucketID uint32, reason sc
 	if start.row == bucket.rowCount {
 		return nil
 	}
+	defer func() {
+		if flushErr := ss.flushTombstones(); flushErr != nil && err != flushErr {
+			if err == nil {
+				err = flushErr
+			} else {
+				err = errors.Join(err, flushErr)
+			}
+		}
+	}()
 	var header [spillEntryHeaderSize]byte
+	var row spillScanRow
 	rid := start.row
 	var scannedEntries uint64
 	var scannedBytes uint64
@@ -3467,25 +3546,45 @@ func (ss *spillStore) scanBucket(ctx context.Context, bucketID uint32, reason sc
 			scannedEntries++
 			scannedBytes += uint64(spillEntryHeaderSize) + uint64(total)
 			offset += int64(spillEntryHeaderSize + total)
-			if cap(scan.record) < total {
-				scan.record = make([]byte, total)
-			}
-			buf := scan.record[:total]
-			if _, err := io.ReadFull(reader, buf); err != nil {
-				return err
-			}
-			removed := bucket.tombstone != nil && bucket.tombstone.isSet(rid)
-			var stop bool
-			if !removed {
-				var err error
-				stop, err = fn(entryHash, buf[:keyLen], buf[keyLen:], rid)
+			removed := rid < bucket.firstLive.row
+			if !removed && (seg.tombstonePages != 0 || ss.tombstones.dirty) {
+				bits, mask, err := ss.tombstoneBits(seg, rid)
 				if err != nil {
 					return err
 				}
-				removed = bucket.tombstone != nil && bucket.tombstone.isSet(rid)
+				removed = *bits&mask != 0
+			}
+			var stop bool
+			var visitErr error
+			if removed {
+				if _, err := reader.Discard(total); err != nil {
+					return err
+				}
+			} else {
+				if cap(scan.record) < total {
+					scan.record = make([]byte, total)
+				}
+				buf := scan.record[:total]
+				if _, err := io.ReadFull(reader, buf); err != nil {
+					return err
+				}
+				row = spillScanRow{hash: entryHash, key: buf[:keyLen], value: buf[keyLen:]}
+				stop, visitErr = fn(&row)
+				removed = row.remove
+				if removed && rid > bucket.firstLive.row {
+					bits, mask, err := ss.tombstoneBits(seg, rid)
+					if err != nil {
+						return err
+					}
+					*bits |= mask
+					ss.tombstones.dirty = true
+				}
 			}
 			if removed && rid == bucket.firstLive.row {
 				bucket.firstLive = spillPosition{segment: segment, offset: offset, row: rid + 1}
+			}
+			if visitErr != nil {
+				return visitErr
 			}
 			rid++
 			if stop {
@@ -3507,31 +3606,6 @@ func (ss *spillStore) close() error {
 		return removeErr
 	}
 	return nil
-}
-
-func (sb *spillBucket) setTombstone(rid uint64) {
-	if sb.tombstone == nil {
-		sb.tombstone = &tombstoneBitmap{}
-	}
-	sb.tombstone.set(rid)
-}
-
-func (tb *tombstoneBitmap) isSet(rid uint64) bool {
-	idx := rid >> 6
-	if int(idx) >= len(tb.bits) {
-		return false
-	}
-	return tb.bits[idx]&(1<<(rid&63)) != 0
-}
-
-func (tb *tombstoneBitmap) set(rid uint64) {
-	idx := rid >> 6
-	if int(idx) >= len(tb.bits) {
-		expanded := make([]uint64, idx+1)
-		copy(expanded, tb.bits)
-		tb.bits = expanded
-	}
-	tb.bits[idx] |= 1 << (rid & 63)
 }
 
 func collectSpillGet(ctx context.Context, shard *hashShard, probes []*keyProbe, results []GetResult) error {
@@ -3568,7 +3642,8 @@ func visitSpilledRows(
 			groups[probe.keyStr] = append(groups[probe.keyStr], probe.idx)
 		}
 
-		err := shard.spill.scanBucket(ctx, bucketID, scanReasonGet, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, _ uint64) (bool, error) {
+		err := shard.spill.scanBucket(ctx, bucketID, scanReasonGet, &scan, func(row *spillScanRow) (bool, error) {
+			entryHash, entryKey, entryValue := row.hash, row.key, row.value
 			groups := groupsByHash[entryHash]
 			if groups == nil {
 				return false, nil
@@ -3630,7 +3705,8 @@ func collectSpillPop(shard *hashShard, probes []*keyProbe, results []GetResult, 
 			}
 		}
 
-		err := shard.spill.scanBucket(context.Background(), bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+		err := shard.spill.scanBucket(context.Background(), bucketID, scanReasonPop, &scan, func(row *spillScanRow) (bool, error) {
+			entryHash, entryKey, entryValue := row.hash, row.key, row.value
 			groups := groupsByHash[entryHash]
 			if len(groups) == 0 {
 				return false, nil
@@ -3642,7 +3718,7 @@ func collectSpillPop(shard *hashShard, probes []*keyProbe, results []GetResult, 
 			if removeAll {
 				plan := group.plans[0]
 				if plan.matchesValue(entryValue) && plan.take() {
-					shard.spill.buckets[bucketID].setTombstone(rid)
+					row.remove = true
 					shard.spill.stats.recordMatch(len(entryValue), true)
 					if removedTotal != nil {
 						*removedTotal = *removedTotal + 1
@@ -3662,7 +3738,7 @@ func collectSpillPop(shard *hashShard, probes []*keyProbe, results []GetResult, 
 			}
 			plan := group.plans[group.next]
 			if plan.matchesValue(entryValue) && plan.take() {
-				shard.spill.buckets[bucketID].setTombstone(rid)
+				row.remove = true
 				shard.spill.stats.recordMatch(len(entryValue), true)
 				if removedTotal != nil {
 					*removedTotal = *removedTotal + 1
@@ -3733,7 +3809,8 @@ func collectSpillPopStream(ctx context.Context, shard *hashShard, probes []*keyP
 			}
 		}
 
-		err := shard.spill.scanBucket(ctx, bucketID, scanReasonPop, &scan, func(entryHash uint64, entryKey []byte, entryValue []byte, rid uint64) (bool, error) {
+		err := shard.spill.scanBucket(ctx, bucketID, scanReasonPop, &scan, func(row *spillScanRow) (bool, error) {
+			entryHash, entryKey, entryValue := row.hash, row.key, row.value
 			groups := groupsByHash[entryHash]
 			if len(groups) == 0 {
 				return false, nil
@@ -3745,7 +3822,7 @@ func collectSpillPopStream(ctx context.Context, shard *hashShard, probes []*keyP
 			if removeAll {
 				plan := group.plans[0]
 				if plan.matchesValue(entryValue) && plan.take() {
-					shard.spill.buckets[bucketID].setTombstone(rid)
+					row.remove = true
 					shard.spill.stats.recordMatch(len(entryValue), true)
 					if removedTotal != nil {
 						*removedTotal = *removedTotal + 1
@@ -3769,7 +3846,7 @@ func collectSpillPopStream(ctx context.Context, shard *hashShard, probes []*keyP
 			}
 			plan := group.plans[group.next]
 			if plan.matchesValue(entryValue) && plan.take() {
-				shard.spill.buckets[bucketID].setTombstone(rid)
+				row.remove = true
 				shard.spill.stats.recordMatch(len(entryValue), true)
 				if removedTotal != nil {
 					*removedTotal = *removedTotal + 1
@@ -3887,13 +3964,13 @@ func (hs *hashShard) iterateUnsafe(ctx context.Context, fn func(key []byte, row 
 	}
 	scan := spillScanBuffer{bufferSize: spillBatchReadBufferSize}
 	for bucketID := uint32(0); bucketID < hs.spill.bucketCount; bucketID++ {
-		err := hs.spill.scanBucket(ctx, bucketID, scanReasonForEach, &scan, func(_ uint64, key, row []byte, rid uint64) (bool, error) {
-			if err := fn(key, row); err != nil {
+		err := hs.spill.scanBucket(ctx, bucketID, scanReasonForEach, &scan, func(row *spillScanRow) (bool, error) {
+			if err := fn(row.key, row.value); err != nil {
 				return false, err
 			}
 			if consume {
-				hs.spill.buckets[bucketID].setTombstone(rid)
-				hs.spill.stats.recordMatch(len(row), true)
+				row.remove = true
+				hs.spill.stats.recordMatch(len(row.value), true)
 				atomic.AddInt64(&hs.items, -1)
 			}
 			return false, nil

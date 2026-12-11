@@ -109,7 +109,7 @@ func (s *testVisibleStateStore) PopBatch(ctx context.Context, keys [][]byte, fou
 	return nil
 }
 
-func (s *testVisibleStateStore) Drain(ctx context.Context, max int, fn func(key, value []byte) error) (int, error) {
+func (s *testVisibleStateStore) Drain(ctx context.Context, max int, visit func(key, value []byte) (bool, error)) (int, error) {
 	keys := make([]string, 0, len(s.rows))
 	for key := range s.rows {
 		keys = append(keys, key)
@@ -122,11 +122,11 @@ func (s *testVisibleStateStore) Drain(ctx context.Context, max int, fn func(key,
 		if err := ctx.Err(); err != nil {
 			return i, err
 		}
-		value := s.rows[key]
-		delete(s.rows, key)
-		if err := fn([]byte(key), value); err != nil {
+		consume, err := visit([]byte(key), s.rows[key])
+		if err != nil || !consume {
 			return i, err
 		}
+		delete(s.rows, key)
 	}
 	return len(keys), nil
 }
@@ -147,6 +147,7 @@ type testVisibleStateResources struct {
 	failAt     int
 	reserveCnt int
 	reserved   int64
+	limit      int64
 }
 
 func newTestVisibleStateResources() *testVisibleStateResources {
@@ -161,6 +162,9 @@ func (r *testVisibleStateResources) ReserveBuffer(bytes int64) error {
 	r.reserveCnt++
 	if r.reserveErr != nil && (r.failAt == 0 || r.reserveCnt == r.failAt) {
 		return r.reserveErr
+	}
+	if r.limit > 0 && r.reserved+bytes > r.limit {
+		return moerr.NewMPoolCapacityNoCtxf("snapshot window exceeds budget")
 	}
 	r.reserved += bytes
 	return nil
@@ -515,6 +519,60 @@ func TestVisibleStateChangesHandleSpillWindowRetainsRowsWhenBudgetIsFull(t *test
 			require.Equal(t, []int32{want.tombstone}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[0]))
 		}
 	}
+	require.Zero(t, resources.reserved)
+}
+
+func TestVisibleStateChangesHandleChargesSpooledReadback(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	h := newInt32VisibleStateHandle(mp, true, 1)
+	defer func() { require.NoError(t, h.Close()) }()
+	h.afterSpool = newTestVisibleStateStore()
+	h.spoolWindowRows = 3
+	payload := bytes.Repeat([]byte("a"), 8*mpool.KB)
+	limit := int64(len(payload) + 2*mpool.KB)
+	resources := &testVisibleStateResources{limit: limit}
+	h.resources = resources
+
+	valueType := types.T_varchar.ToType()
+	h.afterScan.types[1] = valueType
+	h.dataTypes[1] = valueType
+	after := newVisibleStateScanBatch(&h.afterScan)
+	defer after.Clean(mp)
+	for _, key := range []int32{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed(after.Vecs[0], key, false, mp))
+		require.NoError(t, vector.AppendBytes(after.Vecs[1], payload, false, mp))
+	}
+	after.SetRowCount(after.Vecs[0].Length())
+	_, err := h.putVisibleRows(t.Context(), after, &h.afterScan, h.afterSpool)
+	require.NoError(t, err)
+
+	for _, key := range []int32{1, 2, 3} {
+		resources.limit = limit
+		if key == 2 {
+			// The row must still reach the output while the budget cannot
+			// admit any copied payload.
+			resources.limit = 1
+		}
+		data, tombstone, _, err := h.Next(t.Context(), mp)
+		require.NoError(t, err)
+		require.Nil(t, tombstone)
+		require.NotNil(t, data)
+		require.Equal(t, key, vector.GetFixedAtNoTypeCheck[int32](data.Vecs[0], 0))
+		require.Equal(t, payload, data.Vecs[1].GetBytesAt(0))
+		data.Clean(mp)
+		require.Equal(t, int64(3-key), h.afterSpool.Len())
+		if key == 2 {
+			require.Zero(t, resources.reserved)
+		} else {
+			require.GreaterOrEqual(t, resources.reserved, int64(len(payload)))
+			require.LessOrEqual(t, resources.reserved, resources.limit)
+		}
+	}
+	data, tombstone, _, err := h.Next(t.Context(), mp)
+	require.NoError(t, err)
+	require.Nil(t, data)
+	require.Nil(t, tombstone)
 	require.Zero(t, resources.reserved)
 }
 
@@ -1002,6 +1060,7 @@ func newRetainedRowIDChangesHandle(mp *mpool.MPool) *VisibleStateChangesHandle {
 		rowIDType:     types.T_Rowid.ToType(),
 		retainRowID:   true,
 		beforeRows:    newTestVisibleStateStore(),
+		resources:     newTestVisibleStateResources(),
 	}
 }
 
@@ -1018,6 +1077,7 @@ func newInt32VisibleStateHandle(mp *mpool.MPool, skipDeletes bool, maxRows uint3
 		dataScanIdxes: []int{0, 1}, dataAttrs: []string{"a", "b"},
 		dataTypes: []types.Type{types.T_int32.ToType(), types.T_int32.ToType()},
 		pkType:    types.T_int32.ToType(), beforeRows: newTestVisibleStateStore(),
+		resources: newTestVisibleStateResources(),
 	}
 }
 
