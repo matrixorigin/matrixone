@@ -35,7 +35,23 @@ import (
 // the same transaction. The oracle is an independent row model, not another
 // clone or an aggregate that could miss a resurrected/deleted pair of rows.
 // All scenarios reuse the existing cluster; none changes global thresholds.
-func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
+func TestCloneCommitMutationTableCloneAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "table_clone")
+}
+
+func TestCloneCommitMutationTableBranchAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "table_branch")
+}
+
+func TestCloneCommitMutationDatabaseCloneAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "database_clone")
+}
+
+func TestCloneCommitMutationDatabaseBranchAcrossCNs(t *testing.T) {
+	testCloneCommitMutationMatrixAcrossCNs(t, "database_branch")
+}
+
+func testCloneCommitMutationMatrixAcrossCNs(t *testing.T, surface string) {
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		var services [2]cnservice.Service
 		var dbs [2]*sql.DB
@@ -64,52 +80,46 @@ func TestCloneCommitMutationMatrixAcrossCNs(t *testing.T) {
 			{indexed: true, rollback: true, seed: 19, writerCN: 1},
 		}
 		for _, representation := range []string{"inline", "unflushed_delete", "persisted_delete"} {
-			for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-				for _, tc := range coverage {
-					name := fmt.Sprintf("%s/%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, surface, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
-					t.Run(name, func(t *testing.T) {
-						testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
-							representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
-							seed: tc.seed, forceSpill: tc.forceSpill,
-						})
+			for _, tc := range coverage {
+				name := fmt.Sprintf("%s/index=%t/rollback=%t/seed=%d/spill=%t", representation, tc.indexed, tc.rollback, tc.seed, tc.forceSpill)
+				t.Run(name, func(t *testing.T) {
+					testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
+						representation: representation, surface: surface, indexed: tc.indexed, rollback: tc.rollback,
+						seed: tc.seed, forceSpill: tc.forceSpill,
 					})
-				}
+				})
 			}
 		}
 		// Ordinary rollback must also cover indexed per-mutation spills on both
 		// table/database scopes and both writer CNs.
-		for _, tc := range []struct {
-			surface  string
-			writerCN int
-		}{
-			{surface: "table_clone", writerCN: 0},
-			{surface: "database_branch", writerCN: 1},
-		} {
-			t.Run("indexed_spill_rollback/"+tc.surface, func(t *testing.T) {
-				testCloneCommitMutationScenario(t, services, dbs, tc.writerCN, cloneMutationScenario{
-					representation: "unflushed_delete", surface: tc.surface,
+		if surface == "table_clone" || surface == "database_branch" {
+			writerCN := 0
+			if surface == "database_branch" {
+				writerCN = 1
+			}
+			t.Run("indexed_spill_rollback", func(t *testing.T) {
+				testCloneCommitMutationScenario(t, services, dbs, writerCN, cloneMutationScenario{
+					representation: "unflushed_delete", surface: surface,
 					indexed: true, rollback: true, seed: 71, forceSpill: true,
 				})
 			})
 		}
 		// Failure after final spill must roll back metadata, ordinary DML and
 		// every logical clone together, including their secondary indexes.
-		for _, surface := range []string{"table_clone", "table_branch", "database_clone", "database_branch"} {
-			t.Run("commit_failure/"+surface, func(t *testing.T) {
-				testCloneCommitMutationScenario(t, services, dbs, 0, cloneMutationScenario{
-					representation: "unflushed_delete", surface: surface,
-					indexed: true, rollback: true, seed: 19, failCommit: true,
-				})
+		t.Run("commit_failure", func(t *testing.T) {
+			testCloneCommitMutationScenario(t, services, dbs, 0, cloneMutationScenario{
+				representation: "unflushed_delete", surface: surface,
+				indexed: true, rollback: true, seed: 19, failCommit: true,
 			})
-		}
+		})
 		// More than one wave of independent table/index writers must publish
 		// together. src, peer, control and five extra tables form two full waves
 		// with the four-worker clone limit. All tables also share source object
 		// RowIDs, so table-ID isolation remains essential when retiring and
 		// ordering their deletes.
-		for _, surface := range []string{"database_clone", "database_branch"} {
+		if strings.HasPrefix(surface, "database_") {
 			for _, failCommit := range []bool{false, true} {
-				t.Run(fmt.Sprintf("many_tables/%s/fail=%t", surface, failCommit), func(t *testing.T) {
+				t.Run(fmt.Sprintf("many_tables/fail=%t", failCommit), func(t *testing.T) {
 					testCloneCommitMutationScenario(t, services, dbs, 1, cloneMutationScenario{
 						representation: "unflushed_delete", surface: surface, indexed: true,
 						rollback: failCommit, seed: 19, failCommit: failCommit,
