@@ -246,3 +246,101 @@ func TestComStatisticsQuestionsDoNotCountNativePrepare(t *testing.T) {
 	require.NoError(t, err, "the control prepare must have succeeded")
 	require.Equal(t, before, frontendQuestions.Load(), "a native prepare is not a question")
 }
+
+// An admitted plugin alias is visible to SQL callers: CREATE/ALTER USER ...
+// IDENTIFIED WITH caching_sha2_password raises a warning saying which method
+// the account really uses. mysql_native_password and the plain form do not.
+func TestAccountAuthPluginAliasRaisesWarning(t *testing.T) {
+	ctx := context.Background()
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	setPu("", config.NewParameterUnit(sv, nil, nil, nil))
+
+	cases := []struct {
+		sql  string
+		warn bool
+	}{
+		{"create user u1 identified with caching_sha2_password by 'x'", true},
+		{"alter user u1 identified with Sha256_Password by 'x'", true},
+		{"create user u1 identified with mysql_native_password by 'x'", false},
+		{"create user u1 identified by 'x'", false},
+	}
+	for _, c := range cases {
+		stmt, err := mysql.ParseOne(ctx, c.sql, 1)
+		require.NoError(t, err)
+		var ident *tree.AccountIdentified
+		switch s := stmt.(type) {
+		case *tree.CreateUser:
+			ident = s.Users[0].AuthOption
+		case *tree.AlterUser:
+			ident = s.Users[0].AuthOption
+		}
+		ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+		ses.beginWarningDiagnostics()
+		noteAccountAuthPluginAlias(ses, ident)
+		if c.warn {
+			require.Equal(t, uint16(1), ses.warningCount(), c.sql)
+			snap := ses.diagnosticsSnapshot()
+			require.Equal(t, []uint16{moerr.ER_WARN_LEGACY_SYNTAX_CONVERTED}, snap.codes, c.sql)
+			require.Contains(t, snap.msgs[0], "mysql_native_password")
+		} else {
+			require.Zero(t, ses.warningCount(), c.sql)
+		}
+	}
+}
+
+// Redaction holds at the shared recording boundary for every wrapper and for
+// records that have no AST (parse errors). Dummy value only.
+func TestRecordStatementRedactsWrappedAccountDDL(t *testing.T) {
+	ctx := context.Background()
+	sv := &config.FrontendParameters{}
+	sv.SetDefaultValues()
+	setPu("", config.NewParameterUnit(sv, nil, nil, nil))
+	const dummy = "dummy-pw-for-test"
+
+	wrapped := []string{
+		"prepare p1 from 'create user u1 identified with caching_sha2_password by ''" + dummy + "'''",
+		"prepare p1 from create user u1 identified with caching_sha2_password by '" + dummy + "'",
+		"prepare p1 from 'alter user u1 identified by ''" + dummy + "'', u2 identified with sha256_password by ''" + dummy + "'''",
+	}
+	for _, sql := range wrapped {
+		stmt, err := mysql.ParseOne(ctx, sql, 1)
+		require.NoError(t, err)
+		ctrl := gomock.NewController(t)
+		ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+		cw := mock_frontend.NewMockComputationWrapper(ctrl)
+		cw.EXPECT().GetUUID().Return(make([]byte, 16))
+		cw.EXPECT().GetAst().Return(stmt)
+		cw.EXPECT().BinaryExecute().Return(false, "")
+		_, err = RecordStatement(ctx, ses, ses.GetProc(), cw, time.Now(), sql, constant.ExternSql, true)
+		require.NoError(t, err)
+		require.False(t, strings.Contains(ses.GetSqlOfStmt(), dummy), "wrapper record kept a password: %T", stmt)
+		require.Contains(t, ses.GetSqlOfStmt(), "******")
+	}
+
+	// no AST: the parse-error record path
+	for _, raw := range []string{
+		"create user u1 identified with caching_sha2_password by '" + dummy + "' nonsense",
+		"alter user u1 identified by '" + dummy + "' ,,",
+	} {
+		ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+		_, _ = RecordParseErrorStatement(ctx, ses, ses.GetProc(), time.Now(), []string{raw}, []string{constant.ExternSql}, moerr.NewInternalErrorNoCtx("x"))
+		require.False(t, strings.Contains(ses.GetSqlOfStmt(), dummy), "parse-error record kept a password")
+		require.Contains(t, ses.GetSqlOfStmt(), "******")
+	}
+
+	// the client/log error echo is scrubbed too
+	echoed := moerr.NewParseErrorNoCtx("syntax error near \"identified by '" + dummy + "' nonsense\"")
+	scrubbed := redactStatementErrorForLogging(echoed, "create user u1 identified by '"+dummy+"' nonsense")
+	require.False(t, strings.Contains(scrubbed.Error(), dummy))
+
+	// statements without the construct are untouched
+	for _, plain := range []string{
+		"select 'identified by secret' from t",
+		"create user u1 identified by random password",
+		"prepare p2 from 'select 1'",
+		"select identified from t",
+	} {
+		require.Equal(t, plain, redactAccountPasswordLiterals(plain), plain)
+	}
+}

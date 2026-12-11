@@ -357,6 +357,15 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 		return diagnostic
 	}
 
+	// Whatever the AST path below returns, the text that leaves this boundary
+	// must not carry an account password. This also covers statements that are
+	// only known as text here: PREPARE ... FROM '<account DDL>' wrappers (the
+	// outer PrepareString/PrepareStmt is not a CreateUser/AlterUser) and
+	// parse-error records, which have no AST at all.
+	return redactAccountPasswordLiterals(redactStatementASTForLogging(statement, text))
+}
+
+func redactStatementASTForLogging(statement tree.Statement, text string) string {
 	switch stmt := statement.(type) {
 	case *tree.CreateIcebergCatalog, *tree.AlterIcebergCatalog,
 		*tree.CreateMongoDBConnection, *tree.AlterMongoDBConnection:
@@ -384,7 +393,13 @@ func redactStatementTextForLogging(statement tree.Statement, text string) string
 // redactStatementErrorForLogging replaces a parser echo of __mo_query before it
 // reaches a client, statement telemetry, or the terminal statement logger.
 func redactStatementErrorForLogging(err error, text string) error {
-	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) || sqlmongodb.RedactSQLForDiagnostics(text) == text {
+	if err == nil || moerr.IsMoErrCode(err, moerr.ErrUnsupportedPS) {
+		return err
+	}
+	if sqlmongodb.RedactSQLForDiagnostics(text) == text {
+		if msg := err.Error(); redactAccountPasswordLiterals(msg) != msg {
+			return moerr.NewParseErrorNoCtx(redactAccountPasswordLiterals(msg))
+		}
 		return err
 	}
 	return moerr.NewParseErrorNoCtx("parse error in <redacted MongoDB __mo_query statement>")
@@ -3672,6 +3687,9 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 			if err := checkAccountAuthPlugin(execCtx.reqCtx, u.AuthOption); err != nil {
 				return err
 			}
+			if s, ok := ses.(*Session); ok {
+				noteAccountAuthPluginAlias(s, u.AuthOption)
+			}
 			v.AuthExist = true
 			v.IdentTyp = u.AuthOption.Typ
 			switch v.IdentTyp {
@@ -3718,6 +3736,23 @@ func checkAccountAuthPlugin(ctx context.Context, ident *tree.AccountIdentified) 
 	return nil
 }
 
+// noteAccountAuthPluginAlias tells the SQL caller when an admitted plugin name
+// is only a compatibility spelling: the account is created with MatrixOne's
+// single password verifier and authenticates through mysql_native_password, not
+// through the plugin that was named. Provisioning tools can read it from SHOW
+// WARNINGS; the statement still succeeds.
+func noteAccountAuthPluginAlias(ses *Session, ident *tree.AccountIdentified) {
+	if ses == nil || ident == nil || (ident.AuthPlugin == "" && !ident.AuthPluginSet) {
+		return
+	}
+	effective := effectiveAccountAuthPlugin(ident.AuthPlugin)
+	if effective == "" || strings.EqualFold(ident.AuthPlugin, effective) {
+		return
+	}
+	ses.AppendWarningDiagnostic(moerr.ER_WARN_LEGACY_SYNTAX_CONVERTED,
+		fmt.Sprintf("Authentication plugin '%s' is accepted as a compatibility alias; the account authenticates with %s", ident.AuthPlugin, effective))
+}
+
 // handleDropUser drops the user for the tenant
 func handleDropUser(ses FeSession, execCtx *ExecCtx, du *tree.DropUser) error {
 	return doDropUser(execCtx.reqCtx, ses.(*Session), du)
@@ -3741,6 +3776,9 @@ func handleAlterUser(ses FeSession, execCtx *ExecCtx, st *tree.AlterUser) error 
 		if su.AuthOption != nil {
 			if err := checkAccountAuthPlugin(execCtx.reqCtx, su.AuthOption); err != nil {
 				return err
+			}
+			if s, ok := ses.(*Session); ok {
+				noteAccountAuthPluginAlias(s, su.AuthOption)
 			}
 			u.AuthExist = true
 			u.IdentTyp = su.AuthOption.Typ
@@ -7070,6 +7108,12 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	for i := 0; i < len(cws); i++ {
 		cw := cws[i]
 		stmt := cw.GetAst()
+		if i > 0 && ses.GetCmd() == COM_QUERY {
+			// The COM_QUERY packet counted its first statement. Every further
+			// statement of the batch is a question when it is reached, even if
+			// it later fails, like MySQL's per-statement Questions advance.
+			frontendQuestions.Add(1)
+		}
 		// The assignment performed by SELECT ... INTO @var changes the
 		// variable's bind-time type.  Do not cache this statement after it has
 		// run; setUserDefinedVarWithTypeAndReplayability clears the existing cache, but

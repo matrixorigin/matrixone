@@ -3608,9 +3608,13 @@ func Test_mce(t *testing.T) {
 
 		ec := newTestExecCtx(ctx, ctrl)
 
+		questionsBefore := frontendQuestions.Load()
 		resp, err := ExecRequest(ses, ec, req)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(resp, convey.ShouldBeNil)
+		// COM_STATISTICS Questions advances once per statement of a batch, not
+		// once per COM_QUERY packet (create table + select + the self-handled ones).
+		convey.So(frontendQuestions.Load()-questionsBefore, convey.ShouldEqual, uint64(2+len(self_handle_sql)))
 
 		req = &Request{
 			cmd:  COM_INIT_DB,
