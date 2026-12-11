@@ -451,3 +451,58 @@ func TestIcebergMergeNestedStatementSharedCTEWireOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestIcebergMergeWhenLocalRecursiveStatementSeedWire(t *testing.T) {
+	const sql = "with seed as (select k,rand() as v from cf_scalar where k=1) merge into gold_orders t using dim_orders s on t.id=s.id when matched and exists(with recursive r(n) as (select 1 union all select r.n+1 from r join seed z on z.k=1 and z.v<1 where r.n<3) select 1 from r where n=3) then update set id=s.id"
+	q, err := buildStampProbe(t, sql)
+	require.NoError(t, err)
+	require.NoError(t, q.ValidateCorrelation())
+	wire, err := proto.Marshal(q)
+	require.NoError(t, err)
+	decoded := new(plan.Query)
+	require.NoError(t, proto.Unmarshal(wire, decoded))
+	require.NoError(t, decoded.ValidateCorrelation())
+	sharedStep := int32(-1)
+	for step := range decoded.Steps {
+		if decoded.IsStatementSharedCTEStep(int32(step)) {
+			require.Equal(t, int32(-1), sharedStep)
+			sharedStep = int32(step)
+		}
+	}
+	require.GreaterOrEqual(t, sharedStep, int32(0))
+	frontierScan := int32(-1)
+	readerFound := false
+	var find func(int32)
+	find = func(id int32) {
+		n := decoded.Nodes[id]
+		if n.NodeType == plan.Node_SINK_SCAN && len(n.SourceStep) == 1 && n.SourceStep[0] == sharedStep {
+			readerFound = true
+		}
+		if n.NodeType == plan.Node_RECURSIVE_SCAN {
+			frontierScan = id
+		}
+		for _, child := range n.Children {
+			find(child)
+		}
+	}
+	for _, n := range decoded.Nodes {
+		if n.NodeType == plan.Node_RECURSIVE_CTE {
+			for _, step := range n.SourceStep[1:] {
+				require.Greater(t, decoded.Correlation.StepOwners[step], uint32(0), "recursive member stays invocation-owned")
+				find(decoded.Steps[step])
+			}
+		}
+	}
+	require.True(t, readerFound)
+	require.GreaterOrEqual(t, frontierScan, int32(0))
+	source := decoded.Nodes[decoded.Steps[sharedStep]]
+	source.StatementSharedCte = false
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "cross-region source")
+	source.StatementSharedCte = true
+	require.NoError(t, decoded.ValidateCorrelation())
+	original := source.Children
+	source.Children = []int32{frontierScan}
+	require.ErrorContains(t, decoded.ValidateCorrelation(), "statement shared CTE source closure")
+	source.Children = original
+	require.NoError(t, decoded.ValidateCorrelation())
+}

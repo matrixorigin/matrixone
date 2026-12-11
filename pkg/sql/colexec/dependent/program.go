@@ -840,11 +840,17 @@ func auditShareEligibleProgram(query *plan.Query, programID uint32, existence ..
 		case plan.Node_FILTER, plan.Node_VALUE_SCAN:
 			return exists
 		case plan.Node_JOIN:
-			// A capture-free inner equijoin over proven integer or stored
-			// decimal keys is warning-free. The regular expression and
-			// child audit still checks every reachable predicate/source.
-			// Other join forms or computed/non-total keys stay per-call.
-			if !exists || n.JoinType != plan.Node_INNER || len(n.Children) != 2 || len(n.OnList) == 0 || len(n.SourceStep) != 0 {
+			// Ordinary inner/outer equijoins over proven integer or stored
+			// decimal keys are warning-free; null-extension does not cause
+			// a conversion. The full expression and child audit still
+			// checks each reachable predicate/source. Specialized join
+			// forms and computed/non-total keys stay per-call.
+			if !exists || len(n.Children) != 2 || len(n.OnList) == 0 || len(n.SourceStep) != 0 {
+				return false
+			}
+			switch n.JoinType {
+			case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER:
+			default:
 				return false
 			}
 			for _, on := range n.OnList {

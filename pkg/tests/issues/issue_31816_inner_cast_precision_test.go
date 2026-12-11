@@ -1055,40 +1055,47 @@ func TestIssue31816PreparedProcedureAuthoringPolicy(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, "select body from mo_catalog.mo_stored_procedure where db='issue31816_prepare' and name=?", name).Scan(&stored))
 			require.Equal(t, body, stored)
 		}
-		t.Run("scale_zero_retained_handle_replays_losslessly", func(t *testing.T) {
-			const sql = "select cast(0x41 as decimal(6,0)) as d from t"
-			historical(t, "p_old_scale_zero", "begin prepare retained_scale_zero from '"+sql+"'; execute retained_scale_zero; end")
-			require.Equal(t, "65", value(t, "call p_old_scale_zero()"))
-			type columnResult struct {
-				value, name, dataType string
-				precision, scale      int64
-				precise               bool
-			}
-			read := func(query string) columnResult {
-				rows, err := conn.QueryContext(ctx, query)
-				require.NoError(t, err)
-				defer rows.Close()
-				cols, err := rows.ColumnTypes()
-				require.NoError(t, err)
-				require.Len(t, cols, 1)
-				result := columnResult{name: cols[0].Name(), dataType: cols[0].DatabaseTypeName()}
-				result.precision, result.scale, result.precise = cols[0].DecimalSize()
-				require.True(t, rows.Next())
-				require.NoError(t, rows.Scan(&result.value))
-				require.False(t, rows.Next())
-				require.NoError(t, rows.Err())
-				return result
-			}
-			legacy := read("execute retained_scale_zero")
-			require.Equal(t, "65", legacy.value)
-			exec(t, "prepare current_scale_zero from '"+sql+"'")
-			require.Equal(t, legacy, read("execute current_scale_zero"))
-			exec(t, "alter table t add column extra_scale_zero int")
-			require.Equal(t, legacy, read("execute retained_scale_zero"))
-			require.Equal(t, legacy, read("execute current_scale_zero"))
-			exec(t, "deallocate prepare retained_scale_zero")
-			exec(t, "deallocate prepare current_scale_zero")
-		})
+		for _, tc := range []struct{ name, expr, want string }{
+			{"scale_zero", "cast(0x41 as decimal(6,0))", "65"},
+			{"zero_value", "cast(0x00 as decimal(6,4))", "0.0000"},
+			{"zero_integer_budget", "cast(0b000 as decimal(4,4))", "0.0000"},
+		} {
+			t.Run(tc.name+"_retained_handle_replays_losslessly", func(t *testing.T) {
+				sql := "select " + tc.expr + " as d from t"
+				proc, retained, current := "p_old_"+tc.name, "retained_"+tc.name, "current_"+tc.name
+				historical(t, proc, "begin prepare "+retained+" from '"+sql+"'; execute "+retained+"; end")
+				require.Equal(t, tc.want, value(t, "call "+proc+"()"))
+				type columnResult struct {
+					value, name, dataType string
+					precision, scale      int64
+					precise               bool
+				}
+				read := func(query string) columnResult {
+					rows, err := conn.QueryContext(ctx, query)
+					require.NoError(t, err)
+					defer rows.Close()
+					cols, err := rows.ColumnTypes()
+					require.NoError(t, err)
+					require.Len(t, cols, 1)
+					result := columnResult{name: cols[0].Name(), dataType: cols[0].DatabaseTypeName()}
+					result.precision, result.scale, result.precise = cols[0].DecimalSize()
+					require.True(t, rows.Next())
+					require.NoError(t, rows.Scan(&result.value))
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+					return result
+				}
+				legacy := read("execute " + retained)
+				require.Equal(t, tc.want, legacy.value)
+				exec(t, "prepare "+current+" from '"+sql+"'")
+				require.Equal(t, legacy, read("execute "+current))
+				exec(t, "alter table t add column extra_"+tc.name+" int")
+				require.Equal(t, legacy, read("execute "+retained))
+				require.Equal(t, legacy, read("execute "+current))
+				exec(t, "deallocate prepare "+retained)
+				exec(t, "deallocate prepare "+current)
+			})
+		}
 		t.Run("historical_handle_survives_ddl", func(t *testing.T) {
 			historical(t, "p_old", "begin prepare retained from 'select cast(0x41 as decimal(6,4)) as d from t'; execute retained; end")
 			require.Equal(t, "0.0065", value(t, "call p_old()"))
