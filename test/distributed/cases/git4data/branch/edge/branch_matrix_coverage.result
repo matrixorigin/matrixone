@@ -154,7 +154,7 @@ update child_branch set qty = qty + 5 where code = 'base-a';
 insert into child_branch(parent_id, qty) values (2, 77.75);
 insert into child_branch(parent_id, code, qty) values (1, null, 1.00);
 -- @regex("Column 'code' cannot be null", true)
-constraint violation: Column 'code' cannot be null
+Column 'code' cannot be null
 insert into child_branch(parent_id, code, qty) values (1, 'base-a', 1.00);
 -- @regex("Duplicate entry 'base-a'", true)
 Duplicate entry 'base-a' for key 'code'
@@ -255,8 +255,8 @@ data branch create table `branch table` from `base table`;
 select count(*) as quoted_space_rows from `branch table`;
 ➤ quoted_space_rows[-5,64,0]  𝄀
 2
-create table `quote'src`(a int primary key, b varchar(20));
-insert into `quote'src` values (1, 'single-quote');
+create table `quote'src`(a int primary key, b varchar(20)) /* ' */;
+insert into `quote'src` values (1, 'single-quote') /* ' */;
 data branch create table `quote'dst` from `quote'src`;
 set @quote_sql = 'select count(*) as quoted_apostrophe_rows from `quote''dst`';
 prepare quote_stmt from @quote_sql;

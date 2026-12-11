@@ -80,7 +80,9 @@ func sumInput(t *testing.T, mp *mpool.MPool, typ types.Type, value func(int) any
 				isNull := mode == "nulls" && row%7 == 0 || mode == "sparse" && row%100 == 0 || mode == "all-null"
 				// A NULL row keeps a value, as one may after a filter, so
 				// that a loop adding it gives a wrong sum.
-				require.NoError(t, vector.AppendAny(vec, value(row), false, mp))
+				if err := vector.AppendAny(vec, value(row), false, mp); err != nil {
+					t.Fatal(err)
+				}
 				if isNull {
 					vec.SetNull(uint64(i))
 				}
@@ -150,8 +152,11 @@ func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
 					t.Run(name, func(t *testing.T) {
 						mp := mpool.MustNewZero()
-						rows := max(3*AggBatchSize, 3*groups)
+						// Two batches are sufficient to compare whole execution with a
+						// two-sided BatchMerge; the third repeated batch adds no oracle.
+						rows := max(2*AggBatchSize, 2*groups)
 						batches := sumInput(t, mp, arg.typ, arg.value, groups, rows, order, mode)
+						require.GreaterOrEqual(t, len(batches), 2)
 						make2 := func() (AggFuncExec, AggFuncExec) {
 							got, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, arg.typ)
 							require.NoError(t, err)

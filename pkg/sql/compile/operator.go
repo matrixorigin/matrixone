@@ -505,6 +505,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 	case vm.Connector:
 		op := connector.NewArgument()
 		op.Reg = sourceOp.(*connector.Connector).Reg
+		op.MergeSmallBatches = sourceOp.(*connector.Connector).MergeSmallBatches
 		op.SetInfo(&info)
 		return op
 	case vm.Shuffle:
@@ -548,6 +549,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ShuffleRegIdxRemote = sourceArg.ShuffleRegIdxRemote
 		op.FuncId = sourceArg.FuncId
 		op.MaterializedSource = sourceArg.MaterializedSource
+		op.KeyFilterSpecs = sourceArg.KeyFilterSpecs
 		op.LocalRegs = make([]*process.WaitRegister, len(sourceArg.LocalRegs))
 		op.RemoteRegs = make([]colexec.ReceiveInfo, len(sourceArg.RemoteRegs))
 		for j := range op.LocalRegs {
@@ -3535,7 +3537,13 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 	op.ColCount = len(node.TableDef.Cols)
 	op.Batchs = make([]*batch.Batch, 2)
 	op.Batchs[0] = batch.NewWithSize(len(node.RowsetData.Cols))
-	op.Batchs[0].SetRowCount(len(node.RowsetData.Cols[0].Data))
+	// A VALUES source with every supplied slot discarded (for example,
+	// generated DEFAULT columns) still carries its tuple count.
+	rowCount := int(node.RowsetData.RowCount)
+	if len(node.RowsetData.Cols) > 0 {
+		rowCount = len(node.RowsetData.Cols[0].Data)
+	}
+	op.Batchs[0].SetRowCount(rowCount)
 	rowsetData := &plan.RowsetData{
 		Cols: make([]*plan.ColData, op.ColCount),
 	}

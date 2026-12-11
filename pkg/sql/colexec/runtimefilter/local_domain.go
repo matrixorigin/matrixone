@@ -41,6 +41,8 @@ const (
 	LocalDomainPartial
 	LocalDomainUnprofitable
 	LocalDomainClosed
+	// Every target of the domain is filtered by a preferred domain instead.
+	LocalDomainReplaced
 )
 
 type LocalDomainSnapshot struct {
@@ -60,7 +62,9 @@ type LocalDomain struct {
 	typ           types.T
 	peak          uint64
 	estimatedRows int64
-	maxProbeNDV   float64
+	// filterKeys is the number of keys the filter is sized for.
+	filterKeys  int64
+	maxProbeNDV float64
 	// maxPass is the largest fraction of probe keys the domain may pass and
 	// still be worth probing: build keys / probe NDV must stay below it.
 	maxPass     float64
@@ -71,16 +75,20 @@ type LocalDomain struct {
 	generation  *process.ExecutionResourceGeneration
 	board       *message.MessageBoard
 	reservation *process.ExecutionTransientMemoryReservation
-	bloom       *bloomfilter.BlockedFilter
-	pass        bool
-	passReason  LocalDomainPassReason
-	sealed      bool
-	closed      bool
-	err         error
-	nonempty    bool
-	buildRows   int64
-	buildTime   time.Duration
-	done        chan struct{}
+	// admission, when set, admits this domain together with the query's others.
+	admission *LocalDomainAdmission
+	// refused records that the domain was denied its memory.
+	refused    bool
+	bloom      *bloomfilter.BlockedFilter
+	pass       bool
+	passReason LocalDomainPassReason
+	sealed     bool
+	closed     bool
+	err        error
+	nonempty   bool
+	buildRows  int64
+	buildTime  time.Duration
+	done       chan struct{}
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -89,6 +97,11 @@ type LocalDomainBinding struct {
 	Domain   *LocalDomain
 	Column   string
 	ProbeNDV float64
+	// Unless, on a probe binding, is the domain preferred for this target:
+	// the probe uses Domain only when Unless has no filter the target can use
+	// (refused its memory, or PASS) or stops applying it for rejecting too few
+	// rows.
+	Unless *LocalDomain
 }
 
 type LocalDomainSource struct {
@@ -97,16 +110,22 @@ type LocalDomainSource struct {
 }
 
 func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
+	return NewSizedLocalDomain(typ, rows, rows, sources, probes, maxProbeNDV)
+}
+
+// NewSizedLocalDomain is NewLocalDomain with a filter sized for filterKeys
+// keys rather than for the estimated rows.
+func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes int, maxProbeNDV float64) (*LocalDomain, uint64) {
 	switch typ {
 	case types.T_int16, types.T_int32, types.T_int64, types.T_uint16, types.T_uint32, types.T_uint64:
 	default:
 		return nil, 0
 	}
-	if rows <= 0 || rows >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
+	if rows <= 0 || filterKeys < rows || filterKeys >= 1_000_000_001 || sources <= 0 || probes <= 0 || sources > 1<<16 || probes > 1<<16 ||
 		maxProbeNDV <= 1 || math.IsNaN(maxProbeNDV) || math.IsInf(maxProbeNDV, 0) {
 		return nil, 0
 	}
-	bytes, ok := bloomfilter.BlockedFilterBytes(rows)
+	bytes, ok := bloomfilter.BlockedFilterBytes(filterKeys)
 	if !ok {
 		return nil, 0
 	}
@@ -114,7 +133,7 @@ func NewLocalDomain(typ types.T, rows int64, sources, probes int, maxProbeNDV fl
 	if peak > LocalDomainQueryCap {
 		return nil, 0
 	}
-	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, maxProbeNDV: maxProbeNDV, maxSources: sources,
+	return &LocalDomain{typ: typ, peak: peak, estimatedRows: rows, filterKeys: filterKeys, maxProbeNDV: maxProbeNDV, maxSources: sources,
 		maxPass: ScanDomainMaxPass, done: make(chan struct{})}, peak
 }
 
@@ -131,6 +150,12 @@ func (d *LocalDomain) SetMaxPass(fraction float64) {
 	}
 }
 
+// ExpectedProfitable reports whether the estimated build keys stay below the
+// domain's bound, so that it is expected to complete with a filter.
+func (d *LocalDomain) ExpectedProfitable() bool {
+	return float64(d.estimatedRows)/d.maxProbeNDV < d.maxPass
+}
+
 func (d *LocalDomain) prepare(proc *process.Process) error {
 	g, err := proc.GetExecutionResourceBudget()
 	if err != nil {
@@ -140,6 +165,20 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 		d.mu.Unlock()
 		return err
 	}
+	if d.admission != nil {
+		d.admission.admit(proc, g)
+	}
+	if err := d.reserve(proc, g, d.peak); err != nil {
+		return err
+	}
+	d.allocate()
+	return nil
+}
+
+// reserve binds the domain to the execution generation and reserves size
+// bytes there, once: its peak memory, or less when another reservation covers
+// the rest. A refused reservation disables the domain without error.
+func (d *LocalDomain) reserve(proc *process.Process, g *process.ExecutionResourceGeneration, size uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed || proc.GetMessageBoard() == nil {
@@ -152,22 +191,181 @@ func (d *LocalDomain) prepare(proc *process.Process) error {
 		return d.err
 	}
 	d.generation, d.board = g, proc.GetMessageBoard()
-	d.reservation, err = g.ReserveTransientMemory(d.peak)
+	var err error
+	d.reservation, err = g.ReserveTransientMemory(size)
 	if err != nil {
 		if ClassifyOptionalFallback(err) != OptionalFallbackBudgetAdmission {
 			d.err = err
 			d.disableLocked(LocalDomainPartial)
 			return err
 		}
+		d.refused = true
 		d.disableLocked(LocalDomainBudgetRefused)
-		return nil
-	}
-	var ok bool
-	d.bloom, ok = bloomfilter.NewBlockedFilter(d.estimatedRows)
-	if !ok {
-		d.disableLocked(LocalDomainAllocationRefused)
 	}
 	return nil
+}
+
+// allocate creates the filter of a reserved domain that is still to run.
+func (d *LocalDomain) allocate() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pass || d.closed || d.bloom != nil || d.reservation == nil {
+		return
+	}
+	var ok bool
+	d.bloom, ok = bloomfilter.NewBlockedFilter(d.filterKeys)
+	if !ok {
+		d.refused = true
+		d.disableLocked(LocalDomainAllocationRefused)
+	}
+}
+
+// AdmissionRefused reports whether the prepared domain was denied its memory.
+func (d *LocalDomain) AdmissionRefused() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refused
+}
+
+// reserved reports whether the domain holds its memory and is still to run.
+func (d *LocalDomain) reserved() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.reservation != nil && !d.pass && !d.closed
+}
+
+// replace retires a reserved domain whose every target another domain
+// filters. It keeps its reservation until Close: the replacing domains run
+// on it (localDomainReplacement).
+func (d *LocalDomain) replace() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.closed {
+		d.disableLocked(LocalDomainReplaced)
+	}
+}
+
+// refuse withdraws a domain no operator has used yet and returns its memory.
+func (d *LocalDomain) refuse() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	d.refused = true
+	d.disableLocked(LocalDomainBudgetRefused)
+	if d.bloom != nil {
+		d.bloom.Free()
+		d.bloom = nil
+	}
+	if d.reservation != nil {
+		d.reservation.Release()
+		d.reservation = nil
+	}
+}
+
+// LocalDomainAdmission admits the domains of one query in one step when a
+// join-build domain is preferred for a target that a scan domain also covers.
+// Each domain otherwise reserves its memory when its first operator starts, so
+// a preferred domain could take the memory a baseline domain needs, and the
+// scan would lose a filter it has without the preference. Here every baseline
+// domain reserves first, in planner order; a preferred domain gets only what
+// they leave. A target whose preferred domain is refused keeps its baseline
+// domain (LocalDomainBinding.Unless).
+//
+// The reservations held at any moment stay within what the compiler admitted
+// under LocalDomainQueryCap: a preferred domain is reserved beside every
+// baseline domain, except one that replaces a baseline domain, which runs on
+// that domain's reservation.
+type LocalDomainAdmission struct {
+	mu        sync.Mutex
+	done      bool
+	baseline  []*LocalDomain
+	preferred []*LocalDomain
+	replaced  []localDomainReplacement
+}
+
+// localDomainReplacement is a baseline domain and the preferred domains that
+// cover every target of it. Only one side runs, so the preferred domains are
+// charged to the reservation shared already holds and reserve only what they
+// need beyond it: reserving them in full first and releasing shared afterwards
+// would hold both sides for a moment, and releasing shared first could lose
+// its memory to another operator if a preferred domain then failed.
+type localDomainReplacement struct {
+	shared *LocalDomain
+	by     []*LocalDomain
+}
+
+// admit replaces shared if every preferred domain gets its memory and its
+// filter; otherwise it withdraws them all and shared runs.
+func (r *localDomainReplacement) admit(proc *process.Process, g *process.ExecutionResourceGeneration) {
+	if !r.shared.reserved() {
+		// Nothing to take over: the preferred domains reserve on their own.
+		return
+	}
+	credit := r.shared.peak
+	covered := true
+	for _, d := range r.by {
+		use := min(credit, d.peak)
+		credit -= use
+		if d.reserve(proc, g, d.peak-use) == nil {
+			d.allocate()
+		}
+		covered = covered && d.Enabled()
+	}
+	if covered {
+		r.shared.replace()
+		return
+	}
+	for _, d := range r.by {
+		d.refuse()
+	}
+}
+
+// NewLocalDomainAdmission joins baseline and preferred domains, none of them
+// prepared yet, into one admission.
+func NewLocalDomainAdmission(baseline, preferred []*LocalDomain) *LocalDomainAdmission {
+	a := &LocalDomainAdmission{baseline: baseline, preferred: preferred}
+	for _, d := range baseline {
+		d.admission = a
+	}
+	for _, d := range preferred {
+		d.admission = a
+	}
+	return a
+}
+
+// Replace declares that the preferred domains by cover every target of the
+// baseline domain shared. If all of them are admitted, shared does not run
+// and they use its reservation.
+func (a *LocalDomainAdmission) Replace(shared *LocalDomain, by ...*LocalDomain) {
+	a.replaced = append(a.replaced, localDomainReplacement{shared: shared, by: by})
+}
+
+// admit runs once, on the first operator that prepares any member. A member's
+// own failure is recorded on it and returned by its own prepare.
+func (a *LocalDomainAdmission) admit(proc *process.Process, g *process.ExecutionResourceGeneration) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return
+	}
+	a.done = true
+	for _, d := range a.baseline {
+		_ = d.reserve(proc, g, d.peak)
+	}
+	for i := range a.replaced {
+		a.replaced[i].admit(proc, g)
+	}
+	// Reserving again is a no-op for the domains of a replacement.
+	for _, d := range a.preferred {
+		if d.reserve(proc, g, d.peak) == nil {
+			d.allocate()
+		}
+	}
+	for _, d := range a.baseline {
+		d.allocate()
+	}
 }
 
 func (d *LocalDomain) PrepareProbe(proc *process.Process) error { return d.prepare(proc) }
@@ -285,7 +483,17 @@ func (p *LocalDomainSource) Complete(pass bool) {
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
 		d.bloom.Shrink(d.buildRows)
+		// More keys than the filter was sized for leave it passing absent
+		// keys too: the domain passes its keys plus that share of the rest.
+		// It must still pass under maxPass, as AddVector requires of the
+		// keys alone.
+		keys := min(1, float64(d.buildRows)/d.maxProbeNDV)
+		fpr := d.bloom.FalsePositiveRate()
 		d.buildTime += time.Since(start)
+		if keys+fpr*(1-keys) >= d.maxPass {
+			d.disableLocked(LocalDomainUnprofitable)
+			return
+		}
 		d.sealed = true
 		close(d.done)
 	}

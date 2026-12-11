@@ -3061,13 +3061,14 @@ func buildCreateTable(
 		tableDef.IsTemporary = stmt.Temporary
 
 		parentID, partitionLike := ctx.GetContext().Value(partitionservice.LikeParentIDKey{}).(uint64)
+		restoreReplay := preserveCheckNamesForRestore(ctx, cloneStmt)
 		if partitionLike {
 			if tableDef.TblId != parentID || !features.IsPartitioned(tableDef.FeatureFlag) {
 				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "partition LIKE source %s.%s does not match parent %d", dbName, tblName, parentID)
 			}
 			// A physical child shares its parent's CHECK names and has no partitions of its own.
 			tableDef.Partition = nil
-		} else if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+		} else if !restoreReplay {
 			// Public LIKE regenerates CHECK names to avoid schema-wide name collisions.
 			renameCheckConstraintsForClone(tableDef)
 		}
@@ -3106,6 +3107,13 @@ func buildCreateTable(
 			originalCtx := ctx.GetContext()
 			replayCtx := WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
 			if replay := ddlReplayForTable(replayCtx, tableDef.Name); replay != nil {
+				// A physical CLONE reconstructs the resolved source's exact
+				// storage layout from catalog metadata. TABLE and DATABASE
+				// CLONE have no user-supplied column or key declarations, so
+				// the private CREATE can carry existing auto-increment tails.
+				if cloneStmt != nil || partitionLike || restoreReplay {
+					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
+				}
 				if cloneStmt != nil || partitionLike {
 					// A clone copies the source's data objects, and a
 					// partition stores its rows as its parent does, so each
@@ -3566,6 +3574,18 @@ func buildCreateTable(
 	}
 	if !stmt.IsAsSelect {
 		if err := validateUniquePersistedTableColumns(ctx.GetContext(), createTable.TableDef); err != nil {
+			return nil, err
+		}
+	}
+	// The archive loader independently verifies the reconstructed definition
+	// against the archive fingerprint before publishing the new relation.
+	if _, archiveReplay := TableDumpSchemaReplay(ctx.GetContext()); !archiveReplay {
+		var allowedAutoIncrementTails map[string]struct{}
+		if replay := ddlReplayForTable(ctx.GetContext(), tableName); replay != nil && replay.target.IsTemporary == stmt.Temporary {
+			allowedAutoIncrementTails = replay.allowedAutoIncrementTails
+		}
+		allowedAutoIncrementTails = allowLegacyCatalogAutoIncrement(ctx, createTable.Database, tableName, allowedAutoIncrementTails)
+		if err := validateAutoIncrementKeys(ctx.GetContext(), createTable.TableDef, allowedAutoIncrementTails); err != nil {
 			return nil, err
 		}
 	}
@@ -4115,7 +4135,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
 						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
 					}
-					generatedCol, err = buildGeneratedExpr(ddlExpressionContext(ctx, ctx.GetProcess().Ctx), def, colType, allColDefs, ctx.GetProcess(), crc32CopyColumn(replay, colName))
+					bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+					source := crc32CopyColumn(replay, colName)
+					generatedCol, err = buildGeneratedExpr(bindCtx, def, colType, allColDefs, ctx.GetProcess(), source)
+					if err == nil {
+						err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), generatedCol)
+					}
 				}
 				if err != nil {
 					return err
@@ -6526,6 +6551,9 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
+		}
 
 		truncateTable.TableId = tableDef.TblId
 		if tableDef.Fkeys != nil {
@@ -6703,6 +6731,16 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
 		}
 		// drop table if exists v0, v0 is view
+		dropTable.Table = ""
+		dropTable.TableDef = nil
+		return dropTable, nil
+	}
+
+	// A graph is dropped with DROP PROPERTY GRAPH.
+	if IsPropertyGraph(tableDef) {
+		if !dropTable.IfExists {
+			return nil, propertyGraphNotTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
+		}
 		dropTable.Table = ""
 		dropTable.TableDef = nil
 		return dropTable, nil
@@ -7124,6 +7162,11 @@ func buildCreateIndex(stmt *tree.CreateIndex, ctx CompilerContext) (*Plan, error
 		}
 		createIndex.TableExist = true
 	}
+	finalTableDef := *tableDef
+	finalTableDef.Indexes = slices.Concat(tableDef.Indexes, indexInfo.TableDef.Indexes)
+	if err := validateAutoIncrementKeys(ctx.GetContext(), &finalTableDef, autoIncrementTailColumns(tableDef)); err != nil {
+		return nil, err
+	}
 	createIndex.Index = indexInfo
 	createIndex.Table = tableName
 	createIndex.TableDef = tableDef
@@ -7205,6 +7248,9 @@ func alterNativeIndexOption(option *tree.IndexOption) *tree.IndexOption {
 }
 
 func checkCreateIndexTableType(ctx context.Context, tableDef *TableDef) error {
+	if IsPropertyGraph(tableDef) {
+		return propertyGraphNotTable(ctx, tableDef.DbName, tableDef.Name)
+	}
 	if tableDef.TableType == catalog.SystemExternalRel {
 		isIceberg, err := IsIcebergTableDef(ctx, tableDef)
 		if err != nil {
@@ -7562,6 +7608,9 @@ func buildDropIndex(stmt *tree.DropIndex, ctx CompilerContext) (*Plan, error) {
 				&tree.AlterOptionDrop{Typ: tree.AlterTableDropIndex, Name: tree.Identifier(resolvedIndexName)},
 			}}, ctx)
 		}
+		if err := validateAutoIncrementKeys(ctx.GetContext(), survivingDef, autoIncrementTailColumns(tableDef)); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Plan{
@@ -7716,6 +7765,9 @@ func buildRenameTable(stmt *tree.RenameTable, ctx CompilerContext) (*Plan, error
 
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
+		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), schemaName, tableName)
 		}
 		if objRef.PubInfo != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
@@ -7881,6 +7933,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	// list drives pre-DDL locking. currentTableDef is the planner-owned evolving
 	// schema used by every subsequent existence and semantic check.
 	currentTableDef := DeepCopyTableDef(tableDef, true)
+	allowedAutoIncrementTails := autoIncrementTailColumns(tableDef)
 	if err := applyAlterTableCharsetDefault(ctx, currentTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
@@ -8506,6 +8559,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 					alterTable.TableDef.Name,
 				)
 			}
+			oldColName := col.Name
 			oldColNameOrigin := col.OriginName
 			newColNameOrigin := opt.NewColumnName.ColNameOrigin()
 
@@ -8521,6 +8575,10 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			)
 			if err != nil {
 				return nil, err
+			}
+			if _, allowed := allowedAutoIncrementTails[oldColName]; allowed {
+				delete(allowedAutoIncrementTails, oldColName)
+				allowedAutoIncrementTails[opt.NewColumnName.ColName()] = struct{}{}
 			}
 			// Only INPLACE sends AlterTableRenameCol.checks to TN. COPY persists
 			// the rewritten CHECK definitions through its temporary-table schema
@@ -8653,6 +8711,9 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 	if err := validateVirtualTimestampExpansion(ctx.GetContext(), currentTableDef); err != nil {
 		return nil, err
 	}
+	if err := validateAutoIncrementKeys(ctx.GetContext(), currentTableDef, allowedAutoIncrementTails); err != nil {
+		return nil, err
+	}
 	alterTable.DetectSqls = detectSqls
 	// Ordered ADD/DROP catalog mutations use the original identity. Rename
 	// their surviving rows and incoming references only after all mutations.
@@ -8695,6 +8756,9 @@ func buildLockTables(stmt *tree.LockTableStmt, ctx CompilerContext) (*Plan, erro
 		}
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), schemaName, tblName)
+		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), schemaName, tblName)
 		}
 
 		if obj.PubInfo != nil {

@@ -161,7 +161,7 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
 	for _, col := range tableDef.Cols {
-		if col.Typ.AutoIncr && !col.Hidden {
+		if col != nil && col.Typ.AutoIncr && !col.Hidden {
 			return true
 		}
 	}
@@ -653,6 +653,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 
 	if err := validateAlterColumnCount(ctx, tableDef, copyTableDef); err != nil {
+		return nil, err
+	}
+	var allowedAutoIncrementTails map[string]struct{}
+	if originalTails := autoIncrementTailColumns(tableDef); len(originalTails) > 0 {
+		allowedAutoIncrementTails = make(map[string]struct{}, len(originalTails))
+		for name, source := range alterTableCtx.alterColMap {
+			if _, allowed := originalTails[source.sexprStr]; source.sexprType == exprColumnName && allowed {
+				allowedAutoIncrementTails[name] = struct{}{}
+			}
+		}
+	}
+	allowedAutoIncrementTails = allowLegacyCatalogAutoIncrement(cctx, schemaName, tableName, allowedAutoIncrementTails)
+	if err := validateAutoIncrementKeys(ctx, copyTableDef, allowedAutoIncrementTails); err != nil {
 		return nil, err
 	}
 
@@ -1306,9 +1319,11 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	}
 	// OriginString is the stable expression representation used to recreate
 	// generated columns for COPY. Missing text cannot prove the definitions are
-	// unchanged, so fail closed and validate the live FK endpoints.
+	// unchanged, and identical text can still have a different implicit
+	// temporal assignment cast. In either case validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
-		source.OriginString != target.OriginString
+		source.OriginString != target.OriginString ||
+		isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr)
 }
 
 func appendAlterGeneratedDependents(
@@ -1549,6 +1564,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 
 	if tableDef.ViewSql != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
+	}
+	if IsPropertyGraph(tableDef) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), tableDef.DbName, tableDef.Name)
 	}
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")

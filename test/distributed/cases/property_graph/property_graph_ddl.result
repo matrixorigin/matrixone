@@ -1,0 +1,259 @@
+drop database if exists pgq_ddl;
+drop database if exists pgq_ddl_other;
+create database pgq_ddl;
+create database pgq_ddl_other;
+use pgq_ddl;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+insert into employee values (1, 'Robin', null), (2, 'Alice', 1);
+create table dept (org int, id int, name varchar(32), primary key (org, id));
+create table assign (id int primary key, member_id bigint, org int, dept_id int, `since year` int);
+create property graph org_graph
+vertex tables (employee as people key (id) label person properties (name))
+edge tables (employee as reports key (id)
+source key (id) references people (id)
+destination key (manager_id) references people (id)
+label reports_to no properties);
+select relname, relkind, rel_createsql from mo_catalog.mo_tables where reldatabase = 'pgq_ddl' and relkind = 'g';
+➤ relname[12,5000,0]  ¦  relkind[12,5000,0]  ¦  rel_createsql[-1,16383,0]  𝄀
+org_graph  ¦  g  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+show property graphs from pgq_ddl;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+show property graphs from pgq_ddl_other;
+➤ Property_graphs_in_pgq_ddl_other[12,5000,0]  ¦  Status[12,65535,0]
+show create property graph org_graph;
+➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
+org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+show create property graph pgq_ddl.org_graph;
+➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
+org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+show create table org_graph;
+➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
+org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+show tables;
+➤ Tables_in_pgq_ddl[12,5000,0]  𝄀
+assign  𝄀
+dept  𝄀
+employee
+select table_name from information_schema.tables where table_schema = 'pgq_ddl' order by table_name;
+➤ table_name[12,5000,0]  𝄀
+assign  𝄀
+dept  𝄀
+employee
+create property graph `staff graph` vertex tables (
+employee as member key (id) label `select` properties (name),
+dept as dept key (org, id) label dept properties (name))
+edge tables (assign as `works in` key (id)
+source key (member_id) references member (id)
+destination key (org, dept_id) references dept (org, id)
+label assigned properties (`since year`));
+show create property graph `staff graph`;
+➤ Property Graph[12,11,0]  ¦  Create Property Graph[12,399,0]  𝄀
+staff graph  ¦  create property graph `staff graph` vertex tables (`employee` as `member` key (`id`) label `select` properties (`name`), `dept` as `dept` key (`org`, `id`) label `dept` properties (`name`)) edge tables (`assign` as `works in` key (`id`) source key (`member_id`) references `member` (`id`) destination key (`org`, `dept_id`) references `dept` (`org`, `id`) label `assigned` properties (`since year`))
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID  𝄀
+staff graph  ¦  VALID
+drop property graph `staff graph`;
+create property graph org_graph vertex tables (employee as people key (id) label person no properties);
+table org_graph already exists
+create table org_graph (a int);
+table org_graph already exists
+create view org_graph as select 1;
+table org_graph already exists
+create property graph employee vertex tables (employee as e key (id) label person no properties);
+table employee already exists
+create property graph if not exists org_graph vertex tables (employee as people key (id) label person no properties);
+show create property graph org_graph;
+➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
+org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+create property graph g vertex tables (nosuch as v key (id) label person no properties);
+no such table pgq_ddl.nosuch
+create property graph g vertex tables (employee as v key (name) label person no properties);
+invalid input: graph key of v must list the primary key of employee in order
+create property graph g vertex tables (dept as v key (id, org) label dept no properties);
+invalid input: graph key of v must list the primary key of dept in order
+create property graph g vertex tables (employee as v key (id) label person properties (nosuch));
+invalid input: unknown graph property column employee.nosuch
+create property graph g vertex tables (employee as v key (id) label person properties (name as full_name));
+not supported: renamed graph property name AS full_name
+create property graph g vertex tables (employee as v key (id) label person no properties, employee as v key (id) label person no properties);
+invalid input: duplicate graph element alias v
+create property graph g vertex tables (employee as v key (id) label person no properties label person no properties);
+invalid input: duplicate graph label person on v
+create property graph g vertex tables (employee as v key (id));
+not supported: graph element v requires an explicit LABEL
+create property graph g vertex tables (employee key (id) label person no properties);
+not supported: graph element table employee requires an explicit alias and KEY
+create property graph g vertex tables (employee as v key (id) label person no properties)
+edge tables (employee as e key (id) source key (id) references w (id) destination key (manager_id) references v (id) label l no properties);
+invalid input: edge e references unknown vertex element w
+create property graph g vertex tables (employee as v key (id) label person no properties)
+edge tables (employee as e key (id) source key (name) references v (id) destination key (manager_id) references v (id) label l no properties);
+invalid input: incomparable graph endpoint employee.name (VARCHAR) and employee.id (BIGINT)
+create property graph g vertex tables (dept as v key (org, id) label dept no properties)
+edge tables (assign as e key (id) source key (org) references v (org, id) destination key (org, dept_id) references v (org, id) label l no properties);
+invalid input: edge e must reference the complete key of v
+create property graph pgq_ddl_other.g vertex tables (employee as v key (id) label person no properties);
+no such table pgq_ddl_other.employee
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+select * from org_graph;
+invalid input: pgq_ddl.org_graph is a property graph
+insert into org_graph values (1);
+invalid input: pgq_ddl.org_graph is a property graph
+update org_graph set a = 1;
+invalid input: pgq_ddl.org_graph is a property graph
+delete from org_graph;
+invalid input: pgq_ddl.org_graph is a property graph
+truncate table org_graph;
+invalid input: pgq_ddl.org_graph is a property graph
+alter table org_graph add column a int;
+invalid input: pgq_ddl.org_graph is a property graph
+create index i on org_graph (a);
+invalid input: pgq_ddl.org_graph is a property graph
+drop table org_graph;
+invalid input: pgq_ddl.org_graph is a property graph
+drop view org_graph;
+invalid view 'pgq_ddl.org_graph'
+drop table if exists org_graph;
+drop view if exists org_graph;
+drop property graph employee;
+invalid input: unknown property graph pgq_ddl.employee
+drop property graph if exists employee;
+drop property graph nosuch;
+invalid input: unknown property graph pgq_ddl.nosuch
+drop property graph if exists nosuch;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+select count(*) from employee;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table pgq_ddl_other.employee (id bigint primary key, name varchar(32), manager_id bigint);
+create property graph pgq_ddl_other.people vertex tables (employee as p key (id) label person properties (name));
+show property graphs from pgq_ddl_other;
+➤ Property_graphs_in_pgq_ddl_other[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+people  ¦  VALID
+show create property graph pgq_ddl_other.people;
+➤ Property Graph[12,6,0]  ¦  Create Property Graph[12,110,0]  𝄀
+people  ¦  create property graph `people` vertex tables (`employee` as `p` key (`id`) label `person` properties (`name`))
+drop property graph pgq_ddl_other.people;
+show property graphs from pgq_ddl_other;
+➤ Property_graphs_in_pgq_ddl_other[12,5000,0]  ¦  Status[12,65535,0]
+begin;
+create property graph rolled vertex tables (employee as v key (id) label person no properties);
+rollback;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+begin;
+create property graph kept vertex tables (employee as v key (id) label person no properties);
+commit;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+kept  ¦  VALID  𝄀
+org_graph  ¦  VALID
+drop property graph kept;
+create property graph members vertex tables (employee as v key (id) label person no properties);
+alter table employee add column note varchar(8);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  VALID
+alter table employee rename column name to full_name;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  INVALID
+alter table employee rename column full_name to name;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  VALID
+alter table employee modify column manager_id varchar(20);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  INVALID
+drop table employee;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  INVALID  𝄀
+org_graph  ¦  INVALID
+show create property graph org_graph;
+➤ Property Graph[12,9,0]  ¦  Create Property Graph[12,303,0]  𝄀
+org_graph  ¦  create property graph `org_graph` vertex tables (`employee` as `people` key (`id`) label `person` properties (`name`)) edge tables (`employee` as `reports` key (`id`) source key (`id`) references `people` (`id`) destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  VALID
+prepare graphs from 'show property graphs from pgq_ddl';
+execute graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+members  ¦  VALID  𝄀
+org_graph  ¦  VALID
+drop property graph members;
+execute graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+drop table employee;
+execute graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  INVALID
+deallocate prepare graphs;
+create property graph if not exists org_graph vertex tables (employee as people key (id) label person properties (name));
+create property graph if not exists another vertex tables (employee as people key (id) label person properties (name));
+no such table pgq_ddl.employee
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  INVALID
+drop property graph org_graph;
+drop property graph org_graph;
+invalid input: unknown property graph pgq_ddl.org_graph
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+create temporary table shadow (id int primary key);
+create property graph if not exists shadow vertex tables (nosuch as v key (id) label l no properties);
+no such table pgq_ddl.nosuch
+create property graph if not exists neighbour vertex tables (nosuch as v key (id) label l no properties);
+no such table pgq_ddl.nosuch
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
+create property graph if not exists shadow vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+shadow  ¦  VALID
+show create property graph shadow;
+➤ Property Graph[12,6,0]  ¦  Create Property Graph[12,99,0]  𝄀
+shadow  ¦  create property graph `shadow` vertex tables (`employee` as `v` key (`id`) label `l` no properties)
+create temporary table employee (other int);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+shadow  ¦  VALID
+create property graph beside vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+beside  ¦  VALID  𝄀
+shadow  ¦  VALID
+drop property graph shadow;
+drop property graph beside;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
+drop table shadow;
+drop table employee;
+drop table employee;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+create property graph org_graph vertex tables (employee as people key (id) label person properties (name));
+use pgq_ddl_other;
+drop database pgq_ddl;
+select count(*) from mo_catalog.mo_tables where reldatabase = 'pgq_ddl';
+➤ count(*)[-5,64,0]  𝄀
+0
+drop database pgq_ddl_other;

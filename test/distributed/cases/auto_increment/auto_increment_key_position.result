@@ -1,0 +1,71 @@
+drop table if exists ai_key_pk, ai_key_unique, ai_key_ordinary, ai_key_multi, ai_key_alter, ai_key_copy;
+create table ai_key_pk (grp int, seq int auto_increment, primary key (grp, seq));
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+create table ai_key_unique (grp int primary key, seq int auto_increment, unique key uk (grp, seq));
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+create table ai_key_pk (seq int auto_increment, grp int, primary key (seq, grp));
+insert into ai_key_pk(grp) values (1), (1), (2), (2);
+select seq, grp from ai_key_pk order by seq;
+➤ seq[4,32,0]  ¦  grp[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  2  𝄀
+4  ¦  2
+create table ai_key_ordinary (
+grp int,
+seq int auto_increment,
+primary key (grp, seq),
+key seq_head (seq)
+);
+insert into ai_key_ordinary(grp) values (1), (2);
+drop index seq_head on ai_key_ordinary;
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+alter table ai_key_ordinary drop index seq_head, add key seq_replacement(seq, grp);
+drop index seq_replacement on ai_key_ordinary;
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+select seq, grp from ai_key_ordinary order by seq;
+➤ seq[4,32,0]  ¦  grp[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+show index from ai_key_ordinary;
+➤ Table[12,15,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,64,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,256,0]  ¦  Collation[12,1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[-5,64,0]  ¦  Packed[12,4,0]  ¦  Null[12,3,0]  ¦  Index_type[12,11,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,2048,0]  ¦  Index_params[12,2048,0]  ¦  Visible[12,3,0]  ¦  Expression[12,65535,0]  𝄀
+ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  1  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  0  ¦  PRIMARY  ¦  2  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  1  ¦  seq  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null  𝄀
+ai_key_ordinary  ¦  1  ¦  seq_replacement  ¦  2  ¦  grp  ¦  A  ¦  0  ¦  null  ¦  NULL  ¦    ¦  BTREE  ¦    ¦    ¦    ¦  YES  ¦  null
+create table ai_key_multi (grp int primary key, first_id int auto_increment, second_id int auto_increment);
+insert into ai_key_multi(grp) values (1), (2);
+create index seq_tail on ai_key_multi(grp, first_id);
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+create index seq_head on ai_key_multi(first_id);
+create index seq_tail on ai_key_multi(grp, first_id);
+create index second_tail on ai_key_multi(grp, second_id);
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+drop index seq_head on ai_key_multi;
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+drop index seq_tail on ai_key_multi;
+drop index seq_head on ai_key_multi;
+select grp, first_id, second_id from ai_key_multi order by grp;
+➤ grp[4,32,0]  ¦  first_id[4,32,0]  ¦  second_id[4,32,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2
+create table ai_key_alter (grp int, seq int, key seq_tail(grp, seq));
+insert into ai_key_alter values (1, 3);
+alter table ai_key_alter modify column seq int auto_increment;
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+alter table ai_key_alter modify column seq int auto_increment, add key seq_head(seq);
+insert into ai_key_alter(grp) values (2);
+select grp, seq from ai_key_alter order by grp;
+➤ grp[4,32,0]  ¦  seq[4,32,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  4
+create table ai_key_copy (seq int auto_increment, grp int not null, primary key(seq, grp));
+insert into ai_key_copy(grp) values (1), (2);
+alter table ai_key_copy drop primary key, add primary key(grp, seq);
+Incorrect table definition; there can be only one auto column and it must be defined as a key
+alter table ai_key_copy drop primary key, add primary key(grp, seq), add key seq_head(seq);
+select seq, grp from ai_key_copy order by seq;
+➤ seq[4,32,0]  ¦  grp[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+drop table ai_key_pk, ai_key_ordinary, ai_key_multi, ai_key_alter, ai_key_copy;

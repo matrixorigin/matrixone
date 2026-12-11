@@ -171,6 +171,12 @@ func (m *MockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlo
 		return int64(20), nil
 	case "hnsw_prefilter_exact_threshold":
 		return int64(5000), nil
+	case "ivf_candidate_factor":
+		return int64(4), nil
+	case "vector_auto_exact_rows":
+		return int64(10000), nil
+	case "vector_auto_exact_blocks":
+		return int64(0), nil
 	case "div_precision_increment":
 		if isSystemVar {
 			return int64(function.DefaultDivPrecisionIncrement), nil
@@ -1034,6 +1040,21 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 			{catalog.Row_ID, types.T_Rowid, true, 0, 0},
 		},
 		pks: []int{0},
+	}
+
+	// A synthetic-PK table without a usable unique key exercises alias
+	// validation when the UPDATE arm is unreachable. Keep a generated column
+	// to check that stripping its DEFAULT slot preserves the source mapping.
+	constraintTestSchema["fake_pk_no_unique_gen"] = &Schema{
+		tblId: 88903,
+		cols: []col{
+			{"a", types.T_int32, true, 32, 0},
+			{"g", types.T_int32, true, 32, 0},
+			{catalog.FakePrimaryKeyColName, types.T_uint64, false, 0, 0},
+			{catalog.Row_ID, types.T_Rowid, false, 16, 0},
+		},
+		pks:     []int{2},
+		genCols: map[int]int{1: 0},
 	}
 
 	/*

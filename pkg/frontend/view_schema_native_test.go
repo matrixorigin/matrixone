@@ -488,8 +488,8 @@ func openNativeViewSchemaSQL(t *testing.T, ctx context.Context, cn embed.Service
 	t.Helper()
 	db, err := sql.Open("mysql", fmt.Sprintf("%s@tcp(127.0.0.1:%d)/%s", credentials, cn.GetServiceConfig().CN.Frontend.Port, database))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 	require.NoError(t, db.PingContext(ctx))
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	return db
 }
 

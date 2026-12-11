@@ -268,13 +268,17 @@ func buildColumnAndConstraint(
 				}
 				generatedCol = crc32Preserved
 			} else {
+				bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
 				generatedCol, err = buildGeneratedExpr(
-					ddlExpressionContext(ctx, ctx.GetProcess().Ctx),
+					bindCtx,
 					specNewColumn,
 					colType,
 					targetTableDef.Cols,
 					ctx.GetProcess(),
 				)
+				if err == nil {
+					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol)
+				}
 			}
 			if err != nil {
 				return nil, err

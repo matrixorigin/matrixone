@@ -69,6 +69,9 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 	if t.TableType == catalog.SystemSourceRel {
 		return nil, moerr.NewNYIf(ctx.GetContext(), "insert stream %s", tblName)
 	}
+	if IsPropertyGraph(t) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), t.DbName, tblName)
+	}
 
 	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, nil, nil, "insert")
 	if err != nil {
@@ -113,6 +116,13 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 
 	if err = builder.prepareInsertSourceScope(stmt, bindCtx); err != nil {
 		return nil, err
+	}
+
+	if tableDef.TableType == catalog.SystemExternalRel {
+		// External targets reach this planner before the modern planner binds the alias.
+		if _, err := builder.bindInsertRowAlias(stmt, tableDef, qualifierDB, qualifierTable); err != nil {
+			return nil, err
+		}
 	}
 
 	ifExistAutoPkCol, insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap, err := initInsertStmt(builder, bindCtx, stmt, rewriteInfo)

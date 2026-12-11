@@ -34,6 +34,7 @@ type fifo[K comparable, V Value] struct {
 	dead  int
 	bytes int64
 	total *atomic.Int64
+	epoch *atomic.Uint64
 	head  atomic.Uint64
 }
 
@@ -42,9 +43,24 @@ type slot[K comparable, V Value] struct {
 	order uint64
 }
 
-func (q *fifo[K, V]) init(id queueID, total *atomic.Int64) {
-	q.id, q.total = id, total
+func (q *fifo[K, V]) init(id queueID, total *atomic.Int64, epoch *atomic.Uint64) {
+	q.id, q.total, q.epoch = id, total, epoch
 	q.head.Store(noOrder)
+}
+
+// bumpEpoch invalidates any active Admits snapshot on main queues.
+// Even epochs mean no Admits snapshot or cachedVictim is active, so bursts of
+// mutations without Admits (such as eviction-heavy workloads) pay only a shared
+// atomic read instead of a contended atomic RMW on every push/pop/forget.
+func (q *fifo[K, V]) bumpEpoch() {
+	if q.epoch == nil {
+		return
+	}
+	for e := q.epoch.Load(); e&1 != 0; e = q.epoch.Load() {
+		if q.epoch.CompareAndSwap(e, e+1) {
+			return
+		}
+	}
 }
 
 func (q *fifo[K, V]) live(s slot[K, V]) bool {
@@ -54,11 +70,13 @@ func (q *fifo[K, V]) live(s slot[K, V]) bool {
 // push appends e as the newest member, at order.
 func (q *fifo[K, V]) push(e *entry[K, V], order uint64) {
 	e.queue, e.order = q.id, order
+	e.victimChecks = 0
 	q.buf = append(q.buf, slot[K, V]{e: e, order: order})
 	q.resize(e.size)
 	if len(q.buf)-q.first-q.dead == 1 {
 		q.head.Store(order)
 	}
+	q.bumpEpoch()
 }
 
 // pop removes the oldest member. The returned entry belongs to no queue.
@@ -74,6 +92,7 @@ func (q *fifo[K, V]) pop() (*entry[K, V], bool) {
 	q.resize(-e.size)
 	q.compact()
 	q.skipDead()
+	q.bumpEpoch()
 	return e, true
 }
 
@@ -90,6 +109,7 @@ func (q *fifo[K, V]) forget(e *entry[K, V]) {
 	q.dead++
 	q.compact()
 	q.skipDead()
+	q.bumpEpoch()
 }
 
 // resize changes the queue's bytes by delta.

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -218,13 +219,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 	}
 
 	open := func() (*os.File, error) {
-		start := wait.Start()
-		f, err := os.Open(nativePath)
-		wait.Stop(start)
-		if os.IsNotExist(err) {
-			return nil, moerr.NewFileNotFoundNoCtx(path.File)
-		}
-		return f, err
+		return openLocalETLFile(wait, path.File, nativePath, os.O_RDONLY)
 	}
 	seek := func(f *os.File, offset int64) error {
 		start := wait.Start()
@@ -386,6 +381,82 @@ func (l *LocalETLFS) ReadCache(ctx context.Context, vector *IOVector) error {
 	}
 	_, err := parseFilePathAtService(vector.FilePath, l.name)
 	return err
+}
+
+// FixedETLFile reads ranges from one open regular file. Verify checks for
+// changes to that file during the read, independently of pathname replacement.
+type FixedETLFile interface {
+	io.ReaderAt
+	io.Closer
+	Size() int64
+	Verify() error
+}
+
+type fixedLocalETLFile struct {
+	*os.File
+	opened os.FileInfo
+	wait   *ReadWaitTracker
+}
+
+func openLocalETLFile(wait *ReadWaitTracker, path, nativePath string, flags int) (*os.File, error) {
+	start := wait.Start()
+	f, err := os.OpenFile(nativePath, flags, 0)
+	wait.Stop(start)
+	if os.IsNotExist(err) {
+		return nil, moerr.NewFileNotFoundNoCtx(path)
+	}
+	return f, err
+}
+
+// OpenFixedETLFile opens a regular file inside the already selected ETL FS.
+// O_NONBLOCK prevents a replacement FIFO from blocking acquisition.
+func (l *LocalETLFS) OpenFixedETLFile(ctx context.Context, filePath string) (FixedETLFile, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := parseFilePathAtService(filePath, l.name)
+	if err != nil {
+		return nil, err
+	}
+	wait := ReadWaitTrackerFromContext(ctx)
+	f, err := openLocalETLFile(wait, path.File, l.toNativeFilePath(path.File), os.O_RDONLY|syscall.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	start := wait.Start()
+	info, err := f.Stat()
+	wait.Stop(start)
+	if err == nil && !info.Mode().IsRegular() {
+		err = moerr.NewNotSupported(ctx, "fixed range reads require a regular ETL file")
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &fixedLocalETLFile{File: f, opened: info, wait: wait}, nil
+}
+
+func (f *fixedLocalETLFile) Size() int64 {
+	return f.opened.Size()
+}
+
+func (f *fixedLocalETLFile) ReadAt(dst []byte, offset int64) (int, error) {
+	start := f.wait.Start()
+	defer f.wait.Stop(start)
+	return f.File.ReadAt(dst, offset)
+}
+
+func (f *fixedLocalETLFile) Verify() error {
+	start := f.wait.Start()
+	defer f.wait.Stop(start)
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != f.opened.Size() || !info.ModTime().Equal(f.opened.ModTime()) {
+		return ErrObjectChanged
+	}
+	return nil
 }
 
 func (l *LocalETLFS) StatFile(ctx context.Context, filePath string) (*DirEntry, error) {

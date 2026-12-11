@@ -88,7 +88,7 @@ func TestAutoIDCachePointObservation(t *testing.T) {
 				cache.commit()
 				observationCtx = WithAutoIDObservationScope(observationCtx)
 			}
-			value, err := cache.currentValue(observationCtx, 42, "i'd", store)
+			value, err := cache.currentValue(observationCtx, 42, 0, store)
 			require.NoError(t, err)
 			require.Equal(t, uint64(i*10+2), value, "每次观测必须看到最新allocator值，而不是缓存上次观测")
 			require.Zero(t, mp.CurrNB())
@@ -245,7 +245,7 @@ func TestAutoIDCachePointObservationErrors(t *testing.T) {
 			store := &sqlStore{exec: exec, acquireLogtailReadFence: func(context.Context) (timestamp.Timestamp, error) {
 				return timestamp.Timestamp{PhysicalTime: 99}, nil
 			}}
-			_, err = cache.currentValue(t.Context(), 42, "id", store)
+			_, err = cache.currentValue(t.Context(), 42, 0, store)
 			require.Error(t, err)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)

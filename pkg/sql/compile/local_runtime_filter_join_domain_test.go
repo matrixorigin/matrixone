@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -74,6 +75,16 @@ func TestJoinBuildDomainSources(t *testing.T) {
 			b.build.NeedHashMap = false
 			return []localDomainBuild{b}
 		}},
+		{name: "join that owns an ON diagnostic", builds: func() []localDomainBuild {
+			b := joinDomainTestBuild(18)
+			b.build.JoinDiagnostic = new(colexec.DeferredJoinDiagnostic)
+			return []localDomainBuild{b}
+		}},
+		{name: "one bucket build of a join that owns an ON diagnostic", builds: func() []localDomainBuild {
+			b := joinDomainTestBuild(1)
+			b.build.JoinDiagnostic = new(colexec.DeferredJoinDiagnostic)
+			return []localDomainBuild{joinDomainTestBuild(1), b}
+		}},
 		{name: "already a source", builds: func() []localDomainBuild {
 			b := joinDomainTestBuild(1)
 			b.build.LocalDomain = &runtimefilter.LocalDomain{}
@@ -106,4 +117,20 @@ func TestDupHashBuildKeepsLocalDomainBinding(t *testing.T) {
 	require.Equal(t, 2, copied.LocalDomainID)
 	require.Equal(t, 3, copied.LocalDomainSources)
 	copied.Release()
+}
+
+// A join-build domain's filter is sized with headroom over the estimate, up to
+// the build the domain still accepts (JoinBuildDomainMaxPass of the probe NDV).
+func TestJoinBuildDomainKeys(t *testing.T) {
+	for _, tc := range []struct{ estimate, ndv, want float64 }{
+		{210_000, 15_000_000, 1_680_000},    // TPC-H Q22: 1.9M actual keys still get ~10 bits each
+		{5_000_000, 150_000_000, 5_000_000}, // past 4 MiB: the estimate's own size
+		{500_000, 150_000_000, 3_355_443},   // 8x would pass 4 MiB of filter
+		{2_970_000, 20_000_000, 3_355_443},  // TPC-H Q16: still the 4 MiB its estimate needs
+		{1_000, 10_000, 5_000},              // capped by the accepted build
+		{1_000, 1_000, 1_000},               // never below the estimate
+		{10_000, 15_000, 10_000},            // the estimate already exceeds the accepted build
+	} {
+		require.Equal(t, tc.want, joinBuildDomainKeys(tc.estimate, tc.ndv), "%+v", tc)
+	}
 }
