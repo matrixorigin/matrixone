@@ -260,3 +260,22 @@ func TestJoinMapStopSnapshotRequiresSuccessfulScope(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinMapCleanupFailureSurvivesSuccessfulStop(t *testing.T) {
+	for _, primary := range []error{context.Canceled, process.ErrPipelineStopped, moerr.NewQueryInterrupted(context.Background())} {
+		t.Run(primary.Error(), func(t *testing.T) {
+			cleanup := moerr.NewInternalErrorNoCtx("spill unlink failed")
+			declared := message.NewJoinMapBuildError(moerr.JoinWithCleanup(primary, cleanup)).AsError()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			cancel(process.ErrPipelineStopped)
+			result := newScopeRunResultForContext(declared, ctx, context.Background())
+			require.Error(t, result.err, "successful consumer stop must not hide failed spill cleanup")
+			require.True(t, process.IsPipelineFailure(result.err))
+			public := process.UnwrapPipelineFailure(result.err)
+			var wire *moerr.Error
+			require.ErrorAs(t, public, &wire)
+			require.Equal(t, message.NewJoinMapBuildError(primary).ErrorCode(), wire.ErrorCode())
+			require.ErrorContains(t, public, cleanup.Error())
+		})
+	}
+}

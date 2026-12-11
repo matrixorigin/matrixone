@@ -73,12 +73,20 @@ func NewJoinMapBuildError(err error) *JoinMapBuildError {
 		}
 		return buildErr
 	}
-	if me := firstSubstantiveMoErr(err); me != nil {
-		if primary, cleanup := moerr.SplitCleanup(err); cleanup != nil && moerr.IsMoErrCode(primary, me.ErrorCode()) {
-			// The immutable terminal cannot retain file owners or their errors.
-			// Snapshot both diagnostics with the substantive primary's wire code.
-			return &JoinMapBuildError{err: moerr.ConvertGoError(context.Background(), err).(*moerr.Error)}
+	if primary, cleanup := splitJoinMapCleanup(err); cleanup != nil {
+		// Select the execution error before inspecting cleanup. A generic or
+		// cancellation primary must not inherit an incidental cleanup MO code,
+		// and a wrapped primary must still retain the cleanup diagnostic.
+		owner := NewJoinMapBuildError(primary)
+		wire := moerr.JoinWithCleanup(owner.AsMoErr(), cleanup)
+		return &JoinMapBuildError{
+			err: moerr.ConvertGoError(context.Background(), wire).(*moerr.Error),
+			// A cancellation primary plus a substantive cleanup failure is
+			// an Error terminal, never successful consumer retirement.
+			pipelineFailure: marked || owner.pipelineFailure || owner.contextErr != nil,
 		}
+	}
+	if me := firstSubstantiveMoErr(err); me != nil {
 		return &JoinMapBuildError{err: cloneMoErr(me)}
 	}
 	if _, pure := contextCancellationTreeKind(err); pure {
@@ -88,6 +96,22 @@ func NewJoinMapBuildError(err error) *JoinMapBuildError {
 		}
 	}
 	return &JoinMapBuildError{err: moerr.NewInternalErrorNoCtx(err.Error())}
+}
+
+// Follow ordinary diagnostic/provenance wrappers, but do not assign execution
+// precedence to an unordered errors.Join. Only JoinWithCleanup designates it.
+func splitJoinMapCleanup(err error) (primary, cleanup error) {
+	for err != nil {
+		if primary, cleanup = moerr.SplitCleanup(err); cleanup != nil {
+			return
+		}
+		wrapped, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			break
+		}
+		err = wrapped.Unwrap()
+	}
+	return nil, nil
 }
 
 // Structural provenance avoids an import cycle with process. Snapshot the fact,
