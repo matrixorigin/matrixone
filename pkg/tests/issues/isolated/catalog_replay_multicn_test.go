@@ -390,6 +390,76 @@ func TestFullAndLazyCatalogSubscribers(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("foreign publication keeps its source across reconnect", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		defer cancel()
+		execSQLRequire(t, ctx, reader, "create account pin_owner admin_name 'root' identified by '111'")
+		writer := open("pin_owner#root#accountadmin", full)
+		execSQLRequire(t, ctx, writer, "create database pin_db")
+		execSQLRequire(t, ctx, writer, "create table pin_db.t(k int)")
+		var source uint32
+		require.NoError(t, reader.QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='pin_owner'").Scan(&source))
+
+		// Park after source discovery, before the locked re-read of mo_database.
+		tc := runtime.MustGetTestingContext(lazy.ServiceID())
+		before := tc.GetBeforeLockFunc()
+		defer tc.SetBeforeLockFunc(before)
+		entered, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var parked atomic.Bool
+		tc.SetBeforeLockFunc(func(txn []byte, table uint64) {
+			before(txn, table)
+			if table == catalog.MO_DATABASE_ID && parked.CompareAndSwap(false, true) {
+				close(entered)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}
+		})
+		var stmtErr error
+		go func() {
+			defer close(done)
+			_, stmtErr = sys.ExecContext(ctx, "create publication pinned_pub database pin_db table t account pin_owner")
+		}()
+		release := sync.OnceFunc(func() { close(resume) })
+		defer func() { release(); cancel(); <-done }()
+		select {
+		case <-entered:
+		case <-done:
+			t.Fatalf("publication ended before source validation: %v", stmtErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		deadline := time.Now().Add(lazy.GetServiceConfig().CN.Engine.CatalogIdleTTL.Duration)
+		require.Eventually(t, func() bool {
+			return cold.DebugLazyCatalogState(&source).Idle.ScanTime.After(deadline)
+		}, 10*time.Second, 25*time.Millisecond)
+		state := cold.DebugCatalogAccountState(source)
+		require.NotNil(t, state.Idle)
+		require.Equal(t, 1, state.Idle.Holders)
+		require.True(t, state.InWantedAccounts)
+
+		reconnected := make(chan struct{})
+		cold.SetReconnectHandler(sync.OnceFunc(func() { close(reconnected) }))
+		defer cold.SetReconnectHandler(nil)
+		require.NoError(t, cold.Disconnect())
+		select {
+		case <-reconnected:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, checkLogtailResumed(ctx, lazy.RawService().(cnservice.Service)))
+		release()
+		<-done
+		require.NoError(t, stmtErr)
+		var pubs int
+		require.NoError(t, reader.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where pub_name='pinned_pub'").Scan(&pubs))
+		require.Equal(t, 1, pubs)
+		_, err := sys.ExecContext(ctx, "alter publication pinned_pub table missing_table")
+		require.ErrorContains(t, err, "table 'missing_table' not exists")
+		require.Eventually(t, func() bool { return cold.DebugCatalogAccountState(source).State == "evicted" }, 10*time.Second, 25*time.Millisecond)
+	})
 }
 
 func TestCatalogReplayMultiCN(t *testing.T) {
