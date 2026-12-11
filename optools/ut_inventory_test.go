@@ -30,11 +30,8 @@ func TestRaceInventoryPartition(t *testing.T) {
 		"TestHiddenIndexUserAccess", "TestDecimalIntegerDivPublicContracts",
 		"TestFirst", "Example_named", "FuzzSeeds", "Test字面", "TestLiteral.[a]+(b)?",
 	}
-	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin", "isolated"} {
+	for _, layout := range []string{"roundrobin", "contiguous", "cost-roundrobin"} {
 		for _, groups := range []int{1, 2, 4, 8, 12} {
-			if layout == "isolated" && groups == 1 {
-				continue
-			}
 			t.Run(fmt.Sprintf("%s/%d", layout, groups), func(t *testing.T) {
 				inventory := filepath.Join(t.TempDir(), "inventory")
 				// Include diagnostic output and a final root without a newline.
@@ -43,9 +40,7 @@ func TestRaceInventoryPartition(t *testing.T) {
 				}
 				out, err := exec.Command("bash", "-c", `source ./ut_tools.bash
 layout=$3
-root=""
-if [[ "$layout" == isolated ]]; then layout=roundrobin; root=TestFirst; fi
-partition_race_test_inventory "$1" "$2" "$layout" "$root" || exit $?
+partition_race_test_inventory "$1" "$2" "$layout" || exit $?
 for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[i]}" "${shard_counts[i]}"; done`,
 					"bash", inventory, strconv.Itoa(groups), layout).CombinedOutput()
 				if err != nil {
@@ -72,11 +67,6 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 						expected := index % groups
 						if layout == "contiguous" {
 							expected = index / ((len(names) + groups - 1) / groups)
-						} else if layout == "isolated" {
-							expected = 0
-							if index > 0 {
-								expected = 1 + (index-1)%(groups-1)
-							}
 						} else if layout == "cost-roundrobin" {
 							expected = slices.Index(costOrder, name) % groups
 						}
@@ -101,6 +91,167 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 	}
 }
 
+func TestRaceInventoryLPTPartition(t *testing.T) {
+	t.Parallel()
+	names := []string{"TestA", "TestB", "TestC", "TestD", "TestE", "TestF", "TestG", "TestH"}
+	costs := map[string]int{
+		"TestA": 100, "TestB": 90, "TestC": 80, "TestD": 70,
+		"TestE": 20, "TestF": 10, "TestG": 10,
+	}
+	dir := t.TempDir()
+	inventory := filepath.Join(dir, "inventory")
+	profile := filepath.Join(dir, "profile")
+	if err := os.WriteFile(inventory, []byte(strings.Join(names, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, []byte("example/pkg\tTestA\t100\nexample/pkg\tTestB\t90\nexample/pkg\tTestC\t80\nexample/pkg\tTestD\t70\nexample/pkg\tTestE\t20\nexample/pkg\tTestF\t10\nexample/pkg\tTestG\t10"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("bash", "-c", `set -u; source ./ut_tools.bash
+partition_race_test_inventory "$1" 2 cost-lpt example/pkg "$2" || exit $?
+[[ "$profiled_count" == 7 && "$test_count" == 8 ]] || exit 3
+for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[i]}" "${shard_counts[i]}"; done`,
+		"bash", inventory, profile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("partition LPT inventory: %v\n%s", err, out)
+	}
+	wantGroups := [][]string{{"TestA", "TestD", "TestE", "TestH"}, {"TestB", "TestC", "TestF", "TestG"}}
+	wantCosts := []int{191, 190}
+	seen := make(map[string]int)
+	for group, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 2 {
+			t.Fatalf("bad pattern/count record: %q", line)
+		}
+		re := regexp.MustCompile(fields[0])
+		var got []string
+		total := 0
+		for _, name := range names {
+			if !re.MatchString(name) {
+				continue
+			}
+			seen[name]++
+			got = append(got, name)
+			cost := 1
+			if profileCost, ok := costs[name]; ok {
+				cost = profileCost
+			}
+			total += cost
+		}
+		if !reflect.DeepEqual(got, wantGroups[group]) || total != wantCosts[group] {
+			t.Fatalf("group %d got roots %v cost %d, want %v cost %d", group, got, total, wantGroups[group], wantCosts[group])
+		}
+		if fields[1] != strconv.Itoa(len(got)) {
+			t.Fatalf("pattern/count disagree: %q", line)
+		}
+	}
+	for _, name := range names {
+		if seen[name] != 1 {
+			t.Fatalf("root %q executed in %d groups", name, seen[name])
+		}
+	}
+}
+
+func TestRaceInventoryUnprofiledRootsAreDistributed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, profile string
+	}{
+		{"partial", "example/pkg\tTestSlowA\t50000\nexample/pkg\tTestSlowB\t10000\n"},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names := []string{"TestSlowA", "TestSlowB"}
+			for i := 0; i < 60; i++ {
+				names = append(names, fmt.Sprintf("TestNew%02d", i))
+			}
+			dir := t.TempDir()
+			inventory, profile := filepath.Join(dir, "inventory"), filepath.Join(dir, "profile")
+			if err := os.WriteFile(inventory, []byte(strings.Join(names, "\n")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(profile, []byte(tc.profile), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("bash", "-c", `set -u; source ./ut_tools.bash
+partition_race_test_inventory "$1" 4 cost-lpt example/pkg "$2" || exit $?
+for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[i]}" "${shard_counts[i]}"; done`,
+				"bash", inventory, profile).CombinedOutput()
+			if err != nil {
+				t.Fatalf("partition: %v\n%s", err, out)
+			}
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			if len(lines) != 4 {
+				t.Fatalf("got %d groups, want 4", len(lines))
+			}
+			seen := make(map[string]int)
+			unprofiledCounts := make([]int, 0, len(lines))
+			for _, line := range lines {
+				fields := strings.Split(line, "\t")
+				if len(fields) != 2 {
+					t.Fatalf("bad pattern/count record: %q", line)
+				}
+				re := regexp.MustCompile(fields[0])
+				matched, unprofiled := 0, 0
+				for _, name := range names {
+					if re.MatchString(name) {
+						seen[name]++
+						matched++
+						if !strings.Contains(tc.profile, "\t"+name+"\t") {
+							unprofiled++
+						}
+					}
+				}
+				if fields[1] != strconv.Itoa(matched) {
+					t.Fatalf("pattern/count disagree: %q, matched %d", line, matched)
+				}
+				unprofiledCounts = append(unprofiledCounts, unprofiled)
+			}
+			for _, name := range names {
+				if seen[name] != 1 {
+					t.Fatalf("root %q selected in %d groups", name, seen[name])
+				}
+			}
+			slices.Sort(unprofiledCounts)
+			if unprofiledCounts[len(unprofiledCounts)-1]-unprofiledCounts[0] > 1 {
+				t.Fatalf("unprofiled roots are concentrated in a batch: %v", unprofiledCounts)
+			}
+		})
+	}
+}
+
+func TestUTRaceCostProfile(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("testdata/ut_race_cost_profile.tsv")
+	if err != nil {
+		t.Fatalf("read default LPT profile: %v", err)
+	}
+	seen := make(map[string]struct{})
+	count := 0
+	for lineNumber, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 || fields[0] == "" || fields[1] == "" {
+			t.Fatalf("profile line %d is malformed: %q", lineNumber+1, line)
+		}
+		cost, err := strconv.Atoi(fields[2])
+		if err != nil || cost <= 0 {
+			t.Fatalf("profile line %d has invalid cost: %q", lineNumber+1, line)
+		}
+		key := fields[0] + "\x00" + fields[1]
+		if _, ok := seen[key]; ok {
+			t.Fatalf("profile line %d duplicates %s/%s", lineNumber+1, fields[0], fields[1])
+		}
+		seen[key] = struct{}{}
+		count++
+	}
+	if count == 0 {
+		t.Fatal("default LPT profile has no root costs")
+	}
+}
+
 func TestRaceInventoryCostLayoutScope(t *testing.T) {
 	t.Parallel()
 	const sqlPackage = "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration"
@@ -109,32 +260,43 @@ func TestRaceInventoryCostLayoutScope(t *testing.T) {
 		name, pkg, batches, parallel, layout, order string
 	}{
 		{"sql-four", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-invalid-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-invalid-nonl-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-overflow-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-duplicate-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-fifo-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-awkfail-lpt", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"issues-lpt", "github.com/matrixorigin/matrixone/pkg/tests/issues", "8", "4", "cost-lpt", "0 1 2 3 4 5 6 7"},
 		{"sql-two-workers", sqlPackage, "4", "2", "roundrobin", "0 1 2 3"},
 		{"sql-serial", sqlPackage, "4", "1", "contiguous", "0 1 2 3"},
 		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin", "0 1 2 3 4 5 6 7"},
 		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
 		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
-		{"embed-clone-isolated", embedPackage, "8", "4", "roundrobin", "clone-first"},
 		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
+if [[ "$USE_LPT" == 1 ]]; then
+ : > "$CASE_DIR/lpt-profile"
+ case "$PROFILE_MODE" in
+  invalid) printf '%s\t%s\t%s\n' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
+  invalid-nonl) printf '%s\t%s\t%s' "$PACKAGE" TestA invalid > "$CASE_DIR/lpt-profile" ;;
+  overflow) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 999999999999999999999999 > "$CASE_DIR/lpt-profile" ;;
+  duplicate) printf '%s\t%s\t%s\n' "$PACKAGE" TestA 1 "$PACKAGE" TestA 2 > "$CASE_DIR/lpt-profile" ;;
+  fifo) rm "$CASE_DIR/lpt-profile"; mkfifo "$CASE_DIR/lpt-profile" ;;
+  awkfail) function awk() { cat > /dev/null; return 2; } ;;
+ esac
+ export UT_RACE_COST_PROFILE="$CASE_DIR/lpt-profile"
+fi
 function logger() { :; }
 function batched_race_cancel_requested() { return 1; }
 function run_race_inventory_with_deadline() {
  printf '%s\n' TestPublicationAccountLockScopesSuffix Test{A..D} TestDataBranchDiffAcrossCheckpointGCAndRestart \
     TestE TestPublicationAccountLockScopes Test{F..L} TestDropAccountConcurrentPublicationGrant > "$3"
- if [[ "$EXPECT_CLONE_ISOLATION" == 1 ]]; then printf '%s\n' TestCloneCommitMutationMatrixAcrossCNs >> "$3"; fi
 }
 function run_prebuilt_race_commands() {
  local pattern i
  printf '%s\n' "$partition_layout"
- if [[ "$EXPECT_CLONE_ISOLATION" == 1 ]]; then
-   [[ "${race_patterns[0]}" == '^(TestCloneCommitMutationMatrixAcrossCNs)$' ]] || return 99
-   [[ "${#race_patterns[@]}" == 8 && "$3" == 4 ]] || return 99
-   printf '%s\n' clone-first
-   return 125
- fi
  for pattern in "${race_patterns[@]}"; do
    for ((i=0; i<batches; i++)); do
      if [[ "$pattern" == "${shard_patterns[i]}" ]]; then printf '%s\n' "$i"; continue 2; fi
@@ -155,12 +317,18 @@ case "$1" in
  *) exit 7 ;;
 esac
 `
-			isolate := "0"
-			if tc.name == "embed-clone-isolated" {
-				isolate = "1"
+			useLPT := "0"
+			if strings.HasSuffix(tc.name, "-lpt") {
+				useLPT = "1"
+			}
+			profileMode := "valid"
+			for _, mode := range []string{"invalid", "invalid-nonl", "overflow", "duplicate", "fifo", "awkfail"} {
+				if strings.Contains(tc.name, "-"+mode+"-lpt") {
+					profileMode = mode
+				}
 			}
 			out, err := scheduleHarnessWithMock(t, script, mock,
-				"PACKAGE="+tc.pkg, "BATCHES="+tc.batches, "PARALLEL="+tc.parallel, "EXPECT_CLONE_ISOLATION="+isolate)
+				"PACKAGE="+tc.pkg, "BATCHES="+tc.batches, "PARALLEL="+tc.parallel, "USE_LPT="+useLPT, "PROFILE_MODE="+profileMode)
 			if err != nil {
 				t.Fatalf("layout selection failed: %v\n%s", err, out)
 			}
@@ -225,18 +393,27 @@ func TestPrebuiltRaceDeadlineFailureIsReported(t *testing.T) {
 	script := `source ./run_ut.sh UT
 function logger() { :; }
 UT_TIMEOUT=1
-race_packages=(example/a example/b)
-race_dirs=("$CASE_DIR" "$CASE_DIR")
-race_binaries=("$CASE_DIR/a.test" "$CASE_DIR/b.test")
-race_patterns=('.*' '.*')
-race_deadlines=(1 1)
+race_packages=(example/a example/a example/b)
+race_dirs=("$CASE_DIR" "$CASE_DIR" "$CASE_DIR")
+race_binaries=("$CASE_DIR/a.test" "$CASE_DIR/a.test" "$CASE_DIR/b.test")
+race_patterns=('.*' '.*' '.*')
+race_deadlines=(1 1 0)
 status=0
 run_prebuilt_race_commands serial "$CASE_DIR/report" 1 10 || status=$?
 [[ "$status" == 1 ]] || exit 90
 grep -q '"Action":"fail"' "$CASE_DIR/report.00" || exit 91
 grep -q 'shared test timeout exhausted before batch execution' "$CASE_DIR/report.00" || exit 92
+grep -q '"Action":"fail"' "$CASE_DIR/report.01" || exit 93
+grep -q '"Action":"pass"' "$CASE_DIR/report.02" || exit 94
+[[ -f "$CASE_DIR/ran-b" ]] || exit 95
 `
-	out, err := scheduleHarnessWithMock(t, script, scheduleHarnessMock())
+	mock := `#!/bin/bash
+if [[ "$1" == version ]]; then exit 0; fi
+[[ "$1" == tool && "$2" == test2json && "$4" == -p && "$5" == example/b ]] || exit 96
+touch "$CASE_DIR/ran-b"
+printf '{"Action":"pass","Package":"example/b"}\n'
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
 	if err != nil {
 		t.Fatalf("deadline exhaustion must publish a failure event: %v\n%s", err, out)
 	}
@@ -758,6 +935,16 @@ printf '%s\n' "${shard_patterns[@]}"`, "bash", inventory).CombinedOutput()
 	if err != nil {
 		t.Fatalf("partition real inventory: %v\n%s", err, patterns)
 	}
+	profile := filepath.Join(root, "profile")
+	if err := os.WriteFile(profile, []byte("example/inventory\tTestOne\t50000\nexample/inventory\tTestParallelResolvers\t10000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lptPatterns, err := exec.Command("bash", "-c", `source ./ut_tools.bash
+partition_race_test_inventory "$1" 4 cost-lpt example/inventory "$2" || exit $?
+printf '%s\n' "${shard_patterns[@]}"`, "bash", inventory, profile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("partition partially profiled real inventory: %v\n%s", err, lptPatterns)
+	}
 	planCapture := filepath.Join(root, "plan-selectors")
 	// Reuse the real binary for discovery. Capture the runner's selector, then
 	// execute it below with the same native consumer as the partitioned control.
@@ -811,10 +998,60 @@ esac
 	}
 	control := run(filepath.Join(root, "control"), []string{".*"})
 	batched := run(filepath.Join(root, "batched"), strings.Split(strings.TrimSpace(string(patterns)), "\n"))
+	lpt := run(filepath.Join(root, "lpt"), strings.Split(strings.TrimSpace(string(lptPatterns)), "\n"))
 	wholePlan := run(filepath.Join(root, "whole-plan"), planSelectors)
 	want := map[string]int{"one": 1, "round": 20, "seed:a": 1, "seed:b": 1, "seed:c": 1, "example": 1, "parallel": 4}
-	if !reflect.DeepEqual(control, want) || !reflect.DeepEqual(batched, control) || !reflect.DeepEqual(wholePlan, control) {
-		t.Fatalf("runtime coverage/stress changed: control=%v batched=%v plan=%v want=%v", control, batched, wholePlan, want)
+	if !reflect.DeepEqual(control, want) || !reflect.DeepEqual(batched, control) || !reflect.DeepEqual(lpt, control) || !reflect.DeepEqual(wholePlan, control) {
+		t.Fatalf("runtime coverage/stress changed: control=%v batched=%v lpt=%v plan=%v want=%v", control, batched, lpt, wholePlan, want)
+	}
+
+	// Run the real fixture binary as one sharded and two whole packages. Its
+	// records expose missing or repeated roots, fuzz seeds, examples and loops.
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedRecord := filepath.Join(root, "mixed")
+	mixedMock := `#!/bin/bash
+case "$1" in
+ version|env) exit 0 ;;
+ list) printf '%s\t%s\ninventory_test.go\n' "$INVENTORY_DIR" "${!#}" ;;
+ tool) exec "$REAL_GO" "$@" ;;
+ *) exit 81 ;;
+esac
+`
+	mixedScript := `source ./run_ut.sh UT
+function logger() { :; }
+scope=$'example/multicn\nexample/upgrade\nexample/other'
+base="$CASE_DIR/prebuilt"
+index=0
+while IFS= read -r package; do
+ cp "$INVENTORY_BINARY" "$base.package.$index.test" || exit 90
+ printf '%s\t%s\n' "$INVENTORY_DIR" "$package" > "$base.package.$index.meta"
+ index=$((index+1))
+done <<< "$scope"
+PREBUILT_RACE_REPORT="$CASE_DIR/mixed-report"
+run_ut_command embedded mixed run_race_test_batches example/upgrade "$base.package.1.test" 4 4 4 independent "$scope" "$base" 2520 || exit 91
+consume_race_report PREBUILT_RACE_REPORT || exit 92
+[[ -z "$PREBUILT_RACE_REPORT$CURRENT_UT_PID" ]] || exit 93
+`
+	if out, err := scheduleHarnessWithMock(t, mixedScript, mixedMock,
+		"REAL_GO="+realGo, "INVENTORY_DIR="+root, "INVENTORY_BINARY="+binary, "INVENTORY_RECORD="+mixedRecord); err != nil {
+		t.Fatalf("mixed runtime inventory: %v\n%s", err, out)
+	}
+	mixedData, err := os.ReadFile(mixedRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSpace(string(mixedData)), "\n") {
+		mixed[line]++
+	}
+	for name, count := range want {
+		want[name] = 3 * count
+	}
+	if !reflect.DeepEqual(mixed, want) {
+		t.Fatalf("mixed pool changed runtime coverage/stress: got=%v want=%v", mixed, want)
 	}
 }
 

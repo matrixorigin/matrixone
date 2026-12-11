@@ -14,160 +14,137 @@
 
 package function
 
-/*
-#include "../../../../cgo/mo.h"
-*/
-import "C"
 import (
-	"fmt"
 	"runtime"
-	"unsafe"
 
-	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/common/xcall"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+// The l2 distance kernels of the XCall SDK, by the symbol's name without its
+// XCall_ prefix. See docs/sql/xcall-sdk.md.
 const (
-	XCALL_L2DISTANCE_F32    = 0
-	XCALL_L2DISTANCE_F64    = 1
-	XCALL_L2DISTANCE_SQ_F32 = 2
-	XCALL_L2DISTANCE_SQ_F64 = 3
+	XCALL_L2DISTANCE_F32    = "l2distance_f32"
+	XCALL_L2DISTANCE_F64    = "l2distance_f64"
+	XCALL_L2DISTANCE_SQ_F32 = "l2distance_sq_f32"
+	XCALL_L2DISTANCE_SQ_F64 = "l2distance_sq_f64"
 )
 
-type xcallArgs struct {
-	ptrLens [6]uintptr
-}
-
-const xcallErrStrLen = 256
-
+// XCallFunction runs one XCall SDK kernel as a strict, fixed-width-result
+// builtin. Its output vector is owned by the SDK; free releases it.
 type XCallFunction struct {
-	clHost      string
-	clRuntimeId int64
-	xFuncId     int64
-	args        []xcallArgs
-	ErrStr      [xcallErrStrLen]byte
+	name string
+	fn   xcall.Func
+	// bound is set once fn is looked up for the session's cl_runtime.
+	bound bool
+	in    []xcall.Vector
+	views []vector.NativeView
+	out   []xcall.Vector
 }
 
-func getRuntimeId(rt string) int64 {
-	if rt == "C" {
-		return 0
-	} else if rt == "CUDA" {
-		return 1
-	} else {
-		// unsppported runtime, caller handle error.
-		return -1
+func newXCallFunction(name string) *XCallFunction {
+	return &XCallFunction{name: name}
+}
+
+// newXCallOp is an overload's newOpWithFree for an XCall kernel.
+func newXCallOp(name string) func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+	return func() (executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload) {
+		f := newXCallFunction(name)
+		return f.XCall, f.reset, f.free, f.retainedBytes
 	}
 }
 
-func c_xcall(f *XCallFunction, mp *mpool.MPool, length int, result *vector.Vector, argvecs []*vector.Vector) error {
-	// allocate result vector,
-	if f.args == nil {
-		f.args = make([]xcallArgs, len(argvecs)+1)
-	}
-
-	// Copies of read-only null bitmaps, which C reads through raw pointers.
-	keepAlive := make([][]uint64, 0, len(argvecs)+1)
-	keepAlive = append(keepAlive, result.FillRawPtrLen(f.args[0].ptrLens[0:6]))
-	for i, argvec := range argvecs {
-		keepAlive = append(keepAlive, argvec.FillRawPtrLen(f.args[i+1].ptrLens[0:6]))
-	}
-	defer runtime.KeepAlive(keepAlive)
-
-	if f.clHost == "CGO" {
-		f.ErrStr[0] = 0
-		cret := C.XCall(
-			C.int64_t(f.clRuntimeId),
-			C.int64_t(f.xFuncId),
-			(*C.uint8_t)(unsafe.Pointer(&f.ErrStr[0])),
-			(*C.uint64_t)(unsafe.Pointer(&f.args[0])),
-			C.uint64_t(length))
-		if cret != 0 {
-			errLen := uint8(f.ErrStr[0])
-			errStr := string(f.ErrStr[1 : 1+errLen])
-			return moerr.NewInternalErrorNoCtx(fmt.Sprintf("xcall xfunc failed, error code %d, %s", cret, errStr))
-		}
+func (f *XCallFunction) bind(proc *process.Process) error {
+	if f.bound {
 		return nil
-	} else {
-		return moerr.NewInternalErrorNoCtx("unsupported host")
 	}
-}
-
-func newXCallFunction(xfId int64) *XCallFunction {
-	return &XCallFunction{
-		xFuncId: xfId,
+	rt := "C"
+	val, err := proc.GetResolveVariableFunc()("cl_runtime", true, false)
+	if err == nil && val != nil {
+		s, ok := val.(string)
+		if !ok {
+			return moerr.NewInternalErrorNoCtx("cl_runtime must be string")
+		}
+		rt = s
 	}
-}
-
-// So far XCall only support strict, not generating null, and fixed length result.
-func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	if xcall.clHost == "" {
-		// initilize runtime info
-		val, err := proc.GetResolveVariableFunc()("cl_host", true, false)
-		if val == nil || err != nil {
-			xcall.clHost = "CGO"
-		} else {
-			switch v := val.(type) {
-			case string:
-				xcall.clHost = v
-			default:
-				return moerr.NewInternalErrorNoCtx("cl_host must be string")
-			}
-		}
-
-		val, err = proc.GetResolveVariableFunc()("cl_runtime", true, false)
-		if val == nil || err != nil {
-			// default runtime is C
-			xcall.clRuntimeId = 0
-		} else {
-			switch v := val.(type) {
-			case string:
-				xcall.clRuntimeId = getRuntimeId(v)
-			default:
-				return moerr.NewInternalErrorNoCtx("cl_runtime must be string")
-			}
-		}
-		if xcall.clRuntimeId == -1 {
-			return moerr.NewInternalErrorNoCtx("unsupported runtime")
-		}
-	}
-
-	resultVec := result.GetResultVector()
-	resultVec.PreExtend(length, resultMPool(result, proc))
-	rsNull := resultVec.GetNulls()
-
-	nullsInited := false
-
-	for _, v := range ivecs {
-		if v.IsConst() {
-			if v.IsConstNull() {
-				rsNull.AddRange(0, uint64(length))
-				return nil
-			}
-		} else {
-			if v.HasNull() {
-				if !nullsInited {
-					if err := rsNull.InitWithSize(length, resultVec.MPool()); err != nil {
-						return err
-					}
-					nullsInited = true
-				}
-				nulls.Or(rsNull, v.GetNulls(), rsNull)
-			}
-		}
-	}
-
-	if err := c_xcall(xcall, resultMPool(result, proc), length, resultVec, ivecs); err != nil {
+	if f.fn, err = xcall.Lookup(f.name, rt); err != nil {
 		return err
+	}
+	f.bound = true
+	return nil
+}
+
+// reset readies f for another execution, which may run under a different
+// cl_runtime. The SDK's buffers are kept for reuse.
+func (f *XCallFunction) reset() error {
+	f.bound = false
+	return nil
+}
+
+// free returns the SDK's output buffers.
+func (f *XCallFunction) free() error {
+	xcall.FreeVecs(f.out)
+	return nil
+}
+
+func (f *XCallFunction) retainedBytes() uint64 {
+	return xcall.RetainedBytes(f.out)
+}
+
+// XCall evaluates the kernel over one batch. The result is float64.
+func (f *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	rs := vector.MustFunctionResult[float64](result)
+	for _, v := range ivecs {
+		if v.IsConstNull() {
+			rs.AddNullRange(0, uint64(length))
+			return nil
+		}
+	}
+	if err := f.bind(proc); err != nil {
+		return err
+	}
+
+	if f.in == nil {
+		f.in = make([]xcall.Vector, len(ivecs))
+		f.views = make([]vector.NativeView, len(ivecs))
+		f.out = make([]xcall.Vector, 1)
+	}
+	for i, v := range ivecs {
+		f.views[i] = f.in[i].SetInput(v)
+	}
+	f.out[0].SetOutput(types.T_float64.ToType(), length)
+	err := f.fn.Call(f.in, f.out)
+	runtime.KeepAlive(ivecs)
+	clear(f.views)
+	if err != nil {
+		return err
+	}
+
+	resultVec := rs.GetResultVector()
+	vals := vector.MustFixedColNoTypeCheck[float64](resultVec)
+	if len(vals) < length {
+		return moerr.NewInternalErrorNoCtxf("xcall %s: result has %d rows, want %d", f.name, len(vals), length)
+	}
+	out := f.out[0].Float64s(length)
+	if out == nil {
+		return moerr.NewInternalErrorNoCtxf("xcall %s: output has fewer than %d rows", f.name, length)
+	}
+	copy(vals[:length], out)
+	if f.out[0].HasNulls() {
+		for i := 0; i < length; i++ {
+			if f.out[0].IsNull(i) {
+				rs.AddNullAt(uint64(i))
+			}
+		}
 	}
 	// The C kernels accumulate in double and report success whatever comes out, so a result the
 	// Go l2_distance rejects can reach SQL through the _xc overload. Enforce the same contract
 	// where the values cross back into Go, as the usearch and cuVS boundaries do.
-	return checkXCallDistanceDomain(xcall.xFuncId, resultVec, length)
+	return checkXCallDistanceDomain(f.name, resultVec, length)
 }
 
 // checkXCallDistanceDomain rejects an XCall distance that left the domain its scalar counterpart
@@ -179,9 +156,9 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 // of l2_distance_sq on a float32 base, whose square is accumulated in float32. l2_distance_sq on
 // vecf64 is the one exception -- it returns the raw float64 square by design, as IVF's squared
 // intermediate -- so its domain is float64.
-func checkXCallDistanceDomain(xFuncId int64, resultVec *vector.Vector, length int) error {
+func checkXCallDistanceDomain(name string, resultVec *vector.Vector, length int) error {
 	var narrowToF32 bool
-	switch xFuncId {
+	switch name {
 	case XCALL_L2DISTANCE_F32, XCALL_L2DISTANCE_F64, XCALL_L2DISTANCE_SQ_F32:
 		narrowToF32 = true
 	case XCALL_L2DISTANCE_SQ_F64:

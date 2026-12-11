@@ -95,6 +95,13 @@ func (m *StrHashMap) SetRejectNaN() error {
 	return nil
 }
 
+// SetHugePages chooses whether the table's large cell blocks are mapped on
+// huge pages; see hashtable.StringHashMap.SetHugePages. It must be chosen
+// before the map grows.
+func (m *StrHashMap) SetHugePages(on bool) error {
+	return m.hashMap.SetHugePages(on)
+}
+
 func (itr *strHashmapIterator) prepareHashKeys(
 	vecs []*vector.Vector,
 	start int,

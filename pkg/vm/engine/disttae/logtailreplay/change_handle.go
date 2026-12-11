@@ -28,6 +28,7 @@ import (
 	goSort "sort"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -633,6 +634,43 @@ func batchPrimaryKeyIndex(bat *batch.Batch, primarySeqnum int, tombstone bool) i
 
 func encodedPrimaryKeyAt(bat *batch.Batch, pkIdx, row int, packer *types.Packer) []byte {
 	return readutil.EncodePrimaryKey(vector.GetAny(bat.Vecs[pkIdx], row, false), packer)
+}
+
+func catalogTableIDVector(bat *batch.Batch, idx int) *vector.Vector {
+	if idx < 0 || idx >= len(bat.Vecs) {
+		return nil
+	}
+	vec := bat.Vecs[idx]
+	if vec == nil || vec.GetType().Oid != types.T_uint64 {
+		return nil
+	}
+	return vec
+}
+
+// A zone map can only prune candidate blocks. Match physical relation IDs
+// after the storage columns have been normalized for replay.
+func filterCatalogReplayBatch(bat *batch.Batch, filter *engine.PKFilter, tombstone bool, mp *mpool.MPool) error {
+	if tombstone || filter == nil || filter.CatalogCreation == nil {
+		return nil
+	}
+	ids := catalogTableIDVector(bat, batchPrimaryKeyIndex(bat, catalog.MO_TABLES_REL_ID_IDX, false))
+	if ids == nil {
+		return moerr.NewInternalErrorNoCtx("missing relation ID in catalog creation replay")
+	}
+	var discarded bitmap.Bitmap
+	if err := discarded.InitWithSize(int64(bat.RowCount()), mp); err != nil {
+		return err
+	}
+	defer discarded.Free()
+	for row := range bat.RowCount() {
+		if ids.IsNull(uint64(row)) || vector.GetFixedAtNoTypeCheck[uint64](ids, row) != filter.CatalogCreation.TableID {
+			discarded.Add(uint64(row))
+		}
+	}
+	if discarded.Count() == 0 {
+		return nil
+	}
+	return bat.ShrinkByMask(&discarded, true, 0, mp)
 }
 
 func sortBatchByPrimaryKeyAndTS(bat *batch.Batch, pkIdx int, mp *mpool.MPool) error {
@@ -1457,6 +1495,10 @@ func (h *CNObjectHandle) Next(ctx context.Context, bat **batch.Batch, mp *mpool.
 			discardSource()
 			return err
 		}
+		if err = filterCatalogReplayBatch(data, h.base.changesHandle.pkFilter, h.isTombstone, h.mp); err != nil {
+			discardSource()
+			return err
+		}
 		if len(h.prepared) == 0 {
 			h.prepared = append(h.prepared, true)
 		} else {
@@ -1775,7 +1817,7 @@ func (h *AObjectHandle) pruneByCommitTS(obj *objectio.ObjectEntry) bool {
 
 func (h *AObjectHandle) needsBlockPlan(obj *objectio.ObjectEntry) bool {
 	filter := h.p.changesHandle.pkFilter
-	return h.pruneByCommitTS(obj) || (filter != nil && len(filter.Segments) > 0)
+	return h.pruneByCommitTS(obj) || (filter != nil && (len(filter.Segments) > 0 || filter.CatalogCreation != nil))
 }
 
 func (h *AObjectHandle) buildBlockPlan(
@@ -1830,26 +1872,15 @@ func (h *AObjectHandle) buildBlockPlan(
 					fmt.Sprintf("blk=%d reason=%s %s", i, reason, detail),
 				)
 			}
-			// Even for non-evaluable blocks, PK pruning can still skip them.
-			if pkf != nil && len(pkf.Segments) > 0 {
-				pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-				if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-					plan.shouldReadByBlks[i] = false
-					plan.prunedBlocks++
-				}
+			if !replayBlockMayMatch(blk, pkf, pkSeqnum) {
+				plan.shouldReadByBlks[i] = false
+				plan.prunedBlocks++
 			}
 			continue
 		}
 		evaluableBlockCnt++
+		overlap = overlap && replayBlockMayMatch(blk, pkf, pkSeqnum)
 		plan.shouldReadByBlks[i] = overlap
-		// Apply PK pruning as a secondary filter on blocks that survived commit-TS check.
-		if overlap && pkf != nil && len(pkf.Segments) > 0 {
-			pkZM := blk.MustGetColumn(pkSeqnum).ZoneMap()
-			if pkZM.IsInited() && !index.AnySegmentOverlaps(pkZM, pkf.Segments) {
-				plan.shouldReadByBlks[i] = false
-				overlap = false
-			}
-		}
 		if overlap {
 			overlapBlockCnt++
 		} else {
@@ -1909,6 +1940,21 @@ func (h *AObjectHandle) buildBlockPlan(
 		logutil.Info("ChangesHandle-CommitTSBlockPlan summary", fields...)
 	}
 	return nil
+}
+
+func replayBlockMayMatch(blk objectio.BlockObject, filter *engine.PKFilter, pkSeqnum uint16) bool {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		zm := blk.MustGetColumn(catalog.MO_TABLES_REL_ID_IDX).ZoneMap()
+		return !zm.IsInited() || zm.GetType() != types.T_uint64 || zm.Contains(lookup.TableID)
+	}
+	if len(filter.Segments) == 0 {
+		return true
+	}
+	zm := blk.MustGetColumn(pkSeqnum).ZoneMap()
+	return !zm.IsInited() || index.AnySegmentOverlaps(zm, filter.Segments)
 }
 
 // blockCommitTSOverlapsRange checks whether one block's commit-ts zonemap
@@ -2272,6 +2318,9 @@ func (h *AObjectHandle) getNextAObject(ctx context.Context) (err error) {
 				return err
 			}
 		}
+		if err = filterCatalogReplayBatch(h.currentBatch, h.p.changesHandle.pkFilter, h.isTombstone, h.mp); err != nil {
+			return err
+		}
 		h.p.changesHandle.updateDuration += time.Since(t0)
 		h.batchLength = h.currentBatch.Vecs[0].Length()
 		if h.batchLength > 0 {
@@ -2402,6 +2451,9 @@ const (
 )
 
 func NewBaseHandler(state *PartitionState, changesHandle *ChangeHandler, start, end types.TS, mp *mpool.MPool, tombstone bool, fs fileservice.FileService, ctx context.Context) (p *baseHandle, err error) {
+	if filter := changesHandle.pkFilter; tombstone && filter != nil && filter.CatalogCreation != nil {
+		return NewBaseHandlerWithObjEntries(ctx, changesHandle, start, end, nil, nil, true, mp, fs)
+	}
 	p = &baseHandle{
 		skipTS:        make(map[types.TS]struct{}),
 		changesHandle: changesHandle,
@@ -2683,6 +2735,10 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 		return nil
 	}
 	chunkRows, chunkBytes := p.changesHandle.rangeSpillChunkLimits()
+	var catalogLookup *engine.CatalogCreationLookup
+	if filter := p.changesHandle.pkFilter; filter != nil {
+		catalogLookup = filter.CatalogCreation
+	}
 	for iter.Next() {
 		select {
 		case <-ctx.Done():
@@ -2694,6 +2750,17 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 		if checkTS(start, end, entry.Time) {
 			tsMatched++
 			if !entry.Deleted && !tombstone {
+				if catalogLookup != nil {
+					// In-memory inserts start with row ID and commit timestamp.
+					ids := catalogTableIDVector(entry.Batch.Batch, 2+catalog.MO_TABLES_REL_ID_IDX)
+					if ids == nil {
+						return nil, moerr.NewInternalErrorNoCtx("missing relation ID in in-memory catalog changes")
+					}
+					if ids.IsNull(uint64(entry.Offset)) ||
+						vector.GetFixedAtNoTypeCheck[uint64](ids, int(entry.Offset)) != catalogLookup.TableID {
+						continue
+					}
+				}
 				changes := p.changesHandle
 				if changes.readSpec == nil {
 					fillInInsertBatch(&bat, entry, changes.retainRowID, changes.logicalSeqnums, mp)
@@ -2864,7 +2931,20 @@ func (p *baseHandle) getObjectEntries(
 // Unknown object zonemaps stay eligible; block pruning can still inspect the
 // actual PK column before loading row data.
 func objectMayMatchPK(obj objectio.ObjectEntry, filter *engine.PKFilter, tombstone bool) bool {
-	if tombstone || filter == nil || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
+	if filter == nil {
+		return true
+	}
+	if lookup := filter.CatalogCreation; lookup != nil {
+		if tombstone {
+			return false
+		}
+		if !filter.ObjectZMIsPK || len(lookup.DatabasePrefix) == 0 {
+			return true
+		}
+		zm := obj.SortKeyZoneMap()
+		return !zm.IsInited() || !zm.IsString() || zm.MaxTruncated() || zm.PrefixEq(lookup.DatabasePrefix)
+	}
+	if tombstone || !filter.ObjectZMIsPK || len(filter.Segments) == 0 {
 		return true
 	}
 	zm := obj.SortKeyZoneMap()

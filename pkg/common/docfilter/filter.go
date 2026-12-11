@@ -57,18 +57,18 @@ type MembershipFilter interface {
 	Share() MembershipFilter
 }
 
-// CFilter is the C-search ADAPTER contract: a MembershipFilter that can also
-// expose an opaque probe pointer + structure tag for cgo. The vector-index search
-// bridges (pkg/vectorindex/usearchex, pkg/cuvs) take only filters built in C
-// memory, through CMembershipOf, and test each key against the structure
+// CFilter is the C-search ADAPTER contract: a MembershipFilter whose probe
+// structure is one native buffer laid out as cgo/membership.h reads it. The
+// vector-index search bridges (pkg/vectorindex/usearchex, pkg/cuvs) take only
+// such filters, through CMembershipOf, and test each key against the buffer
 // directly.
 type CFilter interface {
 	MembershipFilter
-	// CHandle returns the opaque pointer C borrows: a native handle, or the
-	// Go-owned payload of a Sorted64Filter.
-	CHandle() unsafe.Pointer
-	// CKind reports the structure tag (TagBloom / TagCRoaring / TagCbitmap /
-	// TagSorted64), telling the bridge which C membership test to dispatch.
+	// CBytes returns the native buffer C borrows (off the Go heap, valid until
+	// the last Free), or nil when the filter has none.
+	CBytes() []byte
+	// CKind reports the structure tag (TagBloom / TagCbitmap / TagSorted64),
+	// telling the bridge which C membership test to dispatch.
 	CKind() byte
 }
 
@@ -81,8 +81,8 @@ type CMembership struct {
 }
 
 // CExactMembershipOf is CMembershipOf for a consumer that needs an exact membership
-// (the cuVS filter mask): a *CbitmapFilter, *CRoaringFilter or *CSorted64Filter. A C
-// bloom filter is an error there too.
+// (the cuVS filter mask): a native *CbitmapFilter or *Sorted64Filter. A bloom
+// filter is an error there.
 func CExactMembershipOf(f MembershipFilter) (CMembership, error) {
 	m, err := CMembershipOf(f)
 	if err != nil {
@@ -95,10 +95,11 @@ func CExactMembershipOf(f MembershipFilter) (CMembership, error) {
 }
 
 // CMembershipOf returns the C view of f for a C or C++ consumer (usearch, cuVS); a nil
-// f is no membership. Only a membership in C memory is accepted: a *CbitmapFilter,
-// *CRoaringFilter or *CSorted64Filter (NewForC), or a C bloom filter. A Go-owned
-// Sorted64Filter is an error, as is an invalid filter: passing it as no membership
-// would return rows the filter excludes.
+// f is no membership. Only a membership in native memory is accepted: a
+// *CbitmapFilter, a *Sorted64Filter built by NewForC, or a bloom filter. A
+// Sorted64Filter aliasing Go bytes (reconstructed from the wire) is an error,
+// as is an invalid filter: passing it as no membership would return rows the
+// filter excludes.
 func CMembershipOf(f MembershipFilter) (CMembership, error) {
 	if f == nil {
 		return CMembership{}, nil
@@ -106,24 +107,15 @@ func CMembershipOf(f MembershipFilter) (CMembership, error) {
 	if !f.Valid() {
 		return CMembership{}, moerr.NewInternalErrorNoCtx("docfilter: invalid (non-nil) membership filter")
 	}
-	var cf CFilter
-	switch t := f.(type) {
-	case *CbitmapFilter:
-		cf = t
-	case *CRoaringFilter:
-		cf = t
-	case *CSorted64Filter:
-		cf = t
-	case *cbloomFilter:
-		cf = t
-	default:
-		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in C memory", f)
+	cf, ok := f.(CFilter)
+	if !ok {
+		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in native memory", f)
 	}
-	handle := cf.CHandle()
-	if handle == nil {
-		return CMembership{}, moerr.NewInternalErrorNoCtx("docfilter: membership filter has nil handle")
+	buf := cf.CBytes()
+	if len(buf) == 0 {
+		return CMembership{}, moerr.NewInternalErrorNoCtxf("docfilter: membership filter %T is not built in native memory", f)
 	}
-	return CMembership{Handle: handle, Kind: cf.CKind()}, nil
+	return CMembership{Handle: unsafe.Pointer(unsafe.SliceData(buf)), Kind: cf.CKind()}, nil
 }
 
 var (
@@ -131,18 +123,16 @@ var (
 	_ MembershipFilter = (*CRoaringFilter)(nil)
 	_ MembershipFilter = (*cbloomFilter)(nil)
 	_ MembershipFilter = (*Sorted64Filter)(nil)
-	// Every concrete filter also satisfies the C-search bridge adapter.
+	// The filters C can read satisfy the C-search bridge adapter.
 	_ CFilter = (*CbitmapFilter)(nil)
-	_ CFilter = (*CRoaringFilter)(nil)
 	_ CFilter = (*cbloomFilter)(nil)
 	_ CFilter = (*Sorted64Filter)(nil)
 )
 
 // Build serializes the best doc_id filter for the whole vector and returns the
 // tagged bytes: an exact set (cbitmap for a cost-effective integer-id range,
-// else Sorted64) for integer PKs, or a CBloomFilter for non-integer PKs. Dense
-// integer and bloom probes read the column buffer directly in C. Callers just
-// transport the bytes; New reconstructs the right filter from the tag.
+// else Sorted64) for integer PKs, or a CBloomFilter for non-integer PKs.
+// Callers just transport the bytes; New reconstructs the right filter from the tag.
 func Build(v *vector.Vector) ([]byte, error) {
 	return BuildWithMemoryAdmission(v, nil)
 }
@@ -283,12 +273,12 @@ func (f *cbloomFilter) Valid() bool {
 // Exact is false: a bloom filter is approximate (has false positives).
 func (f *cbloomFilter) Exact() bool { return false }
 
-// CHandle returns the underlying C bloomfilter_t* for the cgo search bridge.
-func (f *cbloomFilter) CHandle() unsafe.Pointer {
+// CBytes returns the bloom filter's native buffer for the C search bridge.
+func (f *cbloomFilter) CBytes() []byte {
 	if f == nil || f.bf == nil {
 		return nil
 	}
-	return unsafe.Pointer(f.bf.Ptr())
+	return f.bf.Bytes()
 }
 
 // CKind reports the bloom structure tag.

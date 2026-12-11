@@ -80,7 +80,9 @@ func sumInput(t *testing.T, mp *mpool.MPool, typ types.Type, value func(int) any
 				isNull := mode == "nulls" && row%7 == 0 || mode == "sparse" && row%100 == 0 || mode == "all-null"
 				// A NULL row keeps a value, as one may after a filter, so
 				// that a loop adding it gives a wrong sum.
-				require.NoError(t, vector.AppendAny(vec, value(row), false, mp))
+				if err := vector.AppendAny(vec, value(row), false, mp); err != nil {
+					t.Fatal(err)
+				}
 				if isNull {
 					vec.SetNull(uint64(i))
 				}

@@ -664,6 +664,10 @@ type QueryBuilder struct {
 	// jointly exceeding explicit statement caps.
 	sharedMaterializationMemoryBytes float64
 	sharedMaterializationSpillBytes  float64
+	// scalarAggregateKeyDomains holds the SEMI joins pushdownScalarAggregateKeys
+	// added below a decorrelated aggregate. Each only drops groups that no
+	// outer row reads.
+	scalarAggregateKeyDomains map[int32]struct{}
 
 	// Irregular index (IVF/fulltext) synchronous maintenance for the modern DML
 	// path. The modern dedup+MULTI_UPDATE handles the base table and regular
@@ -1394,6 +1398,7 @@ type OndupUpdateBinder struct {
 	scanTag             int32
 	selectTag           int32
 	tableDef            *plan.TableDef
+	rowAlias            *insertRowAliasBinding
 	targetDBName        string
 	targetTableName     string
 	lowerCaseTableNames int64
