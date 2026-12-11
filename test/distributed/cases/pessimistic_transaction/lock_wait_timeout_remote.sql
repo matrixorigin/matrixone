@@ -15,7 +15,8 @@ select @@global.lock_wait_timeout as global_timeout, @@session.lock_wait_timeout
 set @@sql_mode = 'ONLY_FULL_GROUP_BY';
 
 begin;
-set session lock_wait_timeout = 1;
+set session innodb_lock_wait_timeout = 1;
+select @@session.lock_wait_timeout as native_timeout, @@session.innodb_lock_wait_timeout as innodb_timeout;
 
 -- @session:id=1{
 use lock_wait_timeout_remote_db;
@@ -32,15 +33,14 @@ rollback;
 rollback;
 -- @session}
 
--- A lock wait timeout must roll back the whole explicit transaction. In
--- particular, a following BEGIN must not commit writes completed before the
--- timed-out statement.
+-- The waiter must be able to commit work completed before the timed-out
+-- statement, while the holder can still roll back its own conflicting write.
 create table timeout_rollback(a int primary key, b varchar(64));
 insert into timeout_rollback values (1, 'original-1'), (2, 'original-2');
 set session lock_wait_timeout = 1;
 
 begin;
-update timeout_rollback set b = 'must-be-rolled-back' where a = 1;
+update timeout_rollback set b = 'keep-earlier-write' where a = 1;
 
 -- @session:id=1{
 begin;
@@ -50,7 +50,6 @@ update timeout_rollback set b = 'holder' where a = 2;
 -- @regex("(?s)Lock wait timeout exceeded; try restarting transaction",true)
 update timeout_rollback set b = 'waiter' where a = 2;
 
-begin;
 commit;
 
 -- @session:id=1{

@@ -1090,6 +1090,20 @@ func (sv *SystemVariables) Set(name string, value interface{}) {
 	sv.mutationGeneration++
 }
 
+func canonicalSystemVariableName(name string) string {
+	name = strings.ToLower(name)
+	if name == "innodb_lock_wait_timeout" {
+		return "lock_wait_timeout"
+	}
+	return name
+}
+
+func init() {
+	alias := gSysVarsDefs["lock_wait_timeout"]
+	alias.Name = "innodb_lock_wait_timeout"
+	gSysVarsDefs[alias.Name] = alias
+}
+
 // definitions of system variables
 const (
 	enableExplainScheduling = "enable_explain_scheduling"

@@ -1719,7 +1719,6 @@ var errCodeRollbackWholeTxn = map[uint16]bool{
 	moerr.ErrDeadlockCheckBusy:        false,
 	moerr.ErrLockConflict:             false,
 	moerr.ErrRemoteLockWaitTimeout:    false,
-	moerr.ErrLockWaitTimeout:          false,
 	moerr.ErrTxnUnknown:               false,
 	moerr.ErrBackendClosed:            false,
 	moerr.ErrNoAvailableBackend:       false,
@@ -1731,8 +1730,8 @@ var errCodeRollbackWholeTxn = map[uint16]bool{
 // statement alone.
 //
 // The static errCodeRollbackWholeTxn set above is infrastructure -- deadlock,
-// lock timeout, a backend that went away -- failures after which the
-// transaction genuinely cannot continue, and it is only twelve of the ~240
+// owner-side lock timeout, a backend that went away -- failures after which the
+// transaction genuinely cannot continue, and it is only eleven of the ~240
 // error codes MO defines. Every other error, from a syntax error to a
 // constraint violation, rolls back the statement alone and leaves the
 // transaction open, which is MySQL's behaviour and MO's default. An
@@ -1804,8 +1803,6 @@ func newErrorRollbackWholeTxn(code uint16) error {
 		return moerr.NewLockConflictNoCtx()
 	case moerr.ErrRemoteLockWaitTimeout:
 		return moerr.NewRemoteLockWaitTimeoutNoCtx()
-	case moerr.ErrLockWaitTimeout:
-		return moerr.NewLockWaitTimeoutNoCtx()
 	case moerr.ErrTxnUnknown:
 		return moerr.NewTxnUnknown(context.Background(), "test")
 	case moerr.ErrBackendClosed:

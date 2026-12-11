@@ -999,9 +999,11 @@ func doSetVar(
 			return err
 		}
 
-		if systemVar, ok := gSysVarsDefs[name]; ok {
-			if isDefault, ok := value.(bool); ok && isDefault {
-				value = systemVar.Default
+		if assign.System {
+			if systemVar, ok := gSysVarsDefs[name]; ok {
+				if isDefault, ok := value.(bool); ok && isDefault {
+					value = systemVar.Default
+				}
 			}
 		}
 
