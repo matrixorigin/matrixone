@@ -94,3 +94,114 @@ Main replaced the S3-FIFO admission policy, reader block-count cutoff, non-evict
 A directory may have had multiple independent range indexes. Keep the historical sharing bit only as a requirement for physical namespace proof, not a permanent prohibition on retirement reclamation. A membership epoch changes on every join and drained leave; ordinary new mutations of an exclusive survivor can clear their markers with physical proof even if a former peer left unknown extents. Existing markers spanning a membership change additionally require invalidating the surviving memory cache's read generation outside the publisher and discarding its possibly stale live range index on the publisher. Both proofs are tied to the mutation generation and membership epoch; a new peer or mutation invalidates them. The existing bounded retry worker handles historical markers once only one drained owner remains. No new admission coordination is introduced while multiple owners are live.
 
 A context-limited Close retains membership until the actual terminal drain completes; one background waiter completes that shutdown when the caller returns early. The direct memory fast path honors the same marker guard as ordinary FileService reads. Tests hold an independent peer removal through canceled Close, prove old indexed and unindexed extents and decoded memory cannot survive recovery, and verify later uncached deletes do not accumulate markers. A membership-ABA barrier tests the proof gate.
+
+## H. Main integration decision to review: scope, durability and deletion cost
+
+Decision requested for the current main-specific retirement design (E–G):
+accept the local durability boundary and its mutation-path cost, not the
+already reviewed 4.2 implementation by analogy. This is a proposal for
+explicit design approval; the approval is not implied by #33675 or by CI.
+
+### Ownership and failure model
+
+- The ordinary deployment has one process/owner per cache directory. Sharing
+  supported by the existing v2 registry means independent caches **within
+  one process**, with the same absolute directory path and compatible cache
+  layout. The shared intent owner and membership epoch are process-local;
+  neither different processes nor directory aliases are coordinated. A
+  continuously shared directory with an unbounded stream of mutable names is
+  not a bounded steady-state reclamation mode: markers remain until safe
+  proof (including an exclusive drained survivor where required). Persistent
+  filesystem failure can also retain markers. The retry queue is bounded;
+  the durable set is proportional to unresolved distinct retired objects,
+  not the configured cache byte capacity. Drain the peer or repair the
+  filesystem to regain reclamation. This is a deliberate safety-first
+  boundary; a hard cap that drops unproved markers is not safe.
+- A cache file is disposable, but stale bytes are not a valid cache hit.
+  Fences and an in-memory invalidation alone cannot survive process restart
+  after an authoritative delete followed by failed/undurable removal. The
+  intent is a small write-ahead record, not a second cache index. Persist
+  it before mutation; clear it only after physical namespace durability and
+  owner/generation proof. If publication fails, do not mutate storage. If
+  cleanup fails, keep the object ineligible. Whole-cache discard on every
+  reopen would lose good warm data and would still need a live-process
+  quarantine. Synchronously removing and syncing every old extent before
+  mutation would move all reclamation I/O onto the caller. A journal/group
+  commit is possible but adds a new recovery and admission protocol.
+- The per-directory intent mutex covers marker creation, directory sync and
+  the active mutation reservation, plus brief metadata transitions/removal
+  of the marker. It does not cover object-store I/O, decoding, or the
+  per-object physical verification and directory sync in the publisher.
+  Common names need one directory fsync per **Delete batch**, not one per
+  marker (long hashed names also need content fsync). Range-cache deletion
+  records even an uncached name because absence from the index is not
+  proof of physical absence. Reads do not acquire the intent mutex: the
+  ordinary zero-marker path checks an atomic count, and nonzero counts use
+  the canonical-name concurrent membership view. That is not a claim of
+  zero overhead during sustained GC. Index entries may skip intent when
+  exact-directory absence and no pending fence prove there is no old data.
+
+### Measured cost and acceptance boundary (2026-12-11)
+
+Local matched comparison on Linux amd64, Go 1.27.1, GOMAXPROCS=8, real ext4
+on NVMe, no race instrumentation or fsync stubs: main
+`a3333e8511e542c937e33ba65e4b7f2d3d499eca` vs the rebased implementation
+`f36010ff4609320afc56d93fc3a3f96877e4c33a`. The subsequent main init-logging
+commit #34309 does not change the measured retirement implementation.
+
+Use a real S3FS with its local disk object-storage backend and a 64 MiB disk
+cache, no memory cache. Wait for startup load. Prepare 4 KiB objects;
+resident cases insert exactly one range per object via synchronous
+DiskCache.Update, cold cases skip cache writes and have no range. Confirm
+the expected range state before timing. Time S3FS.Delete, and separately
+the elapsed wall time from starting a wave to all calls returning **and**
+publisher flush. Exclude setup. The smaller cases use three warmup waves
+and 100 (single) / 30 (32 paths) / 20 (8 workers) measured waves per run,
+in base/head/head/base order. Report the range of the two run medians
+in ms, rather than selecting the faster run.
+
+| Cache state; workers × paths | Delete P50 main → PR (ms) | Wave + publisher drain P50 main → PR (ms) |
+|---|---:|---:|
+| Cold; 1 × 1 | 0.10 → 2.98–3.01 | 0.13 → 3.05–3.07 |
+| Cold; 1 × 32 | 0.28–0.43 → 3.26–3.28 | 0.32–0.46 → 3.50–3.56 |
+| Resident; 1 × 1 | 0.11–0.12 → 2.98–3.05 | 0.20 → 5.98–6.00 |
+| Resident; 1 × 32 | 0.28–0.29 → 3.28–3.30 | 0.66 → 89.87–90.92 |
+| Resident; 8 × 32 | 1.05–2.02 → 29.04–29.34 | 3.76–4.78 → 739.19–745.87 |
+
+The small-batch data isolates the approximately 3 ms fixed intent sync
+cost on this filesystem. Batching amortizes it, but contention and physical
+range removal are not free. To exercise the actual default TN GC shape
+(`pkg/vm/engine/tae/db/gc/v3/deleter.go`: four workers, 1,000 paths per
+batch, 10-minute per-batch timeout), a separate probe creates the
+authoritative test files directly before timing, uses the same verified
+cache residency and timed public Delete calls, and measures three waves
+after one warmup:
+
+| 4 workers × 1,000 paths | Delete P50 / P95 main → PR | Wave + publisher drain P50 main → PR |
+|---|---:|---:|
+| Cold | 18.5 / 20.6 ms → 93.2 / 145.3 ms | 18.9 → 99.7 ms |
+| All resident (one range/object) | 213 / 222 ms → 9.17 / 9.96 s | 221 ms → 10.77 s |
+
+The latter P95 is descriptive (12 calls, effectively the maximum), not a
+production percentile. The cost comes from two different boundaries:
+publication of the batch intent under the directory mutex; and a durable
+directory sync for each retired physical range on the asynchronous
+publisher. The existing bounded 512-job removal queue can backpressure
+Delete before it returns when reclamation cannot keep up. Therefore this
+is not a guaranteed constant-latency asynchronous delete. The fully
+resident four-worker wave drains about 370 ranges/s on the local test
+filesystem, compared with about 18k/s on the unmodified baseline. This
+worst-case synthetic rate does not establish actual production GC rate.
+
+The correctness rationale and the small normal-batch cost are clear, but
+the fully resident large-GC result is a material regression. Do **not**
+infer acceptable deletion performance for arbitrary workloads from the
+absence of read-path mutex contention or from CI. The acceptance decision
+needs either a workload bound showing that real resident-range retirement
+rates stay comfortably below the measured cleanup capacity, or a refined
+durability strategy. A candidate is to coalesce removed names by parent
+directory and sync each affected directory once before clearing the
+corresponding intents; preserve the existing per-object publication fence,
+error/restart proof and bounded queue. It is a separate design choice, not
+claimed implemented by this PR. No production latency or throughput result
+is asserted by this local probe.
