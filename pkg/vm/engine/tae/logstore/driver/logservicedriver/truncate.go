@@ -60,7 +60,6 @@ func (d *LogServiceDriver) onTruncateRequests(items ...any) {
 		logutil.Warn(
 			"Wal-Readonly-Skip-Truncate",
 			zap.Uint64("dsn-intent", d.truncateDSNIntent.Load()),
-			zap.Uint64("truncated-psn", d.truncatedPSN),
 		)
 		return
 	}
@@ -227,20 +226,24 @@ func (d *LogServiceDriver) getTruncatedPSNFromBackend(
 			zap.Duration("duration", time.Since(start)),
 		)
 	}()
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx)
+	}
 	if client, err = d.clientPool.Get(); err != nil {
 		return
 	}
 	defer client.Putback()
 
 	for {
-		attemptCtx, cancel := context.WithTimeoutCause(
-			ctx,
-			d.config.MaxTimeout,
-			moerr.CauseGetLogserviceTruncate,
-		)
+		if ctx.Err() != nil {
+			return 0, context.Cause(ctx)
+		}
+		marker := &replayAttemptTimeoutCause{cause: moerr.CauseGetLogserviceTruncate}
+		attemptCtx, cancel := context.WithTimeoutCause(ctx, d.config.MaxTimeout, marker)
 		psn, err = client.wrapped.GetTruncatedLsn(attemptCtx)
+		err = normalizeReplayAttemptError(ctx, attemptCtx, marker, err)
 		cancel()
-		if err == nil {
+		if err == nil || ctx.Err() != nil {
 			break
 		}
 		retryTimes++
@@ -249,7 +252,7 @@ func (d *LogServiceDriver) getTruncatedPSNFromBackend(
 		}
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, context.Cause(ctx)
 		case <-time.After(d.config.RetryInterval(retryTimes)):
 		}
 	}
