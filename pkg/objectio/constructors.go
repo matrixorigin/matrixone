@@ -97,20 +97,18 @@ func (d *validatedVectorCacheData) Release() {
 	d.data.Release()
 }
 
-func (d *validatedVectorCacheData) CommitCacheReservation() {
+func (d *validatedVectorCacheData) CacheReservationBytes() int64 {
 	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
-		reserved.CommitCacheReservation()
+		return reserved.CacheReservationBytes()
 	}
+	return 0
 }
 
-func (d *validatedVectorCacheData) CacheReservationPending() bool {
-	switch reserved := d.data.(type) {
-	case fscache.DataCachePendingReservation:
-		return reserved.CacheReservationPending()
-	case fscache.DataCacheReservation:
-		return true
+func (d *validatedVectorCacheData) ClaimCacheReservation() int64 {
+	if reserved, ok := d.data.(fscache.DataCacheReservation); ok {
+		return reserved.ClaimCacheReservation()
 	}
-	return false
+	return 0
 }
 
 func (d *validatedVectorCacheData) CacheAdmissionAllowed(owner *fscache.DataOwner) bool {
