@@ -42,7 +42,7 @@ func newTableChangesRecoveryResources() *tableChangesRecoveryResources {
 func (r *tableChangesRecoveryResources) NewVisibleStateStore() (engine.VisibleStateStore, error) {
 	return databranchutils.NewVisibleStateStore(&tableChangesStoreAllocator{
 		upstream: malloc.GetDefault(nil), throttler: r.throttler,
-	})
+	}, r.throttler)
 }
 
 func (r *tableChangesRecoveryResources) ReserveBuffer(bytes int64) error {

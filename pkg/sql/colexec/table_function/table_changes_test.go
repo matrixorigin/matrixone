@@ -16,6 +16,7 @@ package table_function
 
 import (
 	"context"
+	"io"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -276,7 +277,11 @@ func TestTableChangesStartAndCallSuccess(t *testing.T) {
 			require.NoError(t, store.Close())
 		}()
 		key := []byte("id")
-		require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{{Key: key, Value: []byte("row")}}))
+		require.NoError(t, store.PutBatch(ctx, []engine.VisibleStateEntry{{Key: key, ValueSize: len("row")}},
+			func(_ int, dst io.Writer) error {
+				_, err := io.WriteString(dst, "row")
+				return err
+			}))
 		var value []byte
 		require.NoError(t, store.PopBatch(ctx, [][]byte{key}, func(_ int, row []byte) error {
 			value = row
