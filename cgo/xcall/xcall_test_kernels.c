@@ -112,8 +112,9 @@ XC_EXPORT int32_t XCall_test_inc_i64(XCVector *in, int32_t nIn, XCVector *out, i
     return XC_OK;
 }
 
-/* XCall_test_fail always fails with XC_ERR_TEST. */
+/* XCall_test_fail always fails with XC_ERR_TEST, recording an error detail. */
 XC_EXPORT int32_t XCall_test_fail(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut) {
     (void)in; (void)nIn; (void)out; (void)nOut;
+    xc_set_err_detail("injected detail");
     return XC_ERR_TEST;
 }

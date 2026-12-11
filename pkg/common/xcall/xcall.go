@@ -301,7 +301,9 @@ type sdkFuncs struct {
 	handle   uintptr
 	freeVec  uintptr
 	strError uintptr
-	runtimes uint64
+	// errDetail is XCall_ErrDetail, or 0 for an SDK built without it.
+	errDetail uintptr
+	runtimes  uint64
 	// funcs holds the XCall_* symbols resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new symbol.
 	funcs map[string]uintptr
@@ -399,6 +401,9 @@ func Load(path string) (err error) {
 	}
 	if f.strError, err = sym("XCall_StrError"); err != nil {
 		return err
+	}
+	if p, err := purego.Dlsym(h, "XCall_ErrDetail"); err == nil {
+		f.errDetail = p
 	}
 	ok = true
 	sdk.err = nil
@@ -516,15 +521,33 @@ func (f Func) Call(in, out []Vector) error {
 	if len(out) > 0 {
 		pout = &out[0]
 	}
-	r := callC(f.fn, Ptr(pin), Int(len(in)), Ptr(pout), Int(len(out)))
-	if rc := int32(r); rc != 0 {
-		return moerr.NewInternalErrorNoCtxf("xcall %s failed (%d): %s", f.name, rc, strError(rc))
+	// The error detail is kept per thread, so read it on the thread that
+	// made the call.
+	runtime.LockOSThread()
+	rc := int32(callC(f.fn, Ptr(pin), Int(len(in)), Ptr(pout), Int(len(out))))
+	var detail string
+	if rc != 0 {
+		if p := sdk.loaded.Load().errDetail; p != 0 {
+			detail = goString(callC(p))
+		}
+	}
+	runtime.UnlockOSThread()
+	if rc != 0 {
+		msg := strError(rc)
+		if detail != "" {
+			msg += ": " + detail
+		}
+		return moerr.NewInternalErrorNoCtxf("xcall %s failed (%d): %s", f.name, rc, msg)
 	}
 	return nil
 }
 
 func strError(rc int32) string {
-	r := callC(sdk.loaded.Load().strError, Int(rc))
+	return goString(callC(sdk.loaded.Load().strError, Int(rc)))
+}
+
+// goString copies the NUL-terminated C string at r.
+func goString(r uintptr) string {
 	if r == 0 {
 		return ""
 	}

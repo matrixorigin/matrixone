@@ -22,6 +22,7 @@
 
 #ifdef MO_CL_CUDA
 
+#include <stdio.h>
 #include <string.h>
 
 #include "l2distance.h"
@@ -68,6 +69,7 @@ static int32_t l2_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
         gpuShape(&in[0], n, &c1, &sz1) && gpuShape(&in[1], n, &c2, &sz2) &&
         !(c1 && c2) && sz1 == sz2 && sz1 <= INT32_MAX) {
         uint8_t errBuf[256];
+        errBuf[0] = 0;
         int32_t crc;
         if (oid == XC_T_array_float32) {
             crc = cuda_l2distance_f32(errBuf, (double *)out->data, (int)n, (int)sz1, sq,
@@ -78,7 +80,14 @@ static int32_t l2_cuda(XCVector *in, int32_t nIn, XCVector *out, int32_t nOut,
                     (varlena_t *)in[0].data, in[0].area, c1,
                     (varlena_t *)in[1].data, in[1].area, c2);
         }
-        return crc == 0 ? XC_OK : XC_ERR_RUNTIME;
+        if (crc != 0) {
+            /* errBuf is a length byte followed by the CUDA message. */
+            char msg[300];
+            snprintf(msg, sizeof(msg), "cuda_l2distance %d: %.*s", crc, (int)errBuf[0], (const char *)errBuf + 1);
+            xc_set_err_detail(msg);
+            return XC_ERR_RUNTIME;
+        }
+        return XC_OK;
     }
     return oid == XC_T_array_float32 ? xc_l2_f32_loop(in, out, sq) : xc_l2_f64_loop(in, out, sq);
 }

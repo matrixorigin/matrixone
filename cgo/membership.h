@@ -25,6 +25,13 @@
 //   MO_MEMBERSHIP_SORTED64  [count][v0 < v1 < ...]    count sorted distinct values
 //   MO_MEMBERSHIP_BLOOM     "XXBF"[k u32][nbits][seed][words...]  (approximate;
 //                           read by cgo/usearchex.c, never by cuVS)
+//
+// The cuVS C++ tests build these buffers by hand, so a change to the Go-side
+// layout does not fail them. The tests that hand Go-built buffers to the C
+// readers are the cross-language guard: TestFilteredSearchMembership* in
+// pkg/vectorindex/usearchex (all three kinds) and the *PreparedBitset tests in
+// pkg/cuvs (gpu build tag; cbitmap and sorted64). Change the layout only with
+// them, and with the readers below.
 #ifndef MO_MEMBERSHIP_H
 #define MO_MEMBERSHIP_H
 

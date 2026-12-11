@@ -141,6 +141,11 @@ typedef struct XCAbiInfo {
 XC_EXPORT int32_t     XCall_AbiInfo(XCAbiInfo *info);
 XC_EXPORT void        XCall_FreeVec(XCVector *vecs, int32_t nVecs);
 XC_EXPORT const char *XCall_StrError(int32_t rc);
+/* XCall_ErrDetail returns and clears the detail the calling thread's last
+ * failed call recorded, such as the accelerator runtime's own message, or ""
+ * when it recorded none. The string is valid until the thread's next call
+ * into the SDK. */
+XC_EXPORT const char *XCall_ErrDetail(void);
 
 /* ---------------------------------------------------------------------------
  * Reading inputs. Row i is in [0, length).
@@ -219,6 +224,10 @@ static inline int64_t xc_bytes(const XCVector *v, int64_t i, const uint8_t **ptr
     const uint8_t *hdr = xc_values(v) + xc_entry(v, i) * XC_VARLENA_SIZE;
     return xc_decode_varlena(hdr, v->area, v->area_len, ptr);
 }
+
+/* xc_set_err_detail records msg as the calling thread's error detail, for
+ * XCall_ErrDetail. A kernel calls it just before returning an error code. */
+void xc_set_err_detail(const char *msg);
 
 /* xc_check_input validates the shape of an input against length rows. */
 int32_t xc_check_input(const XCVector *v, int64_t length);

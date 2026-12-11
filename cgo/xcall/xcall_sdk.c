@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,6 +52,21 @@ XC_EXPORT void XCall_FreeVec(XCVector *vecs, int32_t nVecs) {
         free(vecs[i].nulls);
         memset(&vecs[i], 0, sizeof(XCVector));
     }
+}
+
+#define XC_ERR_DETAIL_SIZE 256
+
+static _Thread_local char xc_err_detail[XC_ERR_DETAIL_SIZE];
+static _Thread_local char xc_err_detail_out[XC_ERR_DETAIL_SIZE];
+
+void xc_set_err_detail(const char *msg) {
+    snprintf(xc_err_detail, sizeof(xc_err_detail), "%s", msg);
+}
+
+XC_EXPORT const char *XCall_ErrDetail(void) {
+    memcpy(xc_err_detail_out, xc_err_detail, sizeof(xc_err_detail_out));
+    xc_err_detail[0] = '\0';
+    return xc_err_detail_out;
 }
 
 XC_EXPORT const char *XCall_StrError(int32_t rc) {

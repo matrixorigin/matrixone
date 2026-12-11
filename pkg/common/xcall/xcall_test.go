@@ -79,7 +79,15 @@ func TestLoad(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "XCall_test_fail", f.Name())
 	err = f.Call(nil, nil)
-	require.ErrorContains(t, err, "xcall XCall_test_fail failed (99): test failure")
+	require.ErrorContains(t, err, "xcall XCall_test_fail failed (99): test failure: injected detail")
+
+	// Reading the detail clears it: a later failure that records none does
+	// not report the earlier one.
+	l2, err := Lookup("l2distance_f32", "")
+	require.NoError(t, err)
+	err = l2.Call(nil, nil)
+	require.ErrorContains(t, err, "xcall XCall_l2distance_f32 failed (1): wrong number of arguments")
+	require.NotContains(t, err.Error(), "injected detail")
 }
 
 func TestABIMismatch(t *testing.T) {
