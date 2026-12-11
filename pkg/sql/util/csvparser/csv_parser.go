@@ -428,10 +428,16 @@ func (parser *CSVParser) decodeField(content string, i int) (string, bool, error
 
 func (parser *CSVParser) unescapeString(content string, quoted bool) (unescaped string, isNull bool, err error) {
 	unescaped = content
-	if quoted && parser.cfg.DoubledEnclosureEscape {
-		// The scanner already decoded the pairs. In the special N dialect,
-		// a pair of N bytes is an escaped NULL marker when it is the whole field.
-		return content, !parser.cfg.NotNull && parser.escapedBy == "N" && content == "N", nil
+	if parser.cfg.DoubledEnclosureEscape {
+		if quoted {
+			// Quoted pairs were decoded by readQuotedField. A pair of N
+			// bytes represents NULL when it is the entire quoted payload.
+			return content, !parser.cfg.NotNull && parser.escapedBy == "N" && content == "N", nil
+		}
+		// Bare pairs are still intact. MySQL checks for NULL after
+		// decoding them (for example, with escape L, NULL decodes to NUL).
+		unescaped = unescape(content, "", parser.escFlavor, parser.escapedBy[0], parser.unescapeRegexp)
+		return unescaped, !parser.cfg.NotNull && unescaped == "NULL", nil
 	}
 	// Convert the input from another charset to utf8mb4 before we return the string.
 	if parser.escFlavor == escapeFlavorMySQLWithNull && parser.isEscapedNull(unescaped) {

@@ -21,10 +21,11 @@ import (
 )
 
 // CSVUsesDoubledEnclosureEscape reports whether the explicit escape is
-// also the effective enclosure. An omitted escape retains the legacy default.
-func CSVUsesDoubledEnclosureEscape(fields *tree.Fields, enclosure byte) bool {
-	return enclosure != 0 && fields != nil && fields.EscapedBy != nil &&
-		fields.EscapedBy.Value == enclosure
+// also the explicit nonempty enclosure. Omitted and empty enclosures
+// retain legacy decoding, even when LOAD defaults its framing to double quotes.
+func CSVUsesDoubledEnclosureEscape(fields *tree.Fields) bool {
+	return fields != nil && fields.EnclosedBy != nil && fields.EnclosedBy.Value != 0 &&
+		fields.EscapedBy != nil && fields.EscapedBy.Value == fields.EnclosedBy.Value
 }
 
 // CSVConfigForLoad maps LOAD options to the parser grammar shared by prescan and execution.
@@ -84,7 +85,7 @@ func CSVConfigForLoad(extern *tree.ExternParam) *csvparser.CSVConfig {
 	// Keep persisted external-table CSV definitions on their existing reader
 	// behavior. LOAD and its OUTFILE replay use the explicit MySQL dialect.
 	if extern.ExternType == int32(pbplan.ExternType_LOAD) && extern.Format != tree.JSONLINE &&
-		len(fieldsEnclosedBy) == 1 && CSVUsesDoubledEnclosureEscape(extern.Tail.Fields, fieldsEnclosedBy[0]) {
+		CSVUsesDoubledEnclosureEscape(extern.Tail.Fields) {
 		config.DoubledEnclosureEscape = true
 		config.Null = nil // The dialect uses bare NULL, not a backslash marker.
 	}

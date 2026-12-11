@@ -37,6 +37,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 )
@@ -2101,4 +2103,78 @@ func BenchmarkOutfileEmissionSimulation(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestOutfileExplicitSharedEscapeWriterParity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		enclosure *tree.EnclosedBy
+		escape    byte
+		value     any
+		want      string
+		wantNull  bool
+		wantErr   string
+	}{
+		{name: "empty enclosure", enclosure: &tree.EnclosedBy{}, escape: '"', value: "a\rb", want: "1,a\"rb\n"},
+		{name: "omitted enclosure", escape: '"', value: "a\rb", want: "\"1\",\"a\"\"rb\"\n"},
+		{name: "explicit shared quote", enclosure: &tree.EnclosedBy{Value: '"'}, escape: '"', value: "a\rb", want: "\"1\",\"a\rb\"\n"},
+		{name: "shared L NULL", enclosure: &tree.EnclosedBy{Value: 'L'}, escape: 'L', want: "L1L,NULLL\n", wantNull: true},
+		{name: "shared U NULL", enclosure: &tree.EnclosedBy{Value: 'U'}, escape: 'U', want: "U1U,NULL\n", wantNull: true},
+		{name: "shared N NULL", enclosure: &tree.EnclosedBy{Value: 'N'}, escape: 'N', wantErr: "a NULL value cannot round-trip with FIELDS ESCAPED BY 'N'"},
+		{name: "shared L literal NULL", enclosure: &tree.EnclosedBy{Value: 'L'}, escape: 'L', value: "NULL", want: "L1L,LNULLLLL\n"},
+	} {
+		for _, writer := range []string{"batch", "result-set"} {
+			t.Run(tc.name+"/"+writer, func(t *testing.T) {
+				ep := selectIntoOutfileConfig(",", 0, tc.escape, "", "\n")
+				ep.ctx = t.Context()
+				sql := fmt.Sprintf("select 1 into outfile 'out.csv' fields terminated by ',' escaped by '%c'", tc.escape)
+				if tc.enclosure != nil {
+					enclosure := ""
+					if tc.enclosure.Value != 0 {
+						enclosure = string(tc.enclosure.Value)
+					}
+					sql += fmt.Sprintf(" enclosed by '%s'", enclosure)
+				}
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				ep.userConfig.Fields = stmt.(*tree.Select).Ep.Fields
+				var output []byte
+				if writer == "batch" {
+					mp := mpool.MustNewZero()
+					defer func() { require.Zero(t, mp.CurrNB()) }()
+					bat := newIdNameBatch(t, mp, tc.value)
+					defer bat.Clean(mp)
+					ch := make(chan *BatchByte, 1)
+					constructByte(ep.ctx, &backSession{feSessionImpl: feSessionImpl{pool: mp}}, bat, 0, ch, ep)
+					result := <-ch
+					output, err = result.writeByte, result.err
+				} else {
+					var buf bytes.Buffer
+					old := Write
+					Write = func(_ *ExportConfig, data []byte) (int, error) { return buf.Write(data) }
+					defer func() { Write = old }()
+					ep.mrs.Data = [][]any{{int32(1), tc.value}}
+					err = exportDataFromResultSetToCSVFile(ep)
+					output = buf.Bytes()
+				}
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Empty(t, output)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, string(output))
+				parser, err := csvparser.NewCSVParser(ep.csvEmissionConfig(), bytes.NewReader(output), csvparser.ReadBlockSize, false)
+				require.NoError(t, err)
+				row, err := parser.Read(nil)
+				require.NoError(t, err)
+				require.Len(t, row, 2)
+				require.Equal(t, "1", row[0].Val)
+				require.Equal(t, tc.wantNull, row[1].IsNull)
+				if !tc.wantNull {
+					require.Equal(t, tc.value, row[1].Val)
+				}
+			})
+		}
+	}
 }

@@ -1577,6 +1577,22 @@ func TestExplicitSharedEnclosureEscape(t *testing.T) {
 			},
 		},
 		{
+			name: "bare NULL is recognized after shared L pairs decode", enclosure: "L",
+			input: "NULL,NULLL,LNULLLLL,xLLLLy\n",
+			want: []Field{
+				{Val: "NUL"}, {Val: "NULL", IsNull: true},
+				{Val: "NULL", HasStringQuote: true}, {Val: "xLLy"},
+			},
+		},
+		{
+			name: "bare NULL after shared U pairs and single U", enclosure: "U",
+			input: "NULL,NUULL,UNUULLU\n",
+			want: []Field{
+				{Val: "NULL", IsNull: true}, {Val: "NULL", IsNull: true},
+				{Val: "NULL", HasStringQuote: true},
+			},
+		},
+		{
 			name: "quoted CR preceding CRLF", enclosure: "\"",
 			input: "\"a\r\"\r\n",
 			want:  []Field{{Val: "a\r", HasStringQuote: true}},

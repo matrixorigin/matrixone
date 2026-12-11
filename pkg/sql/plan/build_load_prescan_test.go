@@ -306,8 +306,15 @@ func TestCSVConfigForLoadDoubledEnclosureEscape(t *testing.T) {
 	require.True(t, cfg.DoubledEnclosureEscape)
 	require.Empty(t, cfg.Null)
 
-	param.Tail.Fields.EnclosedBy = nil // LOAD defaults the enclosure to double quote.
-	require.True(t, CSVConfigForLoad(param).DoubledEnclosureEscape)
+	for _, enclosure := range []*tree.EnclosedBy{nil, {Value: 0}} {
+		param.Tail.Fields.EnclosedBy = enclosure
+		cfg = CSVConfigForLoad(param)
+		require.False(t, cfg.DoubledEnclosureEscape)
+		require.Equal(t, `"`, cfg.FieldsEnclosedBy)
+		require.Equal(t, []string{`\N`}, cfg.Null)
+	}
+
+	param.Tail.Fields.EnclosedBy = &tree.EnclosedBy{Value: '"'}
 
 	param.ExternType = int32(planpb.ExternType_EXTERNAL_TB)
 	cfg = CSVConfigForLoad(param)

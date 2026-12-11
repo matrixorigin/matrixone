@@ -551,15 +551,16 @@ func formatOutputNull(oq *ExportConfig, symbol []byte, enclosed byte, last bool,
 }
 
 func (ec *ExportConfig) csvUsesDoubledEnclosureEscape() bool {
-	if ec == nil || ec.userConfig == nil || ec.userConfig.Fields == nil || ec.userConfig.Fields.EnclosedBy == nil {
-		return false
-	}
-	fields := ec.userConfig.Fields
-	return plan.CSVUsesDoubledEnclosureEscape(fields, fields.EnclosedBy.Value)
+	return ec != nil && ec.userConfig != nil && plan.CSVUsesDoubledEnclosureEscape(ec.userConfig.Fields)
 }
 
 func (ec *ExportConfig) csvNullMarker() []byte {
 	if ec.csvUsesDoubledEnclosureEscape() {
+		// MySQL folds LL before checking for bare NULL. Encode the final
+		// run so it decodes to two Ls even when L is the escape byte.
+		if ec.escapeChar() == 'L' {
+			return []byte("NULLL")
+		}
 		return []byte("NULL")
 	}
 	return []byte(`\N`)
@@ -887,7 +888,7 @@ func constructByte(ctx context.Context, obj FeSession, bat *batch.Batch, index i
 	}
 
 	symbol := ep.Symbol
-	closeby := ep.userConfig.Fields.EnclosedBy.Value
+	closeby := ep.enclosureChar()
 	flag := ep.ColumnFlag
 
 	// LINES STARTING BY prefixes every data record (and only data records:
@@ -1139,6 +1140,17 @@ func (ec *ExportConfig) escapeChar() byte {
 	return '\\'
 }
 
+// enclosureChar applies OUTFILE's framing default without losing whether
+// the enclosure was explicitly specified.
+func (ec *ExportConfig) enclosureChar() byte {
+	if ec != nil && ec.userConfig != nil && ec.userConfig.Fields != nil {
+		if enclosure := ec.userConfig.Fields.EnclosedBy; enclosure != nil {
+			return enclosure.Value
+		}
+	}
+	return tree.DefaultFieldsEnclosedBy[0]
+}
+
 // csvBoundaryBytes returns the first bytes of the configured separators and
 // enclosure. The enclosure must also be protected in bare values (e.g. BIT),
 // since a leading enclosure would otherwise be read as framing. For unenclosed
@@ -1148,13 +1160,13 @@ func (ec *ExportConfig) escapeChar() byte {
 func (ec *ExportConfig) csvBoundaryBytes() (field, line, quote byte, defaultLine bool) {
 	fieldTerm := ","
 	lineTerm := "\n"
-	quote = '"'
+	quote = ec.enclosureChar()
+	if quote == 0 {
+		quote = tree.DefaultFieldsEnclosedBy[0]
+	}
 	if ec != nil && ec.userConfig != nil {
 		if f := ec.userConfig.Fields; f != nil && f.Terminated != nil && f.Terminated.Value != "" {
 			fieldTerm = f.Terminated.Value
-		}
-		if f := ec.userConfig.Fields; f != nil && f.EnclosedBy != nil && f.EnclosedBy.Value != 0 {
-			quote = f.EnclosedBy.Value
 		}
 		if l := ec.userConfig.Lines; l != nil && l.TerminatedBy != nil && l.TerminatedBy.Value != "" {
 			lineTerm = l.TerminatedBy.Value
@@ -1191,7 +1203,7 @@ func (ec *ExportConfig) validateCSVFraming(ctx context.Context) error {
 	if l := ec.userConfig.Lines; l != nil && l.TerminatedBy != nil && l.TerminatedBy.Value != "" {
 		physicalLine = l.TerminatedBy.Value[0]
 	}
-	noQuote := ec.userConfig.Fields == nil || ec.userConfig.Fields.EnclosedBy == nil || ec.userConfig.Fields.EnclosedBy.Value == 0
+	noQuote := ec.enclosureChar() == 0
 	if !noQuote && (quote == field || quote == line || quote == physicalLine || defaultLine && quote == '\r') {
 		// LOAD may treat framing as a record boundary or a doubled enclosure.
 		// Reject before opening a file, even with prefix escapes disabled:
@@ -1392,7 +1404,7 @@ func setVecBlockExactText(bat *batch.Batch, j int, row []any) error {
 
 func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 	symbol := oq.Symbol
-	closeby := oq.userConfig.Fields.EnclosedBy.Value
+	closeby := oq.enclosureChar()
 	flag := oq.ColumnFlag
 
 	buffer := &bytes.Buffer{}
@@ -1416,7 +1428,6 @@ func exportDataFromResultSetToCSVFile(oq *ExportConfig) error {
 		if isNil, err := oq.mrs.ColumnIsNull(oq.ctx, 0, i); err != nil {
 			return err
 		} else if isNil {
-			//NULL is output as \N
 			if err = formatOutputNull(oq, symbol[i], closeby, i == oq.mrs.GetColumnCount()-1, buffer); err != nil {
 				return err
 			}
