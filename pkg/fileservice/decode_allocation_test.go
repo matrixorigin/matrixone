@@ -254,7 +254,7 @@ func TestNoEvictPublicationRefusesPressureShrinkAndForeignData(t *testing.T) {
 			defer data.Release()
 			v := &IOVector{FilePath: "value", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 256, CachedData: data}}}
 			require.NoError(t, cache.Update(ctx, v, false))
-			require.Zero(t, cache.cache.Used())
+			require.Zero(t, cachedBytes(cache))
 		})
 	}
 }

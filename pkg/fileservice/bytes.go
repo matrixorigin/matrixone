@@ -42,12 +42,13 @@ type Bytes struct {
 }
 
 // cacheDataReservation accounts for a buffer that has been allocated for a
-// cache but is not yet retained by the FIFO. The buffer owns the reservation
-// until it is committed by cache insertion or released with the allocation.
+// cache and reserved in cache.Used() but is not yet retained by the cache.
+// The buffer owns the reservation until it is claimed by cache insertion or
+// released with the allocation.
 type cacheDataReservation interface {
-	commit()
+	claim() int64
 	release()
-	pending() bool
+	pendingBytes() int64
 }
 
 func NewBytes(data []byte) *Bytes {
@@ -141,20 +142,25 @@ func (b *Bytes) releaseAllocation() {
 }
 
 var _ fscache.DataOwnership = (*Bytes)(nil)
-var _ fscache.DataCachePendingReservation = (*Bytes)(nil)
+var _ fscache.DataCacheReservation = (*Bytes)(nil)
 var _ fscache.DataCacheAdmission = (*Bytes)(nil)
 
-// CommitCacheReservation transfers pending capacity accounting to the FIFO
-// after this buffer has been retained by a cache.
-func (b *Bytes) CommitCacheReservation() {
-	if b.reservation != nil {
-		b.reservation.commit()
+// CacheReservationBytes returns the bytes currently reserved in cache.Used()
+// for this buffer, or 0 once claimed or released.
+func (b *Bytes) CacheReservationBytes() int64 {
+	if b.reservation == nil {
+		return 0
 	}
+	return b.reservation.pendingBytes()
 }
 
-// CacheReservationPending reports whether b holds a reservation not yet committed.
-func (b *Bytes) CacheReservationPending() bool {
-	return b.reservation != nil && b.reservation.pending()
+// ClaimCacheReservation transfers pending capacity accounting to the cache
+// once this buffer is retained by it, returning the bytes claimed.
+func (b *Bytes) ClaimCacheReservation() int64 {
+	if b.reservation == nil {
+		return 0
+	}
+	return b.reservation.claim()
 }
 
 // CacheAdmissionAllowed reports whether this data can enter the destination
