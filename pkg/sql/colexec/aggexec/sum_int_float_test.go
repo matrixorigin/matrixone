@@ -151,6 +151,7 @@ func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 				for _, mode := range []string{"plain", "nulls", "sparse", "all-null", "constant", "const-null"} {
 					name := fmt.Sprintf("%s/groups=%d/%s/%s", arg.typ.String(), groups, order, mode)
 					t.Run(name, func(t *testing.T) {
+						t.Parallel()
 						mp := mpool.MustNewZero()
 						// Two batches are sufficient to compare whole execution with a
 						// two-sided BatchMerge; the third repeated batch adds no oracle.
