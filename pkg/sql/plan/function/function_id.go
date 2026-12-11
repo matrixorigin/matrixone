@@ -990,7 +990,8 @@ const (
 	STATEMENT_DIGEST_TEXT = 657
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 658
+	MO_LOGTAIL_APPLIED_TIME = 659
+	FUNCTION_END_NUMBER     = 660
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1420,6 +1421,7 @@ var functionIdRegister = map[string]int32{
 	"mo_enable_memory_usage_detail":  MO_ENABLE_MEMORY_USAGE_DETAIL,
 	"mo_disable_memory_usage_detail": MO_DISABLE_MEMORY_USAGE_DETAIL,
 	"mo_ctl":                         MO_CTL,
+	"mo_logtail_applied_time":        MO_LOGTAIL_APPLIED_TIME,
 	"mo_show_visible_bin":            MO_SHOW_VISIBLE_BIN,
 	"mo_show_visible_bin_enum":       MO_SHOW_VISIBLE_BIN_ENUM,
 	"mo_index_sub_part":              MO_INDEX_SUB_PART,

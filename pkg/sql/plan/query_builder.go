@@ -4651,6 +4651,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		if err = builder.rewriteNumericDomainFilters(rootID, plan.Node_JOIN); err != nil {
 			return nil, err
 		}
+		rootID, _ = builder.eliminateSingletonValuesProducts(rootID)
 		rootID, _ = builder.fuseScalarAggregates(rootID)
 		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
@@ -4908,6 +4909,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 	}
 	builder.hintQueryType()
+	builder.prefilterDeleteIndexes()
 	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err

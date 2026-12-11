@@ -80,6 +80,8 @@ type TxnComputationWrapper struct {
 	compile   Compile
 	runResult *util2.RunResult
 
+	jsonTablePolicyWarnings uint64
+
 	ifIsExeccute bool
 	// stmtBorrowed is true when another long-lived owner, such as PrepareStmt or
 	// the session plan cache, retains stmt. This wrapper must then not return it

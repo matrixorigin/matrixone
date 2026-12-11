@@ -940,7 +940,8 @@ var predefinedFunids = map[int]int{
 	PREFIX_IN_ROW:            655,
 	STATEMENT_DIGEST:         656,
 	STATEMENT_DIGEST_TEXT:    657,
-	FUNCTION_END_NUMBER:      658,
+	MO_LOGTAIL_APPLIED_TIME:  659,
+	FUNCTION_END_NUMBER:      660,
 }
 
 func Test_funids(t *testing.T) {

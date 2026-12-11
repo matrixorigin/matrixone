@@ -77,6 +77,16 @@ select sum(i.wide_value) from input_rows i join keys_once k on i.k = k.k;
 -- @regex("Group Key: i.phase",false)
 explain select sum(i.float_value) from input_rows i join keys_once k on i.phase = k.k;
 
+-- Repeated matches keep floating SUM/AVG, NULL and prepared results.
+select count(*), count(i.float_value), sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+select sum(distinct i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+select sum(i.float_value), count(*) from input_rows i join keys_many k on i.phase = k.k where k.id < 0;
+prepare sum_float from 'select sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= ?';
+set @float_bound = 4;
+execute sum_float using @float_bound;
+deallocate prepare sum_float;
+set @float_bound = null;
+
 -- Preserve the bounded exact fast path and the ordinary NULL/empty behavior.
 select sum(i.exact_value) from input_rows i join keys_once k on i.k = k.k;
 select sum(i.small_decimal) from input_rows i join keys_once k on i.k = k.k;

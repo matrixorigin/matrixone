@@ -373,6 +373,19 @@ func (exec *txnExecutor) Use(db string) {
 	exec.database = db
 }
 
+func normalizeInternalPreparePlan(ctx plan.CompilerContext, pn *plan.Plan) error {
+	query := pn.GetQuery()
+	if query == nil && pn.GetDdl() != nil {
+		query = pn.GetDdl().GetQuery()
+	}
+	if query != nil {
+		queryPlan := &planpb.Plan{Plan: &planpb.Plan_Query{Query: query}}
+		return plan.NormalizePrepareParamRefs(ctx.GetContext(), queryPlan)
+	}
+	_, _, err := plan.ResetPreparePlan(ctx, pn)
+	return err
+}
+
 func (exec *txnExecutor) Exec(
 	sql string,
 	statementOption executor.StatementOption,
@@ -710,7 +723,7 @@ func (exec *txnExecutor) exec(
 		return executor.Result{}, err
 	}
 	if prepared {
-		_, _, err := plan.ResetPreparePlan(compileContext, pn)
+		err := normalizeInternalPreparePlan(compileContext, pn)
 		if err != nil {
 			return executor.Result{}, err
 		}
@@ -744,7 +757,7 @@ func (exec *txnExecutor) exec(
 			if err != nil {
 				return pn, err
 			}
-			_, _, err = plan.ResetPreparePlan(compileContext, pn)
+			err = normalizeInternalPreparePlan(compileContext, pn)
 			if err != nil {
 				return pn, err
 			}

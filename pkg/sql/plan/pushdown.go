@@ -796,6 +796,18 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 		node.OnList = splitPlanConjunctions(node.OnList)
 
+		// A LEFT JOIN without a condition whose right side always yields one
+		// row pairs every left row with that row, as a cross join does. When a
+		// filter above it equates the two sides, the join becomes INNER with
+		// that equality as its condition, which join ordering can place. Any
+		// other filter would leave a product join, slower than the LEFT one.
+		if node.JoinType == plan.Node_LEFT && joinConditionAlwaysTrue(node.OnList) &&
+			hasCrossSideEquality(filters, leftTags, rightTags) &&
+			builder.exactlyOneRow(node.Children[1]) {
+			node.JoinType = plan.Node_INNER
+			node.OnList = nil
+		}
+
 		getJoinSideForPushdown := getJoinSide
 		if separateNonEquiConds {
 			// After join ordering, conds can reference tags outside this join subtree.
