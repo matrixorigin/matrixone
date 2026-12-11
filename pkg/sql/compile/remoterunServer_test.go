@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -713,7 +714,7 @@ func TestRemoteDispatchStopUnblocksCreditWait(t *testing.T) {
 	var dispatchReceiver *process.WrapCs
 	select {
 	case dispatchReceiver = <-notify:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("dispatch receiver did not register")
 	}
 	_, err := dispatchReceiver.ReserveBatch(context.Background(), 1)
@@ -726,23 +727,191 @@ func TestRemoteDispatchStopUnblocksCreditWait(t *testing.T) {
 	}()
 	select {
 	case <-waitCtx.entered:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("credit reservation did not begin waiting")
 	}
 	server.CancelPipelineSending(session, receiver.messageId)
-	flow.stop(moerr.NewQueryInterrupted(context.Background()))
 	select {
 	case err := <-waitDone:
 		require.ErrorIs(t, err, process.ErrRemoteReceiverStopped)
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("receiver stop did not release the blocked credit reservation")
 	}
-	dispatchReceiver.Err <- nil
 	select {
 	case err := <-finished:
 		require.NoError(t, err)
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("stopped dispatch receiver did not finish")
+	}
+}
+
+func TestRemoteDispatchStopFinishesIdleReceiver(t *testing.T) {
+	for _, withCredits := range []bool{false, true} {
+		t.Run(fmt.Sprintf("credits=%t", withCredits), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctrl := gomock.NewController(t)
+			session := mock_morpc.NewMockClientSession(ctrl)
+			session.EXPECT().SessionCtx().Return(ctx).AnyTimes()
+			server := colexec.NewServer("")
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(context.Background())
+			uid := uuid.Must(uuid.NewV7())
+			notify := make(process.RemotePipelineInformationChannel)
+			require.NoError(t, server.PutProcIntoUuidMap(uid, proc, notify))
+			defer server.RemoveUuidsOwned([]uuid.UUID{uid}, notify)
+			receiver := &messageReceiverOnServer{
+				messageTyp: pipeline.Method_PrepareDoneNotifyMessage, messageUuid: uid, messageId: 402,
+				messageCtx: context.Background(), connectionCtx: ctx,
+				clientSession: session, colexecServer: server,
+			}
+			if withCredits {
+				receiver.streamLifecycle = &pipelineStreamLifecycle{batchFlow: newPipelineBatchFlow(1, 1024)}
+			}
+			finished := make(chan error, 1)
+			go func() { finished <- handlePipelineMessage(receiver) }()
+			select {
+			case <-notify:
+			case <-time.After(5 * time.Second):
+				t.Fatal("dispatch receiver did not register")
+			}
+			server.CancelPipelineSending(session, receiver.messageId)
+			select {
+			case err := <-finished:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("idle stopped receiver did not finish")
+			}
+			require.NoError(t, proc.Ctx.Err(), "another receiver may still need the producer")
+		})
+	}
+}
+
+func TestRemoteDispatchStopBeforeDeliverySurvivesConnectionClose(t *testing.T) {
+	connectionCtx, closeConnection := context.WithCancel(context.Background())
+	defer closeConnection()
+	ctrl := gomock.NewController(t)
+	session := mock_morpc.NewMockClientSession(ctrl)
+	session.EXPECT().SessionCtx().Return(connectionCtx).AnyTimes()
+	server := colexec.NewServer("")
+	proc := testutil.NewProcess(t)
+	proc.BuildPipelineContext(context.Background())
+	uid := uuid.Must(uuid.NewV7())
+	notify := make(process.RemotePipelineInformationChannel)
+	require.NoError(t, server.PutProcIntoUuidMap(uid, proc, notify))
+	defer server.RemoveUuidsOwned([]uuid.UUID{uid}, notify)
+	flow := newPipelineBatchFlow(1, 1024)
+	flow.mu.Lock()
+	stopped := flow.changed
+	flow.mu.Unlock()
+	receiver := &messageReceiverOnServer{
+		messageTyp: pipeline.Method_PrepareDoneNotifyMessage, messageUuid: uid, messageId: 403,
+		messageCtx: context.Background(), connectionCtx: connectionCtx,
+		clientSession: session, colexecServer: server,
+		streamLifecycle: &pipelineStreamLifecycle{batchFlow: flow},
+	}
+	server.CancelPipelineSending(session, receiver.messageId)
+	finished := make(chan error, 1)
+	go func() { finished <- handlePipelineMessage(receiver) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pending stop was not applied to the registered receiver")
+	}
+	closeConnection()
+	select {
+	case w := <-notify:
+		require.True(t, w.ReceiverStopped.Load())
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopped receiver was not delivered after connection close")
+	}
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopped receiver did not finish")
+	}
+	require.NoError(t, proc.Ctx.Err())
+}
+
+func TestRemoteDispatchStopWaitsForInflightSend(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	session := mock_morpc.NewMockClientSession(ctrl)
+	session.EXPECT().SessionCtx().Return(ctx).AnyTimes()
+	server := colexec.NewServer("")
+	proc := testutil.NewProcess(t)
+	proc.BuildPipelineContext(ctx)
+	uid := uuid.Must(uuid.NewV7())
+	notify := make(process.RemotePipelineInformationChannel)
+	require.NoError(t, server.PutProcIntoUuidMap(uid, proc, notify))
+	defer server.RemoveUuidsOwned([]uuid.UUID{uid}, notify)
+	receiver := &messageReceiverOnServer{
+		messageTyp: pipeline.Method_PrepareDoneNotifyMessage, messageUuid: uid, messageId: 404,
+		messageCtx: ctx, connectionCtx: ctx, clientSession: session, colexecServer: server,
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- handlePipelineMessage(receiver) }()
+	var dispatchReceiver *process.WrapCs
+	select {
+	case dispatchReceiver = <-notify:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatch receiver did not register")
+	}
+	dispatchReceiver.Lock() // The dispatch sender holds this lock while writing a batch.
+	server.CancelPipelineSending(session, receiver.messageId)
+	select {
+	case err := <-finished:
+		dispatchReceiver.Unlock()
+		t.Fatalf("receiver finished before its in-flight send: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	dispatchReceiver.Unlock()
+	select {
+	case err := <-finished:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver did not finish after the send completed")
+	}
+}
+
+func TestRemoteDispatchFailureIsNotHiddenByStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	session := mock_morpc.NewMockClientSession(ctrl)
+	session.EXPECT().SessionCtx().Return(ctx).AnyTimes()
+	server := colexec.NewServer("")
+	proc := testutil.NewProcess(t)
+	proc.BuildPipelineContext(ctx)
+	uid := uuid.Must(uuid.NewV7())
+	notify := make(process.RemotePipelineInformationChannel)
+	require.NoError(t, server.PutProcIntoUuidMap(uid, proc, notify))
+	defer server.RemoveUuidsOwned([]uuid.UUID{uid}, notify)
+	receiver := &messageReceiverOnServer{
+		messageTyp: pipeline.Method_PrepareDoneNotifyMessage, messageUuid: uid, messageId: 405,
+		messageCtx: context.Background(), connectionCtx: ctx, clientSession: session, colexecServer: server,
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- handlePipelineMessage(receiver) }()
+	var dispatchReceiver *process.WrapCs
+	select {
+	case dispatchReceiver = <-notify:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatch receiver did not register")
+	}
+	// Session cleanup may record failure immediately before a concurrent stop.
+	dispatchReceiver.Lock()
+	dispatchReceiver.ReceiverDone = true
+	dispatchReceiver.Unlock()
+	server.CancelPipelineSending(session, receiver.messageId)
+	select {
+	case err := <-finished:
+		require.Error(t, err)
+		require.ErrorIs(t, proc.Ctx.Err(), context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed receiver did not finish")
 	}
 }
 

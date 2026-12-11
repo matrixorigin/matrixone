@@ -384,6 +384,48 @@ func TestCancelPipelineSending_TombstoneCleansOnSessionClose(t *testing.T) {
 	}, time.Second, 10*time.Millisecond, "Session close should clean all tombstones for the session")
 }
 
+func TestSessionCloseDistinguishesStoppedAndLiveReceivers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &mockClientSession{ctx: ctx}
+	srv := NewServer("")
+	stopped := &process.WrapCs{Cs: session, Err: make(chan error, 1)}
+	live := &process.WrapCs{Cs: session, Err: make(chan error, 1)}
+	srv.RecordDispatchPipeline(session, 1, stopped)
+	srv.RecordDispatchPipeline(session, 2, live)
+
+	srv.CancelPipelineSending(session, 1)
+	require.NoError(t, <-stopped.Err)
+	cancel()
+	require.Eventually(t, func() bool {
+		live.Lock()
+		defer live.Unlock()
+		return live.ReceiverDone
+	}, 5*time.Second, time.Millisecond)
+	stopped.Lock()
+	defer stopped.Unlock()
+	require.True(t, stopped.ReceiverStopped.Load())
+	require.False(t, stopped.ReceiverDone)
+	require.False(t, live.ReceiverStopped.Load())
+}
+
+func TestSessionFailureBeforeStopRemainsFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &mockClientSession{ctx: ctx}
+	srv := NewServer("")
+	receiver := &process.WrapCs{Cs: session, Err: make(chan error, 1)}
+	srv.RecordDispatchPipeline(session, 1, receiver)
+	cancel()
+	receiver.Stop()
+	require.False(t, receiver.ReceiverStopped.Load())
+	require.Eventually(t, func() bool {
+		receiver.Lock()
+		defer receiver.Unlock()
+		return receiver.ReceiverDone
+	}, 5*time.Second, time.Millisecond)
+}
+
 func TestCleanupPipelinesForSession_CancelsRegisteredPipelines(t *testing.T) {
 	srv := NewServer("")
 	require.NotNil(t, srv)

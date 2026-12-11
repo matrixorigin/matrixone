@@ -37,7 +37,7 @@ func TestBroadcastRemoteStopKeepsOtherReceivers(t *testing.T) {
 	defer spool.Abort(nil)
 	local := process.NewPipelineEdge(2, 1)
 	stopped := &process.WrapCs{Uid: uuid.New(), Err: make(chan error, 1)}
-	stopped.ReceiverStopped.Store(true)
+	stopped.Stop()
 	ctrl := gomock.NewController(t)
 	session := mock_morpc.NewMockClientSession(ctrl)
 	session.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil).Times(2)
@@ -70,7 +70,7 @@ func TestRemoteStopIsDistinctFromFailure(t *testing.T) {
 	defer bat.Clean(proc.Mp())
 	newStopped := func() *process.WrapCs {
 		w := &process.WrapCs{Uid: uuid.New(), Err: make(chan error, 1)}
-		w.ReceiverStopped.Store(true)
+		w.Stop()
 		return w
 	}
 	t.Run("broadcast keeps local consumer after last remote stops", func(t *testing.T) {
@@ -132,17 +132,19 @@ func TestRemoteStopIsDistinctFromFailure(t *testing.T) {
 		_, err := sendBatchToClientSession(ctx, []byte("batch"), newStopped(), FailureModeStrict, "stopped")
 		require.ErrorIs(t, err, context.Canceled)
 	})
-	t.Run("connection failure is not a normal stop", func(t *testing.T) {
+	t.Run("connection failure before stop is not a normal stop", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		ctrl := gomock.NewController(t)
 		session := mock_morpc.NewMockClientSession(ctrl)
 		session.EXPECT().SessionCtx().Return(ctx).AnyTimes()
-		w := newStopped()
-		w.Cs = session
+		w := &process.WrapCs{Cs: session, ReceiverDone: true, Err: make(chan error, 1)}
+		w.Stop()
+		require.False(t, w.ReceiverStopped.Load())
 		remove, err := sendBatchToClientSession(context.Background(), []byte("batch"), w, FailureModeStrict, "stopped")
-		require.False(t, remove)
+		require.True(t, remove)
 		require.Error(t, err)
+		require.NotErrorIs(t, err, process.ErrRemoteReceiverStopped)
 	})
 	t.Run("failed receiver takes precedence over a stop", func(t *testing.T) {
 		w := newStopped()
@@ -171,22 +173,21 @@ func TestRemoteStopIsDistinctFromFailure(t *testing.T) {
 		require.False(t, remove)
 		require.ErrorIs(t, err, context.Canceled)
 	})
-	t.Run("connection close racing a stopped credit wait remains visible", func(t *testing.T) {
+	t.Run("connection close after stop does not fail the stopped receiver", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		ctrl := gomock.NewController(t)
 		session := mock_morpc.NewMockClientSession(ctrl)
 		session.EXPECT().SessionCtx().Return(ctx).AnyTimes()
-		w := newStopped()
-		w.Cs = session
+		w := &process.WrapCs{Cs: session, Err: make(chan error, 1)}
+		w.Stop()
 		w.ReserveBatch = func(context.Context, uint64) (uint64, error) {
 			cancel()
 			return 0, process.ErrRemoteReceiverStopped
 		}
 		remove, err := sendBatchToClientSession(context.Background(), []byte("batch"), w, FailureModeStrict, "stopped")
-		require.False(t, remove)
-		require.Error(t, err)
-		require.NotErrorIs(t, err, process.ErrRemoteReceiverStopped)
+		require.True(t, remove)
+		require.ErrorIs(t, err, process.ErrRemoteReceiverStopped)
 	})
 }
 
@@ -195,7 +196,7 @@ func TestShuffleStopRetainsOtherDestinations(t *testing.T) {
 	bat := newDispatchSpoolTestBatch(t, proc.Mp(), 1)
 	defer bat.Clean(proc.Mp())
 	stopped := &process.WrapCs{Uid: uuid.New(), Err: make(chan error, 1)}
-	stopped.ReceiverStopped.Store(true)
+	stopped.Stop()
 	ctrl := gomock.NewController(t)
 	session := mock_morpc.NewMockClientSession(ctrl)
 	session.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil)
@@ -215,7 +216,7 @@ func TestShuffleStopsWhenAllRemoteDestinationsStop(t *testing.T) {
 	bat := newDispatchSpoolTestBatch(t, proc.Mp(), 1)
 	defer bat.Clean(proc.Mp())
 	w := &process.WrapCs{Uid: uuid.New(), Err: make(chan error, 1)}
-	w.ReceiverStopped.Store(true)
+	w.Stop()
 	d := &Dispatch{ShuffleType: plan.ShuffleToRegIndex, ctr: &container{
 		prepared: true, remoteRegsCnt: 1, aliveRegCnt: 1,
 		remoteReceivers: []*process.WrapCs{w}, remoteToIdx: map[uuid.UUID]int{w.Uid: 0},

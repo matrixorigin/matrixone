@@ -549,8 +549,29 @@ type WrapCs struct {
 	Err             chan error
 	ReserveBatch    func(context.Context, uint64) (uint64, error)
 	RollbackBatch   func(uint64)
+	StopBatch       func()
 	BatchCredits    uint32
 	ByteCredits     uint64
+}
+
+// Stop closes this receiver independently of the producer's other consumers.
+// A connection already lost is a failure, not an intentional early stop.
+func (w *WrapCs) Stop() {
+	if w.Cs != nil {
+		if ctx := w.Cs.SessionCtx(); ctx != nil && ctx.Err() != nil {
+			return
+		}
+	}
+	if w.ReceiverStopped.Swap(true) {
+		return
+	}
+	if w.StopBatch != nil {
+		w.StopBatch()
+	}
+	select {
+	case w.Err <- nil:
+	default:
+	}
 }
 
 // RemotePipelineInformationChannel used to deliver remote receiver pipeline's information.

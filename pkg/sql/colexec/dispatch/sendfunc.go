@@ -452,7 +452,7 @@ func sendBatchToClientSession(
 		}
 	}
 	if wcs.ReserveBatch == nil && wcs.ReceiverStopped.Load() {
-		return stoppedReceiverResult(ctx, wcs)
+		return stoppedReceiverResult(ctx)
 	}
 
 	var batchSequence uint64
@@ -461,7 +461,7 @@ func sendBatchToClientSession(
 		batchSequence, err = wcs.ReserveBatch(ctx, uint64(len(encodeBatData)))
 		if err != nil {
 			if errors.Is(err, process.ErrRemoteReceiverStopped) {
-				return stoppedReceiverResult(ctx, wcs)
+				return stoppedReceiverResult(ctx)
 			}
 			return false, err
 		}
@@ -522,18 +522,9 @@ func sendBatchToClientSession(
 	return false, nil
 }
 
-func stoppedReceiverResult(ctx context.Context, wcs *process.WrapCs) (bool, error) {
+func stoppedReceiverResult(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
-	}
-	if wcs.Cs != nil {
-		if sessionCtx := wcs.Cs.SessionCtx(); sessionCtx != nil && sessionCtx.Err() != nil {
-			return false, moerr.NewStreamClosed(ctx)
-		}
-	}
-	select {
-	case wcs.Err <- nil:
-	default:
 	}
 	return true, process.ErrRemoteReceiverStopped
 }

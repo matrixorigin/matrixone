@@ -36,7 +36,7 @@ func (srv *Server) RecordDispatchPipeline(
 	// A stream ID is unique within its session. A stop received before this
 	// registration therefore belongs to this receiver, not a previous stream.
 	if v, ok := srv.receivedRunningPipeline.fromRpcClientToRelatedPipeline[key]; ok && v.alreadyDone {
-		dispatchReceiver.ReceiverStopped.Store(true)
+		dispatchReceiver.Stop()
 	}
 
 	value := runningPipelineInfo{
@@ -103,7 +103,7 @@ func (srv *Server) CancelPipelineSending(
 			zap.Bool("isDispatch", v.isDispatch))
 
 		if v.isDispatch {
-			v.receiver.ReceiverStopped.Store(true)
+			v.receiver.Stop()
 		} else {
 			// Only cancel non-dispatch pipelines (query execution pipelines)
 			logutil.Debug("CancelPipelineSending canceling non-dispatch pipeline",
