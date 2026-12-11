@@ -353,5 +353,13 @@ select id, prefix_in(k, (char(0), 'zz')) as scalar_match from t10 order by id;
 select id from t10 where prefix_in(k, (char(0), 'zz')) order by id;
 select id from t10 where prefix_in(k, ('ab', 'missing')) order by id;
 
+-- A union of two open intervals on a unique BIGINT key keeps the exact SQL
+-- result, including excluded endpoints and NULL, with and without index access.
+drop table if exists t12;
+create table t12 (id int primary key, k bigint, unique key uk_k(k));
+insert into t12 values (1,9),(2,10),(3,11),(4,19),(5,20),(6,21),(7,29),(8,30),(9,null);
+select id from t12 force index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+select id from t12 ignore index(uk_k) where (k > 9 and k < 20) or (k > 20 and k < 30) order by id;
+
 -- Cleanup
 drop database d1;

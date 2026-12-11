@@ -413,7 +413,7 @@ func TestFilterObjectsNonPrimaryZoneMaps(t *testing.T) {
 								[]*plan.Expr{filterExpr(1, "in", 100, 150)}, &table, fs,
 							)
 							require.True(t, ok)
-							load := func(context.Context, *objectio.ObjectStats, objectio.ObjectMeta, objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
+							load := func(context.Context, *objectio.ObjectStats, objectio.ObjectMeta, objectio.BloomFilter, bool) (objectio.ObjectMeta, objectio.BloomFilter, error) {
 								return modified, nil, nil
 							}
 							sortedStats := stats

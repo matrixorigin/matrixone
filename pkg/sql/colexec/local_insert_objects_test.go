@@ -105,13 +105,14 @@ func TestLocalInsertObjectsHandoffAndRetry(t *testing.T) {
 
 func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 	ctx := t.Context()
-	blocked, healthy := objectio.MockObjectName(), objectio.MockObjectName()
+	const blocked = "retained/object-name"
+	healthy := objectio.MockObjectName()
 	attempt, cancel := context.WithCancel(ctx)
 	defer cancel()
-	fs := &blockedObjectDelete{blocked: blocked.String(), cancel: cancel}
+	fs := &blockedObjectDelete{blocked: blocked, cancel: cancel}
 	registry := NewLocalInsertObjectRegistry(ctx, fs, 2)
 	// Start with the timed-out delete first and exercise the collector directly.
-	registry.garbage.PushBack(*blocked.ObjectId())
+	registry.garbage.PushBack(blocked)
 	registry.garbage.PushBack(*healthy.ObjectId())
 	registry.used = registry.garbage.Len()
 	require.Equal(t, 2, registry.collect(attempt))
@@ -120,6 +121,8 @@ func TestLocalInsertObjectsTimeoutDoesNotStarveOtherDeletes(t *testing.T) {
 	fs.cancel = nextCancel
 	require.Equal(t, 1, registry.collect(nextAttempt))
 	require.Equal(t, []string{healthy.String()}, fs.deleted)
+	require.Equal(t, 1, registry.used)
+	require.Equal(t, blocked, registry.garbage.Front().Value)
 }
 
 func TestLocalInsertObjectsCloseDrainsFinishedWriters(t *testing.T) {

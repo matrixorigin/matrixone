@@ -28,14 +28,14 @@ import (
 	"go.uber.org/zap"
 )
 
-// LocalInsertObjectRegistry bounds the objects reserved or awaiting cleanup
-// across coordinator-local INSERT streams on a CN.
+// LocalInsertObjectRegistry tracks unpublished objects reserved or awaiting
+// cleanup on a CN.
 type LocalInsertObjectRegistry struct {
 	ctx         context.Context
 	fs          fileservice.FileService
 	mu          sync.Mutex
 	limit, used int
-	garbage     list.List
+	garbage     list.List // objectio.ObjectId reservations or exact string names
 	closed      bool
 	wake        chan struct{}
 	stop        context.CancelFunc
@@ -66,7 +66,7 @@ func (r *LocalInsertObjectRegistry) startWorker() {
 			failed := r.collect(attempt)
 			cancel()
 			if failed != 0 && ctx.Err() == nil {
-				logutil.Warn("failed to clean unpublished local INSERT objects", zap.Int("count", failed))
+				logutil.Warn("failed to clean unpublished CN objects", zap.Int("count", failed))
 			}
 		}
 	}()
@@ -110,7 +110,7 @@ func (r *LocalInsertObjectRegistry) Close(ctx context.Context) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return moerr.NewInternalErrorf(ctx, "local INSERT object cleanup unfinished at shutdown: %d objects", r.used)
+	return moerr.NewInternalErrorf(ctx, "CN object cleanup unfinished at shutdown: %d objects", r.used)
 }
 
 // LocalInsertObjects owns the outputs of one MergeInsert scope until its
@@ -182,13 +182,39 @@ func (s *LocalInsertObjects) Finish() int {
 	}
 	s.pending = nil
 	s.active = false
+	r.wakeForCleanupLocked(n)
+	return n
+}
+
+// RetainUnpublishedObjects takes ownership of exact names whose synchronous
+// deletion failed. These objects already exist, so they must be accepted even
+// when their debt exhausts the capacity for new reservations.
+func (r *LocalInsertObjectRegistry) RetainUnpublishedObjects(names []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, name := range names {
+		r.garbage.PushBack(name)
+	}
+	r.used += len(names)
+	r.wakeForCleanupLocked(len(names))
+}
+
+func (r *LocalInsertObjectRegistry) CheckCleanupCapacity() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.used >= r.limit {
+		return moerr.NewResourceExhaustedf(context.Background(), "CN object cleanup capacity (%d)", r.limit)
+	}
+	return nil
+}
+
+func (r *LocalInsertObjectRegistry) wakeForCleanupLocked(n int) {
 	if n != 0 && !r.closed && r.done == nil {
 		r.startWorker()
 	}
 	if n != 0 || r.closed {
 		r.signal()
 	}
-	return n
 }
 
 func (r *LocalInsertObjectRegistry) signal() {
@@ -207,32 +233,36 @@ func (r *LocalInsertObjectRegistry) collect(ctx context.Context) int {
 		r.mu.Unlock()
 		return 0
 	}
-	var ids [64]objectio.ObjectId
+	var objects [64]any
 	for i := range n {
 		elem := r.garbage.Front()
-		ids[i] = r.garbage.Remove(elem).(objectio.ObjectId)
+		objects[i] = r.garbage.Remove(elem)
 	}
 	r.mu.Unlock()
 
-	failed := ids[:0]
+	failed := objects[:0]
 	remaining := n
-	for i, id := range ids[:n] {
+	for i, object := range objects[:n] {
 		if ctx.Err() != nil {
 			remaining = i
 			break
 		}
-		name := objectio.BuildObjectNameWithObjectID(&id).String()
+		name, exact := object.(string)
+		if !exact {
+			id := object.(objectio.ObjectId)
+			name = objectio.BuildObjectNameWithObjectID(&id).String()
+		}
 		if err := r.fs.Delete(ctx, name); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-			failed = append(failed, id)
+			failed = append(failed, object)
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, id := range ids[remaining:n] {
-		r.garbage.PushBack(id)
+	for _, object := range objects[remaining:n] {
+		r.garbage.PushBack(object)
 	}
-	for _, id := range failed {
-		r.garbage.PushBack(id)
+	for _, object := range failed {
+		r.garbage.PushBack(object)
 	}
 	deleted := remaining - len(failed)
 	r.used -= deleted
