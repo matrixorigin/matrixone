@@ -1007,16 +1007,18 @@ func doSetVar(
 			}
 		}
 
-		//TODO : fix SET NAMES after parser is ready
 		if name == "names" {
-			//replaced into three system variable:
-			//character_set_client, character_set_connection, and character_set_results
-			replacedBy := []string{
+			// The parser stores the explicit COLLATE name in Reserved.
+			explicitCollation := assign.Reserved != nil
+			for _, variable := range []string{
 				"character_set_client", "character_set_connection", "character_set_results",
+			} {
+				if err = setVarFunc(assign.System || explicitCollation, assign.Global, variable, value, sql); err != nil {
+					return err
+				}
 			}
-			for _, rb := range replacedBy {
-				err = setVarFunc(assign.System, assign.Global, rb, value, sql)
-				if err != nil {
+			if explicitCollation {
+				if err = setVarFunc(true, false, "collation_connection", assign.Reserved.String(), sql); err != nil {
 					return err
 				}
 			}
