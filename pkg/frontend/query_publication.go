@@ -362,28 +362,33 @@ func queryPublicationSubscriptionAtStatement(
 	return meta, nil
 }
 
-func (tcc *TxnCompilerContext) QueryPublicationCreateSQL(name string) (string, error) {
+func (tcc *TxnCompilerContext) QueryPublicationCreate(name string) (*plan2.QueryPublicationCreate, error) {
 	ctx := tcc.GetContext()
 	pub, err := getPubInfo(ctx, tcc.getOrCreateBackExec(ctx), name)
 	if err != nil || pub == nil {
-		return "", err
+		return nil, err
 	}
 	if pub.InvalidScope {
-		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
 	}
 	if !pub.IsQuery() {
-		return "", nil
+		return nil, nil
 	}
 	d, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
 	if err != nil {
-		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
 	}
 	stmt, err := plan2.ParseQueryPublicationSelect(ctx, d)
 	if err != nil {
-		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+		return nil, moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
 	}
 	stmt.Free()
-	return pub.GetCreateSql(), nil
+	return &plan2.QueryPublicationCreate{
+		SQL:                   pub.QueryCreateSQL(d),
+		SQLMode:               d.SQLMode,
+		DivPrecisionIncrement: d.DivPrecisionIncrement,
+		LowerCaseTableNames:   d.LowerCaseTableNames,
+	}, nil
 }
 
 // Recheck the input to an ACCOUNT delta after locking the row. RC gives each

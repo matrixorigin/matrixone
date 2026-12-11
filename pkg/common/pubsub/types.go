@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 )
 
 const (
@@ -106,24 +107,7 @@ func (pubInfo *PubInfo) GetCreateSql() string {
 		if err != nil {
 			return ""
 		}
-		sql := "CREATE PUBLICATION " + sqlquote.Ident(pubInfo.PubName) + " DATABASE " + sqlquote.Ident(pubInfo.DbName) +
-			" QUERY (" + definition.SQL + ")"
-		accounts := pubInfo.GetSubAccountNames()
-		switch {
-		case strings.EqualFold(pubInfo.SubAccountsStr, AccountAll):
-			sql += " ACCOUNT ALL"
-		case len(accounts) == 0:
-			sql += " ACCOUNT ()"
-		default:
-			for i := range accounts {
-				accounts[i] = sqlquote.Ident(accounts[i])
-			}
-			sql += " ACCOUNT " + strings.Join(accounts, ",")
-		}
-		if len(pubInfo.Comment) > 0 {
-			sql += " COMMENT " + sqlquote.String(pubInfo.Comment)
-		}
-		return sql
+		return pubInfo.QueryCreateSQL(definition)
 	}
 
 	sql := "CREATE PUBLICATION " + pubInfo.PubName + " DATABASE " + pubInfo.DbName
@@ -133,6 +117,29 @@ func (pubInfo *PubInfo) GetCreateSql() string {
 	sql += " ACCOUNT " + pubInfo.SubAccountsStr
 	if len(pubInfo.Comment) > 0 {
 		sql += " COMMENT '" + pubInfo.Comment + "'"
+	}
+	return sql
+}
+
+// QueryCreateSQL renders a query publication using its validated definition.
+func (pubInfo *PubInfo) QueryCreateSQL(definition *QueryPublicationDefinition) string {
+	sql := "CREATE PUBLICATION " + sqlquote.Ident(pubInfo.PubName) + " DATABASE " + sqlquote.Ident(pubInfo.DbName) +
+		" QUERY (" + definition.SQL + ")"
+	accounts := pubInfo.GetSubAccountNames()
+	switch {
+	case strings.EqualFold(pubInfo.SubAccountsStr, AccountAll):
+		sql += " ACCOUNT ALL"
+	case len(accounts) == 0:
+		sql += " ACCOUNT ()"
+	default:
+		for i := range accounts {
+			accounts[i] = sqlquote.Ident(accounts[i])
+		}
+		sql += " ACCOUNT " + strings.Join(accounts, ",")
+	}
+	if len(pubInfo.Comment) > 0 {
+		mode := mysql.ParseSQLModeFlags(definition.SQLMode)
+		sql += " COMMENT " + sqlquote.StringWithMode(pubInfo.Comment, mode.Has(mysql.SQLModeNoBackslashEscapes))
 	}
 	return sql
 }

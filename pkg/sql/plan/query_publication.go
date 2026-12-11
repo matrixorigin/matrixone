@@ -1010,8 +1010,12 @@ func buildShowQueryPublicationTables(stmt *tree.ShowTables, ctx CompilerContext,
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, ddlType))
 }
 
+func queryPublicationExportMatches(export, name string, lower int64) bool {
+	return tree.NewCStr(export, lower).Compare() == tree.NewCStr(name, lower).Compare()
+}
+
 func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContext, sub *SubscriptionMeta, name string) (*Plan, error) {
-	if tree.NewCStr(sub.Name, ctx.GetLowerCaseTableNames()).Compare() != tree.NewCStr(name, ctx.GetLowerCaseTableNames()).Compare() {
+	if !queryPublicationExportMatches(sub.Name, name, ctx.GetLowerCaseTableNames()) {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), sub.SubName, name)
 	}
 	d, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
@@ -1057,13 +1061,22 @@ func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContex
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, pb.DataDefinition_SHOW_COLUMNS))
 }
 
-type queryPublicationCreateProvider interface {
-	QueryPublicationCreateSQL(string) (string, error)
+// QueryPublicationCreate contains the public DDL and the author settings needed to replay it.
+type QueryPublicationCreate struct {
+	SQL                   string
+	SQLMode               string
+	DivPrecisionIncrement int32
+	LowerCaseTableNames   int64
 }
 
-func buildShowQueryPublicationCreate(ctx CompilerContext, name, sql string) (*Plan, error) {
+type queryPublicationCreateProvider interface {
+	QueryPublicationCreate(string) (*QueryPublicationCreate, error)
+}
+
+func buildShowQueryPublicationCreate(ctx CompilerContext, name string, definition *QueryPublicationCreate) (*Plan, error) {
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx,
-		fmt.Sprintf("SELECT %s AS Publication, %s AS `Create Publication`", sqlquote.String(name), sqlquote.String(sql)),
+		fmt.Sprintf("SELECT %s AS Publication, %s AS `Create Publication`, %s AS sql_mode, CAST(%d AS BIGINT) AS div_precision_increment, CAST(%d AS BIGINT) AS lower_case_table_names",
+			sqlquote.String(name), sqlquote.String(definition.SQL), sqlquote.String(definition.SQLMode), definition.DivPrecisionIncrement, definition.LowerCaseTableNames),
 		pb.DataDefinition_SHOW_TARGET))
 }
 

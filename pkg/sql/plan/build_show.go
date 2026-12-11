@@ -474,7 +474,7 @@ func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*P
 
 	tblName := string(stmt.Table.ToTableName().ObjectName)
 	if sub, err := ctx.GetSubscriptionMeta(dbName, nil); err == nil && sub != nil && sub.QueryDefinition != "" {
-		if !strings.EqualFold(tblName, sub.Name) {
+		if !queryPublicationExportMatches(sub.Name, tblName, ctx.GetLowerCaseTableNames()) {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 		}
 		definition, err := pubsub.DecodeQueryPublication(sub.QueryDefinition)
@@ -1234,12 +1234,12 @@ func buildShowProcessList(ctx CompilerContext) (*Plan, error) {
 
 func buildShowCreatePublications(stmt *tree.ShowCreatePublications, ctx CompilerContext) (*Plan, error) {
 	if provider, ok := ctx.(queryPublicationCreateProvider); ok {
-		sql, err := provider.QueryPublicationCreateSQL(stmt.Name)
+		definition, err := provider.QueryPublicationCreate(stmt.Name)
 		if err != nil {
 			return nil, err
 		}
-		if sql != "" {
-			return buildShowQueryPublicationCreate(ctx, stmt.Name, sql)
+		if definition != nil {
+			return buildShowQueryPublicationCreate(ctx, stmt.Name, definition)
 		}
 	}
 	ddlType := plan.DataDefinition_SHOW_TARGET

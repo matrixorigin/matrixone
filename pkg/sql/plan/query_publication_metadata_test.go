@@ -22,9 +22,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -37,6 +39,73 @@ import (
 type queryPublicationMetadataPlanContext struct{ *MockCompilerContext }
 
 func (*queryPublicationMetadataPlanContext) CanReadQueryPublicationMetadata() bool { return true }
+
+type queryPublicationShowColumnNumberContext struct {
+	queryPublicationOptimizerContext
+	lower int64
+}
+
+func (ctx *queryPublicationShowColumnNumberContext) GetLowerCaseTableNames() int64 {
+	return ctx.lower
+}
+
+func TestShowQueryPublicationColumnNumberMatchesExportNameCase(t *testing.T) {
+	ctx := &queryPublicationShowColumnNumberContext{
+		queryPublicationOptimizerContext: newQueryPublicationOptimizerContext(t, "select id, amount from terms"),
+	}
+	// CREATE PUBLICATION normalizes the stored export name in every case mode.
+	for _, tc := range []struct {
+		name, table string
+		lower       int64
+		wantError   bool
+	}{
+		{name: "exact spelling", table: "export"},
+		{name: "case-sensitive mismatch", table: "EXPORT", wantError: true},
+		{name: "lowercased lookup", table: "EXPORT", lower: 1},
+		{name: "unknown export with lowercased lookup", table: "OTHER", lower: 1, wantError: true},
+		{name: "case-preserving lookup", table: "EXPORT", lower: 2},
+		{name: "unknown export with case-preserving lookup", table: "OTHER", lower: 2, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx.lower = tc.lower
+			build := func(sql string) (*Plan, error) {
+				t.Helper()
+				stmt, err := mysql.ParseOne(t.Context(), sql+"sub."+tc.table, tc.lower)
+				require.NoError(t, err)
+				defer stmt.Free()
+				return BuildPlan(ctx, stmt, false)
+			}
+			count, countErr := build("show column_number from ")
+			_, columnsErr := build("show columns from ")
+			_, selectErr := build("select id from ")
+			if tc.wantError {
+				for _, err := range []error{countErr, columnsErr, selectErr} {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+				}
+				return
+			}
+			require.NoError(t, countErr)
+			require.NoError(t, columnsErr)
+			require.NoError(t, selectErr)
+			columns := GetResultColumnsFromPlan(count)
+			require.Len(t, columns, 1)
+			require.Equal(t, int32(types.T_int64), columns[0].Typ.Id)
+			query := count.GetQuery()
+			require.True(t, query.GetHasQueryPublicationMetadata())
+			require.Len(t, query.Steps, 1)
+			projections := query.Nodes[query.Steps[0]].ProjectList
+			require.Len(t, projections, 1)
+			proc := ctx.GetProcess()
+			executor, err := colexec.NewExpressionExecutor(proc, projections[0])
+			require.NoError(t, err)
+			defer executor.Free()
+			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			require.NoError(t, err)
+			require.False(t, result.IsNull(0))
+			require.Equal(t, int64(2), vector.GetFixedAtNoTypeCheck[int64](result, 0))
+		})
+	}
+}
 
 func TestQueryPublicationColumnCollationMetadata(t *testing.T) {
 	ctx := NewMockCompilerContext(true)

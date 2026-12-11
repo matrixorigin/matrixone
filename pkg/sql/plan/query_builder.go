@@ -9882,7 +9882,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, err
 		}
 		if err == nil && subMeta.GetQueryDefinition() != "" {
-			if tree.NewCStr(subMeta.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+			if !queryPublicationExportMatches(subMeta.Name, table, ctx.lower) {
 				return 0, moerr.NewNoSuchTable(builder.GetContext(), schema, table)
 			}
 			if checkPublicDependency {

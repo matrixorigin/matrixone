@@ -134,8 +134,8 @@ create publication unsupported_query database query_sales query
 (select o.id, c.id from orders o join customers c on c.id = o.customer_id) account query_reader;
 invalid input: query publication output requires unique column names
 show create publication paid_orders;
-➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  𝄀
-paid_orders  ¦  CREATE PUBLICATION `paid_orders` DATABASE `query_sales` QUERY (select `o`.`id` as `order_id`, `c`.`region` as `region`, `c`.`id` as `matched_customer`, `o`.`amount` as `amount` from `orders` as `o` left join `query_sales`.`customers` as `c` on `o`.`customer_id` = `c`.`id` where `o`.`status` = 'paid') ACCOUNT `query_reader`,`query_reader_two`
+➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
+paid_orders  ¦  CREATE PUBLICATION `paid_orders` DATABASE `query_sales` QUERY (select `o`.`id` as `order_id`, `c`.`region` as `region`, `c`.`id` as `matched_customer`, `o`.`amount` as `amount` from `orders` as `o` left join `query_sales`.`customers` as `c` on `o`.`customer_id` = `c`.`id` where `o`.`status` = 'paid') ACCOUNT `query_reader`,`query_reader_two`  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES  ¦  4  ¦  1
 select pub_name, scope_kind, all_table, table_list, query_definition is not null
 from mo_catalog.mo_pubs where account_id = 0
 and pub_name in ('paid_orders','order_projection','query_legacy_control') order by pub_name;

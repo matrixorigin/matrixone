@@ -26,17 +26,174 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/btree"
 )
+
+type showQueryPublicationTestSession struct {
+	*Session
+	catalogReader BackgroundExec
+}
+
+func (s *showQueryPublicationTestSession) GetShareTxnBackgroundExec(context.Context, bool) BackgroundExec {
+	return s.catalogReader
+}
+
+type showQueryPublicationTestContext struct {
+	*plan2.MockCompilerContext
+	publications *TxnCompilerContext
+}
+
+func (c *showQueryPublicationTestContext) QueryPublicationCreate(name string) (*plan2.QueryPublicationCreate, error) {
+	return c.publications.QueryPublicationCreate(name)
+}
+
+func (c *showQueryPublicationTestContext) Resolve(db, name string, snapshot *plan2.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	if db == catalog.MO_CATALOG && name == catalog.MO_PUBS {
+		stringType := plan.Type{Id: int32(types.T_varchar), Width: 255}
+		return &plan.ObjectRef{Obj: 7, SchemaName: db, ObjName: name}, &plan.TableDef{
+			TblId: 7, DbName: db, Name: name,
+			Cols: []*plan.ColDef{
+				{Name: "account_id", Typ: plan.Type{Id: int32(types.T_int32)}},
+				{Name: "pub_name", Typ: stringType},
+				{Name: "database_name", Typ: stringType},
+				{Name: "table_list", Typ: stringType},
+				{Name: "account_list", Typ: stringType},
+			},
+		}, nil
+	}
+	return c.MockCompilerContext.Resolve(db, name, snapshot)
+}
+
+func TestShowCreateQueryPublicationReplaysAuthorSettings(t *testing.T) {
+	const publicationSQL = "select t.a as a from t where t.a <> 'path\\new'"
+	const comment = "owner's path\\new\\"
+	const sqlMode = "NO_BACKSLASH_ESCAPES,NO_UNSIGNED_SUBTRACTION"
+	frozen := pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "fddc9123-3f05-4c09-a397-39dfa4413731",
+		SQL: publicationSQL, SQLMode: sqlMode, DivPrecisionIncrement: 8, LowerCaseTableNames: 0,
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "a"}},
+	}
+	encode := func(d pubsub.QueryPublicationDefinition) string {
+		t.Helper()
+		encoded, err := pubsub.EncodeQueryPublication(&d)
+		require.NoError(t, err)
+		return string(encoded)
+	}
+	encoded := encode(frozen)
+	frozen.SQL += "; select t.a from t"
+	invalidSQL := encode(frozen)
+
+	for _, tc := range []struct {
+		name       string
+		scope      uint8
+		tables     string
+		definition any
+	}{
+		{name: "query", scope: pubsub.PublicationScopeQuery, definition: encoded},
+		{name: "table", scope: pubsub.PublicationScopeTables, tables: "t"},
+		{name: "invalid query", scope: pubsub.PublicationScopeQuery, definition: invalidSQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := defines.AttachAccountId(t.Context(), 4)
+			reader := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, sql string) (ExecResult, error) {
+				var row []any
+				switch {
+				case strings.Contains(sql, "from mo_catalog.mo_columns"):
+					row = []any{1}
+				case strings.Contains(sql, "from mo_catalog.mo_pubs"):
+					row = []any{int32(4), "owner", "export", "sales", uint64(5), tc.tables, "reader", "now",
+						nil, uint32(0), uint32(1), comment, false, tc.scope, tc.definition}
+				default:
+					t.Fatalf("unexpected catalog query %s", sql)
+				}
+				return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
+			}}
+			reader.init()
+			session := &showQueryPublicationTestSession{
+				Session:       &Session{feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}}},
+				catalogReader: reader,
+			}
+			ctx := &showQueryPublicationTestContext{
+				MockCompilerContext: plan2.NewMockCompilerContext(true),
+				publications:        &TxnCompilerContext{execCtx: &ExecCtx{reqCtx: reqCtx, ses: session}},
+			}
+			ctx.SetContext(reqCtx)
+			stmt, err := mysql.ParseOne(reqCtx, "show create publication export", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := plan2.BuildPlan(ctx, stmt, false)
+			if tc.name == "invalid query" {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			query := p.GetQuery()
+			columns := plan2.GetResultColumnsFromPlan(p)
+			if tc.name == "table" {
+				require.Equal(t, []string{"Publication", "Create Publication"}, query.GetHeadings())
+				require.Len(t, columns, 2)
+				require.False(t, query.GetHasQueryPublicationMetadata())
+				return
+			}
+
+			require.True(t, query.GetHasQueryPublicationMetadata())
+			require.Equal(t, []string{"Publication", "Create Publication", "sql_mode", "div_precision_increment", "lower_case_table_names"}, query.GetHeadings())
+			require.Len(t, columns, 5)
+			require.Len(t, query.Steps, 1)
+			projections := query.Nodes[query.Steps[0]].ProjectList
+			require.Len(t, projections, len(columns))
+			proc := ctx.GetProcess()
+			var stringsShown []string
+			var numbersShown []int64
+			for i, wantType := range []types.T{types.T_varchar, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64} {
+				func() {
+					require.Equal(t, int32(wantType), columns[i].Typ.Id)
+					executor, err := colexec.NewExpressionExecutor(proc, projections[i])
+					require.NoError(t, err)
+					defer executor.Free()
+					value, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+					require.NoError(t, err)
+					require.False(t, value.IsNull(0))
+					if wantType == types.T_int64 {
+						numbersShown = append(numbersShown, vector.GetFixedAtNoTypeCheck[int64](value, 0))
+					} else {
+						stringsShown = append(stringsShown, value.GetStringAt(0))
+					}
+				}()
+			}
+			require.Equal(t, []int64{8, 0}, numbersShown)
+			require.Equal(t, "export", stringsShown[0])
+			require.Equal(t, sqlMode, stringsShown[2])
+			replay, err := mysql.ParseOneWithSQLMode(reqCtx, stringsShown[1], numbersShown[1], stringsShown[2])
+			require.NoError(t, err)
+			defer replay.Free()
+			create, ok := replay.(*tree.CreatePublication)
+			require.True(t, ok)
+			require.Equal(t, tree.Identifier("export"), create.Name)
+			require.Equal(t, tree.Identifier("sales"), create.Database)
+			require.Equal(t, comment, create.Comment)
+			require.NotNil(t, create.Query)
+			selectClause := create.Query.Select.(*tree.SelectClause)
+			comparison := selectClause.Where.Expr.(*tree.ComparisonExpr)
+			require.Equal(t, "path\\new", comparison.Right.(*tree.NumVal).String())
+		})
+	}
+}
 
 func TestQueryPublicationAuthorizationRetainsLogicalRead(t *testing.T) {
 	refs := []*plan.QueryPublicationReference{{
