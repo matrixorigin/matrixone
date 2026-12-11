@@ -15,6 +15,11 @@
 package usearchex
 
 /*
+// libmo (cgo/usearchex.c, linked via CGO_LDFLAGS) and its native dependencies.
+// This package is libmo's only Go caller, so it owns that link closure; the
+// mo-cgo-test wrapper reads these flags.
+#cgo LDFLAGS: -lm
+#cgo LDFLAGS: -L${SRCDIR}/../../../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../../../thirdparties/install/lib -lusearch_c
 #include <stdlib.h>
 #include <string.h>
 #include "../../../cgo/usearchex.h"
@@ -32,7 +37,7 @@ import (
 
 // FilteredSearchUnsafeWithMembership runs a usearch search that keeps only the
 // candidate keys present in the doc_id membership filter f. f must be built in C
-// memory (docfilter.CMembershipOf: cbitmap, CRoaring, C sorted64 or bloom); the C
+// memory (docfilter.CMembershipOf: cbitmap, sorted64 or bloom); the C
 // predicate tests each candidate key through its handle and kind. A nil filter
 // passes all keys.
 func FilteredSearchUnsafeWithMembership(

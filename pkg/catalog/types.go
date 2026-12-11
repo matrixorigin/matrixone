@@ -484,10 +484,13 @@ const (
 	SystemPersistRel   = "p"
 	SystemTransientRel = "t"
 
-	SystemOrdinaryRel     = "r"
-	SystemIndexRel        = "i"
-	SystemSequenceRel     = "S"
-	SystemViewRel         = "v"
+	SystemOrdinaryRel = "r"
+	SystemIndexRel    = "i"
+	SystemSequenceRel = "S"
+	SystemViewRel     = "v"
+	// SystemGraphRel is a SQL/PGQ property graph: a catalog-only relation
+	// whose rel_createsql holds its declaration.
+	SystemGraphRel        = "g"
 	SystemMaterializedRel = "m"
 	SystemExternalRel     = plan.SystemExternalRel
 	// Keep the former source relation kind as a catalog tombstone so legacy

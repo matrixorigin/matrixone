@@ -1626,6 +1626,29 @@ func TestFinalFetchForwardingBeforeBackendReplacement(t *testing.T) {
 	}
 }
 
+func TestSetOptionResponseCompletesRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		response  []byte
+		hasStatus bool
+	}{
+		{"OK", makeOKPacket(8), true},
+		{"EOF", makeLegacyEOFPacket(frontend.SERVER_STATUS_AUTOCOMMIT), true},
+		{"EOF with OK framing", makeDeprecatedEOFPacket(frontend.SERVER_STATUS_AUTOCOMMIT), true},
+		{"EOF without status", []byte{1, 0, 0, 1, 0xfe}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tun := &tunnel{}
+			tun.trackClientRequest([]byte{3, 0, 0, 0, byte(frontend.COM_SET_OPTION), 1, 0})
+			require.True(t, tun.hasInFlightClientRequest())
+			require.Equal(t, tc.hasStatus, tun.responseMayCarryTxnStatus(tc.response))
+			tun.trackServerResponse(tc.response)
+			require.False(t, tun.hasInFlightClientRequest())
+			require.False(t, tun.hasUnsafeClientState())
+		})
+	}
+}
+
 func TestTunnelRequestBoundaryTracker(t *testing.T) {
 	t.Run("nil and quit packets", func(t *testing.T) {
 		var nilTunnel *tunnel

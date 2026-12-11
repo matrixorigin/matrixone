@@ -981,6 +981,10 @@ func IfTypeCastSupported(sourceType, targetType types.T) bool {
 
 type castMode uint8
 
+// ExactDecimalCastOverload preserves an aggregate result's physical range
+// rather than applying the public CAST precision rules.
+const ExactDecimalCastOverload int32 = 11
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
@@ -1245,6 +1249,16 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				return explicitTemporalIntegerCast[uint64](parameters, result, proc, length, false)
 			}
 			return explicitTemporalIntegerCast[int64](parameters, result, proc, length, false)
+		}
+	}
+	if mode.isAssignment() && toType.Oid == types.T_int64 {
+		// Round temporal values before packing the clock or calendar into BIGINT.
+		// typeswitch:partial only DATETIME and TIME use this BIGINT assignment path.
+		switch fromType.Oid {
+		case types.T_datetime:
+			return opUnaryFixedToFixed(parameters, result, proc, length, roundedDatetimeInteger)
+		case types.T_time:
+			return opUnaryFixedToFixed(parameters, result, proc, length, roundedTimeInteger)
 		}
 	}
 	if mode.isAssignment() && fromType.Oid == types.T_datetime && toType.Oid == types.T_date {
@@ -7315,6 +7329,41 @@ func decimal256ToDecimal128(
 			return err
 		}
 		if err := to.Append(result, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// exactDecimalAggregateCast restores the aggregate's result metadata while
+// preserving its physical range. Public CAST has separate precision rules.
+func exactDecimalAggregateCast(
+	parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process,
+	length int,
+) error {
+	if len(parameters) != 2 || parameters[0].GetType().Oid != types.T_decimal256 ||
+		parameters[1].GetType().Oid != types.T_decimal128 ||
+		parameters[0].GetType().Scale != parameters[1].GetType().Scale {
+		return moerr.NewInternalErrorNoCtx("invalid exact decimal aggregate cast")
+	}
+	from := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](parameters[0])
+	to := vector.MustFunctionResult[types.Decimal128](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := from.GetValue(i)
+		if null {
+			if err := to.Append(types.Decimal128{}, true); err != nil {
+				return err
+			}
+			continue
+		}
+		extension := uint64(0)
+		if v.B64_127>>63 != 0 {
+			extension = ^extension
+		}
+		if v.B128_191 != extension || v.B192_255 != extension {
+			return moerr.NewInvalidInputNoCtx("Decimal128 sum overflow")
+		}
+		if err := to.Append(types.Decimal128{B0_63: v.B0_63, B64_127: v.B64_127}, false); err != nil {
 			return err
 		}
 	}

@@ -227,7 +227,6 @@ set @internal_index_name = (select distinct i.index_table_name
                               and t.relname = 't' and i.name = 'idx_a');
 set @internal_grant_sql = concat('grant select on table internal_grant_db.`',
                                   @internal_index_name, '` to internal_grant_role');
--- @regex("internal error",true)
 prepare internal_grant_stmt from @internal_grant_sql;
 drop database internal_grant_db;
 drop role internal_grant_role;

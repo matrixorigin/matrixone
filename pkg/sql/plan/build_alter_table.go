@@ -1319,9 +1319,11 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	}
 	// OriginString is the stable expression representation used to recreate
 	// generated columns for COPY. Missing text cannot prove the definitions are
-	// unchanged, so fail closed and validate the live FK endpoints.
+	// unchanged, and identical text can still have a different implicit
+	// temporal assignment cast. In either case validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
-		source.OriginString != target.OriginString
+		source.OriginString != target.OriginString ||
+		isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr)
 }
 
 func appendAlterGeneratedDependents(
@@ -1562,6 +1564,9 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 
 	if tableDef.ViewSql != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
+	}
+	if IsPropertyGraph(tableDef) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), tableDef.DbName, tableDef.Name)
 	}
 	if objRef.PubInfo != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")

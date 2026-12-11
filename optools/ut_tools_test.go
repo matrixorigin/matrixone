@@ -737,6 +737,12 @@ func TestSummarizeUTSetupReportsCumulativePhases(t *testing.T) {
 	if !strings.Contains(text, "fixture=shared-cluster phase=hour-start count=1 total=62.05m max=62.05m") {
 		t.Fatalf("missing hour duration summary: %s", text)
 	}
+	if !strings.Contains(text, "slow phase fixture=shared-cluster phase=hour-start duration=62.05m status=ready package=example/cluster test=TestCluster4 pid=? cluster=?") {
+		t.Fatalf("slow phase owner missing: %s", text)
+	}
+	if count := strings.Count(text, "[ut_setup] slow phase "); count != 5 {
+		t.Fatalf("slow phase output is not bounded to five records: got %d: %s", count, text)
+	}
 	if !strings.Contains(text, "fixture=issue26875 phase=database-create count=1 total=100.00ms max=100.00ms errors=1") {
 		t.Fatalf("missing setup error summary: %s", text)
 	}

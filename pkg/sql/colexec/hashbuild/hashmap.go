@@ -50,6 +50,7 @@ type HashmapBuilder struct {
 	executors             []colexec.ExpressionExecutor
 	uniqueKeys            uniqueKeyBatches
 	uniqueKeySlots        []bool
+	floatFilterSource     *plan.Expr // optional raw column; authoritative hash keys remain serialized
 	uniqueSels            []int64
 	cachedIntIterator     hashmap.Iterator
 	cachedStrIterator     hashmap.Iterator
@@ -426,6 +427,30 @@ func (hb *HashmapBuilder) evalBatch(batchIdx int, proc *process.Process) error {
 	return nil
 }
 
+// Only called for the optional native scan filter on a physical float join.
+func containsFloatNaN(v *vector.Vector, start, n int) bool {
+	if v.IsConstNull() || n == 0 {
+		return false
+	}
+	if v.IsConst() {
+		start, n = 0, 1
+	}
+	if v.GetType().Oid == types.T_float32 {
+		for _, x := range vector.MustFixedColNoTypeCheck[float32](v)[start : start+n] {
+			if math.IsNaN(float64(x)) {
+				return true
+			}
+		}
+	} else {
+		for _, x := range vector.MustFixedColNoTypeCheck[float64](v)[start : start+n] {
+			if math.IsNaN(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (hb *HashmapBuilder) abortExpressionEval(proc *process.Process) {
 	// Eval may allocate cached child/result vectors before returning an error.
 	// Destroy the complete executor tree so every exact allocation is released.
@@ -622,6 +647,7 @@ func (hb *HashmapBuilder) buildHashmap(
 	var err error
 	var itr hashmap.Iterator
 	rejectNaN := hb.hasNonReflexiveFloatKey()
+	hugePages := proc.HugePagesEnabled()
 	useIntHashMap := hb.keyWidth <= 8
 	if hb.mapAllocation == nil || hb.mapAllocationAccount == nil ||
 		hb.iteratorAllocation == nil || hb.batchAllocation == nil {
@@ -644,6 +670,9 @@ func (hb *HashmapBuilder) buildHashmap(
 			if err = hb.IntHashMap.SetRejectNaN(); err != nil {
 				return err
 			}
+		}
+		if err = hb.IntHashMap.SetHugePages(hugePages); err != nil {
+			return err
 		}
 		if hb.cachedIntIterator != nil {
 			hashmap.IteratorChangeOwner(hb.cachedIntIterator, hb.IntHashMap)
@@ -670,6 +699,9 @@ func (hb *HashmapBuilder) buildHashmap(
 			if err = hb.StrHashMap.SetRejectNaN(); err != nil {
 				return err
 			}
+		}
+		if err = hb.StrHashMap.SetHugePages(hugePages); err != nil {
+			return err
 		}
 		if hb.cachedStrIterator != nil {
 			hashmap.IteratorChangeOwner(hb.cachedStrIterator, hb.StrHashMap)
@@ -977,8 +1009,27 @@ buildUnits:
 		}
 
 		if needUniqueVec {
+			keys := hb.curVecs
+			var rawKeys [1]*vector.Vector
+			if src := hb.floatFilterSource; src != nil {
+				bat := hb.Batches.Buf[vecIdx1]
+				slot := int(src.GetCol().ColPos)
+				typ, _ := planExprType(src)
+				if slot >= len(bat.Vecs) || bat.Vecs[slot] == nil || *bat.Vecs[slot].GetType() != typ ||
+					containsFloatNaN(bat.Vecs[slot], vecIdx2, n) {
+					// A NaN cannot safely prune persisted blocks with SQL IN.
+					// Discard the whole optional set, including earlier chunks.
+					if err := hb.abandonOptionalRuntimeFilterKeys(proc); err != nil {
+						return err
+					}
+					needUniqueVec = false
+					continue buildUnits
+				}
+				rawKeys[0] = bat.Vecs[slot]
+				keys = rawKeys[:]
+			}
 			if hashOnPK {
-				err = hb.appendUniqueKeys(proc, vecIdx2, n, nil)
+				err = hb.appendUniqueKeys(proc, keys, vecIdx2, n, nil)
 			} else {
 				if hb.uniqueSels == nil {
 					hb.uniqueSels = make([]int64, 0, hashmap.UnitLimit)
@@ -991,7 +1042,7 @@ buildUnits:
 					}
 				}
 				hb.uniqueSels = newSels
-				err = hb.appendUniqueKeys(proc, 0, len(newSels), newSels)
+				err = hb.appendUniqueKeys(proc, keys, 0, len(newSels), newSels)
 			}
 			if err != nil {
 				cause := err

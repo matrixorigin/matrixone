@@ -4135,7 +4135,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
 						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
 					}
-					generatedCol, err = buildGeneratedExpr(ddlExpressionContext(ctx, ctx.GetProcess().Ctx), def, colType, allColDefs, ctx.GetProcess(), crc32CopyColumn(replay, colName))
+					bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
+					source := crc32CopyColumn(replay, colName)
+					generatedCol, err = buildGeneratedExpr(bindCtx, def, colType, allColDefs, ctx.GetProcess(), source)
+					if err == nil {
+						err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), generatedCol)
+					}
 				}
 				if err != nil {
 					return err
@@ -6546,6 +6551,9 @@ func buildTruncateTable(stmt *tree.TruncateTable, ctx CompilerContext) (*Plan, e
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
 		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), truncateTable.Database, truncateTable.Table)
+		}
 
 		truncateTable.TableId = tableDef.TblId
 		if tableDef.Fkeys != nil {
@@ -6723,6 +6731,16 @@ func buildDropTableSingle(ifExists bool, temporary bool, name *tree.TableName, c
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
 		}
 		// drop table if exists v0, v0 is view
+		dropTable.Table = ""
+		dropTable.TableDef = nil
+		return dropTable, nil
+	}
+
+	// A graph is dropped with DROP PROPERTY GRAPH.
+	if IsPropertyGraph(tableDef) {
+		if !dropTable.IfExists {
+			return nil, propertyGraphNotTable(ctx.GetContext(), dropTable.Database, dropTable.Table)
+		}
 		dropTable.Table = ""
 		dropTable.TableDef = nil
 		return dropTable, nil
@@ -7230,6 +7248,9 @@ func alterNativeIndexOption(option *tree.IndexOption) *tree.IndexOption {
 }
 
 func checkCreateIndexTableType(ctx context.Context, tableDef *TableDef) error {
+	if IsPropertyGraph(tableDef) {
+		return propertyGraphNotTable(ctx, tableDef.DbName, tableDef.Name)
+	}
 	if tableDef.TableType == catalog.SystemExternalRel {
 		isIceberg, err := IsIcebergTableDef(ctx, tableDef)
 		if err != nil {
@@ -7744,6 +7765,9 @@ func buildRenameTable(stmt *tree.RenameTable, ctx CompilerContext) (*Plan, error
 
 		if tableDef.ViewSql != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "you should use alter view statemnt for View")
+		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), schemaName, tableName)
 		}
 		if objRef.PubInfo != nil {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "cannot alter table in subscription database")
@@ -8732,6 +8756,9 @@ func buildLockTables(stmt *tree.LockTableStmt, ctx CompilerContext) (*Plan, erro
 		}
 		if tableDef == nil {
 			return nil, moerr.NewNoSuchTable(ctx.GetContext(), schemaName, tblName)
+		}
+		if IsPropertyGraph(tableDef) {
+			return nil, propertyGraphNotTable(ctx.GetContext(), schemaName, tblName)
 		}
 
 		if obj.PubInfo != nil {

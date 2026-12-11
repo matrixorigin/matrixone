@@ -3684,3 +3684,25 @@ func TestNewHiveInferListDir(t *testing.T) {
 	}
 	require.Error(t, badErr)
 }
+
+func TestNormalizePrepareParamRefsNormalizesStringDomainSource(t *testing.T) {
+	newParam := func(pos int32) *plan.Expr {
+		return &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: pos}}}
+	}
+	// The witness holds its own copy of parameter 3 (as DeepCopyExpr does) and
+	// also aliases the executable parameter 1 pointer.
+	aliased := newParam(1)
+	witnessCopy := newParam(3)
+	witness := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{aliased, witnessCopy}}}}
+	executable := newParam(3)
+	executable.PreparedNumeric = &plan.PreparedNumericMetadata{StringDomainSource: witness}
+	queryPlan := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
+		Steps: []int32{0},
+		Nodes: []*plan.Node{{ProjectList: []*plan.Expr{aliased, executable}}},
+	}}}
+
+	require.NoError(t, NormalizePrepareParamRefs(context.Background(), queryPlan))
+	require.Equal(t, int32(0), aliased.GetP().Pos, "aliased reference is decremented once")
+	require.Equal(t, int32(2), executable.GetP().Pos)
+	require.Equal(t, int32(2), witnessCopy.GetP().Pos, "witness copy must use the same zero-based ordinal as the executable tree")
+}

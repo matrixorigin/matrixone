@@ -101,8 +101,8 @@ class GPUContractTest(unittest.TestCase):
 
     def test_all_gpu_make_consumers_use_one_pixi_prefix(self):
         for directory, target in (
-            ("cgo", "mo.o"), ("cgo/cuda", "cuda.o"),
-            ("cgo/cuvs", "helper.o"), ("cgo/test", "test_add.exe"),
+            ("cgo", "usearchex.o"), ("cgo/cuda", "cuda.o"),
+            ("cgo/cuvs", "helper.o"),
         ):
             with self.subTest(directory=directory):
                 result = self.make(directory, "-B", target)
@@ -186,7 +186,7 @@ class GPUContractTest(unittest.TestCase):
         for changes in cases:
             with self.subTest(changes=changes):
                 env = dict(self.env, **changes)
-                make = self.make("cgo", "mo.o", env=env)
+                make = self.make("cgo", "usearchex.o", env=env)
                 self.assertNotEqual(make.returncode, 0)
                 self.assertNotIn("/usr/local/cuda", make.stdout)
                 shell = self.shell(env)
@@ -220,11 +220,11 @@ class GPUContractTest(unittest.TestCase):
         env = dict(self.env, MO_CL_CUDA="0")
         for name in ("PIXI_PROJECT_ROOT", "PIXI_ENVIRONMENT_NAME", "CONDA_PREFIX"):
             env.pop(name)
-        cpu = self.make("cgo", "-B", "mo.o", env=env)
+        cpu = self.make("cgo", "-B", "usearchex.o", env=env)
         self.assertEqual(cpu.returncode, 0, cpu.stderr)
         self.assertNotIn("nvcc", cpu.stdout)
         env["MO_CL_CUDA"] = "1"
-        for directory in ("cgo", "cgo/cuvs", "cgo/cuda", "cgo/test"):
+        for directory in ("cgo", "cgo/cuvs", "cgo/cuda"):
             with self.subTest(directory=directory):
                 clean = self.make(directory, "clean", env=env)
                 self.assertEqual(clean.returncode, 0, clean.stderr)

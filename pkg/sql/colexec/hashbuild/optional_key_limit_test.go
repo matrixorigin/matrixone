@@ -135,7 +135,7 @@ func TestOptionalRuntimeFilterKeyLimitBeforeCopy(t *testing.T) {
 	require.Greater(t, len(src.GetArea()), 1<<19)
 	// A contiguous copy could copy the dead megabyte. The optional filter
 	// must retain just the live value.
-	require.NoError(t, hb.appendUniqueKeys(proc, 0, 1, nil))
+	require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 0, 1, nil))
 	require.Equal(t, "short", hb.uniqueKeys.first.vecs[0].GetStringAt(0))
 	require.Less(t, len(hb.uniqueKeys.first.vecs[0].GetArea()), 1024)
 	for i := 0; i < 128; i++ {
@@ -143,11 +143,11 @@ func TestOptionalRuntimeFilterKeyLimitBeforeCopy(t *testing.T) {
 	}
 	// The count bound applies before any new allocation even when a PK path
 	// has duplicate or NULL values and its group count is still small.
-	require.ErrorIs(t, hb.appendUniqueKeys(proc, 1, 128, nil), runtimefilter.ErrOptionalKeySize)
+	require.ErrorIs(t, hb.appendUniqueKeys(proc, hb.curVecs, 1, 128, nil), runtimefilter.ErrOptionalKeySize)
 	require.Equal(t, 1, hb.uniqueKeys.count())
-	require.NoError(t, hb.appendUniqueKeys(proc, 1, 127, nil))
+	require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 1, 127, nil))
 	require.Equal(t, 128, hb.uniqueKeys.count())
-	require.ErrorIs(t, hb.appendUniqueKeys(proc, 128, 1, nil), runtimefilter.ErrOptionalKeySize)
+	require.ErrorIs(t, hb.appendUniqueKeys(proc, hb.curVecs, 128, 1, nil), runtimefilter.ErrOptionalKeySize)
 	require.Equal(t, 128, hb.uniqueKeys.count())
 	// Reuse cannot carry this optional policy into another generation.
 	hb.curVecs = nil
@@ -179,9 +179,9 @@ func TestOptionalRuntimeFilterKeyByteFallbackReleasesPriorKeys(t *testing.T) {
 	hb.curVecs = []*vector.Vector{src}
 	require.NoError(t, vector.AppendBytes(src, []byte("retained"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(src, []byte(strings.Repeat("x", 513)), false, proc.Mp()))
-	require.NoError(t, hb.appendUniqueKeys(proc, 0, 1, nil))
+	require.NoError(t, hb.appendUniqueKeys(proc, hb.curVecs, 0, 1, nil))
 	require.Greater(t, hb.mapAllocationAccount.Snapshot().Used, uint64(0))
-	err := hb.appendUniqueKeys(proc, 1, 1, nil)
+	err := hb.appendUniqueKeys(proc, hb.curVecs, 1, 1, nil)
 	require.ErrorIs(t, err, runtimefilter.ErrOptionalKeySize)
 	require.Equal(t, 1, hb.uniqueKeys.count())
 	require.NoError(t, hb.fallbackOptionalRuntimeFilterCollection(proc, err))

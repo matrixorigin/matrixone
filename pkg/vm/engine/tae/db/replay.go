@@ -291,13 +291,6 @@ func (replayer *WalReplayer) Schedule(
 	ctl *replayCtl,
 	err error,
 ) {
-	var (
-		wg       sync.WaitGroup
-		cmdQueue = make(chan *txnbase.TxnCmd, 100)
-	)
-	wg.Add(1)
-	go replayer.applyReplayTxnLoop(cmdQueue, &wg)
-
 	ctl = newReplayCtl(
 		replayer,
 		mode,
@@ -310,39 +303,58 @@ func (replayer *WalReplayer) Schedule(
 		},
 	)
 	ctx, ctl.causeCancel = context.WithCancelCause(ctx)
+	go replayer.runReplay(ctx, ctl, make(chan *txnbase.TxnCmd, 100))
+	return
+}
 
-	go func() {
-		var err2 error
-		defer func() {
-			logger := logutil.Info
-			if err2 != nil {
-				logger = logutil.Error
-			}
-			logger(
-				"Wal-Replay-Trace-End",
-				zap.Duration("apply-cost", replayer.applyDuration),
-				zap.Int("read-count", replayer.readCount),
-				zap.Int("apply-count", replayer.applyCount),
-				zap.Uint64("max-lsn", replayer.maxLSN.Load()),
-				zap.Error(err2),
-			)
-			ctl.Done(err2)
-		}()
-		err2 = replayer.db.Wal.Replay(
-			ctx,
-			replayer.MakeReplayHandle(cmdQueue),
-			ctl.GetMode,
-			nil,
-		)
-		cmdQueue <- txnbase.NewEndCmd()
-		close(cmdQueue)
-		wg.Wait()
-		if err2 != nil {
+func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQueue chan *txnbase.TxnCmd) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go replayer.applyReplayTxnLoop(cmdQueue, &wg)
+
+	queueClosed := false
+	closeQueueAndWait := func() {
+		if queueClosed {
 			return
 		}
-		err2 = replayer.postReplayWal()
+		cmdQueue <- txnbase.NewEndCmd()
+		close(cmdQueue)
+		queueClosed = true
+		wg.Wait()
+	}
+
+	var err error
+	normalExit := false
+	defer func() {
+		if !normalExit {
+			if err == nil {
+				err = moerr.NewInternalErrorNoCtx("WAL replay panicked")
+			}
+			// Ordinary returns still use the completion hook to release checkpoint pins.
+			ctl.onSuccess = nil
+		}
+		closeQueueAndWait()
+		logger := logutil.Info
+		if err != nil {
+			logger = logutil.Error
+		}
+		logger(
+			"Wal-Replay-Trace-End",
+			zap.Duration("apply-cost", replayer.applyDuration),
+			zap.Int("read-count", replayer.readCount),
+			zap.Int("apply-count", replayer.applyCount),
+			zap.Uint64("max-lsn", replayer.maxLSN.Load()),
+			zap.Error(err),
+		)
+		ctl.Done(err)
 	}()
-	return
+
+	err = replayer.db.Wal.Replay(ctx, replayer.MakeReplayHandle(cmdQueue), ctl.GetMode, nil)
+	closeQueueAndWait()
+	if err == nil {
+		err = replayer.postReplayWal()
+	}
+	normalExit = true
 }
 
 func (replayer *WalReplayer) MaxLSN() uint64 {
