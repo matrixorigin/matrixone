@@ -60,7 +60,6 @@ type DiskCache struct {
 		readGenerations    map[string]diskCachePathReadGeneration
 		nextReadGeneration uint64
 		retired            map[string]*byte // failed unlinks and failed range-directory listings
-		sourceMutated      bool
 		sourceMutations    int
 	}
 	retiredPaths atomic.Int32 // count, or -1 to bypass this cache generation on overflow

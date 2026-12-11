@@ -32,7 +32,6 @@ import (
 const (
 	diskCacheLive      = ".mo-cache-live-v1"
 	diskCacheDiscarded = ".mo-cache-discarded-v1"
-	diskCacheClean     = "clean-shutdown"
 )
 
 // Only these private directories belong to the generation manager. Legacy
@@ -64,6 +63,10 @@ func newFileServiceDiskCache(
 	// Never remove this file: every opener must lock the same inode, also
 	// when a previous Close timed out and is still draining.
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			logutil.Warn("disk cache bypassed: directory already in use", zap.String("cache-path", root))
+			return nil, nil
+		}
 		return nil, errors.Join(moerr.NewInternalErrorNoCtxf("cannot lock disk cache %q", root), err)
 	}
 
@@ -75,46 +78,23 @@ func newFileServiceDiskCache(
 		return nil, err
 	}
 
-	// Consume a clean generation's proof durably before serving even one
-	// cached byte. If this fails, do not start a service that can mutate the
-	// source and leave a potentially reusable proof behind.
-	proof := filepath.Join(live, diskCacheClean)
-	info, err := os.Lstat(proof)
-	if err == nil && !info.Mode().IsRegular() {
-		return nil, moerr.NewInternalErrorNoCtxf("invalid disk cache clean shutdown proof %q", proof)
+	// A peer can replace source objects even after our clean shutdown.
+	// Never open another generation's bytes. Keep just one discard slot.
+	err = os.Rename(live, filepath.Join(root, diskCacheDiscarded))
+	if err != nil && !os.IsNotExist(err) {
+		owned = false
+		go func() {
+			defer lock.Close()
+			g.removeDiscarded()
+		}()
+		logutil.Warn("disk cache bypassed: cannot isolate previous generation",
+			zap.String("cache-path", root), zap.Error(err))
+		return nil, nil
 	}
-	switch {
-	case err == nil:
-		if err := os.Remove(proof); err != nil {
+	if err == nil {
+		if err := syncCacheDirectory(root); err != nil {
 			return nil, err
 		}
-		if err := syncCacheDirectory(live); err != nil {
-			return nil, err
-		}
-	case os.IsNotExist(err):
-		// One fixed discard slot bounds disk usage. The active directory is
-		// empty before it can serve reads; reclamation is off startup's path.
-		err = os.Rename(live, filepath.Join(root, diskCacheDiscarded))
-		if err != nil && !os.IsNotExist(err) {
-			// No trust proof exists, so bypassing the disk cache is safe.
-			// Try to reclaim the previous discard under the same lock.
-			owned = false
-			go func() {
-				defer lock.Close()
-				g.removeDiscarded()
-			}()
-			logutil.Warn("disk cache bypassed: cannot isolate unverified generation",
-				zap.String("cache-path", root), zap.Error(err))
-			return nil, nil
-		}
-		if err == nil {
-			// Do not recreate live until the rename is durable.
-			if err := syncCacheDirectory(root); err != nil {
-				return nil, err
-			}
-		}
-	default:
-		return nil, err
 	}
 	cache, err := newDiskCacheWithDownloadWait(ctx, live,
 		fscache.ConstCapacity(int64(*config.DiskCapacity)), counters, true,
@@ -140,10 +120,8 @@ func (g *diskCacheGeneration) removeDiscarded() {
 	}
 }
 
-// Admit mutations before touching authoritative storage. Even a completed
-// mutation makes this generation cold on restart: do not rely on the power-
-// loss durability of each optional cache unlink (including implicit absence
-// after eviction). There is no added filesystem I/O on the delete/read paths.
+// Keep the directory lease until admitted source mutations finish their
+// cache invalidations, including if Close returns early on cancellation.
 func (d *DiskCache) beginSourceMutation() (func(), error) {
 	if d == nil || d.generation == nil {
 		return func() {}, nil
@@ -154,7 +132,6 @@ func (d *DiskCache) beginSourceMutation() (func(), error) {
 	if d.closed.Load() {
 		return nil, moerr.NewInternalErrorNoCtx("file service disk cache is closed")
 	}
-	p.sourceMutated = true
 	p.sourceMutations++
 	return func() {
 		p.L.Lock()
@@ -174,19 +151,5 @@ func (d *DiskCache) finishGeneration() {
 	for len(p.m) != 0 || p.sourceMutations != 0 {
 		p.Wait()
 	}
-	reusable := !p.sourceMutated && d.retiredPaths.Load() == 0
 	p.L.Unlock()
-	if !reusable {
-		return
-	}
-	// Only the clean close owner can create this marker. Its absence is the
-	// fallback if creation or persistence fails.
-	f, err := os.OpenFile(filepath.Join(d.path, diskCacheClean), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err == nil {
-		err = errors.Join(f.Close(), syncCacheDirectory(d.path))
-	}
-	if err != nil {
-		logutil.Warn("cannot preserve disk cache on close",
-			zap.String("cache-path", d.path), zap.Error(err))
-	}
 }

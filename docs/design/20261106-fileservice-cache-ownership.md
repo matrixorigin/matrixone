@@ -195,13 +195,13 @@ choice of which table switches is unchanged.
   the bytes those range reads fetch again.
 - Upgrade is by full shutdown; no mixed-version behavior is involved.
 - On this hotfix, a failed invalidation fences the affected cache paths in
-  process. Restart reuses warm files only after a drained close without source
-  invalidations, and durably consumes that proof before enabling cache reads.
-  Otherwise it isolates the old files before serving reads. Cleanup runs in the
-  background; there is only one discard slot, and a non-isolatable unverified
-  generation causes that start to bypass disk cache. This also conservatively
-  drops warm files after successful invalidating mutations. Each FileService
-  needs an exclusive cache directory on a mount that supports file locks,
+  process. Each start isolates the previous disk generation before opening any
+  cached file, even after clean shutdown: other nodes may have changed the source.
+  First reads after restart are cold. Cleanup runs in the background with one
+  discard slot. An instance that cannot isolate its old files or finds another
+  owner holding the directory lock bypasses its disk cache for that lifetime.
+  Use a distinct disk-path per instance for cache performance. The mount needs
+  file locks,
   atomic directory rename and directory sync. Use a fresh **disposable cache**
   directory on downgrade to an older binary without these guards. Do not
   remove the authoritative object store or a live cache.

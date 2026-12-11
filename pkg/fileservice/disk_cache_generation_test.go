@@ -88,9 +88,24 @@ func TestDiskCacheGenerationReopen(t *testing.T) {
 				read(first, "bcd", false)
 			}
 			read(first, "bcd", true)
+			// A legacy co-located peer shares both the source and configured
+			// cache root. It must serve I/O without using the owner's disk cache.
+			peer, err := NewLocalFS(ctx, "peer", source, config, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { peer.Close(context.Background()) })
+			require.Nil(t, peer.diskCache)
+			read(peer, "bcd", false)
 			closeFirst()
+			require.NoError(t, peer.Delete(ctx, object))
+			write(peer, newValue)
 			second, closeSecond := open()
-			read(second, "bcd", true) // verified, mutation-free close preserves warm reads
+			read(second, "vwx", false) // no local clean-close proof covers a peer's replace
+			if name == "whole" {
+				require.NoError(t, second.diskCache.SetFile(ctx, object, func(ctx context.Context) (io.ReadCloser, error) {
+					return second.NewReader(ctx, object)
+				}))
+			}
+			read(second, "vwx", true)
 			second.diskCache.removeFile = func(path string) error {
 				if path == stalePath {
 					return syscall.EACCES
@@ -111,6 +126,45 @@ func TestDiskCacheGenerationReopen(t *testing.T) {
 			read(third, "vwx", true)
 		})
 	}
+}
+
+func TestS3DiskCacheReopenAfterPeerDelete(t *testing.T) {
+	ctx := t.Context()
+	args := ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}
+	root, peerRoot := t.TempDir(), t.TempDir()
+	open := func(path string) (*S3FS, func()) {
+		t.Helper()
+		fs, err := NewS3FS(ctx, args, CacheConfig{DiskPath: &path,
+			DiskCapacity: ptrTo[toml.ByteSize](1 << 20), MemoryCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity)}, nil, false, false)
+		require.NoError(t, err)
+		closeFS := sync.OnceFunc(func() { fs.Close(context.Background()) })
+		t.Cleanup(closeFS)
+		fs.SetAsyncUpdate(false)
+		return fs, closeFS
+	}
+	owner, closeOwner := open(root)
+	require.NotNil(t, owner.diskCache)
+	other, _ := open(root) // released single-host launch config
+	require.Nil(t, other.diskCache)
+	require.NoError(t, other.Write(ctx, IOVector{FilePath: "key", Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}))
+	for _, hit := range []bool{false, true} {
+		v := IOVector{FilePath: "key", Entries: []IOEntry{{Size: 3}}}
+		func() {
+			defer v.Release()
+			require.NoError(t, owner.Read(ctx, &v))
+			require.Equal(t, "old", string(v.Entries[0].Data))
+			require.Equal(t, hit, v.Entries[0].fromCache == owner.diskCache)
+		}()
+	}
+	closeOwner()
+	peer, _ := open(peerRoot)
+	require.NotNil(t, peer.diskCache)
+	require.NoError(t, peer.Delete(ctx, "key"))
+	reopened, _ := open(root)
+	require.NotNil(t, reopened.diskCache)
+	v := IOVector{FilePath: "key", Entries: []IOEntry{{Size: 3}}}
+	defer v.Release()
+	require.True(t, moerr.IsMoErrCode(reopened.Read(ctx, &v), moerr.ErrFileNotFound))
 }
 
 func TestDiskCacheGenerationUnverifiedStartup(t *testing.T) {
@@ -139,7 +193,7 @@ func TestDiskCacheGenerationUnverifiedStartup(t *testing.T) {
 			t.Cleanup(func() { cache.Close(context.Background()) })
 			require.NoFileExists(t, stale)
 			other, err := newFileServiceDiskCache(ctx, config, nil, "")
-			require.Error(t, err) // cannot reopen a live container's cache
+			require.NoError(t, err) // live container retains the cache; peer bypasses it
 			require.Nil(t, other)
 		})
 	}
@@ -163,7 +217,7 @@ func TestDiskCacheGenerationCloseKeepsLeaseWhileMutationDrains(t *testing.T) {
 	_, err = cache.beginSourceMutation()
 	require.Error(t, err)
 	second, err := newFileServiceDiskCache(ctx, config, nil, "")
-	require.Error(t, err)
+	require.NoError(t, err)
 	require.Nil(t, second)
 
 	done()
@@ -171,7 +225,6 @@ func TestDiskCacheGenerationCloseKeepsLeaseWhileMutationDrains(t *testing.T) {
 	defer cancel()
 	cache.Close(closeCtx)
 	require.NoError(t, closeCtx.Err())
-	require.NoFileExists(t, filepath.Join(cache.path, diskCacheClean))
 	second, err = newFileServiceDiskCache(ctx, config, nil, "")
 	require.NoError(t, err)
 	require.NotNil(t, second)
@@ -220,7 +273,10 @@ func TestDiskCacheGenerationReadCannotOpenReusedPath(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, second)
 	t.Cleanup(func() { second.Close(context.Background()) })
-	// Ensure the same pathname is available to the old reader after reuse.
+	// Repopulate the new cold generation while the old reader is paused.
+	require.NoError(t, second.SetFile(ctx, "object", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("new")), nil
+	}))
 	require.FileExists(t, second.pathForFile("object"))
 	unblock()
 	<-result
