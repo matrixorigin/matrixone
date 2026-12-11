@@ -35,7 +35,7 @@ type LocalInsertObjectRegistry struct {
 	fs          fileservice.FileService
 	mu          sync.Mutex
 	limit, used int
-	garbage     list.List
+	garbage     list.List // objectio.ObjectId reservations or exact string names
 	closed      bool
 	wake        chan struct{}
 	stop        context.CancelFunc
@@ -178,7 +178,7 @@ func (s *LocalInsertObjects) Finish() int {
 	defer r.mu.Unlock()
 	n := len(s.pending)
 	for id := range s.pending {
-		r.garbage.PushBack(objectio.BuildObjectNameWithObjectID(&id).String())
+		r.garbage.PushBack(id)
 	}
 	s.pending = nil
 	s.active = false
@@ -233,31 +233,36 @@ func (r *LocalInsertObjectRegistry) collect(ctx context.Context) int {
 		r.mu.Unlock()
 		return 0
 	}
-	var names [64]string
+	var objects [64]any
 	for i := range n {
 		elem := r.garbage.Front()
-		names[i] = r.garbage.Remove(elem).(string)
+		objects[i] = r.garbage.Remove(elem)
 	}
 	r.mu.Unlock()
 
-	failed := names[:0]
+	failed := objects[:0]
 	remaining := n
-	for i, name := range names[:n] {
+	for i, object := range objects[:n] {
 		if ctx.Err() != nil {
 			remaining = i
 			break
 		}
+		name, exact := object.(string)
+		if !exact {
+			id := object.(objectio.ObjectId)
+			name = objectio.BuildObjectNameWithObjectID(&id).String()
+		}
 		if err := r.fs.Delete(ctx, name); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-			failed = append(failed, name)
+			failed = append(failed, object)
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, name := range names[remaining:n] {
-		r.garbage.PushBack(name)
+	for _, object := range objects[remaining:n] {
+		r.garbage.PushBack(object)
 	}
-	for _, name := range failed {
-		r.garbage.PushBack(name)
+	for _, object := range failed {
+		r.garbage.PushBack(object)
 	}
 	deleted := remaining - len(failed)
 	r.used -= deleted
