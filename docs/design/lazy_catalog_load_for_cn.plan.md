@@ -237,9 +237,9 @@ SELECT relname FROM mo_catalog.mo_tables WHERE account_id = @id;
 | `ExecuteIterationWithRuntime` | ISCP worker 在本 CN 选取迭代事务快照前，激活该作业的源账户 |
 | `activateRemoteTenantCatalog` | 远端 CN 执行 pipeline 时的账户 |
 
-`SHOW ACCOUNTS` 从 sys catalog 枚举账号，不改变当前 CN 的订阅。lazy CN 仍会列出冷租户，
-但其库数和表数可能不完整。需要准确计数时，先在同一 CN 显式激活目标租户；
-全局盘点应使用 full CN，执行全量 `SHOW ACCOUNTS` 的 StorageUsage 任务也应调度到 full CN。
+sys 的 `SHOW ACCOUNTS`（含 `LIKE`）只允许在 full CN 上执行。lazy CN 直接报错，
+不隐式激活或转发，即使目标租户已经激活也一样。执行该语句的 StorageUsage 任务应调度到 full CN。
+普通租户的 `SHOW ACCOUNTS` 只返回自己，在两种 CN 上均可执行。
 
 具体数据库的发布在 `mo_pubs.extra`（可空 JSON 对象）中保存 `source_account_id`。
 它是物理源库所属租户，不是发布租户，也不是订阅名单；`0` 表示 sys，不等于缺失。

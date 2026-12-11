@@ -77,7 +77,6 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 			"drop pitr if exists lazy_account_pitr",
 			"drop account if exists lazy_pitr_owner",
 			"drop account if exists lazy_catalog_reader_owner",
-			"drop account if exists lazy_counts_owner",
 			"drop account if exists lazy_remote_owner",
 			"drop snapshot if exists lazy_admission_snapshot",
 			"drop account if exists lazy_snapshot_owner",
@@ -134,38 +133,6 @@ func TestLazyCatalogCrossAccountAdmission(t *testing.T) {
 		check("select count(*) from mo_catalog.mo_tables where account_id=%d and reldatabase='lazy_catalog_reader_db' and relname='two'", 1)
 		execSQLRequire(t, ctx, tenant, "drop table lazy_catalog_reader_db.two")
 		check("select count(*) from mo_catalog.mo_tables where account_id=%d and reldatabase='lazy_catalog_reader_db' and relname='two'", 0)
-	})
-
-	t.Run("show accounts leaves cold tenants unsubscribed", func(t *testing.T) {
-		execSQLRequire(t, ctx, sys0, "create account lazy_counts_owner admin_name 'admin' identified by '111'")
-		tenant := open(t, 0, "lazy_counts_owner#admin#accountadmin")
-		execSQLRequire(t, ctx, tenant, "create database lazy_counts_db")
-		execSQLRequire(t, ctx, tenant, "create table lazy_counts_db.t(id int)")
-		id := accountID(t, "lazy_counts_owner")
-		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
-		counts := func(db *sql.DB) [2]string {
-			rows, err := db.QueryContext(ctx, "show accounts like 'lazy_counts_owner'")
-			require.NoError(t, err)
-			defer rows.Close()
-			columns, err := rows.Columns()
-			require.NoError(t, err)
-			values := make([]sql.NullString, len(columns))
-			dest := make([]any, len(columns))
-			for i := range values {
-				dest[i] = &values[i]
-			}
-			require.True(t, rows.Next())
-			require.NoError(t, rows.Scan(dest...))
-			require.Equal(t, "lazy_counts_owner", values[0].String)
-			require.False(t, rows.Next())
-			require.NoError(t, rows.Err())
-			return [2]string{values[5].String, values[6].String}
-		}
-		counts(sys1)
-		execSQLRequire(t, ctx, sys1, "show accounts")
-		require.False(t, eng1.PushClient().CanServeAccount(id, types.MaxTs().ToTimestamp()))
-		execSQLRequire(t, ctx, sys1, fmt.Sprintf("select mo_ctl('cn','ActivateTenantCatalog','%d')", id))
-		require.Equal(t, counts(sys0), counts(sys1), "an explicitly activated tenant has complete counts")
 	})
 
 	t.Run("snapshot activates a cold owner", func(t *testing.T) {
