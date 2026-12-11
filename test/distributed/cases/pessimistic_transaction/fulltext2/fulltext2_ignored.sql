@@ -87,8 +87,13 @@ alter table t alter reindex ix fulltext2 merge max_bad_records=1;
 show create table t;
 -- @ignore:6
 show index status from t;
+set @t_ft2_storage = (select index_table_name from mo_catalog.mo_indexes where name = 'ix' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 't') limit 1);
 insert into t values (3,'{"a":"laterword"}');
+set @t_tail_sql = concat('select count(*) > 0 as tail_ready from `', database(), '`.`', @t_ft2_storage, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare t_tail from @t_tail_sql;
 -- @wait_expect(1, 60)
+execute t_tail;
+deallocate prepare t_tail;
 select id from t where match(v) against('laterword');
 -- @ignore:6
 show index status from t;

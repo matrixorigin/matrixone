@@ -123,7 +123,14 @@ t  ¦  CREATE TABLE `t` (
 show index status from t;
 ➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,65535,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
 ix  ¦  t  ¦  running  ¦  null  ¦  1  ¦  1  ¦  2026-12-09 19:08:44
+set @t_ft2_storage = (select index_table_name from mo_catalog.mo_indexes where name = 'ix' and algo = 'fulltext2' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 't') limit 1);
 insert into t values (3,'{"a":"laterword"}');
+set @t_tail_sql = concat('select count(*) > 0 as tail_ready from `', database(), '`.`', @t_ft2_storage, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare t_tail from @t_tail_sql;
+execute t_tail;
+➤ tail_ready[-7,1,0]  𝄀
+1
+deallocate prepare t_tail;
 select id from t where match(v) against('laterword');
 ➤ id[-5,64,0]  𝄀
 3
