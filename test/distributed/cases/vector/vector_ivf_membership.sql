@@ -8,6 +8,9 @@
 -- results, so each section verifies the same ranked output. lists=2 with
 -- probe_limit>=lists probes every centroid, so results are deterministic.
 
+set @ivf_membership_saved_preload = @@session.ivf_preload_entries;
+set @ivf_membership_saved_probe = @@session.probe_limit;
+set @ivf_membership_saved_fulltext = @@session.experimental_fulltext_index;
 set ivf_preload_entries = 0;
 set probe_limit = 5;
 
@@ -221,3 +224,7 @@ select id from persisted_match where category='A' order by l2_distance(v,'[0.04,
 select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=post';
 select id from persisted_match where category='A' order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=force';
 drop database ivf_membership;
+set session experimental_fulltext_index = @ivf_membership_saved_fulltext;
+set session probe_limit = @ivf_membership_saved_probe;
+set session ivf_preload_entries = @ivf_membership_saved_preload;
+select @@session.experimental_fulltext_index = @ivf_membership_saved_fulltext and @@session.probe_limit = @ivf_membership_saved_probe and @@session.ivf_preload_entries = @ivf_membership_saved_preload as session_settings_restored;
