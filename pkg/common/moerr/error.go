@@ -185,6 +185,7 @@ const (
 	ErrIndexDatalink          uint16 = 20352
 	ErrBadNullError           uint16 = 20353
 	ErrDupValueInType         uint16 = 20354
+	ErrUnsupportedPS          uint16 = 20355
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -283,6 +284,7 @@ const (
 	// ER_FK_COLUMN_NOT_NULL). The action could never write NULL at runtime.
 	ErrFkColumnNotNull uint16 = 20484
 	ErrSPCaseNotFound  uint16 = 20485
+	ErrWrongAutoKey    uint16 = 20486
 
 	// Group 5: rpc errors
 	//
@@ -568,6 +570,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrConstraintViolation:          {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
 	ErrBadNullError:                 {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
 	ErrDupValueInType:               {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
+	ErrUnsupportedPS:                {ER_UNSUPPORTED_PS, []string{MySQLDefaultSqlState}, "This command is not supported in the prepared statement protocol yet"},
 	ErrDuplicateCheckConstraintName: {ER_CHECK_CONSTRAINT_DUP_NAME, []string{MySQLDefaultSqlState}, "Duplicate check constraint name '%-.192s'"},
 	ErrIndexVectorDimension:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector dimension does not match the index: %s"},
 	ErrIndexVectorNonFinite:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector has a NaN or infinite element"},
@@ -678,6 +681,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrMultiplePriKey:                           {ER_MULTIPLE_PRI_KEY, []string{"42000"}, "Multiple primary key defined"},
 	ErrTooManyKeys:                              {ER_TOO_MANY_KEYS, []string{"42000"}, "Too many keys specified; max %d keys allowed"},
 	ErrTooManyKeyParts:                          {ER_TOO_MANY_KEY_PARTS, []string{"42000"}, "Too many key parts specified; max %d parts allowed"},
+	ErrWrongAutoKey:                             {ER_WRONG_AUTO_KEY, []string{"42000"}, MysqlErrorMsgRefer[ER_WRONG_AUTO_KEY].ErrorMsgOrFormat},
 	ErrWrongColumnName:                          {ER_WRONG_COLUMN_NAME, []string{"42000"}, "Incorrect column name '%-.100s'"},
 	ErrWrongNameForIndex:                        {ER_WRONG_NAME_FOR_INDEX, []string{"42000"}, "Incorrect index name '%-.100s'"},
 	ErrInvalidDefault:                           {ER_INVALID_DEFAULT, []string{"42000"}, "Invalid default value for '%-.192s'"},
@@ -2029,6 +2033,10 @@ func NewErrWrongColumnName(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrWrongColumnName, k)
 }
 
+func NewErrWrongAutoKey(ctx context.Context) *Error {
+	return newError(ctx, ErrWrongAutoKey)
+}
+
 func NewErrWrongNameForIndex(ctx context.Context, k any) *Error {
 	return newError(ctx, ErrWrongNameForIndex, k)
 }
@@ -2139,6 +2147,10 @@ func NewErrFKNoReferencedRow2(ctx context.Context) *Error {
 
 func NewTableMustHaveVisibleColumn(ctx context.Context) *Error {
 	return newError(ctx, ErrTableMustHaveAVisibleColumn)
+}
+
+func NewUnsupportedPS(ctx context.Context) *Error {
+	return newError(ctx, ErrUnsupportedPS)
 }
 
 func NewMaxPreparedStmtCountReached(ctx context.Context, limit uint64) *Error {

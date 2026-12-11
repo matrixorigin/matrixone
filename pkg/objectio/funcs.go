@@ -126,6 +126,12 @@ type ReadOneBlockOption uint8
 // all decoded views have been consumed. Only scalar/owned results may escape.
 const ShareScopedDecodedColumn ReadOneBlockOption = 1
 
+// ShareInFlightArray coalesces overlapping conversions of one array column.
+// Each reader owns its cache data reference, including any separately pinned view.
+const ShareInFlightArray ReadOneBlockOption = 2
+
+const firstPhysicalArray = -2
+
 func ReadOneBlock(
 	ctx context.Context,
 	meta *ObjectDataMeta,
@@ -141,6 +147,8 @@ func ReadOneBlock(
 	sharedPosition := -1
 	if len(seqnums) == 1 && len(typs) == 1 && slices.Contains(options, ShareScopedDecodedColumn) {
 		sharedPosition = 0
+	} else if len(seqnums) == len(typs) && slices.Contains(options, ShareInFlightArray) {
+		sharedPosition = firstPhysicalArray
 	}
 	return readOneBlockWithMeta(ctx, meta, name, blk, seqnums, typs, m, fs, columnCacheConstructorFactory, policy,
 		sharedPosition, nil)
@@ -241,13 +249,19 @@ func readOneBlockWithMeta(
 		col := blkmeta.ColumnMeta(seqnum)
 		ext := col.Location()
 		entry := newColumnIOEntry(ext, factory)
+		if dictColumnCandidate(meta, blkmeta, seqnum, col) {
+			entry.ToCacheData = dictColumnConstructor(entry.ToCacheData, int64(ext.OriginSize()), ext.Alg())
+			entry.CachedDataSize = dictCachedDataSize(meta, blkmeta, seqnum, col)
+		}
 		if i == sharedPosition && selectedEntry != nil {
 			entry = *selectedEntry
-		} else if i == sharedPosition && typs[i].Oid.IsArrayRelate() {
+		} else if (i == sharedPosition || sharedPosition == firstPhysicalArray) && typs[i].Oid.IsArrayRelate() {
 			entry.DecodeSharing = fileservice.DecodeSharing{
-				Codec:      "objectio-validated-column-v1",
-				Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
+				InFlightOnly: sharedPosition == firstPhysicalArray,
+				Codec:        "objectio-validated-column-v1",
+				Parameters:   [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())},
 			}
+			sharedPosition = -1
 		}
 		ioVec.Entries = append(ioVec.Entries, entry)
 	}
@@ -487,7 +501,10 @@ func ReadOneBlockAllColumnsWindow(
 			}
 			continue
 		}
-		if maxSourceBytes > 0 && int64(ext.OriginSize()) > int64(maxSourceBytes) {
+		// A DICT column is smaller than any plain form of its rows, and the
+		// streaming reader reads only plain ones.
+		if maxSourceBytes > 0 && int64(ext.OriginSize()) > int64(maxSourceBytes) &&
+			!writtenAsDict(col, types.T(col.DataType()).ToType(), int(meta.GetBlockMeta(id).GetRows())) {
 			bat.Vecs[i], err = readLegacyColumnWindow(
 				ctx, name, ext, offset, length, fs, mp, spillFactory,
 			)

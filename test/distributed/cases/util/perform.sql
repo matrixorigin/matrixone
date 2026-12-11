@@ -12,8 +12,10 @@ perform select perform from perform_db.perform where perform > 100;
 perform with cte as (select perform from perform_db.perform where perform > 1) select * from cte order by perform;
 perform select perform from perform_db.perform where perform = 1 union all select perform from perform_db.perform where perform = 2 order by perform;
 
-perform select 1; select 'after-perform' as marker;
-select 'before-perform' as marker; perform select 1;
+perform select 1;
+select 'after-perform' as marker;
+select 'before-perform' as marker;
+perform select 1;
 
 set save_query_result = on;
 perform select perform as value from perform_db.perform order by perform;

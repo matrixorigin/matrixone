@@ -299,6 +299,15 @@ ifeq ($(TYPECHECK),1)
 	BUILD_TAGS += typecheck
 endif
 
+# Native allocator behind the MPool and CAllocator: libc malloc (default) or
+# jemalloc (MO_MALLOC=jemalloc). Fixed at build time.
+MO_MALLOC ?= libc
+ifeq ($(MO_MALLOC),jemalloc)
+	BUILD_TAGS += mo_jemalloc
+else ifneq ($(MO_MALLOC),libc)
+$(error MO_MALLOC must be libc or jemalloc)
+endif
+
 SIRIUS_SDK ?=
 SIRIUS_BUILD_MODE ?= release
 SIRIUS_MERGED_REF ?=
@@ -594,6 +603,9 @@ UT_PARALLEL ?= 1
 UT_LIGHT_PARALLEL ?= 6
 UT_LINK_PARALLEL ?= 3
 UT_SHARD ?= all
+# Optional root-cost profile for deterministic batching. Missing files keep
+# the existing round-robin layouts; unprofiled roots are distributed evenly.
+UT_RACE_COST_PROFILE ?= $(ROOT_DIR)/optools/testdata/ut_race_cost_profile.tsv
 # The outer lifecycle budget covers every sequential UT stage, not one package.
 # A cold race run can spend over an hour in light/issues/embedded before the
 # heavy/engine/plan stages start. Keep per-package UT_TIMEOUT unchanged and
@@ -646,7 +658,7 @@ UT_OVERLAP_LIGHT_PARALLEL ?= 2
 # to receive TERM and bounded KILL cleanup in sequence.
 UT_HELPER_TERM_GRACE_TICKS ?= 60
 export UT_EMBEDDED_BATCHES
-export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_HELPER_TERM_GRACE_TICKS
+export UT_SHARD UT_HARD_TIMEOUT UT_HEARTBEAT_INTERVAL UT_PREBUILD_EMBEDDED UT_PREBUILD_MIN_FREE_KB UT_EMBEDDED_HARD_TIMEOUT_SECONDS UT_ISSUES_BATCHES UT_ISSUES_BATCH_PARALLEL UT_EMBEDDED_PACKAGE_PARALLEL UT_OVERLAP_PLAN PLAN_RACE_PARALLEL PLAN_TEST_PARALLEL UT_OVERLAP_LIGHT UT_OVERLAP_LIGHT_PARALLEL UT_LIGHT_PARALLEL UT_LINK_PARALLEL UT_HELPER_TERM_GRACE_TICKS UT_RACE_COST_PROFILE
 # Native compilation runs before Go tests, so it can use an explicit UT CPU
 # budget without increasing peak race-test memory. With the default UT value,
 # omit -j and preserve recursive make's jobserver contract: a plain make stays

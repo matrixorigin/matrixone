@@ -13383,6 +13383,29 @@ var supportedControlBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `mo_logtail_applied_time`
+	{
+		functionId: MO_LOGTAIL_APPLIED_TIME,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+
+		Overloads: []overload{
+			{
+				overloadId:      0,
+				args:            []types.T{},
+				volatile:        true,
+				realTimeRelated: true,
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_varchar.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return moLogtailAppliedTime
+				},
+			},
+		},
+	},
+
 	// function `mo_ctl`
 	{
 		functionId: MO_CTL,
@@ -17546,14 +17569,31 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			newOp: func() executeLogicOfOverload {
 				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-					if length > 0 && parameters[0].HasNull() {
-						column := parameters[1]
+					input, column := parameters[0], parameters[1]
+					res := vector.MustFunctionResult[bool](result)
+					if length > 0 && input.HasNull() {
 						if column.IsNull(0) {
 							return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
 						}
-						return moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+						err := moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+						if !statementIgnore(proc) {
+							return err
+						}
+						// Preserve the assertion's filter result and one warning
+						// per rejected row when the statement uses IGNORE.
+						var warnings process.WarningAccumulator
+						warnings.SetWarningRetentionForProcess(proc)
+						defer warnings.Reset()
+						for i := range length {
+							ok := !input.IsNull(uint64(i))
+							if !ok {
+								warnings.Add(err.MySQLCode(), err.Error())
+							}
+							res.AppendMustValue(ok)
+						}
+						warnings.Flush(proc)
+						return nil
 					}
-					res := vector.MustFunctionResult[bool](result)
 					for range length {
 						res.AppendMustValue(true)
 					}

@@ -429,7 +429,7 @@ g    ni    bb    vb
 CREATE TABLE bitwise_ctas_not_null_29323 (v INT NOT NULL);
 INSERT INTO bitwise_ctas_not_null_29323 VALUES (NULL);
 -- @regex("Column 'v' cannot be null", true)
-constraint violation: Column 'v' cannot be null
+Column 'v' cannot be null
 SELECT COUNT(*) AS rejected_rows FROM bitwise_ctas_not_null_29323;
 rejected_rows
 0

@@ -1537,6 +1537,9 @@ func bindWindowFuncExpr(b windowFuncExprBinder, ctx *BindContext, funcName strin
 		Expr: &plan.Expr_W{W: w},
 	})
 	ctx.windowByAst[astStr] = colPos
+	if ctx.builder != nil {
+		ctx.builder.rememberLiteralZeroValueWindow(astExpr, ws, ctx.windows[colPos])
+	}
 
 	return buildWindowColRefExpr(ctx, w.WindowFunc.Typ, colPos), nil
 }

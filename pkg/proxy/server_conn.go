@@ -60,11 +60,9 @@ type ServerConn interface {
 	ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, error)
 	// GetCNServer returns the cn server instance of the server connection.
 	GetCNServer() *CNServer
-	// SetConnResponse sets the login response which is returned from a cn server.
-	// It is mainly used in connection cache. When a connection is reused, the response
-	// will be sent to client.
+	// SetConnResponse and GetConnResponse carry the current cache borrow's
+	// login OK payload from the backend to the client.
 	SetConnResponse(r []byte)
-	// GetConnResponse returns the connection response which is got from a cn server.
 	GetConnResponse() []byte
 	// CreateTime return the creation time of the server connection.
 	CreateTime() time.Time
@@ -95,9 +93,11 @@ type serverConn struct {
 		registered bool
 		closed     bool
 	}
-	// connResp is the response bytes which is got from cn server when
-	// connect to the cn.
+	// connResp is the OK payload from the latest cache borrow.
 	connResp []byte
+	// cacheReauthenticated records whether the latest cache borrow ran CN
+	// reauthentication (which already validated and selected the login DB).
+	cacheReauthenticated bool
 	// createTime is the creation time of this connection.
 	createTime time.Time
 	// closeOnce only close the connection once.
@@ -111,6 +111,32 @@ type serverConn struct {
 }
 
 var _ ServerConn = (*serverConn)(nil)
+
+type cacheReauthStateConn interface {
+	SetCacheReauthenticated(bool)
+	CacheReauthenticated() bool
+}
+
+func (s *serverConn) SetCacheReauthenticated(reauthenticated bool) {
+	s.cacheReauthenticated = reauthenticated
+}
+
+func (s *serverConn) CacheReauthenticated() bool {
+	return s.cacheReauthenticated
+}
+
+func setServerConnCacheReauthenticated(sc ServerConn, reauthenticated bool) {
+	if stateful, ok := sc.(cacheReauthStateConn); ok {
+		stateful.SetCacheReauthenticated(reauthenticated)
+	}
+}
+
+func serverConnCacheReauthenticated(sc ServerConn) bool {
+	if stateful, ok := sc.(cacheReauthStateConn); ok {
+		return stateful.CacheReauthenticated()
+	}
+	return false
+}
 
 type contextStmtExecutor interface {
 	ExecStmtContext(
@@ -147,9 +173,8 @@ const (
 	// general 16 MiB MySQL payload maximum: doing so lets one CN response create
 	// an unaccounted, connection-lifetime buffer in the Proxy.
 	proxyBackendPacketLimit = 64 * 1024
-	// A successful authentication response is retained for connection-cache
-	// reuse. Normal OK packets are tiny; cap this distinct lifetime class so a
-	// CN cannot turn the transient packet allowance into steady memory.
+	// Bound authentication replies and the OK payload carried across a
+	// cache borrow separately from the transient control-packet allowance.
 	proxyBackendAuthResponseLimit     = 1024
 	proxyBackendRetainedResponseLimit = proxyBackendAuthResponseLimit + frontend.PacketHeaderLength
 	// CN waits 200ms for the ExtraInfo preface before falling back to a direct
@@ -666,6 +691,18 @@ func (s *serverConn) ExecStmt(stmt internalStmt, resp chan<- []byte) (bool, erro
 			return false, err
 		}
 		bs := packetToBytes(res)
+		if stmt.singleResponse {
+			// This COM_QUERY starts at sequence zero and must produce one reply.
+			if res.SequenceID != 1 {
+				return false, moerr.NewInternalErrorNoCtx("unexpected sequence ID from backend control statement")
+			}
+			if !isOKPacket(bs) && !isErrPacket(bs) {
+				return false, moerr.NewInternalErrorNoCtx("expected OK or ERR from backend control statement")
+			}
+			if s.mysqlProto.HasBufferedReadData() {
+				return false, moerr.NewInternalErrorNoCtx("unexpected trailing bytes after backend control statement")
+			}
+		}
 		if resp != nil {
 			sendResp(bs, resp)
 		}

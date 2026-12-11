@@ -31,7 +31,9 @@ CREATE DEFINER=' view fake \' VIEW fake AS select 0'@'%' VIEW escaped_quoted_def
 CREATE DEFINER=$q$ view fake as select 0$q$ VIEW dollar_quoted_definer_v AS select a from t;
 /*!50001 CREATE VIEW executable_dollar_terminator_v AS select $q$x*/y$q$ as s */;
 /*!50001 CREATE VIEW executable_double_quote_terminator_v AS select "x\"*/y" as s */;
-/*!50001 CREATE VIEW executable_double_minus_v AS select 1--2 as x */;
+-- mo-tester treats the two minus signs as a comment. Put the terminator on the next line.
+/*!50001 CREATE VIEW executable_double_minus_v AS select 1--2 as x */
+;
 CREATE VIEW check_option_v AS select a from t WITH CASCADED CHECK OPTION;
 
 -- New tenants may expose the predecessor VIEWS definition until

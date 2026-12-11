@@ -1484,7 +1484,7 @@ create table abnormal01 (col1 int default null );
 insert into abnormal01 values (1), (null);
 drop table if exists abnormal02;
 create table test.abnormal02 (col1 int not null) as select col1 from abnormal01;
-constraint violation: Column 'col1' cannot be null
+Column 'col1' cannot be null
 drop table abnormal01;
 drop table if exists abnormal03;
 create table abnormal03 (col1 int, col2 bigint);
@@ -2172,7 +2172,7 @@ select * from coalesce_left order by l_id;
 1  ¦  100  𝄀
 2  ¦  -1
 create table explicit_not_null_reject (r_id int not null) as select r.id from l left join r on l.id = r.id;
-constraint violation: Column 'r_id' cannot be null
+Column 'r_id' cannot be null
 show tables like 'explicit_not_null_reject';
 ➤ Tables_in_ctas_null_extension_26828[12,-1,0]
 select table_name, column_name, is_nullable from information_schema.columns where table_schema = 'ctas_null_extension_26828' and table_name in ('coalesce_left', 'derived_right', 'direct_left', 'scalar_direct', 'scalar_view_ctas', 'view_full') and column_name <> '__mo_fake_pk_col' order by table_name, ordinal_position;

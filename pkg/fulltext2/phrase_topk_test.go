@@ -204,6 +204,15 @@ func checkPhraseWorkerParity(t *testing.T, idx *Index, parser, phrase string, sl
 	where.docFilter = noAllocMembershipFilter{target: pk}
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 		for _, filter := range []*prefilter{nil, includeFilter, &where} {
+			// DF collection is independent of the B+/B/NL query mode. Check it
+			// once per worker count and k instead of repeating it for every mode.
+			for _, threads := range []int{1, 2, 4, 8} {
+				candidate.threadsSearch = threads
+				for _, k := range []int{1, 3, 8, math.MaxInt32} {
+					top := candidate.collectPhraseTopK(slots, algo, k, filter)
+					require.Equalf(t, df, top.df, "threads=%d k=%d", threads, k)
+				}
+			}
 			for _, mode := range []struct {
 				name, pattern string
 				boolean       bool
@@ -220,8 +229,6 @@ func checkPhraseWorkerParity(t *testing.T, idx *Index, parser, phrase string, sl
 				for _, threads := range []int{1, 2, 4, 8} {
 					candidate.threadsSearch = threads
 					for _, k := range []int{1, 3, 8, math.MaxInt32} {
-						top := candidate.collectPhraseTopK(slots, algo, k, filter)
-						require.Equalf(t, df, top.df, "threads=%d k=%d", threads, k)
 						got, err := candidate.SearchQuery([]byte(mode.pattern), mode.boolean, parser, algo, k, filter)
 						require.NoError(t, err)
 						requireExactPhraseTopK(t, got, all, k)

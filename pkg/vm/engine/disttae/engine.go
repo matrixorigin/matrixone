@@ -1442,7 +1442,6 @@ func (e *Engine) BuildBlockReaders(
 			ts,
 			expr,
 			ds,
-			readutil.GetThresholdForReader(newNum),
 			readerHint,
 		)
 		if err != nil {
@@ -1605,6 +1604,10 @@ func (e *Engine) PackerPool() *fileservice.Pool[*types.Packer] {
 
 func (e *Engine) LatestLogtailAppliedTime() timestamp.Timestamp {
 	return e.pClient.LatestLogtailAppliedTime()
+}
+
+func (e *Engine) LatestLogtailAdmissionTime(_ context.Context) (timestamp.Timestamp, error) {
+	return e.pClient.latestLogtailAdmissionTime(), nil
 }
 
 func (e *Engine) AcquireLogtailReadBarrier(

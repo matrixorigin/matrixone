@@ -169,8 +169,14 @@ type container struct {
 
 	joinBats []*batch.Batch
 	residual residualMarks
-	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
-	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
+
+	// buildSources[c] is column c of rightBats prepared for gathers (see
+	// buildColumnSources). bindBuildBatches and cleanHashMap invalidate it,
+	// so it never outlives the batches it borrows from; Reset and Free
+	// release it.
+	buildSources []buildColumnSources
+	cfs1         []func(*vector.Vector, *vector.Vector, int64, int) error
+	cfs2         []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	eqCondExecs []colexec.ExpressionExecutor
 	eqCondVecs  []*vector.Vector
@@ -449,6 +455,7 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 	ctr.cleanAsofBuildLeftState(proc)
 	ctr.cleanEqCondExecutors()
 	ctr.cleanHashMap()
+	ctr.releaseBuildSources()
 	ctr.cleanNonEqCondExecutor()
 	ctr.joinDiagnosticActivation = nil
 	ctr.joinDiagnosticActivated = false
@@ -485,6 +492,7 @@ func (hashJoin *HashJoin) Free(proc *process.Process, pipelineFailed bool, err e
 	ctr.cleanBucketBatches(proc)
 	ctr.cleanEqCondExecutors()
 	ctr.cleanHashMap()
+	ctr.releaseBuildSources()
 	ctr.cleanNonEqCondExecutor()
 	ctr.joinDiagnosticActivation = nil
 	ctr.joinDiagnosticActivated = false
@@ -552,7 +560,7 @@ func (ctr *container) cleanNonEqCondExecutor() {
 }
 
 func (ctr *container) cleanBatch(proc *process.Process) {
-	ctr.rightBats = nil
+	ctr.bindBuildBatches(nil)
 	if ctr.resBat != nil {
 		ctr.resBat.Clean(ctr.resBatMP)
 		ctr.resBat = nil
@@ -592,6 +600,8 @@ func (ctr *container) cleanBucketBatches(proc *process.Process) {
 func (ctr *container) cleanHashMap() {
 	// The remaining match group belongs to the current JoinMap.
 	ctr.sels = nil
+	// The build batches go with the JoinMap.
+	ctr.invalidateBuildSources()
 	ctr.buildAreaChecked = false
 	ctr.checkBuildArea = false
 	ctr.gatherBuildRowBytes = 0

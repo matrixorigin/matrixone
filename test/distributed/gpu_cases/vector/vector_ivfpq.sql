@@ -66,7 +66,9 @@ set @stbl = (select index_table_name from mo_catalog.mo_indexes
                     where relname='t' and reldatabase='ivfpq_sync')
       and name='ix' and algo_table_type='ivfpq_index');
 set @q = concat('select distinct tag from `', @stbl, '` order by tag');
-prepare s from @q; execute s; deallocate prepare s;
+prepare s from @q;
+execute s;
+deallocate prepare s;
 
 -- Search: each probe exactly matches one indexed row → deterministic top-1.
 select id from t order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1;

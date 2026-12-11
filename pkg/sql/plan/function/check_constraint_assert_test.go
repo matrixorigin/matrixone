@@ -251,3 +251,34 @@ func TestCheckConstraintAssertIgnoreKeepsConstantRowsAndOwnsMessage(t *testing.T
 		require.Equal(t, "Check constraint 'ck_const' is violated.", warning.msg)
 	}
 }
+
+func TestNotNullAssertIgnoreWarnsAndFiltersOnlyNullRows(t *testing.T) {
+	session := &numericWarningSession{}
+	proc := testutil.NewProcess(t)
+	proc.Session = session
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	mp := proc.Mp()
+
+	values := newVectorByType(mp, types.T_int64.ToType(), []int64{1, 0, 0, 2}, &nulls.Nulls{})
+	defer values.Free(mp)
+	values.SetNull(1)
+	values.SetNull(2)
+	column, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("event"), 4, mp)
+	require.NoError(t, err)
+	defer column.Free(mp)
+
+	fn, err := GetFunctionByName(proc.Ctx, "_not_null_assert",
+		[]types.Type{types.T_int64.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	result, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{values, column}, 4)
+	require.NoError(t, err)
+	defer result.Free(mp)
+
+	require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColWithTypeCheck[bool](result))
+	require.Len(t, session.warnings, 2)
+	for _, warning := range session.warnings {
+		require.Equal(t, moerr.ER_BAD_NULL_ERROR, warning.code)
+		require.Equal(t, "Column 'event' cannot be null", warning.msg)
+	}
+}

@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -40,7 +39,6 @@ import (
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"go.uber.org/zap"
@@ -225,18 +223,23 @@ func (r *EmptyReader) Read(
 	return true, nil
 }
 
-func prepareGatherStats(ctx context.Context) (context.Context, int64, int64) {
-	ctx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
-	return ctx, objectio.BlkReadStats.CounterSet.FileService.Cache.Read.Load(),
-		objectio.BlkReadStats.CounterSet.FileService.Cache.Hit.Load()
+func cacheReads(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Read.Load() }
+
+func cacheHits(c *perfcounter.CounterSet) int64 { return c.FileService.Cache.Hit.Load() }
+
+// blockCacheCounts returns running cache read and hit counts, whose change
+// across one block read is that read's. While the reader's batch is bound
+// they are its own pending counts, which are not flushed between Bind and
+// the next Bind. Otherwise they are the shared block-read set's, which other
+// readers advance too.
+func (r *reader) blockCacheCounts() (int64, int64) {
+	if r.counters.Bound() {
+		return r.counters.Pending(cacheReads), r.counters.Pending(cacheHits)
+	}
+	return cacheReads(objectio.BlkReadStats.CounterSet), cacheHits(objectio.BlkReadStats.CounterSet)
 }
 
-func gatherStats(lastNumRead, lastNumHit int64) {
-	numRead := objectio.BlkReadStats.CounterSet.FileService.Cache.Read.Load()
-	numHit := objectio.BlkReadStats.CounterSet.FileService.Cache.Hit.Load()
-
-	curNumRead := numRead - lastNumRead
-	curNumHit := numHit - lastNumHit
+func gatherStats(curNumRead, curNumHit int64) {
 
 	if curNumRead > curNumHit {
 		objectio.BlkReadStats.BlkCacheHitStats.Record(0, 1)
@@ -287,15 +290,17 @@ type reader struct {
 	source   engine.DataSource
 	readSpec *objectio.ColumnReadSpec
 
-	readBlockCnt uint64 // count of blocks this reader has read
-	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
-
 	// cacheVecs are the vectors of the scratch batch block reads load columns
 	// into, kept for reuse; nil until a read loads one. They hold no memory
 	// between reads.
 	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
+
+	// counters defers the shared counter updates of block reads, which
+	// every core would otherwise contend on for each read; see
+	// perfcounter.Batch. Close flushes it.
+	counters perfcounter.Batch
 }
 
 type mergeReader struct {
@@ -510,7 +515,6 @@ func NewReader(
 	expr *plan.Expr,
 	//orderedScan bool, // it should be included in filter or expr.
 	source engine.DataSource,
-	threshHold uint64,
 	filterHint engine.FilterHint,
 ) (r *reader, err error) {
 	defer func() {
@@ -592,11 +596,11 @@ func NewReader(
 	r.filterState.filter = blockFilter
 	r.filterState.memFilter = memFilter
 	r.filterState.hasBF = filterHint.BF != nil && filterHint.BF.Valid()
-	r.threshHold = threshHold
 	return r, nil
 }
 
 func (r *reader) Close() error {
+	r.counters.Close()
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
@@ -613,16 +617,8 @@ func (r *reader) SetOrderBy(orderby []*plan.OrderBySpec) {
 
 func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	r.orderByLimit = nil
-	if param == nil || len(param.OrderBy) == 0 || param.OrderBy[0] == nil ||
-		param.OrderBy[0].Expr == nil || param.Limit == nil {
-		return
-	}
-	limitLiteral := param.Limit.GetLit()
-	if limitLiteral == nil || limitLiteral.Isnull {
-		return
-	}
-	limitValue, ok := limitLiteral.Value.(*plan.Literal_U64Val)
-	if !ok || limitValue.U64Val == 0 || limitValue.U64Val > uint64(^uint(0)>>1) {
+	limit, ok := objectio.IndexParamLimit(param)
+	if !ok {
 		return
 	}
 
@@ -635,117 +631,14 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 		r.orderByLimit = &objectio.IndexReaderTopOp{
 			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
 			ColPos:       col.ColPos,
-			Limit:        limitValue.U64Val,
+			Limit:        limit,
 			OrderedLimit: true,
 			Desc:         param.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0,
 			Stats:        r.explainVectorTopStats,
 		}
 		return
 	}
-
-	orderFunc := param.OrderBy[0].Expr.GetF()
-	if orderFunc == nil || len(orderFunc.Args) != 2 {
-		return
-	}
-
-	col := orderFunc.Args[0].GetCol()
-	if col == nil {
-		return
-	}
-
-	vecLiteral := orderFunc.Args[1].GetLit()
-	if vecLiteral == nil {
-		return
-	}
-	numVec := vecLiteral.GetVecVal()
-	if len(numVec) == 0 {
-		return
-	}
-
-	metricType, ok := metric.DistFuncNameToMetricType[orderFunc.GetFunc().GetObjName()]
-	if !ok {
-		return
-	}
-
-	indexTop := &objectio.IndexReaderTopOp{
-		Typ:          types.T(orderFunc.Args[0].Typ.Id),
-		MetricType:   metricType,
-		ColPos:       col.ColPos,
-		NumVec:       []byte(numVec),
-		Limit:        limitValue.U64Val,
-		OrderedLimit: false,
-		Desc:         param.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0,
-		Stats:        r.explainVectorTopStats,
-	}
-
-	if param.DistRange != nil {
-		indexTop.LowerBoundType = param.DistRange.LowerBoundType
-		indexTop.UpperBoundType = param.DistRange.UpperBoundType
-		if !validBoundType(indexTop.LowerBoundType) || !validBoundType(indexTop.UpperBoundType) {
-			return
-		}
-		if indexTop.LowerBoundType != plan.BoundType_UNBOUNDED {
-			var valid bool
-			indexTop.LowerBound, valid = getLiteralFloat64(param.DistRange.LowerBound)
-			if !valid {
-				return
-			}
-		}
-		if indexTop.UpperBoundType != plan.BoundType_UNBOUNDED {
-			var valid bool
-			indexTop.UpperBound, valid = getLiteralFloat64(param.DistRange.UpperBound)
-			if !valid {
-				return
-			}
-		}
-
-		if param.OrigFuncName == metric.DistFn_L2sqDistance {
-			// l2_distance_sq exposes the squared distance itself, float32-rounded
-			// (DistanceTransformIvfflat), while this gate compares the raw float64 square. Widen
-			// the bound to the adjacent float32 so the gate stays a superset of the predicate --
-			// without squaring, since an l2sq bound is already in the squared domain. The exact
-			// source-domain post-filter removes the extra candidates.
-			if indexTop.LowerBoundType != plan.BoundType_UNBOUNDED {
-				if indexTop.LowerBound <= 0 {
-					// see the L2 case: a squared distance is non-negative, so a bound of 0 or below
-					// excludes nothing here and the post-filter enforces an exclusive `> 0`.
-					indexTop.LowerBoundType = plan.BoundType_UNBOUNDED
-					indexTop.LowerBound = 0
-				} else {
-					indexTop.LowerBound = f32BoundOutward(indexTop.LowerBound, math.Inf(-1))
-				}
-			}
-			if indexTop.UpperBoundType != plan.BoundType_UNBOUNDED && indexTop.UpperBound >= 0 {
-				indexTop.UpperBound = f32BoundOutward(indexTop.UpperBound, math.Inf(1))
-			}
-		} else if param.OrigFuncName == metric.DistFn_L2Distance {
-			// Vector distances are a float32 domain for every base type (usearch/cuvs return float32,
-			// and the scalar l2_distance matches), so the L2 bound must be widened to the next float32
-			// before squaring -- otherwise the squared f64 gate is off by ~1e-6 from the float32
-			// distance a row is actually gated on and drops a boundary row (#29040).
-			if indexTop.LowerBoundType != plan.BoundType_UNBOUNDED {
-				if indexTop.LowerBound <= 0 {
-					// L2 distance is non-negative, so a lower bound of 0 or below cannot exclude any
-					// candidate in the squared superset gate (every squared distance is >= 0). It must
-					// be treated as unbounded: widening a 0 bound outward and squaring it turns it
-					// POSITIVE (~1.96e-90), which would then reject an exact-zero distance even though
-					// `l2_distance(...) >= 0` must include it (#29040). The exact source-domain
-					// post-filter still enforces a `> 0` exclusive lower bound.
-					indexTop.LowerBoundType = plan.BoundType_UNBOUNDED
-					indexTop.LowerBound = 0
-				} else {
-					indexTop.LowerBound = squareL2BoundOutward(indexTop.LowerBound, math.Inf(-1))
-				}
-			}
-			if indexTop.UpperBoundType != plan.BoundType_UNBOUNDED && indexTop.UpperBound >= 0 {
-				indexTop.UpperBound = squareL2BoundOutward(indexTop.UpperBound, math.Inf(1))
-			}
-		}
-	}
-
-	// Avoid eager O(limit) allocation; blockio grows the heap as rows are accepted.
-	indexTop.DistHeap = nil
-	r.orderByLimit = indexTop
+	r.orderByLimit = objectio.NewVectorIndexTopOp(param, r.explainVectorTopStats)
 }
 
 // SetExplainVectorTopStats installs a query-local collector. The reader owns no
@@ -755,40 +648,6 @@ func (r *reader) SetExplainVectorTopStats(stats *objectio.IndexReaderTopStats) {
 	if r.orderByLimit != nil {
 		r.orderByLimit.Stats = stats
 	}
-}
-
-// squareL2BoundOutward keeps the squared-distance storage gate a superset of
-// the original L2 predicate. The source-domain filter removes any boundary
-// false positives introduced by this widening.
-//
-// Vector distances are a float32 domain for every base type (usearch/cuvs return
-// float32, and MO's scalar l2_distance matches), so the block distance a row is
-// gated on is float32(sqrt(sq)). The L2 bound is therefore first widened to the
-// adjacent float32 before squaring; comparing it against a squared bound nudged
-// only one float64 ULP would leave a ~1e-6 gap that drops a boundary row. The
-// exact source-domain post-filter still removes the extra candidates (#29040).
-func squareL2BoundOutward(bound, direction float64) float64 {
-	b := f32BoundOutward(bound, direction)
-	return math.Nextafter(b*b, direction)
-}
-
-// f32BoundOutward returns the adjacent float32 outward from bound. A row is gated on a distance
-// this repo exposes in the float32 domain, so a bound compared against a raw float64 must first
-// step past that rounding.
-func f32BoundOutward(bound, direction float64) float64 {
-	return float64(math.Nextafter32(float32(bound), float32(direction)))
-}
-
-func validBoundType(boundType plan.BoundType) bool {
-	return boundType == plan.BoundType_UNBOUNDED ||
-		boundType == plan.BoundType_INCLUSIVE ||
-		boundType == plan.BoundType_EXCLUSIVE
-}
-
-// getLiteralFloat64 delegates to plan.GetLiteralFloat64 (the single owner of the
-// literal->float64 decode) so plan-time and runtime bound handling can't drift.
-func getLiteralFloat64(expr *plan.Expr) (float64, bool) {
-	return plan.GetLiteralFloat64(expr)
 }
 
 func (r *reader) GetOrderBy() []*plan.OrderBySpec {
@@ -1068,16 +927,14 @@ func (r *reader) read(
 	if filter.Valid {
 		// try to store the blkReadStats CounterSet into ctx, so that
 		// it can record the mem cache hit stats when call MemCache.Read() later soon.
-		statsCtx, numRead, numHit = prepareGatherStats(ctx)
+		statsCtx = perfcounter.WithCounterSet(ctx, objectio.BlkReadStats.CounterSet)
 	}
-	statsCtx = objectio.WithColumnReadSpec(statsCtx, r.readSpec)
+	statsCtx = r.counters.Bind(objectio.WithColumnReadSpec(statsCtx, r.readSpec))
+	if filter.Valid {
+		numRead, numHit = r.blockCacheCounts()
+	}
 
 	policy := fileservice.GetFileServicePolicy(ctx)
-
-	if r.readBlockCnt > r.threshHold {
-		policy |= fileservice.MemoryCacheNoEvict
-	}
-	r.readBlockCnt++
 
 	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
@@ -1152,7 +1009,8 @@ func (r *reader) read(
 
 	if filter.Valid {
 		// we collect mem cache hit related statistics info for blk read here
-		gatherStats(numRead, numHit)
+		read, hit := r.blockCacheCounts()
+		gatherStats(read-numRead, hit-numHit)
 	}
 
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
@@ -1166,11 +1024,4 @@ func (r *reader) read(
 	}
 
 	return false, lateMaterialized, nil
-}
-
-func GetThresholdForReader(readerNum int) uint64 {
-	if readerNum <= 8 {
-		return uint64(1024 / readerNum)
-	}
-	return 128
 }

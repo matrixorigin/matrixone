@@ -12,31 +12,60 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package s3fifo is an S3-FIFO cache that owns the references to the values it holds.
+// Package s3fifo is a W-TinyLFU cache that owns the references to the values it holds. The
+// package keeps its name from the S3-FIFO cache it replaced: it keeps that cache's FIFO queues
+// with lazy promotion, so that a hit takes no queue lock.
 //
-// Keys are found through IndexShards index shards. Their values are kept in the small and main
-// FIFO queues of S3-FIFO (SOSP '23), each split over PolicyShards policy shards, with a ghost
-// queue of recently evicted keys split the same way. Every push into a queue is ordered over
-// all shards, and eviction takes from the shard holding the oldest member, so the cache evicts
-// as one S3-FIFO. One goroutine evicts at a time.
+// The policy is W-TinyLFU (Einziger, Friedman and Manes, "TinyLFU: A Highly Efficient Cache
+// Admission Policy", ACM TOS 2017), as Caffeine implements it, with CLOCK in place of LRU. A
+// new value enters the window, a FIFO of a hundredth of the capacity; main holds the rest. The
+// window's overflow moves to main while main is within its share; once main is full, the
+// window's oldest value competes with main's victim, and the one the frequency sketch has seen
+// less often leaves. A saturated tie can displace a resident that CLOCK repeatedly finds
+// unread. Eviction to make room for a reservation holds the same competition whenever the
+// incoming bytes would push the window over its share, displacing its oldest value.
+// Main is probation and protected, a FIFO each, protected holding up to
+// eight tenths of main: a probation value read since it entered moves to protected, a
+// protected value read since it was last passed over goes around once more with one read
+// fewer, and protected's overflow goes back to probation. Main's victim is probation's oldest
+// value not read since it entered, or protected's when probation is empty.
+//
+// Frequency-based admission is what keeps a loop of scans larger than the cache from
+// flushing it: when values are seen equally often, few newcomers displace residents.
+// A cache that only orders by recency, as S3-FIFO and LRU do, misses every read of such a
+// loop. Admits applies the same test before a missed value is put into cache memory at all:
+// on a full cache, MemCache decodes a value outside the cache if it would lose to main's
+// victim. policy_sim_test.go compares the cache, driven as MemCache drives it, with S3-FIFO
+// with and without the reader cutoffs it replaced, LRU and Belady's optimum. It exercises
+// TPC-H and the workloads behind the cutoffs, and replays recorded MemCache traces.
+//
+// Keys are found through IndexShards index shards. The queues are split over PolicyShards
+// policy shards. Every push into a queue is ordered over all shards, and eviction takes from
+// the shard holding the oldest member, so the cache evicts as one queue of each kind. One
+// goroutine evicts at a time.
 //
 // A Set or Replace inserts its value, makes it evictable once its insertion is notified, then
-// evicts while Used is over the capacity. When another goroutine holds the evictor and Used is
-// within the ceiling, a sixteenth over the capacity, it returns and leaves the eviction to that
-// goroutine; over the ceiling it waits for the evictor and evicts too. A Set or Replace that
-// holds the evictor checks Used against the capacity again each time it lets go of it. EvictTo
-// evicts only down to its own target and stops when ctx is done, so bytes left to it can stay
-// over the capacity until the next Set, Replace or eviction. Used also exceeds the capacity
-// while Sets are running, by up to a sixteenth of it plus the values being inserted, and after
-// the capacity shrinks.
+// moves the window's overflow to main and evicts while Used is over the capacity. When another
+// goroutine holds the evictor and Used is within the ceiling, a sixteenth over the capacity, it
+// returns and leaves this to that goroutine; over the ceiling it waits for the evictor and
+// evicts too. A Set or Replace that holds the evictor checks again each time it lets go of it.
+// EvictTo evicts only down to its own target and stops when ctx is done, so bytes left to it
+// can stay over the capacity until the next Set, Replace or eviction. Used also exceeds the
+// capacity while Sets are running, by up to a sixteenth of it plus the values being inserted,
+// and after the capacity shrinks.
 //
 // The cache retains a value when it inserts it and releases it once the value has left the
 // cache, outside all of its locks; a Get retains the value for the caller. A Set that returns
 // true published its value, findable and counted in Used, and made it evictable; a concurrent
 // Delete or eviction may have removed it by then. A Set that returns false cached nothing.
 //
-// Locks are taken evictor, then ChargeGuard, then policy shard, then index shard. A Get takes
-// only its index shard and never waits behind a writer blocked on ChargeGuard.
+// Bytes can be charged to Used before their value exists: Reserve charges them within a limit,
+// and Unreserve gives back what is never set. A value set later claims the bytes reserved for it
+// through Claim, and Set or Replace charges only the rest, so that a reservation turning into a
+// cached value is never counted twice and no lock spans the two.
+//
+// Locks are taken evictor, then policy shard, then index shard. A Get takes only its index
+// shard; it counts the lookup in the sketch without a lock.
 package s3fifo
 
 import (
@@ -46,6 +75,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"golang.org/x/sys/cpu"
 )
 
 // Value is a value the cache holds a reference to while it is cached.
@@ -74,26 +104,29 @@ const (
 	// evictBatch bounds the values an eviction holds before it releases them.
 	evictBatch = 64
 	maxFreq    = 3
+	// windowShare is the capacity over the window's share.
+	windowShare = 100
+	// admissionFrequency is the least sketch estimate with which a value is admitted past the
+	// Admission target: a key looked up at least that often recently.
+	admissionFrequency = 2
 )
 
 // Options configures a Cache. Only Capacity and Hash are required.
 type Options[K comparable, V Value] struct {
 	Capacity fscache.CapacityFunc
-	// Hash spreads keys over shards and identifies them in the ghost queue.
+	// Hash spreads keys over shards and identifies them in the frequency sketch.
 	Hash func(K) uint64
 	// Group, when set, groups keys so that DeleteGroup removes a group without a scan.
 	Group func(K) string
 	// Admission, when it applies, is the most bytes the cache may hold after admitting a new
-	// value: a value that would exceed it is rejected unless its key is in the ghost queue,
-	// in which case older values are evicted to make room.
+	// value: a value that would exceed it is rejected unless the sketch has seen its key at
+	// least admissionFrequency times, in which case older values are evicted to make room.
 	Admission func(capacity int64) (target int64, ok bool)
-	// ChargeGuard, when set, is held while a new value's bytes are added to Used, together
-	// with OnCharge, so that a caller reserving capacity outside the cache observes the
-	// reservation and the charge atomically; Guarded, when set, reports the values that need
-	// it. Guarded and OnCharge must not call into the cache.
-	ChargeGuard sync.Locker
-	Guarded     func(value V) bool
-	OnCharge    func(value V)
+	// Reserved, when set, returns the bytes a value holds reserved in Used through Reserve, and
+	// Claim hands them to the value's entry, returning them: once claimed, they leave with the
+	// entry. Both must be set together, be bounded and not call into the cache.
+	Reserved func(value V) int64
+	Claim    func(value V) int64
 	// OnInsert and OnRemove are optional notifications. They run after the change, outside
 	// the cache's locks, and while the value is still referenced; they may call into the
 	// cache. A value becomes evictable once OnInsert returns.
@@ -101,17 +134,38 @@ type Options[K comparable, V Value] struct {
 	OnRemove func(key K, value V, size int64, seq uint64, reason Reason)
 }
 
-// Cache is an S3-FIFO cache. Its methods are safe for concurrent use.
+// cachedVictim holds main's last identified victim once its inspection count saturates.
+// It remains valid while mainEpoch has not changed, the entry has not been hit
+// since it was chosen, and protected stays within its share.
+type cachedVictim[K comparable, V Value] struct {
+	e     *entry[K, V]
+	hash  uint64
+	epoch uint64
+}
+
+// Cache is a W-TinyLFU cache. Its methods are safe for concurrent use.
 type Cache[K comparable, V Value] struct {
-	opts       Options[K, V]
-	index      [IndexShards]indexShard[K, V]
-	policy     [PolicyShards]policyShard[K, V]
-	used       atomic.Int64
-	smallBytes atomic.Int64
-	mainBytes  atomic.Int64
-	ghostBytes atomic.Int64
-	seq        atomic.Uint64
-	order      atomic.Uint64
+	opts           Options[K, V]
+	index          [IndexShards]indexShard[K, V]
+	policy         [PolicyShards]policyShard[K, V]
+	used           atomic.Int64
+	windowBytes    atomic.Int64
+	probationBytes atomic.Int64
+	protectedBytes atomic.Int64
+	// entries counts the values cached, for the sketch's sample size.
+	entries atomic.Int64
+	sketch  *sketch
+	seq     atomic.Uint64
+	order   atomic.Uint64
+	_       cpu.CacheLinePad
+	// cachedVictim and mainEpoch allow Admits to avoid taking evictor on every
+	// full-cache miss when main's victim has not changed. Odd mainEpoch values
+	// denote an active Admits snapshot or published cachedVictim; even values
+	// mean idle/invalidated so main-queue mutations skip atomic RMWs.
+	cachedVictim atomic.Pointer[cachedVictim[K, V]]
+	_            cpu.CacheLinePad
+	mainEpoch    atomic.Uint64
+	_            cpu.CacheLinePad
 	// evictor is held by the goroutine evicting.
 	evictor sync.Mutex
 }
@@ -119,8 +173,9 @@ type Cache[K comparable, V Value] struct {
 type queueID uint8
 
 const (
-	inSmall queueID = iota + 1
-	inMain
+	inWindow queueID = iota + 1
+	inProbation
+	inProtected
 )
 
 type entry[K comparable, V Value] struct {
@@ -134,7 +189,10 @@ type entry[K comparable, V Value] struct {
 	// left the cache; order is its place in that queue over all shards. Guarded by the policy
 	// shard lock.
 	queue queueID
-	order uint64
+	// victimChecks counts inspections at this queue position without a CLOCK second chance.
+	// Guarded by the policy shard lock.
+	victimChecks uint8
+	order        uint64
 	// removed is set once the entry has left the cache. Guarded by the policy shard lock.
 	removed bool
 	// prevInGroup and nextInGroup link the entries of a group in its index shard. Guarded by
@@ -150,10 +208,10 @@ type indexShard[K comparable, V Value] struct {
 }
 
 type policyShard[K comparable, V Value] struct {
-	mu    sync.Mutex
-	small fifo[K, V]
-	main  fifo[K, V]
-	ghost ghost
+	mu        sync.Mutex
+	window    fifo[K, V]
+	probation fifo[K, V]
+	protected fifo[K, V]
 }
 
 // removal is a value that has left the cache, to be notified and released outside the locks.
@@ -171,6 +229,7 @@ func New[K comparable, V Value](opts Options[K, V]) *Cache[K, V] {
 		panic("s3fifo: Capacity and Hash are required")
 	}
 	c := &Cache[K, V]{opts: opts}
+	c.sketch = newSketch(c.capacity())
 	for i := range c.index {
 		c.index[i].index = make(map[K]*entry[K, V])
 		if opts.Group != nil {
@@ -178,9 +237,9 @@ func New[K comparable, V Value](opts Options[K, V]) *Cache[K, V] {
 		}
 	}
 	for i := range c.policy {
-		c.policy[i].small.init(inSmall, &c.smallBytes)
-		c.policy[i].main.init(inMain, &c.mainBytes)
-		c.policy[i].ghost.init(&c.ghostBytes)
+		c.policy[i].window.init(inWindow, &c.windowBytes, nil)
+		c.policy[i].probation.init(inProbation, &c.probationBytes, &c.mainEpoch)
+		c.policy[i].protected.init(inProtected, &c.protectedBytes, &c.mainEpoch)
 	}
 	return c
 }
@@ -224,7 +283,9 @@ func (c *Cache[K, V]) TryGet(key K, admit func(size int64) (release func(), err 
 }
 
 func (c *Cache[K, V]) get(key K, admit func(size int64) (release func(), err error), try bool) (value V, release func(), ok bool, err error) {
-	ix := c.indexOf(c.opts.Hash(key))
+	hash := c.opts.Hash(key)
+	c.sketch.increment(hash, sketchSampleFactor*c.entries.Load())
+	ix := c.indexOf(hash)
 	if try {
 		if !ix.mu.TryLock() {
 			return value, nil, false, nil
@@ -258,6 +319,53 @@ func (c *Cache[K, V]) get(key K, admit func(size int64) (release func(), err err
 	return e.value, release, true, nil
 }
 
+// Admits reports whether a value of size bytes for key, which is not cached, is worth putting
+// into cache memory: while the cache, whose Used counts the bytes reserved for values about to
+// be set, has room for it within main's share, always; once it is full, only if the key wins
+// admission against main's victim, the value it would displace. The window's share does
+// not count as room: main is kept to its own share, so a full cache can sit up to the window's
+// share below its capacity, and a newcomer let into that gap unjudged would take a resident's
+// place. A value it does not admit would enter the window and then lose to main's victim, an
+// allocation and an eviction for nothing; on a scan larger than the cache, that is nearly every
+// read. Ties normally keep the resident, so a loop larger than the cache retains a stable
+// fraction of its values. A repeatedly inspected, unread victim yields on a saturated tie.
+// Admits counts no lookup in the sketch: Get has.
+func (c *Cache[K, V]) Admits(key K, size int64) bool {
+	capacity := c.capacity()
+	if c.used.Load()+size <= c.mainLimit(capacity) {
+		return true
+	}
+	if cv := c.cachedVictim.Load(); cv != nil &&
+		c.mainEpoch.Load() == cv.epoch &&
+		cv.e.freq.Load() == 0 &&
+		c.protectedBytes.Load() <= c.protectedLimit(capacity) {
+		admitted := c.sketch.admits(c.opts.Hash(key), cv.hash, true)
+		// A promotion can reset freq after the initial epoch check.
+		if c.mainEpoch.Load() == cv.epoch {
+			return admitted
+		}
+	}
+	c.evictor.Lock()
+	v, found := c.mainVictim(capacity, true)
+	// Delete and Replace do not hold evictor, so a concurrent removal of v.e
+	// may land between the mainEpoch check and Store, leaving cachedVictim
+	// pointing at a removed entry struct until the next slow-path Admits.
+	// That is harmless: the bumped mainEpoch keeps the fast path from using
+	// it, and removeLocked has already zeroed the entry's value.
+	// Until the counter saturates, every inspection must go through examine.
+	if found && v.stale && c.mainEpoch.Load() == v.epoch {
+		c.cachedVictim.Store(&cachedVictim[K, V]{
+			e:     v.e,
+			hash:  v.e.hash,
+			epoch: v.epoch,
+		})
+	} else {
+		c.cachedVictim.Store(nil)
+	}
+	c.evictor.Unlock()
+	return !found || c.sketch.admits(c.opts.Hash(key), v.e.hash, v.stale)
+}
+
 // Contains reports whether key is cached.
 func (c *Cache[K, V]) Contains(key K) bool {
 	_, ok := c.CurrentSeq(key)
@@ -288,19 +396,16 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 	if ix.contains(key) {
 		return false, false
 	}
-	limit, ghostHit := int64(math.MaxInt64), false
+	limit, hot := int64(math.MaxInt64), false
 	if c.opts.Admission != nil {
 		if target, ok := c.opts.Admission(capacity); ok {
 			limit = target
-			if c.used.Load()+size > target {
-				var cached bool
-				cached, ghostHit = c.lookup(ps, ix, key, hash)
-				if cached {
-					return false, false
-				}
-				if !ghostHit || size > target {
+			// Bytes reserved for value are in Used already.
+			if c.used.Load()+max(size-c.reserved(value), 0) > target {
+				if size > target || c.sketch.estimate(hash) < admissionFrequency {
 					return false, true
 				}
+				hot = true
 			}
 		}
 	}
@@ -317,8 +422,8 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 	e := &entry[K, V]{key: key, hash: hash, value: value, size: size}
 	var seq uint64
 	var result insertResult
-	if ghostHit {
-		seq, result = c.evictAndPublish(ps, ix, e, limit)
+	if hot {
+		seq, result = c.evictAndPublish(ix, e, limit)
 	} else {
 		seq, result = c.publish(ix, e, limit)
 	}
@@ -326,18 +431,9 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 		return false, result == insertRejected
 	}
 	published = true
-	c.queue(ps, e, value, size, seq, ghostHit)
-	c.evictOver()
+	c.queue(ps, e, value, size, seq, inWindow)
+	c.maintain()
 	return true, false
-}
-
-func (c *Cache[K, V]) lookup(ps *policyShard[K, V], ix *indexShard[K, V], key K, hash uint64) (cached, ghostHit bool) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	_, cached = ix.index[key]
-	return cached, ps.ghost.contains(hash)
 }
 
 type insertResult uint8
@@ -350,14 +446,14 @@ const (
 
 // evictAndPublish evicts until e fits within limit and publishes it, each batch under one hold
 // of the evictor, so that the room a batch makes is e's; the evicted values are released after.
-func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+func (c *Cache[K, V]) evictAndPublish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
 	var buf [evictBatch]removal[K, V]
 	for {
 		c.evictor.Lock()
 		seq, result := c.publish(ix, e, limit)
 		removed, done := buf[:0], false
 		if result == insertRejected {
-			removed, _, done = c.evictBatch(c.capacity(), limit-e.size, removed)
+			removed, _, done = c.evictBatch(c.capacity(), limit-max(e.size-c.reserved(e.value), 0), removed)
 			seq, result = c.publish(ix, e, limit)
 		}
 		c.evictor.Unlock()
@@ -370,71 +466,98 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 }
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
-// its sequence number. e is not queued yet. ChargeGuard is acquired before the index shard so
-// concurrent Gets on the shard are never blocked behind a writer waiting on ChargeGuard.
+// its sequence number. e is not queued yet.
 func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(e.value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
-	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if _, cached := ix.index[e.key]; cached {
 		return 0, insertCached
 	}
-	if !c.chargeLocked(e.value, e.size, limit, guarded) {
+	if !c.charge(e.value, e.size, 0, limit) {
 		return 0, insertRejected
 	}
 	e.seq = c.seq.Add(1)
+	c.entries.Add(1)
 	ix.index[e.key] = e
 	ix.addToGroup(c.opts.Group, e)
 	return e.seq, insertOK
 }
 
-// queue notifies the insertion of e, then makes it evictable, in the main queue when toMain is
-// set or the ghost queue remembers it, unless it has left the cache or been queued meanwhile.
-func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size int64, seq uint64, toMain bool) {
+// queue notifies the insertion of e, then makes it evictable at the back of queue q, unless it
+// has left the cache or been queued meanwhile.
+func (c *Cache[K, V]) queue(ps *policyShard[K, V], e *entry[K, V], value V, size int64, seq uint64, q queueID) {
 	defer func() {
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
 		if e.removed || e.queue != 0 {
 			return
 		}
-		if ps.ghost.take(e.hash) || toMain {
-			ps.main.push(e, c.order.Add(1))
-		} else {
-			ps.small.push(e, c.order.Add(1))
-		}
+		ps.queueByID(q).push(e, c.order.Add(1))
 	}()
 	if c.opts.OnInsert != nil {
 		c.opts.OnInsert(e.key, value, size, seq)
 	}
 }
 
-// chargeLocked adds size to Used unless that takes it over limit, together with OnCharge when
-// guarded. The caller already holds ChargeGuard when guarded is true.
-func (c *Cache[K, V]) chargeLocked(value V, size, limit int64, guarded bool) bool {
+// charge accounts for value taking size bytes in place of freed bytes: it claims the bytes
+// reserved for value and adds the rest to Used. It changes nothing and fails when Used, with
+// any increase, would be over limit: a value whose bytes are reserved adds nothing, but is not
+// cached by a cache already over its limit either.
+func (c *Cache[K, V]) charge(value V, size, freed, limit int64) bool {
+	reserved := c.reserved(value)
+	need := size - freed - reserved
 	for {
 		used := c.used.Load()
-		if size > limit-used {
+		if max(need, 0) > limit-used {
 			return false
 		}
-		if c.used.CompareAndSwap(used, used+size) {
+		if c.used.CompareAndSwap(used, used+need) {
 			break
 		}
 	}
-	if guarded && c.opts.OnCharge != nil {
-		committed := false
+	if reserved > 0 {
+		claimed := false
 		defer func() {
-			if !committed {
-				c.used.Add(-size)
+			if !claimed {
+				c.used.Add(-need)
 			}
 		}()
-		c.opts.OnCharge(value)
-		committed = true
+		// A value is set under one key at a time, so its reservation is normally still the
+		// one read above; if another Set claimed it first, its bytes are charged here
+		// without a limit, never counted twice.
+		if got := c.opts.Claim(value); got != reserved {
+			c.used.Add(reserved - got)
+		}
+		claimed = true
 	}
 	return true
+}
+
+func (c *Cache[K, V]) reserved(value V) int64 {
+	if c.opts.Reserved == nil {
+		return 0
+	}
+	return c.opts.Reserved(value)
+}
+
+// Reserve charges n bytes to Used for a value to be set later, unless that takes Used over
+// limit, and reports whether it did. The value claims them when it is set; bytes never claimed
+// are given back with Unreserve.
+func (c *Cache[K, V]) Reserve(n, limit int64) bool {
+	for {
+		used := c.used.Load()
+		if n > limit-used {
+			return false
+		}
+		if c.used.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
+}
+
+// Unreserve gives back n bytes charged by Reserve that no value claimed.
+func (c *Cache[K, V]) Unreserve(n int64) {
+	c.used.Add(-n)
 }
 
 // Replace replaces the value of key, when it is cached, with value of size, retaining it, and
@@ -454,28 +577,23 @@ func (c *Cache[K, V]) Replace(key K, value V, size int64) bool {
 			value.Release()
 		}
 	}()
-	r, e, seq, inMain, ok := c.replace(ps, ix, key, value, size)
+	r, e, seq, q, ok := c.replace(ps, ix, key, value, size)
 	if !ok {
 		return false
 	}
 	published = true
 	c.finish(r)
-	c.queue(ps, e, value, size, seq, inMain)
-	c.evictOver()
+	c.queue(ps, e, value, size, seq, q)
+	c.maintain()
 	return true
 }
 
 // replace swaps the value of key's entry and takes it out of its queue until queue puts it
-// back. It returns the old value's removal, the entry, its new sequence number, and whether it
-// was in the main queue.
-func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K, value V, size int64) (r removal[K, V], e *entry[K, V], seq uint64, inMain, ok bool) {
+// back. It returns the old value's removal, the entry, its new sequence number, and the queue it
+// was in; the window when it was moving between queues.
+func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K, value V, size int64) (r removal[K, V], e *entry[K, V], seq uint64, q queueID, ok bool) {
 	if !ix.contains(key) {
-		return r, nil, 0, false, false
-	}
-	guarded := c.opts.ChargeGuard != nil && (c.opts.Guarded == nil || c.opts.Guarded(value))
-	if guarded {
-		c.opts.ChargeGuard.Lock()
-		defer c.opts.ChargeGuard.Unlock()
+		return r, nil, 0, 0, false
 	}
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -483,20 +601,22 @@ func (c *Cache[K, V]) replace(ps *policyShard[K, V], ix *indexShard[K, V], key K
 	defer ix.mu.Unlock()
 	e = ix.index[key]
 	if e == nil {
-		return r, nil, 0, false, false
+		return r, nil, 0, 0, false
 	}
-	delta := size - e.size
-	c.chargeLocked(value, max(delta, 0), math.MaxInt64, guarded)
-	if delta < 0 {
-		c.used.Add(delta)
-	}
-	if q := ps.queueOf(e); q != nil {
-		inMain = q == &ps.main
-		q.forget(e)
+	c.charge(value, size, e.size, math.MaxInt64)
+	q = inWindow
+	if from := ps.queueOf(e); from != nil {
+		q = e.queue
+		from.forget(e)
+		if q != inWindow {
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	r = removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: Replaced}
 	e.value, e.size, e.seq = value, size, c.seq.Add(1)
-	return r, e, e.seq, inMain, true
+	return r, e, e.seq, q, true
 }
 
 // Delete removes key and releases its value.
@@ -576,18 +696,18 @@ func (c *Cache[K, V]) evictTo(ctx context.Context, target int64, pressure bool) 
 	}
 }
 
-// evictOver evicts while Used is over the capacity, in small batches as a Set has few values
-// to evict. When another goroutine holds the evictor, it leaves the eviction to that one
-// unless Used is over the ceiling, a sixteenth over the capacity, and then waits to evict too.
-// It checks Used again each time it lets go of the evictor, so that it evicts the bytes of the
-// Sets that left the eviction to it. It stops when nothing is left to evict: the bytes of a Set
-// not yet queued are evicted by that Set.
-func (c *Cache[K, V]) evictOver() {
+// maintain moves the window's overflow to main and evicts while Used is over the capacity, in
+// small batches as a Set has few values to evict. When another goroutine holds the evictor, it
+// leaves this to that one unless Used is over the ceiling, a sixteenth over the capacity, and
+// then waits to evict too. It checks again each time it lets go of the evictor, so that it does
+// the work of the Sets that left it to it. It stops when nothing is left to evict: the bytes of
+// a Set not yet queued are evicted by that Set.
+func (c *Cache[K, V]) maintain() {
 	var buf [8]removal[K, V]
 	for {
 		capacity := c.capacity()
 		used := c.used.Load()
-		if used <= capacity {
+		if used <= capacity && c.windowBytes.Load() <= c.windowLimit(capacity) {
 			return
 		}
 		if used > capacity+capacity/16 {
@@ -595,14 +715,76 @@ func (c *Cache[K, V]) evictOver() {
 		} else if !c.evictor.TryLock() {
 			return
 		}
-		removed, used, done := c.evictBatch(c.capacity(), capacity, buf[:0])
+		capacity = c.capacity()
+		removed, moved := c.drainWindow(capacity, buf[:0])
+		removed, used, done := c.evictBatch(capacity, capacity, removed)
 		c.evictor.Unlock()
 		c.finishAll(removed)
+		evicted := len(removed) > 0
 		clear(removed)
-		if done && used > capacity {
+		if done && (used > capacity || !moved && !evicted) {
 			return
 		}
 	}
+}
+
+// windowLimit is the most bytes the window holds before its oldest values move on.
+func (c *Cache[K, V]) windowLimit(capacity int64) int64 {
+	return capacity / windowShare
+}
+
+// protectedLimit is the most bytes protected holds before its oldest values go back to
+// probation: eight tenths of main.
+func (c *Cache[K, V]) protectedLimit(capacity int64) int64 {
+	return (capacity - c.windowLimit(capacity)) / 10 * 8
+}
+
+// mainLimit is the most bytes main holds before the window's overflow must compete to enter it.
+func (c *Cache[K, V]) mainLimit(capacity int64) int64 {
+	return capacity - c.windowLimit(capacity)
+}
+
+// drainWindow brings the window within its share, whether or not the cache is full: its oldest
+// value moves to probation while main has room for it, and otherwise competes with main's
+// victim. Evicted values are appended to removed, up to its capacity. moved reports whether any
+// value moved or left. The caller holds the evictor.
+func (c *Cache[K, V]) drainWindow(capacity int64, removed []removal[K, V]) (_ []removal[K, V], moved bool) {
+	for len(removed) < cap(removed) && c.windowBytes.Load() > c.windowLimit(capacity) {
+		ps, head := c.oldest(inWindow)
+		if ps == nil {
+			break
+		}
+		if ok, room := c.moveFront(ps, head, c.mainLimit(capacity)); ok {
+			moved = true
+			continue
+		} else if !room {
+			v, found := c.mainVictim(capacity, false)
+			if r, ok := c.compete(ps, head, v, found); ok {
+				removed = append(removed, r)
+				moved = true
+			}
+		}
+	}
+	return removed, moved
+}
+
+// moveFront moves the window's oldest value of ps, when it is still at head and main stays
+// within mainLimit with it, to probation, unread: a read in the window does not count as a read
+// in main. room is false when main has no room for the value.
+func (c *Cache[K, V]) moveFront(ps *policyShard[K, V], head uint64, mainLimit int64) (moved, room bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.window.head.Load() != head {
+		return false, true
+	}
+	e := ps.window.front()
+	if c.probationBytes.Load()+c.protectedBytes.Load()+e.size > mainLimit {
+		return false, false
+	}
+	ps.window.pop()
+	e.freq.Store(0)
+	ps.probation.push(e, c.order.Add(1))
+	return true, true
 }
 
 // evictBatch evicts values into removed, up to its capacity, while Used is over target. done
@@ -613,91 +795,192 @@ func (c *Cache[K, V]) evictBatch(capacity, target int64, removed []removal[K, V]
 		if used = c.used.Load(); used <= target {
 			return removed, used, true
 		}
-		r, ok := c.evictOne(capacity, target)
+		r, ok := c.evictOne(capacity, used-target)
 		if !ok {
 			return removed, c.used.Load(), true
 		}
 		removed = append(removed, r)
-		c.trimGhost(capacity - capacity/10)
 	}
 	return removed, c.used.Load(), false
 }
 
-// evictOne evicts one value toward target: from the small queue while it holds more than a
-// tenth of the capacity, less what target cuts from the capacity, otherwise from the main
-// queue, taking the oldest member over all shards. A small-queue value read more than once
-// moves to the main queue; a main-queue value read since it was last passed over goes back,
-// one read fewer. An evicted value with bytes is remembered in the ghost queue. Once a queue is
-// chosen, it is popped until a value of it is evicted or it is empty.
-func (c *Cache[K, V]) evictOne(capacity, target int64) (removal[K, V], bool) {
-	smallLimit := max(capacity/10-max(capacity-target, 0), 0)
+// victim is main's next victim as mainVictim found it: e, at order in queue of ps.
+type victim[K comparable, V Value] struct {
+	ps    *policyShard[K, V]
+	e     *entry[K, V]
+	queue queueID
+	stale bool
+	order uint64
+	epoch uint64
+}
+
+// evictOne evicts one value to free need bytes. When need more bytes in the window would take it
+// over its share, or main is empty, the window's oldest value competes with main's victim: the
+// one the sketch has seen more often stays, the window's value moving to probation, and the
+// other is evicted. Ties use the same rule as Admits. Otherwise main's victim is evicted.
+// A value that moved meanwhile is looked for again.
+func (c *Cache[K, V]) evictOne(capacity, need int64) (removal[K, V], bool) {
 	for {
-		small := c.smallBytes.Load() > smallLimit || c.mainBytes.Load() == 0
-		if ps, _ := c.oldest(small); ps == nil {
-			small = !small
+		wps, whead := c.oldest(inWindow)
+		mainEmpty := c.isEmpty(inProbation) && c.isEmpty(inProtected)
+		if wps == nil && mainEmpty {
+			return removal[K, V]{}, false
 		}
-		for {
-			ps, head := c.oldest(small)
-			if ps == nil {
-				if c.smallBytes.Load() == 0 && c.mainBytes.Load() == 0 {
-					return removal[K, V]{}, false
-				}
-				break
+		if wps != nil && (mainEmpty || c.windowBytes.Load()+need > c.windowLimit(capacity)) {
+			v, found := c.mainVictim(capacity, false)
+			if r, ok := c.compete(wps, whead, v, found); ok {
+				return r, true
 			}
-			if r, evicted := c.step(ps, small, head); evicted {
+			continue
+		}
+		if v, found := c.mainVictim(capacity, false); found {
+			if r, ok := c.evictVictim(v); ok {
 				return r, true
 			}
 		}
 	}
 }
 
-// oldest returns the policy shard holding the oldest member of the small or the main queue,
-// and that member's order.
-func (c *Cache[K, V]) oldest(small bool) (*policyShard[K, V], uint64) {
+// compete makes the window's oldest value of wps, when it is still at whead, compete with main's
+// victim v, if found: see evictOne. It reports false when nothing was evicted.
+func (c *Cache[K, V]) compete(wps *policyShard[K, V], whead uint64, v victim[K, V], found bool) (removal[K, V], bool) {
+	wps.mu.Lock()
+	if wps.window.head.Load() != whead {
+		wps.mu.Unlock()
+		return removal[K, V]{}, false
+	}
+	cand := wps.window.front()
+	if !found || c.sketch.admits(cand.hash, v.e.hash, v.stale) {
+		wps.window.pop()
+		cand.freq.Store(0)
+		wps.probation.push(cand, c.order.Add(1))
+		wps.mu.Unlock()
+		if !found {
+			return removal[K, V]{}, false
+		}
+		return c.evictVictim(v)
+	}
+	r := c.evictLocked(wps, cand)
+	wps.mu.Unlock()
+	return r, true
+}
+
+// evictVictim evicts v unless it has moved since mainVictim found it.
+func (c *Cache[K, V]) evictVictim(v victim[K, V]) (removal[K, V], bool) {
+	v.ps.mu.Lock()
+	defer v.ps.mu.Unlock()
+	if v.e.removed || v.e.queue != v.queue || v.e.order != v.order {
+		return removal[K, V]{}, false
+	}
+	return c.evictLocked(v.ps, v.e), true
+}
+
+// nextAdmitsEpoch advances mainEpoch to a fresh odd version so Admits can
+// detect any concurrent main-queue mutation during mainVictim. The caller holds
+// evictor, so only one Admits slow path produces odd versions at a time.
+func (c *Cache[K, V]) nextAdmitsEpoch() uint64 {
+	for {
+		e := c.mainEpoch.Load()
+		next := e + 1
+		if next&1 == 0 {
+			next = e + 2
+		}
+		if c.mainEpoch.CompareAndSwap(e, next) {
+			return next
+		}
+	}
+}
+
+// mainVictim finds main's next victim, in place: probation's oldest value not read since it
+// entered, moving read ones to protected; with probation empty, protected's oldest value not
+// read since it was last passed over, sending read ones around again with one read fewer. On
+// the way it keeps protected within its share, sending its oldest unread values back to
+// probation. found is false when main is empty. The caller holds the evictor.
+func (c *Cache[K, V]) mainVictim(capacity int64, trackEpoch bool) (v victim[K, V], found bool) {
+	for {
+		// Capture a fresh odd version before inspecting any queue when Admits
+		// wants to cache the victim. Replace can requeue a probation entry
+		// while we are examining a protected entry.
+		var epoch uint64
+		if trackEpoch {
+			epoch = c.nextAdmitsEpoch()
+		}
+		if c.protectedBytes.Load() > c.protectedLimit(capacity) {
+			if ps, head := c.oldest(inProtected); ps != nil {
+				c.examine(ps, inProtected, head, true)
+				continue
+			}
+		}
+		if ps, head := c.oldest(inProbation); ps != nil {
+			if v, found = c.examine(ps, inProbation, head, false); found {
+				v.epoch = epoch
+				return v, true
+			}
+			continue
+		}
+		if ps, head := c.oldest(inProtected); ps != nil {
+			if v, found = c.examine(ps, inProtected, head, false); found {
+				v.epoch = epoch
+				return v, true
+			}
+			continue
+		}
+		return v, false
+	}
+}
+
+// examine looks at the oldest value of queue q of ps, when it is still at head. A read
+// probation value moves to protected, and a read protected value goes around with one read
+// fewer; an unread protected value goes back to probation when demote is set. Any other value
+// is the victim, left in place.
+func (c *Cache[K, V]) examine(ps *policyShard[K, V], q queueID, head uint64, demote bool) (v victim[K, V], found bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	queue := ps.queueByID(q)
+	if queue.head.Load() != head {
+		return v, false
+	}
+	e := queue.front()
+	switch {
+	case q == inProbation && e.freq.Load() > 0:
+		queue.pop()
+		e.freq.Store(0)
+		ps.protected.push(e, c.order.Add(1))
+	case q == inProtected && e.freq.Load() > 0:
+		queue.pop()
+		e.freq.Add(-1)
+		ps.protected.push(e, c.order.Add(1))
+	case demote:
+		queue.pop()
+		ps.probation.push(e, c.order.Add(1))
+	default:
+		if e.victimChecks < staleVictimChecks {
+			e.victimChecks++
+		}
+		return victim[K, V]{
+			ps: ps, e: e, queue: q, order: e.order,
+			stale: e.victimChecks == staleVictimChecks,
+		}, true
+	}
+	return v, false
+}
+
+// oldest returns the policy shard holding the oldest member of queue q, and that member's order.
+func (c *Cache[K, V]) oldest(q queueID) (*policyShard[K, V], uint64) {
 	var found *policyShard[K, V]
 	min := uint64(noOrder)
 	for i := range c.policy {
-		ps := &c.policy[i]
-		q := &ps.main
-		if small {
-			q = &ps.small
-		}
-		if h := q.head.Load(); h < min {
-			min, found = h, ps
+		if h := c.policy[i].queueByID(q).head.Load(); h < min {
+			min, found = h, &c.policy[i]
 		}
 	}
 	return found, min
 }
 
-// step takes the oldest member of one queue of ps and evicts it, or moves it on. It does
-// neither when that member is no longer the one at order head.
-func (c *Cache[K, V]) step(ps *policyShard[K, V], small bool, head uint64) (removal[K, V], bool) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	q := &ps.main
-	if small {
-		q = &ps.small
-	}
-	if q.head.Load() != head {
-		return removal[K, V]{}, false
-	}
-	e, ok := q.pop()
-	if !ok {
-		return removal[K, V]{}, false
-	}
-	if small && e.freq.Load() > 1 {
-		ps.main.push(e, c.order.Add(1))
-		return removal[K, V]{}, false
-	}
-	if !small && e.freq.Load() > 0 {
-		e.freq.Add(-1)
-		ps.main.push(e, c.order.Add(1))
-		return removal[K, V]{}, false
-	}
-	if e.size > 0 {
-		ps.ghost.add(e.hash, e.size, c.order.Add(1))
-	}
-	return c.evictLocked(ps, e), true
+// isEmpty reports whether queue q has no member in any shard.
+func (c *Cache[K, V]) isEmpty(q queueID) bool {
+	ps, _ := c.oldest(q)
+	return ps == nil
 }
 
 func (c *Cache[K, V]) evictLocked(ps *policyShard[K, V], e *entry[K, V]) removal[K, V] {
@@ -707,36 +990,22 @@ func (c *Cache[K, V]) evictLocked(ps *policyShard[K, V], e *entry[K, V]) removal
 	return c.removeLocked(ps, ix, e, Evicted)
 }
 
-// trimGhost forgets the oldest ghost entries over all shards while the ghost queue holds more
-// than target bytes, keeping at least one.
-func (c *Cache[K, V]) trimGhost(target int64) {
-	for c.ghostBytes.Load() > target {
-		var found *policyShard[K, V]
-		min, n := uint64(noOrder), 0
-		for i := range c.policy {
-			if h := c.policy[i].ghost.head.Load(); h != noOrder {
-				n++
-				if h < min {
-					min, found = h, &c.policy[i]
-				}
-			}
-		}
-		if found == nil || n == 1 && found.ghostLen() <= 1 {
-			return
-		}
-		found.dropGhost()
-	}
-}
-
 // removeLocked takes e out of the index, its group, its queue and Used.
 func (c *Cache[K, V]) removeLocked(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], reason Reason) removal[K, V] {
 	delete(ix.index, e.key)
 	ix.removeFromGroup(c.opts.Group, e)
 	if q := ps.queueOf(e); q != nil {
+		fromQ := e.queue
 		q.forget(e)
+		if fromQ != inWindow {
+			if cv := c.cachedVictim.Load(); cv != nil && cv.e == e {
+				c.cachedVictim.Store(nil)
+			}
+		}
 	}
 	e.removed = true
 	c.used.Add(-e.size)
+	c.entries.Add(-1)
 	r := removal[K, V]{key: e.key, value: e.value, size: e.size, seq: e.seq, reason: reason}
 	var zero V
 	e.value = zero
@@ -767,26 +1036,25 @@ func (c *Cache[K, V]) finish(r removal[K, V]) {
 	}
 }
 
-func (ps *policyShard[K, V]) ghostLen() int {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	return ps.ghost.len()
-}
-
-func (ps *policyShard[K, V]) dropGhost() {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	ps.ghost.drop()
-}
-
-func (ps *policyShard[K, V]) queueOf(e *entry[K, V]) *fifo[K, V] {
-	switch e.queue {
-	case inSmall:
-		return &ps.small
-	case inMain:
-		return &ps.main
+// queueByID returns the queue q of ps.
+func (ps *policyShard[K, V]) queueByID(q queueID) *fifo[K, V] {
+	switch q {
+	case inWindow:
+		return &ps.window
+	case inProbation:
+		return &ps.probation
+	case inProtected:
+		return &ps.protected
 	}
-	return nil
+	panic("s3fifo: unknown queue")
+}
+
+// queueOf returns the queue holding e, nil while it moves between queues or after it left.
+func (ps *policyShard[K, V]) queueOf(e *entry[K, V]) *fifo[K, V] {
+	if e.queue == 0 {
+		return nil
+	}
+	return ps.queueByID(e.queue)
 }
 
 func (ix *indexShard[K, V]) contains(key K) bool {

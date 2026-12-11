@@ -129,34 +129,34 @@ where
 l_partkey = p_partkey
 );
 ➤ AP QUERY PLAN ON MULTICN(16 core)[12,0,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on associative.lineitem  𝄀
+                    Runtime Filter Probe: lineitem.l_partkey  𝄀
+              ->  Table Scan on associative.part  𝄀
+                    Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')  𝄀
+Plan 1:  𝄀
 Project  𝄀
   ->  Aggregate  𝄀
-        Aggregate Functions: sum(lineitem.l_extendedprice)  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
         ->  Filter  𝄀
-              Filter Cond: (cast(lineitem.l_quantity AS DECIMAL128(38, 2)) < (0.2 * avg(lineitem.l_quantity)))
+              Filter Cond: (cast(#[0,0] AS DECIMAL128(38, 2)) < (0.2 * avg(lineitem.l_quantity)))
               -- HINT: Cast expression may prevent index usage  𝄀
               ->  Join  𝄀
                     Join Type: LEFT  𝄀
-                    Join Cond: (part.p_partkey = lineitem.l_partkey)  𝄀
-                    ->  Join  𝄀
-                          Join Type: INNER   hashOnPK  𝄀
-                          Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
-                          Runtime Filter Build: #[-1,0]  𝄀
-                          ->  Table Scan on associative.lineitem  𝄀
-                                Runtime Filter Probe: lineitem.l_partkey  𝄀
-                          ->  Table Scan on associative.part  𝄀
-                                Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')  𝄀
+                    Join Cond: (#[0,2] = lineitem.l_partkey)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
                     ->  Aggregate  𝄀
-                          Group Key: lineitem.l_partkey  𝄀
-                          Aggregate Functions: avg(lineitem.l_quantity)  𝄀
-                          ->  Join  𝄀
-                                Join Type: SEMI   hashOnPK  𝄀
-                                Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
-                                Runtime Filter Build: #[-1,0]  𝄀
-                                ->  Table Scan on associative.lineitem  𝄀
-                                      Runtime Filter Probe: lineitem.l_partkey  𝄀
-                                ->  Table Scan on associative.part  𝄀
-                                      Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')
+                          Group Key: #[0,0]  𝄀
+                          Aggregate Functions: avg(#[0,1])  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
 select table_cnt, json_extract(ndv_map, '$.l_partkey') partk from table_stats("associative.lineitem", 'patch', '{"ndv_map": {"l_partkey": 1840290, "l_quantity": 50}}') g;
 ➤ table_cnt[8,54,0]  ¦  partk[-1,2147483647,0]  𝄀
 6.00037902E8  ¦  1840290
@@ -178,30 +178,32 @@ where
 l_partkey = p_partkey
 );
 ➤ AP QUERY PLAN ON MULTICN(16 core)[12,0,0]  𝄀
+Plan 0:  𝄀
+Sink  𝄀
+  ->  Project  𝄀
+        ->  Join  𝄀
+              Join Type: INNER   hashOnPK  𝄀
+              Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
+              ->  Table Scan on associative.lineitem  𝄀
+              ->  Table Scan on associative.part  𝄀
+                    Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')  𝄀
+Plan 1:  𝄀
 Project  𝄀
   ->  Aggregate  𝄀
-        Aggregate Functions: sum(lineitem.l_extendedprice)  𝄀
+        Aggregate Functions: sum(#[0,0])  𝄀
         ->  Filter  𝄀
-              Filter Cond: (cast(lineitem.l_quantity AS DECIMAL128(38, 2)) < (0.2 * avg(lineitem.l_quantity)))
+              Filter Cond: (cast(#[0,0] AS DECIMAL128(38, 2)) < (0.2 * avg(lineitem.l_quantity)))
               -- HINT: Cast expression may prevent index usage  𝄀
               ->  Join  𝄀
                     Join Type: LEFT  𝄀
-                    Join Cond: (part.p_partkey = lineitem.l_partkey)  𝄀
-                    ->  Join  𝄀
-                          Join Type: INNER   hashOnPK  𝄀
-                          Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
-                          ->  Table Scan on associative.lineitem  𝄀
-                          ->  Table Scan on associative.part  𝄀
-                                Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')  𝄀
+                    Join Cond: (#[0,2] = lineitem.l_partkey)  𝄀
+                    ->  Sink Scan  𝄀
+                          DataSource: Plan 0  𝄀
                     ->  Aggregate  𝄀
-                          Group Key: lineitem.l_partkey  𝄀
-                          Aggregate Functions: avg(lineitem.l_quantity)  𝄀
-                          ->  Join  𝄀
-                                Join Type: SEMI   hashOnPK  𝄀
-                                Join Cond: (lineitem.l_partkey = part.p_partkey)  𝄀
-                                ->  Table Scan on associative.lineitem  𝄀
-                                ->  Table Scan on associative.part  𝄀
-                                      Filter Cond: (part.p_container = 'LG BAG'), (part.p_brand = 'Brand#54')
+                          Group Key: #[0,0]  𝄀
+                          Aggregate Functions: avg(#[0,1])  𝄀
+                          ->  Sink Scan  𝄀
+                                DataSource: Plan 0
 insert into part values
 (1, 'part 1', 'MFGR#1', 'Brand#54', 'TYPE 1', 1, 'LG BAG', 1.00, 'comment'),
 (2, 'part 2', 'MFGR#1', 'Brand#54', 'TYPE 1', 1, 'LG BAG', 1.00, 'comment'),

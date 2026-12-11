@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -128,6 +129,14 @@ func TestCTESinkFanoutRegistersEveryConsumer(t *testing.T) {
 	require.Equal(t, Merge, scopes[0].Magic)
 	require.Equal(t, 1, scopes[0].NodeInfo.Mcpu)
 	require.Equal(t, []*Scope{producer}, scopes[0].PreScopes)
+	// The source stores plain rows: each producer pipeline merges small
+	// batches, and so does every parallel copy of it.
+	conn, ok := producer.RootOp.(*connector.Connector)
+	require.True(t, ok)
+	require.True(t, conn.MergeSmallBatches)
+	copied := dupOperator(conn, 0, 1).(*connector.Connector)
+	require.True(t, copied.MergeSmallBatches)
+	copied.Release()
 	fanout, ok := scopes[0].RootOp.(*dispatch.Dispatch)
 	require.True(t, ok)
 	require.True(t, fanout.IsSink)
@@ -378,4 +387,15 @@ func TestOrdinaryMultiConsumerSinkKeepsStreamingPath(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, left[0].RootOp.(*merge.Merge).MaterializedSource)
 	require.Nil(t, right[0].RootOp.(*merge.Merge).MaterializedSource)
+
+	// A streaming sink forwards its producers' batches unchanged.
+	producers := []*Scope{
+		generateScopeWithRootOperator(c.proc, []vm.OpType{vm.TableScan}),
+		generateScopeWithRootOperator(c.proc, []vm.OpType{vm.TableScan}),
+	}
+	_, err = c.compileSinkNode(&plan.Node{NodeType: plan.Node_SINK}, producers, 0)
+	require.NoError(t, err)
+	for _, producer := range producers {
+		require.False(t, producer.RootOp.(*connector.Connector).MergeSmallBatches)
+	}
 }

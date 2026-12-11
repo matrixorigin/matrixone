@@ -30,6 +30,22 @@ import (
 
 var allSupportedFunctions [1000]FuncNew
 
+// SerialFloatColumn recognizes the lossless single-column SERIAL used for
+// fetching a stored IVF row. No cast, SQL float equality, or tuple coercion.
+func SerialFloatColumn(expr *plan.Expr) *plan.Expr {
+	f := expr.GetF()
+	if f == nil || f.Func.GetObj() != SerialFunctionEncodeID || f.Func.GetObjName() != SerialFunctionName ||
+		len(f.Args) != 1 || f.Args[0].GetCol() == nil {
+		return nil
+	}
+	arg := f.Args[0]
+	// typeswitch:partial only FLOAT and DOUBLE physical PKs use this rewrite.
+	if oid := types.T(arg.Typ.Id); oid == types.T_float32 || oid == types.T_float64 {
+		return arg
+	}
+	return nil
+}
+
 // resultMPool returns the pool a function result allocates through. A result
 // wrapper built on an accounted MPool view charges its account; growing the
 // result vector directly must use that same pool, not proc's, or the charge
