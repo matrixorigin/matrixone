@@ -123,11 +123,9 @@ function install_go_ut_analysis() {
 # cost-lpt also returns profiled_count.
 # Bash dynamic scoping keeps this compatible with Bash 3.2.
 function partition_race_test_inventory() {
-    local inventory=$1 groups=$2 layout=$3 isolated_root=${4:-}
-    local package=${5:-} profile=${6:-}
+    local inventory=$1 groups=$2 layout=$3 package=${4:-} profile=${5:-}
     local name escaped meta index=0 group width duplicates priority hint alternatives
     local cost
-    local isolated=0
     local -a names=() ranked_names=() costs=() ranked_costs=() group_costs=() group_unknown=()
 
     shard_patterns=()
@@ -152,15 +150,6 @@ function partition_race_test_inventory() {
         echo "duplicate runnable test names: ${duplicates}" >&2
         return 2
     fi
-    for name in "${names[@]}"; do
-        if [[ -n "${isolated_root}" && "${name}" == "${isolated_root}" ]]; then isolated=1; fi
-    done
-    if (( isolated == 1 )); then
-        # Reserve one existing process generation for a measured long root.
-        # Never split its subtests or enlarge the caller's process/CPU budget.
-        (( groups > 1 )) && [[ "${layout}" == roundrobin || "${layout}" == cost-lpt ]] || return 2
-    fi
-
     if [[ "${layout}" == cost-roundrobin ]]; then
         # Coarse race-UT timings balance the existing SQL-integration processes.
         # Hints only place roots discovered from the binary; unknown roots remain.
@@ -231,11 +220,8 @@ function partition_race_test_inventory() {
         group_unknown[group]=0
     done
     for name in "${names[@]}"; do
-        if (( isolated == 1 )) && [[ "${name}" == "${isolated_root}" ]]; then
+        if [[ "${layout}" == cost-lpt ]]; then
             group=0
-        elif [[ "${layout}" == cost-lpt ]]; then
-            group=0
-            if (( isolated == 1 )); then group=1; fi
             for (( priority=group+1; priority<groups; priority++ )); do
                 if (( costs[index] == 0 )); then
                     # A partial profile says nothing about the cost of new
@@ -249,8 +235,6 @@ function partition_race_test_inventory() {
                     group=${priority}
                 fi
             done
-        elif (( isolated == 1 )); then
-            group=$(( 1 + index % (groups - 1) ))
         else
             group=$(( index % groups ))
         fi
@@ -269,9 +253,7 @@ function partition_race_test_inventory() {
                 group_unknown[group]=$(( group_unknown[group] + 1 ))
             fi
         fi
-        if [[ "${layout}" == cost-lpt ]] || (( isolated == 0 )) || [[ "${name}" != "${isolated_root}" ]]; then
-            index=$((index + 1))
-        fi
+        index=$((index + 1))
     done
     for (( group=0; group<groups; group++ )); do
         # Go's regexp compiler factors adjacent common prefixes. Sort within
