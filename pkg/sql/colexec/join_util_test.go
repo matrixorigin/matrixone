@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -85,6 +86,91 @@ func BenchmarkCopyIntoBatchesPartialTail(b *testing.B) {
 		}
 		batches.Clean(proc.Mp())
 	}
+}
+
+// BenchmarkCopyIntoBatchesPartialInputs retains a build of several full
+// batches from inputs smaller than a batch, the shape a filtered or joined
+// build side delivers: every retained batch after the first fills from many
+// inputs.
+func BenchmarkCopyIntoBatchesPartialInputs(b *testing.B) {
+	for _, rowsPerInput := range []int{1000, 3000} {
+		b.Run(fmt.Sprintf("rows=%d", rowsPerInput), func(b *testing.B) {
+			proc := testutil.NewProcessWithOwnedMPool(b, "", mpool.MustNewZero())
+			defer proc.Free()
+			input := testutil.NewBatch(
+				[]types.Type{
+					types.T_int64.ToType(),
+					types.T_int64.ToType(),
+					types.T_int32.ToType(),
+					types.T_varchar.ToType(),
+				},
+				true,
+				rowsPerInput,
+				proc.Mp(),
+			)
+			defer input.Clean(proc.Mp())
+
+			const totalRows = 16 * DefaultBatchSize
+			b.SetBytes(int64(totalRows) * 8)
+			b.ResetTimer()
+			for range b.N {
+				var batches Batches
+				for rows := 0; rows < totalRows; rows += rowsPerInput {
+					if err := batches.CopyIntoBatches(input, proc); err != nil {
+						b.Fatal(err)
+					}
+				}
+				batches.Clean(proc.Mp())
+			}
+		})
+	}
+}
+
+// TestCopyIntoBatchesSizesLaterBatchesWhole checks that a batch opened after
+// the first is allocated for a whole batch, so the inputs that fill it never
+// reallocate it, and that the copied rows keep their order.
+func TestCopyIntoBatchesSizesLaterBatchesWhole(t *testing.T) {
+	const rowsPerInput = 1000
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	input := batch.NewWithSize(2)
+	defer input.Clean(proc.Mp())
+	input.SetVector(0, vector.NewVec(types.T_int64.ToType(), proc.Mp()))
+	input.SetVector(1, vector.NewVec(types.T_varchar.ToType(), proc.Mp()))
+
+	var batches Batches
+	defer batches.Clean(proc.Mp())
+	next := int64(0)
+	for range 2*DefaultBatchSize/rowsPerInput + 1 {
+		for _, vec := range input.Vecs {
+			vec.CleanOnlyData()
+		}
+		for range rowsPerInput {
+			require.NoError(t, vector.AppendFixed(input.Vecs[0], next, false, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte("v"), next%7 == 0, proc.Mp()))
+			next++
+		}
+		input.SetRowCount(rowsPerInput)
+		require.NoError(t, batches.CopyIntoBatches(input, proc))
+		for _, bat := range batches.Buf[1:] {
+			for _, vec := range bat.Vecs {
+				require.Equal(t, DefaultBatchSize, vec.Capacity(),
+					"a batch after the first holds a whole batch from its first input")
+			}
+		}
+	}
+
+	require.Len(t, batches.Buf, 3)
+	want := int64(0)
+	for _, bat := range batches.Buf {
+		values := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+		for row := range bat.RowCount() {
+			require.Equal(t, want, values[row])
+			require.Equal(t, want%7 == 0, bat.Vecs[1].IsNull(uint64(row)))
+			want++
+		}
+	}
+	require.Equal(t, next, want)
 }
 
 func TestAppendableRowsReorderedVarlen(t *testing.T) {

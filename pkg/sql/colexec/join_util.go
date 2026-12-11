@@ -269,7 +269,15 @@ func (bs *Batches) copyIntoBatches(
 					return mpool.ErrAllocationAllocatorLimit
 				}
 			}
-			tmp, err = proc.NewBatchFromSrcWithAllocation(src, rows, selection)
+			// Once a batch has been retained, size the next for a whole batch:
+			// sized for this input alone, it would grow by reallocation, copying
+			// its rows again each time, as later inputs fill it. Only the last
+			// batch can be left partly empty.
+			capacity := rows
+			if lenBuf > 0 {
+				capacity = DefaultBatchSize
+			}
+			tmp, err = proc.NewBatchFromSrcWithAllocation(src, capacity, selection)
 			if err != nil {
 				return err
 			}
