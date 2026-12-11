@@ -54,6 +54,47 @@ func TestSplitRecursiveMember(t *testing.T) {
 	require.False(t, distinct)
 }
 
+func TestRecursiveCTEParenthesizedRecursiveOperandPlan(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "both operands",
+			sql: `WITH RECURSIVE r(n) AS (
+				(SELECT 1) UNION ALL (SELECT n+1 FROM r WHERE n<3)
+			) SELECT n FROM r ORDER BY n`,
+		},
+		{
+			name: "right operand",
+			sql: `WITH RECURSIVE r(n) AS (
+				SELECT 1 UNION ALL (SELECT n+1 FROM r WHERE n<3)
+			) SELECT n FROM r ORDER BY n`,
+		},
+		{
+			name: "nested right operand parentheses",
+			sql: `WITH RECURSIVE r(n) AS (
+				SELECT 1 UNION ALL ((SELECT n+1 FROM r WHERE n<3))
+			) SELECT n FROM r ORDER BY n`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tt.sql)
+			require.NoError(t, err)
+			require.NotNil(t, logicPlan.GetQuery())
+			var recursiveNode *planpb.Node
+			for _, node := range logicPlan.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_RECURSIVE_CTE {
+					recursiveNode = node
+					break
+				}
+			}
+			require.NotNil(t, recursiveNode, "parenthesized operand must be planned as a recursive member")
+		})
+	}
+}
+
 func TestRecursiveUnionDistinctPlan(t *testing.T) {
 	for _, test := range []struct {
 		name     string

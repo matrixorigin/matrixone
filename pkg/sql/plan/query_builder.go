@@ -13408,7 +13408,11 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 			return false, left, false, nil
 		}
 
-		rt, ok := u.Right.(*tree.SelectClause)
+		right := u.Right
+		if paren, ok := right.(*tree.ParenSelect); ok {
+			right = getSelectTree(paren.Select).Select
+		}
+		rt, ok := right.(*tree.SelectClause)
 		if !ok {
 			return false, left, false, nil
 		}
@@ -13423,7 +13427,7 @@ func (builder *QueryBuilder) checkRecursiveCTE(
 		if count > 1 {
 			return false, left, false, moerr.NewParseErrorf(builder.GetContext(), "unsupport multiple recursive table expr in recursive CTE: %T", left)
 		}
-		*stmts = append(*stmts, u.Right)
+		*stmts = append(*stmts, right)
 		return true, &u.Left, !u.All, nil
 	}
 	return false, left, false, nil
