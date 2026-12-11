@@ -426,6 +426,29 @@ func decodeFloat32(b []byte) (float32, int) {
 	return ret, 5
 }
 
+// UnpackSingleFloat32Bits decodes exactly one SERIAL(FLOAT) field, preserving
+// its IEEE bits (including NaN payloads and signed zero) without modifying b.
+func UnpackSingleFloat32Bits(b []byte) (uint32, bool) {
+	if len(b) != 5 || b[0] != float32Code {
+		return 0, false
+	}
+	var payload [4]byte
+	copy(payload[:], b[1:])
+	adjustFloatBytes(payload[:], false)
+	return binary.BigEndian.Uint32(payload[:]), true
+}
+
+// UnpackSingleFloat64Bits is the corresponding decoder for SERIAL(DOUBLE).
+func UnpackSingleFloat64Bits(b []byte) (uint64, bool) {
+	if len(b) != 9 || b[0] != float64Code {
+		return 0, false
+	}
+	var payload [8]byte
+	copy(payload[:], b[1:])
+	adjustFloatBytes(payload[:], false)
+	return binary.BigEndian.Uint64(payload[:]), true
+}
+
 // decodeLowPrecFloat decodes the element at b, whose first byte is the code of a bf16,
 // float16, float8 or float4 element. A non-finite value is an error; a zero of either
 // sign decodes as +0.

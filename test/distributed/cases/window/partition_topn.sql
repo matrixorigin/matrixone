@@ -72,6 +72,27 @@ from (
 where rnk <= 1
 order by g is null, g, tie_key;
 
+-- The singleton VALUES join is removed after bounded-partition planning.
+-- The copied RANK partition must still retain all peers at the boundary.
+select g, score, tie_key, v, rnk
+from (
+    select t.g, t.score, t.tie_key, s.v,
+           rank() over (partition by t.g order by t.score asc) rnk
+    from t_partition_topn t cross join (values row(7)) as s(v)
+) ranked
+where rnk <= 1
+order by g is null, g, tie_key;
+
+-- ROW_NUMBER must continue to return exactly one row per partition.
+select g, score, tie_key, v, rn
+from (
+    select t.g, t.score, t.tie_key, s.v,
+           row_number() over (partition by t.g order by t.score asc, t.tie_key asc) rn
+    from t_partition_topn t cross join (values row(7)) as s(v)
+) ranked
+where rn <= 1
+order by g is null, g, tie_key;
+
 create table t_partition_topn_empty like t_partition_topn;
 select count(*)
 from (

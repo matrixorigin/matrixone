@@ -101,6 +101,22 @@ Project  𝄀
               Join Cond: (i.phase = k.k)  𝄀
               ->  Table Scan on sum_pushdown.input_rows  𝄀
               ->  Table Scan on sum_pushdown.keys_once
+select count(*), count(i.float_value), sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+➤ count(*)[-5,64,0]  ¦  count(i.float_value)[-5,64,0]  ¦  sum(i.float_value)[8,53,31]  ¦  avg(i.float_value)[8,53,31]  𝄀
+16004  ¦  16000  ¦  16000.0  ¦  1.0
+select sum(distinct i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= 4;
+➤ sum(distinct i.float_value)[8,53,31]  𝄀
+1.0
+select sum(i.float_value), count(*) from input_rows i join keys_many k on i.phase = k.k where k.id < 0;
+➤ sum(i.float_value)[8,53,31]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  0
+prepare sum_float from 'select sum(i.float_value), avg(i.float_value) from input_rows i join keys_many k on i.phase = k.k where k.id <= ?';
+set @float_bound = 4;
+execute sum_float using @float_bound;
+➤ sum(i.float_value)[8,53,31]  ¦  avg(i.float_value)[8,53,31]  𝄀
+16000.0  ¦  1.0
+deallocate prepare sum_float;
+set @float_bound = null;
 select sum(i.exact_value) from input_rows i join keys_once k on i.k = k.k;
 ➤ sum(i.exact_value)[3,38,0]  𝄀
 7992
