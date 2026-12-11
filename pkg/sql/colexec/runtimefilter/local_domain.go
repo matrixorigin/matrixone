@@ -62,7 +62,10 @@ type LocalDomain struct {
 	// mu guards the domain's state. Sources add keys to the filter under its
 	// read lock, all at once (see LocalDomainSource.AddVector); every state
 	// change takes the write lock, so none overlaps an add.
-	mu            sync.RWMutex
+	mu sync.RWMutex
+	// locks, set when the domain has more than one source, lets the sources
+	// add to the filter at the same time.
+	locks         *bloomfilter.BlockedFilterLocks
 	typ           types.T
 	peak          uint64
 	estimatedRows int64
@@ -136,6 +139,9 @@ func NewSizedLocalDomain(typ types.T, rows, filterKeys int64, sources, probes in
 		return nil, 0
 	}
 	peak := bytes + uint64(probes)*(LocalDomainBatchRows*9+256) + uint64(sources)*128
+	if sources > 1 {
+		peak += bloomfilter.BlockedFilterLocksBytes
+	}
 	if peak > LocalDomainQueryCap {
 		return nil, 0
 	}
@@ -396,6 +402,9 @@ func (d *LocalDomain) Begin(proc *process.Process, id, count int) (*LocalDomainS
 	if d.expected == 0 {
 		d.expected = count
 		d.sources = make([]*LocalDomainSource, count)
+		if count > 1 {
+			d.locks = new(bloomfilter.BlockedFilterLocks)
+		}
 	} else if d.expected != count {
 		return nil, moerr.NewInvalidStateNoCtx("inconsistent local domain source count")
 	}
@@ -430,9 +439,9 @@ func (p *LocalDomainSource) AddVector(ctx context.Context, vec *vector.Vector, r
 	}
 	d := p.owner
 	// The sources of a domain (the copies of a join's hash build) add their
-	// keys at the same time: under the read lock, with atomic ORs, so one
-	// source's adds do not wait for another's (TPC-H Q7's 10 builds of
-	// 1.2M keys each into one 16 MiB filter).
+	// keys at the same time: under the read lock, each stripe of the filter
+	// under its own lock, so one source's adds seldom wait for another's
+	// (TPC-H Q7's 10 builds of 1.2M keys each into one 16 MiB filter).
 	d.mu.RLock()
 	reason, err := p.addVectorShared(vec, rows)
 	d.mu.RUnlock()
@@ -473,7 +482,12 @@ func (p *LocalDomainSource) addVectorShared(vec *vector.Vector, rows int) (Local
 		return LocalDomainUnprofitable, nil
 	}
 	start := time.Now()
-	added := d.bloom.AddVectorConcurrent(vec)
+	var added bool
+	if d.locks == nil {
+		added = d.bloom.AddVector(vec)
+	} else {
+		added = d.bloom.AddVectorStriped(vec, d.locks)
+	}
 	d.buildTime.Add(int64(time.Since(start)))
 	if !added {
 		return LocalDomainUnsupported, nil
