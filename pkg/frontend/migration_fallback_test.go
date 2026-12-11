@@ -42,6 +42,7 @@ func TestMigrationFallbackRequestWaitsForExportCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("request did not wait for source export")
 	}
+	require.NotZero(t, mc.exportRequestStartedAt.Load())
 	deadline, bounded := waitCtx.Deadline()
 	require.True(t, bounded)
 	require.LessOrEqual(t, time.Until(deadline), migrationRequestWaitTimeout)
@@ -63,6 +64,7 @@ func TestMigrationFallbackRequestWaitsForExportCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("request did not resume after export cleanup")
 	}
+	require.Zero(t, mc.exportRequestStartedAt.Load())
 	require.False(t, mc.tryBeginOperation())
 	mc.endRequest()
 	require.True(t, mc.tryBeginRequest())
@@ -106,12 +108,56 @@ func TestMigrationFallbackRequestWaitCanBeInterrupted(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("request admission ignored cancellation/close")
 			}
+			require.Zero(t, mc.exportRequestStartedAt.Load())
 			mc.Lock()
 			inProgress, requestInProgress := mc.inProgress, mc.requestInProgress
 			mc.Unlock()
 			require.True(t, inProgress, "waiter must not release export ownership")
 			require.False(t, requestInProgress)
 		})
+	}
+}
+
+func TestMigrationFallbackRejectsSecondPendingRequest(t *testing.T) {
+	mc := newMigrateController()
+	_, ok := mc.beginExportWithContext(context.Background())
+	require.True(t, ok)
+	var finish sync.Once
+	t.Cleanup(func() { finish.Do(mc.endOperation) })
+	waiting := make(chan struct{})
+	var observed sync.Once
+	mc.exportRequestWaitHook = func(context.Context) { observed.Do(func() { close(waiting) }) }
+	first := make(chan bool, 1)
+	go func() { first <- mc.beginRequestWithContext(context.Background()) }()
+	select {
+	case <-waiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not wait for export")
+	}
+	startedAt := mc.exportRequestStartedAt.Load()
+	require.NotZero(t, startedAt)
+	second := make(chan bool, 1)
+	go func() { second <- mc.beginRequestWithContext(context.Background()) }()
+	select {
+	case admitted := <-second:
+		require.False(t, admitted)
+		require.Equal(t, startedAt, mc.exportRequestStartedAt.Load(), "rejected request must not clear the waiter's marker")
+	case <-time.After(time.Second):
+		finish.Do(mc.endOperation)
+		a, b := <-first, <-second
+		if a || b {
+			mc.endRequest()
+		}
+		t.Fatal("second request waited instead of failing fast")
+	}
+	finish.Do(mc.endOperation)
+	select {
+	case admitted := <-first:
+		require.True(t, admitted)
+		require.Zero(t, mc.exportRequestStartedAt.Load())
+		mc.endRequest()
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not resume")
 	}
 }
 

@@ -44,6 +44,12 @@ type migrateController struct {
 	exportInProgress bool
 	// requestInProgress indicates if a SQL request owns the routine session.
 	requestInProgress bool
+	// exportRequestPending reserves one request waiting for source export
+	// cleanup. It does not grant session ownership. The timestamp is published
+	// separately so the disconnect monitor can see the waiter without taking
+	// the lifecycle lock.
+	exportRequestPending   bool
+	exportRequestStartedAt atomic.Int64
 	// resetWaiterPending reserves the single reset caller allowed to wait for
 	// the current request to finish.
 	resetWaiterPending bool
@@ -255,9 +261,18 @@ func (mc *migrateController) beginRequestWithContext(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	if mc.exportRequestPending {
+		return false
+	}
 	if !mc.inProgress || !mc.exportInProgress || mc.closed || mc.requestInProgress {
 		return mc.tryBeginRequestLocked()
 	}
+	mc.exportRequestPending = true
+	mc.exportRequestStartedAt.Store(clientRequestClockValue(time.Now()))
+	defer func() {
+		mc.exportRequestPending = false
+		mc.exportRequestStartedAt.Store(0)
+	}()
 	// Keep the ordinary request fast path free of timers and wakeup callbacks.
 	waitCtx, cancel := context.WithTimeoutCause(ctx, migrationRequestWaitTimeout, context.DeadlineExceeded)
 	defer cancel()
@@ -276,11 +291,14 @@ func (mc *migrateController) beginRequestWithContext(ctx context.Context) bool {
 	if waitCtx.Err() != nil {
 		return false
 	}
+	// Release the reservation under the same lock before acquiring the
+	// request, so no other caller can take the session between the two.
+	mc.exportRequestPending = false
 	return mc.tryBeginRequestLocked()
 }
 
 func (mc *migrateController) tryBeginRequestLocked() bool {
-	if mc.closed || mc.inProgress || mc.requestInProgress {
+	if mc.closed || mc.inProgress || mc.requestInProgress || mc.exportRequestPending {
 		return false
 	}
 	mc.requestInProgress = true

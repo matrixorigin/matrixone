@@ -175,6 +175,12 @@ func (rt *Routine) requestRunningLongerThan(nowValue int64, minimum time.Duratio
 		return false
 	}
 	startedAt := rt.requestStartedAt.Load()
+	if rt.mc != nil {
+		pendingAt := rt.mc.exportRequestStartedAt.Load()
+		if pendingAt != 0 && (startedAt == 0 || pendingAt < startedAt) {
+			startedAt = pendingAt
+		}
+	}
 	if startedAt == 0 {
 		return false
 	}
