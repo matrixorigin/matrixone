@@ -98,7 +98,7 @@ func TestDataBranchTruncateCollectWindow(t *testing.T) {
 		pathFromLCAToTarClearsRows:   []bool{false, false, false, true, true, false},
 	}
 	tables := newTestBranchTableStuff(ctrl)
-	tables.lcaCTS, tables.lcaRel = ts(5), relations[1]
+	tables.lcaStart, tables.lcaRel = ts(5), relations[1]
 	tables.tarRel, tables.baseRel = relations[6], relations[1]
 	tarIdent, baseIdent := tables.endpointIdentities(ctx, ses)
 	cr, zeroHistory, err := buildSideCollectRange(ctx, ses, nil, tables,
@@ -273,7 +273,7 @@ func TestHashDiffTruncateNetChanges(t *testing.T) {
 					}
 					tables.retPool.releaseRetBatch(w.batch, false)
 					return false, nil
-				}, tarHandles, baseHandles, pickKeys)
+				}, tarHandles, openTestDataBranchChanges(baseHandles), pickKeys)
 			if tc.wantErr {
 				require.ErrorContains(t, err, "conflict")
 			} else {
@@ -525,7 +525,7 @@ func TestHashDiffDestinationClearSpillsDeletes(t *testing.T) {
 			seen[key] = true
 		}
 		return false, nil
-	}, nil, nil, nil))
+	}, nil, openTestDataBranchChanges(nil), nil))
 	require.Len(t, seen, batches*batchRows)
 	for i := range batches * batchRows {
 		require.True(t, seen[int64(i)])
