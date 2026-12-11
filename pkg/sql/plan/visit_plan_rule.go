@@ -405,6 +405,16 @@ func (rule *decrementParamOrdinalRule) ApplyExpr(e *plan.Expr) (*plan.Expr, erro
 			}
 		}
 	}
+	// The witness kept for regexp string-domain specialization carries its own
+	// copies of parameter references; normalize them with the executable tree
+	// (seen/seenFallback keep aliased references from being decremented twice).
+	if metadata := e.GetPreparedNumeric(); metadata != nil && metadata.StringDomainSource != nil {
+		var err error
+		metadata.StringDomainSource, err = rule.ApplyExpr(metadata.StringDomainSource)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch exprImpl := e.Expr.(type) {
 	case *plan.Expr_Dependent:
 		return applyDependentOperands(e, rule.ApplyExpr)

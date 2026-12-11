@@ -73,6 +73,13 @@ func (m *IntHashMap) SetRejectNaN() error {
 	return nil
 }
 
+// SetHugePages chooses whether the table's large cell blocks are mapped on
+// huge pages; see hashtable.Int64HashMap.SetHugePages. It must be chosen
+// before the map grows. Direct-index pages are always allocated.
+func (m *IntHashMap) SetHugePages(on bool) error {
+	return m.hashMap.SetHugePages(on)
+}
+
 // EnableDirectIndex makes the map index keys directly, without hashing (see
 // hashtable.Int64DirectMap), until they grow too sparse for that and move to
 // the hash table. Both forms give the same values and FillGroupHashes. It must

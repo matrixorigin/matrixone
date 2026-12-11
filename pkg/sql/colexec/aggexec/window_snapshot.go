@@ -80,6 +80,13 @@ func SnapshotWindowPrefix(dst, src AggFuncExec, dstGroup, srcGroup int) error {
 	}
 	s := src.(windowPrefixState)
 	dState, sState := d.windowPrefixState(), s.windowPrefixState()
+	// The snapshot copies state bytes, so both sides must store them alike.
+	if err := dState.widenIfNarrow(); err != nil {
+		return err
+	}
+	if err := sState.widenIfNarrow(); err != nil {
+		return err
+	}
 	dx, dy := dState.getXY(uint64(dstGroup))
 	sx, sy := sState.getXY(uint64(srcGroup))
 	for i, source := range sState.state[sx].vecs {

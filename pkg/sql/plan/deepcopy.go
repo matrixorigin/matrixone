@@ -432,6 +432,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		FilterIsBarrier:        node.FilterIsBarrier,
 		PartitionByCount:       node.PartitionByCount,
 		PartitionAlgorithm:     node.PartitionAlgorithm,
+		PartitionTopNWithTies:  node.PartitionTopNWithTies,
 		DedupInputKeysUnique:   node.DedupInputKeysUnique,
 		EmitCompressedRowCount: node.EmitCompressedRowCount,
 		VectorQuerySourceId:    node.VectorQuerySourceId,

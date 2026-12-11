@@ -53,7 +53,21 @@ select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n 
 select o.id,(select jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=o.id where t.id=1) as n from jt_sources o order by o.id;
 insert into jt_sources values(5,concat('[',repeat('null,',8192),'5]')),(6,concat('[',repeat('null,',8192),'null]'));
 select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id where t.id>=5 order by t.id;
+-- Reverse policy order warns once per column during parsing or PREPARE.
+select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
+show warnings;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
+show warnings;
+select jt.n from json_table('[1]', '$[*]' columns(n int path '$' null on empty null on error)) jt;
+show warnings;
+select jt.n,jt.v from json_table('[1]', '$[*]' columns(n int path '$' null on error null on empty, nested path '$' columns(v int path '$' null on error null on empty))) jt;
+show count(*) warnings;
+show warnings;
+prepare jt_policy from 'select jt.n from json_table(''[1]'', ''$[*]'' columns(n int path ''$'' null on error null on empty)) jt';
+show warnings;
+execute jt_policy;
+show warnings;
+deallocate prepare jt_policy;
 -- Quoted column names survive star expansion and replay of the exported definition.
 create view jt_values_view as select * from json_table('[1]', '$[*]' columns(`a-b` int path '$')) jt;
 select `a-b` as n from jt_values_view;
