@@ -16,18 +16,49 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 )
+
+type updateCDCTaskStorage struct {
+	TaskStorage
+	errs   []error
+	calls  int
+	closes atomic.Int32
+}
+
+func (s *updateCDCTaskStorage) UpdateCDCTask(
+	ctx context.Context,
+	status task.TaskStatus,
+	callback func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error),
+	conditions ...Condition,
+) (int, error) {
+	s.calls++
+	if len(s.errs) > 0 {
+		err := s.errs[0]
+		s.errs = s.errs[1:]
+		return 0, err
+	}
+	return s.TaskStorage.UpdateCDCTask(ctx, status, callback, conditions...)
+}
+
+func (s *updateCDCTaskStorage) Close() error {
+	s.closes.Add(1)
+	return s.TaskStorage.Close()
+}
 
 type panicLeaseTaskStorage struct{ TaskStorage }
 
@@ -240,6 +271,68 @@ func TestRefreshTaskStorageCanRefresh(t *testing.T) {
 	assert.Equal(t, stores["s2"], s.mu.store)
 	assert.Equal(t, "s2", s.mu.lastAddress)
 	s.mu.RUnlock()
+}
+
+func TestRefreshTaskStorageUpdateCDCConflictDoesNotRefresh(t *testing.T) {
+	ctx := context.Background()
+	conflict := &mysql.MySQLError{Number: moerr.ErrTxnWWConflict, Message: "w-w conflict"}
+	storeErr := errors.New("storage failure")
+	store := &updateCDCTaskStorage{
+		TaskStorage: NewMemTaskStorage(),
+		errs:        []error{conflict, conflict, storeErr},
+	}
+	replacement := NewMemTaskStorage()
+	var address atomic.Value
+	address.Store("s1")
+	s := newRefreshableTaskStorage(
+		runtime.DefaultRuntime(),
+		func(context.Context, bool) (string, error) { return address.Load().(string), nil },
+		&testStorageFactory{stores: map[string]TaskStorage{
+			"s1": store,
+			"s2": replacement,
+		}},
+	).(*refreshableTaskStorage)
+	// Stop the worker so refresh events remain queued until the test releases
+	// them explicitly. This distinguishes conflict events from real store errors.
+	s.stopper.Stop()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.mu.store != nil {
+			require.NoError(t, s.mu.store.Close())
+		}
+	}()
+
+	address.Store("s2")
+	callback := func(context.Context, task.TaskStatus, map[CDCTaskKey]struct{}, SqlExecutor) (int, error) {
+		return 0, nil
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		_, err := s.UpdateCDCTask(ctx, task.TaskStatus_RestartRequested, callback)
+		require.ErrorIs(t, err, conflict)
+	}
+	require.Equal(t, 2, store.calls)
+	require.Len(t, s.refreshC, 0, "ordinary conflicts must not enqueue a refresh")
+	require.Equal(t, int32(0), store.closes.Load())
+	snapshotState := func() (string, TaskStorage) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.mu.lastAddress, s.mu.store
+	}
+	actualAddress, actualStore := snapshotState()
+	require.Equal(t, "s1", actualAddress)
+	require.Equal(t, store, actualStore)
+
+	_, err := s.UpdateCDCTask(ctx, task.TaskStatus_RestartRequested, callback)
+	require.ErrorIs(t, err, storeErr)
+	require.Len(t, s.refreshC, 1, "the permanent error must enqueue exactly one refresh")
+	lastAddress := <-s.refreshC
+	require.Equal(t, "s1", lastAddress)
+	s.refresh(ctx, lastAddress)
+	require.Equal(t, int32(1), store.closes.Load())
+	actualAddress, actualStore = snapshotState()
+	require.Equal(t, "s2", actualAddress)
+	require.Equal(t, replacement, actualStore)
 }
 
 func TestRefreshTaskStorageCanClose(t *testing.T) {

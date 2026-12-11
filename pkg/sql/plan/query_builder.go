@@ -3526,6 +3526,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	//	builder.remapSinkScanColRefs(builder.qry.Steps[i], int32(i), sinkColRef)
 	//}
 	builder.hintQueryType()
+	builder.prefilterDeleteIndexes()
 	if err := builder.finalizeZeroScalarAuthorizationSources(); err != nil {
 		return nil, err
 	}
