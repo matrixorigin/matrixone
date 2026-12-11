@@ -1,4 +1,4 @@
-// Copyright 2024 Matrix Origin
+// Copyright 2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package cgo
+package xcall
 
-/*
-#cgo CFLAGS: -O3 -std=c11
-#cgo LDFLAGS: -lm
-#cgo LDFLAGS: -L${SRCDIR}/../thirdparties/install/lib -Wl,-rpath,${SRCDIR}/../thirdparties/install/lib -lusearch_c -lroaring
-*/
-import "C"
+import (
+	"path/filepath"
+)
+
+func repoRoot() string {
+	return filepath.Clean(filepath.Join(filepath.Dir(SourceTreeSDKPath()), "..", ".."))
+}

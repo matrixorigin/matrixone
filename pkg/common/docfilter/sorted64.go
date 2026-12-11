@@ -1,4 +1,4 @@
-// Copyright 2026 Matrix Origin
+// Copyright 2021 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,20 +14,15 @@
 
 package docfilter
 
-/*
-#include "../../../cgo/sorted64.h"
-*/
-import "C"
-
 import (
 	"encoding/binary"
-	"runtime"
+	"math"
 	"slices"
-	"sort"
-	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -40,10 +35,14 @@ import (
 const TagSorted64 byte = 4
 
 // Sorted64Filter is an exact integer membership filter backed directly by its
-// canonical serialized payload. Shares keep the payload alive until the last
-// reader releases it; no per-reader reconstruction or C heap is required.
+// canonical [count][values] payload. Reconstructed from the wire (New), it
+// aliases the transported Go bytes; built for a C consumer (NewForC), the
+// payload is a native buffer, which cgo/membership.h binary-searches in place.
+// Shares keep the payload alive until the last reader releases it.
 type Sorted64Filter struct {
 	data          []byte
+	vals          []uint64 // the values, when data is an aligned native buffer
+	dealloc       malloc.Deallocator
 	refcnt        refs.Count
 	memoryRelease func()
 }
@@ -72,14 +71,6 @@ func buildSorted64Bytes(v *vector.Vector, tagged bool) ([]byte, error) {
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: integer vector required")
 	}
 
-	physicalRows := v.Length()
-	if v.IsConst() {
-		if v.Length() == 0 || v.IsConstNull() {
-			physicalRows = 0
-		} else {
-			physicalRows = 1
-		}
-	}
 	valueOffset := 1
 	if tagged {
 		// Reserve one aligned word. After sorting, the canonical payload is
@@ -96,13 +87,10 @@ func buildSorted64Bytes(v *vector.Vector, tagged bool) ([]byte, error) {
 	nonNullRows := int(nonNullCount)
 	words := make([]uint64, nonNullRows+valueOffset)
 	count := 0
-	for i := 0; i < physicalRows; i++ {
-		if v.IsNull(uint64(i)) {
-			continue
-		}
+	eachIntegerKey(v, func(k uint64) {
+		words[valueOffset+count] = k
 		count++
-		words[valueOffset+count-1] = rawIntToUint64(v.GetRawBytesAt(i))
-	}
+	})
 
 	values := words[valueOffset : valueOffset+count]
 	slices.Sort(values)
@@ -117,13 +105,9 @@ func buildSorted64Bytes(v *vector.Vector, tagged bool) ([]byte, error) {
 	words[countWord] = uint64(unique)
 	words = words[:valueOffset+unique]
 
-	data := unsafe.Slice(
-		(*byte)(unsafe.Pointer(unsafe.SliceData(words))),
-		len(words)*int(unsafe.Sizeof(uint64(0))),
-	)
-	// The package has a compile-time little-endian guard in cbitmap.c. Keep the
-	// format declaration local too, so a future portable-endian conversion does
-	// not accidentally retain native-order words here.
+	data := types.EncodeSlice(words)
+	// The words are in host order; the format is little-endian. Keep the check
+	// local so a big-endian port cannot silently emit native-order words.
 	payloadOffset := countWord * 8
 	if binary.LittleEndian.Uint64(data[payloadOffset:payloadOffset+8]) != uint64(unique) {
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: unsupported byte order")
@@ -136,7 +120,6 @@ func buildSorted64Bytes(v *vector.Vector, tagged bool) ([]byte, error) {
 	} else {
 		data = data[payloadOffset:]
 	}
-	runtime.KeepAlive(words)
 	return data, nil
 }
 
@@ -163,10 +146,34 @@ func NewSorted64Filter(data []byte) (*Sorted64Filter, error) {
 	return f, nil
 }
 
-func (f *Sorted64Filter) cardinality() int {
-	if f == nil || len(f.data) < 8 {
-		return 0
+// newNativeSorted64Filter allocates a native payload for up to capacity values;
+// finish sets its count.
+func newNativeSorted64Filter(capacity uint64, release func()) (*Sorted64Filter, error) {
+	if capacity > uint64(math.MaxInt/8)-1 {
+		return nil, moerr.NewInternalErrorNoCtx("sorted64: payload size overflow")
 	}
+	buf, dealloc, err := allocNative(int(capacity+1) * 8)
+	if err != nil {
+		return nil, err
+	}
+	f := &Sorted64Filter{data: buf, dealloc: dealloc, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f, nil
+}
+
+// finish sorts and deduplicates the first n values of a native payload and
+// records the count.
+func (f *Sorted64Filter) finish(n int) {
+	words := nativeWords(f.data)
+	vals := words[1 : 1+n]
+	slices.Sort(vals)
+	vals = slices.Compact(vals)
+	words[0] = uint64(len(vals))
+	f.data = f.data[:(len(vals)+1)*8]
+	f.vals = vals
+}
+
+func (f *Sorted64Filter) cardinality() int {
 	return int(binary.LittleEndian.Uint64(f.data[:8]))
 }
 
@@ -175,33 +182,43 @@ func (f *Sorted64Filter) valueAt(i int) uint64 {
 	return binary.LittleEndian.Uint64(f.data[offset : offset+8])
 }
 
+func (f *Sorted64Filter) contains(value uint64) bool {
+	if f.vals != nil {
+		_, ok := slices.BinarySearch(f.vals, value)
+		return ok
+	}
+	lo, hi := 0, f.cardinality()
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if f.valueAt(m) < value {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo < f.cardinality() && f.valueAt(lo) == value
+}
+
+func (f *Sorted64Filter) testKeys(keys []uint64, res []uint8) {
+	for i, k := range keys {
+		if f.contains(k) {
+			res[i] = 1
+		}
+	}
+}
+
 func (f *Sorted64Filter) Test(data []byte) bool {
 	if !f.Valid() {
 		return false
 	}
-	value := rawIntToUint64(data)
-	count := f.cardinality()
-	idx := sort.Search(count, func(i int) bool { return f.valueAt(i) >= value })
-	return idx < count && f.valueAt(idx) == value
+	return f.contains(rawIntToUint64(data))
 }
 
 func (f *Sorted64Filter) TestVector(v *vector.Vector, cb func(bool, bool, int)) []uint8 {
 	if !f.Valid() {
 		return nil
 	}
-	result := make([]uint8, v.Length())
-	if len(result) > 0 {
-		data, dataLen, elemsz, nitem, nullPtr, nullLen := vecFixedArgs(v)
-		C.mo_sorted64_test_fixed(
-			f.CHandle(), data, dataLen, elemsz, nitem, nullPtr, nullLen,
-			unsafe.Pointer(unsafe.SliceData(result)),
-		)
-	}
-	finalizeVecResults(v, result, cb)
-	runtime.KeepAlive(f)
-	runtime.KeepAlive(v)
-	runtime.KeepAlive(result)
-	return result
+	return probeIntegers(f, v, cb)
 }
 
 func (f *Sorted64Filter) Valid() bool {
@@ -219,7 +236,11 @@ func (f *Sorted64Filter) Share() MembershipFilter { return f.SharePointer() }
 
 func (f *Sorted64Filter) Free() {
 	if f != nil && f.refcnt.TryRelease() {
-		f.data = nil
+		if f.dealloc != nil {
+			f.dealloc.Deallocate()
+			f.dealloc = nil
+		}
+		f.data, f.vals = nil, nil
 		if f.memoryRelease != nil {
 			f.memoryRelease()
 			f.memoryRelease = nil
@@ -227,14 +248,14 @@ func (f *Sorted64Filter) Free() {
 	}
 }
 
-// CHandle points at the complete [count][values] payload. C only borrows it for
-// the duration of one cgo call (TestVector); the payload is Go memory, so the
-// vector-index search bridges reject it (CMembershipOf).
-func (f *Sorted64Filter) CHandle() unsafe.Pointer {
-	if !f.Valid() {
+// CBytes returns the native [count][values] payload for the C search bridge,
+// or nil when the payload is Go memory (a filter reconstructed from the wire),
+// which C must not retain: the bridges reject that (CMembershipOf).
+func (f *Sorted64Filter) CBytes() []byte {
+	if !f.Valid() || f.dealloc == nil {
 		return nil
 	}
-	return unsafe.Pointer(unsafe.SliceData(f.data))
+	return f.data
 }
 
 func (f *Sorted64Filter) CKind() byte { return TagSorted64 }

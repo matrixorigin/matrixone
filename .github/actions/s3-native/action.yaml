@@ -49,6 +49,7 @@ runs:
           ${{ inputs.source-directory }}/thirdparties/install
           ${{ inputs.source-directory }}/cgo/libmo.a
           ${{ inputs.source-directory }}/cgo/libmo.so
+          ${{ inputs.source-directory }}/cgo/xcall/xcall_sdk.so
           ${{ inputs.source-directory }}/.s3-native.sha256
         key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
@@ -65,12 +66,12 @@ runs:
         manifest=.s3-native.sha256
         valid_files() {
           test -s cgo/libmo.so && test -s cgo/libmo.a &&
+            test -s cgo/xcall/xcall_sdk.so &&
             test -s thirdparties/install/include/usearch.h &&
-            test -s thirdparties/install/lib/libusearch_c.so &&
-            test -s thirdparties/install/lib/libroaring.a
+            test -s thirdparties/install/lib/libusearch_c.so
         }
         checksums() {
-          find cgo/libmo.a cgo/libmo.so thirdparties/install -type f -print0 |
+          find cgo/libmo.a cgo/libmo.so cgo/xcall/xcall_sdk.so thirdparties/install -type f -print0 |
             sort -z | xargs -0 -r sha256sum
         }
         if valid_files &&
@@ -85,7 +86,7 @@ runs:
         fi
         # Never build against a partial restore. Only move the exact generated paths.
         quarantine=$(mktemp -d "$RUNNER_TEMP/s3-native-rejected.XXXXXX")
-        for path in cgo/libmo.a cgo/libmo.so thirdparties/install "$manifest"; do
+        for path in cgo/libmo.a cgo/libmo.so cgo/xcall/xcall_sdk.so thirdparties/install "$manifest"; do
           if [[ -e "$path" || -L "$path" ]]; then
             mv -- "$path" "$quarantine/"
           fi
@@ -104,5 +105,6 @@ runs:
           ${{ inputs.source-directory }}/thirdparties/install
           ${{ inputs.source-directory }}/cgo/libmo.a
           ${{ inputs.source-directory }}/cgo/libmo.so
+          ${{ inputs.source-directory }}/cgo/xcall/xcall_sdk.so
           ${{ inputs.source-directory }}/.s3-native.sha256
         key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
